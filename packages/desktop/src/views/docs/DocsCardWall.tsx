@@ -14,19 +14,23 @@ const API_ORIGIN =
 const KIND_ICON: Record<DocKind, typeof FileText> = {
   doc: FileText,
   sheet: Table2,
+  pdf_template: FileText,
   board: PenTool,
   slide: Presentation,
   design: PenTool,
   code: FileCode2,
+  media: Presentation,
 };
 
 const KIND_LABEL: Record<DocKind, string> = {
   doc: "文档",
   sheet: "表格",
+  pdf_template: "PDF 模板",
   board: "白板",
   slide: "幻灯片",
   design: "设计",
   code: "代码",
+  media: "媒体",
 };
 
 function fmtTime(ts: number): string {

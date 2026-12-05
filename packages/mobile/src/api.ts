@@ -6,19 +6,25 @@ import type {
   ChatAttachment,
   DefaultResponderMode,
   DiscussionChannelState,
+  DocItem,
   EngineAccountStatus,
+  FileAccessGrant,
   FileContextCapsule,
   FriendRemoteControlPolicy,
   Group,
   GroupRecipientRouting,
   I18nStateSnapshot,
+  InterviewSession,
   LocalFileNode,
+  MiniAppItem,
   MountedFolder,
   ProjectContentPolicy,
   SheetTab,
   SkillItem,
   SkillSharePayload,
+  TeamCustomPermission,
   UsageHeatmapResponse,
+  WorkflowTopMode,
 } from "@3pace/shared";
 
 export interface ArtifactPreviewMeta {
@@ -73,6 +79,7 @@ export interface MobileApiClient {
     options?: {
       replyToId?: string;
       workMode?: "chat" | "dispatch";
+      workflowTopMode?: WorkflowTopMode;
       dispatchStrategy?: string;
       recipientRouting?: GroupRecipientRouting;
       discussion?: DiscussionChannelState | null;
@@ -142,6 +149,17 @@ export interface MobileApiClient {
   approveTaskCard: (taskLineId: string) => Promise<{ ok: boolean; error?: string }>;
   cancelTaskCard: (taskLineId: string) => Promise<{ ok: boolean; error?: string }>;
   stopTaskCard: (taskLineId: string) => Promise<{ ok: boolean; error?: string }>;
+  addTaskToCard: (
+    taskLineId: string,
+    payload: { title: string; assigneeBotId?: string; description?: string },
+  ) => Promise<{ ok: boolean; error?: string }>;
+  answerInterview: (
+    interviewId: string,
+    answers: Array<{ questionId: string; answer: string | string[]; customText?: string }>,
+  ) => Promise<{ ok: boolean; session?: InterviewSession; error?: string }>;
+  cancelInterview: (
+    interviewId: string,
+  ) => Promise<{ ok: boolean; session?: InterviewSession; error?: string }>;
   adoptBlindContender: (taskLineId: string, workerId: string) => Promise<boolean>;
   saveBlindReference: (taskLineId: string) => Promise<{ ok: boolean; error?: string }>;
   respondIncomingRemoteSession: (
@@ -200,6 +218,7 @@ export interface MobileApiClient {
       recipientRouting?: GroupRecipientRouting;
       activeRhythmId?: string | null;
       workflowMode?: Group["workflowMode"];
+      workflowTopMode?: WorkflowTopMode;
       specEnabled?: boolean;
       requirePlanApproval?: boolean;
       loopEnabled?: boolean;
@@ -230,6 +249,7 @@ export interface MobileApiClient {
     patch: {
       sharedMarkdown?: string;
       contentPolicy?: ProjectContentPolicy;
+      customPermissions?: TeamCustomPermission[];
       memberFriendIds?: string[];
       botIds?: string[];
     },
@@ -308,6 +328,14 @@ export interface MobileApiClient {
     docId: string,
     patch: { content?: string; sheets?: SheetTab[]; title?: string },
   ) => Promise<boolean>;
+  shareDoc: (
+    docId: string,
+    payload: { visibility: "private" | "shared"; accessGrants: FileAccessGrant[] },
+  ) => Promise<{ ok: boolean; doc?: DocItem; error?: string }>;
+  shareMiniApp: (
+    appId: string,
+    payload: { visibility: "private" | "shared"; accessGrants: FileAccessGrant[] },
+  ) => Promise<{ ok: boolean; miniApp?: MiniAppItem; error?: string }>;
   runRoutine: (routineId: string) => Promise<boolean>;
   toggleRoutine: (routineId: string, enabled: boolean) => Promise<boolean>;
   patchRoutine: (routineId: string, patch: { enabled?: boolean; scheduleLabel?: string; cronExpr?: string; name?: string }) => Promise<boolean>;
@@ -573,6 +601,7 @@ export function createMobileApi(
           ...(attachments && attachments.length > 0 ? { attachments } : {}),
           ...(options?.replyToId ? { replyToId: options.replyToId } : {}),
           ...(options?.workMode ? { workMode: options.workMode } : {}),
+          ...(options?.workflowTopMode ? { workflowTopMode: options.workflowTopMode } : {}),
           ...(options?.dispatchStrategy ? { dispatchStrategy: options.dispatchStrategy } : {}),
           ...(options?.recipientRouting ? { recipientRouting: options.recipientRouting } : {}),
           ...(options && "discussion" in options ? { discussion: options.discussion } : {}),
@@ -834,6 +863,68 @@ export function createMobileApi(
         return { ok: false, error: data?.error ?? `停止任务失败（HTTP ${res.status}）` };
       } catch {
         return { ok: false, error: "网络异常，停止任务失败" };
+      }
+    },
+
+    async addTaskToCard(taskLineId, payload) {
+      try {
+        const res = await fetch(`${base}/api/task-cards/${encodeURIComponent(taskLineId)}/add-task`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+          body: JSON.stringify(payload),
+        });
+        const data = (await res.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
+        if (res.ok && data?.ok !== false) {
+          await refresh();
+          return { ok: true };
+        }
+        return { ok: false, error: data?.error ?? `追加任务失败（HTTP ${res.status}）` };
+      } catch {
+        return { ok: false, error: "网络异常，追加任务失败" };
+      }
+    },
+
+    async answerInterview(interviewId, answers) {
+      try {
+        const res = await fetch(`${base}/api/interview/${encodeURIComponent(interviewId)}/answer`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+          body: JSON.stringify({ answers }),
+        });
+        const data = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          session?: InterviewSession;
+          error?: string;
+        } | null;
+        if (res.ok && data?.ok !== false) {
+          await refresh();
+          return { ok: true, session: data?.session };
+        }
+        return { ok: false, error: data?.error ?? `提交回答失败（HTTP ${res.status}）` };
+      } catch {
+        return { ok: false, error: "网络异常，提交回答失败" };
+      }
+    },
+
+    async cancelInterview(interviewId) {
+      try {
+        const res = await fetch(`${base}/api/interview/${encodeURIComponent(interviewId)}/cancel`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+          body: JSON.stringify({}),
+        });
+        const data = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          session?: InterviewSession;
+          error?: string;
+        } | null;
+        if (res.ok && data?.ok !== false) {
+          await refresh();
+          return { ok: true, session: data?.session };
+        }
+        return { ok: false, error: data?.error ?? `取消访谈失败（HTTP ${res.status}）` };
+      } catch {
+        return { ok: false, error: "网络异常，取消访谈失败" };
       }
     },
 
@@ -1417,6 +1508,38 @@ export function createMobileApi(
       });
       await refresh();
       return res.ok;
+    },
+
+    async shareDoc(docId, payload) {
+      const res = await requestJson<{ ok?: boolean; doc?: DocItem; error?: string }>(
+        `${base}/api/docs/${encodeURIComponent(docId)}/share`,
+        {
+          method: "POST",
+          body: JSON.stringify(payload),
+        },
+      );
+      await refresh();
+      return {
+        ok: Boolean(res.ok && res.data?.ok !== false),
+        doc: res.data?.doc,
+        error: res.data?.error ?? (res.ok ? undefined : "更新文档共享设置失败"),
+      };
+    },
+
+    async shareMiniApp(appId, payload) {
+      const res = await requestJson<{ ok?: boolean; miniApp?: MiniAppItem; error?: string }>(
+        `${base}/api/mini-apps/${encodeURIComponent(appId)}/share`,
+        {
+          method: "POST",
+          body: JSON.stringify(payload),
+        },
+      );
+      await refresh();
+      return {
+        ok: Boolean(res.ok && res.data?.ok !== false),
+        miniApp: res.data?.miniApp,
+        error: res.data?.error ?? (res.ok ? undefined : "更新小应用共享设置失败"),
+      };
     },
 
     async runRoutine(routineId) {

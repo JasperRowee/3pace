@@ -1,9 +1,10 @@
 import React, { useState } from "react";
 import type { AppBootstrapSnapshot, DocItem, LocalFileNode } from "@3pace/shared";
 import { Badge, SegmentedControl } from "@3pace/ui";
-import { ChevronRight, FileCode2, FileSpreadsheet, FileText, FolderGit2, Layers } from "lucide-react";
+import { ChevronRight, FileCode2, FileSpreadsheet, FileText, FolderGit2, Layers, Share2 } from "lucide-react";
 import type { MobileApiClient } from "../api.ts";
 import { flattenLocalTree, formatShortTime } from "../format.ts";
+import { MobileShareSheet } from "../screens/MobileShareSheet.tsx";
 
 export interface HubDocsSectionProps {
   snapshot: AppBootstrapSnapshot;
@@ -21,6 +22,7 @@ export function HubDocsSection({
   const [scope, setScope] = useState<"all" | "private" | "shared" | "project" | "repo">("all");
   const [expandedFolderId, setExpandedFolderId] = useState<string | null>(null);
   const [treesByFolder, setTreesByFolder] = useState<Record<string, LocalFileNode[]>>({});
+  const [shareDocTarget, setShareDocTarget] = useState<DocItem | null>(null);
 
   const projectMap = new Map(snapshot.projects.map((p) => [p.id, p.name]));
 
@@ -135,6 +137,37 @@ export function HubDocsSection({
                     {doc.visibility === "shared" ? "已授权共享" : "默认私密"} · {formatShortTime(doc.updatedAt)}
                   </div>
                 </div>
+                {!doc.isRemoteShared && (
+                  <span
+                    role="button"
+                    tabIndex={0}
+                    aria-label={`共享 ${doc.title}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setShareDocTarget(doc);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setShareDocTarget(doc);
+                      }
+                    }}
+                    style={{
+                      width: 28,
+                      height: 28,
+                      borderRadius: 999,
+                      background: doc.visibility === "shared" ? "var(--m-capsule-bg)" : "var(--bg-subtle)",
+                      color: doc.visibility === "shared" ? "var(--m-capsule-ink)" : "var(--ink-tertiary)",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      flexShrink: 0,
+                    }}
+                  >
+                    <Share2 size={13} />
+                  </span>
+                )}
                 <ChevronRight size={15} color="var(--ink-tertiary)" />
               </button>
             );
@@ -253,6 +286,21 @@ export function HubDocsSection({
             </button>
           ))}
         </div>
+      )}
+
+      {shareDocTarget && (
+        <MobileShareSheet
+          open={Boolean(shareDocTarget)}
+          resourceKind="doc"
+          resourceId={shareDocTarget.id}
+          resourceTitle={shareDocTarget.title}
+          initialVisibility={shareDocTarget.visibility}
+          initialGrants={shareDocTarget.grants ?? []}
+          friends={snapshot.friends}
+          projects={snapshot.projects}
+          api={api}
+          onClose={() => setShareDocTarget(null)}
+        />
       )}
     </div>
   );

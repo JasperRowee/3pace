@@ -1,5 +1,5 @@
-import type { FileAccessGrant, LocalFileNode, MountedFolder } from "@3pace/shared";
-import { Button, IconButton, Modal, SelectMenu, SplitPane, cn } from "@3pace/ui";
+import type { LocalFileNode, MountedFolder } from "@3pace/shared";
+import { Button, IconButton, SplitPane, cn } from "@3pace/ui";
 import {
   ArrowLeft,
   ExternalLink,
@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { EmptyState } from "../components/Page.tsx";
+import { ShareAccessModal } from "../components/ShareAccessModal.tsx";
 import { desktopApi } from "../lib/api.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
 import { BoardEditor, SlideEditor } from "./docs/BoardAndSlideEditors.tsx";
@@ -70,8 +71,6 @@ export function DocsWorkspaceView() {
   const [leftTreeVisible, setLeftTreeVisible] = useState(!activeLocalFile);
   const [aiWidth, setAiWidth] = useState(344);
   const [shareOpen, setShareOpen] = useState(false);
-  const [grantTarget, setGrantTarget] = useState<string>("");
-  const [grantAccess, setGrantAccess] = useState<"read" | "write">("write");
   const [deletingDoc, setDeletingDoc] = useState(false);
 
   const prevDocIdRef = useRef<string | null>(activeDocId);
@@ -345,26 +344,6 @@ export function DocsWorkspaceView() {
     );
   }
 
-  const shareCandidates = [
-    ...snapshot.projects.map((p) => ({ value: `project:${p.id}:${p.name}`, label: `项目 · ${p.name}` })),
-    ...snapshot.friends.map((f) => ({ value: `friend:${f.id}:${f.name}`, label: `好友 · ${f.name}` })),
-  ];
-
-  const handleAddGrant = () => {
-    if (!activeDoc || !grantTarget) return;
-    const [kind, id, name] = grantTarget.split(":");
-    if (!kind || !id || !name) return;
-    const nextGrant: FileAccessGrant = {
-      id: `grant-${Date.now()}`,
-      targetKind: kind === "project" ? "project" : "friend",
-      targetId: id,
-      targetName: name,
-      access: grantAccess,
-    };
-    const nextGrants = [...activeDoc.grants.filter((g) => g.targetId !== id), nextGrant];
-    void updateDocOptimistic(activeDoc.id, { visibility: "shared", grants: nextGrants });
-  };
-
   return (
     <div className="flex h-full w-full overflow-hidden">
       {leftTreeVisible ? (
@@ -497,7 +476,11 @@ export function DocsWorkspaceView() {
                     ) : (
                       <Lock size={13.5} strokeWidth={1.65} />
                     )}
-                    <span>{activeDoc.visibility === "shared" ? `已共享 · ${activeDoc.grants.length}` : "仅自己可见"}</span>
+                    <span>
+                      {activeDoc.visibility === "shared" && activeDoc.grants.length > 0
+                        ? `分享 / 权限 · ${activeDoc.grants.length}`
+                        : "分享 / 权限"}
+                    </span>
                   </button>
                 )}
                 {!activeDocIsRemote ? (
@@ -590,107 +573,23 @@ export function DocsWorkspaceView() {
         </SplitPane>
       ) : null}
 
-      {/* Google Workspace Style File Access Modal */}
+      {/* Google Workspace Style Active Sharing Modal */}
       {!isCodeMode && activeDoc ? (
-        <Modal
+        <ShareAccessModal
           open={shareOpen}
+          resourceKind="doc"
+          resourceId={activeDoc.id}
+          resourceTitle={activeDoc.title}
+          visibility={activeDoc.visibility}
+          accessGrants={activeDoc.grants ?? []}
+          friends={snapshot.friends}
+          projects={snapshot.projects}
           onClose={() => setShareOpen(false)}
-          title={`分享「${activeDoc.title}」`}
-          subtitle="新建的文件只有你能看。加上谁，谁才能看或改。"
-          footer={
-            <Button variant="primary" onClick={() => setShareOpen(false)}>
-              完成
-            </Button>
-          }
-        >
-          <div className="flex flex-col gap-3.5">
-            <div className="flex items-center gap-2">
-              <SelectMenu
-                value={grantTarget || (shareCandidates[0]?.value ?? "")}
-                onChange={setGrantTarget}
-                options={shareCandidates}
-                placeholder="选好友或项目…"
-                className="flex-1"
-              />
-              <SelectMenu
-                value={grantAccess}
-                onChange={setGrantAccess}
-                options={[
-                  { value: "read", label: "能看" },
-                  { value: "write", label: "能改" },
-                ]}
-              />
-              <Button
-                size="sm"
-                variant="primary"
-                onClick={() => {
-                  if (!grantTarget && shareCandidates[0]) {
-                    const [kind, id, name] = shareCandidates[0].value.split(":");
-                    if (kind && id && name) {
-                      const g: FileAccessGrant = {
-                        id: `grant-${Date.now()}`,
-                        targetKind: kind === "project" ? "project" : "friend",
-                        targetId: id,
-                        targetName: name,
-                        access: grantAccess,
-                      };
-                      void updateDocOptimistic(activeDoc.id, {
-                        visibility: "shared",
-                        grants: [...activeDoc.grants.filter((x) => x.targetId !== id), g],
-                      });
-                    }
-                  } else {
-                    handleAddGrant();
-                  }
-                }}
-              >
-                加上
-              </Button>
-            </div>
-
-            <div className="flex flex-col gap-1.5">
-              <div
-                className="flex items-center justify-between rounded-[12px] px-3 py-2.5"
-                style={{ background: "var(--bg-card)" }}
-              >
-                <span style={{ fontSize: 13.5, fontWeight: 550 }}>{activeDoc.ownerName}</span>
-                <span style={{ fontSize: 12.5, color: "var(--ink-tertiary)" }}>所有者</span>
-              </div>
-              {activeDoc.grants.map((g) => (
-                <div
-                  key={g.id}
-                  className="flex items-center justify-between rounded-[12px] px-3 py-2.5"
-                  style={{ background: "var(--bg-card)" }}
-                >
-                  <div>
-                    <span style={{ fontSize: 12.5, fontWeight: 550 }}>{g.targetName}</span>
-                    <span style={{ fontSize: 11, color: "var(--ink-tertiary)", marginLeft: 6 }}>
-                      ({g.targetKind === "project" ? "项目全员" : "好友"})
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <span style={{ fontSize: 12.5, color: "var(--ink-tertiary)" }}>
-                      {g.access === "write" ? "能改" : "能看"}
-                    </span>
-                    <IconButton
-                      label="移除"
-                      size="sm"
-                      onClick={() => {
-                        const rem = activeDoc.grants.filter((x) => x.id !== g.id);
-                        void updateDocOptimistic(activeDoc.id, {
-                          grants: rem,
-                          visibility: rem.length === 0 ? "private" : "shared",
-                        });
-                      }}
-                    >
-                      <Trash2 size={12.5} />
-                    </IconButton>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        </Modal>
+          onSaved={async ({ visibility, accessGrants }) => {
+            await updateDocOptimistic(activeDoc.id, { visibility, grants: accessGrants });
+            await refreshSnapshot();
+          }}
+        />
       ) : null}
     </div>
   );

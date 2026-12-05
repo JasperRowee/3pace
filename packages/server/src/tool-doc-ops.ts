@@ -11,6 +11,7 @@ import type {
   SlidePage,
 } from "@3pace/shared";
 import type { StoreHelpers } from "./db.ts";
+import { PROTECTED_APP_BUNDLE_ERROR, isProtectedAppBundlePath } from "./fs-ops.ts";
 import { makeId } from "./permissions.ts";
 import { serializeSheetSummary } from "./seed-sheets.ts";
 
@@ -198,10 +199,16 @@ export function applyLocalRepoDiff(
     : allowedRoots[0]
       ? path.resolve(allowedRoots[0], rawFilePath)
       : path.resolve(rawFilePath);
+  if (isProtectedAppBundlePath(rawFilePath) || isProtectedAppBundlePath(targetPath)) {
+    return { ok: false, reason: PROTECTED_APP_BUNDLE_ERROR };
+  }
   if (!isPathInsideAnyRoot(targetPath, allowedRoots)) {
     return { ok: false, reason: "目标文件不在已挂载目录内" };
   }
   const canonicalTarget = resolveCanonicalPathForBoundary(targetPath);
+  if (isProtectedAppBundlePath(canonicalTarget)) {
+    return { ok: false, reason: PROTECTED_APP_BUNDLE_ERROR };
+  }
   const existedBefore = fs.existsSync(canonicalTarget) && fs.statSync(canonicalTarget).isFile();
   const beforeText = existedBefore ? fs.readFileSync(canonicalTarget, "utf8") : "";
   const afterText = String(args.afterText ?? beforeText);

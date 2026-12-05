@@ -613,6 +613,8 @@ export function MobileApp({
           currentUserId={snapshot.me.id}
           currentNodeId={snapshot.me.irohNodeId}
           userProjectIds={snapshot.projects.map((p) => p.id)}
+          friends={snapshot.friends}
+          projects={snapshot.projects}
           api={api}
           sheetOverrides={sheetOverrides[activeDoc.id]}
           onSaveSheetsLocal={(docId, sheets) => setSheetOverrides((p) => ({ ...p, [docId]: sheets }))}
@@ -627,6 +629,8 @@ export function MobileApp({
           currentUserId={snapshot.me.id}
           currentNodeId={snapshot.me.irohNodeId}
           userProjectIds={snapshot.projects.map((p) => p.id)}
+          friends={snapshot.friends}
+          projects={snapshot.projects}
           matchingDiff={snapshot.reviewDiffs
             .map((d) => ({ ...d, status: diffStatusOverrides[d.id] ?? d.status }))
             .find((d) => d.docId === activeDoc.id)}
@@ -655,6 +659,8 @@ export function MobileApp({
         <MiniAppViewerScreen
           app={activeMiniApp}
           bots={snapshot.bots}
+          friends={snapshot.friends}
+          projects={snapshot.projects}
           signedInOverride={miniAppSignedInOverrides[activeMiniApp.id]}
           api={api}
           onRefresh={onRefresh}

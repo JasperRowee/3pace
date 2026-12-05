@@ -19,6 +19,8 @@ import type {
   DocItem,
   EngineAccountProfile,
   EngineAccountStatus,
+  EventTriggerRule,
+  FileAccessGrant,
   FileContextCapsule,
   Group,
   GroupRecipientRouting,
@@ -26,6 +28,7 @@ import type {
   I18nStateSnapshot,
   ImPluginId,
   ImPluginStatus,
+  InterviewSession,
   LanguagePackPayload,
   SharedScreenKind,
   TeamPermissionsConfig,
@@ -49,6 +52,7 @@ import type {
   RuntimeEnvironmentStatus,
   SandboxSessionItem,
   ScoreboardDomainId,
+  ScriptRoutineConfig,
   ServerEvent,
   SkillItem,
   SkillSharePayload,
@@ -60,6 +64,7 @@ import type {
   UsageHeatmapResponse,
   WorkflowDefinition,
   WorkflowExecutionMode,
+  WorkflowTopMode,
 } from "@3pace/shared";
 
 export interface ModelLabJudgeScoreItem {
@@ -325,6 +330,7 @@ export const desktopApi = {
     kind?: "text" | "skill_share";
     skillShare?: SkillSharePayload | null;
     workflowMode?: "chat" | "orchestrated" | WorkflowExecutionMode;
+    workflowTopMode?: WorkflowTopMode;
     targetBotId?: string;
     recipientRouting?: GroupRecipientRouting;
     discussion?: DiscussionChannelState | null;
@@ -2049,7 +2055,218 @@ export const desktopApi = {
     );
     return { ok: res.ok && res.data?.ok !== false, error: res.data?.error };
   },
+
+  async answerInterview(
+    interviewId: string,
+    answers: Array<{ questionId: string; answer: string | string[]; customText?: string }>,
+  ): Promise<{ ok: boolean; session?: InterviewSession; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; session?: InterviewSession; error?: string }>(
+      `/api/interview/${encodeURIComponent(interviewId)}/answer`,
+      { method: "POST", body: JSON.stringify({ answers }) },
+    );
+    return { ok: res.ok && res.data?.ok !== false, session: res.data?.session, error: res.data?.error };
+  },
+
+  async cancelInterview(interviewId: string): Promise<{ ok: boolean; session?: InterviewSession; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; session?: InterviewSession; error?: string }>(
+      `/api/interview/${encodeURIComponent(interviewId)}/cancel`,
+      { method: "POST" },
+    );
+    return { ok: res.ok && res.data?.ok !== false, session: res.data?.session, error: res.data?.error };
+  },
+
+  async addTaskToCard(
+    taskLineId: string,
+    payload: { title: string; assigneeBotId?: string; description?: string },
+  ): Promise<{ ok: boolean; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; error?: string }>(
+      `/api/task-cards/${encodeURIComponent(taskLineId)}/add-task`,
+      { method: "POST", body: JSON.stringify(payload) },
+    );
+    return { ok: res.ok && res.data?.ok !== false, error: res.data?.error };
+  },
+
+  async fetchRuntimeActiveJobs(): Promise<RuntimeActiveJobsResponse> {
+    const res = await reqJson<RuntimeActiveJobsResponse>("/api/runtime/active-jobs");
+    if (res.ok && res.data) {
+      return {
+        activeLoops: Array.isArray(res.data.activeLoops) ? res.data.activeLoops : [],
+        activeTaskLines: Array.isArray(res.data.activeTaskLines) ? res.data.activeTaskLines : [],
+        activeRuns: Array.isArray(res.data.activeRuns) ? res.data.activeRuns : [],
+        safeToRestart: typeof res.data.safeToRestart === "boolean" ? res.data.safeToRestart : true,
+      };
+    }
+    return { activeLoops: [], activeTaskLines: [], activeRuns: [], safeToRestart: true };
+  },
+
+  async prepareRuntimeRestart(
+    mode: "wait_round" | "checkpoint_now",
+  ): Promise<{ ok: boolean; message?: string; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; message?: string; error?: string }>(
+      "/api/runtime/prepare-restart",
+      { method: "POST", body: JSON.stringify({ mode }) },
+    );
+    return { ok: res.ok && res.data?.ok !== false, message: res.data?.message, error: res.data?.error };
+  },
+
+  async fetchScriptRoutines(): Promise<ScriptRoutineConfig[]> {
+    const res = await reqJson<{ ok?: boolean; scriptRoutines?: ScriptRoutineConfig[]; items?: ScriptRoutineConfig[] } | ScriptRoutineConfig[]>(
+      "/api/script-routines",
+    );
+    if (!res.ok || !res.data) return [];
+    if (Array.isArray(res.data)) return res.data;
+    return res.data.scriptRoutines ?? res.data.items ?? [];
+  },
+
+  async createScriptRoutine(
+    payload: Omit<ScriptRoutineConfig, "id" | "createdAt" | "lastRunAt" | "lastExitCode" | "lastOutputSnippet">,
+  ): Promise<{ ok: boolean; routine?: ScriptRoutineConfig; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; routine?: ScriptRoutineConfig; item?: ScriptRoutineConfig; error?: string }>(
+      "/api/script-routines",
+      { method: "POST", body: JSON.stringify(payload) },
+    );
+    return {
+      ok: res.ok && res.data?.ok !== false,
+      routine: res.data?.routine ?? res.data?.item,
+      error: res.data?.error,
+    };
+  },
+
+  async updateScriptRoutine(
+    id: string,
+    patch: Partial<ScriptRoutineConfig>,
+  ): Promise<{ ok: boolean; routine?: ScriptRoutineConfig; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; routine?: ScriptRoutineConfig; item?: ScriptRoutineConfig; error?: string }>(
+      `/api/script-routines/${encodeURIComponent(id)}`,
+      { method: "PATCH", body: JSON.stringify(patch) },
+    );
+    return {
+      ok: res.ok && res.data?.ok !== false,
+      routine: res.data?.routine ?? res.data?.item,
+      error: res.data?.error,
+    };
+  },
+
+  async deleteScriptRoutine(id: string): Promise<boolean> {
+    const res = await reqJson<{ ok?: boolean }>(`/api/script-routines/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+    return res.ok && res.data?.ok !== false;
+  },
+
+  async runScriptRoutine(
+    id: string,
+  ): Promise<{ ok: boolean; exitCode?: number; outputSnippet?: string; routine?: ScriptRoutineConfig; error?: string }> {
+    const res = await reqJson<{
+      ok?: boolean;
+      exitCode?: number;
+      outputSnippet?: string;
+      routine?: ScriptRoutineConfig;
+      error?: string;
+    }>(`/api/script-routines/${encodeURIComponent(id)}/run`, { method: "POST" });
+    return {
+      ok: res.ok && res.data?.ok !== false,
+      exitCode: res.data?.exitCode,
+      outputSnippet: res.data?.outputSnippet,
+      routine: res.data?.routine,
+      error: res.data?.error,
+    };
+  },
+
+  async fetchEventTriggers(): Promise<EventTriggerRule[]> {
+    const res = await reqJson<{ ok?: boolean; eventTriggers?: EventTriggerRule[]; items?: EventTriggerRule[] } | EventTriggerRule[]>(
+      "/api/event-triggers",
+    );
+    if (!res.ok || !res.data) return [];
+    if (Array.isArray(res.data)) return res.data;
+    return res.data.eventTriggers ?? res.data.items ?? [];
+  },
+
+  async createEventTrigger(
+    payload: Omit<EventTriggerRule, "id" | "createdAt" | "lastTriggeredAt">,
+  ): Promise<{ ok: boolean; trigger?: EventTriggerRule; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; trigger?: EventTriggerRule; item?: EventTriggerRule; error?: string }>(
+      "/api/event-triggers",
+      { method: "POST", body: JSON.stringify(payload) },
+    );
+    return {
+      ok: res.ok && res.data?.ok !== false,
+      trigger: res.data?.trigger ?? res.data?.item,
+      error: res.data?.error,
+    };
+  },
+
+  async updateEventTrigger(
+    id: string,
+    patch: Partial<EventTriggerRule>,
+  ): Promise<{ ok: boolean; trigger?: EventTriggerRule; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; trigger?: EventTriggerRule; item?: EventTriggerRule; error?: string }>(
+      `/api/event-triggers/${encodeURIComponent(id)}`,
+      { method: "PATCH", body: JSON.stringify(patch) },
+    );
+    return {
+      ok: res.ok && res.data?.ok !== false,
+      trigger: res.data?.trigger ?? res.data?.item,
+      error: res.data?.error,
+    };
+  },
+
+  async deleteEventTrigger(id: string): Promise<boolean> {
+    const res = await reqJson<{ ok?: boolean }>(`/api/event-triggers/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+    return res.ok && res.data?.ok !== false;
+  },
+
+  async shareDoc(
+    docId: string,
+    payload: { visibility: "private" | "shared"; accessGrants: FileAccessGrant[] },
+  ): Promise<{ ok: boolean; doc?: DocItem; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; doc?: DocItem; error?: string }>(
+      `/api/docs/${encodeURIComponent(docId)}/share`,
+      { method: "POST", body: JSON.stringify(payload) },
+    );
+    return { ok: res.ok && res.data?.ok !== false, doc: res.data?.doc, error: res.data?.error };
+  },
+
+  async shareMiniApp(
+    appId: string,
+    payload: { visibility: "private" | "shared"; accessGrants: FileAccessGrant[] },
+  ): Promise<{ ok: boolean; miniApp?: MiniAppItem; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; miniApp?: MiniAppItem; error?: string }>(
+      `/api/mini-apps/${encodeURIComponent(appId)}/share`,
+      { method: "POST", body: JSON.stringify(payload) },
+    );
+    return { ok: res.ok && res.data?.ok !== false, miniApp: res.data?.miniApp, error: res.data?.error };
+  },
 };
+
+export interface RuntimeActiveJobsResponse {
+  activeLoops: Array<{
+    id: string;
+    threadId?: string;
+    botId?: string;
+    title?: string;
+    currentRound?: number;
+    maxRounds?: number | null;
+    status?: string;
+  }>;
+  activeTaskLines: Array<{
+    id: string;
+    threadId?: string;
+    title?: string;
+    phase?: string;
+    status?: string;
+  }>;
+  activeRuns: Array<{
+    id?: string;
+    threadId?: string;
+    botId?: string;
+    botName?: string;
+    label?: string;
+  }>;
+  safeToRestart: boolean;
+}
 
 export interface StorageAndUsageStatsClient {
   dbBytes: number;

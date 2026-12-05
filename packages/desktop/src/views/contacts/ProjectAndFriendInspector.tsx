@@ -3,6 +3,7 @@ import type {
   Friend,
   FriendRemoteControlPolicy,
   Project,
+  TeamCustomPermission,
   TeamCustomPermissionRule,
   TeamPermissionDomain,
   TeamPermissionsConfig,
@@ -202,6 +203,11 @@ export function ProjectInspector({
   const [addingCustomRule, setAddingCustomRule] = useState(false);
   const [customRuleText, setCustomRuleText] = useState("");
   const [customRuleApprovals, setCustomRuleApprovals] = useState<number>(2);
+  const [addingCustomPerm, setAddingCustomPerm] = useState(false);
+  const [newCustomPermName, setNewCustomPermName] = useState("");
+  const [newCustomPermPolicy, setNewCustomPermPolicy] = useState<TeamCustomPermission["defaultPolicy"]>("confirm");
+  const [expandedCustomPermId, setExpandedCustomPermId] = useState<string | null>(null);
+  const [showLegacyMatrix, setShowLegacyMatrix] = useState(false);
 
   // New project group modal state
   const [createGroupOpen, setCreateGroupOpen] = useState(false);
@@ -448,6 +454,72 @@ export function ProjectInspector({
   const localRole: TeamRole = teamMembers[0]?.role ?? "owner";
   const isOwner = localRole === "owner";
   const canEditPermissions = localRole === "owner" || localRole === "admin";
+
+  const projectCustomPermissions: TeamCustomPermission[] = project.customPermissions ?? [];
+
+  const handleSaveCustomPermissions = async (nextList: TeamCustomPermission[]) => {
+    if (!canEditPermissions) return;
+    setPermSaving(true);
+    setPermError(null);
+    try {
+      await updateProject(project.id, { customPermissions: nextList });
+    } catch {
+      setPermError("保存自定义权限失败");
+    } finally {
+      setPermSaving(false);
+    }
+  };
+
+  const handleAddCustomPermission = (presetName?: string) => {
+    const cleanName = (presetName ?? newCustomPermName).trim();
+    if (!cleanName || !canEditPermissions) return;
+    if (projectCustomPermissions.some((p) => p.name.trim() === cleanName)) return;
+    const item: TeamCustomPermission = {
+      id: `tcp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      name: cleanName,
+      defaultPolicy: presetName ? "confirm" : newCustomPermPolicy,
+      memberOverrides: {},
+      createdAt: Date.now(),
+    };
+    void handleSaveCustomPermissions([...projectCustomPermissions, item]);
+    if (!presetName) {
+      setNewCustomPermName("");
+      setNewCustomPermPolicy("confirm");
+      setAddingCustomPerm(false);
+    }
+  };
+
+  const handleChangeCustomPermDefaultPolicy = (
+    permId: string,
+    defaultPolicy: TeamCustomPermission["defaultPolicy"],
+  ) => {
+    void handleSaveCustomPermissions(
+      projectCustomPermissions.map((p) => (p.id === permId ? { ...p, defaultPolicy } : p)),
+    );
+  };
+
+  const handleSetCustomPermMemberOverride = (
+    permId: string,
+    memberKey: string,
+    override: "default" | "allow" | "confirm" | "deny",
+  ) => {
+    void handleSaveCustomPermissions(
+      projectCustomPermissions.map((p) => {
+        if (p.id !== permId) return p;
+        const nextOverrides = { ...(p.memberOverrides ?? {}) };
+        if (override === "default") {
+          delete nextOverrides[memberKey];
+        } else {
+          nextOverrides[memberKey] = override;
+        }
+        return { ...p, memberOverrides: nextOverrides };
+      }),
+    );
+  };
+
+  const handleDeleteCustomPermission = (permId: string) => {
+    void handleSaveCustomPermissions(projectCustomPermissions.filter((p) => p.id !== permId));
+  };
 
   const handleUpdateMemberRole = async (memberKey: string, nextRole: TeamRole) => {
     if (!isOwner || roleBusyKey) return;
@@ -1395,7 +1467,276 @@ export function ProjectInspector({
             </div>
           </div>
 
-          {/* 2. 6 大业务直通权限矩阵 */}
+          {/* 2. 简化团队权限 + 自定义权限 (customPermissions) */}
+          <div
+            className="flex flex-col gap-3.5 rounded-[16px] p-5"
+            style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+          >
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <div className="flex items-center gap-2">
+                  <ShieldAlert size={14.5} style={{ color: "var(--ink-secondary)" }} />
+                  <span style={{ fontSize: 14, fontWeight: 500, color: "var(--ink-primary)" }}>
+                    团队自定义敏感权限
+                  </span>
+                </div>
+                <div className="mt-1" style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-tertiary)" }}>
+                  常规协作权限默认开启（群聊对话、共享文档与常规开发协作），仅需对高敏感操作按需追加自定义权限与成员覆盖。
+                </div>
+              </div>
+              {canEditPermissions ? (
+                <Button size="xs" variant="primary" onClick={() => setAddingCustomPerm((v) => !v)}>
+                  <Plus size={12} /> 添加自定义权限
+                </Button>
+              ) : (
+                <Badge tone="neutral">仅只读</Badge>
+              )}
+            </div>
+
+            {addingCustomPerm && canEditPermissions ? (
+              <div
+                className="flex flex-col gap-2.5 rounded-[12px] p-3"
+                style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
+              >
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>常用高敏感权限预设：</span>
+                  {["资金交易", "生产发布", "删除数据", "对外群发通知"].map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      disabled={permSaving}
+                      onClick={() => handleAddCustomPermission(preset)}
+                      className="tp-press rounded-full px-2.5 py-0.5 text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                      style={{
+                        background: "var(--bg-elevated)",
+                        border: "0.5px solid var(--edge-hairline)",
+                      }}
+                    >
+                      + {preset}
+                    </button>
+                  ))}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    autoFocus
+                    type="text"
+                    value={newCustomPermName}
+                    onChange={(e) => setNewCustomPermName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        handleAddCustomPermission();
+                      } else if (e.key === "Escape") {
+                        setAddingCustomPerm(false);
+                      }
+                    }}
+                    placeholder="输入自定义权限名称，如：修改计费配置"
+                    className="tp-input h-8 min-w-[200px] flex-1 px-2.5"
+                    style={{ fontSize: 12 }}
+                  />
+                  <select
+                    value={newCustomPermPolicy}
+                    onChange={(e) =>
+                      setNewCustomPermPolicy(e.target.value as TeamCustomPermission["defaultPolicy"])
+                    }
+                    className="tp-input h-8 px-2"
+                    style={{ fontSize: 12 }}
+                  >
+                    <option value="allow">默认允许</option>
+                    <option value="confirm">默认需审批</option>
+                    <option value="deny">默认禁止</option>
+                  </select>
+                  <Button size="xs" variant="ghost" onClick={() => setAddingCustomPerm(false)}>
+                    取消
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant="primary"
+                    disabled={permSaving || !newCustomPermName.trim()}
+                    onClick={() => handleAddCustomPermission()}
+                  >
+                    添加
+                  </Button>
+                </div>
+              </div>
+            ) : null}
+
+            {projectCustomPermissions.length === 0 ? (
+              <div
+                className="rounded-[12px] px-4 py-3 text-[12px] text-[var(--ink-tertiary)]"
+                style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
+              >
+                常规协作权限默认开启；点击右上角「+ 添加自定义权限」即可为「资金交易」「生产发布」「删除数据」等关键动作设置团队审批策略。
+              </div>
+            ) : (
+              <div className="flex flex-col gap-2">
+                {projectCustomPermissions.map((perm) => {
+                  const isExpanded = expandedCustomPermId === perm.id;
+                  const overrideCount = Object.keys(perm.memberOverrides ?? {}).length;
+                  return (
+                    <div
+                      key={perm.id}
+                      className="flex flex-col overflow-hidden rounded-[12px]"
+                      style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5">
+                        <div className="flex min-w-0 items-center gap-2">
+                          <span className="truncate text-[13px] font-medium text-[var(--ink-primary)]">
+                            {perm.name}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setExpandedCustomPermId(isExpanded ? null : perm.id)}
+                            className="tp-press inline-flex items-center gap-1 rounded-full border-0 bg-[var(--bg-elevated)] px-2 py-0.5 text-[10.5px] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] cursor-pointer"
+                            style={{ border: "0.5px solid var(--edge-hairline)" }}
+                          >
+                            <span>成员覆盖{overrideCount > 0 ? ` (${overrideCount})` : ""}</span>
+                            {isExpanded ? <ChevronUp size={10.5} /> : <ChevronDown size={10.5} />}
+                          </button>
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <div
+                            className="inline-flex items-center rounded-full p-0.5"
+                            style={{
+                              background: "var(--bg-elevated)",
+                              border: "0.5px solid var(--edge-hairline)",
+                            }}
+                          >
+                            {(
+                              [
+                                { val: "allow", label: "允许" },
+                                { val: "confirm", label: "需审批" },
+                                { val: "deny", label: "禁止" },
+                              ] as const
+                            ).map((opt) => {
+                              const active = perm.defaultPolicy === opt.val;
+                              return (
+                                <button
+                                  key={opt.val}
+                                  type="button"
+                                  disabled={!canEditPermissions || permSaving}
+                                  onClick={() => handleChangeCustomPermDefaultPolicy(perm.id, opt.val)}
+                                  className="rounded-full border-0 px-2.5 py-0.5 text-[11px] cursor-pointer transition-colors disabled:opacity-50"
+                                  style={{
+                                    fontWeight: active ? 500 : 400,
+                                    background: active
+                                      ? opt.val === "deny"
+                                        ? "var(--status-danger)"
+                                        : opt.val === "confirm"
+                                          ? "#d97706"
+                                          : "var(--ink-primary)"
+                                      : "transparent",
+                                    color: active ? "#ffffff" : "var(--ink-secondary)",
+                                  }}
+                                >
+                                  {opt.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                          {canEditPermissions ? (
+                            <button
+                              type="button"
+                              title="删除权限项"
+                              disabled={permSaving}
+                              onClick={() => handleDeleteCustomPermission(perm.id)}
+                              className="tp-icon-btn hover:text-red-500"
+                              style={{ width: 24, height: 24 }}
+                            >
+                              <Trash2 size={12} />
+                            </button>
+                          ) : null}
+                        </div>
+                      </div>
+
+                      {isExpanded ? (
+                        <div
+                          className="flex flex-col divide-y px-3.5 py-1.5"
+                          style={{
+                            background: "var(--bg-elevated)",
+                            borderTop: "0.5px solid var(--edge-hairline)",
+                            borderColor: "var(--edge-hairline)",
+                          }}
+                        >
+                          {teamMembers.map((member) => {
+                            const memberOverride = perm.memberOverrides?.[member.key] ?? "default";
+                            return (
+                              <div
+                                key={`${perm.id}-${member.key}`}
+                                className="flex flex-wrap items-center justify-between gap-2 py-2"
+                                style={{ borderColor: "var(--edge-hairline)" }}
+                              >
+                                <div className="flex items-center gap-2">
+                                  <PersonAvatar name={member.name} avatarUrl={member.avatarUrl} size={20} />
+                                  <span className="text-[12px] font-medium text-[var(--ink-primary)]">
+                                    {member.name}
+                                  </span>
+                                  <span className="text-[10.5px] text-[var(--ink-muted)]">
+                                    {TEAM_ROLE_LABEL[member.role]}
+                                  </span>
+                                </div>
+
+                                <div
+                                  className="inline-flex items-center rounded-full p-0.5"
+                                  style={{
+                                    background: "var(--bg-subtle)",
+                                    border: "0.5px solid var(--edge-hairline)",
+                                  }}
+                                >
+                                  {(
+                                    [
+                                      { val: "default", label: "跟随默认" },
+                                      { val: "allow", label: "允许" },
+                                      { val: "confirm", label: "需审批" },
+                                      { val: "deny", label: "禁止" },
+                                    ] as const
+                                  ).map((opt) => {
+                                    const active = memberOverride === opt.val;
+                                    return (
+                                      <button
+                                        key={opt.val}
+                                        type="button"
+                                        disabled={!canEditPermissions || permSaving}
+                                        onClick={() =>
+                                          handleSetCustomPermMemberOverride(perm.id, member.key, opt.val)
+                                        }
+                                        className="rounded-full border-0 px-2 py-0.5 text-[10.5px] cursor-pointer transition-colors disabled:opacity-50"
+                                        style={{
+                                          fontWeight: active ? 500 : 400,
+                                          background: active ? "var(--ink-primary)" : "transparent",
+                                          color: active ? "var(--bg-canvas)" : "var(--ink-secondary)",
+                                        }}
+                                      >
+                                        {opt.label}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setShowLegacyMatrix((v) => !v)}
+              className="inline-flex items-center gap-1 self-start border-0 bg-transparent p-0 text-[11.5px] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] cursor-pointer"
+            >
+              {showLegacyMatrix ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+              <span>{showLegacyMatrix ? "收起高级细粒度权限矩阵与多签" : "展开高级细粒度权限矩阵与多签"}</span>
+            </button>
+          </div>
+
+          {showLegacyMatrix ? (
+          <>
+          {/* Legacy 6 大业务直通权限矩阵 */}
           <div
             className="flex flex-col gap-3.5 rounded-[16px] p-5"
             style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
@@ -1711,6 +2052,8 @@ export function ProjectInspector({
               )}
             </div>
           </div>
+          </>
+          ) : null}
 
           {/* 4. Danger Zone: 解散团队 (Owner Only) */}
           {isOwner ? (
@@ -2525,9 +2868,9 @@ export function FriendInspector({
         </div>
       </div>
 
-      {/* Remote Screen Control Section */}
+      {/* Streamlined Friend Device Permissions (Screen View / Control Toggles) */}
       <div
-        className="flex flex-col gap-4 rounded-[16px] p-5"
+        className="flex flex-col gap-3.5 rounded-[16px] p-5"
         style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -2535,10 +2878,10 @@ export function FriendInspector({
             <Monitor size={15} style={{ color: "var(--ink-secondary)" }} />
             <div>
               <div style={{ fontSize: 14, fontWeight: 500, color: "var(--ink-primary)" }}>
-                远程屏幕控制
+                好友设备权限（屏幕查看与控制）
               </div>
               <div className="mt-0.5" style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>
-                通过 P2P 端到端加密通道远程协助或控制彼此的电脑屏幕
+                精简设备授权：控制 {friend.name || "该好友"} 通过 P2P 端到端通道查看或操控你电脑的权限
               </div>
             </div>
           </div>
@@ -2557,36 +2900,50 @@ export function FriendInspector({
             }
           >
             <Monitor size={13.5} />
-            <span>请求控制对方电脑</span>
+            <span>请求查看/控制对方屏幕</span>
           </Button>
         </div>
 
         <div
-          className="flex flex-wrap items-center justify-between gap-3 rounded-[12px] px-4 py-3"
-          style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+          className="flex flex-col divide-y overflow-hidden rounded-[12px]"
+          style={{
+            background: "var(--bg-subtle)",
+            border: "0.5px solid var(--edge-hairline)",
+            borderColor: "var(--edge-hairline)",
+          }}
         >
-          <div className="min-w-0">
-            <div style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
-              允许 {friend.name || "该好友"} 控制我的电脑
+          <div className="flex items-center justify-between gap-3 px-4 py-3" style={{ borderColor: "var(--edge-hairline)" }}>
+            <div className="min-w-0">
+              <div style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+                允许查看与请求屏幕协助
+              </div>
+              <div className="mt-0.5" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
+                {rcPolicy === "off"
+                  ? "已关闭：自动拒绝来自该好友的屏幕查看与控制请求"
+                  : "已开启：允许该好友发起屏幕查看/协助请求（默认需你确认）"}
+              </div>
             </div>
-            <div className="mt-0.5" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
-              {rcPolicy === "off"
-                ? "已关闭：自动拒绝对方的远程控制请求。"
-                : rcPolicy === "direct"
-                  ? "信任直连：对方发起请求时直接接入，顶部始终保留一键断开安全栏。"
-                  : "每次询问：对方请求时弹出审批提示，经你同意后方可接入。"}
-            </div>
+            <Switch
+              checked={rcPolicy !== "off"}
+              onChange={(checked) => void handleChangeRcPolicy(checked ? "ask" : "off")}
+            />
           </div>
 
-          <div className="shrink-0">
-            <SegmentedControl<FriendRemoteControlPolicy>
-              value={rcPolicy}
-              onChange={(val) => void handleChangeRcPolicy(val)}
-              options={[
-                { value: "off", label: "关闭" },
-                { value: "ask", label: "每次询问" },
-                { value: "direct", label: "信任直连" },
-              ]}
+          <div className="flex items-center justify-between gap-3 px-4 py-3" style={{ borderColor: "var(--edge-hairline)" }}>
+            <div className="min-w-0">
+              <div style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+                信任直连免确认控制键鼠
+              </div>
+              <div className="mt-0.5" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
+                {rcPolicy === "direct"
+                  ? "已开启：好友发起控制时直接接入，顶部始终保留一键断开安全栏"
+                  : "已关闭：每次接入屏幕控制前都需要你点击确认"}
+              </div>
+            </div>
+            <Switch
+              checked={rcPolicy === "direct"}
+              disabled={rcPolicy === "off"}
+              onChange={(checked) => void handleChangeRcPolicy(checked ? "direct" : "ask")}
             />
           </div>
         </div>

@@ -25,6 +25,7 @@ import { handleEntityMutations } from "./crud-handlers.ts";
 import type { ThreePaceStore } from "./db.ts";
 import {
   type ExportSelectionOptions,
+  assertNotProtectedAppBundle,
   buildSelectiveRedactedExport,
   getFileGitDiff,
   resolveSafeMountedFile,
@@ -66,6 +67,11 @@ import {
 import { RemoteControlManager } from "./runtime/remote-control.ts";
 import { executeRoutineNow } from "./runtime/scheduler.ts";
 import { controlThreadLoop } from "./runtime/loop-engine.ts";
+import {
+  handleWebhookEventTrigger,
+  listEventTriggers,
+  listScriptRoutines,
+} from "./runtime/script-routines.ts";
 import { cancelWakeup, createWakeup, fireWakeupNow, listWakeups } from "./runtime/wakeups.ts";
 import { getSystemPermissionsStatusAsync, requestMacPermission } from "./system-permissions.ts";
 import { TOOL_DESCRIPTORS, type ToolInvokeInput, invokeRegisteredTool } from "./tool-registry.ts";
@@ -209,6 +215,32 @@ export function createRequestHandler(
     const url = new URL(req.url || "/", "http://127.0.0.1");
     const { pathname } = url;
 
+    // Public/token-matched Webhook Event Trigger receiver (authenticated via EventTriggerRule.matchFilter)
+    if (method === "POST") {
+      const webhookParams = matchPath(pathname, "/api/triggers/webhook/:id");
+      if (webhookParams?.id) {
+        try {
+          const webhookBody = await readJsonBody(req);
+          const headerToken =
+            (typeof req.headers["x-webhook-token"] === "string" ? req.headers["x-webhook-token"] : "") ||
+            (typeof req.headers["x-trigger-token"] === "string" ? req.headers["x-trigger-token"] : "") ||
+            (typeof req.headers.authorization === "string" && req.headers.authorization.startsWith("Bearer ")
+              ? req.headers.authorization.slice(7)
+              : "");
+          const providedToken = url.searchParams.get("token") || headerToken || null;
+          const out = handleWebhookEventTrigger(store, webhookParams.id, {
+            providedToken,
+            payload: webhookBody,
+          });
+          sendJson(res, out.status ?? (out.ok ? 200 : 400), out);
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          sendJson(res, 500, { ok: false, error: message });
+        }
+        return;
+      }
+    }
+
     const authCheck = checkApiBearerAuth(req, url, remoteAccessCfg);
     if (!authCheck.allowed) {
       sendJson(res, authCheck.status ?? 401, {
@@ -243,6 +275,8 @@ export function createRequestHandler(
             languagePacks: i18nState.packs,
             assistantHeartbeat: loadAssistantHeartbeatConfig(store.dataDir),
             imPlugins: listImPlugins(store.dataDir),
+            scriptRoutines: listScriptRoutines(store),
+            eventTriggers: listEventTriggers(store),
           },
           req,
         );
@@ -974,6 +1008,20 @@ export function createRequestHandler(
         }
         return sendJson(res, 200, created);
       }
+      if (method === "POST" && (params = matchPath(pathname, "/api/projects/:projectId/permissions"))) {
+        const added = crud.addProjectCustomPermission(params.projectId!, body);
+        if (added.project.memberFriendIds.length > 0) {
+          void p2pMiniApp.sync.sendProjectInvite(added.project).catch(() => {});
+        }
+        return sendJson(res, 200, added);
+      }
+      if (method === "DELETE" && (params = matchPath(pathname, "/api/projects/:projectId/permissions/:permId"))) {
+        const removed = crud.deleteProjectCustomPermission(params.projectId!, params.permId!);
+        if (removed.project.memberFriendIds.length > 0) {
+          void p2pMiniApp.sync.sendProjectInvite(removed.project).catch(() => {});
+        }
+        return sendJson(res, 200, removed);
+      }
       if (method === "PATCH" && (params = matchPath(pathname, "/api/projects/:projectId/permissions"))) {
         const updated = crud.patchProjectPermissions(params.projectId!, body);
         if (updated.project.memberFriendIds.length > 0) {
@@ -1003,6 +1051,7 @@ export function createRequestHandler(
           "memberBotIds" in body ||
           "contentPolicy" in body ||
           "permissions" in body ||
+          "customPermissions" in body ||
           "memberFriendIds" in body;
         if (shouldBroadcastProjectSync && updated.project.memberFriendIds.length > 0) {
           void p2pMiniApp.sync.sendProjectInvite(updated.project).catch(() => {});
@@ -1154,6 +1203,24 @@ export function createRequestHandler(
         }
         return sendJson(res, 200, created);
       }
+      if (method === "POST" && (params = matchPath(pathname, "/api/docs/:docId/share"))) {
+        const shared = crud.shareDoc(params.docId!, body);
+        if (shared.ok && shared.doc) {
+          void p2pMiniApp.sync.pushDocUpdate(shared.doc).catch(() => {});
+        }
+        return sendJson(res, 200, shared);
+      }
+      if (method === "POST" && (params = matchPath(pathname, "/api/docs/:docId/append"))) {
+        const appended = crud.appendDocSection(params.docId!, {
+          heading: String(body.heading ?? ""),
+          content: String(body.content ?? ""),
+          dedupeKey: typeof body.dedupeKey === "string" ? body.dedupeKey : undefined,
+        });
+        if (appended.ok && appended.doc && appended.appended) {
+          void p2pMiniApp.sync.pushDocUpdate(appended.doc).catch(() => {});
+        }
+        return sendJson(res, 200, appended);
+      }
       if (method === "PATCH" && (params = matchPath(pathname, "/api/docs/:docId"))) {
         const patched = crud.patchDoc(params.docId!, body);
         if (patched.ok && "doc" in patched && patched.doc) {
@@ -1181,7 +1248,9 @@ export function createRequestHandler(
         const folder = store.getSnapshot().mountedFolders.find((f) => f.id === params!.folderId);
         if (!folder) return sendJson(res, 404, { ok: false, error: "Folder not found" });
         const reqPath = String(body.path ?? url.searchParams.get("path") ?? "");
-        const resolved = resolveSafeMountedFile(folder, reqPath);
+        assertNotProtectedAppBundle(reqPath);
+        const resolved = resolveSafeMountedFile(folder, reqPath, { write: true });
+        assertNotProtectedAppBundle(resolved.absolutePath);
         fs.mkdirSync(fs.existsSync(resolved.absolutePath) ? fs.realpathSync(pathDirname(resolved.absolutePath)) : pathDirname(resolved.absolutePath), { recursive: true });
         fs.writeFileSync(resolved.absolutePath, String(body.content ?? ""), "utf8");
         store.mutate("folder_file_written", () => null);
@@ -1192,7 +1261,8 @@ export function createRequestHandler(
         const folder = store.getSnapshot().mountedFolders.find((f) => f.id === params!.folderId);
         if (!folder) return sendJson(res, 404, { ok: false, error: "Folder not found" });
         const rawFrom = String(body.fromPath ?? body.oldPath ?? body.path ?? "").trim();
-        const fromResolved = resolveSafeMountedFile(folder, rawFrom);
+        assertNotProtectedAppBundle(rawFrom);
+        const fromResolved = resolveSafeMountedFile(folder, rawFrom, { write: true });
         if (!fs.existsSync(fromResolved.absolutePath)) {
           return sendJson(res, 404, { ok: false, error: "Source file not found" });
         }
@@ -1206,7 +1276,8 @@ export function createRequestHandler(
           const parentRel = path.posix.dirname(fromResolved.relativePath);
           targetRel = parentRel === "." ? newName : `${parentRel}/${newName}`;
         }
-        const toResolved = resolveSafeMountedFile(folder, targetRel);
+        assertNotProtectedAppBundle(targetRel);
+        const toResolved = resolveSafeMountedFile(folder, targetRel, { write: true });
         if (toResolved.absolutePath !== fromResolved.absolutePath && fs.existsSync(toResolved.absolutePath)) {
           return sendJson(res, 409, { ok: false, error: "Target path already exists" });
         }
@@ -1227,7 +1298,9 @@ export function createRequestHandler(
         const folder = store.getSnapshot().mountedFolders.find((f) => f.id === params!.folderId);
         if (!folder) return sendJson(res, 404, { ok: false, error: "Folder not found" });
         const reqPath = String(body.path ?? url.searchParams.get("path") ?? "");
-        const resolved = resolveSafeMountedFile(folder, reqPath);
+        assertNotProtectedAppBundle(reqPath);
+        const resolved = resolveSafeMountedFile(folder, reqPath, { write: true });
+        assertNotProtectedAppBundle(resolved.absolutePath);
         if (!fs.existsSync(resolved.absolutePath)) {
           return sendJson(res, 404, { ok: false, error: "File not found" });
         }
@@ -1870,6 +1943,7 @@ function handleRenameFile(
   }
 
   const reqPath = typeof body.path === "string" ? body.path : undefined;
+  if (reqPath) assertNotProtectedAppBundle(reqPath);
   const attachmentId = typeof body.attachmentId === "string" ? body.attachmentId : undefined;
   const resolved = resolveSafeFileTarget(store, { reqPath, attachmentId });
   if (!resolved.ok) {
@@ -1878,6 +1952,7 @@ function handleRenameFile(
   }
 
   const oldPath = resolved.realPath;
+  assertNotProtectedAppBundle(oldPath);
   const dir = path.dirname(oldPath);
   const attDirReal = safeRealpath(path.join(store.dataDir, "attachments"));
   const oldBase = path.basename(oldPath);

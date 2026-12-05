@@ -28,7 +28,8 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { desktopApi, type InboxItemClient } from "../lib/api.ts";
+import { desktopApi, type InboxItemClient, type RuntimeActiveJobsResponse } from "../lib/api.ts";
+import { RestartProtectionModal } from "./RestartProtectionModal.tsx";
 import { useAppState, type NavSection } from "../state/AppStateContext.tsx";
 import { useI18n } from "../state/I18nContext.tsx";
 import { BrandLogo } from "../views/studio/BrandLogo.tsx";
@@ -490,8 +491,10 @@ export function LeftNavRail() {
     readyToRestart && readyUpdateVersion && updaterNowMs >= updaterSnoozeUntil,
   );
 
-  const handleInstallAndRestart = useCallback(async () => {
-    if (restartingUpdate) return;
+  const [restartModalJobs, setRestartModalJobs] = useState<RuntimeActiveJobsResponse | null>(null);
+
+  const executeInstallAndRestart = useCallback(async () => {
+    setRestartModalJobs(null);
     setRestartingUpdate(true);
     setHoveredTip(null);
     try {
@@ -503,7 +506,18 @@ export function LeftNavRail() {
     } catch {
       setRestartingUpdate(false);
     }
-  }, [restartingUpdate]);
+  }, []);
+
+  const handleInstallAndRestart = useCallback(async () => {
+    if (restartingUpdate) return;
+    setHoveredTip(null);
+    const jobs = await desktopApi.fetchRuntimeActiveJobs();
+    if (!jobs.safeToRestart) {
+      setRestartModalJobs(jobs);
+      return;
+    }
+    await executeInstallAndRestart();
+  }, [restartingUpdate, executeInstallAndRestart]);
 
   useEffect(() => {
     if (!menuOpen) {
@@ -1260,6 +1274,13 @@ export function LeftNavRail() {
             document.body,
           )
         : null}
+
+      <RestartProtectionModal
+        open={Boolean(restartModalJobs)}
+        activeJobs={restartModalJobs}
+        onClose={() => setRestartModalJobs(null)}
+        onProceedRestart={executeInstallAndRestart}
+      />
     </nav>
   );
 }

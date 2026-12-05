@@ -5,6 +5,7 @@ import type {
   Friend,
   Project,
   ProjectContentPolicy,
+  TeamCustomPermission,
 } from "@3pace/shared";
 import { BotAvatar, GroupAvatar, PersonAvatar, Switch } from "@3pace/ui";
 import {
@@ -167,6 +168,13 @@ export function ContactsTab({
     friendName: string;
     groupCount: number;
   } | null>(null);
+  const [projectCustomPermsOverrides, setProjectCustomPermsOverrides] = useState<
+    Record<string, TeamCustomPermission[]>
+  >({});
+  const [addingTeamPermOpen, setAddingTeamPermOpen] = useState(false);
+  const [newTeamPermName, setNewTeamPermName] = useState("");
+  const [newTeamPermDesc, setNewTeamPermDesc] = useState("");
+  const [newTeamPermPolicy, setNewTeamPermPolicy] = useState<"allow" | "confirm" | "deny">("confirm");
 
   const allFriends = useMemo(() => {
     const merged = [
@@ -1518,6 +1526,308 @@ export function ContactsTab({
                       ))}
                     </div>
                   </div>
+
+                  {/* 4. 团队自定义权限 (+ 添加自定义权限) */}
+                  {(() => {
+                    const customPerms =
+                      projectCustomPermsOverrides[selectedProject.id] ??
+                      selectedProject.customPermissions ??
+                      [];
+                    const saveCustomPerms = async (next: TeamCustomPermission[]) => {
+                      setProjectCustomPermsOverrides((prev) => ({
+                        ...prev,
+                        [selectedProject.id]: next,
+                      }));
+                      await api.updateProject(selectedProject.id, { customPermissions: next });
+                    };
+                    const handleAddTeamPerm = async () => {
+                      const trimmed = newTeamPermName.trim();
+                      if (!trimmed) return;
+                      const item: TeamCustomPermission = {
+                        id: `perm_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                        name: trimmed,
+                        ...(newTeamPermDesc.trim() ? { description: newTeamPermDesc.trim() } : {}),
+                        defaultPolicy: newTeamPermPolicy,
+                        createdAt: Date.now(),
+                      };
+                      await saveCustomPerms([...customPerms, item]);
+                      setNewTeamPermName("");
+                      setNewTeamPermDesc("");
+                      setNewTeamPermPolicy("confirm");
+                      setAddingTeamPermOpen(false);
+                    };
+                    const policyOptions: ReadonlyArray<{
+                      value: "allow" | "confirm" | "deny";
+                      label: string;
+                    }> = [
+                      { value: "allow", label: "允许" },
+                      { value: "confirm", label: "需确认" },
+                      { value: "deny", label: "禁止" },
+                    ];
+                    return (
+                      <div className="tp-hairline-t" style={{ paddingTop: 14 }}>
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 8,
+                            marginBottom: 8,
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, fontWeight: 650 }}>
+                            <Lock size={13} />
+                            <span>自定义团队权限（{customPerms.length}）</span>
+                          </div>
+                          {!addingTeamPermOpen && (
+                            <button
+                              type="button"
+                              onClick={() => setAddingTeamPermOpen(true)}
+                              className="tp-tap"
+                              style={{
+                                height: 26,
+                                minHeight: 26,
+                                padding: "0 10px",
+                                borderRadius: 999,
+                                border: "0.5px solid var(--m-border)",
+                                background: "var(--m-surface)",
+                                color: "var(--m-ink)",
+                                fontSize: 11.5,
+                                fontWeight: 600,
+                                gap: 3,
+                              }}
+                            >
+                              <Plus size={12} />
+                              <span>添加自定义权限</span>
+                            </button>
+                          )}
+                        </div>
+
+                        {addingTeamPermOpen && (
+                          <div
+                            style={{
+                              marginBottom: 8,
+                              padding: 10,
+                              borderRadius: 12,
+                              border: "0.5px solid var(--m-border)",
+                              background: "var(--m-card-soft)",
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: 7,
+                            }}
+                          >
+                            <input
+                              type="text"
+                              value={newTeamPermName}
+                              onChange={(e) => setNewTeamPermName(e.target.value)}
+                              placeholder="权限名称（如：资金交易、对外发送邮件）"
+                              style={{
+                                width: "100%",
+                                height: 34,
+                                borderRadius: 9,
+                                border: "0.5px solid var(--m-border)",
+                                background: "var(--m-surface)",
+                                color: "var(--m-ink)",
+                                padding: "0 10px",
+                                fontSize: 12.5,
+                                outline: "none",
+                                boxSizing: "border-box",
+                              }}
+                            />
+                            <input
+                              type="text"
+                              value={newTeamPermDesc}
+                              onChange={(e) => setNewTeamPermDesc(e.target.value)}
+                              placeholder="说明或触发边界（可选）"
+                              style={{
+                                width: "100%",
+                                height: 32,
+                                borderRadius: 9,
+                                border: "0.5px solid var(--m-border)",
+                                background: "var(--m-surface)",
+                                color: "var(--m-ink)",
+                                padding: "0 10px",
+                                fontSize: 12,
+                                outline: "none",
+                                boxSizing: "border-box",
+                              }}
+                            />
+                            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                              <div style={{ display: "inline-flex", padding: 2, borderRadius: 999, background: "var(--m-subtle)" }}>
+                                {policyOptions.map((opt) => {
+                                  const active = newTeamPermPolicy === opt.value;
+                                  return (
+                                    <button
+                                      key={opt.value}
+                                      type="button"
+                                      onClick={() => setNewTeamPermPolicy(opt.value)}
+                                      style={{
+                                        height: 24,
+                                        padding: "0 9px",
+                                        borderRadius: 999,
+                                        border: "none",
+                                        background: active ? "var(--m-surface)" : "transparent",
+                                        color: active ? "var(--m-ink)" : "var(--m-ink-3)",
+                                        fontSize: 11,
+                                        fontWeight: active ? 600 : 450,
+                                        cursor: "pointer",
+                                      }}
+                                    >
+                                      {opt.label}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                              <div style={{ display: "inline-flex", gap: 6 }}>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setAddingTeamPermOpen(false);
+                                    setNewTeamPermName("");
+                                    setNewTeamPermDesc("");
+                                  }}
+                                  className="tp-tap"
+                                  style={{
+                                    height: 28,
+                                    minHeight: 28,
+                                    padding: "0 10px",
+                                    borderRadius: 999,
+                                    border: "0.5px solid var(--m-border)",
+                                    background: "var(--m-surface)",
+                                    color: "var(--m-ink-2)",
+                                    fontSize: 11.5,
+                                  }}
+                                >
+                                  取消
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={!newTeamPermName.trim()}
+                                  onClick={() => void handleAddTeamPerm()}
+                                  className="tp-tap"
+                                  style={{
+                                    height: 28,
+                                    minHeight: 28,
+                                    padding: "0 12px",
+                                    borderRadius: 999,
+                                    border: "none",
+                                    background: newTeamPermName.trim() ? "var(--m-capsule-bg)" : "var(--m-subtle)",
+                                    color: newTeamPermName.trim() ? "var(--m-capsule-ink)" : "var(--m-ink-3)",
+                                    fontSize: 11.5,
+                                    fontWeight: 600,
+                                  }}
+                                >
+                                  添加
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        )}
+
+                        {customPerms.length === 0 ? (
+                          <div
+                            style={{
+                              padding: "11px 12px",
+                              borderRadius: 12,
+                              border: "0.5px dashed var(--m-border-strong)",
+                              background: "var(--m-card-soft)",
+                              fontSize: 12,
+                              color: "var(--m-ink-3)",
+                            }}
+                          >
+                            暂无自定义团队权限，可按需添加（如资金交易、发版部署等）
+                          </div>
+                        ) : (
+                          <div
+                            style={{
+                              borderRadius: 14,
+                              border: "1px solid var(--m-border)",
+                              background: "var(--m-surface)",
+                              overflow: "hidden",
+                            }}
+                          >
+                            {customPerms.map((perm, idx) => (
+                              <div
+                                key={perm.id}
+                                className={idx > 0 ? "tp-hairline-t" : undefined}
+                                style={{
+                                  padding: "10px 12px",
+                                  display: "flex",
+                                  alignItems: "center",
+                                  justifyContent: "space-between",
+                                  gap: 8,
+                                }}
+                              >
+                                <div style={{ minWidth: 0, flex: 1 }}>
+                                  <div style={{ fontSize: 13, fontWeight: 550, color: "var(--m-ink)" }}>
+                                    {perm.name}
+                                  </div>
+                                  {perm.description && (
+                                    <div style={{ fontSize: 11, color: "var(--m-ink-3)", marginTop: 1 }}>
+                                      {perm.description}
+                                    </div>
+                                  )}
+                                </div>
+                                <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                                  <div style={{ display: "inline-flex", padding: 2, borderRadius: 999, background: "var(--m-subtle)" }}>
+                                    {policyOptions.map((opt) => {
+                                      const active = perm.defaultPolicy === opt.value;
+                                      return (
+                                        <button
+                                          key={opt.value}
+                                          type="button"
+                                          onClick={() =>
+                                            void saveCustomPerms(
+                                              customPerms.map((p) =>
+                                                p.id === perm.id ? { ...p, defaultPolicy: opt.value } : p,
+                                              ),
+                                            )
+                                          }
+                                          style={{
+                                            height: 23,
+                                            padding: "0 7px",
+                                            borderRadius: 999,
+                                            border: "none",
+                                            background: active ? "var(--m-surface)" : "transparent",
+                                            color: active ? "var(--m-ink)" : "var(--m-ink-3)",
+                                            fontSize: 10.5,
+                                            fontWeight: active ? 600 : 450,
+                                            cursor: "pointer",
+                                          }}
+                                        >
+                                          {opt.label}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                  <button
+                                    type="button"
+                                    aria-label={`删除 ${perm.name}`}
+                                    onClick={() =>
+                                      void saveCustomPerms(customPerms.filter((p) => p.id !== perm.id))
+                                    }
+                                    className="tp-tap"
+                                    style={{
+                                      width: 24,
+                                      minWidth: 24,
+                                      height: 24,
+                                      minHeight: 24,
+                                      borderRadius: 999,
+                                      border: "none",
+                                      background: "transparent",
+                                      color: "var(--m-ink-3)",
+                                    }}
+                                  >
+                                    <Trash2 size={12.5} />
+                                  </button>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
               );
             })()}

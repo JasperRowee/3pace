@@ -4,6 +4,7 @@ import type {
   AppBootstrapSnapshot,
   Bot,
   DocItem,
+  FileAccessGrant,
   LocalFileNode,
   MiniAppItem,
   NeedsYouItem,
@@ -26,6 +27,7 @@ import {
   Layers,
   Play,
   Plug,
+  Share2,
   Shield,
   Terminal,
   X,
@@ -35,6 +37,7 @@ import { getAuthHeaders, type MobileApiClient } from "../api.ts";
 import { flattenLocalTree, formatShortTime } from "../format.ts";
 import { useMobileI18n } from "../lib/i18n.tsx";
 import { MobileRootHeader, type CapsuleOption, type ConnectionState } from "../MobileHeader.tsx";
+import { MobileShareSheet } from "../screens/MobileShareSheet.tsx";
 import { NeedsYouSheet } from "../screens/NeedsYouSheet.tsx";
 
 export interface HubTabProps {
@@ -158,6 +161,13 @@ export function HubTab({
   const [mcpEnabledOverrides, setMcpEnabledOverrides] = useState<Record<string, boolean>>({});
   const [expandedFolderId, setExpandedFolderId] = useState<string | null>(null);
   const [treesByFolder, setTreesByFolder] = useState<Record<string, LocalFileNode[]>>({});
+  const [shareTarget, setShareTarget] = useState<{
+    kind: "doc" | "mini_app";
+    id: string;
+    title: string;
+    visibility: "private" | "shared";
+    grants: FileAccessGrant[];
+  } | null>(null);
 
   const botMap = useMemo(
     () => new Map<string, Bot>(snapshot.bots.map((b) => [b.id, b])),
@@ -625,16 +635,59 @@ export function HubTab({
                       }}
                     >
                       {renderMiniAppIcon(app)}
-                      <span
-                        title={signedIn ? "会话就绪" : "待验证"}
-                        style={{
-                          width: 7,
-                          height: 7,
-                          borderRadius: 999,
-                          background: signedIn ? "var(--status-online)" : "var(--status-warning)",
-                          flexShrink: 0,
-                        }}
-                      />
+                      <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                        <span
+                          role="button"
+                          tabIndex={0}
+                          aria-label={`共享 ${app.name}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setShareTarget({
+                              kind: "mini_app",
+                              id: app.id,
+                              title: app.name,
+                              visibility: app.visibility ?? "private",
+                              grants: app.accessGrants ?? [],
+                            });
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              setShareTarget({
+                                kind: "mini_app",
+                                id: app.id,
+                                title: app.name,
+                                visibility: app.visibility ?? "private",
+                                grants: app.accessGrants ?? [],
+                              });
+                            }
+                          }}
+                          style={{
+                            width: 24,
+                            height: 24,
+                            borderRadius: 999,
+                            background: app.visibility === "shared" ? "var(--m-capsule-bg)" : "var(--m-subtle)",
+                            color: app.visibility === "shared" ? "var(--m-capsule-ink)" : "var(--m-ink-3)",
+                            display: "inline-flex",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            cursor: "pointer",
+                          }}
+                        >
+                          <Share2 size={11.5} />
+                        </span>
+                        <span
+                          title={signedIn ? "会话就绪" : "待验证"}
+                          style={{
+                            width: 7,
+                            height: 7,
+                            borderRadius: 999,
+                            background: signedIn ? "var(--status-online)" : "var(--status-warning)",
+                            flexShrink: 0,
+                          }}
+                        />
+                      </div>
                     </div>
                     <div style={{ width: "100%", minWidth: 0 }}>
                       <div
@@ -786,6 +839,49 @@ export function HubTab({
                         {formatShortTime(doc.updatedAt)}
                       </div>
                     </div>
+                    {!doc.isRemoteShared && (
+                      <span
+                        role="button"
+                        tabIndex={0}
+                        aria-label={`共享 ${doc.title}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setShareTarget({
+                            kind: "doc",
+                            id: doc.id,
+                            title: doc.title,
+                            visibility: doc.visibility,
+                            grants: doc.grants ?? [],
+                          });
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setShareTarget({
+                              kind: "doc",
+                              id: doc.id,
+                              title: doc.title,
+                              visibility: doc.visibility,
+                              grants: doc.grants ?? [],
+                            });
+                          }
+                        }}
+                        style={{
+                          width: 28,
+                          height: 28,
+                          borderRadius: 999,
+                          background: doc.visibility === "shared" ? "var(--m-capsule-bg)" : "var(--m-subtle)",
+                          color: doc.visibility === "shared" ? "var(--m-capsule-ink)" : "var(--m-ink-3)",
+                          display: "inline-flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          flexShrink: 0,
+                        }}
+                      >
+                        <Share2 size={12.5} />
+                      </span>
+                    )}
                     <ChevronRight size={15} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />
                   </button>
                 );
@@ -877,6 +973,49 @@ export function HubTab({
                         {formatShortTime(sheet.updatedAt)}
                       </div>
                     </div>
+                    {!sheet.isRemoteShared && (
+                      <span
+                        role="button"
+                        tabIndex={0}
+                        aria-label={`共享 ${sheet.title}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setShareTarget({
+                            kind: "doc",
+                            id: sheet.id,
+                            title: sheet.title,
+                            visibility: sheet.visibility,
+                            grants: sheet.grants ?? [],
+                          });
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setShareTarget({
+                              kind: "doc",
+                              id: sheet.id,
+                              title: sheet.title,
+                              visibility: sheet.visibility,
+                              grants: sheet.grants ?? [],
+                            });
+                          }
+                        }}
+                        style={{
+                          width: 28,
+                          height: 28,
+                          borderRadius: 999,
+                          background: sheet.visibility === "shared" ? "var(--m-capsule-bg)" : "var(--m-subtle)",
+                          color: sheet.visibility === "shared" ? "var(--m-capsule-ink)" : "var(--m-ink-3)",
+                          display: "inline-flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          flexShrink: 0,
+                        }}
+                      >
+                        <Share2 size={12.5} />
+                      </span>
+                    )}
                     <ChevronRight size={15} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />
                   </button>
                 );
@@ -1882,6 +2021,21 @@ export function HubTab({
           </div>
         );
       })()}
+
+      {shareTarget && (
+        <MobileShareSheet
+          open={Boolean(shareTarget)}
+          resourceKind={shareTarget.kind}
+          resourceId={shareTarget.id}
+          resourceTitle={shareTarget.title}
+          initialVisibility={shareTarget.visibility}
+          initialGrants={shareTarget.grants}
+          friends={snapshot.friends}
+          projects={snapshot.projects}
+          api={api}
+          onClose={() => setShareTarget(null)}
+        />
+      )}
     </div>
   );
 }

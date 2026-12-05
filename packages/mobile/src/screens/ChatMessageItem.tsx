@@ -6,6 +6,7 @@ import type {
   ChatAttachment,
   FileContextCapsule,
   Friend,
+  InterviewSession,
   Message,
   MessageReaction,
   SkillItem,
@@ -16,10 +17,6 @@ import type {
 import {
   BotAvatar,
   PersonAvatar,
-  THREEPACE_EMOJI_LABELS,
-  THREEPACE_QUICK_REACTIONS,
-  THREEPACE_REACTION_CATEGORIES,
-  ThreePaceEmoji,
   botInk,
 } from "@3pace/ui";
 import {
@@ -53,11 +50,60 @@ import { formatShortTime } from "../format.ts";
 import { resolveMobileFileUrl } from "../lib/nativeShare.ts";
 import { isTtsSupported, speakMessage } from "../lib/tts.ts";
 import {
+  MobileInterviewCard,
+  type InterviewAnswerSubmission,
+} from "./MobileInterviewCard.tsx";
+import {
   isTaskCardConfirmed,
   MobileBlindResultCard,
   MobileLiveTaskCard,
   type TaskCardActionResult,
 } from "./MobileLiveTaskCard.tsx";
+
+const NATIVE_APPLE_REACTION_EMOJIS = [
+  "👍",
+  "❤️",
+  "😂",
+  "🔥",
+  "🎉",
+  "👏",
+  "🤯",
+  "👀",
+  "🙏",
+  "💯",
+  "🤔",
+  "✨",
+  "🚀",
+  "⚡",
+  "💪",
+  "🤝",
+] as const;
+
+const QUICK_APPLE_REACTION_EMOJIS = NATIVE_APPLE_REACTION_EMOJIS.slice(0, 6);
+
+const LEGACY_EMOJI_MAP: Record<string, string> = {
+  thumbs_up: "👍",
+  heart: "❤️",
+  laugh: "😂",
+  fire: "🔥",
+  party: "🎉",
+  clap: "👏",
+  mind_blown: "🤯",
+  eyes: "👀",
+  pray: "🙏",
+  hundred: "💯",
+  thinking: "🤔",
+  sparkles: "✨",
+  rocket: "🚀",
+  zap: "⚡",
+  muscle: "💪",
+  handshake: "🤝",
+};
+
+function normalizeNativeEmoji(raw: string): string {
+  const key = raw.trim();
+  return LEGACY_EMOJI_MAP[key] ?? key;
+}
 
 const STOPPED_GENERATION_MARKER = "（已手动停止生成）";
 const DIGEST_TOOLS_HEADER_RE = /^\s*\[digest\]\s*[·•|/-]?\s*tools?\s*[:：]\s*([^\n]+)(?:\r?\n+|$)/i;
@@ -211,7 +257,9 @@ function MessageReactionPills({
             }}
             className={`tp-reaction-pill ${isMine ? "is-mine" : ""}`}
           >
-            <ThreePaceEmoji emoji={emoji} size={14} />
+            <span className="tp-apple-emoji" style={{ fontSize: 15 }}>
+              {normalizeNativeEmoji(emoji)}
+            </span>
             {single ? (
               single.avatar ? (
                 <img
@@ -287,7 +335,6 @@ function MessageActionPopover({
   onToggleSpeak?: () => void;
 }) {
   const [emojiPickerOpen, setEmojiPickerOpen] = useState(false);
-  const [emojiCategory, setEmojiCategory] = useState<string>(THREEPACE_REACTION_CATEGORIES[0]!.id);
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const [measuredH, setMeasuredH] = useState<number | null>(null);
 
@@ -308,19 +355,15 @@ function MessageActionPopover({
     if (!open || !popoverRef.current) return;
     const h = popoverRef.current.getBoundingClientRect().height;
     if (h > 0) setMeasuredH(h);
-  }, [open, emojiPickerOpen, emojiCategory]);
+  }, [open, emojiPickerOpen]);
 
   if (!open) return null;
 
   const myEmojis = new Set(
     (msg.reactions ?? [])
       .filter((r) => localActorIds?.has(r.userId))
-      .map((r) => r.emoji),
+      .map((r) => normalizeNativeEmoji(r.emoji)),
   );
-
-  const activeCategory =
-    THREEPACE_REACTION_CATEGORIES.find((c) => c.id === emojiCategory) ??
-    THREEPACE_REACTION_CATEGORIES[0]!;
 
   const actions: Array<{ key: string; label: string; icon: React.ReactNode; onClick: () => void; active?: boolean }> = [];
   if (onReply) {
@@ -446,7 +489,7 @@ function MessageActionPopover({
           />
         )}
 
-        {/* Top Custom 3pace Emoji Row + Expand */}
+        {/* Top Telegram-Style Native Apple Emoji Row + Expandable Grid */}
         {onToggleReaction && (
           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
             <div
@@ -460,32 +503,33 @@ function MessageActionPopover({
                   actions.length > 0 && !emojiPickerOpen ? "0.5px solid rgba(255, 255, 255, 0.10)" : "none",
               }}
             >
-              {THREEPACE_QUICK_REACTIONS.map((emoji) => {
+              {QUICK_APPLE_REACTION_EMOJIS.map((emoji) => {
                 const active = myEmojis.has(emoji);
-                const emojiLabel = THREEPACE_EMOJI_LABELS[emoji] ?? emoji;
                 return (
                   <button
                     key={emoji}
                     type="button"
-                    aria-label={emojiLabel}
+                    aria-label={`回应 ${emoji}`}
                     onClick={() => {
                       onToggleReaction(emoji);
                       onClose();
                     }}
-                    className="tp-tap"
+                    className={`tp-tap tp-emoji-action-btn ${active ? "is-active" : ""}`}
                     style={{
                       flex: 1,
-                      height: 34,
-                      minHeight: 34,
+                      height: 36,
+                      minHeight: 36,
                       borderRadius: 9,
                       border: "none",
-                      background: active ? "rgba(255, 255, 255, 0.16)" : "transparent",
+                      background: active ? "rgba(255, 255, 255, 0.18)" : "transparent",
                       display: "inline-flex",
                       alignItems: "center",
                       justifyContent: "center",
                     }}
                   >
-                    <ThreePaceEmoji emoji={emoji} size={22} />
+                    <span className="tp-apple-emoji" style={{ fontSize: 22 }}>
+                      {emoji}
+                    </span>
                   </button>
                 );
               })}
@@ -502,8 +546,8 @@ function MessageActionPopover({
                   minHeight: 30,
                   borderRadius: 8,
                   border: "none",
-                  background: emojiPickerOpen ? "rgba(255, 255, 255, 0.2)" : "rgba(255, 255, 255, 0.08)",
-                  color: "rgba(255, 255, 255, 0.88)",
+                  background: emojiPickerOpen ? "rgba(255, 255, 255, 0.22)" : "rgba(255, 255, 255, 0.09)",
+                  color: "rgba(255, 255, 255, 0.9)",
                   display: "inline-flex",
                   alignItems: "center",
                   justifyContent: "center",
@@ -518,72 +562,43 @@ function MessageActionPopover({
             {emojiPickerOpen && (
               <div
                 style={{
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: 6,
+                  display: "grid",
+                  gridTemplateColumns: "repeat(6, minmax(0, 1fr))",
+                  gap: 3,
+                  paddingTop: 2,
                   paddingBottom: actions.length > 0 ? 6 : 0,
                   borderBottom: actions.length > 0 ? "0.5px solid rgba(255, 255, 255, 0.10)" : "none",
                 }}
               >
-                <div style={{ display: "flex", gap: 4 }}>
-                  {THREEPACE_REACTION_CATEGORIES.map((cat) => (
+                {NATIVE_APPLE_REACTION_EMOJIS.map((emoji) => {
+                  const active = myEmojis.has(emoji);
+                  return (
                     <button
-                      key={cat.id}
+                      key={emoji}
                       type="button"
-                      onClick={() => setEmojiCategory(cat.id)}
+                      aria-label={`回应 ${emoji}`}
+                      onClick={() => {
+                        onToggleReaction(emoji);
+                        onClose();
+                      }}
+                      className={`tp-tap tp-emoji-action-btn ${active ? "is-active" : ""}`}
                       style={{
-                        flex: 1,
-                        height: 24,
-                        borderRadius: 6,
+                        height: 36,
+                        minHeight: 36,
+                        borderRadius: 8,
                         border: "none",
-                        background:
-                          activeCategory.id === cat.id ? "rgba(255, 255, 255, 0.18)" : "rgba(255, 255, 255, 0.05)",
-                        color: activeCategory.id === cat.id ? "#ffffff" : "rgba(255, 255, 255, 0.65)",
-                        fontSize: 11,
-                        fontWeight: 500,
+                        background: active ? "rgba(255, 255, 255, 0.2)" : "transparent",
+                        display: "inline-flex",
+                        alignItems: "center",
+                        justifyContent: "center",
                       }}
                     >
-                      {cat.label}
+                      <span className="tp-apple-emoji" style={{ fontSize: 21 }}>
+                        {emoji}
+                      </span>
                     </button>
-                  ))}
-                </div>
-                <div
-                  style={{
-                    display: "grid",
-                    gridTemplateColumns: "repeat(6, minmax(0, 1fr))",
-                    gap: 3,
-                    maxHeight: 136,
-                    overflowY: "auto",
-                  }}
-                >
-                  {activeCategory.emojis.map((emoji) => {
-                    const active = myEmojis.has(emoji);
-                    const emojiLabel = THREEPACE_EMOJI_LABELS[emoji] ?? emoji;
-                    return (
-                      <button
-                        key={emoji}
-                        type="button"
-                        aria-label={emojiLabel}
-                        onClick={() => {
-                          onToggleReaction(emoji);
-                          onClose();
-                        }}
-                        className="tp-tap"
-                        style={{
-                          height: 36,
-                          borderRadius: 8,
-                          border: "none",
-                          background: active ? "rgba(255, 255, 255, 0.18)" : "transparent",
-                          display: "inline-flex",
-                          alignItems: "center",
-                          justifyContent: "center",
-                        }}
-                      >
-                        <ThreePaceEmoji emoji={emoji} size={22} />
-                      </button>
-                    );
-                  })}
-                </div>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -821,6 +836,17 @@ export interface ChatMessageItemProps {
   onApproveTaskCard?: (taskLineId: string) => Promise<TaskCardActionResult> | TaskCardActionResult;
   onCancelTaskCard?: (taskLineId: string) => Promise<TaskCardActionResult> | TaskCardActionResult;
   onStopTaskCard?: (taskLineId: string) => Promise<TaskCardActionResult> | TaskCardActionResult;
+  onAddTaskCard?: (
+    taskLineId: string,
+    payload: { title: string; assigneeBotId?: string; description?: string },
+  ) => Promise<TaskCardActionResult> | TaskCardActionResult;
+  onAnswerInterview?: (
+    interviewId: string,
+    answers: InterviewAnswerSubmission[],
+  ) => Promise<{ ok: boolean; session?: InterviewSession; error?: string }>;
+  onCancelInterview?: (
+    interviewId: string,
+  ) => Promise<{ ok: boolean; session?: InterviewSession; error?: string }>;
   onControlThreadLoop?: (action: "pause" | "resume" | "stop") => Promise<boolean> | boolean | void;
   onAdoptBlind?: (taskLineId: string, workerId: string) => Promise<boolean> | boolean | void;
   onSaveBlindReference?: (taskLineId: string) => Promise<{ ok: boolean; error?: string } | boolean | void>;
@@ -1254,6 +1280,9 @@ export function ChatMessageItem({
   onApproveTaskCard,
   onCancelTaskCard,
   onStopTaskCard,
+  onAddTaskCard,
+  onAnswerInterview,
+  onCancelInterview,
   onControlThreadLoop,
   onAdoptBlind,
   onSaveBlindReference,
@@ -2071,6 +2100,7 @@ export function ChatMessageItem({
     presentation.toolCalls.length === 0 &&
     !card &&
     !msg.liveTaskCard &&
+    !msg.interviewSession &&
     !skill &&
     !(msg.attachments && msg.attachments.length > 0);
 
@@ -2104,6 +2134,7 @@ export function ChatMessageItem({
     !card &&
     !msg.blindResult &&
     !msg.liveTaskCard &&
+    !msg.interviewSession &&
     !skill &&
     !presentation.isStopped;
   const isLiveState =
@@ -2351,9 +2382,11 @@ export function ChatMessageItem({
       {msg.liveTaskCard && (
         <MobileLiveTaskCard
           card={msg.liveTaskCard}
+          bots={groupBots.length > 0 ? groupBots : fallbackBot ? [fallbackBot] : []}
           onApprove={hideRemoteLiveTaskApproval ? undefined : onApproveTaskCard}
           onCancel={hideRemoteLiveTaskApproval ? undefined : onCancelTaskCard}
           onStop={onStopTaskCard}
+          onAddTask={onAddTaskCard}
           onAdoptBlind={onAdoptBlind}
           onSaveBlindReference={onSaveBlindReference}
         />
@@ -2482,9 +2515,11 @@ export function ChatMessageItem({
             {msg.liveTaskCard && (
               <MobileLiveTaskCard
                 card={msg.liveTaskCard}
+                bots={groupBots.length > 0 ? groupBots : fallbackBot ? [fallbackBot] : []}
                 onApprove={onApproveTaskCard}
                 onCancel={onCancelTaskCard}
                 onStop={onStopTaskCard}
+                onAddTask={onAddTaskCard}
                 onAdoptBlind={onAdoptBlind}
                 onSaveBlindReference={onSaveBlindReference}
               />
@@ -2664,6 +2699,7 @@ export function ChatMessageItem({
     (msg.attachments && msg.attachments.length > 0) ||
       presentation.isStopped ||
       msg.blindResult ||
+      msg.interviewSession ||
       skill ||
       settledStepCount > 0 ||
       presentation.bodyText.includes("```") ||
@@ -2786,6 +2822,19 @@ export function ChatMessageItem({
 
               {!isConfirmBeforeRender && processExpanded && renderCollapsibleProcessDetails()}
 
+              {!isConfirmBeforeRender && !processExpanded && hasActiveTaskCard && msg.liveTaskCard && (
+                <MobileLiveTaskCard
+                  card={msg.liveTaskCard}
+                  bots={groupBots.length > 0 ? groupBots : fallbackBot ? [fallbackBot] : []}
+                  onApprove={hideRemoteLiveTaskApproval ? undefined : onApproveTaskCard}
+                  onCancel={hideRemoteLiveTaskApproval ? undefined : onCancelTaskCard}
+                  onStop={onStopTaskCard}
+                  onAddTask={onAddTaskCard}
+                  onAdoptBlind={onAdoptBlind}
+                  onSaveBlindReference={onSaveBlindReference}
+                />
+              )}
+
               {!isConfirmBeforeRender && msg.attachments && msg.attachments.length > 0 && (
                 <MobileAttachmentsStrip
                   attachments={msg.attachments}
@@ -2800,6 +2849,14 @@ export function ChatMessageItem({
                   {renderBotProse(presentation.bodyText, handleOpenFileLink, memberMatcher)}
                   {isStreaming && <span style={{ marginLeft: 3, color: "var(--m-ink-3)" }}>▍</span>}
                 </div>
+              )}
+
+              {msg.interviewSession && (
+                <MobileInterviewCard
+                  session={msg.interviewSession}
+                  onAnswer={onAnswerInterview}
+                  onCancel={onCancelInterview}
+                />
               )}
 
               <span className="tp-msg-time">{formatShortTime(msg.createdAt)}</span>
@@ -2875,6 +2932,15 @@ export function ChatMessageItem({
                     taskLineId={msg.liveTaskCard?.taskLineId ?? blindTaskLineId ?? null}
                     onAdoptBlind={onAdoptBlind}
                     onSaveBlindReference={onSaveBlindReference}
+                  />
+                )}
+
+                {/* Paginated Interview Card */}
+                {msg.interviewSession && (
+                  <MobileInterviewCard
+                    session={msg.interviewSession}
+                    onAnswer={onAnswerInterview}
+                    onCancel={onCancelInterview}
                   />
                 )}
 

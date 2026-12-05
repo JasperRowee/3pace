@@ -3,6 +3,7 @@ import type {
   Bot,
   ChatAttachment,
   Friend,
+  InterviewSession,
   LiveTaskCardPayload,
   LoopRunState,
   Message,
@@ -51,6 +52,7 @@ import {
 } from "lucide-react";
 import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
 import { desktopApi } from "../../lib/api.ts";
+import { InterviewCard } from "../../components/InterviewCard.tsx";
 import { getSpeakingMessageId, isTtsSupported, subscribeTts, toggleSpeakMessage } from "../../lib/tts.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
 import {
@@ -107,6 +109,7 @@ export interface MessageBubbleRowProps {
     opts?: { docId?: string | null; reviewId?: string | null; botId?: string | null },
   ) => void;
   onSendToTerminal?: (command: string) => void;
+  onEnterExecuteFromInterview?: (summaryMarkdown: string, session: InterviewSession) => void;
   onOpenDoc: (docId: string) => void;
   onRefresh: () => Promise<void>;
 }
@@ -276,6 +279,7 @@ function MessageReactionsBar({
   align: "start" | "end";
   onToggle: (emoji: string) => void;
 }) {
+  const [poppingKey, setPoppingKey] = useState<string | null>(null);
   const grouped = useMemo(() => {
     const map = new Map<
       string,
@@ -310,14 +314,22 @@ function MessageReactionsBar({
       {grouped.map((g) => {
         const namesTitle = g.reactors.map((r) => r.userName || "成员").join("、");
         const firstReactor = g.reactors[0];
+        const isPopping = poppingKey === g.emoji;
         return (
           <button
             key={g.emoji}
             type="button"
             title={`${namesTitle} 回应了 ${g.emoji}`}
-            onClick={() => onToggle(g.emoji)}
+            onClick={() => {
+              setPoppingKey(g.emoji);
+              window.setTimeout(() => {
+                setPoppingKey((curr) => (curr === g.emoji ? null : curr));
+              }, 360);
+              onToggle(g.emoji);
+            }}
             className={cn(
-              "tp-press inline-flex h-[23px] items-center gap-1 rounded-full px-2 text-[11.5px] leading-none transition-colors cursor-pointer",
+              "tp-press inline-flex h-[24px] items-center gap-1 rounded-full px-2 text-[11.5px] leading-none transition-all cursor-pointer",
+              isPopping && "tp-emoji-pop",
               g.reactedByMe
                 ? "text-[var(--ink-primary)]"
                 : "text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]",
@@ -331,7 +343,7 @@ function MessageReactionsBar({
                 : "0.5px solid var(--edge-hairline)",
             }}
           >
-            <ThreePaceEmoji emoji={g.emoji} size={14} />
+            <ThreePaceEmoji emoji={g.emoji} size={15} />
             {g.count === 1 && firstReactor ? (
               firstReactor.avatar ? (
                 <img
@@ -1840,6 +1852,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
   onPreviewDiff,
   onFocusLiveSurface,
   onSendToTerminal,
+  onEnterExecuteFromInterview,
   onOpenDoc,
   onRefresh,
 }: MessageBubbleRowProps) {
@@ -2475,7 +2488,8 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
             : undefined
         }
         className={cn(
-          "group flex w-full items-start gap-2.5 transition-colors",
+          "group relative flex w-full items-start gap-2.5 overflow-visible transition-colors hover:z-30 focus-within:z-30",
+          keepToolsVisible && "z-40",
           multiSelectMode && "cursor-pointer rounded-[14px] px-2 py-1.5 -mx-2 hover:bg-[var(--bg-hover)]/60",
           multiSelectMode && isSelected && "bg-[var(--bg-active)]/55",
         )}
@@ -2647,16 +2661,16 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
           {!editing && !multiSelectMode ? (
             <div
               className={cn(
-                "pointer-events-none absolute -bottom-[26px] right-0 z-20 flex items-center justify-end gap-0.5 rounded-full px-1 py-0.5 text-[var(--ink-tertiary)] transition-opacity",
+                "tp-hover-action-bar pointer-events-none absolute -top-[34px] right-0 z-[40] flex items-center justify-end gap-0.5 rounded-full px-1.5 py-0.5 text-[var(--ink-tertiary)] transition-opacity",
                 keepToolsVisible
                   ? "pointer-events-auto opacity-100"
                   : "opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100",
               )}
               style={{
-                background: "color-mix(in srgb, var(--bg-elevated) 92%, transparent)",
-                border: "0.5px solid var(--edge-hairline)",
-                boxShadow: "0 2px 8px rgba(0, 0, 0, 0.06)",
-                backdropFilter: "blur(6px)",
+                background: "color-mix(in srgb, var(--bg-elevated) 96%, transparent)",
+                border: "0.5px solid var(--edge-strong)",
+                boxShadow: "0 4px 14px rgba(0, 0, 0, 0.08)",
+                backdropFilter: "blur(10px)",
               }}
             >
               {tools}
@@ -2857,7 +2871,8 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
           : undefined
       }
       className={cn(
-        "group flex w-full min-w-0 items-start gap-2.5 transition-colors",
+        "group relative flex w-full min-w-0 items-start gap-2.5 overflow-visible transition-colors hover:z-30 focus-within:z-30",
+        keepToolsVisible && "z-40",
         multiSelectMode && "cursor-pointer rounded-[14px] px-2 py-1.5 -mx-2 hover:bg-[var(--bg-hover)]/60",
         multiSelectMode && isSelected && "bg-[var(--bg-active)]/55",
       )}
@@ -3233,6 +3248,14 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
               </div>
             ) : null}
 
+            {msg.interviewSession ? (
+              <InterviewCard
+                session={msg.interviewSession}
+                onRefresh={onRefresh}
+                onEnterExecute={onEnterExecuteFromInterview}
+              />
+            ) : null}
+
             {msg.blindResult && !(msg.liveTaskCard && msg.liveTaskCard.phase === "completed" && msg.liveTaskCard.blindResult) ? (
               <BlindResultFooter
                 blindResult={msg.blindResult}
@@ -3275,13 +3298,13 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
           <div
             style={{
               left: rowGutter,
-              background: "color-mix(in srgb, var(--bg-elevated) 92%, transparent)",
-              border: "0.5px solid var(--edge-hairline)",
-              boxShadow: "0 2px 8px rgba(0, 0, 0, 0.06)",
-              backdropFilter: "blur(6px)",
+              background: "color-mix(in srgb, var(--bg-elevated) 96%, transparent)",
+              border: "0.5px solid var(--edge-strong)",
+              boxShadow: "0 4px 14px rgba(0, 0, 0, 0.08)",
+              backdropFilter: "blur(10px)",
             }}
             className={cn(
-              "pointer-events-none absolute -bottom-[26px] z-20 flex items-center gap-0.5 rounded-full px-1 py-0.5 text-[var(--ink-tertiary)] transition-opacity",
+              "tp-hover-action-bar pointer-events-none absolute -top-[22px] z-[40] flex items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[var(--ink-tertiary)] transition-opacity",
               keepToolsVisible
                 ? "pointer-events-auto opacity-100"
                 : "opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100",

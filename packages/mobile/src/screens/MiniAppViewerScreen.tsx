@@ -3,8 +3,10 @@ import {
   isLocalMiniAppUrl,
   normalizeMiniAppPermissions,
   type Bot,
+  type Friend,
   type MiniAppItem,
   type MiniAppPermissions,
+  type Project,
 } from "@3pace/shared";
 import { BotAvatar, Switch } from "@3pace/ui";
 import {
@@ -17,6 +19,7 @@ import {
   LogOut,
   Play,
   RefreshCw,
+  Share2,
   Shield,
   ShieldCheck,
   Square,
@@ -24,10 +27,13 @@ import {
 } from "lucide-react";
 import type { MobileApiClient } from "../api.ts";
 import { SwipeBackScreen } from "../components/SwipeBackScreen.tsx";
+import { MobileShareSheet } from "./MobileShareSheet.tsx";
 
 export interface MiniAppViewerScreenProps {
   app: MiniAppItem;
   bots?: Bot[];
+  friends?: Friend[];
+  projects?: Project[];
   signedInOverride?: boolean;
   api: MobileApiClient;
   onRefresh?: () => Promise<void>;
@@ -57,6 +63,8 @@ function getNativeMiniAppBridge(): NativeMiniAppBridge | null {
 export function MiniAppViewerScreen({
   app,
   bots = [],
+  friends = [],
+  projects = [],
   signedInOverride,
   api,
   onRefresh,
@@ -70,6 +78,7 @@ export function MiniAppViewerScreen({
   const [stopping, setStopping] = useState(false);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [permSheetOpen, setPermSheetOpen] = useState(false);
+  const [shareSheetOpen, setShareSheetOpen] = useState(false);
   const [savingPerms, setSavingPerms] = useState(false);
 
   const normalizedPerms = useMemo(() => normalizeMiniAppPermissions(app), [app]);
@@ -287,6 +296,27 @@ export function MiniAppViewerScreen({
               }}
             >
               <RefreshCw size={13} />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShareSheetOpen(true)}
+              className="tp-tap"
+              style={{
+                height: 30,
+                minHeight: 30,
+                padding: "0 10px",
+                borderRadius: 999,
+                border: "0.5px solid var(--m-border)",
+                background: "var(--m-surface)",
+                color: "var(--m-ink)",
+                fontSize: 12,
+                fontWeight: 600,
+                gap: 4,
+              }}
+            >
+              <Share2 size={12.5} />
+              <span>共享</span>
             </button>
 
             <button
@@ -753,6 +783,23 @@ export function MiniAppViewerScreen({
           </div>
         </div>
       )}
+
+      <MobileShareSheet
+        open={shareSheetOpen}
+        resourceKind="mini_app"
+        resourceId={app.id}
+        resourceTitle={app.name}
+        initialVisibility={app.visibility ?? "private"}
+        initialGrants={app.accessGrants ?? []}
+        friends={friends}
+        projects={projects}
+        api={api}
+        onSaved={() => {
+          showNotice("已更新小应用共享设置");
+          void onRefresh?.();
+        }}
+        onClose={() => setShareSheetOpen(false)}
+      />
     </SwipeBackScreen>
   );
 }

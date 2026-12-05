@@ -83,19 +83,28 @@ declare module "./models.ts" {
     removedAt?: number;
   }
 
+  interface Project {
+    customPermissions?: import("./models.ts").TeamCustomPermission[];
+  }
+
   interface Group {
     removedByPeer?: boolean;
     removedAt?: number;
+    workflowTopMode?: import("./models.ts").WorkflowTopMode;
   }
 
   interface Message {
     senderFriendId?: string;
     senderAvatarUrl?: string | null;
     isRemoteFriend?: boolean;
+    interviewSession?: import("./models.ts").InterviewSession | null;
   }
 
   interface AppBootstrapSnapshot {
     inbox?: InboxItem[];
+    scriptRoutines?: import("./models.ts").ScriptRoutineConfig[];
+    eventTriggers?: import("./models.ts").EventTriggerRule[];
+    cloudSync?: import("./models.ts").CloudSyncConfig;
   }
 
   interface MiniAppItem {
@@ -111,12 +120,16 @@ declare module "./models.ts" {
     /** P2P-synced key-value state store for native team MiniApps */
     stateData?: Record<string, unknown>;
     stateUpdatedAt?: number;
+    /** Explicit Google Workspace-style sharing grants */
+    accessGrants?: import("./models.ts").FileAccessGrant[];
+    visibility?: "private" | "shared";
   }
 }
 
 export type MiniApp = MiniAppItem;
 
-const LOCAL_IDE_HOST_RE = /^(localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1\]|::1|[^.]+\.local)$/i;
+const LOCAL_IDE_HOST_RE =
+  /^(localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1\]|::1|[^.]+\.local|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])(?:\.\d{1,3}){2})$/i;
 
 export function isLocalMiniAppUrl(rawUrl?: string): boolean {
   if (!rawUrl) return false;

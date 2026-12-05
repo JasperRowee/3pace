@@ -11,6 +11,7 @@ import { IrohP2pEngine } from "./p2p/iroh.ts";
 import { createRequestHandler } from "./routes.ts";
 import { AssistantHeartbeatScheduler } from "./runtime/assistant-heartbeat.ts";
 import { ensureBundledToolingBackground } from "./runtime/im-plugins.ts";
+import { resumeInterruptedLoopsOnStartup, stopAllLoopTimers } from "./runtime/loop-engine.ts";
 import { stopAllProcesses } from "./runtime/process-runner.ts";
 import { RemoteAccessManager } from "./runtime/remote-access.ts";
 import { RoutineScheduler } from "./runtime/scheduler.ts";
@@ -124,6 +125,7 @@ export async function startThreePaceServer(options: ServerOptions = {}): Promise
   setUpdaterEventBroadcaster((evt) => store.broadcast(evt));
   remoteAccess.syncRuntimeState();
   recoverInterruptedRunsOnStartup(store);
+  resumeInterruptedLoopsOnStartup(store);
   hydrateWakeupWatchers(store);
   void p2p.start();
   if (!process.env.VITEST && process.env.NODE_ENV !== "test") {
@@ -146,6 +148,7 @@ export async function startThreePaceServer(options: ServerOptions = {}): Promise
       heartbeatScheduler.stop();
       remoteAccess.stop();
       stopAllAiRuns();
+      stopAllLoopTimers();
       stopAllProcesses();
       stopAllWakeupWatchers();
       await p2p.close();

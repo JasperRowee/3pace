@@ -7,7 +7,7 @@ import type {
   RoutineItem,
 } from "@3pace/shared";
 
-export type PlansTab = "plans" | "routines";
+export type PlansTab = "plans" | "routines" | "scripts" | "triggers";
 export type PlanRepeatRule = "none" | "daily" | "weekdays" | "weekly";
 export type PlanPriority = "low" | "normal" | "high";
 export type PlanStatus = "todo" | "done";

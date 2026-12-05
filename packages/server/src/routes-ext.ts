@@ -7,10 +7,13 @@ import type {
   ArenaMediaKind,
   AssistantHeartbeatConfig,
   DocItem,
+  EventTriggerRule,
   InboxItem,
+  InterviewQuestion,
   LiveTaskCardPayload,
   LiveTaskWorkerSlot,
   Message,
+  ScriptRoutineConfig,
   SkillItem,
   WorkflowExecutionMode,
 } from "@3pace/shared";
@@ -74,12 +77,43 @@ import {
 } from "./runtime/process-runner.ts";
 import { scanSkillSecurity } from "./runtime/skill-security.ts";
 import { savePersistentMemory, type SaveMemoryAction, type SaveMemoryScope } from "./runtime/memory-ops.ts";
+import {
+  cancelInterviewSession,
+  getInterviewSession,
+  startInterviewSession,
+  submitInterviewAnswers,
+} from "./runtime/interview.ts";
+import {
+  advanceLoopRoundWithVerify,
+  getActiveRuntimeJobs,
+  prepareLoopsForRestart,
+  startThreadLoop,
+} from "./runtime/loop-engine.ts";
+import {
+  createEventTrigger,
+  createScriptRoutine,
+  deleteEventTrigger,
+  deleteScriptRoutine,
+  listEventTriggers,
+  listScriptRoutines,
+  patchEventTrigger,
+  patchScriptRoutine,
+  runScriptRoutine,
+} from "./runtime/script-routines.ts";
+import {
+  allocateWorktree,
+  getWorktreeDiff,
+  listWorktrees,
+  mergeWorktree,
+  removeWorktree,
+} from "./runtime/worktree-guard.ts";
 import { createWakeup } from "./runtime/wakeups.ts";
 import type { P2pSyncCoordinator } from "./p2p/sync.ts";
 import {
   type SpawnClaimTaskInput,
   type SpawnWorkerSpec,
   type SpawnWorkersInput,
+  addMidFlightTaskToTaskCard,
   adoptBlindContender,
   approveLiveTaskCard,
   cancelLiveTaskCard,
@@ -786,6 +820,38 @@ export async function handleExtendedGetRoute(
     return buildFilePreviewMeta(store, { id: targetId });
   }
 
+  // v0.3.0 Runtime Active Jobs
+  if (cleanPath === "/api/runtime/active-jobs") {
+    return { handled: true, status: 200, payload: getActiveRuntimeJobs(store) };
+  }
+
+  // v0.3.0 Paginated Interview Session GET
+  const interviewGetMatch = cleanPath?.match(/^\/api\/interview\/([^/]+)$/);
+  if (interviewGetMatch?.[1]) {
+    const id = decodeURIComponent(interviewGetMatch[1]);
+    const res = getInterviewSession(store, id);
+    return { handled: true, status: res.status ?? (res.ok ? 200 : 404), payload: res };
+  }
+
+  // v0.3.0 Git Worktree Guard GET routes
+  if (cleanPath === "/api/worktrees") {
+    return { handled: true, status: 200, payload: listWorktrees(store.dataDir) };
+  }
+  const worktreeDiffMatch = cleanPath?.match(/^\/api\/worktrees\/([^/]+)\/diff$/);
+  if (worktreeDiffMatch?.[1]) {
+    const id = decodeURIComponent(worktreeDiffMatch[1]);
+    const res = await getWorktreeDiff(store.dataDir, id);
+    return { handled: true, status: res.statusCode ?? (res.ok ? 200 : 404), payload: res };
+  }
+
+  // v0.3.0 Zero-AI Script Routines & Event Triggers GET routes
+  if (cleanPath === "/api/script-routines") {
+    return { handled: true, status: 200, payload: { ok: true, scriptRoutines: listScriptRoutines(store) } };
+  }
+  if (cleanPath === "/api/event-triggers") {
+    return { handled: true, status: 200, payload: { ok: true, eventTriggers: listEventTriggers(store) } };
+  }
+
   return { handled: false };
 }
 
@@ -1062,6 +1128,167 @@ export async function handleExtendedMutationRoute(
       return { handled: true, status: relayed.ok ? 200 : 404, payload: relayed };
     }
     return { handled: true, status: res.ok ? 200 : 404, payload: res };
+  }
+
+  const addTaskCardParams = method === "POST" ? matchPath(pathname, "/api/task-cards/:taskLineId/add-task") : null;
+  if (addTaskCardParams?.taskLineId) {
+    const res = addMidFlightTaskToTaskCard(store, addTaskCardParams.taskLineId, {
+      title: String(body.title ?? ""),
+      assigneeBotId: typeof body.assigneeBotId === "string" ? body.assigneeBotId : undefined,
+      description: typeof body.description === "string" ? body.description : undefined,
+      kind: typeof body.kind === "string" ? body.kind : undefined,
+    });
+    let kickedOff = false;
+    if (
+      res.ok &&
+      res.shouldKickoff &&
+      res.threadId &&
+      res.assigneeBotId &&
+      body.kickoff !== false &&
+      process.env.THREE_PACE_TEST_MODE !== "1" &&
+      !process.env.VITEST
+    ) {
+      try {
+        dispatchBotToThread(store, {
+          fromBotId: res.assigneeBotId,
+          targetThreadId: res.threadId,
+          text: `[热插单子任务] ${res.addedStep?.title ?? ""}\n${res.addedStep?.prompt ?? ""}`.trim(),
+        });
+        kickedOff = true;
+      } catch {
+        kickedOff = false;
+      }
+    }
+    return {
+      handled: true,
+      status: res.status ?? (res.ok ? 200 : 400),
+      payload: { ...res, kickedOff },
+    };
+  }
+
+  // v0.3.0 Paginated Interview Engine mutation routes
+  if (method === "POST" && pathname === "/api/interview/start") {
+    const res = await startInterviewSession(store, {
+      threadId: String(body.threadId ?? ""),
+      botId: typeof body.botId === "string" ? body.botId : undefined,
+      topic: String(body.topic ?? ""),
+      questions: Array.isArray(body.questions) ? (body.questions as InterviewQuestion[]) : undefined,
+    });
+    return { handled: true, status: res.status ?? (res.ok ? 200 : 400), payload: res };
+  }
+  const interviewAnswerParams = method === "POST" ? matchPath(pathname, "/api/interview/:id/answer") : null;
+  if (interviewAnswerParams?.id) {
+    const answers = Array.isArray(body.answers)
+      ? (body.answers as Array<{ questionId: string; answer: string | string[]; customText?: string }>)
+      : [];
+    const res = await submitInterviewAnswers(store, interviewAnswerParams.id, answers);
+    return { handled: true, status: res.status ?? (res.ok ? 200 : 400), payload: res };
+  }
+  const interviewCancelParams = method === "POST" ? matchPath(pathname, "/api/interview/:id/cancel") : null;
+  if (interviewCancelParams?.id) {
+    const res = cancelInterviewSession(store, interviewCancelParams.id);
+    return { handled: true, status: res.status ?? (res.ok ? 200 : 404), payload: res };
+  }
+
+  // v0.3.0 Restart Task Protection & Loop Engine 2.0 routes
+  if (method === "POST" && pathname === "/api/runtime/prepare-restart") {
+    const mode = body.mode === "wait_round" ? "wait_round" : "checkpoint_now";
+    return { handled: true, status: 200, payload: prepareLoopsForRestart(store, mode) };
+  }
+  const loopStartParams = method === "POST" ? matchPath(pathname, "/api/threads/:threadId/loop/start") : null;
+  if (loopStartParams?.threadId) {
+    const started = startThreadLoop(store, {
+      threadId: loopStartParams.threadId,
+      botId: typeof body.botId === "string" ? body.botId : "",
+      goalPrompt: String(body.goalPrompt ?? ""),
+      maxRounds:
+        body.maxRounds === null || typeof body.maxRounds === "number"
+          ? (body.maxRounds as number | null)
+          : undefined,
+      taskLineId: typeof body.taskLineId === "string" ? body.taskLineId : undefined,
+      verifyCommand: typeof body.verifyCommand === "string" ? body.verifyCommand : null,
+      intervalMs: typeof body.intervalMs === "number" ? body.intervalMs : null,
+    });
+    return { handled: true, status: 200, payload: { ok: true, ...started } };
+  }
+  const loopAdvanceParams = method === "POST" ? matchPath(pathname, "/api/threads/:threadId/loop/advance") : null;
+  if (loopAdvanceParams?.threadId) {
+    const statusRaw = String(body.status ?? "failed");
+    const status: "passed" | "failed" | "no_progress" =
+      statusRaw === "passed" || statusRaw === "no_progress" ? statusRaw : "failed";
+    const advanced = await advanceLoopRoundWithVerify(
+      store,
+      loopAdvanceParams.threadId,
+      {
+        summary: String(body.summary ?? ""),
+        metric: typeof body.metric === "string" ? body.metric : null,
+        status,
+      },
+      {
+        autoDispatch: body.autoDispatch === true,
+        verifyCwd: typeof body.verifyCwd === "string" ? body.verifyCwd : undefined,
+      },
+    );
+    return { handled: true, status: advanced.ok ? 200 : 404, payload: advanced };
+  }
+
+  // v0.3.0 Parallel Git Worktree Auto-Isolation routes
+  if (method === "POST" && pathname === "/api/worktrees/allocate") {
+    const res = await allocateWorktree(store.dataDir, {
+      repoPath: String(body.repoPath ?? ""),
+      taskId: String(body.taskId ?? ""),
+      label: typeof body.label === "string" ? body.label : undefined,
+    });
+    return { handled: true, status: res.status ?? (res.ok ? 200 : 400), payload: res };
+  }
+  const mergeWtParams = method === "POST" ? matchPath(pathname, "/api/worktrees/:id/merge") : null;
+  if (mergeWtParams?.id) {
+    const res = await mergeWorktree(store.dataDir, mergeWtParams.id, {
+      commitMessage: typeof body.commitMessage === "string" ? body.commitMessage : undefined,
+    });
+    return { handled: true, status: res.statusCode ?? (res.ok ? 200 : 400), payload: res };
+  }
+  const delWtParams = method === "DELETE" ? matchPath(pathname, "/api/worktrees/:id") : null;
+  if (delWtParams?.id) {
+    const res = await removeWorktree(store.dataDir, delWtParams.id);
+    return { handled: true, status: res.statusCode ?? (res.ok ? 200 : 404), payload: res };
+  }
+
+  // v0.3.0 Zero-AI Deterministic Script Routines routes
+  if (method === "POST" && pathname === "/api/script-routines") {
+    const res = createScriptRoutine(store, body as Partial<ScriptRoutineConfig>);
+    return { handled: true, status: res.status ?? (res.ok ? 200 : 400), payload: res };
+  }
+  const runScriptRoutineParams = method === "POST" ? matchPath(pathname, "/api/script-routines/:id/run") : null;
+  if (runScriptRoutineParams?.id) {
+    const res = await runScriptRoutine(store, runScriptRoutineParams.id);
+    return { handled: true, status: res.status ?? (res.ok ? 200 : 404), payload: res };
+  }
+  const patchScriptRoutineParams = method === "PATCH" ? matchPath(pathname, "/api/script-routines/:id") : null;
+  if (patchScriptRoutineParams?.id) {
+    const res = patchScriptRoutine(store, patchScriptRoutineParams.id, body as Partial<ScriptRoutineConfig>);
+    return { handled: true, status: res.status ?? (res.ok ? 200 : 404), payload: res };
+  }
+  const delScriptRoutineParams = method === "DELETE" ? matchPath(pathname, "/api/script-routines/:id") : null;
+  if (delScriptRoutineParams?.id) {
+    const res = deleteScriptRoutine(store, delScriptRoutineParams.id);
+    return { handled: true, status: res.status ?? (res.ok ? 200 : 404), payload: res };
+  }
+
+  // v0.3.0 Event Triggers CRUD routes
+  if (method === "POST" && pathname === "/api/event-triggers") {
+    const res = createEventTrigger(store, body as Partial<EventTriggerRule>);
+    return { handled: true, status: res.status ?? (res.ok ? 200 : 400), payload: res };
+  }
+  const patchTriggerParams = method === "PATCH" ? matchPath(pathname, "/api/event-triggers/:id") : null;
+  if (patchTriggerParams?.id) {
+    const res = patchEventTrigger(store, patchTriggerParams.id, body as Partial<EventTriggerRule>);
+    return { handled: true, status: res.status ?? (res.ok ? 200 : 404), payload: res };
+  }
+  const delTriggerParams = method === "DELETE" ? matchPath(pathname, "/api/event-triggers/:id") : null;
+  if (delTriggerParams?.id) {
+    const res = deleteEventTrigger(store, delTriggerParams.id);
+    return { handled: true, status: res.status ?? (res.ok ? 200 : 404), payload: res };
   }
 
   const rewritePromptParams =

@@ -34,6 +34,7 @@ import {
   Globe,
   LayoutGrid,
   Loader2,
+  Lock,
   MessageSquareShare,
   Play,
   Plus,
@@ -52,6 +53,7 @@ import {
 } from "lucide-react";
 import { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { EmptyState } from "../components/Page.tsx";
+import { ShareAccessModal } from "../components/ShareAccessModal.tsx";
 import type { ElectronWebviewElement } from "../env.d.ts";
 import { desktopApi } from "../lib/api.ts";
 import { Markdown } from "../lib/markdown.tsx";
@@ -1929,6 +1931,7 @@ export function MiniAppsView() {
   const [detectedUrls, setDetectedUrls] = useState<Record<string, string>>({});
   const [runningAutoId, setRunningAutoId] = useState<string | null>(null);
   const [autoRunFeedback, setAutoRunFeedback] = useState<Record<string, string>>({});
+  const [shareOpen, setShareOpen] = useState(false);
 
   const surfaceRef = useRef<MiniAppSurfaceHandle | null>(null);
   const isElectron = Boolean(typeof window !== "undefined" && window.threePace?.isElectron);
@@ -2382,6 +2385,23 @@ export function MiniAppsView() {
 
             <button
               type="button"
+              className={cn("tp-chip", shareOpen && "tp-is-active")}
+              onClick={() => setShareOpen(true)}
+            >
+              {activeApp.visibility === "shared" ? (
+                <Globe size={13.5} strokeWidth={1.7} />
+              ) : (
+                <Lock size={13.5} strokeWidth={1.7} />
+              )}
+              <span>
+                {activeApp.visibility === "shared" && (activeApp.accessGrants?.length ?? 0) > 0
+                  ? `分享 / 权限 · ${activeApp.accessGrants?.length}`
+                  : "分享 / 权限"}
+              </span>
+            </button>
+
+            <button
+              type="button"
               className={cn("tp-chip", policyOpen && "tp-is-active")}
               aria-expanded={policyOpen}
               onClick={() => setPolicyOpen((v) => !v)}
@@ -2646,6 +2666,21 @@ export function MiniAppsView() {
       ) : null}
 
       {modal}
+
+      <ShareAccessModal
+        open={shareOpen}
+        resourceKind="mini_app"
+        resourceId={activeApp.id}
+        resourceTitle={activeApp.name}
+        visibility={activeApp.visibility ?? "private"}
+        accessGrants={activeApp.accessGrants ?? []}
+        friends={snapshot.friends}
+        projects={snapshot.projects}
+        onClose={() => setShareOpen(false)}
+        onSaved={async () => {
+          await refreshSnapshot();
+        }}
+      />
     </div>
   );
 }

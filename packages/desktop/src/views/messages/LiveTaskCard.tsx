@@ -35,6 +35,7 @@ import { memo, useEffect, useMemo, useRef, useState, type DragEvent } from "reac
 import { createPortal } from "react-dom";
 import { desktopApi } from "../../lib/api.ts";
 import { Markdown } from "../../lib/markdown.tsx";
+import { useAppState } from "../../state/AppStateContext.tsx";
 import { ModelFamilyIcon } from "./ComposerControls.tsx";
 import { formatEffortLabel, formatModelLabel, type QuickModelOption } from "./modelHelpers.ts";
 
@@ -1096,6 +1097,13 @@ export const LiveTaskCard = memo(function LiveTaskCard({
   const card: LiveTaskCardPayload = isStaleZombie ? { ...rawCard, phase: "completed" } : rawCard;
   const isApproval = card.phase === "awaiting_approval";
   const isActiveExecution = card.phase !== "completed" && card.phase !== "cancelled" && card.phase !== "awaiting_approval";
+  const { snapshot } = useAppState();
+  const [addTaskOpen, setAddTaskOpen] = useState(false);
+  const [newTaskTitle, setNewTaskTitle] = useState("");
+  const [newTaskDesc, setNewTaskDesc] = useState("");
+  const [newTaskBotId, setNewTaskBotId] = useState("");
+  const [addingTask, setAddingTask] = useState(false);
+  const [addTaskError, setAddTaskError] = useState<string | null>(null);
 
   // ALL hooks declared unconditionally at top
   const [expanded, setExpanded] = useState<boolean>(isApproval || card.phase === "running");
@@ -1276,6 +1284,34 @@ export const LiveTaskCard = memo(function LiveTaskCard({
       await onRefresh();
     } finally {
       setStoppingTask(false);
+    }
+  };
+
+  const handleAddSubtask = async () => {
+    const title = newTaskTitle.trim();
+    if (!title || addingTask) return;
+    setAddingTask(true);
+    setAddTaskError(null);
+    try {
+      const res = await desktopApi.addTaskToCard(card.taskLineId, {
+        title,
+        ...(newTaskBotId ? { assigneeBotId: newTaskBotId } : {}),
+        ...(newTaskDesc.trim() ? { description: newTaskDesc.trim() } : {}),
+      });
+      if (!res.ok) {
+        setAddTaskError(res.error ?? "追加子任务失败");
+        return;
+      }
+      setNewTaskTitle("");
+      setNewTaskDesc("");
+      setNewTaskBotId("");
+      setAddTaskOpen(false);
+      setExpanded(true);
+      await onRefresh();
+    } catch {
+      setAddTaskError("网络异常，请重试");
+    } finally {
+      setAddingTask(false);
     }
   };
 
@@ -2203,24 +2239,43 @@ export const LiveTaskCard = memo(function LiveTaskCard({
             ) : null}
             <span className="tp-tabular">{formatElapsed(elapsedMs)}</span>
             {isActiveExecution ? (
-              <button
-                type="button"
-                disabled={stoppingTask}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  void handleStopTask();
-                }}
-                title="停止此任务"
-                className="tp-press inline-flex h-[22px] shrink-0 items-center gap-1 rounded-full px-2 text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-50"
-                style={{
-                  background: "color-mix(in srgb, var(--status-danger) 10%, transparent)",
-                  border: "0.5px solid color-mix(in srgb, var(--status-danger) 28%, transparent)",
-                  color: "var(--status-danger)",
-                }}
-              >
-                <Square size={8} fill="currentColor" className="shrink-0" />
-                <span>{stoppingTask ? "停止中" : "停止"}</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setAddTaskOpen((v) => !v);
+                    setExpanded(true);
+                  }}
+                  title="向当前运行中的任务线追加子任务"
+                  className="tp-press inline-flex h-[22px] shrink-0 items-center gap-0.5 rounded-full px-2 text-[11px] font-medium text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
+                  style={{
+                    background: addTaskOpen ? "var(--bg-raised)" : "var(--bg-subtle)",
+                    border: "0.5px solid var(--edge-hairline)",
+                  }}
+                >
+                  <Plus size={10.5} strokeWidth={2.2} className="shrink-0" />
+                  <span>追加任务</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={stoppingTask}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void handleStopTask();
+                  }}
+                  title="停止此任务"
+                  className="tp-press inline-flex h-[22px] shrink-0 items-center gap-1 rounded-full px-2 text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-50"
+                  style={{
+                    background: "color-mix(in srgb, var(--status-danger) 10%, transparent)",
+                    border: "0.5px solid color-mix(in srgb, var(--status-danger) 28%, transparent)",
+                    color: "var(--status-danger)",
+                  }}
+                >
+                  <Square size={8} fill="currentColor" className="shrink-0" />
+                  <span>{stoppingTask ? "停止中" : "停止"}</span>
+                </button>
+              </>
             ) : null}
             <button
               type="button"
@@ -2247,6 +2302,99 @@ export const LiveTaskCard = memo(function LiveTaskCard({
                 background: "var(--ink-primary)",
               }}
             />
+          </div>
+        ) : null}
+
+        {/* Mid-Flight Add Subtask Inline Form */}
+        {isActiveExecution && addTaskOpen ? (
+          <div
+            className="flex flex-col gap-2 px-3.5 py-2.5"
+            style={{
+              background: "var(--bg-subtle)",
+              borderTop: "0.5px solid var(--edge-hairline)",
+              borderBottom: "0.5px solid var(--edge-hairline)",
+            }}
+          >
+            <div className="flex items-center gap-1.5">
+              <input
+                type="text"
+                autoFocus
+                value={newTaskTitle}
+                disabled={addingTask}
+                onChange={(e) => {
+                  setAddTaskError(null);
+                  setNewTaskTitle(e.target.value);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    void handleAddSubtask();
+                  } else if (e.key === "Escape") {
+                    setAddTaskOpen(false);
+                  }
+                }}
+                placeholder="输入要追加的子任务标题…"
+                className="h-7.5 min-w-0 flex-1 rounded-[8px] px-2.5 text-[12px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] outline-none focus:ring-1 focus:ring-[var(--ink-primary)]/25"
+                style={{
+                  background: "var(--bg-elevated)",
+                  border: "0.5px solid var(--edge-hairline)",
+                }}
+              />
+              {snapshot.bots.length > 0 ? (
+                <select
+                  aria-label="指定执行成员"
+                  value={newTaskBotId}
+                  disabled={addingTask}
+                  onChange={(e) => setNewTaskBotId(e.target.value)}
+                  className="h-7.5 max-w-[132px] rounded-[8px] px-2 text-[11.5px] text-[var(--ink-secondary)] outline-none cursor-pointer"
+                  style={{
+                    background: "var(--bg-elevated)",
+                    border: "0.5px solid var(--edge-hairline)",
+                  }}
+                >
+                  <option value="">自动分配成员</option>
+                  {snapshot.bots.map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.name}
+                    </option>
+                  ))}
+                </select>
+              ) : null}
+            </div>
+            <div className="flex items-center gap-1.5">
+              <input
+                type="text"
+                value={newTaskDesc}
+                disabled={addingTask}
+                onChange={(e) => setNewTaskDesc(e.target.value)}
+                placeholder="补充执行要求或上下文（可选）…"
+                className="h-7 min-w-0 flex-1 rounded-[8px] px-2.5 text-[11.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] outline-none focus:ring-1 focus:ring-[var(--ink-primary)]/25"
+                style={{
+                  background: "var(--bg-elevated)",
+                  border: "0.5px solid var(--edge-hairline)",
+                }}
+              />
+              <button
+                type="button"
+                disabled={addingTask}
+                onClick={() => setAddTaskOpen(false)}
+                className="tp-press h-7 rounded-[7px] border-0 bg-transparent px-2 text-[11.5px] text-[var(--ink-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={addingTask || !newTaskTitle.trim()}
+                onClick={() => void handleAddSubtask()}
+                className="tp-press inline-flex h-7 items-center gap-1 rounded-[7px] border-0 bg-[var(--ink-primary)] px-2.5 text-[11.5px] font-medium text-[var(--bg-canvas)] hover:opacity-90 cursor-pointer disabled:opacity-45"
+              >
+                {addingTask ? <Loader2 size={11} className="animate-spin" /> : <Plus size={11} />}
+                <span>{addingTask ? "追加中" : "加入队列"}</span>
+              </button>
+            </div>
+            {addTaskError ? (
+              <div className="text-[11px] text-red-500">{addTaskError}</div>
+            ) : null}
           </div>
         ) : null}
 

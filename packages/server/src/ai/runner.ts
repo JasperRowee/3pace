@@ -10,6 +10,7 @@ import {
   BUILTIN_SKILL_I18N,
   type Bot,
   type CoreWorkflowRhythm,
+  type DiscussionChannelState,
   type FileContextCapsule,
   type Group,
   type LiveTaskBlindResult,
@@ -25,11 +26,13 @@ import {
   SERVER_PORT,
   type ScoreboardDomainId,
   type TaskLineItem,
+  type TeamCustomPermission,
   type TeamPermissionDomain,
   type TeamPermissionsConfig,
   type ThinkingModulePreset,
   type WorkflowDefinition,
   type WorkflowExecutionMode,
+  type WorkflowTopMode,
   compileSkillForModel,
   mapWorkflowEffortToNative,
 } from "@3pace/shared";
@@ -110,6 +113,7 @@ export interface TurnCompleteInfo {
 }
 
 export interface TurnWorkflowSnapshot {
+  workflowTopMode?: WorkflowTopMode;
   mode?: WorkflowExecutionMode | "auto";
   specSplit?: RhythmSpecSplit;
   approvalMode?: RhythmApprovalMode;
@@ -160,9 +164,13 @@ export const THREEPACE_PLATFORM_HANDBOOK = [
   "- Never tell teammates to open your private `127.0.0.1:xxxx` server or rely on browser IndexedDB for shared team state — persist shared state via `window.ThreePace.state`.",
   "",
   "4. Workflow Modes & Approval Boundaries:",
-  "- Discuss mode: strictly read-only brainstorming (free discussion or discussion skills); do not edit files or run mutating commands.",
-  "- Execute mode: `solo` / `parallel` / `self_claim` / `blind` execution, optional Ticket split, plan approval gate for substantive edits, and fast direct answers for read-only Q&A.",
+  "- None mode (`workflowTopMode: \"none\"`): zero workflow/rhythm overhead — answer directly and concisely.",
+  "- Discuss mode (`workflowTopMode: \"discuss\"`): strictly read-only brainstorming (`free` / `listen_collect` / `research_first` / `interview`); do not edit files or run mutating commands.",
+  "- Execute mode (`workflowTopMode: \"execute\"`): `solo` / `parallel` / `self_claim` / `blind` execution, optional Ticket split, plan approval gate for substantive edits, and fast direct answers for read-only Q&A.",
   "- Approvals: workflow plan approvals can be approved, cancelled, or stopped by any human group member via P2P relay; OS/terminal/file permission approvals remain strictly on the Bot owner's local machine.",
+  "",
+  "5. Protected App Bundle (Read-Only Guardrail):",
+  "- STRICT SAFETY RULE: NEVER modify, overwrite, patch, rename, or delete any file inside `/Applications/3pace.app` (Protected app bundle: /Applications/3pace.app is read-only). Treat the installed desktop application bundle as strictly read-only.",
 ].join("\n");
 const COLLAB_MCP_SERVER_PATH = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -282,10 +290,55 @@ export function resolveBotAutoApprove(
   return true;
 }
 
+export function resolveEffectiveWorkflowTopMode(
+  group?: Group | null,
+  overrides?: {
+    workflowTopMode?: WorkflowTopMode;
+    discussion?: DiscussionChannelState | null;
+    workflowMode?: "chat" | "orchestrated" | WorkflowExecutionMode;
+    rhythm?: CoreWorkflowRhythm | null;
+    specEnabled?: boolean;
+    requirePlanApproval?: boolean;
+    activeSkillIds?: string[];
+  },
+): WorkflowTopMode {
+  if (
+    overrides?.workflowTopMode === "none" ||
+    overrides?.workflowTopMode === "discuss" ||
+    overrides?.workflowTopMode === "execute"
+  ) {
+    return overrides.workflowTopMode;
+  }
+  if (overrides?.discussion?.enabled) return "discuss";
+  if (
+    group?.workflowTopMode === "none" ||
+    group?.workflowTopMode === "discuss" ||
+    group?.workflowTopMode === "execute"
+  ) {
+    return group.workflowTopMode;
+  }
+  if (group?.discussionState?.enabled) return "discuss";
+  const hasExecuteConfig = Boolean(
+    overrides?.rhythm ||
+      group?.activeRhythmId ||
+      (overrides?.workflowMode && overrides.workflowMode !== "chat") ||
+      (group?.workflowMode && group.workflowMode !== "chat") ||
+      overrides?.specEnabled ||
+      group?.specEnabled ||
+      overrides?.requirePlanApproval ||
+      group?.requirePlanApproval ||
+      (Array.isArray(overrides?.activeSkillIds) && overrides.activeSkillIds.length > 0) ||
+      (Array.isArray(group?.activeSkillIds) && group.activeSkillIds.length > 0),
+  );
+  return hasExecuteConfig ? "execute" : "none";
+}
+
 export function resolveTurnWorkflowSnapshot(
   snap: AppBootstrapSnapshot,
   threadId?: string,
   overrides?: {
+    workflowTopMode?: WorkflowTopMode;
+    discussion?: DiscussionChannelState | null;
     workflowMode?: "chat" | "orchestrated" | WorkflowExecutionMode;
     rhythm?: CoreWorkflowRhythm | null;
     workflow?: WorkflowDefinition;
@@ -301,6 +354,37 @@ export function resolveTurnWorkflowSnapshot(
   const group = threadId
     ? snap.groups.find((g) => g.threadId === threadId || (thread?.kind === "group" && g.id === thread.targetId))
     : undefined;
+  const workflowTopMode = resolveEffectiveWorkflowTopMode(group, overrides);
+  if (workflowTopMode === "none") {
+    return {
+      workflowTopMode: "none",
+      mode: "auto",
+      specSplit: "auto",
+      approvalMode: "auto",
+      modelTier: "auto",
+      effortLevel: "auto",
+      execution: "auto",
+      verification: "auto",
+      verifierModel: "auto",
+      ...(overrides?.domain ? { domain: overrides.domain } : {}),
+      ...(overrides?.thinkingPresetId !== undefined ? { thinkingPresetId: overrides.thinkingPresetId } : {}),
+      ...(overrides?.thinkingPreset !== undefined ? { thinkingPreset: overrides.thinkingPreset } : {}),
+    };
+  }
+  if (workflowTopMode === "discuss") {
+    return {
+      workflowTopMode: "discuss",
+      mode: "auto",
+      specSplit: "auto",
+      approvalMode: "auto",
+      modelTier: "auto",
+      effortLevel: "auto",
+      execution: "auto",
+      verification: "auto",
+      verifierModel: "auto",
+      ...(overrides?.domain ? { domain: overrides.domain } : {}),
+    };
+  }
   const activeRhythm =
     overrides?.rhythm !== undefined
       ? (overrides.rhythm ?? undefined)
@@ -388,6 +472,7 @@ export function resolveTurnWorkflowSnapshot(
   const verifierModel: string = activeRhythm?.verifierModel ?? "auto";
 
   return {
+    workflowTopMode,
     mode,
     specSplit,
     approvalMode,
@@ -1141,6 +1226,37 @@ export function isThreadAiRunActive(threadId?: string | null, botId?: string | n
   return false;
 }
 
+export function listActiveAiRuns(): Array<{
+  runKey: string;
+  threadId: string;
+  botId: string;
+  botName: string;
+  messageId: string;
+  taskLineId: string | null;
+}> {
+  const out: Array<{
+    runKey: string;
+    threadId: string;
+    botId: string;
+    botName: string;
+    messageId: string;
+    taskLineId: string | null;
+  }> = [];
+  for (const [runKey, run] of activeRuns.entries()) {
+    const sepIdx = runKey.indexOf("::");
+    const threadId = sepIdx >= 0 ? runKey.slice(0, sepIdx) : runKey;
+    out.push({
+      runKey,
+      threadId,
+      botId: run.botId,
+      botName: run.bot.name,
+      messageId: run.messageId,
+      taskLineId: run.taskLineId ?? null,
+    });
+  }
+  return out;
+}
+
 export function getActiveTurnWorkflowSnapshot(
   threadId?: string | null,
   botId?: string | null,
@@ -1236,7 +1352,7 @@ export function buildDynamicTurnContext(
     (g) => g.threadId === threadId || (thread?.kind === "group" && g.id === thread.targetId),
   );
   const isPrimaryAssistant = Boolean(snap.me.assistantBotId && bot.id === snap.me.assistantBotId);
-  const isReadOnlyDiscussion = Boolean(group?.discussionState?.enabled);
+  const isReadOnlyDiscussion = resolveEffectiveWorkflowTopMode(group) === "discuss";
 
   // 1. Live member / teammate busy-idle statuses (volatile per turn — kept OUT of static prefix; omitted in read-only discussion)
   const otherTeammates = (snap.bots ?? [])
@@ -1386,7 +1502,11 @@ export function buildSplitPromptContext(
   const group = snap.groups.find(
     (g) => g.threadId === threadId || (thread?.kind === "group" && g.id === thread.targetId),
   );
-  const isReadOnlyDiscussion = Boolean(group?.discussionState?.enabled);
+  const effectiveWf = workflowSnapshot ?? resolveTurnWorkflowSnapshot(snap, threadId);
+  const effectiveTopMode: WorkflowTopMode =
+    effectiveWf.workflowTopMode ?? resolveEffectiveWorkflowTopMode(group);
+  const isReadOnlyDiscussion = effectiveTopMode === "discuss";
+  const isWorkflowNone = effectiveTopMode === "none";
 
   if (!isReadOnlyDiscussion && store) {
     const vaultKeyNames = listVaultKeys(store.dataDir)
@@ -1453,23 +1573,27 @@ export function buildSplitPromptContext(
     ].join("\n"),
   );
 
-  const effectiveWf = workflowSnapshot ?? resolveTurnWorkflowSnapshot(snap, threadId);
-  const requirePlanApproval = effectiveWf.approvalMode === "on";
+  const requirePlanApproval = !isWorkflowNone && effectiveWf.approvalMode === "on";
   const roomWorkflowMode =
-    effectiveWf.mode === "solo" ||
-    effectiveWf.mode === "parallel" ||
-    effectiveWf.mode === "self_claim" ||
-    effectiveWf.mode === "blind"
+    !isWorkflowNone &&
+    (effectiveWf.mode === "solo" ||
+      effectiveWf.mode === "parallel" ||
+      effectiveWf.mode === "self_claim" ||
+      effectiveWf.mode === "blind")
       ? effectiveWf.mode
       : null;
-  const roomSpecEnabled = effectiveWf.specSplit === "on";
-  const rawActiveSkillIds =
-    effectiveWf.activeSkillIds !== undefined ? effectiveWf.activeSkillIds : group?.activeSkillIds;
+  const roomSpecEnabled = !isWorkflowNone && effectiveWf.specSplit === "on";
+  const rawActiveSkillIds = isWorkflowNone
+    ? []
+    : effectiveWf.activeSkillIds !== undefined
+      ? effectiveWf.activeSkillIds
+      : group?.activeSkillIds;
   const roomActiveSkillIds = Array.isArray(rawActiveSkillIds)
     ? [...new Set(rawActiveSkillIds.filter(Boolean))].sort((a, b) => a.localeCompare(b))
     : [];
   if (
     !isReadOnlyDiscussion &&
+    !isWorkflowNone &&
     (roomWorkflowMode ||
       roomSpecEnabled ||
       requirePlanApproval ||
@@ -1533,7 +1657,7 @@ export function buildSplitPromptContext(
     parts.push(wfLines.join("\n"));
   }
 
-  if (!isReadOnlyDiscussion && roomSpecEnabled) {
+  if (!isReadOnlyDiscussion && !isWorkflowNone && roomSpecEnabled) {
     parts.push(
       [
         "[Ticket Split — Structured Spec Breakdown]",
@@ -1544,7 +1668,7 @@ export function buildSplitPromptContext(
     );
   }
 
-  if (!isReadOnlyDiscussion && requirePlanApproval) {
+  if (!isReadOnlyDiscussion && !isWorkflowNone && requirePlanApproval) {
     parts.push(
       [
         "[Plan Approval Gate — Mandatory Before Execution]",
@@ -1554,7 +1678,7 @@ export function buildSplitPromptContext(
         "Once the user approves the execution plan card, you will be silently resumed and may proceed directly without asking for confirmation again.",
       ].join("\n"),
     );
-  } else if (!isReadOnlyDiscussion && effectiveWf.approvalMode === "off") {
+  } else if (!isReadOnlyDiscussion && !isWorkflowNone && effectiveWf.approvalMode === "off") {
     parts.push(
       [
         "[Direct Execution — No Approval Pause]",
@@ -1565,6 +1689,7 @@ export function buildSplitPromptContext(
 
   if (
     !isReadOnlyDiscussion &&
+    !isWorkflowNone &&
     (effectiveWf.verification === "basic_check" ||
       effectiveWf.verification === "full_test" ||
       effectiveWf.verification === "auto_check" ||
@@ -1841,6 +1966,13 @@ export function buildSplitPromptContext(
     if (!isReadOnlyDiscussion && project.permissions) {
       parts.push(formatTeamPermissionsPromptSummary(project.name, project.permissions, snap));
     }
+    if (!isReadOnlyDiscussion && Array.isArray(project.customPermissions) && project.customPermissions.length > 0) {
+      const customPermLines = project.customPermissions.map((cp: TeamCustomPermission) => {
+        const desc = cp.description?.trim() ? ` — ${cp.description.trim()}` : "";
+        return `- ${cp.name} [default=${cp.defaultPolicy}]${desc}`;
+      });
+      parts.push(`[Project: ${project.name} — Custom Permissions]\n${customPermLines.join("\n")}`);
+    }
   } else if (group?.normDocs?.length) {
     const groupNorms = group.normDocs
       .filter((d) => d.alwaysLoad !== false && typeof d.content === "string" && d.content.trim().length > 0)
@@ -1851,6 +1983,16 @@ export function buildSplitPromptContext(
         .join("\n\n");
       parts.push(`[Group: ${group.name} — Norms & Memory]\n${formattedGroupNorms}`);
     }
+  }
+
+  if (Array.isArray(bot.callPolicy?.customGuardrails) && bot.callPolicy.customGuardrails.length > 0) {
+    const guardrailLines = bot.callPolicy.customGuardrails.map((rule) => {
+      const policyLabel =
+        rule.policy === "deny" ? "DENY (strictly forbidden)" : rule.policy === "confirm" ? "CONFIRM (must ask approval first)" : "ALLOW";
+      const desc = rule.description?.trim() ? ` — ${rule.description.trim()}` : "";
+      return `- ${rule.name} [${policyLabel}]${desc}`;
+    });
+    parts.push(`[Bot Custom Guardrails]\n${guardrailLines.join("\n")}`);
   }
 
   const now = new Date();
@@ -1890,7 +2032,7 @@ export function buildSystemContext(
 }
 
 function toCliEngineOrUndefined(eng: AiEngineId): CliEngineId | undefined {
-  if (isOpenAiCompatibleEngine(eng)) return undefined;
+  if (isOpenAiCompatibleEngine(eng) || eng === "ollama" || eng === "local_openai") return undefined;
   return eng === "antigravity" ? "antigravity-acp" : eng;
 }
 
@@ -2610,7 +2752,9 @@ export async function runSinglePrompt(
       )
     : undefined;
   const effectiveReadOnly =
-    typeof opts.readOnly === "boolean" ? opts.readOnly : Boolean(groupForRo?.discussionState?.enabled);
+    typeof opts.readOnly === "boolean"
+      ? opts.readOnly
+      : resolveEffectiveWorkflowTopMode(groupForRo) === "discuss";
 
   let effectiveSystemContext = opts.systemContext;
   if (!opts.rawPromptMode) {

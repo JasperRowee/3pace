@@ -9,10 +9,12 @@ import type {
   Friend,
   Group,
   GroupRecipientRouting,
+  InterviewSession,
   Message,
   ReviewDiffItem,
   SkillItem,
   WorkflowExecutionMode,
+  WorkflowTopMode,
 } from "@3pace/shared";
 import { BotAvatar, ContextCapsuleChip, ContextMenu, PersonAvatar, botInk, cn } from "@3pace/ui";
 import {
@@ -30,8 +32,10 @@ import {
   MoreHorizontal,
   PanelRight,
   Pin,
+  Play,
   Plus,
   Search,
+  Sparkles,
   Square,
   Terminal,
   Trash2,
@@ -204,6 +208,7 @@ interface QueuedChatItem {
   attachments: ChatAttachment[];
   contextCapsule: FileContextCapsule | null;
   workflowMode: "chat" | "orchestrated" | WorkflowExecutionMode;
+  workflowTopMode?: WorkflowTopMode;
   targetBotIds: string[];
   recipientRouting?: GroupRecipientRouting;
   discussion?: DiscussionChannelState | null;
@@ -214,6 +219,9 @@ interface QueuedChatItem {
 }
 
 const DRAFT_STORAGE_PREFIX = "3pace-draft:";
+
+const DISCUSS_EXEC_INTENT_RE =
+  /(?:修改|改动|改一下|改成|改掉|重构|修复|修一下|修好|实现|写一个|写代码|编写|新增|新建|创建文件|添加|加上|删除|删掉|移除|替换|部署|发布|提交|运行|执行|跑一下|安装|升级|初始化|生成代码|改文件|写文件|\bfix\b|\brefactor\b|\bimplement\b|\bedit\b|\bmodify\b|\bcreate\b|\bdelete\b|\bremove\b|\bdeploy\b|\brun\b|\bbuild\b|\bcommit\b|\binstall\b|\bwrite\s+(?:a|the|code|file))/i;
 
 /**
  * Confirm-Before-Render gate:
@@ -278,6 +286,7 @@ function isUnconfirmedPendingMessage(msg: Message, matchedDiffsCount: number): b
         msg.skillShare ||
         msg.liveTaskCard ||
         msg.blindResult ||
+        msg.interviewSession ||
         (msg.workflowSteps?.length ?? 0) > 0 ||
         matchedDiffsCount > 0,
     );
@@ -474,6 +483,11 @@ export function ChatStream({
   const [dmDiscussionByThread, setDmDiscussionByThread] = useState<
     Record<string, DiscussionChannelState>
   >({});
+  const [dmWorkflowTopModeByThread, setDmWorkflowTopModeByThread] = useState<
+    Record<string, WorkflowTopMode>
+  >({});
+  const [singleTurnExecuteOverride, setSingleTurnExecuteOverride] = useState(false);
+  const [conflictBannerDismissed, setConflictBannerDismissed] = useState(false);
 
   // Non-destructive Cmd+F Find Bar state
   const [chatSearchOpen, setChatSearchOpen] = useState(false);
@@ -768,6 +782,72 @@ export function ChatStream({
     return DEFAULT_DISCUSSION_STATE;
   }, [group, currentThreadId, dmDiscussionByThread]);
 
+  const activeWorkflowTopMode = useMemo<WorkflowTopMode>(() => {
+    if (group) {
+      if (
+        group.workflowTopMode === "none" ||
+        group.workflowTopMode === "discuss" ||
+        group.workflowTopMode === "execute"
+      ) {
+        return group.workflowTopMode;
+      }
+      if (group.discussionState?.enabled) return "discuss";
+      if ((group.workflowMode && group.workflowMode !== "chat") || group.loopEnabled) {
+        return "execute";
+      }
+      return "none";
+    }
+    if (currentThreadId && dmWorkflowTopModeByThread[currentThreadId]) {
+      return dmWorkflowTopModeByThread[currentThreadId]!;
+    }
+    if (activeDiscussion.enabled) return "discuss";
+    return "none";
+  }, [group, currentThreadId, dmWorkflowTopModeByThread, activeDiscussion.enabled]);
+
+  useEffect(() => {
+    setSingleTurnExecuteOverride(false);
+    setConflictBannerDismissed(false);
+  }, [currentThreadId, activeWorkflowTopMode]);
+
+  useEffect(() => {
+    if (!draft.trim()) {
+      setConflictBannerDismissed(false);
+    }
+  }, [draft]);
+
+  const hasDiscussExecutionConflict = useMemo(() => {
+    if (activeWorkflowTopMode !== "discuss") return false;
+    const trimmed = draft.trim();
+    if (trimmed.length < 3 || trimmed.startsWith("/")) return false;
+    return DISCUSS_EXEC_INTENT_RE.test(trimmed);
+  }, [activeWorkflowTopMode, draft]);
+
+  const handleChangeWorkflowTopMode = useCallback(
+    (next: WorkflowTopMode) => {
+      setSingleTurnExecuteOverride(false);
+      setConflictBannerDismissed(false);
+      if (group) {
+        void updateGroup(group.id, {
+          workflowTopMode: next,
+          discussionState: {
+            ...activeDiscussion,
+            enabled: next === "discuss",
+          },
+        });
+      } else if (currentThreadId) {
+        setDmWorkflowTopModeByThread((prev) => ({ ...prev, [currentThreadId]: next }));
+        setDmDiscussionByThread((prev) => ({
+          ...prev,
+          [currentThreadId]: {
+            ...(prev[currentThreadId] ?? DEFAULT_DISCUSSION_STATE),
+            enabled: next === "discuss",
+          },
+        }));
+      }
+    },
+    [group, currentThreadId, activeDiscussion, updateGroup],
+  );
+
   const handleChangeArmedRhythm = useCallback(
     (nextRhythmId: string | null, explicitRhythm?: CoreWorkflowRhythm) => {
       if (currentThreadId) {
@@ -778,9 +858,11 @@ export function ChatStream({
           explicitRhythm ??
           (nextRhythmId ? effectiveRhythms.find((r) => r.id === nextRhythmId) : undefined);
         const patch: Partial<Group> = rhythm
-          ? buildGroupPatchForRhythm(rhythm)
-          : { activeRhythmId: nextRhythmId };
+          ? { ...buildGroupPatchForRhythm(rhythm), workflowTopMode: "execute" }
+          : { activeRhythmId: nextRhythmId, workflowTopMode: "execute" };
         void updateGroup(group.id, patch);
+      } else if (currentThreadId) {
+        setDmWorkflowTopModeByThread((prev) => ({ ...prev, [currentThreadId]: "execute" }));
       }
     },
     [currentThreadId, group, effectiveRhythms, updateGroup],
@@ -788,13 +870,18 @@ export function ChatStream({
 
   const handleChangeDiscussion = useCallback(
     (next: DiscussionChannelState) => {
+      const nextTopMode: WorkflowTopMode = next.enabled
+        ? "discuss"
+        : activeWorkflowTopMode === "discuss"
+          ? "none"
+          : activeWorkflowTopMode;
       if (group) {
-        void updateGroup(group.id, { discussionState: next });
+        void updateGroup(group.id, { discussionState: next, workflowTopMode: nextTopMode });
       } else if (currentThreadId) {
         setDmDiscussionByThread((prev) => ({ ...prev, [currentThreadId]: next }));
       }
     },
-    [group, currentThreadId, updateGroup],
+    [group, currentThreadId, activeWorkflowTopMode, updateGroup],
   );
 
   // Sync per-thread loop override when group/thread snapshot updates externally
@@ -836,6 +923,31 @@ export function ChatStream({
       }
     },
     [currentThreadId, group, updateGroup, refreshSnapshot],
+  );
+
+  const handleEnterExecuteFromInterview = useCallback(
+    (summaryMarkdown: string, _session: InterviewSession) => {
+      handleChangeWorkflowTopMode("execute");
+      if (!currentThreadId) return;
+      const promptText = `请严格基于以上采访追问结论进入执行：\n\n${summaryMarkdown}`;
+      void sendMessage(currentThreadId, promptText, {
+        workflowMode: workflowMode === "chat" ? "solo" : workflowMode,
+        workflowTopMode: "execute",
+        discussion: null,
+        rhythmId: armedRhythmId,
+        loopEnabled: activeLoopEnabled,
+        loopMaxRounds: activeLoopMaxRounds,
+      });
+    },
+    [
+      handleChangeWorkflowTopMode,
+      currentThreadId,
+      sendMessage,
+      workflowMode,
+      armedRhythmId,
+      activeLoopEnabled,
+      activeLoopMaxRounds,
+    ],
   );
 
   const [groupRoutingTick, setGroupRoutingTick] = useState(0);
@@ -1068,6 +1180,7 @@ export function ChatStream({
       attachments: readyItem.attachments.length > 0 ? readyItem.attachments : undefined,
       contextCapsule: readyItem.contextCapsule,
       workflowMode: readyItem.workflowMode,
+      workflowTopMode: readyItem.workflowTopMode,
       targetBotId: readyItem.targetBotIds.length === 1 ? readyItem.targetBotIds[0] : undefined,
       recipientRouting: readyItem.recipientRouting,
       discussion: readyItem.discussion,
@@ -2148,17 +2261,26 @@ export function ChatStream({
       explicitMentionBots.length > 0 || Boolean(rep?.senderBotId);
     const isMentionOnlyRouting = Boolean(group && effectiveGroupRouting === "mention_only");
     const routingToSend = group ? effectiveGroupRouting : undefined;
-    const discussionToSend = activeDiscussion.enabled ? activeDiscussion : null;
-    const rhythmToSend = armedRhythmId;
-    const modeToSend = workflowMode;
-    const loopEnabledToSend = activeLoopEnabled;
-    const loopMaxRoundsToSend = activeLoopMaxRounds;
+    const effectiveTurnTopMode: WorkflowTopMode =
+      activeWorkflowTopMode === "discuss" && singleTurnExecuteOverride
+        ? "execute"
+        : activeWorkflowTopMode;
+    const discussionToSend =
+      effectiveTurnTopMode === "discuss"
+        ? { ...activeDiscussion, enabled: true }
+        : null;
+    const rhythmToSend = effectiveTurnTopMode === "execute" ? armedRhythmId : null;
+    const modeToSend = effectiveTurnTopMode === "execute" ? workflowMode : "chat";
+    const loopEnabledToSend = effectiveTurnTopMode === "execute" ? activeLoopEnabled : false;
+    const loopMaxRoundsToSend = effectiveTurnTopMode === "execute" ? activeLoopMaxRounds : null;
 
     setDraft("");
     setCaretIndex(0);
     setPendingAttachments([]);
     setAttachedCapsule(null);
     setReplyTo(null);
+    setSingleTurnExecuteOverride(false);
+    setConflictBannerDismissed(false);
     isNearBottomRef.current = true;
     requestAnimationFrame(() => pinToBottom());
 
@@ -2174,6 +2296,7 @@ export function ChatStream({
           attachments: atts,
           contextCapsule: cap,
           workflowMode: modeToSend,
+          workflowTopMode: effectiveTurnTopMode,
           targetBotIds: targetIds,
           recipientRouting: routingToSend,
           discussion: discussionToSend,
@@ -2217,6 +2340,7 @@ export function ChatStream({
         attachments: atts.length > 0 ? atts : undefined,
         contextCapsule: cap,
         workflowMode: modeToSend,
+        workflowTopMode: effectiveTurnTopMode,
         targetBotId: singleRoutedBotId,
         recipientRouting: routingToSend,
         discussion: discussionToSend,
@@ -2250,6 +2374,7 @@ export function ChatStream({
         attachments: item.attachments.length > 0 ? item.attachments : undefined,
         contextCapsule: item.contextCapsule,
         workflowMode: item.workflowMode,
+        workflowTopMode: item.workflowTopMode,
         targetBotId: item.targetBotIds.length === 1 ? item.targetBotIds[0] : undefined,
         recipientRouting: item.recipientRouting,
         discussion: item.discussion,
@@ -2888,6 +3013,7 @@ export function ChatStream({
               onPreviewDiff={handlePreviewDiffCallback}
               onFocusLiveSurface={focusLiveSurface}
               onSendToTerminal={onSendToTerminal}
+              onEnterExecuteFromInterview={handleEnterExecuteFromInterview}
               onOpenDoc={handleOpenDocCallback}
               onRefresh={refreshSnapshot}
             />
@@ -3302,6 +3428,71 @@ export function ChatStream({
               </div>
             ) : null}
 
+            {/* Single-turn Discuss -> Execute Conflict Hint Banner */}
+            {singleTurnExecuteOverride ? (
+              <div
+                className="mx-0.5 flex items-center justify-between gap-2 rounded-[10px] px-2.5 py-1.5 text-[11.5px]"
+                style={{
+                  background: "color-mix(in srgb, rgba(37, 99, 235, 0.08) 100%, var(--bg-subtle))",
+                  border: "0.5px solid color-mix(in srgb, rgba(37, 99, 235, 0.34) 100%, transparent)",
+                  color: "var(--ink-primary)",
+                }}
+              >
+                <span className="inline-flex min-w-0 items-center gap-1.5">
+                  <Play size={11.5} strokeWidth={2.2} className="shrink-0 text-blue-600 dark:text-blue-400" />
+                  <span className="truncate font-medium">
+                    仅本轮已切换为「执行」模式
+                  </span>
+                  <span className="hidden truncate text-[11px] text-[var(--ink-tertiary)] sm:inline">
+                    · 发送后自动保持房间默认讨论模式
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setSingleTurnExecuteOverride(false)}
+                  className="tp-press shrink-0 rounded-[6px] border-0 bg-transparent px-2 py-0.5 text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                >
+                  取消
+                </button>
+              </div>
+            ) : hasDiscussExecutionConflict && !conflictBannerDismissed ? (
+              <div
+                className="mx-0.5 flex flex-wrap items-center justify-between gap-2 rounded-[10px] px-2.5 py-1.5 text-[11.5px]"
+                style={{
+                  background: "color-mix(in srgb, rgba(217, 119, 6, 0.08) 100%, var(--bg-subtle))",
+                  border: "0.5px solid rgba(217, 119, 6, 0.36)",
+                  color: "var(--ink-primary)",
+                }}
+              >
+                <span className="inline-flex min-w-0 items-center gap-1.5">
+                  <Sparkles size={12} strokeWidth={2} className="shrink-0 text-amber-600 dark:text-amber-400" />
+                  <span className="truncate">
+                    当前为只读「讨论」模式，检测到执行/修改请求
+                  </span>
+                </span>
+                <div className="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setSingleTurnExecuteOverride(true)}
+                    className="tp-press inline-flex h-[22px] items-center gap-1 rounded-[7px] border-0 bg-[var(--ink-primary)] px-2.5 text-[11px] font-medium text-[var(--bg-canvas)] hover:opacity-90 cursor-pointer"
+                  >
+                    <Play size={10} strokeWidth={2.2} />
+                    <span>仅本轮切换为执行</span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="忽略提示"
+                    title="保持讨论模式"
+                    onClick={() => setConflictBannerDismissed(true)}
+                    className="tp-icon-btn"
+                    style={{ width: 20, height: 20 }}
+                  >
+                    <X size={11} />
+                  </button>
+                </div>
+              </div>
+            ) : null}
+
             {/* Pending Image Thumbnails & File Chips */}
             <ComposerAttachmentBar
               attachments={pendingAttachments}
@@ -3458,11 +3649,13 @@ export function ChatStream({
                 placeholder={
                   isRecipientBusy
                     ? `${occupiedRecipients.map((b) => b.name).join("、")} 正在回复…现在发送将排队或可立即插话`
-                    : activeDiscussion.enabled
-                      ? "只读讨论模式：只分析讨论，不改动任何文件…"
-                      : group
-                        ? `给 ${thread.title} 发消息——用 @ 点名成员，输入 / 调用技能，或粘贴截图`
-                        : `给 ${thread.title} 发消息（支持拖入文件或 ⌘V 粘贴图片）`
+                    : singleTurnExecuteOverride
+                      ? "仅本轮执行模式：输入指令后发送，发送后自动恢复讨论模式…"
+                      : activeWorkflowTopMode === "discuss"
+                        ? "只读讨论模式：只分析讨论，不改动任何文件…"
+                        : group
+                          ? `给 ${thread.title} 发消息——用 @ 点名成员，输入 / 调用技能，或粘贴截图`
+                          : `给 ${thread.title} 发消息（支持拖入文件或 ⌘V 粘贴图片）`
                 }
                 className="block w-full resize-none border-0 bg-transparent px-1.5 outline-none"
                 style={{ fontSize: 14.5, lineHeight: "24px" }}
@@ -3496,9 +3689,11 @@ export function ChatStream({
                 armedRhythmId={armedRhythmId}
                 loopEnabled={activeLoopEnabled}
                 loopMaxRounds={activeLoopMaxRounds}
+                workflowTopMode={activeWorkflowTopMode}
                 discussion={activeDiscussion}
                 thinkingPresets={thinkingPresets}
                 activeThinkingPreset={activeThinkingPreset}
+                onChangeWorkflowTopMode={handleChangeWorkflowTopMode}
                 onChangeArmedRhythm={handleChangeArmedRhythm}
                 onChangeLoop={handleChangeLoop}
                 onChangeDiscussion={handleChangeDiscussion}

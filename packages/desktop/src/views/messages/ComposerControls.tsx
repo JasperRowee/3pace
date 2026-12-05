@@ -15,6 +15,7 @@ import {
   type SkillItem,
   type ThinkingModulePreset,
   type WorkflowExecutionMode,
+  type WorkflowTopMode,
 } from "@3pace/shared";
 import { BotAvatar, cn } from "@3pace/ui";
 import {
@@ -522,51 +523,6 @@ const DISCUSSION_STYLE_OPTIONS: Array<{
     subtitle: "逐条向你提问澄清边界与决策点",
   },
 ];
-
-type DiscussionThinkingValue = NonNullable<DiscussionChannelState["thinking"]>;
-
-const DISCUSSION_THINKING_OPTIONS: ReadonlyArray<{
-  value: DiscussionThinkingValue;
-  label: string;
-}> = [
-  { value: "none", label: "自动" },
-  { value: "low", label: "低" },
-  { value: "medium", label: "中" },
-  { value: "high", label: "高" },
-];
-
-function getDiscussionThinkingStorageKey(scopeId: string): string {
-  return `3pace_discussion_thinking_${scopeId}`;
-}
-
-function readRememberedDiscussionThinking(scopeId: string): DiscussionThinkingValue | undefined {
-  if (typeof window === "undefined") return undefined;
-  try {
-    const raw = window.localStorage.getItem(getDiscussionThinkingStorageKey(scopeId));
-    if (raw === "none" || raw === "low" || raw === "medium" || raw === "high") {
-      return raw;
-    }
-    return undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function writeRememberedDiscussionThinking(scopeId: string, thinking: DiscussionThinkingValue): void {
-  if (typeof window === "undefined") return;
-  try {
-    window.localStorage.setItem(getDiscussionThinkingStorageKey(scopeId), thinking);
-  } catch {
-    // ignore storage errors
-  }
-}
-
-function isDiscussionRelevantSkill(skill: SkillItem): boolean {
-  const hay = `${skill.slug} ${skill.name} ${skill.description}`.toLowerCase();
-  return /(discuss|brainstorm|grill|plan|spec|research|review|design|arch|interview|think|prd|讨论|头脑风暴|调研|规划|评审|架构|采访|分析|梳理)/.test(
-    hay,
-  );
-}
 
 function clampFloatingCoords(
   anchorX: number,
@@ -1521,9 +1477,11 @@ export interface ComposerControlsProps {
   armedRhythmId?: string | null;
   loopEnabled?: boolean;
   loopMaxRounds?: number | null;
+  workflowTopMode?: WorkflowTopMode;
   discussion: DiscussionChannelState;
   thinkingPresets?: ThinkingModulePreset[];
   activeThinkingPreset: ThinkingModulePreset | undefined;
+  onChangeWorkflowTopMode?: (next: WorkflowTopMode) => void;
   onChangeArmedRhythm?: (rhythmId: string | null, rhythm?: CoreWorkflowRhythm) => void;
   onChangeLoop?: (next: { loopEnabled: boolean; loopMaxRounds: number | null }) => void;
   onChangeDiscussion: (next: DiscussionChannelState) => void;
@@ -1550,21 +1508,21 @@ export function ComposerControls({
   memberBots,
   modelOptions,
   liveEngines,
-  skills = [],
   coreWorkflows,
   armedRhythmId,
   loopEnabled = false,
   loopMaxRounds = 10,
+  workflowTopMode,
   discussion,
   thinkingPresets = [],
   activeThinkingPreset,
+  onChangeWorkflowTopMode,
   onChangeArmedRhythm,
   onChangeLoop,
   onChangeDiscussion,
   onUpdateBot,
   onUpdateGroup,
   onSelectThinkingPreset,
-  onInsertText,
   onRefreshSnapshot,
 }: ComposerControlsProps) {
   const [dmModelAnchor, setDmModelAnchor] = useState<{ x: number; y: number } | null>(null);
@@ -1693,69 +1651,45 @@ export function ComposerControls({
     setRoutingAnchor(null);
   };
 
-  const discussionScopeId = group?.id ?? dmBot?.id ?? "global";
+  const effectiveTopMode: WorkflowTopMode = useMemo(() => {
+    if (workflowTopMode === "none" || workflowTopMode === "discuss" || workflowTopMode === "execute") {
+      return workflowTopMode;
+    }
+    if (group?.workflowTopMode === "none" || group?.workflowTopMode === "discuss" || group?.workflowTopMode === "execute") {
+      return group.workflowTopMode;
+    }
+    if (discussion.enabled) return "discuss";
+    return "none";
+  }, [workflowTopMode, group?.workflowTopMode, discussion.enabled]);
 
   const effectiveDiscussionStyle: DiscussionStyleId = useMemo(() => {
     const matched = DISCUSSION_STYLE_OPTIONS.find((s) => s.id === discussion.style);
     return matched ? matched.id : "free";
   }, [discussion.style]);
 
-  const effectiveDiscussionThinking: DiscussionThinkingValue = useMemo(() => {
-    if (
-      discussion.thinking === "none" ||
-      discussion.thinking === "low" ||
-      discussion.thinking === "medium" ||
-      discussion.thinking === "high"
-    ) {
-      return discussion.thinking;
-    }
-    return readRememberedDiscussionThinking(discussionScopeId) ?? "none";
-  }, [discussion.thinking, discussionScopeId]);
-
-  const discussionSkills = useMemo(() => {
-    const installed = skills.filter((s) => s.installed);
-    const relevant = installed.filter(isDiscussionRelevantSkill);
-    return (relevant.length > 0 ? relevant : installed).slice(0, 6);
-  }, [skills]);
-
-  const handleSwitchMode = (mode: "discuss" | "execute") => {
+  const handleSwitchMode = (mode: WorkflowTopMode) => {
+    onChangeWorkflowTopMode?.(mode);
     if (mode === "discuss") {
-      const remembered =
-        discussion.thinking ?? readRememberedDiscussionThinking(discussionScopeId) ?? "none";
       onChangeDiscussion({
         ...discussion,
         enabled: true,
         style: effectiveDiscussionStyle,
-        thinking: remembered,
       });
     } else {
       onChangeDiscussion({
         ...discussion,
         enabled: false,
         style: effectiveDiscussionStyle,
-        thinking: effectiveDiscussionThinking,
       });
     }
   };
 
   const handleSelectDiscussionStyle = (style: DiscussionStyleId) => {
-    const remembered =
-      discussion.thinking ?? readRememberedDiscussionThinking(discussionScopeId) ?? "none";
+    onChangeWorkflowTopMode?.("discuss");
     onChangeDiscussion({
       ...discussion,
       enabled: true,
       style,
-      thinking: remembered,
-    });
-  };
-
-  const handleSelectDiscussionThinking = (thinking: DiscussionThinkingValue) => {
-    writeRememberedDiscussionThinking(discussionScopeId, thinking);
-    onChangeDiscussion({
-      ...discussion,
-      enabled: true,
-      style: effectiveDiscussionStyle,
-      thinking,
     });
   };
 
@@ -1800,10 +1734,11 @@ export function ComposerControls({
 
   const handleSelectRhythm = (rhythm: CoreWorkflowRhythm, closeAfter = true) => {
     setDmRhythmId(rhythm.id);
+    onChangeWorkflowTopMode?.("execute");
     if (onChangeArmedRhythm) {
       onChangeArmedRhythm(rhythm.id, rhythm);
     } else if (group) {
-      void onUpdateGroup(group.id, buildGroupPatchForRhythm(rhythm));
+      void onUpdateGroup(group.id, { ...buildGroupPatchForRhythm(rhythm), workflowTopMode: "execute" });
     }
     if (closeAfter) {
       closeWorkflowPopover();
@@ -1964,17 +1899,19 @@ export function ComposerControls({
 
   const renderSharedControls = () => (
     <>
-      {/* 2. Unified 讨论 / 执行 Mode & Workflow Pill */}
+      {/* 2. Unified 3-State Mode & Workflow Pill: 无 | 讨论 | 执行 */}
       <button
         type="button"
         title={
-          discussion.enabled
-            ? `讨论模式：${discussionStyleShortLabel}（只读讨论出方案，不改文件）`
-            : `执行模式：${activeRhythm.name}${loopEnabled ? ` · 持续循环（${loopMaxRounds === null ? "不限轮次" : `最多 ${loopMaxRounds} 轮`}）` : ""}${activeRhythmSubtitle ? ` — ${activeRhythmSubtitle}` : ""}`
+          effectiveTopMode === "none"
+            ? "当前为默认快速直聊（无工作流提示词注入）"
+            : effectiveTopMode === "discuss"
+              ? `讨论模式：${discussionStyleShortLabel}（只读讨论出方案，不改文件）`
+              : `执行模式：${activeRhythm.name}${loopEnabled ? ` · 持续循环（${loopMaxRounds === null ? "不限轮次" : `最多 ${loopMaxRounds} 轮`}）` : ""}${activeRhythmSubtitle ? ` — ${activeRhythmSubtitle}` : ""}`
         }
         className={cn(
           BORDERLESS_CONTROL_CLS,
-          (discussion.enabled || loopEnabled) && "font-medium text-[var(--ink-primary)]",
+          effectiveTopMode !== "none" && "font-medium text-[var(--ink-primary)]",
         )}
         onClick={(e) => {
           const r = e.currentTarget.getBoundingClientRect();
@@ -1982,7 +1919,12 @@ export function ComposerControls({
           setWorkflowAnchor((curr) => (curr ? null : { x: r.left, y: r.top }));
         }}
       >
-        {discussion.enabled ? (
+        {effectiveTopMode === "none" ? (
+          <>
+            <Workflow size={12.5} strokeWidth={1.8} className="shrink-0 opacity-75" />
+            <span className="max-w-[120px] truncate">无</span>
+          </>
+        ) : effectiveTopMode === "discuss" ? (
           <>
             <MessageSquare size={12.5} strokeWidth={1.9} className="shrink-0" />
             <span className="max-w-[156px] truncate">讨论 · {discussionStyleShortLabel}</span>
@@ -2291,11 +2233,11 @@ export function ComposerControls({
           </div>
         ) : (
           <div className="flex flex-col gap-2 p-2">
-            {/* Unified 2-State Switcher: 讨论 (Discuss) vs 执行 (Execute) */}
+            {/* Unified 3-State Switcher: 无 (None) | 讨论 (Discuss) | 执行 (Execute) */}
             <div
               role="tablist"
-              aria-label="切换讨论或执行模式"
-              className="grid grid-cols-2 gap-1 rounded-[9px] p-0.5"
+              aria-label="切换无、讨论或执行模式"
+              className="grid grid-cols-3 gap-1 rounded-[9px] p-0.5"
               style={{
                 background: "var(--bg-subtle)",
                 border: "0.5px solid var(--edge-hairline)",
@@ -2304,42 +2246,72 @@ export function ComposerControls({
               <button
                 type="button"
                 role="tab"
-                aria-selected={discussion.enabled}
-                onClick={() => handleSwitchMode("discuss")}
+                aria-selected={effectiveTopMode === "none"}
+                onClick={() => handleSwitchMode("none")}
                 className={cn(
-                  "flex h-7 items-center justify-center gap-1.5 rounded-[7px] border-0 text-[12px] cursor-pointer outline-none transition-colors",
-                  discussion.enabled
+                  "flex h-7 items-center justify-center gap-1 rounded-[7px] border-0 text-[12px] cursor-pointer outline-none transition-colors",
+                  effectiveTopMode === "none"
                     ? "bg-[var(--bg-elevated)] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
                     : "bg-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
                 )}
               >
-                <MessageSquare size={12.5} strokeWidth={1.9} />
+                <Zap size={12} strokeWidth={1.9} />
+                <span>无</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={effectiveTopMode === "discuss"}
+                onClick={() => handleSwitchMode("discuss")}
+                className={cn(
+                  "flex h-7 items-center justify-center gap-1 rounded-[7px] border-0 text-[12px] cursor-pointer outline-none transition-colors",
+                  effectiveTopMode === "discuss"
+                    ? "bg-[var(--bg-elevated)] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
+                    : "bg-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
+                )}
+              >
+                <MessageSquare size={12} strokeWidth={1.9} />
                 <span>讨论</span>
               </button>
               <button
                 type="button"
                 role="tab"
-                aria-selected={!discussion.enabled}
+                aria-selected={effectiveTopMode === "execute"}
                 onClick={() => handleSwitchMode("execute")}
                 className={cn(
-                  "flex h-7 items-center justify-center gap-1.5 rounded-[7px] border-0 text-[12px] cursor-pointer outline-none transition-colors",
-                  !discussion.enabled
+                  "flex h-7 items-center justify-center gap-1 rounded-[7px] border-0 text-[12px] cursor-pointer outline-none transition-colors",
+                  effectiveTopMode === "execute"
                     ? "bg-[var(--bg-elevated)] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
                     : "bg-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
                 )}
               >
-                <Play size={12} strokeWidth={2} />
+                <Play size={11.5} strokeWidth={2} />
                 <span>执行</span>
               </button>
             </div>
 
-            {discussion.enabled ? (
+            {effectiveTopMode === "none" ? (
+              <div
+                className="flex flex-col gap-1 rounded-[10px] px-2.5 py-2.5"
+                style={{
+                  background: "var(--bg-subtle)",
+                  border: "0.5px solid var(--edge-hairline)",
+                }}
+              >
+                <div className="text-[12.5px] font-medium text-[var(--ink-primary)]">
+                  默认快速直聊
+                </div>
+                <div className="text-[11px] leading-[1.45] text-[var(--ink-tertiary)]">
+                  零工作流提示词注入，无额外模式约束，响应最快；适合日常问答与轻量沟通。
+                </div>
+              </div>
+            ) : effectiveTopMode === "discuss" ? (
               <div className="flex flex-col gap-2">
                 <div className="px-1 text-[11px] leading-[1.4] text-[var(--ink-tertiary)]">
                   只读代码与资料、专注讨论出方案，不改文件
                 </div>
 
-                {/* Discussion Styles (Default 自由讨论, NO 无/none) */}
+                {/* Discussion Styles (4 clean styles only) */}
                 <div className="flex flex-col gap-0.5">
                   <div className="px-1 pb-0.5 text-[11px] font-medium text-[var(--ink-muted)]">
                     讨论风格
@@ -2381,53 +2353,6 @@ export function ComposerControls({
                     );
                   })}
                 </div>
-
-                <div style={{ height: 0.5, background: "var(--edge-hairline)" }} />
-
-                {/* Per-mode Discussion Thinking Effort (remembered independently from Execute effortLevel) */}
-                <WorkflowSegmentedRow
-                  label="讨论思考强度"
-                  hint="与执行模式独立记忆"
-                  options={DISCUSSION_THINKING_OPTIONS}
-                  value={effectiveDiscussionThinking}
-                  onChange={handleSelectDiscussionThinking}
-                />
-
-                {/* Discussion-relevant Skills */}
-                {discussionSkills.length > 0 ? (
-                  <>
-                    <div style={{ height: 0.5, background: "var(--edge-hairline)" }} />
-                    <div className="flex flex-col gap-1">
-                      <div className="flex items-center justify-between px-1">
-                        <span className="text-[11px] font-medium text-[var(--ink-muted)]">
-                          讨论常用技能
-                        </span>
-                        <span className="text-[10px] text-[var(--ink-muted)]">点击插入 /命令</span>
-                      </div>
-                      <div className="flex flex-wrap gap-1 px-0.5">
-                        {discussionSkills.map((sk) => (
-                          <button
-                            key={sk.id}
-                            type="button"
-                            title={sk.description || sk.name}
-                            onClick={() => {
-                              onInsertText?.(`/${sk.slug} `);
-                              closeWorkflowPopover();
-                            }}
-                            className="inline-flex items-center gap-1 rounded-[7px] border px-2 py-0.5 text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer outline-none transition-colors"
-                            style={{
-                              background: "var(--bg-subtle)",
-                              borderColor: "var(--edge-hairline)",
-                            }}
-                          >
-                            <span className="font-mono text-[10.5px] text-[var(--ink-muted)]">/</span>
-                            <span className="max-w-[116px] truncate">{sk.name || sk.slug}</span>
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  </>
-                ) : null}
               </div>
             ) : (
               <div className="flex flex-col gap-1.5">

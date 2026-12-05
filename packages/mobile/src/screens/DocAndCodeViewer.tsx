@@ -1,10 +1,11 @@
 import React, { useEffect, useRef, useState } from "react";
-import type { DocItem, ProjectContentPolicy, ReviewDiffItem } from "@3pace/shared";
-import { ArrowLeft, Check, Lock, RotateCcw } from "lucide-react";
+import type { DocItem, Friend, Project, ProjectContentPolicy, ReviewDiffItem } from "@3pace/shared";
+import { ArrowLeft, Check, Lock, RotateCcw, Share2 } from "lucide-react";
 import type { MobileApiClient } from "../api.ts";
 import { SwipeBackScreen } from "../components/SwipeBackScreen.tsx";
 import { computeSimpleDiff } from "../format.ts";
 import { isDocReadOnly } from "../lib/docPermissions.ts";
+import { MobileShareSheet } from "./MobileShareSheet.tsx";
 
 export interface DocAndCodeViewerProps {
   doc?: DocItem;
@@ -13,6 +14,8 @@ export interface DocAndCodeViewerProps {
   currentUserId?: string;
   currentNodeId?: string;
   userProjectIds?: string[];
+  friends?: Friend[];
+  projects?: Project[];
   matchingDiff?: ReviewDiffItem;
   api: MobileApiClient;
   docContentOverride?: string;
@@ -28,6 +31,8 @@ export function DocAndCodeViewer({
   currentUserId,
   currentNodeId,
   userProjectIds,
+  friends = [],
+  projects = [],
   matchingDiff,
   api,
   docContentOverride,
@@ -40,6 +45,7 @@ export function DocAndCodeViewer({
   const [draft, setDraft] = useState(initialText);
   const [remoteCode, setRemoteCode] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
+  const [shareSheetOpen, setShareSheetOpen] = useState(false);
 
   const lastDocIdRef = useRef<string | undefined>(doc?.id);
   const lastSyncedRef = useRef<string>(initialText);
@@ -162,43 +168,67 @@ export function DocAndCodeViewer({
             </div>
           </div>
 
-          {doc && !readOnly && mode === "edit" ? (
-            <button
-              type="button"
-              onClick={() => void handleSave()}
-              className="tp-tap"
-              style={{
-                height: 32,
-                minHeight: 32,
-                padding: "0 13px",
-                borderRadius: 999,
-                border: "none",
-                background: "var(--m-capsule-bg)",
-                color: "var(--m-capsule-ink)",
-                fontSize: 12.5,
-                fontWeight: 600,
-                gap: 4,
-              }}
-            >
-              {saved ? <Check size={13} /> : null}
-              <span>{saved ? "已保存" : "保存"}</span>
-            </button>
-          ) : readOnly && doc ? (
-            <span
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 4,
-                fontSize: 11.5,
-                padding: "3px 9px",
-                borderRadius: 999,
-                background: "var(--m-subtle)",
-                color: "var(--m-ink-2)",
-              }}
-            >
-              <Lock size={11} /> 只读
-            </span>
-          ) : null}
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+            {doc && !doc.isRemoteShared && (
+              <button
+                type="button"
+                onClick={() => setShareSheetOpen(true)}
+                className="tp-tap"
+                style={{
+                  height: 30,
+                  minHeight: 30,
+                  padding: "0 10px",
+                  borderRadius: 999,
+                  border: "0.5px solid var(--m-border)",
+                  background: "var(--m-surface)",
+                  color: "var(--m-ink)",
+                  fontSize: 12,
+                  fontWeight: 600,
+                  gap: 4,
+                }}
+              >
+                <Share2 size={12.5} />
+                <span>共享</span>
+              </button>
+            )}
+            {doc && !readOnly && mode === "edit" ? (
+              <button
+                type="button"
+                onClick={() => void handleSave()}
+                className="tp-tap"
+                style={{
+                  height: 32,
+                  minHeight: 32,
+                  padding: "0 13px",
+                  borderRadius: 999,
+                  border: "none",
+                  background: "var(--m-capsule-bg)",
+                  color: "var(--m-capsule-ink)",
+                  fontSize: 12.5,
+                  fontWeight: 600,
+                  gap: 4,
+                }}
+              >
+                {saved ? <Check size={13} /> : null}
+                <span>{saved ? "已保存" : "保存"}</span>
+              </button>
+            ) : readOnly && doc ? (
+              <span
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 4,
+                  fontSize: 11.5,
+                  padding: "3px 9px",
+                  borderRadius: 999,
+                  background: "var(--m-subtle)",
+                  color: "var(--m-ink-2)",
+                }}
+              >
+                <Lock size={11} /> 只读
+              </span>
+            ) : null}
+          </div>
         </div>
       </div>
 
@@ -420,6 +450,21 @@ export function DocAndCodeViewer({
           </div>
         )}
       </div>
+
+      {doc && (
+        <MobileShareSheet
+          open={shareSheetOpen}
+          resourceKind="doc"
+          resourceId={doc.id}
+          resourceTitle={doc.title}
+          initialVisibility={doc.visibility}
+          initialGrants={doc.grants ?? []}
+          friends={friends}
+          projects={projects}
+          api={api}
+          onClose={() => setShareSheetOpen(false)}
+        />
+      )}
     </SwipeBackScreen>
   );
 }

@@ -451,6 +451,21 @@ export class ThreePaceStore {
     return String(row?.journal_mode ?? "").toLowerCase();
   }
 
+  public getKv<T = unknown>(key: string): T | null {
+    const row = this.db.prepare("SELECT value_json FROM kv_state WHERE key = ?").get(key) as
+      | { value_json: string }
+      | undefined;
+    if (!row) return null;
+    return safeParseJson<T>(row.value_json);
+  }
+
+  public setKv(key: string, value: unknown): void {
+    const now = Date.now();
+    this.db
+      .prepare("INSERT OR REPLACE INTO kv_state (key, value_json, updated_at) VALUES (?, ?, ?)")
+      .run(key, JSON.stringify(value), now);
+  }
+
   public getSnapshot(): AppBootstrapSnapshot {
     return structuredClone(this.snapshot);
   }

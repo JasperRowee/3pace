@@ -172,6 +172,8 @@ const ENGINE_SHORT_LABELS: Record<AiEngineId, string> = {
   step: "Step",
   hunyuan: "混元",
   doubao: "豆包",
+  ollama: "Ollama",
+  local_openai: "Local AI",
 };
 
 /**

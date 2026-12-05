@@ -1,6 +1,7 @@
 import type {
   AppBootstrapSnapshot,
   Bot,
+  BotGuardrailRule,
   BotSlashCommand,
   Friend,
   Group,
@@ -8,11 +9,13 @@ import type {
   Project,
   ProjectNormDoc,
   SharedScreenKind,
+  TeamCustomPermission,
   TeamPermissionDomain,
   TeamPermissionsConfig,
   TeamRole,
   ThreadReadReceipt,
   UserProfile,
+  WorkflowTopMode,
 } from "@3pace/shared";
 import { getEngineStatuses } from "./ai/engines.ts";
 import { handleAssetAndStudioMutations } from "./crud-studio.ts";
@@ -31,6 +34,65 @@ function makeHttpError(status: number, message: string): Error & { status: numbe
   const err = new Error(message) as Error & { status: number };
   err.status = status;
   return err;
+}
+
+function normalizeWorkflowTopMode(raw: unknown): WorkflowTopMode | undefined {
+  if (raw === "none" || raw === "discuss" || raw === "execute") return raw;
+  return undefined;
+}
+
+function sanitizeGuardrailPolicy(raw: unknown): "allow" | "confirm" | "deny" {
+  return raw === "allow" || raw === "deny" ? raw : "confirm";
+}
+
+function sanitizeBotGuardrails(raw: unknown): BotGuardrailRule[] {
+  if (!Array.isArray(raw)) return [];
+  const out: BotGuardrailRule[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const obj = item as Partial<BotGuardrailRule>;
+    const name = typeof obj.name === "string" ? obj.name.trim() : "";
+    if (!name) continue;
+    out.push({
+      id: typeof obj.id === "string" && obj.id.trim() ? obj.id.trim() : makeId("grd"),
+      name,
+      ...(typeof obj.description === "string" && obj.description.trim()
+        ? { description: obj.description.trim() }
+        : {}),
+      policy: sanitizeGuardrailPolicy(obj.policy),
+    });
+  }
+  return out;
+}
+
+function sanitizeTeamCustomPermissions(raw: unknown, now = Date.now()): TeamCustomPermission[] {
+  if (!Array.isArray(raw)) return [];
+  const out: TeamCustomPermission[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const obj = item as Partial<TeamCustomPermission>;
+    const name = typeof obj.name === "string" ? obj.name.trim() : "";
+    if (!name) continue;
+    const overridesRaw =
+      obj.memberOverrides && typeof obj.memberOverrides === "object" ? obj.memberOverrides : undefined;
+    const memberOverrides: Record<string, "allow" | "confirm" | "deny"> = {};
+    if (overridesRaw) {
+      for (const [k, v] of Object.entries(overridesRaw)) {
+        if (k.trim()) memberOverrides[k.trim()] = sanitizeGuardrailPolicy(v);
+      }
+    }
+    out.push({
+      id: typeof obj.id === "string" && obj.id.trim() ? obj.id.trim() : makeId("perm"),
+      name,
+      ...(typeof obj.description === "string" && obj.description.trim()
+        ? { description: obj.description.trim() }
+        : {}),
+      defaultPolicy: sanitizeGuardrailPolicy(obj.defaultPolicy),
+      ...(Object.keys(memberOverrides).length > 0 ? { memberOverrides } : {}),
+      createdAt: typeof obj.createdAt === "number" && Number.isFinite(obj.createdAt) ? obj.createdAt : now,
+    });
+  }
+  return out;
 }
 
 function isPersonalAssistantBot(snap: AppBootstrapSnapshot, bot: Bot): boolean {
@@ -485,8 +547,43 @@ export function handleEntityMutations(store: ThreePaceStore) {
         if (body.contentPolicy) {
           project.contentPolicy = { ...prevPolicy, ...body.contentPolicy };
         }
+        if ("customPermissions" in body) {
+          project.customPermissions = sanitizeTeamCustomPermissions(body.customPermissions, now);
+        }
         enforceExclusiveBotProjectInvariant(snap);
         return { ok: true, project, cascadedGroupRemovals };
+      });
+    },
+
+    addProjectCustomPermission(
+      projectId: string,
+      body: Partial<TeamCustomPermission>,
+    ) {
+      return store.mutate("project_custom_permission_added", (snap) => {
+        const project = snap.projects.find((p) => p.id === projectId);
+        if (!project) throw makeHttpError(404, `Project not found: ${projectId}`);
+        const name = typeof body.name === "string" ? body.name.trim() : "";
+        if (!name) throw makeHttpError(400, "Custom permission name is required");
+        const now = Date.now();
+        const [permission] = sanitizeTeamCustomPermissions([{ ...body, name, createdAt: now }], now);
+        project.customPermissions = [...(project.customPermissions ?? []), permission!];
+        project.updatedAt = now;
+        return { ok: true, permission: permission!, project };
+      });
+    },
+
+    deleteProjectCustomPermission(projectId: string, permId: string) {
+      return store.mutate("project_custom_permission_deleted", (snap) => {
+        const project = snap.projects.find((p) => p.id === projectId);
+        if (!project) throw makeHttpError(404, `Project not found: ${projectId}`);
+        const prev = project.customPermissions ?? [];
+        const next = prev.filter((p) => p.id !== permId);
+        if (next.length === prev.length) {
+          throw makeHttpError(404, `Custom permission not found: ${permId}`);
+        }
+        project.customPermissions = next;
+        project.updatedAt = Date.now();
+        return { ok: true, deletedId: permId, project };
       });
     },
 
@@ -819,6 +916,9 @@ export function handleEntityMutations(store: ThreePaceStore) {
           defaultResponder,
           recipientRouting,
           workflowMode: body.workflowMode ?? "chat",
+          ...(normalizeWorkflowTopMode(body.workflowTopMode)
+            ? { workflowTopMode: normalizeWorkflowTopMode(body.workflowTopMode) }
+            : {}),
           ...(typeof body.specEnabled === "boolean" ? { specEnabled: body.specEnabled } : {}),
           ...(Array.isArray(body.activeSkillIds)
             ? { activeSkillIds: body.activeSkillIds.map((s) => String(s).trim()).filter(Boolean) }
@@ -884,6 +984,32 @@ export function handleEntityMutations(store: ThreePaceStore) {
         }
         if ("discussionState" in body) {
           group.discussionState = normalizeDiscussionState(body.discussionState);
+          if (!("workflowTopMode" in body)) {
+            if (group.discussionState?.enabled) {
+              group.workflowTopMode = "discuss";
+            } else if (group.workflowTopMode === "discuss") {
+              group.workflowTopMode = "none";
+            }
+          }
+        }
+        if ("workflowTopMode" in body) {
+          const nextTopMode = normalizeWorkflowTopMode(body.workflowTopMode);
+          if (nextTopMode) {
+            group.workflowTopMode = nextTopMode;
+            if (!("discussionState" in body)) {
+              if (nextTopMode === "discuss") {
+                group.discussionState = {
+                  enabled: true,
+                  style: group.discussionState?.style ?? "free",
+                };
+              } else if (group.discussionState?.enabled) {
+                group.discussionState = {
+                  ...group.discussionState,
+                  enabled: false,
+                };
+              }
+            }
+          }
         }
         if ("sharedScreen" in body) {
           group.sharedScreen = sanitizeSharedScreenState(body.sharedScreen, prevSharedScreen, now);
@@ -1177,11 +1303,20 @@ export function handleEntityMutations(store: ThreePaceStore) {
           }
           return { ok: true, bot };
         }
-        const nextPolicy = body.callPolicy ? { ...bot.callPolicy, ...body.callPolicy } : bot.callPolicy;
+        const nextPolicy = body.callPolicy ? { ...bot.callPolicy, ...body.callPolicy } : { ...bot.callPolicy };
+        const rawTopGuardrails = (body as Partial<Bot> & { customGuardrails?: BotGuardrailRule[] }).customGuardrails;
+        if (rawTopGuardrails !== undefined) {
+          nextPolicy.customGuardrails = sanitizeBotGuardrails(rawTopGuardrails);
+        } else if (body.callPolicy && "customGuardrails" in body.callPolicy) {
+          nextPolicy.customGuardrails = sanitizeBotGuardrails(body.callPolicy.customGuardrails);
+        }
         const nextSlashCommands =
           body.slashCommands !== undefined ? sanitizeSlashCommands(body.slashCommands) : bot.slashCommands;
         const nextSkillIds = Array.isArray(body.skillIds) ? [...new Set(body.skillIds)] : bot.skillIds;
-        Object.assign(bot, body, {
+        const { customGuardrails: _topGuardrails, ...cleanBotBody } = body as Partial<Bot> & {
+          customGuardrails?: BotGuardrailRule[];
+        };
+        Object.assign(bot, cleanBotBody, {
           id: bot.id,
           callPolicy: nextPolicy,
           skillIds: nextSkillIds,

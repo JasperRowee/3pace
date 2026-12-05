@@ -17,6 +17,7 @@ import {
   type TaskLineItem,
   type ThinkingModulePreset,
   type WorkflowExecutionMode,
+  type WorkflowTopMode,
   compileSkillForModel,
 } from "@3pace/shared";
 import {
@@ -31,12 +32,14 @@ import {
   clearBotCliSessionsForThread,
   isThreadAiRunActive,
   isWorkflowOrchestratedTurn,
+  resolveEffectiveWorkflowTopMode,
   resolveThreadExecutionWorkspace,
   resolveTurnWorkflowSnapshot,
   startThreadAiRun,
   stopThreadAiRun,
 } from "./ai/runner.ts";
 import type { ThreePaceStore } from "./db.ts";
+import { isProtectedAppBundlePath } from "./fs-ops.ts";
 import {
   checkBotCallPermission,
   checkFileAccess,
@@ -837,6 +840,14 @@ export function recoverInterruptedRunsOnStartup(store: ThreePaceStore): {
 
     for (const tl of snap.taskLines) {
       if (tl.status !== "running") continue;
+      // Loops with persisted state are resumed cleanly by resumeInterruptedLoopsOnStartup()
+      if (
+        tl.liveTaskCard?.loopState &&
+        (tl.liveTaskCard.loopState.status === "running" ||
+          tl.liveTaskCard.loopState.interruptedByRestart === true)
+      ) {
+        continue;
+      }
       const msgs = snap.messagesByThread[tl.threadId] ?? [];
       const trailingEmptyIdx = (() => {
         for (let i = msgs.length - 1; i >= Math.max(0, msgs.length - 4); i -= 1) {
@@ -1121,16 +1132,21 @@ const DISCUSSION_STYLE_GUIDES: Record<DiscussionChannelState["style"], string> =
   interview: "访谈对齐：每次提出 1–3 个决定架构或业务走向的关键问题，协助用户收敛决策。",
 };
 
+const DISCUSS_WRITE_INTENT_RE =
+  /(帮我改|修改代码|改一下代码|改代码|写代码|帮我写|实现这个|实现一下|重构|创建文件|新建文件|删除文件|运行命令|执行命令|执行脚本|部署到|修复\s*bug|改\s*bug|提交\s*pr|提交代码|git\s+(?:commit|push|merge)|edit\s+(?:the\s+)?file|write\s+(?:the\s+)?code|implement\s+|refactor\s+|create\s+(?:a\s+)?file|delete\s+(?:the\s+)?file|run\s+(?:the\s+)?(?:command|tests|script)|deploy\s+to|fix\s+(?:the\s+)?bug)/i;
+
+export function detectWriteIntentInDiscussMode(text: string): boolean {
+  const trimmed = String(text ?? "").trim();
+  if (!trimmed) return false;
+  return DISCUSS_WRITE_INTENT_RE.test(trimmed);
+}
+
 function buildDiscussionDirective(discussion: DiscussionChannelState): string {
-  const styleGuide = DISCUSSION_STYLE_GUIDES[discussion.style] ?? DISCUSSION_STYLE_GUIDES.auto;
-  const effortLine =
-    discussion.thinking && discussion.thinking !== "none"
-      ? `\n思考深度要求：${discussion.thinking}`
-      : "";
+  const styleGuide = DISCUSSION_STYLE_GUIDES[discussion.style] ?? DISCUSSION_STYLE_GUIDES.free;
   return [
     `[Read-Only Discussion Mode · 只读讨论模式 (${discussion.style})]`,
     "【严格只读约束】当前处于只读讨论频道：严禁修改任何代码文件、严禁编辑或写入文档/表格、严禁执行具有写副作用的终端命令或后台写操作。请仅进行只读分析与观点讨论。",
-    `讨论风格：${styleGuide}${effortLine}`,
+    `讨论风格：${styleGuide}`,
   ].join("\n");
 }
 
@@ -2402,6 +2418,7 @@ export function postThreadMessage(
     senderUserId?: string;
     senderName?: string;
     targetBotId?: string;
+    workflowTopMode?: WorkflowTopMode;
     workflowMode?: "chat" | "orchestrated" | WorkflowExecutionMode;
     recipientRouting?: GroupRecipientRouting;
     discussion?: DiscussionChannelState | null;
@@ -2508,7 +2525,23 @@ export function postThreadMessage(
 
     const effectiveDiscussion: DiscussionChannelState | null =
       body.discussion !== undefined ? body.discussion : (group?.discussionState ?? null);
-    const isReadOnlyDiscussion = Boolean(effectiveDiscussion?.enabled);
+    const effectiveRhythmId =
+      body.rhythmId !== undefined ? body.rhythmId : (group?.activeRhythmId ?? null);
+    const activeRhythm = effectiveRhythmId
+      ? (snap.coreWorkflows ?? []).find((r) => r.id === effectiveRhythmId)
+      : undefined;
+
+    const effectiveTopMode: WorkflowTopMode = resolveEffectiveWorkflowTopMode(group, {
+      workflowTopMode: body.workflowTopMode,
+      discussion: body.discussion,
+      workflowMode: body.workflowMode,
+      rhythm: body.rhythmId !== undefined ? (activeRhythm ?? null) : undefined,
+    });
+    const isReadOnlyDiscussion = effectiveTopMode === "discuss";
+    const isWorkflowNone = effectiveTopMode === "none";
+    const suggestedSingleTurnUpgrade: "execute" | undefined =
+      isReadOnlyDiscussion && detectWriteIntentInDiscussMode(body.text) ? "execute" : undefined;
+
     const effectiveLoopEnabled =
       !isReadOnlyDiscussion &&
       Boolean(body.loopEnabled !== undefined ? body.loopEnabled : (group?.loopEnabled ?? thread.loopEnabled));
@@ -2516,12 +2549,6 @@ export function postThreadMessage(
       body.loopMaxRounds !== undefined
         ? body.loopMaxRounds
         : (group?.loopMaxRounds !== undefined ? group.loopMaxRounds : thread.loopMaxRounds);
-
-    const effectiveRhythmId =
-      body.rhythmId !== undefined ? body.rhythmId : (group?.activeRhythmId ?? null);
-    const activeRhythm = effectiveRhythmId
-      ? (snap.coreWorkflows ?? []).find((r) => r.id === effectiveRhythmId)
-      : undefined;
 
     const slashInv = parseSlashCommandInvocation(snap, threadId, body.text);
     const explicitMentionedBot = slashInv?.bot ?? findExplicitMentionedBot(snap, threadId, body.text);
@@ -2813,16 +2840,19 @@ export function postThreadMessage(
 
     // Capture per-turn workflow snapshot at message dispatch time so later room mode switches never corrupt in-flight turns
     const turnWorkflowSnapshot: TurnWorkflowSnapshot = resolveTurnWorkflowSnapshot(snap, threadId, {
+      workflowTopMode: effectiveTopMode,
+      discussion: effectiveDiscussion,
       workflowMode: body.workflowMode,
-      rhythm: activeRhythm,
-      workflow: activeWorkflow,
+      rhythm: isWorkflowNone ? null : activeRhythm,
+      workflow: isWorkflowNone ? undefined : activeWorkflow,
       domain: detectPromptScoreboardDomain(body.text),
     });
 
     const isWorkflowOrchestrated =
-      !isReadOnlyDiscussion && isWorkflowOrchestratedTurn(turnWorkflowSnapshot);
+      !isReadOnlyDiscussion && !isWorkflowNone && isWorkflowOrchestratedTurn(turnWorkflowSnapshot);
     const isDispatchMode =
       !isReadOnlyDiscussion &&
+      !isWorkflowNone &&
       (activeRhythm?.workMode === "dispatch" ||
         activeRhythm?.workMode === "parallel" ||
         activeRhythm?.workMode === "self_claim" ||
@@ -2844,9 +2874,9 @@ export function postThreadMessage(
     );
 
     const promptPrefixes: string[] = [];
-    if (isReadOnlyDiscussion && effectiveDiscussion) {
-      promptPrefixes.push(buildDiscussionDirective(effectiveDiscussion));
-    } else if (activeRhythm) {
+    if (isReadOnlyDiscussion) {
+      promptPrefixes.push(buildDiscussionDirective(effectiveDiscussion ?? { enabled: true, style: "free" }));
+    } else if (!isWorkflowNone && activeRhythm) {
       promptPrefixes.push(buildCoreRhythmDirective(activeRhythm));
       if (isLeadDispatchMode && isGroup && group && group.memberBotIds.length >= 2 && !isNarrowSoloDocEdit) {
         const peerBots = snap.bots.filter(
@@ -2945,6 +2975,7 @@ export function postThreadMessage(
           thread,
           reviewDiff: null,
           ...(createdTaskLine ? { taskLine: createdTaskLine } : {}),
+          ...(suggestedSingleTurnUpgrade ? { suggestedSingleTurnUpgrade } : {}),
         },
         deferredAiList: respondingBots.map((rb, idx) => {
           const skillPrefix = buildInvokedSkillsPromptPrefix(invokedSkills, rb);
@@ -3031,6 +3062,7 @@ export function postThreadMessage(
         thread,
         reviewDiff: null,
         ...(createdTaskLine ? { taskLine: createdTaskLine } : {}),
+        ...(suggestedSingleTurnUpgrade ? { suggestedSingleTurnUpgrade } : {}),
       },
       deferredAiList: [],
     };
@@ -3646,7 +3678,11 @@ export function resolveReviewDiff(store: ThreePaceStore, reviewId: string, actio
           const isInsideProtectedDataDir =
             (canonicalTarget === canonicalDataDir || canonicalTarget.startsWith(canonicalDataDir + path.sep)) &&
             !(canonicalTarget === sandboxRoot || canonicalTarget.startsWith(sandboxRoot + path.sep));
-          if (!isInsideProtectedDataDir && isPathInsideAnyRoot(canonicalTarget, allowedRoots)) {
+          if (
+            !isProtectedAppBundlePath(canonicalTarget) &&
+            !isInsideProtectedDataDir &&
+            isPathInsideAnyRoot(canonicalTarget, allowedRoots)
+          ) {
             if (review.existedBefore === false) {
               try {
                 if (fs.existsSync(canonicalTarget) && fs.statSync(canonicalTarget).isFile()) {

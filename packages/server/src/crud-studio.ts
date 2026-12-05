@@ -6,6 +6,7 @@ import type {
   Bot,
   CoreWorkflowRhythm,
   DocItem,
+  FileAccessGrant,
   McpServerItem,
   Message,
   MiniAppItem,
@@ -121,25 +122,47 @@ function resolveSafeBot(snap: AppBootstrapSnapshot, botId?: string | null): Bot 
   };
 }
 
+function sanitizeFileAccessGrants(raw: unknown): FileAccessGrant[] {
+  if (!Array.isArray(raw)) return [];
+  const out: FileAccessGrant[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const obj = item as Partial<FileAccessGrant>;
+    const targetId = typeof obj.targetId === "string" ? obj.targetId.trim() : "";
+    if (!targetId) continue;
+    const targetKind: FileAccessGrant["targetKind"] = obj.targetKind === "project" ? "project" : "friend";
+    const access: FileAccessGrant["access"] = obj.access === "write" ? "write" : "read";
+    out.push({
+      id: typeof obj.id === "string" && obj.id.trim() ? obj.id.trim() : makeId("grant"),
+      targetKind,
+      targetId,
+      targetName: typeof obj.targetName === "string" && obj.targetName.trim() ? obj.targetName.trim() : targetId,
+      access,
+    });
+  }
+  return out;
+}
+
 export function handleAssetAndStudioMutations(store: ThreePaceStore) {
   return {
-    createDoc(body: Partial<DocItem>) {
+    createDoc(body: Partial<DocItem> & { accessGrants?: FileAccessGrant[] }) {
       return store.mutate("doc_created", (snap) => {
         const now = Date.now();
-        const grants = body.grants ?? [];
+        const rawGrants = body.accessGrants !== undefined ? body.accessGrants : body.grants;
+        const grants = sanitizeFileAccessGrants(rawGrants);
+        const hasAccessGrants = Array.isArray(body.accessGrants) && grants.length > 0;
         const hasWorkspaceGrant = grants.some(
           (g) => g.targetKind === "project" || (g.targetKind as string) === "group",
         );
-        const titleLower = (body.title ?? "").trim().toLowerCase();
-        const isMemoryDoc =
-          titleLower === "memory" ||
-          titleLower === "memory.md" ||
-          titleLower.includes("项目记忆") ||
-          titleLower.includes("project memory") ||
-          titleLower.includes("长期记忆");
-        const hasProjectOrGroup = Boolean(body.projectId || body.groupId);
-        const defaultVisibility =
-          hasWorkspaceGrant || (hasProjectOrGroup && !isMemoryDoc) ? "shared" : "private";
+        // Google Workspace model: default private unless explicitly set to "shared" or accessGrants/workspace grants provided
+        const defaultVisibility: "private" | "shared" =
+          hasAccessGrants || hasWorkspaceGrant ? "shared" : "private";
+        const visibility: "private" | "shared" =
+          body.visibility === "shared"
+            ? "shared"
+            : body.visibility === "private"
+              ? "private"
+              : defaultVisibility;
         const doc: DocItem = {
           id: body.id ?? makeId("doc"),
           title: body.title ?? "未命名文稿",
@@ -154,7 +177,7 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
           ...(body.isRemoteShared !== undefined ? { isRemoteShared: body.isRemoteShared } : {}),
           projectId: body.projectId ?? null,
           groupId: body.groupId ?? null,
-          visibility: body.visibility ?? defaultVisibility,
+          visibility,
           grants,
           content: body.content ?? "",
           sheets: body.sheets ?? (body.kind === "sheet" ? [{ id: makeId("tab"), title: "Sheet1", frozenRows: 1, frozenCols: 0, colWidths: {}, rows: [[{ raw: "A1" }, { raw: "B1" }], [{ raw: "" }, { raw: "" }]] }] : undefined),
@@ -167,6 +190,79 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
         };
         snap.docs.unshift(doc);
         return { ok: true, doc };
+      });
+    },
+
+    shareDoc(
+      docId: string,
+      body: {
+        visibility?: "private" | "shared";
+        accessGrants?: FileAccessGrant[];
+        grants?: FileAccessGrant[];
+      },
+    ) {
+      return store.mutate("doc_shared", (snap) => {
+        const doc = snap.docs.find((d) => d.id === docId);
+        if (!doc) {
+          const err = new Error(`Doc not found: ${docId}`) as Error & { status?: number };
+          err.status = 404;
+          throw err;
+        }
+        const incomingGrants = body.accessGrants !== undefined ? body.accessGrants : body.grants;
+        if (incomingGrants !== undefined) {
+          doc.grants = sanitizeFileAccessGrants(incomingGrants);
+        }
+        if (body.visibility === "private" || body.visibility === "shared") {
+          doc.visibility = body.visibility;
+        } else if (incomingGrants !== undefined) {
+          doc.visibility = doc.grants.length > 0 ? "shared" : "private";
+        }
+        doc.updatedAt = Date.now();
+        return { ok: true, doc: structuredClone(doc) };
+      });
+    },
+
+    appendDocSection(
+      docId: string,
+      body: { heading: string; content: string; dedupeKey?: string },
+    ) {
+      const rawHeading = String(body.heading ?? "").trim();
+      const rawContent = String(body.content ?? "").trim();
+      const dedupeKey = typeof body.dedupeKey === "string" ? body.dedupeKey.trim() : "";
+      if (!rawHeading && !rawContent) {
+        const err = new Error("heading or content is required") as Error & { status?: number };
+        err.status = 400;
+        throw err;
+      }
+
+      return store.mutate("doc_appended", (snap) => {
+        const doc = snap.docs.find((d) => d.id === docId);
+        if (!doc) {
+          const err = new Error(`Doc not found: ${docId}`) as Error & { status?: number };
+          err.status = 404;
+          throw err;
+        }
+        const existing = doc.content ?? "";
+        const dedupeMarker = dedupeKey ? `<!-- 3pace-dedupe:${dedupeKey} -->` : "";
+        if (dedupeMarker && existing.includes(dedupeMarker)) {
+          return { ok: true, doc: structuredClone(doc), appended: false, deduplicated: true };
+        }
+
+        const headingLine = rawHeading
+          ? /^#{1,6}\s/.test(rawHeading)
+            ? rawHeading
+            : `## ${rawHeading}`
+          : "";
+        const sectionParts = [dedupeMarker, headingLine, rawContent].filter(Boolean);
+        const sectionBlock = sectionParts.join("\n\n");
+
+        if (!dedupeMarker && sectionBlock && existing.includes(sectionBlock)) {
+          return { ok: true, doc: structuredClone(doc), appended: false, deduplicated: true };
+        }
+
+        doc.content = existing.trim() ? `${existing.trimEnd()}\n\n${sectionBlock}` : sectionBlock;
+        doc.updatedAt = Date.now();
+        return { ok: true, doc: structuredClone(doc), appended: true, deduplicated: false };
       });
     },
 
@@ -350,6 +446,15 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
     createMiniApp(body: Partial<MiniAppItem>) {
       const sec = loadUserSettings(store).security;
       return store.mutate("mini_app_created", (snap) => {
+        const accessGrants = sanitizeFileAccessGrants(body.accessGrants);
+        const visibility: "private" | "shared" =
+          body.visibility === "shared"
+            ? "shared"
+            : body.visibility === "private"
+              ? "private"
+              : accessGrants.length > 0
+                ? "shared"
+                : "private";
         const app: MiniAppItem = {
           id: body.id ?? makeId("app"),
           name: body.name ?? "新小程序",
@@ -360,6 +465,8 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
           readDefaultAllow: body.readDefaultAllow ?? sec.readDefaultAllow,
           writeRequiresConfirmCard: body.writeRequiresConfirmCard ?? sec.writeConfirmCard,
           sessionSignedIn: body.sessionSignedIn ?? true,
+          visibility,
+          accessGrants,
           updatedAt: Date.now(),
         };
         snap.miniApps.push(app);

@@ -125,7 +125,9 @@ export type AiEngineId =
   | "muse"
   | "step"
   | "hunyuan"
-  | "doubao";
+  | "doubao"
+  | "ollama"
+  | "local_openai";
 
 export type ModelPlatformId =
   | "chatgpt"
@@ -254,6 +256,24 @@ export interface AboutMeMemoryItem {
   enabled: boolean;
 }
 
+export interface BotGuardrailRule {
+  id: string;
+  name: string;
+  description?: string;
+  policy: "allow" | "confirm" | "deny";
+}
+
+export interface TeamCustomPermission {
+  id: string;
+  name: string;
+  description?: string;
+  /** Default policy for team members ("confirm" recommended for sensitive actions like 资金交易) */
+  defaultPolicy: "allow" | "confirm" | "deny";
+  /** Optional per-member overrides (friendId/userId -> policy) */
+  memberOverrides?: Record<string, "allow" | "confirm" | "deny">;
+  createdAt: number;
+}
+
 /** Permission 1: What callers are allowed/forbidden to do with MY Bot on MY Mac */
 export interface BotCallPolicy {
   /** Friend IDs or Project IDs allowed to invoke this bot ("*" = anyone in a group I pulled this bot into) */
@@ -267,6 +287,8 @@ export interface BotCallPolicy {
   allowOsControl?: boolean;
   /** Default false: shields owner's DM/private-file memory when bot speaks in multi-person groups */
   exposeOwnerPrivateMemoryInGroups: boolean;
+  /** User-defined custom guardrail rules (manual add + allow/confirm/deny) */
+  customGuardrails?: BotGuardrailRule[];
 }
 
 export interface BotSlashCommand {
@@ -493,6 +515,32 @@ export interface LoopLedgerEntry {
   finishedAt?: number | null;
 }
 
+export type WorkflowTopMode = "none" | "discuss" | "execute";
+
+export interface InterviewQuestion {
+  id: string;
+  prompt: string;
+  options: string[];
+  multiSelect?: boolean;
+  recommended?: string;
+  answer?: string | string[] | null;
+  customText?: string;
+}
+
+export interface InterviewSession {
+  id: string;
+  threadId: string;
+  botId: string;
+  topic: string;
+  status: "active" | "completed" | "cancelled";
+  pageSize: number;
+  questions: InterviewQuestion[];
+  answeredIds: string[];
+  summaryMarkdown?: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface LoopRunState {
   id: string;
   threadId: string;
@@ -504,6 +552,14 @@ export interface LoopRunState {
   ledger: LoopLedgerEntry[];
   waitingReason?: string | null;
   cardMessageId?: string | null;
+  /** Persisted goal prompt for crash/restart auto-resume */
+  goalPrompt?: string;
+  /** Optional deterministic shell command run after each round to score pass/fail objectively */
+  verifyCommand?: string | null;
+  /** Optional delay between rounds in ms (e.g. 3600_000 for hourly research loops) */
+  intervalMs?: number | null;
+  nextRunAt?: number | null;
+  interruptedByRestart?: boolean;
   updatedAt: number;
 }
 
@@ -808,8 +864,64 @@ export interface BackgroundProcessItem {
   startedAt: number;
 }
 
-/** 4. Unified Docs + Sheet + Board + Slide + Mounted Local Code IDE */
-export type DocKind = "doc" | "sheet" | "board" | "slide" | "design" | "code";
+/** 4. Unified Docs + Sheet + PDF Template + Board + Slide + UI Design + Code + Media Director */
+export type DocKind = "doc" | "sheet" | "pdf_template" | "board" | "slide" | "design" | "code" | "media";
+
+export interface EventTriggerRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  source: "email" | "webhook" | "cron";
+  /** Filter pattern (e.g. sender/subject regex for email, path token for webhook, cron expr for cron) */
+  matchFilter: string;
+  targetThreadId: string;
+  targetBotId?: string | null;
+  skillSlug?: string | null;
+  /** When true, Bot creates external draft (e.g. Gmail Draft) + posts ActionCard in group for 1-click send */
+  draftWithApproval?: boolean;
+  lastTriggeredAt?: number | null;
+  createdAt: number;
+}
+
+export interface ScriptRoutineConfig {
+  id: string;
+  name: string;
+  enabled: boolean;
+  /** Standard 5-field cron or interval minutes */
+  schedule: string;
+  command: string;
+  cwd?: string | null;
+  /** Zero-AI by default: only wake this Bot if script exits non-zero */
+  onFailureWakeBotId?: string | null;
+  onFailureThreadId?: string | null;
+  lastRunAt?: number | null;
+  lastExitCode?: number | null;
+  lastOutputSnippet?: string | null;
+  createdAt: number;
+}
+
+export interface CloudSyncShareGrant {
+  id: string;
+  targetKind: "friend" | "group" | "project";
+  targetId: string;
+  targetName: string;
+  issuedToken: string;
+  revoked?: boolean;
+  createdAt: number;
+}
+
+export interface CloudSyncConfig {
+  enabled: boolean;
+  cloudUrl: string;
+  adminSecret?: string;
+  syncMyAll: boolean;
+  syncAttachments: boolean;
+  maxAttachmentMb: number;
+  e2eeEnabled: boolean;
+  shares: CloudSyncShareGrant[];
+  lastSyncedAt?: number | null;
+  lastError?: string | null;
+}
 
 export interface FileAccessGrant {
   id: string;

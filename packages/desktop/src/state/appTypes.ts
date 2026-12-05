@@ -14,6 +14,7 @@ import type {
   RoutineItem,
   SkillItem,
   WorkflowExecutionMode,
+  WorkflowTopMode,
 } from "@3pace/shared";
 
 export type NavSection = "messages" | "inbox" | "contacts" | "docs" | "apps" | "routines" | "modellab" | "studio";
@@ -71,6 +72,7 @@ export interface AppStateValue {
       contextCapsule?: FileContextCapsule | null;
       skillShare?: SkillItem | null;
       workflowMode?: "chat" | "orchestrated" | WorkflowExecutionMode;
+      workflowTopMode?: WorkflowTopMode;
       targetBotId?: string;
       recipientRouting?: GroupRecipientRouting;
       discussion?: DiscussionChannelState | null;

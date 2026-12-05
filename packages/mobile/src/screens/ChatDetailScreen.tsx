@@ -19,6 +19,7 @@ import {
   type SkillSharePayload,
   type ThreadSummary,
   type WorkflowExecutionMode,
+  type WorkflowTopMode,
 } from "@3pace/shared";
 import { BotAvatar, GroupAvatar, PersonAvatar } from "@3pace/ui";
 import {
@@ -100,18 +101,6 @@ const DISCUSSION_STYLES: ReadonlyArray<{
     shortLabel: "采访追问",
     subtitle: "逐条向你提问澄清边界与决策点",
   },
-];
-
-type DiscussionThinkingValue = NonNullable<DiscussionChannelState["thinking"]>;
-
-const DISCUSSION_THINKING_OPTIONS: ReadonlyArray<{
-  value: DiscussionThinkingValue;
-  label: string;
-}> = [
-  { value: "none", label: "自动" },
-  { value: "low", label: "低" },
-  { value: "medium", label: "中" },
-  { value: "high", label: "高" },
 ];
 
 type AbstractExecutionEffort = "auto" | "low" | "medium" | "high" | "max";
@@ -228,7 +217,7 @@ export function ChatDetailScreen({
   const [switchingModel, setSwitchingModel] = useState(false);
   const [botEffortOverrides, setBotEffortOverrides] = useState<Record<string, Bot["effortLevel"]>>({});
   const [localGroupRouting, setLocalGroupRouting] = useState<GroupRecipientRouting | null>(null);
-  const [workflowTab, setWorkflowTab] = useState<"discuss" | "execute">("discuss");
+  const [workflowTab, setWorkflowTab] = useState<WorkflowTopMode>("none");
   const [localDiscussionOverride, setLocalDiscussionOverride] = useState<DiscussionChannelState | null>(null);
   const [executionEffort, setExecutionEffort] = useState<AbstractExecutionEffort>("auto");
   const lastSentGuardRef = useRef<{ sig: string; at: number } | null>(null);
@@ -351,14 +340,20 @@ export function ChatDetailScreen({
     if (!targetGroup) {
       setLocalGroupRouting(null);
       setLocalDiscussionOverride(null);
+      setWorkflowTab("none");
       return;
     }
     setLocalGroupRouting(readSavedGroupRouting(targetGroup.id));
     setLocalDiscussionOverride(null);
-    const hasActiveRhythm = Boolean(targetGroup.activeRhythmId);
-    const discussionEnabled = targetGroup.discussionState?.enabled !== false;
-    setWorkflowTab(hasActiveRhythm && !discussionEnabled ? "execute" : "discuss");
-  }, [targetGroup?.id]);
+    const explicitTopMode = targetGroup.workflowTopMode;
+    if (explicitTopMode === "none" || explicitTopMode === "discuss" || explicitTopMode === "execute") {
+      setWorkflowTab(explicitTopMode);
+    } else {
+      const hasActiveRhythm = Boolean(targetGroup.activeRhythmId);
+      const discussionEnabled = targetGroup.discussionState?.enabled === true;
+      setWorkflowTab(hasActiveRhythm ? "execute" : discussionEnabled ? "discuss" : "none");
+    }
+  }, [targetGroup?.id, targetGroup?.workflowTopMode]);
 
   const effectiveGroupRouting = useMemo<GroupRecipientRouting>(() => {
     if (!targetGroup) return "by_member";
@@ -371,16 +366,9 @@ export function ChatDetailScreen({
     const raw = localDiscussionOverride ?? targetGroup?.discussionState;
     const style: DiscussionStyleId =
       raw?.style && DISCUSSION_STYLES.some((s) => s.id === raw.style) ? raw.style : "free";
-    const thinking: DiscussionThinkingValue =
-      raw?.thinking === "none" || raw?.thinking === "low" || raw?.thinking === "medium" || raw?.thinking === "high"
-        ? raw.thinking
-        : "none";
-    const enabled =
-      typeof raw?.enabled === "boolean"
-        ? raw.enabled
-        : !targetGroup?.activeRhythmId;
-    return { enabled, style, thinking };
-  }, [localDiscussionOverride, targetGroup?.discussionState, targetGroup?.activeRhythmId]);
+    const enabled = workflowTab === "discuss";
+    return { enabled, style };
+  }, [localDiscussionOverride, targetGroup?.discussionState, workflowTab]);
   const groupBots = useMemo(
     () => (targetGroup ? targetGroup.memberBotIds.map((id) => botMap.get(id)).filter((b): b is Bot => Boolean(b)) : []),
     [targetGroup, botMap],
@@ -1056,8 +1044,10 @@ export function ChatDetailScreen({
       clientMsgId,
       ...(replyToId ? { replyToId } : {}),
       workMode: effectiveMode,
-      ...(targetGroup ? { recipientRouting: effectiveGroupRouting } : {}),
-      ...(targetGroup && workflowTab === "discuss" ? { discussion: effectiveDiscussionState } : {}),
+      ...(targetGroup ? { recipientRouting: effectiveGroupRouting, workflowTopMode: workflowTab } : {}),
+      ...(targetGroup && workflowTab === "discuss"
+        ? { discussion: { ...effectiveDiscussionState, enabled: true } }
+        : {}),
       ...(workflowTab === "execute" && executionEffort !== "auto" ? { dispatchEffort: executionEffort } : {}),
       ...(effectiveLoopEnabled
         ? { loopEnabled: true, loopMaxRounds: effectiveLoopMaxRounds }
@@ -1204,6 +1194,24 @@ export function ChatDetailScreen({
 
   const handleStopTaskCard = async (taskLineId: string) => {
     return api.stopTaskCard(taskLineId);
+  };
+
+  const handleAddTaskCard = async (
+    taskLineId: string,
+    payload: { title: string; assigneeBotId?: string; description?: string },
+  ) => {
+    return api.addTaskToCard(taskLineId, payload);
+  };
+
+  const handleAnswerInterview = async (
+    interviewId: string,
+    answers: Array<{ questionId: string; answer: string | string[]; customText?: string }>,
+  ) => {
+    return api.answerInterview(interviewId, answers);
+  };
+
+  const handleCancelInterview = async (interviewId: string) => {
+    return api.cancelInterview(interviewId);
   };
 
   const handleAdoptBlind = async (taskLineId: string, workerId: string) => {
@@ -2130,6 +2138,9 @@ export function ChatDetailScreen({
                 onApproveTaskCard={handleApproveTaskCard}
                 onCancelTaskCard={handleCancelTaskCard}
                 onStopTaskCard={handleStopTaskCard}
+                onAddTaskCard={isRemovedByPeer ? undefined : handleAddTaskCard}
+                onAnswerInterview={isRemovedByPeer ? undefined : handleAnswerInterview}
+                onCancelInterview={isRemovedByPeer ? undefined : handleCancelInterview}
                 onControlThreadLoop={(action) => api.controlThreadLoop(thread.id, action)}
                 onAdoptBlind={handleAdoptBlind}
                 onSaveBlindReference={handleSaveBlindReference}
@@ -2402,19 +2413,16 @@ export function ChatDetailScreen({
                   };
                 };
 
-                const selectDiscussion = (
-                  nextStyle: DiscussionStyleId,
-                  nextThinking: DiscussionThinkingValue,
-                  closeAfter: boolean,
-                ) => {
+                const selectDiscussion = (nextStyle: DiscussionStyleId, closeAfter: boolean) => {
                   const nextState: DiscussionChannelState = {
                     enabled: true,
                     style: nextStyle,
-                    thinking: nextThinking,
                   };
+                  setWorkflowTab("discuss");
                   setLocalDiscussionOverride(nextState);
                   if (targetGroup) {
                     void api.updateGroupMembers(targetGroup.id, {
+                      workflowTopMode: "discuss",
                       discussionState: nextState,
                       activeRhythmId: null,
                       workflowMode: "chat",
@@ -2423,14 +2431,54 @@ export function ChatDetailScreen({
                   if (closeAfter) setModeSheet(null);
                 };
 
+                const selectTopMode = (nextMode: WorkflowTopMode) => {
+                  setWorkflowTab(nextMode);
+                  if (!targetGroup) return;
+                  if (nextMode === "none") {
+                    const nextDisc: DiscussionChannelState = {
+                      ...effectiveDiscussionState,
+                      enabled: false,
+                    };
+                    setLocalDiscussionOverride(nextDisc);
+                    void api.updateGroupMembers(targetGroup.id, {
+                      workflowTopMode: "none",
+                      activeRhythmId: null,
+                      workflowMode: "chat",
+                      discussionState: nextDisc,
+                    });
+                  } else if (nextMode === "discuss") {
+                    const nextDisc: DiscussionChannelState = {
+                      enabled: true,
+                      style: effectiveDiscussionState.style,
+                    };
+                    setLocalDiscussionOverride(nextDisc);
+                    void api.updateGroupMembers(targetGroup.id, {
+                      workflowTopMode: "discuss",
+                      activeRhythmId: null,
+                      workflowMode: "chat",
+                      discussionState: nextDisc,
+                    });
+                  } else {
+                    const nextDisc: DiscussionChannelState = {
+                      ...effectiveDiscussionState,
+                      enabled: false,
+                    };
+                    setLocalDiscussionOverride(nextDisc);
+                    void api.updateGroupMembers(targetGroup.id, {
+                      workflowTopMode: "execute",
+                      discussionState: nextDisc,
+                    });
+                  }
+                };
+
                 return (
                   <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                    {/* 2-Tab Segmented Switcher: 讨论 / 执行 */}
+                    {/* 3-State Segmented Switcher: 无 / 讨论 / 执行 */}
                     {targetGroup && (
                       <div
                         style={{
                           display: "grid",
-                          gridTemplateColumns: "1fr 1fr",
+                          gridTemplateColumns: "1fr 1fr 1fr",
                           gap: 4,
                           padding: 3,
                           borderRadius: 11,
@@ -2440,6 +2488,7 @@ export function ChatDetailScreen({
                       >
                         {(
                           [
+                            { id: "none" as const, label: "无" },
                             { id: "discuss" as const, label: "讨论" },
                             { id: "execute" as const, label: "执行" },
                           ] as const
@@ -2449,7 +2498,7 @@ export function ChatDetailScreen({
                             <button
                               key={tab.id}
                               type="button"
-                              onClick={() => setWorkflowTab(tab.id)}
+                              onClick={() => selectTopMode(tab.id)}
                               className="tp-tap"
                               style={{
                                 height: 30,
@@ -2470,54 +2519,24 @@ export function ChatDetailScreen({
                       </div>
                     )}
 
-                    {/* Tab 1: 讨论 (Default: 自由讨论, NO「无」option) */}
-                    {targetGroup && workflowTab === "discuss" ? (
+                    {/* State 0: 无 (Plain Chat, no discussion or execution workflow) */}
+                    {targetGroup && workflowTab === "none" ? (
+                      <div
+                        style={{
+                          padding: "10px 11px",
+                          borderRadius: 12,
+                          background: "var(--m-card-soft)",
+                          border: "0.5px solid var(--m-border)",
+                          fontSize: 12,
+                          lineHeight: 1.5,
+                          color: "var(--m-ink-2)",
+                        }}
+                      >
+                        常规自然对话模式，不套用讨论引导或执行工作流框架。需要时可随时切至「讨论」或「执行」。
+                      </div>
+                    ) : targetGroup && workflowTab === "discuss" ? (
                       <>
-                        {/* Discussion Thinking Effort */}
-                        <div
-                          style={{
-                            padding: "8px 9px",
-                            borderRadius: 12,
-                            background: "var(--m-card-soft)",
-                            border: "0.5px solid var(--m-border)",
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                            gap: 8,
-                          }}
-                        >
-                          <span style={{ fontSize: 12, fontWeight: 550, color: "var(--m-ink-2)", flexShrink: 0 }}>
-                            讨论思考深度
-                          </span>
-                          <div style={{ display: "inline-flex", alignItems: "center", gap: 5, flexWrap: "wrap", justifyContent: "flex-end" }}>
-                            {DISCUSSION_THINKING_OPTIONS.map((opt) => {
-                              const active = (effectiveDiscussionState.thinking ?? "none") === opt.value;
-                              return (
-                                <button
-                                  key={opt.value}
-                                  type="button"
-                                  onClick={() => selectDiscussion(effectiveDiscussionState.style, opt.value, false)}
-                                  className="tp-tap"
-                                  style={{
-                                    height: 25,
-                                    minHeight: 25,
-                                    padding: "0 9px",
-                                    borderRadius: 999,
-                                    border: active ? "1px solid var(--m-ink)" : "1px solid var(--m-border)",
-                                    background: active ? "var(--m-capsule-bg)" : "var(--m-surface)",
-                                    color: active ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
-                                    fontSize: 11.5,
-                                    fontWeight: active ? 600 : 450,
-                                  }}
-                                >
-                                  {opt.label}
-                                </button>
-                              );
-                            })}
-                          </div>
-                        </div>
-
-                        {/* Discussion Styles */}
+                        {/* State 1: 讨论 — Only the 4 clean discussion styles */}
                         {DISCUSSION_STYLES.map((styleOpt, idx) => {
                           const active =
                             effectiveDiscussionState.enabled && effectiveDiscussionState.style === styleOpt.id;
@@ -2525,13 +2544,11 @@ export function ChatDetailScreen({
                             <button
                               key={styleOpt.id}
                               type="button"
-                              onClick={() =>
-                                selectDiscussion(styleOpt.id, effectiveDiscussionState.thinking ?? "none", true)
-                              }
+                              onClick={() => selectDiscussion(styleOpt.id, true)}
                               className={idx > 0 ? "tp-hairline-t tp-tap" : "tp-tap"}
                               style={{
                                 width: "100%",
-                                padding: "7px 8px",
+                                padding: "8px 8px",
                                 border: "none",
                                 background: "transparent",
                                 color: "var(--m-ink)",
@@ -2689,9 +2706,11 @@ export function ChatDetailScreen({
                                     ...effectiveDiscussionState,
                                     enabled: false,
                                   };
+                                  setWorkflowTab("execute");
                                   setLocalDiscussionOverride(nextDisc);
                                   void api.updateGroupMembers(targetGroup.id, {
                                     ...buildGroupPatchForRhythm(r),
+                                    workflowTopMode: "execute",
                                     discussionState: nextDisc,
                                   });
                                   setModeSheet(null);
@@ -3206,15 +3225,22 @@ export function ChatDetailScreen({
                   const activeDiscussionStyle = DISCUSSION_STYLES.find(
                     (s) => s.id === effectiveDiscussionState.style,
                   );
-                  const isExecuteActive = !effectiveDiscussionState.enabled && Boolean(activeRhythm);
-                  const isOn = isExecuteActive || loopEnabled || modeSheet === "workflow";
-                  const label = isExecuteActive && activeRhythm
-                    ? loopEnabled
-                      ? `${activeRhythm.name} · 循环`
-                      : activeRhythm.name
-                    : loopEnabled
-                      ? `持续循环${loopMaxRounds ? ` · ${loopMaxRounds}轮` : ""}`
-                      : activeDiscussionStyle?.shortLabel ?? "自由讨论";
+                  const isExecuteActive = workflowTab === "execute";
+                  const isDiscussActive = workflowTab === "discuss";
+                  const isOn = isExecuteActive || isDiscussActive || loopEnabled || modeSheet === "workflow";
+                  const label = isExecuteActive
+                    ? activeRhythm
+                      ? loopEnabled
+                        ? `${activeRhythm.name} · 循环`
+                        : activeRhythm.name
+                      : loopEnabled
+                        ? `执行 · ${loopMaxRounds ? `${loopMaxRounds}轮` : "循环"}`
+                        : "执行"
+                    : isDiscussActive
+                      ? `讨论 · ${activeDiscussionStyle?.shortLabel ?? "自由讨论"}`
+                      : loopEnabled
+                        ? `持续循环${loopMaxRounds ? ` · ${loopMaxRounds}轮` : ""}`
+                        : "无";
                   return (
                     <button
                       type="button"

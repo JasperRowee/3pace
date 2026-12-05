@@ -1,5 +1,6 @@
 import type {
   Bot,
+  BotGuardrailRule,
   BotSlashCommand,
   EngineAccountStatus,
 } from "@3pace/shared";
@@ -40,6 +41,10 @@ export function BotInspector({ bot, onDeleted }: { bot: Bot; onDeleted?: () => v
   const [deleting, setDeleting] = useState(false);
   const [engines, setEngines] = useState<EngineAccountStatus[]>([]);
   const [appearanceModalOpen, setAppearanceModalOpen] = useState(false);
+  const [addingGuardrail, setAddingGuardrail] = useState(false);
+  const [newGuardrailName, setNewGuardrailName] = useState("");
+  const [newGuardrailDesc, setNewGuardrailDesc] = useState("");
+  const [newGuardrailPolicy, setNewGuardrailPolicy] = useState<BotGuardrailRule["policy"]>("confirm");
 
   const slashCommands = bot.slashCommands ?? [];
 
@@ -158,6 +163,41 @@ export function BotInspector({ bot, onDeleted }: { bot: Bot; onDeleted?: () => v
   const patchPolicy = (partial: Partial<Bot["callPolicy"]>) => {
     if (isRemote) return;
     void updateBot(bot.id, { callPolicy: { ...policy, ...partial } });
+  };
+
+  const customGuardrails: BotGuardrailRule[] = policy.customGuardrails ?? [];
+
+  const handleAddGuardrail = (presetName?: string) => {
+    const cleanName = (presetName ?? newGuardrailName).trim();
+    if (!cleanName || isRemote) return;
+    if (customGuardrails.some((g) => g.name.trim() === cleanName)) return;
+    const rule: BotGuardrailRule = {
+      id: `gr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      name: cleanName,
+      description: presetName ? undefined : newGuardrailDesc.trim() || undefined,
+      policy: presetName ? "confirm" : newGuardrailPolicy,
+    };
+    patchPolicy({ customGuardrails: [...customGuardrails, rule] });
+    if (!presetName) {
+      setNewGuardrailName("");
+      setNewGuardrailDesc("");
+      setNewGuardrailPolicy("confirm");
+      setAddingGuardrail(false);
+    }
+  };
+
+  const handleUpdateGuardrailPolicy = (id: string, nextPolicy: BotGuardrailRule["policy"]) => {
+    if (isRemote) return;
+    patchPolicy({
+      customGuardrails: customGuardrails.map((g) => (g.id === id ? { ...g, policy: nextPolicy } : g)),
+    });
+  };
+
+  const handleDeleteGuardrail = (id: string) => {
+    if (isRemote) return;
+    patchPolicy({
+      customGuardrails: customGuardrails.filter((g) => g.id !== id),
+    });
   };
 
   return (
@@ -567,6 +607,172 @@ export function BotInspector({ bot, onDeleted }: { bot: Bot; onDeleted?: () => v
                 onChange={(v) => patchPolicy({ exposeOwnerPrivateMemoryInGroups: v })}
               />
             </div>
+          </div>
+
+          {/* Custom Guardrail Rules (+ 添加自定义护栏) */}
+          <div
+            className="flex flex-col gap-2.5 rounded-[12px] p-3.5"
+            style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}>
+                  自定义护栏规则 ({customGuardrails.length})
+                </div>
+                <div style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
+                  按需追加任意敏感动作规则，支持独立设为「允许 / 需确认 / 禁止」
+                </div>
+              </div>
+              <Button size="xs" variant="secondary" onClick={() => setAddingGuardrail((v) => !v)}>
+                <Plus size={12} /> 添加自定义护栏
+              </Button>
+            </div>
+
+            {addingGuardrail ? (
+              <div
+                className="flex flex-col gap-2 rounded-[10px] p-2.5"
+                style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
+              >
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>快速预设：</span>
+                  {["删除文件", "资金与支付", "对外发消息", "生产环境变更"].map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => handleAddGuardrail(preset)}
+                      className="tp-press rounded-full px-2 py-0.5 text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                      style={{
+                        background: "var(--bg-elevated)",
+                        border: "0.5px solid var(--edge-hairline)",
+                      }}
+                    >
+                      + {preset}
+                    </button>
+                  ))}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    autoFocus
+                    type="text"
+                    value={newGuardrailName}
+                    onChange={(e) => setNewGuardrailName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        handleAddGuardrail();
+                      } else if (e.key === "Escape") {
+                        setAddingGuardrail(false);
+                      }
+                    }}
+                    placeholder="输入护栏名称，如：访问生产数据库"
+                    className="tp-input h-8 min-w-[180px] flex-1 px-2.5 text-[12px]"
+                  />
+                  <select
+                    value={newGuardrailPolicy}
+                    onChange={(e) => setNewGuardrailPolicy(e.target.value as BotGuardrailRule["policy"])}
+                    className="tp-input h-8 px-2 text-[12px]"
+                  >
+                    <option value="allow">允许</option>
+                    <option value="confirm">需确认</option>
+                    <option value="deny">禁止</option>
+                  </select>
+                  <Button size="xs" variant="ghost" onClick={() => setAddingGuardrail(false)}>
+                    取消
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant="primary"
+                    disabled={!newGuardrailName.trim()}
+                    onClick={() => handleAddGuardrail()}
+                  >
+                    添加
+                  </Button>
+                </div>
+                <input
+                  type="text"
+                  value={newGuardrailDesc}
+                  onChange={(e) => setNewGuardrailDesc(e.target.value)}
+                  placeholder="补充说明（可选）"
+                  className="tp-input h-7.5 w-full px-2.5 text-[11.5px]"
+                />
+              </div>
+            ) : null}
+
+            {customGuardrails.length > 0 ? (
+              <div className="flex flex-col gap-1.5">
+                {customGuardrails.map((rule) => (
+                  <div
+                    key={rule.id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] px-3 py-2"
+                    style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
+                        {rule.name}
+                      </div>
+                      {rule.description ? (
+                        <div className="truncate text-[11px] text-[var(--ink-tertiary)]">
+                          {rule.description}
+                        </div>
+                      ) : null}
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <div
+                        className="inline-flex items-center rounded-full p-0.5"
+                        style={{
+                          background: "var(--bg-elevated)",
+                          border: "0.5px solid var(--edge-hairline)",
+                        }}
+                      >
+                        {(
+                          [
+                            { val: "allow", label: "允许" },
+                            { val: "confirm", label: "需确认" },
+                            { val: "deny", label: "禁止" },
+                          ] as const
+                        ).map((opt) => {
+                          const active = rule.policy === opt.val;
+                          return (
+                            <button
+                              key={opt.val}
+                              type="button"
+                              onClick={() => handleUpdateGuardrailPolicy(rule.id, opt.val)}
+                              className="rounded-full border-0 px-2 py-0.5 text-[11px] cursor-pointer transition-colors"
+                              style={{
+                                fontWeight: active ? 500 : 400,
+                                background: active
+                                  ? opt.val === "deny"
+                                    ? "var(--status-danger)"
+                                    : opt.val === "confirm"
+                                      ? "#d97706"
+                                      : "var(--ink-primary)"
+                                  : "transparent",
+                                color: active ? "#ffffff" : "var(--ink-secondary)",
+                              }}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <button
+                        type="button"
+                        title="删除护栏"
+                        onClick={() => handleDeleteGuardrail(rule.id)}
+                        className="tp-icon-btn hover:text-red-500"
+                        style={{ width: 24, height: 24 }}
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>
+                尚未添加自定义护栏；默认已启用上方基础安全开关。
+              </div>
+            )}
           </div>
         </div>
       ) : null}

@@ -482,6 +482,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       kind: optimistic.kind === "skill_share" ? "skill_share" : "text",
       skillShare: skillPayload,
       workflowMode: opts?.workflowMode,
+      workflowTopMode: opts?.workflowTopMode,
       targetBotId: opts?.targetBotId,
       recipientRouting: opts?.recipientRouting,
       discussion: opts?.discussion,

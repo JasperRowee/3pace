@@ -1554,6 +1554,26 @@ export function registerP2pAndMiniAppRoutes(
           resolvedProjectId = linkedGroup.projectId;
         }
       }
+      const rawAccessGrants = Array.isArray(body.accessGrants)
+        ? body.accessGrants
+            .filter((g): g is Record<string, unknown> => Boolean(g && typeof g === "object"))
+            .map((g) => ({
+              id: typeof g.id === "string" && g.id.trim() ? g.id.trim() : makeShortId("grant"),
+              targetKind: (g.targetKind === "project" ? "project" : "friend") as "friend" | "project",
+              targetId: String(g.targetId ?? "").trim(),
+              targetName: String(g.targetName ?? g.targetId ?? "").trim(),
+              access: (g.access === "write" ? "write" : "read") as "read" | "write",
+            }))
+            .filter((g) => g.targetId.length > 0)
+        : [];
+      const resolvedVisibility: "private" | "shared" =
+        body.visibility === "shared"
+          ? "shared"
+          : body.visibility === "private"
+            ? "private"
+            : rawAccessGrants.length > 0
+              ? "shared"
+              : "private";
       const appItem: MiniAppItem = {
         id: typeof body.id === "string" && body.id.trim() ? body.id.trim() : makeShortId("app"),
         name: typeof body.name === "string" && body.name.trim() ? body.name.trim() : "新小程序",
@@ -1575,6 +1595,8 @@ export function registerP2pAndMiniAppRoutes(
         readDefaultAllow: permissions.readDefaultAllow,
         writeRequiresConfirmCard: permissions.writeRequiresConfirm,
         sessionSignedIn: typeof body.sessionSignedIn === "boolean" ? body.sessionSignedIn : true,
+        visibility: resolvedVisibility,
+        accessGrants: rawAccessGrants,
         updatedAt: Date.now(),
       };
       snap.miniApps.push(appItem);
@@ -1636,6 +1658,21 @@ export function registerP2pAndMiniAppRoutes(
       if (typeof body.sessionSignedIn === "boolean") {
         target.sessionSignedIn = body.sessionSignedIn;
       }
+      if (body.visibility === "private" || body.visibility === "shared") {
+        target.visibility = body.visibility;
+      }
+      if (Array.isArray(body.accessGrants)) {
+        target.accessGrants = body.accessGrants
+          .filter((g): g is Record<string, unknown> => Boolean(g && typeof g === "object"))
+          .map((g) => ({
+            id: typeof g.id === "string" && g.id.trim() ? g.id.trim() : makeShortId("grant"),
+            targetKind: (g.targetKind === "project" ? "project" : "friend") as "friend" | "project",
+            targetId: String(g.targetId ?? "").trim(),
+            targetName: String(g.targetName ?? g.targetId ?? "").trim(),
+            access: (g.access === "write" ? "write" : "read") as "read" | "write",
+          }))
+          .filter((g) => g.targetId.length > 0);
+      }
 
       // Keep nested permissions and top-level legacy booleans in sync
       const incomingPerms =
@@ -1666,6 +1703,41 @@ export function registerP2pAndMiniAppRoutes(
       void sync.pushMiniAppUpdate(result.miniApp, { threadId }).catch(() => {});
     }
 
+    return { handled: true, status: result.ok ? 200 : 404, payload: result };
+  };
+
+  const onShareMiniApp = async (appId: string, body: Record<string, unknown>): Promise<ExtRouteResult> => {
+    const existing = ctx.store.getSnapshot().miniApps.find((a) => a.id === appId);
+    if (!existing) {
+      return { handled: true, status: 404, payload: { ok: false, error: `MiniApp not found: ${appId}` } };
+    }
+    const result = ctx.store.mutate("mini_app_shared", (snap) => {
+      const target = snap.miniApps.find((a) => a.id === appId);
+      if (!target) return { ok: false as const, error: `MiniApp not found: ${appId}` };
+      if (Array.isArray(body.accessGrants)) {
+        target.accessGrants = body.accessGrants
+          .filter((g): g is Record<string, unknown> => Boolean(g && typeof g === "object"))
+          .map((g) => ({
+            id: typeof g.id === "string" && g.id.trim() ? g.id.trim() : makeShortId("grant"),
+            targetKind: (g.targetKind === "project" ? "project" : "friend") as "friend" | "project",
+            targetId: String(g.targetId ?? "").trim(),
+            targetName: String(g.targetName ?? g.targetId ?? "").trim(),
+            access: (g.access === "write" ? "write" : "read") as "read" | "write",
+          }))
+          .filter((g) => g.targetId.length > 0);
+      }
+      if (body.visibility === "private" || body.visibility === "shared") {
+        target.visibility = body.visibility;
+      } else if (Array.isArray(body.accessGrants)) {
+        target.visibility = (target.accessGrants?.length ?? 0) > 0 ? "shared" : "private";
+      }
+      target.updatedAt = Date.now();
+      return { ok: true as const, miniApp: structuredClone(target) };
+    });
+    if (result.ok && result.miniApp) {
+      const threadId = typeof body.threadId === "string" && body.threadId.trim() ? body.threadId.trim() : undefined;
+      void sync.pushMiniAppUpdate(result.miniApp, { threadId }).catch(() => {});
+    }
     return { handled: true, status: result.ok ? 200 : 404, payload: result };
   };
 
@@ -3261,6 +3333,7 @@ export function registerP2pAndMiniAppRoutes(
     app.post("/api/mini-apps/:id/dom-result", (req) => onMiniAppDomResult(req.params?.id ?? "", req.body ?? {}));
     app.post("/api/mini-apps/:id/launch", (req) => onLaunchMiniApp(req.params?.id ?? "", req.body ?? {}));
     app.post("/api/mini-apps/:id/stop", (req) => onStopMiniApp(req.params?.id ?? ""));
+    app.post("/api/mini-apps/:id/share", (req) => onShareMiniApp(req.params?.id ?? "", req.body ?? {}));
     app.post("/api/plans", (req) => onCreatePlan(req.body ?? {}));
     app.post("/api/plans/:id/dispatch", (req) => onDispatchPlan(req.params?.id ?? "", req.body ?? {}));
   }
@@ -3416,6 +3489,9 @@ export function registerP2pAndMiniAppRoutes(
 
     const stopAppParams = matchPathFn(pathname, "/api/mini-apps/:id/stop");
     if (stopAppParams?.id) return onStopMiniApp(stopAppParams.id);
+
+    const shareAppParams = matchPathFn(pathname, "/api/mini-apps/:id/share");
+    if (shareAppParams?.id) return onShareMiniApp(shareAppParams.id, body);
 
     const rcRespondParams = matchPathFn(pathname, "/api/remote-control/incoming/:sessionId/respond");
     if (rcRespondParams?.sessionId) return onRemoteControlIncomingRespond(rcRespondParams.sessionId, body);

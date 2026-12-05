@@ -880,7 +880,47 @@ html[data-keyboard-open="1"] .tp-floating-tabbar {
   background: var(--m-subtle-hover);
 }
 
-/* Telegram-style compact emoji reaction pills */
+/* Telegram-style Native Apple Emoji Reactions with Spring Scale Animation */
+@keyframes tpReactionPop {
+  0% {
+    transform: scale(0.76);
+  }
+  55% {
+    transform: scale(1.18);
+  }
+  80% {
+    transform: scale(0.96);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+.tp-apple-emoji {
+  font-family: "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif;
+  font-style: normal;
+  font-weight: 400;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  user-select: none;
+  -webkit-user-select: none;
+  font-variant-emoji: emoji;
+}
+
+.tp-emoji-action-btn {
+  transition: transform 220ms cubic-bezier(0.22, 1.35, 0.36, 1), background-color 140ms ease;
+}
+
+.tp-emoji-action-btn:active {
+  transform: scale(1.26);
+}
+
+.tp-emoji-action-btn.is-active {
+  animation: tpReactionPop 300ms cubic-bezier(0.22, 1.35, 0.36, 1);
+}
+
 .tp-reaction-row {
   display: flex;
   align-items: center;
@@ -890,8 +930,8 @@ html[data-keyboard-open="1"] .tp-floating-tabbar {
 }
 
 .tp-reaction-pill {
-  height: 24px;
-  padding: 0 7.5px;
+  height: 25px;
+  padding: 0 8px;
   border-radius: 999px;
   border: 0.5px solid var(--m-border);
   background: var(--m-surface);
@@ -900,18 +940,19 @@ html[data-keyboard-open="1"] .tp-floating-tabbar {
   line-height: 1;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 4.5px;
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
-  transition: transform 120ms ease, background-color 140ms ease, border-color 140ms ease;
+  transition: transform 220ms cubic-bezier(0.22, 1.35, 0.36, 1), background-color 140ms ease, border-color 140ms ease;
+  animation: tpReactionPop 280ms cubic-bezier(0.22, 1.35, 0.36, 1);
 }
 
 .tp-reaction-pill:active {
-  transform: scale(0.94);
+  transform: scale(1.14);
 }
 
 .tp-reaction-pill.is-mine {
-  background: color-mix(in srgb, var(--m-ink) 8%, var(--m-surface));
+  background: color-mix(in srgb, var(--m-ink) 9%, var(--m-surface));
   border-color: var(--m-border-strong);
   color: var(--m-ink);
   font-weight: 600;

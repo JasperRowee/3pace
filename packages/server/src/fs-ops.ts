@@ -5,6 +5,57 @@ import type { AppBootstrapSnapshot, LocalFileNode, MountedFolder } from "@3pace/
 
 const IGNORED_NAMES = new Set(["node_modules", ".git", "dist", ".DS_Store", ".turbo", "coverage"]);
 
+export const PROTECTED_APP_BUNDLE_PATH = "/Applications/3pace.app";
+export const PROTECTED_APP_BUNDLE_ERROR = "Protected app bundle: /Applications/3pace.app is read-only";
+
+function normalizeMacPathForCompare(p: string): string {
+  return p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+}
+
+export function isProtectedAppBundlePath(targetPath: string): boolean {
+  const raw = String(targetPath ?? "").trim();
+  if (!raw) return false;
+  const protectedNorm = normalizeMacPathForCompare(PROTECTED_APP_BUNDLE_PATH);
+  const candidates = new Set<string>([raw, path.resolve(raw)]);
+
+  // Also resolve symlinks if target or nearest ancestor exists
+  try {
+    candidates.add(fs.realpathSync(path.resolve(raw)));
+  } catch {
+    let cur = path.resolve(raw);
+    const tail: string[] = [];
+    while (true) {
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      tail.unshift(path.basename(cur));
+      cur = parent;
+      try {
+        const realParent = fs.realpathSync(cur);
+        candidates.add(path.join(realParent, ...tail));
+        break;
+      } catch {
+        // continue walking up
+      }
+    }
+  }
+
+  for (const candidate of candidates) {
+    const norm = normalizeMacPathForCompare(candidate);
+    if (norm === protectedNorm || norm.startsWith(`${protectedNorm}/`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function assertNotProtectedAppBundle(targetPath: string): void {
+  if (isProtectedAppBundlePath(targetPath)) {
+    const err = new Error(PROTECTED_APP_BUNDLE_ERROR) as Error & { status?: number };
+    err.status = 403;
+    throw err;
+  }
+}
+
 function isIgnoredWorkspaceEntry(currentDir: string, rootAbs: string, entry: fs.Dirent): boolean {
   if (IGNORED_NAMES.has(entry.name)) return true;
   if (!entry.isDirectory() && entry.name.toLowerCase() === "skill.md") {
@@ -130,12 +181,21 @@ export function scanMountedFolderTree(folder: MountedFolder, maxDepth = 4): Loca
   return walk(rootAbs, 1);
 }
 
-export function resolveSafeMountedFile(folder: MountedFolder, requestedPath: string): { absolutePath: string; relativePath: string } {
+export function resolveSafeMountedFile(
+  folder: MountedFolder,
+  requestedPath: string,
+  opts?: { write?: boolean },
+): { absolutePath: string; relativePath: string } {
   const trimmed = String(requestedPath ?? "").trim();
   if (!trimmed || trimmed.includes("\0")) {
     const err = new Error("Missing or invalid file path") as Error & { status?: number };
     err.status = 400;
     throw err;
+  }
+
+  if (opts?.write) {
+    assertNotProtectedAppBundle(trimmed);
+    assertNotProtectedAppBundle(folder.rootPath);
   }
 
   const rootAbs = path.resolve(folder.rootPath);
@@ -149,6 +209,9 @@ export function resolveSafeMountedFile(folder: MountedFolder, requestedPath: str
   }
 
   const abs = path.isAbsolute(trimmed) ? path.resolve(trimmed) : path.resolve(rootAbs, trimmed);
+  if (opts?.write) {
+    assertNotProtectedAppBundle(abs);
+  }
   if (abs === rootAbs) {
     const err = new Error("Path must target a file inside mounted folder") as Error & { status?: number };
     err.status = 400;

@@ -2352,6 +2352,157 @@ export function patchLiveTaskCard(
   return { ok: true, taskLine: updated.taskLine, liveTaskCard: updated.liveTaskCard };
 }
 
+export function addMidFlightTaskToTaskCard(
+  store: ThreePaceStore,
+  taskLineId: string,
+  input: {
+    title: string;
+    assigneeBotId?: string;
+    description?: string;
+    kind?: string;
+  },
+): {
+  ok: boolean;
+  status?: number;
+  error?: string;
+  taskLine?: TaskLineItem;
+  liveTaskCard?: LiveTaskCardPayload;
+  addedStep?: {
+    id: string;
+    title: string;
+    prompt?: string;
+    status: "pending" | "running" | "done" | "blocked";
+    assigneeName?: string;
+  };
+  threadId?: string;
+  assigneeBotId?: string;
+  shouldKickoff?: boolean;
+} {
+  const title = String(input.title ?? "").trim();
+  if (!title) {
+    return { ok: false, status: 400, error: "Subtask title is required" };
+  }
+  const description = typeof input.description === "string" ? input.description.trim() : "";
+  const kind = typeof input.kind === "string" && input.kind.trim() ? input.kind.trim() : undefined;
+
+  const updated = store.mutate("task_card_subtask_added", (draft, helpers) => {
+    const tl = (draft.taskLines ?? []).find((t) => t.id === taskLineId);
+    if (!tl) return { error: `TaskLine not found: ${taskLineId}`, status: 404 as const };
+    if (tl.liveTaskCard?.phase === "cancelled") {
+      return { error: "Cannot add subtask to a cancelled task card", status: 400 as const };
+    }
+    const now = Date.now();
+    const assigneeBot =
+      (input.assigneeBotId ? draft.bots.find((b) => b.id === input.assigneeBotId) : undefined) ??
+      draft.bots.find((b) => b.id === tl.leadBotId) ??
+      draft.bots[0];
+    const assigneeName = assigneeBot?.name ?? "AI";
+
+    if (!tl.liveTaskCard) {
+      tl.liveTaskCard = {
+        taskLineId: tl.id,
+        mode: "solo",
+        specEnabled: true,
+        approvalRequired: tl.status === "waiting_user",
+        phase: tl.status === "waiting_user" ? "awaiting_approval" : "running",
+        leadBotId: tl.leadBotId,
+        title: tl.title,
+        startedAt: tl.createdAt ?? now,
+        updatedAt: now,
+        steps: tl.steps.map((s) => ({
+          id: s.id,
+          title: s.title,
+          status: s.status,
+          startedAt: now,
+        })),
+      };
+    }
+
+    const card = tl.liveTaskCard;
+    const isRunning = card.phase === "running" || tl.status === "running";
+    const stepId = makeId("st");
+    const stepPrompt = [kind ? `[${kind}]` : "", description].filter(Boolean).join(" ").trim() || title;
+
+    const newTaskLineStep = {
+      id: stepId,
+      title,
+      status: "pending" as const,
+      assigneeName,
+    };
+    tl.steps = [...(tl.steps ?? []), newTaskLineStep];
+
+    const newCardStep = {
+      id: stepId,
+      title,
+      prompt: stepPrompt,
+      status: "pending" as const,
+      startedAt: now,
+    };
+    card.steps = [...(card.steps ?? []), newCardStep];
+
+    if (card.mode === "self_claim") {
+      card.claimPool ??= { tasks: [], workers: [] };
+      card.claimPool.tasks.push({
+        id: stepId,
+        title,
+        prompt: stepPrompt,
+        status: "pending",
+      });
+    } else if (Array.isArray(card.workers) && card.workers.length > 0 && assigneeBot) {
+      card.workers.push({
+        id: makeId("wrk"),
+        role: kind || assigneeBot.title || assigneeBot.name,
+        engine: assigneeBot.engine,
+        model: assigneeBot.model,
+        effortLevel: assigneeBot.effortLevel,
+        task: stepPrompt,
+        status: "pending",
+      });
+    }
+
+    card.updatedAt = now;
+    tl.updatedAt = now;
+
+    const cardMsg =
+      syncTaskCardMessageInDraft(draft, tl.threadId, card) ??
+      upsertLiveTaskCardMessage(
+        draft,
+        helpers,
+        tl.threadId,
+        tl.leadBotId,
+        draft.bots.find((b) => b.id === tl.leadBotId)?.name ?? assigneeName,
+        card,
+      );
+    if (cardMsg) tl.cardMessageId = cardMsg.id;
+
+    return {
+      taskLine: structuredClone(tl),
+      liveTaskCard: structuredClone(card),
+      addedStep: { ...newTaskLineStep, prompt: stepPrompt },
+      cardMsg: cardMsg ? structuredClone(cardMsg) : null,
+      threadId: tl.threadId,
+      assigneeBotId: assigneeBot?.id,
+      shouldKickoff: isRunning && Boolean(assigneeBot && !assigneeBot.isRemoteFriendBot),
+    };
+  });
+
+  if ("error" in updated) {
+    return { ok: false, status: updated.status, error: updated.error };
+  }
+  if (updated.cardMsg) {
+    pushMessageToP2pIfRegistered(store, updated.threadId, updated.cardMsg);
+  }
+  return {
+    ok: true,
+    taskLine: updated.taskLine,
+    liveTaskCard: updated.liveTaskCard,
+    addedStep: updated.addedStep,
+    threadId: updated.threadId,
+    assigneeBotId: updated.assigneeBotId,
+    shouldKickoff: updated.shouldKickoff,
+  };
+}
+
 export function approveLiveTaskCard(
   store: ThreePaceStore,
   taskLineId: string,

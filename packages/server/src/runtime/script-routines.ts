@@ -1,0 +1,466 @@
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import type {
+  ActionCardPayload,
+  EventTriggerRule,
+  Message,
+  ScriptRoutineConfig,
+} from "@3pace/shared";
+import { dispatchBotToThread } from "../chat-engine.ts";
+import type { ThreePaceStore } from "../db.ts";
+import { createActionCardAndNeedsYou, makeId } from "../permissions.ts";
+
+export const SCRIPT_ROUTINES_KV_KEY = "script_routines";
+export const EVENT_TRIGGERS_KV_KEY = "event_triggers";
+
+export function listScriptRoutines(store: ThreePaceStore): ScriptRoutineConfig[] {
+  const raw = store.getKv<ScriptRoutineConfig[]>(SCRIPT_ROUTINES_KV_KEY);
+  return Array.isArray(raw) ? raw : [];
+}
+
+function saveScriptRoutines(store: ThreePaceStore, items: ScriptRoutineConfig[]): void {
+  store.setKv(SCRIPT_ROUTINES_KV_KEY, items);
+  store.broadcast({ type: "snapshot_updated", reason: "script_routines_updated", at: Date.now() });
+}
+
+export function createScriptRoutine(
+  store: ThreePaceStore,
+  body: Partial<ScriptRoutineConfig>,
+): { ok: boolean; status?: number; error?: string; routine?: ScriptRoutineConfig } {
+  const name = typeof body.name === "string" ? body.name.trim() : "";
+  const command = typeof body.command === "string" ? body.command.trim() : "";
+  if (!name) return { ok: false, status: 400, error: "Script routine name is required" };
+  if (!command) return { ok: false, status: 400, error: "Script routine command is required" };
+
+  const routine: ScriptRoutineConfig = {
+    id: typeof body.id === "string" && body.id.trim() ? body.id.trim() : makeId("srtn"),
+    name,
+    enabled: typeof body.enabled === "boolean" ? body.enabled : true,
+    schedule: typeof body.schedule === "string" && body.schedule.trim() ? body.schedule.trim() : "*/15 * * * *",
+    command,
+    cwd: typeof body.cwd === "string" && body.cwd.trim() ? body.cwd.trim() : null,
+    onFailureWakeBotId:
+      typeof body.onFailureWakeBotId === "string" && body.onFailureWakeBotId.trim()
+        ? body.onFailureWakeBotId.trim()
+        : null,
+    onFailureThreadId:
+      typeof body.onFailureThreadId === "string" && body.onFailureThreadId.trim()
+        ? body.onFailureThreadId.trim()
+        : null,
+    lastRunAt: null,
+    lastExitCode: null,
+    lastOutputSnippet: null,
+    createdAt: Date.now(),
+  };
+
+  const items = listScriptRoutines(store);
+  items.unshift(routine);
+  saveScriptRoutines(store, items);
+  return { ok: true, routine };
+}
+
+export function patchScriptRoutine(
+  store: ThreePaceStore,
+  id: string,
+  body: Partial<ScriptRoutineConfig>,
+): { ok: boolean; status?: number; error?: string; routine?: ScriptRoutineConfig } {
+  const items = listScriptRoutines(store);
+  const idx = items.findIndex((r) => r.id === id);
+  if (idx === -1) return { ok: false, status: 404, error: `Script routine not found: ${id}` };
+  const current = items[idx]!;
+  const updated: ScriptRoutineConfig = {
+    ...current,
+    ...(typeof body.name === "string" && body.name.trim() ? { name: body.name.trim() } : {}),
+    ...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
+    ...(typeof body.schedule === "string" && body.schedule.trim() ? { schedule: body.schedule.trim() } : {}),
+    ...(typeof body.command === "string" && body.command.trim() ? { command: body.command.trim() } : {}),
+    ...("cwd" in body ? { cwd: typeof body.cwd === "string" && body.cwd.trim() ? body.cwd.trim() : null } : {}),
+    ...("onFailureWakeBotId" in body
+      ? {
+          onFailureWakeBotId:
+            typeof body.onFailureWakeBotId === "string" && body.onFailureWakeBotId.trim()
+              ? body.onFailureWakeBotId.trim()
+              : null,
+        }
+      : {}),
+    ...("onFailureThreadId" in body
+      ? {
+          onFailureThreadId:
+            typeof body.onFailureThreadId === "string" && body.onFailureThreadId.trim()
+              ? body.onFailureThreadId.trim()
+              : null,
+        }
+      : {}),
+  };
+  items[idx] = updated;
+  saveScriptRoutines(store, items);
+  return { ok: true, routine: updated };
+}
+
+export function deleteScriptRoutine(
+  store: ThreePaceStore,
+  id: string,
+): { ok: boolean; status?: number; error?: string; deletedId?: string } {
+  const items = listScriptRoutines(store);
+  const next = items.filter((r) => r.id !== id);
+  if (next.length === items.length) {
+    return { ok: false, status: 404, error: `Script routine not found: ${id}` };
+  }
+  saveScriptRoutines(store, next);
+  return { ok: true, deletedId: id };
+}
+
+async function execShellCommandZeroAi(
+  command: string,
+  cwd?: string | null,
+  timeoutMs = 30_000,
+): Promise<{ exitCode: number; outputSnippet: string }> {
+  return await new Promise((resolve) => {
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+
+    const child = spawn("/bin/sh", ["-lc", command], {
+      cwd: cwd && fs.existsSync(cwd) ? cwd : undefined,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env },
+    });
+
+    const finish = (exitCode: number) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const combined = `${stdout}${stdout && stderr ? "\n" : ""}${stderr}`.trim();
+      resolve({
+        exitCode,
+        outputSnippet: combined.slice(0, 1000),
+      });
+    };
+
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore kill failure
+      }
+      stderr += `\n[timed out after ${timeoutMs}ms]`;
+      finish(124);
+    }, Math.max(500, timeoutMs));
+    timer.unref?.();
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (stdout.length < 8192) stdout += chunk.toString("utf8");
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      if (stderr.length < 8192) stderr += chunk.toString("utf8");
+    });
+    child.on("error", (err) => {
+      stderr += `\n${err.message}`;
+      finish(1);
+    });
+    child.on("close", (code) => {
+      finish(typeof code === "number" ? code : 1);
+    });
+  });
+}
+
+export async function runScriptRoutine(
+  store: ThreePaceStore,
+  id: string,
+): Promise<{
+  ok: boolean;
+  status?: number;
+  error?: string;
+  routine?: ScriptRoutineConfig;
+  exitCode?: number;
+  outputSnippet?: string;
+  aiTokensUsed?: number;
+  wokeBot?: boolean;
+  alertMessage?: Message | null;
+}> {
+  const items = listScriptRoutines(store);
+  const idx = items.findIndex((r) => r.id === id);
+  if (idx === -1) return { ok: false, status: 404, error: `Script routine not found: ${id}` };
+  const routine = items[idx]!;
+
+  const { exitCode, outputSnippet } = await execShellCommandZeroAi(routine.command, routine.cwd);
+  const now = Date.now();
+  routine.lastRunAt = now;
+  routine.lastExitCode = exitCode;
+  routine.lastOutputSnippet = outputSnippet;
+  items[idx] = routine;
+  saveScriptRoutines(store, items);
+
+  let wokeBot = false;
+  let alertMessage: Message | null = null;
+
+  // Zero-AI by default: ONLY wake Bot if script exits non-zero AND failure target is configured
+  if (exitCode !== 0 && routine.onFailureWakeBotId && routine.onFailureThreadId) {
+    const targetThreadId = routine.onFailureThreadId;
+    const wakeBotId = routine.onFailureWakeBotId;
+
+    const posted = store.mutate("script_routine_failure_alert", (snap, helpers) => {
+      const thread = snap.threads.find((t) => t.id === targetThreadId);
+      if (!thread) return null;
+      const bot = snap.bots.find((b) => b.id === wakeBotId);
+      const botMention = bot ? `@${bot.name} ` : "";
+      const alertText = [
+        `${botMention}⚠️ 零 Token 脚本巡检失败：**${routine.name}**（exitCode=${exitCode}）`,
+        `命令：\`${routine.command}\``,
+        outputSnippet ? `输出摘要：\n\`\`\`\n${outputSnippet.slice(0, 500)}\n\`\`\`` : "",
+        "请排查原因并给出修复建议。",
+      ]
+        .filter(Boolean)
+        .join("\n");
+      const msg: Message = {
+        id: makeId("msg"),
+        threadId: targetThreadId,
+        role: "system",
+        senderName: "脚本巡检引擎",
+        kind: "text",
+        text: alertText,
+        createdAt: now,
+      };
+      (snap.messagesByThread[targetThreadId] ??= []).push(msg);
+      thread.hidden = false;
+      thread.lastMessagePreview = alertText.slice(0, 120);
+      thread.lastMessageAt = now;
+      helpers.emitMessage(msg);
+      return { msg: structuredClone(msg), botId: bot?.id ?? wakeBotId };
+    });
+
+    if (posted) {
+      wokeBot = true;
+      alertMessage = posted.msg;
+      if (process.env.THREE_PACE_TEST_MODE !== "1" && !process.env.VITEST) {
+        try {
+          dispatchBotToThread(store, {
+            fromBotId: posted.botId,
+            targetThreadId,
+            text: posted.msg.text,
+          });
+        } catch {
+          // ignore dispatch error if bot cannot be woken right now
+        }
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    routine,
+    exitCode,
+    outputSnippet,
+    aiTokensUsed: 0,
+    wokeBot,
+    alertMessage,
+  };
+}
+
+export function listEventTriggers(store: ThreePaceStore): EventTriggerRule[] {
+  const raw = store.getKv<EventTriggerRule[]>(EVENT_TRIGGERS_KV_KEY);
+  return Array.isArray(raw) ? raw : [];
+}
+
+function saveEventTriggers(store: ThreePaceStore, items: EventTriggerRule[]): void {
+  store.setKv(EVENT_TRIGGERS_KV_KEY, items);
+  store.broadcast({ type: "snapshot_updated", reason: "event_triggers_updated", at: Date.now() });
+}
+
+export function createEventTrigger(
+  store: ThreePaceStore,
+  body: Partial<EventTriggerRule>,
+): { ok: boolean; status?: number; error?: string; trigger?: EventTriggerRule } {
+  const name = typeof body.name === "string" ? body.name.trim() : "";
+  const targetThreadId = typeof body.targetThreadId === "string" ? body.targetThreadId.trim() : "";
+  if (!name) return { ok: false, status: 400, error: "Event trigger name is required" };
+  if (!targetThreadId) return { ok: false, status: 400, error: "targetThreadId is required" };
+
+  const source: EventTriggerRule["source"] =
+    body.source === "email" || body.source === "cron" || body.source === "webhook"
+      ? body.source
+      : "webhook";
+
+  const trigger: EventTriggerRule = {
+    id: typeof body.id === "string" && body.id.trim() ? body.id.trim() : makeId("trg"),
+    name,
+    enabled: typeof body.enabled === "boolean" ? body.enabled : true,
+    source,
+    matchFilter: typeof body.matchFilter === "string" ? body.matchFilter.trim() : "",
+    targetThreadId,
+    targetBotId:
+      typeof body.targetBotId === "string" && body.targetBotId.trim() ? body.targetBotId.trim() : null,
+    skillSlug:
+      typeof body.skillSlug === "string" && body.skillSlug.trim() ? body.skillSlug.trim() : null,
+    draftWithApproval: body.draftWithApproval === true,
+    lastTriggeredAt: null,
+    createdAt: Date.now(),
+  };
+
+  const items = listEventTriggers(store);
+  items.unshift(trigger);
+  saveEventTriggers(store, items);
+  return { ok: true, trigger };
+}
+
+export function patchEventTrigger(
+  store: ThreePaceStore,
+  id: string,
+  body: Partial<EventTriggerRule>,
+): { ok: boolean; status?: number; error?: string; trigger?: EventTriggerRule } {
+  const items = listEventTriggers(store);
+  const idx = items.findIndex((t) => t.id === id);
+  if (idx === -1) return { ok: false, status: 404, error: `Event trigger not found: ${id}` };
+  const current = items[idx]!;
+  const updated: EventTriggerRule = {
+    ...current,
+    ...(typeof body.name === "string" && body.name.trim() ? { name: body.name.trim() } : {}),
+    ...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
+    ...(body.source === "email" || body.source === "cron" || body.source === "webhook"
+      ? { source: body.source }
+      : {}),
+    ...(typeof body.matchFilter === "string" ? { matchFilter: body.matchFilter.trim() } : {}),
+    ...(typeof body.targetThreadId === "string" && body.targetThreadId.trim()
+      ? { targetThreadId: body.targetThreadId.trim() }
+      : {}),
+    ...("targetBotId" in body
+      ? {
+          targetBotId:
+            typeof body.targetBotId === "string" && body.targetBotId.trim()
+              ? body.targetBotId.trim()
+              : null,
+        }
+      : {}),
+    ...("skillSlug" in body
+      ? {
+          skillSlug:
+            typeof body.skillSlug === "string" && body.skillSlug.trim() ? body.skillSlug.trim() : null,
+        }
+      : {}),
+    ...(typeof body.draftWithApproval === "boolean" ? { draftWithApproval: body.draftWithApproval } : {}),
+  };
+  items[idx] = updated;
+  saveEventTriggers(store, items);
+  return { ok: true, trigger: updated };
+}
+
+export function deleteEventTrigger(
+  store: ThreePaceStore,
+  id: string,
+): { ok: boolean; status?: number; error?: string; deletedId?: string } {
+  const items = listEventTriggers(store);
+  const next = items.filter((t) => t.id !== id);
+  if (next.length === items.length) {
+    return { ok: false, status: 404, error: `Event trigger not found: ${id}` };
+  }
+  saveEventTriggers(store, next);
+  return { ok: true, deletedId: id };
+}
+
+export function handleWebhookEventTrigger(
+  store: ThreePaceStore,
+  id: string,
+  input: {
+    providedToken?: string | null;
+    payload: Record<string, unknown>;
+  },
+): {
+  ok: boolean;
+  status?: number;
+  error?: string;
+  trigger?: EventTriggerRule;
+  message?: Message;
+  actionCard?: ActionCardPayload | null;
+} {
+  const items = listEventTriggers(store);
+  const idx = items.findIndex((t) => t.id === id);
+  if (idx === -1) return { ok: false, status: 404, error: `Event trigger not found: ${id}` };
+  const rule = items[idx]!;
+  if (!rule.enabled) {
+    return { ok: false, status: 403, error: `Event trigger is disabled: ${id}` };
+  }
+
+  const filter = (rule.matchFilter ?? "").trim();
+  if (filter && filter !== "*") {
+    const provided = (input.providedToken ?? "").trim();
+    const payloadToken = typeof input.payload.token === "string" ? input.payload.token.trim() : "";
+    const tokenMatched = provided === filter || payloadToken === filter;
+    if (!tokenMatched) {
+      return { ok: false, status: 403, error: "Webhook token mismatch" };
+    }
+  }
+
+  const now = Date.now();
+  rule.lastTriggeredAt = now;
+  items[idx] = rule;
+  saveEventTriggers(store, items);
+
+  const summary =
+    typeof input.payload.summary === "string" && input.payload.summary.trim()
+      ? input.payload.summary.trim()
+      : typeof input.payload.title === "string" && input.payload.title.trim()
+        ? input.payload.title.trim()
+        : typeof input.payload.event === "string" && input.payload.event.trim()
+          ? input.payload.event.trim()
+          : JSON.stringify(input.payload).slice(0, 300);
+
+  const tx = store.mutate("event_trigger_webhook_received", (snap, helpers) => {
+    const thread = snap.threads.find((t) => t.id === rule.targetThreadId);
+    if (!thread) {
+      return { ok: false as const, status: 404, error: `Target thread not found: ${rule.targetThreadId}` };
+    }
+    const bot =
+      (rule.targetBotId ? snap.bots.find((b) => b.id === rule.targetBotId) : undefined) ??
+      snap.bots[0];
+
+    const eventText = [
+      `🔔 收到事件触发 · **${rule.name}** (${rule.source})`,
+      summary,
+      rule.skillSlug ? `关联技能：/${rule.skillSlug}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    const msg: Message = {
+      id: makeId("msg"),
+      threadId: rule.targetThreadId,
+      role: "system",
+      senderName: `Webhook · ${rule.name}`,
+      kind: "text",
+      text: eventText,
+      createdAt: now,
+    };
+    (snap.messagesByThread[rule.targetThreadId] ??= []).push(msg);
+    thread.hidden = false;
+    thread.lastMessagePreview = eventText.slice(0, 120);
+    thread.lastMessageAt = now;
+    helpers.emitMessage(msg);
+
+    let actionCard: ActionCardPayload | null = null;
+    if (rule.draftWithApproval && bot) {
+      const cardRes = createActionCardAndNeedsYou(snap, helpers, {
+        threadId: rule.targetThreadId,
+        bot,
+        kind: "permission_confirm",
+        surface: "browser",
+        targetName: `事件触发审批 · ${rule.name}`,
+        actionSummary: `已为「${rule.name}」生成外部回复/操作草稿（${summary.slice(0, 120)}），点击一键确认发送或拒绝。`,
+      });
+      cardRes.card.permissionDomain = "external_comms";
+      actionCard = structuredClone(cardRes.card);
+    }
+
+    return { ok: true as const, message: structuredClone(msg), actionCard };
+  });
+
+  if (!tx.ok) {
+    return { ok: false, status: tx.status, error: tx.error };
+  }
+
+  return {
+    ok: true,
+    trigger: rule,
+    message: tx.message,
+    actionCard: tx.actionCard,
+  };
+}

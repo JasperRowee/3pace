@@ -20,10 +20,12 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   desktopApi,
+  type RuntimeActiveJobsResponse,
   type UpdaterDownloadState,
   type UpdaterStatusResponse,
   type UserSettingsClient,
 } from "../../lib/api.ts";
+import { RestartProtectionModal } from "../RestartProtectionModal.tsx";
 import type { ThemeMode } from "../../state/AppStateContext.tsx";
 import { useI18n } from "../../state/I18nContext.tsx";
 import { SettingsGroup, SettingsRow } from "./SettingsRow.tsx";
@@ -322,7 +324,10 @@ export function GeneralSettingsTab({
     }
   };
 
-  const handleInstallAndRestart = async () => {
+  const [restartModalJobs, setRestartModalJobs] = useState<RuntimeActiveJobsResponse | null>(null);
+
+  const executeInstallAndRestart = async () => {
+    setRestartModalJobs(null);
     setInstallingRestart(true);
     setUpdateMessage("正在安装新版并自动重启…");
     const res = await desktopApi.installAndRestartUpdater();
@@ -332,6 +337,15 @@ export function GeneralSettingsTab({
     } else if (res.message) {
       setUpdateMessage(res.message);
     }
+  };
+
+  const handleInstallAndRestart = async () => {
+    const jobs = await desktopApi.fetchRuntimeActiveJobs();
+    if (!jobs.safeToRestart) {
+      setRestartModalJobs(jobs);
+      return;
+    }
+    await executeInstallAndRestart();
   };
 
   const handleOpenInstaller = async (reveal: boolean) => {
@@ -1194,6 +1208,13 @@ export function GeneralSettingsTab({
           ) : null}
         </div>
       </SettingsGroup>
+
+      <RestartProtectionModal
+        open={Boolean(restartModalJobs)}
+        activeJobs={restartModalJobs}
+        onClose={() => setRestartModalJobs(null)}
+        onProceedRestart={executeInstallAndRestart}
+      />
     </div>
   );
 }

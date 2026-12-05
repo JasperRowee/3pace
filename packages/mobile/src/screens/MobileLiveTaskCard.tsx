@@ -10,6 +10,7 @@ import {
   Circle,
   Eye,
   Loader2,
+  Plus,
   Square,
   X,
 } from "lucide-react";
@@ -75,18 +76,25 @@ export type TaskCardActionResult = { ok: boolean; error?: string };
 
 export interface MobileLiveTaskCardProps {
   card: LiveTaskCardPayload;
+  bots?: Array<{ id: string; name: string }>;
   onApprove?: (taskLineId: string) => Promise<TaskCardActionResult> | TaskCardActionResult;
   onCancel?: (taskLineId: string) => Promise<TaskCardActionResult> | TaskCardActionResult;
   onStop?: (taskLineId: string) => Promise<TaskCardActionResult> | TaskCardActionResult;
+  onAddTask?: (
+    taskLineId: string,
+    payload: { title: string; assigneeBotId?: string; description?: string },
+  ) => Promise<TaskCardActionResult> | TaskCardActionResult;
   onAdoptBlind?: (taskLineId: string, workerId: string) => Promise<boolean> | boolean | void;
   onSaveBlindReference?: (taskLineId: string) => Promise<{ ok: boolean; error?: string } | boolean | void>;
 }
 
 export function MobileLiveTaskCard({
   card: rawCard,
+  bots = [],
   onApprove,
   onCancel,
   onStop,
+  onAddTask,
   onAdoptBlind,
   onSaveBlindReference,
 }: MobileLiveTaskCardProps) {
@@ -96,7 +104,7 @@ export function MobileLiveTaskCard({
     rawCard.phase !== "awaiting_approval" &&
     Date.now() - (rawCard.updatedAt || rawCard.startedAt || 0) > 30 * 60_000;
   const card: LiveTaskCardPayload = isStaleZombie ? { ...rawCard, phase: "completed" } : rawCard;
-  const [busyAction, setBusyAction] = useState<"approve" | "cancel" | "stop" | "adopt" | "save_ref" | null>(null);
+  const [busyAction, setBusyAction] = useState<"approve" | "cancel" | "stop" | "adopt" | "save_ref" | "add_task" | null>(null);
   const [localResolved, setLocalResolved] = useState<"approved" | "cancelled" | "stopped" | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [localWinnerId, setLocalWinnerId] = useState<string | null>(null);
@@ -104,6 +112,10 @@ export function MobileLiveTaskCard({
   const [expanded, setExpanded] = useState(card.phase !== "completed");
   const [blindSheetOpen, setBlindSheetOpen] = useState(false);
   const [activeContenderIdx, setActiveContenderIdx] = useState(0);
+  const [addTaskOpen, setAddTaskOpen] = useState(false);
+  const [addTaskTitle, setAddTaskTitle] = useState("");
+  const [addTaskAssigneeId, setAddTaskAssigneeId] = useState<string>("");
+  const [addTaskNotice, setAddTaskNotice] = useState<string | null>(null);
 
   const steps = card.steps ?? [];
   const workers = card.workers ?? [];
@@ -234,6 +246,33 @@ export function MobileLiveTaskCard({
       if (res === true || (res && typeof res === "object" && res.ok)) {
         setLocalSavedRef(true);
       }
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleAddTaskSubmit = async () => {
+    if (!onAddTask || busyAction) return;
+    const trimmed = addTaskTitle.trim();
+    if (!trimmed) return;
+    setBusyAction("add_task");
+    setActionError(null);
+    try {
+      const res = await onAddTask(card.taskLineId, {
+        title: trimmed,
+        ...(addTaskAssigneeId ? { assigneeBotId: addTaskAssigneeId } : {}),
+      });
+      if (res?.ok === true) {
+        setAddTaskTitle("");
+        setAddTaskAssigneeId("");
+        setAddTaskOpen(false);
+        setAddTaskNotice(`已追加：${trimmed}`);
+        window.setTimeout(() => setAddTaskNotice(null), 2400);
+      } else {
+        setActionError(res?.error || "追加任务失败，请重试");
+      }
+    } catch {
+      setActionError("网络异常，追加任务失败");
     } finally {
       setBusyAction(null);
     }
@@ -657,6 +696,196 @@ export function MobileLiveTaskCard({
           >
             <AlertCircle size={12.5} style={{ flexShrink: 0 }} />
             <span>{actionError}</span>
+          </div>
+        )}
+
+        {/* Mid-Flight "+ 追加任务" when running */}
+        {isActive && onAddTask && (
+          <div
+            className="tp-hairline-t"
+            style={{
+              paddingTop: 8,
+              display: "flex",
+              flexDirection: "column",
+              gap: 7,
+            }}
+          >
+            {!addTaskOpen ? (
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={() => {
+                    setActionError(null);
+                    setAddTaskOpen(true);
+                  }}
+                  className="tp-tap"
+                  style={{
+                    height: 28,
+                    minHeight: 28,
+                    padding: "0 11px",
+                    borderRadius: 999,
+                    border: "0.5px dashed var(--m-border-strong)",
+                    background: "var(--m-card-soft)",
+                    color: "var(--m-ink)",
+                    fontSize: 12,
+                    fontWeight: 550,
+                    gap: 4,
+                  }}
+                >
+                  <Plus size={12.5} strokeWidth={2.2} />
+                  <span>追加任务</span>
+                </button>
+                {addTaskNotice && (
+                  <span
+                    style={{
+                      fontSize: 11,
+                      color: "var(--status-online, #16A34A)",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {addTaskNotice}
+                  </span>
+                )}
+              </div>
+            ) : (
+              <div
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 6,
+                  padding: "8px 9px",
+                  borderRadius: 10,
+                  background: "var(--m-card-soft)",
+                  border: "0.5px solid var(--m-border)",
+                }}
+              >
+                <input
+                  type="text"
+                  value={addTaskTitle}
+                  disabled={busyAction === "add_task"}
+                  onChange={(e) => setAddTaskTitle(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      void handleAddTaskSubmit();
+                    }
+                  }}
+                  placeholder="输入要中途追加的子任务…"
+                  style={{
+                    width: "100%",
+                    height: 32,
+                    borderRadius: 8,
+                    border: "0.5px solid var(--m-border)",
+                    background: "var(--m-surface)",
+                    color: "var(--m-ink)",
+                    padding: "0 9px",
+                    fontSize: 12.5,
+                    outline: "none",
+                    boxSizing: "border-box",
+                  }}
+                />
+                {bots.length > 0 && (
+                  <div
+                    className="tp-no-scrollbar"
+                    style={{ display: "flex", alignItems: "center", gap: 5, overflowX: "auto" }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setAddTaskAssigneeId("")}
+                      className="tp-tap"
+                      style={{
+                        height: 24,
+                        minHeight: 24,
+                        padding: "0 8px",
+                        borderRadius: 999,
+                        border: !addTaskAssigneeId ? "1px solid var(--m-ink)" : "0.5px solid var(--m-border)",
+                        background: !addTaskAssigneeId ? "var(--m-capsule-bg)" : "var(--m-surface)",
+                        color: !addTaskAssigneeId ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
+                        fontSize: 11,
+                        fontWeight: !addTaskAssigneeId ? 600 : 450,
+                        flexShrink: 0,
+                      }}
+                    >
+                      自动指派
+                    </button>
+                    {bots.map((b) => {
+                      const active = addTaskAssigneeId === b.id;
+                      return (
+                        <button
+                          key={b.id}
+                          type="button"
+                          onClick={() => setAddTaskAssigneeId(b.id)}
+                          className="tp-tap"
+                          style={{
+                            height: 24,
+                            minHeight: 24,
+                            padding: "0 8px",
+                            borderRadius: 999,
+                            border: active ? "1px solid var(--m-ink)" : "0.5px solid var(--m-border)",
+                            background: active ? "var(--m-capsule-bg)" : "var(--m-surface)",
+                            color: active ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
+                            fontSize: 11,
+                            fontWeight: active ? 600 : 450,
+                            flexShrink: 0,
+                          }}
+                        >
+                          {b.name}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 6 }}>
+                  <button
+                    type="button"
+                    disabled={busyAction === "add_task"}
+                    onClick={() => {
+                      setAddTaskOpen(false);
+                      setAddTaskTitle("");
+                      setAddTaskAssigneeId("");
+                    }}
+                    className="tp-tap"
+                    style={{
+                      height: 28,
+                      minHeight: 28,
+                      padding: "0 10px",
+                      borderRadius: 999,
+                      border: "0.5px solid var(--m-border)",
+                      background: "var(--m-surface)",
+                      color: "var(--m-ink-2)",
+                      fontSize: 11.5,
+                      fontWeight: 500,
+                    }}
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busyAction === "add_task" || !addTaskTitle.trim()}
+                    onClick={() => void handleAddTaskSubmit()}
+                    className="tp-tap"
+                    style={{
+                      height: 28,
+                      minHeight: 28,
+                      padding: "0 12px",
+                      borderRadius: 999,
+                      border: "none",
+                      background: addTaskTitle.trim() ? "var(--m-capsule-bg)" : "var(--m-subtle)",
+                      color: addTaskTitle.trim() ? "var(--m-capsule-ink)" : "var(--m-ink-3)",
+                      fontSize: 11.5,
+                      fontWeight: 600,
+                      gap: 4,
+                    }}
+                  >
+                    {busyAction === "add_task" && <Loader2 size={11} className="animate-spin" />}
+                    <span>{busyAction === "add_task" ? "追加中…" : "确认追加"}</span>
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         )}
 

@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import type { AppBootstrapSnapshot, Friend } from "@3pace/shared";
-import { BotAvatar, PersonAvatar } from "@3pace/ui";
+import type { AppBootstrapSnapshot, Friend, FriendRemoteControlPolicy } from "@3pace/shared";
+import { BotAvatar, PersonAvatar, Switch } from "@3pace/ui";
 import {
   ArrowLeft,
   Camera,
@@ -9,6 +9,7 @@ import {
   FolderKanban,
   Link2,
   MessageSquare,
+  Monitor,
   QrCode,
   Trash2,
   Users,
@@ -116,6 +117,24 @@ export function ProfileHomeScreen({
   // "friend" mode state
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [removing, setRemoving] = useState(false);
+  const [remotePolicyOverride, setRemotePolicyOverride] = useState<FriendRemoteControlPolicy | null>(null);
+  const [savingRemotePolicy, setSavingRemotePolicy] = useState(false);
+
+  const effectiveRemotePolicy: FriendRemoteControlPolicy =
+    remotePolicyOverride ?? friend?.remoteControlPolicy ?? "off";
+  const remoteControlAllowed = effectiveRemotePolicy !== "off";
+
+  const handleUpdateRemotePolicy = async (next: FriendRemoteControlPolicy) => {
+    if (!friend || !api || savingRemotePolicy) return;
+    setRemotePolicyOverride(next);
+    setSavingRemotePolicy(true);
+    try {
+      await api.updateFriendRemoteControlPolicy(friend.id, next);
+      await onRefresh?.();
+    } finally {
+      setSavingRemotePolicy(false);
+    }
+  };
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -814,6 +833,90 @@ export function ProfileHomeScreen({
                   )}
                 </div>
               </div>
+
+              {/* Friend Screen Control Toggle */}
+              {api && !friend.removedByPeer && (
+                <div style={{ ...CARD_STYLE, padding: 16, display: "flex", flexDirection: "column", gap: 10 }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                      <Monitor size={15} style={{ color: "var(--m-ink-2)", flexShrink: 0 }} />
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 13.5, fontWeight: 620, color: "var(--m-ink)" }}>
+                          允许控制我的 Mac 屏幕
+                        </div>
+                        <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 1 }}>
+                          {remoteControlAllowed
+                            ? effectiveRemotePolicy === "direct"
+                              ? "已允许该好友免审批发起远程屏幕控制"
+                              : "该好友发起控制时需我每次点击审批"
+                            : "关闭：拒绝该好友远程操控我的电脑屏幕"}
+                        </div>
+                      </div>
+                    </div>
+                    <Switch
+                      checked={remoteControlAllowed}
+                      onChange={(enabled) =>
+                        void handleUpdateRemotePolicy(enabled ? "ask" : "off")
+                      }
+                    />
+                  </div>
+
+                  {remoteControlAllowed && (
+                    <div
+                      className="tp-hairline-t"
+                      style={{
+                        paddingTop: 10,
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                      }}
+                    >
+                      <span style={{ fontSize: 12, color: "var(--m-ink-3)" }}>授权方式</span>
+                      <div
+                        style={{
+                          display: "inline-flex",
+                          padding: 2,
+                          borderRadius: 999,
+                          background: "var(--m-subtle)",
+                          opacity: savingRemotePolicy ? 0.6 : 1,
+                        }}
+                      >
+                        {(
+                          [
+                            { value: "ask" as const, label: "每次审批" },
+                            { value: "direct" as const, label: "始终允许" },
+                          ] as const
+                        ).map((opt) => {
+                          const active = effectiveRemotePolicy === opt.value;
+                          return (
+                            <button
+                              key={opt.value}
+                              type="button"
+                              disabled={savingRemotePolicy}
+                              onClick={() => void handleUpdateRemotePolicy(opt.value)}
+                              style={{
+                                height: 26,
+                                padding: "0 10px",
+                                borderRadius: 999,
+                                border: "none",
+                                background: active ? "var(--m-surface)" : "transparent",
+                                color: active ? "var(--m-ink)" : "var(--m-ink-3)",
+                                boxShadow: active ? "0 1px 2px rgba(0, 0, 0, 0.08)" : "none",
+                                fontSize: 11.5,
+                                fontWeight: active ? 600 : 450,
+                                cursor: "pointer",
+                              }}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* Bottom Actions: Send Message & Remove Friend */}
               <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 4 }}>

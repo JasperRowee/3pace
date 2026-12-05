@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from "react";
-import type { Bot, BotCallPolicy, Project } from "@3pace/shared";
+import type { Bot, BotCallPolicy, BotGuardrailRule, Project } from "@3pace/shared";
 import { BotAvatar, Switch } from "@3pace/ui";
-import { ChevronRight, Lock, MessageSquare, Shield, Trash2, X } from "lucide-react";
+import { ChevronRight, Lock, MessageSquare, Plus, Shield, Trash2, X } from "lucide-react";
 import type { MobileApiClient } from "../api.ts";
 import { brandDisplayName, engineToBrand } from "../lib/brandModels.tsx";
 
@@ -14,8 +14,10 @@ export interface ContactsBotsSectionProps {
   onOpenThread: (threadId: string) => void;
 }
 
+type BotPolicyBooleanKey = keyof Omit<BotCallPolicy, "allowedCallers" | "customGuardrails">;
+
 const POLICY_TOGGLES: Array<{
-  key: keyof Omit<BotCallPolicy, "allowedCallers">;
+  key: BotPolicyBooleanKey;
   label: string;
   hint?: string;
 }> = [
@@ -42,6 +44,10 @@ export function ContactsBotsSection({
   const [confirmDeleteBotId, setConfirmDeleteBotId] = useState<string | null>(null);
   const [deletingBot, setDeletingBot] = useState(false);
   const [deletedBotIds, setDeletedBotIds] = useState<Record<string, boolean>>({});
+  const [addingGuardrailOpen, setAddingGuardrailOpen] = useState(false);
+  const [newGuardrailName, setNewGuardrailName] = useState("");
+  const [newGuardrailDesc, setNewGuardrailDesc] = useState("");
+  const [newGuardrailPolicy, setNewGuardrailPolicy] = useState<"allow" | "confirm" | "deny">("confirm");
 
   const visibleBots = useMemo(
     () => bots.filter((b) => !deletedBotIds[b.id]),
@@ -55,12 +61,20 @@ export function ContactsBotsSection({
 
   const toggleField = async (
     bot: Bot,
-    key: keyof Omit<BotCallPolicy, "allowedCallers">,
+    key: BotPolicyBooleanKey,
     nextVal: boolean,
   ) => {
     if (bot.isRemoteFriendBot === true) return;
     const current = botPolicyOverrides[bot.id] ?? bot.callPolicy;
     const updated: BotCallPolicy = { ...current, [key]: nextVal };
+    onUpdateBotPolicyLocal(bot.id, updated);
+    await api.updateBotPolicy(bot.id, updated);
+  };
+
+  const saveCustomGuardrails = async (bot: Bot, nextGuardrails: BotGuardrailRule[]) => {
+    if (bot.isRemoteFriendBot === true) return;
+    const current = botPolicyOverrides[bot.id] ?? bot.callPolicy;
+    const updated: BotCallPolicy = { ...current, customGuardrails: nextGuardrails };
     onUpdateBotPolicyLocal(bot.id, updated);
     await api.updateBotPolicy(bot.id, updated);
   };
@@ -490,6 +504,311 @@ export function ContactsBotsSection({
                       })}
                     </div>
                   </div>
+
+                  {/* Bot Custom Guardrails (+ 添加自定义护栏) */}
+                  {(() => {
+                    const guardrails = selectedPolicy.customGuardrails ?? [];
+                    const policyOptions: ReadonlyArray<{
+                      value: "allow" | "confirm" | "deny";
+                      label: string;
+                    }> = [
+                      { value: "allow", label: "允许" },
+                      { value: "confirm", label: "需确认" },
+                      { value: "deny", label: "禁止" },
+                    ];
+                    const handleAddGuardrail = async () => {
+                      const trimmed = newGuardrailName.trim();
+                      if (!trimmed) return;
+                      const rule: BotGuardrailRule = {
+                        id: `gr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                        name: trimmed,
+                        ...(newGuardrailDesc.trim() ? { description: newGuardrailDesc.trim() } : {}),
+                        policy: newGuardrailPolicy,
+                      };
+                      await saveCustomGuardrails(selectedBot, [...guardrails, rule]);
+                      setNewGuardrailName("");
+                      setNewGuardrailDesc("");
+                      setNewGuardrailPolicy("confirm");
+                      setAddingGuardrailOpen(false);
+                    };
+
+                    return (
+                      <div style={{ marginTop: 16 }}>
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 8,
+                            marginBottom: 8,
+                          }}
+                        >
+                          <div
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              gap: 6,
+                              fontSize: 12,
+                              fontWeight: 500,
+                              color: "var(--m-ink-3)",
+                            }}
+                          >
+                            <Shield size={13} />
+                            <span>自定义护栏规则（{guardrails.length}）</span>
+                          </div>
+                          {!addingGuardrailOpen && (
+                            <button
+                              type="button"
+                              onClick={() => setAddingGuardrailOpen(true)}
+                              className="tp-tap"
+                              style={{
+                                height: 26,
+                                minHeight: 26,
+                                padding: "0 10px",
+                                borderRadius: 999,
+                                border: "0.5px solid var(--m-border)",
+                                background: "var(--m-surface)",
+                                color: "var(--m-ink)",
+                                fontSize: 11.5,
+                                fontWeight: 600,
+                                gap: 3,
+                              }}
+                            >
+                              <Plus size={12} />
+                              <span>添加自定义护栏</span>
+                            </button>
+                          )}
+                        </div>
+
+                        {addingGuardrailOpen && (
+                          <div
+                            style={{
+                              marginBottom: 8,
+                              padding: 10,
+                              borderRadius: 12,
+                              border: "0.5px solid var(--m-border)",
+                              background: "var(--m-card-soft)",
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: 7,
+                            }}
+                          >
+                            <input
+                              type="text"
+                              value={newGuardrailName}
+                              onChange={(e) => setNewGuardrailName(e.target.value)}
+                              placeholder="护栏名称（如：修改生产配置、删除数据库）"
+                              style={{
+                                width: "100%",
+                                height: 34,
+                                borderRadius: 9,
+                                border: "0.5px solid var(--m-border)",
+                                background: "var(--m-surface)",
+                                color: "var(--m-ink)",
+                                padding: "0 10px",
+                                fontSize: 12.5,
+                                outline: "none",
+                                boxSizing: "border-box",
+                              }}
+                            />
+                            <input
+                              type="text"
+                              value={newGuardrailDesc}
+                              onChange={(e) => setNewGuardrailDesc(e.target.value)}
+                              placeholder="规则说明（可选）"
+                              style={{
+                                width: "100%",
+                                height: 32,
+                                borderRadius: 9,
+                                border: "0.5px solid var(--m-border)",
+                                background: "var(--m-surface)",
+                                color: "var(--m-ink)",
+                                padding: "0 10px",
+                                fontSize: 12,
+                                outline: "none",
+                                boxSizing: "border-box",
+                              }}
+                            />
+                            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                              <div style={{ display: "inline-flex", padding: 2, borderRadius: 999, background: "var(--m-subtle)" }}>
+                                {policyOptions.map((opt) => {
+                                  const active = newGuardrailPolicy === opt.value;
+                                  return (
+                                    <button
+                                      key={opt.value}
+                                      type="button"
+                                      onClick={() => setNewGuardrailPolicy(opt.value)}
+                                      style={{
+                                        height: 24,
+                                        padding: "0 9px",
+                                        borderRadius: 999,
+                                        border: "none",
+                                        background: active ? "var(--m-surface)" : "transparent",
+                                        color: active ? "var(--m-ink)" : "var(--m-ink-3)",
+                                        fontSize: 11,
+                                        fontWeight: active ? 600 : 450,
+                                        cursor: "pointer",
+                                      }}
+                                    >
+                                      {opt.label}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                              <div style={{ display: "inline-flex", gap: 6 }}>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setAddingGuardrailOpen(false);
+                                    setNewGuardrailName("");
+                                    setNewGuardrailDesc("");
+                                  }}
+                                  className="tp-tap"
+                                  style={{
+                                    height: 28,
+                                    minHeight: 28,
+                                    padding: "0 10px",
+                                    borderRadius: 999,
+                                    border: "0.5px solid var(--m-border)",
+                                    background: "var(--m-surface)",
+                                    color: "var(--m-ink-2)",
+                                    fontSize: 11.5,
+                                  }}
+                                >
+                                  取消
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={!newGuardrailName.trim()}
+                                  onClick={() => void handleAddGuardrail()}
+                                  className="tp-tap"
+                                  style={{
+                                    height: 28,
+                                    minHeight: 28,
+                                    padding: "0 12px",
+                                    borderRadius: 999,
+                                    border: "none",
+                                    background: newGuardrailName.trim() ? "var(--m-capsule-bg)" : "var(--m-subtle)",
+                                    color: newGuardrailName.trim() ? "var(--m-capsule-ink)" : "var(--m-ink-3)",
+                                    fontSize: 11.5,
+                                    fontWeight: 600,
+                                  }}
+                                >
+                                  添加
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        )}
+
+                        {guardrails.length === 0 ? (
+                          <div
+                            style={{
+                              padding: "11px 12px",
+                              borderRadius: 12,
+                              border: "0.5px dashed var(--m-border-strong)",
+                              background: "var(--m-card-soft)",
+                              fontSize: 12,
+                              color: "var(--m-ink-3)",
+                            }}
+                          >
+                            暂无自定义护栏，点击上方按钮添加需要拦截或二次确认的行为
+                          </div>
+                        ) : (
+                          <div
+                            style={{
+                              borderRadius: 14,
+                              border: "1px solid var(--m-border)",
+                              background: "var(--m-surface)",
+                              overflow: "hidden",
+                            }}
+                          >
+                            {guardrails.map((rule, idx) => (
+                              <div
+                                key={rule.id}
+                                className={idx > 0 ? "tp-hairline-t" : undefined}
+                                style={{
+                                  padding: "10px 12px",
+                                  display: "flex",
+                                  alignItems: "center",
+                                  justifyContent: "space-between",
+                                  gap: 8,
+                                }}
+                              >
+                                <div style={{ minWidth: 0, flex: 1 }}>
+                                  <div style={{ fontSize: 13, fontWeight: 550, color: "var(--m-ink)" }}>
+                                    {rule.name}
+                                  </div>
+                                  {rule.description && (
+                                    <div style={{ fontSize: 11, color: "var(--m-ink-3)", marginTop: 1 }}>
+                                      {rule.description}
+                                    </div>
+                                  )}
+                                </div>
+                                <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                                  <div style={{ display: "inline-flex", padding: 2, borderRadius: 999, background: "var(--m-subtle)" }}>
+                                    {policyOptions.map((opt) => {
+                                      const active = rule.policy === opt.value;
+                                      return (
+                                        <button
+                                          key={opt.value}
+                                          type="button"
+                                          onClick={() =>
+                                            void saveCustomGuardrails(
+                                              selectedBot,
+                                              guardrails.map((r) =>
+                                                r.id === rule.id ? { ...r, policy: opt.value } : r,
+                                              ),
+                                            )
+                                          }
+                                          style={{
+                                            height: 23,
+                                            padding: "0 7px",
+                                            borderRadius: 999,
+                                            border: "none",
+                                            background: active ? "var(--m-surface)" : "transparent",
+                                            color: active ? "var(--m-ink)" : "var(--m-ink-3)",
+                                            fontSize: 10.5,
+                                            fontWeight: active ? 600 : 450,
+                                            cursor: "pointer",
+                                          }}
+                                        >
+                                          {opt.label}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                  <button
+                                    type="button"
+                                    aria-label={`删除护栏 ${rule.name}`}
+                                    onClick={() =>
+                                      void saveCustomGuardrails(
+                                        selectedBot,
+                                        guardrails.filter((r) => r.id !== rule.id),
+                                      )
+                                    }
+                                    className="tp-tap"
+                                    style={{
+                                      width: 24,
+                                      minWidth: 24,
+                                      height: 24,
+                                      minHeight: 24,
+                                      borderRadius: 999,
+                                      border: "none",
+                                      background: "transparent",
+                                      color: "var(--m-ink-3)",
+                                    }}
+                                  >
+                                    <Trash2 size={12.5} />
+                                  </button>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
 
                   {/* Delete local bot (inline 2-step confirmation) */}
                   <div style={{ marginTop: 16 }}>

@@ -9,14 +9,13 @@ import {
 } from "../config/site.ts";
 import { useReveal } from "../hooks/useReveal.ts";
 import { useLang } from "../i18n/useLang.ts";
-import { ActArenaRouting } from "../components/ActArenaRouting.tsx";
-import { ActCollaboration } from "../components/ActCollaboration.tsx";
-import { ActMobileDuoRemote } from "../components/ActMobileDuoRemote.tsx";
-import { ActOsApproval } from "../components/ActOsApproval.tsx";
-import { ActSubscriptionsLocal } from "../components/ActSubscriptionsLocal.tsx";
-import { ActWorkflowsMiniApps } from "../components/ActWorkflowsMiniApps.tsx";
 import { AppleLogo, GitHubLogo } from "../components/BrandIcons.tsx";
 import { MockDmgModal, TestFlightModal } from "../components/DownloadModals.tsx";
+import { EditorialNumbersBand } from "../components/EditorialNumbersBand.tsx";
+import { HardwareDuoStage } from "../components/HardwareDuoStage.tsx";
+import { ManifestoBand } from "../components/ManifestoBand.tsx";
+import { ObsidianCinema } from "../components/ObsidianCinema.tsx";
+import { OpenP2PConstellation } from "../components/OpenP2PConstellation.tsx";
 import { ProductStage } from "../components/ProductStage.tsx";
 import { SiteFooter } from "../components/SiteFooter.tsx";
 import { SiteHeader } from "../components/SiteHeader.tsx";
@@ -79,14 +78,14 @@ export function HomePage() {
       />
 
       <main>
-        {/* Hero Header */}
+        {/* 1. Pure White Opening: Editorial Hero + Live macOS Desktop */}
         <section className="hero">
           <div className="hero-aura" aria-hidden="true" />
           <div className="container">
             <div className="hero-eyebrow">
               <span className="hero-badge-tag">{siteData.release.version}</span>
               <span>
-                {zh ? "macOS 桌面端 + iOS / iPhone Duo 伴侣端 · 本地优先" : "macOS Desktop + iOS / iPhone Duo Companion · Local-First"}
+                {zh ? "macOS 桌面端 + iOS / iPhone Duo 伴侣端 · 本地优先" : "macOS Desktop + iOS / iPhone Duo · Local-First"}
               </span>
             </div>
 
@@ -108,8 +107,8 @@ export function HomePage() {
 
             <p className="hero-subtitle">
               {zh
-                ? "把你、队友以及各自的 Claude、ChatGPT、Gemini 拉进同一个加密项目空间。从多人协作、盲测榜单、自定义工作流与小程序，到 OS 级权限审批与 iPhone 远程操控，一站式全部在本地运转。"
-                : "Bring teammates and their own Claude, ChatGPT, and Gemini agents into one encrypted local workspace—spanning P2P collaboration, Blind Arena leaderboards, workflows, MiniApps, OS approvals, and live iPhone remote control."}
+                ? "把你、队友以及各自的 Claude、ChatGPT、Gemini 拉进同一个加密本地工作台——从多人 P2P 协作、盲测榜单，到工作流、权限审批与 iPhone 远程控制。"
+                : "Bring teammates and their own Claude, ChatGPT, and Gemini agents into one encrypted local workspace—spanning P2P collaboration, Blind Arena, workflows, OS approvals, and iPhone remote control."}
             </p>
 
             <div className="hero-ctas">
@@ -145,43 +144,25 @@ export function HomePage() {
           </div>
         </section>
 
-        {/* Act 1: Scroll-Unfolding Self-Playing macOS Desktop Theater + Capability Ribbon */}
         <ProductStage lang={lang} />
 
-        <div className="chapter-divider" />
+        {/* 2. Frameless Scroll-Lit Kinetic Manifesto (ZERO cards, ZERO borders) */}
+        <ManifestoBand lang={lang} />
 
-        {/* Act 2: Humans + Multi-Model P2P Collaboration Topology */}
-        <ActCollaboration lang={lang} />
+        {/* 3. Full-Bleed Soft Mist Open P2P Constellation (Frameless Orbital Art) */}
+        <OpenP2PConstellation lang={lang} />
 
-        <div className="chapter-divider" />
+        {/* 4. Full-Bleed Obsidian Dark Cinema (Blind Arena + OS Permission Shield) */}
+        <ObsidianCinema lang={lang} />
 
-        {/* Act 3: Smart Routing + Blind Arena 3D Reveal + Private Leaderboard */}
-        <ActArenaRouting lang={lang} />
+        {/* 5. Pure White Freestanding Hardware Spotlight (iPhone Duo & Mac Remote) */}
+        <HardwareDuoStage lang={lang} />
 
-        <div className="chapter-divider" />
+        {/* 6. Monumental Magazine Numbers + Kinetic Marquee + 4-Row Swiss Index */}
+        <EditorialNumbersBand lang={lang} />
 
-        {/* Act 4: Custom Workflows + Generated MiniApps + Scheduled Plans & Reminders */}
-        <ActWorkflowsMiniApps lang={lang} />
-
-        <div className="chapter-divider" />
-
-        {/* Act 5: OS-Level Execution + Local Permission Shield + Phone Approval */}
-        <ActOsApproval lang={lang} />
-
-        <div className="chapter-divider" />
-
-        {/* Act 6: Cross-Device Companion + iPhone Duo Right-Rail + Mac Remote Control */}
-        <ActMobileDuoRemote lang={lang} />
-
-        <div className="chapter-divider" />
-
-        {/* Act 7: Unified Subscriptions + 95%+ Prefix Cache + Local-First Architecture */}
-        <ActSubscriptionsLocal lang={lang} />
-
-        <div className="chapter-divider" />
-
-        {/* Download Section: macOS DMG + iOS TestFlight */}
-        <section id="download" className="chapter">
+        {/* Download Section */}
+        <section id="download" className="chapter" style={{ paddingTop: 64 }}>
           <div ref={dlReveal.ref} className={`container reveal-block ${dlReveal.visible ? "is-visible" : ""}`}>
             <div className="section-head">
               <div className="section-kicker">{zh ? "立即开始" : "GET 3PACE"}</div>
@@ -191,7 +172,6 @@ export function HomePage() {
             </div>
 
             <div className="download-grid">
-              {/* macOS DMG Card */}
               <div className="dl-card interactive-card">
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
@@ -280,7 +260,6 @@ export function HomePage() {
                 </button>
               </div>
 
-              {/* iOS TestFlight Card */}
               <div className="dl-card interactive-card">
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 12 }}>

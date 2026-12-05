@@ -4,14 +4,8 @@ import {
   Cpu,
   FileCode2,
   FileText,
-  GitBranch,
   Layers,
-  Scale,
   ShieldCheck,
-  Smartphone,
-  Sparkles,
-  Users,
-  Wallet,
 } from "lucide-react";
 import type { Lang } from "../i18n/useLang.ts";
 import { ClaudeLogo, GeminiLogo, OpenAiLogo, ThreePaceWordmark } from "./BrandIcons.tsx";
@@ -82,16 +76,6 @@ export function ProductStage({ lang }: { lang: Lang }) {
       meta: zh ? "安全审计" : "Security",
       unread: 0,
     },
-  ];
-
-  const capabilityIndex = [
-    { href: "#collab", Icon: Users, label: zh ? "真人×多模型群聊" : "Human + AI Rooms" },
-    { href: "#arena", Icon: Scale, label: zh ? "派单路由与盲测榜单" : "Routing & Blind Arena" },
-    { href: "#workflows", Icon: GitBranch, label: zh ? "自定义工作流" : "Custom Workflows" },
-    { href: "#workflows", Icon: Sparkles, label: zh ? "小程序与定时计划" : "MiniApps & Routines" },
-    { href: "#os-control", Icon: ShieldCheck, label: zh ? "OS 执行与审批" : "OS Control & Approvals" },
-    { href: "#mobile", Icon: Smartphone, label: zh ? "iPhone Duo 远程控制" : "iPhone Duo & Remote" },
-    { href: "#subscriptions", Icon: Wallet, label: zh ? "订阅成本与本地隐私" : "Billing & Local-First" },
   ];
 
   return (
@@ -481,16 +465,6 @@ export function ProductStage({ lang }: { lang: Lang }) {
               </aside>
             </div>
           </div>
-        </div>
-
-        {/* Instant 7-Capability Overview Ribbon — Visitors grasp the entire product in 3 seconds */}
-        <div className="capability-ribbon" aria-label={zh ? "核心板块导览" : "Feature Overview"}>
-          {capabilityIndex.map(({ href, Icon, label }) => (
-            <a key={label} href={href} className="capability-pill">
-              <Icon size={14} />
-              <span>{label}</span>
-            </a>
-          ))}
         </div>
       </div>
     </section>

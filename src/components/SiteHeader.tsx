@@ -11,20 +11,44 @@ export interface SiteHeaderProps {
   siteData: LiveSiteData;
 }
 
+const SECTION_IDS = ["collab", "arena", "os-control", "mobile", "workflows", "download"] as const;
+
 export function SiteHeader({ activePage, lang, onToggleLang, siteData }: SiteHeaderProps) {
   const zh = lang === "zh";
   const [readPct, setReadPct] = useState(0);
+  const [activeSection, setActiveSection] = useState<string>("");
 
   useEffect(() => {
     const onScroll = () => {
       const doc = document.documentElement;
       const max = Math.max(1, doc.scrollHeight - window.innerHeight);
       setReadPct(Math.max(0, Math.min(100, (window.scrollY / max) * 100)));
+
+      if (activePage !== "home") return;
+      const triggerY = window.innerHeight * 0.36;
+      let current = "";
+      for (const id of SECTION_IDS) {
+        const el = document.getElementById(id);
+        if (!el) continue;
+        if (el.getBoundingClientRect().top <= triggerY) {
+          current = id;
+        }
+      }
+      setActiveSection(current);
     };
     onScroll();
     window.addEventListener("scroll", onScroll, { passive: true });
     return () => window.removeEventListener("scroll", onScroll);
-  }, []);
+  }, [activePage]);
+
+  const navItems = [
+    { id: "collab", label: zh ? "团队协作" : "Teams" },
+    { id: "arena", label: zh ? "盲测榜单" : "Arena" },
+    { id: "os-control", label: zh ? "权限审批" : "Approvals" },
+    { id: "mobile", label: zh ? "移动端" : "Mobile" },
+    { id: "workflows", label: zh ? "全栈能力" : "Platform" },
+    { id: "download", label: zh ? "下载" : "Download" },
+  ];
 
   return (
     <div className="site-header-wrap">
@@ -35,14 +59,15 @@ export function SiteHeader({ activePage, lang, onToggleLang, siteData }: SiteHea
         </a>
 
         <nav className="header-nav" aria-label="Primary">
-          <a href="./index.html#collab" className={activePage === "home" ? "is-active" : undefined}>
-            {zh ? "团队协作" : "Teams"}
-          </a>
-          <a href="./index.html#arena">{zh ? "盲测榜单" : "Arena"}</a>
-          <a href="./index.html#workflows">{zh ? "工作流" : "Workflows"}</a>
-          <a href="./index.html#os-control">{zh ? "权限审批" : "Approvals"}</a>
-          <a href="./index.html#mobile">{zh ? "移动端" : "Mobile"}</a>
-          <a href="./index.html#download">{zh ? "下载" : "Download"}</a>
+          {navItems.map((item) => (
+            <a
+              key={item.id}
+              href={`./index.html#${item.id}`}
+              className={activePage === "home" && activeSection === item.id ? "is-active" : undefined}
+            >
+              {item.label}
+            </a>
+          ))}
         </nav>
 
         <div className="header-actions">

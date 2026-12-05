@@ -1267,21 +1267,32 @@ function registerIpcHandlers() {
     if (!fs.existsSync(resolvedPath)) return false;
     try {
       if (process.platform === "darwin") {
-        execFileSync(
-          "osascript",
-          [
-            "-e",
-            "on run argv",
-            "-e",
-            "set the clipboard to (POSIX file (item 1 of argv))",
-            "-e",
-            "end run",
-            "--",
-            resolvedPath,
-          ],
-          { timeout: 3000, stdio: "ignore" },
-        );
-        return true;
+        // Use native AppKit NSPasteboard via JXA so Finder/WeChat/Telegram/WhatsApp
+        // receive proper NSURL (public.file-url + NSFilenamesPboardType) + image data for images.
+        const jxa = [
+          'ObjC.import("AppKit");',
+          'ObjC.import("Foundation");',
+          "function run(argv) {",
+          "  var p = argv[0];",
+          "  var url = $.NSURL.fileURLWithPath(p);",
+          "  var pb = $.NSPasteboard.generalPasteboard;",
+          "  pb.clearContents;",
+          "  var objs = $.NSMutableArray.alloc.init;",
+          "  objs.addObject(url);",
+          "  var ext = String(p).toLowerCase();",
+          '  if (/\\.(png|jpe?g|webp|gif|bmp|tiff?)$/.test(ext)) {',
+          "    var img = $.NSImage.alloc.initWithContentsOfFile(p);",
+          "    if (img && !img.isNil()) { objs.addObject(img); }",
+          "  }",
+          "  var ok = pb.writeObjects(objs);",
+          "  return ok ? '1' : '0';",
+          "}",
+        ].join("\n");
+        const out = execFileSync("osascript", ["-l", "JavaScript", "-e", jxa, "--", resolvedPath], {
+          timeout: 4000,
+          encoding: "utf8",
+        }).trim();
+        return out === "1";
       }
       clipboard.writeText(resolvedPath);
       return true;

@@ -2366,6 +2366,7 @@ export function postThreadMessage(
   store: ThreePaceStore,
   threadId: string,
   body: {
+    clientMsgId?: string;
     text: string;
     replyToId?: string | null;
     attachments?: Message["attachments"];
@@ -2505,8 +2506,15 @@ export function postThreadMessage(
     thread.lastMessagePreview = body.text || (safeAttachments?.length ? `[附件] ${safeAttachments[0]!.name}` : "");
     thread.lastMessageAt = now;
 
+    const existingMsgs = snap.messagesByThread[threadId] ?? [];
+    const safeClientMsgId =
+      typeof body.clientMsgId === "string" &&
+      /^msg_[a-zA-Z0-9_-]{6,32}$/.test(body.clientMsgId.trim()) &&
+      !existingMsgs.some((m) => m.id === body.clientMsgId!.trim())
+        ? body.clientMsgId.trim()
+        : null;
     const userMsg: Message = {
-      id: makeId("msg"), threadId, role: "user", senderUserId, senderName,
+      id: safeClientMsgId ?? makeId("msg"), threadId, role: "user", senderUserId, senderName,
       kind: body.kind === "skill_share" && body.skillShare ? "skill_share" : "text",
       text: body.text, replyToId: body.replyToId ?? null,
       ...(safeAttachments?.length ? { attachments: safeAttachments } : {}),
@@ -2958,14 +2966,10 @@ export function postThreadMessage(
     const snapNow = store.getSnapshot();
     const lastText = tx.response.botMessages[tx.response.botMessages.length - 1]?.text;
     const pushKind = classifyMessagePushKind(lastText, snapNow.me.name);
-    const currentThread = snapNow.threads.find((t) => t.id === threadId);
-    const isGroupThread = currentThread?.kind === "group";
-    if (!isGroupThread || pushKind === "mention") {
-      void notifyPairedMobiles(
-        { kind: pushKind, threadId },
-        { baseDir: store.dataDir },
-      ).catch(() => {});
-    }
+    void notifyPairedMobiles(
+      { kind: pushKind, threadId },
+      { baseDir: store.dataDir },
+    ).catch(() => {});
   }
 
   for (const deferred of tx.deferredAiList) {
@@ -3845,14 +3849,10 @@ export function pickMessageForBot(
     const snapNow = store.getSnapshot();
     const lastText = tx.response.botMessages[tx.response.botMessages.length - 1]?.text;
     const pushKind = classifyMessagePushKind(lastText, snapNow.me.name);
-    const currentThread = snapNow.threads.find((t) => t.id === threadId);
-    const isGroupThread = currentThread?.kind === "group";
-    if (!isGroupThread || pushKind === "mention") {
-      void notifyPairedMobiles(
-        { kind: pushKind, threadId },
-        { baseDir: store.dataDir },
-      ).catch(() => {});
-    }
+    void notifyPairedMobiles(
+      { kind: pushKind, threadId },
+      { baseDir: store.dataDir },
+    ).catch(() => {});
   }
 
   if (tx.deferred) {

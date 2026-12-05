@@ -392,8 +392,9 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
           author: opts.skillShare.author,
         }
       : null;
+    const clientMsgId = `msg_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
     const optimistic: Message = {
-      id: `local-${Date.now()}`,
+      id: clientMsgId,
       threadId,
       role: "user",
       senderUserId: snapshot.me.id,
@@ -411,6 +412,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       messagesByThread: { ...prev.messagesByThread, [threadId]: [...(prev.messagesByThread[threadId] ?? []), optimistic] },
     }));
     const ok = await desktopApi.sendMessage({
+      clientMsgId,
       threadId,
       text,
       replyToId: opts?.replyToId ?? null,

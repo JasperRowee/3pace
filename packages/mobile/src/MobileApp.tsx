@@ -300,6 +300,52 @@ export function MobileApp({
     return unread + unreadInboxCount;
   }, [snapshot.threads, hiddenOverrides, unreadInboxCount]);
 
+  // Fire native iOS local notifications when new unread messages arrive for non-focused threads
+  const prevThreadActivityRef = useRef<Map<string, { unread: number; lastAt: number }> | null>(null);
+  useEffect(() => {
+    const map = new Map<string, { unread: number; lastAt: number }>();
+    for (const t of snapshot.threads) {
+      map.set(t.id, { unread: t.unreadCount, lastAt: t.lastMessageAt });
+    }
+    const prev = prevThreadActivityRef.current;
+    prevThreadActivityRef.current = map;
+    if (!prev) return;
+    const bridge = (
+      window as unknown as {
+        webkit?: { messageHandlers?: { threePace?: { postMessage?: (msg: unknown) => void } } };
+      }
+    ).webkit?.messageHandlers?.threePace;
+    if (!bridge?.postMessage) return;
+
+    const topScreen = stack[stack.length - 1];
+    const currentOpenId =
+      topScreen?.kind === "thread"
+        ? topScreen.threadId
+        : isSplitWide && activeTab === "chats"
+          ? selectedSplitThreadId
+          : null;
+    for (const t of snapshot.threads) {
+      if (hiddenOverrides[t.id] ?? t.hidden) continue;
+      const old = prev.get(t.id);
+      const isNewUnread =
+        t.unreadCount > 0 &&
+        (!old || t.unreadCount > old.unread || t.lastMessageAt > old.lastAt);
+      if (!isNewUnread) continue;
+      const isViewingNow =
+        typeof document !== "undefined" &&
+        !document.hidden &&
+        currentOpenId === t.id;
+      if (isViewingNow) continue;
+      bridge.postMessage({
+        type: "postLocalNotification",
+        title: t.title || "3pace",
+        body: t.lastMessagePreview?.trim() || "收到一条新消息",
+        threadId: t.id,
+        badge: totalUnread,
+      });
+    }
+  }, [snapshot.threads, hiddenOverrides, stack, isSplitWide, activeTab, selectedSplitThreadId, totalUnread]);
+
   const defaultSplitThreadId = useMemo(() => {
     const visible = snapshot.threads
       .filter((t) => !(hiddenOverrides[t.id] ?? t.hidden))

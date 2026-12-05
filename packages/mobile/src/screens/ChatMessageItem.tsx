@@ -1990,7 +1990,15 @@ export function ChatMessageItem({
   const hasPendingActionCard = Boolean(card && card.status === "pending");
   const hasPendingTaskApproval = Boolean(msg.liveTaskCard && msg.liveTaskCard.phase === "awaiting_approval");
   const isApprovalState = hasPendingActionCard || hasPendingTaskApproval;
-  const hasActiveTaskCard = Boolean(msg.liveTaskCard && !isTerminalTaskCard && !hasPendingTaskApproval);
+  const isStaleZombieTaskCard = Boolean(
+    msg.liveTaskCard &&
+      !isTerminalTaskCard &&
+      !hasPendingTaskApproval &&
+      Date.now() - (msg.liveTaskCard.updatedAt || msg.liveTaskCard.startedAt || 0) > 30 * 60_000,
+  );
+  const hasActiveTaskCard = Boolean(
+    msg.liveTaskCard && !isTerminalTaskCard && !hasPendingTaskApproval && !isStaleZombieTaskCard,
+  );
   const hasRunningToolLive =
     Boolean(runningTool) && (isStreaming || Boolean(rawSenderBot?.busy) || !msg.text.trim());
   const isEmptyPendingBotBubble =

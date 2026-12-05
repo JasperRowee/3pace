@@ -83,13 +83,19 @@ export interface MobileLiveTaskCardProps {
 }
 
 export function MobileLiveTaskCard({
-  card,
+  card: rawCard,
   onApprove,
   onCancel,
   onStop,
   onAdoptBlind,
   onSaveBlindReference,
 }: MobileLiveTaskCardProps) {
+  const isStaleZombie =
+    rawCard.phase !== "completed" &&
+    rawCard.phase !== "cancelled" &&
+    rawCard.phase !== "awaiting_approval" &&
+    Date.now() - (rawCard.updatedAt || rawCard.startedAt || 0) > 30 * 60_000;
+  const card: LiveTaskCardPayload = isStaleZombie ? { ...rawCard, phase: "completed" } : rawCard;
   const [busyAction, setBusyAction] = useState<"approve" | "cancel" | "stop" | "adopt" | "save_ref" | null>(null);
   const [localResolved, setLocalResolved] = useState<"approved" | "cancelled" | "stopped" | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);

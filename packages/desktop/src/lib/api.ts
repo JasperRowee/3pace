@@ -316,6 +316,7 @@ export const desktopApi = {
   },
 
   async sendMessage(payload: {
+    clientMsgId?: string;
     threadId: string;
     text: string;
     replyToId?: string | null;

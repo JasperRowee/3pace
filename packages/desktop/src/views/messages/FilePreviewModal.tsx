@@ -457,7 +457,7 @@ export function FilePreviewModal({ target, onClose }: FilePreviewModalProps) {
       if (ok) {
         setCopiedFile(true);
         window.setTimeout(() => setCopiedFile(false), 1600);
-        showToast("已复制文件，切到 Telegram / WhatsApp / 微信 按 ⌘V 即可发送");
+        showToast("已复制文件");
       } else {
         showToast("文件在磁盘上不存在或无法复制", "error");
       }

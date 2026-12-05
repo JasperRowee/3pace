@@ -1805,7 +1805,14 @@ function InlineTasksPanel({ focusedBotId }: { focusedBotId?: string | null }) {
   const botById = useMemo(() => new Map(snapshot.bots.map((b) => [b.id, b])), [snapshot.bots]);
 
   const { activeTasks, completedTasks } = useMemo(() => {
-    const pool = deriveThreadTaskLines(thread?.id, snapshot.taskLines, snapshot.messagesByThread);
+    const nowMs = Date.now();
+    const rawPool = deriveThreadTaskLines(thread?.id, snapshot.taskLines, snapshot.messagesByThread);
+    const pool = rawPool.map((t) => {
+      if (t.status === "running" && nowMs - (t.updatedAt ?? t.createdAt ?? 0) > 30 * 60_000) {
+        return { ...t, status: "done" as const, completedAt: t.completedAt ?? t.updatedAt ?? nowMs };
+      }
+      return t;
+    });
 
     const sortFocusedAndTime = (a: TaskLineItem, b: TaskLineItem) => {
       if (focusedBotId) {

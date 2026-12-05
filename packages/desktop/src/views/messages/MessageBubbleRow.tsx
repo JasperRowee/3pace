@@ -2413,7 +2413,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
             <MultiSelectCheckbox checked={isSelected} />
           </div>
         ) : null}
-        <div className={cn("flex min-w-0 flex-1 flex-col items-end gap-1", multiSelectMode && "pointer-events-none")}>
+        <div className={cn("relative flex min-w-0 flex-1 flex-col items-end gap-1", multiSelectMode && "pointer-events-none")}>
           {quoted ? <QuotePill quoted={quoted} align="end" /> : null}
           {msg.contextCapsule ? (
             <ContextCapsuleChip
@@ -2575,11 +2575,17 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
           {!editing && !multiSelectMode ? (
             <div
               className={cn(
-                "flex items-center justify-end gap-0.5 text-[var(--ink-tertiary)] transition-opacity",
+                "pointer-events-none absolute -bottom-[26px] right-0 z-20 flex items-center justify-end gap-0.5 rounded-full px-1 py-0.5 text-[var(--ink-tertiary)] transition-opacity",
                 keepToolsVisible
-                  ? "opacity-100"
-                  : "opacity-0 group-hover:opacity-100 focus-within:opacity-100",
+                  ? "pointer-events-auto opacity-100"
+                  : "opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100",
               )}
+              style={{
+                background: "color-mix(in srgb, var(--bg-elevated) 92%, transparent)",
+                border: "0.5px solid var(--edge-hairline)",
+                boxShadow: "0 2px 8px rgba(0, 0, 0, 0.06)",
+                backdropFilter: "blur(6px)",
+              }}
             >
               {tools}
             </div>
@@ -2640,8 +2646,16 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
         loopState.status === "waiting_process" ||
         loopState.status === "paused"),
   );
+  const isStaleZombieLiveTask = Boolean(
+    msg.liveTaskCard &&
+      msg.liveTaskCard.phase !== "completed" &&
+      msg.liveTaskCard.phase !== "cancelled" &&
+      msg.liveTaskCard.phase !== "awaiting_approval" &&
+      Date.now() - (msg.liveTaskCard.updatedAt || msg.liveTaskCard.startedAt || 0) > 30 * 60_000,
+  );
   const hasActiveLiveTask = Boolean(
     msg.liveTaskCard &&
+      !isStaleZombieLiveTask &&
       msg.liveTaskCard.phase !== "completed" &&
       msg.liveTaskCard.phase !== "cancelled" &&
       msg.liveTaskCard.phase !== "awaiting_approval",
@@ -2698,7 +2712,9 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
       Boolean(msg.actionCard && msg.actionCard.status !== "pending") ||
       Boolean(
         msg.liveTaskCard &&
-          (msg.liveTaskCard.phase === "completed" || msg.liveTaskCard.phase === "cancelled"),
+          (isStaleZombieLiveTask ||
+            msg.liveTaskCard.phase === "completed" ||
+            msg.liveTaskCard.phase === "cancelled"),
       ) ||
       isStopped);
 
@@ -2779,7 +2795,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
           <MultiSelectCheckbox checked={isSelected} />
         </div>
       ) : null}
-      <div className={cn("flex min-w-0 flex-1 flex-col gap-1.5", multiSelectMode && "pointer-events-none")}>
+      <div className={cn("relative flex min-w-0 flex-1 flex-col gap-1.5", multiSelectMode && "pointer-events-none")}>
         <div className="flex items-center gap-2" style={{ paddingLeft: rowGutter }}>
           <span
             className={isRemoteHuman ? "font-medium text-[var(--ink-secondary)]" : "text-[var(--ink-tertiary)]"}
@@ -3091,7 +3107,9 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
                     {!hasTextBody &&
                     msg.kind === "task_card" &&
                     msg.liveTaskCard &&
-                    (msg.liveTaskCard.phase === "completed" || msg.liveTaskCard.phase === "cancelled") ? (
+                    (isStaleZombieLiveTask ||
+                      msg.liveTaskCard.phase === "completed" ||
+                      msg.liveTaskCard.phase === "cancelled") ? (
                       <div className="my-0.5">
                         <LiveTaskCard
                           card={msg.liveTaskCard}
@@ -3179,12 +3197,18 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
 
         {!multiSelectMode ? (
           <div
-            style={{ paddingLeft: rowGutter }}
+            style={{
+              left: rowGutter,
+              background: "color-mix(in srgb, var(--bg-elevated) 92%, transparent)",
+              border: "0.5px solid var(--edge-hairline)",
+              boxShadow: "0 2px 8px rgba(0, 0, 0, 0.06)",
+              backdropFilter: "blur(6px)",
+            }}
             className={cn(
-              "flex items-center gap-0.5 text-[var(--ink-tertiary)] transition-opacity",
+              "pointer-events-none absolute -bottom-[26px] z-20 flex items-center gap-0.5 rounded-full px-1 py-0.5 text-[var(--ink-tertiary)] transition-opacity",
               keepToolsVisible
-                ? "opacity-100"
-                : "opacity-0 group-hover:opacity-100 focus-within:opacity-100",
+                ? "pointer-events-auto opacity-100"
+                : "opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100",
             )}
           >
             {tools}

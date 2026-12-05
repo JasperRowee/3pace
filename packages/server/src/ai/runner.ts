@@ -4516,14 +4516,10 @@ export function startThreadAiRun(
           if (!isFailure && !run.controller.signal.aborted) {
             const snapNow = store.getSnapshot();
             const pushKind = classifyMessagePushKind(resolvedText, snapNow.me.name);
-            const currentThread = snapNow.threads.find((t) => t.id === params.threadId);
-            const isGroupThread = params.isGroup || currentThread?.kind === "group";
-            if (!isGroupThread || pushKind === "mention") {
-              void notifyPairedMobiles(
-                { kind: pushKind, threadId: params.threadId },
-                { baseDir: store.dataDir },
-              ).catch(() => {});
-            }
+            void notifyPairedMobiles(
+              { kind: pushKind, threadId: params.threadId },
+              { baseDir: store.dataDir },
+            ).catch(() => {});
           }
         }
         emitTurnCompleteOnce(run, {

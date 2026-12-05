@@ -1,0 +1,7 @@
+name = "3pace-apns-relay"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+
+[vars]
+APNS_TEAM_ID = "WD42WW4PX7"
+APNS_BUNDLE_ID = "io.3pace.mobile"

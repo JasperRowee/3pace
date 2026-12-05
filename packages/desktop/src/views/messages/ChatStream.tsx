@@ -2072,7 +2072,7 @@ export function ChatStream({
     setAttachedCapsule(null);
     setReplyTo(null);
     isNearBottomRef.current = true;
-    pinToBottom();
+    requestAnimationFrame(() => pinToBottom());
 
     if (isRecipientBusy && !forceImmediate) {
       setQueuedMessages((prev) => [
@@ -2151,7 +2151,7 @@ export function ChatStream({
   const handleSendQueuedNow = async (item: QueuedChatItem) => {
     setQueuedMessages((prev) => prev.filter((q) => q.id !== item.id));
     isNearBottomRef.current = true;
-    pinToBottom();
+    requestAnimationFrame(() => pinToBottom());
     try {
       await sendMessage(item.threadId, item.text, {
         replyToId: item.replyTo?.id ?? null,
@@ -2747,7 +2747,7 @@ export function ChatStream({
           ref={messagesInnerRef}
           className={cn(
             COLUMN,
-            "flex flex-col gap-5 pb-6",
+            "flex flex-col gap-2.5 pb-10",
             pinnedMessages.length > 0 ? "pt-[102px]" : "pt-[72px]",
           )}
         >

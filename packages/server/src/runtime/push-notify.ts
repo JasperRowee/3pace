@@ -727,14 +727,14 @@ export async function notifyPairedMobiles(
   }
 
   // Desktop-active suppression:
-  // - "test", "mention", & "approval" ALWAYS push even while desktop is active
-  // - "message" suppresses while desktop active unless user explicitly enabled pushWhenDesktopActive=true
+  // - Default to pushing to mobile even while desktop is running (users often step away from Mac
+  //   or have other threads focused), unless user explicitly opted out via pushWhenDesktopActive=false.
   if (event.kind !== "test" && isDesktopRecentlyActive(60_000)) {
     const allowWhenDesktopActive =
       event.kind === "mention" || event.kind === "approval"
         ? true
         : event.kind === "message"
-          ? prefs.pushWhenDesktopActive === true
+          ? prefs.pushWhenDesktopActive !== false
           : true;
     if (!allowWhenDesktopActive) {
       return {
@@ -794,14 +794,12 @@ export async function notifyPairedMobiles(
       attempted += 1;
       const isLocalLoopback = device.gatewayUrl.startsWith("http://127.0.0.1");
       const isDirectApns = device.gatewayUrl.toLowerCase() === DIRECT_APNS_GATEWAY;
+      const effectiveGatewayUrl =
+        isDirectApns && (!apnsDirectReady || !apnsConfig) && !opts?.fetchImpl
+          ? "https://3pace-apns-relay.apns-relay.workers.dev"
+          : device.gatewayUrl;
 
-      if (!opts?.fetchImpl && !isLocalLoopback && isDirectApns) {
-        if (!apnsDirectReady || !apnsConfig) {
-          const reason = "APNs direct config missing or .p8 key file not found";
-          console.warn(`[push-notify] Skipping device ${device.deviceId}: ${reason}`);
-          errors.push({ deviceId: device.deviceId, status: 0, reason });
-          return;
-        }
+      if (!opts?.fetchImpl && !isLocalLoopback && isDirectApns && apnsDirectReady && apnsConfig) {
         try {
           const directRes = await sendDirectApnsPush(device, event, apnsConfig);
           if (directRes.ok) {
@@ -833,16 +831,18 @@ export async function notifyPairedMobiles(
       const timer = setTimeout(() => controller.abort(), PUSH_TIMEOUT_MS);
       timer.unref?.();
 
-      const endpoint = `${device.gatewayUrl.replace(/\/+$/, "")}/v1/push`;
-      // Strict zero-plaintext privacy contract: ONLY pushToken, kind, and optional threadId
+      const endpoint = `${effectiveGatewayUrl.replace(/\/+$/, "")}/v1/push`;
+      // Strict zero-plaintext privacy contract: ONLY pushToken, kind, optional threadId & sandbox flag
       const wirePayload: {
         pushToken: string;
         kind: MobilePushEvent["kind"];
         threadId?: string;
+        sandbox?: boolean;
       } = {
         pushToken: device.pushToken,
         kind: event.kind,
         ...(event.threadId !== undefined ? { threadId: event.threadId } : {}),
+        ...(isDirectApns ? { sandbox: device.sandbox !== false } : {}),
       };
 
       try {

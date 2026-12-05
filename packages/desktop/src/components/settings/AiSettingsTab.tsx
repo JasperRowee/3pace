@@ -1185,7 +1185,8 @@ export function AiSettingsTab({
           const isPostAuthHere = postAuthSetup?.platformId === section.id;
           const msg = platformFeedback?.platformId === section.id ? platformFeedback.text : null;
           const hasExistingLocalOAuth = section.accounts.some((a) => !a.account.apiKeyConfigured);
-          const localOAuthBlockedBySingleLimit = !section.supportsMultiLocalOAuth && hasExistingLocalOAuth;
+          const localOAuthBlockedBySingleLimit = false;
+          void hasExistingLocalOAuth;
 
           const togglePlatformConnectPanel = () => {
             if (isPanelOpen) {

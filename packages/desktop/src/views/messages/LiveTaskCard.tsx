@@ -1069,10 +1069,16 @@ type SoloStepDraft = NonNullable<LiveTaskCardPayload["steps"]>[number];
 type ClaimWorkerDraft = NonNullable<LiveTaskCardPayload["claimPool"]>["workers"][number];
 
 export const LiveTaskCard = memo(function LiveTaskCard({
-  card,
+  card: rawCard,
   modelOptions,
   onRefresh,
 }: LiveTaskCardProps) {
+  const isStaleZombie =
+    rawCard.phase !== "completed" &&
+    rawCard.phase !== "cancelled" &&
+    rawCard.phase !== "awaiting_approval" &&
+    Date.now() - (rawCard.updatedAt || rawCard.startedAt || 0) > 30 * 60_000;
+  const card: LiveTaskCardPayload = isStaleZombie ? { ...rawCard, phase: "completed" } : rawCard;
   const isApproval = card.phase === "awaiting_approval";
   const isActiveExecution = card.phase !== "completed" && card.phase !== "cancelled" && card.phase !== "awaiting_approval";
 

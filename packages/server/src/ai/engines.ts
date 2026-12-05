@@ -906,9 +906,12 @@ function getProfileAuthCandidates(engine: AiEngineId, profileDir: string): strin
   }
   if (engine === "gemini") {
     return [
-      path.join(profileDir, "oauth_creds.json"),
-      path.join(profileDir, "google_accounts.json"),
+      path.join(profileDir, ".gemini", "gemini-credentials.json"),
+      path.join(profileDir, "gemini-credentials.json"),
       path.join(profileDir, ".gemini", "oauth_creds.json"),
+      path.join(profileDir, "oauth_creds.json"),
+      path.join(profileDir, ".gemini", "google_accounts.json"),
+      path.join(profileDir, "google_accounts.json"),
     ];
   }
   if (engine === "grok") {
@@ -1092,7 +1095,7 @@ export function buildEngineLoginCommand(engine: AiEngineId, profileDir: string, 
       : engine === "claude"
         ? `CLAUDE_CONFIG_DIR=${shellSingleQuote(profileDir)} XDG_CONFIG_HOME=${shellSingleQuote(xdgDir)} `
         : engine === "gemini"
-          ? `GEMINI_CLI_HOME=${shellSingleQuote(profileDir)} XDG_CONFIG_HOME=${shellSingleQuote(xdgDir)} `
+          ? `env -u GEMINI_API_KEY -u GOOGLE_API_KEY GEMINI_FORCE_FILE_STORAGE=true GEMINI_CLI_HOME=${shellSingleQuote(profileDir)} XDG_CONFIG_HOME=${shellSingleQuote(xdgDir)} `
           : engine === "grok"
             ? `HOME=${shellSingleQuote(profileDir)} XDG_CONFIG_HOME=${shellSingleQuote(xdgDir)} `
             : `XDG_CONFIG_HOME=${shellSingleQuote(xdgDir)} GEMINI_CLI_HOME=${shellSingleQuote(profileDir)} `;
@@ -1662,6 +1665,7 @@ export function resolveAccountExecutionContext(
     CODEX_HOME: customRecord.profileDir,
     CLAUDE_CONFIG_DIR: customRecord.profileDir,
     GEMINI_CLI_HOME: customRecord.profileDir,
+    ...(engine === "gemini" ? { GEMINI_FORCE_FILE_STORAGE: "true" } : {}),
     XDG_CONFIG_HOME: xdgConfig,
     ...(engine === "grok" ? { HOME: customRecord.profileDir } : {}),
   };

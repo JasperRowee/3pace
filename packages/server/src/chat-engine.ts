@@ -525,6 +525,11 @@ export function pickRespondingBot(
   }
 
   if (effectiveRouting.startsWith("model:")) {
+    // Multi-human shared group anti-hijack: persisted group.recipientRouting = "model:..." should NOT
+    // hijack unmentioned human chat (only an explicit per-message opts.recipientRouting may).
+    if (group.memberFriendIds.length > 0 && !opts?.recipientRouting?.startsWith("model:")) {
+      return null;
+    }
     const rawSlug = effectiveRouting.slice("model:".length).trim();
     const targetStem = normalizeModelStem(rawSlug);
     const matchesSlug = (bot: Bot) => {

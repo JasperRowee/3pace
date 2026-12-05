@@ -2683,6 +2683,74 @@ export async function runSinglePrompt(
     console.warn(`[3pace quota-guard warn] ${primaryGuard.reason}`);
   }
 
+  // Proactive low-quota same-engine account protection:
+  // If 5h remaining < 10% or 7d remaining < 5% AND a healthier authenticated same-engine backup exists,
+  // seamlessly switch before hitting a mid-run 429 error.
+  {
+    const engineStatus = connectedEngines.find((e) => e.engine === effectiveBot.engine);
+    const accounts = engineStatus?.accounts ?? [];
+    if (accounts.length > 1) {
+      const currentAccountId =
+        (effectiveBot.accountProfileId && effectiveBot.accountProfileId.trim()) ||
+        engineStatus?.activeAccountId ||
+        `default_${effectiveBot.engine}`;
+      const currentAcc =
+        accounts.find((a) => a.id === currentAccountId) ??
+        accounts.find((a) => a.active) ??
+        accounts[0];
+      const q = currentAcc?.quota ?? engineStatus?.quota;
+      const fiveHrLeft =
+        q?.fiveHourAvailable && typeof q.fiveHourLeftPct === "number"
+          ? q.fiveHourLeftPct
+          : q?.fiveHourAvailable && typeof q.fiveHourUsedPct === "number"
+            ? Math.max(0, 100 - q.fiveHourUsedPct)
+            : null;
+      const sevenDayLeft =
+        q?.sevenDayAvailable && typeof q.sevenDayLeftPct === "number"
+          ? q.sevenDayLeftPct
+          : q?.sevenDayAvailable && typeof q.weeklyUsedPct === "number"
+            ? Math.max(0, 100 - q.weeklyUsedPct)
+            : null;
+      const lowFiveHr = fiveHrLeft !== null && fiveHrLeft < 10;
+      const lowSevenDay = sevenDayLeft !== null && sevenDayLeft < 5;
+      if (lowFiveHr || lowSevenDay) {
+        const sameEngineAlt = findNextAvailableSameEngineAccount(
+          store.dataDir,
+          effectiveBot.engine,
+          currentAccountId,
+          store,
+        );
+        if (sameEngineAlt) {
+          const altQ = sameEngineAlt.quota;
+          const altFiveHrLeft =
+            altQ?.fiveHourAvailable && typeof altQ.fiveHourLeftPct === "number"
+              ? altQ.fiveHourLeftPct
+              : altQ?.fiveHourAvailable && typeof altQ.fiveHourUsedPct === "number"
+                ? Math.max(0, 100 - altQ.fiveHourUsedPct)
+                : 100;
+          const altSevenDayLeft =
+            altQ?.sevenDayAvailable && typeof altQ.sevenDayLeftPct === "number"
+              ? altQ.sevenDayLeftPct
+              : altQ?.sevenDayAvailable && typeof altQ.weeklyUsedPct === "number"
+                ? Math.max(0, 100 - altQ.weeklyUsedPct)
+                : 100;
+          const isBackupHealthier =
+            (lowFiveHr && altFiveHrLeft > (fiveHrLeft ?? 0) + 5) ||
+            (lowSevenDay && altSevenDayLeft > (sevenDayLeft ?? 0) + 5);
+          if (isBackupHealthier) {
+            effectiveBot = {
+              ...effectiveBot,
+              accountProfileId: sameEngineAlt.id,
+            };
+            opts.onStatus?.(
+              `主账号剩余额度偏低，已提前切至同引擎备用账号「${sameEngineAlt.label}」`,
+            );
+          }
+        }
+      }
+    }
+  }
+
   const cliCandidates: CliEngineId[] = [];
   if (
     effectiveBot.engine === "codex" ||

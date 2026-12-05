@@ -1488,6 +1488,7 @@ export const desktopApi = {
     artifactId?: string;
     text?: string;
     attachments?: ChatAttachment[];
+    localPath?: string;
   }): Promise<{ ok: boolean; count?: number; error?: string }> {
     const res = await reqJson<{ ok?: boolean; count?: number; error?: string }>(
       "/api/messages/forward",

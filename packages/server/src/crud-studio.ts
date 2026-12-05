@@ -130,6 +130,16 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
         const hasWorkspaceGrant = grants.some(
           (g) => g.targetKind === "project" || (g.targetKind as string) === "group",
         );
+        const titleLower = (body.title ?? "").trim().toLowerCase();
+        const isMemoryDoc =
+          titleLower === "memory" ||
+          titleLower === "memory.md" ||
+          titleLower.includes("项目记忆") ||
+          titleLower.includes("project memory") ||
+          titleLower.includes("长期记忆");
+        const hasProjectOrGroup = Boolean(body.projectId || body.groupId);
+        const defaultVisibility =
+          hasWorkspaceGrant || (hasProjectOrGroup && !isMemoryDoc) ? "shared" : "private";
         const doc: DocItem = {
           id: body.id ?? makeId("doc"),
           title: body.title ?? "未命名文稿",
@@ -144,7 +154,7 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
           ...(body.isRemoteShared !== undefined ? { isRemoteShared: body.isRemoteShared } : {}),
           projectId: body.projectId ?? null,
           groupId: body.groupId ?? null,
-          visibility: body.visibility ?? (hasWorkspaceGrant ? "shared" : "private"),
+          visibility: body.visibility ?? defaultVisibility,
           grants,
           content: body.content ?? "",
           sheets: body.sheets ?? (body.kind === "sheet" ? [{ id: makeId("tab"), title: "Sheet1", frozenRows: 1, frozenCols: 0, colWidths: {}, rows: [[{ raw: "A1" }, { raw: "B1" }], [{ raw: "" }, { raw: "" }]] }] : undefined),

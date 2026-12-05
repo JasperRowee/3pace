@@ -1720,7 +1720,7 @@ export function ChatStream({
         return false;
       }
       if (isThreadBusy) return true;
-      return m.id === lastMsg.id && Date.now() - (m.createdAt ?? 0) < 180_000;
+      return m.id === lastMsg.id && Date.now() - (m.createdAt ?? 0) < 900_000;
     });
   }, [suppressedPendingMessages, messages, snapshot.taskLines, isThreadBusy]);
 
@@ -2472,14 +2472,18 @@ export function ChatStream({
   const isAwaitingInstantDraft = Boolean(
     awaitingBotReply &&
       awaitingBotReply.threadId === thread.id &&
-      Date.now() - awaitingBotReply.at < 30_000,
+      Date.now() - awaitingBotReply.at < 120_000,
+  );
+  const lastVisibleMsg = visibleMessages[visibleMessages.length - 1] as
+    | (Message & { isRemoteFriend?: boolean })
+    | undefined;
+  const lastVisibleIsHuman = Boolean(
+    lastVisibleMsg && (lastVisibleMsg.role === "user" || lastVisibleMsg.isRemoteFriend),
   );
   const showInstantLiveDraft =
     hasActiveSuppressedPlanning ||
     isAwaitingInstantDraft ||
-    (isThreadBusy &&
-      visibleMessages.length > 0 &&
-      visibleMessages[visibleMessages.length - 1]?.role === "user");
+    (isThreadBusy && lastVisibleIsHuman);
 
   const instantLiveDraftBot = (() => {
     const suppressedBotId = suppressedPendingMessages[suppressedPendingMessages.length - 1]?.senderBotId;
@@ -2823,9 +2827,23 @@ export function ChatStream({
                   <div className="flex min-w-0 items-center gap-2">
                     <span
                       aria-hidden="true"
-                      className="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--ink-primary)]/70 animate-pulse"
-                    />
-                    <span className="truncate font-medium">正在规划与确认方案…</span>
+                      className="inline-flex items-center gap-1"
+                    >
+                      <span className="inline-block h-1.5 w-1.5 rounded-full bg-[var(--ink-primary)]/60 animate-pulse" />
+                      <span
+                        className="inline-block h-1.5 w-1.5 rounded-full bg-[var(--ink-primary)]/45 animate-pulse"
+                        style={{ animationDelay: "160ms" }}
+                      />
+                      <span
+                        className="inline-block h-1.5 w-1.5 rounded-full bg-[var(--ink-primary)]/30 animate-pulse"
+                        style={{ animationDelay: "320ms" }}
+                      />
+                    </span>
+                    {instantLiveDraftBot?.currentActivity ? (
+                      <span className="truncate text-[12.5px] text-[var(--ink-tertiary)]">
+                        {instantLiveDraftBot.currentActivity}
+                      </span>
+                    ) : null}
                   </div>
                   {isThreadBusy ? (
                     <button

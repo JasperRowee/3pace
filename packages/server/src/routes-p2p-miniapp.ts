@@ -750,7 +750,18 @@ export function registerP2pAndMiniAppRoutes(
         typeof body.writeRequiresConfirmCard === "boolean" ? body.writeRequiresConfirmCard : undefined,
     });
 
+    const threadId = typeof body.threadId === "string" && body.threadId.trim() ? body.threadId.trim() : undefined;
     const result = ctx.store.mutate("mini_app_created", (snap) => {
+      let resolvedProjectId: string | null | undefined =
+        typeof body.projectId === "string" || body.projectId === null
+          ? body.projectId || null
+          : undefined;
+      if (!resolvedProjectId && threadId) {
+        const linkedGroup = snap.groups.find((g) => g.threadId === threadId);
+        if (linkedGroup?.projectId) {
+          resolvedProjectId = linkedGroup.projectId;
+        }
+      }
       const appItem: MiniAppItem = {
         id: typeof body.id === "string" && body.id.trim() ? body.id.trim() : makeShortId("app"),
         name: typeof body.name === "string" && body.name.trim() ? body.name.trim() : "新小程序",
@@ -758,9 +769,7 @@ export function registerP2pAndMiniAppRoutes(
         kind: rawKind,
         ...(url ? { url } : {}),
         ...(htmlContent !== undefined ? { htmlContent } : {}),
-        ...(typeof body.projectId === "string" || body.projectId === null
-          ? { projectId: body.projectId || null }
-          : {}),
+        ...(resolvedProjectId !== undefined ? { projectId: resolvedProjectId } : {}),
         appKind: inferMiniAppKind({ appKind: rawAppKind, kind: rawKind, url }),
         ...(typeof body.localPath === "string" && body.localPath.trim() ? { localPath: body.localPath.trim() } : {}),
         ...(typeof body.startCommand === "string" && body.startCommand.trim()
@@ -780,7 +789,6 @@ export function registerP2pAndMiniAppRoutes(
       return { ok: true, miniApp: appItem };
     });
 
-    const threadId = typeof body.threadId === "string" && body.threadId.trim() ? body.threadId.trim() : undefined;
     void sync.pushMiniAppUpdate(result.miniApp, { threadId }).catch(() => {});
 
     return { handled: true, status: 200, payload: result };
@@ -1866,11 +1874,26 @@ export function registerP2pAndMiniAppRoutes(
       addAttachment(savedAttachment);
     }
 
-    // 3. Copy explicit attachments passed in request body
+    // 3. Copy explicit attachments passed in request body (materialize synthetic local-* files into real attachments)
     if (Array.isArray(body.attachments)) {
       for (const raw of body.attachments) {
         if (!raw || typeof raw !== "object") continue;
         const att = raw as Partial<ChatAttachment>;
+        const rawLocalPath = typeof att.localPath === "string" ? att.localPath.trim() : "";
+        if (
+          rawLocalPath &&
+          (!att.id || att.id.startsWith("local-")) &&
+          fs.existsSync(rawLocalPath) &&
+          fs.statSync(rawLocalPath).isFile()
+        ) {
+          const uploaded = saveUploadedAttachment(ctx.store, {
+            name: (typeof att.name === "string" && att.name.trim()) || path.basename(rawLocalPath),
+            mimeType: typeof att.mimeType === "string" ? att.mimeType : undefined,
+            sourcePath: rawLocalPath,
+          });
+          addAttachment(uploaded.attachment);
+          continue;
+        }
         if (typeof att.id === "string" && att.id.trim() && typeof att.name === "string") {
           addAttachment({
             id: att.id.trim(),
@@ -1882,11 +1905,26 @@ export function registerP2pAndMiniAppRoutes(
               typeof att.url === "string" && att.url.trim()
                 ? att.url.trim()
                 : `/api/attachments/${encodeURIComponent(att.id.trim())}/${encodeURIComponent(att.name)}`,
-            ...(typeof att.localPath === "string" ? { localPath: att.localPath } : {}),
+            ...(rawLocalPath ? { localPath: rawLocalPath } : {}),
             ...(typeof att.textPreview === "string" ? { textPreview: att.textPreview } : {}),
           });
         }
       }
+    }
+
+    // 4. Materialize explicit localPath passed in request body (e.g. forwarding from FilePreviewModal for a local file)
+    const explicitLocalPath = typeof body.localPath === "string" ? body.localPath.trim() : "";
+    if (
+      explicitLocalPath &&
+      forwardedAttachments.length === 0 &&
+      fs.existsSync(explicitLocalPath) &&
+      fs.statSync(explicitLocalPath).isFile()
+    ) {
+      const uploaded = saveUploadedAttachment(ctx.store, {
+        name: path.basename(explicitLocalPath),
+        sourcePath: explicitLocalPath,
+      });
+      addAttachment(uploaded.attachment);
     }
 
     const forwardedSkillShare = sourceMsg?.kind === "skill_share" && sourceMsg.skillShare ? structuredClone(sourceMsg.skillShare) : null;

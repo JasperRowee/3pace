@@ -2172,14 +2172,14 @@ export function ChatMessageItem({
   };
 
   const liveStatusHeader = isConfirmBeforeRender
-    ? "正在规划与确认方案…"
+    ? "思考中…"
     : runningTool
-      ? `协作中 · ${runningTool.summary?.startsWith("正在") ? runningTool.summary : `调用 ${runningTool.name}`}`
+      ? `${runningTool.summary?.startsWith("正在") ? runningTool.summary : `调用 ${runningTool.name}`}`
       : runningWorkflowStep
-        ? `协作中 · ${runningWorkflowStep.botName} ${runningWorkflowStep.title}`
+        ? `${runningWorkflowStep.botName} · ${runningWorkflowStep.title}`
         : hasActiveTaskCard
-          ? `协作中 · ${msg.liveTaskCard?.phase === "summarizing" ? "汇总结果中" : "并行执行中"}`
-          : "草稿中 · 正在思考";
+          ? `${msg.liveTaskCard?.phase === "summarizing" ? "汇总结果中" : "并行执行中"}`
+          : "思考中…";
 
   const liveTaskStepCount =
     (msg.liveTaskCard?.steps?.length ?? 0) +

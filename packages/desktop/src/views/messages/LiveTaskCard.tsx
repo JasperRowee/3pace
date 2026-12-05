@@ -2297,9 +2297,20 @@ export const LiveTaskCard = memo(function LiveTaskCard({
               <div className="flex flex-col divide-y" style={{ borderColor: "var(--edge-hairline)" }}>
                 {(card.workers ?? []).map((w) => {
                   const isOpen = Boolean(expandedOutputIds[w.id]);
+                  const effectiveStatus =
+                    card.phase === "completed" && (w.status === "running" || w.status === "pending")
+                      ? "done"
+                      : card.phase === "cancelled" && (w.status === "running" || w.status === "pending")
+                        ? "failed"
+                        : w.status;
+                  const wEndMs =
+                    w.completedAt ??
+                    (effectiveStatus === "done" || effectiveStatus === "failed"
+                      ? card.updatedAt
+                      : nowMs);
                   const wElapsed =
                     w.startedAt != null
-                      ? Math.max(0, (w.completedAt ?? nowMs) - w.startedAt)
+                      ? Math.max(0, wEndMs - w.startedAt)
                       : null;
                   const cleanSummary = stripMarkdownFileLinks(w.summary);
                   const cleanOutput = stripMarkdownFileLinks(w.output);
@@ -2325,7 +2336,7 @@ export const LiveTaskCard = memo(function LiveTaskCard({
                         )}
                       >
                         <div className="flex min-w-0 flex-1 items-center gap-2">
-                          <StatusGlyph status={w.status} />
+                          <StatusGlyph status={effectiveStatus} />
                           <ModelFamilyIcon family={family} size={11.5} />
                           <span className="shrink-0 text-[12px] font-medium text-[var(--ink-primary)]">
                             {formatModelLabel(w.model)}
@@ -2346,20 +2357,20 @@ export const LiveTaskCard = memo(function LiveTaskCard({
                           <span
                             style={{
                               color:
-                                w.status === "done"
+                                effectiveStatus === "done"
                                   ? "var(--status-online)"
-                                  : w.status === "failed"
+                                  : effectiveStatus === "failed"
                                     ? "var(--status-danger)"
                                     : "var(--ink-tertiary)",
                             }}
                           >
-                            {w.status === "running"
+                            {effectiveStatus === "running"
                               ? card.mode === "blind"
                                 ? "作答中"
                                 : "执行中"
-                              : w.status === "done"
+                              : effectiveStatus === "done"
                                 ? "已完成"
-                                : w.status === "failed"
+                                : effectiveStatus === "failed"
                                   ? "失败"
                                   : "等待"}
                           </span>

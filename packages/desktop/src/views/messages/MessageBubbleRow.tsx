@@ -13,7 +13,7 @@ import type {
   ThreadReadReceipt,
   ThreadSummary,
 } from "@3pace/shared";
-import { BotAvatar, Button, ContextCapsuleChip, PersonAvatar, botInk, cn } from "@3pace/ui";
+import { BotAvatar, Button, ContextCapsuleChip, PersonAvatar, ThreePaceEmoji, botInk, cn } from "@3pace/ui";
 import {
   Check,
   CheckCheck,
@@ -325,7 +325,7 @@ function MessageReactionsBar({
                 : "0.5px solid var(--edge-hairline)",
             }}
           >
-            <span className="text-[12.5px] leading-none">{g.emoji}</span>
+            <ThreePaceEmoji emoji={g.emoji} size={14} />
             {g.count === 1 && firstReactor ? (
               firstReactor.avatar ? (
                 <img
@@ -2646,10 +2646,26 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
       msg.liveTaskCard.phase !== "cancelled" &&
       msg.liveTaskCard.phase !== "awaiting_approval",
   );
+  const hasRunningToolLive = Boolean(runningTool) && (isStreaming || Boolean(bot?.busy) || !msg.text.trim());
+  const isEmptyPendingBotBubble =
+    !isRemoteHuman &&
+    !isAwaitingApproval &&
+    !msg.text.trim() &&
+    !(msg.attachments && msg.attachments.length > 0) &&
+    !msg.actionCard &&
+    !msg.blindResult &&
+    !msg.liveTaskCard &&
+    !msg.skillShare &&
+    !isStopped;
   const isLiveDraft =
     !isRemoteHuman &&
     !isAwaitingApproval &&
-    (isStreaming || Boolean(runningTool) || activeWorkflowStepCount > 0 || hasActiveLiveTask || hasActiveLoop);
+    (isStreaming ||
+      hasRunningToolLive ||
+      isEmptyPendingBotBubble ||
+      activeWorkflowStepCount > 0 ||
+      hasActiveLiveTask ||
+      hasActiveLoop);
 
   const liveDraftHeaderLabel = (() => {
     if (hasActiveLiveTask && msg.liveTaskCard) {
@@ -3072,15 +3088,28 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
                       onRefresh={onRefresh}
                     />
 
-                    <SettledScaffoldingFooter
-                      toolCalls={toolCalls}
-                      workflowSteps={msg.workflowSteps}
-                      actionCard={msg.actionCard}
-                      liveTaskCard={msg.liveTaskCard}
-                      isStopped={isStopped}
-                      modelOptions={modelOptions ?? []}
-                      onRefresh={onRefresh}
-                    />
+                    {!hasTextBody &&
+                    msg.kind === "task_card" &&
+                    msg.liveTaskCard &&
+                    (msg.liveTaskCard.phase === "completed" || msg.liveTaskCard.phase === "cancelled") ? (
+                      <div className="my-0.5">
+                        <LiveTaskCard
+                          card={msg.liveTaskCard}
+                          modelOptions={modelOptions ?? []}
+                          onRefresh={onRefresh}
+                        />
+                      </div>
+                    ) : (
+                      <SettledScaffoldingFooter
+                        toolCalls={toolCalls}
+                        workflowSteps={msg.workflowSteps}
+                        actionCard={msg.actionCard}
+                        liveTaskCard={msg.liveTaskCard}
+                        isStopped={isStopped}
+                        modelOptions={modelOptions ?? []}
+                        onRefresh={onRefresh}
+                      />
+                    )}
                   </div>
                 )}
 

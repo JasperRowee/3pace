@@ -59,6 +59,16 @@ export {
 } from "./command-palette";
 
 export {
+  ThreePaceEmoji,
+  THREEPACE_QUICK_REACTIONS,
+  THREEPACE_REACTION_CATEGORIES,
+  THREEPACE_EMOJI_LABELS,
+  type ThreePaceEmojiProps,
+  type ThreePaceEmojiCategory,
+  type ThreePaceEmojiMeta,
+} from "./ThreePaceEmoji";
+
+export {
   ActionCardView,
   ContextCapsuleChip,
   type ActionCardViewProps,

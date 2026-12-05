@@ -4334,7 +4334,15 @@ export function startThreadAiRun(
               for (const st of ownTl.liveTaskCard.steps) {
                 if (st.status === "running" || st.status === "pending") {
                   st.status = isFailure ? "blocked" : "done";
-                  st.completedAt = finishedAt;
+                  st.completedAt = st.completedAt ?? finishedAt;
+                }
+              }
+            }
+            if (ownTl.liveTaskCard.workers) {
+              for (const w of ownTl.liveTaskCard.workers) {
+                if (w.status === "running" || w.status === "pending") {
+                  w.status = isFailure ? "failed" : "done";
+                  w.completedAt = w.completedAt ?? finishedAt;
                 }
               }
             }
@@ -4383,6 +4391,7 @@ export function startThreadAiRun(
               ...(params.blindResult ? { blindResult: structuredClone(params.blindResult) } : {}),
               createdAt: finishedAt,
             };
+            markRunningToolCallsDone(run.toolCalls);
             attachToolCallsSnapshot(deliveryMsg, run.toolCalls);
             const runReviews = (snap.reviewDiffs ?? [])
               .filter((r) => r.threadId === params.threadId && r.botId === params.bot.id && r.createdAt >= startedAt - 1000)

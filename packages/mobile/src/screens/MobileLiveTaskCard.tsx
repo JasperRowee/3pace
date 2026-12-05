@@ -138,11 +138,13 @@ export function MobileLiveTaskCard({
   const isRevealed = Boolean(effectiveWinnerId);
 
   const doneCount =
-    steps.length > 0
-      ? steps.filter((s) => s.status === "done").length
-      : workers.length > 0
-        ? workers.filter((w) => w.status === "done").length
-        : claimTasks.filter((t) => t.status === "done").length;
+    card.phase === "completed"
+      ? steps.length || workers.length || claimTasks.length
+      : steps.length > 0
+        ? steps.filter((s) => s.status === "done").length
+        : workers.length > 0
+          ? workers.filter((w) => w.status === "done").length
+          : claimTasks.filter((t) => t.status === "done").length;
   const totalCount = steps.length || workers.length || claimTasks.length;
 
   const isAwaiting = card.phase === "awaiting_approval" && localResolved === null;
@@ -423,7 +425,15 @@ export function MobileLiveTaskCard({
                     }}
                   >
                     <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0, flex: 1 }}>
-                      <StatusGlyph status={step.status} />
+                      <StatusGlyph
+                        status={
+                          card.phase === "completed" && (step.status === "running" || step.status === "pending")
+                            ? "done"
+                            : card.phase === "cancelled" && (step.status === "running" || step.status === "pending")
+                              ? "blocked"
+                              : step.status
+                        }
+                      />
                       <span
                         style={{
                           fontWeight: step.status === "running" ? 500 : 400,
@@ -469,7 +479,15 @@ export function MobileLiveTaskCard({
                     }}
                   >
                     <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
-                      <StatusGlyph status={w.status} />
+                      <StatusGlyph
+                        status={
+                          card.phase === "completed" && (w.status === "running" || w.status === "pending")
+                            ? "done"
+                            : card.phase === "cancelled" && (w.status === "running" || w.status === "pending")
+                              ? "failed"
+                              : w.status
+                        }
+                      />
                       <span
                         style={{
                           fontSize: 12.5,

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type {
   ActionCardPayload,
@@ -13,7 +13,15 @@ import type {
   ThreadReadReceipt,
   ThreadSummary,
 } from "@3pace/shared";
-import { BotAvatar, PersonAvatar, botInk } from "@3pace/ui";
+import {
+  BotAvatar,
+  PersonAvatar,
+  THREEPACE_EMOJI_LABELS,
+  THREEPACE_QUICK_REACTIONS,
+  THREEPACE_REACTION_CATEGORIES,
+  ThreePaceEmoji,
+  botInk,
+} from "@3pace/ui";
 import {
   Check,
   CheckCheck,
@@ -149,35 +157,6 @@ function CompactReplyQuote({ quotedMsg, align = "left" }: { quotedMsg: Message; 
   );
 }
 
-const QUICK_REACTIONS = ["👌", "👍", "❤️", "😂", "🔥"] as const;
-
-const EMOJI_PICKER_CATEGORIES: ReadonlyArray<{
-  id: string;
-  label: string;
-  emojis: readonly string[];
-}> = [
-  {
-    id: "common",
-    label: "常用",
-    emojis: ["👌", "👍", "❤️", "😂", "🔥", "🎉", "👏", "🙌", "✨", "💯", "🙏", "👀"],
-  },
-  {
-    id: "emotion",
-    label: "情绪",
-    emojis: ["😀", "😊", "🥹", "😍", "🤣", "😅", "🤔", "😮", "😢", "😡", "🤯", "🥳"],
-  },
-  {
-    id: "gesture",
-    label: "手势",
-    emojis: ["🤝", "✌️", "🤞", "💪", "🫶", "🫡", "🤙", "👋", "✊", "👆", "🫵", "🤷"],
-  },
-  {
-    id: "symbol",
-    label: "符号",
-    emojis: ["✅", "❌", "⚡", "💡", "🚀", "🎯", "📌", "💬", "⭐", "💎", "🏆", "🔔"],
-  },
-];
-
 const ACTION_CARD_RESOLVED_LABEL: Record<Exclude<ActionCardPayload["status"], "pending">, string> = {
   approved_once: "已允许本次执行",
   approved_session: "已允许本次会话",
@@ -231,7 +210,7 @@ function MessageReactionPills({
             }}
             className={`tp-reaction-pill ${isMine ? "is-mine" : ""}`}
           >
-            <span style={{ fontSize: 13, lineHeight: 1 }}>{emoji}</span>
+            <ThreePaceEmoji emoji={emoji} size={14} />
             {single ? (
               single.avatar ? (
                 <img
@@ -271,6 +250,7 @@ function MessageReactionPills({
 
 function MessageActionPopover({
   open,
+  anchorRect,
   msg,
   localActorIds,
   canPickBot,
@@ -288,6 +268,7 @@ function MessageActionPopover({
   onToggleSpeak,
 }: {
   open: boolean;
+  anchorRect?: { top: number; bottom: number; left: number; right: number; width: number; height: number } | null;
   msg: Message;
   localActorIds?: Set<string>;
   canPickBot: boolean;
@@ -305,13 +286,28 @@ function MessageActionPopover({
   onToggleSpeak?: () => void;
 }) {
   const [emojiPickerOpen, setEmojiPickerOpen] = useState(false);
-  const [emojiCategory, setEmojiCategory] = useState<string>(EMOJI_PICKER_CATEGORIES[0]!.id);
+  const [emojiCategory, setEmojiCategory] = useState<string>(THREEPACE_REACTION_CATEGORIES[0]!.id);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+  const [measuredH, setMeasuredH] = useState<number | null>(null);
 
   useEffect(() => {
     if (!open) {
       setEmojiPickerOpen(false);
+      setMeasuredH(null);
+      return;
     }
-  }, [open]);
+    const handleScrollDismiss = () => onClose();
+    window.addEventListener("scroll", handleScrollDismiss, true);
+    return () => {
+      window.removeEventListener("scroll", handleScrollDismiss, true);
+    };
+  }, [open, onClose]);
+
+  useLayoutEffect(() => {
+    if (!open || !popoverRef.current) return;
+    const h = popoverRef.current.getBoundingClientRect().height;
+    if (h > 0) setMeasuredH(h);
+  }, [open, emojiPickerOpen, emojiCategory]);
 
   if (!open) return null;
 
@@ -322,40 +318,41 @@ function MessageActionPopover({
   );
 
   const activeCategory =
-    EMOJI_PICKER_CATEGORIES.find((c) => c.id === emojiCategory) ?? EMOJI_PICKER_CATEGORIES[0]!;
+    THREEPACE_REACTION_CATEGORIES.find((c) => c.id === emojiCategory) ??
+    THREEPACE_REACTION_CATEGORIES[0]!;
 
   const actions: Array<{ key: string; label: string; icon: React.ReactNode; onClick: () => void; active?: boolean }> = [];
   if (onReply) {
-    actions.push({ key: "reply", label: "回复", icon: <Reply size={16} strokeWidth={1.8} />, onClick: onReply });
+    actions.push({ key: "reply", label: "回复", icon: <Reply size={18} strokeWidth={1.8} />, onClick: onReply });
   }
   if (msg.text && onCopy) {
     actions.push({
       key: "copy",
       label: copied ? "已复制" : "复制",
-      icon: copied ? <Check size={16} strokeWidth={2} /> : <Copy size={16} strokeWidth={1.8} />,
+      icon: copied ? <Check size={18} strokeWidth={2} /> : <Copy size={18} strokeWidth={1.8} />,
       onClick: onCopy,
       active: copied,
     });
   }
   if (onForward) {
-    actions.push({ key: "forward", label: "转发", icon: <Forward size={16} strokeWidth={1.8} />, onClick: onForward });
+    actions.push({ key: "forward", label: "转发", icon: <Forward size={18} strokeWidth={1.8} />, onClick: onForward });
   }
   if (onMultiSelect) {
     actions.push({
       key: "multiselect",
       label: "多选",
-      icon: <ListChecks size={16} strokeWidth={1.8} />,
+      icon: <ListChecks size={18} strokeWidth={1.8} />,
       onClick: onMultiSelect,
     });
   }
   if (canPickBot && onOpenPickBot) {
-    actions.push({ key: "pick", label: "选 AI", icon: <Sparkles size={16} strokeWidth={1.8} />, onClick: onOpenPickBot });
+    actions.push({ key: "pick", label: "选 AI", icon: <Sparkles size={18} strokeWidth={1.8} />, onClick: onOpenPickBot });
   }
   if (onTogglePin) {
     actions.push({
       key: "pin",
       label: effectivePinned ? "取消置顶" : "置顶",
-      icon: <Pin size={16} strokeWidth={1.8} />,
+      icon: <Pin size={18} strokeWidth={1.8} />,
       onClick: onTogglePin,
       active: effectivePinned,
     });
@@ -363,17 +360,35 @@ function MessageActionPopover({
   if (isTtsSupported() && msg.text && onToggleSpeak) {
     actions.push({
       key: "speak",
-      label: isSpeaking ? "停止朗读" : "朗读",
-      icon: isSpeaking ? <VolumeX size={16} strokeWidth={1.8} /> : <Volume2 size={16} strokeWidth={1.8} />,
+      label: isSpeaking ? "停止" : "朗读",
+      icon: isSpeaking ? <VolumeX size={18} strokeWidth={1.8} /> : <Volume2 size={18} strokeWidth={1.8} />,
       onClick: onToggleSpeak,
       active: isSpeaking,
     });
   }
 
-  const previewText = (msg.text || "").trim() || (msg.attachments?.length ? `[附件 · ${msg.attachments[0]?.name || "文件"}]` : "消息");
-  const isUserMsg = msg.role === "user";
-  const quickEmojis = ["👌", "❤️", "🤝", "👍", "👎", "🔥", "🥰"];
+  const vw = typeof window !== "undefined" ? window.innerWidth : 390;
+  const vh = typeof window !== "undefined" ? window.innerHeight : 844;
+  const cols = actions.length >= 5 ? 5 : Math.max(1, actions.length);
+  const popWidth = Math.min(278, vw - 24);
+  const fallbackH =
+    (onToggleReaction ? (emojiPickerOpen ? 198 : 48) : 0) +
+    (actions.length > cols ? 104 : 54) +
+    18;
+  const estHeight = measuredH ?? fallbackH;
+  const bubbleCenterX = anchorRect ? anchorRect.left + anchorRect.width / 2 : vw / 2;
+  const popLeft = Math.max(12, Math.min(vw - popWidth - 12, bubbleCenterX - popWidth / 2));
+  const caretLeft = Math.max(20, Math.min(popWidth - 20, bubbleCenterX - popLeft));
 
+  const spaceAbove = anchorRect ? anchorRect.top - 64 : vh / 2;
+  const placeBelow = anchorRect ? spaceAbove < estHeight && vh - anchorRect.bottom > spaceAbove : false;
+  const popTop = anchorRect
+    ? placeBelow
+      ? Math.min(vh - estHeight - 16, anchorRect.bottom + 10)
+      : Math.max(54, anchorRect.top - estHeight - 10)
+    : Math.max(80, (vh - estHeight) / 2);
+
+  // Refined WeChat-style dark charcoal anchored popover — crisp, compact, zero gray dim or blur
   const overlay = (
     <div
       onClick={onClose}
@@ -382,220 +397,241 @@ function MessageActionPopover({
         position: "fixed",
         inset: 0,
         zIndex: 9999,
-        background: "rgba(0, 0, 0, 0.24)",
-        backdropFilter: "blur(18px)",
-        WebkitBackdropFilter: "blur(18px)",
-        display: "flex",
-        flexDirection: "column",
-        alignItems: isUserMsg ? "flex-end" : "flex-start",
-        justifyContent: "center",
-        padding:
-          "calc(max(var(--tp-safe-top, 0px), env(safe-area-inset-top, 0px), 16px) + 12px) 16px calc(max(var(--tp-safe-bottom, 0px), env(safe-area-inset-bottom, 0px), 16px) + 16px)",
-        gap: 10,
+        background: "transparent",
         WebkitUserSelect: "none",
         userSelect: "none",
         WebkitTouchCallout: "none",
-        overflowY: "auto",
       }}
     >
-      {/* 1. Telegram-style Floating Reaction Pill */}
-      {onToggleReaction && (
-        <div
-          onClick={(e) => e.stopPropagation()}
-          style={{
-            width: "100%",
-            maxWidth: 340,
-            borderRadius: 24,
-            background: "var(--m-surface)",
-            border: "0.5px solid var(--m-border)",
-            boxShadow: "0 10px 30px rgba(0, 0, 0, 0.14)",
-            padding: "6px 8px",
-            display: "flex",
-            flexDirection: "column",
-            gap: 8,
-            animation: "tpSheetUp 150ms cubic-bezier(0.22, 1, 0.36, 1)",
-          }}
-        >
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 2,
-            }}
-          >
-            {quickEmojis.map((emoji) => {
-              const active = myEmojis.has(emoji);
-              return (
-                <button
-                  key={emoji}
-                  type="button"
-                  onClick={() => {
-                    onToggleReaction(emoji);
-                    onClose();
-                  }}
-                  className="tp-tap"
-                  style={{
-                    width: 38,
-                    height: 38,
-                    minWidth: 36,
-                    minHeight: 38,
-                    borderRadius: 999,
-                    border: "none",
-                    background: active ? "var(--m-subtle-hover)" : "transparent",
-                    fontSize: 22,
-                    lineHeight: 1,
-                    display: "inline-flex",
-                    alignItems: "center",
-                    justifyContent: "center",
-                  }}
-                >
-                  {emoji}
-                </button>
-              );
-            })}
-            <button
-              type="button"
-              aria-label="更多表情"
-              title="更多表情"
-              onClick={() => setEmojiPickerOpen((v) => !v)}
-              className="tp-tap"
-              style={{
-                width: 34,
-                minWidth: 34,
-                height: 34,
-                minHeight: 34,
-                borderRadius: 999,
-                border: "none",
-                background: emojiPickerOpen ? "var(--m-capsule-bg)" : "var(--m-subtle)",
-                color: emojiPickerOpen ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
-                display: "inline-flex",
-                alignItems: "center",
-                justifyContent: "center",
-                flexShrink: 0,
-              }}
-            >
-              {emojiPickerOpen ? <ChevronDown size={17} strokeWidth={2} /> : <SmilePlus size={17} strokeWidth={1.9} />}
-            </button>
-          </div>
-
-          {emojiPickerOpen && (
-            <div style={{ display: "flex", flexDirection: "column", gap: 6, padding: "2px 2px 4px" }}>
-              <div className="tp-emoji-picker-tabs">
-                {EMOJI_PICKER_CATEGORIES.map((cat) => (
-                  <button
-                    key={cat.id}
-                    type="button"
-                    onClick={() => setEmojiCategory(cat.id)}
-                    className={`tp-emoji-picker-tab ${activeCategory.id === cat.id ? "is-active" : ""}`}
-                  >
-                    {cat.label}
-                  </button>
-                ))}
-              </div>
-              <div className="tp-emoji-picker-grid">
-                {activeCategory.emojis.map((emoji) => {
-                  const active = myEmojis.has(emoji);
-                  return (
-                    <button
-                      key={emoji}
-                      type="button"
-                      onClick={() => {
-                        onToggleReaction(emoji);
-                        onClose();
-                      }}
-                      className={`tp-tap tp-emoji-picker-cell ${active ? "is-active" : ""}`}
-                    >
-                      {emoji}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* 2. Unblurred Pressed Message Preview Bubble */}
       <div
+        ref={popoverRef}
         onClick={(e) => e.stopPropagation()}
-        className={isUserMsg ? "tp-msg-bubble-user" : "tp-msg-bubble-human"}
         style={{
-          maxWidth: "86%",
-          boxShadow: "0 12px 32px rgba(0, 0, 0, 0.14)",
-          padding: "9px 13px",
-          fontSize: 15,
-          lineHeight: 1.48,
+          position: "fixed",
+          left: popLeft,
+          top: popTop,
+          width: popWidth,
+          borderRadius: 13,
+          background: "#242426",
+          border: "0.5px solid rgba(255, 255, 255, 0.11)",
+          color: "#ffffff",
+          boxShadow: "0 10px 28px rgba(0, 0, 0, 0.30), 0 2px 6px rgba(0, 0, 0, 0.16)",
+          padding: "8px 8px 6px",
+          display: "flex",
+          flexDirection: "column",
+          gap: 6,
+          transformOrigin: `${caretLeft}px ${placeBelow ? "0%" : "100%"}`,
+          animation: "tpPopIn 140ms cubic-bezier(0.2, 0.9, 0.3, 1)",
         }}
       >
-        {!isUserMsg && msg.senderName && (
-          <div style={{ fontSize: 12, fontWeight: 600, color: "var(--m-ink-2)", marginBottom: 3 }}>
-            {msg.senderName}
-          </div>
+        {/* Pointing triangle caret anchored toward the pressed bubble */}
+        {anchorRect && (
+          <div
+            style={{
+              position: "absolute",
+              left: caretLeft - 5.5,
+              ...(placeBelow ? { top: -5 } : { bottom: -5 }),
+              width: 11,
+              height: 11,
+              background: "#242426",
+              borderLeft: placeBelow ? "0.5px solid rgba(255, 255, 255, 0.11)" : "none",
+              borderTop: placeBelow ? "0.5px solid rgba(255, 255, 255, 0.11)" : "none",
+              borderRight: !placeBelow ? "0.5px solid rgba(255, 255, 255, 0.11)" : "none",
+              borderBottom: !placeBelow ? "0.5px solid rgba(255, 255, 255, 0.11)" : "none",
+              transform: "rotate(45deg)",
+              borderRadius: 1.5,
+              pointerEvents: "none",
+            }}
+          />
         )}
-        <div
-          style={{
-            display: "-webkit-box",
-            WebkitLineClamp: 4,
-            WebkitBoxOrient: "vertical",
-            overflow: "hidden",
-            wordBreak: "break-word",
-          }}
-        >
-          {previewText}
-        </div>
-      </div>
 
-      {/* 3. Telegram-style Clean Vertical Action Menu */}
-      {actions.length > 0 && (
-        <div
-          onClick={(e) => e.stopPropagation()}
-          style={{
-            width: 224,
-            borderRadius: 16,
-            background: "var(--m-surface)",
-            border: "0.5px solid var(--m-border)",
-            boxShadow: "0 14px 36px rgba(0, 0, 0, 0.16)",
-            overflow: "hidden",
-            display: "flex",
-            flexDirection: "column",
-            animation: "tpSheetUp 150ms cubic-bezier(0.22, 1, 0.36, 1)",
-          }}
-        >
-          {actions.map((act, idx) => (
-            <button
-              key={act.key}
-              type="button"
-              onClick={() => {
-                act.onClick();
-                onClose();
-              }}
-              className="tp-tap"
+        {/* Top Custom 3pace Emoji Row + Expand */}
+        {onToggleReaction && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            <div
               style={{
-                width: "100%",
-                height: 44,
-                minHeight: 44,
-                padding: "0 15px",
-                border: "none",
-                borderTop: idx > 0 ? "0.5px solid var(--m-hairline)" : "none",
-                background: act.active ? "var(--m-subtle)" : "transparent",
-                color: "var(--m-ink)",
                 display: "flex",
                 alignItems: "center",
-                justifyContent: "flex-start",
-                gap: 12,
-                fontSize: 15,
-                fontWeight: 450,
+                justifyContent: "space-between",
+                gap: 2,
+                paddingBottom: actions.length > 0 && !emojiPickerOpen ? 6 : 0,
+                borderBottom:
+                  actions.length > 0 && !emojiPickerOpen ? "0.5px solid rgba(255, 255, 255, 0.10)" : "none",
               }}
             >
-              <span style={{ color: "var(--m-ink-2)", display: "inline-flex", alignItems: "center" }}>
-                {act.icon}
-              </span>
-              <span>{act.label}</span>
-            </button>
-          ))}
-        </div>
-      )}
+              {THREEPACE_QUICK_REACTIONS.map((emoji) => {
+                const active = myEmojis.has(emoji);
+                const emojiLabel = THREEPACE_EMOJI_LABELS[emoji] ?? emoji;
+                return (
+                  <button
+                    key={emoji}
+                    type="button"
+                    aria-label={emojiLabel}
+                    onClick={() => {
+                      onToggleReaction(emoji);
+                      onClose();
+                    }}
+                    className="tp-tap"
+                    style={{
+                      flex: 1,
+                      height: 34,
+                      minHeight: 34,
+                      borderRadius: 9,
+                      border: "none",
+                      background: active ? "rgba(255, 255, 255, 0.16)" : "transparent",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                    }}
+                  >
+                    <ThreePaceEmoji emoji={emoji} size={22} />
+                  </button>
+                );
+              })}
+              <button
+                type="button"
+                aria-label="更多表情"
+                title="更多表情"
+                onClick={() => setEmojiPickerOpen((v) => !v)}
+                className="tp-tap"
+                style={{
+                  width: 30,
+                  minWidth: 30,
+                  height: 30,
+                  minHeight: 30,
+                  borderRadius: 8,
+                  border: "none",
+                  background: emojiPickerOpen ? "rgba(255, 255, 255, 0.2)" : "rgba(255, 255, 255, 0.08)",
+                  color: "rgba(255, 255, 255, 0.88)",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  flexShrink: 0,
+                  marginLeft: 2,
+                }}
+              >
+                <SmilePlus size={16} strokeWidth={1.9} />
+              </button>
+            </div>
+
+            {emojiPickerOpen && (
+              <div
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 6,
+                  paddingBottom: actions.length > 0 ? 6 : 0,
+                  borderBottom: actions.length > 0 ? "0.5px solid rgba(255, 255, 255, 0.10)" : "none",
+                }}
+              >
+                <div style={{ display: "flex", gap: 4 }}>
+                  {THREEPACE_REACTION_CATEGORIES.map((cat) => (
+                    <button
+                      key={cat.id}
+                      type="button"
+                      onClick={() => setEmojiCategory(cat.id)}
+                      style={{
+                        flex: 1,
+                        height: 24,
+                        borderRadius: 6,
+                        border: "none",
+                        background:
+                          activeCategory.id === cat.id ? "rgba(255, 255, 255, 0.18)" : "rgba(255, 255, 255, 0.05)",
+                        color: activeCategory.id === cat.id ? "#ffffff" : "rgba(255, 255, 255, 0.65)",
+                        fontSize: 11,
+                        fontWeight: 500,
+                      }}
+                    >
+                      {cat.label}
+                    </button>
+                  ))}
+                </div>
+                <div
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "repeat(6, minmax(0, 1fr))",
+                    gap: 3,
+                    maxHeight: 136,
+                    overflowY: "auto",
+                  }}
+                >
+                  {activeCategory.emojis.map((emoji) => {
+                    const active = myEmojis.has(emoji);
+                    const emojiLabel = THREEPACE_EMOJI_LABELS[emoji] ?? emoji;
+                    return (
+                      <button
+                        key={emoji}
+                        type="button"
+                        aria-label={emojiLabel}
+                        onClick={() => {
+                          onToggleReaction(emoji);
+                          onClose();
+                        }}
+                        className="tp-tap"
+                        style={{
+                          height: 36,
+                          borderRadius: 8,
+                          border: "none",
+                          background: active ? "rgba(255, 255, 255, 0.18)" : "transparent",
+                          display: "inline-flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                        }}
+                      >
+                        <ThreePaceEmoji emoji={emoji} size={22} />
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Compact WeChat-style White Icon+Label Grid */}
+        {actions.length > 0 && (
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`,
+              gap: 2,
+              position: "relative",
+              zIndex: 1,
+            }}
+          >
+            {actions.map((act) => (
+              <button
+                key={act.key}
+                type="button"
+                onClick={() => {
+                  act.onClick();
+                  onClose();
+                }}
+                className="tp-tap"
+                style={{
+                  height: 48,
+                  minHeight: 48,
+                  borderRadius: 8,
+                  border: "none",
+                  background: act.active ? "rgba(255, 255, 255, 0.15)" : "transparent",
+                  color: "#ffffff",
+                  display: "flex",
+                  flexDirection: "column",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: 4,
+                  padding: "3px 2px",
+                }}
+              >
+                <span style={{ color: "#ffffff", display: "inline-flex", alignItems: "center" }}>{act.icon}</span>
+                <span style={{ fontSize: 10.5, fontWeight: 450, color: "rgba(255, 255, 255, 0.90)", whiteSpace: "nowrap" }}>
+                  {act.label}
+                </span>
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
     </div>
   );
 
@@ -1181,6 +1217,14 @@ export function ChatMessageItem({
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
   const [pickOpen, setPickOpen] = useState(false);
   const [actionSheetOpen, setActionSheetOpen] = useState(false);
+  const [actionAnchorRect, setActionAnchorRect] = useState<{
+    top: number;
+    bottom: number;
+    left: number;
+    right: number;
+    width: number;
+    height: number;
+  } | null>(null);
   const [processExpanded, setProcessExpanded] = useState(false);
   const [approvalDetailsOpen, setApprovalDetailsOpen] = useState(false);
   const [taskApprovalBusy, setTaskApprovalBusy] = useState<"approve" | "cancel" | null>(null);
@@ -1299,22 +1343,27 @@ export function ChatMessageItem({
     return Boolean(target.closest("button, a, input, textarea, select, pre, img"));
   };
 
-  const handleBubbleClick = (e: React.MouseEvent) => {
-    if (multiSelectMode) return;
+  const captureAnchorRect = (el: EventTarget | null) => {
+    if (el instanceof HTMLElement) {
+      const r = el.getBoundingClientRect();
+      setActionAnchorRect({ top: r.top, bottom: r.bottom, left: r.left, right: r.right, width: r.width, height: r.height });
+    }
+  };
+
+  const touchOriginRef = useRef<{ x: number; y: number } | null>(null);
+
+  const handleBubbleClick = () => {
     if (longPressFiredRef.current) {
       longPressFiredRef.current = false;
-      return;
     }
-    if (isStreaming || isInteractiveTarget(e.target)) return;
-    if (typeof window !== "undefined") {
-      const sel = window.getSelection?.()?.toString();
-      if (sel && sel.trim().length > 0) return;
-    }
-    setActionSheetOpen(true);
+    // Single-tap intentionally does NOT open the WeChat-style action menu to avoid accidental popups while scrolling.
   };
 
   const handleBubbleTouchStart = (e: React.TouchEvent) => {
     if (multiSelectMode || isStreaming || isInteractiveTarget(e.target)) return;
+    const targetEl = e.currentTarget;
+    const touch = e.touches[0];
+    touchOriginRef.current = touch ? { x: touch.clientX, y: touch.clientY } : null;
     longPressFiredRef.current = false;
     clearLongPress();
     longPressTimerRef.current = window.setTimeout(() => {
@@ -1325,12 +1374,31 @@ export function ChatMessageItem({
       } catch {
         // ignore selection clear errors
       }
+      try {
+        navigator.vibrate?.(10);
+      } catch {
+        // ignore vibration unsupported
+      }
+      captureAnchorRect(targetEl);
       setActionSheetOpen(true);
-    }, 360);
+    }, 320);
+  };
+
+  const handleBubbleTouchMove = (e: React.TouchEvent) => {
+    if (!longPressTimerRef.current || !touchOriginRef.current) return;
+    const touch = e.touches[0];
+    if (!touch) return;
+    const dx = Math.abs(touch.clientX - touchOriginRef.current.x);
+    const dy = Math.abs(touch.clientY - touchOriginRef.current.y);
+    if (dx > 8 || dy > 8) {
+      clearLongPress();
+      touchOriginRef.current = null;
+    }
   };
 
   const handleBubbleTouchEnd = () => {
     clearLongPress();
+    touchOriginRef.current = null;
   };
 
   const handleCopy = async () => {
@@ -1518,6 +1586,7 @@ export function ChatMessageItem({
   const renderActionPopover = () => (
     <MessageActionPopover
       open={actionSheetOpen}
+      anchorRect={actionAnchorRect}
       msg={msg}
       localActorIds={localActorIds}
       canPickBot={canPickBot}
@@ -1662,11 +1731,13 @@ export function ChatMessageItem({
           <div
             onClick={handleBubbleClick}
             onTouchStart={handleBubbleTouchStart}
+            onTouchMove={handleBubbleTouchMove}
             onTouchEnd={handleBubbleTouchEnd}
             onTouchCancel={handleBubbleTouchEnd}
             onContextMenu={(e) => {
               if (multiSelectMode) return;
               e.preventDefault();
+              captureAnchorRect(e.currentTarget);
               setActionSheetOpen(true);
             }}
             style={{ maxWidth: "84%" }}
@@ -1689,11 +1760,13 @@ export function ChatMessageItem({
             className="tp-msg-bubble-user"
             onClick={handleBubbleClick}
             onTouchStart={handleBubbleTouchStart}
+            onTouchMove={handleBubbleTouchMove}
             onTouchEnd={handleBubbleTouchEnd}
             onTouchCancel={handleBubbleTouchEnd}
             onContextMenu={(e) => {
               if (multiSelectMode) return;
               e.preventDefault();
+              captureAnchorRect(e.currentTarget);
               setActionSheetOpen(true);
             }}
           >
@@ -1796,11 +1869,13 @@ export function ChatMessageItem({
             <div
               onClick={handleBubbleClick}
               onTouchStart={handleBubbleTouchStart}
+              onTouchMove={handleBubbleTouchMove}
               onTouchEnd={handleBubbleTouchEnd}
               onTouchCancel={handleBubbleTouchEnd}
               onContextMenu={(e) => {
                 if (multiSelectMode) return;
                 e.preventDefault();
+                captureAnchorRect(e.currentTarget);
                 setActionSheetOpen(true);
               }}
               style={{ width: "100%" }}
@@ -1823,11 +1898,13 @@ export function ChatMessageItem({
               className="tp-msg-bubble-human"
               onClick={handleBubbleClick}
               onTouchStart={handleBubbleTouchStart}
+              onTouchMove={handleBubbleTouchMove}
               onTouchEnd={handleBubbleTouchEnd}
               onTouchCancel={handleBubbleTouchEnd}
               onContextMenu={(e) => {
                 if (multiSelectMode) return;
                 e.preventDefault();
+                captureAnchorRect(e.currentTarget);
                 setActionSheetOpen(true);
               }}
             >
@@ -1914,11 +1991,23 @@ export function ChatMessageItem({
   const hasPendingTaskApproval = Boolean(msg.liveTaskCard && msg.liveTaskCard.phase === "awaiting_approval");
   const isApprovalState = hasPendingActionCard || hasPendingTaskApproval;
   const hasActiveTaskCard = Boolean(msg.liveTaskCard && !isTerminalTaskCard && !hasPendingTaskApproval);
+  const hasRunningToolLive =
+    Boolean(runningTool) && (isStreaming || Boolean(rawSenderBot?.busy) || !msg.text.trim());
+  const isEmptyPendingBotBubble =
+    !isApprovalState &&
+    !msg.text.trim() &&
+    !(msg.attachments && msg.attachments.length > 0) &&
+    !card &&
+    !msg.blindResult &&
+    !msg.liveTaskCard &&
+    !skill &&
+    !presentation.isStopped;
   const isLiveState =
     !isApprovalState &&
     (isConfirmBeforeRender ||
       isStreaming ||
-      Boolean(runningTool) ||
+      hasRunningToolLive ||
+      isEmptyPendingBotBubble ||
       hasActiveTaskCard ||
       hasActiveLoop ||
       Boolean(runningWorkflowStep));
@@ -2586,11 +2675,13 @@ export function ChatMessageItem({
             }
             onClick={handleBubbleClick}
             onTouchStart={handleBubbleTouchStart}
+            onTouchMove={handleBubbleTouchMove}
             onTouchEnd={handleBubbleTouchEnd}
             onTouchCancel={handleBubbleTouchEnd}
             onContextMenu={(e) => {
               if (multiSelectMode) return;
               e.preventDefault();
+              captureAnchorRect(e.currentTarget);
               setActionSheetOpen(true);
             }}
           >

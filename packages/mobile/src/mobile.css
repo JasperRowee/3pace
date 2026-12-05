@@ -465,6 +465,17 @@ html[data-keyboard-open="1"] .tp-floating-tabbar {
   }
 }
 
+@keyframes tpPopIn {
+  from {
+    transform: scale(0.92);
+    opacity: 0;
+  }
+  to {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
 .tp-swipe-backdrop {
   position: fixed;
   top: 0;

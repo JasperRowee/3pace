@@ -1008,6 +1008,29 @@ function finalizeLiveTaskCardOnLeadComplete(
       if (tl.liveTaskCard) {
         tl.liveTaskCard.phase = "completed";
         tl.liveTaskCard.updatedAt = completedAt;
+        if (tl.liveTaskCard.workers) {
+          for (const w of tl.liveTaskCard.workers) {
+            if (w.status === "running" || w.status === "pending") {
+              w.status = params.aborted ? "failed" : "done";
+              w.completedAt = w.completedAt ?? completedAt;
+            }
+          }
+        }
+        if (tl.liveTaskCard.steps) {
+          for (const st of tl.liveTaskCard.steps) {
+            if (st.status === "running" || st.status === "pending") {
+              st.status = params.aborted ? "blocked" : "done";
+              st.completedAt = st.completedAt ?? completedAt;
+            }
+          }
+        }
+        if (tl.liveTaskCard.claimPool?.tasks) {
+          for (const ct of tl.liveTaskCard.claimPool.tasks) {
+            if (ct.status === "claimed" || ct.status === "pending") {
+              ct.status = params.aborted ? "failed" : "done";
+            }
+          }
+        }
         if (params.blindResult) {
           tl.liveTaskCard.blindResult = structuredClone(params.blindResult);
         }

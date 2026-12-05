@@ -1,47 +1,11 @@
-import { cn } from "@3pace/ui";
+import {
+  cn,
+  THREEPACE_EMOJI_LABELS,
+  THREEPACE_REACTION_CATEGORIES,
+  ThreePaceEmoji,
+} from "@3pace/ui";
 import { SmilePlus } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-
-interface EmojiCategory {
-  id: string;
-  label: string;
-  emojis: readonly string[];
-}
-
-const EMOJI_CATEGORIES: readonly EmojiCategory[] = [
-  {
-    id: "frequent",
-    label: "常用",
-    emojis: [
-      "👍", "👌", "❤️", "😂", "🔥", "🎉", "👏", "🙏",
-      "👀", "💯", "✨", "🚀", "🤝", "💡", "✅", "🤔",
-    ],
-  },
-  {
-    id: "mood",
-    label: "情绪",
-    emojis: [
-      "😊", "😄", "🥳", "😎", "🥹", "😍", "🤣", "😅",
-      "😮", "😢", "😤", "🤯", "😴", "🫠", "😬", "🫡",
-    ],
-  },
-  {
-    id: "gesture",
-    label: "手势",
-    emojis: [
-      "👍", "👎", "👏", "🙌", "🫶", "💪", "✌️", "🤞",
-      "🤙", "👋", "🫡", "🙏",
-    ],
-  },
-  {
-    id: "symbols",
-    label: "符号",
-    emojis: [
-      "❤️", "🧡", "💚", "💙", "⭐", "⚡", "🎯", "📌",
-      "💎", "🏆", "❓", "❗",
-    ],
-  },
-];
 
 export interface EmojiReactionPickerProps {
   align?: "start" | "end";
@@ -57,7 +21,9 @@ export function EmojiReactionPicker({
   onOpenChange,
 }: EmojiReactionPickerProps) {
   const [open, setOpen] = useState(false);
-  const [activeCategoryId, setActiveCategoryId] = useState<string>(EMOJI_CATEGORIES[0]!.id);
+  const [activeCategoryId, setActiveCategoryId] = useState<string>(
+    THREEPACE_REACTION_CATEGORIES[0]!.id,
+  );
   const rootRef = useRef<HTMLDivElement | null>(null);
 
   const setOpenState = (next: boolean) => {
@@ -87,7 +53,8 @@ export function EmojiReactionPicker({
   }, [open]);
 
   const activeCategory =
-    EMOJI_CATEGORIES.find((c) => c.id === activeCategoryId) ?? EMOJI_CATEGORIES[0]!;
+    THREEPACE_REACTION_CATEGORIES.find((c) => c.id === activeCategoryId) ??
+    THREEPACE_REACTION_CATEGORIES[0]!;
 
   return (
     <div ref={rootRef} className="relative inline-flex items-center">
@@ -117,7 +84,7 @@ export function EmojiReactionPicker({
           aria-label="选择表情回应"
           onClick={(e) => e.stopPropagation()}
           className={cn(
-            "tp-popover absolute bottom-full z-50 mb-1.5 w-[252px] overflow-hidden rounded-[14px] p-2",
+            "tp-popover absolute bottom-full z-50 mb-1.5 w-[232px] overflow-hidden rounded-[14px] p-2",
             align === "end" ? "right-0" : "left-0",
           )}
           style={{
@@ -130,7 +97,7 @@ export function EmojiReactionPicker({
             className="mb-1.5 flex items-center gap-1 pb-1.5"
             style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
           >
-            {EMOJI_CATEGORIES.map((cat) => {
+            {THREEPACE_REACTION_CATEGORIES.map((cat) => {
               const isActive = cat.id === activeCategory.id;
               return (
                 <button
@@ -150,22 +117,25 @@ export function EmojiReactionPicker({
             })}
           </div>
 
-          <div className="grid grid-cols-8 gap-0.5">
-            {activeCategory.emojis.map((emoji) => (
-              <button
-                key={`${activeCategory.id}-${emoji}`}
-                type="button"
-                aria-label={`回应 ${emoji}`}
-                title={`回应 ${emoji}`}
-                onClick={() => {
-                  onPick(emoji);
-                  setOpenState(false);
-                }}
-                className="tp-press inline-flex h-[28px] w-[28px] items-center justify-center rounded-[8px] border-0 bg-transparent p-0 text-[15px] leading-none transition-transform hover:scale-115 hover:bg-[var(--bg-hover)] cursor-pointer"
-              >
-                {emoji}
-              </button>
-            ))}
+          <div className="grid grid-cols-6 gap-1">
+            {activeCategory.emojis.map((emoji) => {
+              const emojiLabel = THREEPACE_EMOJI_LABELS[emoji] ?? emoji;
+              return (
+                <button
+                  key={`${activeCategory.id}-${emoji}`}
+                  type="button"
+                  aria-label={`回应 ${emojiLabel}`}
+                  title={emojiLabel}
+                  onClick={() => {
+                    onPick(emoji);
+                    setOpenState(false);
+                  }}
+                  className="tp-press inline-flex h-[32px] w-[32px] items-center justify-center rounded-[9px] border-0 bg-transparent p-0 transition-transform hover:scale-115 hover:bg-[var(--bg-hover)] cursor-pointer"
+                >
+                  <ThreePaceEmoji emoji={emoji} size={21} />
+                </button>
+              );
+            })}
           </div>
         </div>
       ) : null}

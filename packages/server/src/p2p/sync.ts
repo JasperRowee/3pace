@@ -5696,6 +5696,11 @@ export class P2pSyncCoordinator {
         if (existingAuthorizedMsg.attachments?.length) {
           this.enqueueMissingAttachmentsForMessage(fromNodeId, existingAuthorizedThreadId, existingAuthorizedMsg);
         }
+        const incomingToolCalls = (msg as Message & { toolCalls?: unknown[] }).toolCalls;
+        const existingToolCalls = (existingAuthorizedMsg as Message & { toolCalls?: unknown[] }).toolCalls;
+        const incomingToolCallsChanged =
+          Array.isArray(incomingToolCalls) &&
+          JSON.stringify(incomingToolCalls) !== JSON.stringify(existingToolCalls ?? []);
         const incomingReactionsChanged =
           Array.isArray(msg.reactions) &&
           JSON.stringify(msg.reactions) !== JSON.stringify(existingAuthorizedMsg.reactions ?? []);
@@ -5705,6 +5710,7 @@ export class P2pSyncCoordinator {
           (msg.blindResult !== undefined &&
             JSON.stringify(msg.blindResult) !== JSON.stringify(existingAuthorizedMsg.blindResult)) ||
           (Boolean(msg.text?.trim()) && msg.text !== existingAuthorizedMsg.text) ||
+          incomingToolCallsChanged ||
           incomingReactionsChanged;
         if (incomingCardChanged) {
           this.store.mutate("p2p_sync_message_update", (snap, helpers) => {
@@ -5724,6 +5730,9 @@ export class P2pSyncCoordinator {
             if (msg.liveTaskCard) target.liveTaskCard = msg.liveTaskCard;
             if (msg.actionCard) target.actionCard = msg.actionCard;
             if (msg.blindResult !== undefined) target.blindResult = msg.blindResult;
+            if (Array.isArray(incomingToolCalls)) {
+              (target as Message & { toolCalls?: unknown[] }).toolCalls = incomingToolCalls;
+            }
             let textUpdated = false;
             if (msg.text?.trim() && (!target.text?.trim() || msg.text !== target.text)) {
               target.text = msg.text;

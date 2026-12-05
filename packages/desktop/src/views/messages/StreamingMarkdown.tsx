@@ -442,7 +442,7 @@ function renderInlineWithFiles(
 ): ReactNode[] {
   const out: ReactNode[] = [];
   const re =
-    /(`[^`]+`)|(\*\*[^*]+\*\*)|(~~[^~]+~~)|(\*[^*\s][^*]*\*)|(\[([^\]]+)\]\(([^)\s]+)\))|(https?:\/\/[^\s<>()]+)|((?:\/Users\/|\/Volumes\/|\/tmp\/)[^\s,，。；;)"'`<>]+)/g;
+    /(`[^`]+`)|(\*\*[^*]+\*\*)|(~~[^~]+~~)|(\*[^*\s][^*]*\*)|(\[([^\]]+)\]\(([^)\s]+)\))|(https?:\/\/[^\s<>()]+)|((?:file:\/\/\/|\/Users\/|\/Volumes\/|\/tmp\/)[^\s,，。；;)"'`<>]+)/g;
   let last = 0;
   let m: RegExpExecArray | null;
   let i = 0;
@@ -535,7 +535,11 @@ function renderInlineWithFiles(
     } else if (m[9]) {
       const rawPath = m[9];
       const filePath = normalizeLocalFilePath(rawPath);
-      if (LOCAL_FILE_EXT_RE.test(filePath) && (handlers.onPreviewLocalFile || handlers.onForwardLocalFile)) {
+      const isExplicitFileUrl = /^file:\/\//i.test(rawPath);
+      if (
+        (isExplicitFileUrl || LOCAL_FILE_EXT_RE.test(filePath)) &&
+        (handlers.onPreviewLocalFile || handlers.onForwardLocalFile)
+      ) {
         out.push(
           <InlineLocalFileChip
             key={key}

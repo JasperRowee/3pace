@@ -1,5 +1,6 @@
 import {
   inferMiniAppKind,
+  isLocalMiniAppUrl,
   normalizeMiniAppPermissions,
   type Bot,
   type MiniAppAutomation,
@@ -2253,9 +2254,24 @@ export function MiniAppsView() {
   const partition =
     (activeApp as MiniAppItem & { partition?: string }).partition ||
     (activePerms.isolateSession ? `persist:3pace-app-${activeApp.id}` : "persist:3pace-shared");
-  const effectiveAppUrl = activeApp.url || detectedUrls[activeApp.id] || "";
+  const rawAppUrl = activeApp.url || detectedUrls[activeApp.id] || "";
+  const isRemoteLocalMiniApp = Boolean(
+    activeApp.kind === "url" &&
+      rawAppUrl &&
+      isLocalMiniAppUrl(rawAppUrl) &&
+      !activeApp.localPath?.trim() &&
+      !activeApp.startCommand?.trim(),
+  );
+  const proxyOrigin =
+    API_ORIGIN || (typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:19300");
+  const effectiveAppUrl = isRemoteLocalMiniApp
+    ? `${proxyOrigin}/api/mini-apps/${encodeURIComponent(activeApp.id)}/proxy/`
+    : rawAppUrl;
   const liveUrl = navState.url || effectiveAppUrl;
-  const domainLabel = activeApp.kind === "url" ? formatDomain(liveUrl) : "HTML 小程序";
+  const domainLabel =
+    activeApp.kind === "url"
+      ? formatDomain(isRemoteLocalMiniApp ? rawAppUrl : liveUrl)
+      : "HTML 小程序";
   const isHostOwnedIde = Boolean(activeApp.localPath?.trim() && activeApp.startCommand?.trim());
   const ideProcess = snapshot.processes.find((p) => p.id === `proc_miniapp_${activeApp.id}`) ?? null;
   const ideRunning = ideProcess?.status === "running";

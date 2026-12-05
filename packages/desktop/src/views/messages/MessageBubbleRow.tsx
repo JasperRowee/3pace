@@ -83,6 +83,7 @@ export interface MessageBubbleRowProps {
   isActiveSearchMatch?: boolean;
   isFlashHighlighted?: boolean;
   isStreaming?: boolean;
+  isTriggeredByMe?: boolean;
   showWakeMember?: boolean;
   threadKind?: ThreadSummary["kind"];
   threadTargetId?: string;
@@ -109,6 +110,11 @@ export interface MessageBubbleRowProps {
   onOpenDoc: (docId: string) => void;
   onRefresh: () => Promise<void>;
 }
+
+const API_BASE =
+  typeof window !== "undefined" && window.location.protocol === "file:"
+    ? "http://127.0.0.1:19300"
+    : "";
 
 const BOT_AVATAR = 28;
 const HUMAN_AVATAR = 36;
@@ -1631,10 +1637,14 @@ const ACTION_STATUS_META: Record<
 function ApprovalBubbleContent({
   card,
   localActorIds,
+  isRemoteBot = false,
+  ownerName,
   onResolve,
 }: {
   card: ActionCardPayload;
   localActorIds: ReadonlySet<string>;
+  isRemoteBot?: boolean;
+  ownerName?: string;
   onResolve: (decision: "approved_once" | "approved_always" | "denied" | "signed_in") => void;
 }) {
   const [detailsOpen, setDetailsOpen] = useState(false);
@@ -1738,7 +1748,22 @@ function ApprovalBubbleContent({
       ) : null}
 
       <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-        {!isEligibleApprover ? (
+        {isRemoteBot ? (
+          <span
+            className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11.5px] font-normal text-[var(--ink-secondary)]"
+            style={{
+              background: "var(--bg-subtle)",
+              border: "0.5px solid var(--edge-hairline)",
+            }}
+          >
+            <span
+              aria-hidden="true"
+              className="inline-block h-[6px] w-[6px] shrink-0 rounded-full animate-pulse"
+              style={{ background: "var(--status-warning)" }}
+            />
+            <span>等待 {ownerName || "主人"} 审批中…</span>
+          </span>
+        ) : !isEligibleApprover ? (
           <span className="text-[11.5px] font-normal text-[var(--ink-tertiary)]">
             等待有权限成员审批
           </span>
@@ -1797,6 +1822,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
   isActiveSearchMatch = false,
   isFlashHighlighted = false,
   isStreaming = false,
+  isTriggeredByMe = false,
   showWakeMember = false,
   threadKind,
   threadTargetId,
@@ -1921,6 +1947,18 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
     rawMsg.senderId,
     rawMsg.botId,
   ]);
+
+  const liveTaskLeadBot = useMemo(() => {
+    if (!msg.liveTaskCard) return resolvedBot;
+    if (msg.liveTaskCard.leadBotId) {
+      const found = snapshot.bots.find((b) => b.id === msg.liveTaskCard?.leadBotId);
+      if (found) return found;
+    }
+    return resolvedBot;
+  }, [msg.liveTaskCard, resolvedBot, snapshot.bots]);
+
+  const isRemoteBot = Boolean(resolvedBot?.isRemoteFriendBot);
+  const canApproveLiveTask = !liveTaskLeadBot?.isRemoteFriendBot || Boolean(isTriggeredByMe);
 
   const localActorIds = useMemo(() => {
     const ids = new Set<string>(["me"]);
@@ -2106,35 +2144,69 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
     });
   };
 
-  const buildLocalFileAttachment = (filePath: string, label: string): ChatAttachment => {
-    const cleanName = label.trim() || filePath.split(/[\\/]/).pop() || "本地文件";
-    const lower = cleanName.toLowerCase();
-    const isImage = /\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i.test(lower);
-    const mimeType = lower.endsWith(".pdf")
+  const buildLocalFileAttachment = (rawFilePath: string, label: string): ChatAttachment => {
+    let filePath = rawFilePath.trim();
+    if (/^file:\/\//i.test(filePath)) {
+      const stripped = filePath.replace(/^file:\/\//i, "");
+      try {
+        filePath = decodeURIComponent(stripped);
+      } catch {
+        filePath = stripped;
+      }
+    }
+    const fileName = filePath.split(/[\\/]/).pop() || "file";
+    const cleanName = label.trim() || fileName;
+    const extTarget = /\.[a-z0-9]+$/i.test(fileName) ? fileName.toLowerCase() : cleanName.toLowerCase();
+    const isImage = /\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i.test(extTarget);
+    const mimeType = extTarget.endsWith(".pdf")
       ? "application/pdf"
-      : lower.endsWith(".png")
+      : extTarget.endsWith(".png")
         ? "image/png"
-        : lower.endsWith(".jpg") || lower.endsWith(".jpeg")
+        : extTarget.endsWith(".jpg") || extTarget.endsWith(".jpeg")
           ? "image/jpeg"
-          : lower.endsWith(".webp")
-            ? "image/webp"
-            : lower.endsWith(".md") || lower.endsWith(".markdown")
-              ? "text/markdown"
-              : lower.endsWith(".html") || lower.endsWith(".htm")
-                ? "text/html"
-                : lower.endsWith(".csv")
-                  ? "text/csv"
-                  : lower.endsWith(".json")
-                    ? "application/json"
-                    : "application/octet-stream";
+          : extTarget.endsWith(".gif")
+            ? "image/gif"
+            : extTarget.endsWith(".webp")
+              ? "image/webp"
+              : extTarget.endsWith(".svg")
+                ? "image/svg+xml"
+                : extTarget.endsWith(".bmp")
+                  ? "image/bmp"
+                  : extTarget.endsWith(".avif")
+                    ? "image/avif"
+                    : extTarget.endsWith(".mp4") || extTarget.endsWith(".m4v")
+                      ? "video/mp4"
+                      : extTarget.endsWith(".mov")
+                        ? "video/quicktime"
+                        : extTarget.endsWith(".webm")
+                          ? "video/webm"
+                          : extTarget.endsWith(".md") || extTarget.endsWith(".markdown") || extTarget.endsWith(".mdx")
+                            ? "text/markdown"
+                            : extTarget.endsWith(".html") || extTarget.endsWith(".htm")
+                              ? "text/html"
+                              : extTarget.endsWith(".csv")
+                                ? "text/csv"
+                                : extTarget.endsWith(".tsv")
+                                  ? "text/tab-separated-values"
+                                  : extTarget.endsWith(".json")
+                                    ? "application/json"
+                                    : /\.(txt|ts|tsx|js|jsx|mjs|cjs|py|rs|go|java|kt|swift|c|cpp|h|hpp|css|scss|less|xml|yaml|yml|toml|sql|sh|zsh|bash|log|ini|env|conf|rb|php|lua)$/i.test(
+                                          extTarget,
+                                        )
+                                      ? "text/plain"
+                                      : "application/octet-stream";
+    const isRemoteFileBot = Boolean(resolvedBot?.isRemoteFriendBot && resolvedBot.ownerNodeId);
+    const previewUrl = isRemoteFileBot
+      ? `${API_BASE}/api/files/raw?path=${encodeURIComponent(filePath)}&peerNodeId=${encodeURIComponent(resolvedBot!.ownerNodeId!)}&messageId=${encodeURIComponent(msg.id)}`
+      : `${API_BASE}/api/files/raw?path=${encodeURIComponent(filePath)}`;
     return {
-      id: `local-att-${encodeURIComponent(filePath)}`,
+      id: `file-link-${msg.id}-${fileName}`,
       name: cleanName,
       mimeType,
       sizeBytes: 0,
       kind: isImage ? "image" : "file",
-      url: `/api/files/raw?path=${encodeURIComponent(filePath)}`,
-      localPath: filePath,
+      url: previewUrl,
+      localPath: resolvedBot?.isRemoteFriendBot ? undefined : filePath,
     };
   };
 
@@ -2145,7 +2217,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
       name: att.name,
       mimeType: att.mimeType,
       url: att.url,
-      localPath: filePath,
+      localPath: att.localPath,
       attachment: att,
       sourceThreadId: msg.threadId,
       messageId: msg.id,
@@ -3041,6 +3113,8 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
                       <ApprovalBubbleContent
                         card={msg.actionCard}
                         localActorIds={localActorIds}
+                        isRemoteBot={isRemoteBot}
+                        ownerName={resolvedBot?.ownerName}
                         onResolve={(decision) => onResolveCard(msg.actionCard!.id, decision)}
                       />
                     ) : null}
@@ -3050,6 +3124,8 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
                         card={msg.liveTaskCard}
                         modelOptions={modelOptions ?? []}
                         onRefresh={onRefresh}
+                        canApprove={canApproveLiveTask}
+                        approverOwnerName={liveTaskLeadBot?.ownerName}
                       />
                     ) : null}
                   </div>

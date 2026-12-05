@@ -31,6 +31,7 @@ import {
   scanMountedFolderTree,
 } from "./fs-ops.ts";
 import { type IrohP2pEngine, normalizeFriendInput } from "./p2p/iroh.ts";
+import type { P2pSyncCoordinator } from "./p2p/sync.ts";
 import { handleComposioGetRoute, handleComposioMutationRoute } from "./routes-composio.ts";
 import { handleExtendedGetRoute, handleExtendedMutationRoute } from "./routes-ext.ts";
 import {
@@ -418,7 +419,7 @@ export function createRequestHandler(
           req,
           res,
           url,
-          { validQueryToken, validAuthToken },
+          { validQueryToken, validAuthToken, p2pSync: p2pMiniApp.sync },
         );
         return;
       }
@@ -473,7 +474,7 @@ export function createRequestHandler(
       }
 
       if ((method === "GET" || method === "HEAD") && pathname === "/api/files/raw") {
-        handleGetRawFile(store, url, req, res);
+        await handleGetRawFile(store, url, req, res, p2pMiniApp.sync);
         return;
       }
 
@@ -754,6 +755,30 @@ export function createRequestHandler(
       if (method === "POST" && pathname === "/api/p2p/task-card-action") {
         const out = p2pMiniApp.sync.handleIncomingTaskCardAction(body);
         sendJson(res, out.ok ? 200 : 400, out);
+        return;
+      }
+      if (method === "POST" && pathname === "/api/p2p/miniapp-proxy") {
+        const out = await p2pMiniApp.sync.handleIncomingMiniAppProxy(body);
+        const status = out.ok
+          ? 200
+          : out.error?.includes("Forbidden") || out.error?.includes("Unauthorized")
+            ? 403
+            : out.error?.includes("not found")
+              ? 404
+              : 400;
+        sendJson(res, status, out);
+        return;
+      }
+      if (method === "POST" && pathname === "/api/p2p/peer-file") {
+        const out = p2pMiniApp.sync.handleIncomingPeerFileRequest(body);
+        const status = out.ok
+          ? 200
+          : out.error?.includes("Forbidden") || out.error?.includes("Unauthorized")
+            ? 403
+            : out.error?.includes("not found")
+              ? 404
+              : 400;
+        sendJson(res, status, out);
         return;
       }
 
@@ -1136,7 +1161,20 @@ export function createRequestHandler(
         }
         return sendJson(res, 200, patched);
       }
-      if (method === "DELETE" && (params = matchPath(pathname, "/api/docs/:docId"))) return sendJson(res, 200, crud.deleteDoc(params.docId!));
+      if (method === "DELETE" && (params = matchPath(pathname, "/api/docs/:docId"))) {
+        const docId = params.docId!;
+        const deleted = crud.deleteDoc(docId);
+        if (deleted.ok) {
+          const deletedAt = Date.now();
+          p2pMiniApp.sync.recordDocTombstone(docId, deletedAt);
+          if (deleted.deletedDoc) {
+            void p2pMiniApp.sync
+              .pushDocDelete(docId, deleted.deletedDoc.projectId ?? null, deletedAt, deleted.deletedDoc)
+              .catch(() => {});
+          }
+        }
+        return sendJson(res, 200, deleted);
+      }
 
       if (method === "POST" && pathname === "/api/folders") return sendJson(res, 200, crud.createFolder(body));
       if (method === "PUT" && (params = matchPath(pathname, "/api/folders/:folderId/file"))) {
@@ -1710,15 +1748,52 @@ function resolveSafeFileTarget(
   };
 }
 
-function handleGetRawFile(
+async function handleGetRawFile(
   store: ThreePaceStore,
   url: URL,
   req: IncomingMessage,
   res: ServerResponse,
-): void {
+  p2pSync?: P2pSyncCoordinator,
+): Promise<void> {
   const reqPath = url.searchParams.get("path") ?? undefined;
   const attachmentId = url.searchParams.get("attachmentId") ?? undefined;
+  const peerNodeId = url.searchParams.get("peerNodeId")?.trim() || undefined;
+  const messageId = url.searchParams.get("messageId")?.trim() || undefined;
   const download = url.searchParams.get("download") === "1" || url.searchParams.get("download") === "true";
+
+  // Cross-peer P2P file proxy (with local peer-cache support for offline viewing)
+  if (peerNodeId && reqPath && messageId && p2pSync) {
+    const fetched = await p2pSync.fetchPeerMessageFile(peerNodeId, {
+      filePath: reqPath,
+      messageId,
+    });
+    if (!fetched.ok || !fetched.buffer) {
+      const status = fetched.error?.includes("Forbidden") || fetched.error?.includes("Unauthorized") ? 403 : 404;
+      sendJson(res, status, { ok: false, error: fetched.error ?? "Peer file not found" });
+      return;
+    }
+    const displayName = fetched.fileName || path.basename(reqPath) || "file";
+    const contentType = fetched.mimeType || inferContentTypeFromName(displayName);
+    const disposition = download ? "attachment" : "inline";
+    const asciiFallback = displayName.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_");
+    const encodedName = encodeURIComponent(displayName).replace(
+      /['()*]/g,
+      (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
+    );
+    const contentDisposition = `${disposition}; filename="${asciiFallback}"; filename*=UTF-8''${encodedName}`;
+    res.writeHead(200, {
+      "Content-Type": contentType,
+      "Content-Disposition": contentDisposition,
+      "Content-Length": String(fetched.buffer.byteLength),
+      "Cache-Control": "private, max-age=300",
+    });
+    if ((req.method || "GET").toUpperCase() === "HEAD") {
+      res.end();
+    } else {
+      res.end(fetched.buffer);
+    }
+    return;
+  }
 
   const resolved = resolveSafeFileTarget(store, { reqPath, attachmentId, includeUserCommonDirs: true });
   if (!resolved.ok) {

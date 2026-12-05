@@ -826,6 +826,96 @@ function buildMiniAppProxyOfflineHtml(
 </html>`;
 }
 
+function sanitizeProxyUpstreamHeaders(
+  upstreamHeaders: Record<string, string | string[] | undefined>,
+  targetOrigin: string,
+  proxyBasePath: string,
+  setCookieHeader: string | null,
+): Record<string, string | string[]> {
+  const outHeaders: Record<string, string | string[]> = {};
+  for (const [rawKey, value] of Object.entries(upstreamHeaders)) {
+    if (value === undefined) continue;
+    const key = rawKey.toLowerCase();
+    if (HOP_BY_HOP_HEADERS.has(key) || key === "x-frame-options") continue;
+    if (key === "content-security-policy") {
+      const rawCsp = Array.isArray(value) ? value.join(", ") : value;
+      const cleaned = stripFrameAncestorsFromCsp(rawCsp);
+      if (cleaned) outHeaders["content-security-policy"] = cleaned;
+      continue;
+    }
+    if (key === "location") {
+      const rawLoc = Array.isArray(value) ? value[0] ?? "" : value;
+      outHeaders.location = rewriteProxyLocationHeader(rawLoc, targetOrigin, proxyBasePath);
+      continue;
+    }
+    if (key === "set-cookie") {
+      outHeaders["set-cookie"] = Array.isArray(value) ? [...value] : [value];
+      continue;
+    }
+    outHeaders[key] = value;
+  }
+
+  if (setCookieHeader) {
+    const existing = outHeaders["set-cookie"];
+    if (Array.isArray(existing)) {
+      existing.push(setCookieHeader);
+    } else if (typeof existing === "string") {
+      outHeaders["set-cookie"] = [existing, setCookieHeader];
+    } else {
+      outHeaders["set-cookie"] = [setCookieHeader];
+    }
+  }
+  return outHeaders;
+}
+
+export function rewriteMiniAppProxyHtml(
+  rawHtml: string,
+  proxyBasePath: string,
+  authToken: string | null,
+): string {
+  const normalizedBase = proxyBasePath.replace(/\/+$/, "");
+  // Rewrite root-relative "/..." and relative "./..." src/href/action/poster attributes
+  // (skip protocol-relative "//...", http://, https://, data:, blob:, mailto:, javascript:, #)
+  let rewritten = rawHtml.replace(
+    /\b(src|href|action|poster)=("|')([^"']*)\2/gi,
+    (full, attr: string, quote: string, val: string) => {
+      const trimmed = val.trim();
+      if (
+        !trimmed ||
+        /^(?:\/\/|https?:|data:|blob:|mailto:|javascript:|#)/i.test(trimmed)
+      ) {
+        return full;
+      }
+      let nextVal: string | null = null;
+      if (trimmed.startsWith("/")) {
+        if (
+          trimmed === normalizedBase ||
+          trimmed.startsWith(`${normalizedBase}/`) ||
+          trimmed.startsWith(`${normalizedBase}?`)
+        ) {
+          nextVal = appendToken(trimmed, authToken);
+        } else if (!trimmed.startsWith("/api/mini-apps/")) {
+          nextVal = appendToken(`${normalizedBase}${trimmed}`, authToken);
+        }
+      } else if (trimmed.startsWith("./")) {
+        nextVal = appendToken(`${normalizedBase}${trimmed.slice(1)}`, authToken);
+      }
+      return nextVal !== null ? `${attr}=${quote}${nextVal}${quote}` : full;
+    },
+  );
+  const safeBaseJson = JSON.stringify(normalizedBase).replace(/<\//g, "<\\/");
+  const safeTokenJson = JSON.stringify(authToken || "").replace(/<\//g, "<\\/");
+  const runtimeShim =
+    `<base href="${normalizedBase}/">` +
+    `<script>(function(){var P=${safeBaseJson};var T=${safeTokenJson};if(typeof navigator!=="undefined"&&navigator.serviceWorker){try{if(typeof navigator.serviceWorker.getRegistrations==="function"){navigator.serviceWorker.getRegistrations().then(function(rs){rs.forEach(function(r){if(r&&r.scope&&r.scope.indexOf(P)!==-1){r.unregister();}});}).catch(function(){});}navigator.serviceWorker.register=function(){return Promise.resolve({scope:P+"/",active:null,installing:null,waiting:null,unregister:function(){return Promise.resolve(true);},update:function(){return Promise.resolve();},addEventListener:function(){},removeEventListener:function(){}});};}catch(_){}}function addTok(u){if(!T||typeof u!=="string")return u;var hi=u.indexOf("#");var b=hi>=0?u.slice(0,hi):u;var h=hi>=0?u.slice(hi):"";if(/[?&]token=/.test(b))return u;return b+(b.indexOf("?")>=0?"&":"?")+"token="+encodeURIComponent(T)+h;}function rw(u){if(typeof u!=="string")return u;if(/^(?:https?:|data:|blob:|mailto:|javascript:|\\/\\/|#)/i.test(u))return u;if(u.indexOf("/")===0){if(u===P||u.indexOf(P+"/")===0||u.indexOf(P+"?")===0)return addTok(u);return addTok(P+u);}if(u.indexOf("./")===0){return addTok(P+u.slice(1));}return u;}var origFetch=window.fetch;if(origFetch){window.fetch=function(input,init){if(typeof input==="string"){return origFetch.call(this,rw(input),init);}if(input&&typeof input==="object"&&typeof input.url==="string"){try{var parsed=new URL(input.url,window.location.origin);if(parsed.origin===window.location.origin&&parsed.pathname.indexOf("/")===0){var pPath=parsed.pathname;var nextPath=(pPath===P||pPath.indexOf(P+"/")===0)?pPath:(P+pPath);var nextUrl=addTok(nextPath+parsed.search+parsed.hash);if(nextUrl!==parsed.pathname+parsed.search+parsed.hash){return origFetch.call(this,new Request(nextUrl,input),init);}}}catch(_){}}return origFetch.call(this,input,init);};}var origOpen=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){var args=Array.prototype.slice.call(arguments);if(typeof u==="string")args[1]=rw(u);return origOpen.apply(this,args);};if(window.EventSource){var OrigES=window.EventSource;window.EventSource=function(u,cfg){return new OrigES(rw(u),cfg);};window.EventSource.prototype=OrigES.prototype;}})();</script>`;
+  if (/<head(\s[^>]*)?>/i.test(rewritten)) {
+    rewritten = rewritten.replace(/<head(\s[^>]*)?>/i, (m) => `${m}${runtimeShim}`);
+  } else {
+    rewritten = `${runtimeShim}${rewritten}`;
+  }
+  return rewritten;
+}
+
 export async function handleMiniAppProxyRequest(
   store: ThreePaceStore,
   appId: string,
@@ -836,6 +926,7 @@ export async function handleMiniAppProxyRequest(
   options: {
     validQueryToken: string | null;
     validAuthToken: string | null;
+    p2pSync?: P2pSyncCoordinator;
   },
 ): Promise<void> {
   const app = store.getSnapshot().miniApps.find((a) => a.id === appId);
@@ -933,6 +1024,25 @@ export async function handleMiniAppProxyRequest(
   const method = (req.method || "GET").toUpperCase();
   const transport = resolvedTarget.protocol === "https:" ? https : http;
 
+  // Buffer request body for non-GET/HEAD requests so it can be replayed via P2P tunnel if local upstream refuses connection
+  let bufferedReqBody: Buffer | null = null;
+  if (method !== "GET" && method !== "HEAD") {
+    const reqChunks: Buffer[] = [];
+    let reqBytes = 0;
+    const maxReqBytes = 15 * 1024 * 1024;
+    await new Promise<void>((resolve) => {
+      req.on("data", (chunk: Buffer | string) => {
+        const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+        reqBytes += buf.byteLength;
+        if (reqBytes <= maxReqBytes) reqChunks.push(buf);
+      });
+      req.on("end", () => resolve());
+      req.on("error", () => resolve());
+    });
+    bufferedReqBody = Buffer.concat(reqChunks);
+    forwardHeaders["content-length"] = String(bufferedReqBody.byteLength);
+  }
+
   await new Promise<void>((resolve) => {
     let settled = false;
     const finish = (): void => {
@@ -952,40 +1062,13 @@ export async function handleMiniAppProxyRequest(
         headers: forwardHeaders,
       },
       (proxyRes) => {
-        const outHeaders: Record<string, string | string[]> = {};
         const upstreamHeaders: IncomingHttpHeaders = proxyRes.headers;
-        for (const [rawKey, value] of Object.entries(upstreamHeaders)) {
-          if (value === undefined) continue;
-          const key = rawKey.toLowerCase();
-          if (HOP_BY_HOP_HEADERS.has(key) || key === "x-frame-options") continue;
-          if (key === "content-security-policy") {
-            const rawCsp = Array.isArray(value) ? value.join(", ") : value;
-            const cleaned = stripFrameAncestorsFromCsp(rawCsp);
-            if (cleaned) outHeaders["content-security-policy"] = cleaned;
-            continue;
-          }
-          if (key === "location") {
-            const rawLoc = Array.isArray(value) ? value[0] ?? "" : value;
-            outHeaders.location = rewriteProxyLocationHeader(rawLoc, targetOrigin, proxyBasePath);
-            continue;
-          }
-          if (key === "set-cookie") {
-            outHeaders["set-cookie"] = Array.isArray(value) ? [...value] : [value];
-            continue;
-          }
-          outHeaders[key] = value;
-        }
-
-        if (setCookieHeader) {
-          const existing = outHeaders["set-cookie"];
-          if (Array.isArray(existing)) {
-            existing.push(setCookieHeader);
-          } else if (typeof existing === "string") {
-            outHeaders["set-cookie"] = [existing, setCookieHeader];
-          } else {
-            outHeaders["set-cookie"] = [setCookieHeader];
-          }
-        }
+        const outHeaders = sanitizeProxyUpstreamHeaders(
+          upstreamHeaders,
+          targetOrigin,
+          proxyBasePath,
+          setCookieHeader,
+        );
 
         const rawContentType = String(outHeaders["content-type"] ?? "");
         const isHtmlResponse =
@@ -1002,47 +1085,7 @@ export async function handleMiniAppProxyRequest(
           proxyRes.on("end", () => {
             try {
               const rawHtml = Buffer.concat(chunks).toString("utf8");
-              const normalizedBase = proxyBasePath.replace(/\/+$/, "");
-              const authToken = options.validAuthToken;
-              // Rewrite root-relative "/..." and relative "./..." src/href/action/poster attributes
-              // (skip protocol-relative "//...", http://, https://, data:, blob:, mailto:, javascript:, #)
-              let rewritten = rawHtml.replace(
-                /\b(src|href|action|poster)=("|')([^"']*)\2/gi,
-                (full, attr: string, quote: string, val: string) => {
-                  const trimmed = val.trim();
-                  if (
-                    !trimmed ||
-                    /^(?:\/\/|https?:|data:|blob:|mailto:|javascript:|#)/i.test(trimmed)
-                  ) {
-                    return full;
-                  }
-                  let nextVal: string | null = null;
-                  if (trimmed.startsWith("/")) {
-                    if (
-                      trimmed === normalizedBase ||
-                      trimmed.startsWith(`${normalizedBase}/`) ||
-                      trimmed.startsWith(`${normalizedBase}?`)
-                    ) {
-                      nextVal = appendToken(trimmed, authToken);
-                    } else if (!trimmed.startsWith("/api/mini-apps/")) {
-                      nextVal = appendToken(`${normalizedBase}${trimmed}`, authToken);
-                    }
-                  } else if (trimmed.startsWith("./")) {
-                    nextVal = appendToken(`${normalizedBase}${trimmed.slice(1)}`, authToken);
-                  }
-                  return nextVal !== null ? `${attr}=${quote}${nextVal}${quote}` : full;
-                },
-              );
-              const safeBaseJson = JSON.stringify(normalizedBase).replace(/<\//g, "<\\/");
-              const safeTokenJson = JSON.stringify(authToken || "").replace(/<\//g, "<\\/");
-              const runtimeShim =
-                `<base href="${normalizedBase}/">` +
-                `<script>(function(){var P=${safeBaseJson};var T=${safeTokenJson};function addTok(u){if(!T||typeof u!=="string")return u;var hi=u.indexOf("#");var b=hi>=0?u.slice(0,hi):u;var h=hi>=0?u.slice(hi):"";if(/[?&]token=/.test(b))return u;return b+(b.indexOf("?")>=0?"&":"?")+"token="+encodeURIComponent(T)+h;}function rw(u){if(typeof u!=="string")return u;if(/^(?:https?:|data:|blob:|mailto:|javascript:|\\/\\/|#)/i.test(u))return u;if(u.indexOf("/")===0){if(u===P||u.indexOf(P+"/")===0||u.indexOf(P+"?")===0)return addTok(u);return addTok(P+u);}if(u.indexOf("./")===0){return addTok(P+u.slice(1));}return u;}var origFetch=window.fetch;if(origFetch){window.fetch=function(input,init){if(typeof input==="string"){return origFetch.call(this,rw(input),init);}if(input&&typeof input==="object"&&typeof input.url==="string"){try{var parsed=new URL(input.url,window.location.origin);if(parsed.origin===window.location.origin&&parsed.pathname.indexOf("/")===0){var pPath=parsed.pathname;var nextPath=(pPath===P||pPath.indexOf(P+"/")===0)?pPath:(P+pPath);var nextUrl=addTok(nextPath+parsed.search+parsed.hash);if(nextUrl!==parsed.pathname+parsed.search+parsed.hash){return origFetch.call(this,new Request(nextUrl,input),init);}}}catch(_){}}return origFetch.call(this,input,init);};}var origOpen=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){var args=Array.prototype.slice.call(arguments);if(typeof u==="string")args[1]=rw(u);return origOpen.apply(this,args);};if(window.EventSource){var OrigES=window.EventSource;window.EventSource=function(u,cfg){return new OrigES(rw(u),cfg);};window.EventSource.prototype=OrigES.prototype;}})();</script>`;
-              if (/<head(\s[^>]*)?>/i.test(rewritten)) {
-                rewritten = rewritten.replace(/<head(\s[^>]*)?>/i, (m) => `${m}${runtimeShim}`);
-              } else {
-                rewritten = `${runtimeShim}${rewritten}`;
-              }
+              const rewritten = rewriteMiniAppProxyHtml(rawHtml, proxyBasePath, options.validAuthToken);
               const buf = Buffer.from(rewritten, "utf8");
               delete outHeaders["content-encoding"];
               delete outHeaders["etag"];
@@ -1080,22 +1123,97 @@ export async function handleMiniAppProxyRequest(
         finish();
         return;
       }
-      const code = err.code || "UPSTREAM_ERROR";
-      const reason =
-        code === "ECONNREFUSED"
-          ? "ECONNREFUSED — 本地端口未监听"
-          : `${code}: ${err.message}`;
-      const html = buildMiniAppProxyOfflineHtml(app, options.validAuthToken, reason);
-      const headers: Record<string, string | string[]> = {
-        "Content-Type": "text/html; charset=utf-8",
-        "Cache-Control": "no-store",
+
+      const sendOfflineFallback = () => {
+        if (res.headersSent) {
+          if (!res.writableEnded) res.end();
+          finish();
+          return;
+        }
+        const code = err.code || "UPSTREAM_ERROR";
+        const reason =
+          code === "ECONNREFUSED"
+            ? "ECONNREFUSED — 本地端口未监听"
+            : `${code}: ${err.message}`;
+        const html = buildMiniAppProxyOfflineHtml(app, options.validAuthToken, reason);
+        const headers: Record<string, string | string[]> = {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-store",
+        };
+        if (setCookieHeader) {
+          headers["Set-Cookie"] = setCookieHeader;
+        }
+        res.writeHead(502, headers);
+        res.end(html);
+        finish();
       };
-      if (setCookieHeader) {
-        headers["Set-Cookie"] = setCookieHeader;
+
+      if (err.code === "ECONNREFUSED" && options.p2pSync) {
+        const flatHeaders: Record<string, string> = {};
+        for (const [k, v] of Object.entries(forwardHeaders)) {
+          flatHeaders[k] = Array.isArray(v) ? v.join(", ") : v;
+        }
+        void options.p2pSync
+          .relayMiniAppProxyRequest(app, {
+            method,
+            subPath,
+            query: filteredQuery,
+            headers: flatHeaders,
+            ...(bufferedReqBody && bufferedReqBody.length > 0
+              ? { bodyBase64: bufferedReqBody.toString("base64") }
+              : {}),
+          })
+          .then((tunnelRes) => {
+            if (res.headersSent) {
+              finish();
+              return;
+            }
+            if (!tunnelRes.ok || typeof tunnelRes.bodyBase64 !== "string") {
+              sendOfflineFallback();
+              return;
+            }
+            const status = tunnelRes.status ?? 200;
+            const outHeaders = sanitizeProxyUpstreamHeaders(
+              tunnelRes.headers ?? {},
+              targetOrigin,
+              proxyBasePath,
+              setCookieHeader,
+            );
+            const rawBody = Buffer.from(tunnelRes.bodyBase64, "base64");
+            const rawContentType = String(outHeaders["content-type"] ?? "");
+            const isHtmlResponse =
+              status >= 200 &&
+              status < 300 &&
+              /\btext\/html\b/i.test(rawContentType) &&
+              method !== "HEAD";
+
+            if (isHtmlResponse) {
+              const rewritten = rewriteMiniAppProxyHtml(
+                rawBody.toString("utf8"),
+                proxyBasePath,
+                options.validAuthToken,
+              );
+              const outBuf = Buffer.from(rewritten, "utf8");
+              delete outHeaders["content-encoding"];
+              delete outHeaders["etag"];
+              outHeaders["content-length"] = String(outBuf.byteLength);
+              res.writeHead(status, outHeaders);
+              res.end(outBuf);
+            } else {
+              delete outHeaders["content-encoding"];
+              outHeaders["content-length"] = String(rawBody.byteLength);
+              res.writeHead(status, outHeaders);
+              res.end(method === "HEAD" ? undefined : rawBody);
+            }
+            finish();
+          })
+          .catch(() => {
+            sendOfflineFallback();
+          });
+        return;
       }
-      res.writeHead(502, headers);
-      res.end(html);
-      finish();
+
+      sendOfflineFallback();
     });
 
     res.on("close", () => {
@@ -1107,8 +1225,11 @@ export async function handleMiniAppProxyRequest(
 
     if (method === "GET" || method === "HEAD") {
       proxyReq.end();
+    } else if (bufferedReqBody && bufferedReqBody.length > 0) {
+      proxyReq.write(bufferedReqBody);
+      proxyReq.end();
     } else {
-      req.pipe(proxyReq);
+      proxyReq.end();
     }
   });
 }

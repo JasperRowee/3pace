@@ -829,6 +829,7 @@ export interface ChatMessageItemProps {
   onOpenCapsule: (capsule: FileContextCapsule) => void;
   onOpenAttachment?: (att: ChatAttachment, resolvedUrl: string) => boolean;
   onOpenLocalFileLink?: (filePath: string, label: string) => void;
+  precedingUserMsgIsMe?: boolean;
 }
 
 const LOCAL_FILE_HREF_RE = /^(?:file:\/\/|\/(?:Users|home|tmp|var|opt|etc|Volumes)\/|~\/)/i;
@@ -1047,10 +1048,10 @@ function normalizeLocalFilePath(rawHref: string): string {
 
 function renderInlineMarkdown(
   line: string,
-  onOpenLocalFileLink?: (filePath: string, label: string) => void,
+  onOpenFileLink?: (href: string, label: string) => void,
   matcher: CompiledMemberMatcher | null = null,
 ): React.ReactNode[] {
-  const tokens = line.split(/(\[[^\]]+\]\([^)]+\)|`[^`]+`|\*\*[^*]+\*\*)/g);
+  const tokens = line.split(/(\[[^\]]+\]\([^)]+\)|file:\/\/[^\s<>()"']+|`[^`]+`|\*\*[^*]+\*\*)/g);
   return tokens.map((tok, idx) => {
     const linkMatch = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(tok);
     if (linkMatch && linkMatch[1] && linkMatch[2]) {
@@ -1058,16 +1059,17 @@ function renderInlineMarkdown(
       const href = linkMatch[2].trim();
       if (LOCAL_FILE_HREF_RE.test(href)) {
         const cleanPath = normalizeLocalFilePath(href);
-        const displayName = label || cleanPath.split("/").pop() || cleanPath;
+        const displayName = label || cleanPath.split("/").pop() || "file";
         const isCode = CODE_FILE_EXT_RE.test(cleanPath) || CODE_FILE_EXT_RE.test(displayName);
         const Icon = isCode ? FileCode2 : FileText;
         return (
-          <button
+          <a
             key={idx}
-            type="button"
+            href={href}
             onClick={(e) => {
+              e.preventDefault();
               e.stopPropagation();
-              onOpenLocalFileLink?.(cleanPath, displayName);
+              onOpenFileLink?.(href, displayName);
             }}
             className="tp-tap"
             style={{
@@ -1086,13 +1088,14 @@ function renderInlineMarkdown(
               lineHeight: 1.35,
               maxWidth: "100%",
               cursor: "pointer",
+              textDecoration: "none",
             }}
           >
             <Icon size={12.5} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />
             <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
               {displayName}
             </span>
-          </button>
+          </a>
         );
       }
       if (/^https?:\/\//i.test(href)) {
@@ -1109,6 +1112,48 @@ function renderInlineMarkdown(
         );
       }
       return <React.Fragment key={idx}>{label}</React.Fragment>;
+    }
+    if (/^file:\/\//i.test(tok)) {
+      const href = tok.trim();
+      const cleanPath = normalizeLocalFilePath(href);
+      const displayName = cleanPath.split("/").pop() || "file";
+      const isCode = CODE_FILE_EXT_RE.test(cleanPath) || CODE_FILE_EXT_RE.test(displayName);
+      const Icon = isCode ? FileCode2 : FileText;
+      return (
+        <a
+          key={idx}
+          href={href}
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            onOpenFileLink?.(href, displayName);
+          }}
+          className="tp-tap"
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 4.5,
+            verticalAlign: "middle",
+            padding: "2px 8px",
+            margin: "1px 2px",
+            borderRadius: 8,
+            border: "0.5px solid var(--m-border)",
+            background: "var(--m-card-soft)",
+            color: "var(--m-ink)",
+            fontSize: 12.5,
+            fontWeight: 500,
+            lineHeight: 1.35,
+            maxWidth: "100%",
+            cursor: "pointer",
+            textDecoration: "none",
+          }}
+        >
+          <Icon size={12.5} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />
+          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+            {displayName}
+          </span>
+        </a>
+      );
     }
     if (tok.startsWith("`") && tok.endsWith("`") && tok.length >= 2) {
       return <code key={idx}>{tok.slice(1, -1)}</code>;
@@ -1130,7 +1175,7 @@ function renderInlineMarkdown(
 
 function renderBotProse(
   text: string,
-  onOpenLocalFileLink?: (filePath: string, label: string) => void,
+  onOpenFileLink?: (href: string, label: string) => void,
   matcher: CompiledMemberMatcher | null = null,
 ): React.ReactNode {
   const blocks = text.split(/(```[\s\S]*?```)/g);
@@ -1149,7 +1194,7 @@ function renderBotProse(
           if (headingMatch && headingMatch[2]) {
             return (
               <div key={lIdx} style={{ fontWeight: 500, fontSize: 15, marginTop: 2 }}>
-                {renderInlineMarkdown(headingMatch[2], onOpenLocalFileLink, matcher)}
+                {renderInlineMarkdown(headingMatch[2], onOpenFileLink, matcher)}
               </div>
             );
           }
@@ -1158,11 +1203,11 @@ function renderBotProse(
             return (
               <div key={lIdx} style={{ display: "flex", alignItems: "flex-start", gap: 7 }}>
                 <span style={{ color: "var(--m-ink-3)", userSelect: "none" }}>•</span>
-                <span style={{ flex: 1 }}>{renderInlineMarkdown(bulletMatch[1], onOpenLocalFileLink, matcher)}</span>
+                <span style={{ flex: 1 }}>{renderInlineMarkdown(bulletMatch[1], onOpenFileLink, matcher)}</span>
               </div>
             );
           }
-          return <div key={lIdx}>{renderInlineMarkdown(ln, onOpenLocalFileLink, matcher)}</div>;
+          return <div key={lIdx}>{renderInlineMarkdown(ln, onOpenFileLink, matcher)}</div>;
         })}
       </div>
     );
@@ -1217,6 +1262,7 @@ export function ChatMessageItem({
   onOpenCapsule,
   onOpenAttachment,
   onOpenLocalFileLink,
+  precedingUserMsgIsMe = false,
 }: ChatMessageItemProps) {
   const [copied, setCopied] = useState(false);
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
@@ -1958,10 +2004,55 @@ export function ChatMessageItem({
     );
   }
 
+  const handleOpenFileLink = (href: string, label: string) => {
+    const filePath = normalizeLocalFilePath(href);
+    const fileName = filePath.split("/").pop() || "file";
+    const rawPath =
+      rawSenderBot?.isRemoteFriendBot && rawSenderBot.ownerNodeId
+        ? `/api/files/raw?path=${encodeURIComponent(filePath)}&peerNodeId=${encodeURIComponent(rawSenderBot.ownerNodeId)}&messageId=${encodeURIComponent(msg.id)}`
+        : `/api/files/raw?path=${encodeURIComponent(filePath)}`;
+    const resolvedUrl = resolveMobileFileUrl(rawPath, apiBase);
+    if (onOpenAttachment) {
+      const isImage = /\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i.test(fileName);
+      const syntheticAtt: ChatAttachment = {
+        id: "",
+        name: fileName,
+        mimeType: "",
+        sizeBytes: 0,
+        kind: isImage ? "image" : "file",
+        url: rawPath,
+        localPath: filePath,
+      };
+      if (onOpenAttachment(syntheticAtt, resolvedUrl)) {
+        return;
+      }
+    }
+    onOpenLocalFileLink?.(filePath, label || fileName);
+  };
+
   // ── 3. AI BOT (Left-Aligned Three-State Bot Bubble) ───────────────────────
   const card: ActionCardPayload | null = msg.actionCard
     ? { ...msg.actionCard, status: cardStatusOverrides[msg.actionCard.id] ?? msg.actionCard.status }
     : null;
+
+  const resolveBotById = (botId?: string | null): Bot | undefined => {
+    if (botId) {
+      const exact = botMap.get(botId);
+      if (exact) return exact;
+      for (const candidate of botMap.values()) {
+        if (candidate.id.endsWith(`:${botId}`) || botId.endsWith(`:${candidate.id}`)) {
+          return candidate;
+        }
+      }
+    }
+    return rawSenderBot;
+  };
+  const actionCardBot = card ? resolveBotById(card.botId) : rawSenderBot;
+  const isRemoteActionCardBot = Boolean(actionCardBot?.isRemoteFriendBot);
+  const liveTaskLeadBot = msg.liveTaskCard ? resolveBotById(msg.liveTaskCard.leadBotId) : rawSenderBot;
+  const hideRemoteLiveTaskApproval = Boolean(
+    liveTaskLeadBot?.isRemoteFriendBot === true && !precedingUserMsgIsMe,
+  );
 
   const taskPhase = String(msg.liveTaskCard?.phase ?? "");
   const isTerminalTaskCard =
@@ -2260,8 +2351,8 @@ export function ChatMessageItem({
       {msg.liveTaskCard && (
         <MobileLiveTaskCard
           card={msg.liveTaskCard}
-          onApprove={onApproveTaskCard}
-          onCancel={onCancelTaskCard}
+          onApprove={hideRemoteLiveTaskApproval ? undefined : onApproveTaskCard}
+          onCancel={hideRemoteLiveTaskApproval ? undefined : onCancelTaskCard}
           onStop={onStopTaskCard}
           onAdoptBlind={onAdoptBlind}
           onSaveBlindReference={onSaveBlindReference}
@@ -2297,11 +2388,14 @@ export function ChatMessageItem({
           <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
             <span style={{ width: 6.5, height: 6.5, borderRadius: 999, background: "#D97706", flexShrink: 0 }} />
             <span style={{ fontSize: 11.5, fontWeight: 600, color: "#B45309" }}>
-              {card?.kind === "login_required"
-                ? "待拍板 · 需登录验证"
-                : card?.kind === "execution_plan" || hasPendingTaskApproval
-                  ? "待确认执行方案"
-                  : "待你审批"}
+              {(hasPendingActionCard && isRemoteActionCardBot) ||
+              (!hasPendingActionCard && hasPendingTaskApproval && hideRemoteLiveTaskApproval)
+                ? "等待审批中"
+                : card?.kind === "login_required"
+                  ? "待拍板 · 需登录验证"
+                  : card?.kind === "execution_plan" || hasPendingTaskApproval
+                    ? "待确认执行方案"
+                    : "待你审批"}
             </span>
           </div>
           {isMultisig && (
@@ -2400,7 +2494,23 @@ export function ChatMessageItem({
 
         <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 7, marginTop: 2 }}>
           {hasPendingActionCard && card ? (
-            !isEligibleApprover ? (
+            isRemoteActionCardBot ? (
+              <span
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  padding: "4px 10px",
+                  borderRadius: 999,
+                  background: "var(--m-subtle)",
+                  border: "0.5px solid var(--m-border)",
+                  color: "var(--m-ink-3)",
+                  fontSize: 12,
+                  fontWeight: 500,
+                }}
+              >
+                {`等待 ${actionCardBot?.ownerName || "主人"} 审批中…`}
+              </span>
+            ) : !isEligibleApprover ? (
               <span style={{ fontSize: 12, color: "var(--m-ink-3)" }}>等待有权限成员审批</span>
             ) : isMultisig && hasLocalApproved ? (
               <span className="tp-tabular" style={{ fontSize: 12, color: "var(--m-ink-3)" }}>
@@ -2467,62 +2577,80 @@ export function ChatMessageItem({
               </>
             )
           ) : hasPendingTaskApproval && msg.liveTaskCard ? (
-            <>
-              <button
-                type="button"
-                disabled={taskApprovalBusy !== null}
-                onClick={async () => {
-                  if (!onApproveTaskCard || !msg.liveTaskCard) return;
-                  setTaskApprovalBusy("approve");
-                  try {
-                    await onApproveTaskCard(msg.liveTaskCard.taskLineId);
-                  } finally {
-                    setTaskApprovalBusy(null);
-                  }
-                }}
-                className="tp-tap"
+            hideRemoteLiveTaskApproval ? (
+              <span
                 style={{
-                  height: 32,
-                  minHeight: 32,
-                  padding: "0 15px",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  padding: "4px 10px",
                   borderRadius: 999,
-                  border: "none",
-                  background: "var(--m-capsule-bg)",
-                  color: "var(--m-capsule-ink)",
-                  fontSize: 12.5,
-                  fontWeight: 600,
-                }}
-              >
-                {taskApprovalBusy === "approve" ? "启动中…" : "批准执行"}
-              </button>
-              <button
-                type="button"
-                disabled={taskApprovalBusy !== null}
-                onClick={async () => {
-                  if (!onCancelTaskCard || !msg.liveTaskCard) return;
-                  setTaskApprovalBusy("cancel");
-                  try {
-                    await onCancelTaskCard(msg.liveTaskCard.taskLineId);
-                  } finally {
-                    setTaskApprovalBusy(null);
-                  }
-                }}
-                className="tp-tap"
-                style={{
-                  height: 32,
-                  minHeight: 32,
-                  padding: "0 13px",
-                  borderRadius: 999,
+                  background: "var(--m-subtle)",
                   border: "0.5px solid var(--m-border)",
-                  background: "var(--m-surface)",
-                  color: "var(--m-ink-2)",
-                  fontSize: 12.5,
+                  color: "var(--m-ink-3)",
+                  fontSize: 12,
                   fontWeight: 500,
                 }}
               >
-                拒绝
-              </button>
-            </>
+                {`等待 ${liveTaskLeadBot?.ownerName || "对方"} 审批中…`}
+              </span>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  disabled={taskApprovalBusy !== null}
+                  onClick={async () => {
+                    if (!onApproveTaskCard || !msg.liveTaskCard) return;
+                    setTaskApprovalBusy("approve");
+                    try {
+                      await onApproveTaskCard(msg.liveTaskCard.taskLineId);
+                    } finally {
+                      setTaskApprovalBusy(null);
+                    }
+                  }}
+                  className="tp-tap"
+                  style={{
+                    height: 32,
+                    minHeight: 32,
+                    padding: "0 15px",
+                    borderRadius: 999,
+                    border: "none",
+                    background: "var(--m-capsule-bg)",
+                    color: "var(--m-capsule-ink)",
+                    fontSize: 12.5,
+                    fontWeight: 600,
+                  }}
+                >
+                  {taskApprovalBusy === "approve" ? "启动中…" : "批准执行"}
+                </button>
+                <button
+                  type="button"
+                  disabled={taskApprovalBusy !== null}
+                  onClick={async () => {
+                    if (!onCancelTaskCard || !msg.liveTaskCard) return;
+                    setTaskApprovalBusy("cancel");
+                    try {
+                      await onCancelTaskCard(msg.liveTaskCard.taskLineId);
+                    } finally {
+                      setTaskApprovalBusy(null);
+                    }
+                  }}
+                  className="tp-tap"
+                  style={{
+                    height: 32,
+                    minHeight: 32,
+                    padding: "0 13px",
+                    borderRadius: 999,
+                    border: "0.5px solid var(--m-border)",
+                    background: "var(--m-surface)",
+                    color: "var(--m-ink-2)",
+                    fontSize: 12.5,
+                    fontWeight: 500,
+                  }}
+                >
+                  拒绝
+                </button>
+              </>
+            )
           ) : null}
         </div>
 
@@ -2669,7 +2797,7 @@ export function ChatMessageItem({
 
               {!isConfirmBeforeRender && presentation.bodyText && (
                 <div className="tp-msg-prose-bot">
-                  {renderBotProse(presentation.bodyText, onOpenLocalFileLink, memberMatcher)}
+                  {renderBotProse(presentation.bodyText, handleOpenFileLink, memberMatcher)}
                   {isStreaming && <span style={{ marginLeft: 3, color: "var(--m-ink-3)" }}>▍</span>}
                 </div>
               )}
@@ -2700,7 +2828,7 @@ export function ChatMessageItem({
           >
             {botInlineTrailingTime ? (
               <div className="tp-msg-prose-bot tp-msg-inline-flow" style={{ whiteSpace: "pre-wrap" }}>
-                <span>{renderInlineMarkdown(presentation.bodyText, onOpenLocalFileLink, memberMatcher)}</span>
+                <span>{renderInlineMarkdown(presentation.bodyText, handleOpenFileLink, memberMatcher)}</span>
                 <span className="tp-msg-meta-inline">{formatShortTime(msg.createdAt)}</span>
               </div>
             ) : (
@@ -2716,7 +2844,7 @@ export function ChatMessageItem({
 
                 {presentation.bodyText && (
                   <div className="tp-msg-prose-bot">
-                    {renderBotProse(presentation.bodyText, onOpenLocalFileLink, memberMatcher)}
+                    {renderBotProse(presentation.bodyText, handleOpenFileLink, memberMatcher)}
                   </div>
                 )}
 

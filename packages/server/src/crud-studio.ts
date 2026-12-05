@@ -302,9 +302,10 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
 
     deleteDoc(docId: string) {
       return store.mutate("doc_deleted", (snap) => {
+        const deletedDoc = snap.docs.find((d) => d.id === docId) ?? null;
         snap.docs = snap.docs.filter((d) => d.id !== docId);
         snap.artifacts = snap.artifacts.filter((a) => a.docId !== docId);
-        return { ok: true, deletedId: docId };
+        return { ok: true, deletedId: docId, deletedDoc };
       });
     },
 

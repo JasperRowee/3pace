@@ -1074,6 +1074,8 @@ export interface LiveTaskCardProps {
   card: LiveTaskCardPayload;
   modelOptions: QuickModelOption[];
   onRefresh: () => Promise<void>;
+  canApprove?: boolean;
+  approverOwnerName?: string;
 }
 
 type SoloStepDraft = NonNullable<LiveTaskCardPayload["steps"]>[number];
@@ -1083,6 +1085,8 @@ export const LiveTaskCard = memo(function LiveTaskCard({
   card: rawCard,
   modelOptions,
   onRefresh,
+  canApprove = true,
+  approverOwnerName,
 }: LiveTaskCardProps) {
   const isStaleZombie =
     rawCard.phase !== "completed" &&
@@ -1312,6 +1316,37 @@ export const LiveTaskCard = memo(function LiveTaskCard({
   /* ======================================================================== */
   /* APPROVAL EDITOR MODE (phase === "awaiting_approval")                     */
   /* ======================================================================== */
+  if (isApproval && !canApprove) {
+    return (
+      <div
+        className="flex w-full max-w-[560px] flex-col gap-2 overflow-hidden rounded-[13px] px-4 py-3"
+        style={{
+          background: "var(--bg-elevated)",
+          border: "0.5px solid var(--edge-hairline)",
+        }}
+      >
+        {card.title ? (
+          <div className="flex items-center gap-2 text-[13px] font-medium text-[var(--ink-primary)]">
+            <StatusDot tone="warning" pulse />
+            <span className="truncate">{card.title}</span>
+          </div>
+        ) : null}
+        <div className="flex flex-wrap items-center gap-2">
+          <span
+            className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11.5px] font-normal text-[var(--ink-secondary)]"
+            style={{
+              background: "var(--bg-subtle)",
+              border: "0.5px solid var(--edge-hairline)",
+            }}
+          >
+            <StatusDot tone="warning" pulse />
+            <span>等待 {approverOwnerName || "对方"} 审批中…</span>
+          </span>
+        </div>
+      </div>
+    );
+  }
+
   if (isApproval) {
     const defChoice = resolveDefaultModelChoice(selectableModels);
 

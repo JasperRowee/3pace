@@ -1723,6 +1723,53 @@ export function ChatStream({
     return { visibleMessages: visible, suppressedPendingMessages: suppressed };
   }, [messages, reviewDiffsByMessageId]);
 
+  const triggeredByMeMsgIds = useMemo(() => {
+    const set = new Set<string>();
+    let lastHumanWasMe = false;
+    for (const m of visibleMessages) {
+      const rm = m as Message & {
+        isRemoteFriend?: boolean;
+        senderFriendId?: string | null;
+        botId?: string | null;
+      };
+      const isMeHuman = m.role === "user" && !rm.isRemoteFriend && !rm.senderFriendId;
+      const isRemoteHuman = Boolean(
+        rm.isRemoteFriend ||
+          rm.senderFriendId ||
+          (!m.senderBotId &&
+            !rm.botId &&
+            !m.actionCard?.botId &&
+            m.role !== "user" &&
+            m.role !== "system"),
+      );
+      if (isMeHuman) {
+        lastHumanWasMe = true;
+      } else if (isRemoteHuman) {
+        lastHumanWasMe = false;
+      } else {
+        let triggeredByMe = lastHumanWasMe;
+        if (m.replyToId) {
+          const parent = messageById.get(m.replyToId);
+          if (parent) {
+            const rp = parent as Message & {
+              isRemoteFriend?: boolean;
+              senderFriendId?: string | null;
+            };
+            if (parent.role === "user" && !rp.isRemoteFriend && !rp.senderFriendId) {
+              triggeredByMe = true;
+            } else if (rp.isRemoteFriend || rp.senderFriendId) {
+              triggeredByMe = false;
+            }
+          }
+        }
+        if (triggeredByMe) {
+          set.add(m.id);
+        }
+      }
+    }
+    return set;
+  }, [visibleMessages, messageById]);
+
   const hasActiveSuppressedPlanning = useMemo(() => {
     if (suppressedPendingMessages.length === 0) return false;
     const lastMsg = messages[messages.length - 1];
@@ -2823,6 +2870,7 @@ export function ChatStream({
               isActiveSearchMatch={activeSearchMatchId === msg.id}
               isFlashHighlighted={flashMessageId === msg.id}
               isStreaming={streamingMessageIds.has(msg.id)}
+              isTriggeredByMe={triggeredByMeMsgIds.has(msg.id)}
               showWakeMember={wakeMemberMessageIds.has(msg.id)}
               threadKind={thread.kind}
               threadTargetId={thread.targetId}

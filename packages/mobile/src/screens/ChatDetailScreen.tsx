@@ -1253,17 +1253,54 @@ export function ChatDetailScreen({
     setPreviewTarget({ localFilePath: filePath, title: label });
   };
 
+  const precedingUserMsgIsMeByMsgId = useMemo(() => {
+    const map = new Map<string, boolean>();
+    let lastHumanIsMe = false;
+    for (const m of messages) {
+      const isBotOrSystem = m.role === "system" || m.role === "bot" || Boolean(m.senderBotId);
+      const isHumanMsg =
+        !isBotOrSystem &&
+        (m.role === "user" || Boolean(m.isRemoteFriend) || Boolean(m.senderFriendId));
+      if (isHumanMsg) {
+        lastHumanIsMe = m.role === "user" && !m.isRemoteFriend && !m.senderFriendId;
+      }
+      map.set(m.id, lastHumanIsMe);
+    }
+    return map;
+  }, [messages]);
+
   const threadNeedsApproval = useMemo(() => {
     const hasNeedsYou = snapshot.needsYou.some(
       (n) => n.threadId === thread.id && (!n.actionCardId || !cardStatusOverrides[n.actionCardId]),
     );
     if (hasNeedsYou) return true;
-    return messages.some(
-      (m) =>
-        m.liveTaskCard?.phase === "awaiting_approval" ||
-        (m.actionCard && (cardStatusOverrides[m.actionCard.id] ?? m.actionCard.status) === "pending"),
-    );
-  }, [snapshot.needsYou, thread.id, cardStatusOverrides, messages]);
+    const findBot = (botId?: string | null): Bot | undefined => {
+      if (!botId) return undefined;
+      const exact = botMap.get(botId);
+      if (exact) return exact;
+      for (const candidate of botMap.values()) {
+        if (candidate.id.endsWith(`:${botId}`) || botId.endsWith(`:${candidate.id}`)) {
+          return candidate;
+        }
+      }
+      return undefined;
+    };
+    return messages.some((m) => {
+      if (m.actionCard && (cardStatusOverrides[m.actionCard.id] ?? m.actionCard.status) === "pending") {
+        const cardBot = findBot(m.actionCard.botId) ?? findBot(m.senderBotId);
+        if (cardBot?.isRemoteFriendBot) return false;
+        return true;
+      }
+      if (m.liveTaskCard?.phase === "awaiting_approval") {
+        const leadBot = findBot(m.liveTaskCard.leadBotId) ?? findBot(m.senderBotId);
+        if (leadBot?.isRemoteFriendBot && !precedingUserMsgIsMeByMsgId.get(m.id)) {
+          return false;
+        }
+        return true;
+      }
+      return false;
+    });
+  }, [snapshot.needsYou, thread.id, cardStatusOverrides, messages, botMap, precedingUserMsgIsMeByMsgId]);
 
   const liveMemberStatus = useMemo<{ dotColor: string; text: string } | null>(() => {
     if (threadNeedsApproval) {
@@ -2101,6 +2138,7 @@ export function ChatDetailScreen({
                 onOpenCapsule={openCapsule}
                 onOpenAttachment={handleOpenAttachment}
                 onOpenLocalFileLink={handleOpenLocalFileLink}
+                precedingUserMsgIsMe={precedingUserMsgIsMeByMsgId.get(msg.id) ?? false}
               />
             </div>
           ))}

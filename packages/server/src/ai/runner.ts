@@ -33,6 +33,7 @@ import {
   compileSkillForModel,
   mapWorkflowEffortToNative,
 } from "@3pace/shared";
+import { saveUploadedAttachment } from "../attachments.ts";
 import { pushMessageToP2pIfRegistered } from "../chat-engine.ts";
 import type { ThreePaceStore } from "../db.ts";
 import { makeId } from "../permissions.ts";
@@ -4525,6 +4526,7 @@ export function startThreadAiRun(
             }
             resolvedText = dedupeDoubled(existingMsg.text || fallbackText);
             existingMsg.text = resolvedText;
+            autoAttachBotFileLinks(store, existingMsg);
             if (params.blindResult) {
               existingMsg.blindResult = structuredClone(params.blindResult);
             }
@@ -4545,6 +4547,7 @@ export function startThreadAiRun(
               ...(params.blindResult ? { blindResult: structuredClone(params.blindResult) } : {}),
               createdAt: finishedAt,
             };
+            autoAttachBotFileLinks(store, deliveryMsg);
             markRunningToolCallsDone(run.toolCalls);
             attachToolCallsSnapshot(deliveryMsg, run.toolCalls);
             const runReviews = (snap.reviewDiffs ?? [])
@@ -4641,6 +4644,76 @@ export {
   parseBlindJudgeScores,
   runModelLabArena,
 } from "./model-lab-arena.ts";
+
+const AUTO_ATTACH_BOT_MEDIA_EXTS = new Set([
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".webp",
+  ".gif",
+  ".pdf",
+  ".html",
+  ".htm",
+]);
+const AUTO_ATTACH_BOT_MEDIA_MAX_BYTES = 10 * 1024 * 1024;
+const AUTO_ATTACH_BOT_MEDIA_MAX_COUNT = 4;
+
+export function autoAttachBotFileLinks(store: ThreePaceStore, msg: Message): void {
+  const text = msg.text || "";
+  if (!text.includes("file://")) return;
+
+  const existing = Array.isArray(msg.attachments) ? msg.attachments : [];
+  const seenPaths = new Set<string>();
+  const seenNameSize = new Set<string>();
+  for (const att of existing) {
+    if (att.localPath) {
+      seenPaths.add(path.resolve(att.localPath));
+    }
+    if (att.name && typeof att.sizeBytes === "number") {
+      seenNameSize.add(`${att.name}:${att.sizeBytes}`);
+    }
+  }
+
+  const fileLinkRegex = /file:\/\/(\/[^\s)"'<>\]`]+)/gi;
+  let added = 0;
+  let match: RegExpExecArray | null;
+  while ((match = fileLinkRegex.exec(text)) !== null && added < AUTO_ATTACH_BOT_MEDIA_MAX_COUNT) {
+    let rawPath = (match[1] ?? "").replace(/[.,;:!?]+$/, "");
+    if (!rawPath) continue;
+    try {
+      rawPath = decodeURIComponent(rawPath);
+    } catch {
+      // keep raw path if percent-decoding fails
+    }
+    const resolved = path.resolve(rawPath);
+    if (seenPaths.has(resolved)) continue;
+
+    const ext = path.extname(resolved).toLowerCase();
+    if (!AUTO_ATTACH_BOT_MEDIA_EXTS.has(ext)) continue;
+
+    try {
+      if (!fs.existsSync(resolved)) continue;
+      const stat = fs.statSync(resolved);
+      if (!stat.isFile() || stat.size <= 0 || stat.size > AUTO_ATTACH_BOT_MEDIA_MAX_BYTES) continue;
+
+      const baseName = path.basename(resolved);
+      const nameSizeKey = `${baseName}:${stat.size}`;
+      if (seenNameSize.has(nameSizeKey)) continue;
+
+      const saved = saveUploadedAttachment(store, {
+        name: baseName,
+        sourcePath: resolved,
+      });
+      if (!msg.attachments) msg.attachments = [];
+      msg.attachments.push(saved.attachment);
+      seenPaths.add(resolved);
+      seenNameSize.add(nameSizeKey);
+      added += 1;
+    } catch {
+      // Ignore transient filesystem errors so bot reply finalization never fails
+    }
+  }
+}
 
 export function stopAllAiRuns(): void {
   for (const [, run] of activeRuns) {

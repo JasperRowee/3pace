@@ -1,5 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
+import https from "node:https";
 import path from "node:path";
 import type { Bot, ChatAttachment, DocItem, Friend, Group, InboxItem, LiveTaskCardPayload, LiveTaskWorkerSlot, Message, MiniAppItem, NeedsYouItem, Project, ProjectNormDoc, ThreadReadReceipt, ThreadSummary, WorkflowExecutionMode } from "@3pace/shared";
 import { getEngineStatuses } from "../ai/engines.ts";
@@ -41,6 +43,58 @@ const ALLOWED_P2P_REMOTE_CONTROL_ACTIONS = new Set([
 
 const MAX_INLINE_ATTACHMENT_BYTES = 8 * 1024 * 1024;
 const MAX_P2P_ATTACHMENT_BLOB_BYTES = 20 * 1024 * 1024;
+const MAX_P2P_PROXY_RESPONSE_BYTES = 15 * 1024 * 1024;
+const MAX_P2P_PEER_FILE_BYTES = 15 * 1024 * 1024;
+const P2P_PROXY_HOP_BY_HOP_HEADERS = new Set([
+  "connection",
+  "keep-alive",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "te",
+  "trailers",
+  "transfer-encoding",
+  "upgrade",
+]);
+const PEER_FILE_MIME_BY_EXT: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".svg": "image/svg+xml",
+  ".ico": "image/x-icon",
+  ".bmp": "image/bmp",
+  ".avif": "image/avif",
+  ".pdf": "application/pdf",
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
+  ".mov": "video/quicktime",
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".m4a": "audio/mp4",
+  ".ogg": "audio/ogg",
+  ".txt": "text/plain; charset=utf-8",
+  ".md": "text/markdown; charset=utf-8",
+  ".markdown": "text/markdown; charset=utf-8",
+  ".csv": "text/csv; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".xml": "application/xml; charset=utf-8",
+  ".html": "text/html; charset=utf-8",
+  ".htm": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".ts": "text/plain; charset=utf-8",
+  ".tsx": "text/plain; charset=utf-8",
+  ".py": "text/plain; charset=utf-8",
+  ".yaml": "text/yaml; charset=utf-8",
+  ".yml": "text/yaml; charset=utf-8",
+  ".zip": "application/zip",
+};
+
+function inferPeerFileMime(fileName: string): string {
+  const ext = path.extname(fileName).toLowerCase();
+  return (ext && PEER_FILE_MIME_BY_EXT[ext]) || "application/octet-stream";
+}
 const PEER_STALE_MS = 60_000;
 const PEER_OFFLINE_FAILURE_THRESHOLD = 2;
 const OUTBOX_BACKOFF_MS = [5_000, 15_000, 45_000, 120_000, 300_000] as const;
@@ -651,6 +705,7 @@ interface UpsertIncomingDocOptions {
     projectId?: string | null;
     groupId?: string | null;
   };
+  docTombstones?: Record<string, number>;
 }
 
 function upsertIncomingDocIntoSnapshot(
@@ -693,6 +748,11 @@ function upsertIncomingDocIntoSnapshot(
   const validKinds = new Set<DocItem["kind"]>(["doc", "sheet", "board", "slide", "design", "code"]);
   const kind: DocItem["kind"] = validKinds.has(item.kind as DocItem["kind"]) ? (item.kind as DocItem["kind"]) : "doc";
   const updatedAt = typeof item.updatedAt === "number" && Number.isFinite(item.updatedAt) ? item.updatedAt : now;
+
+  const tombstoneAt = opts?.docTombstones?.[id];
+  if (typeof tombstoneAt === "number" && Number.isFinite(tombstoneAt) && updatedAt <= tombstoneAt) {
+    return null;
+  }
 
   const myRawId = normalizeRawNodeId(snap.me.irohNodeId);
   const incomingSelfGrants: DocItem["grants"] = [];
@@ -1051,6 +1111,7 @@ export class P2pSyncCoordinator {
   private remoteControlMgr: RemoteControlExecutorLike = new RemoteControlManager();
   private outbox: OutboxEntry[] = [];
   private readonly inFlightOutboxIds = new Set<string>();
+  private docTombstones: Record<string, number> = {};
   private startupSyncTimer: ReturnType<typeof setTimeout> | null = null;
   private backgroundTimer: ReturnType<typeof setInterval> | null = null;
   private lastPullAt: number | null = null;
@@ -1063,9 +1124,45 @@ export class P2pSyncCoordinator {
     this.p2p = p2p;
     this.loadCursors();
     this.loadOutbox();
+    this.loadDocTombstones();
     this.hydrateSeenMessages();
     this.hydratePeerHealth();
     this.attachIrohHandler();
+  }
+
+  private getDocTombstonesPath(): string {
+    return path.join(this.store.dataDir, "deleted-docs.json");
+  }
+
+  private loadDocTombstones(): void {
+    const filePath = this.getDocTombstonesPath();
+    if (!fs.existsSync(filePath)) return;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      for (const [docId, ts] of Object.entries(parsed as Record<string, unknown>)) {
+        if (typeof docId === "string" && docId.trim() && typeof ts === "number" && Number.isFinite(ts) && ts > 0) {
+          this.docTombstones[docId.trim()] = ts;
+        }
+      }
+    } catch {
+      // Ignore corrupt tombstone file
+    }
+  }
+
+  public recordDocTombstone(docId: string, deletedAt = Date.now()): void {
+    const cleanId = docId.trim();
+    if (!cleanId) return;
+    const ts = typeof deletedAt === "number" && Number.isFinite(deletedAt) && deletedAt > 0 ? deletedAt : Date.now();
+    const prev = this.docTombstones[cleanId] ?? 0;
+    if (ts >= prev) {
+      this.docTombstones[cleanId] = ts;
+      this.atomicWriteJson(this.getDocTombstonesPath(), this.docTombstones);
+    }
+  }
+
+  public getDocTombstones(): Record<string, number> {
+    return { ...this.docTombstones };
   }
 
   private getOutboxPath(): string {
@@ -1550,6 +1647,12 @@ export class P2pSyncCoordinator {
       }
       if (reqPath === "/api/p2p/attachment-blob") {
         return this.handleIncomingAttachmentBlobRequest(body, remoteNodeId) as unknown as Record<string, unknown>;
+      }
+      if (reqPath === "/api/p2p/miniapp-proxy") {
+        return (await this.handleIncomingMiniAppProxy(body, remoteNodeId)) as unknown as Record<string, unknown>;
+      }
+      if (reqPath === "/api/p2p/peer-file") {
+        return this.handleIncomingPeerFileRequest(body, remoteNodeId) as unknown as Record<string, unknown>;
       }
       if (reqPath === "/api/p2p/sync/envelope") {
         const envelope = (body.envelope ?? body) as P2pMessageEnvelope;
@@ -2979,6 +3082,7 @@ export class P2pSyncCoordinator {
             senderFriend: friend,
             senderRawNodeId: rawId,
             inviteScope: { projectId: group.projectId ?? null, groupId: group.id },
+            docTombstones: this.docTombstones,
           })
         ) {
           syncedDocsCount += 1;
@@ -3711,6 +3815,7 @@ export class P2pSyncCoordinator {
             senderFriend: friend,
             senderRawNodeId: rawId,
             inviteScope: { projectId: project.id, groupId: null },
+            docTombstones: this.docTombstones,
           })
         ) {
           syncedDocsCount += 1;
@@ -4333,22 +4438,215 @@ export class P2pSyncCoordinator {
     };
   }
 
+  public async pushDocDelete(
+    docId: string,
+    projectId: string | null,
+    deletedAt = Date.now(),
+    deletedDoc?: Partial<DocItem> | null,
+    opts?: { timeoutMs?: number },
+  ): Promise<GroupSyncDispatchResult> {
+    const cleanDocId = docId.trim();
+    if (!cleanDocId) {
+      return { ok: false, attempted: 0, delivered: 0, results: [] };
+    }
+    this.recordDocTombstone(cleanDocId, deletedAt);
+
+    const snap = this.store.getSnapshot();
+    const status = this.p2p?.getStatus();
+    const targetFriendIds = new Set<string>();
+    const isPrivateDoc = deletedDoc?.visibility === "private";
+
+    if (!isPrivateDoc) {
+      const effectiveProjectId = projectId ?? deletedDoc?.projectId ?? null;
+      if (effectiveProjectId && !deletedDoc?.groupId) {
+        const proj = snap.projects.find((p) => p.id === effectiveProjectId);
+        if (proj) {
+          for (const fid of proj.memberFriendIds) targetFriendIds.add(fid);
+        }
+        for (const grp of snap.groups) {
+          if (grp.projectId === effectiveProjectId) {
+            for (const fid of grp.memberFriendIds) targetFriendIds.add(fid);
+          }
+        }
+      }
+      if (deletedDoc?.groupId) {
+        const grp = snap.groups.find((g) => g.id === deletedDoc.groupId);
+        if (grp) {
+          for (const fid of grp.memberFriendIds) targetFriendIds.add(fid);
+        }
+      }
+    }
+
+    if (Array.isArray(deletedDoc?.grants)) {
+      for (const grant of deletedDoc.grants) {
+        if (grant.targetKind === "friend" && grant.targetId) {
+          targetFriendIds.add(grant.targetId);
+        } else if (!isPrivateDoc && grant.targetKind === "project" && grant.targetId) {
+          const proj = snap.projects.find((p) => p.id === grant.targetId);
+          if (proj) {
+            for (const fid of proj.memberFriendIds) targetFriendIds.add(fid);
+          }
+        }
+      }
+    }
+
+    const myRawId = normalizeRawNodeId(snap.me.irohNodeId);
+    if (deletedDoc) {
+      const ownerNodeRaw = normalizeRawNodeId(deletedDoc.ownerNodeId ?? "");
+      const ownerIdRaw = normalizeRawNodeId(deletedDoc.ownerId ?? "");
+      const isRemoteOwner =
+        deletedDoc.isRemoteShared === true ||
+        (Boolean(ownerNodeRaw) && (!myRawId || ownerNodeRaw !== myRawId)) ||
+        (Boolean(deletedDoc.ownerId) && deletedDoc.ownerId !== snap.me.id && deletedDoc.ownerId !== "me" && deletedDoc.ownerId !== "u_me");
+      if (isRemoteOwner) {
+        const ownerFriend = snap.friends.find(
+          (f) =>
+            (deletedDoc.ownerId && f.id === deletedDoc.ownerId) ||
+            (ownerNodeRaw && normalizeRawNodeId(f.irohNodeId) === ownerNodeRaw) ||
+            (ownerIdRaw && normalizeRawNodeId(f.irohNodeId) === ownerIdRaw),
+        );
+        if (ownerFriend) targetFriendIds.add(ownerFriend.id);
+      }
+    }
+
+    const seen = new Set<string>();
+    const targets: Array<{ peerNodeId: string; peerUrl?: string | null }> = [];
+    for (const fid of targetFriendIds) {
+      const friend = snap.friends.find((f) => f.id === fid);
+      if (!friend || friend.removedByPeer || friend.status === "pending_in" || friend.status === "pending_out") {
+        continue;
+      }
+      const nodeId = friend.irohNodeId?.trim();
+      const rawId = normalizeRawNodeId(nodeId);
+      const dedupKey = rawId || nodeId;
+      if (!nodeId || !dedupKey || (myRawId && rawId === myRawId) || nodeId === snap.me.irohNodeId || seen.has(dedupKey)) {
+        continue;
+      }
+      seen.add(dedupKey);
+      targets.push({ peerNodeId: nodeId, peerUrl: this.resolvePeerHttpUrl(nodeId, friend.note) });
+    }
+
+    const fromNodeId = snap.me.irohNodeId || status?.nodeId || "iroh://local";
+    const fromName = snap.me.name;
+    const payload = {
+      fromNodeId,
+      fromName,
+      deleted: true,
+      docId: cleanDocId,
+      projectId: projectId ?? deletedDoc?.projectId ?? null,
+      deletedAt,
+    };
+
+    const results: PushPeerDeliveryResult[] = [];
+    let delivered = 0;
+    for (const target of targets) {
+      const cursor = this.ensureCursor(target.peerNodeId, target.peerUrl);
+      const res = await this.sendPeerRequest(
+        target.peerNodeId,
+        "/api/p2p/sync/doc",
+        payload as unknown as Record<string, unknown>,
+        { peerUrl: cursor.peerUrl, timeoutMs: opts?.timeoutMs ?? 6_000 },
+      );
+      if (res.ok) {
+        delivered += 1;
+        results.push({ peerNodeId: target.peerNodeId, transport: res.transport, ok: true });
+      } else {
+        this.enqueueOutbox({
+          peerNodeId: target.peerNodeId,
+          reqPath: "/api/p2p/sync/doc",
+          dedupeKey: `doc-delete:${cleanDocId}:${normalizeRawNodeId(target.peerNodeId) || target.peerNodeId}`,
+          body: payload as unknown as Record<string, unknown>,
+          lastError: res.error ?? "Doc delete sync delivery failed",
+        });
+        results.push({ peerNodeId: target.peerNodeId, transport: res.transport, ok: false, error: res.error });
+      }
+    }
+
+    return {
+      ok: targets.length === 0 || delivered > 0,
+      attempted: targets.length,
+      delivered,
+      results,
+    };
+  }
+
   public handleIncomingDocSync(
     body: Record<string, unknown>,
     remoteNodeId?: string,
-  ): { ok: boolean; docId?: string; skippedStale?: boolean; error?: string } {
+  ): { ok: boolean; docId?: string; deleted?: boolean; skippedStale?: boolean; error?: string } {
+    const rawFromInput =
+      typeof body.fromNodeId === "string" && body.fromNodeId.trim()
+        ? body.fromNodeId.trim()
+        : (remoteNodeId ?? "");
+    const rawId = normalizeRawNodeId(rawFromInput);
+
+    // Handle tombstone / document deletion sync
+    if (body.deleted === true) {
+      const rawDocObj = (body.doc && typeof body.doc === "object" ? body.doc : null) as Partial<DocItem> | null;
+      const deleteDocId =
+        typeof body.docId === "string" && body.docId.trim()
+          ? body.docId.trim()
+          : typeof rawDocObj?.id === "string"
+            ? rawDocObj.id.trim()
+            : "";
+      if (!deleteDocId) {
+        return { ok: false, error: "Invalid doc delete payload: missing docId" };
+      }
+      const incomingProjectId =
+        typeof body.projectId === "string" && body.projectId.trim() ? body.projectId.trim() : null;
+      const now = Date.now();
+      const deletedAt =
+        typeof body.deletedAt === "number" && Number.isFinite(body.deletedAt) && body.deletedAt > 0
+          ? body.deletedAt
+          : now;
+
+      return this.store.mutate("p2p_doc_deleted", (snap) => {
+        const friend = rawId
+          ? snap.friends.find(
+              (f) =>
+                normalizeRawNodeId(f.irohNodeId) === rawId &&
+                !f.removedByPeer &&
+                f.status !== "pending_in" &&
+                f.status !== "pending_out",
+            )
+          : undefined;
+        if (!friend) {
+          return { ok: false, error: "Rejected doc delete from unknown or unaccepted peer" };
+        }
+
+        const existingDoc = snap.docs.find((d) => d.id === deleteDocId);
+        if (existingDoc) {
+          if (!canPeerWriteExistingDoc(snap, existingDoc, friend, rawId)) {
+            return { ok: false, error: "Rejected unauthorized doc delete from peer" };
+          }
+        } else if (incomingProjectId) {
+          const proj = snap.projects.find((p) => p.id === incomingProjectId);
+          const inProj = Boolean(
+            proj &&
+              (proj.memberFriendIds.includes(friend.id) ||
+                snap.groups.some((g) => !g.removedByPeer && g.projectId === proj.id && g.memberFriendIds.includes(friend.id))),
+          );
+          if (proj && !inProj) {
+            return { ok: false, error: "Rejected doc delete for project sender does not belong to" };
+          }
+        }
+
+        snap.docs = snap.docs.filter((d) => d.id !== deleteDocId);
+        snap.artifacts = snap.artifacts.filter((a) => a.docId !== deleteDocId);
+        this.recordDocTombstone(deleteDocId, deletedAt);
+        friend.status = "online";
+        friend.lastSeenAt = now;
+        this.markPeerOnline(rawFromInput || remoteNodeId || friend.irohNodeId, { skipStoreMutation: true });
+        return { ok: true, docId: deleteDocId, deleted: true };
+      });
+    }
+
     const rawDoc = (body.doc && typeof body.doc === "object" ? body.doc : null) as Partial<DocItem> | null;
     const docId = typeof rawDoc?.id === "string" ? rawDoc.id.trim() : "";
     const title = typeof rawDoc?.title === "string" ? rawDoc.title.trim() : "";
     if (!rawDoc || !docId || !title) {
       return { ok: false, error: "Invalid doc sync payload: missing doc.id or doc.title" };
     }
-
-    const rawFromInput =
-      typeof body.fromNodeId === "string" && body.fromNodeId.trim()
-        ? body.fromNodeId.trim()
-        : (remoteNodeId ?? "");
-    const rawId = normalizeRawNodeId(rawFromInput);
 
     return this.store.mutate("p2p_doc_synced", (snap) => {
       const friend = rawId
@@ -4368,6 +4666,12 @@ export class P2pSyncCoordinator {
       const now = Date.now();
       const incomingUpdatedAt =
         typeof rawDoc.updatedAt === "number" && Number.isFinite(rawDoc.updatedAt) ? rawDoc.updatedAt : now;
+
+      // Never resurrect a deleted doc whose tombstone is newer than or equal to incomingUpdatedAt
+      const tombstoneAt = this.docTombstones[docId];
+      if (typeof tombstoneAt === "number" && Number.isFinite(tombstoneAt) && incomingUpdatedAt <= tombstoneAt) {
+        return { ok: true, docId, skippedStale: true };
+      }
 
       if (existingDoc) {
         // Verify write authorization on existing doc (checking ownerNodeId, ownerId, grants, and shared scope)
@@ -4410,7 +4714,7 @@ export class P2pSyncCoordinator {
         rawDoc.projectId ?? existingDoc?.projectId ?? null,
         rawDoc.groupId ?? existingDoc?.groupId ?? null,
         now,
-        { senderFriend: friend, senderRawNodeId: rawId },
+        { senderFriend: friend, senderRawNodeId: rawId, docTombstones: this.docTombstones },
       );
       if (!upserted) {
         return { ok: true, docId: existingDoc?.id ?? docId, skippedStale: true };
@@ -4420,6 +4724,521 @@ export class P2pSyncCoordinator {
       this.markPeerOnline(rawFromInput || remoteNodeId || friend.irohNodeId, { skipStoreMutation: true });
       return { ok: true, docId: upserted.id, skippedStale: false };
     });
+  }
+
+  public async handleIncomingMiniAppProxy(
+    body: Record<string, unknown>,
+    remoteNodeId?: string,
+  ): Promise<{
+    ok: boolean;
+    status?: number;
+    headers?: Record<string, string | string[]>;
+    bodyBase64?: string;
+    error?: string;
+  }> {
+    const rawFromInput =
+      typeof body.fromNodeId === "string" && body.fromNodeId.trim()
+        ? body.fromNodeId.trim()
+        : (remoteNodeId ?? "");
+    const rawId = normalizeRawNodeId(rawFromInput);
+    if (!rawId) {
+      return { ok: false, error: "Missing caller node identity" };
+    }
+
+    const snap = this.store.getSnapshot();
+    const friend = snap.friends.find(
+      (f) =>
+        normalizeRawNodeId(f.irohNodeId) === rawId &&
+        !f.removedByPeer &&
+        f.status !== "pending_in" &&
+        f.status !== "pending_out",
+    );
+    if (!friend) {
+      return { ok: false, error: "Unauthorized peer for miniapp proxy" };
+    }
+    this.markPeerOnline(rawFromInput || remoteNodeId || friend.irohNodeId);
+
+    const appId = typeof body.appId === "string" ? body.appId.trim() : "";
+    if (!appId) {
+      return { ok: false, error: "Missing appId" };
+    }
+    const app = snap.miniApps.find((a) => a.id === appId);
+    if (!app) {
+      return { ok: false, error: `MiniApp not found: ${appId}` };
+    }
+
+    // Verify the friend is a member of app.projectId (or it's a shared app)
+    if (app.projectId) {
+      const proj = snap.projects.find((p) => p.id === app.projectId);
+      if (proj) {
+        const inProj =
+          proj.memberFriendIds.includes(friend.id) ||
+          snap.groups.some((g) => !g.removedByPeer && g.projectId === proj.id && g.memberFriendIds.includes(friend.id));
+        if (!inProj) {
+          return { ok: false, error: "Forbidden: peer is not a member of this MiniApp project" };
+        }
+      }
+    } else if ((app as { visibility?: string }).visibility === "private") {
+      return { ok: false, error: "Forbidden: private MiniApp cannot be proxied by peer" };
+    }
+
+    let targetBaseUrl: URL;
+    try {
+      targetBaseUrl = new URL((app.url || "").trim());
+    } catch {
+      return { ok: false, error: "MiniApp does not have a valid http/https url" };
+    }
+    if (targetBaseUrl.protocol !== "http:" && targetBaseUrl.protocol !== "https:") {
+      return { ok: false, error: "MiniApp url must use http or https protocol" };
+    }
+
+    const rawSubPath = typeof body.subPath === "string" ? body.subPath : "";
+    const normalizedSubPath = rawSubPath && !rawSubPath.startsWith("/") ? `/${rawSubPath}` : rawSubPath;
+    const effectivePath = !normalizedSubPath || normalizedSubPath === "/" ? (targetBaseUrl.pathname || "/") : normalizedSubPath;
+    const rawQuery = typeof body.query === "string" ? body.query.replace(/^\?/, "") : "";
+    const params = new URLSearchParams(rawQuery);
+    params.delete("token");
+    if ((!normalizedSubPath || normalizedSubPath === "/") && targetBaseUrl.search) {
+      for (const [k, v] of targetBaseUrl.searchParams.entries()) {
+        if (!params.has(k)) params.append(k, v);
+      }
+    }
+    const finalQuery = params.toString();
+    const upstreamPathAndQuery = `${effectivePath}${finalQuery ? `?${finalQuery}` : ""}`;
+
+    let resolvedTarget: URL;
+    try {
+      resolvedTarget = new URL(upstreamPathAndQuery, targetBaseUrl.origin);
+    } catch {
+      return { ok: false, error: "Invalid proxy target path" };
+    }
+    if (resolvedTarget.origin !== targetBaseUrl.origin) {
+      return { ok: false, error: "Proxy target origin mismatch" };
+    }
+
+    const method = (typeof body.method === "string" && body.method.trim() ? body.method.trim() : "GET").toUpperCase();
+    const forwardHeaders: Record<string, string> = {};
+    if (body.headers && typeof body.headers === "object" && !Array.isArray(body.headers)) {
+      for (const [rawKey, rawVal] of Object.entries(body.headers as Record<string, unknown>)) {
+        const key = rawKey.toLowerCase();
+        if (P2P_PROXY_HOP_BY_HOP_HEADERS.has(key) || key === "host" || key === "content-length") continue;
+        if (typeof rawVal === "string") {
+          forwardHeaders[key] = rawVal;
+        } else if (Array.isArray(rawVal)) {
+          forwardHeaders[key] = rawVal.map(String).join(", ");
+        }
+      }
+    }
+    forwardHeaders.host = targetBaseUrl.host;
+    forwardHeaders["accept-encoding"] = "identity";
+
+    const reqBodyBuf =
+      typeof body.bodyBase64 === "string" && body.bodyBase64.length > 0 && method !== "GET" && method !== "HEAD"
+        ? Buffer.from(body.bodyBase64, "base64")
+        : null;
+    if (reqBodyBuf && reqBodyBuf.length > 0) {
+      forwardHeaders["content-length"] = String(reqBodyBuf.byteLength);
+    }
+
+    const transport = resolvedTarget.protocol === "https:" ? https : http;
+    return await new Promise((resolve) => {
+      let settled = false;
+      const done = (result: {
+        ok: boolean;
+        status?: number;
+        headers?: Record<string, string | string[]>;
+        bodyBase64?: string;
+        error?: string;
+      }) => {
+        if (!settled) {
+          settled = true;
+          resolve(result);
+        }
+      };
+
+      const proxyReq = transport.request(
+        {
+          protocol: resolvedTarget.protocol,
+          hostname: resolvedTarget.hostname,
+          port: resolvedTarget.port || (resolvedTarget.protocol === "https:" ? 443 : 80),
+          method,
+          path: `${resolvedTarget.pathname}${resolvedTarget.search}`,
+          headers: forwardHeaders,
+          timeout: 15_000,
+        },
+        (proxyRes) => {
+          const chunks: Buffer[] = [];
+          let totalBytes = 0;
+          proxyRes.on("data", (chunk: Buffer | string) => {
+            const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+            totalBytes += buf.byteLength;
+            if (totalBytes > MAX_P2P_PROXY_RESPONSE_BYTES) {
+              proxyRes.destroy();
+              proxyReq.destroy();
+              done({ ok: false, error: "Upstream response exceeded 15 MB limit" });
+              return;
+            }
+            chunks.push(buf);
+          });
+          proxyRes.on("end", () => {
+            const resHeaders: Record<string, string | string[]> = {};
+            for (const [k, v] of Object.entries(proxyRes.headers)) {
+              if (v === undefined) continue;
+              const lower = k.toLowerCase();
+              if (P2P_PROXY_HOP_BY_HOP_HEADERS.has(lower)) continue;
+              resHeaders[lower] = v;
+            }
+            done({
+              ok: true,
+              status: proxyRes.statusCode ?? 200,
+              headers: resHeaders,
+              bodyBase64: Buffer.concat(chunks).toString("base64"),
+            });
+          });
+          proxyRes.on("error", (err) => {
+            done({ ok: false, error: err.message });
+          });
+        },
+      );
+
+      proxyReq.on("timeout", () => {
+        proxyReq.destroy(new Error("Upstream request timed out (15s)"));
+      });
+      proxyReq.on("error", (err) => {
+        done({ ok: false, error: err.message });
+      });
+
+      if (reqBodyBuf && reqBodyBuf.length > 0) {
+        proxyReq.write(reqBodyBuf);
+      }
+      proxyReq.end();
+    });
+  }
+
+  public async relayMiniAppProxyRequest(
+    app: MiniAppItem,
+    reqPayload: {
+      method: string;
+      subPath: string;
+      query: string;
+      headers: Record<string, string>;
+      bodyBase64?: string;
+    },
+  ): Promise<{
+    ok: boolean;
+    status?: number;
+    headers?: Record<string, string | string[]>;
+    bodyBase64?: string;
+    peerNodeId?: string;
+    error?: string;
+  }> {
+    const snap = this.store.getSnapshot();
+    const status = this.p2p?.getStatus();
+    const fromNodeId = snap.me.irohNodeId || status?.nodeId || "iroh://local";
+    const myRawId = normalizeRawNodeId(fromNodeId);
+
+    const seen = new Set<string>();
+    const targets: Array<{ peerNodeId: string; peerUrl?: string | null }> = [];
+    const addFriendCandidate = (friend: Friend | undefined) => {
+      if (!friend || friend.removedByPeer || friend.status === "pending_in" || friend.status === "pending_out") return;
+      const nodeId = friend.irohNodeId?.trim();
+      const rawId = normalizeRawNodeId(nodeId);
+      const dedupKey = rawId || nodeId;
+      if (!nodeId || !dedupKey || (myRawId && rawId === myRawId) || nodeId === snap.me.irohNodeId || seen.has(dedupKey)) {
+        return;
+      }
+      seen.add(dedupKey);
+      targets.push({ peerNodeId: nodeId, peerUrl: this.resolvePeerHttpUrl(nodeId, friend.note) });
+    };
+
+    if (app.projectId) {
+      const project = snap.projects.find((p) => p.id === app.projectId);
+      if (project) {
+        const ownerRaw = normalizeRawNodeId(project.ownerNodeId ?? "");
+        if (ownerRaw && (!myRawId || ownerRaw !== myRawId)) {
+          const ownerFriend = snap.friends.find((f) => normalizeRawNodeId(f.irohNodeId) === ownerRaw);
+          addFriendCandidate(ownerFriend);
+        }
+        for (const fid of project.memberFriendIds ?? []) {
+          addFriendCandidate(snap.friends.find((f) => f.id === fid));
+        }
+        for (const grp of snap.groups) {
+          if (!grp.removedByPeer && grp.projectId === project.id) {
+            for (const fid of grp.memberFriendIds ?? []) {
+              addFriendCandidate(snap.friends.find((f) => f.id === fid));
+            }
+          }
+        }
+      }
+    }
+
+    if (targets.length === 0) {
+      for (const friend of snap.friends) {
+        addFriendCandidate(friend);
+      }
+    }
+
+    if (targets.length === 0) {
+      return { ok: false, error: "No reachable remote peer found for this MiniApp" };
+    }
+
+    let lastError = "Remote peer miniapp proxy failed";
+    for (const target of targets) {
+      const cursor = this.ensureCursor(target.peerNodeId, target.peerUrl);
+      const res = await this.sendPeerRequest(
+        target.peerNodeId,
+        "/api/p2p/miniapp-proxy",
+        {
+          fromNodeId,
+          appId: app.id,
+          ...reqPayload,
+        },
+        { peerUrl: cursor.peerUrl, timeoutMs: 18_000 },
+      );
+      if (res.ok && res.data && res.data.ok === true && typeof res.data.bodyBase64 === "string") {
+        return {
+          ok: true,
+          status: typeof res.data.status === "number" ? res.data.status : 200,
+          headers:
+            res.data.headers && typeof res.data.headers === "object" && !Array.isArray(res.data.headers)
+              ? (res.data.headers as Record<string, string | string[]>)
+              : {},
+          bodyBase64: res.data.bodyBase64,
+          peerNodeId: target.peerNodeId,
+        };
+      }
+      lastError = res.error || (typeof res.data?.error === "string" ? res.data.error : lastError);
+    }
+
+    return { ok: false, error: lastError };
+  }
+
+  public handleIncomingPeerFileRequest(
+    body: Record<string, unknown>,
+    remoteNodeId?: string,
+  ): { ok: boolean; fileName?: string; mimeType?: string; base64?: string; error?: string } {
+    const rawFromInput =
+      typeof body.fromNodeId === "string" && body.fromNodeId.trim()
+        ? body.fromNodeId.trim()
+        : (remoteNodeId ?? "");
+    const rawId = normalizeRawNodeId(rawFromInput);
+    if (!rawId) {
+      return { ok: false, error: "Missing caller node identity" };
+    }
+
+    const snap = this.store.getSnapshot();
+    const friend = snap.friends.find(
+      (f) =>
+        normalizeRawNodeId(f.irohNodeId) === rawId &&
+        !f.removedByPeer &&
+        f.status !== "pending_in" &&
+        f.status !== "pending_out",
+    );
+    if (!friend) {
+      return { ok: false, error: "Unauthorized peer for peer-file request" };
+    }
+    this.markPeerOnline(rawFromInput || remoteNodeId || friend.irohNodeId);
+
+    const rawFilePath = typeof body.filePath === "string" ? body.filePath.trim() : "";
+    const messageId = typeof body.messageId === "string" ? body.messageId.trim() : "";
+    if (!rawFilePath || !messageId) {
+      return { ok: false, error: "Missing filePath or messageId" };
+    }
+
+    let cleanedPath = rawFilePath;
+    if (/^file:\/\//i.test(cleanedPath)) {
+      cleanedPath = cleanedPath.replace(/^file:\/\//i, "");
+      try {
+        cleanedPath = decodeURIComponent(cleanedPath);
+      } catch {
+        // keep as-is
+      }
+    }
+    const normalizedFilePath = path.resolve(cleanedPath);
+
+    // Build set of threads shared with this friend (DM, groups, projects)
+    const permittedThreadIds = new Set<string>();
+    if (friend.dmThreadId) permittedThreadIds.add(friend.dmThreadId);
+    const memberProjectIds = new Set<string>();
+    for (const proj of snap.projects) {
+      if (proj.memberFriendIds.includes(friend.id)) {
+        memberProjectIds.add(proj.id);
+      }
+    }
+    for (const grp of snap.groups) {
+      if (!grp.removedByPeer && grp.memberFriendIds.includes(friend.id)) {
+        if (grp.threadId) permittedThreadIds.add(grp.threadId);
+        if (grp.projectId) memberProjectIds.add(grp.projectId);
+      }
+    }
+    for (const thr of snap.threads) {
+      if (thr.projectId && memberProjectIds.has(thr.projectId)) {
+        permittedThreadIds.add(thr.id);
+      }
+    }
+
+    let targetMessage: Message | null = null;
+    for (const threadId of permittedThreadIds) {
+      const msgs = snap.messagesByThread[threadId] ?? [];
+      const hit = msgs.find((m) => m.id === messageId);
+      if (hit) {
+        targetMessage = hit;
+        break;
+      }
+    }
+    if (!targetMessage) {
+      return { ok: false, error: `Forbidden: message ${messageId} not found in shared threads` };
+    }
+
+    // Strict security check: verify normalizedFilePath is explicitly referenced inside targetMessage.text
+    const msgText = targetMessage.text || "";
+    const encodedPath = encodeURI(normalizedFilePath);
+    let isReferenced =
+      msgText.includes(`file://${normalizedFilePath}`) ||
+      msgText.includes(`file://${encodedPath}`) ||
+      msgText.includes(normalizedFilePath);
+    if (!isReferenced) {
+      const fileUrlRegex = /file:\/\/(\/[^\s)"'<>\]`]+)/gi;
+      let match: RegExpExecArray | null;
+      while ((match = fileUrlRegex.exec(msgText)) !== null) {
+        let candidate = match[1] ?? "";
+        try {
+          candidate = decodeURIComponent(candidate);
+        } catch {
+          // keep raw match
+        }
+        if (path.resolve(candidate) === normalizedFilePath) {
+          isReferenced = true;
+          break;
+        }
+      }
+    }
+    if (!isReferenced) {
+      return { ok: false, error: "Forbidden: file path is not referenced in the specified message" };
+    }
+
+    if (!fs.existsSync(normalizedFilePath)) {
+      return { ok: false, error: "File not found on peer" };
+    }
+    try {
+      const stat = fs.statSync(normalizedFilePath);
+      if (!stat.isFile()) {
+        return { ok: false, error: "Target path is not a regular file" };
+      }
+      if (stat.size > MAX_P2P_PEER_FILE_BYTES) {
+        return { ok: false, error: `File exceeds ${MAX_P2P_PEER_FILE_BYTES} byte limit` };
+      }
+      const buf = fs.readFileSync(normalizedFilePath);
+      const fileName = path.basename(normalizedFilePath);
+      const mimeType = inferPeerFileMime(fileName);
+      return {
+        ok: true,
+        fileName,
+        mimeType,
+        base64: buf.toString("base64"),
+      };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  public async fetchPeerMessageFile(
+    peerNodeId: string,
+    opts: { filePath: string; messageId: string },
+  ): Promise<{
+    ok: boolean;
+    buffer?: Buffer;
+    fileName?: string;
+    mimeType?: string;
+    cached?: boolean;
+    error?: string;
+  }> {
+    const cleanPeer = peerNodeId.trim();
+    const cleanFilePath = opts.filePath.trim();
+    const cleanMessageId = opts.messageId.trim();
+    if (!cleanPeer || !cleanFilePath || !cleanMessageId) {
+      return { ok: false, error: "Missing peerNodeId, filePath, or messageId" };
+    }
+
+    const peerRaw = normalizeRawNodeId(cleanPeer) || cleanPeer;
+    const hash = crypto
+      .createHash("sha256")
+      .update(`${peerRaw}:${cleanMessageId}:${cleanFilePath}`)
+      .digest("hex")
+      .slice(0, 32);
+    const ext = path.extname(cleanFilePath).replace(/[^a-zA-Z0-9.]/g, "").slice(0, 16);
+    const cacheDir = path.join(this.store.dataDir, "attachments", "peer-cache");
+    const cachePath = path.join(cacheDir, `${hash}${ext}`);
+
+    // 1. Check local disk cache first (works even when peer is offline)
+    try {
+      if (fs.existsSync(cachePath) && fs.statSync(cachePath).isFile()) {
+        const buffer = fs.readFileSync(cachePath);
+        const fileName = path.basename(cleanFilePath) || `${hash}${ext}`;
+        return {
+          ok: true,
+          buffer,
+          fileName,
+          mimeType: inferPeerFileMime(fileName),
+          cached: true,
+        };
+      }
+    } catch {
+      // Cache read failure -> fall through to P2P fetch
+    }
+
+    // 2. Fetch from remote peer via P2P
+    const snap = this.store.getSnapshot();
+    const status = this.p2p?.getStatus();
+    const fromNodeId = snap.me.irohNodeId || status?.nodeId || "iroh://local";
+    const matchedFriend = snap.friends.find((f) => normalizeRawNodeId(f.irohNodeId) === peerRaw);
+    const targetNodeId = matchedFriend?.irohNodeId || cleanPeer;
+    const peerUrl = this.resolvePeerHttpUrl(targetNodeId, matchedFriend?.note);
+    const cursor = this.ensureCursor(targetNodeId, peerUrl);
+
+    const res = await this.sendPeerRequest(
+      targetNodeId,
+      "/api/p2p/peer-file",
+      {
+        fromNodeId,
+        filePath: cleanFilePath,
+        messageId: cleanMessageId,
+      },
+      { peerUrl: cursor.peerUrl, timeoutMs: 20_000 },
+    );
+
+    if (!res.ok || !res.data || res.data.ok !== true || typeof res.data.base64 !== "string") {
+      return {
+        ok: false,
+        error: res.error || (typeof res.data?.error === "string" ? res.data.error : "Failed to fetch file from peer"),
+      };
+    }
+
+    const buffer = Buffer.from(res.data.base64, "base64");
+    const fileName =
+      typeof res.data.fileName === "string" && res.data.fileName.trim()
+        ? res.data.fileName.trim()
+        : path.basename(cleanFilePath) || `${hash}${ext}`;
+    const mimeType =
+      typeof res.data.mimeType === "string" && res.data.mimeType.trim()
+        ? res.data.mimeType.trim()
+        : inferPeerFileMime(fileName);
+
+    // 3. Persist into peer-cache for future offline preview
+    try {
+      fs.mkdirSync(cacheDir, { recursive: true });
+      fs.writeFileSync(cachePath, buffer);
+    } catch {
+      // Ignore cache write errors
+    }
+
+    return {
+      ok: true,
+      buffer,
+      fileName,
+      mimeType,
+      cached: false,
+    };
   }
 
   public async pushReadReceipt(

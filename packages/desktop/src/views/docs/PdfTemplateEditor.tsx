@@ -2,18 +2,22 @@ import type { DocItem } from "@3pace/shared";
 import { Button, cn } from "@3pace/ui";
 import {
   Check,
+  Code2,
   Download,
   FileText,
   FolderOpen,
   Loader2,
+  PenLine,
   Plus,
   RectangleHorizontal,
   RectangleVertical,
   Redo2,
   Trash2,
   Undo2,
+  Upload,
+  X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import { useAppState } from "../../state/AppStateContext.tsx";
 import {
   PDF_PRESET_META,
@@ -23,9 +27,11 @@ import {
   exportHtmlAsVectorPdf,
   formatMoney,
   parsePdfTemplateData,
+  sanitizeCustomPdfHtml,
   type PdfCurrency,
   type PdfLineItem,
   type PdfTemplateData,
+  type PdfTemplateMode,
   type PdfTemplatePresetId,
 } from "./docTemplates.ts";
 import { useDocEditorHistory } from "./useDocEditorHistory.ts";
@@ -96,6 +102,40 @@ function NumericDraftInput({
   );
 }
 
+const A4_PORTRAIT_W = 794;
+const A4_PORTRAIT_H = 1123;
+const A4_LANDSCAPE_W = 1123;
+const A4_LANDSCAPE_H = 794;
+const INLINE_EDIT_STYLE_ID = "__tp-a4-edit-style";
+const INLINE_EDIT_CSS = `
+body[data-tp-inline-edit="1"] {
+  cursor: text;
+}
+body[data-tp-inline-edit="1"] *:hover {
+  outline: 1px dashed rgba(37, 99, 235, 0.35);
+  outline-offset: 1px;
+}
+body[data-tp-inline-edit="1"]:focus,
+body[data-tp-inline-edit="1"] *:focus {
+  outline: 1.5px solid rgba(37, 99, 235, 0.65);
+  outline-offset: 1px;
+}
+`;
+
+function serializeIframeDocumentClean(doc: Document): string {
+  const root = doc.documentElement;
+  if (!root) return "";
+  const clone = root.cloneNode(true) as HTMLElement;
+  clone.querySelectorAll(`#${INLINE_EDIT_STYLE_ID}`).forEach((el) => el.remove());
+  clone.removeAttribute("contenteditable");
+  clone.removeAttribute("data-tp-inline-edit");
+  clone.querySelectorAll("[contenteditable], [data-tp-inline-edit]").forEach((el) => {
+    el.removeAttribute("contenteditable");
+    el.removeAttribute("data-tp-inline-edit");
+  });
+  return sanitizeCustomPdfHtml(`<!DOCTYPE html>\n${clone.outerHTML}`);
+}
+
 export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: boolean }) {
   const { theme, updateDocOptimistic, setDocsSelectionLabel } = useAppState();
   const isDark = theme === "dark";
@@ -105,14 +145,31 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
   const [pendingPreset, setPendingPreset] = useState<PdfTemplatePresetId | null>(null);
   const [hasModifiedFields, setHasModifiedFields] = useState(false);
   const [sheetSize, setSheetSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
+  const [inlineEditMode, setInlineEditMode] = useState(false);
+  const [showSourceDrawer, setShowSourceDrawer] = useState(false);
+  const [customPreviewWidth, setCustomPreviewWidth] = useState(860);
+  const [customIframeHeight, setCustomIframeHeight] = useState(A4_PORTRAIT_H);
 
   const docIdRef = useRef(doc.id);
   const lastCommittedRef = useRef(doc.content);
   const sheetRef = useRef<HTMLDivElement | null>(null);
+  const customPreviewWrapRef = useRef<HTMLDivElement | null>(null);
+  const customIframeRef = useRef<HTMLIFrameElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const lastInlineSyncedHtmlRef = useRef<string | null>(null);
+  const inlineSyncTimerRef = useRef<number | null>(null);
 
   const handlePersist = useCallback(
     (nextData: PdfTemplateData) => {
-      const serialized = JSON.stringify(nextData, null, 2);
+      const payload: PdfTemplateData =
+        nextData.mode === "custom_html"
+          ? {
+              ...nextData,
+              mode: "custom_html",
+              customHtml: sanitizeCustomPdfHtml(nextData.customHtml ?? ""),
+            }
+          : nextData;
+      const serialized = JSON.stringify(payload, null, 2);
       lastCommittedRef.current = serialized;
       return updateDocOptimistic(docIdRef.current, { content: serialized });
     },
@@ -141,9 +198,27 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
   const dataRef = useRef(data);
   dataRef.current = data;
 
+  const isCustomHtmlMode = data.mode === "custom_html";
+  const resolvedCustomHtml = useMemo(
+    () => (typeof data.customHtml === "string" && data.customHtml.trim() ? data.customHtml : buildPdfTemplateHtml({ ...data, mode: "form" })),
+    [data],
+  );
+  const [iframeSrcDoc, setIframeSrcDoc] = useState<string>(() => sanitizeCustomPdfHtml(resolvedCustomHtml));
+
+  // Sync iframeSrcDoc when customHtml changes from outside the iframe (import, source editor, undo/redo, doc switch)
   useEffect(() => {
-    setDocsSelectionLabel("A4 PDF 模板");
-  }, [setDocsSelectionLabel]);
+    if (!isCustomHtmlMode) return;
+    const cleaned = sanitizeCustomPdfHtml(resolvedCustomHtml);
+    if (lastInlineSyncedHtmlRef.current === cleaned) {
+      return;
+    }
+    lastInlineSyncedHtmlRef.current = null;
+    setIframeSrcDoc(cleaned);
+  }, [isCustomHtmlMode, resolvedCustomHtml]);
+
+  useEffect(() => {
+    setDocsSelectionLabel(isCustomHtmlMode ? "1:1 自定义 A4 HTML" : "A4 PDF 模板");
+  }, [isCustomHtmlMode, setDocsSelectionLabel]);
 
   // Sync on doc switch or external update
   useEffect(() => {
@@ -151,21 +226,27 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
       flushHistory();
       docIdRef.current = doc.id;
       lastCommittedRef.current = doc.content;
-      resetHistory(parsePdfTemplateData(doc.content, doc.title), "saved");
+      lastInlineSyncedHtmlRef.current = null;
+      const nextParsed = parsePdfTemplateData(doc.content, doc.title);
+      resetHistory(nextParsed, "saved");
       setExportNotice(null);
       setPendingPreset(null);
       setHasModifiedFields(false);
+      setInlineEditMode(false);
+      setShowSourceDrawer(false);
       return;
     }
     if (doc.content !== lastCommittedRef.current && saveStatus !== "saving") {
       lastCommittedRef.current = doc.content;
+      lastInlineSyncedHtmlRef.current = null;
       resetHistory(parsePdfTemplateData(doc.content, doc.title), "saved");
       setHasModifiedFields(false);
     }
   }, [doc.id, doc.content, doc.title, flushHistory, resetHistory, saveStatus]);
 
-  // Measure A4 preview sheet for dashed page-break guides
+  // Measure A4 preview sheet for dashed page-break guides (standard form mode)
   useEffect(() => {
+    if (isCustomHtmlMode) return;
     const el = sheetRef.current;
     if (!el) return;
     const updateSize = () => {
@@ -176,7 +257,22 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
     const ro = new ResizeObserver(updateSize);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [data.landscape, data.items.length, data.summaryText, data.notes]);
+  }, [isCustomHtmlMode, data.landscape, data.items.length, data.summaryText, data.notes]);
+
+  // Measure custom HTML preview container width for crisp A4 scaling
+  useEffect(() => {
+    if (!isCustomHtmlMode) return;
+    const el = customPreviewWrapRef.current;
+    if (!el) return;
+    const update = () => {
+      if (el.clientWidth > 0) setCustomPreviewWidth(el.clientWidth);
+    };
+    update();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [isCustomHtmlMode, showSourceDrawer]);
 
   const commitData = useCallback(
     (updater: (prev: PdfTemplateData) => PdfTemplateData) => {
@@ -186,6 +282,156 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
     },
     [readOnly, setHistoryData],
   );
+
+  // Wire up iframe height measurement & toggleable contentEditable direct editing
+  const syncIframeHeight = useCallback(() => {
+    const iframe = customIframeRef.current;
+    if (!iframe) return;
+    const minH = dataRef.current.landscape ? A4_LANDSCAPE_H : A4_PORTRAIT_H;
+    try {
+      const idoc = iframe.contentDocument;
+      if (!idoc) return;
+      const measured = Math.max(
+        minH,
+        idoc.documentElement?.scrollHeight ?? 0,
+        idoc.body?.scrollHeight ?? 0,
+      );
+      setCustomIframeHeight(measured);
+    } catch {
+      setCustomIframeHeight(minH);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isCustomHtmlMode) return;
+    const iframe = customIframeRef.current;
+    if (!iframe) return;
+
+    let detachDoc: (() => void) | null = null;
+
+    const pushInlineChanges = (idoc: Document) => {
+      const cleaned = serializeIframeDocumentClean(idoc);
+      if (!cleaned) return;
+      lastInlineSyncedHtmlRef.current = cleaned;
+      syncIframeHeight();
+      commitData((prev) => {
+        if (prev.mode === "custom_html" && prev.customHtml === cleaned) return prev;
+        return { ...prev, mode: "custom_html", customHtml: cleaned };
+      });
+    };
+
+    const bindIframeDoc = () => {
+      detachDoc?.();
+      detachDoc = null;
+      syncIframeHeight();
+      try {
+        const idoc = iframe.contentDocument;
+        if (!idoc || !idoc.body) return;
+
+        const existingStyle = idoc.getElementById(INLINE_EDIT_STYLE_ID);
+        if (inlineEditMode && !readOnly) {
+          idoc.body.setAttribute("contenteditable", "true");
+          idoc.body.setAttribute("data-tp-inline-edit", "1");
+          if (!existingStyle) {
+            const st = idoc.createElement("style");
+            st.id = INLINE_EDIT_STYLE_ID;
+            st.textContent = INLINE_EDIT_CSS;
+            (idoc.head || idoc.documentElement).appendChild(st);
+          }
+
+          const onInput = () => {
+            if (inlineSyncTimerRef.current !== null) {
+              window.clearTimeout(inlineSyncTimerRef.current);
+            }
+            inlineSyncTimerRef.current = window.setTimeout(() => {
+              inlineSyncTimerRef.current = null;
+              pushInlineChanges(idoc);
+            }, 220);
+          };
+
+          const onFocusOut = () => {
+            if (inlineSyncTimerRef.current !== null) {
+              window.clearTimeout(inlineSyncTimerRef.current);
+              inlineSyncTimerRef.current = null;
+            }
+            pushInlineChanges(idoc);
+          };
+
+          idoc.addEventListener("input", onInput, true);
+          idoc.addEventListener("focusout", onFocusOut, true);
+          detachDoc = () => {
+            try {
+              idoc.removeEventListener("input", onInput, true);
+              idoc.removeEventListener("focusout", onFocusOut, true);
+            } catch {
+              // ignore detached doc
+            }
+          };
+        } else {
+          idoc.body.removeAttribute("contenteditable");
+          idoc.body.removeAttribute("data-tp-inline-edit");
+          existingStyle?.remove();
+        }
+      } catch {
+        // ignore iframe access errors
+      }
+    };
+
+    bindIframeDoc();
+    iframe.addEventListener("load", bindIframeDoc);
+    return () => {
+      iframe.removeEventListener("load", bindIframeDoc);
+      detachDoc?.();
+      if (inlineSyncTimerRef.current !== null) {
+        window.clearTimeout(inlineSyncTimerRef.current);
+        inlineSyncTimerRef.current = null;
+      }
+    };
+  }, [isCustomHtmlMode, inlineEditMode, readOnly, iframeSrcDoc, commitData, syncIframeHeight]);
+
+  const handleModeSwitch = (nextMode: PdfTemplateMode) => {
+    if (readOnly || (nextMode === "custom_html") === isCustomHtmlMode) return;
+    if (nextMode === "custom_html") {
+      commitData((prev) => ({
+        ...prev,
+        mode: "custom_html",
+        customHtml:
+          typeof prev.customHtml === "string" && prev.customHtml.trim()
+            ? sanitizeCustomPdfHtml(prev.customHtml)
+            : buildPdfTemplateHtml({ ...prev, mode: "form" }),
+      }));
+    } else {
+      setInlineEditMode(false);
+      setShowSourceDrawer(false);
+      commitData((prev) => ({ ...prev, mode: "form" }));
+    }
+  };
+
+  const handleImportHtmlFile = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file || readOnly) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const raw = typeof reader.result === "string" ? reader.result : "";
+      if (!raw.trim()) {
+        setExportNotice({ tone: "err", text: "导入失败：HTML 文件内容为空" });
+        return;
+      }
+      const cleaned = sanitizeCustomPdfHtml(raw);
+      lastInlineSyncedHtmlRef.current = null;
+      setExportNotice({ tone: "ok", text: `已导入模版：${file.name}` });
+      commitData((prev) => ({
+        ...prev,
+        mode: "custom_html",
+        customHtml: cleaned,
+      }));
+    };
+    reader.onerror = () => {
+      setExportNotice({ tone: "err", text: "读取 HTML 文件失败，请重试" });
+    };
+    reader.readAsText(file, "utf-8");
+  };
 
   const applyPresetSwitch = (preset: PdfTemplatePresetId) => {
     const fresh = createPdfTemplatePreset(preset);
@@ -236,12 +482,27 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
     setExporting(true);
     setExportNotice(null);
     try {
-      const html = buildPdfTemplateHtml(dataRef.current);
-      const filename = `${(dataRef.current.docNo || doc.title || "3pace-template").trim()}.pdf`;
+      let current = dataRef.current;
+      if (current.mode === "custom_html" && inlineEditMode && customIframeRef.current?.contentDocument) {
+        const latestClean = serializeIframeDocumentClean(customIframeRef.current.contentDocument);
+        if (latestClean) {
+          current = { ...current, customHtml: latestClean };
+          if (latestClean !== dataRef.current.customHtml) {
+            lastInlineSyncedHtmlRef.current = latestClean;
+            commitData((prev) => ({ ...prev, mode: "custom_html", customHtml: latestClean }));
+          }
+        }
+      }
+      const html = buildPdfTemplateHtml(current);
+      const baseName =
+        current.mode === "custom_html"
+          ? (doc.title || current.docNo || "3pace-custom-a4").trim()
+          : (current.docNo || doc.title || "3pace-template").trim();
+      const filename = `${baseName}.pdf`;
       const result = await exportHtmlAsVectorPdf({
         docId: doc.id,
         html,
-        landscape: dataRef.current.landscape,
+        landscape: current.landscape,
         filename,
       });
       if (result.ok) {
@@ -275,6 +536,21 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
     return offsets;
   }, [singlePageHeightPx, sheetSize.height]);
 
+  const customBaseWidth = data.landscape ? A4_LANDSCAPE_W : A4_PORTRAIT_W;
+  const customBaseHeight = data.landscape ? A4_LANDSCAPE_H : A4_PORTRAIT_H;
+  const customScale = useMemo(() => {
+    const usable = Math.max(320, customPreviewWidth - 64);
+    return Math.max(0.35, Math.min(1, usable / customBaseWidth));
+  }, [customPreviewWidth, customBaseWidth]);
+  const customPageBreakOffsets = useMemo(() => {
+    if (customIframeHeight <= customBaseHeight + 8) return [];
+    const offsets: number[] = [];
+    for (let y = customBaseHeight; y < customIframeHeight - 8; y += customBaseHeight) {
+      offsets.push(Math.round(y));
+    }
+    return offsets;
+  }, [customIframeHeight, customBaseHeight]);
+
   const fieldLabelClass = "block mb-1 text-[11px] font-medium";
   const inputClass =
     "tp-input w-full text-[12.5px] h-[30px] px-2.5";
@@ -287,7 +563,16 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
         handleHistoryKeyDown(e);
       }}
     >
-      {/* Top Studio Bar: 1-click Template Switcher + Orientation + Export Vector PDF */}
+      {/* Hidden file input for 1-click HTML template import */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept=".html,.htm,text/html"
+        className="hidden"
+        onChange={handleImportHtmlFile}
+      />
+
+      {/* Top Studio Bar: Mode Switcher + Template/HTML Tools + Orientation + Export Vector PDF */}
       <div
         className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-3.5 py-2"
         style={{
@@ -295,40 +580,121 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
           borderBottom: "0.5px solid var(--edge-hairline)",
         }}
       >
-        {/* 4 Built-in Templates */}
         <div className="flex flex-wrap items-center gap-1.5">
+          {/* Mode Segmented Toggle: 标准表单 | 1:1 自定义 HTML */}
           <div
             role="tablist"
-            aria-label="PDF 模板切换"
+            aria-label="编辑模式切换"
             className="inline-flex items-center rounded-full p-0.5"
             style={{
               background: "var(--bg-subtle)",
               border: "0.5px solid var(--edge-hairline)",
             }}
           >
-            {PDF_PRESET_META.map((preset) => {
-              const active = data.preset === preset.id;
-              return (
-                <button
-                  key={preset.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  disabled={readOnly}
-                  onClick={() => handleSwitchPreset(preset.id)}
-                  className="rounded-full px-2.5 py-1 text-[12px] transition-all cursor-pointer disabled:cursor-default"
-                  style={{
-                    background: active ? "var(--bg-elevated)" : "transparent",
-                    color: active ? "var(--ink-primary)" : "var(--ink-secondary)",
-                    fontWeight: active ? 600 : 450,
-                    boxShadow: active ? "var(--shadow-xs)" : "none",
-                  }}
-                >
-                  {preset.label}
-                </button>
-              );
-            })}
+            <button
+              type="button"
+              role="tab"
+              aria-selected={!isCustomHtmlMode}
+              disabled={readOnly}
+              onClick={() => handleModeSwitch("form")}
+              className="rounded-full px-2.5 py-1 text-[12px] transition-all cursor-pointer disabled:cursor-default"
+              style={{
+                background: !isCustomHtmlMode ? "var(--bg-elevated)" : "transparent",
+                color: !isCustomHtmlMode ? "var(--ink-primary)" : "var(--ink-secondary)",
+                fontWeight: !isCustomHtmlMode ? 600 : 450,
+                boxShadow: !isCustomHtmlMode ? "var(--shadow-xs)" : "none",
+              }}
+            >
+              标准表单
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={isCustomHtmlMode}
+              disabled={readOnly}
+              onClick={() => handleModeSwitch("custom_html")}
+              className="rounded-full px-2.5 py-1 text-[12px] transition-all cursor-pointer disabled:cursor-default"
+              style={{
+                background: isCustomHtmlMode ? "var(--bg-elevated)" : "transparent",
+                color: isCustomHtmlMode ? "var(--ink-primary)" : "var(--ink-secondary)",
+                fontWeight: isCustomHtmlMode ? 600 : 450,
+                boxShadow: isCustomHtmlMode ? "var(--shadow-xs)" : "none",
+              }}
+            >
+              1:1 自定义 HTML
+            </button>
           </div>
+
+          {!isCustomHtmlMode ? (
+            /* 4 Built-in Templates */
+            <div
+              role="tablist"
+              aria-label="PDF 模板切换"
+              className="inline-flex items-center rounded-full p-0.5"
+              style={{
+                background: "var(--bg-subtle)",
+                border: "0.5px solid var(--edge-hairline)",
+              }}
+            >
+              {PDF_PRESET_META.map((preset) => {
+                const active = data.preset === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    disabled={readOnly}
+                    onClick={() => handleSwitchPreset(preset.id)}
+                    className="rounded-full px-2.5 py-1 text-[12px] transition-all cursor-pointer disabled:cursor-default"
+                    style={{
+                      background: active ? "var(--bg-elevated)" : "transparent",
+                      color: active ? "var(--ink-primary)" : "var(--ink-secondary)",
+                      fontWeight: active ? 600 : 450,
+                      boxShadow: active ? "var(--shadow-xs)" : "none",
+                    }}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            /* 1:1 Custom HTML Quick Actions */
+            <div className="flex flex-wrap items-center gap-1.5">
+              {!readOnly ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="tp-chip"
+                    title="从本地导入 .html / .htm 模版文件"
+                  >
+                    <Upload size={12.5} strokeWidth={1.8} />
+                    <span>导入 HTML 模版</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setInlineEditMode((v) => !v)}
+                    className={cn("tp-chip", inlineEditMode && "tp-is-active")}
+                    title="开启后可直接点击 A4 预览画布中的任意文字或数字进行原地修改"
+                  >
+                    <PenLine size={12.5} strokeWidth={1.8} />
+                    <span>直接点选改字</span>
+                  </button>
+                </>
+              ) : null}
+              <button
+                type="button"
+                onClick={() => setShowSourceDrawer((v) => !v)}
+                className={cn("tp-chip", showSourceDrawer && "tp-is-active")}
+                title="展开或收起原始 HTML / CSS 源码编辑器"
+              >
+                <Code2 size={12.5} strokeWidth={1.8} />
+                <span>编辑源码</span>
+              </button>
+            </div>
+          )}
 
           {/* Portrait / Landscape Switch */}
           <div
@@ -432,13 +798,13 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
 
           <Button size="sm" variant="primary" disabled={exporting} onClick={() => void handleExportPdf()}>
             {exporting ? <Loader2 size={13.5} className="animate-spin" /> : <Download size={13.5} />}
-            <span>{exporting ? "导出中…" : "导出矢量 PDF"}</span>
+            <span>{exporting ? "导出中…" : "导出 A4 矢量 PDF"}</span>
           </Button>
         </div>
       </div>
 
       {/* Inline Preset Switch Confirmation Bar */}
-      {pendingPreset ? (
+      {!isCustomHtmlMode && pendingPreset ? (
         <div
           className="flex shrink-0 items-center justify-between gap-3 px-4 py-2 text-[12px]"
           style={{
@@ -474,7 +840,154 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
         </div>
       ) : null}
 
-      {/* Split-Pane Studio: Left Structured Form | Right A4 Vector Live Preview */}
+      {isCustomHtmlMode ? (
+        /* 1:1 Custom A4 HTML Studio: Optional Source Split + Live Scaled A4 Iframe Preview */
+        <div className="flex flex-1 min-h-0 flex-col lg:flex-row overflow-hidden">
+          {showSourceDrawer ? (
+            <aside
+              className="flex w-full max-h-[42vh] lg:max-h-none lg:w-[440px] xl:w-[500px] shrink-0 flex-col overflow-hidden"
+              style={{
+                background: "var(--bg-panel)",
+                borderRight: "0.5px solid var(--edge-hairline)",
+                borderBottom: "0.5px solid var(--edge-hairline)",
+              }}
+            >
+              <div
+                className="flex shrink-0 items-center justify-between gap-2 px-3.5 py-2"
+                style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <Code2 size={13} style={{ color: "var(--ink-secondary)" }} />
+                  <span className="text-[12px] font-semibold truncate" style={{ color: "var(--ink-primary)" }}>
+                    HTML / CSS 源码
+                  </span>
+                  <span className="tp-tabular text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                    {resolvedCustomHtml.length.toLocaleString()} 字符
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  {!readOnly ? (
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="rounded px-2 py-0.5 text-[11px] font-medium cursor-pointer border-0 bg-transparent hover:bg-[var(--bg-subtle)]"
+                      style={{ color: "var(--ink-secondary)" }}
+                    >
+                      导入文件
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    title="收起源码面板"
+                    onClick={() => setShowSourceDrawer(false)}
+                    className="inline-flex h-6 w-6 items-center justify-center rounded hover:bg-[var(--bg-subtle)] cursor-pointer border-0 bg-transparent"
+                    style={{ color: "var(--ink-tertiary)" }}
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
+              </div>
+              <textarea
+                value={resolvedCustomHtml}
+                disabled={readOnly}
+                spellCheck={false}
+                onChange={(e) => {
+                  const nextHtml = e.target.value;
+                  lastInlineSyncedHtmlRef.current = null;
+                  commitData((prev) => ({ ...prev, mode: "custom_html", customHtml: nextHtml }));
+                }}
+                placeholder="<!DOCTYPE html><html>...</html>"
+                className="font-mono-code flex-1 w-full resize-none border-0 bg-transparent p-3.5 text-[11.5px] leading-[1.6] outline-none"
+                style={{ color: "var(--ink-primary)" }}
+              />
+            </aside>
+          ) : null}
+
+          <div
+            ref={customPreviewWrapRef}
+            className="flex flex-1 min-w-0 flex-col items-center overflow-auto px-6 py-7"
+            style={{ background: isDark ? "#0E0F12" : "#ECEEF2" }}
+          >
+            <div className="mb-3 flex flex-wrap items-center justify-center gap-2 text-[11px]" style={{ color: "var(--ink-tertiary)" }}>
+              <span className="tp-tabular">
+                {data.landscape ? "A4 横向 · 297mm × 210mm" : "A4 纵向 · 210mm × 297mm"}
+              </span>
+              <span>·</span>
+              <span className="tp-tabular">缩放 {Math.round(customScale * 100)}%</span>
+              <span>·</span>
+              <span>1:1 自定义 HTML 实时预览</span>
+              {inlineEditMode && !readOnly ? (
+                <span
+                  className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium"
+                  style={{
+                    background: isDark ? "rgba(37,99,235,0.22)" : "#EFF6FF",
+                    color: isDark ? "#93C5FD" : "#1D4ED8",
+                    border: "0.5px solid rgba(37,99,235,0.3)",
+                  }}
+                >
+                  <PenLine size={10.5} /> 直接点选改字已开启 · 点击画布文字即可编辑
+                </span>
+              ) : null}
+            </div>
+
+            <div
+              className="relative shrink-0"
+              style={{
+                width: Math.round(customBaseWidth * customScale),
+                height: Math.round(Math.max(customBaseHeight, customIframeHeight) * customScale),
+              }}
+            >
+              <div
+                className="relative overflow-hidden rounded-[3px] bg-white"
+                style={{
+                  width: customBaseWidth,
+                  height: Math.max(customBaseHeight, customIframeHeight),
+                  transform: `scale(${customScale})`,
+                  transformOrigin: "top left",
+                  boxShadow: isDark
+                    ? "0 18px 48px rgba(0,0,0,0.55), 0 0 0 0.5px rgba(255,255,255,0.08)"
+                    : "0 14px 36px rgba(15,23,42,0.12), 0 0 0 0.5px rgba(15,23,42,0.08)",
+                }}
+              >
+                {customPageBreakOffsets.map((topPx, idx) => (
+                  <div
+                    key={`cpb-${idx}`}
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-x-0 z-20 flex items-center justify-center"
+                    style={{
+                      top: topPx,
+                      borderTop: "1.5px dashed rgba(26, 115, 232, 0.55)",
+                    }}
+                  >
+                    <span
+                      className="-translate-y-1/2 rounded-full px-2.5 py-0.5 text-[10px] font-medium"
+                      style={{
+                        background: "#EFF6FF",
+                        color: "#1D4ED8",
+                        border: "0.5px solid rgba(29, 78, 216, 0.25)",
+                      }}
+                    >
+                      A4 分页参考线 · 第 {idx + 1} / {idx + 2} 页
+                    </span>
+                  </div>
+                ))}
+                <iframe
+                  ref={customIframeRef}
+                  title="A4 自定义 HTML 1:1 预览"
+                  sandbox="allow-scripts allow-same-origin allow-forms allow-modals"
+                  srcDoc={iframeSrcDoc}
+                  className="block border-0 bg-white"
+                  style={{
+                    width: customBaseWidth,
+                    height: Math.max(customBaseHeight, customIframeHeight),
+                  }}
+                />
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : (
+      /* Split-Pane Studio: Left Structured Form | Right A4 Vector Live Preview */
       <div className="flex flex-1 min-h-0 flex-col lg:flex-row overflow-hidden">
         {/* Left Pane: Responsive Structured Form */}
         <aside
@@ -1082,6 +1595,7 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
           </div>
         </div>
       </div>
+      )}
     </div>
   );
 }

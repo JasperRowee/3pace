@@ -1,8 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { AppBootstrapSnapshot, Bot, ChatAttachment, Friend } from "@3pace/shared";
 import { BotAvatar, GroupAvatar, PersonAvatar } from "@3pace/ui";
-import { Check, Link2, Loader2, Paperclip, Search, Send, Share2, X } from "lucide-react";
+import { Check, Clock, Link2, Loader2, Paperclip, Search, Send, Share2, X } from "lucide-react";
 import type { MobileApiClient } from "../api.ts";
+import { enqueuePendingOfflineShare, type PendingOfflineShare } from "../lib/offlineShareOutbox.ts";
 
 export interface IncomingShareFile {
   name: string;
@@ -30,7 +31,7 @@ function formatByteSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function base64ToFile(item: IncomingShareFile): File {
+export function base64ToFile(item: IncomingShareFile): File {
   const raw = item.dataBase64.includes(",") ? (item.dataBase64.split(",").pop() ?? "") : item.dataBase64;
   const binary = atob(raw);
   const bytes = new Uint8Array(binary.length);
@@ -42,16 +43,35 @@ function base64ToFile(item: IncomingShareFile): File {
   });
 }
 
+function fileToIncomingShareFile(file: File): Promise<IncomingShareFile> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === "string" ? reader.result : "";
+      const b64 = result.includes(",") ? (result.split(",").pop() ?? "") : result;
+      resolve({
+        name: file.name || "file",
+        mimeType: file.type || "application/octet-stream",
+        dataBase64: b64,
+      });
+    };
+    reader.onerror = () => reject(reader.error ?? new Error("Failed to read file"));
+    reader.readAsDataURL(file);
+  });
+}
+
 export interface MobileIncomingShareSheetProps {
   payload: IncomingSharePayload | null;
   snapshot: AppBootstrapSnapshot;
   api: MobileApiClient;
   defaultThreadId?: string | null;
+  isOnline?: boolean;
   onSent: (threadId: string) => void;
+  onQueuedOffline?: (item: PendingOfflineShare) => void;
   onClose: () => void;
 }
 
-function buildComposedShareText(payload: IncomingSharePayload, note: string): string {
+export function buildComposedShareText(payload: IncomingSharePayload, note: string): string {
   const parts: string[] = [];
   const trimmedNote = note.trim();
   const title = payload.title?.trim() ?? "";
@@ -85,7 +105,9 @@ export function MobileIncomingShareSheet({
   snapshot,
   api,
   defaultThreadId,
+  isOnline = true,
   onSent,
+  onQueuedOffline,
   onClose,
 }: MobileIncomingShareSheetProps) {
   const [query, setQuery] = useState("");
@@ -95,8 +117,10 @@ export function MobileIncomingShareSheet({
   const [pendingIncomingFiles, setPendingIncomingFiles] = useState<IncomingShareFile[]>(() => payload?.files ?? []);
   const [uploading, setUploading] = useState(false);
   const [sending, setSending] = useState(false);
+  const [detectedOffline, setDetectedOffline] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const effectivelyOffline = !isOnline || detectedOffline;
 
   const botMap = useMemo(() => new Map<string, Bot>(snapshot.bots.map((b) => [b.id, b])), [snapshot.bots]);
   const friendMap = useMemo(() => new Map<string, Friend>(snapshot.friends.map((f) => [f.id, f])), [snapshot.friends]);
@@ -130,8 +154,15 @@ export function MobileIncomingShareSheet({
     setNote("");
     setAttachments([]);
     setPendingIncomingFiles(payload.files ? [...payload.files] : []);
+    setDetectedOffline(false);
     setErrorMsg(null);
   }, [payload, resolvedDefaultThreadId]);
+
+  useEffect(() => {
+    if (isOnline) {
+      setDetectedOffline(false);
+    }
+  }, [isOnline]);
 
   const candidates = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -166,11 +197,27 @@ export function MobileIncomingShareSheet({
     setErrorMsg(null);
     try {
       for (const file of files) {
+        if (effectivelyOffline) {
+          try {
+            const staged = await fileToIncomingShareFile(file);
+            setPendingIncomingFiles((prev) => [...prev, staged]);
+          } catch {
+            setErrorMsg(`读取「${file.name}」失败`);
+          }
+          continue;
+        }
         const uploaded = await api.uploadAttachment(file);
         if (uploaded) {
           setAttachments((prev) => [...prev, uploaded]);
         } else {
-          setErrorMsg(`上传「${file.name}」失败`);
+          // Host likely unreachable: stage locally for offline outbox
+          try {
+            const staged = await fileToIncomingShareFile(file);
+            setPendingIncomingFiles((prev) => [...prev, staged]);
+            setDetectedOffline(true);
+          } catch {
+            setErrorMsg(`上传「${file.name}」失败`);
+          }
         }
       }
     } finally {
@@ -178,8 +225,46 @@ export function MobileIncomingShareSheet({
     }
   };
 
+  const handleQueueOffline = async () => {
+    if (!selectedThreadId || sending || uploading) return;
+    const composedText = buildComposedShareText(payload, note);
+    if (!composedText && attachments.length === 0 && pendingIncomingFiles.length === 0) {
+      setErrorMsg("暂无可暂存的分享内容");
+      return;
+    }
+    setSending(true);
+    setErrorMsg(null);
+    try {
+      const stagedPayload: IncomingSharePayload = {
+        ...(payload.title?.trim() ? { title: payload.title.trim() } : {}),
+        ...(payload.text?.trim() ? { text: payload.text.trim() } : {}),
+        ...(payload.url?.trim() ? { url: payload.url.trim() } : {}),
+        ...(pendingIncomingFiles.length > 0 ? { files: pendingIncomingFiles } : {}),
+      };
+      const saved = await enqueuePendingOfflineShare({
+        threadId: selectedThreadId,
+        threadTitle: selectedThread?.title ?? "指定聊天",
+        payload: stagedPayload,
+        note: note.trim(),
+      });
+      if (onQueuedOffline) {
+        onQueuedOffline(saved);
+      } else {
+        onClose();
+      }
+    } catch {
+      setErrorMsg("本地离线暂存失败，请稍后重试");
+    } finally {
+      setSending(false);
+    }
+  };
+
   const handleSend = async () => {
     if (!selectedThreadId || sending || uploading) return;
+    if (effectivelyOffline) {
+      await handleQueueOffline();
+      return;
+    }
     const composedText = buildComposedShareText(payload, note);
     if (!composedText && attachments.length === 0 && pendingIncomingFiles.length === 0) {
       setErrorMsg("暂无可发送的分享内容");
@@ -203,13 +288,15 @@ export function MobileIncomingShareSheet({
             } else {
               remaining.push(...pendingIncomingFiles.slice(i));
               setPendingIncomingFiles(remaining);
-              setErrorMsg(`上传「${incoming.name}」失败，请检查宿主机连接`);
+              setDetectedOffline(true);
+              setErrorMsg(null);
               return;
             }
           } catch {
             remaining.push(...pendingIncomingFiles.slice(i));
             setPendingIncomingFiles(remaining);
-            setErrorMsg(`解析或上传「${incoming.name}」失败`);
+            setDetectedOffline(true);
+            setErrorMsg(null);
             return;
           }
         }
@@ -225,8 +312,12 @@ export function MobileIncomingShareSheet({
       if (ok) {
         onSent(selectedThreadId);
       } else {
-        setErrorMsg("发送失败，请检查宿主机连接");
+        setDetectedOffline(true);
+        setErrorMsg(null);
       }
+    } catch {
+      setDetectedOffline(true);
+      setErrorMsg(null);
     } finally {
       setSending(false);
     }
@@ -560,6 +651,25 @@ export function MobileIncomingShareSheet({
             })}
           </div>
 
+          {effectivelyOffline && (
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                padding: "7px 10px",
+                borderRadius: 10,
+                background: "var(--m-subtle)",
+                color: "var(--m-ink-2)",
+                fontSize: 12,
+                lineHeight: 1.4,
+              }}
+            >
+              <Clock size={12.5} style={{ flexShrink: 0, color: "var(--m-ink-3)" }} />
+              <span>当前暂未连上电脑 · 可先选好聊天离线暂存，电脑上线后自动发送</span>
+            </div>
+          )}
+
           {errorMsg && (
             <div style={{ fontSize: 12, color: "var(--status-danger, #DC2626)" }}>{errorMsg}</div>
           )}
@@ -732,8 +842,22 @@ export function MobileIncomingShareSheet({
               opacity: !selectedThreadId || sending || uploading ? 0.55 : 1,
             }}
           >
-            {sending ? <Loader2 size={14} className="animate-spin" /> : <Send size={13.5} />}
-            <span>{sending ? "发送中…" : "发送"}</span>
+            {sending ? (
+              <Loader2 size={14} className="animate-spin" />
+            ) : effectivelyOffline ? (
+              <Clock size={13.5} />
+            ) : (
+              <Send size={13.5} />
+            )}
+            <span>
+              {sending
+                ? effectivelyOffline
+                  ? "暂存中…"
+                  : "发送中…"
+                : effectivelyOffline
+                  ? "离线暂存 · 上线自动发"
+                  : "发送"}
+            </span>
           </button>
         </div>
       </div>

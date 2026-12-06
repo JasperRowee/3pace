@@ -1159,6 +1159,24 @@ function wrapCustomHtml(rawHtml: string, title: string, landscape = false): stri
 </html>`;
 }
 
+function prepareCustomA4PrintHtml(rawHtml: string, landscape = false): string {
+  // Strip contenteditable attributes for crisp print output
+  let html = rawHtml.replace(/\s+contenteditable(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?/gi, "");
+  if (!/@page\b/i.test(html)) {
+    const pageStyle = `<style>@page { size: A4${landscape ? " landscape" : ""}; margin: 0; }</style>`;
+    if (/<\/head>/i.test(html)) {
+      html = html.replace(/<\/head>/i, `${pageStyle}</head>`);
+    } else if (/<head(\s[^>]*)?>/i.test(html)) {
+      html = html.replace(/<head(\s[^>]*)?>/i, (m) => `${m}${pageStyle}`);
+    } else if (/<html(\s[^>]*)?>/i.test(html)) {
+      html = html.replace(/<html(\s[^>]*)?>/i, (m) => `${m}<head>${pageStyle}</head>`);
+    } else {
+      html = `${pageStyle}${html}`;
+    }
+  }
+  return html;
+}
+
 export function renderDocToPrintHtml(doc: DocItem, opts?: Pick<ExportPdfOptions, "html" | "landscape">): string {
   if (typeof opts?.html === "string" && opts.html.trim()) {
     return wrapCustomHtml(opts.html, doc.title || "Document", Boolean(opts.landscape));
@@ -1167,7 +1185,30 @@ export function renderDocToPrintHtml(doc: DocItem, opts?: Pick<ExportPdfOptions,
     return renderSlideDeckHtml(doc);
   }
   if (doc.kind === "pdf_template") {
-    const parsed = tryParsePdfTemplate(doc.content ?? "");
+    const rawContent = doc.content ?? "";
+    const trimmedStart = rawContent.trimStart();
+    if (/^(?:<!doctype\s+html\b|<html[\s>])/i.test(trimmedStart)) {
+      return prepareCustomA4PrintHtml(rawContent, Boolean(opts?.landscape));
+    }
+    let parsedJson: Record<string, unknown> | null = null;
+    try {
+      const candidate = JSON.parse(rawContent);
+      if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+        parsedJson = candidate as Record<string, unknown>;
+      }
+    } catch {
+      parsedJson = null;
+    }
+    if (
+      parsedJson &&
+      parsedJson.mode === "custom_html" &&
+      typeof parsedJson.customHtml === "string" &&
+      parsedJson.customHtml.trim().length > 0
+    ) {
+      const effectiveLandscape = Boolean(opts?.landscape ?? parsedJson.landscape);
+      return prepareCustomA4PrintHtml(parsedJson.customHtml, effectiveLandscape);
+    }
+    const parsed = tryParsePdfTemplate(rawContent);
     if (parsed) {
       return renderPdfTemplateDocument(doc, parsed, Boolean(opts?.landscape));
     }

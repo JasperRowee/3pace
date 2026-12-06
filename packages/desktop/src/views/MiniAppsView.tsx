@@ -31,6 +31,7 @@ import {
   Check,
   Clock,
   Code2,
+  Copy,
   ExternalLink,
   FolderKanban,
   Globe,
@@ -140,6 +141,198 @@ function stripHtmlPlainText(html?: string): string {
     .map((s) => s.replace(/\s+/g, " ").trim())
     .filter(Boolean)
     .join("\n");
+}
+
+function buildThreePaceAppSdkCode(appId: string, apiOrigin: string): string {
+  const safeAppId = JSON.stringify(appId || "").replace(/<\//g, "<\\/");
+  const safeOrigin = JSON.stringify((apiOrigin || "").replace(/\/+$/, "")).replace(/<\//g, "<\\/");
+  return `(function(global){
+  if (global.threePaceApp) return;
+  var APP_ID = ${safeAppId} || global.__THREEPACE_APP_ID__ || "";
+  var API_BASE = ${safeOrigin};
+  function getToken() {
+    if (typeof global.__THREEPACE_TOKEN__ === "string" && global.__THREEPACE_TOKEN__) return global.__THREEPACE_TOKEN__;
+    try {
+      var m = /[?&]token=([^&]+)/.exec(global.location && global.location.search || "");
+      return m ? decodeURIComponent(m[1]) : "";
+    } catch (_e) { return ""; }
+  }
+  function apiUrl(path) {
+    return (API_BASE || "") + path;
+  }
+  function requestJson(path, opts) {
+    var cfg = Object.assign({ credentials: "same-origin" }, opts || {});
+    cfg.headers = Object.assign({ Accept: "application/json" }, cfg.headers || {});
+    var tok = getToken();
+    if (tok && !cfg.headers.Authorization && !cfg.headers.authorization) {
+      cfg.headers.Authorization = "Bearer " + tok;
+    }
+    if (cfg.body !== undefined && typeof cfg.body !== "string") {
+      cfg.headers["Content-Type"] = "application/json";
+      cfg.body = JSON.stringify(cfg.body);
+    }
+    return fetch(apiUrl(path), cfg).then(function(res) {
+      return res.json().catch(function() { return {}; }).then(function(data) {
+        if (!res.ok) {
+          var err = new Error((data && (data.error || data.message)) || ("HTTP " + res.status));
+          err.status = res.status;
+          err.data = data;
+          throw err;
+        }
+        return data;
+      });
+    });
+  }
+  function resolveId(overrideId) {
+    var id = overrideId || APP_ID || global.__THREEPACE_APP_ID__ || "";
+    if (!id) throw new Error("threePaceApp: missing appId");
+    return encodeURIComponent(id);
+  }
+  var sdk = {
+    appId: APP_ID,
+    getUser: function(overrideId) {
+      return requestJson("/api/mini-apps/" + resolveId(overrideId) + "/sdk-context", { method: "GET" })
+        .then(function(res) { return (res && res.user) ? res.user : res; });
+    },
+    getContext: function(overrideId) {
+      return requestJson("/api/mini-apps/" + resolveId(overrideId) + "/sdk-context", { method: "GET" });
+    },
+    shared: {
+      get: function(key, overrideId) {
+        return requestJson("/api/mini-apps/" + resolveId(overrideId) + "/state", { method: "GET" })
+          .then(function(res) {
+            var stateData = (res && (res.stateData || res.state || res.data)) || {};
+            return key === undefined ? stateData : stateData[key];
+          });
+      },
+      set: function(keyOrPatch, value, overrideId) {
+        var isObj = keyOrPatch && typeof keyOrPatch === "object" && !Array.isArray(keyOrPatch);
+        var patch = isObj ? keyOrPatch : (function() { var p = {}; p[keyOrPatch] = value; return p; })();
+        var targetId = isObj ? value : overrideId;
+        return requestJson("/api/mini-apps/" + resolveId(targetId) + "/state", {
+          method: "PATCH",
+          body: { patch: patch },
+        });
+      },
+      delete: function(key, overrideId) {
+        return requestJson("/api/mini-apps/" + resolveId(overrideId) + "/state", {
+          method: "PATCH",
+          body: { deleteKeys: Array.isArray(key) ? key : [key] },
+        });
+      },
+      subscribe: function(cbOrKey, maybeCb, overrideId) {
+        var keyFilter = typeof cbOrKey === "string" ? cbOrKey : null;
+        var cb = typeof cbOrKey === "function" ? cbOrKey : maybeCb;
+        var id = (typeof cbOrKey === "string" ? overrideId : maybeCb && typeof maybeCb === "string" ? maybeCb : "") || APP_ID || global.__THREEPACE_APP_ID__ || "";
+        if (typeof cb !== "function") return function() {};
+        var tok = getToken();
+        var evUrl = apiUrl(tok ? "/api/events?token=" + encodeURIComponent(tok) : "/api/events");
+        var es = new EventSource(evUrl);
+        es.onmessage = function(evt) {
+          try {
+            var data = JSON.parse(evt.data);
+            if (data && (data.type === "miniapp_state_updated" || data.type === "mini_app_state_updated") && (!id || data.appId === id)) {
+              var stateData = data.stateData || data.state || {};
+              if (keyFilter !== null) cb(stateData[keyFilter], stateData, data);
+              else cb(stateData, data);
+            }
+          } catch (_e) {}
+        };
+        return function unsubscribe() {
+          try { es.close(); } catch (_e) {}
+        };
+      },
+    },
+    settings: {
+      get: function(key, overrideId) {
+        return requestJson("/api/mini-apps/" + resolveId(overrideId) + "/user-settings", { method: "GET" })
+          .then(function(res) {
+            var settings = (res && (res.settings || res.userSettings || res.data)) || (res && typeof res === "object" && !("ok" in res) ? res : {});
+            return key === undefined ? settings : settings[key];
+          });
+      },
+      set: function(keyOrPatch, value, overrideId) {
+        var isObj = keyOrPatch && typeof keyOrPatch === "object" && !Array.isArray(keyOrPatch);
+        var patch = isObj ? keyOrPatch : (function() { var p = {}; p[keyOrPatch] = value; return p; })();
+        var targetId = isObj ? value : overrideId;
+        return requestJson("/api/mini-apps/" + resolveId(targetId) + "/user-settings", {
+          method: "PATCH",
+          body: { patch: patch },
+        });
+      },
+    },
+  };
+  global.threePaceApp = sdk;
+  try { global.dispatchEvent(new CustomEvent("threepace:sdk-ready", { detail: sdk })); } catch (_e) {}
+})(typeof window !== "undefined" ? window : globalThis);`;
+}
+
+function injectThreePaceAppSdk(html: string, appId: string, apiOrigin: string): string {
+  const source = html || "";
+  if (source.includes("data-threepace-app-sdk")) return source;
+  const scriptTag = `<script data-threepace-app-sdk="1">${buildThreePaceAppSdkCode(appId, apiOrigin)}</script>`;
+  if (/<head(?:\s[^>]*)?>/i.test(source)) {
+    return source.replace(/<head(?:\s[^>]*)?>/i, (m) => `${m}${scriptTag}`);
+  }
+  if (/<\/head>/i.test(source)) {
+    return source.replace(/<\/head>/i, `${scriptTag}</head>`);
+  }
+  if (/<html(?:\s[^>]*)?>/i.test(source)) {
+    return source.replace(/<html(?:\s[^>]*)?>/i, (m) => `${m}<head>${scriptTag}</head>`);
+  }
+  return `${scriptTag}${source}`;
+}
+
+function buildMiniAppSdkPrompt(appName?: string): string {
+  const label = appName?.trim() ? `「${appName.trim()}」` : "当前";
+  return [
+    `请帮我将${label} MiniApp 适配为 3pace 团队协同小程序，直接调用全局注入的 \`window.threePaceApp\` SDK：`,
+    "",
+    "1. 当前用户身份：`const user = await window.threePaceApp.getUser()`（返回 id / name / role 等，替代本地写死用户）。",
+    "2. 团队共享数据迁移：将原存在 `IndexedDB` / `localStorage` 的业务共享数据（列表、记录、单据、协同状态）迁移到 `threePaceApp.shared`：",
+    "   - 读取：`const val = await window.threePaceApp.shared.get('key')`（省略 key 返回全部对象）",
+    "   - 写入：`await window.threePaceApp.shared.set('key', value)`",
+    "   - 实时订阅：`const unsub = window.threePaceApp.shared.subscribe((state) => render(state))`",
+    "3. 个人偏好迁移：将主题、筛选、列宽、草稿等个人私有配置迁移到 `threePaceApp.settings`：",
+    "   - 读取：`const pref = await window.threePaceApp.settings.get('prefKey')`",
+    "   - 写入：`await window.threePaceApp.settings.set('prefKey', value)`",
+    "4. 优雅降级：若 `window.threePaceApp` 不存在（脱离 3pace 独立运行时），回退到本地 `localStorage`。",
+    "",
+    "```js",
+    "const sdk = window.threePaceApp;",
+    "if (sdk) {",
+    "  const me = await sdk.getUser();",
+    "  const records = (await sdk.shared.get('records')) || [];",
+    "  sdk.shared.subscribe((state) => render(state.records || []));",
+    "  const pref = await sdk.settings.get('viewPref');",
+    "}",
+    "```",
+  ].join("\n");
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // fallback below
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    ta.style.pointerEvents = "none";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
 }
 
 async function executeWebviewDomCommand(
@@ -569,6 +762,36 @@ const SingleMiniAppSurface = memo(
       };
     }, [designMode, appId, iframeNonce, updatedAt]);
 
+    // Ensure window.threePaceApp SDK shim is injected into same-origin local HTML iframes
+    useEffect(() => {
+      if (kind !== "html") return;
+      const iframe = iframeRef.current;
+      if (!iframe) return;
+
+      const ensureSdkInjected = () => {
+        try {
+          const win = iframe.contentWindow as (Window & { threePaceApp?: unknown }) | null;
+          const doc = iframe.contentDocument;
+          if (!win || !doc || win.threePaceApp) return;
+          const script = doc.createElement("script");
+          script.setAttribute("data-threepace-app-sdk", "1");
+          script.textContent = buildThreePaceAppSdkCode(appId, API_ORIGIN);
+          const parent = doc.head || doc.documentElement || doc.body;
+          if (parent) {
+            parent.insertBefore(script, parent.firstChild);
+          }
+        } catch {
+          // ignore cross-origin or detached iframe errors
+        }
+      };
+
+      ensureSdkInjected();
+      iframe.addEventListener("load", ensureSdkInjected);
+      return () => {
+        iframe.removeEventListener("load", ensureSdkInjected);
+      };
+    }, [kind, appId, iframeNonce, updatedAt]);
+
     if (kind === "url" && isElectron && url) {
       return (
         <webview
@@ -603,8 +826,8 @@ const SingleMiniAppSurface = memo(
           key={`${appId}:html:${iframeNonce}`}
           ref={iframeRef}
           title={appName}
-          sandbox="allow-scripts allow-forms"
-          srcDoc={htmlContent}
+          sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-downloads"
+          srcDoc={injectThreePaceAppSdk(htmlContent, appId, API_ORIGIN)}
           className="h-full w-full flex-1 border-0"
           style={{ background: "#ffffff" }}
         />
@@ -1364,6 +1587,7 @@ function MiniAppEditorModal({
   const [cachedIconDataUrl, setCachedIconDataUrl] = useState<string | undefined>(undefined);
   const [fetchingFavicon, setFetchingFavicon] = useState(false);
   const [faviconHint, setFaviconHint] = useState<string | null>(null);
+  const [modalSdkCopied, setModalSdkCopied] = useState(false);
 
   // Tab 2: 权限设置
   const [readDefaultAllow, setReadDefaultAllow] = useState(true);
@@ -1805,14 +2029,31 @@ function MiniAppEditorModal({
                   <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
                     内置 HTML / CSS / JS 源码
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => setHtmlContent(DEFAULT_HTML_MINIAPP_TEMPLATE)}
-                    className="border-0 bg-transparent p-0 text-[11.5px] cursor-pointer hover:underline"
-                    style={{ color: "var(--ink-tertiary)" }}
-                  >
-                    填入示例模板
-                  </button>
+                  <div className="flex items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void copyTextToClipboard(buildMiniAppSdkPrompt(name)).then((ok) => {
+                          if (!ok) return;
+                          setModalSdkCopied(true);
+                          window.setTimeout(() => setModalSdkCopied(false), 1800);
+                        });
+                      }}
+                      className="inline-flex items-center gap-1 border-0 bg-transparent p-0 text-[11.5px] cursor-pointer hover:underline"
+                      style={{ color: modalSdkCopied ? "var(--status-online)" : "var(--ink-secondary)" }}
+                    >
+                      {modalSdkCopied ? <Check size={11.5} /> : <Copy size={11.5} />}
+                      <span>{modalSdkCopied ? "已复制" : "复制 SDK 提示词"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setHtmlContent(DEFAULT_HTML_MINIAPP_TEMPLATE)}
+                      className="border-0 bg-transparent p-0 text-[11.5px] cursor-pointer hover:underline"
+                      style={{ color: "var(--ink-tertiary)" }}
+                    >
+                      填入示例模板
+                    </button>
+                  </div>
                 </div>
                 <textarea
                   rows={8}
@@ -2326,6 +2567,30 @@ export function MiniAppsView() {
   const [runningAutoId, setRunningAutoId] = useState<string | null>(null);
   const [autoRunFeedback, setAutoRunFeedback] = useState<Record<string, string>>({});
   const [shareOpen, setShareOpen] = useState(false);
+  const [sdkPromptCopied, setSdkPromptCopied] = useState(false);
+  const sdkCopyTimerRef = useRef<number | null>(null);
+
+  const handleCopySdkPrompt = useCallback((appName?: string) => {
+    void copyTextToClipboard(buildMiniAppSdkPrompt(appName)).then((ok) => {
+      if (!ok) return;
+      setSdkPromptCopied(true);
+      if (sdkCopyTimerRef.current !== null) {
+        window.clearTimeout(sdkCopyTimerRef.current);
+      }
+      sdkCopyTimerRef.current = window.setTimeout(() => {
+        setSdkPromptCopied(false);
+        sdkCopyTimerRef.current = null;
+      }, 1800);
+    });
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (sdkCopyTimerRef.current !== null) {
+        window.clearTimeout(sdkCopyTimerRef.current);
+      }
+    };
+  }, []);
 
   const surfaceRef = useRef<MiniAppSurfaceHandle | null>(null);
   const isElectron = Boolean(typeof window !== "undefined" && window.threePace?.isElectron);
@@ -3038,6 +3303,16 @@ export function MiniAppsView() {
                 ) : null}
               </div>
             ) : null}
+
+            <button
+              type="button"
+              title="复制 3pace MiniApp SDK 适配提示词（发给 Bot 自动迁移共享状态与个人设置）"
+              className={cn("tp-chip", sdkPromptCopied && "tp-is-active")}
+              onClick={() => handleCopySdkPrompt(activeApp.name)}
+            >
+              {sdkPromptCopied ? <Check size={13} strokeWidth={2} /> : <Copy size={13} strokeWidth={1.7} />}
+              <span>{sdkPromptCopied ? "已复制" : "复制 SDK 提示词"}</span>
+            </button>
 
             {hasVisualSurface ? (
               <button

@@ -65,6 +65,7 @@ export function isDocVisibleInCategory(
 
 export type PdfTemplatePresetId = "invoice" | "quotation" | "contract" | "weekly_report";
 export type PdfCurrency = "CNY" | "USD" | "EUR";
+export type PdfTemplateMode = "form" | "custom_html";
 
 export interface PdfLineItem {
   id: string;
@@ -76,6 +77,8 @@ export interface PdfLineItem {
 
 export interface PdfTemplateData {
   version: 1;
+  mode?: PdfTemplateMode;
+  customHtml?: string;
   preset: PdfTemplatePresetId;
   landscape: boolean;
   currency: PdfCurrency;
@@ -290,16 +293,39 @@ export function createDefaultPdfTemplateJson(preset: PdfTemplatePresetId = "invo
   return JSON.stringify(createPdfTemplatePreset(preset), null, 2);
 }
 
+export function isRawHtmlDocument(rawContent: string): boolean {
+  if (!rawContent) return false;
+  return /^\s*(?:<!doctype\s+html\b|<html(?:\s|>))/i.test(rawContent);
+}
+
+export function sanitizeCustomPdfHtml(html: string): string {
+  if (!html) return "";
+  return html
+    .replace(/<style[^>]*\bid=["']__tp-a4-edit-style["'][^>]*>[\s\S]*?<\/style>/gi, "")
+    .replace(/\s+contenteditable(?:=(?:"[^"]*"|'[^']*'|[^\s>]+))?/gi, "")
+    .replace(/\s+data-tp-inline-edit(?:=(?:"[^"]*"|'[^']*'|[^\s>]+))?/gi, "");
+}
+
 export function parsePdfTemplateData(rawContent: string, fallbackTitle?: string): PdfTemplateData {
   const base = createPdfTemplatePreset("invoice");
   if (!rawContent || !rawContent.trim()) {
     return fallbackTitle ? { ...base, docTitle: fallbackTitle } : base;
+  }
+  if (isRawHtmlDocument(rawContent)) {
+    return {
+      ...base,
+      docTitle: fallbackTitle || base.docTitle,
+      mode: "custom_html",
+      customHtml: rawContent,
+    };
   }
   try {
     const parsed = JSON.parse(rawContent) as Partial<PdfTemplateData>;
     if (!parsed || typeof parsed !== "object") {
       return fallbackTitle ? { ...base, docTitle: fallbackTitle } : base;
     }
+    const mode: PdfTemplateMode = parsed.mode === "custom_html" ? "custom_html" : "form";
+    const customHtml = typeof parsed.customHtml === "string" ? parsed.customHtml : undefined;
     const preset: PdfTemplatePresetId =
       parsed.preset === "invoice" ||
       parsed.preset === "quotation" ||
@@ -323,6 +349,8 @@ export function parsePdfTemplateData(rawContent: string, fallbackTitle?: string)
 
     return {
       version: 1,
+      mode,
+      ...(customHtml !== undefined ? { customHtml } : {}),
       preset,
       landscape: Boolean(parsed.landscape),
       currency: parsed.currency === "USD" || parsed.currency === "EUR" ? parsed.currency : "CNY",
@@ -628,6 +656,9 @@ function nl2br(raw: string): string {
 }
 
 export function buildPdfTemplateHtml(data: PdfTemplateData): string {
+  if (data.mode === "custom_html" && typeof data.customHtml === "string" && data.customHtml.trim()) {
+    return sanitizeCustomPdfHtml(data.customHtml);
+  }
   const isWeekly = data.preset === "weekly_report";
   const { subtotal, taxAmount, grandTotal } = computePdfTotals(data);
   const pageOrient = data.landscape ? "landscape" : "portrait";

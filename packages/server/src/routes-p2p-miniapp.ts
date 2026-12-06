@@ -877,8 +877,20 @@ export function rewriteMiniAppProxyHtml(
   rawHtml: string,
   proxyBasePath: string,
   authToken: string | null,
+  explicitAppId?: string,
 ): string {
   const normalizedBase = proxyBasePath.replace(/\/+$/, "");
+  const derivedAppId =
+    explicitAppId ??
+    (() => {
+      const m = normalizedBase.match(/^\/api\/mini-apps\/([^/]+)\/proxy$/);
+      if (!m?.[1]) return "";
+      try {
+        return decodeURIComponent(m[1]);
+      } catch {
+        return m[1];
+      }
+    })();
   // Rewrite root-relative "/..." and relative "./..." src/href/action/poster attributes
   // (skip protocol-relative "//...", http://, https://, data:, blob:, mailto:, javascript:, #)
   let rewritten = rawHtml.replace(
@@ -910,9 +922,27 @@ export function rewriteMiniAppProxyHtml(
   );
   const safeBaseJson = JSON.stringify(normalizedBase).replace(/<\//g, "<\\/");
   const safeTokenJson = JSON.stringify(authToken || "").replace(/<\//g, "<\\/");
+  const safeAppIdJson = JSON.stringify(derivedAppId).replace(/<\//g, "<\\/");
+  const sdkShim =
+    `var A=${safeAppIdJson};var EA=encodeURIComponent(A);` +
+    `function sdkFetch(path,init){if(!origFetch)return Promise.reject(new Error("fetch unavailable"));var opts=init?Object.assign({},init):{};opts.credentials="same-origin";return origFetch.call(window,addTok(path),opts).then(function(res){return res.json().catch(function(){return {};}).then(function(data){if(!res.ok){var err=new Error((data&&(data.error||data.message))||("HTTP "+res.status));err.status=res.status;err.data=data;throw err;}return data;});});}` +
+    `var _uCache=null,_uCacheAt=0;` +
+    `window.threePaceApp={` +
+    `version:"1.0",appId:A,` +
+    `getUser:function(){var now=Date.now();if(_uCache&&now-_uCacheAt<5000)return Promise.resolve(_uCache);return sdkFetch("/api/mini-apps/"+EA+"/sdk-context",{method:"GET"}).then(function(d){var u=(d&&d.user)||{};var appInfo=(d&&d.app)||{};var out={nodeId:u.nodeId||"",name:u.name||"",avatarUrl:u.avatarUrl!=null?u.avatarUrl:null,isOwner:Boolean(u.isOwner),role:u.role||"viewer",appId:appInfo.id||A,projectId:appInfo.projectId!=null?appInfo.projectId:null};_uCache=out;_uCacheAt=Date.now();return out;});},` +
+    `shared:{` +
+    `get:function(key){return sdkFetch("/api/mini-apps/"+EA+"/state",{method:"GET"}).then(function(d){var st=(d&&d.stateData)||{};return key===undefined?st:st[key];});},` +
+    `set:function(keyOrObj,val){var patch={};if(typeof keyOrObj==="string"){patch[keyOrObj]=val;}else if(keyOrObj&&typeof keyOrObj==="object"&&!Array.isArray(keyOrObj)){patch=keyOrObj;}return sdkFetch("/api/mini-apps/"+EA+"/state",{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({patch:patch})}).then(function(d){return (d&&d.stateData)||{};});},` +
+    `subscribe:function(cb){if(typeof cb!=="function")return function(){};var stopped=false,lastSig=null,lastTs=-1;var poll=function(){if(stopped)return;if(typeof document!=="undefined"&&document.visibilityState==="hidden")return;sdkFetch("/api/mini-apps/"+EA+"/state",{method:"GET"}).then(function(d){if(stopped||!d)return;var st=d.stateData||{};var ts=typeof d.stateUpdatedAt==="number"?d.stateUpdatedAt:0;var sig=JSON.stringify(st);if(ts!==lastTs||sig!==lastSig){lastTs=ts;lastSig=sig;try{cb(st);}catch(_){}}}).catch(function(){});};poll();var timer=setInterval(poll,3000);return function(){stopped=true;clearInterval(timer);};}` +
+    `},` +
+    `settings:{` +
+    `get:function(){return sdkFetch("/api/mini-apps/"+EA+"/user-settings",{method:"GET"}).then(function(d){return (d&&d.settings)||{};});},` +
+    `set:function(patch){return sdkFetch("/api/mini-apps/"+EA+"/user-settings",{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify(patch&&typeof patch==="object"&&!Array.isArray(patch)?patch:{})}).then(function(d){return (d&&d.settings)||{};});}` +
+    `}` +
+    `};`;
   const runtimeShim =
     `<base href="${normalizedBase}/">` +
-    `<script>(function(){var P=${safeBaseJson};var T=${safeTokenJson};if(typeof navigator!=="undefined"&&navigator.serviceWorker){try{if(typeof navigator.serviceWorker.getRegistrations==="function"){navigator.serviceWorker.getRegistrations().then(function(rs){rs.forEach(function(r){if(r&&r.scope&&r.scope.indexOf(P)!==-1){r.unregister();}});}).catch(function(){});}navigator.serviceWorker.register=function(){return Promise.resolve({scope:P+"/",active:null,installing:null,waiting:null,unregister:function(){return Promise.resolve(true);},update:function(){return Promise.resolve();},addEventListener:function(){},removeEventListener:function(){}});};}catch(_){}}function addTok(u){if(!T||typeof u!=="string")return u;var hi=u.indexOf("#");var b=hi>=0?u.slice(0,hi):u;var h=hi>=0?u.slice(hi):"";if(/[?&]token=/.test(b))return u;return b+(b.indexOf("?")>=0?"&":"?")+"token="+encodeURIComponent(T)+h;}function rw(u){if(typeof u!=="string")return u;if(/^(?:https?:|data:|blob:|mailto:|javascript:|\\/\\/|#)/i.test(u))return u;if(u.indexOf("/")===0){if(u===P||u.indexOf(P+"/")===0||u.indexOf(P+"?")===0)return addTok(u);return addTok(P+u);}if(u.indexOf("./")===0){return addTok(P+u.slice(1));}return u;}var origFetch=window.fetch;if(origFetch){window.fetch=function(input,init){if(typeof input==="string"){return origFetch.call(this,rw(input),init);}if(input&&typeof input==="object"&&typeof input.url==="string"){try{var parsed=new URL(input.url,window.location.origin);if(parsed.origin===window.location.origin&&parsed.pathname.indexOf("/")===0){var pPath=parsed.pathname;var nextPath=(pPath===P||pPath.indexOf(P+"/")===0)?pPath:(P+pPath);var nextUrl=addTok(nextPath+parsed.search+parsed.hash);if(nextUrl!==parsed.pathname+parsed.search+parsed.hash){return origFetch.call(this,new Request(nextUrl,input),init);}}}catch(_){}}return origFetch.call(this,input,init);};}var origOpen=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){var args=Array.prototype.slice.call(arguments);if(typeof u==="string")args[1]=rw(u);return origOpen.apply(this,args);};if(window.EventSource){var OrigES=window.EventSource;window.EventSource=function(u,cfg){return new OrigES(rw(u),cfg);};window.EventSource.prototype=OrigES.prototype;}})();</script>`;
+    `<script>(function(){var P=${safeBaseJson};var T=${safeTokenJson};if(typeof navigator!=="undefined"&&navigator.serviceWorker){try{if(typeof navigator.serviceWorker.getRegistrations==="function"){navigator.serviceWorker.getRegistrations().then(function(rs){rs.forEach(function(r){if(r&&r.scope&&r.scope.indexOf(P)!==-1){r.unregister();}});}).catch(function(){});}navigator.serviceWorker.register=function(){return Promise.resolve({scope:P+"/",active:null,installing:null,waiting:null,unregister:function(){return Promise.resolve(true);},update:function(){return Promise.resolve();},addEventListener:function(){},removeEventListener:function(){}});};}catch(_){}}function addTok(u){if(!T||typeof u!=="string")return u;var hi=u.indexOf("#");var b=hi>=0?u.slice(0,hi):u;var h=hi>=0?u.slice(hi):"";if(/[?&]token=/.test(b))return u;return b+(b.indexOf("?")>=0?"&":"?")+"token="+encodeURIComponent(T)+h;}function rw(u){if(typeof u!=="string")return u;if(/^(?:https?:|data:|blob:|mailto:|javascript:|\\/\\/|#)/i.test(u))return u;if(u.indexOf("/")===0){if(u===P||u.indexOf(P+"/")===0||u.indexOf(P+"?")===0)return addTok(u);return addTok(P+u);}if(u.indexOf("./")===0){return addTok(P+u.slice(1));}return u;}var origFetch=window.fetch;if(origFetch){window.fetch=function(input,init){if(typeof input==="string"){return origFetch.call(this,rw(input),init);}if(input&&typeof input==="object"&&typeof input.url==="string"){try{var parsed=new URL(input.url,window.location.origin);if(parsed.origin===window.location.origin&&parsed.pathname.indexOf("/")===0){var pPath=parsed.pathname;var nextPath=(pPath===P||pPath.indexOf(P+"/")===0)?pPath:(P+pPath);var nextUrl=addTok(nextPath+parsed.search+parsed.hash);if(nextUrl!==parsed.pathname+parsed.search+parsed.hash){return origFetch.call(this,new Request(nextUrl,input),init);}}}catch(_){}}return origFetch.call(this,input,init);};}var origOpen=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){var args=Array.prototype.slice.call(arguments);if(typeof u==="string")args[1]=rw(u);return origOpen.apply(this,args);};if(window.EventSource){var OrigES=window.EventSource;window.EventSource=function(u,cfg){return new OrigES(rw(u),cfg);};window.EventSource.prototype=OrigES.prototype;}${sdkShim}})();</script>`;
   if (/<head(\s[^>]*)?>/i.test(rewritten)) {
     rewritten = rewritten.replace(/<head(\s[^>]*)?>/i, (m) => `${m}${runtimeShim}`);
   } else {
@@ -1090,7 +1120,7 @@ export async function handleMiniAppProxyRequest(
           proxyRes.on("end", () => {
             try {
               const rawHtml = Buffer.concat(chunks).toString("utf8");
-              const rewritten = rewriteMiniAppProxyHtml(rawHtml, proxyBasePath, options.validAuthToken);
+              const rewritten = rewriteMiniAppProxyHtml(rawHtml, proxyBasePath, options.validAuthToken, appId);
               const buf = Buffer.from(rewritten, "utf8");
               delete outHeaders["content-encoding"];
               delete outHeaders["etag"];
@@ -1197,6 +1227,7 @@ export async function handleMiniAppProxyRequest(
                 rawBody.toString("utf8"),
                 proxyBasePath,
                 options.validAuthToken,
+                appId,
               );
               const outBuf = Buffer.from(rewritten, "utf8");
               delete outHeaders["content-encoding"];
@@ -2464,6 +2495,152 @@ export function registerP2pAndMiniAppRoutes(
     };
   };
 
+  const MINIAPP_USER_SETTINGS_KV_KEY = "miniapp_user_settings";
+
+  const resolveMyRawNodeIdForSettings = (snap: ReturnType<ThreePaceStore["getSnapshot"]>): string => {
+    const parsed = parsePeerCard(snap.me.irohNodeId || "");
+    if (parsed.rawNodeId) return parsed.rawNodeId;
+    const cleaned = (snap.me.irohNodeId || "").replace(/^iroh:\/\//i, "").trim().toLowerCase();
+    return cleaned || snap.me.id;
+  };
+
+  const onGetMiniAppSdkContext = async (appId: string): Promise<ExtRouteResult> => {
+    const snap = ctx.store.getSnapshot();
+    const appItem = snap.miniApps.find((a) => a.id === appId) as
+      | (MiniAppItem & { ownerId?: string | null; ownerFriendId?: string | null; ownerNodeId?: string | null })
+      | undefined;
+    if (!appItem) {
+      return { handled: true, status: 404, payload: { ok: false, error: `MiniApp not found: ${appId}` } };
+    }
+    const myRawNodeId = resolveMyRawNodeIdForSettings(snap);
+    const ownerRawNodeId =
+      parsePeerCard(appItem.ownerNodeId || "").rawNodeId ||
+      (appItem.ownerNodeId || "").replace(/^iroh:\/\//i, "").trim().toLowerCase();
+    const isOwner =
+      (!appItem.ownerFriendId || appItem.ownerFriendId === snap.me.id) &&
+      (!appItem.ownerId || appItem.ownerId === snap.me.id || appItem.ownerId === "me") &&
+      (!ownerRawNodeId || !myRawNodeId || ownerRawNodeId === myRawNodeId);
+
+    let accessRole: "owner" | "maintainer" | "viewer" = isOwner ? "owner" : "viewer";
+    if (!isOwner) {
+      const grants = appItem.accessGrants ?? [];
+      const matchingGrant = grants.find((g) => {
+        if (g.targetKind !== "friend") return false;
+        if (g.targetId === snap.me.id || g.targetId === "me") return true;
+        const grantRaw =
+          parsePeerCard(g.targetId).rawNodeId || g.targetId.replace(/^iroh:\/\//i, "").trim().toLowerCase();
+        return Boolean(myRawNodeId && grantRaw === myRawNodeId);
+      });
+      if (matchingGrant) {
+        accessRole = canFileAccessWrite(matchingGrant.access) ? "maintainer" : "viewer";
+      } else if (appItem.projectId) {
+        const project = snap.projects.find((p) => p.id === appItem.projectId) ?? null;
+        if (project) {
+          const teamRole = resolveTeamMemberRole(project, "me", snap.me.irohNodeId, snap.friends);
+          if (teamRole === "owner" || teamRole === "admin" || project.contentPolicy?.allowMemberMiniAppWrite !== false) {
+            accessRole = "maintainer";
+          }
+        }
+      }
+    }
+
+    const allSettings =
+      ctx.store.getKv<Record<string, Record<string, unknown>>>(MINIAPP_USER_SETTINGS_KV_KEY) ?? {};
+    const settingsKey = `${appId}::${myRawNodeId}`;
+    const userSettings =
+      allSettings[settingsKey] && typeof allSettings[settingsKey] === "object" && !Array.isArray(allSettings[settingsKey])
+        ? structuredClone(allSettings[settingsKey]!)
+        : {};
+
+    return {
+      handled: true,
+      status: 200,
+      payload: {
+        ok: true,
+        user: {
+          nodeId: snap.me.irohNodeId,
+          name: snap.me.name,
+          avatarUrl: snap.me.avatarUrl ?? null,
+          isOwner,
+          role: accessRole,
+        },
+        app: {
+          id: appItem.id,
+          name: appItem.name,
+          projectId: appItem.projectId ?? null,
+        },
+        sharedState: structuredClone(appItem.stateData ?? {}),
+        userSettings,
+      },
+    };
+  };
+
+  const onGetMiniAppUserSettings = async (appId: string): Promise<ExtRouteResult> => {
+    const snap = ctx.store.getSnapshot();
+    const appItem = snap.miniApps.find((a) => a.id === appId);
+    if (!appItem) {
+      return { handled: true, status: 404, payload: { ok: false, error: `MiniApp not found: ${appId}` } };
+    }
+    const myRawNodeId = resolveMyRawNodeIdForSettings(snap);
+    const allSettings =
+      ctx.store.getKv<Record<string, Record<string, unknown>>>(MINIAPP_USER_SETTINGS_KV_KEY) ?? {};
+    const settingsKey = `${appId}::${myRawNodeId}`;
+    const settings =
+      allSettings[settingsKey] && typeof allSettings[settingsKey] === "object" && !Array.isArray(allSettings[settingsKey])
+        ? structuredClone(allSettings[settingsKey]!)
+        : {};
+    return {
+      handled: true,
+      status: 200,
+      payload: {
+        ok: true,
+        settings,
+      },
+    };
+  };
+
+  const onPatchMiniAppUserSettings = async (
+    appId: string,
+    body: Record<string, unknown>,
+  ): Promise<ExtRouteResult> => {
+    const snap = ctx.store.getSnapshot();
+    const appItem = snap.miniApps.find((a) => a.id === appId);
+    if (!appItem) {
+      return { handled: true, status: 404, payload: { ok: false, error: `MiniApp not found: ${appId}` } };
+    }
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return { handled: true, status: 400, payload: { ok: false, error: "Invalid user settings patch payload" } };
+    }
+    const myRawNodeId = resolveMyRawNodeIdForSettings(snap);
+    const settingsKey = `${appId}::${myRawNodeId}`;
+    const allSettings =
+      ctx.store.getKv<Record<string, Record<string, unknown>>>(MINIAPP_USER_SETTINGS_KV_KEY) ?? {};
+    const prev =
+      allSettings[settingsKey] && typeof allSettings[settingsKey] === "object" && !Array.isArray(allSettings[settingsKey])
+        ? structuredClone(allSettings[settingsKey]!)
+        : {};
+    const next: Record<string, unknown> = { ...prev };
+    for (const [k, v] of Object.entries(body)) {
+      if (v === undefined) {
+        delete next[k];
+      } else {
+        next[k] = structuredClone(v);
+      }
+    }
+    ctx.store.setKv(MINIAPP_USER_SETTINGS_KV_KEY, {
+      ...allSettings,
+      [settingsKey]: next,
+    });
+    return {
+      handled: true,
+      status: 200,
+      payload: {
+        ok: true,
+        settings: structuredClone(next),
+      },
+    };
+  };
+
   const onGetMiniAppState = async (appId: string): Promise<ExtRouteResult> => {
     const snap = ctx.store.getSnapshot();
     const appItem = snap.miniApps.find((a) => a.id === appId);
@@ -3542,6 +3719,8 @@ export function registerP2pAndMiniAppRoutes(
     );
     app.get("/api/mini-apps/:id/favicon", (req) => onGetMiniAppFavicon(req.params?.id ?? "", req.searchParams));
     app.get("/api/mini-apps/:id/context", (req) => onGetMiniAppContext(req.params?.id ?? ""));
+    app.get("/api/mini-apps/:id/sdk-context", (req) => onGetMiniAppSdkContext(req.params?.id ?? ""));
+    app.get("/api/mini-apps/:id/user-settings", (req) => onGetMiniAppUserSettings(req.params?.id ?? ""));
     app.get("/api/mini-apps/:id/state", (req) => onGetMiniAppState(req.params?.id ?? ""));
     app.get("/api/plans", () => onListPlans());
   }
@@ -3600,6 +3779,9 @@ export function registerP2pAndMiniAppRoutes(
       onPatchFriendRemoteControlPermission(req.params?.friendId ?? "", req.body ?? {}),
     );
     app.patch("/api/mini-apps/:id/state", (req) => onPatchMiniAppState(req.params?.id ?? "", req.body ?? {}));
+    app.patch("/api/mini-apps/:id/user-settings", (req) =>
+      onPatchMiniAppUserSettings(req.params?.id ?? "", req.body ?? {}),
+    );
     app.patch("/api/mini-apps/:id", (req) => onPatchMiniApp(req.params?.id ?? "", req.body ?? {}));
     app.patch("/api/plans/:id", (req) => onPatchPlan(req.params?.id ?? "", req.body ?? {}));
   }
@@ -3631,6 +3813,10 @@ export function registerP2pAndMiniAppRoutes(
     if (faviconParams?.id) return onGetMiniAppFavicon(faviconParams.id, searchParams);
     const contextParams = defaultMatchPath(pathname, "/api/mini-apps/:id/context");
     if (contextParams?.id) return onGetMiniAppContext(contextParams.id);
+    const sdkContextParams = defaultMatchPath(pathname, "/api/mini-apps/:id/sdk-context");
+    if (sdkContextParams?.id) return onGetMiniAppSdkContext(sdkContextParams.id);
+    const userSettingsParams = defaultMatchPath(pathname, "/api/mini-apps/:id/user-settings");
+    if (userSettingsParams?.id) return onGetMiniAppUserSettings(userSettingsParams.id);
     const stateParams = defaultMatchPath(pathname, "/api/mini-apps/:id/state");
     if (stateParams?.id) return onGetMiniAppState(stateParams.id);
     return { handled: false };
@@ -3674,6 +3860,8 @@ export function registerP2pAndMiniAppRoutes(
       }
       const patchAppStateParams = matchPathFn(pathname, "/api/mini-apps/:id/state");
       if (patchAppStateParams?.id) return onPatchMiniAppState(patchAppStateParams.id, body);
+      const patchAppUserSettingsParams = matchPathFn(pathname, "/api/mini-apps/:id/user-settings");
+      if (patchAppUserSettingsParams?.id) return onPatchMiniAppUserSettings(patchAppUserSettingsParams.id, body);
       const patchAppParams = matchPathFn(pathname, "/api/mini-apps/:id");
       if (patchAppParams?.id) return onPatchMiniApp(patchAppParams.id, body);
       const patchPlanParams = matchPathFn(pathname, "/api/plans/:id");

@@ -233,6 +233,7 @@ export interface P2pMessageEnvelope {
   version: 1;
   envelopeId: string;
   fromNodeId: string;
+  senderNodeId?: string;
   fromUserId?: string;
   fromName?: string;
   threadId: string;
@@ -1745,6 +1746,9 @@ export class P2pSyncCoordinator {
   private readonly inFlightAttachmentFetches = new Set<string>();
   private readonly avatarCache = new Map<string, BotAvatarPayload>();
   private readonly seenMessageIds = new Set<string>();
+  private readonly deletedMessageIds = new Set<string>();
+  private static readonly DELETED_MESSAGE_IDS_KV_KEY = "deleted_message_ids";
+  private static readonly MAX_DELETED_MESSAGE_IDS = 5000;
   private readonly pendingRequestMeta = new Map<string, { bio?: string; note?: string }>();
   private readonly incomingRemoteSessions = new Map<string, IncomingRemoteControlSession>();
   private remoteControlMgr: RemoteControlExecutorLike = new RemoteControlManager();
@@ -1764,6 +1768,7 @@ export class P2pSyncCoordinator {
     this.loadCursors();
     this.loadOutbox();
     this.loadDocTombstones();
+    this.loadDeletedMessageIds();
     this.hydrateSeenMessages();
     this.hydratePeerHealth();
     this.attachIrohHandler();
@@ -1802,6 +1807,53 @@ export class P2pSyncCoordinator {
 
   public getDocTombstones(): Record<string, number> {
     return { ...this.docTombstones };
+  }
+
+  private loadDeletedMessageIds(): void {
+    try {
+      const raw = this.store.getKv<unknown>(P2pSyncCoordinator.DELETED_MESSAGE_IDS_KV_KEY);
+      if (!Array.isArray(raw)) return;
+      const valid = raw.filter((id): id is string => typeof id === "string" && id.trim().length > 0);
+      const slice =
+        valid.length > P2pSyncCoordinator.MAX_DELETED_MESSAGE_IDS
+          ? valid.slice(-P2pSyncCoordinator.MAX_DELETED_MESSAGE_IDS)
+          : valid;
+      for (const id of slice) {
+        this.deletedMessageIds.add(id.trim());
+      }
+    } catch {
+      // Ignore corrupt KV data
+    }
+  }
+
+  public recordDeletedMessageId(messageId: string): void {
+    const cleanId = messageId.trim();
+    if (!cleanId) return;
+    if (this.deletedMessageIds.has(cleanId)) {
+      this.deletedMessageIds.delete(cleanId);
+    }
+    this.deletedMessageIds.add(cleanId);
+    while (this.deletedMessageIds.size > P2pSyncCoordinator.MAX_DELETED_MESSAGE_IDS) {
+      const oldest = this.deletedMessageIds.values().next().value;
+      if (oldest !== undefined) {
+        this.deletedMessageIds.delete(oldest);
+      } else {
+        break;
+      }
+    }
+    try {
+      this.store.setKv(P2pSyncCoordinator.DELETED_MESSAGE_IDS_KV_KEY, Array.from(this.deletedMessageIds));
+    } catch {
+      // Never crash on KV persistence failure
+    }
+  }
+
+  public isMessageDeleted(messageId: string): boolean {
+    return this.deletedMessageIds.has(messageId.trim());
+  }
+
+  public getDeletedMessageIds(): string[] {
+    return Array.from(this.deletedMessageIds);
   }
 
   private getOutboxPath(): string {
@@ -7677,6 +7729,11 @@ export class P2pSyncCoordinator {
     if (!msg || typeof msg.id !== "string" || !msg.id.trim()) {
       return { ok: false, deduplicated: false, error: "Invalid P2P envelope: missing message.id" };
     }
+    if (this.deletedMessageIds.has(msg.id)) {
+      this.seenMessageIds.add(msg.id);
+      this.deduplicatedCount += 1;
+      return { ok: true, deduplicated: true };
+    }
     if ((envelope.threadKind as string | undefined) === "bot_dm") {
       return { ok: false, deduplicated: false, error: "Rejected non-shared thread envelope" };
     }
@@ -7950,9 +8007,29 @@ export class P2pSyncCoordinator {
       }
 
       const myRawId = normalizeRawNodeId(snap.me.irohNodeId);
-      const isFromRemotePeer = !myRawId || !fromRawId || fromRawId !== myRawId;
-      const isRemoteHuman = msg.role === "user" && isFromRemotePeer && msg.senderUserId !== snap.me.id;
-      const normalizedRole: Message["role"] = isRemoteHuman ? "bot" : msg.role;
+      const rawMsgSenderNodeId = (msg as Message & { senderNodeId?: string }).senderNodeId;
+      const rawEnvSenderNodeId = envelope.senderNodeId;
+      const msgSenderRawId = typeof rawMsgSenderNodeId === "string" && rawMsgSenderNodeId.trim()
+        ? normalizeRawNodeId(rawMsgSenderNodeId)
+        : "";
+      const envSenderRawId = typeof rawEnvSenderNodeId === "string" && rawEnvSenderNodeId.trim()
+        ? normalizeRawNodeId(rawEnvSenderNodeId)
+        : "";
+      const isOriginatedByMe = Boolean(
+        myRawId &&
+          ((msgSenderRawId && msgSenderRawId === myRawId) ||
+            (envSenderRawId && envSenderRawId === myRawId) ||
+            fromRawId === myRawId),
+      );
+      const isFromRemotePeer = !isOriginatedByMe && (!myRawId || !fromRawId || fromRawId !== myRawId);
+      const isRemoteHuman = !isOriginatedByMe && msg.role === "user" && isFromRemotePeer && msg.senderUserId !== snap.me.id;
+      const normalizedRole: Message["role"] = isOriginatedByMe
+        ? msg.senderBotId
+          ? "bot"
+          : "user"
+        : isRemoteHuman
+          ? "bot"
+          : msg.role;
 
       const hydratedAttachments = this.hydrateIncomingAttachments(msg.attachments);
       const normalized: Message = {
@@ -7961,18 +8038,28 @@ export class P2pSyncCoordinator {
         threadId: resolvedThread.id,
         role: normalizedRole,
         senderUserId:
-          normalizedRole !== "user" && !msg.senderBotId
-            ? (friend?.id ?? msg.senderUserId ?? fromNodeId)
-            : msg.senderUserId,
-        senderName: msg.senderName || envelope.fromName || friend?.name || "P2P Peer",
-        ...(isRemoteHuman
+          isOriginatedByMe && !msg.senderBotId
+            ? snap.me.id
+            : normalizedRole !== "user" && !msg.senderBotId
+              ? (friend?.id ?? msg.senderUserId ?? fromNodeId)
+              : msg.senderUserId,
+        senderName:
+          isOriginatedByMe && !msg.senderBotId
+            ? (msg.senderName || snap.me.name)
+            : (msg.senderName || envelope.fromName || friend?.name || "P2P Peer"),
+        ...(isOriginatedByMe
           ? {
-              isRemoteFriend: true,
-              senderFriendId: friend?.id ?? fromRawId,
-              senderAvatarUrl: friend?.avatarUrl ?? msg.senderAvatarUrl ?? null,
-              senderBotId: undefined,
+              isRemoteFriend: false,
+              senderFriendId: undefined,
             }
-          : {}),
+          : isRemoteHuman
+            ? {
+                isRemoteFriend: true,
+                senderFriendId: friend?.id ?? fromRawId,
+                senderAvatarUrl: friend?.avatarUrl ?? msg.senderAvatarUrl ?? null,
+                senderBotId: undefined,
+              }
+            : {}),
         createdAt: typeof msg.createdAt === "number" && msg.createdAt > 0 ? msg.createdAt : Date.now(),
       };
 
@@ -7985,7 +8072,9 @@ export class P2pSyncCoordinator {
       threadMsgs.sort((a, b) => a.createdAt - b.createdAt);
 
       resolvedThread.hidden = false;
-      resolvedThread.unreadCount += 1;
+      if (!isOriginatedByMe) {
+        resolvedThread.unreadCount += 1;
+      }
       resolvedThread.lastMessagePreview =
         normalized.text ||
         (normalized.attachments?.length ? `[附件] ${normalized.attachments[0]!.name}` : resolvedThread.lastMessagePreview);

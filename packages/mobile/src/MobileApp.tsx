@@ -3,6 +3,7 @@ import type {
   ActionCardPayload,
   AppBootstrapSnapshot,
   BotCallPolicy,
+  ChatAttachment,
   EngineAccountStatus,
   Friend,
   Message,
@@ -11,14 +12,22 @@ import type {
   SheetTab,
 } from "@3pace/shared";
 import { cn } from "@3pace/ui";
-import { MessageCircle } from "lucide-react";
+import { Clock, Loader2, MessageCircle } from "lucide-react";
 import { createMobileApi } from "./api.ts";
 import { MobileI18nProvider } from "./lib/i18n.tsx";
+import {
+  clearPendingOfflineShares,
+  listPendingOfflineShares,
+  removePendingOfflineShare,
+  type PendingOfflineShare,
+} from "./lib/offlineShareOutbox.ts";
 import { MobileTabBar, type MobileTabId } from "./MobileTabBar.tsx";
 import { ChatDetailScreen } from "./screens/ChatDetailScreen.tsx";
 import { DocAndCodeViewer } from "./screens/DocAndCodeViewer.tsx";
 import { MiniAppViewerScreen } from "./screens/MiniAppViewerScreen.tsx";
 import {
+  base64ToFile,
+  buildComposedShareText,
   MobileIncomingShareSheet,
   type IncomingShareFile,
   type IncomingSharePayload,
@@ -115,6 +124,11 @@ export function MobileApp({
   const [engines, setEngines] = useState<EngineAccountStatus[]>(loadCachedEngines);
   const [enginesLoading, setEnginesLoading] = useState(false);
   const [incomingShare, setIncomingShare] = useState<IncomingSharePayload | null>(null);
+  const [pendingOfflineShares, setPendingOfflineShares] = useState<PendingOfflineShare[]>([]);
+  const [flushingOfflineShares, setFlushingOfflineShares] = useState(false);
+  const [offlineShareToast, setOfflineShareToast] = useState<string | null>(null);
+  const flushOfflineInFlightRef = useRef(false);
+  const offlineToastTimerRef = useRef<number | null>(null);
 
   const mountedFoldersRef = useRef(snapshot.mountedFolders);
   mountedFoldersRef.current = snapshot.mountedFolders;
@@ -152,6 +166,130 @@ export function MobileApp({
       void refreshEngines();
     }
   }, [connectionState, refreshEngines]);
+
+  const showOfflineShareToast = useCallback((message: string) => {
+    setOfflineShareToast(message);
+    if (typeof window !== "undefined") {
+      if (offlineToastTimerRef.current !== null) {
+        window.clearTimeout(offlineToastTimerRef.current);
+      }
+      offlineToastTimerRef.current = window.setTimeout(() => {
+        offlineToastTimerRef.current = null;
+        setOfflineShareToast(null);
+      }, 2800);
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (typeof window !== "undefined" && offlineToastTimerRef.current !== null) {
+        window.clearTimeout(offlineToastTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Hydrate pending offline shares from IndexedDB on mount
+  useEffect(() => {
+    let cancelled = false;
+    void listPendingOfflineShares().then((rows) => {
+      if (!cancelled) {
+        setPendingOfflineShares(rows);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const flushPendingOfflineShares = useCallback(
+    async (manual = false) => {
+      if (flushOfflineInFlightRef.current) return;
+      flushOfflineInFlightRef.current = true;
+      setFlushingOfflineShares(true);
+      let sentCount = 0;
+      let hadFailure = false;
+      try {
+        const queued = await listPendingOfflineShares();
+        if (queued.length === 0) {
+          setPendingOfflineShares([]);
+          return;
+        }
+        const remaining: PendingOfflineShare[] = [];
+        for (let i = 0; i < queued.length; i += 1) {
+          const item = queued[i];
+          if (!item) continue;
+          try {
+            const uploadedAttachments: ChatAttachment[] = [];
+            let uploadFailed = false;
+            for (const incomingFile of item.payload.files ?? []) {
+              const file = base64ToFile(incomingFile);
+              const uploaded = await api.uploadAttachment(file);
+              if (!uploaded) {
+                uploadFailed = true;
+                break;
+              }
+              uploadedAttachments.push(uploaded);
+            }
+            if (uploadFailed) {
+              hadFailure = true;
+              remaining.push(...queued.slice(i));
+              break;
+            }
+            const composedText = buildComposedShareText(item.payload, item.note);
+            const ok = await api.sendMessage(
+              item.threadId,
+              composedText,
+              null,
+              uploadedAttachments.length > 0 ? uploadedAttachments : undefined,
+            );
+            if (!ok) {
+              hadFailure = true;
+              remaining.push(...queued.slice(i));
+              break;
+            }
+            await removePendingOfflineShare(item.id);
+            sentCount += 1;
+          } catch {
+            hadFailure = true;
+            remaining.push(...queued.slice(i));
+            break;
+          }
+        }
+        setPendingOfflineShares(remaining);
+        if (sentCount > 0) {
+          showOfflineShareToast(`已自动发送 ${sentCount} 项离线转发`);
+          void onRefresh();
+        } else if (manual && hadFailure) {
+          showOfflineShareToast("暂未连上电脑，上线后将自动发送");
+        }
+      } finally {
+        flushOfflineInFlightRef.current = false;
+        setFlushingOfflineShares(false);
+      }
+    },
+    [api, onRefresh, showOfflineShareToast],
+  );
+
+  // Auto-flush queued offline shares the instant host Mac becomes reachable
+  const isHostOnline = !isOffline && connectionState === "connected";
+  useEffect(() => {
+    if (isHostOnline && pendingOfflineShares.length > 0) {
+      void flushPendingOfflineShares(false);
+    }
+  }, [isHostOnline, pendingOfflineShares.length, flushPendingOfflineShares]);
+
+  // Periodic reachability / flush check while offline shares are queued
+  useEffect(() => {
+    if (typeof window === "undefined" || pendingOfflineShares.length === 0) return;
+    const timer = window.setInterval(() => {
+      if (isHostOnline) {
+        void flushPendingOfflineShares(false);
+      } else {
+        void onRefresh();
+      }
+    }, 8_000);
+    return () => window.clearInterval(timer);
+  }, [pendingOfflineShares.length, isHostOnline, flushPendingOfflineShares, onRefresh]);
   const topScreen = stack[stack.length - 1] ?? null;
 
   const pushScreen = (next: StackScreenState) => setStack((prev) => [...prev, next]);
@@ -496,6 +634,104 @@ export function MobileApp({
         )}
       >
         <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0, minWidth: 0 }}>
+          {pendingOfflineShares.length > 0 && (
+            <div
+              className="tp-hairline-b"
+              style={{
+                paddingTop: "calc(var(--tp-safe-top, env(safe-area-inset-top, 0px)) + 6px)",
+                paddingBottom: 7,
+                paddingLeft: 14,
+                paddingRight: 12,
+                background: "var(--m-surface)",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+                flexShrink: 0,
+                zIndex: 20,
+              }}
+            >
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 6,
+                  minWidth: 0,
+                  flex: 1,
+                  fontSize: 12,
+                  color: "var(--m-ink-2)",
+                }}
+              >
+                {flushingOfflineShares ? (
+                  <Loader2 size={12.5} className="animate-spin" style={{ flexShrink: 0, color: "var(--m-ink-3)" }} />
+                ) : (
+                  <Clock size={12.5} style={{ flexShrink: 0, color: "var(--m-ink-3)" }} />
+                )}
+                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {flushingOfflineShares
+                    ? `正在发送 ${pendingOfflineShares.length} 项离线转发…`
+                    : `有 ${pendingOfflineShares.length} 项离线转发待发送 · 电脑上线自动发送`}
+                </span>
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                <button
+                  type="button"
+                  disabled={flushingOfflineShares}
+                  onClick={() => void flushPendingOfflineShares(true)}
+                  className="tp-tap"
+                  style={{
+                    height: 24,
+                    minHeight: 24,
+                    padding: "0 9px",
+                    borderRadius: 999,
+                    border: "none",
+                    background: "var(--m-subtle)",
+                    color: "var(--m-ink)",
+                    fontSize: 11.5,
+                    fontWeight: 600,
+                    opacity: flushingOfflineShares ? 0.55 : 1,
+                  }}
+                >
+                  立即重试
+                </button>
+                <button
+                  type="button"
+                  disabled={flushingOfflineShares}
+                  onClick={() => {
+                    void clearPendingOfflineShares().then(() => {
+                      setPendingOfflineShares([]);
+                      showOfflineShareToast("已清空待发送队列");
+                    });
+                  }}
+                  className="tp-tap"
+                  style={{
+                    height: 24,
+                    minHeight: 24,
+                    padding: "0 8px",
+                    borderRadius: 999,
+                    border: "none",
+                    background: "transparent",
+                    color: "var(--m-ink-3)",
+                    fontSize: 11.5,
+                    fontWeight: 500,
+                    opacity: flushingOfflineShares ? 0.55 : 1,
+                  }}
+                >
+                  清空
+                </button>
+              </div>
+            </div>
+          )}
+          <div
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              flex: 1,
+              minHeight: 0,
+              minWidth: 0,
+              ...(pendingOfflineShares.length > 0 ? { ["--tp-safe-top" as string]: "0px" } : {}),
+            }}
+          >
           {activeTab === "chats" &&
             (isSplitWide ? (
               <div className="tp-duo-split-shell">
@@ -666,7 +902,8 @@ export function MobileApp({
             onRefresh={onRefresh}
           />
         )}
-      </div>
+          </div>
+        </div>
 
       <MobileTabBar
         activeTab={activeTab}
@@ -776,6 +1013,7 @@ export function MobileApp({
           payload={incomingShare}
           snapshot={snapshot}
           api={api}
+          isOnline={isHostOnline}
           defaultThreadId={
             topScreen?.kind === "thread"
               ? topScreen.threadId
@@ -793,8 +1031,39 @@ export function MobileApp({
               setStack([{ kind: "thread", threadId: targetThreadId }]);
             }
           }}
+          onQueuedOffline={(saved) => {
+            setIncomingShare(null);
+            setPendingOfflineShares((prev) => [...prev, saved]);
+            showOfflineShareToast(`已离线暂存至「${saved.threadTitle}」，上线后自动发送`);
+          }}
           onClose={() => setIncomingShare(null)}
         />
+      )}
+
+      {offlineShareToast && (
+        <div
+          style={{
+            position: "fixed",
+            left: "50%",
+            bottom: "calc(var(--tp-safe-bottom, env(safe-area-inset-bottom, 0px)) + 74px)",
+            transform: "translateX(-50%)",
+            zIndex: 140,
+            padding: "8px 14px",
+            borderRadius: 999,
+            background: "var(--m-capsule-bg)",
+            color: "var(--m-capsule-ink)",
+            fontSize: 12.5,
+            fontWeight: 500,
+            boxShadow: "0 8px 24px rgba(0, 0, 0, 0.16)",
+            maxWidth: "calc(100vw - 32px)",
+            overflow: "hidden",
+            textOverflow: "ellipsis",
+            whiteSpace: "nowrap",
+            pointerEvents: "none",
+          }}
+        >
+          {offlineShareToast}
+        </div>
       )}
       </div>
     </MobileI18nProvider>

@@ -1014,7 +1014,9 @@ export function createRequestHandler(
         return;
       }
       if (method === "DELETE" && (params = matchPath(pathname, "/api/threads/:threadId/messages/:messageId"))) {
-        sendJson(res, 200, deleteThreadMessage(store, params.threadId!, params.messageId!));
+        const deleted = deleteThreadMessage(store, params.threadId!, params.messageId!);
+        p2pMiniApp.sync.recordDeletedMessageId(params.messageId!);
+        sendJson(res, 200, deleted);
         return;
       }
       if (method === "POST" && (params = matchPath(pathname, "/api/threads/:threadId/messages/:messageId/retry"))) {

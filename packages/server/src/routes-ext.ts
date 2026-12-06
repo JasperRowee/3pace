@@ -2394,9 +2394,6 @@ export async function handleExtendedMutationRoute(
         messageText = `${messageText}\n${urlPart}`;
       }
     }
-    if (!messageText && attachments.length > 0) {
-      messageText = `分享了 ${attachments.length} 个文件`;
-    }
 
     const posted = postThreadMessage(store, threadId, {
       text: messageText,

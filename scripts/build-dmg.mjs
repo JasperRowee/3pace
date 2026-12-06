@@ -417,6 +417,114 @@ if (fs.existsSync(inputHelperSrc)) {
   console.log(`[build-dmg] Compiled & signed native input helper at ${inputHelperDest}`);
 }
 
+// 5d. Compile & bundle native macOS Share Extension (Contents/PlugIns/ThreePaceShare.appex)
+const shareExtSrc = path.join(REPO_ROOT, "scripts/ThreePaceShareExtension.swift");
+const shareExtEntitlements = path.join(REPO_ROOT, "scripts/share-extension.entitlements.plist");
+let shareExtAppexDir = null;
+if (fs.existsSync(shareExtSrc)) {
+  shareExtAppexDir = path.join(APP_DEST, "Contents/PlugIns/ThreePaceShare.appex");
+  const shareExtMacosDir = path.join(shareExtAppexDir, "Contents/MacOS");
+  const shareExtResourcesDir = path.join(shareExtAppexDir, "Contents/Resources");
+  const shareExtBin = path.join(shareExtMacosDir, "ThreePaceShare");
+  fs.mkdirSync(shareExtMacosDir, { recursive: true });
+  fs.mkdirSync(shareExtResourcesDir, { recursive: true });
+
+  const shareSwiftTarget = TARGET_ARCH === "x64" ? "x86_64-apple-macos14.0" : "arm64-apple-macos14.0";
+  execFileSync(
+    "xcrun",
+    [
+      "swiftc",
+      "-O",
+      "-target",
+      shareSwiftTarget,
+      "-parse-as-library",
+      "-application-extension",
+      "-Xlinker",
+      "-e",
+      "-Xlinker",
+      "_NSExtensionMain",
+      "-framework",
+      "Cocoa",
+      "-framework",
+      "Foundation",
+      "-framework",
+      "UniformTypeIdentifiers",
+      shareExtSrc,
+      "-o",
+      shareExtBin,
+    ],
+    { stdio: "inherit" },
+  );
+  fs.chmodSync(shareExtBin, 0o755);
+
+  fs.copyFileSync(icnsSrc, path.join(shareExtResourcesDir, "icon.icns"));
+
+  const shareInfoPlist = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>en</string>
+  <key>CFBundleDisplayName</key>
+  <string>3pace</string>
+  <key>CFBundleExecutable</key>
+  <string>ThreePaceShare</string>
+  <key>CFBundleIconFile</key>
+  <string>icon</string>
+  <key>CFBundleIdentifier</key>
+  <string>io.3pace.desktop.share</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>3pace</string>
+  <key>CFBundlePackageType</key>
+  <string>XPC!</string>
+  <key>CFBundleShortVersionString</key>
+  <string>${VERSION}</string>
+  <key>CFBundleVersion</key>
+  <string>${VERSION}</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>14.0</string>
+  <key>NSExtension</key>
+  <dict>
+    <key>NSExtensionAttributes</key>
+    <dict>
+      <key>NSExtensionActivationRule</key>
+      <dict>
+        <key>NSExtensionActivationSupportsAttachmentsWithMaxCount</key>
+        <integer>20</integer>
+        <key>NSExtensionActivationSupportsFileWithMaxCount</key>
+        <integer>20</integer>
+        <key>NSExtensionActivationSupportsImageWithMaxCount</key>
+        <integer>20</integer>
+        <key>NSExtensionActivationSupportsText</key>
+        <true/>
+        <key>NSExtensionActivationSupportsWebURLWithMaxCount</key>
+        <integer>5</integer>
+      </dict>
+    </dict>
+    <key>NSExtensionPointIdentifier</key>
+    <string>com.apple.share-services</string>
+    <key>NSExtensionPrincipalClass</key>
+    <string>ShareViewController</string>
+  </dict>
+</dict>
+</plist>
+`;
+  fs.writeFileSync(path.join(shareExtAppexDir, "Contents/Info.plist"), shareInfoPlist, "utf8");
+
+  const shareSignArgs = [
+    "--force",
+    ...RUNTIME_SIGN_FLAGS,
+    ...(fs.existsSync(shareExtEntitlements) ? ["--entitlements", shareExtEntitlements] : []),
+    "--sign",
+    CODESIGN_IDENTITY,
+    shareExtAppexDir,
+  ];
+  execFileSync("codesign", shareSignArgs, { stdio: "inherit" });
+  console.log(`[build-dmg] Compiled & signed native Share Extension at ${shareExtAppexDir}`);
+}
+
 // 6. Sign the app bundle (prefers Developer ID Application w/ Hardened Runtime inside-out signing, falls back to Apple Development or ad-hoc)
 const ENTITLEMENTS_PATH = path.join(REPO_ROOT, "scripts/entitlements.mac.plist");
 const ENTITLEMENT_FLAGS =
@@ -523,6 +631,18 @@ if (IS_DEVELOPER_ID) {
     ["--force", "--deep", ...RUNTIME_SIGN_FLAGS, "--sign", CODESIGN_IDENTITY, APP_DEST],
     { stdio: "inherit" },
   );
+  if (shareExtAppexDir && fs.existsSync(shareExtAppexDir) && fs.existsSync(shareExtEntitlements)) {
+    execFileSync(
+      "codesign",
+      ["--force", ...RUNTIME_SIGN_FLAGS, "--entitlements", shareExtEntitlements, "--sign", CODESIGN_IDENTITY, shareExtAppexDir],
+      { stdio: "inherit" },
+    );
+    execFileSync(
+      "codesign",
+      ["--force", ...RUNTIME_SIGN_FLAGS, "--sign", CODESIGN_IDENTITY, APP_DEST],
+      { stdio: "inherit" },
+    );
+  }
 }
 
 // 6b. Mandatory pre-DMG verification of bundled @number0/iroh native addon

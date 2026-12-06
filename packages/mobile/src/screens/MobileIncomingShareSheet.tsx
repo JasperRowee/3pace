@@ -4,10 +4,42 @@ import { BotAvatar, GroupAvatar, PersonAvatar } from "@3pace/ui";
 import { Check, Link2, Loader2, Paperclip, Search, Send, Share2, X } from "lucide-react";
 import type { MobileApiClient } from "../api.ts";
 
+export interface IncomingShareFile {
+  name: string;
+  mimeType?: string;
+  dataBase64: string;
+}
+
 export interface IncomingSharePayload {
   title?: string;
   text?: string;
   url?: string;
+  files?: IncomingShareFile[];
+}
+
+function estimateBase64ByteLength(b64: string): number {
+  const raw = b64.includes(",") ? (b64.split(",").pop() ?? "") : b64;
+  const cleaned = raw.replace(/\s+/g, "");
+  const padding = cleaned.endsWith("==") ? 2 : cleaned.endsWith("=") ? 1 : 0;
+  return Math.max(0, Math.floor((cleaned.length * 3) / 4) - padding);
+}
+
+function formatByteSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function base64ToFile(item: IncomingShareFile): File {
+  const raw = item.dataBase64.includes(",") ? (item.dataBase64.split(",").pop() ?? "") : item.dataBase64;
+  const binary = atob(raw);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new File([bytes], item.name || "file", {
+    type: item.mimeType || "application/octet-stream",
+  });
 }
 
 export interface MobileIncomingShareSheetProps {
@@ -60,6 +92,7 @@ export function MobileIncomingShareSheet({
   const [filter, setFilter] = useState<"all" | "bot_dm" | "group" | "friend_dm">("all");
   const [note, setNote] = useState("");
   const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
+  const [pendingIncomingFiles, setPendingIncomingFiles] = useState<IncomingShareFile[]>(() => payload?.files ?? []);
   const [uploading, setUploading] = useState(false);
   const [sending, setSending] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -96,6 +129,7 @@ export function MobileIncomingShareSheet({
     setFilter("all");
     setNote("");
     setAttachments([]);
+    setPendingIncomingFiles(payload.files ? [...payload.files] : []);
     setErrorMsg(null);
   }, [payload, resolvedDefaultThreadId]);
 
@@ -147,18 +181,46 @@ export function MobileIncomingShareSheet({
   const handleSend = async () => {
     if (!selectedThreadId || sending || uploading) return;
     const composedText = buildComposedShareText(payload, note);
-    if (!composedText && attachments.length === 0) {
+    if (!composedText && attachments.length === 0 && pendingIncomingFiles.length === 0) {
       setErrorMsg("暂无可发送的分享内容");
       return;
     }
     setSending(true);
     setErrorMsg(null);
     try {
+      const finalAttachments: ChatAttachment[] = [...attachments];
+      if (pendingIncomingFiles.length > 0) {
+        const remaining: IncomingShareFile[] = [];
+        for (let i = 0; i < pendingIncomingFiles.length; i += 1) {
+          const incoming = pendingIncomingFiles[i];
+          if (!incoming) continue;
+          try {
+            const file = base64ToFile(incoming);
+            const uploaded = await api.uploadAttachment(file);
+            if (uploaded) {
+              finalAttachments.push(uploaded);
+              setAttachments((prev) => [...prev, uploaded]);
+            } else {
+              remaining.push(...pendingIncomingFiles.slice(i));
+              setPendingIncomingFiles(remaining);
+              setErrorMsg(`上传「${incoming.name}」失败，请检查宿主机连接`);
+              return;
+            }
+          } catch {
+            remaining.push(...pendingIncomingFiles.slice(i));
+            setPendingIncomingFiles(remaining);
+            setErrorMsg(`解析或上传「${incoming.name}」失败`);
+            return;
+          }
+        }
+        setPendingIncomingFiles([]);
+      }
+
       const ok = await api.sendMessage(
         selectedThreadId,
         composedText,
         null,
-        attachments.length > 0 ? attachments : undefined,
+        finalAttachments.length > 0 ? finalAttachments : undefined,
       );
       if (ok) {
         onSent(selectedThreadId);
@@ -332,6 +394,49 @@ export function MobileIncomingShareSheet({
               {uploading ? <Loader2 size={12.5} className="animate-spin" /> : <Paperclip size={12.5} />}
               <span>{uploading ? "上传中…" : "附带文件（可选）"}</span>
             </button>
+
+            {pendingIncomingFiles.map((file, idx) => (
+              <span
+                key={`incoming-${file.name}-${idx}`}
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 5,
+                  height: 28,
+                  padding: "0 8px 0 10px",
+                  borderRadius: 999,
+                  background: "var(--m-subtle)",
+                  color: "var(--m-ink)",
+                  fontSize: 12,
+                  fontWeight: 500,
+                  maxWidth: 220,
+                }}
+              >
+                <Paperclip size={11.5} style={{ flexShrink: 0, color: "var(--m-ink-3)" }} />
+                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {file.name}
+                </span>
+                <span style={{ fontSize: 10.5, color: "var(--m-ink-3)", flexShrink: 0 }}>
+                  {formatByteSize(estimateBase64ByteLength(file.dataBase64))}
+                </span>
+                <button
+                  type="button"
+                  disabled={sending}
+                  aria-label={`移除 ${file.name}`}
+                  onClick={() => setPendingIncomingFiles((prev) => prev.filter((_, i) => i !== idx))}
+                  style={{
+                    border: "none",
+                    background: "transparent",
+                    color: "var(--m-ink-3)",
+                    padding: 0,
+                    display: "inline-flex",
+                    cursor: "pointer",
+                  }}
+                >
+                  <X size={12} />
+                </button>
+              </span>
+            ))}
 
             {attachments.map((att) => (
               <span

@@ -20,6 +20,7 @@ import { DocAndCodeViewer } from "./screens/DocAndCodeViewer.tsx";
 import { MiniAppViewerScreen } from "./screens/MiniAppViewerScreen.tsx";
 import {
   MobileIncomingShareSheet,
+  type IncomingShareFile,
   type IncomingSharePayload,
 } from "./screens/MobileIncomingShareSheet.tsx";
 import { SheetMobileViewer } from "./screens/SheetMobileViewer.tsx";
@@ -288,9 +289,61 @@ export function MobileApp({
     return () => window.removeEventListener("3pace:open-notification", onOpenNotification);
   }, [onRefresh]);
 
-  // External Share Target (?share_text=...&share_url=...&share_title=... or window "3pace:incoming-share")
+  // External Share Target (?share_text=...&share_url=...&share_title=..., window.__threePacePendingShare, or "3pace:incoming-share")
   useEffect(() => {
     if (typeof window === "undefined") return;
+
+    const normalizeIncomingShare = (raw: unknown): IncomingSharePayload | null => {
+      if (!raw || typeof raw !== "object") return null;
+      const detail = raw as {
+        title?: unknown;
+        text?: unknown;
+        url?: unknown;
+        share_title?: unknown;
+        share_text?: unknown;
+        share_url?: unknown;
+        files?: unknown;
+      };
+      const title =
+        typeof detail.title === "string"
+          ? detail.title.trim()
+          : typeof detail.share_title === "string"
+            ? detail.share_title.trim()
+            : "";
+      const text =
+        typeof detail.text === "string"
+          ? detail.text.trim()
+          : typeof detail.share_text === "string"
+            ? detail.share_text.trim()
+            : "";
+      const url =
+        typeof detail.url === "string"
+          ? detail.url.trim()
+          : typeof detail.share_url === "string"
+            ? detail.share_url.trim()
+            : "";
+      const files: IncomingShareFile[] = [];
+      if (Array.isArray(detail.files)) {
+        for (const item of detail.files) {
+          if (!item || typeof item !== "object") continue;
+          const rec = item as { name?: unknown; mimeType?: unknown; dataBase64?: unknown };
+          const name = typeof rec.name === "string" ? rec.name.trim() : "";
+          const dataBase64 = typeof rec.dataBase64 === "string" ? rec.dataBase64.trim() : "";
+          const mimeType = typeof rec.mimeType === "string" ? rec.mimeType.trim() : undefined;
+          if (name && dataBase64) {
+            files.push({ name, ...(mimeType ? { mimeType } : {}), dataBase64 });
+          }
+        }
+      }
+      if (!title && !text && !url && files.length === 0) return null;
+      return {
+        ...(title ? { title } : {}),
+        ...(text ? { text } : {}),
+        ...(url ? { url } : {}),
+        ...(files.length > 0 ? { files } : {}),
+      };
+    };
+
     try {
       const url = new URL(window.location.href);
       const shareTitle = url.searchParams.get("share_title")?.trim() || "";
@@ -312,30 +365,21 @@ export function MobileApp({
       // Ignore invalid URL environments
     }
 
+    const winWithPending = window as unknown as { __threePacePendingShare?: unknown };
+    if (winWithPending.__threePacePendingShare) {
+      const pending = normalizeIncomingShare(winWithPending.__threePacePendingShare);
+      delete winWithPending.__threePacePendingShare;
+      if (pending) {
+        setIncomingShare(pending);
+      }
+    }
+
     const onIncomingShare = (e: Event) => {
-      const detail = (
-        e as CustomEvent<
-          | {
-              title?: string;
-              text?: string;
-              url?: string;
-              share_title?: string;
-              share_text?: string;
-              share_url?: string;
-            }
-          | undefined
-        >
-      ).detail;
-      if (!detail) return;
-      const title = (detail.title ?? detail.share_title ?? "").trim();
-      const text = (detail.text ?? detail.share_text ?? "").trim();
-      const url = (detail.url ?? detail.share_url ?? "").trim();
-      if (!title && !text && !url) return;
-      setIncomingShare({
-        ...(title ? { title } : {}),
-        ...(text ? { text } : {}),
-        ...(url ? { url } : {}),
-      });
+      const detail = (e as CustomEvent<unknown>).detail;
+      const normalized = normalizeIncomingShare(detail);
+      if (!normalized) return;
+      delete winWithPending.__threePacePendingShare;
+      setIncomingShare(normalized);
     };
     window.addEventListener("3pace:incoming-share", onIncomingShare);
     return () => window.removeEventListener("3pace:incoming-share", onIncomingShare);

@@ -104,6 +104,9 @@ function enqueueIncomingShare(rawPayload) {
   const win = getMainWindow();
   if (win && !win.isDestroyed() && mainWindowReady) {
     try {
+      if (process.platform === "darwin") {
+        app.focus({ steal: true });
+      }
       if (win.isMinimized()) win.restore();
       win.show();
       win.focus();

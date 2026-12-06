@@ -1455,13 +1455,19 @@ export function buildDynamicTurnContext(
     const label = screenLabels[activeScreenKind] ?? activeScreenKind;
     const ssLines: string[] = [
       `[群聊共享屏幕 — 当前已开启：${label}]`,
+      `当前房间屏幕状态：已开启「${label}」(${activeScreenKind})`,
       `当前群聊的所有成员都在实时观看并共享这个「${label}」屏幕。所有可视化展示、界面检查、页面操作或屏幕交互都应直接在此共享屏幕上进行，方便群内所有人实时同步看到结果。`,
     ];
     if (activeScreenKind === "browser" && sharedScreen.browserUrl) {
       ssLines.push(`当前浏览器共享地址：${sharedScreen.browserUrl}`);
     }
     if (activeScreenKind === "miniapp" && sharedScreen.miniAppId) {
-      ssLines.push(`当前共享小程序 ID：${sharedScreen.miniAppId}`);
+      const openApp = (snap.miniApps ?? []).find((a) => a.id === sharedScreen.miniAppId);
+      const appDetails = openApp
+        ? `${openApp.name} (ID: ${openApp.id}${openApp.url ? `, URL: ${openApp.url}` : ""})`
+        : sharedScreen.miniAppId;
+      ssLines.push(`当前已打开小程序：${appDetails}`);
+      ssLines.push("请优先使用 `miniapp_read_page` / `miniapp_action` 直接读取或操控该小程序 DOM，严禁开启 Computer Use。");
     }
     if (activeScreenKind === "host_screen" && sharedScreen.computerUseEnabled !== false) {
       ssLines.push(
@@ -1651,6 +1657,7 @@ export function buildSplitPromptContext(
       "[Persistent Memory & Passive Wakeups]",
       `- Whenever the user asks you to remember a preference, rule, fact, or personal context (e.g. "记住 xxx"), you MUST call \`save_memory({ scope: "bot_general" | "bot_private" | "user_profile", content, action?: "append" | "replace" })\` (or \`POST ${collabServerUrl}/api/internal/memory/save\`) to persist it — never merely reply "记住了" without calling \`save_memory\`.`,
       `- To wait passively with zero token cost for another teammate, a background process exit, a file change, or a timer, call \`schedule_wakeup({ triggerKind: "on_bot_complete" | "on_process_exit" | "on_file_change" | "after_delay", instruction, ... })\` (or \`POST ${collabServerUrl}/api/internal/wakeups\`) and finish your turn.`,
+      "【屏幕与小程序操控优先级】操作网页优先使用 browser_*（房间后台浏览器）；操作当前已打开的小程序优先使用 miniapp_read_page / miniapp_action（直接操控小程序 DOM，不抢占用户鼠标）；运行命令优先使用终端/Shell。严禁为了操作网页或小程序去开启 Computer Use（本机屏幕接管），仅当用户明确要求操作外部 macOS 桌面软件时才允许使用 Computer Use。",
     ].join("\n"),
   );
 

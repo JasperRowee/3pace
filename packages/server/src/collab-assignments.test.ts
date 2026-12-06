@@ -346,6 +346,8 @@ describe("3-Primitive Chorus3 Collaboration & Workflow Core", () => {
       "browser_navigate",
       "browser_screenshot",
       "browser_action",
+      "miniapp_read_page",
+      "miniapp_action",
     ]);
 
     const callRes = responses.find((r) => r.id === 3) as { result?: { content?: Array<{ text: string }> } };

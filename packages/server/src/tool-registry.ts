@@ -92,6 +92,8 @@ export const TOOL_DESCRIPTORS: ToolDescriptor[] = [
   { name: "mini_app.type", category: "mini_app", description: "在小程序 WebView 输入框中输入文本（敏感操作自动弹 ActionCard 审批）", surface: "mini_app_write" },
   { name: "mini_app.navigate", category: "mini_app", description: "控制小程序 WebView 导航至目标 URL", surface: "mini_app_read" },
   { name: "mini_app.eval", category: "mini_app", description: "在小程序 WebView 中执行脚本（只读查询放行，变更操作自动弹 ActionCard 审批）", surface: "mini_app_read" },
+  { name: "miniapp_read_page", category: "mini_app", description: "读取当前房间已打开小程序（或指定 appId）的页面文本、DOM 结构与共享状态（不抢占用户鼠标）", surface: "mini_app_read" },
+  { name: "miniapp_action", category: "mini_app", description: "通过小程序 DOM 通道执行 click / type / navigate / eval 操作（绝不抢占本机键鼠）", surface: "mini_app_write" },
   { name: "project_md_read_write", category: "project", description: "读取或更新项目共享规范 sharedMarkdown", surface: "doc_write" },
   { name: "routine_manage", category: "automation", description: "创建、启停或立即执行定时巡检任务", surface: "doc_write" },
   { name: "skill_share", category: "studio", description: "将已安装的 Skill 卡片分享到群聊或私聊", surface: "read" },
@@ -1133,10 +1135,26 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
       case "mini_app.click":
       case "mini_app.type":
       case "mini_app.navigate":
-      case "mini_app.eval": {
-        const action = mapToolNameToMiniAppAction(input.tool)!;
+      case "mini_app.eval":
+      case "miniapp_read_page":
+      case "miniapp_action": {
+        const action =
+          input.tool === "miniapp_read_page"
+            ? "read_page"
+            : input.tool === "miniapp_action"
+              ? (String(args.action ?? "").trim() as "click" | "type" | "navigate" | "eval")
+              : mapToolNameToMiniAppAction(input.tool)!;
+        if (!["read_page", "click", "type", "navigate", "eval"].includes(action)) {
+          return { ok: false, status: "confirmation_required", code: "INVALID_ARGS", reason: `miniapp_action 不支持操作: ${String(args.action ?? "")}` };
+        }
+        const roomGroup = snap.groups.find((g) => g.threadId === threadId || g.id === threadId);
+        const activeScreenAppId =
+          roomGroup?.sharedScreen?.activeKind === "miniapp" && roomGroup.sharedScreen.miniAppId
+            ? roomGroup.sharedScreen.miniAppId
+            : roomGroup?.sharedScreen?.miniAppId || "";
         const app =
           snap.miniApps.find((a) => a.id === args.miniAppId || a.id === args.appId || a.name === args.appName) ??
+          (activeScreenAppId ? snap.miniApps.find((a) => a.id === activeScreenAppId) : undefined) ??
           snap.miniApps[0];
         if (!app) {
           return { ok: false, status: "confirmation_required", code: "MINI_APP_NOT_FOUND", reason: "未找到可用的小程序实例" };
@@ -1182,6 +1200,9 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
           data: {
             appId: app.id,
             miniAppId: app.id,
+            name: app.name,
+            url: app.url,
+            ...(action === "read_page" ? { stateData: app.stateData ?? {} } : {}),
             requestId: emitted.requestId,
             action: emitted.action,
             dispatched: true,

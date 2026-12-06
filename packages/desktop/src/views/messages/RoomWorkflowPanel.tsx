@@ -25,6 +25,7 @@ import { useAppState } from "../../state/AppStateContext.tsx";
 import { WorkflowNetEditorModal } from "./WorkflowNetEditorModal.tsx";
 
 export const THREAD_DISCUSSION_SYNC_EVENT = "3pace:thread-discussion-sync";
+export const ATTACH_WORKFLOW_EVENT = "3pace:attach-workflow";
 
 const cachedThreadDiscussionMap = new Map<string, DiscussionChannelState>();
 
@@ -269,22 +270,13 @@ export function RoomWorkflowPanel({
     }
   };
 
-  const handleRunNet = async (net: WorkflowNetDefinition) => {
-    if (busyNetId) return;
-    setBusyNetId(net.id);
-    setNetFeedback(null);
-    try {
-      const res = await desktopApi.runWorkflowNet(net.id, {
-        threadId,
-        requesterName: snapshot.me.name,
-      });
-      if (!res.ok) {
-        setNetFeedback({ kind: "error", text: res.error ?? "启动失败" });
-      }
-      await refreshSnapshot();
-    } finally {
-      setBusyNetId(null);
-    }
+  const handleAttachNetToComposer = (net: Pick<WorkflowNetDefinition, "id" | "name">) => {
+    window.dispatchEvent(
+      new CustomEvent(ATTACH_WORKFLOW_EVENT, {
+        detail: { threadId, netId: net.id, netName: net.name },
+      }),
+    );
+    setNetFeedback({ kind: "ok", text: `已挂载到输入框：「${net.name}」` });
   };
 
   const handleLaunchFallbackPreset = async (
@@ -313,11 +305,7 @@ export function RoomWorkflowPanel({
           activeRun: null,
         });
       } else {
-        await desktopApi.runWorkflowNet(gen.net.id, {
-          threadId,
-          requesterName: snapshot.me.name,
-        });
-        await refreshSnapshot();
+        handleAttachNetToComposer(gen.net);
       }
     } finally {
       setBusyNetId(null);
@@ -531,21 +519,26 @@ export function RoomWorkflowPanel({
                       borderTop: idx > 0 ? "0.5px solid var(--edge-hairline)" : undefined,
                     }}
                   >
-                    <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                    <button
+                      type="button"
+                      onClick={() => handleAttachNetToComposer(tpl)}
+                      className="flex min-w-0 flex-1 cursor-pointer flex-col gap-0.5 border-0 bg-transparent p-0 text-left"
+                      title={`点击将「${tpl.name}」挂载到输入框`}
+                    >
                       <span className="truncate text-[12px] font-medium text-[var(--ink-primary)]">
                         {tpl.name}
                       </span>
                       <span className="truncate text-[10.5px] text-[var(--ink-muted)]">
                         {tpl.description?.trim() || `${tpl.nodes.length} 个节点`}
                       </span>
-                    </div>
+                    </button>
                     <div className="flex shrink-0 items-center gap-0.5">
                       <button
                         type="button"
                         disabled={busy}
-                        onClick={() => void handleRunNet(tpl)}
-                        title="运行工作流"
-                        aria-label={`运行 ${tpl.name}`}
+                        onClick={() => handleAttachNetToComposer(tpl)}
+                        title="挂载到输入框执行"
+                        aria-label={`挂载 ${tpl.name} 到输入框`}
                         className="tp-press inline-flex h-[24px] w-[24px] cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)] disabled:opacity-45"
                       >
                         {busy ? (

@@ -1701,12 +1701,32 @@ export function createBrowserHost({
             };
           }
           const { x, y } = mapCoordinatesToContent(room, rawX, rawY, payload);
+          const btn =
+            payload?.button === "right"
+              ? "right"
+              : payload?.button === "middle"
+                ? "middle"
+                : "left";
           wc.focus();
           wc.sendInputEvent({ type: "mouseMove", x, y });
-          wc.sendInputEvent({ type: "mouseDown", x, y, button: "left", clickCount: 1 });
-          wc.sendInputEvent({ type: "mouseUp", x, y, button: "left", clickCount: 1 });
-          await sleep(80);
-          break;
+          wc.sendInputEvent({ type: "mouseDown", x, y, button: btn, clickCount: 1 });
+          wc.sendInputEvent({ type: "mouseUp", x, y, button: btn, clickCount: 1 });
+          await sleep(60);
+          let focusedEditable = false;
+          try {
+            const isEditable = await wc.executeJavaScript(
+              '(() => { const el = document.activeElement; if (!el) return false; if (el.isContentEditable) return true; const tag = (el.tagName || "").toUpperCase(); if (tag === "TEXTAREA") return !el.disabled && !el.readOnly; if (tag === "INPUT") { const t = (el.type || "text").toLowerCase(); return !el.disabled && !el.readOnly && !["button","submit","reset","checkbox","radio","file","image","range","color"].includes(t); } return false; })()',
+              true,
+            );
+            focusedEditable = Boolean(isEditable);
+          } catch {
+            focusedEditable = false;
+          }
+          updateRoomWindowTitle(room);
+          return {
+            ...buildStatus(roomId),
+            focusedEditable,
+          };
         }
 
         case "wheel": {

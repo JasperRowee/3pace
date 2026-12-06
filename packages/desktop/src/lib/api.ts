@@ -2556,17 +2556,60 @@ export const desktopApi = {
     session?: IdeTerminalSessionInfo;
     error?: string;
   }> {
-    const res = await reqJson<{ ok?: boolean; session?: IdeTerminalSessionInfo; error?: string }>(
-      "/api/ide/terminal/sessions",
-      {
-        method: "POST",
-        body: JSON.stringify(cwd ? { cwd } : {}),
-      },
-    );
+    const res = await reqJson<{
+      ok?: boolean;
+      session?: Partial<IdeTerminalSessionInfo>;
+      id?: string;
+      cwd?: string;
+      alive?: boolean;
+      cols?: number;
+      rows?: number;
+      error?: string;
+    }>("/api/ide/terminal/sessions", {
+      method: "POST",
+      body: JSON.stringify(cwd ? { cwd } : {}),
+    });
+    const raw = res.data;
+    const nested = raw?.session;
+    const id =
+      typeof nested?.id === "string" && nested.id
+        ? nested.id
+        : typeof raw?.id === "string" && raw.id
+          ? raw.id
+          : null;
+    const session: IdeTerminalSessionInfo | undefined = id
+      ? {
+          id,
+          cwd:
+            typeof nested?.cwd === "string"
+              ? nested.cwd
+              : typeof raw?.cwd === "string"
+                ? raw.cwd
+                : cwd ?? "",
+          alive:
+            typeof nested?.alive === "boolean"
+              ? nested.alive
+              : typeof raw?.alive === "boolean"
+                ? raw.alive
+                : true,
+          cols:
+            typeof nested?.cols === "number"
+              ? nested.cols
+              : typeof raw?.cols === "number"
+                ? raw.cols
+                : undefined,
+          rows:
+            typeof nested?.rows === "number"
+              ? nested.rows
+              : typeof raw?.rows === "number"
+                ? raw.rows
+                : undefined,
+        }
+      : undefined;
     return {
-      ok: Boolean(res.ok && res.data?.ok !== false && res.data?.session),
-      session: res.data?.session,
-      error: res.data?.error ?? (!res.ok ? `启动终端失败 (HTTP ${res.status})` : undefined),
+      ok: Boolean(res.ok && raw?.ok !== false && session),
+      session,
+      error: raw?.error ?? (!res.ok ? `启动终端失败 (HTTP ${res.status})` : !session ? "终端会话创建返回格式无效" : undefined),
     };
   },
 
@@ -3034,7 +3077,14 @@ export const desktopApi = {
 
   async runWorkflowNet(
     id: string,
-    payload: { threadId: string; inputText?: string; requesterName?: string },
+    payload: {
+      threadId: string;
+      inputText?: string;
+      triggerInput?: string;
+      requesterName?: string;
+      async?: boolean;
+      includeRecentContext?: boolean;
+    },
   ): Promise<{ ok: boolean; run?: WorkflowNetRun; error?: string }> {
     const res = await reqJson<{ ok?: boolean; run?: WorkflowNetRun; error?: string }>(
       `/api/workflow-nets/${encodeURIComponent(id)}/run`,
@@ -3202,6 +3252,8 @@ export interface IdeTerminalSessionInfo {
   id: string;
   cwd: string;
   alive: boolean;
+  cols?: number;
+  rows?: number;
 }
 
 export interface IdeTerminalChunk {

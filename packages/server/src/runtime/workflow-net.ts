@@ -1800,6 +1800,7 @@ export interface WorkflowNetRunOptions {
   requesterName?: string | null;
   triggerInput?: string;
   dryRun?: boolean;
+  async?: boolean;
   cwd?: string;
   executeAgentNode?: WorkflowNetAgentExecutor;
 }
@@ -1808,7 +1809,7 @@ export async function startWorkflowNetRun(
   store: ThreePaceStore,
   netId: string,
   opts?: WorkflowNetRunOptions,
-): Promise<{ ok: boolean; status?: number; error?: string; run?: WorkflowNetRun }> {
+): Promise<{ ok: boolean; status?: number; error?: string; async?: boolean; run?: WorkflowNetRun }> {
   const net = getWorkflowNet(store, netId);
   if (!net) {
     return { ok: false, status: 404, error: `Workflow Net not found: ${netId}` };
@@ -1859,13 +1860,30 @@ export async function startWorkflowNetRun(
           ? [net.nodes[0].id]
           : [];
 
-  const finalRun = await executeDagFromQueue(store, net, run, startNodeIds, {
+  const execOpts = {
     dryRun: opts?.dryRun === true || process.env.THREE_PACE_TEST_MODE === "1",
     triggerInput: opts?.triggerInput,
     stepCount: 0,
     cwd: opts?.cwd,
     executeAgentNode: opts?.executeAgentNode,
-  });
+  };
+
+  if (opts?.async === true && opts?.dryRun !== true) {
+    const initialRunSnapshot = structuredClone(run);
+    setImmediate(() => {
+      void executeDagFromQueue(store, net, run, startNodeIds, execOpts).catch((err) => {
+        const failedAt = Date.now();
+        run.status = "failed";
+        run.outputs = { ...(run.outputs ?? {}), __error: err instanceof Error ? err.message : String(err) };
+        run.finishedAt = failedAt;
+        run.updatedAt = failedAt;
+        upsertWorkflowNetRun(store, run);
+      });
+    });
+    return { ok: true, async: true, run: initialRunSnapshot };
+  }
+
+  const finalRun = await executeDagFromQueue(store, net, run, startNodeIds, execOpts);
   return { ok: true, run: finalRun };
 }
 

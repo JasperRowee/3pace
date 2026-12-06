@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   BrowserProfileInfo,
-  LiveBrowserActionPayload,
   LiveBrowserScreenshotResponse,
   LiveBrowserStatusResponse,
 } from "@3pace/shared";
@@ -16,6 +15,8 @@ import {
   Delete,
   Globe,
   Loader2,
+  Maximize2,
+  Minimize2,
   Play,
   Plus,
   RefreshCw,
@@ -23,7 +24,7 @@ import {
   Send,
   X,
 } from "lucide-react";
-import type { MobileApiClient } from "../api.ts";
+import type { MobileApiClient, MobileBrowserActionPayload } from "../api.ts";
 
 export interface MobileBrowserScreenSheetProps {
   open: boolean;
@@ -37,10 +38,32 @@ interface TapRipple {
   id: number;
   pctX: number;
   pctY: number;
+  kind?: "left" | "right";
+}
+
+interface StageTouchState {
+  mode: "idle" | "single" | "two-finger" | "long-pressed" | "cancelled";
+  startX: number;
+  startY: number;
+  startTime: number;
+  moved: boolean;
+  lastTwoFingerY: number;
+  pendingWheelDeltaY: number;
+  lastWheelSentAt: number;
+  longPressTimer: number | null;
 }
 
 const DEFAULT_VIEWPORT_W = 1280;
 const DEFAULT_VIEWPORT_H = 800;
+const LONG_PRESS_MS = 450;
+const TAP_MAX_MOVE_PX = 10;
+const TAP_MAX_DURATION_MS = 400;
+const WHEEL_THROTTLE_MS = 90;
+
+function isLandscapeViewport(): boolean {
+  if (typeof window === "undefined") return false;
+  return window.innerWidth > window.innerHeight && window.innerWidth >= 520;
+}
 
 function normalizeInputUrl(raw: string): string {
   const trimmed = raw.trim();
@@ -91,8 +114,25 @@ export function MobileBrowserScreenSheet({
   const [creatingProfile, setCreatingProfile] = useState(false);
 
   const [ripple, setRipple] = useState<TapRipple | null>(null);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [keyboardActive, setKeyboardActive] = useState(false);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const hiddenKeyboardInputRef = useRef<HTMLInputElement | null>(null);
+  const composingRef = useRef(false);
+  const lastLandscapeRef = useRef(false);
+  const lastTouchEndTimeRef = useRef(0);
+  const touchStateRef = useRef<StageTouchState>({
+    mode: "idle",
+    startX: 0,
+    startY: 0,
+    startTime: 0,
+    moved: false,
+    lastTwoFingerY: 0,
+    pendingWheelDeltaY: 0,
+    lastWheelSentAt: 0,
+    longPressTimer: null,
+  });
   const shotInFlightRef = useRef(false);
   const mountedRef = useRef(false);
   const rippleTimerRef = useRef<number | null>(null);
@@ -135,14 +175,72 @@ export function MobileBrowserScreenSheet({
   const shotHeight =
     screenshot?.height && screenshot.height > 0 ? screenshot.height : DEFAULT_VIEWPORT_H;
 
+  const clearLongPressTimer = useCallback(() => {
+    if (touchStateRef.current.longPressTimer !== null) {
+      window.clearTimeout(touchStateRef.current.longPressTimer);
+      touchStateRef.current.longPressTimer = null;
+    }
+  }, []);
+
+  const focusRemoteKeyboard = useCallback(() => {
+    const input = hiddenKeyboardInputRef.current;
+    if (!input) return;
+    try {
+      input.focus({ preventScroll: true });
+    } catch {
+      input.focus();
+    }
+  }, []);
+
+  const toggleRemoteKeyboard = useCallback(() => {
+    const input = hiddenKeyboardInputRef.current;
+    if (!input) return;
+    if (typeof document !== "undefined" && document.activeElement === input) {
+      input.blur();
+    } else {
+      focusRemoteKeyboard();
+    }
+  }, [focusRemoteKeyboard]);
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      clearLongPressTimer();
       if (rippleTimerRef.current !== null) window.clearTimeout(rippleTimerRef.current);
       if (followUpTimerRef.current !== null) window.clearTimeout(followUpTimerRef.current);
     };
-  }, []);
+  }, [clearLongPressTimer]);
+
+  // Auto-enter fullscreen on landscape rotation (and allow toggling back anytime)
+  useEffect(() => {
+    if (!open) {
+      setIsFullscreen(false);
+      setKeyboardActive(false);
+      clearLongPressTimer();
+      return;
+    }
+    const initialLandscape = isLandscapeViewport();
+    lastLandscapeRef.current = initialLandscape;
+    if (initialLandscape) {
+      setIsFullscreen(true);
+    }
+
+    const handleOrientationOrResize = () => {
+      const nextLandscape = isLandscapeViewport();
+      if (nextLandscape && !lastLandscapeRef.current) {
+        setIsFullscreen(true);
+      }
+      lastLandscapeRef.current = nextLandscape;
+    };
+
+    window.addEventListener("resize", handleOrientationOrResize);
+    window.addEventListener("orientationchange", handleOrientationOrResize);
+    return () => {
+      window.removeEventListener("resize", handleOrientationOrResize);
+      window.removeEventListener("orientationchange", handleOrientationOrResize);
+    };
+  }, [open, clearLongPressTimer]);
 
   const syncUrlFromRemote = useCallback(
     (nextUrl?: string) => {
@@ -279,7 +377,7 @@ export function MobileBrowserScreenSheet({
 
   const dispatchAction = useCallback(
     async (
-      partial: Omit<LiveBrowserActionPayload, "roomId">,
+      partial: Omit<MobileBrowserActionPayload, "roomId">,
       opts?: { refreshAfter?: boolean; syncStatus?: boolean },
     ) => {
       setActionBusy(true);
@@ -299,6 +397,9 @@ export function MobileBrowserScreenSheet({
           }));
           if (res.url) syncUrlFromRemote(res.url);
           setErrorText(null);
+          if (partial.action === "click" && res.focusedEditable === true) {
+            focusRemoteKeyboard();
+          }
           if (opts?.refreshAfter !== false) {
             const nextTabId =
               partial.action === "select_tab"
@@ -317,7 +418,7 @@ export function MobileBrowserScreenSheet({
         if (mountedRef.current) setActionBusy(false);
       }
     },
-    [api, roomId, activeTabId, scheduleFreshCapture, refreshStatus, syncUrlFromRemote],
+    [api, roomId, activeTabId, scheduleFreshCapture, refreshStatus, syncUrlFromRemote, focusRemoteKeyboard],
   );
 
   const handleLaunch = async () => {
@@ -366,30 +467,164 @@ export function MobileBrowserScreenSheet({
     }
   };
 
+  const triggerCanvasClick = useCallback(
+    (clientX: number, clientY: number, button: "left" | "right" = "left") => {
+      const stageEl = stageRef.current;
+      if (!stageEl || !status?.running) return;
+      const rect = stageEl.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+
+      const normX = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+      const normY = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
+      const x = Math.round(normX * shotWidth);
+      const y = Math.round(normY * shotHeight);
+
+      const nextRipple: TapRipple = {
+        id: Date.now(),
+        pctX: normX * 100,
+        pctY: normY * 100,
+        kind: button,
+      };
+      setRipple(nextRipple);
+      if (rippleTimerRef.current !== null) window.clearTimeout(rippleTimerRef.current);
+      rippleTimerRef.current = window.setTimeout(() => {
+        setRipple(null);
+        rippleTimerRef.current = null;
+      }, button === "right" ? 560 : 420);
+
+      void dispatchAction({
+        action: "click",
+        x,
+        y,
+        ...(button === "right" ? { button: "right" as const } : {}),
+      });
+    },
+    [status?.running, shotWidth, shotHeight, dispatchAction],
+  );
+
+  const handleStageTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (!status?.running) return;
+    const st = touchStateRef.current;
+
+    if (e.touches.length === 1) {
+      clearLongPressTimer();
+      const t = e.touches[0]!;
+      st.mode = "single";
+      st.startX = t.clientX;
+      st.startY = t.clientY;
+      st.startTime = Date.now();
+      st.moved = false;
+      st.longPressTimer = window.setTimeout(() => {
+        st.longPressTimer = null;
+        if (st.mode === "single" && !st.moved && mountedRef.current) {
+          st.mode = "long-pressed";
+          try {
+            if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
+              navigator.vibrate(15);
+            }
+          } catch {
+            // ignore unsupported vibration
+          }
+          triggerCanvasClick(st.startX, st.startY, "right");
+        }
+      }, LONG_PRESS_MS);
+    } else if (e.touches.length >= 2) {
+      clearLongPressTimer();
+      const t0 = e.touches[0]!;
+      const t1 = e.touches[1]!;
+      st.mode = "two-finger";
+      st.moved = true;
+      st.lastTwoFingerY = (t0.clientY + t1.clientY) / 2;
+      st.pendingWheelDeltaY = 0;
+    }
+  };
+
+  const handleStageTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (!status?.running) return;
+    const st = touchStateRef.current;
+
+    if (st.mode === "single" && e.touches.length === 1) {
+      const t = e.touches[0]!;
+      const dist = Math.hypot(t.clientX - st.startX, t.clientY - st.startY);
+      if (dist >= TAP_MAX_MOVE_PX) {
+        st.moved = true;
+        st.mode = "cancelled";
+        clearLongPressTimer();
+      }
+      return;
+    }
+
+    if (e.touches.length >= 2) {
+      clearLongPressTimer();
+      const t0 = e.touches[0]!;
+      const t1 = e.touches[1]!;
+      const midY = (t0.clientY + t1.clientY) / 2;
+
+      if (st.mode !== "two-finger") {
+        st.mode = "two-finger";
+        st.lastTwoFingerY = midY;
+        st.pendingWheelDeltaY = 0;
+        return;
+      }
+
+      const dy = st.lastTwoFingerY - midY;
+      st.lastTwoFingerY = midY;
+      st.pendingWheelDeltaY += dy * 2.6;
+
+      if (e.cancelable) {
+        e.preventDefault();
+      }
+
+      const now = Date.now();
+      if (
+        now - st.lastWheelSentAt >= WHEEL_THROTTLE_MS &&
+        Math.abs(st.pendingWheelDeltaY) >= 12
+      ) {
+        const deltaToSend = Math.round(st.pendingWheelDeltaY);
+        st.pendingWheelDeltaY = 0;
+        st.lastWheelSentAt = now;
+        void dispatchAction({ action: "wheel", deltaY: deltaToSend });
+      }
+    }
+  };
+
+  const handleStageTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
+    clearLongPressTimer();
+    lastTouchEndTimeRef.current = Date.now();
+    const st = touchStateRef.current;
+
+    if (st.mode === "single" && !st.moved && e.changedTouches.length > 0) {
+      const t = e.changedTouches[0]!;
+      const elapsed = Date.now() - st.startTime;
+      const dist = Math.hypot(t.clientX - st.startX, t.clientY - st.startY);
+      if (elapsed < TAP_MAX_DURATION_MS && dist < TAP_MAX_MOVE_PX) {
+        triggerCanvasClick(t.clientX, t.clientY, "left");
+      }
+    } else if (st.mode === "two-finger" && Math.abs(st.pendingWheelDeltaY) >= 10) {
+      const deltaToSend = Math.round(st.pendingWheelDeltaY);
+      st.pendingWheelDeltaY = 0;
+      st.lastWheelSentAt = Date.now();
+      void dispatchAction({ action: "wheel", deltaY: deltaToSend });
+    }
+
+    if (e.touches.length === 0) {
+      st.mode = "idle";
+      st.moved = false;
+    }
+  };
+
+  const handleStageTouchCancel = () => {
+    clearLongPressTimer();
+    const st = touchStateRef.current;
+    st.mode = "idle";
+    st.moved = false;
+    st.pendingWheelDeltaY = 0;
+  };
+
   const handleStageClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    const stageEl = stageRef.current;
-    if (!stageEl || !status?.running) return;
-    const rect = stageEl.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
-
-    const normX = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    const normY = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
-    const x = Math.round(normX * shotWidth);
-    const y = Math.round(normY * shotHeight);
-
-    const nextRipple: TapRipple = {
-      id: Date.now(),
-      pctX: normX * 100,
-      pctY: normY * 100,
-    };
-    setRipple(nextRipple);
-    if (rippleTimerRef.current !== null) window.clearTimeout(rippleTimerRef.current);
-    rippleTimerRef.current = window.setTimeout(() => {
-      setRipple(null);
-      rippleTimerRef.current = null;
-    }, 420);
-
-    void dispatchAction({ action: "click", x, y });
+    // Avoid double-triggering right after onTouchEnd on mobile devices
+    if (Date.now() - lastTouchEndTimeRef.current < 500) return;
+    triggerCanvasClick(e.clientX, e.clientY, "left");
   };
 
   const handleSendText = async (withEnter = false) => {
@@ -442,13 +677,365 @@ export function MobileBrowserScreenSheet({
 
   const isRunning = Boolean(status?.running);
   const tabs = status?.tabs ?? [];
+  const effectiveFullscreen = isFullscreen && isRunning;
+
+  const hiddenKeyboardInput = (
+    <input
+      ref={hiddenKeyboardInputRef}
+      type="text"
+      inputMode="text"
+      autoComplete="off"
+      autoCorrect="off"
+      autoCapitalize="off"
+      spellCheck={false}
+      aria-label="远程键盘输入"
+      className="fixed opacity-0 pointer-events-none"
+      style={{
+        position: "fixed",
+        left: 0,
+        top: 0,
+        width: 1,
+        height: 1,
+        opacity: 0,
+        pointerEvents: "none",
+        border: "none",
+        padding: 0,
+        margin: 0,
+        fontSize: 16,
+        zIndex: -1,
+      }}
+      onFocus={() => setKeyboardActive(true)}
+      onBlur={() => setKeyboardActive(false)}
+      onCompositionStart={() => {
+        composingRef.current = true;
+      }}
+      onCompositionEnd={(e) => {
+        composingRef.current = false;
+        const val = e.currentTarget.value;
+        if (val) {
+          e.currentTarget.value = "";
+          void dispatchAction({ action: "type", text: val });
+        }
+      }}
+      onChange={(e) => {
+        if (composingRef.current) return;
+        const val = e.currentTarget.value;
+        if (val) {
+          e.currentTarget.value = "";
+          void dispatchAction({ action: "type", text: val });
+        }
+      }}
+      onKeyDown={(e) => {
+        if (composingRef.current) return;
+        if (e.key === "Enter") {
+          e.preventDefault();
+          const val = e.currentTarget.value;
+          if (val) {
+            e.currentTarget.value = "";
+            void dispatchAction({ action: "type", text: val }, { refreshAfter: false }).then(() =>
+              dispatchAction({ action: "key", key: "Enter" }),
+            );
+          } else {
+            void dispatchAction({ action: "key", key: "Enter" });
+          }
+        } else if (e.key === "Backspace" && !e.currentTarget.value) {
+          e.preventDefault();
+          void dispatchAction({ action: "key", key: "Backspace" });
+        }
+      }}
+    />
+  );
+
+  const renderStageCanvas = (fullscreenMode: boolean) => (
+    <div
+      ref={stageRef}
+      onTouchStart={handleStageTouchStart}
+      onTouchMove={handleStageTouchMove}
+      onTouchEnd={handleStageTouchEnd}
+      onTouchCancel={handleStageTouchCancel}
+      onClick={handleStageClick}
+      onContextMenu={(e) => e.preventDefault()}
+      role="button"
+      tabIndex={0}
+      aria-label="电脑浏览器实时画面，轻点左键、长按右键、双指滚动"
+      style={
+        fullscreenMode
+          ? {
+              position: "relative",
+              width: `min(100vw, calc(100dvh * ${shotWidth} / ${shotHeight}))`,
+              height: `min(100dvh, calc(100vw * ${shotHeight} / ${shotWidth}))`,
+              maxWidth: "100%",
+              maxHeight: "100%",
+              background: "#000000",
+              overflow: "hidden",
+              touchAction: "none",
+              WebkitTouchCallout: "none",
+              WebkitUserSelect: "none",
+              userSelect: "none",
+              cursor: "crosshair",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+            }
+          : {
+              position: "relative",
+              width: "100%",
+              maxHeight: "100%",
+              aspectRatio: `${shotWidth} / ${shotHeight}`,
+              borderRadius: 12,
+              border: "0.5px solid var(--m-border-strong)",
+              background: "var(--m-card-soft)",
+              overflow: "hidden",
+              touchAction: "none",
+              WebkitTouchCallout: "none",
+              WebkitUserSelect: "none",
+              userSelect: "none",
+              cursor: "crosshair",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+            }
+      }
+    >
+      {screenshot?.dataUrl ? (
+        <img
+          src={screenshot.dataUrl}
+          alt={status?.title || "电脑浏览器画面"}
+          draggable={false}
+          style={{
+            width: "100%",
+            height: "100%",
+            objectFit: "fill",
+            display: "block",
+            userSelect: "none",
+            pointerEvents: "none",
+          }}
+        />
+      ) : (
+        <div
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "center",
+            gap: 7,
+            color: fullscreenMode ? "rgba(255,255,255,0.72)" : "var(--m-ink-3)",
+            fontSize: 12,
+          }}
+        >
+          <Loader2 size={18} className="tp-spin" />
+          <span>正在获取电脑浏览器画面…</span>
+        </div>
+      )}
+
+      {/* Crisp Tap / Long-Press Ripple Indicator */}
+      {ripple && (
+        <span
+          key={ripple.id}
+          aria-hidden="true"
+          style={
+            ripple.kind === "right"
+              ? {
+                  position: "absolute",
+                  left: `${ripple.pctX}%`,
+                  top: `${ripple.pctY}%`,
+                  width: 36,
+                  height: 36,
+                  marginLeft: -18,
+                  marginTop: -18,
+                  borderRadius: 999,
+                  border: "2.5px solid #38BDF8",
+                  background: "rgba(56, 189, 248, 0.22)",
+                  boxShadow: "0 0 0 5px rgba(56, 189, 248, 0.32)",
+                  pointerEvents: "none",
+                  animation: "tpPopIn 220ms cubic-bezier(0.22, 1, 0.36, 1)",
+                }
+              : {
+                  position: "absolute",
+                  left: `${ripple.pctX}%`,
+                  top: `${ripple.pctY}%`,
+                  width: 28,
+                  height: 28,
+                  marginLeft: -14,
+                  marginTop: -14,
+                  borderRadius: 999,
+                  border: fullscreenMode ? "2px solid #ffffff" : "2px solid var(--m-ink)",
+                  background: fullscreenMode ? "rgba(255, 255, 255, 0.24)" : "rgba(17, 19, 21, 0.16)",
+                  boxShadow: fullscreenMode
+                    ? "0 0 0 4px rgba(0, 0, 0, 0.45)"
+                    : "0 0 0 4px rgba(255, 255, 255, 0.65)",
+                  pointerEvents: "none",
+                  animation: "tpPopIn 180ms cubic-bezier(0.22, 1, 0.36, 1)",
+                }
+          }
+        />
+      )}
+    </div>
+  );
+
+  if (effectiveFullscreen) {
+    return (
+      <>
+        {hiddenKeyboardInput}
+        <div
+          className="fixed inset-0 bg-black flex items-center justify-center"
+          style={{
+            position: "fixed",
+            inset: 0,
+            zIndex: 100,
+            background: "#000000",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            overflow: "hidden",
+            touchAction: "none",
+          }}
+        >
+          {renderStageCanvas(true)}
+
+          {errorText && (
+            <div
+              style={{
+                position: "fixed",
+                top: "max(12px, env(safe-area-inset-top))",
+                left: "max(12px, env(safe-area-inset-left))",
+                maxWidth: "calc(100vw - 170px)",
+                zIndex: 102,
+                padding: "6px 10px",
+                borderRadius: 10,
+                background: "rgba(220, 38, 38, 0.92)",
+                color: "#ffffff",
+                fontSize: 11.5,
+                display: "flex",
+                alignItems: "center",
+                gap: 8,
+              }}
+            >
+              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                {errorText}
+              </span>
+              <button
+                type="button"
+                onClick={() => setErrorText(null)}
+                style={{
+                  border: "none",
+                  background: "transparent",
+                  color: "#ffffff",
+                  padding: 0,
+                  display: "inline-flex",
+                  cursor: "pointer",
+                }}
+              >
+                <X size={13} />
+              </button>
+            </div>
+          )}
+
+          {/* Single Compact Translucent Floating Control Pill (Top-Right) */}
+          <div
+            className="backdrop-blur-md"
+            style={{
+              position: "fixed",
+              top: "max(12px, env(safe-area-inset-top))",
+              right: "max(12px, env(safe-area-inset-right))",
+              zIndex: 103,
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 2,
+              padding: "4px",
+              borderRadius: 999,
+              background: "rgba(20, 20, 24, 0.72)",
+              backdropFilter: "blur(12px)",
+              WebkitBackdropFilter: "blur(12px)",
+              border: "0.5px solid rgba(255, 255, 255, 0.16)",
+              boxShadow: "0 6px 20px rgba(0, 0, 0, 0.38)",
+            }}
+          >
+            <button
+              type="button"
+              aria-label="唤起或收起键盘"
+              title="键盘"
+              onClick={toggleRemoteKeyboard}
+              className="tp-tap"
+              style={{
+                width: 34,
+                minWidth: 34,
+                height: 32,
+                minHeight: 32,
+                borderRadius: 999,
+                border: "none",
+                background: keyboardActive ? "rgba(255, 255, 255, 0.24)" : "transparent",
+                color: "#ffffff",
+                fontSize: 15,
+                lineHeight: 1,
+                display: "inline-flex",
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              ⌨
+            </button>
+            <button
+              type="button"
+              aria-label="刷新画面"
+              title="刷新"
+              onClick={() => void refreshScreenshot()}
+              className="tp-tap"
+              style={{
+                width: 34,
+                minWidth: 34,
+                height: 32,
+                minHeight: 32,
+                borderRadius: 999,
+                border: "none",
+                background: "transparent",
+                color: "#ffffff",
+                fontSize: 16,
+                lineHeight: 1,
+                display: "inline-flex",
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              ↻
+            </button>
+            <button
+              type="button"
+              aria-label="退出全屏"
+              title="退出全屏"
+              onClick={() => setIsFullscreen(false)}
+              className="tp-tap"
+              style={{
+                width: 34,
+                minWidth: 34,
+                height: 32,
+                minHeight: 32,
+                borderRadius: 999,
+                border: "none",
+                background: "transparent",
+                color: "#ffffff",
+                fontSize: 14,
+                lineHeight: 1,
+                display: "inline-flex",
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+      </>
+    );
+  }
 
   return (
-    <div
-      className="tp-sheet-backdrop"
-      onClick={onClose}
-      style={{ zIndex: 96 }}
-    >
+    <>
+      {hiddenKeyboardInput}
+      <div
+        className="tp-sheet-backdrop"
+        onClick={onClose}
+        style={{ zIndex: 96 }}
+      >
       <div
         className="tp-sheet-panel tp-safe-bottom"
         onClick={(e) => e.stopPropagation()}
@@ -513,6 +1100,31 @@ export function MobileBrowserScreenSheet({
           </div>
 
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+            {isRunning && (
+              <button
+                type="button"
+                aria-label={isFullscreen ? "退出全屏" : "全屏"}
+                onClick={() => setIsFullscreen((v) => !v)}
+                className="tp-tap"
+                style={{
+                  height: 28,
+                  minHeight: 28,
+                  minWidth: 0,
+                  padding: "0 9px",
+                  borderRadius: 999,
+                  border: "0.5px solid var(--m-border)",
+                  background: isFullscreen ? "var(--m-capsule-bg)" : "var(--m-subtle)",
+                  color: isFullscreen ? "var(--m-capsule-ink)" : "var(--m-ink)",
+                  fontSize: 11.5,
+                  fontWeight: 550,
+                  gap: 4,
+                }}
+              >
+                {isFullscreen ? <Minimize2 size={11.5} /> : <Maximize2 size={11.5} />}
+                <span>全屏</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => setProfileMenuOpen((v) => !v)}
@@ -1079,81 +1691,7 @@ export function MobileBrowserScreenSheet({
                 </div>
               )}
 
-              <div
-                ref={stageRef}
-                onClick={handleStageClick}
-                role="button"
-                tabIndex={0}
-                aria-label="电脑浏览器实时画面，点击可远程点按"
-                style={{
-                  position: "relative",
-                  width: "100%",
-                  maxHeight: "100%",
-                  aspectRatio: `${shotWidth} / ${shotHeight}`,
-                  borderRadius: 12,
-                  border: "0.5px solid var(--m-border-strong)",
-                  background: "var(--m-card-soft)",
-                  overflow: "hidden",
-                  touchAction: "manipulation",
-                  cursor: "crosshair",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                }}
-              >
-                {screenshot?.dataUrl ? (
-                  <img
-                    src={screenshot.dataUrl}
-                    alt={status?.title || "电脑浏览器画面"}
-                    draggable={false}
-                    style={{
-                      width: "100%",
-                      height: "100%",
-                      objectFit: "fill",
-                      display: "block",
-                      userSelect: "none",
-                      pointerEvents: "none",
-                    }}
-                  />
-                ) : (
-                  <div
-                    style={{
-                      display: "flex",
-                      flexDirection: "column",
-                      alignItems: "center",
-                      gap: 7,
-                      color: "var(--m-ink-3)",
-                      fontSize: 12,
-                    }}
-                  >
-                    <Loader2 size={18} className="tp-spin" />
-                    <span>正在获取电脑浏览器画面…</span>
-                  </div>
-                )}
-
-                {/* Crisp Tap Ripple Indicator */}
-                {ripple && (
-                  <span
-                    key={ripple.id}
-                    aria-hidden="true"
-                    style={{
-                      position: "absolute",
-                      left: `${ripple.pctX}%`,
-                      top: `${ripple.pctY}%`,
-                      width: 28,
-                      height: 28,
-                      marginLeft: -14,
-                      marginTop: -14,
-                      borderRadius: 999,
-                      border: "2px solid var(--m-ink)",
-                      background: "rgba(17, 19, 21, 0.16)",
-                      boxShadow: "0 0 0 4px rgba(255, 255, 255, 0.65)",
-                      pointerEvents: "none",
-                      animation: "tpPopIn 180ms cubic-bezier(0.22, 1, 0.36, 1)",
-                    }}
-                  />
-                )}
-              </div>
+              {renderStageCanvas(false)}
 
               <div
                 style={{
@@ -1163,7 +1701,7 @@ export function MobileBrowserScreenSheet({
                   textAlign: "center",
                 }}
               >
-                轻点画面直接点击 · {shotWidth}×{shotHeight}
+                轻点左键 · 长按右键 · 双指上下滚动 · {shotWidth}×{shotHeight}
               </div>
             </div>
 
@@ -1359,6 +1897,7 @@ export function MobileBrowserScreenSheet({
           </>
         )}
       </div>
-    </div>
+      </div>
+    </>
   );
 }

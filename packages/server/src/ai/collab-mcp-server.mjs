@@ -729,6 +729,70 @@ const TOOLS = [
       required: ["action"],
     },
   },
+  {
+    name: "miniapp_read_page",
+    description:
+      "Read the active room's open MiniApp (or a specified appId) page text, DOM structure, and shared state cleanly without taking over the host OS mouse/keyboard.",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        appId: {
+          type: "string",
+          description: "Optional MiniApp ID (defaults to the room's active open MiniApp).",
+        },
+        threadId: {
+          type: "string",
+          description: "Optional room/thread ID (defaults to THREEPACE_THREAD_ID).",
+        },
+        selector: {
+          type: "string",
+          description: "Optional CSS selector to scope DOM inspection.",
+        },
+      },
+    },
+  },
+  {
+    name: "miniapp_action",
+    description:
+      "Execute a DOM action (click, type, navigate, eval) inside the room's open MiniApp via the mini_app_dom_cmd SSE channel without ever touching the host OS mouse/keyboard.",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["click", "type", "navigate", "eval"],
+          description: "MiniApp DOM action to execute.",
+        },
+        selector: {
+          type: "string",
+          description: "Optional CSS selector for click/type.",
+        },
+        text: {
+          type: "string",
+          description: "Text to type when action is 'type'.",
+        },
+        url: {
+          type: "string",
+          description: "Target URL when action is 'navigate'.",
+        },
+        script: {
+          type: "string",
+          description: "JavaScript snippet when action is 'eval'.",
+        },
+        appId: {
+          type: "string",
+          description: "Optional MiniApp ID (defaults to the room's active open MiniApp).",
+        },
+        threadId: {
+          type: "string",
+          description: "Optional room/thread ID (defaults to THREEPACE_THREAD_ID).",
+        },
+      },
+      required: ["action"],
+    },
+  },
 ];
 
 function sendJson(msg) {
@@ -992,6 +1056,29 @@ async function handleToolCall(name, args = {}) {
       ...safeArgs,
       ...(roomId ? { roomId } : {}),
       ...(botName ? { botName } : {}),
+    });
+  }
+
+  if (name === "miniapp_read_page") {
+    const threadId = (typeof safeArgs.threadId === "string" && safeArgs.threadId.trim()) || DEFAULT_THREAD_ID;
+    return await callServer("POST", "/api/internal/collab/miniapp-dom", {
+      action: "read_page",
+      ...(typeof safeArgs.appId === "string" && safeArgs.appId.trim() ? { appId: safeArgs.appId.trim() } : {}),
+      ...(typeof safeArgs.selector === "string" && safeArgs.selector.trim() ? { selector: safeArgs.selector.trim() } : {}),
+      ...(threadId ? { threadId } : {}),
+    });
+  }
+
+  if (name === "miniapp_action") {
+    const threadId = (typeof safeArgs.threadId === "string" && safeArgs.threadId.trim()) || DEFAULT_THREAD_ID;
+    return await callServer("POST", "/api/internal/collab/miniapp-dom", {
+      action: typeof safeArgs.action === "string" ? safeArgs.action.trim() : "",
+      ...(typeof safeArgs.selector === "string" ? { selector: safeArgs.selector } : {}),
+      ...(typeof safeArgs.text === "string" ? { text: safeArgs.text } : {}),
+      ...(typeof safeArgs.url === "string" ? { url: safeArgs.url } : {}),
+      ...(typeof safeArgs.script === "string" ? { script: safeArgs.script } : {}),
+      ...(typeof safeArgs.appId === "string" && safeArgs.appId.trim() ? { appId: safeArgs.appId.trim() } : {}),
+      ...(threadId ? { threadId } : {}),
     });
   }
 

@@ -131,6 +131,7 @@ export function LivePtyTerminalPanel({
   }, []);
 
   const startPromiseRef = useRef<Promise<string | null> | null>(null);
+  const attemptedThreadRef = useRef<string | null>(null);
 
   const startSession = useCallback(
     async (force = false): Promise<string | null> => {
@@ -184,13 +185,18 @@ export function LivePtyTerminalPanel({
     [cwd],
   );
 
-  // Auto-start PTY session on mount when active
+  // Auto-start PTY session ONCE per (active, threadId) transition (no connecting dep -> zero reconnect loop)
   useEffect(() => {
-    if (!active) return;
-    if (!sessionIdRef.current && !connecting) {
+    if (!active) {
+      attemptedThreadRef.current = null;
+      return;
+    }
+    if (attemptedThreadRef.current === threadId) return;
+    attemptedThreadRef.current = threadId;
+    if (!sessionIdRef.current) {
       void startSession();
     }
-  }, [active, connecting, startSession, threadId]);
+  }, [active, threadId, startSession]);
 
   // Poll PTY output every 350ms while active and session exists
   useEffect(() => {
@@ -350,13 +356,28 @@ export function LivePtyTerminalPanel({
 
       {error ? (
         <div
-          className="shrink-0 px-2.5 py-1 text-[10.5px]"
+          className="flex shrink-0 items-center justify-between gap-2 px-2.5 py-1.5 text-[10.5px]"
           style={{
             borderBottom: "0.5px solid var(--edge-hairline)",
             color: "var(--status-danger)",
           }}
         >
-          {error}
+          <span className="min-w-0 flex-1 truncate" title={error}>
+            {error}
+          </span>
+          <button
+            type="button"
+            disabled={connecting}
+            onClick={() => {
+              attemptedThreadRef.current = threadId;
+              void startSession(true);
+            }}
+            className="tp-press inline-flex h-[20px] shrink-0 cursor-pointer items-center gap-1 rounded-[5px] bg-transparent px-1.5 text-[10px] font-medium text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-subtle)] disabled:opacity-40"
+            style={{ border: "0.5px solid var(--edge-hairline)" }}
+          >
+            {connecting ? <Loader2 size={9.5} className="animate-spin" /> : <RotateCcw size={9.5} />}
+            <span>重试连接</span>
+          </button>
         </div>
       ) : null}
 

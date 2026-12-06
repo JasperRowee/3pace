@@ -6224,12 +6224,20 @@ export class P2pSyncCoordinator {
         };
       }
 
+      const rawReceiptAvatar =
+        friend.avatarUrl ??
+        (typeof body.avatarUrl === "string" ? body.avatarUrl : typeof body.avatar === "string" ? body.avatar : null);
+      const externalizedReceiptAvatar = externalizeInlineAvatar(this.store.dataDir, rawReceiptAvatar);
+      if (friend.avatarUrl && externalizedReceiptAvatar !== friend.avatarUrl) {
+        friend.avatarUrl = externalizedReceiptAvatar ?? null;
+      }
+
       const receipt: ThreadReadReceipt = {
         userId: friend.id,
         userName:
           friend.name ||
           (typeof body.fromName === "string" && body.fromName.trim() ? body.fromName.trim() : "好友"),
-        avatar: friend.avatarUrl ?? null,
+        avatar: externalizedReceiptAvatar ?? null,
         lastReadMessageId: lastReadMessageId ?? existing?.lastReadMessageId ?? null,
         lastReadAt,
       };

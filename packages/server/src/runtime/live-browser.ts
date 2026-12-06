@@ -1120,9 +1120,9 @@ const KEY_DEFINITIONS: Record<string, { key: string; code: string; keyCode: numb
 };
 
 export async function dispatchLiveBrowserAction(
-  payload: LiveBrowserActionPayload,
+  payload: LiveBrowserActionPayload & { button?: "left" | "right" | "middle" },
   dataDir?: string,
-): Promise<LiveBrowserStatus> {
+): Promise<LiveBrowserStatus & { focusedEditable?: boolean }> {
   const normRoom = normalizeRoomId(payload.roomId);
   if (payload.botName?.trim()) {
     roomBotName.set(normRoom, payload.botName.trim());
@@ -1131,13 +1131,18 @@ export async function dispatchLiveBrowserAction(
   // Normalize popout -> detach alias before sending to bridge or handling locally
   const normalizedAction = payload.action === "popout" ? "detach" : payload.action;
 
-  const bridged = await callElectronBrowserBridge<LiveBrowserStatus>("POST", "/browser/action", {
+  const bridged = await callElectronBrowserBridge<LiveBrowserStatus & { focusedEditable?: boolean }>("POST", "/browser/action", {
     ...payload,
     roomId: normRoom,
     action: normalizedAction,
   });
   if (bridged) {
-    return { ...bridged, roomId: bridged.roomId ?? normRoom, backend: "electron" };
+    return {
+      ...bridged,
+      roomId: bridged.roomId ?? normRoom,
+      backend: "electron",
+      ...(typeof bridged.focusedEditable === "boolean" ? { focusedEditable: bridged.focusedEditable } : {}),
+    };
   }
 
   const effectiveDataDir = dataDir || path.dirname(state.profileDir || ".");
@@ -1282,6 +1287,8 @@ export async function dispatchLiveBrowserAction(
       tabBotNames.set(target.id, payload.botName.trim());
     }
 
+    let clickFocusedEditable: boolean | undefined;
+
     switch (normalizedAction) {
       case "click": {
         const x = Number(payload.x ?? 0);
@@ -1289,6 +1296,12 @@ export async function dispatchLiveBrowserAction(
         if (!Number.isFinite(x) || !Number.isFinite(y)) {
           throw new Error("click 操作需要有效的 x, y 坐标");
         }
+        const btn =
+          payload.button === "right"
+            ? "right"
+            : payload.button === "middle"
+              ? "middle"
+              : "left";
         await sendCdp("Input.dispatchMouseEvent", {
           type: "mouseMoved",
           x,
@@ -1299,17 +1312,28 @@ export async function dispatchLiveBrowserAction(
           type: "mousePressed",
           x,
           y,
-          button: "left",
+          button: btn,
           clickCount: 1,
         });
         await sendCdp("Input.dispatchMouseEvent", {
           type: "mouseReleased",
           x,
           y,
-          button: "left",
+          button: btn,
           clickCount: 1,
         });
-        await new Promise((r) => setTimeout(r, 80));
+        await new Promise((r) => setTimeout(r, 60));
+        try {
+          const evalRes = await sendCdp("Runtime.evaluate", {
+            expression:
+              '(() => { const el = document.activeElement; if (!el) return false; if (el.isContentEditable) return true; const tag = (el.tagName || "").toUpperCase(); if (tag === "TEXTAREA") return !el.disabled && !el.readOnly; if (tag === "INPUT") { const t = (el.type || "text").toLowerCase(); return !el.disabled && !el.readOnly && !["button","submit","reset","checkbox","radio","file","image","range","color"].includes(t); } return false; })()',
+            returnByValue: true,
+          });
+          const val = (evalRes as { result?: { value?: unknown } })?.result?.value;
+          clickFocusedEditable = Boolean(val);
+        } catch {
+          clickFocusedEditable = false;
+        }
         break;
       }
 
@@ -1448,7 +1472,11 @@ export async function dispatchLiveBrowserAction(
         throw new Error(`不支持的浏览器操作: ${String(normalizedAction)}`);
     }
 
-    return await buildStatus(effectiveDataDir, normRoom);
+    const status = await buildStatus(effectiveDataDir, normRoom);
+    return {
+      ...status,
+      ...(typeof clickFocusedEditable === "boolean" ? { focusedEditable: clickFocusedEditable } : {}),
+    };
   } catch (err) {
     return {
       ok: false,

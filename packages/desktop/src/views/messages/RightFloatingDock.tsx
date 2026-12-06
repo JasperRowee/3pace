@@ -28,11 +28,13 @@ import {
 import {
   Activity,
   AlertCircle,
+  AppWindow,
   ArrowLeft,
   ArrowUpRight,
   AtSign,
   Bell,
   BookOpen,
+  Box,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -45,12 +47,14 @@ import {
   FileSpreadsheet,
   FileText,
   Globe,
+  Laptop,
   ListChecks,
   Loader2,
   Lock,
   Maximize2,
   Minimize2,
   Monitor,
+  MoreHorizontal,
   Pencil,
   Play,
   Plus,
@@ -82,7 +86,6 @@ import { RoomSkillsPanel } from "./RoomSkillsPanel.tsx";
 import { RoomWorkflowPanel } from "./RoomWorkflowPanel.tsx";
 import { formatModelLabel } from "./modelHelpers.ts";
 import {
-  SHARED_SCREEN_OPTIONS,
   SharedScreenSurface,
   type ScreenDisplayMode,
 } from "./SharedScreenSurface.tsx";
@@ -110,7 +113,7 @@ export type DockSection =
   | "tasks"
   | "settings"
   | "remote";
-export type ScreenSubTab = "browser" | "terminal" | "control";
+export type ScreenSubTab = "browser" | "terminal" | "miniapp" | "control";
 
 export interface InlineFileItem {
   key: string;
@@ -1643,17 +1646,27 @@ function InlineFilesPanel({
 }
 
 /* -------------------------------------------------------------------------- */
-/* Unified Live Runtime Surface: 浏览器 · 终端 · 控屏与进程                      */
+/* Unified Live Runtime Surface: 浏览器 · 终端 · 小程序 (+ ⋯ 控屏/沙箱)         */
 /* -------------------------------------------------------------------------- */
 
 const SCREEN_SUB_TABS: ReadonlyArray<{
-  id: ScreenSubTab;
+  id: "browser" | "terminal" | "miniapp";
   label: string;
   Icon: typeof Globe;
 }> = [
   { id: "browser", label: "浏览器", Icon: Globe },
   { id: "terminal", label: "终端", Icon: Terminal },
-  { id: "control", label: "控屏与进程", Icon: Monitor },
+  { id: "miniapp", label: "小程序", Icon: AppWindow },
+];
+
+const OVERFLOW_SCREEN_ITEMS: ReadonlyArray<{
+  kind: "host_screen" | "sandbox";
+  label: string;
+  subtitle: string;
+  Icon: typeof Laptop;
+}> = [
+  { kind: "host_screen", label: "本机屏幕 (Computer Use)", subtitle: "本机实时控屏", Icon: Laptop },
+  { kind: "sandbox", label: "隔离沙箱", subtitle: "容器与 Worktree", Icon: Box },
 ];
 
 function InlineScreenPanel({
@@ -1696,15 +1709,39 @@ function InlineScreenPanel({
   const activeKind = sharedScreen?.activeKind ?? null;
   const isPoppedOut = activeKind !== null && screenDisplayMode !== "dock";
   const [controllingProcId, setControllingProcId] = useState<string | null>(null);
+  const [processesExpanded, setProcessesExpanded] = useState(false);
+  const [overflowOpen, setOverflowOpen] = useState(false);
+  const [overflowKind, setOverflowKind] = useState<"host_screen" | "sandbox">("host_screen");
+  const overflowRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!overflowOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (overflowRef.current && !overflowRef.current.contains(e.target as Node)) {
+        setOverflowOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOverflowOpen(false);
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [overflowOpen]);
 
   const threadProcesses = useMemo(() => {
     const all = snapshot.processes ?? [];
     const scoped = all.filter((p) => !p.threadId || p.threadId === threadId);
-    return scoped.sort((a, b) => {
-      if (a.status === "running" && b.status !== "running") return -1;
-      if (b.status === "running" && a.status !== "running") return 1;
-      return (b.startedAt ?? 0) - (a.startedAt ?? 0);
-    }).slice(0, 8);
+    return scoped
+      .sort((a, b) => {
+        if (a.status === "running" && b.status !== "running") return -1;
+        if (b.status === "running" && a.status !== "running") return 1;
+        return (b.startedAt ?? 0) - (a.startedAt ?? 0);
+      })
+      .slice(0, 8);
   }, [snapshot.processes, threadId]);
 
   const runningProcCount = useMemo(
@@ -1723,43 +1760,119 @@ function InlineScreenPanel({
     }
   };
 
+  const resolvedControlKind: SharedScreenKind =
+    activeKind === "host_screen" || activeKind === "sandbox" || activeKind === "cloud_computer"
+      ? activeKind
+      : overflowKind;
+
   return (
     <div className="flex h-full min-h-0 flex-col">
-      {/* 3 Sleek Internal Sub-Tabs: 浏览器 | 终端 | 控屏与进程 */}
+      {/* 3 Flat Sub-Tabs: 浏览器 | 终端 | 小程序 + tiny ⋯ overflow menu */}
       <div
         role="tablist"
         aria-label="屏幕子视图"
-        className="grid shrink-0 grid-cols-3 gap-0.5 px-2 py-1.5"
+        className="flex shrink-0 items-center gap-0.5 px-2 py-1.5"
         style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
       >
-        {SCREEN_SUB_TABS.map(({ id, label, Icon }) => {
-          const active = activeSubTab === id;
-          const showDot = id === "control" && runningProcCount > 0;
-          return (
-            <button
-              key={id}
-              type="button"
-              role="tab"
-              aria-selected={active}
-              onClick={() => onSelectSubTab(id)}
-              className={cn(
-                "tp-press relative flex h-[26px] cursor-pointer items-center justify-center gap-1 rounded-[7px] border-0 px-1.5 text-[11px] outline-none transition-colors",
-                active
-                  ? "bg-[var(--bg-active)] font-medium text-[var(--ink-primary)]"
-                  : "bg-transparent font-normal text-[var(--ink-tertiary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]",
-              )}
+        <div className="grid min-w-0 flex-1 grid-cols-3 gap-0.5">
+          {SCREEN_SUB_TABS.map(({ id, label, Icon }) => {
+            const active = activeSubTab === id;
+            const showDot = id === "terminal" && runningProcCount > 0;
+            return (
+              <button
+                key={id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => {
+                  setOverflowOpen(false);
+                  onSelectSubTab(id);
+                }}
+                className={cn(
+                  "tp-press relative flex h-[26px] cursor-pointer items-center justify-center gap-1 rounded-[7px] border-0 px-1.5 text-[11px] outline-none transition-colors",
+                  active
+                    ? "bg-[var(--bg-active)] font-medium text-[var(--ink-primary)]"
+                    : "bg-transparent font-normal text-[var(--ink-tertiary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]",
+                )}
+              >
+                <Icon size={11.5} strokeWidth={1.8} className="shrink-0" />
+                <span className="truncate">{label}</span>
+                {showDot ? (
+                  <span
+                    className="h-1.5 w-1.5 shrink-0 rounded-full animate-pulse"
+                    style={{ background: "var(--status-online)" }}
+                  />
+                ) : null}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Overflow ⋯ menu for rare 本机屏幕 (Computer Use) & 隔离沙箱 */}
+        <div ref={overflowRef} className="relative shrink-0">
+          <button
+            type="button"
+            title="更多屏幕（本机控屏 / 隔离沙箱）"
+            aria-label="更多屏幕选项"
+            aria-haspopup="menu"
+            aria-expanded={overflowOpen}
+            onClick={() => setOverflowOpen((v) => !v)}
+            className={cn(
+              "tp-press inline-flex h-[26px] w-[24px] cursor-pointer items-center justify-center rounded-[7px] border-0 outline-none transition-colors",
+              activeSubTab === "control" || overflowOpen
+                ? "bg-[var(--bg-active)] text-[var(--ink-primary)]"
+                : "bg-transparent text-[var(--ink-tertiary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]",
+            )}
+          >
+            <MoreHorizontal size={13} strokeWidth={1.9} />
+          </button>
+
+          {overflowOpen ? (
+            <div
+              role="menu"
+              aria-label="扩展屏幕"
+              className="tp-popover absolute right-0 top-full z-40 mt-1 w-[192px] rounded-[10px] p-1"
+              style={{
+                background: "var(--bg-elevated)",
+                border: "0.5px solid var(--edge-hairline)",
+                boxShadow: "var(--shadow-popover)",
+              }}
             >
-              <Icon size={11.5} strokeWidth={1.8} className="shrink-0" />
-              <span className="truncate">{label}</span>
-              {showDot ? (
-                <span
-                  className="h-1.5 w-1.5 shrink-0 rounded-full animate-pulse"
-                  style={{ background: "var(--status-online)" }}
-                />
-              ) : null}
-            </button>
-          );
-        })}
+              {OVERFLOW_SCREEN_ITEMS.map(({ kind, label, subtitle, Icon }) => {
+                const isSelected = activeSubTab === "control" && resolvedControlKind === kind;
+                return (
+                  <button
+                    key={kind}
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setOverflowKind(kind);
+                      setOverflowOpen(false);
+                      onSelectScreenKind(kind);
+                      onSelectSubTab("control");
+                    }}
+                    className={cn(
+                      "tp-press flex w-full cursor-pointer items-center gap-2 rounded-[7px] border-0 px-2 py-1.5 text-left transition-colors",
+                      isSelected
+                        ? "bg-[var(--bg-active)] text-[var(--ink-primary)]"
+                        : "bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]",
+                    )}
+                  >
+                    <Icon size={12.5} strokeWidth={1.8} className="shrink-0" />
+                    <div className="flex min-w-0 flex-1 flex-col">
+                      <span className="truncate text-[11.5px] font-medium leading-tight">
+                        {label}
+                      </span>
+                      <span className="truncate text-[10px] text-[var(--ink-muted)]">
+                        {subtitle}
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          ) : null}
+        </div>
       </div>
 
       {/* Sub-tab 1: 浏览器 (Per-room background browser / Real Chrome CDP) */}
@@ -1776,37 +1889,209 @@ function InlineScreenPanel({
         </div>
       ) : null}
 
-      {/* Sub-tab 2: 终端 (Real Stateful PTY Interactive Terminal) */}
+      {/* Sub-tab 2: 终端 (Real Stateful PTY Terminal + 1-line running-processes toggle) */}
       {activeSubTab === "terminal" ? (
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          <LivePtyTerminalPanel
-            threadId={threadId}
-            active={panelVisible && activeSubTab === "terminal"}
-            pendingCommand={pendingTerminalCommand}
-            onConsumePendingCommand={onConsumePendingTerminalCommand}
-          />
+          {threadProcesses.length > 0 ? (
+            <div
+              className="shrink-0"
+              style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+            >
+              <button
+                type="button"
+                onClick={() => setProcessesExpanded((v) => !v)}
+                className="tp-press flex h-[28px] w-full cursor-pointer items-center justify-between gap-2 border-0 bg-transparent px-2.5 text-left text-[11px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+              >
+                <span className="flex min-w-0 items-center gap-1.5">
+                  <span
+                    className={cn(
+                      "h-1.5 w-1.5 shrink-0 rounded-full",
+                      runningProcCount > 0 && "animate-pulse",
+                    )}
+                    style={{
+                      background:
+                        runningProcCount > 0 ? "var(--status-online)" : "var(--ink-muted)",
+                    }}
+                  />
+                  <span className="truncate font-medium text-[var(--ink-primary)]">
+                    {runningProcCount > 0
+                      ? `${runningProcCount} 个后台进程运行中`
+                      : `${threadProcesses.length} 个后台进程`}
+                  </span>
+                </span>
+                <ChevronDown
+                  size={11.5}
+                  className={cn(
+                    "shrink-0 text-[var(--ink-muted)] transition-transform duration-150",
+                    processesExpanded && "rotate-180",
+                  )}
+                />
+              </button>
+
+              {processesExpanded ? (
+                <div
+                  className="max-h-[140px] overflow-y-auto px-2.5 pb-1.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+                  style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+                >
+                  {threadProcesses.map((proc, idx) => {
+                    const isRunning = proc.status === "running";
+                    const busy = controllingProcId === proc.id;
+                    return (
+                      <div
+                        key={proc.id}
+                        className="flex items-center justify-between gap-2 py-1"
+                        style={{
+                          borderTop: idx > 0 ? "0.5px solid var(--edge-hairline)" : undefined,
+                        }}
+                      >
+                        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                          <span
+                            className={cn(
+                              "h-1.5 w-1.5 shrink-0 rounded-full",
+                              isRunning && "animate-pulse",
+                            )}
+                            style={{
+                              background: isRunning ? "var(--status-online)" : "var(--ink-muted)",
+                            }}
+                          />
+                          <span
+                            className="font-mono-code truncate text-[10.5px] text-[var(--ink-primary)]"
+                            title={proc.command || proc.title}
+                          >
+                            {proc.title || proc.command}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() =>
+                            void handleControlProcess(proc.id, isRunning ? "stop" : "restart")
+                          }
+                          className="tp-press inline-flex h-[19px] shrink-0 cursor-pointer items-center rounded-[5px] border-0 bg-transparent px-1.5 text-[10px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)] disabled:opacity-40"
+                        >
+                          {isRunning ? "停止" : "重启"}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+            <LivePtyTerminalPanel
+              threadId={threadId}
+              active={panelVisible && activeSubTab === "terminal"}
+              pendingCommand={pendingTerminalCommand}
+              onConsumePendingCommand={onConsumePendingTerminalCommand}
+            />
+          </div>
         </div>
       ) : null}
 
-      {/* Sub-tab 3: 控屏与进程 (Existing Local/Remote Mac Screen Control & Background Processes) */}
+      {/* Sub-tab 3: 小程序 (Direct MiniApp Surface & Switcher — zero nested 5-way page) */}
+      {activeSubTab === "miniapp" ? (
+        <div className="group/miniapp relative flex min-h-0 flex-1 flex-col overflow-hidden">
+          {activeKind === "miniapp" && screenDisplayMode !== "dock" ? (
+            <div className="flex h-full w-full flex-col items-center justify-center gap-2 px-4 text-center select-none">
+              <span className="text-[11px] font-medium text-[var(--ink-secondary)]">
+                小程序已在右侧栏中展开
+              </span>
+              <button
+                type="button"
+                onClick={() => onChangeDisplayMode("dock")}
+                className="tp-press inline-flex h-[24px] cursor-pointer items-center gap-1 rounded-full px-2.5 text-[11px] font-medium text-[var(--ink-primary)]"
+                style={{
+                  background: "var(--bg-elevated)",
+                  border: "0.5px solid var(--edge-strong)",
+                }}
+              >
+                收回此处预览
+              </button>
+            </div>
+          ) : (
+            <SharedScreenSurface
+              kind="miniapp"
+              sharedScreen={sharedScreen}
+              memberBots={memberBots}
+              compact={true}
+              onUpdateSharedScreen={onUpdateSharedScreen}
+            />
+          )}
+
+          {!(activeKind === "miniapp" && screenDisplayMode !== "dock") ? (
+            <div
+              className="pointer-events-none absolute top-1.5 right-1.5 z-30 flex items-center gap-0.5 rounded-full p-0.5 opacity-0 backdrop-blur-md transition-opacity duration-150 group-hover/miniapp:pointer-events-auto group-hover/miniapp:opacity-100"
+              style={{
+                background: "rgba(18, 18, 20, 0.78)",
+                border: "0.5px solid rgba(255, 255, 255, 0.16)",
+              }}
+            >
+              <button
+                type="button"
+                title="在右侧分屏展开小程序"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (activeKind !== "miniapp") {
+                    onSelectScreenKind("miniapp");
+                  }
+                  onChangeDisplayMode(screenDisplayMode === "sidebar" ? "dock" : "sidebar");
+                }}
+                className="tp-press inline-flex h-[22px] cursor-pointer items-center gap-0.5 rounded-full border-0 bg-transparent px-2 text-[10px] font-normal text-white/85 outline-none transition-colors hover:bg-white/15 hover:text-white"
+              >
+                <Maximize2 size={10} strokeWidth={1.85} />
+                <span>展开</span>
+              </button>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      {/* Overflow / Backward-Compat View: 本机屏幕 (Computer Use) or 隔离沙箱 */}
       {activeSubTab === "control" ? (
-        <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto px-2.5 pb-2.5 pt-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-          {/* Top: Compact Screen Viewport Box (aspect-video / ~166px tall) with hover-only inner controls */}
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
           <div
-            className="group/screen relative aspect-video w-full shrink-0 overflow-hidden rounded-[11px]"
-            style={{
-              background: activeKind ? "var(--bg-canvas)" : "var(--bg-subtle)",
-              border: "0.5px solid var(--edge-hairline)",
-            }}
+            className="flex shrink-0 items-center justify-between gap-2 px-2.5 py-1.5"
+            style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
           >
-            {!activeKind ? (
-              <div className="flex h-full w-full flex-col items-center justify-center gap-1.5 px-4 text-center select-none">
-                <Monitor size={18} strokeWidth={1.5} className="text-[var(--ink-muted)] opacity-70" />
-                <span className="text-[11px] font-normal text-[var(--ink-muted)]">
-                  未开启共享屏幕 · 请在下方选择
-                </span>
-              </div>
-            ) : isPoppedOut ? (
+            <span className="truncate text-[11px] font-medium text-[var(--ink-primary)]">
+              {resolvedControlKind === "sandbox"
+                ? "隔离沙箱"
+                : resolvedControlKind === "cloud_computer"
+                  ? "后台电脑"
+                  : "本机屏幕 (Computer Use)"}
+            </span>
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                onClick={() => {
+                  if (activeKind !== resolvedControlKind) {
+                    onSelectScreenKind(resolvedControlKind);
+                  }
+                  onChangeDisplayMode(screenDisplayMode === "sidebar" ? "dock" : "sidebar");
+                }}
+                className="tp-press inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-[6px] border-0 bg-transparent px-1.5 text-[10.5px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+              >
+                <Maximize2 size={10} />
+                <span>{screenDisplayMode === "sidebar" ? "收回" : "展开"}</span>
+              </button>
+              <button
+                type="button"
+                title="关闭并返回浏览器"
+                onClick={() => {
+                  onSelectScreenKind(null);
+                  onSelectSubTab("browser");
+                }}
+                className="tp-press inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-tertiary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+              >
+                <X size={11.5} />
+              </button>
+            </div>
+          </div>
+
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+            {isPoppedOut ? (
               <div className="flex h-full w-full flex-col items-center justify-center gap-2 px-4 text-center select-none">
                 <span className="text-[11px] font-medium text-[var(--ink-secondary)]">
                   已在右侧栏中展开
@@ -1825,158 +2110,12 @@ function InlineScreenPanel({
               </div>
             ) : (
               <SharedScreenSurface
-                kind={activeKind}
+                kind={resolvedControlKind}
                 sharedScreen={sharedScreen}
                 memberBots={memberBots}
                 compact={true}
                 onUpdateSharedScreen={onUpdateSharedScreen}
               />
-            )}
-
-            {/* Hover-only translucent controls inside the screen frame: ONLY 展开 & 关闭 */}
-            {activeKind ? (
-              <div
-                className="pointer-events-none absolute top-1.5 right-1.5 z-30 flex items-center gap-0.5 rounded-full p-0.5 opacity-0 backdrop-blur-md transition-opacity duration-150 group-hover/screen:pointer-events-auto group-hover/screen:opacity-100"
-                style={{
-                  background: "rgba(18, 18, 20, 0.78)",
-                  border: "0.5px solid rgba(255, 255, 255, 0.16)",
-                }}
-              >
-                <button
-                  type="button"
-                  title="展开"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onChangeDisplayMode(screenDisplayMode === "sidebar" ? "dock" : "sidebar");
-                  }}
-                  className={cn(
-                    "tp-press inline-flex h-[22px] cursor-pointer items-center gap-0.5 rounded-full border-0 px-2 text-[10px] outline-none transition-colors",
-                    screenDisplayMode === "sidebar"
-                      ? "bg-white font-medium text-[#111315]"
-                      : "bg-transparent font-normal text-white/85 hover:bg-white/15 hover:text-white",
-                  )}
-                >
-                  <Maximize2 size={10} strokeWidth={1.85} />
-                  <span>展开</span>
-                </button>
-                <span className="mx-0.5 h-3 w-px bg-white/15" aria-hidden="true" />
-                <button
-                  type="button"
-                  title="关闭共享屏幕"
-                  aria-label="关闭共享屏幕"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onSelectScreenKind(null);
-                  }}
-                  className="tp-press inline-flex h-[22px] cursor-pointer items-center gap-0.5 rounded-full border-0 bg-transparent px-1.5 text-[10px] font-normal text-white/80 outline-none transition-colors hover:bg-white/15 hover:text-white"
-                >
-                  <X size={10.5} strokeWidth={1.9} />
-                  <span>关闭</span>
-                </button>
-              </div>
-            ) : null}
-          </div>
-
-          {/* Screen Options */}
-          <div className="flex flex-col gap-1">
-            {SHARED_SCREEN_OPTIONS.map((opt) => {
-              const Icon = opt.Icon;
-              const isActive = activeKind === opt.kind;
-              return (
-                <button
-                  key={opt.kind}
-                  type="button"
-                  onClick={() => onSelectScreenKind(isActive ? null : opt.kind)}
-                  className={cn(
-                    "tp-press flex h-[32px] w-full cursor-pointer items-center justify-between gap-2 rounded-[8px] border-0 px-2 text-left outline-none transition-colors",
-                    isActive
-                      ? "bg-[var(--ink-primary)] text-[var(--bg-canvas)]"
-                      : "bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]",
-                  )}
-                >
-                  <span className="flex min-w-0 items-center gap-2">
-                    <Icon
-                      size={13}
-                      strokeWidth={1.75}
-                      className={cn(
-                        "shrink-0",
-                        isActive ? "text-[var(--bg-canvas)]" : "text-[var(--ink-tertiary)]",
-                      )}
-                    />
-                    <span className="truncate text-[11.5px] font-medium leading-none">{opt.label}</span>
-                  </span>
-                  {isActive ? (
-                    <span className="flex shrink-0 items-center gap-1 text-[10px] opacity-85">
-                      <span
-                        className="h-1.5 w-1.5 rounded-full animate-pulse"
-                        style={{ background: "#34d399" }}
-                      />
-                      <span>共享中</span>
-                    </span>
-                  ) : (
-                    <span className="truncate text-[10px] text-[var(--ink-muted)]">
-                      {opt.kind === "host_screen" ? "Computer Use" : ""}
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-          </div>
-
-          {/* Background Processes Hairline Section */}
-          <div
-            className="flex flex-col gap-1 pt-2"
-            style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
-          >
-            <div className="flex items-center justify-between px-0.5">
-              <span className="text-[11px] font-medium text-[var(--ink-tertiary)]">后台进程</span>
-              <span className="tp-tabular text-[10.5px] text-[var(--ink-muted)]">
-                {runningProcCount > 0 ? `${runningProcCount} 运行中` : `${threadProcesses.length}`}
-              </span>
-            </div>
-            {threadProcesses.length === 0 ? (
-              <div className="px-0.5 py-2 text-[11px] text-[var(--ink-muted)]">
-                暂无后台进程
-              </div>
-            ) : (
-              <div className="flex flex-col">
-                {threadProcesses.map((proc, idx) => {
-                  const isRunning = proc.status === "running";
-                  const busy = controllingProcId === proc.id;
-                  return (
-                    <div
-                      key={proc.id}
-                      className="flex items-center justify-between gap-2 py-1.5"
-                      style={{
-                        borderTop: idx > 0 ? "0.5px solid var(--edge-hairline)" : undefined,
-                      }}
-                    >
-                      <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                        <span
-                          className={cn("h-1.5 w-1.5 shrink-0 rounded-full", isRunning && "animate-pulse")}
-                          style={{
-                            background: isRunning ? "var(--status-online)" : "var(--ink-muted)",
-                          }}
-                        />
-                        <span
-                          className="font-mono-code truncate text-[11px] text-[var(--ink-primary)]"
-                          title={proc.command || proc.title}
-                        >
-                          {proc.title || proc.command}
-                        </span>
-                      </div>
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => void handleControlProcess(proc.id, isRunning ? "stop" : "restart")}
-                        className="tp-press inline-flex h-[20px] shrink-0 cursor-pointer items-center gap-1 rounded-[5px] border-0 bg-transparent px-1.5 text-[10px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
-                      >
-                        {isRunning ? "停止" : "重启"}
-                      </button>
-                    </div>
-                  );
-                })}
-              </div>
             )}
           </div>
         </div>

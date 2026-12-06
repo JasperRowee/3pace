@@ -43,6 +43,7 @@ import {
   Trash2,
   Users,
   X,
+  Zap,
 } from "lucide-react";
 import {
   useCallback,
@@ -82,6 +83,7 @@ import {
 } from "./modelHelpers.ts";
 import { NeedsYouStack } from "./NeedsYouStack.tsx";
 import {
+  ATTACH_WORKFLOW_EVENT,
   getCachedThreadDiscussion,
   setCachedThreadDiscussion,
   THREAD_DISCUSSION_SYNC_EVENT,
@@ -920,6 +922,31 @@ export function ChatStream({
     [group, currentThreadId, activeWorkflowTopMode, updateGroup],
   );
 
+  const [attachedWorkflowByThread, setAttachedWorkflowByThread] = useState<
+    Record<string, { netId: string; netName: string } | null>
+  >({});
+  const attachedWorkflow = currentThreadId
+    ? (attachedWorkflowByThread[currentThreadId] ?? null)
+    : null;
+
+  useEffect(() => {
+    const onAttachWorkflow = (e: Event) => {
+      const detail = (
+        e as CustomEvent<{ threadId?: string; netId?: string; netName?: string }>
+      ).detail;
+      if (!detail?.threadId || !detail.netId || !detail.netName) return;
+      setAttachedWorkflowByThread((prev) => ({
+        ...prev,
+        [detail.threadId!]: { netId: detail.netId!, netName: detail.netName! },
+      }));
+      if (detail.threadId === currentThreadId) {
+        window.requestAnimationFrame(() => inputRef.current?.focus());
+      }
+    };
+    window.addEventListener(ATTACH_WORKFLOW_EVENT, onAttachWorkflow);
+    return () => window.removeEventListener(ATTACH_WORKFLOW_EVENT, onAttachWorkflow);
+  }, [currentThreadId]);
+
   useEffect(() => {
     if (!currentThreadId) return;
     const onSync = (e: Event) => {
@@ -977,6 +1004,15 @@ export function ChatStream({
       setGreenlightingLatestBot(false);
     }
   }, [greenlightingLatestBot, currentThreadId, group, activeDiscussion, refreshSnapshot]);
+
+  const latestBotLaunchActions = useMemo(
+    () => ({
+      onStartWork: () => void handleGreenlightAndLaunchFromBotMsg(),
+      onEditWorkflow: () => onOpenWorkflowPanel?.(),
+      launching: greenlightingLatestBot,
+    }),
+    [handleGreenlightAndLaunchFromBotMsg, onOpenWorkflowPanel, greenlightingLatestBot],
+  );
 
   // Sync per-thread loop override when group/thread snapshot updates externally
   const serverLoopEnabled = Boolean(group ? (group.loopEnabled ?? thread?.loopEnabled) : thread?.loopEnabled);
@@ -2350,6 +2386,7 @@ export function ChatStream({
 
     const cap = attachedCapsule;
     const rep = replyTo;
+    const wf = attachedWorkflow;
     const targetIds = recipientBots.map((b) => b.id);
     const hasExplicitBotTarget =
       explicitMentionBots.length > 0 || Boolean(rep?.senderBotId);
@@ -2377,6 +2414,9 @@ export function ChatStream({
     setPendingAttachments([]);
     setAttachedCapsule(null);
     setReplyTo(null);
+    if (wf) {
+      setAttachedWorkflowByThread((prev) => ({ ...prev, [sendThreadId]: null }));
+    }
     setSingleTurnExecuteOverride(false);
     setConflictBannerDismissed(false);
     if (consumedDmOneShotUnlock) {
@@ -2393,7 +2433,7 @@ export function ChatStream({
     isNearBottomRef.current = true;
     requestAnimationFrame(() => pinToBottom());
 
-    if (isRecipientBusy && !forceImmediate) {
+    if (isRecipientBusy && !forceImmediate && !wf) {
       setQueuedMessages((prev) => [
         ...prev,
         {
@@ -2457,6 +2497,17 @@ export function ChatStream({
         loopEnabled: loopEnabledToSend,
         loopMaxRounds: loopMaxRoundsToSend,
       });
+      if (wf) {
+        void desktopApi
+          .runWorkflowNet(wf.netId, {
+            threadId: sendThreadId,
+            triggerInput: finalText,
+            requesterName: snapshot.me.name,
+            async: true,
+            includeRecentContext: true,
+          })
+          .then(() => refreshSnapshot());
+      }
     } catch {
       setAwaitingBotReply(null);
       if (consumedDmOneShotUnlock && !isUnmountedRef.current) {
@@ -2472,6 +2523,9 @@ export function ChatStream({
         setPendingAttachments((curr) => (curr.length > 0 ? curr : atts));
         setAttachedCapsule((curr) => curr ?? cap);
         setReplyTo((curr) => curr ?? rep);
+        if (wf) {
+          setAttachedWorkflowByThread((prev) => ({ ...prev, [sendThreadId]: prev[sendThreadId] ?? wf }));
+        }
         showVoiceHint("发送失败，已恢复草稿与附件");
       } else if (!isUnmountedRef.current) {
         persistSessionDraft(draftsMapRef.current, sendThreadId, rawDraft);
@@ -3141,35 +3195,14 @@ export function ChatStream({
                   onFocusLiveSurface={focusLiveSurface}
                   onSendToTerminal={onSendToTerminal}
                   onEnterExecuteFromInterview={handleEnterExecuteFromInterview}
+                  launchActions={
+                    latestBotMsgId === msg.id && !streamingMessageIds.has(msg.id)
+                      ? latestBotLaunchActions
+                      : undefined
+                  }
                   onOpenDoc={handleOpenDocCallback}
                   onRefresh={refreshSnapshot}
                 />
-                {latestBotMsgId === msg.id && !streamingMessageIds.has(msg.id) ? (
-                  <div className="mt-1.5 flex items-center gap-1.5 pl-[36px]">
-                    <button
-                      type="button"
-                      disabled={greenlightingLatestBot}
-                      onClick={() => void handleGreenlightAndLaunchFromBotMsg()}
-                      className="tp-press inline-flex h-[26px] cursor-pointer items-center gap-1.5 rounded-[7px] border-0 bg-[var(--ink-primary)] px-2.5 text-[11.5px] font-medium text-[var(--bg-canvas)] transition-opacity hover:opacity-90 disabled:opacity-50"
-                    >
-                      {greenlightingLatestBot ? (
-                        <Loader2 size={11} className="animate-spin" />
-                      ) : (
-                        <Play size={10} fill="currentColor" />
-                      )}
-                      <span>开工</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onOpenWorkflowPanel?.()}
-                      className="tp-press inline-flex h-[26px] cursor-pointer items-center gap-1 rounded-[7px] bg-transparent px-2.5 text-[11.5px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
-                      style={{ border: "0.5px solid var(--edge-hairline)" }}
-                    >
-                      <SlidersHorizontal size={11} strokeWidth={1.8} />
-                      <span>编辑工作流</span>
-                    </button>
-                  </div>
-                ) : null}
               </div>
             ));
           })()}
@@ -3652,6 +3685,36 @@ export function ChatStream({
                     <X size={11} />
                   </button>
                 </div>
+              </div>
+            ) : null}
+
+            {/* Attached Workflow Net Chip (from RoomWorkflowPanel) */}
+            {attachedWorkflow ? (
+              <div className="flex flex-wrap items-center gap-1.5 pb-0.5">
+                <span
+                  className="inline-flex h-[24px] max-w-full items-center gap-1.5 rounded-[7px] px-2 text-[11.5px] font-medium text-[var(--ink-primary)]"
+                  style={{
+                    background: "var(--bg-subtle)",
+                    border: "0.5px solid var(--edge-hairline)",
+                  }}
+                >
+                  <Zap size={11} strokeWidth={2} className="shrink-0 text-[var(--ink-secondary)]" />
+                  <span className="truncate">工作流：{attachedWorkflow.netName}</span>
+                  <button
+                    type="button"
+                    aria-label="移除挂载的工作流"
+                    title="移除工作流"
+                    onClick={() =>
+                      setAttachedWorkflowByThread((prev) => ({
+                        ...prev,
+                        [thread.id]: null,
+                      }))
+                    }
+                    className="tp-press inline-flex h-[16px] w-[16px] shrink-0 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent text-[var(--ink-tertiary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+                  >
+                    <X size={10.5} strokeWidth={2} />
+                  </button>
+                </span>
               </div>
             ) : null}
 

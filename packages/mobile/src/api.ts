@@ -111,6 +111,14 @@ export interface ThreePaceNativeConfig {
   duoSideEdge?: "trailing" | "leading" | "none";
 }
 
+export type MobileBrowserActionPayload = LiveBrowserActionPayload & {
+  button?: "left" | "right";
+};
+
+export type MobileBrowserActionResponse = LiveBrowserStatusResponse & {
+  focusedEditable?: boolean;
+};
+
 export interface MobileApiClient {
   baseUrl: string;
   buildAuthedUrl: (path: string) => string;
@@ -481,7 +489,7 @@ export interface MobileApiClient {
   browserLaunch: (url?: string, roomId?: string, profileId?: string) => Promise<LiveBrowserStatusResponse>;
   browserNavigate: (url: string, roomId?: string, tabId?: string) => Promise<LiveBrowserStatusResponse>;
   browserScreenshot: (roomId?: string, tabId?: string) => Promise<LiveBrowserScreenshotResponse>;
-  browserAction: (payload: LiveBrowserActionPayload) => Promise<LiveBrowserStatusResponse>;
+  browserAction: (payload: MobileBrowserActionPayload) => Promise<MobileBrowserActionResponse>;
   browserProfiles: () => Promise<{ ok: boolean; profiles: BrowserProfileInfo[] }>;
   browserCreateProfile: (
     name: string,
@@ -2384,7 +2392,7 @@ export function createMobileApi(
     },
 
     async browserAction(payload) {
-      const res = await requestJson<LiveBrowserStatusResponse>(`${base}/api/browser/action`, {
+      const res = await requestJson<MobileBrowserActionResponse>(`${base}/api/browser/action`, {
         method: "POST",
         body: JSON.stringify(payload),
       });
@@ -2406,6 +2414,9 @@ export function createMobileApi(
         url: res.data.url ?? "",
         title: res.data.title ?? "",
         tabs: Array.isArray(res.data.tabs) ? res.data.tabs : [],
+        ...(typeof res.data.focusedEditable === "boolean"
+          ? { focusedEditable: res.data.focusedEditable }
+          : {}),
       };
     },
 

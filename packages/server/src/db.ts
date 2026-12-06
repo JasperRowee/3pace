@@ -331,9 +331,27 @@ function externalizeSnapshotAvatars(snap: AppBootstrapSnapshot, dataDir: string)
   }
   if (Array.isArray(snap.threads)) {
     for (const t of snap.threads) {
-      const tWithAvatar = t as unknown as { avatarUrl?: string | null };
-      if (tWithAvatar && typeof tWithAvatar === "object" && typeof tWithAvatar.avatarUrl === "string") {
-        tWithAvatar.avatarUrl = rewrite(tWithAvatar.avatarUrl) ?? null;
+      const tWithAvatar = t as unknown as { avatarUrl?: string | null; readReceipts?: unknown };
+      if (tWithAvatar && typeof tWithAvatar === "object") {
+        if (typeof tWithAvatar.avatarUrl === "string") {
+          tWithAvatar.avatarUrl = rewrite(tWithAvatar.avatarUrl) ?? null;
+        }
+        const rawReceipts = tWithAvatar.readReceipts;
+        if (rawReceipts && typeof rawReceipts === "object") {
+          const receiptList = Array.isArray(rawReceipts)
+            ? rawReceipts
+            : Object.values(rawReceipts as Record<string, unknown>);
+          for (const r of receiptList) {
+            if (!r || typeof r !== "object") continue;
+            const rec = r as { avatar?: string | null; avatarUrl?: string | null };
+            if (typeof rec.avatar === "string") {
+              rec.avatar = rewrite(rec.avatar) ?? null;
+            }
+            if (typeof rec.avatarUrl === "string") {
+              rec.avatarUrl = rewrite(rec.avatarUrl) ?? null;
+            }
+          }
+        }
       }
     }
   }

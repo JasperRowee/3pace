@@ -135,6 +135,7 @@ export function applyCorsHeaders(
 }
 
 const GZIP_MIN_BYTES = 4096;
+const resAcceptsGzipMap = new WeakMap<ServerResponse, boolean>();
 
 function appendVaryHeader(res: ServerResponse, token: string): void {
   const existing = res.getHeader("Vary");
@@ -159,16 +160,18 @@ function sendJson(res: ServerResponse, status: number, payload: unknown, req?: I
   const json = JSON.stringify(payload);
   const acceptEncoding = req?.headers["accept-encoding"];
   const acceptsGzip =
-    typeof acceptEncoding === "string" && /\bgzip\b/i.test(acceptEncoding);
-  if (acceptsGzip && Buffer.byteLength(json, "utf8") > GZIP_MIN_BYTES) {
-    const compressed = gzipSync(Buffer.from(json, "utf8"));
+    (typeof acceptEncoding === "string" && /\bgzip\b/i.test(acceptEncoding)) ||
+    resAcceptsGzipMap.get(res) === true;
+  const buf = Buffer.from(json, "utf8");
+  if (acceptsGzip && buf.byteLength > GZIP_MIN_BYTES) {
+    const compressed = gzipSync(buf, { level: 6 });
     res.setHeader("Content-Encoding", "gzip");
     appendVaryHeader(res, "Accept-Encoding");
     res.setHeader("Content-Length", String(compressed.byteLength));
     res.end(compressed);
     return;
   }
-  res.end(json);
+  res.end(buf);
 }
 
 async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
@@ -215,6 +218,10 @@ export function createRequestHandler(
   registerP2pMessagePusher(store, (threadId, message) => p2pMiniApp.sync.pushMessageToPeers(threadId, message));
 
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    const reqAcceptEncoding = req.headers["accept-encoding"];
+    if (typeof reqAcceptEncoding === "string" && /\bgzip\b/i.test(reqAcceptEncoding)) {
+      resAcceptsGzipMap.set(res, true);
+    }
     const remoteAccessCfg = remoteAccessMgr.getConfig();
     applyCorsHeaders(req, res, remoteAccessCfg.customDomain);
     const method = (req.method || "GET").toUpperCase();
@@ -306,10 +313,21 @@ export function createRequestHandler(
             updatedAt: sk.updatedAt,
             contentMd: "",
           }));
+          const slimBots = (rawSnap.bots ?? []).map((b) => ({
+            ...b,
+            systemPrompt: "",
+            memoryGeneral: "",
+            memoryOwnerPrivate: "",
+          }));
+          const slimTaskLines = [...(rawSnap.taskLines ?? [])]
+            .sort((a, b) => (b.updatedAt ?? b.createdAt ?? 0) - (a.updatedAt ?? a.createdAt ?? 0))
+            .slice(0, 20);
           snapPayload = {
             ...rawSnap,
             messagesByThread: slimMessagesByThread,
             skills: slimSkills,
+            bots: slimBots,
+            taskLines: slimTaskLines,
           };
         }
 

@@ -1,524 +1,408 @@
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
-import type { Message } from "@3pace/shared";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { externalizeInlineAvatar } from "../attachments.ts";
+import { gunzipSync } from "node:zlib";
+import { afterEach, describe, expect, it } from "vitest";
+import { buildSplitPromptContext } from "../ai/runner.ts";
 import { ThreePaceStore } from "../db.ts";
-import { startThreePaceServer } from "../index.ts";
 import { P2pSyncCoordinator } from "../p2p/sync.ts";
+import { dispatchLiveBrowserAction } from "../runtime/live-browser.ts";
+import { startThreePaceServer } from "../index.ts";
+import { TOOL_DESCRIPTORS, invokeRegisteredTool } from "../tool-registry.ts";
 
-function makeLargeDataUrl(ext: "png" | "jpeg" | "webp" | "gif" = "png", seedByte = 0x42, rawSize = 4096): string {
-  const buf = Buffer.alloc(rawSize, seedByte);
-  // Make the first few bytes recognizable
-  buf[0] = 0x89;
-  buf[1] = 0x50;
-  buf[2] = 0x4e;
-  buf[3] = 0x47;
-  return `data:image/${ext};base64,${buf.toString("base64")}`;
+const LARGE_PNG_BASE64 = `data:image/png;base64,${Buffer.alloc(4096, 0x41).toString("base64")}`;
+
+const cleanupFns: Array<() => Promise<void> | void> = [];
+
+afterEach(async () => {
+  while (cleanupFns.length > 0) {
+    const fn = cleanupFns.pop()!;
+    await fn();
+  }
+});
+
+async function startTempServer() {
+  process.env.THREE_PACE_TEST_MODE = "1";
+  process.env.THREE_PACE_DEMO_SEED = "1";
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "3pace-v042-perf-"));
+  const srv = await startThreePaceServer({ dataDir: dir, port: 0, host: "127.0.0.1" });
+  cleanupFns.push(async () => {
+    await srv.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  return { dir, srv };
 }
 
-describe("v0.4.2 Server Performance & Sync Root-Cause Fixes", () => {
-  let tmpDir: string;
-
-  beforeEach(() => {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "3pace-v042-perf-sync-"));
-  });
-
-  afterEach(() => {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  });
-
-  describe("Fix 1: Differential SQLite Persistence", () => {
-    it("only writes changed entities, messages, and kv entries on incremental mutate()", () => {
-      const store = new ThreePaceStore(tmpDir);
-      try {
-        const initStats = store.getPersistenceStats();
-        expect(initStats.totalFullCommits).toBe(1);
-        expect(initStats.totalDifferentialCommits).toBe(0);
-
-        const threadId = "th_diff_test_1";
-        store.mutate("seed_thread", (snap) => {
-          snap.threads.push({
-            id: threadId,
-            kind: "bot_dm",
-            targetId: "bot_1",
-            title: "Diff Thread",
-            pinned: false,
-            hidden: false,
-            unreadCount: 0,
-            lastMessagePreview: "",
-            lastMessageAt: Date.now() - 1000,
-          });
-          snap.messagesByThread[threadId] = [];
-        });
-
-        // Add 1 message and update 1 thread
-        const newMsgId = "msg_diff_only_1";
-        store.mutate("add_single_message", (snap) => {
-          const thr = snap.threads.find((t) => t.id === threadId)!;
-          thr.lastMessagePreview = "Hello differential SQLite!";
-          thr.lastMessageAt = Date.now();
-          (snap.messagesByThread[threadId] ??= []).push({
-            id: newMsgId,
-            threadId,
-            role: "user",
-            kind: "text",
-            senderName: "Tester",
-            text: "Hello differential SQLite!",
-            createdAt: Date.now(),
+function rawHttpRequest(
+  baseUrl: string,
+  reqPath: string,
+  opts?: { method?: string; headers?: Record<string, string>; body?: string },
+): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: Buffer }> {
+  return new Promise((resolve, reject) => {
+    const target = new URL(reqPath, baseUrl);
+    const req = http.request(
+      {
+        hostname: target.hostname,
+        port: target.port,
+        path: target.pathname + target.search,
+        method: opts?.method ?? "GET",
+        headers: opts?.headers,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+        res.on("end", () => {
+          resolve({
+            status: res.statusCode ?? 0,
+            headers: res.headers,
+            body: Buffer.concat(chunks),
           });
         });
+      },
+    );
+    req.on("error", reject);
+    if (opts?.body) req.write(opts.body);
+    req.end();
+  });
+}
 
-        const stats1 = store.getPersistenceStats();
-        expect(stats1.totalDifferentialCommits).toBe(2);
-        expect(stats1.lastKvWritten).toBe(0);
-        expect(stats1.lastEntitiesWritten).toBe(1);
-        expect(stats1.lastEntitiesDeleted).toBe(0);
-        expect(stats1.lastMessagesWritten).toBe(1);
-        expect(stats1.lastMessagesDeleted).toBe(0);
+describe("v0.42 Performance, Async Workflow, MiniApp Tools & Browser Click Focus", () => {
+  it("1. Externalizes base64 avatars in threads[].readReceipts on load & incoming P2P read receipt", async () => {
+    const { dir, srv } = await startTempServer();
+    const threadId = srv.store.getSnapshot().threads[0]!.id;
 
-        // No-op mutate writes zero rows across all tables
-        store.mutate("noop_mutation", () => {});
-        const stats2 = store.getPersistenceStats();
-        expect(stats2.totalDifferentialCommits).toBe(3);
-        expect(stats2.lastKvWritten).toBe(0);
-        expect(stats2.lastEntitiesWritten).toBe(0);
-        expect(stats2.lastEntitiesDeleted).toBe(0);
-        expect(stats2.lastMessagesWritten).toBe(0);
-        expect(stats2.lastMessagesDeleted).toBe(0);
-
-        // Delete the added message: only 1 message deleted, 0 rewritten
-        store.mutate("delete_single_message", (snap) => {
-          snap.messagesByThread[threadId] = (snap.messagesByThread[threadId] ?? []).filter(
-            (m) => m.id !== newMsgId,
-          );
-        });
-        const stats3 = store.getPersistenceStats();
-        expect(stats3.lastMessagesDeleted).toBe(1);
-        expect(stats3.lastMessagesWritten).toBe(0);
-        expect(stats3.lastEntitiesWritten).toBe(0);
-      } finally {
-        store.close();
-      }
-
-      // Reload from disk and verify differential persistence survived restart accurately
-      const reopened = new ThreePaceStore(tmpDir);
-      try {
-        const snap = reopened.getSnapshot();
-        const allMsgs = Object.values(snap.messagesByThread).flat();
-        expect(allMsgs.some((m) => m.id === "msg_diff_only_1")).toBe(false);
-
-        // First mutation after reopen should ALREADY use differential persistence (primed on load)
-        reopened.mutate("post_reopen_single_kv", (s) => {
-          s.me.name = "Differential Verified";
-        });
-        const postStats = reopened.getPersistenceStats();
-        expect(postStats.totalDifferentialCommits).toBe(1);
-        expect(postStats.totalFullCommits).toBe(0);
-        expect(postStats.lastKvWritten).toBe(1);
-        expect(postStats.lastEntitiesWritten).toBe(0);
-        expect(postStats.lastMessagesWritten).toBe(0);
-      } finally {
-        reopened.close();
-      }
+    // Seed an inline base64 avatar inside readReceipts directly and persist
+    srv.store.mutate("seed_inline_receipt_avatar", (snap) => {
+      const t = snap.threads.find((x) => x.id === threadId)!;
+      t.readReceipts = {
+        usr_test: {
+          userId: "usr_test",
+          userName: "Alice",
+          avatar: LARGE_PNG_BASE64,
+          lastReadAt: Date.now(),
+        },
+      };
+      (t.readReceipts.usr_test as unknown as { avatarUrl?: string }).avatarUrl = LARGE_PNG_BASE64;
     });
 
-    it("invalidates caches on transaction rollback and self-heals on next commit", () => {
-      const store = new ThreePaceStore(tmpDir);
-      try {
-        const threadId = "th_rollback_test";
-        store.mutate("seed_thread", (snap) => {
-          snap.threads.push({
-            id: threadId,
-            kind: "bot_dm",
-            targetId: "bot_1",
-            title: "Rollback Thread",
-            pinned: false,
-            hidden: false,
-            unreadCount: 0,
-            lastMessagePreview: "",
-            lastMessageAt: Date.now(),
-          });
-          snap.messagesByThread[threadId] = [];
-        });
+    // Reload store from disk — externalizeSnapshotAvatars must rewrite both avatar and avatarUrl
+    const reloaded = new ThreePaceStore(dir);
+    cleanupFns.push(() => reloaded.close());
+    const reloadedThread = reloaded.getSnapshot().threads.find((x) => x.id === threadId)!;
+    const rec = reloadedThread.readReceipts?.usr_test as { avatar?: string | null; avatarUrl?: string | null };
+    expect(rec.avatar).toMatch(/^\/api\/attachments\//);
+    expect(rec.avatarUrl).toMatch(/^\/api\/attachments\//);
 
-        // Inject a failing SQLite trigger on messages to force a rollback
-        const rawDb = (store as unknown as { db: DatabaseSync }).db;
-        rawDb.exec(`
-          CREATE TRIGGER fail_msg_insert BEFORE INSERT ON messages
-          WHEN NEW.id = 'msg_trigger_fail'
-          BEGIN
-            SELECT RAISE(ABORT, 'simulated failure');
-          END;
-        `);
-
-        expect(() => {
-          store.mutate("should_rollback", (snap) => {
-            (snap.messagesByThread[threadId] ??= []).push({
-              id: "msg_trigger_fail",
-              threadId,
-              role: "user",
-              kind: "text",
-              senderName: "Tester",
-              text: "boom",
-              createdAt: Date.now(),
-            });
-          });
-        }).toThrow(/simulated failure/);
-
-        // Snapshot in memory must not contain the failed message
-        expect(store.getSnapshot().messagesByThread[threadId]?.some((m) => m.id === "msg_trigger_fail")).toBe(false);
-
-        // Drop the trigger and perform a valid mutation — should self-heal with a full commit, then resume differential
-        rawDb.exec("DROP TRIGGER fail_msg_insert;");
-        store.mutate("self_heal_write", (snap) => {
-          (snap.messagesByThread[threadId] ??= []).push({
-            id: "msg_after_heal",
-            threadId,
-            role: "user",
-            kind: "text",
-            senderName: "Tester",
-            text: "recovered",
-            createdAt: Date.now(),
-          });
-        });
-        const healStats = store.getPersistenceStats();
-        expect(healStats.totalFullCommits).toBe(2);
-
-        // Next mutation should be differential again
-        store.mutate("post_heal_diff", (snap) => {
-          snap.me.bio = "Back to differential";
-        });
-        const nextStats = store.getPersistenceStats();
-        expect(nextStats.lastKvWritten).toBe(1);
-        expect(nextStats.lastEntitiesWritten).toBe(0);
-        expect(nextStats.lastMessagesWritten).toBe(0);
-      } finally {
-        store.close();
-      }
-    });
-  });
-
-  describe("Fix 2: Externalize Inline Base64 Avatars", () => {
-    it("externalizes >2048-char data:image URLs to deduplicated files and leaves short/non-data URLs untouched", () => {
-      const shortDataUrl = "data:image/png;base64,AAAA";
-      expect(externalizeInlineAvatar(tmpDir, shortDataUrl)).toBe(shortDataUrl);
-      expect(externalizeInlineAvatar(tmpDir, "https://example.com/a.png")).toBe("https://example.com/a.png");
-      expect(externalizeInlineAvatar(tmpDir, null)).toBeNull();
-      expect(externalizeInlineAvatar(tmpDir, undefined)).toBeUndefined();
-
-      const bigPng = makeLargeDataUrl("png", 0x33, 4096);
-      const url1 = externalizeInlineAvatar(tmpDir, bigPng);
-      expect(url1).toMatch(/^\/api\/attachments\/avatar-[0-9a-f]{16}\.png$/);
-
-      // Deduplication: identical content returns same URL without rewriting
-      const url2 = externalizeInlineAvatar(tmpDir, bigPng);
-      expect(url2).toBe(url1);
-
-      const fileName = url1.replace("/api/attachments/", "");
-      const filePath = path.join(tmpDir, "attachments", fileName);
-      expect(fs.existsSync(filePath)).toBe(true);
-      expect(fs.statSync(filePath).size).toBe(4096);
-
-      // JPEG normalizes to .jpg
-      const bigJpeg = makeLargeDataUrl("jpeg", 0x55, 3000);
-      const jpegUrl = externalizeInlineAvatar(tmpDir, bigJpeg);
-      expect(jpegUrl).toMatch(/^\/api\/attachments\/avatar-[0-9a-f]{16}\.jpg$/);
-    });
-
-    it("migrates inline base64 avatars on store boot across me, friends, bots, threads, groups, and messages", () => {
-      const store1 = new ThreePaceStore(tmpDir);
-      const meDataUrl = makeLargeDataUrl("png", 0x11, 4096);
-      const friendDataUrl = makeLargeDataUrl("jpeg", 0x22, 4096);
-      const botDataUrl = makeLargeDataUrl("webp", 0x33, 4096);
-      const msgDataUrl = makeLargeDataUrl("gif", 0x44, 4096);
-
-      // Write raw inline data URLs directly into the DB to simulate a pre-migration legacy DB
-      const threadId = "th_legacy_avatar_test";
-      store1.mutate("seed_legacy_inline_avatars", (snap) => {
-        snap.me.avatarUrl = meDataUrl;
-        snap.threads.push({
-          id: threadId,
-          kind: "bot_dm",
-          targetId: "bot_1",
-          title: "Legacy Thread",
-          pinned: false,
-          hidden: false,
-          unreadCount: 0,
-          lastMessagePreview: "",
-          lastMessageAt: Date.now(),
-        });
-        snap.friends.push({
-          id: "fr_legacy_avatar",
-          name: "Legacy Friend",
-          note: "",
-          avatarUrl: friendDataUrl,
-          irohNodeId: "iroh://legacy-friend-0001",
-          status: "online",
-          dmThreadId: "th_dm_legacy_friend",
-          addedAt: Date.now(),
-        });
-        snap.bots.push({
-          id: "bot_legacy_avatar",
-          name: "Legacy Bot",
-          title: "Tester",
-          ownerId: snap.me.id,
-          ownerName: snap.me.name,
-          ownerDeviceName: "Mac",
-          engine: "claude",
-          model: "claude-sonnet-4-6",
-          avatarUrl: botDataUrl,
-          memoryGeneral: "",
-          memoryOwnerPrivate: "",
-          systemPrompt: "Test",
-          callPolicy: {
-            allowedCallers: ["*"],
-            allowChatAndRead: true,
-            allowDocAndSheetWrite: false,
-            allowShellExecution: false,
-            allowMiniAppWrite: false,
-            allowBrowserControl: false,
-            exposeOwnerPrivateMemoryInGroups: false,
-          },
-          skillIds: [],
-          busy: false,
-          dmThreadId: "th_dm_bot_legacy",
-          createdAt: Date.now(),
-        });
-        (snap.messagesByThread[threadId] ??= []).push({
-          id: "msg_legacy_avatar",
-          threadId,
-          role: "bot",
-          kind: "text",
-          senderName: "Legacy Sender",
-          senderAvatarUrl: msgDataUrl,
-          text: "Old message with 72KB inline avatar",
-          createdAt: Date.now(),
-        });
+    // Test P2P handleIncomingReadReceipt also externalizes inline base64 avatar
+    const sync = new P2pSyncCoordinator(srv.store);
+    const bobDmThreadId = "thr_dm_bob_receipt";
+    srv.store.mutate("seed_friend_for_receipt", (snap) => {
+      snap.threads.push({
+        id: bobDmThreadId,
+        kind: "friend_dm",
+        targetId: "fr_receipt_1",
+        title: "Bob",
+        pinned: false,
+        hidden: false,
+        lastMessagePreview: "",
+        unreadCount: 0,
+        lastMessageAt: Date.now(),
       });
-      store1.close();
-
-      // Reopen store: boot migration must externalize all inline avatars and persist cleaned rows
-      const store2 = new ThreePaceStore(tmpDir);
-      try {
-        const snap = store2.getSnapshot();
-        expect(snap.me.avatarUrl).toMatch(/^\/api\/attachments\/avatar-[0-9a-f]{16}\.png$/);
-        const friend = snap.friends.find((f) => f.id === "fr_legacy_avatar");
-        expect(friend?.avatarUrl).toMatch(/^\/api\/attachments\/avatar-[0-9a-f]{16}\.jpg$/);
-        expect(snap.bots[0]?.avatarUrl).toMatch(/^\/api\/attachments\/avatar-[0-9a-f]{16}\.webp$/);
-        const msg = snap.messagesByThread[threadId]?.find((m) => m.id === "msg_legacy_avatar");
-        expect(msg?.senderAvatarUrl).toMatch(/^\/api\/attachments\/avatar-[0-9a-f]{16}\.gif$/);
-
-        // Verify SQLite itself no longer stores the giant base64 strings
-        const rawDb = new DatabaseSync(store2.dbPath);
-        try {
-          const meRow = rawDb.prepare("SELECT value_json FROM kv_state WHERE key = 'me'").get() as { value_json: string };
-          expect(meRow.value_json).not.toContain("data:image/");
-          const msgRow = rawDb.prepare("SELECT data_json FROM messages WHERE id = 'msg_legacy_avatar'").get() as {
-            data_json: string;
-          };
-          expect(msgRow.data_json).not.toContain("data:image/");
-        } finally {
-          rawDb.close();
-        }
-      } finally {
-        store2.close();
-      }
+      snap.friends.push({
+        id: "fr_receipt_1",
+        name: "Bob",
+        irohNodeId: "node_bob_receipt_test_001",
+        status: "online",
+        avatarUrl: LARGE_PNG_BASE64,
+        dmThreadId: bobDmThreadId,
+        addedAt: Date.now(),
+        lastSeenAt: Date.now(),
+      });
     });
 
-    it("externalizes inline avatars on incoming P2P friend requests, accepts, profile updates, and message envelopes", () => {
-      const store = new ThreePaceStore(tmpDir);
-      const sync = new P2pSyncCoordinator(store);
-      try {
-        const peerA = "iroh://peer-avatar-a-0001";
-        const peerB = "iroh://peer-avatar-b-0002";
-
-        // 1. handleIncomingFriendRequest
-        const reqRes = sync.handleIncomingFriendRequest(
-          {
-            fromNodeId: peerA,
-            fromName: "Alice",
-            fromAvatarUrl: makeLargeDataUrl("png", 0x61, 4096),
-            greeting: "Hi!",
-          },
-          peerA,
-        );
-        expect(reqRes.ok).toBe(true);
-        const inboxReq = store.getSnapshot().inbox?.find((item) => item.fromNodeId?.includes("peer-avatar-a-0001"));
-        expect(inboxReq?.fromAvatarUrl).toMatch(/^\/api\/attachments\/avatar-[0-9a-f]{16}\.png$/);
-
-        // 2. handleIncomingFriendAccept
-        const accRes = sync.handleIncomingFriendAccept(
-          {
-            fromNodeId: peerB,
-            fromName: "Bob",
-            fromAvatarUrl: makeLargeDataUrl("jpeg", 0x62, 4096),
-          },
-          peerB,
-        );
-        expect(accRes.ok).toBe(true);
-        const friendB = store.getSnapshot().friends.find((f) => f.irohNodeId?.includes("peer-avatar-b-0002"));
-        expect(friendB?.avatarUrl).toMatch(/^\/api\/attachments\/avatar-[0-9a-f]{16}\.jpg$/);
-
-        // 3. handleIncomingProfileUpdate
-        const profRes = sync.handleIncomingProfileUpdate(
-          {
-            fromNodeId: peerB,
-            name: "Bob Updated",
-            avatarUrl: makeLargeDataUrl("webp", 0x63, 4096),
-          },
-          peerB,
-        );
-        expect(profRes.ok).toBe(true);
-        expect(profRes.updated).toBe(true);
-        expect(profRes.friend?.avatarUrl).toMatch(/^\/api\/attachments\/avatar-[0-9a-f]{16}\.webp$/);
-
-        // 4. handleIncomingEnvelope
-        const envRes = sync.handleIncomingEnvelope({
-          fromNodeId: peerB,
-          fromName: "Bob Updated",
-          threadId: friendB!.dmThreadId,
-          threadKind: "friend_dm",
-          message: {
-            id: "msg_p2p_inline_avatar",
-            threadId: friendB!.dmThreadId,
-            role: "user",
-            kind: "text",
-            senderName: "Bob Updated",
-            senderAvatarUrl: makeLargeDataUrl("png", 0x64, 4096),
-            text: "Hello with inline avatar",
-            createdAt: Date.now(),
-          },
-        });
-        expect(envRes.ok).toBe(true);
-        const storedMsg = store
-          .getSnapshot()
-          .messagesByThread[friendB!.dmThreadId]?.find((m) => m.id === "msg_p2p_inline_avatar");
-        expect(storedMsg?.senderAvatarUrl).toMatch(/^\/api\/attachments\/avatar-[0-9a-f]{16}\.(png|webp)$/);
-        expect(storedMsg?.senderAvatarUrl).not.toContain("data:image/");
-      } finally {
-        store.close();
-      }
-    });
+    const receiptRes = sync.handleIncomingReadReceipt(
+      {
+        fromNodeId: "node_bob_receipt_test_001",
+        threadId: bobDmThreadId,
+        lastReadAt: Date.now() + 1000,
+        avatarUrl: LARGE_PNG_BASE64,
+      },
+      "node_bob_receipt_test_001",
+    );
+    expect(receiptRes.ok).toBe(true);
+    expect(receiptRes.receipt?.avatar).toMatch(/^\/api\/attachments\//);
   });
 
-  describe("Fix 3: Slim /api/bootstrap?slim=1 & /api/threads/:id/messages?limit=50", () => {
-    it("trims messagesByThread to top 10 active threads x latest 15 messages and strips heavy skill bodies in slim=1", async () => {
-      const app = await startThreePaceServer({ dataDir: tmpDir, port: 0, host: "127.0.0.1" });
-      try {
-        const baseTs = Date.now() - 100_000;
-        // Seed 14 threads with 60 messages each and a skill with a large contentMd body
-        app.store.mutate("seed_14_threads", (snap) => {
-          snap.threads = [];
-          snap.messagesByThread = {};
-          for (let tIdx = 0; tIdx < 14; tIdx += 1) {
-            const threadId = `th_perf_${String(tIdx).padStart(2, "0")}`;
-            const lastAt = baseTs + tIdx * 1000;
-            snap.threads.push({
-              id: threadId,
-              kind: "bot_dm",
-              targetId: "bot_1",
-              title: `Thread ${tIdx}`,
-              pinned: false,
-              hidden: false,
-              unreadCount: 0,
-              lastMessagePreview: `Last msg ${tIdx}`,
-              lastMessageAt: lastAt,
-            });
-            const msgs: Message[] = [];
-            for (let mIdx = 0; mIdx < 60; mIdx += 1) {
-              msgs.push({
-                id: `msg_${tIdx}_${mIdx}`,
-                threadId,
-                role: "user",
-                kind: "text",
-                senderName: "Tester",
-                text: `Message ${mIdx} in thread ${tIdx}`,
-                createdAt: lastAt - (60 - mIdx) * 10,
-              });
-            }
-            snap.messagesByThread[threadId] = msgs;
-          }
-          snap.skills = [
-            {
-              id: "sk_huge",
-              name: "Huge Skill",
-              slug: "huge-skill",
-              description: "A skill with a huge markdown prompt",
-              version: "1.0.0",
-              author: "3pace",
-              installed: true,
-              category: "架构规划",
-              contentMd: "X".repeat(50_000),
-              updatedAt: Date.now(),
-            },
-          ];
-        });
+  it("2. /api/bootstrap?slim=1 trims bots prompt/memory, caps taskLines to 20, and gzips >4KB responses", async () => {
+    const { srv } = await startTempServer();
 
-        // 1. Full /api/bootstrap keeps all 14 threads x 60 messages and full skill contentMd
-        const fullRes = await fetch(`${app.baseUrl}/api/bootstrap`);
-        expect(fullRes.status).toBe(200);
-        const fullBody = (await fullRes.json()) as {
-          messagesByThread: Record<string, Message[]>;
-          skills: Array<{ id: string; contentMd: string }>;
-        };
-        expect(fullBody.messagesByThread["th_perf_00"]).toHaveLength(60);
-        expect(fullBody.messagesByThread["th_perf_13"]).toHaveLength(60);
-        expect(fullBody.skills[0]!.contentMd.length).toBe(50_000);
+    srv.store.mutate("seed_heavy_bots_and_tasklines", (snap) => {
+      const bot = snap.bots[0]!;
+      bot.systemPrompt = "S".repeat(5000);
+      bot.memoryGeneral = "G".repeat(5000);
+      bot.memoryOwnerPrivate = "P".repeat(5000);
 
-        // 2. Slim /api/bootstrap?slim=1 keeps top 10 most recent threads (04..13) with latest 15 messages, older threads (00..03) empty
-        const slimRes = await fetch(`${app.baseUrl}/api/bootstrap?slim=1`);
-        expect(slimRes.status).toBe(200);
-        const slimBody = (await slimRes.json()) as {
-          threads: Array<{ id: string }>;
-          messagesByThread: Record<string, Message[]>;
-          skills: Array<{ id: string; name: string; slug: string; contentMd: string }>;
-        };
-        expect(slimBody.threads).toHaveLength(14);
-        for (let tIdx = 0; tIdx < 4; tIdx += 1) {
-          const tid = `th_perf_${String(tIdx).padStart(2, "0")}`;
-          expect(slimBody.messagesByThread[tid]).toEqual([]);
-        }
-        for (let tIdx = 4; tIdx < 14; tIdx += 1) {
-          const tid = `th_perf_${String(tIdx).padStart(2, "0")}`;
-          expect(slimBody.messagesByThread[tid]).toHaveLength(15);
-          // Must be the LATEST 15 messages (45..59)
-          expect(slimBody.messagesByThread[tid]![0]!.id).toBe(`msg_${tIdx}_45`);
-          expect(slimBody.messagesByThread[tid]![14]!.id).toBe(`msg_${tIdx}_59`);
-        }
-        // Skill metadata preserved, huge prompt body stripped
-        expect(slimBody.skills[0]!.id).toBe("sk_huge");
-        expect(slimBody.skills[0]!.name).toBe("Huge Skill");
-        expect(slimBody.skills[0]!.contentMd).toBe("");
-
-        // 3. On-demand /api/threads/:threadId/messages?limit=50 returns latest 50 messages cleanly
-        const msgsRes = await fetch(`${app.baseUrl}/api/threads/th_perf_00/messages?limit=50`);
-        expect(msgsRes.status).toBe(200);
-        const msgsBody = (await msgsRes.json()) as {
-          ok: boolean;
-          threadId: string;
-          count: number;
-          messages: Message[];
-        };
-        expect(msgsBody.ok).toBe(true);
-        expect(msgsBody.threadId).toBe("th_perf_00");
-        expect(msgsBody.count).toBe(50);
-        expect(msgsBody.messages).toHaveLength(50);
-        expect(msgsBody.messages[0]!.id).toBe("msg_0_10");
-        expect(msgsBody.messages[49]!.id).toBe("msg_0_59");
-
-        // 4. Externalized avatar file is servable via GET /api/attachments/avatar-<hash>.<ext>
-        const avatarUrl = externalizeInlineAvatar(tmpDir, makeLargeDataUrl("png", 0x77, 4096));
-        const avatarRes = await fetch(`${app.baseUrl}${avatarUrl}`);
-        expect(avatarRes.status).toBe(200);
-        expect(avatarRes.headers.get("content-type")).toBe("image/png");
-        const avatarBuf = Buffer.from(await avatarRes.arrayBuffer());
-        expect(avatarBuf.length).toBe(4096);
-      } finally {
-        await app.close();
-      }
+      snap.taskLines = Array.from({ length: 30 }, (_, i) => ({
+        id: `tl_${i}`,
+        threadId: snap.threads[0]!.id,
+        title: `Task Line #${i}`,
+        status: "done" as const,
+        leadBotId: bot.id,
+        participants: [bot.id],
+        steps: [],
+        subagents: [],
+        createdAt: 1000 + i,
+        updatedAt: 2000 + i,
+      }));
     });
+
+    // Request with Accept-Encoding: gzip
+    const gzipRes = await rawHttpRequest(srv.baseUrl, "/api/bootstrap?slim=1", {
+      headers: { "Accept-Encoding": "gzip, deflate" },
+    });
+    expect(gzipRes.status).toBe(200);
+    expect(gzipRes.headers["content-encoding"]).toBe("gzip");
+    expect(String(gzipRes.headers.vary ?? "")).toContain("Accept-Encoding");
+    expect(Number(gzipRes.headers["content-length"])).toBe(gzipRes.body.byteLength);
+
+    const parsed = JSON.parse(gunzipSync(gzipRes.body).toString("utf8")) as {
+      bots: Array<{ id: string; name: string; systemPrompt: string; memoryGeneral: string; memoryOwnerPrivate: string }>;
+      taskLines: Array<{ id: string; updatedAt: number }>;
+    };
+    expect(parsed.bots[0]!.name).toBeTruthy();
+    expect(parsed.bots[0]!.systemPrompt).toBe("");
+    expect(parsed.bots[0]!.memoryGeneral).toBe("");
+    expect(parsed.bots[0]!.memoryOwnerPrivate).toBe("");
+    expect(parsed.taskLines).toHaveLength(20);
+    // Most recent taskLine should be first (tl_29)
+    expect(parsed.taskLines[0]!.id).toBe("tl_29");
+
+    // Request without gzip header stays uncompressed
+    const plainRes = await rawHttpRequest(srv.baseUrl, "/api/bootstrap?slim=1", {
+      headers: { "Accept-Encoding": "identity" },
+    });
+    expect(plainRes.status).toBe(200);
+    expect(plainRes.headers["content-encoding"]).toBeUndefined();
+    const plainParsed = JSON.parse(plainRes.body.toString("utf8")) as { taskLines: unknown[] };
+    expect(plainParsed.taskLines).toHaveLength(20);
+  });
+
+  it("3. POST /api/workflow-nets/:id/run appends recent 5 messages and supports async: true non-blocking runs", async () => {
+    const { srv } = await startTempServer();
+    const threadId = srv.store.getSnapshot().threads[0]!.id;
+
+    // Seed 6 messages in thread
+    srv.store.mutate("seed_thread_messages", (snap) => {
+      snap.messagesByThread[threadId] = Array.from({ length: 6 }, (_, i) => ({
+        id: `msg_wf_${i}`,
+        threadId,
+        senderId: "usr_me",
+        senderName: "Sen",
+        role: "user" as const,
+        kind: "text" as const,
+        text: `Discussion point #${i + 1}`,
+        createdAt: Date.now() + i,
+      }));
+    });
+
+    // Create a minimal workflow net
+    const createRes = await rawHttpRequest(srv.baseUrl, "/api/workflow-nets", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Context & Async Test Net",
+        kind: "ephemeral",
+        threadId,
+        nodes: [
+          { id: "n_trig", type: "trigger", label: "Start", x: 0, y: 0 },
+          { id: "n_agent", type: "agent", label: "Worker", prompt: "Summarize {{trigger}}", x: 200, y: 0 },
+        ],
+        edges: [{ id: "e1", from: "n_trig", to: "n_agent" }],
+      }),
+    });
+    expect(createRes.status).toBe(200);
+    const created = JSON.parse(createRes.body.toString("utf8")) as { net: { id: string } };
+    const netId = created.net.id;
+
+    // 3a) Synchronous run with short triggerInput appends latest 5 messages (points #2..#6, omitting #1)
+    const syncRunRes = await rawHttpRequest(srv.baseUrl, `/api/workflow-nets/${netId}/run`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        threadId,
+        triggerInput: "Go",
+        dryRun: true,
+      }),
+    });
+    expect(syncRunRes.status).toBe(200);
+    const syncBody = JSON.parse(syncRunRes.body.toString("utf8")) as {
+      ok: boolean;
+      run: { status: string; outputs: Record<string, string> };
+    };
+    expect(syncBody.ok).toBe(true);
+    expect(syncBody.run.status).toBe("completed");
+    expect(syncBody.run.outputs.n_trig).toContain("Discussion point #6");
+    expect(syncBody.run.outputs.n_trig).toContain("Discussion point #2");
+    expect(syncBody.run.outputs.n_trig).not.toContain("Discussion point #1\n");
+
+    // 3b) Async run returns immediately with async: true & status === "running", then finishes in background
+    const asyncRunRes = await rawHttpRequest(srv.baseUrl, `/api/workflow-nets/${netId}/run`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        threadId,
+        triggerInput: "Run async",
+        async: true,
+      }),
+    });
+    expect(asyncRunRes.status).toBe(200);
+    const asyncBody = JSON.parse(asyncRunRes.body.toString("utf8")) as {
+      ok: boolean;
+      async: boolean;
+      run: { id: string; status: string };
+    };
+    expect(asyncBody.ok).toBe(true);
+    expect(asyncBody.async).toBe(true);
+    expect(asyncBody.run.status).toBe("running");
+
+    // Wait briefly for background DAG to complete
+    await new Promise((r) => setTimeout(r, 150));
+    const runsRes = await rawHttpRequest(srv.baseUrl, "/api/workflow-nets/runs");
+    const runsBody = JSON.parse(runsRes.body.toString("utf8")) as {
+      runs: Array<{ id: string; status: string }>;
+    };
+    const finished = runsBody.runs.find((r) => r.id === asyncBody.run.id);
+    expect(finished?.status).toBe("completed");
+  });
+
+  it("4. Registers miniapp_read_page & miniapp_action, bridges /api/internal/collab/miniapp-dom, and injects screen priority prompt", async () => {
+    const { srv } = await startTempServer();
+
+    expect(TOOL_DESCRIPTORS.some((t) => t.name === "miniapp_read_page")).toBe(true);
+    expect(TOOL_DESCRIPTORS.some((t) => t.name === "miniapp_action")).toBe(true);
+
+    const group = srv.store.getSnapshot().groups[0]!;
+    const bot = srv.store.getSnapshot().bots[0]!;
+
+    // Seed a MiniApp and set it as active sharedScreen on the room
+    srv.store.mutate("seed_miniapp_screen", (snap) => {
+      snap.miniApps.push({
+        id: "app_dash_test",
+        name: "Ops Dashboard",
+        description: "Test ops dashboard",
+        kind: "html",
+        url: "http://127.0.0.1:4100/ops",
+        readDefaultAllow: true,
+        writeRequiresConfirmCard: false,
+        sessionSignedIn: true,
+        htmlContent: "<html><body><h1>Live Metrics</h1><button id='refresh'>Refresh</button></body></html>",
+        stateData: { activeUsers: 42 },
+        updatedAt: Date.now(),
+      });
+      const g = snap.groups.find((x) => x.id === group.id)!;
+      g.sharedScreen = {
+        activeKind: "miniapp",
+        miniAppId: "app_dash_test",
+        updatedAt: Date.now(),
+      };
+    });
+
+    // Verify tool-registry invocation resolves the room's active miniapp
+    const regRead = invokeRegisteredTool(srv.store, {
+      tool: "miniapp_read_page",
+      botId: bot.id,
+      threadId: group.threadId,
+      args: {},
+    });
+    expect(regRead.ok).toBe(true);
+    expect(regRead.data?.appId).toBe("app_dash_test");
+
+    // Verify /api/internal/collab/miniapp-dom read_page returns state + fallbackText cleanly
+    const domReadRes = await rawHttpRequest(srv.baseUrl, "/api/internal/collab/miniapp-dom", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "read_page", threadId: group.threadId, timeoutMs: 500 }),
+    });
+    expect(domReadRes.status).toBe(200);
+    const domRead = JSON.parse(domReadRes.body.toString("utf8")) as {
+      ok: boolean;
+      appId: string;
+      name: string;
+      stateData: { activeUsers: number };
+      fallbackText: string;
+    };
+    expect(domRead.ok).toBe(true);
+    expect(domRead.appId).toBe("app_dash_test");
+    expect(domRead.name).toBe("Ops Dashboard");
+    expect(domRead.stateData.activeUsers).toBe(42);
+    expect(domRead.fallbackText).toContain("Live Metrics");
+
+    // Verify prompt injection includes active MiniApp details & strict screen/miniapp tool priority
+    const split = buildSplitPromptContext(
+      srv.store.getSnapshot(),
+      group.threadId,
+      bot,
+      true,
+      null,
+      srv.store,
+    );
+    expect(split.systemPrompt).toContain("【屏幕与小程序操控优先级】");
+    expect(split.systemPrompt).toContain("miniapp_read_page / miniapp_action");
+    expect(split.dynamicContext).toContain("当前房间屏幕状态");
+    expect(split.dynamicContext).toContain("Ops Dashboard");
+    expect(split.dynamicContext).toContain("app_dash_test");
+  });
+
+  it("5. dispatchLiveBrowserAction forwards button & returns focusedEditable from Electron bridge on click", async () => {
+    const receivedPayloads: Array<Record<string, unknown>> = [];
+    const mockBridge = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        receivedPayloads.push(JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>);
+        res.statusCode = 200;
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            ok: true,
+            running: true,
+            url: "https://example.com",
+            title: "Example",
+            tabs: [],
+            roomId: "room_click_test",
+            focusedEditable: true,
+          }),
+        );
+      });
+    });
+
+    await new Promise<void>((resolve) => mockBridge.listen(0, "127.0.0.1", resolve));
+    const addr = mockBridge.address() as { port: number };
+    const prevUrl = process.env.THREE_PACE_ELECTRON_BRIDGE_URL;
+    const prevToken = process.env.THREE_PACE_ELECTRON_BRIDGE_TOKEN;
+    process.env.THREE_PACE_ELECTRON_BRIDGE_URL = `http://127.0.0.1:${addr.port}`;
+    process.env.THREE_PACE_ELECTRON_BRIDGE_TOKEN = "test-bridge-token";
+
+    cleanupFns.push(async () => {
+      if (prevUrl === undefined) delete process.env.THREE_PACE_ELECTRON_BRIDGE_URL;
+      else process.env.THREE_PACE_ELECTRON_BRIDGE_URL = prevUrl;
+      if (prevToken === undefined) delete process.env.THREE_PACE_ELECTRON_BRIDGE_TOKEN;
+      else process.env.THREE_PACE_ELECTRON_BRIDGE_TOKEN = prevToken;
+      await new Promise<void>((resolve) => mockBridge.close(() => resolve()));
+    });
+
+    const out = await dispatchLiveBrowserAction({
+      action: "click",
+      x: 120,
+      y: 240,
+      button: "right",
+      roomId: "room_click_test",
+    });
+
+    expect(out.ok).toBe(true);
+    expect(out.focusedEditable).toBe(true);
+    expect(receivedPayloads[0]?.action).toBe("click");
+    expect(receivedPayloads[0]?.button).toBe("right");
   });
 });

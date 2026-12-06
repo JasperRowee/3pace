@@ -328,7 +328,12 @@ function MessageActionPopover({
       setMeasuredH(null);
       return;
     }
-    const handleScrollDismiss = () => onClose();
+    const handleScrollDismiss = (e: Event) => {
+      if (popoverRef.current && e.target instanceof Node && popoverRef.current.contains(e.target)) {
+        return;
+      }
+      onClose();
+    };
     window.addEventListener("scroll", handleScrollDismiss, true);
     return () => {
       window.removeEventListener("scroll", handleScrollDismiss, true);
@@ -408,7 +413,7 @@ function MessageActionPopover({
   const cols = actions.length >= 5 ? 5 : Math.max(1, actions.length);
   const popWidth = Math.min(278, vw - 24);
   const fallbackH =
-    (onToggleReaction ? (emojiPickerOpen ? 198 : 48) : 0) +
+    (onToggleReaction ? (emojiPickerOpen ? 248 : 48) : 0) +
     (actions.length > cols ? 104 : 54) +
     18;
   const estHeight = measuredH ?? fallbackH;
@@ -551,10 +556,15 @@ function MessageActionPopover({
 
             {emojiPickerOpen && (
               <div
+                className="grid-cols-6 max-h-[200px] overflow-y-auto tp-no-scrollbar"
                 style={{
                   display: "grid",
-                  gridTemplateColumns: "repeat(4, minmax(0, 1fr))",
+                  gridTemplateColumns: "repeat(6, minmax(0, 1fr))",
                   gap: 3,
+                  maxHeight: 200,
+                  overflowY: "auto",
+                  WebkitOverflowScrolling: "touch",
+                  overscrollBehavior: "contain",
                   paddingTop: 2,
                   paddingBottom: actions.length > 0 ? 6 : 0,
                   borderBottom: actions.length > 0 ? "0.5px solid rgba(255, 255, 255, 0.10)" : "none",

@@ -55,6 +55,7 @@ import {
   RotateCcw,
   Shield,
   ShieldAlert,
+  SlidersHorizontal,
   Sparkles,
   Square,
   Trash2,
@@ -122,6 +123,11 @@ export interface MessageBubbleRowProps {
   ) => void;
   onSendToTerminal?: (command: string) => void;
   onEnterExecuteFromInterview?: (summaryMarkdown: string, session: InterviewSession) => void;
+  launchActions?: {
+    onStartWork: () => void;
+    onEditWorkflow: () => void;
+    launching?: boolean;
+  };
   onOpenDoc: (docId: string) => void;
   onRefresh: () => Promise<void>;
 }
@@ -1857,6 +1863,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
   onFocusLiveSurface,
   onSendToTerminal,
   onEnterExecuteFromInterview,
+  launchActions,
   onOpenDoc,
   onRefresh,
 }: MessageBubbleRowProps) {
@@ -2530,7 +2537,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
             aria-label="选择表情回应"
             onClick={(e) => e.stopPropagation()}
             className={cn(
-              "tp-popover pointer-events-auto absolute bottom-full z-[60] mb-1.5 w-[164px] rounded-[12px] p-1.5",
+              "tp-popover pointer-events-auto absolute bottom-full z-[60] mb-1.5 w-[272px] rounded-[12px] p-1.5",
               menuAlignClass,
             )}
             style={{
@@ -2539,7 +2546,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
               boxShadow: "var(--shadow-popover)",
             }}
           >
-            <div className="grid grid-cols-4 gap-1">
+            <div className="grid max-h-[210px] grid-cols-8 gap-0.5 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
               {FLUENT_EMOJI_PICKER_LIST.map((emoji) => {
                 const label = FLUENT_EMOJI_LABELS[emoji] ?? emoji;
                 const isPopping = poppingEmoji === emoji;
@@ -2550,11 +2557,11 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
                     aria-label={`回应 ${label}`}
                     title={label}
                     onClick={() => triggerReactionPick(emoji, true)}
-                    className="tp-press inline-flex h-[34px] w-[34px] items-center justify-center rounded-[9px] border-0 bg-transparent p-0 transition-transform duration-150 hover:scale-120 hover:bg-[var(--bg-hover)] cursor-pointer"
+                    className="tp-press inline-flex h-[30px] w-[30px] items-center justify-center rounded-[8px] border-0 bg-transparent p-0 transition-transform duration-150 hover:scale-120 hover:bg-[var(--bg-hover)] cursor-pointer"
                   >
                     <FluentEmoji
                       emoji={emoji}
-                      size={18}
+                      size={17}
                       className={isPopping ? "tp-emoji-pop" : undefined}
                     />
                   </button>
@@ -3792,31 +3799,81 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
         </div>
 
         {!multiSelectMode ? (
-          <div
-            style={{
-              left: nearBottomEdge ? rowGutter + 6 : rowGutter,
-              maxWidth: `calc(100% - ${nearBottomEdge ? rowGutter + 6 : rowGutter}px)`,
-            }}
-            className={cn(
-              "pointer-events-none absolute z-20 transition-opacity",
-              nearBottomEdge ? "bottom-1.5" : "top-full pt-1",
-              keepToolsVisible
-                ? "pointer-events-auto opacity-100"
-                : "opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100",
-            )}
-          >
+          launchActions ? (
             <div
-              className="tp-hover-action-bar relative flex max-w-full flex-wrap items-center gap-0.5 rounded-[16px] px-1.5 py-0.5 text-[var(--ink-tertiary)]"
-              style={{
-                background: "color-mix(in srgb, var(--bg-elevated) 96%, transparent)",
-                border: "0.5px solid var(--edge-strong)",
-                boxShadow: "0 4px 14px rgba(0, 0, 0, 0.08)",
-                backdropFilter: "blur(10px)",
-              }}
+              style={{ paddingLeft: rowGutter }}
+              className="mt-1.5 flex flex-wrap items-center gap-1.5"
             >
-              {tools}
+              <button
+                type="button"
+                disabled={launchActions.launching}
+                onClick={launchActions.onStartWork}
+                className="tp-press inline-flex h-[26px] cursor-pointer items-center gap-1.5 rounded-[7px] border-0 bg-[var(--ink-primary)] px-2.5 text-[11.5px] font-medium text-[var(--bg-canvas)] transition-opacity hover:opacity-90 disabled:opacity-50"
+              >
+                {launchActions.launching ? (
+                  <Loader2 size={11} className="animate-spin" />
+                ) : (
+                  <Play size={10} fill="currentColor" />
+                )}
+                <span>开工</span>
+              </button>
+              <button
+                type="button"
+                onClick={launchActions.onEditWorkflow}
+                className="tp-press inline-flex h-[26px] cursor-pointer items-center gap-1 rounded-[7px] bg-transparent px-2.5 text-[11.5px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+                style={{ border: "0.5px solid var(--edge-hairline)" }}
+              >
+                <SlidersHorizontal size={11} strokeWidth={1.8} />
+                <span>编辑工作流</span>
+              </button>
+              <div
+                className={cn(
+                  "relative z-20 transition-opacity",
+                  keepToolsVisible
+                    ? "pointer-events-auto opacity-100"
+                    : "pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100",
+                )}
+              >
+                <div
+                  className="tp-hover-action-bar relative flex max-w-full flex-wrap items-center gap-0.5 rounded-[16px] px-1.5 py-0.5 text-[var(--ink-tertiary)]"
+                  style={{
+                    background: "color-mix(in srgb, var(--bg-elevated) 96%, transparent)",
+                    border: "0.5px solid var(--edge-strong)",
+                    boxShadow: "0 4px 14px rgba(0, 0, 0, 0.08)",
+                    backdropFilter: "blur(10px)",
+                  }}
+                >
+                  {tools}
+                </div>
+              </div>
             </div>
-          </div>
+          ) : (
+            <div
+              style={{
+                left: nearBottomEdge ? rowGutter + 6 : rowGutter,
+                maxWidth: `calc(100% - ${nearBottomEdge ? rowGutter + 6 : rowGutter}px)`,
+              }}
+              className={cn(
+                "pointer-events-none absolute z-20 transition-opacity",
+                nearBottomEdge ? "bottom-1.5" : "top-full pt-1",
+                keepToolsVisible
+                  ? "pointer-events-auto opacity-100"
+                  : "opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100",
+              )}
+            >
+              <div
+                className="tp-hover-action-bar relative flex max-w-full flex-wrap items-center gap-0.5 rounded-[16px] px-1.5 py-0.5 text-[var(--ink-tertiary)]"
+                style={{
+                  background: "color-mix(in srgb, var(--bg-elevated) 96%, transparent)",
+                  border: "0.5px solid var(--edge-strong)",
+                  boxShadow: "0 4px 14px rgba(0, 0, 0, 0.08)",
+                  backdropFilter: "blur(10px)",
+                }}
+              >
+                {tools}
+              </div>
+            </div>
+          )
         ) : null}
       </div>
 

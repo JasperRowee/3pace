@@ -419,12 +419,12 @@ export function MessagesView() {
       } else if (surface === "browser" || surface === "web") {
         setActiveDockSection("screen");
         setActiveScreenSubTab("browser");
+      } else if (surface === "miniapp") {
+        setActiveDockSection("screen");
+        setActiveScreenSubTab("miniapp");
       } else {
         setActiveDockSection("screen");
         setActiveScreenSubTab("control");
-        if (surface === "miniapp") {
-          handleSelectScreenKind("miniapp");
-        }
       }
     },
     [handleSelectScreenKind],

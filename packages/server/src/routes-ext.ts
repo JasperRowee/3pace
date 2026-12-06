@@ -56,6 +56,7 @@ import {
 } from "./ai/model-lab-arena.ts";
 import { resolveThreadExecutionWorkspace, runSinglePrompt, stopThreadAiRun } from "./ai/runner.ts";
 import { saveUploadedAttachment } from "./attachments.ts";
+import { dispatchMiniAppDomCommand, type MiniAppDomAction } from "./tool-miniapp-ops.ts";
 import { dispatchBotToThread, postThreadMessage, pushMessageToP2pIfRegistered, unlockThreadOneShotGreenlight } from "./chat-engine.ts";
 import type { ThreePaceStore } from "./db.ts";
 import { type WorkspaceImportOptions, importWorkspaceBackupReadOnly } from "./migrate.ts";
@@ -2236,6 +2237,122 @@ export async function handleExtendedMutationRoute(
     };
   }
 
+  if (method === "POST" && pathname === "/api/internal/collab/miniapp-dom") {
+    const snap = store.getSnapshot();
+    const rawAction = typeof body.action === "string" ? body.action.trim() : "read_page";
+    const allowedActions = new Set<MiniAppDomAction>(["read_page", "click", "type", "navigate", "eval"]);
+    if (!allowedActions.has(rawAction as MiniAppDomAction)) {
+      return {
+        handled: true,
+        status: 400,
+        payload: { ok: false, error: `不支持的 miniapp_action 操作: ${rawAction}` },
+      };
+    }
+    const action = rawAction as MiniAppDomAction;
+    const threadIdArg = typeof body.threadId === "string" && body.threadId.trim() ? body.threadId.trim() : null;
+    const explicitAppId =
+      (typeof body.appId === "string" && body.appId.trim()) ||
+      (typeof body.miniAppId === "string" && body.miniAppId.trim()) ||
+      "";
+
+    const roomGroup = threadIdArg
+      ? snap.groups.find((g) => g.threadId === threadIdArg || g.id === threadIdArg)
+      : undefined;
+    const activeScreenAppId =
+      roomGroup?.sharedScreen?.activeKind === "miniapp" && roomGroup.sharedScreen.miniAppId
+        ? roomGroup.sharedScreen.miniAppId
+        : roomGroup?.sharedScreen?.miniAppId || "";
+
+    const targetApp =
+      (explicitAppId ? snap.miniApps.find((a) => a.id === explicitAppId || a.name === explicitAppId) : undefined) ??
+      (activeScreenAppId ? snap.miniApps.find((a) => a.id === activeScreenAppId) : undefined) ??
+      snap.miniApps[0];
+
+    if (!targetApp) {
+      return {
+        handled: true,
+        status: 404,
+        payload: { ok: false, error: "未找到可用的小程序（请先在房间打开小程序或指定 appId）" },
+      };
+    }
+
+    const defaultTimeout =
+      process.env.THREE_PACE_TEST_MODE === "1"
+        ? 500
+        : action === "read_page"
+          ? 4000
+          : 10000;
+    const timeoutMs =
+      typeof body.timeoutMs === "number" && Number.isFinite(body.timeoutMs)
+        ? Math.max(500, Math.min(30000, Math.round(body.timeoutMs)))
+        : defaultTimeout;
+
+    const domRes = await dispatchMiniAppDomCommand(
+      store,
+      targetApp.id,
+      {
+        action,
+        selector: typeof body.selector === "string" ? body.selector : undefined,
+        text: typeof body.text === "string" ? body.text : undefined,
+        url: typeof body.url === "string" ? body.url : undefined,
+        script: typeof body.script === "string" ? body.script : undefined,
+      },
+      timeoutMs,
+    );
+
+    if (action === "read_page") {
+      const stateData = targetApp.stateData ?? {};
+      const rawHtml = typeof targetApp.htmlContent === "string" ? targetApp.htmlContent : "";
+      const fallbackText = rawHtml
+        ? rawHtml
+            .replace(/<script[\s\S]*?<\/script>/gi, " ")
+            .replace(/<style[\s\S]*?<\/style>/gi, " ")
+            .replace(/<[^>]+>/g, " ")
+            .replace(/\s+/g, " ")
+            .trim()
+            .slice(0, 4000)
+        : "";
+      return {
+        handled: true,
+        status: 200,
+        payload: {
+          ok: true,
+          appId: targetApp.id,
+          miniAppId: targetApp.id,
+          name: targetApp.name,
+          url: targetApp.url,
+          stateData,
+          requestId: domRes.requestId,
+          ...(domRes.ok
+            ? { dom: domRes.result ?? null, source: "webview_dom" }
+            : {
+                dom: null,
+                domTimedOut: Boolean(domRes.timedOut),
+                fallbackText,
+                source: "state_and_html_fallback",
+              }),
+        },
+      };
+    }
+
+    return {
+      handled: true,
+      status: 200,
+      payload: {
+        ok: domRes.ok || Boolean(domRes.timedOut),
+        dispatched: true,
+        appId: targetApp.id,
+        miniAppId: targetApp.id,
+        name: targetApp.name,
+        action,
+        requestId: domRes.requestId,
+        ...(domRes.result !== undefined ? { result: domRes.result } : {}),
+        ...(domRes.timedOut ? { domTimedOut: true, note: "DOM 命令已通过 mini_app_dom_cmd SSE 频道下发" } : {}),
+        ...(domRes.error && !domRes.timedOut ? { error: domRes.error } : {}),
+      },
+    };
+  }
+
   if (method === "PATCH" && pathname === "/api/assistant/heartbeat") {
     const patch: Partial<ExtendedAssistantHeartbeatConfig> = {};
     if (typeof body.enabled === "boolean") patch.enabled = body.enabled;
@@ -2970,21 +3087,42 @@ export async function handleExtendedMutationRoute(
 
   const wfRunParams = method === "POST" ? matchPath(pathname, "/api/workflow-nets/:id/run") : null;
   if (wfRunParams?.id) {
-    const triggerInput =
+    let triggerInput =
       typeof body.triggerInput === "string"
         ? body.triggerInput
         : typeof body.inputText === "string"
           ? body.inputText
           : undefined;
     const threadIdArg = typeof body.threadId === "string" ? body.threadId : null;
-    const ws = resolveThreadExecutionWorkspace(store.getSnapshot(), threadIdArg ?? undefined);
+    const snapNow = store.getSnapshot();
+
+    if (body.includeRecentContext !== false && threadIdArg) {
+      const trimmedInput = (triggerInput ?? "").trim();
+      if (trimmedInput.length < 240) {
+        const recentMsgs = (snapNow.messagesByThread[threadIdArg] ?? [])
+          .filter((m) => typeof m.text === "string" && m.text.trim().length > 0)
+          .slice(-5);
+        if (recentMsgs.length > 0) {
+          const summary = recentMsgs
+            .map((m) => `${m.senderName || m.role}: ${m.text.trim().slice(0, 300)}`)
+            .join("\n");
+          triggerInput = trimmedInput
+            ? `${trimmedInput}\n\n[最近对话上下文]\n${summary}`
+            : `[最近对话上下文]\n${summary}`;
+        }
+      }
+    }
+
+    const ws = resolveThreadExecutionWorkspace(snapNow, threadIdArg ?? undefined);
     const executor = buildRealWorkflowAgentExecutor(body.dryRun === true);
+    const isAsyncRun = body.async === true && body.dryRun !== true;
     const res = await startWorkflowNetRun(store, decodeURIComponent(wfRunParams.id), {
       threadId: threadIdArg,
       requesterUserId: typeof body.requesterUserId === "string" ? body.requesterUserId : null,
       requesterName: typeof body.requesterName === "string" ? body.requesterName : null,
       ...(triggerInput !== undefined ? { triggerInput } : {}),
       ...(typeof body.dryRun === "boolean" ? { dryRun: body.dryRun } : {}),
+      ...(isAsyncRun ? { async: true } : {}),
       ...(ws.cwd ? { cwd: ws.cwd } : {}),
       ...(executor ? { executeAgentNode: executor } : {}),
     });

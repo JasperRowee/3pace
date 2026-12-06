@@ -98,6 +98,7 @@ declare module "./models.ts" {
     removedByPeer?: boolean;
     removedAt?: number;
     workflowTopMode?: import("./models.ts").WorkflowTopMode;
+    approvalPolicy?: import("./models.ts").ApprovalReleasePolicy;
   }
 
   interface Message {

@@ -17,6 +17,7 @@ import type {
 import type { ThreePaceStore } from "../db.ts";
 import {
   clearLiveQuotaCache,
+  ensureMacKeychainSymlinkInProfileDir,
   extractCodexJwtSubscriptionMeta,
   getCachedLiveQuota,
   getModelScopedLeftPct,
@@ -1313,6 +1314,9 @@ const LOGIN_PATH_BOOTSTRAP =
 export function buildEngineLoginCommand(engine: AiEngineId, profileDir: string, isDefault: boolean): string {
   const meta = ENGINE_META.find((m) => m.engine === engine);
   const xdgDir = path.join(profileDir, ".config");
+  if (!isDefault && (engine === "grok" || engine === "antigravity" || engine === "antigravity-acp")) {
+    ensureMacKeychainSymlinkInProfileDir(profileDir);
+  }
   const envPrefix = isDefault
     ? ""
     : engine === "codex"
@@ -1892,6 +1896,9 @@ export function resolveAccountExecutionContext(
   }
 
   fs.mkdirSync(path.join(customRecord.profileDir, ".config"), { recursive: true, mode: 0o700 });
+  if (engine === "grok" || engine === "antigravity" || engine === "antigravity-acp") {
+    ensureMacKeychainSymlinkInProfileDir(customRecord.profileDir);
+  }
   const xdgConfig = path.join(customRecord.profileDir, ".config");
   const env: Record<string, string> = {
     PATH: enrichedPath,

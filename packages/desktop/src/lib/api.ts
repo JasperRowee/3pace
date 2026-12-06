@@ -5,6 +5,7 @@ import type {
   AiEngineId,
   AppBootstrapSnapshot,
   AppLocale,
+  ApprovalReleasePolicy,
   ArenaContestantSpec,
   ArenaJudgeSpec,
   ArenaMediaKind,
@@ -618,7 +619,10 @@ export const desktopApi = {
     return { ok: res.ok, threadId: res.data?.threadId ?? res.data?.group?.threadId };
   },
 
-  patchGroup: (groupId: string, patch: Partial<Group>) =>
+  patchGroup: (groupId: string, patch: Partial<Group> & { approvalPolicy?: ApprovalReleasePolicy }) =>
+    reqJson(`/api/groups/${encodeURIComponent(groupId)}`, { method: "PATCH", body: JSON.stringify(patch) }).then((r) => r.ok),
+
+  updateGroup: (groupId: string, patch: Partial<Group> & { approvalPolicy?: ApprovalReleasePolicy }) =>
     reqJson(`/api/groups/${encodeURIComponent(groupId)}`, { method: "PATCH", body: JSON.stringify(patch) }).then((r) => r.ok),
 
   updateGroupProject: (groupId: string, projectId: string | null) =>
@@ -2669,7 +2673,188 @@ export const desktopApi = {
       error: res.data?.error ?? (!res.ok ? `清理 Worktree 失败 (HTTP ${res.status})` : undefined),
     };
   },
+
+  // --- Live Real Chrome Browser (CDP) ---
+  async browserStatus(): Promise<LiveBrowserStatusResponse> {
+    const res = await reqJson<LiveBrowserStatusResponse>("/api/browser/status");
+    if (!res.ok || !res.data) {
+      return {
+        ok: false,
+        running: false,
+        url: "",
+        title: "",
+        tabs: [],
+        profileDir: "",
+        chromeAvailable: false,
+        error: res.data?.error ?? (!res.ok ? `获取浏览器状态失败 (HTTP ${res.status})` : undefined),
+      };
+    }
+    return {
+      ...res.data,
+      ok: res.data.ok !== false,
+      running: Boolean(res.data.running),
+      tabs: Array.isArray(res.data.tabs) ? res.data.tabs : [],
+    };
+  },
+
+  async browserLaunch(url?: string): Promise<LiveBrowserStatusResponse> {
+    const res = await reqJson<LiveBrowserStatusResponse>("/api/browser/launch", {
+      method: "POST",
+      body: JSON.stringify(url ? { url } : {}),
+    });
+    if (!res.ok || !res.data) {
+      return {
+        ok: false,
+        running: false,
+        url: url ?? "",
+        title: "",
+        tabs: [],
+        profileDir: "",
+        chromeAvailable: false,
+        error: res.data?.error ?? (!res.ok ? `启动实时浏览器失败 (HTTP ${res.status})` : undefined),
+      };
+    }
+    return {
+      ...res.data,
+      ok: res.data.ok !== false,
+      running: Boolean(res.data.running),
+      tabs: Array.isArray(res.data.tabs) ? res.data.tabs : [],
+    };
+  },
+
+  async browserNavigate(url: string): Promise<LiveBrowserStatusResponse> {
+    const res = await reqJson<LiveBrowserStatusResponse>("/api/browser/navigate", {
+      method: "POST",
+      body: JSON.stringify({ url }),
+    });
+    if (!res.ok || !res.data) {
+      return {
+        ok: false,
+        running: false,
+        url,
+        title: "",
+        tabs: [],
+        profileDir: "",
+        chromeAvailable: true,
+        error: res.data?.error ?? (!res.ok ? `跳转失败 (HTTP ${res.status})` : undefined),
+      };
+    }
+    return {
+      ...res.data,
+      ok: res.data.ok !== false,
+      running: Boolean(res.data.running),
+      tabs: Array.isArray(res.data.tabs) ? res.data.tabs : [],
+    };
+  },
+
+  async browserScreenshot(): Promise<LiveBrowserScreenshotResponse> {
+    const res = await reqJson<LiveBrowserScreenshotResponse>("/api/browser/screenshot");
+    if (!res.ok || !res.data) {
+      return {
+        ok: false,
+        dataUrl: "",
+        width: 1280,
+        height: 840,
+        url: "",
+        title: "",
+        error: res.data?.error ?? (!res.ok ? `获取画面失败 (HTTP ${res.status})` : undefined),
+      };
+    }
+    return {
+      ...res.data,
+      ok: res.data.ok !== false,
+    };
+  },
+
+  async browserAction(payload: LiveBrowserActionPayload): Promise<{
+    ok: boolean;
+    url?: string;
+    title?: string;
+    tabs?: LiveBrowserTabInfo[];
+    error?: string;
+  }> {
+    const res = await reqJson<{
+      ok?: boolean;
+      url?: string;
+      title?: string;
+      tabs?: LiveBrowserTabInfo[];
+      error?: string;
+    }>("/api/browser/action", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      url: res.data?.url,
+      title: res.data?.title,
+      tabs: Array.isArray(res.data?.tabs) ? res.data?.tabs : undefined,
+      error: res.data?.error ?? (!res.ok ? `操作失败 (HTTP ${res.status})` : undefined),
+    };
+  },
+
+  async browserStop(): Promise<{ ok: boolean; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; error?: string }>("/api/browser/stop", {
+      method: "POST",
+      body: "{}",
+    });
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      error: res.data?.error ?? (!res.ok ? `停止浏览器失败 (HTTP ${res.status})` : undefined),
+    };
+  },
 };
+
+export interface LiveBrowserTabInfo {
+  id: string;
+  title?: string;
+  url?: string;
+  active?: boolean;
+}
+
+export interface LiveBrowserStatusResponse {
+  ok: boolean;
+  running: boolean;
+  url: string;
+  title: string;
+  tabs: LiveBrowserTabInfo[];
+  profileDir?: string;
+  chromeAvailable?: boolean;
+  error?: string;
+}
+
+export interface LiveBrowserScreenshotResponse {
+  ok: boolean;
+  dataUrl: string;
+  width: number;
+  height: number;
+  url: string;
+  title: string;
+  error?: string;
+}
+
+export type LiveBrowserActionType =
+  | "back"
+  | "forward"
+  | "reload"
+  | "click"
+  | "wheel"
+  | "type"
+  | "key"
+  | "select_tab"
+  | "new_tab"
+  | "close_tab"
+  | "popout";
+
+export interface LiveBrowserActionPayload {
+  action: LiveBrowserActionType;
+  x?: number;
+  y?: number;
+  deltaY?: number;
+  text?: string;
+  key?: string;
+  tabId?: string;
+  url?: string;
+}
 
 export interface IdeTerminalSessionInfo {
   id: string;

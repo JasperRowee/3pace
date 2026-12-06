@@ -833,6 +833,34 @@ export function parseAgyUsageCommandJson(rawStdout: string): LiveProviderQuotaSn
   }
 }
 
+/**
+ * On macOS, Security.framework looks up the login keychain at `$HOME/Library/Keychains/`.
+ * When isolating non-default CLI accounts (e.g. Antigravity `agy`) with `HOME=<profileDir>`,
+ * symlinking `<profileDir>/Library/Keychains` -> `<realHome>/Library/Keychains` prevents
+ * macOS from popping up the blocking "找不到用于储存 antigravity 的钥匙串" native dialog,
+ * while keeping `$HOME/.gemini/antigravity/...` account state 100% isolated per profile.
+ */
+export function ensureMacKeychainSymlinkInProfileDir(profileDir: string): void {
+  if (process.platform !== "darwin") return;
+  try {
+    const realHome = os.homedir();
+    if (!realHome || path.resolve(profileDir) === path.resolve(realHome)) return;
+    const realKeychains = path.join(realHome, "Library", "Keychains");
+    if (!fs.existsSync(realKeychains)) return;
+    const profileLib = path.join(profileDir, "Library");
+    const profileKeychains = path.join(profileLib, "Keychains");
+    fs.mkdirSync(profileLib, { recursive: true, mode: 0o700 });
+    try {
+      fs.lstatSync(profileKeychains);
+      return; // already exists (symlink or dir)
+    } catch {
+      fs.symlinkSync(realKeychains, profileKeychains, "dir");
+    }
+  } catch {
+    // Non-fatal: never break execution if symlink cannot be created
+  }
+}
+
 async function fetchAntigravityGeminiLiveQuota(
   profileDir: string,
   isDefault = path.resolve(profileDir) === path.resolve(os.homedir()),
@@ -844,6 +872,9 @@ async function fetchAntigravityGeminiLiveQuota(
     const agyBin = resolveAntigravityAcpBinary();
     if (agyBin) {
       try {
+        if (isNonDefault) {
+          ensureMacKeychainSymlinkInProfileDir(profileDir);
+        }
         const agyEnv = isNonDefault
           ? {
               ...process.env,

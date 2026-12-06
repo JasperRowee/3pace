@@ -85,7 +85,7 @@ import {
 } from "./runtime/script-routines.ts";
 import { cancelWakeup, createWakeup, fireWakeupNow, listWakeups } from "./runtime/wakeups.ts";
 import { getSystemPermissionsStatusAsync, requestMacPermission } from "./system-permissions.ts";
-import { TOOL_DESCRIPTORS, type ToolInvokeInput, invokeRegisteredTool } from "./tool-registry.ts";
+import { TOOL_DESCRIPTORS, type ToolInvokeInput, invokeBrowserToolAsync, invokeRegisteredTool } from "./tool-registry.ts";
 
 const ALLOWED_ORIGINS = new Set([
   "http://127.0.0.1:15300",
@@ -1277,6 +1277,10 @@ export function createRequestHandler(
           text: String(body.text ?? ""),
           workMode: body.workMode === "dispatch" ? "dispatch" : body.workMode === "chat" ? "chat" : undefined,
           dispatchStrategy: typeof body.dispatchStrategy === "string" ? body.dispatchStrategy : undefined,
+          handoffWorkflowMode:
+            body.handoffWorkflowMode === "discuss" || body.handoffWorkflowMode === "execute"
+              ? body.handoffWorkflowMode
+              : undefined,
           reportBackThreadId: typeof body.reportBackThreadId === "string" ? body.reportBackThreadId : undefined,
           hopDepth: typeof body.hopDepth === "number" ? body.hopDepth : undefined,
         });
@@ -1709,7 +1713,13 @@ export function createRequestHandler(
       }
 
       if (method === "POST" && pathname === "/api/tools/invoke") {
-        sendJson(res, 200, invokeRegisteredTool(store, body as unknown as ToolInvokeInput));
+        const toolInput = body as unknown as ToolInvokeInput;
+        if (typeof toolInput?.tool === "string" && toolInput.tool.startsWith("browser_")) {
+          const out = await invokeBrowserToolAsync(store, toolInput);
+          sendJson(res, 200, out);
+          return;
+        }
+        sendJson(res, 200, invokeRegisteredTool(store, toolInput));
         return;
       }
 

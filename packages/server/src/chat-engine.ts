@@ -1145,11 +1145,12 @@ export function detectWriteIntentInDiscussMode(text: string): boolean {
   return DISCUSS_WRITE_INTENT_RE.test(trimmed);
 }
 
-function buildDiscussionDirective(discussion: DiscussionChannelState): string {
+export function buildDiscussionDirective(discussion: DiscussionChannelState): string {
   const styleGuide = DISCUSSION_STYLE_GUIDES[discussion.style] ?? DISCUSSION_STYLE_GUIDES.free;
   return [
-    `[Read-Only Discussion Mode · 只读讨论模式 (${discussion.style})]`,
-    "【严格只读约束】当前处于只读讨论频道：严禁修改任何代码文件、严禁编辑或写入文档/表格、严禁执行具有写副作用的终端命令或后台写操作。请仅进行只读分析与观点讨论。",
+    `[Read-Only Turn Mode · 只读模式 (${discussion.style})]`,
+    "【本轮模式 vs 真实能力】本轮处于「只读模式」，本条回复中请勿修改代码文件、写入文档/表格或执行具有写副作用的终端命令，仅做只读分析与讨论。",
+    "你依然保留你本机/项目的真实读写与执行能力；本轮仅处于「只读模式」暂不动手修改。如果用户询问你「能不能写入/有没有权限做某事」，必须按你的真实底层能力如实回答（例如：可以，切到可写/执行模式即可立即动手），绝不可谎称自己没有权限！",
     `讨论风格：${styleGuide}`,
   ].join("\n");
 }
@@ -1703,6 +1704,7 @@ export interface DispatchBotToThreadOptions {
   text: string;
   workMode?: "chat" | "dispatch";
   dispatchStrategy?: string;
+  handoffWorkflowMode?: "discuss" | "execute";
   reportBackThreadId?: string;
   hopDepth?: number;
   customRunner?: PostThreadExecOptions["customRunner"];
@@ -1714,6 +1716,7 @@ export interface DispatchBotToThreadResult {
   threadId?: string;
   groupId?: string;
   groupName?: string;
+  handoffWorkflowMode?: "discuss" | "execute";
   message?: Message;
   wokenBotIds?: string[];
   wokenBotNames?: string[];
@@ -1735,6 +1738,10 @@ export function dispatchBotToThread(
 
   const settings = loadUserSettings(store);
   const workMode = opts.workMode ?? "dispatch";
+  const handoffWorkflowMode: "discuss" | "execute" | undefined =
+    opts.handoffWorkflowMode === "discuss" || opts.handoffWorkflowMode === "execute"
+      ? opts.handoffWorkflowMode
+      : undefined;
   const rawStrategy = opts.dispatchStrategy;
   const dispatchStrategy: CoreWorkflowRhythm["dispatchStrategy"] =
     rawStrategy === "parallel" || rawStrategy === "pool" || rawStrategy === "arena" || rawStrategy === "auto"
@@ -1905,6 +1912,15 @@ export function dispatchBotToThread(
         ? snap.bots.filter((b) => targetGroup!.memberBotIds.includes(b.id))
         : [];
 
+    const handoffWorkflowSnapshot = handoffWorkflowMode
+      ? resolveTurnWorkflowSnapshot(snap, targetThread.id, {
+          workflowTopMode: handoffWorkflowMode,
+          ...(handoffWorkflowMode === "discuss"
+            ? { discussion: { enabled: true, style: "research_first" } }
+            : {}),
+        })
+      : undefined;
+
     const deferred =
       useRealAsyncRun && wokenBots.length > 0
         ? wokenBots.map((wb, idx) => {
@@ -1914,7 +1930,13 @@ export function dispatchBotToThread(
               isDispatchMode && dispatchStrategy !== "arena" && idx === 0 && wokenBots.length === 1 && otherPeers.length > 0
                 ? `\n\n[可派单群成员与并行委派指令]\n当前群内可协作的成员：${otherPeers.map((p) => `@${p.name}（${p.title}）`).join("、")}\n如任务可拆分，请在回复中按「@成员名 任务说明」逐行指派，系统会自动并行唤醒执行。`
                 : "";
-            const promptText = `[来自 ${fromBot.name} 的跨群${isDispatchMode ? "派单" : "消息"}]${dispatchHint}\n\n[用户消息]\n${subTask}`;
+            const modePrefix =
+              handoffWorkflowMode === "discuss"
+                ? `${buildDiscussionDirective({ enabled: true, style: "research_first" })}\n\n`
+                : handoffWorkflowMode === "execute"
+                  ? "[AI-to-AI Handoff Mode: execute · 可写执行模式]\n上游成员已将此子任务标记为可执行模式，可直接落地实施与验证。\n\n"
+                  : "";
+            const promptText = `${modePrefix}[来自 ${fromBot.name} 的跨群${isDispatchMode ? "派单" : "消息"}]${dispatchHint}\n\n[用户消息]\n${subTask}`;
             return {
               bot: structuredClone(wb),
               userMsg: dispatchedMsg,
@@ -1925,6 +1947,7 @@ export function dispatchBotToThread(
               isDispatchMode,
               dispatchStrategy,
               initialVisitedIds: [fromBot.id, ...wokenBotIds],
+              workflowSnapshot: handoffWorkflowSnapshot,
             };
           })
         : null;
@@ -1939,6 +1962,7 @@ export function dispatchBotToThread(
         threadId: targetThread.id,
         groupId: targetGroup?.id,
         groupName: targetGroup?.name ?? targetThread.title,
+        ...(handoffWorkflowMode ? { handoffWorkflowMode } : {}),
         message: dispatchedMsg,
         wokenBotIds,
         wokenBotNames,
@@ -1963,6 +1987,7 @@ export function dispatchBotToThread(
           isGroup: item.isGroup,
           allowConcurrentInThread: true,
           promptText: item.promptText,
+          ...(item.workflowSnapshot ? { workflowSnapshot: item.workflowSnapshot } : {}),
         },
         {
           handoffDepth: hopDepth + 1,
@@ -2110,6 +2135,8 @@ function handleBotTurnCompleteHandoff(
               surface: "file_share",
               targetName: `${wf.name} · 第 ${nextIdx + 1} 步「${nextStep.title}」`,
               actionSummary: nextStep.instruction || `请确认后由 ${nextBot.name} 执行「${nextStep.title}」`,
+              approvalScope: "business",
+              requesterUserId: chain.senderUserId,
               pendingOp: {
                 kind: "execution_plan_resume",
                 botId: nextBot.id,
@@ -2832,6 +2859,9 @@ export function postThreadMessage(
           surface: "file_share",
           targetName: `${activeWorkflow.name} · 第 1 步「${firstStep.title}」`,
           actionSummary: firstStep.instruction || `请确认后由 ${bot.name} 启动「${activeWorkflow.name}」`,
+          approvalScope: "business",
+          requesterUserId: body.senderUserId ?? snap.me.id,
+          requesterName: body.senderName ?? undefined,
           pendingOp: {
             kind: "execution_plan_resume",
             botId: bot.id,
@@ -3060,7 +3090,7 @@ export function postThreadMessage(
     const rhythmHint = !isReadOnlyDiscussion && activeRhythm ? `【工作流节奏：${activeRhythm.name}】` : "";
     const discHint =
       isReadOnlyDiscussion && effectiveDiscussion
-        ? `【只读讨论模式 · ${effectiveDiscussion.style}】严禁修改任何文件、文档或后台数据，仅输出独立分析观点：`
+        ? `【只读讨论模式 · ${effectiveDiscussion.style}】本轮暂不修改文件、文档或后台数据（保留底层真实读写能力），仅输出独立分析观点：`
         : "";
 
     for (let idx = 0; idx < respondingBots.length; idx++) {

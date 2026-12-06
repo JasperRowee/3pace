@@ -92,6 +92,15 @@ import {
   writeTerminalSession,
 } from "./runtime/pty-sessions.ts";
 import { scanSkillSecurity } from "./runtime/skill-security.ts";
+import {
+  type LiveBrowserActionPayload,
+  captureLiveBrowserScreenshot,
+  dispatchLiveBrowserAction,
+  getLiveBrowserStatus,
+  launchLiveBrowser,
+  navigateLiveBrowser,
+  stopLiveBrowser,
+} from "./runtime/live-browser.ts";
 import { savePersistentMemory, type SaveMemoryAction, type SaveMemoryScope } from "./runtime/memory-ops.ts";
 import {
   cancelInterviewSession,
@@ -896,6 +905,23 @@ export async function handleExtendedGetRoute(
     const sinceSeq = Number(searchParams?.get("sinceSeq") ?? "0") || 0;
     const res = readTerminalOutput(id, sinceSeq);
     return { handled: true, status: res.status ?? (res.ok ? 200 : 404), payload: res };
+  }
+
+  // v0.3.3 Real Chrome + CDP Live Browser GET routes
+  if (cleanPath === "/api/browser/status") {
+    const status = await getLiveBrowserStatus(store.dataDir);
+    return { handled: true, status: 200, payload: status };
+  }
+  if (cleanPath === "/api/browser/screenshot") {
+    const rawFormat = query?.get("format");
+    const rawQuality = query?.get("quality");
+    const format = rawFormat === "png" ? "png" : "jpeg";
+    const quality = rawQuality ? Number(rawQuality) : undefined;
+    const res = await captureLiveBrowserScreenshot({
+      format,
+      ...(typeof quality === "number" && Number.isFinite(quality) ? { quality } : {}),
+    });
+    return { handled: true, status: res.ok ? 200 : 400, payload: res };
   }
 
   return { handled: false };
@@ -1871,6 +1897,18 @@ export async function handleExtendedMutationRoute(
         snap.bots[0];
       if (!bot) throw new Error(`Bot not found: ${botId}`);
 
+      const threadMsgs = snap.messagesByThread[threadId] ?? [];
+      let requesterUserId: string | null = snap.me.id;
+      let requesterName: string | null = snap.me.name || null;
+      for (let i = threadMsgs.length - 1; i >= 0; i -= 1) {
+        const m = threadMsgs[i];
+        if (m && m.role === "user") {
+          requesterUserId = m.senderUserId ?? snap.me.id;
+          requesterName = m.senderName || (requesterUserId === snap.me.id ? snap.me.name : null) || null;
+          break;
+        }
+      }
+
       const cardRes = createActionCardAndNeedsYou(snap, helpers, {
         threadId,
         bot,
@@ -1878,6 +1916,9 @@ export async function handleExtendedMutationRoute(
         surface: "file_share",
         targetName: title,
         actionSummary: summary,
+        approvalScope: "business",
+        requesterUserId,
+        requesterName,
       });
       if (steps.length > 0) {
         cardRes.card.planSteps = steps;
@@ -2513,6 +2554,33 @@ export async function handleExtendedMutationRoute(
   if (ptyDeleteParams?.id) {
     const res = closeTerminalSession(decodeURIComponent(ptyDeleteParams.id));
     return { handled: true, status: res.status ?? (res.ok ? 200 : 404), payload: res };
+  }
+
+  // ── Real Chrome + CDP Live Browser Controller (Mutation Routes) ───────────
+  if (method === "POST" && pathname === "/api/browser/launch") {
+    const res = await launchLiveBrowser(store.dataDir, {
+      ...(typeof body.url === "string" && body.url.trim() ? { url: body.url.trim() } : {}),
+      ...(typeof body.headless === "boolean" ? { headless: body.headless } : {}),
+      ...(typeof body.profileDir === "string" && body.profileDir.trim()
+        ? { profileDir: body.profileDir.trim() }
+        : {}),
+    });
+    return { handled: true, status: res.ok ? 200 : 400, payload: res };
+  }
+
+  if (method === "POST" && pathname === "/api/browser/navigate") {
+    const res = await navigateLiveBrowser(String(body.url ?? ""), store.dataDir);
+    return { handled: true, status: res.ok ? 200 : 400, payload: res };
+  }
+
+  if (method === "POST" && pathname === "/api/browser/action") {
+    const res = await dispatchLiveBrowserAction(body as unknown as LiveBrowserActionPayload, store.dataDir);
+    return { handled: true, status: res.ok ? 200 : 400, payload: res };
+  }
+
+  if (method === "POST" && pathname === "/api/browser/stop") {
+    const res = await stopLiveBrowser();
+    return { handled: true, status: 200, payload: res };
   }
 
   return { handled: false };

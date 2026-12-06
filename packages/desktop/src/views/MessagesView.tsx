@@ -10,6 +10,7 @@ import {
   StandaloneFileSidebar,
   type DockSection,
   type InlineFileItem,
+  type ScreenSubTab,
 } from "./messages/RightFloatingDock.tsx";
 import {
   StandaloneScreenSidebar,
@@ -36,6 +37,21 @@ const SIDEBAR_MIN_W = 360;
 const SIDEBAR_MAX_W = 820;
 const SIDEBAR_DEFAULT_W = 480;
 
+const DESTRUCTIVE_SHELL_PATTERNS: ReadonlyArray<{ label: string; regex: RegExp }> = [
+  { label: "rm -rf /", regex: /\brm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+\/(?:\s|$|\*)/i },
+  { label: "rm -rf /", regex: /\brm\s+-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*\s+\/(?:\s|$|\*)/i },
+  { label: "git push --force", regex: /\bgit\s+push\b[^\n]*(?:--force\b|--force-with-lease\b|\s-f\b)/i },
+  { label: "sudo rm", regex: /\bsudo\s+rm\b/i },
+  { label: "/Applications/3pace.app", regex: /\/Applications\/3pace\.app\b/i },
+];
+
+function detectDestructiveShellCommand(command: string): string | null {
+  for (const item of DESTRUCTIVE_SHELL_PATTERNS) {
+    if (item.regex.test(command)) return item.label;
+  }
+  return null;
+}
+
 export function MessagesView() {
   const { snapshot, activeThreadId, refreshSnapshot } = useAppState();
   const chatWrapperRef = useRef<HTMLDivElement | null>(null);
@@ -44,10 +60,15 @@ export function MessagesView() {
   const menuCounts = useRightMenuCounts();
 
   const [activeDockSection, setActiveDockSection] = useState<DockSection>("tasks");
+  const [activeScreenSubTab, setActiveScreenSubTab] = useState<ScreenSubTab>("browser");
   const [floatingDockVisible, setFloatingDockVisible] = useState(true);
   const [screenDisplayMode, setScreenDisplayMode] = useState<ScreenDisplayMode>("dock");
   const [expandedFile, setExpandedFile] = useState<InlineFileItem | null>(null);
   const [isResizingSidebar, setIsResizingSidebar] = useState(false);
+  const [pendingDangerCommand, setPendingDangerCommand] = useState<{
+    command: string;
+    reason: string;
+  } | null>(null);
 
   const [optimisticScreenByThread, setOptimisticScreenByThread] = useState<
     Record<string, GroupSharedScreenState | null>
@@ -246,15 +267,30 @@ export function MessagesView() {
     }
   }, [standaloneSidebarOpen]);
 
-  const handleSendToTerminal = useCallback((command: string) => {
+  const runCommandInPty = useCallback((command: string) => {
     const trimmed = command.trim();
     if (!trimmed) return;
     setExpandedFile(null);
     setScreenDisplayMode("dock");
     setFloatingDockVisible(true);
-    setActiveDockSection("terminal");
+    setActiveDockSection("screen");
+    setActiveScreenSubTab("terminal");
     setPendingTerminalCommand({ id: Date.now(), command: trimmed });
   }, []);
+
+  const handleSendToTerminal = useCallback(
+    (command: string) => {
+      const trimmed = command.trim();
+      if (!trimmed) return;
+      const dangerReason = detectDestructiveShellCommand(trimmed);
+      if (dangerReason) {
+        setPendingDangerCommand({ command: trimmed, reason: dangerReason });
+        return;
+      }
+      runCommandInPty(trimmed);
+    },
+    [runCommandInPty],
+  );
 
   const consumePendingTerminalCommand = useCallback(() => {
     setPendingTerminalCommand(null);
@@ -276,15 +312,27 @@ export function MessagesView() {
     setPendingInsert({ id: Date.now(), text: `@${cleanName} `, mentionName: cleanName });
   }, []);
 
+  const handleInsertText = useCallback((text: string) => {
+    if (!text) return;
+    setPendingInsert({ id: Date.now(), text });
+  }, []);
+
+  const handleOpenWorkflowPanel = useCallback(() => {
+    setExpandedFile(null);
+    setScreenDisplayMode("dock");
+    setFloatingDockVisible(true);
+    setActiveDockSection("workflow");
+  }, []);
+
   const consumePendingInsert = useCallback(() => {
     setPendingInsert(null);
   }, []);
 
   const handleOpenRoomPanel = useCallback((sec?: ThreadInfoTab) => {
     setFloatingDockVisible(true);
-    if (sec === "members") {
-      setActiveDockSection("members");
-    } else if (sec === "skills" || sec === "settings") {
+    if (sec === "skills") {
+      setActiveDockSection("skills");
+    } else if (sec === "members" || sec === "settings") {
       setActiveDockSection("settings");
     } else {
       setActiveDockSection("files");
@@ -305,14 +353,17 @@ export function MessagesView() {
       if (opts?.botId !== undefined) setFocusedBotId(opts.botId);
 
       if (surface === "terminal") {
-        setActiveDockSection("terminal");
+        setActiveDockSection("screen");
+        setActiveScreenSubTab("terminal");
       } else if (surface === "file" || surface === "files") {
         setActiveDockSection("files");
+      } else if (surface === "browser" || surface === "web") {
+        setActiveDockSection("screen");
+        setActiveScreenSubTab("browser");
       } else {
         setActiveDockSection("screen");
-        if (surface === "browser" || surface === "web") {
-          handleSelectScreenKind("browser");
-        } else if (surface === "miniapp") {
+        setActiveScreenSubTab("control");
+        if (surface === "miniapp") {
           handleSelectScreenKind("miniapp");
         }
       }
@@ -343,6 +394,7 @@ export function MessagesView() {
           menuHasActive={hasActiveBadge}
           rightFloatingInset={floatingRightInset}
           onOpenRoomPanel={handleOpenRoomPanel}
+          onOpenWorkflowPanel={handleOpenWorkflowPanel}
           onFocusLiveSurface={handleFocusLiveSurface}
           onSendToTerminal={handleSendToTerminal}
           onOpenThreadInfo={handleOpenThreadInfo}
@@ -350,11 +402,56 @@ export function MessagesView() {
           onConsumeInsert={consumePendingInsert}
         />
 
+        {/* Non-blocking inline confirmation banner for destructive 1-click shell commands */}
+        {pendingDangerCommand ? (
+          <div
+            role="alert"
+            className="app-no-drag pointer-events-auto absolute top-[62px] left-1/2 z-30 flex max-w-[520px] -translate-x-1/2 items-center gap-3 rounded-[12px] px-3.5 py-2.5"
+            style={{
+              background: "var(--bg-elevated)",
+              border: "0.5px solid color-mix(in srgb, var(--status-warning) 55%, var(--edge-strong))",
+              boxShadow: "var(--shadow-popover)",
+            }}
+          >
+            <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+              <span className="text-[12px] font-medium text-[var(--ink-primary)]">
+                检测到高危命令（{pendingDangerCommand.reason}），确认在终端运行？
+              </span>
+              <code className="font-mono-code truncate text-[11px] text-[var(--ink-tertiary)]">
+                {pendingDangerCommand.command}
+              </code>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setPendingDangerCommand(null)}
+                className="tp-press inline-flex h-[26px] cursor-pointer items-center rounded-[7px] border-0 bg-transparent px-2.5 text-[11.5px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const cmd = pendingDangerCommand.command;
+                  setPendingDangerCommand(null);
+                  runCommandInPty(cmd);
+                }}
+                className="tp-press inline-flex h-[26px] cursor-pointer items-center rounded-[7px] border-0 px-2.5 text-[11.5px] font-medium text-white transition-opacity hover:opacity-90"
+                style={{ background: "var(--status-danger)" }}
+              >
+                确认运行
+              </button>
+            </div>
+          </div>
+        ) : null}
+
         {/* Redesigned Right Floating Dock: Top 3×2 Grid + Bottom Unified Inline Card */}
         <RightFloatingDock
           visible={showFloatingDock}
           activeSection={activeDockSection}
           onSelectSection={setActiveDockSection}
+          activeScreenSubTab={activeScreenSubTab}
+          onSelectScreenSubTab={setActiveScreenSubTab}
           sharedScreen={effectiveSharedScreen}
           screenDisplayMode={screenDisplayMode}
           onSelectScreenKind={handleSelectScreenKind}
@@ -362,6 +459,7 @@ export function MessagesView() {
           onChangeScreenDisplayMode={handleChangeScreenDisplayMode}
           onExpandFileSidebar={handleExpandFileSidebar}
           onMentionBot={handleMentionBot}
+          onInsertText={handleInsertText}
           focusedBotId={focusedBotId}
           focusedDocId={focusedDocId}
           pendingTerminalCommand={pendingTerminalCommand}

@@ -230,6 +230,7 @@ export function ChatDetailScreen({
   const [botEffortOverrides, setBotEffortOverrides] = useState<Record<string, Bot["effortLevel"]>>({});
   const [localGroupRouting, setLocalGroupRouting] = useState<GroupRecipientRouting | null>(null);
   const [workflowTab, setWorkflowTab] = useState<WorkflowTopMode>("none");
+  const [localApprovalPolicy, setLocalApprovalPolicy] = useState<"auto_internal" | "strict" | null>(null);
   const [localDiscussionOverride, setLocalDiscussionOverride] = useState<DiscussionChannelState | null>(null);
   const [executionEffort, setExecutionEffort] = useState<AbstractExecutionEffort>("auto");
   const [designFirstMode, setDesignFirstMode] = useState<RhythmDesignFirst>("auto");
@@ -2504,7 +2505,7 @@ export function ChatDetailScreen({
 
                 return (
                   <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                    {/* 3-State Segmented Switcher: 无 / 讨论 / 执行 */}
+                    {/* 3-State Segmented Switcher: 无 / 只读 / 可写 */}
                     {targetGroup && (
                       <div
                         style={{
@@ -2520,8 +2521,8 @@ export function ChatDetailScreen({
                         {(
                           [
                             { id: "none" as const, label: "无" },
-                            { id: "discuss" as const, label: "讨论" },
-                            { id: "execute" as const, label: "执行" },
+                            { id: "discuss" as const, label: "只读" },
+                            { id: "execute" as const, label: "可写" },
                           ] as const
                         ).map((tab) => {
                           const active = workflowTab === tab.id;
@@ -2563,7 +2564,7 @@ export function ChatDetailScreen({
                           color: "var(--m-ink-2)",
                         }}
                       >
-                        常规自然对话模式，不套用讨论引导或执行工作流框架。需要时可随时切至「讨论」或「执行」。
+                        默认零束缚，满血缓存，不注入额外工作流约束。需要时可随时切至「只读」或「可写」。
                       </div>
                     ) : targetGroup && workflowTab === "discuss" ? (
                       <>
@@ -2825,6 +2826,77 @@ export function ChatDetailScreen({
                           })}
                       </>
                     )}
+
+                    {/* 放行策略 (approvalPolicy): 内部静默放行 vs 每步审批 */}
+                    {targetGroup && (() => {
+                      const effectivePolicy =
+                        localApprovalPolicy ?? targetGroup.approvalPolicy ?? "auto_internal";
+                      const selectPolicy = (next: "auto_internal" | "strict") => {
+                        setLocalApprovalPolicy(next);
+                        void api
+                          .updateGroupMembers(targetGroup.id, { approvalPolicy: next })
+                          .finally(() => setLocalApprovalPolicy(null));
+                      };
+                      return (
+                        <div
+                          className="tp-hairline-t"
+                          style={{
+                            marginTop: 4,
+                            paddingTop: 8,
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 6,
+                          }}
+                        >
+                          <div style={{ fontSize: 11, fontWeight: 600, color: "var(--m-ink-3)", paddingLeft: 2 }}>
+                            放行策略
+                          </div>
+                          <div
+                            style={{
+                              display: "grid",
+                              gridTemplateColumns: "1fr 1fr",
+                              gap: 4,
+                              padding: 3,
+                              borderRadius: 10,
+                              background: "var(--m-subtle)",
+                            }}
+                          >
+                            {(
+                              [
+                                { id: "auto_internal" as const, label: "内部静默放行" },
+                                { id: "strict" as const, label: "每步审批" },
+                              ] as const
+                            ).map((opt) => {
+                              const active = effectivePolicy === opt.id;
+                              return (
+                                <button
+                                  key={opt.id}
+                                  type="button"
+                                  onClick={() => selectPolicy(opt.id)}
+                                  className="tp-tap"
+                                  style={{
+                                    height: 28,
+                                    minHeight: 28,
+                                    borderRadius: 7.5,
+                                    border: "none",
+                                    background: active ? "var(--m-surface)" : "transparent",
+                                    boxShadow: active ? "0 1px 4px rgba(0,0,0,0.08)" : "none",
+                                    color: active ? "var(--m-ink)" : "var(--m-ink-3)",
+                                    fontSize: 12,
+                                    fontWeight: active ? 650 : 500,
+                                  }}
+                                >
+                                  {opt.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                          <div style={{ fontSize: 10.5, color: "var(--m-ink-3)", paddingLeft: 2, lineHeight: 1.4 }}>
+                            高危/对外操作及 Poteto 护栏始终受保护，不会被静默放行。
+                          </div>
+                        </div>
+                      );
+                    })()}
                   </div>
                 );
               })()}
@@ -3304,13 +3376,13 @@ export function ChatDetailScreen({
                   const label = isExecuteActive
                     ? activeRhythm
                       ? loopEnabled
-                        ? `${activeRhythm.name} · 循环`
-                        : activeRhythm.name
+                        ? `可写 · ${activeRhythm.name} · 循环`
+                        : `可写 · ${activeRhythm.name}`
                       : loopEnabled
-                        ? `执行 · ${loopMaxRounds ? `${loopMaxRounds}轮` : "循环"}`
-                        : "执行"
+                        ? `可写 · ${loopMaxRounds ? `${loopMaxRounds}轮` : "循环"}`
+                        : "可写"
                     : isDiscussActive
-                      ? `讨论 · ${activeDiscussionStyle?.shortLabel ?? "自由讨论"}`
+                      ? `只读 · ${activeDiscussionStyle?.shortLabel ?? "自由讨论"}`
                       : loopEnabled
                         ? `持续循环${loopMaxRounds ? ` · ${loopMaxRounds}轮` : ""}`
                         : "无";

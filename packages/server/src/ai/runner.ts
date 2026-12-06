@@ -175,7 +175,7 @@ export const THREEPACE_PLATFORM_HANDBOOK = [
   "",
   "4. Workflow Modes & Approval Boundaries:",
   "- None mode (`workflowTopMode: \"none\"`): zero workflow/rhythm overhead — answer directly and concisely.",
-  "- Discuss mode (`workflowTopMode: \"discuss\"`): strictly read-only brainstorming (`free` / `listen_collect` / `research_first` / `interview`); do not edit files or run mutating commands.",
+  "- Discuss mode (`workflowTopMode: \"discuss\"`): turn-level read-only mode (`free` / `listen_collect` / `research_first` / `interview`) — do NOT mutate files or run mutating commands in THIS reply, while retaining full awareness of your real underlying local/project read-write & execution capabilities (never falsely claim you lack permissions; if asked whether you can write/edit/execute, answer honestly based on your real underlying capability that you can act immediately once switched to writable/execute mode).",
   "- Execute mode (`workflowTopMode: \"execute\"`): `solo` / `parallel` / `self_claim` / `blind` execution, Design First (`auto` / `off` / `self_design` / `align_first`), optional Ticket split, plan approval gate for substantive edits, and fast direct answers for read-only Q&A.",
   "- Design First & Self-Invocation Tools:",
   "  - `start_interview_card({ topic, questions, threadId?, botId? })`: pop a structured <=5-question interactive alignment card (with recommended defaults) when critical human decisions are needed before coding.",
@@ -377,7 +377,7 @@ export function resolveTurnWorkflowSnapshot(
       mode: "auto",
       specSplit: "auto",
       designFirst: "off",
-      approvalMode: "auto",
+      approvalMode: group?.approvalPolicy === "strict" ? "on" : "auto",
       modelTier: "auto",
       effortLevel: "auto",
       execution: "auto",
@@ -470,6 +470,7 @@ export function resolveTurnWorkflowSnapshot(
     !isExplicitChatMode &&
     approvalMode === "auto" &&
     (effectiveRequireApproval ||
+      group?.approvalPolicy === "strict" ||
       activeRhythm?.requirePlanApproval ||
       activeWorkflow?.requirePlanApproval ||
       activeRhythm?.execution === "confirm_first")
@@ -477,7 +478,7 @@ export function resolveTurnWorkflowSnapshot(
     approvalMode = "on";
   } else if (
     !isExplicitChatMode &&
-    effectiveRequireApproval &&
+    (effectiveRequireApproval || group?.approvalPolicy === "strict") &&
     activeRhythm?.approvalMode !== "off"
   ) {
     approvalMode = "on";
@@ -1577,6 +1578,16 @@ export function buildSplitPromptContext(
   const isReadOnlyDiscussion = effectiveTopMode === "discuss";
   const isWorkflowNone = effectiveTopMode === "none";
 
+  if (isReadOnlyDiscussion) {
+    parts.push(
+      [
+        "[Read-Only Turn Mode · 本轮只读模式说明]",
+        "本轮仅处于「只读模式」：请在本条回复中暂不修改代码文件、不写入文档/表格、不执行具有写副作用的终端或后台变更操作，仅做只读分析与讨论。",
+        "你依然保留你本机/项目的真实读写与执行能力；本轮仅处于「只读模式」暂不动手修改。如果用户询问你「能不能写入/有没有权限做某事」，必须按你的真实底层能力如实回答（例如：可以，切到可写/执行模式即可立即动手），绝不可谎称自己没有权限！",
+      ].join("\n"),
+    );
+  }
+
   if (!isReadOnlyDiscussion && store) {
     const vaultKeyNames = listVaultKeys(store.dataDir)
       .map((k) => k.name)
@@ -1785,6 +1796,13 @@ export function buildSplitPromptContext(
       [
         "[Direct Execution — No Approval Pause]",
         "This turn has `approvalMode: off`. Execute directly without pausing for user plan confirmation.",
+      ].join("\n"),
+    );
+  } else if (!isReadOnlyDiscussion && !isWorkflowNone && group?.approvalPolicy !== "strict") {
+    parts.push(
+      [
+        "[Approval Release Policy: auto_internal]",
+        "Internal routine actions explicitly requested by the user (project doc/sheet/code edits, internal 3pace group messages/reports, bot-to-bot handoffs, running tests) execute cleanly without unnecessary approval cards. Only high-risk external/irreversible actions (OS control, external MiniApp writes, funds/external email/destructive deletes) or explicit user \"confirm\" guardrails require confirmation.",
       ].join("\n"),
     );
   }

@@ -2594,6 +2594,16 @@ export function ChatMessageItem({
       !card?.eligibleApproverIds ||
       card.eligibleApproverIds.length === 0 ||
       (localActorIds ? card.eligibleApproverIds.some((id) => localActorIds.has(id)) : true);
+    const isBusinessApproval = card?.approvalScope === "business";
+    const isLocalRequester = Boolean(
+      card?.requesterUserId && localActorIds?.has(card.requesterUserId),
+    );
+    const waitingForBusinessRequester = Boolean(
+      isBusinessApproval &&
+        card?.requesterName &&
+        ((card.requesterUserId && !isLocalRequester) || !isEligibleApprover),
+    );
+    const waitingForRemoteOwner = Boolean(isRemoteActionCardBot && !isBusinessApproval);
     const requiredApprovals = card?.requiredApprovals ?? 0;
     const isMultisig = requiredApprovals > 1;
     const currentApprovals = card?.approvals?.length ?? 0;
@@ -2723,7 +2733,23 @@ export function ChatMessageItem({
 
         <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 7, marginTop: 2 }}>
           {hasPendingActionCard && card ? (
-            isRemoteActionCardBot ? (
+            waitingForBusinessRequester ? (
+              <span
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  padding: "4px 10px",
+                  borderRadius: 999,
+                  background: "var(--m-subtle)",
+                  border: "0.5px solid var(--m-border)",
+                  color: "var(--m-ink-3)",
+                  fontSize: 12,
+                  fontWeight: 500,
+                }}
+              >
+                {`等待派单人 ${card.requesterName} 拍板中…`}
+              </span>
+            ) : waitingForRemoteOwner ? (
               <span
                 style={{
                   display: "inline-flex",

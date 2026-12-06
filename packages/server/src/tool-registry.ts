@@ -26,9 +26,16 @@ import {
   evaluateBotCustomGuardrails,
   getUserProjectIds,
   makeId,
+  resolveGroupApprovalPolicy,
 } from "./permissions.ts";
 import { isImPluginId, listImPlugins, queryImPluginMessages } from "./runtime/im-plugins.ts";
 import { commitDesignSpec, createInterviewCardSync } from "./runtime/interview.ts";
+import {
+  captureLiveBrowserScreenshot,
+  dispatchLiveBrowserAction,
+  navigateLiveBrowser,
+  validateBrowserUrl,
+} from "./runtime/live-browser.ts";
 import { savePersistentMemory, type SaveMemoryAction, type SaveMemoryScope } from "./runtime/memory-ops.ts";
 import { notifyPairedMobiles } from "./runtime/push-notify.ts";
 import { createWakeup } from "./runtime/wakeups.ts";
@@ -60,9 +67,9 @@ export {
 
 export interface ToolDescriptor {
   name: string;
-  category: "docs" | "mini_app" | "project" | "automation" | "studio" | "code" | "os" | "media" | "im";
+  category: "docs" | "mini_app" | "project" | "automation" | "studio" | "code" | "os" | "media" | "im" | "browser";
   description: string;
-  surface: "doc_write" | "sheet_write" | "mini_app_read" | "mini_app_write" | "read" | "shell" | "os_control";
+  surface: "doc_write" | "sheet_write" | "mini_app_read" | "mini_app_write" | "read" | "shell" | "os_control" | "browser";
 }
 
 export const TOOL_DESCRIPTORS: ToolDescriptor[] = [
@@ -93,6 +100,10 @@ export const TOOL_DESCRIPTORS: ToolDescriptor[] = [
   { name: "save_memory", category: "project", description: "持久化保存长期记忆（bot_general 通用记忆、bot_private 主人私密记忆、user_profile 用户画像），自动去重", surface: "doc_write" },
   { name: "start_interview_card", category: "project", description: "向用户弹出结构化交互对齐问卷卡（最多 5 个关键决策题及推荐默认值），用于在编码前快速对齐关键决策", surface: "read" },
   { name: "commit_design_spec", category: "docs", description: "将设计规格书（Spec Markdown）落盘为工作区文档并在当前会话发送规格卡片，可选自动唤醒第 2 轮进入编码实施", surface: "doc_write" },
+  { name: "browser_navigate", category: "browser", description: "在持久化真实 Chrome Live Browser 中导航到指定 http(s) URL（保留登录态与 Cookie）", surface: "browser" },
+  { name: "browser_screenshot", category: "browser", description: "截取当前真实 Chrome Live Browser 页面快照（dataUrl + 尺寸 + 标题）", surface: "read" },
+  { name: "browser_click", category: "browser", description: "在真实 Chrome Live Browser 指定坐标 (x, y) 模拟真实鼠标点击", surface: "browser" },
+  { name: "browser_type", category: "browser", description: "在真实 Chrome Live Browser 当前焦点输入框中输入文本", surface: "browser" },
 ];
 
 export interface ToolInvokeInput {
@@ -103,6 +114,8 @@ export interface ToolInvokeInput {
   projectId?: string | null;
   approvedCardId?: string;
   args?: Record<string, unknown>;
+  /** Internal flag used by async wrappers to run gate checks without double-dispatching side effects */
+  _skipAsyncDispatch?: boolean;
 }
 
 export interface ToolInvokeResult {
@@ -150,7 +163,19 @@ function toCardResult(
   bot: Bot,
   threadId: string,
   targetName: string,
+  opts?: {
+    approvalScope?: "business" | "asset_security";
+    requesterUserId?: string | null;
+    requesterName?: string | null;
+  },
 ): { result: ToolInvokeResult; createdMessage: Message } {
+  const defaultScope: "business" | "asset_security" =
+    decision.surface === "os_control" ||
+    decision.surface === "mini_app" ||
+    decision.surface === "shell" ||
+    decision.surface === "browser"
+      ? "asset_security"
+      : "asset_security";
   const created = createActionCardAndNeedsYou(snap, helpers, {
     threadId,
     bot,
@@ -159,6 +184,9 @@ function toCardResult(
     targetName,
     actionSummary: decision.reason,
     pendingOp: decision.pendingOp,
+    approvalScope: opts?.approvalScope ?? defaultScope,
+    requesterUserId: opts?.requesterUserId ?? decision.pendingOp?.callerUserId ?? null,
+    requesterName: opts?.requesterName ?? null,
   });
   return {
     createdMessage: created.message,
@@ -352,12 +380,21 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
     const project = projectId ? snap.projects.find((p) => p.id === projectId) : undefined;
     const threadId = resolveThread(snap, bot, input.threadId, projectId);
     const threadObj = snap.threads.find((t) => t.id === threadId);
+    const threadGroup =
+      threadObj?.kind === "group"
+        ? snap.groups.find((g) => g.id === threadObj.targetId || g.threadId === threadObj.id)
+        : undefined;
+    const approvalPolicy = resolveGroupApprovalPolicy(threadGroup);
 
     const recordCardResult = (
       decision: PermissionDecision,
       targetName: string,
+      cardOpts?: { approvalScope?: "business" | "asset_security"; requesterUserId?: string | null },
     ): ToolInvokeResult => {
-      const built = toCardResult(snap, helpers, decision, bot, threadId, targetName);
+      const built = toCardResult(snap, helpers, decision, bot, threadId, targetName, {
+        requesterUserId: cardOpts?.requesterUserId ?? callerUserId,
+        ...(cardOpts?.approvalScope ? { approvalScope: cardOpts.approvalScope } : {}),
+      });
       sideEffects.p2pMessageToPush = { threadId: built.createdMessage.threadId, message: structuredClone(built.createdMessage) };
       return built.result;
     };
@@ -459,7 +496,14 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
 
     const isMiniAppDomTool = input.tool.startsWith("mini_app.");
     if (!approvedCard && input.tool !== "mini_app_write_with_card" && !isMiniAppDomTool) {
-      const bp = checkBotCallPermission({ bot, callerUserId, projectId, surface: descriptor.surface, isMultiPersonGroup: threadObj?.kind === "group" });
+      const bp = checkBotCallPermission({
+        bot,
+        callerUserId,
+        projectId,
+        surface: descriptor.surface,
+        isMultiPersonGroup: threadObj?.kind === "group",
+        approvalPolicy,
+      });
       if (!bp.allowed) {
         const osTarget =
           descriptor.surface === "os_control"
@@ -474,8 +518,43 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
         return recordCardResult(
           { ...bp, reason: enrichedReason, pendingOp: bp.pendingOp ? { ...bp.pendingOp, summary: enrichedReason } : undefined },
           osTarget,
+          { approvalScope: "asset_security", requesterUserId: callerUserId },
         );
       }
+    }
+
+    const STRICT_MUTATING_TOOLS = new Set([
+      "doc_edit",
+      "sheet_ops",
+      "board_ops",
+      "slide_ops",
+      "project_md_read_write",
+      "local_repo_diff",
+      "routine_manage",
+      "commit_design_spec",
+    ]);
+    if (approvalPolicy === "strict" && !approvedCard && STRICT_MUTATING_TOOLS.has(input.tool)) {
+      const strictReason = `当前群聊处于严格审批策略（strict），执行「${input.tool}」前需由任务发起人确认。`;
+      const strictDecision: PermissionDecision = {
+        allowed: false,
+        requiresConfirmation: true,
+        code: "BOT_CALL_POLICY",
+        surface: descriptor.surface === "shell" ? "shell" : "file_share",
+        reason: strictReason,
+        pendingOp: {
+          kind: "bot_call_override",
+          botId: bot.id,
+          callerUserId,
+          projectId: projectId ?? null,
+          blockedCode: "BOT_CALL_POLICY",
+          blockedSurface: descriptor.surface,
+          summary: strictReason,
+        },
+      };
+      return recordCardResult(strictDecision, targetDoc?.title ?? bot.name, {
+        approvalScope: "business",
+        requesterUserId: callerUserId,
+      });
     }
 
     const userProjectIds = getUserProjectIds(snap, callerUserId);
@@ -640,7 +719,14 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
         if ((app.writeRequiresConfirmCard || !bot.callPolicy.allowMiniAppWrite) && !approvedCard) {
           const actionSummary = String(args.actionSummary ?? `请求向小程序「${app.name}」写入数据`);
           const created = createActionCardAndNeedsYou(snap, helpers, {
-            threadId, bot, kind: "permission_confirm", surface: "mini_app", targetName: app.name, actionSummary,
+            threadId,
+            bot,
+            kind: "permission_confirm",
+            surface: "mini_app",
+            targetName: app.name,
+            actionSummary,
+            approvalScope: "asset_security",
+            requesterUserId: callerUserId,
             pendingOp: { kind: "mini_app_write", appId: app.id, summary: actionSummary },
           });
           sideEffects.p2pMessageToPush = { threadId: created.message.threadId, message: structuredClone(created.message) };
@@ -899,6 +985,71 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
         };
       }
 
+      case "browser_navigate": {
+        const url = typeof args.url === "string" ? args.url.trim() : "";
+        const check = validateBrowserUrl(url);
+        if (!check.ok) {
+          return { ok: false, status: "confirmation_required", code: "INVALID_ARGS", reason: check.error };
+        }
+        consumeApprovedOnceIfNeeded();
+        if (!input._skipAsyncDispatch) {
+          void navigateLiveBrowser(check.url, store.dataDir).catch(() => {});
+        }
+        return {
+          ok: true,
+          status: "executed",
+          code: "OK",
+          data: { dispatched: true, action: "navigate", url: check.url },
+        };
+      }
+
+      case "browser_screenshot": {
+        const format = args.format === "png" ? "png" : "jpeg";
+        const quality = typeof args.quality === "number" ? args.quality : undefined;
+        consumeApprovedOnceIfNeeded();
+        return {
+          ok: true,
+          status: "executed",
+          code: "OK",
+          data: { dispatched: true, action: "screenshot", format, quality },
+        };
+      }
+
+      case "browser_click": {
+        const x = Number(args.x);
+        const y = Number(args.y);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) {
+          return { ok: false, status: "confirmation_required", code: "INVALID_ARGS", reason: "browser_click 需要有效的 x, y 坐标" };
+        }
+        consumeApprovedOnceIfNeeded();
+        if (!input._skipAsyncDispatch) {
+          void dispatchLiveBrowserAction({ action: "click", x, y }, store.dataDir).catch(() => {});
+        }
+        return {
+          ok: true,
+          status: "executed",
+          code: "OK",
+          data: { dispatched: true, action: "click", x, y },
+        };
+      }
+
+      case "browser_type": {
+        const text = typeof args.text === "string" ? args.text : "";
+        if (!text) {
+          return { ok: false, status: "confirmation_required", code: "INVALID_ARGS", reason: "browser_type 需要非空 text" };
+        }
+        consumeApprovedOnceIfNeeded();
+        if (!input._skipAsyncDispatch) {
+          void dispatchLiveBrowserAction({ action: "type", text }, store.dataDir).catch(() => {});
+        }
+        return {
+          ok: true,
+          status: "executed",
+          code: "OK",
+          data: { dispatched: true, action: "type", textLength: text.length },
+        };
+      }
+
       default:
         return { ok: false, status: "confirmation_required", code: "UNSUPPORTED", reason: `暂不支持工具 ${input.tool}` };
     }
@@ -983,4 +1134,68 @@ export async function invokeImReadMessagesAsync(
     ...(res.error ? { reason: res.error } : res.hint ? { reason: res.hint } : {}),
     data: { ...res },
   };
+}
+
+export async function invokeBrowserToolAsync(
+  store: ThreePaceStore,
+  input: ToolInvokeInput,
+): Promise<ToolInvokeResult> {
+  // Run permission/guardrail gate synchronously first without double-dispatching
+  const gate = invokeRegisteredTool(store, { ...input, _skipAsyncDispatch: true });
+  if (!gate.ok) {
+    return gate;
+  }
+  const args = input.args ?? {};
+  switch (input.tool) {
+    case "browser_navigate": {
+      const res = await navigateLiveBrowser(String(args.url ?? ""), store.dataDir);
+      return {
+        ok: res.ok,
+        status: "executed",
+        code: res.ok ? "OK" : "BROWSER_ERROR",
+        ...(res.error ? { reason: res.error } : {}),
+        data: { ...res },
+      };
+    }
+    case "browser_screenshot": {
+      const format = args.format === "png" ? "png" : "jpeg";
+      const quality = typeof args.quality === "number" ? args.quality : undefined;
+      const res = await captureLiveBrowserScreenshot({ format, quality });
+      return {
+        ok: res.ok,
+        status: "executed",
+        code: res.ok ? "OK" : "BROWSER_ERROR",
+        ...(res.error ? { reason: res.error } : {}),
+        data: { ...res },
+      };
+    }
+    case "browser_click": {
+      const res = await dispatchLiveBrowserAction(
+        { action: "click", x: Number(args.x), y: Number(args.y) },
+        store.dataDir,
+      );
+      return {
+        ok: res.ok,
+        status: "executed",
+        code: res.ok ? "OK" : "BROWSER_ERROR",
+        ...(res.error ? { reason: res.error } : {}),
+        data: { ...res },
+      };
+    }
+    case "browser_type": {
+      const res = await dispatchLiveBrowserAction(
+        { action: "type", text: String(args.text ?? "") },
+        store.dataDir,
+      );
+      return {
+        ok: res.ok,
+        status: "executed",
+        code: res.ok ? "OK" : "BROWSER_ERROR",
+        ...(res.error ? { reason: res.error } : {}),
+        data: { ...res },
+      };
+    }
+    default:
+      return gate;
+  }
 }

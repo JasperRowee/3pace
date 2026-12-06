@@ -12,7 +12,7 @@ import {
   type ThreadSummary,
 } from "@3pace/shared";
 import { BotAvatar, PersonAvatar, cn } from "@3pace/ui";
-import { AtSign, Check, FileText, Globe, Monitor, MonitorPlay, Square, Terminal } from "lucide-react";
+import { Check, FileText, Globe, Monitor, Square, Terminal } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { createPortal } from "react-dom";
 import { ThreadFace } from "../../components/ThreadFace.tsx";
@@ -270,11 +270,7 @@ export function TopRoomPill({
     e.preventDefault();
     e.stopPropagation();
     closeHoverCardImmediately();
-    if (composerActive) {
-      onMentionBot(bot.name);
-      return;
-    }
-    onOpenBotScreen(bot);
+    onMentionBot(bot.name);
   };
 
   const handleBotAvatarContextMenu = (e: ReactMouseEvent<HTMLElement>, bot: Bot) => {
@@ -395,11 +391,7 @@ export function TopRoomPill({
             if (composerActive) e.preventDefault();
           }}
           onClick={(e) => handleBotAvatarClick(e, bot)}
-          aria-label={
-            composerActive
-              ? `${bot.name} (${phaseStatusLabel(phase)}) — 点击提及 @${bot.name}`
-              : `${bot.name} (${phaseStatusLabel(phase)}) — 点击查看屏幕`
-          }
+          aria-label={`${bot.name} (${phaseStatusLabel(phase)}) — 点击提及 @${bot.name}`}
           className={cn(
             "tp-press relative flex h-[30px] w-[30px] items-center justify-center rounded-full border-0 bg-transparent p-0 cursor-pointer transition-transform hover:scale-105",
             isAwaitingUser &&
@@ -628,9 +620,10 @@ export function TopRoomPill({
     () => (thread.kind === "friend_dm" ? snapshot.friends.find((f) => f.id === thread.targetId) : undefined),
     [thread.kind, thread.targetId, snapshot.friends],
   );
-  // Keep `project` and `recipientBotIds` referenced cleanly for prop compatibility
+  // Keep `project`, `recipientBotIds`, and `onOpenBotScreen` referenced cleanly for prop compatibility
   void project;
   void recipientBotIds;
+  void onOpenBotScreen;
 
   return (
     <>
@@ -846,7 +839,7 @@ export function TopRoomPill({
                 boxShadow: "var(--shadow-popover)",
               }}
             >
-              {/* Header: Name + Status + Quick @ / Screen Actions */}
+              {/* Header: Ultra-clean Name + Status (Model + Effort only in hover card) */}
               <div className="flex items-center justify-between gap-1.5 px-0.5">
                 <div className="flex min-w-0 items-center gap-1.5">
                   <span className="truncate text-[13px] font-medium text-[var(--ink-primary)]">
@@ -866,38 +859,6 @@ export function TopRoomPill({
                     />
                     <span>{phaseStatusLabel(hoveredPhase)}</span>
                   </span>
-                </div>
-
-                <div className="flex shrink-0 items-center gap-1">
-                  <button
-                    type="button"
-                    aria-label={`提及 @${hoveredBot.name}`}
-                    onMouseDown={(e) => e.preventDefault()}
-                    onClick={() => {
-                      closeHoverCardImmediately();
-                      onMentionBot(hoveredBot.name);
-                    }}
-                    className="tp-press inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-[7px] border-0 bg-transparent text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
-                  >
-                    <AtSign size={12} strokeWidth={1.9} />
-                  </button>
-
-                  <button
-                    type="button"
-                    aria-label={`查看 ${hoveredBot.name} 屏幕`}
-                    onClick={() => {
-                      closeHoverCardImmediately();
-                      onOpenBotScreen(hoveredBot);
-                    }}
-                    className="tp-press inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-[7px] border-0 px-1.5 text-[11px] font-medium transition-colors hover:opacity-90"
-                    style={{
-                      background: "var(--bg-subtle)",
-                      color: "var(--ink-primary)",
-                    }}
-                  >
-                    <MonitorPlay size={11} strokeWidth={1.85} />
-                    <span>屏幕</span>
-                  </button>
                 </div>
               </div>
 

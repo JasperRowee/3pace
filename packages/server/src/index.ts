@@ -13,6 +13,7 @@ import { IrohP2pEngine } from "./p2p/iroh.ts";
 import { createRequestHandler } from "./routes.ts";
 import { AssistantHeartbeatScheduler } from "./runtime/assistant-heartbeat.ts";
 import { ensureBundledToolingBackground } from "./runtime/im-plugins.ts";
+import { stopLiveBrowser } from "./runtime/live-browser.ts";
 import { resumeInterruptedLoopsOnStartup, stopAllLoopTimers } from "./runtime/loop-engine.ts";
 import { stopAllProcesses } from "./runtime/process-runner.ts";
 import { closeAllTerminalSessions } from "./runtime/pty-sessions.ts";
@@ -28,6 +29,8 @@ export {
   checkFileAccess,
   checkProjectContentPolicy,
   getUserProjectIds,
+  resolveActionCardApproverLabel,
+  resolveGroupApprovalPolicy,
 } from "./permissions.ts";
 export { TOOL_DESCRIPTORS, invokeRegisteredTool } from "./tool-registry.ts";
 export { buildSelectiveRedactedExport, redactSecretsInText } from "./fs-ops.ts";
@@ -157,6 +160,7 @@ export async function startThreePaceServer(options: ServerOptions = {}): Promise
       stopAllLoopTimers();
       stopAllProcesses();
       closeAllTerminalSessions();
+      await stopLiveBrowser();
       stopCloudSyncLoop(store);
       stopAllWakeupWatchers();
       await p2p.close();

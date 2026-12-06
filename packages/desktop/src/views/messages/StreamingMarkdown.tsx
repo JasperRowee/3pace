@@ -1,6 +1,6 @@
 import type { Bot } from "@3pace/shared";
 import { BotAvatar, PersonAvatar, botInk } from "@3pace/ui";
-import { Check, Copy, ExternalLink, Eye, FileText, FolderOpen, Forward, Terminal } from "lucide-react";
+import { Check, Copy, ExternalLink, Eye, FileText, FolderOpen, Forward, Play } from "lucide-react";
 import { Fragment, memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Markdown } from "../../lib/markdown.tsx";
 
@@ -398,12 +398,12 @@ function CodeBlock({
             <button
               type="button"
               onClick={sendToTerminal}
-              title="发送到右侧终端"
-              className="tp-press inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer border-0 bg-transparent"
-              style={{ fontSize: 11, color: sent ? "var(--ink-primary)" : undefined }}
+              title="在右侧持久化终端一键运行"
+              className="tp-press inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-medium transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer border-0 bg-transparent"
+              style={{ fontSize: 11, color: sent ? "var(--status-online)" : "var(--ink-secondary)" }}
             >
-              {sent ? <Check size={11} /> : <Terminal size={11} />}
-              {sent ? "已发送" : "发送到终端"}
+              {sent ? <Check size={11} /> : <Play size={10} fill="currentColor" />}
+              {sent ? "已运行" : "一键运行"}
             </button>
           ) : null}
           <button

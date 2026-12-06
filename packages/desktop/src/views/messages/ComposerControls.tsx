@@ -1530,6 +1530,7 @@ export interface ComposerControlsProps {
   onSelectThinkingPreset: (presetId: string | null) => Promise<void>;
   onInsertText?: (text: string) => void;
   onRefreshSnapshot?: () => Promise<void>;
+  onOpenWorkflowPanel?: () => void;
 }
 
 interface GroupedRoomModel {
@@ -1564,6 +1565,7 @@ export function ComposerControls({
   onUpdateGroup,
   onSelectThinkingPreset,
   onRefreshSnapshot,
+  onOpenWorkflowPanel,
 }: ComposerControlsProps) {
   const [dmModelAnchor, setDmModelAnchor] = useState<{ x: number; y: number } | null>(null);
   const [routingAnchor, setRoutingAnchor] = useState<{ x: number; y: number } | null>(null);
@@ -1939,15 +1941,15 @@ export function ComposerControls({
 
   const renderSharedControls = () => (
     <>
-      {/* 2. Unified 3-State Mode & Workflow Pill: 无 | 讨论 | 执行 */}
+      {/* 2. Unified 3-State Mode & Workflow Pill: 无 | 只读 | 可写 */}
       <button
         type="button"
         title={
           effectiveTopMode === "none"
-            ? "当前为默认快速直聊（无工作流提示词注入）"
+            ? "当前为默认零束缚（无工作流提示词注入，满血缓存）"
             : effectiveTopMode === "discuss"
-              ? `讨论模式：${discussionStyleShortLabel}（只读讨论出方案，不改文件）`
-              : `执行模式：${activeRhythm.name}${loopEnabled ? ` · 持续循环（${loopMaxRounds === null ? "不限轮次" : `最多 ${loopMaxRounds} 轮`}）` : ""}${activeRhythmSubtitle ? ` — ${activeRhythmSubtitle}` : ""}`
+              ? `只读模式：${discussionStyleShortLabel}（讨论/调研/审阅，不动手但如实汇报能力）`
+              : `可写模式：${activeRhythm.name}${loopEnabled ? ` · 持续循环（${loopMaxRounds === null ? "不限轮次" : `最多 ${loopMaxRounds} 轮`}）` : ""}${activeRhythmSubtitle ? ` — ${activeRhythmSubtitle}` : ""}`
         }
         className={cn(
           BORDERLESS_CONTROL_CLS,
@@ -1967,7 +1969,7 @@ export function ComposerControls({
         ) : effectiveTopMode === "discuss" ? (
           <>
             <MessageSquare size={12.5} strokeWidth={1.9} className="shrink-0" />
-            <span className="max-w-[156px] truncate">讨论 · {discussionStyleShortLabel}</span>
+            <span className="max-w-[156px] truncate">只读 · {discussionStyleShortLabel}</span>
           </>
         ) : (
           <>
@@ -1977,7 +1979,7 @@ export function ComposerControls({
               <ActiveRhythmIcon size={12.5} strokeWidth={1.9} className="shrink-0" />
             )}
             <span className="max-w-[156px] truncate">
-              {loopEnabled ? `执行 · ${activeRhythm.name} · 循环` : `执行 · ${activeRhythm.name}`}
+              {loopEnabled ? `可写 · ${activeRhythm.name} · 循环` : `可写 · ${activeRhythm.name}`}
             </span>
           </>
         )}
@@ -2341,10 +2343,10 @@ export function ComposerControls({
           </div>
         ) : (
           <div className="flex flex-col gap-2 p-2">
-            {/* Unified 3-State Switcher: 无 (None) | 讨论 (Discuss) | 执行 (Execute) */}
+            {/* Unified 3-State Switcher: 无 (None) | 只读 (Discuss) | 可写 (Execute) */}
             <div
               role="tablist"
-              aria-label="切换无、讨论或执行模式"
+              aria-label="切换无、只读或可写模式"
               className="grid grid-cols-3 gap-1 rounded-[9px] p-0.5"
               style={{
                 background: "var(--bg-subtle)",
@@ -2379,7 +2381,7 @@ export function ComposerControls({
                 )}
               >
                 <MessageSquare size={12} strokeWidth={1.9} />
-                <span>讨论</span>
+                <span>只读</span>
               </button>
               <button
                 type="button"
@@ -2394,7 +2396,7 @@ export function ComposerControls({
                 )}
               >
                 <Play size={11.5} strokeWidth={2} />
-                <span>执行</span>
+                <span>可写</span>
               </button>
             </div>
 
@@ -2592,6 +2594,24 @@ export function ComposerControls({
                 </button>
               </div>
             )}
+
+            {onOpenWorkflowPanel ? (
+              <div
+                className="flex items-center justify-end pt-1"
+                style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    closeWorkflowPopover();
+                    onOpenWorkflowPanel();
+                  }}
+                  className="tp-press inline-flex h-[24px] cursor-pointer items-center gap-1 rounded-[6px] border-0 bg-transparent px-2 text-[11px] font-medium text-[var(--ink-tertiary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+                >
+                  <span>更多配置 →</span>
+                </button>
+              </div>
+            ) : null}
           </div>
         )}
       </FloatingPopoverShell>

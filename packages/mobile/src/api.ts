@@ -1,5 +1,6 @@
 import type {
   ActionCardPayload,
+  ApprovalReleasePolicy,
   AssistantHeartbeatConfig,
   Bot,
   BotCallPolicy,
@@ -255,6 +256,7 @@ export interface MobileApiClient {
       activeRhythmId?: string | null;
       workflowMode?: Group["workflowMode"];
       workflowTopMode?: WorkflowTopMode;
+      approvalPolicy?: ApprovalReleasePolicy;
       specEnabled?: boolean;
       requirePlanApproval?: boolean;
       loopEnabled?: boolean;

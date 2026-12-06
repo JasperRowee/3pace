@@ -94,6 +94,7 @@ export interface ChatStreamProps {
   menuHasActive?: boolean;
   rightFloatingInset?: number;
   onOpenRoomPanel?: (section?: "overview" | "members" | "skills" | "settings") => void;
+  onOpenWorkflowPanel?: () => void;
   onFocusLiveSurface?: (
     surface: "file" | "terminal" | "web",
     opts?: { docId?: string | null; reviewId?: string | null; botId?: string | null },
@@ -414,6 +415,7 @@ export function ChatStream({
   menuHasActive = false,
   rightFloatingInset = 0,
   onOpenRoomPanel,
+  onOpenWorkflowPanel,
   onFocusLiveSurface,
   onSendToTerminal,
   onOpenThreadInfo,
@@ -3713,6 +3715,7 @@ export function ChatStream({
                   });
                 }}
                 onRefreshSnapshot={refreshSnapshot}
+                onOpenWorkflowPanel={onOpenWorkflowPanel}
               />
 
               <span className="flex-1" />

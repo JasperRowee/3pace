@@ -1676,6 +1676,16 @@ function ApprovalBubbleContent({
     !card.eligibleApproverIds ||
     card.eligibleApproverIds.length === 0 ||
     card.eligibleApproverIds.some((id) => localActorIds.has(id));
+  const isBusinessApproval = card.approvalScope === "business";
+  const isLocalRequester = Boolean(
+    card.requesterUserId && localActorIds.has(card.requesterUserId),
+  );
+  const waitingForBusinessRequester = Boolean(
+    isBusinessApproval &&
+      card.requesterName &&
+      ((card.requesterUserId && !isLocalRequester) || !isEligibleApprover),
+  );
+  const waitingForRemoteOwner = Boolean(isRemoteBot && !isBusinessApproval);
   const hasLocalApproved = Boolean(
     card.approvals?.some((a) => localActorIds.has(a.actorId)),
   );
@@ -1762,7 +1772,22 @@ function ApprovalBubbleContent({
       ) : null}
 
       <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-        {isRemoteBot ? (
+        {waitingForBusinessRequester ? (
+          <span
+            className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11.5px] font-normal text-[var(--ink-secondary)]"
+            style={{
+              background: "var(--bg-subtle)",
+              border: "0.5px solid var(--edge-hairline)",
+            }}
+          >
+            <span
+              aria-hidden="true"
+              className="inline-block h-[6px] w-[6px] shrink-0 rounded-full animate-pulse"
+              style={{ background: "var(--status-warning)" }}
+            />
+            <span>等待派单人 {card.requesterName} 拍板中…</span>
+          </span>
+        ) : waitingForRemoteOwner ? (
           <span
             className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11.5px] font-normal text-[var(--ink-secondary)]"
             style={{

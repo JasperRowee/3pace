@@ -536,6 +536,14 @@ export interface LoopLedgerEntry {
 }
 
 export type WorkflowTopMode = "none" | "discuss" | "execute";
+/**
+ * Approval friction policy:
+ * - "auto_internal" (default): internal routine work (project code/doc edits, internal 3pace group messages,
+ *   bot-to-bot handoffs, running tests) executes silently without interrupting the user; ONLY high-risk external/
+ *   irreversible actions or explicit "confirm" Poteto guardrails prompt for approval.
+ * - "strict": prompt before mutating steps.
+ */
+export type ApprovalReleasePolicy = "auto_internal" | "strict";
 
 export interface InterviewQuestion {
   id: string;
@@ -719,6 +727,10 @@ export interface ActionCardPayload {
   approvals?: Array<{ actorId: string; actorName: string; approvedAt: number }>;
   eligibleApproverIds?: string[];
   ownerNodeId?: string | null;
+  /** "business" = approved by task requester/initiator; "asset_security" = approved by device/bot owner */
+  approvalScope?: "business" | "asset_security";
+  requesterUserId?: string | null;
+  requesterName?: string | null;
   resolvedAt?: number;
 }
 

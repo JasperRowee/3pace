@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import {
   type ActionCardPayload,
   type AppBootstrapSnapshot,
+  type ApprovalReleasePolicy,
   type Bot,
   type BotGuardrailRule,
   type DocItem,
@@ -64,6 +65,38 @@ function deny(
   return { allowed: false, requiresConfirmation: true, code, surface, reason, effectiveMemory, pendingOp };
 }
 
+export function resolveGroupApprovalPolicy(
+  group?: Pick<Group, "approvalPolicy"> | null,
+): ApprovalReleasePolicy {
+  return group?.approvalPolicy === "strict" ? "strict" : "auto_internal";
+}
+
+export function resolveActionCardApproverLabel(
+  card: ActionCardPayload,
+  snap?: Pick<AppBootstrapSnapshot, "me" | "bots" | "friends"> | null,
+): string {
+  const effectiveScope: "business" | "asset_security" =
+    card.approvalScope ?? (card.kind === "execution_plan" ? "business" : "asset_security");
+  if (effectiveScope === "business") {
+    if (card.requesterName?.trim()) return card.requesterName.trim();
+    if (card.requesterUserId && snap) {
+      if (card.requesterUserId === snap.me.id) return snap.me.name || "我";
+      const friend = snap.friends.find((f) => f.id === card.requesterUserId);
+      if (friend?.name?.trim()) return friend.name.trim();
+    }
+    return "任务发起人";
+  }
+  if (snap) {
+    const bot = snap.bots.find((b) => b.id === card.botId);
+    if (bot) {
+      if (bot.ownerId === snap.me.id) return snap.me.name || "我";
+      const ownerFriend = snap.friends.find((f) => f.id === bot.ownerId);
+      if (ownerFriend?.name?.trim()) return ownerFriend.name.trim();
+    }
+  }
+  return "设备/Bot 所有者";
+}
+
 /** Permission Engine 1: Bot Call Policy (protects owner's Mac & private memory) */
 export function checkBotCallPermission(params: {
   bot: Bot;
@@ -72,8 +105,17 @@ export function checkBotCallPermission(params: {
   surface: BotCallSurface;
   isMultiPersonGroup?: boolean;
   shieldPrivateMem?: boolean;
+  approvalPolicy?: ApprovalReleasePolicy;
 }): PermissionDecision {
-  const { bot, callerUserId, projectId, surface, isMultiPersonGroup = false, shieldPrivateMem } = params;
+  const {
+    bot,
+    callerUserId,
+    projectId,
+    surface,
+    isMultiPersonGroup = false,
+    shieldPrivateMem,
+    approvalPolicy = "auto_internal",
+  } = params;
   const isOwner = callerUserId === bot.ownerId;
   const policy = bot.callPolicy;
   const allowPrivateInGroup = shieldPrivateMem === true ? false : policy.exposeOwnerPrivateMemoryInGroups;
@@ -112,6 +154,9 @@ export function checkBotCallPermission(params: {
     return deny("BOT_CALL_POLICY", "mini_app", reason, effectiveMemory, makeBotOp(reason));
   }
   if (surface === "browser" && !policy.allowBrowserControl) {
+    if (isOwner && approvalPolicy === "auto_internal") {
+      return { allowed: true, requiresConfirmation: false, code: "OK", surface: "browser", reason: "Allowed (owner auto_internal)", effectiveMemory };
+    }
     const reason = `Bot「${bot.name}」受控浏览器操作需人工确认。`;
     return deny("BOT_CALL_POLICY", "browser", reason, effectiveMemory, makeBotOp(reason));
   }
@@ -233,10 +278,28 @@ export function createActionCardAndNeedsYou(
     targetName: string;
     actionSummary: string;
     pendingOp?: PendingCardOp;
+    approvalScope?: "business" | "asset_security";
+    requesterUserId?: string | null;
+    requesterName?: string | null;
   },
 ): { card: ActionCardPayload; message: Message; needsYou: NeedsYouItem } {
   const now = Date.now();
   const cardId = makeId("card");
+  const resolvedApprovalScope: "business" | "asset_security" =
+    opts.approvalScope ??
+    (opts.kind === "execution_plan" ? "business" : "asset_security");
+  const resolvedRequesterUserId =
+    opts.requesterUserId !== undefined
+      ? opts.requesterUserId
+      : (opts.pendingOp?.callerUserId ?? null);
+  let resolvedRequesterName = opts.requesterName?.trim() || null;
+  if (!resolvedRequesterName && resolvedRequesterUserId) {
+    if (resolvedRequesterUserId === snap.me.id) {
+      resolvedRequesterName = snap.me.name || null;
+    } else {
+      resolvedRequesterName = snap.friends.find((f) => f.id === resolvedRequesterUserId)?.name || null;
+    }
+  }
   const card: ActionCardPayload = {
     id: cardId,
     kind: opts.kind,
@@ -246,6 +309,9 @@ export function createActionCardAndNeedsYou(
     surface: opts.surface,
     targetName: opts.targetName,
     actionSummary: opts.actionSummary,
+    approvalScope: resolvedApprovalScope,
+    ...(resolvedRequesterUserId ? { requesterUserId: resolvedRequesterUserId } : {}),
+    ...(resolvedRequesterName ? { requesterName: resolvedRequesterName } : {}),
   };
 
   const thread = snap.threads.find((t) => t.id === opts.threadId) ?? snap.threads[0];

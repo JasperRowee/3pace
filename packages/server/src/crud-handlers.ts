@@ -1,5 +1,6 @@
 import type {
   AppBootstrapSnapshot,
+  ApprovalReleasePolicy,
   Bot,
   BotGuardrailRule,
   BotSlashCommand,
@@ -29,6 +30,10 @@ import {
   resolveTeamMemberRole,
 } from "./permissions.ts";
 import { loadUserSettings } from "./runtime/settings-store.ts";
+
+function normalizeApprovalPolicy(raw: unknown): ApprovalReleasePolicy | undefined {
+  return raw === "auto_internal" || raw === "strict" ? raw : undefined;
+}
 
 export function pruneOrphanGroupBotIds(
   store: ThreePaceStore,
@@ -969,6 +974,7 @@ export function handleEntityMutations(store: ThreePaceStore) {
           defaultResponder,
           recipientRouting,
           workflowMode: body.workflowMode ?? "chat",
+          approvalPolicy: normalizeApprovalPolicy(body.approvalPolicy) ?? "auto_internal",
           ...(normalizeWorkflowTopMode(body.workflowTopMode)
             ? { workflowTopMode: normalizeWorkflowTopMode(body.workflowTopMode) }
             : {}),
@@ -1023,6 +1029,12 @@ export function handleEntityMutations(store: ThreePaceStore) {
         }
         if ("activeRhythmId" in body) {
           group.activeRhythmId = body.activeRhythmId ?? null;
+        }
+        if ("approvalPolicy" in body) {
+          const nextPolicy = normalizeApprovalPolicy(body.approvalPolicy);
+          if (nextPolicy) {
+            group.approvalPolicy = nextPolicy;
+          }
         }
         if ("loopEnabled" in body && typeof body.loopEnabled === "boolean") {
           group.loopEnabled = body.loopEnabled;

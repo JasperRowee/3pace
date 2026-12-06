@@ -14,7 +14,18 @@ import type {
   ThreadReadReceipt,
   ThreadSummary,
 } from "@3pace/shared";
-import { BotAvatar, Button, ContextCapsuleChip, PersonAvatar, ThreePaceEmoji, botInk, cn } from "@3pace/ui";
+import {
+  BotAvatar,
+  Button,
+  ContextCapsuleChip,
+  FLUENT_EMOJI_LABELS,
+  FLUENT_EMOJI_PICKER_LIST,
+  FluentEmoji,
+  PersonAvatar,
+  QUICK_FLUENT_EMOJIS,
+  botInk,
+  cn,
+} from "@3pace/ui";
 import {
   Check,
   CheckCheck,
@@ -32,11 +43,13 @@ import {
   KeyRound,
   ListChecks,
   Loader2,
+  MoreHorizontal,
   Pause,
   Pencil,
   Pin,
   PinOff,
   Play,
+  Plus,
   RefreshCw,
   Repeat,
   RotateCcw,
@@ -44,8 +57,6 @@ import {
   ShieldAlert,
   Sparkles,
   Square,
-  ThumbsDown,
-  ThumbsUp,
   Trash2,
   Undo2,
   Volume2,
@@ -60,7 +71,6 @@ import {
   formatFileSize,
   resolveAttachmentUrl,
 } from "./ComposerAttachmentBar.tsx";
-import { EmojiReactionPicker } from "./EmojiReactionPicker.tsx";
 import { FilePreviewModal, type FilePreviewTarget } from "./FilePreviewModal.tsx";
 import { ForwardMessageModal, type ForwardMessageTarget } from "./ForwardMessageModal.tsx";
 import { BlindResultFooter, LiveTaskCard } from "./LiveTaskCard.tsx";
@@ -123,40 +133,6 @@ const API_BASE =
 
 const BOT_AVATAR = 28;
 const HUMAN_AVATAR = 36;
-
-type MessageFeedback = "up" | "down" | null;
-const MSG_FEEDBACK_STORAGE_KEY = "3pace:msg-feedback";
-
-function readMessageFeedback(messageId: string): MessageFeedback {
-  if (typeof window === "undefined") return null;
-  try {
-    const raw = window.localStorage.getItem(MSG_FEEDBACK_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    const val = parsed?.[messageId];
-    return val === "up" || val === "down" ? val : null;
-  } catch {
-    return null;
-  }
-}
-
-function writeMessageFeedback(messageId: string, next: MessageFeedback): void {
-  if (typeof window === "undefined") return;
-  try {
-    const raw = window.localStorage.getItem(MSG_FEEDBACK_STORAGE_KEY);
-    const parsed: Record<string, "up" | "down"> = raw
-      ? (JSON.parse(raw) as Record<string, "up" | "down">)
-      : {};
-    if (next === null) {
-      delete parsed[messageId];
-    } else {
-      parsed[messageId] = next;
-    }
-    window.localStorage.setItem(MSG_FEEDBACK_STORAGE_KEY, JSON.stringify(parsed));
-  } catch {
-    // Ignore storage quota errors
-  }
-}
 
 const STOPPED_GENERATION_MARKER = "（已手动停止生成）";
 const DIGEST_TOOLS_HEADER_RE = /^\s*\[digest\]\s*[·•|/-]?\s*tools?\s*[:：]\s*([^\n]+)(?:\r?\n+|$)/i;
@@ -345,7 +321,7 @@ function MessageReactionsBar({
                 : "0.5px solid var(--edge-hairline)",
             }}
           >
-            <ThreePaceEmoji emoji={g.emoji} size={15} />
+            <FluentEmoji emoji={g.emoji} size={13.5} />
             {g.count === 1 && firstReactor ? (
               firstReactor.avatar ? (
                 <img
@@ -1895,15 +1871,17 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
   const [forwardTarget, setForwardTarget] = useState<ForwardMessageTarget | null>(null);
   const [pickOpen, setPickOpen] = useState(false);
   const [emojiPickerOpen, setEmojiPickerOpen] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [poppingEmoji, setPoppingEmoji] = useState<string | null>(null);
   const [pickingBotId, setPickingBotId] = useState<string | null>(null);
-  const [feedback, setFeedback] = useState<MessageFeedback>(() => readMessageFeedback(msg.id));
   const [guardrailOpen, setGuardrailOpen] = useState(false);
   const [guardrailNote, setGuardrailNote] = useState("");
   const [guardrailScope, setGuardrailScope] = useState<"bot" | "project">("bot");
   const [guardrailSaving, setGuardrailSaving] = useState(false);
   const [guardrailError, setGuardrailError] = useState<string | null>(null);
-  const [guardrailDownNudge, setGuardrailDownNudge] = useState(false);
   const [guardrailBadge, setGuardrailBadge] = useState<string | null>(null);
+  const emojiPopoverRef = useRef<HTMLDivElement | null>(null);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const pickPopoverRef = useRef<HTMLDivElement | null>(null);
   const guardrailPopoverRef = useRef<HTMLDivElement | null>(null);
   const copyTimerRef = useRef<number | null>(null);
@@ -1923,24 +1901,53 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
   }, []);
 
   useEffect(() => {
-    setFeedback(readMessageFeedback(msg.id));
     setGuardrailOpen(false);
     setGuardrailNote("");
     setGuardrailError(null);
-    setGuardrailDownNudge(false);
     setGuardrailBadge(null);
+    setMoreMenuOpen(false);
+    setEmojiPickerOpen(false);
   }, [msg.id]);
 
-  const handleToggleFeedback = (kind: "up" | "down") => {
-    const next: MessageFeedback = feedback === kind ? null : kind;
-    setFeedback(next);
-    writeMessageFeedback(msg.id, next);
-    if (kind === "down" && next === "down") {
-      setGuardrailDownNudge(true);
-    } else {
-      setGuardrailDownNudge(false);
-    }
-  };
+  useEffect(() => {
+    if (!emojiPickerOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (emojiPopoverRef.current?.contains(e.target as Node | null)) return;
+      setEmojiPickerOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setEmojiPickerOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [emojiPickerOpen]);
+
+  useEffect(() => {
+    if (!moreMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (moreMenuRef.current?.contains(e.target as Node | null)) return;
+      setMoreMenuOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setMoreMenuOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [moreMenuOpen]);
 
   useEffect(() => {
     if (!guardrailOpen) return;
@@ -2051,7 +2058,6 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
 
   const handleOpenGuardrail = (forceOpen?: boolean) => {
     setGuardrailError(null);
-    setGuardrailDownNudge(false);
     setGuardrailOpen((prev) => {
       const next = forceOpen !== undefined ? forceOpen : !prev;
       if (next) {
@@ -2084,7 +2090,6 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
       }
       setGuardrailOpen(false);
       setGuardrailNote("");
-      setGuardrailDownNudge(false);
       const badge =
         res.kind === "hard_block"
           ? "已沉淀为硬拦截护栏"
@@ -2454,167 +2459,370 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
         ? "ring-1 ring-[var(--edge-strong)]"
         : "";
 
+  const triggerReactionPick = (emoji: string, closePopover: boolean) => {
+    setPoppingEmoji(emoji);
+    window.setTimeout(() => {
+      setPoppingEmoji((curr) => (curr === emoji ? null : curr));
+    }, 360);
+    void handleToggleReaction(emoji);
+    if (closePopover) setEmojiPickerOpen(false);
+  };
+
+  const canWakeMember = Boolean(showWakeMember && groupBots && groupBots.length > 0 && onPickBot);
+  const isBotMsg = msg.role === "bot" && !isRemoteHuman;
+  const menuAlignClass = msg.role === "user" ? "right-0" : "left-0";
+
   const tools = (
     <>
-      <EmojiReactionPicker
-        align={msg.role === "user" ? "end" : "start"}
-        disabled={busyAction}
-        onPick={(emoji) => void handleToggleReaction(emoji)}
-        onOpenChange={setEmojiPickerOpen}
-      />
-      <span className="mx-0.5 h-3.5 w-px bg-[var(--edge-hairline)]" aria-hidden="true" />
-      {showWakeMember && groupBots && groupBots.length > 0 && onPickBot ? (
-        <div ref={pickPopoverRef} className="relative flex items-center">
-          <button
-            type="button"
-            aria-label="唤醒成员"
-            title="唤醒群内 AI 成员响应此消息"
-            disabled={busyAction || Boolean(pickingBotId)}
-            onClick={() => setPickOpen((v) => !v)}
-            className={cn(
-              "tp-press inline-flex h-[26px] items-center gap-1 rounded-full border-0 px-2 text-[11.5px] font-medium transition-colors cursor-pointer",
-              pickOpen
-                ? "bg-[var(--bg-raised)] text-[var(--ink-primary)]"
-                : "bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
-            )}
-          >
-            <Sparkles size={12.5} className="shrink-0" />
-            <span>唤醒成员</span>
-          </button>
-
-          {pickOpen ? (
-            <div
-              role="menu"
-              aria-label="选择要唤醒的 AI 成员"
-              className={cn(
-                "tp-popover absolute bottom-full z-40 mb-1.5 w-[196px] overflow-hidden rounded-[12px] p-1",
-                msg.role === "user" ? "right-0" : "left-0",
-              )}
-              style={{
-                background: "var(--bg-elevated)",
-                border: "0.5px solid var(--edge-strong)",
-                boxShadow: "var(--shadow-popover)",
+      {/* 1-3: Three quick Fluent Emoji Flat reactions */}
+      <div ref={emojiPopoverRef} className="relative inline-flex items-center gap-0.5">
+        {QUICK_FLUENT_EMOJIS.map((emoji) => {
+          const label = FLUENT_EMOJI_LABELS[emoji] ?? emoji;
+          const isPopping = poppingEmoji === emoji;
+          return (
+            <button
+              key={emoji}
+              type="button"
+              disabled={busyAction}
+              aria-label={`回应 ${label}`}
+              title={label}
+              onClick={(e) => {
+                e.stopPropagation();
+                triggerReactionPick(emoji, false);
               }}
+              className="tp-press inline-flex h-[26px] w-[26px] items-center justify-center rounded-full border-0 bg-transparent p-0 transition-transform duration-150 hover:scale-125 hover:bg-[var(--bg-hover)] cursor-pointer disabled:opacity-50"
             >
-              <div
-                className="px-2 py-1 text-[10.5px] font-medium"
-                style={{ color: "var(--ink-muted)" }}
-              >
-                选择成员响应此消息
-              </div>
-              <div className="max-h-[210px] overflow-y-auto">
-                {groupBots.map((gb) => (
+              <FluentEmoji
+                emoji={emoji}
+                size={15}
+                className={isPopping ? "tp-emoji-pop" : undefined}
+              />
+            </button>
+          );
+        })}
+
+        {/* 4: Compact + Fluent Emoji Flat 4x4 popover */}
+        <button
+          type="button"
+          disabled={busyAction}
+          aria-label="更多表情回应"
+          title="更多表情"
+          aria-expanded={emojiPickerOpen}
+          onClick={(e) => {
+            e.stopPropagation();
+            setMoreMenuOpen(false);
+            setPickOpen(false);
+            setEmojiPickerOpen((v) => !v);
+          }}
+          className={cn(
+            "tp-press inline-flex h-[24px] w-[24px] items-center justify-center rounded-full border-0 transition-colors cursor-pointer disabled:opacity-50",
+            emojiPickerOpen
+              ? "bg-[var(--bg-raised)] text-[var(--ink-primary)]"
+              : "bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
+          )}
+        >
+          <Plus size={13.5} strokeWidth={2.2} />
+        </button>
+
+        {emojiPickerOpen ? (
+          <div
+            role="dialog"
+            aria-label="选择表情回应"
+            onClick={(e) => e.stopPropagation()}
+            className={cn(
+              "tp-popover pointer-events-auto absolute bottom-full z-[60] mb-1.5 w-[164px] rounded-[12px] p-1.5",
+              menuAlignClass,
+            )}
+            style={{
+              background: "var(--bg-elevated)",
+              border: "0.5px solid var(--edge-hairline)",
+              boxShadow: "var(--shadow-popover)",
+            }}
+          >
+            <div className="grid grid-cols-4 gap-1">
+              {FLUENT_EMOJI_PICKER_LIST.map((emoji) => {
+                const label = FLUENT_EMOJI_LABELS[emoji] ?? emoji;
+                const isPopping = poppingEmoji === emoji;
+                return (
                   <button
-                    key={gb.id}
+                    key={emoji}
                     type="button"
-                    role="menuitem"
-                    disabled={Boolean(pickingBotId)}
-                    onClick={async () => {
-                      setPickingBotId(gb.id);
-                      try {
-                        await onPickBot(msg.id, gb.id);
-                        setPickOpen(false);
-                      } finally {
-                        setPickingBotId(null);
-                      }
-                    }}
-                    className="tp-menu-item flex w-full items-center gap-2 rounded-[8px] px-2 py-1.5 text-left text-[12px]"
+                    aria-label={`回应 ${label}`}
+                    title={label}
+                    onClick={() => triggerReactionPick(emoji, true)}
+                    className="tp-press inline-flex h-[34px] w-[34px] items-center justify-center rounded-[9px] border-0 bg-transparent p-0 transition-transform duration-150 hover:scale-120 hover:bg-[var(--bg-hover)] cursor-pointer"
                   >
-                    <BotAvatar bot={gb} size={18} staticOnly />
-                    <span className="min-w-0 flex-1 truncate font-medium text-[var(--ink-primary)]">
-                      {gb.name}
-                    </span>
-                    {gb.busy ? (
-                      <span className="shrink-0 text-[10px] text-[var(--ink-muted)]">忙碌</span>
-                    ) : null}
+                    <FluentEmoji
+                      emoji={emoji}
+                      size={18}
+                      className={isPopping ? "tp-emoji-pop" : undefined}
+                    />
                   </button>
-                ))}
-              </div>
+                );
+              })}
             </div>
-          ) : null}
-        </div>
-      ) : null}
+          </div>
+        ) : null}
+      </div>
+
+      {/* Subtle 1px x 14px hairline divider */}
+      <span className="mx-0.5 h-[14px] w-px shrink-0 bg-[var(--edge-hairline)]" aria-hidden="true" />
+
+      {/* 5: Reply */}
       <Tool label="回复" onClick={() => onReply(msg)}>
         <CornerUpLeft size={13.5} />
       </Tool>
-      <Tool label="转发" onClick={handleOpenForwardMessage}>
-        <Forward size={13.5} />
-      </Tool>
-      {onEnterMultiSelect ? (
-        <Tool label="多选" onClick={() => onEnterMultiSelect(msg.id)}>
-          <ListChecks size={13.5} />
-        </Tool>
-      ) : null}
-      {msg.role === "bot" && !isRemoteHuman ? (
-        <>
-          <Tool
-            label={feedback === "up" ? "取消赞同" : "赞同"}
-            active={feedback === "up"}
-            activeColor="var(--status-online)"
-            onClick={() => handleToggleFeedback("up")}
-          >
-            <ThumbsUp size={13} />
-          </Tool>
-          <Tool
-            label={feedback === "down" ? "取消差评" : "不满意"}
-            active={feedback === "down"}
-            activeColor="var(--status-danger)"
-            onClick={() => handleToggleFeedback("down")}
-          >
-            <ThumbsDown size={13} />
-          </Tool>
-          <button
-            type="button"
-            aria-label="立护栏"
-            title="将这次问题沉淀为护栏"
-            onClick={() => handleOpenGuardrail()}
-            className={cn(
-              "tp-press inline-flex h-[26px] items-center gap-1 rounded-full border-0 px-2 text-[11.5px] font-medium transition-colors cursor-pointer outline-none",
-              guardrailOpen
-                ? "bg-[var(--bg-raised)] text-[var(--ink-primary)]"
-                : "bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
-            )}
-          >
-            <Shield size={12.5} className="shrink-0" />
-            <span>立护栏</span>
-          </button>
-          <Tool label="重新生成" disabled={busyAction} onClick={() => void handleRegenerate()}>
-            <RotateCcw size={13} className={busyAction ? "animate-spin" : undefined} />
-          </Tool>
-        </>
-      ) : msg.role === "user" ? (
-        <Tool
-          label="编辑重发"
-          disabled={busyAction}
-          onClick={() => {
-            setEditDraft(msg.text);
-            setEditing(true);
-          }}
-        >
-          <Pencil size={13} />
-        </Tool>
-      ) : null}
+
+      {/* 6: Copy with brief Check feedback */}
       <Tool label={copied ? "已复制" : "复制"} onClick={handleCopy}>
         {copied ? <Check size={13.5} /> : <Copy size={13.5} />}
       </Tool>
-      {msg.text && ttsSupported ? (
-        <Tool
-          label={isSpeaking ? "停止朗读" : "朗读"}
-          onClick={() => toggleSpeakMessage(msg.id, msg.text)}
+
+      {/* 7: More dropdown menu */}
+      <div ref={moreMenuRef} className="relative inline-flex items-center">
+        <button
+          type="button"
+          aria-label="更多操作"
+          title="更多"
+          aria-haspopup="menu"
+          aria-expanded={moreMenuOpen}
+          onClick={(e) => {
+            e.stopPropagation();
+            setEmojiPickerOpen(false);
+            setPickOpen(false);
+            setMoreMenuOpen((v) => !v);
+          }}
+          className={cn(
+            "tp-icon-btn",
+            moreMenuOpen && "bg-[var(--bg-raised)] text-[var(--ink-primary)]",
+          )}
+          style={{ width: 26, height: 26 }}
         >
-          {isSpeaking ? <Square size={11} fill="currentColor" /> : <Volume2 size={14} />}
-        </Tool>
-      ) : null}
-      <Tool label={msg.pinned ? "取消置顶" : "置顶"} onClick={() => onTogglePin(msg)}>
-        {msg.pinned ? <PinOff size={13.5} /> : <Pin size={13.5} />}
-      </Tool>
-      <Tool label="删除" danger disabled={busyAction} onClick={() => void handleDelete()}>
-        <Trash2 size={13} />
-      </Tool>
+          <MoreHorizontal size={14} />
+        </button>
+
+        {moreMenuOpen ? (
+          <div
+            role="menu"
+            aria-label="消息更多操作"
+            onClick={(e) => e.stopPropagation()}
+            className={cn(
+              "tp-popover pointer-events-auto absolute bottom-full z-[60] mb-1.5 min-w-[188px] overflow-hidden rounded-[12px] p-1",
+              menuAlignClass,
+            )}
+            style={{
+              background: "var(--bg-elevated)",
+              border: "0.5px solid var(--edge-hairline)",
+              boxShadow: "var(--shadow-popover)",
+            }}
+          >
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setMoreMenuOpen(false);
+                handleOpenForwardMessage();
+              }}
+              className="tp-menu-item flex w-full items-center gap-2 rounded-[8px] border-0 bg-transparent px-2.5 py-1.5 text-left text-[12.5px] text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
+            >
+              <Forward size={13.5} className="shrink-0 text-[var(--ink-secondary)]" />
+              <span>转发</span>
+            </button>
+
+            {onEnterMultiSelect ? (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setMoreMenuOpen(false);
+                  onEnterMultiSelect(msg.id);
+                }}
+                className="tp-menu-item flex w-full items-center gap-2 rounded-[8px] border-0 bg-transparent px-2.5 py-1.5 text-left text-[12.5px] text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
+              >
+                <ListChecks size={13.5} className="shrink-0 text-[var(--ink-secondary)]" />
+                <span>多选</span>
+              </button>
+            ) : null}
+
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setMoreMenuOpen(false);
+                onTogglePin(msg);
+              }}
+              className="tp-menu-item flex w-full items-center gap-2 rounded-[8px] border-0 bg-transparent px-2.5 py-1.5 text-left text-[12.5px] text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
+            >
+              {msg.pinned ? (
+                <PinOff size={13.5} className="shrink-0 text-[var(--ink-secondary)]" />
+              ) : (
+                <Pin size={13.5} className="shrink-0 text-[var(--ink-secondary)]" />
+              )}
+              <span>{msg.pinned ? "取消置顶" : "置顶"}</span>
+            </button>
+
+            {msg.text && ttsSupported ? (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setMoreMenuOpen(false);
+                  toggleSpeakMessage(msg.id, msg.text);
+                }}
+                className="tp-menu-item flex w-full items-center gap-2 rounded-[8px] border-0 bg-transparent px-2.5 py-1.5 text-left text-[12.5px] text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
+              >
+                {isSpeaking ? (
+                  <Square size={11.5} fill="currentColor" className="shrink-0 text-[var(--ink-secondary)]" />
+                ) : (
+                  <Volume2 size={13.5} className="shrink-0 text-[var(--ink-secondary)]" />
+                )}
+                <span>{isSpeaking ? "停止朗读" : "朗读"}</span>
+              </button>
+            ) : null}
+
+            {canWakeMember ? (
+              <button
+                type="button"
+                role="menuitem"
+                disabled={busyAction || Boolean(pickingBotId)}
+                onClick={() => {
+                  setMoreMenuOpen(false);
+                  setPickOpen(true);
+                }}
+                className="tp-menu-item flex w-full items-center gap-2 rounded-[8px] border-0 bg-transparent px-2.5 py-1.5 text-left text-[12.5px] text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-hover)] cursor-pointer disabled:opacity-50"
+              >
+                <Sparkles size={13.5} className="shrink-0 text-[var(--ink-secondary)]" />
+                <span>唤醒成员</span>
+              </button>
+            ) : null}
+
+            {msg.role === "user" ? (
+              <button
+                type="button"
+                role="menuitem"
+                disabled={busyAction}
+                onClick={() => {
+                  setMoreMenuOpen(false);
+                  setEditDraft(msg.text);
+                  setEditing(true);
+                }}
+                className="tp-menu-item flex w-full items-center gap-2 rounded-[8px] border-0 bg-transparent px-2.5 py-1.5 text-left text-[12.5px] text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-hover)] cursor-pointer disabled:opacity-50"
+              >
+                <Pencil size={13.5} className="shrink-0 text-[var(--ink-secondary)]" />
+                <span>编辑重发</span>
+              </button>
+            ) : null}
+
+            {isBotMsg ? (
+              <>
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={busyAction}
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    void handleRegenerate();
+                  }}
+                  className="tp-menu-item flex w-full items-center gap-2 rounded-[8px] border-0 bg-transparent px-2.5 py-1.5 text-left text-[12.5px] text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-hover)] cursor-pointer disabled:opacity-50"
+                >
+                  <RotateCcw
+                    size={13.5}
+                    className={cn("shrink-0 text-[var(--ink-secondary)]", busyAction && "animate-spin")}
+                  />
+                  <span>重新生成</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    handleOpenGuardrail(true);
+                  }}
+                  className="tp-menu-item flex w-full items-center gap-2 rounded-[8px] border-0 bg-transparent px-2.5 py-1.5 text-left text-[12.5px] text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
+                >
+                  <Shield size={13.5} className="shrink-0 text-[var(--ink-secondary)]" />
+                  <span className="whitespace-nowrap">立护栏（从失误生成规则）</span>
+                </button>
+              </>
+            ) : null}
+
+            <div className="my-1 h-[0.5px] bg-[var(--edge-hairline)]" role="separator" />
+
+            <button
+              type="button"
+              role="menuitem"
+              disabled={busyAction}
+              onClick={() => {
+                setMoreMenuOpen(false);
+                void handleDelete();
+              }}
+              className="tp-menu-item flex w-full items-center gap-2 rounded-[8px] border-0 bg-transparent px-2.5 py-1.5 text-left text-[12.5px] transition-colors hover:bg-[color-mix(in_srgb,var(--status-danger)_8%,transparent)] cursor-pointer disabled:opacity-50"
+              style={{ color: "var(--status-danger)" }}
+            >
+              <Trash2 size={13.5} className="shrink-0" />
+              <span>删除</span>
+            </button>
+          </div>
+        ) : null}
+
+        {canWakeMember && pickOpen ? (
+          <div
+            ref={pickPopoverRef}
+            role="menu"
+            aria-label="选择要唤醒的 AI 成员"
+            onClick={(e) => e.stopPropagation()}
+            className={cn(
+              "tp-popover pointer-events-auto absolute bottom-full z-[60] mb-1.5 w-[196px] overflow-hidden rounded-[12px] p-1",
+              menuAlignClass,
+            )}
+            style={{
+              background: "var(--bg-elevated)",
+              border: "0.5px solid var(--edge-hairline)",
+              boxShadow: "var(--shadow-popover)",
+            }}
+          >
+            <div
+              className="px-2 py-1 text-[10.5px] font-medium"
+              style={{ color: "var(--ink-muted)" }}
+            >
+              选择成员响应此消息
+            </div>
+            <div className="max-h-[210px] overflow-y-auto">
+              {groupBots?.map((gb) => (
+                <button
+                  key={gb.id}
+                  type="button"
+                  role="menuitem"
+                  disabled={Boolean(pickingBotId)}
+                  onClick={async () => {
+                    if (!onPickBot) return;
+                    setPickingBotId(gb.id);
+                    try {
+                      await onPickBot(msg.id, gb.id);
+                      setPickOpen(false);
+                    } finally {
+                      setPickingBotId(null);
+                    }
+                  }}
+                  className="tp-menu-item flex w-full items-center gap-2 rounded-[8px] px-2 py-1.5 text-left text-[12px]"
+                >
+                  <BotAvatar bot={gb} size={18} staticOnly />
+                  <span className="min-w-0 flex-1 truncate font-medium text-[var(--ink-primary)]">
+                    {gb.name}
+                  </span>
+                  {gb.busy ? (
+                    <span className="shrink-0 text-[10px] text-[var(--ink-muted)]">忙碌</span>
+                  ) : null}
+                </button>
+              ))}
+            </div>
+          </div>
+        ) : null}
+      </div>
     </>
   );
 
-  const keepToolsVisible = isSpeaking || pickOpen || emojiPickerOpen || guardrailOpen;
+  const keepToolsVisible = isSpeaking || pickOpen || emojiPickerOpen || moreMenuOpen || guardrailOpen;
 
   if (msg.role === "user") {
     const showUserTextBubble = !editing && !isSyntheticAttachmentText && !isRedundantSkillShareText;
@@ -3565,17 +3773,6 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
                 {guardrailError ? (
                   <div className="text-[11px] text-red-500">{guardrailError}</div>
                 ) : null}
-              </div>
-            ) : !guardrailOpen && guardrailDownNudge && feedback === "down" && msg.role === "bot" && !isRemoteHuman ? (
-              <div className="mt-0.5 flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => handleOpenGuardrail(true)}
-                  className="inline-flex items-center gap-1 border-0 bg-transparent p-0 text-[11.5px] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] underline-offset-2 hover:underline cursor-pointer outline-none"
-                >
-                  <Shield size={11.5} />
-                  <span>顺手立一条护栏？</span>
-                </button>
               </div>
             ) : null}
 

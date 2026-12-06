@@ -16,6 +16,8 @@ import type {
 } from "@3pace/shared";
 import {
   BotAvatar,
+  FLUENT_EMOJI_PICKER_LIST,
+  FluentEmoji,
   PersonAvatar,
   botInk,
 } from "@3pace/ui";
@@ -61,26 +63,7 @@ import {
   type TaskCardActionResult,
 } from "./MobileLiveTaskCard.tsx";
 
-const NATIVE_APPLE_REACTION_EMOJIS = [
-  "👍",
-  "❤️",
-  "😂",
-  "🔥",
-  "🎉",
-  "👏",
-  "🤯",
-  "👀",
-  "🙏",
-  "💯",
-  "🤔",
-  "✨",
-  "🚀",
-  "⚡",
-  "💪",
-  "🤝",
-] as const;
-
-const QUICK_APPLE_REACTION_EMOJIS = NATIVE_APPLE_REACTION_EMOJIS.slice(0, 6);
+const QUICK_FLUENT_REACTION_EMOJIS = FLUENT_EMOJI_PICKER_LIST.slice(0, 6);
 
 const LEGACY_EMOJI_MAP: Record<string, string> = {
   thumbs_up: "👍",
@@ -258,9 +241,7 @@ function MessageReactionPills({
             }}
             className={`tp-reaction-pill ${isMine ? "is-mine" : ""}`}
           >
-            <span className="tp-apple-emoji" style={{ fontSize: 15 }}>
-              {normalizeNativeEmoji(emoji)}
-            </span>
+            <FluentEmoji emoji={normalizeNativeEmoji(emoji)} size={14} />
             {single ? (
               single.avatar ? (
                 <img
@@ -514,7 +495,7 @@ function MessageActionPopover({
                   actions.length > 0 && !emojiPickerOpen ? "0.5px solid rgba(255, 255, 255, 0.10)" : "none",
               }}
             >
-              {QUICK_APPLE_REACTION_EMOJIS.map((emoji) => {
+              {QUICK_FLUENT_REACTION_EMOJIS.map((emoji) => {
                 const active = myEmojis.has(emoji);
                 return (
                   <button
@@ -538,9 +519,7 @@ function MessageActionPopover({
                       justifyContent: "center",
                     }}
                   >
-                    <span className="tp-apple-emoji" style={{ fontSize: 22 }}>
-                      {emoji}
-                    </span>
+                    <FluentEmoji emoji={emoji} size={22} />
                   </button>
                 );
               })}
@@ -574,14 +553,14 @@ function MessageActionPopover({
               <div
                 style={{
                   display: "grid",
-                  gridTemplateColumns: "repeat(6, minmax(0, 1fr))",
+                  gridTemplateColumns: "repeat(4, minmax(0, 1fr))",
                   gap: 3,
                   paddingTop: 2,
                   paddingBottom: actions.length > 0 ? 6 : 0,
                   borderBottom: actions.length > 0 ? "0.5px solid rgba(255, 255, 255, 0.10)" : "none",
                 }}
               >
-                {NATIVE_APPLE_REACTION_EMOJIS.map((emoji) => {
+                {FLUENT_EMOJI_PICKER_LIST.map((emoji) => {
                   const active = myEmojis.has(emoji);
                   return (
                     <button
@@ -604,9 +583,7 @@ function MessageActionPopover({
                         justifyContent: "center",
                       }}
                     >
-                      <span className="tp-apple-emoji" style={{ fontSize: 21 }}>
-                        {emoji}
-                      </span>
+                      <FluentEmoji emoji={emoji} size={21} />
                     </button>
                   );
                 })}

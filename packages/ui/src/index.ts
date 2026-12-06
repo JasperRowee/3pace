@@ -93,6 +93,15 @@ export {
 } from "./ThreePaceEmoji";
 
 export {
+  FluentEmoji,
+  QUICK_FLUENT_EMOJIS,
+  FLUENT_EMOJI_PICKER_LIST,
+  FLUENT_EMOJI_LABELS,
+  hasFluentEmoji,
+  type FluentEmojiProps,
+} from "./fluentEmoji";
+
+export {
   ActionCardView,
   ContextCapsuleChip,
   type ActionCardViewProps,

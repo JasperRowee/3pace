@@ -24,6 +24,7 @@ import type {
   LiveBrowserScreenshotResponse,
   LiveBrowserStatusResponse,
   LocalFileNode,
+  Message,
   MiniAppItem,
   MountedFolder,
   ProjectContentPolicy,
@@ -113,6 +114,7 @@ export interface ThreePaceNativeConfig {
 export interface MobileApiClient {
   baseUrl: string;
   buildAuthedUrl: (path: string) => string;
+  fetchThreadMessages: (threadId: string, limit?: number) => Promise<Message[]>;
   sendMessage: (
     threadId: string,
     text: string,
@@ -732,6 +734,13 @@ export function createMobileApi(
     buildAuthedUrl(path) {
       const normalized = path.startsWith("/") ? path : `/${path}`;
       return appendAuthTokenToUrl(`${base}${normalized}`);
+    },
+
+    async fetchThreadMessages(threadId, limit = 50) {
+      const res = await requestJson<{ ok?: boolean; messages?: Message[] }>(
+        `${base}/api/threads/${encodeURIComponent(threadId)}/messages?limit=${encodeURIComponent(String(limit))}`,
+      );
+      return res.ok && Array.isArray(res.data?.messages) ? res.data.messages : [];
     },
 
     async sendMessage(threadId, text, contextCapsule, attachments, options) {

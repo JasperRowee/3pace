@@ -278,11 +278,46 @@ export function createRequestHandler(
 
       if (method === "GET" && (pathname === "/api/bootstrap" || pathname === "/api/snapshot")) {
         const i18nState = getI18nState(store.dataDir);
+        const rawSnap = store.getSnapshot();
+        const isSlim = url.searchParams.get("slim") === "1" || url.searchParams.get("slim") === "true";
+
+        let snapPayload = rawSnap;
+        if (isSlim) {
+          const topThreadIds = new Set(
+            [...rawSnap.threads]
+              .sort((a, b) => (b.lastMessageAt ?? 0) - (a.lastMessageAt ?? 0))
+              .slice(0, 10)
+              .map((t) => t.id),
+          );
+          const slimMessagesByThread: typeof rawSnap.messagesByThread = {};
+          for (const [threadId, msgs] of Object.entries(rawSnap.messagesByThread)) {
+            slimMessagesByThread[threadId] = topThreadIds.has(threadId) ? msgs.slice(-15) : [];
+          }
+          const slimSkills = (rawSnap.skills ?? []).map((sk) => ({
+            id: sk.id,
+            name: sk.name,
+            slug: sk.slug,
+            description: sk.description,
+            version: sk.version,
+            author: sk.author,
+            category: sk.category ?? null,
+            installed: sk.installed,
+            ...(sk.isSuperpowerPreset !== undefined ? { isSuperpowerPreset: sk.isSuperpowerPreset } : {}),
+            updatedAt: sk.updatedAt,
+            contentMd: "",
+          }));
+          snapPayload = {
+            ...rawSnap,
+            messagesByThread: slimMessagesByThread,
+            skills: slimSkills,
+          };
+        }
+
         sendJson(
           res,
           200,
           {
-            ...store.getSnapshot(),
+            ...snapPayload,
             locale: i18nState.locale,
             languagePacks: i18nState.packs,
             assistantHeartbeat: loadAssistantHeartbeatConfig(store.dataDir),

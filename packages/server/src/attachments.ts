@@ -51,6 +51,61 @@ const MIME_BY_EXT: Record<string, string> = {
   ".json": "application/json; charset=utf-8",
 };
 
+const INLINE_AVATAR_PREFIX_RE = /^data:image\/(png|jpeg|jpg|webp|gif);base64,/i;
+const INLINE_AVATAR_MIN_LEN = 2048;
+
+export function externalizeInlineAvatar(dataDir: string, rawUrl: string): string;
+export function externalizeInlineAvatar(dataDir: string, rawUrl: string | null): string | null;
+export function externalizeInlineAvatar(dataDir: string, rawUrl: string | undefined): string | undefined;
+export function externalizeInlineAvatar(
+  dataDir: string,
+  rawUrl: string | null | undefined,
+): string | null | undefined;
+export function externalizeInlineAvatar(
+  dataDir: string,
+  rawUrl: string | null | undefined,
+): string | null | undefined {
+  if (typeof rawUrl !== "string" || rawUrl.length <= INLINE_AVATAR_MIN_LEN) {
+    return rawUrl;
+  }
+  const match = INLINE_AVATAR_PREFIX_RE.exec(rawUrl);
+  if (!match) {
+    return rawUrl;
+  }
+  const rawExt = match[1]!.toLowerCase();
+  const ext = rawExt === "jpeg" ? "jpg" : rawExt;
+  const b64 = rawUrl.slice(match[0].length);
+  const buf = Buffer.from(b64, "base64");
+  if (buf.length === 0) {
+    return rawUrl;
+  }
+
+  const hash = crypto.createHash("sha256").update(buf).digest("hex").slice(0, 16);
+  const filename = `avatar-${hash}.${ext}`;
+  const dir = path.join(dataDir, "attachments");
+  const targetPath = path.join(dir, filename);
+
+  if (!fs.existsSync(targetPath)) {
+    fs.mkdirSync(dir, { recursive: true });
+    const tmpPath = path.join(dir, `${filename}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`);
+    try {
+      fs.writeFileSync(tmpPath, buf);
+      fs.renameSync(tmpPath, targetPath);
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore cleanup error
+      }
+      if (!fs.existsSync(targetPath)) {
+        throw err;
+      }
+    }
+  }
+
+  return `/api/attachments/${filename}`;
+}
+
 function sanitizeFilename(raw: string): string {
   const base = path.basename(raw || "attachment").replace(/[^\w.\-\u4e00-\u9fa5]+/g, "_");
   return base.slice(0, 96) || "attachment";

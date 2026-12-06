@@ -189,6 +189,8 @@ export function ChatDetailScreen({
   const [replyingTo, setReplyingTo] = useState<Message | null>(null);
   const [workMode, setWorkMode] = useState<MobileComposerWorkMode>("chat");
   const [clearedAfterTs, setClearedAfterTs] = useState<number>(0);
+  const [hydratedMessages, setHydratedMessages] = useState<Message[]>([]);
+  const hydratedThreadIdRef = useRef<string | null>(null);
   const [localEngines, setLocalEngines] = useState<EngineAccountStatus[]>([]);
   const engines = cachedEngines && cachedEngines.length > 0 ? cachedEngines : localEngines;
   const [modeSheet, setModeSheet] = useState<"routing" | "workflow" | "mention" | "preset" | "slash" | null>(null);
@@ -546,6 +548,8 @@ export function ChatDetailScreen({
     setLocalDiscussionOverride(null);
     setReplyingTo(null);
     setClearedAfterTs(0);
+    setHydratedMessages([]);
+    hydratedThreadIdRef.current = null;
     setReactionOverrides({});
     setMultiSelectMode(false);
     setSelectedMsgIds(new Set());
@@ -765,8 +769,39 @@ export function ChatDetailScreen({
 
   const isBotBusy = busyBots.length > 0 || activeStreams.length > 0;
 
+  // On-demand thread message hydration when slim bootstrap has < 15 messages for this thread
+  useEffect(() => {
+    if (!thread.id || isOffline) return;
+    if (hydratedThreadIdRef.current === thread.id) return;
+    const existingCount = (snapshot.messagesByThread[thread.id] ?? []).length;
+    if (existingCount >= 15) {
+      hydratedThreadIdRef.current = thread.id;
+      return;
+    }
+    hydratedThreadIdRef.current = thread.id;
+    let cancelled = false;
+    void api.fetchThreadMessages(thread.id, 50).then((fetched) => {
+      if (cancelled || fetched.length === 0) return;
+      setHydratedMessages(fetched);
+    });
+    return () => {
+      cancelled = true;
+    };
+    // Intentionally omit snapshot.messagesByThread so hydration only runs once per thread open
+  }, [thread.id, api, isOffline]);
+
   const messages = useMemo(() => {
-    const serverMsgs = snapshot.messagesByThread[thread.id] ?? [];
+    const snapMsgs = snapshot.messagesByThread[thread.id] ?? [];
+    const serverById = new Map<string, Message>();
+    for (const m of hydratedMessages) {
+      if (m.threadId === thread.id && m.createdAt > clearedAfterTs) {
+        serverById.set(m.id, m);
+      }
+    }
+    for (const m of snapMsgs) {
+      serverById.set(m.id, m);
+    }
+    const serverMsgs = Array.from(serverById.values());
     const seen = new Set<string>();
     for (const m of serverMsgs) {
       seen.add(m.id);
@@ -826,7 +861,7 @@ export function ChatDetailScreen({
         };
       });
     return [...merged, ...streamOrphans].sort((a, b) => a.createdAt - b.createdAt);
-  }, [snapshot.messagesByThread, thread.id, localMessages, clearedAfterTs, streamsByMsgId, activeStreams, botMap, reactionOverrides]);
+  }, [snapshot.messagesByThread, thread.id, hydratedMessages, localMessages, clearedAfterTs, streamsByMsgId, activeStreams, botMap, reactionOverrides]);
 
   const messageById = useMemo(() => new Map<string, Message>(messages.map((m) => [m.id, m])), [messages]);
 

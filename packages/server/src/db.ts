@@ -22,7 +22,10 @@ import {
   type ThinkingModulePreset,
 } from "@3pace/shared";
 import { buildBundledAaModels, hasLegacyFakeAaScores, sanitizeModelDomainPrefs } from "./ai/aa-sync.ts";
+import { externalizeInlineAvatar } from "./attachments.ts";
 import { createInitialSeed } from "./seed.ts";
+
+export { externalizeInlineAvatar } from "./attachments.ts";
 import {
   createBuiltInPresetSkills,
   createDefaultCoreWorkflows,
@@ -301,6 +304,78 @@ function normalizeSnapshotEntities(snap: AppBootstrapSnapshot, dataDir: string):
   return migratedPresetsOrSkills;
 }
 
+function externalizeSnapshotAvatars(snap: AppBootstrapSnapshot, dataDir: string): boolean {
+  let changed = false;
+  const rewrite = (raw: string | null | undefined): string | null | undefined => {
+    const next = externalizeInlineAvatar(dataDir, raw);
+    if (next !== raw) changed = true;
+    return next;
+  };
+
+  if (snap.me && typeof snap.me === "object" && typeof snap.me.avatarUrl === "string") {
+    snap.me.avatarUrl = rewrite(snap.me.avatarUrl) ?? null;
+  }
+  if (Array.isArray(snap.friends)) {
+    for (const f of snap.friends) {
+      if (f && typeof f === "object" && typeof f.avatarUrl === "string") {
+        f.avatarUrl = rewrite(f.avatarUrl) ?? null;
+      }
+    }
+  }
+  if (Array.isArray(snap.bots)) {
+    for (const b of snap.bots) {
+      if (b && typeof b === "object" && typeof b.avatarUrl === "string") {
+        b.avatarUrl = rewrite(b.avatarUrl) ?? null;
+      }
+    }
+  }
+  if (Array.isArray(snap.threads)) {
+    for (const t of snap.threads) {
+      const tWithAvatar = t as unknown as { avatarUrl?: string | null };
+      if (tWithAvatar && typeof tWithAvatar === "object" && typeof tWithAvatar.avatarUrl === "string") {
+        tWithAvatar.avatarUrl = rewrite(tWithAvatar.avatarUrl) ?? null;
+      }
+    }
+  }
+  if (Array.isArray(snap.groups)) {
+    for (const g of snap.groups) {
+      const gWithAvatar = g as unknown as { avatarUrl?: string | null };
+      if (gWithAvatar && typeof gWithAvatar === "object" && typeof gWithAvatar.avatarUrl === "string") {
+        gWithAvatar.avatarUrl = rewrite(gWithAvatar.avatarUrl) ?? null;
+      }
+    }
+  }
+  if (Array.isArray(snap.inbox)) {
+    for (const item of snap.inbox) {
+      const iWithAvatar = item as unknown as { fromAvatarUrl?: string | null; avatarUrl?: string | null };
+      if (iWithAvatar && typeof iWithAvatar === "object") {
+        if (typeof iWithAvatar.fromAvatarUrl === "string") {
+          iWithAvatar.fromAvatarUrl = rewrite(iWithAvatar.fromAvatarUrl) ?? null;
+        }
+        if (typeof iWithAvatar.avatarUrl === "string") {
+          iWithAvatar.avatarUrl = rewrite(iWithAvatar.avatarUrl) ?? null;
+        }
+      }
+    }
+  }
+  if (snap.messagesByThread && typeof snap.messagesByThread === "object") {
+    for (const msgs of Object.values(snap.messagesByThread)) {
+      if (!Array.isArray(msgs)) continue;
+      for (const m of msgs) {
+        if (!m || typeof m !== "object") continue;
+        if (typeof m.senderAvatarUrl === "string") {
+          m.senderAvatarUrl = rewrite(m.senderAvatarUrl) ?? null;
+        }
+        const mWithAvatar = m as unknown as { avatarUrl?: string | null };
+        if (typeof mWithAvatar.avatarUrl === "string") {
+          mWithAvatar.avatarUrl = rewrite(mWithAvatar.avatarUrl) ?? null;
+        }
+      }
+    }
+  }
+  return changed;
+}
+
 function safeParseJson<T>(raw: string): T | null {
   try {
     return JSON.parse(raw) as T;
@@ -410,12 +485,36 @@ export function resolveDataDir(explicitDir?: string): string {
   return explicitDir || process.env.THREE_PACE_HOME || path.join(os.homedir(), ".3pace");
 }
 
+export interface StorePersistenceStats {
+  lastEntitiesWritten: number;
+  lastEntitiesDeleted: number;
+  lastMessagesWritten: number;
+  lastMessagesDeleted: number;
+  lastKvWritten: number;
+  totalDifferentialCommits: number;
+  totalFullCommits: number;
+}
+
 export class ThreePaceStore {
   public readonly dataDir: string;
   public readonly dbPath: string;
   private readonly db: DatabaseSync;
   private snapshot: AppBootstrapSnapshot;
   private readonly listeners = new Set<(event: ServerEvent) => void>();
+  private lastEntityJsonByKey = new Map<string, string>();
+  private lastMessageJsonById = new Map<string, string>();
+  private lastKvJsonByKey = new Map<string, string>();
+  private persistCacheValid = false;
+  private closed = false;
+  private persistenceStats: StorePersistenceStats = {
+    lastEntitiesWritten: 0,
+    lastEntitiesDeleted: 0,
+    lastMessagesWritten: 0,
+    lastMessagesDeleted: 0,
+    lastKvWritten: 0,
+    totalDifferentialCommits: 0,
+    totalFullCommits: 0,
+  };
 
   constructor(explicitDataDir?: string) {
     this.dataDir = resolveDataDir(explicitDataDir);
@@ -439,11 +538,39 @@ export class ThreePaceStore {
     if (!seededRow) {
       const initial = createInitialSeed(this.dataDir);
       normalizeSnapshotEntities(initial.snapshot, this.dataDir);
+      externalizeSnapshotAvatars(initial.snapshot, this.dataDir);
       this.snapshot = initial.snapshot;
       this.persistFullSnapshot(initial.snapshot, initial.reviewSheetSnapshots);
     } else {
       this.snapshot = this.loadFromSqlite();
     }
+
+    // Boot maintenance: truncate WAL and asynchronously VACUUM if DB file is bloated (> 16 MB)
+    try {
+      this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    } catch {
+      // ignore checkpoint error on boot
+    }
+    try {
+      const dbSize = fs.statSync(this.dbPath).size;
+      if (dbSize > 16 * 1024 * 1024) {
+        setImmediate(() => {
+          if (this.closed) return;
+          try {
+            this.db.exec("VACUUM;");
+            this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+          } catch {
+            // ignore vacuum error if db is busy or closed
+          }
+        });
+      }
+    } catch {
+      // ignore stat error
+    }
+  }
+
+  public getPersistenceStats(): StorePersistenceStats {
+    return { ...this.persistenceStats };
   }
 
   public getJournalMode(): string {
@@ -461,9 +588,13 @@ export class ThreePaceStore {
 
   public setKv(key: string, value: unknown): void {
     const now = Date.now();
+    const json = JSON.stringify(value);
     this.db
       .prepare("INSERT OR REPLACE INTO kv_state (key, value_json, updated_at) VALUES (?, ?, ?)")
-      .run(key, JSON.stringify(value), now);
+      .run(key, json, now);
+    if (this.lastKvJsonByKey.has(key)) {
+      this.lastKvJsonByKey.set(key, json);
+    }
   }
 
   public getSnapshot(): AppBootstrapSnapshot {
@@ -535,10 +666,89 @@ export class ThreePaceStore {
     poppedCardIds: Set<string> = new Set(),
   ): void {
     const now = Date.now();
+    const useDifferential = this.persistCacheValid;
+
+    const nextKvMap = new Map<string, string>([
+      ["me", JSON.stringify(snap.me)],
+      ["activeThinkingPresetId", JSON.stringify(snap.activeThinkingPresetId ?? null)],
+      ["customThinkingCategories", JSON.stringify(snap.customThinkingCategories ?? [])],
+      ["coreWorkflows", JSON.stringify(snap.coreWorkflows ?? createDefaultCoreWorkflows(now))],
+      ["moduleRouting", JSON.stringify(snap.moduleRouting ?? createDefaultModuleRouting())],
+      [
+        "modelDomainPrefs",
+        JSON.stringify(snap.modelDomainPrefs ?? { customOrder: {}, scoreDeltas: {}, updatedAt: now }),
+      ],
+      [
+        "studio_v2_initialized",
+        this.lastKvJsonByKey.get("studio_v2_initialized") ?? JSON.stringify({ at: now }),
+      ],
+      [
+        "seeded_v1",
+        this.lastKvJsonByKey.get("seeded_v1") ?? JSON.stringify({ at: now }),
+      ],
+    ]);
+
+    const kvToUpsert: Array<{ key: string; json: string }> = [];
+    for (const [key, json] of nextKvMap.entries()) {
+      if (!useDifferential || this.lastKvJsonByKey.get(key) !== json) {
+        kvToUpsert.push({ key, json });
+      }
+    }
+
+    const nextEntityMap = new Map<string, string>();
+    const entitiesToUpsert: Array<{ col: string; id: string; idx: number; json: string }> = [];
+    for (const col of ENTITY_COLLECTIONS) {
+      const items = (snap[col] ?? []) as Array<{ id: string }>;
+      for (let idx = 0; idx < items.length; idx += 1) {
+        const item = items[idx]!;
+        const json = JSON.stringify(item);
+        const key = `${col}::${item.id}`;
+        const sig = `${idx}|${json}`;
+        nextEntityMap.set(key, sig);
+        if (!useDifferential || this.lastEntityJsonByKey.get(key) !== sig) {
+          entitiesToUpsert.push({ col, id: item.id, idx, json });
+        }
+      }
+    }
+
+    const nextMessageMap = new Map<string, string>();
+    const messagesToUpsert: Array<{ id: string; threadId: string; idx: number; createdAt: number; json: string }> = [];
+    for (const [threadId, msgs] of Object.entries(snap.messagesByThread)) {
+      for (let idx = 0; idx < msgs.length; idx += 1) {
+        const msg = msgs[idx]!;
+        const json = JSON.stringify(msg);
+        const sig = `${threadId}|${idx}|${msg.createdAt}|${json}`;
+        nextMessageMap.set(msg.id, sig);
+        if (!useDifferential || this.lastMessageJsonById.get(msg.id) !== sig) {
+          messagesToUpsert.push({ id: msg.id, threadId, idx, createdAt: msg.createdAt, json });
+        }
+      }
+    }
+
+    const entitiesToDelete: Array<{ col: string; id: string }> = [];
+    const messagesToDelete: string[] = [];
+    if (useDifferential) {
+      for (const key of this.lastEntityJsonByKey.keys()) {
+        if (!nextEntityMap.has(key)) {
+          const sep = key.indexOf("::");
+          if (sep > 0) {
+            entitiesToDelete.push({ col: key.slice(0, sep), id: key.slice(sep + 2) });
+          }
+        }
+      }
+      for (const msgId of this.lastMessageJsonById.keys()) {
+        if (!nextMessageMap.has(msgId)) {
+          messagesToDelete.push(msgId);
+        }
+      }
+    }
+
     const upsertKv = this.db.prepare("INSERT OR REPLACE INTO kv_state (key, value_json, updated_at) VALUES (?, ?, ?)");
     const deleteCol = this.db.prepare("DELETE FROM entities WHERE collection = ?");
+    const deleteEntity = this.db.prepare("DELETE FROM entities WHERE collection = ? AND id = ?");
     const insertEntity = this.db.prepare("INSERT OR REPLACE INTO entities (collection, id, position, data_json, updated_at) VALUES (?, ?, ?, ?, ?)");
     const clearMessages = this.db.prepare("DELETE FROM messages");
+    const deleteMessage = this.db.prepare("DELETE FROM messages WHERE id = ?");
     const insertMessage = this.db.prepare("INSERT OR REPLACE INTO messages (id, thread_id, position, created_at, data_json) VALUES (?, ?, ?, ?, ?)");
     const upsertReviewSnap = this.db.prepare("INSERT OR REPLACE INTO review_snapshots (review_id, before_sheets_json, created_at) VALUES (?, ?, ?)");
     const upsertCardOp = this.db.prepare("INSERT OR REPLACE INTO card_pending_ops (card_id, op_json, created_at) VALUES (?, ?, ?)");
@@ -546,32 +756,55 @@ export class ThreePaceStore {
 
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      upsertKv.run("me", JSON.stringify(snap.me), now);
-      upsertKv.run("activeThinkingPresetId", JSON.stringify(snap.activeThinkingPresetId ?? null), now);
-      upsertKv.run("customThinkingCategories", JSON.stringify(snap.customThinkingCategories ?? []), now);
-      upsertKv.run("coreWorkflows", JSON.stringify(snap.coreWorkflows ?? createDefaultCoreWorkflows(now)), now);
-      upsertKv.run("moduleRouting", JSON.stringify(snap.moduleRouting ?? createDefaultModuleRouting()), now);
-      upsertKv.run(
-        "modelDomainPrefs",
-        JSON.stringify(snap.modelDomainPrefs ?? { customOrder: {}, scoreDeltas: {}, updatedAt: now }),
-        now,
-      );
-      upsertKv.run("studio_v2_initialized", JSON.stringify({ at: now }), now);
-      upsertKv.run("seeded_v1", JSON.stringify({ at: now }), now);
-      for (const col of ENTITY_COLLECTIONS) {
-        deleteCol.run(col);
-        ((snap[col] ?? []) as Array<{ id: string }>).forEach((item, idx) =>
-          insertEntity.run(col, item.id, idx, JSON.stringify(item), now),
-        );
+      for (const entry of kvToUpsert) {
+        upsertKv.run(entry.key, entry.json, now);
       }
-      clearMessages.run();
-      for (const [threadId, msgs] of Object.entries(snap.messagesByThread)) {
-        msgs.forEach((msg, idx) => insertMessage.run(msg.id, threadId, idx, msg.createdAt, JSON.stringify(msg)));
+
+      if (!useDifferential) {
+        for (const col of ENTITY_COLLECTIONS) {
+          deleteCol.run(col);
+        }
+        for (const ent of entitiesToUpsert) {
+          insertEntity.run(ent.col, ent.id, ent.idx, ent.json, now);
+        }
+        clearMessages.run();
+        for (const msg of messagesToUpsert) {
+          insertMessage.run(msg.id, msg.threadId, msg.idx, msg.createdAt, msg.json);
+        }
+      } else {
+        for (const ent of entitiesToDelete) {
+          deleteEntity.run(ent.col, ent.id);
+        }
+        for (const ent of entitiesToUpsert) {
+          insertEntity.run(ent.col, ent.id, ent.idx, ent.json, now);
+        }
+        for (const msgId of messagesToDelete) {
+          deleteMessage.run(msgId);
+        }
+        for (const msg of messagesToUpsert) {
+          insertMessage.run(msg.id, msg.threadId, msg.idx, msg.createdAt, msg.json);
+        }
       }
+
       for (const [revId, sheets] of Object.entries(reviewSheets)) upsertReviewSnap.run(revId, JSON.stringify(sheets), now);
       for (const [cardId, op] of cardOps.entries()) upsertCardOp.run(cardId, JSON.stringify(op), now);
       for (const cardId of poppedCardIds) deleteCardOp.run(cardId);
       this.db.exec("COMMIT");
+
+      // Update caches ONLY AFTER COMMIT succeeds
+      this.lastKvJsonByKey = nextKvMap;
+      this.lastEntityJsonByKey = nextEntityMap;
+      this.lastMessageJsonById = nextMessageMap;
+      this.persistCacheValid = true;
+      this.persistenceStats = {
+        lastEntitiesWritten: entitiesToUpsert.length,
+        lastEntitiesDeleted: entitiesToDelete.length,
+        lastMessagesWritten: messagesToUpsert.length,
+        lastMessagesDeleted: messagesToDelete.length,
+        lastKvWritten: kvToUpsert.length,
+        totalDifferentialCommits: this.persistenceStats.totalDifferentialCommits + (useDifferential ? 1 : 0),
+        totalFullCommits: this.persistenceStats.totalFullCommits + (useDifferential ? 0 : 1),
+      };
     } catch (err) {
       try {
         const dbWithTx = this.db as unknown as { isTransaction?: boolean };
@@ -581,6 +814,11 @@ export class ThreePaceStore {
       } catch {
         // ignore rollback error if transaction already ended
       }
+      // Invalidate caches on rollback so the next write self-heals
+      this.lastKvJsonByKey.clear();
+      this.lastEntityJsonByKey.clear();
+      this.lastMessageJsonById.clear();
+      this.persistCacheValid = false;
       throw err;
     }
   }
@@ -611,6 +849,21 @@ export class ThreePaceStore {
     const studioV2Row = this.db
       .prepare("SELECT value_json FROM kv_state WHERE key = 'studio_v2_initialized'")
       .get() as { value_json: string } | undefined;
+    const seededV1Row = this.db
+      .prepare("SELECT value_json FROM kv_state WHERE key = 'seeded_v1'")
+      .get() as { value_json: string } | undefined;
+
+    this.lastKvJsonByKey.clear();
+    this.lastEntityJsonByKey.clear();
+    this.lastMessageJsonById.clear();
+    this.lastKvJsonByKey.set("me", meRow.value_json);
+    if (activePresetRow) this.lastKvJsonByKey.set("activeThinkingPresetId", activePresetRow.value_json);
+    if (customCatsRow) this.lastKvJsonByKey.set("customThinkingCategories", customCatsRow.value_json);
+    if (coreWorkflowsRow) this.lastKvJsonByKey.set("coreWorkflows", coreWorkflowsRow.value_json);
+    if (moduleRoutingRow) this.lastKvJsonByKey.set("moduleRouting", moduleRoutingRow.value_json);
+    if (modelDomainPrefsRow) this.lastKvJsonByKey.set("modelDomainPrefs", modelDomainPrefsRow.value_json);
+    if (studioV2Row) this.lastKvJsonByKey.set("studio_v2_initialized", studioV2Row.value_json);
+    if (seededV1Row) this.lastKvJsonByKey.set("seeded_v1", seededV1Row.value_json);
 
     let activeThinkingPresetId: string | null = null;
     if (activePresetRow) {
@@ -683,10 +936,11 @@ export class ThreePaceStore {
       ...(modelDomainPrefs ? { modelDomainPrefs } : {}),
       messagesByThread: {},
     };
-    const selectCol = this.db.prepare("SELECT data_json FROM entities WHERE collection = ? ORDER BY position ASC");
+    const selectCol = this.db.prepare("SELECT id, position, data_json FROM entities WHERE collection = ? ORDER BY position ASC");
     for (const col of ENTITY_COLLECTIONS) {
       const parsedItems: unknown[] = [];
-      for (const row of selectCol.all(col) as Array<{ data_json: string }>) {
+      for (const row of selectCol.all(col) as Array<{ id: string; position: number; data_json: string }>) {
+        this.lastEntityJsonByKey.set(`${col}::${row.id}`, `${row.position}|${row.data_json}`);
         const item = safeParseJson<unknown>(row.data_json);
         if (item && typeof item === "object") {
           parsedItems.push(item);
@@ -698,13 +952,17 @@ export class ThreePaceStore {
     for (const t of partial.threads as Array<{ id: string }>) {
       if (t && typeof t.id === "string") messagesByThread[t.id] = [];
     }
-    const msgRows = this.db.prepare("SELECT thread_id, data_json FROM messages ORDER BY thread_id ASC, position ASC").all() as Array<{ thread_id: string; data_json: string }>;
+    const msgRows = this.db
+      .prepare("SELECT id, thread_id, position, created_at, data_json FROM messages ORDER BY thread_id ASC, position ASC")
+      .all() as Array<{ id: string; thread_id: string; position: number; created_at: number; data_json: string }>;
     for (const row of msgRows) {
+      this.lastMessageJsonById.set(row.id, `${row.thread_id}|${row.position}|${row.created_at}|${row.data_json}`);
       const parsedMsg = safeParseJson<Message>(row.data_json);
       if (parsedMsg && typeof parsedMsg === "object" && typeof parsedMsg.id === "string") {
         (messagesByThread[row.thread_id] ??= []).push(parsedMsg);
       }
     }
+    this.persistCacheValid = true;
     partial.messagesByThread = messagesByThread;
 
     const now = Date.now();
@@ -738,6 +996,7 @@ export class ThreePaceStore {
     const hadNoHistoryTasks = (loaded.taskLines ?? []).filter((t) => t.source === "history").length === 0;
     const migratedPresetsOrSkills = normalizeSnapshotEntities(loaded, this.dataDir);
     const prunedNeedsYou = pruneOrphanedNeedsYou(loaded);
+    const externalizedAvatars = externalizeSnapshotAvatars(loaded, this.dataDir);
     const importedHistoryNow =
       hadNoHistoryTasks && (loaded.taskLines ?? []).some((t) => t.source === "history");
     if (
@@ -748,7 +1007,8 @@ export class ThreePaceStore {
       !modelDomainPrefsRow ||
       importedHistoryNow ||
       migratedPresetsOrSkills ||
-      prunedNeedsYou
+      prunedNeedsYou ||
+      externalizedAvatars
     ) {
       this.persistFullSnapshot(loaded);
     }
@@ -756,6 +1016,7 @@ export class ThreePaceStore {
   }
 
   public close(): void {
+    this.closed = true;
     this.db.close();
   }
 }

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { AppBootstrapSnapshot } from "@3pace/shared";
+import type { AppBootstrapSnapshot, Message, ThreadReadReceipt } from "@3pace/shared";
 import {
   appendAuthTokenToUrl,
   getAuthHeaders,
@@ -325,6 +325,155 @@ function saveCachedSnapshot(data: AppBootstrapSnapshot): void {
   }
 }
 
+function deriveMessagePreview(msg: Message): string {
+  const trimmed = (msg.text ?? "").trim();
+  if (trimmed) {
+    return trimmed.length > 120 ? `${trimmed.slice(0, 120)}…` : trimmed;
+  }
+  if (Array.isArray(msg.attachments) && msg.attachments.length > 0) {
+    const first = msg.attachments[0];
+    return first?.name ? `[附件] ${first.name}` : "[附件]";
+  }
+  return "";
+}
+
+function applyIncrementalMessage(
+  prev: AppBootstrapSnapshot,
+  threadId: string,
+  message: Message,
+): AppBootstrapSnapshot {
+  const existingList = prev.messagesByThread[threadId] ?? [];
+  const idx = existingList.findIndex((m) => m.id === message.id);
+  const isNew = idx === -1;
+  let nextList: Message[];
+  if (isNew) {
+    nextList = [...existingList, message];
+    if (existingList.length > 0 && (existingList[existingList.length - 1]?.createdAt ?? 0) > message.createdAt) {
+      nextList.sort((a, b) => a.createdAt - b.createdAt);
+    }
+  } else {
+    nextList = existingList.slice();
+    nextList[idx] = message;
+  }
+
+  const preview = deriveMessagePreview(message);
+  const isFromOther =
+    message.role !== "user" ||
+    (Boolean(message.senderUserId) && message.senderUserId !== prev.me.id);
+  const msgAt = typeof message.createdAt === "number" ? message.createdAt : Date.now();
+
+  let threadsChanged = false;
+  const nextThreads = prev.threads.map((t) => {
+    if (t.id !== threadId) return t;
+    threadsChanged = true;
+    const isLatest = msgAt >= (t.lastMessageAt ?? 0);
+    return {
+      ...t,
+      hidden: false,
+      lastMessageAt: Math.max(t.lastMessageAt ?? 0, msgAt),
+      lastMessagePreview: isLatest && preview ? preview : t.lastMessagePreview,
+      unreadCount: isNew && isFromOther ? (t.unreadCount ?? 0) + 1 : t.unreadCount,
+    };
+  });
+
+  return {
+    ...prev,
+    threads: threadsChanged ? nextThreads : prev.threads,
+    messagesByThread: {
+      ...prev.messagesByThread,
+      [threadId]: nextList,
+    },
+  };
+}
+
+function applyDeletedMessage(
+  prev: AppBootstrapSnapshot,
+  threadId: string,
+  messageId: string,
+): AppBootstrapSnapshot {
+  const existingList = prev.messagesByThread[threadId];
+  if (!existingList || !existingList.some((m) => m.id === messageId)) {
+    return prev;
+  }
+  const nextList = existingList.filter((m) => m.id !== messageId);
+  const lastMsg = nextList[nextList.length - 1];
+  const nextThreads = prev.threads.map((t) => {
+    if (t.id !== threadId) return t;
+    return {
+      ...t,
+      lastMessagePreview: lastMsg ? deriveMessagePreview(lastMsg) : "",
+      lastMessageAt: lastMsg ? lastMsg.createdAt : t.lastMessageAt,
+    };
+  });
+  return {
+    ...prev,
+    threads: nextThreads,
+    messagesByThread: {
+      ...prev.messagesByThread,
+      [threadId]: nextList,
+    },
+  };
+}
+
+function applyStreamDone(
+  prev: AppBootstrapSnapshot,
+  threadId: string,
+  messageId: string,
+  text: string,
+  at: number,
+): AppBootstrapSnapshot {
+  const existingList = prev.messagesByThread[threadId];
+  if (!existingList) return prev;
+  const idx = existingList.findIndex((m) => m.id === messageId);
+  if (idx === -1) return prev;
+  const updatedMsg: Message = { ...existingList[idx]!, text };
+  const nextList = existingList.slice();
+  nextList[idx] = updatedMsg;
+  const isLast = idx === nextList.length - 1;
+  const preview = deriveMessagePreview(updatedMsg);
+  const nextThreads = isLast
+    ? prev.threads.map((t) =>
+        t.id === threadId
+          ? {
+              ...t,
+              lastMessagePreview: preview || t.lastMessagePreview,
+              lastMessageAt: Math.max(t.lastMessageAt ?? 0, updatedMsg.createdAt ?? at),
+            }
+          : t,
+      )
+    : prev.threads;
+  return {
+    ...prev,
+    threads: nextThreads,
+    messagesByThread: {
+      ...prev.messagesByThread,
+      [threadId]: nextList,
+    },
+  };
+}
+
+function applyThreadReadReceipt(
+  prev: AppBootstrapSnapshot,
+  threadId: string,
+  receipt: ThreadReadReceipt,
+): AppBootstrapSnapshot {
+  const key = receipt.userId || receipt.userName;
+  if (!key) return prev;
+  let changed = false;
+  const nextThreads = prev.threads.map((t) => {
+    if (t.id !== threadId) return t;
+    changed = true;
+    return {
+      ...t,
+      readReceipts: {
+        ...(t.readReceipts ?? {}),
+        [key]: receipt,
+      },
+    };
+  });
+  return changed ? { ...prev, threads: nextThreads } : prev;
+}
+
 export type ConnectionState = "connected" | "reconnecting" | "offline";
 
 export function useStandaloneBridge({
@@ -444,10 +593,10 @@ export function useStandaloneBridge({
       bootstrapInFlightRef.current = true;
       try {
         let res = targetBase
-          ? await fetch(`${targetBase}/api/bootstrap`, { headers })
-          : await fetch("/api/bootstrap", { headers });
+          ? await fetch(`${targetBase}/api/bootstrap?slim=1`, { headers })
+          : await fetch("/api/bootstrap?slim=1", { headers });
         if (!res.ok && targetBase && canUseRelativeOrigin) {
-          res = await fetch("/api/bootstrap", { headers });
+          res = await fetch("/api/bootstrap?slim=1", { headers });
         }
         if (res.ok) {
           const data = (await res.json()) as AppBootstrapSnapshot;
@@ -463,7 +612,7 @@ export function useStandaloneBridge({
       } catch {
         if (targetBase && canUseRelativeOrigin) {
           try {
-            const fallback = await fetch("/api/bootstrap", { headers });
+            const fallback = await fetch("/api/bootstrap?slim=1", { headers });
             if (fallback.ok) {
               const data = (await fallback.json()) as AppBootstrapSnapshot;
               setAutoSnapshot(data);
@@ -517,7 +666,9 @@ export function useStandaloneBridge({
     let es: EventSource | null = null;
     let retryTimer: number | null = null;
     let retryAttempt = 0;
+    let consecutiveProbeFailures = 0;
     let lastSseActivityAt = Date.now();
+    let lastIncrementalMsgAt = 0;
     let hiddenSinceAt: number | null = null;
 
     const clearRetryTimer = () => {
@@ -555,6 +706,7 @@ export function useStandaloneBridge({
         if (disposed) return;
         if (result.ok && result.switched && result.baseUrl && result.baseUrl !== effectiveApiBase) {
           // Seamlessly switch to the healthy alternate URL (LAN <-> Tailnet / custom domain)
+          consecutiveProbeFailures = 0;
           setFailoverApiBase(result.baseUrl);
           setIsOffline(false);
           setConnectionState("connected");
@@ -562,6 +714,7 @@ export function useStandaloneBridge({
           return;
         }
         if (result.ok) {
+          consecutiveProbeFailures = 0;
           setIsOffline(false);
           setConnectionState("connected");
           void fetchAutoBootstrap();
@@ -573,9 +726,25 @@ export function useStandaloneBridge({
         }
         // Still unreachable; keep reconnecting with exponential backoff
         if (typeof navigator !== "undefined" && navigator.onLine === false) {
+          consecutiveProbeFailures = 0;
           setIsOffline(true);
           setConnectionState("offline");
         } else {
+          consecutiveProbeFailures += 1;
+          if (consecutiveProbeFailures >= 2) {
+            consecutiveProbeFailures = 0;
+            (
+              window as unknown as {
+                webkit?: {
+                  messageHandlers?: {
+                    threePaceReconnect?: { postMessage: (payload: unknown) => void };
+                  };
+                };
+              }
+            ).webkit?.messageHandlers?.threePaceReconnect?.postMessage({
+              reason: "consecutive_probe_failure",
+            });
+          }
           setConnectionState("reconnecting");
           scheduleReconnect();
         }
@@ -614,7 +783,7 @@ export function useStandaloneBridge({
         bootstrapPendingRef.current = true;
         return;
       }
-      // 600ms trailing debounce so bursts of SSE events coalesce into a single bootstrap fetch
+      // 2500ms trailing debounce so bursts of structural SSE events coalesce into a single slim bootstrap fetch
       clearThrottleTimer();
       bootstrapThrottleTimerRef.current = window.setTimeout(() => {
         bootstrapThrottleTimerRef.current = null;
@@ -626,7 +795,7 @@ export function useStandaloneBridge({
             scheduleThrottledBootstrap();
           }
         });
-      }, 600);
+      }, 2500);
     };
 
     const connectSSE = () => {
@@ -638,20 +807,106 @@ export function useStandaloneBridge({
       nextEs.onopen = () => {
         lastSseActivityAt = Date.now();
         retryAttempt = 0;
+        consecutiveProbeFailures = 0;
         clearRetryTimer();
         setIsOffline(false);
         setConnectionState("connected");
       };
-      nextEs.onmessage = () => {
+      nextEs.onmessage = (event) => {
         lastSseActivityAt = Date.now();
         retryAttempt = 0;
+        consecutiveProbeFailures = 0;
         setIsOffline(false);
         setConnectionState("connected");
+
+        let payload: Record<string, unknown> | null = null;
+        try {
+          const parsed = JSON.parse(String(event.data ?? "")) as unknown;
+          if (parsed && typeof parsed === "object") {
+            payload = parsed as Record<string, unknown>;
+          }
+        } catch {
+          // Non-JSON heartbeat frame; ignore without triggering bootstrap
+          return;
+        }
+        if (!payload) return;
+
+        const evtType = typeof payload.type === "string" ? payload.type : "";
+        if (
+          evtType === "ready" ||
+          evtType === "ping" ||
+          evtType === "stream_delta" ||
+          evtType === "process_log" ||
+          evtType === "terminal_activity" ||
+          evtType === "mini_app_dom_cmd" ||
+          evtType === "plan_reminder" ||
+          evtType === "updater_status"
+        ) {
+          return;
+        }
+
+        if (
+          evtType === "message_created" ||
+          evtType === "message" ||
+          evtType === "message_posted" ||
+          evtType === "message_updated"
+        ) {
+          const msg = payload.message as Message | undefined;
+          const tid =
+            (typeof payload.threadId === "string" && payload.threadId) ||
+            (msg && typeof msg.threadId === "string" ? msg.threadId : "");
+          if (msg && typeof msg === "object" && tid) {
+            lastIncrementalMsgAt = Date.now();
+            setAutoSnapshot((prev) => applyIncrementalMessage(prev, tid, msg));
+            return;
+          }
+        }
+
+        if (evtType === "message_deleted") {
+          const tid = typeof payload.threadId === "string" ? payload.threadId : "";
+          const mid = typeof payload.messageId === "string" ? payload.messageId : "";
+          if (tid && mid) {
+            setAutoSnapshot((prev) => applyDeletedMessage(prev, tid, mid));
+            return;
+          }
+        }
+
+        if (evtType === "stream_done") {
+          const tid = typeof payload.threadId === "string" ? payload.threadId : "";
+          const mid = typeof payload.messageId === "string" ? payload.messageId : "";
+          const text = typeof payload.text === "string" ? payload.text : null;
+          if (tid && mid && text !== null) {
+            const at = typeof payload.at === "number" ? payload.at : Date.now();
+            setAutoSnapshot((prev) => applyStreamDone(prev, tid, mid, text, at));
+            return;
+          }
+        }
+
+        if (evtType === "thread_read_receipt") {
+          const tid = typeof payload.threadId === "string" ? payload.threadId : "";
+          const receipt = payload.receipt as ThreadReadReceipt | undefined;
+          if (tid && receipt && typeof receipt === "object") {
+            setAutoSnapshot((prev) => applyThreadReadReceipt(prev, tid, receipt));
+            return;
+          }
+        }
+
+        if (evtType === "snapshot_updated") {
+          const reason = typeof payload.reason === "string" ? payload.reason : "";
+          // db.ts broadcasts `message_created` immediately followed by `snapshot_updated(reason: "message_posted")`.
+          // Skip redundant full bootstrap when we just applied the message incrementally.
+          if (reason === "message_posted" && Date.now() - lastIncrementalMsgAt < 1000) {
+            return;
+          }
+        }
+
+        // Structural event (group_updated, friend_updated, bot_updated, snapshot_changed, etc.)
         scheduleThrottledBootstrap();
       };
       nextEs.addEventListener("ping", () => {
         lastSseActivityAt = Date.now();
         retryAttempt = 0;
+        consecutiveProbeFailures = 0;
         setIsOffline(false);
         setConnectionState("connected");
       });

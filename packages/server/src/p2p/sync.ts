@@ -27,6 +27,7 @@ import {
   normalizeFileAccessLevel,
 } from "@3pace/shared";
 import { getEngineStatuses } from "../ai/engines.ts";
+import { externalizeInlineAvatar } from "../attachments.ts";
 import { renderBotAvatarSvg } from "../avatar-svg.ts";
 import { dispatchIncomingPeerMessageToLocalBots, type P2pPeerRunContext } from "../chat-engine.ts";
 import type { ThreePaceStore } from "../db.ts";
@@ -2543,8 +2544,10 @@ export class P2pSyncCoordinator {
         ? body.fromName.trim()
         : (parsedInput.name || "P2P 好友");
     const fromBio = typeof body.fromBio === "string" ? body.fromBio.trim() : "";
-    const fromAvatarUrl =
-      typeof body.fromAvatarUrl === "string" && body.fromAvatarUrl.trim() ? body.fromAvatarUrl.trim() : null;
+    const fromAvatarUrl = externalizeInlineAvatar(
+      this.store.dataDir,
+      typeof body.fromAvatarUrl === "string" && body.fromAvatarUrl.trim() ? body.fromAvatarUrl.trim() : null,
+    );
     const greeting =
       typeof body.greeting === "string" && body.greeting.trim()
         ? body.greeting.trim()
@@ -2862,12 +2865,14 @@ export class P2pSyncCoordinator {
         : typeof body.bio === "string"
           ? body.bio.trim()
           : "";
-    const fromAvatarUrl =
+    const fromAvatarUrl = externalizeInlineAvatar(
+      this.store.dataDir,
       typeof body.fromAvatarUrl === "string" && body.fromAvatarUrl.trim()
         ? body.fromAvatarUrl.trim()
         : typeof body.avatarUrl === "string" && body.avatarUrl.trim()
           ? body.avatarUrl.trim()
-          : null;
+          : null,
+    );
     const storedNodeId = mergeRelayIntoNodeId(`iroh://${rawId}`, fromRelayUrl, fromDirectAddrs);
 
     this.p2p?.registerPeer(`iroh://${rawId}`);
@@ -5039,10 +5044,11 @@ export class P2pSyncCoordinator {
         friend.bio = body.bio.trim();
       }
       if (body.avatarUrl === null || typeof body.avatarUrl === "string") {
-        friend.avatarUrl =
+        const rawAvatar =
           typeof body.avatarUrl === "string" && body.avatarUrl.trim()
             ? body.avatarUrl.trim()
             : null;
+        friend.avatarUrl = externalizeInlineAvatar(this.store.dataDir, rawAvatar);
       }
       if (body.presence === "online" || body.presence === "focus" || body.presence === "busy") {
         if (friend.status !== "pending_in" && friend.status !== "pending_out") {
@@ -7998,9 +8004,16 @@ export class P2pSyncCoordinator {
       }
 
       if (envelope.botProfile) {
+        const sanitizedBotProfile =
+          typeof envelope.botProfile.avatarUrl === "string"
+            ? {
+                ...envelope.botProfile,
+                avatarUrl: externalizeInlineAvatar(this.store.dataDir, envelope.botProfile.avatarUrl),
+              }
+            : envelope.botProfile;
         this.mergeRemoteBotProfileIntoSnapshot(
           snap,
-          envelope.botProfile,
+          sanitizedBotProfile,
           fromRawId || fromNodeId,
           envelope.fromName || friend?.name,
         );
@@ -8032,8 +8045,14 @@ export class P2pSyncCoordinator {
           : msg.role;
 
       const hydratedAttachments = this.hydrateIncomingAttachments(msg.attachments);
+      const externalizedMsgSenderAvatar = externalizeInlineAvatar(this.store.dataDir, msg.senderAvatarUrl);
+      const rawExtraAvatar = (msg as Message & { avatarUrl?: string | null }).avatarUrl;
+      const externalizedExtraAvatar =
+        typeof rawExtraAvatar === "string" ? externalizeInlineAvatar(this.store.dataDir, rawExtraAvatar) : undefined;
       const normalized: Message = {
         ...msg,
+        ...(externalizedMsgSenderAvatar !== undefined ? { senderAvatarUrl: externalizedMsgSenderAvatar } : {}),
+        ...(externalizedExtraAvatar !== undefined ? ({ avatarUrl: externalizedExtraAvatar } as Record<string, unknown>) : {}),
         ...(hydratedAttachments ? { attachments: hydratedAttachments } : {}),
         threadId: resolvedThread.id,
         role: normalizedRole,
@@ -8056,7 +8075,8 @@ export class P2pSyncCoordinator {
             ? {
                 isRemoteFriend: true,
                 senderFriendId: friend?.id ?? fromRawId,
-                senderAvatarUrl: friend?.avatarUrl ?? msg.senderAvatarUrl ?? null,
+                senderAvatarUrl:
+                  externalizeInlineAvatar(this.store.dataDir, friend?.avatarUrl ?? externalizedMsgSenderAvatar ?? null),
                 senderBotId: undefined,
               }
             : {}),

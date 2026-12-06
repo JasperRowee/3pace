@@ -51,6 +51,7 @@ import {
   Square,
   Terminal,
   Trash2,
+  Webhook,
   X,
   Zap,
 } from "lucide-react";
@@ -62,6 +63,8 @@ import { desktopApi, normalizeNodeId } from "../lib/api.ts";
 import { Markdown } from "../lib/markdown.tsx";
 import { useAppState } from "../state/AppStateContext.tsx";
 import { MINI_APP_ICON_PRESETS, MiniAppIcon } from "./miniapps/MiniAppIcon.tsx";
+import { EventTriggersTab } from "./plans/EventTriggersTab.tsx";
+import { ScriptRoutinesTab } from "./plans/ScriptRoutinesTab.tsx";
 
 const API_ORIGIN =
   typeof window !== "undefined" && window.location.protocol === "file:" ? "http://127.0.0.1:19300" : "";
@@ -2298,6 +2301,9 @@ export function MiniAppsView() {
   const [openedId, setOpenedId] = useState<string>(activeMiniAppId || "");
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<WallFilter>("all");
+  const [automationSubTab, setAutomationSubTab] = useState<"scripts" | "triggers" | "apps">("scripts");
+  const [scriptCreateSignal, setScriptCreateSignal] = useState(0);
+  const [triggerCreateSignal, setTriggerCreateSignal] = useState(0);
   const [aiDrawerOpen, setAiDrawerOpen] = useState(false);
   const [aiWidth, setAiWidth] = useState(360);
   const [aiPreferredThreadId, setAiPreferredThreadId] = useState<string | undefined>(undefined);
@@ -2611,10 +2617,20 @@ export function MiniAppsView() {
                   统一管理网页应用、本地 IDE 程序与专属自动化，独立保持会话并随时唤起 AI 协同。
                 </p>
               </div>
-              <div className="app-no-drag">
-                <Button size="sm" variant="primary" onClick={handleOpenCreate}>
-                  <Plus size={14} /> 新建小程序
-                </Button>
+              <div className="app-no-drag flex items-center gap-2">
+                {filter === "automation" && automationSubTab === "scripts" ? (
+                  <Button size="sm" variant="primary" onClick={() => setScriptCreateSignal((n) => n + 1)}>
+                    <Plus size={14} /> 新建脚本
+                  </Button>
+                ) : filter === "automation" && automationSubTab === "triggers" ? (
+                  <Button size="sm" variant="primary" onClick={() => setTriggerCreateSignal((n) => n + 1)}>
+                    <Plus size={14} /> 新建触发器
+                  </Button>
+                ) : (
+                  <Button size="sm" variant="primary" onClick={handleOpenCreate}>
+                    <Plus size={14} /> 新建小程序
+                  </Button>
+                )}
               </div>
             </div>
 
@@ -2628,7 +2644,10 @@ export function MiniAppsView() {
                     ["all", `全部 (${counts.all})`],
                     ["web", `网页应用 (${counts.web})`],
                     ["ide", `本地 IDE 程序 (${counts.ide})`],
-                    ["automation", `自动化程序 (${counts.automation})`],
+                    [
+                      "automation",
+                      `自动化 (${(snapshot.scriptRoutines ?? []).length + (snapshot.eventTriggers ?? []).length + counts.automation})`,
+                    ],
                   ] as const
                 ).map(([val, label]) => (
                   <button
@@ -2641,26 +2660,128 @@ export function MiniAppsView() {
                   </button>
                 ))}
               </div>
-              <div
-                className="mb-1.5 flex h-[30px] w-[224px] items-center gap-2 rounded-full px-3"
-                style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
-              >
-                <Search size={13} style={{ color: "var(--ink-tertiary)" }} />
-                <input
-                  value={query}
-                  onChange={(e) => setQuery(e.target.value)}
-                  placeholder="搜索小程序…"
-                  className="min-w-0 flex-1 bg-transparent outline-none"
-                  style={{ fontSize: 12.5, color: "var(--ink-primary)" }}
-                />
-              </div>
+              {filter !== "automation" ? (
+                <div
+                  className="mb-1.5 flex h-[30px] w-[224px] items-center gap-2 rounded-full px-3"
+                  style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
+                >
+                  <Search size={13} style={{ color: "var(--ink-tertiary)" }} />
+                  <input
+                    value={query}
+                    onChange={(e) => setQuery(e.target.value)}
+                    placeholder="搜索小程序…"
+                    className="min-w-0 flex-1 bg-transparent outline-none"
+                    style={{ fontSize: 12.5, color: "var(--ink-primary)" }}
+                  />
+                </div>
+              ) : null}
             </div>
           </div>
         </header>
 
         <div className="flex-1 overflow-y-auto px-8 pt-4 pb-12">
           <div className="mx-auto w-full max-w-[900px]">
-            {snapshot.miniApps.length === 0 ? (
+            {filter === "automation" ? (
+              <div className="flex flex-col gap-4">
+                <div
+                  role="tablist"
+                  aria-label="自动化分类"
+                  className="inline-flex w-fit items-center gap-0.5 rounded-[10px] p-0.5"
+                  style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
+                >
+                  {(
+                    [
+                      {
+                        id: "scripts" as const,
+                        label: "零AI脚本",
+                        count: (snapshot.scriptRoutines ?? []).length,
+                        Icon: Terminal,
+                      },
+                      {
+                        id: "triggers" as const,
+                        label: "事件触发",
+                        count: (snapshot.eventTriggers ?? []).length,
+                        Icon: Webhook,
+                      },
+                      ...(counts.automation > 0
+                        ? [
+                            {
+                              id: "apps" as const,
+                              label: "自动化小程序",
+                              count: counts.automation,
+                              Icon: Zap,
+                            },
+                          ]
+                        : []),
+                    ] as const
+                  ).map(({ id, label, count, Icon }) => {
+                    const selected = automationSubTab === id;
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        role="tab"
+                        aria-selected={selected}
+                        onClick={() => setAutomationSubTab(id)}
+                        className={cn(
+                          "flex cursor-pointer items-center gap-1.5 rounded-[8px] border-0 px-3 py-1.5 text-[12.5px] outline-none transition-all",
+                          selected
+                            ? "bg-[var(--bg-elevated)] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
+                            : "bg-transparent font-normal text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
+                        )}
+                      >
+                        <Icon size={13} strokeWidth={selected ? 1.8 : 1.5} />
+                        <span>{label}</span>
+                        {count > 0 ? (
+                          <span className="tp-tabular text-[11px] text-[var(--ink-muted)]">
+                            {count}
+                          </span>
+                        ) : null}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {automationSubTab === "scripts" ? (
+                  <ScriptRoutinesTab
+                    initialItems={snapshot.scriptRoutines ?? []}
+                    bots={snapshot.bots}
+                    groups={snapshot.groups}
+                    threads={snapshot.threads}
+                    onRefreshSnapshot={refreshSnapshot}
+                    externalCreateSignal={scriptCreateSignal}
+                  />
+                ) : automationSubTab === "triggers" ? (
+                  <EventTriggersTab
+                    initialItems={snapshot.eventTriggers ?? []}
+                    bots={snapshot.bots}
+                    groups={snapshot.groups}
+                    threads={snapshot.threads}
+                    skills={snapshot.skills}
+                    onRefreshSnapshot={refreshSnapshot}
+                    externalCreateSignal={triggerCreateSignal}
+                  />
+                ) : (
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    {filteredApps.map((app) => {
+                      const proc = snapshot.processes.find((p) => p.id === `proc_miniapp_${app.id}`);
+                      return (
+                        <MiniAppWallCard
+                          key={app.id}
+                          app={app}
+                          projectName={resolveAppProjectName(app)}
+                          ownership={resolveMiniAppOwnership(app, snapshot.me)}
+                          isRunning={proc?.status === "running"}
+                          onOpen={() => handleOpenCard(app.id)}
+                          onEdit={() => handleOpenEdit(app)}
+                          onDelete={() => void handleDeleteApp(app)}
+                        />
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            ) : snapshot.miniApps.length === 0 ? (
               <EmptyState
                 icon={<LayoutGrid size={24} strokeWidth={1.6} />}
                 title="还没有小程序"

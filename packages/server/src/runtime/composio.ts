@@ -61,7 +61,7 @@ export type ComposioCategory =
   | "研发设计"
   | "社交消息"
   | "商业财务"
-  | "苹果与本地"
+  | "AI 与检索"
   | "数据与云";
 
 export interface CuratedComposioApp {
@@ -117,26 +117,29 @@ export const CURATED_APPS: readonly CuratedComposioApp[] = [
   { slug: "googlemeet", name: "Google Meet", category: "谷歌套件", description: "创建在线视频会议室、同步参会链接与会议纪要" },
   { slug: "googletasks", name: "Google Tasks", category: "谷歌套件", description: "管理个人待办清单、截止日期提醒与子任务状态" },
   { slug: "googlephotos", name: "Google Photos", category: "谷歌套件", description: "检索云端相册媒体资产、按标签归档与整理图集" },
-  { slug: "googleanalytics", name: "Google Analytics", category: "谷歌套件", description: "拉取站点流量漏斗、转化指标与活跃留存报表" },
-  { slug: "googlemaps", name: "Google Maps", category: "谷歌套件", description: "地理编码查询、路线距离规划与周边地点检索" },
+  { slug: "google_analytics", name: "Google Analytics", category: "谷歌套件", description: "拉取站点流量漏斗、转化指标与活跃留存报表" },
+  { slug: "google_maps", name: "Google Maps", category: "谷歌套件", description: "地理编码查询、路线距离规划与周边地点检索" },
 
-  // Productivity (办公协作) — 15
+  // Productivity (办公协作) — 17
   { slug: "notion", name: "Notion", category: "办公协作", description: "检索知识库页面、同步笔记块与读写数据库条目" },
   { slug: "airtable", name: "Airtable", category: "办公协作", description: "查询多维数据表视图、筛选记录与自动化字段更新" },
   { slug: "dropbox", name: "Dropbox", category: "办公协作", description: "同步云端文件夹、搜索共享文件与生成访问链接" },
   { slug: "asana", name: "Asana", category: "办公协作", description: "追踪项目任务、更新负责人节点与同步里程碑进度" },
   { slug: "trello", name: "Trello", category: "办公协作", description: "读取看板列表、移动任务卡片与管理检查清单" },
-  { slug: "zapier", name: "Zapier", category: "办公协作", description: "触发跨应用自动化工作流与外部 Webhook 动作" },
   { slug: "clickup", name: "ClickUp", category: "办公协作", description: "管理空间任务层级、冲刺面板、工时记录与文档" },
   { slug: "monday", name: "monday.com", category: "办公协作", description: "读写团队项目工作板、自定义状态列与时间线" },
   { slug: "todoist", name: "Todoist", category: "办公协作", description: "高效捕获日常任务、设置优先级标签与周期提醒" },
   { slug: "coda", name: "Coda", category: "办公协作", description: "读写交互式文档表格、自动化按钮与团队知识空间" },
   { slug: "box", name: "Box", category: "办公协作", description: "企业级云存储文件检索、权限管控与审阅协作" },
-  { slug: "onedrive", name: "Microsoft OneDrive", category: "办公协作", description: "同步微软云盘文档目录、共享链接与跨端备份" },
+  { slug: "one_drive", name: "Microsoft OneDrive", category: "办公协作", description: "同步微软云盘文档目录、共享链接与跨端备份" },
+  { slug: "outlook", name: "Microsoft Outlook", category: "办公协作", description: "收发企业邮箱信件、同步 Outlook 日历与联系人" },
+  { slug: "confluence", name: "Confluence", category: "办公协作", description: "检索团队 Wiki 空间文档、撰写技术方案与评论协作" },
   { slug: "calendly", name: "Calendly", category: "办公协作", description: "读取外部预约排期、确认访客时段与变更通知" },
+  { slug: "cal", name: "Cal.com", category: "办公协作", description: "管理开源日程预约链接、团队空闲时段与会议确认" },
+  { slug: "fireflies", name: "Fireflies.ai", category: "办公协作", description: "拉取 AI 会议转写全文、行动项摘要与发言人记录" },
   { slug: "miro", name: "Miro", category: "办公协作", description: "读取无限白板便签、架构脑图节点与团队头脑风暴" },
 
-  // Dev & Design (研发设计) — 18
+  // Dev & Design (研发设计) — 13
   { slug: "github", name: "GitHub", category: "研发设计", description: "管理仓库 Issue、审查 Pull Request、查看提交与评论" },
   { slug: "linear", name: "Linear", category: "研发设计", description: "同步研发需求单、迭代周期状态与自动分派任务" },
   { slug: "jira", name: "Jira", category: "研发设计", description: "查询敏捷看板工单、更新流转状态与编写缺陷跟进" },
@@ -145,66 +148,61 @@ export const CURATED_APPS: readonly CuratedComposioApp[] = [
   { slug: "posthog", name: "PostHog", category: "研发设计", description: "查询产品漏斗分析、事件洞察、实验开关与用户分群" },
   { slug: "gitlab", name: "GitLab", category: "研发设计", description: "管理 Merge Request、CI/CD 流水线运行状态与代码库" },
   { slug: "bitbucket", name: "Bitbucket", category: "研发设计", description: "检索团队代码分支、Pull Request 评审与构建状态" },
-  { slug: "vercel", name: "Vercel", category: "研发设计", description: "监控前端预览部署、环境变量配置与边缘函数日志" },
-  { slug: "netlify", name: "Netlify", category: "研发设计", description: "管理静态站点构建发布、表单回执与无服务函数" },
-  { slug: "render", name: "Render", category: "研发设计", description: "查看云原生服务实例状态、触发重新部署与运行日志" },
-  { slug: "railway", name: "Railway", category: "研发设计", description: "管理全栈容器环境、服务拓扑与构建部署流水线" },
   { slug: "pagerduty", name: "PagerDuty", category: "研发设计", description: "响应线上值班告警、升级事件单与值守排班查询" },
   { slug: "datadog", name: "Datadog", category: "研发设计", description: "查询基础设施监控指标、APM 链路追踪与日志告警" },
-  { slug: "newrelic", name: "New Relic", category: "研发设计", description: "检索应用性能遥测指标、慢查询分析与异常告警" },
   { slug: "circleci", name: "CircleCI", category: "研发设计", description: "追踪持续集成构建作业、测试报告与流水线重试" },
   { slug: "webflow", name: "Webflow", category: "研发设计", description: "管理视觉建站 CMS 内容集合、页面发布与表单数据" },
   { slug: "canva", name: "Canva", category: "研发设计", description: "创建与导出品牌海报、社媒配图与演示视觉模板" },
 
-  // Messaging & Social (社交消息) — 13
+  // Messaging & Social (社交消息) — 10
   { slug: "slack", name: "Slack", category: "社交消息", description: "读取工作区频道讨论、检索历史消息与发送团队摘要" },
   { slug: "discord", name: "Discord", category: "社交消息", description: "管理社区服务器频道、读取讨论串与推送通知消息" },
-  { slug: "telegram", name: "Telegram", category: "社交消息", description: "收发频道与群组动态、处理私聊指令与即时提醒推送" },
   { slug: "whatsapp", name: "WhatsApp", category: "社交消息", description: "通过商业会话接口发送客户通知、模板消息与跟进" },
   { slug: "twitter", name: "X / Twitter", category: "社交消息", description: "检索时间线动态、发布推文串与监测互动提及" },
   { slug: "reddit", name: "Reddit", category: "社交消息", description: "浏览社区版块热帖、检索行业讨论与跟进评论动态" },
   { slug: "linkedin", name: "LinkedIn", category: "社交消息", description: "发布职场专栏动态、管理机构主页与检索商业人脉" },
-  { slug: "instagram", name: "Instagram", category: "社交消息", description: "管理创作者视觉帖文、互动评论与账号传播表现" },
-  { slug: "tiktok", name: "TikTok", category: "社交消息", description: "查询短视频发布状态、播放互动指标与评论反馈" },
-  { slug: "threads", name: "Threads", category: "社交消息", description: "发布轻量文字动态、同步话题串与监测社区回复" },
-  { slug: "microsoftteams", name: "Microsoft Teams", category: "社交消息", description: "同步企业团队频道消息、在线会议通知与协作卡片" },
+  { slug: "microsoft_teams", name: "Microsoft Teams", category: "社交消息", description: "同步企业团队频道消息、在线会议通知与协作卡片" },
   { slug: "zoom", name: "Zoom", category: "社交消息", description: "创建云视频会议、拉取云录制摘要与参会人员名单" },
   { slug: "intercom", name: "Intercom", category: "社交消息", description: "处理客户在线咨询会话、工单流转与帮助中心文章" },
+  { slug: "hackernews", name: "Hacker News", category: "社交消息", description: "追踪科技社区热榜、前沿开源讨论与评论趋势" },
 
-  // Business & Finance (商业财务) — 12
+  // Business & Finance (商业财务) — 16
   { slug: "stripe", name: "Stripe", category: "商业财务", description: "查询收款订单、订阅账单、客户流水与退款状态" },
   { slug: "hubspot", name: "HubSpot", category: "商业财务", description: "同步 CRM 客户档案、销售线索漏斗与跟进记录" },
   { slug: "salesforce", name: "Salesforce", category: "商业财务", description: "检索企业客户商机、联系人记录与销售阶段报表" },
+  { slug: "attio", name: "Attio CRM", category: "商业财务", description: "管理新一代关系型 CRM 客户对象、交易管道与互动笔记" },
+  { slug: "zoho", name: "Zoho CRM", category: "商业财务", description: "同步企业销售线索、商机阶段跟进与客户联系记录" },
+  { slug: "zoho_books", name: "Zoho Books", category: "商业财务", description: "管理云端财务记账、客户发票对账与费用报表" },
+  { slug: "docusign", name: "DocuSign", category: "商业财务", description: "发起电子合同签署流程、追踪信封状态与归档协议" },
+  { slug: "apollo", name: "Apollo.io", category: "商业财务", description: "检索 B2B 潜在客户画像、企业联系方式与外呼序列" },
+  { slug: "klaviyo", name: "Klaviyo", category: "商业财务", description: "管理电商邮件与短信自动化营销流、受众分群与转化" },
   { slug: "shopify", name: "Shopify", category: "商业财务", description: "管理独立站商品库存、跨境订单履约与客户记录" },
-  { slug: "quickbooks", name: "QuickBooks", category: "商业财务", description: "核对企业财务总账、应收应付发票与月度损益报表" },
   { slug: "xero", name: "Xero", category: "商业财务", description: "同步跨境企业银行对账单、多币种发票与税务摘要" },
   { slug: "zendesk", name: "Zendesk", category: "商业财务", description: "跟进售后客服工单、SLA 响应进度与客户满意度" },
   { slug: "pipedrive", name: "Pipedrive", category: "商业财务", description: "管理销售管道阶段、客户交易跟进与业绩预测" },
   { slug: "freshdesk", name: "Freshdesk", category: "商业财务", description: "汇总多渠道客户支持工单、自动分派与知识库回复" },
   { slug: "mailchimp", name: "Mailchimp", category: "商业财务", description: "管理邮件订阅受众分群、营销活动发送与打开率" },
-  { slug: "resend", name: "Resend", category: "商业财务", description: "发送开发者事务邮件、验证域名投递状态与回执" },
   { slug: "sendgrid", name: "SendGrid", category: "商业财务", description: "批量投递通知邮件、管理模板变量与退信统计" },
 
-  // Apple & Local macOS (苹果与本地) — 8
-  { slug: "apple_calendar", name: "Apple 日历 (iCloud)", category: "苹果与本地", description: "同步 macOS / iCloud 原生日历事件与日程提醒" },
-  { slug: "apple_reminders", name: "Apple 提醒事项", category: "苹果与本地", description: "读写本机与 iCloud 提醒事项列表、地理围栏与截止时间" },
-  { slug: "apple_notes", name: "Apple 备忘录", category: "苹果与本地", description: "快速检索与整理 macOS 原生备忘录文件夹与速记" },
-  { slug: "apple_mail", name: "Apple 邮件", category: "苹果与本地", description: "联动 macOS 原生邮件客户端草拟与检索本地信件" },
-  { slug: "obsidian", name: "Obsidian 本地库", category: "苹果与本地", description: "连接本地 Markdown 双链知识库、每日笔记与标签图谱" },
-  { slug: "raycast", name: "Raycast", category: "苹果与本地", description: "触发 macOS 快捷命令、剪贴板工作流与本地效率扩展" },
-  { slug: "shortcuts", name: "macOS 快捷指令", category: "苹果与本地", description: "调用 Apple Shortcuts 系统级自动化动作与跨应用串联" },
-  { slug: "things", name: "Things 3", category: "苹果与本地", description: "管理个人 GTD 今日待办、项目领域与晚间计划清单" },
+  // AI & Search (AI 与检索) — 7
+  { slug: "perplexityai", name: "Perplexity AI", category: "AI 与检索", description: "AI 联网深度搜索、实时引用问答与行业研究综述" },
+  { slug: "firecrawl", name: "Firecrawl", category: "AI 与检索", description: "整站爬取与网页转 Markdown 结构化内容提取" },
+  { slug: "tavily", name: "Tavily Search", category: "AI 与检索", description: "面向 AI 代理优化的实时联网检索与事实摘要" },
+  { slug: "serpapi", name: "SerpApi", category: "AI 与检索", description: "抓取 Google / 学术 / 新闻搜索引擎结构化结果" },
+  { slug: "mem0", name: "Mem0", category: "AI 与检索", description: "跨会话持久化 AI 记忆层、用户偏好检索与知识图谱" },
+  { slug: "elevenlabs", name: "ElevenLabs", category: "AI 与检索", description: "超拟真 AI 语音合成、声音克隆与多语种配音生成" },
+  { slug: "heygen", name: "HeyGen", category: "AI 与检索", description: "生成数字人口播视频、多语种视频翻译与营销短片" },
 
   // Data & Cloud (数据与云) — 10
   { slug: "supabase", name: "Supabase", category: "数据与云", description: "查询托管 Postgres 表数据、Auth 用户与边缘存储桶" },
-  { slug: "postgres", name: "PostgreSQL", category: "数据与云", description: "执行受控关系型数据库元数据探查、只读分析与报表查询" },
-  { slug: "mysql", name: "MySQL", category: "数据与云", description: "连接业务 MySQL 实例核对订单流水表结构与聚合统计" },
-  { slug: "mongodb", name: "MongoDB", category: "数据与云", description: "检索文档数据库集合、聚合管道分析与索引状态" },
-  { slug: "redis", name: "Redis / Upstash", category: "数据与云", description: "检查缓存键值状态、队列深度与实时计数器指标" },
+  { slug: "neon", name: "Neon Postgres", category: "数据与云", description: "管理 Serverless PostgreSQL 分支数据库与弹性计算实例" },
   { slug: "snowflake", name: "Snowflake", category: "数据与云", description: "运行云端数据仓库 OLAP 查询、数据集市与BI聚合" },
-  { slug: "bigquery", name: "Google BigQuery", category: "数据与云", description: "执行大规模无服务器 SQL 数据分析与事件日志透视" },
+  { slug: "googlebigquery", name: "Google BigQuery", category: "数据与云", description: "执行大规模无服务器 SQL 数据分析与事件日志透视" },
   { slug: "cloudflare", name: "Cloudflare", category: "数据与云", description: "管理 DNS 解析记录、Workers 边缘脚本、KV 与 R2 存储" },
-  { slug: "aws", name: "AWS Cloud", category: "数据与云", description: "巡检 S3 存储桶、Lambda 函数日志与云基础设施状态" },
+  { slug: "mixpanel", name: "Mixpanel", category: "数据与云", description: "分析产品事件漏斗、用户留存队列与核心转化指标" },
+  { slug: "amplitude", name: "Amplitude", category: "数据与云", description: "洞察用户行为路径、功能使用分布与增长实验数据" },
+  { slug: "ahrefs", name: "Ahrefs", category: "数据与云", description: "分析域名外链权重、自然搜索关键词排名与竞品 SEO" },
+  { slug: "semrush", name: "Semrush", category: "数据与云", description: "监测站点 SEO 健康度、广告投放情报与流量来源分析" },
   { slug: "exa", name: "Exa AI Search", category: "数据与云", description: "面向 AI 代理的语义网页检索、论文抓取与实时情报提取" },
 ] as const;
 
@@ -216,7 +214,12 @@ const SLUG_ALIASES: Record<string, string> = {
   gdrive: "googledrive",
   gslides: "googleslides",
   gmeet: "googlemeet",
-  teams: "microsoftteams",
+  googleanalytics: "google_analytics",
+  googlemaps: "google_maps",
+  onedrive: "one_drive",
+  teams: "microsoft_teams",
+  microsoftteams: "microsoft_teams",
+  bigquery: "googlebigquery",
   postgresql: "postgres",
 };
 
@@ -645,8 +648,14 @@ function inferDynamicToolkitCategory(rawTk: Record<string, unknown>, slug: strin
     .join(" ")}`.toLowerCase();
 
   if (catHint.includes("google") || catHint.includes("youtube") || slug.startsWith("google")) return "谷歌套件";
-  if (catHint.includes("apple") || catHint.includes("macos") || catHint.includes("icloud") || catHint.includes("obsidian") || catHint.includes("raycast")) {
-    return "苹果与本地";
+  if (
+    catHint.includes("ai") ||
+    catHint.includes("llm") ||
+    catHint.includes("crawl") ||
+    catHint.includes("voice") ||
+    catHint.includes("memory")
+  ) {
+    return "AI 与检索";
   }
   if (
     catHint.includes("database") ||

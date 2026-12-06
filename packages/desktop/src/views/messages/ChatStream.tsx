@@ -28,6 +28,7 @@ import {
   FolderOpen,
   Forward,
   Layers,
+  Loader2,
   Mic,
   MoreHorizontal,
   PanelRight,
@@ -35,6 +36,7 @@ import {
   Play,
   Plus,
   Search,
+  SlidersHorizontal,
   Sparkles,
   Square,
   Terminal,
@@ -79,6 +81,11 @@ import {
   resolveEffectiveGroupRouting,
 } from "./modelHelpers.ts";
 import { NeedsYouStack } from "./NeedsYouStack.tsx";
+import {
+  getCachedThreadDiscussion,
+  setCachedThreadDiscussion,
+  THREAD_DISCUSSION_SYNC_EVENT,
+} from "./RoomWorkflowPanel.tsx";
 import type { InlineMemberEntity } from "./StreamingMarkdown.tsx";
 import { TopRoomPill } from "./TopRoomPill.tsx";
 
@@ -781,8 +788,18 @@ export function ChatStream({
     if (currentThreadId && dmDiscussionByThread[currentThreadId]) {
       return dmDiscussionByThread[currentThreadId]!;
     }
+    const threadDisc = (
+      thread as (typeof thread & { discussionState?: DiscussionChannelState | null }) | undefined
+    )?.discussionState;
+    if (threadDisc) {
+      return threadDisc;
+    }
+    if (currentThreadId) {
+      const cached = getCachedThreadDiscussion(currentThreadId);
+      if (cached) return cached;
+    }
     return DEFAULT_DISCUSSION_STATE;
-  }, [group, currentThreadId, dmDiscussionByThread]);
+  }, [group, currentThreadId, dmDiscussionByThread, thread]);
 
   const activeWorkflowTopMode = useMemo<WorkflowTopMode>(() => {
     if (group) {
@@ -837,14 +854,21 @@ export function ChatStream({
           },
         });
       } else if (currentThreadId) {
+        const nextDisc: DiscussionChannelState = {
+          ...activeDiscussion,
+          enabled: next === "discuss",
+        };
         setDmWorkflowTopModeByThread((prev) => ({ ...prev, [currentThreadId]: next }));
         setDmDiscussionByThread((prev) => ({
           ...prev,
-          [currentThreadId]: {
-            ...(prev[currentThreadId] ?? DEFAULT_DISCUSSION_STATE),
-            enabled: next === "discuss",
-          },
+          [currentThreadId]: nextDisc,
         }));
+        setCachedThreadDiscussion(currentThreadId, nextDisc);
+        window.dispatchEvent(
+          new CustomEvent(THREAD_DISCUSSION_SYNC_EVENT, {
+            detail: { threadId: currentThreadId, discussion: nextDisc },
+          }),
+        );
       }
     },
     [group, currentThreadId, activeDiscussion, updateGroup],
@@ -870,6 +894,8 @@ export function ChatStream({
     [currentThreadId, group, effectiveRhythms, updateGroup],
   );
 
+  const [greenlightingLatestBot, setGreenlightingLatestBot] = useState(false);
+
   const handleChangeDiscussion = useCallback(
     (next: DiscussionChannelState) => {
       const nextTopMode: WorkflowTopMode = next.enabled
@@ -877,6 +903,14 @@ export function ChatStream({
         : activeWorkflowTopMode === "discuss"
           ? "none"
           : activeWorkflowTopMode;
+      if (currentThreadId) {
+        setCachedThreadDiscussion(currentThreadId, next);
+        window.dispatchEvent(
+          new CustomEvent(THREAD_DISCUSSION_SYNC_EVENT, {
+            detail: { threadId: currentThreadId, discussion: next },
+          }),
+        );
+      }
       if (group) {
         void updateGroup(group.id, { discussionState: next, workflowTopMode: nextTopMode });
       } else if (currentThreadId) {
@@ -885,6 +919,64 @@ export function ChatStream({
     },
     [group, currentThreadId, activeWorkflowTopMode, updateGroup],
   );
+
+  useEffect(() => {
+    if (!currentThreadId) return;
+    const onSync = (e: Event) => {
+      const detail = (
+        e as CustomEvent<{ threadId?: string; discussion?: DiscussionChannelState }>
+      ).detail;
+      if (detail?.threadId === currentThreadId && detail.discussion && !group) {
+        setDmDiscussionByThread((prev) => ({ ...prev, [currentThreadId]: detail.discussion! }));
+      }
+    };
+    window.addEventListener(THREAD_DISCUSSION_SYNC_EVENT, onSync);
+    return () => window.removeEventListener(THREAD_DISCUSSION_SYNC_EVENT, onSync);
+  }, [currentThreadId, group]);
+
+  const handleGreenlightAndLaunchFromBotMsg = useCallback(async () => {
+    if (greenlightingLatestBot || !currentThreadId) return;
+    setGreenlightingLatestBot(true);
+    try {
+      const res = await desktopApi.greenlightThread(currentThreadId);
+      if (res.ok) {
+        const nextDisc: DiscussionChannelState = res.discussionState ?? {
+          ...activeDiscussion,
+          enabled: true,
+          style: activeDiscussion.style ?? "free",
+          oneShotWriteUnlocked: true,
+          unlockedAt: Date.now(),
+        };
+        await desktopApi.sendMessage({
+          threadId: currentThreadId,
+          text: "按已确认方案开工执行",
+          discussion: nextDisc,
+        });
+        if (!group) {
+          const relockedDisc: DiscussionChannelState = {
+            ...activeDiscussion,
+            enabled: true,
+            style: activeDiscussion.style ?? "free",
+            oneShotWriteUnlocked: false,
+            unlockedAt: null,
+          };
+          setDmDiscussionByThread((prev) => ({
+            ...prev,
+            [currentThreadId]: relockedDisc,
+          }));
+          setCachedThreadDiscussion(currentThreadId, relockedDisc);
+          window.dispatchEvent(
+            new CustomEvent(THREAD_DISCUSSION_SYNC_EVENT, {
+              detail: { threadId: currentThreadId, discussion: relockedDisc },
+            }),
+          );
+        }
+        await refreshSnapshot();
+      }
+    } finally {
+      setGreenlightingLatestBot(false);
+    }
+  }, [greenlightingLatestBot, currentThreadId, group, activeDiscussion, refreshSnapshot]);
 
   // Sync per-thread loop override when group/thread snapshot updates externally
   const serverLoopEnabled = Boolean(group ? (group.loopEnabled ?? thread?.loopEnabled) : thread?.loopEnabled);
@@ -2769,7 +2861,7 @@ export function ChatStream({
 
       {/* H3-Authentic Single-Layer Floating Top Bar */}
       <header
-        className="app-drag-region pointer-events-none absolute inset-x-0 top-0 z-20 flex h-[64px] items-start justify-between gap-2.5 pr-4 pt-3"
+        className="app-drag-region pointer-events-none absolute inset-x-0 top-0 z-40 flex h-[64px] items-start justify-between gap-2.5 pr-4 pt-3"
         style={{
           background: "linear-gradient(var(--bg-canvas) 48%, transparent)",
           paddingLeft: sidebarCollapsed ? 56 : 16,
@@ -3001,47 +3093,86 @@ export function ChatStream({
             </div>
           ) : null}
 
-          {visibleMessages.map((msg) => (
-            <MessageBubbleRow
-              key={msg.id}
-              msg={msg}
-              quoted={msg.replyToId ? messageById.get(msg.replyToId) : undefined}
-              bot={msg.senderBotId ? botMap.get(msg.senderBotId) : dmBot}
-              friends={snapshot.friends}
-              groupBots={group && !isRemovedByPeer ? memberBots : undefined}
-              inlineMembers={roomInlineMembers}
-              skills={snapshot.skills}
-              reviewDiffs={reviewDiffsByMessageId.get(msg.id)}
-              modelOptions={modelOptions}
-              blindTaskLineId={blindTaskLineIdByMsgId.get(msg.id) ?? null}
-              isSearchMatch={searchMatchSet.has(msg.id)}
-              isActiveSearchMatch={activeSearchMatchId === msg.id}
-              isFlashHighlighted={flashMessageId === msg.id}
-              isStreaming={streamingMessageIds.has(msg.id)}
-              isTriggeredByMe={triggeredByMeMsgIds.has(msg.id)}
-              showWakeMember={wakeMemberMessageIds.has(msg.id)}
-              threadKind={thread.kind}
-              threadTargetId={thread.targetId}
-              projectId={resolvedProjectId}
-              readReceipts={thread.readReceipts}
-              multiSelectMode={multiSelectMode}
-              isSelected={selectedMessageIds.has(msg.id)}
-              onToggleSelect={handleToggleSelectMessage}
-              onEnterMultiSelect={handleEnterMultiSelect}
-              onReply={handleReplyMessage}
-              onTogglePin={handleTogglePinMessage}
-              onPickBot={group && !isRemovedByPeer ? handlePickBotCallback : undefined}
-              onMentionBot={insertMentionAtCaret}
-              onResolveCard={handleResolveCardCallback}
-              onResolveReview={handleResolveReviewCallback}
-              onPreviewDiff={handlePreviewDiffCallback}
-              onFocusLiveSurface={focusLiveSurface}
-              onSendToTerminal={onSendToTerminal}
-              onEnterExecuteFromInterview={handleEnterExecuteFromInterview}
-              onOpenDoc={handleOpenDocCallback}
-              onRefresh={refreshSnapshot}
-            />
-          ))}
+          {(() => {
+            let latestBotMsgId: string | null = null;
+            if (activeDiscussion.enabled && thread.kind !== "friend_dm") {
+              for (let i = visibleMessages.length - 1; i >= 0; i--) {
+                const candidate = visibleMessages[i]!;
+                if (candidate.role === "bot") {
+                  latestBotMsgId = candidate.id;
+                  break;
+                }
+              }
+            }
+            return visibleMessages.map((msg) => (
+              <div key={msg.id} className="flex flex-col">
+                <MessageBubbleRow
+                  msg={msg}
+                  quoted={msg.replyToId ? messageById.get(msg.replyToId) : undefined}
+                  bot={msg.senderBotId ? botMap.get(msg.senderBotId) : dmBot}
+                  friends={snapshot.friends}
+                  groupBots={group && !isRemovedByPeer ? memberBots : undefined}
+                  inlineMembers={roomInlineMembers}
+                  skills={snapshot.skills}
+                  reviewDiffs={reviewDiffsByMessageId.get(msg.id)}
+                  modelOptions={modelOptions}
+                  blindTaskLineId={blindTaskLineIdByMsgId.get(msg.id) ?? null}
+                  isSearchMatch={searchMatchSet.has(msg.id)}
+                  isActiveSearchMatch={activeSearchMatchId === msg.id}
+                  isFlashHighlighted={flashMessageId === msg.id}
+                  isStreaming={streamingMessageIds.has(msg.id)}
+                  isTriggeredByMe={triggeredByMeMsgIds.has(msg.id)}
+                  showWakeMember={wakeMemberMessageIds.has(msg.id)}
+                  threadKind={thread.kind}
+                  threadTargetId={thread.targetId}
+                  projectId={resolvedProjectId}
+                  readReceipts={thread.readReceipts}
+                  multiSelectMode={multiSelectMode}
+                  isSelected={selectedMessageIds.has(msg.id)}
+                  onToggleSelect={handleToggleSelectMessage}
+                  onEnterMultiSelect={handleEnterMultiSelect}
+                  onReply={handleReplyMessage}
+                  onTogglePin={handleTogglePinMessage}
+                  onPickBot={group && !isRemovedByPeer ? handlePickBotCallback : undefined}
+                  onMentionBot={insertMentionAtCaret}
+                  onResolveCard={handleResolveCardCallback}
+                  onResolveReview={handleResolveReviewCallback}
+                  onPreviewDiff={handlePreviewDiffCallback}
+                  onFocusLiveSurface={focusLiveSurface}
+                  onSendToTerminal={onSendToTerminal}
+                  onEnterExecuteFromInterview={handleEnterExecuteFromInterview}
+                  onOpenDoc={handleOpenDocCallback}
+                  onRefresh={refreshSnapshot}
+                />
+                {latestBotMsgId === msg.id && !streamingMessageIds.has(msg.id) ? (
+                  <div className="mt-1.5 flex items-center gap-1.5 pl-[36px]">
+                    <button
+                      type="button"
+                      disabled={greenlightingLatestBot}
+                      onClick={() => void handleGreenlightAndLaunchFromBotMsg()}
+                      className="tp-press inline-flex h-[26px] cursor-pointer items-center gap-1.5 rounded-[7px] border-0 bg-[var(--ink-primary)] px-2.5 text-[11.5px] font-medium text-[var(--bg-canvas)] transition-opacity hover:opacity-90 disabled:opacity-50"
+                    >
+                      {greenlightingLatestBot ? (
+                        <Loader2 size={11} className="animate-spin" />
+                      ) : (
+                        <Play size={10} fill="currentColor" />
+                      )}
+                      <span>开工</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onOpenWorkflowPanel?.()}
+                      className="tp-press inline-flex h-[26px] cursor-pointer items-center gap-1 rounded-[7px] bg-transparent px-2.5 text-[11.5px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+                      style={{ border: "0.5px solid var(--edge-hairline)" }}
+                    >
+                      <SlidersHorizontal size={11} strokeWidth={1.8} />
+                      <span>编辑工作流</span>
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+            ));
+          })()}
 
           {/* 0ms Instant Live Draft Bubble (no bare unbubbled text flash) */}
           {showInstantLiveDraft ? (
@@ -3683,7 +3814,7 @@ export function ChatStream({
                     : singleTurnExecuteOverride || (activeDiscussion.enabled && activeDiscussion.oneShotWriteUnlocked)
                       ? "已放行本次执行：输入指令后发送，完成后自动恢复「获准再动手」…"
                       : activeDiscussion.enabled
-                        ? "获准再动手模式：先讨论出方案不改文件，点「确认开工」放行执行…"
+                        ? "获准再动手模式：先讨论出方案不改文件，点最新回复下方「开工」放行执行…"
                         : group
                           ? `给 ${thread.title} 发消息——用 @ 点名成员，输入 / 调用技能，或粘贴截图`
                           : `给 ${thread.title} 发消息（支持拖入文件或 ⌘V 粘贴图片）`
@@ -3711,6 +3842,7 @@ export function ChatStream({
 
               <ComposerControls
                 threadId={thread.id}
+                threadKind={thread.kind}
                 group={group}
                 dmBot={dmBot}
                 memberBots={memberBots}

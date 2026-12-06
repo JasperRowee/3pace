@@ -84,6 +84,36 @@ plistSet("CFBundleShortVersionString", VERSION);
 plistSet("CFBundleVersion", VERSION);
 plistSet("CFBundleIconFile", "AppIcon");
 
+// 3b. Register macOS "Open With" file types (CFBundleDocumentTypes) and threepace:// URL scheme (CFBundleURLTypes)
+const plistCmd = (cmd) => {
+  execFileSync("/usr/libexec/PlistBuddy", ["-c", cmd, plistPath], { stdio: "ignore" });
+};
+try {
+  plistCmd("Delete :CFBundleDocumentTypes");
+} catch {
+  // not present in stock Electron Info.plist
+}
+plistCmd("Add :CFBundleDocumentTypes array");
+plistCmd("Add :CFBundleDocumentTypes:0 dict");
+plistCmd("Add :CFBundleDocumentTypes:0:CFBundleTypeName string All Files");
+plistCmd("Add :CFBundleDocumentTypes:0:CFBundleTypeRole string Viewer");
+plistCmd("Add :CFBundleDocumentTypes:0:LSHandlerRank string Alternate");
+plistCmd("Add :CFBundleDocumentTypes:0:LSItemContentTypes array");
+for (const uti of ["public.item", "public.data", "public.image", "com.adobe.pdf", "public.text"]) {
+  plistCmd(`Add :CFBundleDocumentTypes:0:LSItemContentTypes: string ${uti}`);
+}
+
+try {
+  plistCmd("Delete :CFBundleURLTypes");
+} catch {
+  // not present in stock Electron Info.plist
+}
+plistCmd("Add :CFBundleURLTypes array");
+plistCmd("Add :CFBundleURLTypes:0 dict");
+plistCmd("Add :CFBundleURLTypes:0:CFBundleURLName string io.3pace.desktop.url");
+plistCmd("Add :CFBundleURLTypes:0:CFBundleURLSchemes array");
+plistCmd("Add :CFBundleURLTypes:0:CFBundleURLSchemes: string threepace");
+
 // 4. Copy official 3pace AppIcon.icns into Contents/Resources/AppIcon.icns
 const icnsDest = path.join(APP_DEST, "Contents/Resources/AppIcon.icns");
 fs.copyFileSync(icnsSrc, icnsDest);

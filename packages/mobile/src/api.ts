@@ -234,6 +234,19 @@ export interface MobileApiClient {
   endPeerRemoteControl: (friendId: string, sessionId: string) => Promise<boolean>;
   toggleRemoteControl: (enabled: boolean) => Promise<boolean>;
   updateFriendRemoteControlPolicy: (friendId: string, policy: FriendRemoteControlPolicy) => Promise<boolean>;
+  getFriendRemoteControlPermission: (friendId: string) => Promise<{
+    ok: boolean;
+    allowIncomingControl: boolean;
+    policy: FriendRemoteControlPolicy;
+  }>;
+  setFriendRemoteControlPermission: (
+    friendId: string,
+    allowIncomingControl: boolean,
+  ) => Promise<{
+    ok: boolean;
+    allowIncomingControl: boolean;
+    policy: FriendRemoteControlPolicy;
+  }>;
   updateEngineAccountBilling: (
     accountId: string,
     patch: {
@@ -473,7 +486,8 @@ export interface MobileApiClient {
   ) => Promise<{ ok: boolean; profile?: BrowserProfileInfo; profiles?: BrowserProfileInfo[] }>;
   greenlightThread: (
     threadId: string,
-  ) => Promise<{ ok: boolean; discussionState?: DiscussionChannelState }>;
+    options?: { autoTrigger?: boolean; prompt?: string },
+  ) => Promise<{ ok: boolean; discussionState?: DiscussionChannelState; prompt?: string }>;
 }
 
 const PAIR_TOKEN_STORAGE_KEY = "3pace-pair-token";
@@ -1216,6 +1230,51 @@ export function createMobileApi(
       );
       await refresh();
       return res.ok;
+    },
+
+    async getFriendRemoteControlPermission(friendId) {
+      const direct = await requestJson<{
+        ok?: boolean;
+        allowIncomingControl?: boolean;
+        policy?: FriendRemoteControlPolicy;
+      }>(`${base}/api/friends/${encodeURIComponent(friendId)}/remote-control-permission`);
+      if (direct.ok && direct.data) {
+        const policy: FriendRemoteControlPolicy =
+          direct.data.policy ?? (direct.data.allowIncomingControl ? "ask" : "off");
+        const allowIncomingControl =
+          typeof direct.data.allowIncomingControl === "boolean"
+            ? direct.data.allowIncomingControl
+            : policy !== "off";
+        return { ok: true, allowIncomingControl, policy };
+      }
+      const snap = await requestJson<{
+        friends?: Array<{ id: string; remoteControlPolicy?: FriendRemoteControlPolicy }>;
+      }>(`${base}/api/snapshot`);
+      const friend = snap.ok ? snap.data?.friends?.find((f) => f.id === friendId) : undefined;
+      const policy: FriendRemoteControlPolicy = friend?.remoteControlPolicy ?? "off";
+      return {
+        ok: Boolean(friend),
+        allowIncomingControl: policy !== "off",
+        policy,
+      };
+    },
+
+    async setFriendRemoteControlPermission(friendId, allowIncomingControl) {
+      const policy: FriendRemoteControlPolicy = allowIncomingControl ? "ask" : "off";
+      const res = await requestJson<{
+        ok?: boolean;
+        policy?: FriendRemoteControlPolicy;
+      }>(`${base}/api/friends/${encodeURIComponent(friendId)}/remote-control-policy`, {
+        method: "PATCH",
+        body: JSON.stringify({ policy }),
+      });
+      await refresh();
+      const effectivePolicy: FriendRemoteControlPolicy = res.data?.policy ?? policy;
+      return {
+        ok: res.ok,
+        allowIncomingControl: effectivePolicy !== "off",
+        policy: effectivePolicy,
+      };
     },
 
     async updateEngineAccountBilling(accountId, patch) {
@@ -2368,18 +2427,23 @@ export function createMobileApi(
       };
     },
 
-    async greenlightThread(threadId) {
-      const res = await requestJson<{ ok?: boolean; discussionState?: DiscussionChannelState }>(
-        `${base}/api/threads/${encodeURIComponent(threadId)}/greenlight`,
-        {
-          method: "POST",
-          body: "{}",
-        },
-      );
+    async greenlightThread(threadId, options) {
+      const res = await requestJson<{
+        ok?: boolean;
+        discussionState?: DiscussionChannelState;
+        prompt?: string;
+      }>(`${base}/api/threads/${encodeURIComponent(threadId)}/greenlight`, {
+        method: "POST",
+        body: JSON.stringify({
+          ...(options?.autoTrigger ? { autoTrigger: true } : {}),
+          ...(options?.prompt ? { prompt: options.prompt } : {}),
+        }),
+      });
       if (res.ok) await refresh();
       return {
         ok: Boolean(res.ok && res.data?.ok !== false),
         discussionState: res.data?.discussionState,
+        prompt: res.data?.prompt,
       };
     },
   };

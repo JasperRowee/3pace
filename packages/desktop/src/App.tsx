@@ -3,6 +3,7 @@ import { CommandPalette, type CommandPaletteItem } from "@3pace/ui";
 import { Monitor, PanelLeft, ShieldAlert } from "lucide-react";
 import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from "react";
 import { AppSidebar } from "./components/AppSidebar.tsx";
+import { IncomingShareModal } from "./components/IncomingShareModal.tsx";
 import { LeftNavRail } from "./components/LeftNavRail.tsx";
 import { ProfileModal, type OpenProfileEventDetail } from "./components/ProfileModal.tsx";
 import { SettingsModal } from "./components/SettingsModal.tsx";
@@ -367,6 +368,7 @@ function AppShell() {
         target={localScreenControlTarget}
         onClose={() => setLocalScreenControlTarget(null)}
       />
+      <IncomingShareModal />
 
       {/* Active Remote Control Safety Bar */}
       {activeIncomingSession ? (

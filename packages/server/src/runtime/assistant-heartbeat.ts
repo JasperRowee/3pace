@@ -11,13 +11,29 @@ export const ASSISTANT_HEARTBEAT_FILENAME = "assistant-heartbeat.json";
 const HEARTBEAT_TICK_INTERVAL_MS = 60_000;
 const MAX_INBOX_ITEMS = 200;
 
-export const DEFAULT_ASSISTANT_HEARTBEAT_CONFIG: AssistantHeartbeatConfig = {
+export interface HeartbeatCustomCheck {
+  id: string;
+  title: string;
+  instruction?: string;
+  enabled: boolean;
+}
+
+export interface ExtendedAssistantHeartbeatConfig extends AssistantHeartbeatConfig {
+  customChecks?: HeartbeatCustomCheck[];
+  dailyBriefingTimes?: string[];
+  lastBriefingSlot?: string | null;
+}
+
+export const DEFAULT_ASSISTANT_HEARTBEAT_CONFIG: ExtendedAssistantHeartbeatConfig = {
   enabled: false,
   intervalMinutes: 30,
   quietHoursStart: "23:00",
   quietHoursEnd: "08:00",
   includeRules: [],
   excludeRules: [],
+  customChecks: [],
+  dailyBriefingTimes: [],
+  lastBriefingSlot: null,
   lastRunAt: null,
   lastSummary: null,
 };
@@ -128,7 +144,51 @@ function normalizeTimeString(raw: unknown, fallback: string | null): string | nu
   return `${String(h).padStart(2, "0")}:${String(min).padStart(2, "0")}`;
 }
 
-function normalizeHeartbeatConfig(raw: Partial<AssistantHeartbeatConfig> | null | undefined): AssistantHeartbeatConfig {
+function sanitizeCustomChecks(raw: unknown, fallback: HeartbeatCustomCheck[]): HeartbeatCustomCheck[] {
+  if (!Array.isArray(raw)) return fallback.map((c) => ({ ...c }));
+  const seen = new Set<string>();
+  const out: HeartbeatCustomCheck[] = [];
+  for (let i = 0; i < raw.length && out.length < 20; i += 1) {
+    const entry = raw[i];
+    if (!entry || typeof entry !== "object") continue;
+    const obj = entry as Partial<HeartbeatCustomCheck>;
+    const title = typeof obj.title === "string" ? obj.title.trim().slice(0, 120) : "";
+    if (!title) continue;
+    const rawId = typeof obj.id === "string" && obj.id.trim()
+      ? obj.id.trim().slice(0, 64)
+      : `chk_${title.toLowerCase().replace(/[^a-z0-9\u4e00-\u9fa5]+/g, "_").slice(0, 24)}_${i + 1}`;
+    if (seen.has(rawId)) continue;
+    seen.add(rawId);
+    const instruction =
+      typeof obj.instruction === "string" && obj.instruction.trim()
+        ? obj.instruction.trim().slice(0, 400)
+        : undefined;
+    out.push({
+      id: rawId,
+      title,
+      ...(instruction ? { instruction } : {}),
+      enabled: typeof obj.enabled === "boolean" ? obj.enabled : true,
+    });
+  }
+  return out;
+}
+
+function sanitizeDailyBriefingTimes(raw: unknown, fallback: string[]): string[] {
+  if (!Array.isArray(raw)) return [...fallback];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const entry of raw) {
+    const normalized = normalizeTimeString(entry, null);
+    if (!normalized || seen.has(normalized)) continue;
+    seen.add(normalized);
+    out.push(normalized);
+  }
+  return out.sort();
+}
+
+function normalizeHeartbeatConfig(
+  raw: Partial<ExtendedAssistantHeartbeatConfig> | null | undefined,
+): ExtendedAssistantHeartbeatConfig {
   const src = raw ?? {};
   const intervalRaw = Number(src.intervalMinutes);
   const intervalMinutes =
@@ -149,6 +209,15 @@ function normalizeHeartbeatConfig(raw: Partial<AssistantHeartbeatConfig> | null 
         : (DEFAULT_ASSISTANT_HEARTBEAT_CONFIG.quietHoursEnd ?? "08:00"),
     includeRules: sanitizeRuleList(src.includeRules, DEFAULT_ASSISTANT_HEARTBEAT_CONFIG.includeRules),
     excludeRules: sanitizeRuleList(src.excludeRules, DEFAULT_ASSISTANT_HEARTBEAT_CONFIG.excludeRules),
+    customChecks: sanitizeCustomChecks(src.customChecks, DEFAULT_ASSISTANT_HEARTBEAT_CONFIG.customChecks ?? []),
+    dailyBriefingTimes: sanitizeDailyBriefingTimes(
+      src.dailyBriefingTimes,
+      DEFAULT_ASSISTANT_HEARTBEAT_CONFIG.dailyBriefingTimes ?? [],
+    ),
+    lastBriefingSlot:
+      typeof src.lastBriefingSlot === "string" && src.lastBriefingSlot.trim()
+        ? src.lastBriefingSlot.trim()
+        : null,
     lastRunAt:
       typeof src.lastRunAt === "number" && Number.isFinite(src.lastRunAt) ? src.lastRunAt : null,
     lastSummary:
@@ -156,7 +225,7 @@ function normalizeHeartbeatConfig(raw: Partial<AssistantHeartbeatConfig> | null 
   };
 }
 
-function writeHeartbeatConfigAtomic(dataDir: string, config: AssistantHeartbeatConfig): void {
+function writeHeartbeatConfigAtomic(dataDir: string, config: ExtendedAssistantHeartbeatConfig): void {
   const dirKey = path.resolve(dataDir);
   const filePath = getHeartbeatFilePath(dirKey);
   const tmpPath = path.join(
@@ -176,14 +245,14 @@ function writeHeartbeatConfigAtomic(dataDir: string, config: AssistantHeartbeatC
   }
 }
 
-export function loadAssistantHeartbeatConfig(dataDir: string): AssistantHeartbeatConfig {
+export function loadAssistantHeartbeatConfig(dataDir: string): ExtendedAssistantHeartbeatConfig {
   try {
     const filePath = getHeartbeatFilePath(dataDir);
     if (!fs.existsSync(filePath)) {
       return normalizeHeartbeatConfig(DEFAULT_ASSISTANT_HEARTBEAT_CONFIG);
     }
     const raw = fs.readFileSync(filePath, "utf8");
-    const parsed = JSON.parse(raw) as Partial<AssistantHeartbeatConfig>;
+    const parsed = JSON.parse(raw) as Partial<ExtendedAssistantHeartbeatConfig>;
     return normalizeHeartbeatConfig(parsed);
   } catch {
     return normalizeHeartbeatConfig(DEFAULT_ASSISTANT_HEARTBEAT_CONFIG);
@@ -192,14 +261,19 @@ export function loadAssistantHeartbeatConfig(dataDir: string): AssistantHeartbea
 
 export function saveAssistantHeartbeatConfig(
   dataDir: string,
-  patch: Partial<AssistantHeartbeatConfig>,
-): AssistantHeartbeatConfig {
+  patch: Partial<ExtendedAssistantHeartbeatConfig>,
+): ExtendedAssistantHeartbeatConfig {
   const current = loadAssistantHeartbeatConfig(dataDir);
   const merged = normalizeHeartbeatConfig({
     ...current,
     ...patch,
     includeRules: patch.includeRules !== undefined ? patch.includeRules : current.includeRules,
     excludeRules: patch.excludeRules !== undefined ? patch.excludeRules : current.excludeRules,
+    customChecks: patch.customChecks !== undefined ? patch.customChecks : current.customChecks,
+    dailyBriefingTimes:
+      patch.dailyBriefingTimes !== undefined ? patch.dailyBriefingTimes : current.dailyBriefingTimes,
+    lastBriefingSlot:
+      patch.lastBriefingSlot !== undefined ? patch.lastBriefingSlot : current.lastBriefingSlot,
   });
   writeHeartbeatConfigAtomic(dataDir, merged);
   return merged;
@@ -209,7 +283,7 @@ export function addHeartbeatFeedbackRule(
   dataDir: string,
   kind: "always" | "less",
   ruleText: string,
-): AssistantHeartbeatConfig {
+): ExtendedAssistantHeartbeatConfig {
   const cleaned = ruleText.trim().slice(0, 120);
   const current = loadAssistantHeartbeatConfig(dataDir);
   if (!cleaned) return current;
@@ -290,6 +364,7 @@ function isLegacyPollutedHeartbeatItem(item: InboxItem): boolean {
   if (
     id.startsWith("hb_rem_task_") ||
     id.startsWith("hb_rem_routine_") ||
+    id.startsWith("hb_rem_rt_") ||
     id.startsWith("hb_grp_") ||
     id.startsWith("hb_imsg_") ||
     id.startsWith("hb_ext_internal_")
@@ -477,13 +552,103 @@ function scanLocalEmailCaches(
   return out;
 }
 
+function formatLocalDateYmd(date: Date): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+export function resolveDueDailyBriefingSlot(
+  config: ExtendedAssistantHeartbeatConfig,
+  nowDate: Date,
+): string | null {
+  const times = config.dailyBriefingTimes ?? [];
+  if (times.length === 0) return null;
+  const nowMin = nowDate.getHours() * 60 + nowDate.getMinutes();
+  const ymd = formatLocalDateYmd(nowDate);
+  for (const hhmm of times) {
+    const slotMin = parseMinutesOfDay(hhmm);
+    if (slotMin === null) continue;
+    // Match when current time is within [slot, slot + 10 min)
+    if (nowMin >= slotMin && nowMin < slotMin + 10) {
+      const slotKey = `${ymd} ${hhmm}`;
+      if (config.lastBriefingSlot !== slotKey) {
+        return slotKey;
+      }
+    }
+  }
+  return null;
+}
+
+function scanConnectedImHighlights(
+  dataDir: string,
+  config: ExtendedAssistantHeartbeatConfig,
+  connectedImIds: Set<string>,
+  nowMs: number,
+): CuratedSignalCandidate[] {
+  const out: CuratedSignalCandidate[] = [];
+  if (!connectedImIds.has("telegram")) return out;
+
+  const tgCachePath = path.join(path.resolve(dataDir), "telegram-updates-cache.json");
+  if (!fs.existsSync(tgCachePath)) return out;
+
+  try {
+    const raw = fs.readFileSync(tgCachePath, "utf8");
+    const parsed = JSON.parse(raw) as {
+      messages?: Array<{
+        id?: string | number;
+        chatTitle?: string;
+        sender?: string;
+        text?: string;
+        timestamp?: number;
+        createdAt?: number;
+        unread?: boolean;
+      }>;
+    };
+    const messages = Array.isArray(parsed?.messages) ? parsed.messages : [];
+    const recentCutoff = nowMs - 24 * 60 * 60 * 1000;
+    for (let i = messages.length - 1; i >= 0 && out.length < 5; i -= 1) {
+      const msg = messages[i];
+      if (!msg || typeof msg !== "object") continue;
+      if (msg.unread === false) continue;
+      const text = String(msg.text ?? "").replace(/\s+/g, " ").trim();
+      if (!text) continue;
+      const sender = String(msg.sender ?? msg.chatTitle ?? "Telegram").trim();
+      const ts =
+        typeof msg.timestamp === "number" && Number.isFinite(msg.timestamp)
+          ? msg.timestamp
+          : typeof msg.createdAt === "number" && Number.isFinite(msg.createdAt)
+            ? msg.createdAt
+            : nowMs;
+      if (ts < recentCutoff) continue;
+      const verdict = evaluateExternalEmailSignal(`${sender} ${text}`, config);
+      if (!verdict.keep) continue;
+      const rawId = String(msg.id ?? `${i}_${ts}`).replace(/[^a-zA-Z0-9_-]/g, "_");
+      out.push({
+        id: `hb_im_tg_${rawId}`,
+        sourceChannel: "telegram",
+        fromName: sender,
+        title: `Telegram · ${sender}`,
+        body: text.slice(0, 400),
+        summary: text.slice(0, 140),
+        createdAt: ts,
+      });
+    }
+  } catch {
+    // ignore malformed telegram cache
+  }
+  return out;
+}
+
 export interface AssistantHeartbeatRunResult {
   ok: boolean;
   skipped?: boolean;
   reason?: string;
-  config: AssistantHeartbeatConfig;
+  config: ExtendedAssistantHeartbeatConfig;
   createdCount: number;
   summary: string;
+  briefingSlot?: string | null;
 }
 
 export async function runAssistantHeartbeatOnce(
@@ -495,6 +660,7 @@ export async function runAssistantHeartbeatOnce(
     opts?.now instanceof Date && !Number.isNaN(opts.now.getTime()) ? opts.now : new Date();
   const nowMs = nowDate.getTime();
   const config = loadAssistantHeartbeatConfig(dataDir);
+  const dueBriefingSlot = resolveDueDailyBriefingSlot(config, nowDate);
 
   if (!opts?.force) {
     if (!config.enabled) {
@@ -518,7 +684,7 @@ export async function runAssistantHeartbeatOnce(
       };
     }
     const intervalMs = Math.max(1, config.intervalMinutes) * 60_000;
-    if (config.lastRunAt && nowMs - config.lastRunAt < intervalMs) {
+    if (!dueBriefingSlot && config.lastRunAt && nowMs - config.lastRunAt < intervalMs) {
       return {
         ok: true,
         skipped: true,
@@ -530,15 +696,18 @@ export async function runAssistantHeartbeatOnce(
     }
   }
 
-  // Collect real email signals, due/overdue plans, and connected IM status outside store.mutate lock
+  // Collect real personal signals outside store.mutate lock:
+  // 1) Real external emails, 2) Upcoming/due personal plans, 3) Connected real IM highlights
   const externalEmailSignals: CuratedSignalCandidate[] = scanLocalEmailCaches(dataDir, config, nowMs);
   const dueHorizonMs = nowMs + 2 * 60 * 60 * 1000;
   const duePlans = listPlans(dataDir).filter(
     (p) => p.status === "todo" && typeof p.dueAt === "number" && Number.isFinite(p.dueAt) && p.dueAt <= dueHorizonMs,
   );
-  const connectedImNames = listImPlugins(dataDir)
-    .filter((p) => p.enabled && p.connected)
-    .map((p) => p.name);
+  const connectedImPlugins = listImPlugins(dataDir).filter((p) => p.enabled && p.connected);
+  const connectedImNames = connectedImPlugins.map((p) => p.name);
+  const connectedImIds = new Set(connectedImPlugins.map((p) => p.id));
+  const imHighlights = scanConnectedImHighlights(dataDir, config, connectedImIds, nowMs);
+  const enabledCustomChecks = (config.customChecks ?? []).filter((c) => c.enabled);
 
   const runOutcome = store.mutate("assistant_heartbeat_ran", (snap, helpers) => {
     const rawInbox = snap.inbox ?? [];
@@ -571,7 +740,7 @@ export async function runAssistantHeartbeatOnce(
       return true;
     };
 
-    // 1. Reminders: strictly actionable pending approval ActionCards across all threads
+    // 1. Reminders: strictly actionable pending personal approval ActionCards
     const activePendingCardIds = new Set<string>();
     const threadTitleById = new Map(snap.threads.map((t) => [t.id, t.title]));
     for (const [threadId, msgs] of Object.entries(snap.messagesByThread ?? {})) {
@@ -631,7 +800,7 @@ export async function runAssistantHeartbeatOnce(
       });
     }
 
-    // 3. Reminders: due within 2 hours or overdue plans
+    // 3. Reminders: due within 2 hours or overdue personal plans
     const activeDuePlanIds = new Set<string>();
     for (const plan of duePlans) {
       const remId = `hb_rem_plan_${plan.id}`;
@@ -662,27 +831,21 @@ export async function runAssistantHeartbeatOnce(
       }
     }
 
-    // 4. Reminders: active enabled routines needing attention (failed or auth blocked)
-    const activeEnabledRoutines = (snap.routines ?? []).filter((r) => r.enabled);
-    for (const routine of activeEnabledRoutines) {
-      if (routine.lastStatus !== "failed" && routine.lastStatus !== "blocked_auth") continue;
-      const runStamp = routine.lastRunAt ?? 0;
-      const remId = `hb_rem_rt_${routine.id}_${runStamp}`;
-      const statusLabel = routine.lastStatus === "blocked_auth" ? "需要重新登录鉴权" : "最近一次执行失败";
-      const summary = routine.lastSummary?.trim() || `${statusLabel}（${routine.scheduleLabel || routine.cronExpr}）`;
+    // 4. Connected real IM unread highlights (e.g. Telegram with real botToken)
+    for (const sig of imHighlights) {
       pushUnique({
-        id: remId,
+        id: sig.id,
         kind: "resource_shared",
-        title: `定时任务待处理 · ${routine.name}`,
-        body: summary,
-        summary: summary.slice(0, 140),
-        fromNodeId: "local_assistant",
-        fromName: "个人助理",
-        status: "pending",
+        title: sig.title,
+        body: sig.body,
+        summary: sig.summary,
+        fromNodeId: `ext_${sig.sourceChannel}`,
+        fromName: sig.fromName,
+        status: "info",
         read: false,
-        createdAt: runStamp || nowMs,
+        createdAt: sig.createdAt,
         bucket: "reminders",
-        sourceChannel: "internal",
+        sourceChannel: sig.sourceChannel,
       });
     }
 
@@ -714,8 +877,9 @@ export async function runAssistantHeartbeatOnce(
 
     const totalCreated = createdReminders + createdMailbox;
 
-    // 6. Post a concise, deduped proactive briefing message to the user's primary Assistant DM thread
-    if (newlyCreatedItems.length > 0) {
+    // 6. Post a gentle, concise proactive briefing message to the user's primary Assistant DM thread
+    // Triggered when new personal items arrive OR on a scheduled dailyBriefingTimes slot (deduped per YYYY-MM-DD HH:MM)
+    if (newlyCreatedItems.length > 0 || dueBriefingSlot) {
       const assistantBot =
         (snap.me.assistantBotId ? snap.bots.find((b) => b.id === snap.me.assistantBotId) : null) ??
         snap.bots.find((b) => !b.isRemoteFriendBot) ??
@@ -730,15 +894,21 @@ export async function runAssistantHeartbeatOnce(
         if (newlyCreatedItems.length > 6) {
           previewLines.push(`- 其余 ${newlyCreatedItems.length - 6} 项可在收件箱查看`);
         }
+        if (previewLines.length === 0) {
+          previewLines.push("- 暂无新增紧急邮件、到期计划或待审批事项");
+        }
         const metaNotes: string[] = [];
-        if (activeEnabledRoutines.length > 0) {
-          metaNotes.push(`启用定时任务 ${activeEnabledRoutines.length} 条`);
+        if (enabledCustomChecks.length > 0) {
+          metaNotes.push(`自定义关注项：${enabledCustomChecks.map((c) => c.title).join("、")}`);
         }
         if (connectedImNames.length > 0) {
           metaNotes.push(`已连接消息通道：${connectedImNames.join("、")}`);
         }
         const footer = metaNotes.length > 0 ? `\n\n（${metaNotes.join(" · ")}）` : "";
-        const briefingText = `主动巡检简报 · 发现 ${newlyCreatedItems.length} 项新动态：\n${previewLines.join("\n")}${footer}`;
+        const header = dueBriefingSlot
+          ? `定时巡检简报（${dueBriefingSlot}）${newlyCreatedItems.length > 0 ? ` · 发现 ${newlyCreatedItems.length} 项新动态` : " · 一切平稳"}：`
+          : `主动巡检简报 · 发现 ${newlyCreatedItems.length} 项新动态：`;
+        const briefingText = `${header}\n${previewLines.join("\n")}${footer}`;
         const briefingMsg: Message = {
           id: `msg_hb_${nowMs}_${Math.random().toString(36).slice(2, 7)}`,
           threadId: dmThreadId,
@@ -772,6 +942,7 @@ export async function runAssistantHeartbeatOnce(
     const updatedConfig = saveAssistantHeartbeatConfig(dataDir, {
       lastRunAt: nowMs,
       lastSummary: summary,
+      ...(dueBriefingSlot ? { lastBriefingSlot: dueBriefingSlot } : {}),
     });
     snap.assistantHeartbeat = updatedConfig;
 
@@ -779,6 +950,7 @@ export async function runAssistantHeartbeatOnce(
       createdCount: totalCreated,
       summary,
       config: updatedConfig,
+      briefingSlot: dueBriefingSlot,
     };
   });
 
@@ -791,6 +963,236 @@ export async function runAssistantHeartbeatOnce(
     config: runOutcome.config,
     createdCount: runOutcome.createdCount,
     summary: runOutcome.summary,
+    briefingSlot: runOutcome.briefingSlot,
+  };
+}
+
+export interface TestBriefingResult {
+  ok: boolean;
+  messageId?: string;
+  threadId?: string;
+  summary: string;
+  error?: string;
+}
+
+export function sendAssistantTestBriefing(
+  store: ThreePaceStore,
+  dataDir: string,
+): TestBriefingResult {
+  const nowMs = Date.now();
+  const config = loadAssistantHeartbeatConfig(dataDir);
+  const dueHorizonMs = nowMs + 2 * 60 * 60 * 1000;
+  const duePlans = listPlans(dataDir).filter(
+    (p) => p.status === "todo" && typeof p.dueAt === "number" && Number.isFinite(p.dueAt) && p.dueAt <= dueHorizonMs,
+  );
+  const connectedImNames = listImPlugins(dataDir)
+    .filter((p) => p.enabled && p.connected)
+    .map((p) => p.name);
+  const enabledChecks = (config.customChecks ?? []).filter((c) => c.enabled);
+
+  return store.mutate<TestBriefingResult>("assistant_heartbeat_test_briefing", (snap, helpers) => {
+    const assistantBot =
+      (snap.me.assistantBotId ? snap.bots.find((b) => b.id === snap.me.assistantBotId) : null) ??
+      snap.bots.find((b) => !b.isRemoteFriendBot) ??
+      null;
+    const dmThreadId = assistantBot?.dmThreadId;
+    const dmThread = dmThreadId ? snap.threads.find((t) => t.id === dmThreadId) : null;
+    if (!assistantBot || !dmThreadId || !dmThread) {
+      return { ok: false, summary: "未找到个人助理私聊会话", error: "Assistant DM thread not found" };
+    }
+
+    const pendingReminders = (snap.inbox ?? []).filter(
+      (i) => i.bucket === "reminders" && (i.status === "pending" || !i.read),
+    ).length;
+    const unreadEmails = (snap.inbox ?? []).filter((i) => i.bucket === "mailbox" && !i.read).length;
+
+    const lines: string[] = [
+      `- 待处理提醒：${pendingReminders} 条 · 未读外部邮件：${unreadEmails} 封 · 近期到期计划：${duePlans.length} 项`,
+    ];
+    if (connectedImNames.length > 0) {
+      lines.push(`- 已连接消息通道：${connectedImNames.join("、")}`);
+    }
+    if (enabledChecks.length > 0) {
+      lines.push(`- 自定义关注项：${enabledChecks.map((c) => c.title).join("、")}`);
+    }
+    if ((config.dailyBriefingTimes ?? []).length > 0) {
+      lines.push(`- 每日简报时间：${(config.dailyBriefingTimes ?? []).join(" / ")}`);
+    }
+
+    const summary = `待处理提醒 ${pendingReminders} 条 · 未读邮件 ${unreadEmails} 封 · 近期计划 ${duePlans.length} 项`;
+    const text = `个人助理状态简报：\n${lines.join("\n")}`;
+    const msgId = `msg_hb_brief_${nowMs}_${Math.random().toString(36).slice(2, 7)}`;
+    const briefingMsg: Message = {
+      id: msgId,
+      threadId: dmThreadId,
+      role: "bot",
+      senderBotId: assistantBot.id,
+      senderName: assistantBot.name,
+      kind: "text",
+      text,
+      createdAt: nowMs,
+    };
+    (snap.messagesByThread[dmThreadId] ??= []).push(briefingMsg);
+    dmThread.hidden = false;
+    dmThread.lastMessagePreview = text.slice(0, 120);
+    dmThread.lastMessageAt = nowMs;
+    dmThread.unreadCount = (dmThread.unreadCount || 0) + 1;
+    helpers.emitMessage(briefingMsg);
+
+    return { ok: true, messageId: msgId, threadId: dmThreadId, summary };
+  });
+}
+
+export interface ManageHeartbeatInput {
+  action?: string;
+  enabled?: boolean;
+  intervalMinutes?: number;
+  quietHoursStart?: string | null;
+  quietHoursEnd?: string | null;
+  includeRules?: string[];
+  excludeRules?: string[];
+  dailyBriefingTimes?: string[];
+  customChecks?: HeartbeatCustomCheck[];
+  checkId?: string;
+  id?: string;
+  title?: string;
+  instruction?: string;
+}
+
+export function manageAssistantHeartbeat(
+  store: ThreePaceStore,
+  dataDir: string,
+  input: ManageHeartbeatInput,
+): {
+  ok: boolean;
+  action: string;
+  config: ExtendedAssistantHeartbeatConfig;
+  check?: HeartbeatCustomCheck;
+  removed?: boolean;
+  messageId?: string;
+  summary?: string;
+  error?: string;
+} {
+  const action = String(input.action ?? "get").trim().toLowerCase();
+
+  if (action === "get") {
+    const config = loadAssistantHeartbeatConfig(dataDir);
+    return { ok: true, action: "get", config };
+  }
+
+  if (action === "update") {
+    const patch: Partial<ExtendedAssistantHeartbeatConfig> = {};
+    if (typeof input.enabled === "boolean") patch.enabled = input.enabled;
+    if (typeof input.intervalMinutes === "number" && Number.isFinite(input.intervalMinutes)) {
+      patch.intervalMinutes = input.intervalMinutes;
+    }
+    if ("quietHoursStart" in input) {
+      patch.quietHoursStart =
+        input.quietHoursStart === null
+          ? null
+          : typeof input.quietHoursStart === "string"
+            ? input.quietHoursStart
+            : undefined;
+    }
+    if ("quietHoursEnd" in input) {
+      patch.quietHoursEnd =
+        input.quietHoursEnd === null
+          ? null
+          : typeof input.quietHoursEnd === "string"
+            ? input.quietHoursEnd
+            : undefined;
+    }
+    if (Array.isArray(input.includeRules)) {
+      patch.includeRules = input.includeRules.filter((x): x is string => typeof x === "string");
+    }
+    if (Array.isArray(input.excludeRules)) {
+      patch.excludeRules = input.excludeRules.filter((x): x is string => typeof x === "string");
+    }
+    if (Array.isArray(input.dailyBriefingTimes)) {
+      patch.dailyBriefingTimes = input.dailyBriefingTimes.filter((x): x is string => typeof x === "string");
+    }
+    if (Array.isArray(input.customChecks)) {
+      patch.customChecks = input.customChecks;
+    }
+    const config = saveAssistantHeartbeatConfig(dataDir, patch);
+    store.mutate("assistant_heartbeat_updated", (snap) => {
+      snap.assistantHeartbeat = config;
+    });
+    return { ok: true, action: "update", config };
+  }
+
+  if (action === "add_check") {
+    const title = typeof input.title === "string" ? input.title.trim() : "";
+    if (!title) {
+      const config = loadAssistantHeartbeatConfig(dataDir);
+      return { ok: false, action: "add_check", config, error: "add_check 需要提供非空 title" };
+    }
+    const current = loadAssistantHeartbeatConfig(dataDir);
+    const existing = current.customChecks ?? [];
+    const rawId =
+      (typeof input.checkId === "string" && input.checkId.trim()) ||
+      (typeof input.id === "string" && input.id.trim()) ||
+      `chk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    const instruction =
+      typeof input.instruction === "string" && input.instruction.trim() ? input.instruction.trim() : undefined;
+    const newCheck: HeartbeatCustomCheck = {
+      id: rawId,
+      title,
+      ...(instruction ? { instruction } : {}),
+      enabled: true,
+    };
+    const nextChecks = [
+      ...existing.filter((c) => c.id !== rawId && c.title.toLowerCase() !== title.toLowerCase()),
+      newCheck,
+    ];
+    const config = saveAssistantHeartbeatConfig(dataDir, { customChecks: nextChecks });
+    store.mutate("assistant_heartbeat_updated", (snap) => {
+      snap.assistantHeartbeat = config;
+    });
+    const saved = (config.customChecks ?? []).find((c) => c.id === rawId) ?? newCheck;
+    return { ok: true, action: "add_check", check: saved, config };
+  }
+
+  if (action === "remove_check") {
+    const targetId =
+      (typeof input.checkId === "string" && input.checkId.trim()) ||
+      (typeof input.id === "string" && input.id.trim()) ||
+      "";
+    const targetTitle = typeof input.title === "string" ? input.title.trim().toLowerCase() : "";
+    const current = loadAssistantHeartbeatConfig(dataDir);
+    const existing = current.customChecks ?? [];
+    const nextChecks = existing.filter((c) => {
+      if (targetId && c.id === targetId) return false;
+      if (targetTitle && c.title.trim().toLowerCase() === targetTitle) return false;
+      return true;
+    });
+    const removed = nextChecks.length < existing.length;
+    const config = saveAssistantHeartbeatConfig(dataDir, { customChecks: nextChecks });
+    store.mutate("assistant_heartbeat_updated", (snap) => {
+      snap.assistantHeartbeat = config;
+    });
+    return { ok: true, action: "remove_check", removed, config };
+  }
+
+  if (action === "trigger_briefing") {
+    const res = sendAssistantTestBriefing(store, dataDir);
+    const config = loadAssistantHeartbeatConfig(dataDir);
+    return {
+      ok: res.ok,
+      action: "trigger_briefing",
+      config,
+      ...(res.messageId ? { messageId: res.messageId } : {}),
+      summary: res.summary,
+      ...(res.error ? { error: res.error } : {}),
+    };
+  }
+
+  const config = loadAssistantHeartbeatConfig(dataDir);
+  return {
+    ok: false,
+    action,
+    config,
+    error: `Unsupported manage_heartbeat action: ${action}. Supported: get, update, add_check, remove_check, trigger_briefing`,
   };
 }
 

@@ -3,6 +3,7 @@ import { SplitPane, cn } from "@3pace/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { desktopApi } from "../lib/api.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
+import { BrowserSplitPane } from "./messages/BrowserSplitPane.tsx";
 import { ChatStream } from "./messages/ChatStream.tsx";
 import type { FilesSubTab, OsSubTab } from "./messages/DockTaskAndLive.tsx";
 import {
@@ -64,6 +65,14 @@ export function MessagesView() {
   const [floatingDockVisible, setFloatingDockVisible] = useState(true);
   const [screenDisplayMode, setScreenDisplayMode] = useState<ScreenDisplayMode>("dock");
   const [expandedFile, setExpandedFile] = useState<InlineFileItem | null>(null);
+  const [browserSplitOpen, setBrowserSplitOpen] = useState(false);
+  const [browserSplitRatio, setBrowserSplitRatio] = useState(() => {
+    if (typeof window === "undefined") return 0.5;
+    const saved = Number(window.localStorage.getItem("3pace-browser-split-ratio"));
+    return Number.isFinite(saved) && saved >= 0.3 && saved <= 0.7 ? saved : 0.5;
+  });
+  const [isResizingBrowserSplit, setIsResizingBrowserSplit] = useState(false);
+  const splitContainerRef = useRef<HTMLDivElement | null>(null);
   const [isResizingSidebar, setIsResizingSidebar] = useState(false);
   const [pendingDangerCommand, setPendingDangerCommand] = useState<{
     command: string;
@@ -127,10 +136,16 @@ export function MessagesView() {
 
   const activeScreenKind = effectiveSharedScreen?.activeKind ?? null;
 
-  // Reset standalone expanded overlays when switching threads
+  // Reset standalone expanded overlays & detach native split browser when switching threads
   useEffect(() => {
     setExpandedFile(null);
     setScreenDisplayMode("dock");
+    setBrowserSplitOpen(false);
+    return () => {
+      if (activeThreadKey) {
+        void window.threePace?.browserDetachSplit?.({ roomId: activeThreadKey });
+      }
+    };
   }, [activeThreadKey]);
 
   // If shared screen is closed externally, return display mode to dock
@@ -258,14 +273,58 @@ export function MessagesView() {
     setExpandedFile(item);
   }, []);
 
+  const handleExpandSplitBrowser = useCallback(() => {
+    setExpandedFile(null);
+    setScreenDisplayMode("dock");
+    setBrowserSplitOpen(true);
+  }, []);
+
+  const handleCloseSplitBrowser = useCallback(() => {
+    setBrowserSplitOpen(false);
+    if (activeThreadKey) {
+      void window.threePace?.browserDetachSplit?.({ roomId: activeThreadKey });
+    }
+  }, [activeThreadKey]);
+
+  const handleBrowserSplitterPointerDown = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      setIsResizingBrowserSplit(true);
+      const container = splitContainerRef.current;
+      const startMove = (moveEvt: PointerEvent) => {
+        if (!container) return;
+        const rect = container.getBoundingClientRect();
+        if (rect.width <= 0) return;
+        const rightPx = rect.right - moveEvt.clientX;
+        const nextRatio = Math.min(0.68, Math.max(0.32, rightPx / rect.width));
+        setBrowserSplitRatio(nextRatio);
+        try {
+          window.localStorage.setItem("3pace-browser-split-ratio", nextRatio.toFixed(3));
+        } catch {
+          // ignore
+        }
+      };
+      const endMove = () => {
+        setIsResizingBrowserSplit(false);
+        window.removeEventListener("pointermove", startMove);
+        window.removeEventListener("pointerup", endMove);
+      };
+      window.addEventListener("pointermove", startMove);
+      window.addEventListener("pointerup", endMove);
+    },
+    [],
+  );
+
   const handleToggleDock = useCallback(() => {
-    if (standaloneSidebarOpen) {
+    if (browserSplitOpen) {
+      handleCloseSplitBrowser();
+    } else if (standaloneSidebarOpen) {
       setExpandedFile(null);
       setScreenDisplayMode("dock");
     } else {
       setFloatingDockVisible((prev) => !prev);
     }
-  }, [standaloneSidebarOpen]);
+  }, [browserSplitOpen, handleCloseSplitBrowser, standaloneSidebarOpen]);
 
   const runCommandInPty = useCallback((command: string) => {
     const trimmed = command.trim();
@@ -374,11 +433,11 @@ export function MessagesView() {
   const hasActiveBadge =
     menuCounts.pendingApprovalCount > 0 || menuCounts.runningTaskCount > 0;
 
-  const showFloatingDock = !standaloneSidebarOpen && floatingDockVisible;
+  const showFloatingDock = !standaloneSidebarOpen && !browserSplitOpen && floatingDockVisible;
   const floatingRightInset = showFloatingDock ? 316 : 0;
 
   return (
-    <div className="relative flex h-full w-full overflow-hidden">
+    <div ref={splitContainerRef} className="relative flex h-full w-full overflow-hidden">
       <div
         ref={chatWrapperRef}
         className="relative flex h-full min-w-0 flex-1 flex-col overflow-hidden"
@@ -457,6 +516,8 @@ export function MessagesView() {
           onSelectScreenKind={handleSelectScreenKind}
           onUpdateSharedScreen={handleUpdateSharedScreen}
           onChangeScreenDisplayMode={handleChangeScreenDisplayMode}
+          onExpandSplitBrowser={handleExpandSplitBrowser}
+          splitBrowserOpen={browserSplitOpen}
           onExpandFileSidebar={handleExpandFileSidebar}
           onMentionBot={handleMentionBot}
           onInsertText={handleInsertText}
@@ -466,6 +527,37 @@ export function MessagesView() {
           onConsumePendingTerminalCommand={consumePendingTerminalCommand}
         />
       </div>
+
+      {/* Antigravity-style Same-Window Right Split-Pane Browser with 4px Draggable Left Splitter */}
+      {browserSplitOpen ? (
+        <>
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="调整聊天与浏览器分屏宽度"
+            onPointerDown={handleBrowserSplitterPointerDown}
+            className={cn(
+              "group relative z-30 h-full w-[4px] shrink-0 cursor-col-resize select-none transition-colors",
+              isResizingBrowserSplit
+                ? "bg-[var(--ink-primary)]/30"
+                : "bg-transparent hover:bg-[var(--ink-primary)]/18",
+            )}
+          />
+          <div
+            className="relative h-full shrink-0 overflow-hidden"
+            style={{
+              width: `${Math.round(browserSplitRatio * 1000) / 10}%`,
+              minWidth: 360,
+            }}
+          >
+            <BrowserSplitPane
+              roomId={activeThreadKey || undefined}
+              initialUrl={effectiveSharedScreen?.browserUrl}
+              onClose={handleCloseSplitBrowser}
+            />
+          </div>
+        </>
+      ) : null}
 
       {/* Pure Tabless Standalone Right Sidebar (ONLY for expanded File Preview OR expanded Single Screen) */}
       <div

@@ -581,6 +581,51 @@ const TOOLS = [
     },
   },
   {
+    name: "manage_heartbeat",
+    description:
+      "Inspect or manage the Personal Assistant's own heartbeat schedule, quiet hours, include/exclude rules, dailyBriefingTimes (e.g. ['09:00', '21:00']), customChecks, or trigger an immediate briefing.",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["get", "update", "add_check", "remove_check", "trigger_briefing"],
+          description: "Heartbeat management action.",
+        },
+        enabled: { type: "boolean", description: "Enable or disable proactive heartbeat." },
+        intervalMinutes: { type: "number", description: "Heartbeat check interval in minutes." },
+        quietHoursStart: { type: "string", description: "Quiet hours start HH:MM (e.g. '23:00')." },
+        quietHoursEnd: { type: "string", description: "Quiet hours end HH:MM (e.g. '08:00')." },
+        includeRules: { type: "array", items: { type: "string" }, description: "Keywords/rules to always surface." },
+        excludeRules: { type: "array", items: { type: "string" }, description: "Keywords/rules to suppress." },
+        dailyBriefingTimes: {
+          type: "array",
+          items: { type: "string" },
+          description: "Scheduled daily briefing slots in HH:MM format, e.g. ['09:00', '21:00'].",
+        },
+        customChecks: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string" },
+              title: { type: "string" },
+              instruction: { type: "string" },
+              enabled: { type: "boolean" },
+            },
+            required: ["title"],
+          },
+          description: "Full list of custom check items when updating.",
+        },
+        checkId: { type: "string", description: "Custom check ID for add_check / remove_check." },
+        title: { type: "string", description: "Custom check title for add_check / remove_check." },
+        instruction: { type: "string", description: "Optional instruction for add_check." },
+      },
+      required: ["action"],
+    },
+  },
+  {
     name: "browser_status",
     description:
       "Inspect the current room's shared Live Browser status (URL, title, tabs, active profile, detached state).",
@@ -906,6 +951,10 @@ async function handleToolCall(name, args = {}) {
         : {}),
       message: typeof safeArgs.message === "string" ? safeArgs.message : "",
     });
+  }
+
+  if (name === "manage_heartbeat") {
+    return await callServer("POST", "/api/internal/collab/manage-heartbeat", safeArgs);
   }
 
   if (name === "browser_status") {

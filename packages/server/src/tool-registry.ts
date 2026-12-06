@@ -31,6 +31,7 @@ import {
   resolveGroupApprovalPolicy,
 } from "./permissions.ts";
 import { createAssignments, spawnWorkers } from "./runtime/assignments.ts";
+import { manageAssistantHeartbeat, type ManageHeartbeatInput } from "./runtime/assistant-heartbeat.ts";
 import { isImPluginId, listImPlugins, queryImPluginMessages } from "./runtime/im-plugins.ts";
 import { commitDesignSpec, createInterviewCardSync } from "./runtime/interview.ts";
 import {
@@ -117,6 +118,7 @@ export const TOOL_DESCRIPTORS: ToolDescriptor[] = [
   { name: "start_blind_review", category: "automation", description: "向 2 个以上房间 Bot 发起独立盲选作答并汇总对比，避免互相干扰", surface: "read" },
   { name: "start_task_loop", category: "automation", description: "在当前会话启动带验收命令与最大轮次保护的持续迭代攻坚循环（Loop）", surface: "read" },
   { name: "contact_member", category: "automation", description: "向房间/工作区内的指定成员 Bot（按 botName 或 botId）发送定向交接或协作提问并记录派单", surface: "read" },
+  { name: "manage_heartbeat", category: "automation", description: "查看或管理个人助理主动巡检配置（频率、免打扰时段、关注/忽略规则、每日简报时间、自定义巡检项）或触发即时状态简报", surface: "read" },
 ];
 
 export interface ToolInvokeInput {
@@ -545,6 +547,18 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
         cardMessageId: started.cardMessageId,
         roundPrompt: started.roundPrompt,
       },
+    };
+  }
+
+  if (input.tool === "manage_heartbeat") {
+    const args = (input.args ?? {}) as ManageHeartbeatInput;
+    const res = manageAssistantHeartbeat(store, store.dataDir, args);
+    return {
+      ok: res.ok,
+      status: res.ok ? "executed" : "confirmation_required",
+      code: res.ok ? "OK" : "HEARTBEAT_MANAGE_FAILED",
+      ...(res.error ? { reason: res.error } : {}),
+      data: { ...res },
     };
   }
 

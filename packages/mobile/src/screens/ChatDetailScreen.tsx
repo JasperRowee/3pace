@@ -387,21 +387,53 @@ export function ChatDetailScreen({
     }
   };
 
-  const handleGreenlight = async () => {
-    if (greenlighting) return;
+  const handleGreenlight = async (autoExecute = false) => {
+    if (greenlighting || isRemovedByPeer || isOffline) return;
     setGreenlighting(true);
     try {
-      const res = await api.greenlightThread(thread.id);
+      const res = await api.greenlightThread(thread.id, { autoTrigger: autoExecute });
       if (res.ok) {
-        setLocalDiscussionOverride(
-          res.discussionState ?? {
+        const unlockedState: DiscussionChannelState = res.discussionState ?? {
+          enabled: true,
+          style: "free",
+          oneShotWriteUnlocked: true,
+          unlockedAt: Date.now(),
+        };
+        setLocalDiscussionOverride(unlockedState);
+        if (autoExecute) {
+          const promptText = res.prompt?.trim() || "按已确认的方案开工执行吧";
+          const now = Date.now();
+          const clientMsgId = `local-${now}-${Math.random().toString(36).slice(2, 6)}`;
+          onAppendLocalMessage({
+            id: clientMsgId,
+            threadId: thread.id,
+            role: "user",
+            senderUserId: snapshot.me.id,
+            senderName: snapshot.me.name,
+            kind: "text",
+            text: promptText,
+            createdAt: now,
+          });
+          requestAnimationFrame(() => {
+            scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" });
+          });
+          await api.sendMessage(thread.id, promptText, null, undefined, {
+            clientMsgId,
+            workMode,
+            ...(targetGroup ? { recipientRouting: effectiveGroupRouting, workflowTopMode: workflowTab } : {}),
+            discussion: unlockedState,
+            ...(loopEnabled ? { loopEnabled: true, loopMaxRounds } : { loopEnabled: false }),
+          });
+          setLocalDiscussionOverride({
             enabled: true,
             style: "free",
-            oneShotWriteUnlocked: true,
-            unlockedAt: Date.now(),
-          },
-        );
-        showBatchToast("已确认开工 · 本轮放行写入");
+            oneShotWriteUnlocked: false,
+            unlockedAt: null,
+          });
+          showBatchToast("已开工 · 本轮放行写入");
+        } else {
+          showBatchToast("已确认开工 · 本轮放行写入");
+        }
       } else {
         showBatchToast("放行失败，请检查宿主机连接");
       }
@@ -797,6 +829,14 @@ export function ChatDetailScreen({
   }, [snapshot.messagesByThread, thread.id, localMessages, clearedAfterTs, streamsByMsgId, activeStreams, botMap, reactionOverrides]);
 
   const messageById = useMemo(() => new Map<string, Message>(messages.map((m) => [m.id, m])), [messages]);
+
+  const latestBotMessageId = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (m && m.role === "bot") return m.id;
+    }
+    return null;
+  }, [messages]);
 
   const latestServerMsgId = useMemo(() => {
     for (let i = messages.length - 1; i >= 0; i--) {
@@ -2239,6 +2279,46 @@ export function ChatDetailScreen({
                 }
                 precedingUserMsgIsMe={precedingUserMsgIsMeByMsgId.get(msg.id) ?? false}
               />
+              {thread.kind !== "friend_dm" &&
+                effectiveDiscussionState.enabled &&
+                !isRemovedByPeer &&
+                !isOffline &&
+                msg.id === latestBotMessageId &&
+                !streamsByMsgId[msg.id] && (
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 8,
+                      marginTop: 6,
+                      paddingLeft: 36,
+                    }}
+                  >
+                    <button
+                      type="button"
+                      disabled={greenlighting}
+                      onClick={() => void handleGreenlight(true)}
+                      className="tp-tap"
+                      style={{
+                        height: 26,
+                        minHeight: 26,
+                        minWidth: 0,
+                        padding: "0 11px",
+                        borderRadius: 999,
+                        border: "0.5px solid var(--m-border)",
+                        background: "var(--m-surface)",
+                        color: "var(--m-ink)",
+                        fontSize: 11.5,
+                        fontWeight: 600,
+                        gap: 4,
+                        boxShadow: "0 1px 2px rgba(0, 0, 0, 0.04)",
+                        opacity: greenlighting ? 0.6 : 1,
+                      }}
+                    >
+                      <span>{greenlighting ? "开工中…" : "▶ 开工"}</span>
+                    </button>
+                  </div>
+                )}
             </div>
           ))}
         </div>
@@ -3539,6 +3619,7 @@ export function ChatDetailScreen({
         {/* Keyboard-Tight Floating Composer */}
         <ChatComposerBar
           threadTitle={thread.title}
+          threadKind={thread.kind}
           contextHint={contextHint}
           docs={snapshot.docs}
           mentionCandidates={mentionCandidates}
@@ -3562,16 +3643,15 @@ export function ChatDetailScreen({
           onWorkModeChange={setWorkMode}
           approvalGatedMode={effectiveDiscussionState.enabled}
           onToggleApprovalGatedMode={
-            targetGroup || targetBot ? handleToggleApprovalGatedMode : undefined
+            thread.kind !== "friend_dm" && (targetGroup || targetBot)
+              ? handleToggleApprovalGatedMode
+              : undefined
           }
-          oneShotWriteUnlocked={Boolean(effectiveDiscussionState.oneShotWriteUnlocked)}
-          onGreenlight={targetGroup || targetBot ? handleGreenlight : undefined}
-          greenlighting={greenlighting}
           loopEnabled={loopEnabled}
           loopMaxRounds={loopMaxRounds}
           onUploadAttachment={(file) => api.uploadAttachment(file)}
           onStop={() => void handleStopGeneration()}
-          onSlashQueryChange={handleSlashQueryChange}
+          onSlashQueryChange={thread.kind === "friend_dm" ? undefined : handleSlashQueryChange}
           clearDraftSignal={clearDraftSignal}
           onSend={(text, cap, atts, opts) => void handleSend(text, cap, atts, opts)}
         />
@@ -3597,10 +3677,14 @@ export function ChatDetailScreen({
             setInspectorOpen(false);
             setPreviewTarget({ artifact: art });
           }}
-          onOpenBrowser={() => {
-            setInspectorOpen(false);
-            setBrowserSheetOpen(true);
-          }}
+          onOpenBrowser={
+            thread.kind === "friend_dm"
+              ? undefined
+              : () => {
+                  setInspectorOpen(false);
+                  setBrowserSheetOpen(true);
+                }
+          }
           onThreadCleared={() => {
             setClearedAfterTs(Date.now());
             setStreamsByMsgId({});

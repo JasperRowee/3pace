@@ -1,13 +1,11 @@
 import type { EngineAccountStatus, RoutineItem } from "@3pace/shared";
 import { Button, Modal, SelectMenu, cn } from "@3pace/ui";
-import { ChevronDown, Clock, ListChecks, Plus, Terminal, Webhook } from "lucide-react";
+import { ChevronDown, Clock, ListChecks, Plus } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { desktopApi } from "../lib/api.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
-import { EventTriggersTab } from "./plans/EventTriggersTab.tsx";
 import { MonthRoutinesTab } from "./plans/MonthRoutinesTab.tsx";
 import { PlanEditorModal } from "./plans/PlanEditorModal.tsx";
-import { ScriptRoutinesTab } from "./plans/ScriptRoutinesTab.tsx";
 import { SubscriptionBillingModal } from "./plans/SubscriptionBillingModal.tsx";
 import {
   LOCAL_TZ,
@@ -87,8 +85,6 @@ const ROUTINE_PRESETS = [
 export function RoutinesView() {
   const { snapshot, updateRoutine, refreshSnapshot, setActiveSection, openThread } = useAppState();
   const [activeTab, setActiveTab] = useState<PlansTab>("plans");
-  const [scriptCreateSignal, setScriptCreateSignal] = useState(0);
-  const [triggerCreateSignal, setTriggerCreateSignal] = useState(0);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   // Plans state
@@ -506,7 +502,7 @@ export function RoutinesView() {
                 计划
               </h1>
 
-              {/* 4-Tab Crisp Swiss Segmented Switcher */}
+              {/* 2-Tab Crisp Swiss Segmented Switcher (AI Plans & Scheduled Routines) */}
               <div
                 role="tablist"
                 aria-label="计划视图切换"
@@ -517,8 +513,6 @@ export function RoutinesView() {
                   [
                     { id: "plans" as const, label: "待办与提醒", count: pendingTodoCount, Icon: ListChecks },
                     { id: "routines" as const, label: "定时任务", count: snapshot.routines.length, Icon: Clock },
-                    { id: "scripts" as const, label: "零AI脚本", count: (snapshot.scriptRoutines ?? []).length, Icon: Terminal },
-                    { id: "triggers" as const, label: "事件触发", count: (snapshot.eventTriggers ?? []).length, Icon: Webhook },
                   ] as const
                 ).map(({ id, label, count, Icon }) => {
                   const selected = activeTab === id;
@@ -584,14 +578,6 @@ export function RoutinesView() {
                 <Button size="sm" variant="primary" onClick={() => openNewPlanModal()}>
                   <Plus size={14} /> 新建待办
                 </Button>
-              ) : activeTab === "scripts" ? (
-                <Button size="sm" variant="primary" onClick={() => setScriptCreateSignal((n) => n + 1)}>
-                  <Plus size={14} /> 新建脚本
-                </Button>
-              ) : activeTab === "triggers" ? (
-                <Button size="sm" variant="primary" onClick={() => setTriggerCreateSignal((n) => n + 1)}>
-                  <Plus size={14} /> 新建触发器
-                </Button>
               ) : hasBots ? (
                 <Button size="sm" variant="primary" onClick={openCreateRoutineModal}>
                   <Plus size={14} /> 新建定时任务
@@ -642,25 +628,6 @@ export function RoutinesView() {
               onDeletePlan={handleDeletePlan}
               onDispatchPlan={handleDispatchPlan}
               onEditSubscription={openBillingModal}
-            />
-          ) : activeTab === "scripts" ? (
-            <ScriptRoutinesTab
-              initialItems={snapshot.scriptRoutines ?? []}
-              bots={snapshot.bots}
-              groups={snapshot.groups}
-              threads={snapshot.threads}
-              onRefreshSnapshot={refreshSnapshot}
-              externalCreateSignal={scriptCreateSignal}
-            />
-          ) : activeTab === "triggers" ? (
-            <EventTriggersTab
-              initialItems={snapshot.eventTriggers ?? []}
-              bots={snapshot.bots}
-              groups={snapshot.groups}
-              threads={snapshot.threads}
-              skills={snapshot.skills}
-              onRefreshSnapshot={refreshSnapshot}
-              externalCreateSignal={triggerCreateSignal}
             />
           ) : (
             <MonthRoutinesTab

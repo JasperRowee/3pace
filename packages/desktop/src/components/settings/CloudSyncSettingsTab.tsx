@@ -10,17 +10,12 @@ import {
   Copy,
   Eye,
   EyeOff,
-  FolderKanban,
-  HardDrive,
   KeyRound,
+  Loader2,
   Lock,
   RefreshCw,
-  Server,
-  ShieldCheck,
   Terminal,
   Trash2,
-  User,
-  Users,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
@@ -29,7 +24,6 @@ import {
   type CloudSyncTestResult,
 } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
-import { SettingsGroup, SettingsRow } from "./SettingsRow.tsx";
 
 type ShareTargetKind = CloudSyncShareGrant["targetKind"];
 
@@ -98,13 +92,17 @@ export function CloudSyncSettingsTab() {
     shares: snapshot.cloudSync?.shares ?? [],
   }));
   const [loading, setLoading] = useState(true);
+  const [setupOpen, setSetupOpen] = useState(false);
+  const [step1DeployOpen, setStep1DeployOpen] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+
   const [cloudUrlDraft, setCloudUrlDraft] = useState(snapshot.cloudSync?.cloudUrl ?? "");
   const [adminSecretDraft, setAdminSecretDraft] = useState("");
   const [showSecret, setShowSecret] = useState(false);
   const [maxMbDraft, setMaxMbDraft] = useState<number>(snapshot.cloudSync?.maxAttachmentMb ?? 20);
 
   const [saving, setSaving] = useState(false);
-  const [testing, setTesting] = useState(false);
+  const [testingAndEnabling, setTestingAndEnabling] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [testResult, setTestResult] = useState<CloudSyncTestResult | null>(null);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
@@ -116,9 +114,6 @@ export function CloudSyncSettingsTab() {
   const [issuingShare, setIssuingShare] = useState(false);
   const [revokingId, setRevokingId] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
-
-  // Self-hosting guide accordion
-  const [guideOpen, setGuideOpen] = useState(false);
 
   const loadConfig = useCallback(async () => {
     setLoading(true);
@@ -134,7 +129,6 @@ export function CloudSyncSettingsTab() {
         setCloudUrlDraft(next.cloudUrl ?? "");
         setMaxMbDraft(Math.min(50, Math.max(1, Number(next.maxAttachmentMb) || 20)));
 
-        // Auto-probe server stats when enabled & URL configured so quota bar renders immediately
         if (next.enabled && next.cloudUrl?.trim()) {
           const probe = await desktopApi.testCloudSyncConnection();
           setTestResult(probe);
@@ -241,61 +235,51 @@ export function CloudSyncSettingsTab() {
     }
   };
 
-  const handleToggleEnabled = async (next: boolean) => {
-    const patch: Partial<CloudSyncConfig> = { enabled: next };
-    if (next && cloudUrlDraft.trim() && cloudUrlDraft.trim() !== config.cloudUrl) {
-      patch.cloudUrl = cloudUrlDraft.trim();
-    }
-    if (next && adminSecretDraft.trim()) {
-      patch.adminSecret = adminSecretDraft.trim();
-    }
-    const ok = await persistPatch(
-      patch,
-      next ? "已开启自建云端同步" : "已切换回纯本地无服务器 P2P 模式",
-    );
-    if (ok && adminSecretDraft.trim()) {
-      setAdminSecretDraft("");
-    }
-    if (ok && next && (patch.cloudUrl || config.cloudUrl)?.trim()) {
-      void handleTestConnection();
-    }
-  };
-
-  const handleSaveConnection = async () => {
+  // Step 3: ONLY enable Cloud Sync after testing connectivity succeeds!
+  const handleTestAndEnable = async () => {
     const trimmedUrl = cloudUrlDraft.trim().replace(/\/+$/, "");
-    const patch: Partial<CloudSyncConfig> = {
-      cloudUrl: trimmedUrl,
-      maxAttachmentMb: Math.min(50, Math.max(1, Math.round(maxMbDraft || 20))),
-    };
-    if (adminSecretDraft.trim()) {
-      patch.adminSecret = adminSecretDraft.trim();
+    if (!trimmedUrl) {
+      setFeedback({ ok: false, text: "请先填写云端地址（如 https://sync.example.com）" });
+      return;
     }
-    const ok = await persistPatch(patch, "云端连接配置已保存");
-    if (ok) {
-      setAdminSecretDraft("");
-    }
-  };
-
-  const handleTestConnection = async () => {
-    setTesting(true);
+    setTestingAndEnabling(true);
     setFeedback(null);
     try {
-      const payload: { cloudUrl?: string; adminSecret?: string } = {};
-      if (cloudUrlDraft.trim()) payload.cloudUrl = cloudUrlDraft.trim().replace(/\/+$/, "");
-      if (adminSecretDraft.trim()) payload.adminSecret = adminSecretDraft.trim();
-      const res = await desktopApi.testCloudSyncConnection(payload);
+      const testPayload: { cloudUrl: string; adminSecret?: string } = { cloudUrl: trimmedUrl };
+      if (adminSecretDraft.trim()) {
+        testPayload.adminSecret = adminSecretDraft.trim();
+      }
+      const res = await desktopApi.testCloudSyncConnection(testPayload);
       setTestResult(res);
-      if (res.ok && res.reachable) {
+      if (!res.ok || !res.reachable) {
         setFeedback({
-          ok: true,
-          text: `连接成功${typeof res.latencyMs === "number" ? `（延迟 ${res.latencyMs} ms）` : ""}`,
+          ok: false,
+          text: res.error ?? "无法连通该云端节点，请检查地址与访问密钥（尚未启用）",
         });
-      } else {
-        setFeedback({ ok: false, text: res.error ?? "无法连接云端同步节点，请检查 URL 与密钥" });
+        return;
+      }
+
+      const savePatch: Partial<CloudSyncConfig> = {
+        enabled: true,
+        cloudUrl: trimmedUrl,
+      };
+      if (adminSecretDraft.trim()) {
+        savePatch.adminSecret = adminSecretDraft.trim();
+      }
+      const saved = await persistPatch(
+        savePatch,
+        `连接测试通过${typeof res.latencyMs === "number" ? `（${res.latencyMs} ms）` : ""}，已启用自建云端同步`,
+      );
+      if (saved) {
+        setAdminSecretDraft("");
       }
     } finally {
-      setTesting(false);
+      setTestingAndEnabling(false);
     }
+  };
+
+  const handleDisableCloudSync = async () => {
+    await persistPatch({ enabled: false }, "已断开云端同步，切回纯本地运行（0 费用）");
   };
 
   const handleSyncNow = async () => {
@@ -379,7 +363,7 @@ export function CloudSyncSettingsTab() {
             shares: (prev.shares ?? []).filter((s) => s.id !== grant.id),
           }));
         }
-        setFeedback({ ok: true, text: `已立即吊销「${grant.targetName}」的同步权限` });
+        setFeedback({ ok: true, text: `已吊销「${grant.targetName}」的同步权限` });
         await refreshSnapshot();
       } else {
         setFeedback({ ok: false, text: res.error ?? "吊销授权失败" });
@@ -389,632 +373,512 @@ export function CloudSyncSettingsTab() {
     }
   };
 
+  const isLocalOnly = !config.enabled && !config.cloudUrl?.trim();
+  const isConnected = Boolean(config.enabled && config.cloudUrl?.trim());
   const stats = testResult?.stats;
   const usagePct =
     stats && stats.maxTotalStorageBytes > 0
       ? Math.min(100, Math.round((stats.usedBytes / stats.maxTotalStorageBytes) * 1000) / 10)
       : 0;
-  const quotaBarColor =
-    usagePct >= 90
-      ? "var(--status-danger)"
-      : usagePct >= 75
-        ? "var(--status-warning)"
-        : "var(--status-online)";
 
-  const canSyncNow = Boolean(config.enabled && (config.cloudUrl || cloudUrlDraft).trim() && !syncing);
-
-  return (
-    <div className="flex flex-col gap-6">
-      {/* 1. Status Hero Card */}
-      <div
-        className="flex flex-col gap-3.5 rounded-[16px] p-4"
-        style={{
-          background: "var(--bg-card)",
-          border: "0.5px solid var(--edge-hairline)",
-        }}
-      >
-        <div className="flex items-start justify-between gap-4">
+  // Mode 1: Pure local (not yet configured & not in setup wizard) -> ONE ultra-clean flat card
+  if (isLocalOnly && !setupOpen) {
+    return (
+      <div className="flex flex-col gap-4">
+        <div
+          className="flex items-center justify-between gap-4 rounded-[14px] px-4 py-4"
+          style={{
+            background: "var(--bg-canvas)",
+            border: "0.5px solid var(--edge-hairline)",
+          }}
+        >
           <div className="flex min-w-0 items-start gap-3">
             <div
-              className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-[11px]"
-              style={{
-                background: config.enabled
-                  ? "color-mix(in srgb, var(--status-online) 12%, var(--bg-elevated))"
-                  : "var(--bg-elevated)",
-                border: "0.5px solid var(--edge-hairline)",
-                color: config.enabled ? "var(--status-online)" : "var(--ink-secondary)",
-              }}
+              className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px] text-[var(--ink-secondary)]"
+              style={{ border: "0.5px solid var(--edge-hairline)" }}
             >
-              {config.enabled ? <Cloud size={18} strokeWidth={1.8} /> : <CloudOff size={18} strokeWidth={1.8} />}
+              <CloudOff size={17} strokeWidth={1.75} />
             </div>
-
             <div className="min-w-0 flex-1">
-              <div className="flex flex-wrap items-center gap-2">
-                <span style={{ fontSize: 14.5, fontWeight: 600, color: "var(--ink-primary)", letterSpacing: "-0.01em" }}>
-                  {config.enabled ? "自建云端同步已启用" : "纯本地无服务器 P2P（默认，0 费用）"}
+              <div className="flex items-center gap-2">
+                <span className="text-[14px] font-semibold text-[var(--ink-primary)]">
+                  纯本地运行（0 费用）
                 </span>
-                <Badge tone={config.enabled ? "online" : "neutral"}>
-                  {config.enabled ? "自建云端" : "0 费用 P2P"}
-                </Badge>
-                {config.e2eeEnabled ? (
-                  <Badge tone="neutral">
-                    <Lock size={10.5} strokeWidth={2.2} />
-                    AES-256-GCM E2EE
-                  </Badge>
-                ) : null}
+                <Badge tone="neutral">默认</Badge>
               </div>
-              <p style={{ fontSize: 12.25, color: "var(--ink-tertiary)", marginTop: 4, lineHeight: 1.5 }}>
-                {config.enabled
-                  ? "支持跨设备离线同步与多端漫游；数据先在本机完成端到端加密，再同步至你自托管的云端节点。"
-                  : "默认纯本地运行，数据完全保留在你的设备中并通过 Iroh P2P 直连同步，无需任何云服务器或订阅费用。"}
+              <p className="mt-1 text-[12px] leading-[1.5] text-[var(--ink-tertiary)]">
+                数据保留在本机并通过 P2P 端到端加密直连，无需云服务器或订阅；需要跨设备离线漫游时可随时连接自建节点。
               </p>
             </div>
           </div>
 
-          <div className="shrink-0 pt-0.5">
-            <Switch
-              checked={config.enabled}
-              disabled={saving || loading}
-              onChange={(v) => void handleToggleEnabled(v)}
-              label=""
-            />
-          </div>
-        </div>
-
-        {/* Status Footer: Last Synced + Sync Now */}
-        <div
-          className="flex flex-wrap items-center justify-between gap-3 pt-3"
-          style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
-        >
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-            <span className="tp-tabular" style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>
-              上次同步：<strong style={{ fontWeight: 500, color: "var(--ink-secondary)" }}>{formatSyncTime(config.lastSyncedAt)}</strong>
-            </span>
-            {syncFeedback ? (
-              <span className="tp-tabular inline-flex items-center gap-1" style={{ fontSize: 11.5, color: "var(--status-online)" }}>
-                <Check size={12} /> {syncFeedback}
-              </span>
-            ) : null}
-            {activeShares.length > 0 ? (
-              <span className="tp-tabular" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                · 已共享给 {activeShares.length} 个对象
-              </span>
-            ) : null}
-          </div>
-
           <Button
-            size="xs"
-            variant={config.enabled ? "primary" : "secondary"}
-            disabled={!canSyncNow}
-            onClick={() => void handleSyncNow()}
+            size="sm"
+            variant="primary"
+            disabled={loading}
+            onClick={() => setSetupOpen(true)}
+            className="shrink-0"
           >
-            <RefreshCw size={12} className={syncing ? "animate-spin" : ""} />
-            {syncing ? "同步中…" : "立即同步"}
+            连接自建云端
           </Button>
         </div>
-
-        {/* Error Banner */}
-        {config.lastError ? (
-          <div
-            className="flex items-start gap-2 rounded-[10px] px-3 py-2"
-            style={{
-              background: "color-mix(in srgb, var(--status-danger) 8%, transparent)",
-              border: "0.5px solid color-mix(in srgb, var(--status-danger) 24%, transparent)",
-              color: "var(--status-danger)",
-              fontSize: 12,
-              lineHeight: 1.45,
-            }}
-          >
-            <AlertCircle size={14} className="mt-0.5 shrink-0" />
-            <span className="min-w-0 flex-1 break-words">{config.lastError}</span>
-          </div>
-        ) : null}
       </div>
+    );
+  }
 
-      {/* 2. Server Connection Form */}
-      <SettingsGroup
-        title="自建云端服务器连接"
-        hint={config.hasAdminSecret ? "密钥已安全存储于本机" : "完全由你掌控数据主权"}
+  // Mode 2: Setting up or Connected -> Clean 3-step guided flow + collapsed Advanced accordion
+  return (
+    <div className="flex flex-col gap-4">
+      {/* Connected Status Bar (when enabled & URL configured) */}
+      {isConnected ? (
+        <div
+          className="flex flex-col gap-3 rounded-[14px] px-4 py-3.5"
+          style={{
+            background: "var(--bg-canvas)",
+            border: "0.5px solid var(--edge-hairline)",
+          }}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <div
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[9px]"
+                style={{
+                  border: "0.5px solid var(--edge-hairline)",
+                  color: "var(--status-online)",
+                }}
+              >
+                <Cloud size={16} strokeWidth={1.85} />
+              </div>
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <span className="text-[13.5px] font-semibold text-[var(--ink-primary)]">
+                    已连接自建云端
+                  </span>
+                  <Badge tone="online">同步中</Badge>
+                  {config.e2eeEnabled ? (
+                    <Badge tone="neutral">
+                      <Lock size={10} /> E2EE
+                    </Badge>
+                  ) : null}
+                </div>
+                <div className="font-mono-code mt-0.5 truncate text-[11px] text-[var(--ink-tertiary)]">
+                  {config.cloudUrl} · 上次同步：{formatSyncTime(config.lastSyncedAt)}
+                  {stats ? ` · 已用 ${formatBytes(stats.usedBytes)} (${usagePct}%)` : ""}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1.5">
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={syncing}
+                onClick={() => void handleSyncNow()}
+              >
+                <RefreshCw size={12.5} className={syncing ? "animate-spin" : undefined} />
+                <span>{syncing ? "同步中…" : "立即同步"}</span>
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={saving}
+                onClick={() => void handleDisableCloudSync()}
+              >
+                断开
+              </Button>
+            </div>
+          </div>
+
+          {syncFeedback ? (
+            <div className="text-[11.5px] text-[var(--ink-secondary)]">{syncFeedback}</div>
+          ) : null}
+          {config.lastError ? (
+            <div className="flex items-center gap-1.5 text-[11.5px]" style={{ color: "var(--status-danger)" }}>
+              <AlertCircle size={13} className="shrink-0" />
+              <span>{config.lastError}</span>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      {/* 3-Step Guided Setup Card */}
+      <div
+        className="flex flex-col rounded-[14px]"
+        style={{
+          background: "var(--bg-canvas)",
+          border: "0.5px solid var(--edge-hairline)",
+        }}
       >
-        <div className="flex flex-col gap-3 py-3.5">
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <div>
-              <label className="tp-label" htmlFor="cloud-sync-url">
-                Cloud Sync URL
-              </label>
+        <div
+          className="flex items-center justify-between gap-2 px-4 py-3"
+          style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+        >
+          <span className="text-[13px] font-semibold text-[var(--ink-primary)]">
+            {isConnected ? "连接配置" : "3 步连接自建云端"}
+          </span>
+          {isLocalOnly ? (
+            <button
+              type="button"
+              onClick={() => {
+                setSetupOpen(false);
+                setFeedback(null);
+              }}
+              className="cursor-pointer border-0 bg-transparent text-[11.5px] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]"
+            >
+              返回纯本地模式
+            </button>
+          ) : null}
+        </div>
+
+        {/* Step 1: 准备云端节点 */}
+        <div
+          className="flex flex-col gap-2 px-4 py-3"
+          style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-[12.5px] font-medium text-[var(--ink-primary)]">
+              <span
+                className="inline-flex h-5 w-5 items-center justify-center rounded-full text-[11px] font-semibold text-[var(--ink-secondary)]"
+                style={{ border: "0.5px solid var(--edge-strong)" }}
+              >
+                1
+              </span>
+              <span>准备云端节点</span>
+              <span className="text-[11.5px] font-normal text-[var(--ink-tertiary)]">
+                在自有服务器或 GCP Cloud Run 部署轻量同步服务
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setStep1DeployOpen((v) => !v)}
+              className="inline-flex shrink-0 cursor-pointer items-center gap-1 border-0 bg-transparent text-[11.5px] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+            >
+              <Terminal size={12} />
+              <span>{step1DeployOpen ? "收起命令" : "一键部署命令"}</span>
+            </button>
+          </div>
+
+          {step1DeployOpen ? (
+            <div className="mt-1 flex flex-col gap-1.5 pl-7">
+              {[
+                { key: "docker-s1", label: "Docker Compose", cmd: DOCKER_DEPLOY_CMD },
+                { key: "gcp-s1", label: "GCP Cloud Run", cmd: GCP_DEPLOY_CMD },
+              ].map((item) => (
+                <div
+                  key={item.key}
+                  className="flex items-center justify-between gap-2 rounded-[8px] px-2.5 py-1.5"
+                  style={{ border: "0.5px solid var(--edge-hairline)" }}
+                >
+                  <div className="min-w-0 flex-1">
+                    <span className="mr-2 text-[10.5px] text-[var(--ink-muted)]">{item.label}</span>
+                    <code className="font-mono-code text-[11px] text-[var(--ink-primary)]">
+                      {item.cmd}
+                    </code>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void copyText(item.key, item.cmd)}
+                    className="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-[6px] border-0 bg-transparent px-1.5 text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+                  >
+                    {copiedKey === item.key ? <Check size={11.5} /> : <Copy size={11.5} />}
+                    <span>{copiedKey === item.key ? "已复制" : "复制"}</span>
+                  </button>
+                </div>
+              ))}
+            </div>
+          ) : null}
+        </div>
+
+        {/* Step 2: 填入云端地址 + 访问密钥 */}
+        <div
+          className="flex flex-col gap-2.5 px-4 py-3"
+          style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+        >
+          <div className="flex items-center gap-2 text-[12.5px] font-medium text-[var(--ink-primary)]">
+            <span
+              className="inline-flex h-5 w-5 items-center justify-center rounded-full text-[11px] font-semibold text-[var(--ink-secondary)]"
+              style={{ border: "0.5px solid var(--edge-strong)" }}
+            >
+              2
+            </span>
+            <span>填入云端地址与访问密钥</span>
+          </div>
+
+          <div className="grid grid-cols-1 gap-2.5 pl-7 sm:grid-cols-2">
+            <label className="flex flex-col gap-1">
+              <span className="text-[11px] font-medium text-[var(--ink-tertiary)]">云端地址</span>
               <input
-                id="cloud-sync-url"
                 type="url"
                 value={cloudUrlDraft}
                 onChange={(e) => setCloudUrlDraft(e.target.value)}
-                placeholder="https://3pace-sync-xxxx.run.app"
-                className="tp-input font-mono-code"
-                style={{ height: 36, fontSize: 12.5 }}
+                placeholder="https://sync.yourdomain.com"
+                className="font-mono-code h-[32px] w-full rounded-[8px] bg-transparent px-2.5 text-[12px] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
+                style={{ border: "0.5px solid var(--edge-hairline)" }}
               />
-            </div>
+            </label>
 
-            <div>
-              <div className="mb-[7px] flex items-center justify-between">
-                <label htmlFor="cloud-sync-secret" style={{ fontSize: 12.5, color: "var(--ink-tertiary)" }}>
-                  Admin Secret
-                </label>
-                {config.hasAdminSecret ? (
-                  <span style={{ fontSize: 11, color: "var(--status-online)" }}>已配置</span>
-                ) : null}
-              </div>
-              <div className="relative">
+            <label className="flex flex-col gap-1">
+              <span className="text-[11px] font-medium text-[var(--ink-tertiary)]">
+                访问密钥 {config.hasAdminSecret ? "（已保存，留空保持不变）" : ""}
+              </span>
+              <div
+                className="flex h-[32px] items-center gap-1 rounded-[8px] px-2.5"
+                style={{ border: "0.5px solid var(--edge-hairline)" }}
+              >
                 <input
-                  id="cloud-sync-secret"
                   type={showSecret ? "text" : "password"}
                   value={adminSecretDraft}
                   onChange={(e) => setAdminSecretDraft(e.target.value)}
-                  placeholder={config.hasAdminSecret ? "已保存（留空保持不变）" : "输入部署时设置的 ADMIN_SECRET"}
-                  className="tp-input font-mono-code pr-9"
-                  style={{ height: 36, fontSize: 12.5 }}
+                  placeholder={config.hasAdminSecret ? "••••••••（已配置）" : "输入管理密钥"}
+                  className="font-mono-code h-full min-w-0 flex-1 border-0 bg-transparent text-[12px] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
                 />
                 <button
                   type="button"
                   aria-label={showSecret ? "隐藏密钥" : "显示密钥"}
                   onClick={() => setShowSecret((v) => !v)}
-                  className="absolute right-2 top-1/2 -translate-y-1/2 rounded-md p-1"
-                  style={{ color: "var(--ink-muted)", background: "transparent", border: 0, cursor: "pointer" }}
+                  className="inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded border-0 bg-transparent text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
                 >
-                  {showSecret ? <EyeOff size={14} /> : <Eye size={14} />}
+                  {showSecret ? <EyeOff size={13} /> : <Eye size={13} />}
                 </button>
               </div>
-            </div>
+            </label>
           </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-            <div className="min-w-0 flex-1">
-              {feedback ? (
-                <span
-                  style={{
-                    fontSize: 12,
-                    color: feedback.ok ? "var(--status-online)" : "var(--status-danger)",
-                  }}
-                >
-                  {feedback.text}
-                </span>
-              ) : (
-                <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                  支持任意自建 Cloud Run / Docker / VPS 节点
-                </span>
-              )}
-            </div>
-
-            <div className="flex items-center gap-2">
-              <Button
-                size="xs"
-                variant="secondary"
-                disabled={testing || (!cloudUrlDraft.trim() && !config.cloudUrl.trim())}
-                onClick={() => void handleTestConnection()}
-              >
-                <Server size={12} />
-                {testing ? "测试中…" : "测试连接"}
-              </Button>
-              <Button
-                size="xs"
-                variant="primary"
-                disabled={saving}
-                onClick={() => void handleSaveConnection()}
-              >
-                {saving ? "保存中…" : "保存配置"}
-              </Button>
-            </div>
-          </div>
-
-          {/* Connected Server Quota & Telemetry Card */}
-          {testResult?.reachable && stats ? (
-            <div
-              className="mt-1 flex flex-col gap-2.5 rounded-[12px] p-3"
-              style={{
-                background: "var(--bg-subtle)",
-                border: "0.5px solid var(--edge-hairline)",
-              }}
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <HardDrive size={13.5} style={{ color: "var(--ink-secondary)" }} />
-                  <span style={{ fontSize: 12.5, fontWeight: 550, color: "var(--ink-primary)" }}>
-                    云端存储配额
-                  </span>
-                  <span className="tp-tabular font-mono-code" style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
-                    {formatBytes(stats.usedBytes)} / {formatBytes(stats.maxTotalStorageBytes)}
-                  </span>
-                </div>
-                <div className="flex items-center gap-2">
-                  <Badge tone="online">
-                    {typeof testResult.latencyMs === "number" ? `${testResult.latencyMs} ms` : "已连通"}
-                  </Badge>
-                  <span className="tp-tabular font-mono-code" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
-                    {usagePct.toFixed(1)}%
-                  </span>
-                </div>
-              </div>
-
-              {/* Storage Quota Progress Bar */}
-              <div
-                className="h-1.5 w-full overflow-hidden rounded-full"
-                style={{ background: "var(--bg-raised)" }}
-              >
-                <div
-                  className="h-full rounded-full transition-all duration-300"
-                  style={{
-                    width: `${Math.max(usagePct > 0 ? 2 : 0, usagePct)}%`,
-                    background: quotaBarColor,
-                  }}
-                />
-              </div>
-
-              <div className="flex flex-wrap items-center gap-x-5 gap-y-1 pt-0.5">
-                <span className="tp-tabular" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
-                  附件对象 (Blobs)：<strong style={{ color: "var(--ink-primary)", fontWeight: 550 }}>{stats.blobCount}</strong>
-                </span>
-                <span className="tp-tabular" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
-                  同步信封：<strong style={{ color: "var(--ink-primary)", fontWeight: 550 }}>{stats.envelopeCount}</strong>
-                </span>
-                <span className="tp-tabular" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
-                  活跃 Token：<strong style={{ color: "var(--ink-primary)", fontWeight: 550 }}>{stats.activeTokens}</strong>
-                </span>
-                <span className="tp-tabular" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
-                  服务端单文件上限：<strong style={{ color: "var(--ink-primary)", fontWeight: 550 }}>{formatBytes(stats.maxBlobBytes)}</strong>
-                </span>
-              </div>
-            </div>
-          ) : null}
-        </div>
-      </SettingsGroup>
-
-      {/* 3. Sync Scope & Cost Guardrails */}
-      <SettingsGroup title="同步范围与成本护栏" hint="严格控制流量与费用边界">
-        <SettingsRow
-          title="为我自己同步全部内容"
-          description="同步本人的全部对话线程、文档、表格与个人工作区状态，便于多设备随时接续"
-          control={
-            <Checkbox
-              checked={config.syncMyAll}
-              disabled={saving}
-              onChange={(v) => void persistPatch({ syncMyAll: v })}
-            />
-          }
-        />
-
-        <div className="flex flex-col py-3" style={{ borderColor: "var(--edge-hairline)" }}>
-          <div className="flex items-center justify-between gap-6">
-            <div className="min-w-0 flex-1">
-              <div style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>
-                同步附件与大文件
-              </div>
-              <div style={{ fontSize: 12, color: "var(--ink-tertiary)", marginTop: 2, lineHeight: 1.45 }}>
-                超出上限的文件仅通过本地 P2P 传输，不占用云端存储与流量配额
-              </div>
-            </div>
-            <Checkbox
-              checked={config.syncAttachments}
-              disabled={saving}
-              onChange={(v) => void persistPatch({ syncAttachments: v })}
-            />
-          </div>
-
-          {config.syncAttachments ? (
-            <div
-              className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-[10px] px-3 py-2"
-              style={{
-                background: "var(--bg-subtle)",
-                border: "0.5px solid var(--edge-hairline)",
-              }}
-            >
-              <div className="flex items-center gap-2">
-                <span style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-secondary)" }}>
-                  单文件上限 (MB)
-                </span>
-                <span className="tp-tabular font-mono-code" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                  1–50 MB（默认 20 MB）
-                </span>
-              </div>
-              <div className="flex items-center gap-2.5">
-                <input
-                  type="range"
-                  min={1}
-                  max={50}
-                  step={1}
-                  value={maxMbDraft}
-                  onChange={(e) => setMaxMbDraft(Number(e.target.value))}
-                  onMouseUp={() => {
-                    if (maxMbDraft !== config.maxAttachmentMb) {
-                      void persistPatch({ maxAttachmentMb: maxMbDraft });
-                    }
-                  }}
-                  onKeyUp={() => {
-                    if (maxMbDraft !== config.maxAttachmentMb) {
-                      void persistPatch({ maxAttachmentMb: maxMbDraft });
-                    }
-                  }}
-                  style={{ width: 116, accentColor: "var(--ink-primary)", cursor: "pointer" }}
-                />
-                <div className="flex items-center gap-1">
-                  <input
-                    type="number"
-                    min={1}
-                    max={50}
-                    value={maxMbDraft}
-                    onChange={(e) => {
-                      const val = Math.min(50, Math.max(1, Number(e.target.value) || 1));
-                      setMaxMbDraft(val);
-                    }}
-                    onBlur={() => {
-                      if (maxMbDraft !== config.maxAttachmentMb) {
-                        void persistPatch({ maxAttachmentMb: maxMbDraft });
-                      }
-                    }}
-                    className="tp-input tp-tabular font-mono-code text-center"
-                    style={{ width: 54, height: 28, padding: "0 6px", fontSize: 12 }}
-                  />
-                  <span style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>MB</span>
-                </div>
-              </div>
-            </div>
-          ) : null}
         </div>
 
-        <SettingsRow
-          title={
-            <span className="inline-flex items-center gap-1.5">
-              <span>端到端加密 (AES-256-GCM E2EE)</span>
-              <ShieldCheck size={14} style={{ color: "var(--status-online)" }} />
-            </span>
-          }
-          description="所有消息与附件在离开本机前使用本地密钥完成加密，云端服务器仅存储不可读密文（Zero-Knowledge）"
-          control={
-            <Checkbox
-              checked={config.e2eeEnabled}
-              disabled={saving}
-              onChange={(v) => void persistPatch({ e2eeEnabled: v })}
-            />
-          }
-        />
-      </SettingsGroup>
-
-      {/* 4. Share My Cloud */}
-      <SettingsGroup
-        title="分享我的云端给指定对象"
-        hint={`已颁发 ${activeShares.length} 个隔离 Token`}
-      >
-        <div className="flex flex-col gap-3 py-3.5">
-          <p style={{ fontSize: 12, color: "var(--ink-tertiary)", lineHeight: 1.5 }}>
-            为指定好友、群组或项目团队颁发作用域隔离的同步 Token，对方可借助你的云端节点完成离线中继，且无法访问你的其他私有数据。
-          </p>
-
-          <div className="flex flex-wrap items-center gap-2.5">
-            <SegmentedControl<ShareTargetKind>
-              value={shareKind}
-              onChange={setShareKind}
-              size="sm"
-              options={[
-                { value: "friend", label: "好友", count: friendTargets.length },
-                { value: "group", label: "群组", count: groupTargets.length },
-                { value: "project", label: "项目团队", count: projectTargets.length },
-              ]}
-            />
-
-            <div className="min-w-[180px] flex-1">
-              <SelectMenu
-                value={selectedTargetId}
-                onChange={setSelectedTargetId}
-                options={targetOptions}
-                placeholder={`暂无可选${targetKindLabel(shareKind)}`}
-                size="sm"
-                className="w-full"
-              />
+        {/* Step 3: 测试并启用 */}
+        <div className="flex flex-col gap-2 px-4 py-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-[12.5px] font-medium text-[var(--ink-primary)]">
+              <span
+                className="inline-flex h-5 w-5 items-center justify-center rounded-full text-[11px] font-semibold text-[var(--ink-secondary)]"
+                style={{ border: "0.5px solid var(--edge-strong)" }}
+              >
+                3
+              </span>
+              <span>验证连通性并启用</span>
+              <span className="text-[11.5px] font-normal text-[var(--ink-tertiary)]">
+                测试通过后才会开启同步
+              </span>
             </div>
 
             <Button
               size="sm"
               variant="primary"
-              disabled={issuingShare || !selectedTargetId}
-              onClick={() => void handleIssueShare()}
+              disabled={testingAndEnabling || saving || !cloudUrlDraft.trim()}
+              onClick={() => void handleTestAndEnable()}
             >
-              <KeyRound size={13} />
-              {issuingShare ? "颁发中…" : "颁发隔离 Token"}
+              {testingAndEnabling ? (
+                <>
+                  <Loader2 size={12.5} className="animate-spin" />
+                  <span>测试连接中…</span>
+                </>
+              ) : (
+                <span>{isConnected ? "测试并更新" : "测试并启用"}</span>
+              )}
             </Button>
           </div>
 
-          {/* Active Shares List */}
-          {activeShares.length === 0 ? (
+          {feedback ? (
             <div
-              className="rounded-[10px] px-3 py-3 text-center"
+              className="pl-7 text-[11.5px]"
               style={{
-                background: "var(--bg-subtle)",
-                fontSize: 12,
-                color: "var(--ink-muted)",
+                color: feedback.ok ? "var(--status-online)" : "var(--status-danger)",
               }}
             >
-              尚未向任何好友、群组或项目团队分享云端同步 Token
+              {feedback.text}
             </div>
-          ) : (
-            <div
-              className="flex flex-col divide-y overflow-hidden rounded-[12px]"
-              style={{
-                border: "0.5px solid var(--edge-hairline)",
-                background: "var(--bg-elevated)",
-              }}
-            >
-              {activeShares.map((grant) => {
-                const KindIcon =
-                  grant.targetKind === "friend"
-                    ? User
-                    : grant.targetKind === "group"
-                      ? Users
-                      : FolderKanban;
-                const isCopied = copiedKey === `grant:${grant.id}`;
-                const isRevoking = revokingId === grant.id;
-                return (
-                  <div
-                    key={grant.id}
-                    className="flex flex-wrap items-center justify-between gap-3 px-3 py-2.5"
-                    style={{ borderColor: "var(--edge-hairline)" }}
-                  >
-                    <div className="flex min-w-0 flex-1 items-center gap-2.5">
-                      <Badge tone="neutral">
-                        <KindIcon size={11} strokeWidth={2} />
-                        {targetKindLabel(grant.targetKind)}
-                      </Badge>
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2">
-                          <span
-                            className="truncate"
-                            style={{ fontSize: 13, fontWeight: 550, color: "var(--ink-primary)" }}
-                          >
-                            {grant.targetName}
-                          </span>
-                          <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
-                            {formatSyncTime(grant.createdAt)}
-                          </span>
-                        </div>
-                        <div className="mt-0.5 flex items-center gap-1.5">
-                          <code
-                            className="font-mono-code"
-                            style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}
-                          >
-                            {maskToken(grant.issuedToken)}
-                          </code>
-                          <button
-                            type="button"
-                            onClick={() => void copyText(`grant:${grant.id}`, grant.issuedToken)}
-                            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors"
-                            style={{
-                              fontSize: 11,
-                              color: isCopied ? "var(--status-online)" : "var(--ink-secondary)",
-                              background: "var(--bg-subtle)",
-                              border: 0,
-                              cursor: "pointer",
-                            }}
-                          >
-                            {isCopied ? <Check size={11} /> : <Copy size={11} />}
-                            {isCopied ? "已复制" : "复制 Token"}
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-
-                    <Button
-                      size="xs"
-                      variant="danger"
-                      disabled={isRevoking}
-                      onClick={() => void handleRevokeShare(grant)}
-                    >
-                      <Trash2 size={12} />
-                      {isRevoking ? "吊销中…" : "立即吊销"}
-                    </Button>
-                  </div>
-                );
-              })}
-            </div>
-          )}
+          ) : null}
         </div>
-      </SettingsGroup>
+      </div>
 
-      {/* 5. Self-Hosting Guide (Collapsible Accordion) */}
+      {/* Collapsed Accordion: 高级设置与部署指南 */}
       <div
-        className="overflow-hidden rounded-[14px]"
+        className="flex flex-col rounded-[14px]"
         style={{
-          background: "var(--bg-card)",
+          background: "var(--bg-canvas)",
           border: "0.5px solid var(--edge-hairline)",
         }}
       >
         <button
           type="button"
-          onClick={() => setGuideOpen((v) => !v)}
-          className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left"
-          style={{ background: "transparent", border: 0, cursor: "pointer" }}
+          onClick={() => setAdvancedOpen((v) => !v)}
+          className="flex w-full cursor-pointer items-center justify-between gap-2 border-0 bg-transparent px-4 py-3 text-left text-[12.5px] font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
         >
-          <div className="flex items-center gap-2.5">
-            <Terminal size={15} style={{ color: "var(--ink-secondary)" }} />
-            <div>
-              <div style={{ fontSize: 13.5, fontWeight: 550, color: "var(--ink-primary)" }}>
-                自建部署指南（Google Cloud Run · 闲置 $0 / Docker Compose）
-              </div>
-              <div style={{ fontSize: 11.5, color: "var(--ink-tertiary)", marginTop: 1 }}>
-                min-instances=0 自动缩容至零 · 内置 20MB 单文件 / 2GB 配额 / 限流防刷护栏
-              </div>
-            </div>
-          </div>
-          <span style={{ color: "var(--ink-tertiary)" }}>
-            {guideOpen ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
-          </span>
+          <span>高级设置与部署指南</span>
+          {advancedOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
         </button>
 
-        {guideOpen ? (
+        {advancedOpen ? (
           <div
-            className="flex flex-col gap-3.5 px-4 pb-4 pt-3"
+            className="flex flex-col gap-4 px-4 pb-4 pt-3"
             style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
           >
-            {/* Option A: Google Cloud Run */}
-            <div className="flex flex-col gap-1.5">
-              <div className="flex items-center justify-between gap-2">
-                <span style={{ fontSize: 12.5, fontWeight: 550, color: "var(--ink-primary)" }}>
-                  方案一：Google Cloud Run 一键部署（推荐）
-                </span>
-                <Badge tone="online">min-instances=0 · 闲置 $0</Badge>
+            {/* 附件大小限制 & 端到端加密细节 */}
+            <div className="flex flex-col gap-2.5">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex flex-col">
+                  <span className="text-[12.5px] font-medium text-[var(--ink-primary)]">
+                    端到端加密（AES-256-GCM E2EE）
+                  </span>
+                  <span className="text-[11px] text-[var(--ink-tertiary)]">
+                    数据在离开本机前完成加密，云端仅保存密文。
+                  </span>
+                </div>
+                <Switch
+                  checked={Boolean(config.e2eeEnabled)}
+                  disabled={saving}
+                  onChange={(next) => void persistPatch({ e2eeEnabled: next })}
+                  ariaLabel="端到端加密开关"
+                />
               </div>
-              <p style={{ fontSize: 11.5, color: "var(--ink-tertiary)", lineHeight: 1.5 }}>
-                默认配置 <code className="font-mono-code">min-instances=0</code>，无同步请求时不产生实例费用；并内置单文件 20MB、总存储 2GB 与请求速率限制三重成本护栏。
-              </p>
+
               <div
-                className="flex items-center justify-between gap-2 rounded-[10px] px-3 py-2"
-                style={{
-                  background: "var(--bg-elevated)",
-                  border: "0.5px solid var(--edge-hairline)",
-                }}
+                className="flex flex-wrap items-center justify-between gap-3 pt-2.5"
+                style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
               >
-                <code
-                  className="font-mono-code min-w-0 flex-1 overflow-x-auto whitespace-nowrap"
-                  style={{ fontSize: 12, color: "var(--ink-primary)" }}
-                >
-                  {GCP_DEPLOY_CMD}
-                </code>
-                <Button
-                  size="xs"
-                  variant="secondary"
-                  onClick={() => void copyText("gcp-cmd", GCP_DEPLOY_CMD)}
-                >
-                  {copiedKey === "gcp-cmd" ? <Check size={12} /> : <Copy size={12} />}
-                  {copiedKey === "gcp-cmd" ? "已复制" : "复制命令"}
-                </Button>
+                <div className="flex items-center gap-2">
+                  <Checkbox
+                    checked={Boolean(config.syncAttachments)}
+                    onChange={(next) => void persistPatch({ syncAttachments: next })}
+                    label="同步图片与附件"
+                  />
+                </div>
+                <div className="flex items-center gap-2 text-[11.5px] text-[var(--ink-secondary)]">
+                  <span>单文件上限</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={50}
+                    value={maxMbDraft}
+                    onChange={(e) => setMaxMbDraft(Number(e.target.value) || 20)}
+                    onBlur={() =>
+                      void persistPatch({
+                        maxAttachmentMb: Math.min(50, Math.max(1, Math.round(maxMbDraft || 20))),
+                      })
+                    }
+                    className="h-[26px] w-[58px] rounded-[6px] bg-transparent px-2 text-center text-[12px] text-[var(--ink-primary)] outline-none"
+                    style={{ border: "0.5px solid var(--edge-hairline)" }}
+                  />
+                  <span>MB</span>
+                </div>
               </div>
             </div>
 
-            {/* Option B: Docker Compose */}
-            <div className="flex flex-col gap-1.5">
+            {/* 共享云端给好友 / 群 / 项目 */}
+            <div
+              className="flex flex-col gap-2.5 pt-3"
+              style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+            >
               <div className="flex items-center justify-between gap-2">
-                <span style={{ fontSize: 12.5, fontWeight: 550, color: "var(--ink-primary)" }}>
-                  方案二：Docker Compose 自建（任意 VPS / NAS）
-                </span>
-                <Badge tone="neutral">轻量容器</Badge>
+                <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-[var(--ink-primary)]">
+                  <KeyRound size={13} className="text-[var(--ink-tertiary)]" />
+                  <span>共享云端给好友 / 群 / 项目</span>
+                </div>
+                <SegmentedControl<ShareTargetKind>
+                  size="sm"
+                  value={shareKind}
+                  onChange={setShareKind}
+                  options={[
+                    { value: "friend", label: "好友" },
+                    { value: "group", label: "群组" },
+                    { value: "project", label: "项目" },
+                  ]}
+                />
               </div>
-              <div
-                className="flex items-center justify-between gap-2 rounded-[10px] px-3 py-2"
-                style={{
-                  background: "var(--bg-elevated)",
-                  border: "0.5px solid var(--edge-hairline)",
-                }}
-              >
-                <code
-                  className="font-mono-code min-w-0 flex-1 overflow-x-auto whitespace-nowrap"
-                  style={{ fontSize: 12, color: "var(--ink-primary)" }}
-                >
-                  {DOCKER_DEPLOY_CMD}
-                </code>
+
+              <div className="flex items-center gap-2">
+                <div className="min-w-0 flex-1">
+                  <SelectMenu
+                    value={selectedTargetId}
+                    onChange={setSelectedTargetId}
+                    options={targetOptions}
+                    placeholder={`选择要授权的${targetKindLabel(shareKind)}…`}
+                  />
+                </div>
                 <Button
-                  size="xs"
+                  size="sm"
                   variant="secondary"
-                  onClick={() => void copyText("docker-cmd", DOCKER_DEPLOY_CMD)}
+                  disabled={!isConnected || !selectedTargetId || issuingShare}
+                  onClick={() => void handleIssueShare()}
                 >
-                  {copiedKey === "docker-cmd" ? <Check size={12} /> : <Copy size={12} />}
-                  {copiedKey === "docker-cmd" ? "已复制" : "复制命令"}
+                  {issuingShare ? "颁发中…" : "颁发隔离 Token"}
                 </Button>
               </div>
+
+              {activeShares.length > 0 ? (
+                <div className="flex flex-col gap-1">
+                  {activeShares.map((grant) => (
+                    <div
+                      key={grant.id}
+                      className="flex items-center justify-between gap-2 rounded-[8px] px-2.5 py-1.5 text-[11.5px]"
+                      style={{ border: "0.5px solid var(--edge-hairline)" }}
+                    >
+                      <div className="flex min-w-0 items-center gap-2">
+                        <Badge tone="neutral">{targetKindLabel(grant.targetKind)}</Badge>
+                        <span className="truncate font-medium text-[var(--ink-primary)]">
+                          {grant.targetName}
+                        </span>
+                        <code className="font-mono-code text-[10.5px] text-[var(--ink-muted)]">
+                          {maskToken(grant.issuedToken)}
+                        </code>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => void copyText(grant.id, grant.issuedToken)}
+                          className="inline-flex h-6 cursor-pointer items-center gap-1 rounded border-0 bg-transparent px-1.5 text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]"
+                        >
+                          {copiedKey === grant.id ? <Check size={11} /> : <Copy size={11} />}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={revokingId === grant.id}
+                          onClick={() => void handleRevokeShare(grant)}
+                          className="inline-flex h-6 cursor-pointer items-center rounded border-0 bg-transparent px-1.5 text-[var(--ink-muted)] hover:text-[var(--status-danger)]"
+                          title="吊销授权"
+                        >
+                          <Trash2 size={11.5} />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+
+            {/* Docker & GCP Cloud Run 部署命令 */}
+            <div
+              className="flex flex-col gap-1.5 pt-3"
+              style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+            >
+              <span className="text-[12px] font-medium text-[var(--ink-primary)]">
+                自部署参考命令
+              </span>
+              {[
+                { key: "docker-adv", label: "Docker", cmd: DOCKER_DEPLOY_CMD },
+                { key: "gcp-adv", label: "GCP Cloud Run", cmd: GCP_DEPLOY_CMD },
+              ].map((item) => (
+                <div
+                  key={item.key}
+                  className="flex items-center justify-between gap-2 rounded-[8px] px-2.5 py-1.5"
+                  style={{ border: "0.5px solid var(--edge-hairline)" }}
+                >
+                  <div className="min-w-0 flex-1">
+                    <span className="mr-2 text-[10.5px] text-[var(--ink-muted)]">{item.label}</span>
+                    <code className="font-mono-code text-[11px] text-[var(--ink-primary)]">
+                      {item.cmd}
+                    </code>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void copyText(item.key, item.cmd)}
+                    className="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-[6px] border-0 bg-transparent px-1.5 text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+                  >
+                    {copiedKey === item.key ? <Check size={11.5} /> : <Copy size={11.5} />}
+                    <span>{copiedKey === item.key ? "已复制" : "复制"}</span>
+                  </button>
+                </div>
+              ))}
             </div>
           </div>
         ) : null}

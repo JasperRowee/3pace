@@ -1,17 +1,11 @@
 import type {
-  ApprovalReleasePolicy,
   Bot,
-  BotGuardrailRule,
   DiscussionChannelState,
-  DiscussionStyleId,
   Group,
   Project,
-  RhythmDesignFirst,
   WorkflowNetDefinition,
   WorkflowNetKind,
-  WorkflowNetNodeRunState,
   WorkflowNetRun,
-  WorkflowTopMode,
 } from "@3pace/shared";
 import { Switch, cn } from "@3pace/ui";
 import {
@@ -19,99 +13,30 @@ import {
   GitBranch,
   Layers,
   Loader2,
+  Pencil,
   Play,
   Plus,
-  ShieldAlert,
-  ShieldCheck,
   Sparkles,
-  Trash2,
+  X,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { desktopApi } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
-import {
-  buildGroupPatchForRhythm,
-  designFirstToSpecSplit,
-  extractSlimFieldsFromRhythm,
-  resolveEffectiveRhythms,
-  slimFieldsToCoreWorkflowRhythm,
-} from "./ComposerControls.tsx";
 import { WorkflowNetEditorModal } from "./WorkflowNetEditorModal.tsx";
 
-const TOP_MODE_OPTIONS: ReadonlyArray<{
-  value: WorkflowTopMode;
-  label: string;
-  desc: string;
-}> = [
-  { value: "none", label: "无", desc: "默认零束缚，满血缓存" },
-  { value: "discuss", label: "只读", desc: "讨论/调研/审阅，不动手" },
-  { value: "execute", label: "可写", desc: "放手执行与交付" },
-];
+export const THREAD_DISCUSSION_SYNC_EVENT = "3pace:thread-discussion-sync";
 
-const DISCUSSION_STYLE_OPTIONS: ReadonlyArray<{
-  id: DiscussionStyleId;
-  label: string;
-}> = [
-  { id: "free", label: "自由讨论" },
-  { id: "listen", label: "倾听收集" },
-  { id: "research_first", label: "先调研再聊" },
-  { id: "interview", label: "采访式追问" },
-];
+const cachedThreadDiscussionMap = new Map<string, DiscussionChannelState>();
 
-const DESIGN_FIRST_OPTIONS: ReadonlyArray<{
-  value: RhythmDesignFirst;
-  label: string;
-}> = [
-  { value: "auto", label: "自动" },
-  { value: "off", label: "直接干" },
-  { value: "self_design", label: "先想透再干" },
-  { value: "align_first", label: "先拍板再干" },
-];
-
-const EXECUTION_STYLE_OPTIONS: ReadonlyArray<{
-  value: "auto" | "direct" | "tdd" | "verify_on_edit";
-  label: string;
-}> = [
-  { value: "auto", label: "自动" },
-  { value: "direct", label: "直写" },
-  { value: "tdd", label: "TDD" },
-  { value: "verify_on_edit", label: "改后即验" },
-];
-
-const VERIFICATION_OPTIONS: ReadonlyArray<{
-  value: "auto" | "off" | "basic_check" | "full_test";
-  label: string;
-}> = [
-  { value: "auto", label: "自动" },
-  { value: "off", label: "免验" },
-  { value: "basic_check", label: "基础检查" },
-  { value: "full_test", label: "全量测试" },
-];
-
-interface GuardrailRowEntry {
-  key: string;
-  scope: "bot" | "project";
-  ownerId: string;
-  ownerLabel: string;
-  rule: BotGuardrailRule;
+export function getCachedThreadDiscussion(threadId: string): DiscussionChannelState | undefined {
+  return cachedThreadDiscussionMap.get(threadId);
 }
 
-function summarizeStandingTrigger(net: WorkflowNetDefinition): string {
-  const trigger = net.nodes.find((n) => n.type === "trigger");
-  if (!trigger) return "常驻监听";
-  const c = trigger.config ?? {};
-  switch (c.triggerKind) {
-    case "email":
-      return c.matchFilter?.trim() ? `邮件: ${c.matchFilter.trim()}` : "邮件触发";
-    case "cron":
-      return c.schedule?.trim() ? `定时: ${c.schedule.trim()}` : "定时触发";
-    case "webhook":
-      return c.matchFilter?.trim() ? `Webhook: ${c.matchFilter.trim()}` : "Webhook";
-    case "script_fail":
-      return "脚本报错触发";
-    default:
-      return "手动触发";
-  }
+export function setCachedThreadDiscussion(
+  threadId: string,
+  state: DiscussionChannelState,
+): void {
+  cachedThreadDiscussionMap.set(threadId, state);
 }
 
 function runStatusMeta(status: WorkflowNetRun["status"]): { label: string; color: string } {
@@ -126,21 +51,6 @@ function runStatusMeta(status: WorkflowNetRun["status"]): { label: string; color
       return { label: "失败", color: "#ef4444" };
     case "cancelled":
       return { label: "已取消", color: "var(--ink-muted)" };
-  }
-}
-
-function nodeRunDotColor(status?: WorkflowNetNodeRunState["status"]): string {
-  switch (status) {
-    case "running":
-      return "#3b82f6";
-    case "waiting_gate":
-      return "#f43f5e";
-    case "done":
-      return "#10b981";
-    case "failed":
-      return "#ef4444";
-    default:
-      return "var(--edge-strong)";
   }
 }
 
@@ -181,20 +91,18 @@ export interface RoomWorkflowPanelProps {
   group?: Group;
   project?: Project;
   memberBots: Bot[];
+  discussionEnabled?: boolean;
 }
 
 export function RoomWorkflowPanel({
   threadId,
   group,
   project,
-  memberBots,
+  discussionEnabled: discussionEnabledProp,
 }: RoomWorkflowPanelProps) {
   const { snapshot, updateGroup, refreshSnapshot } = useAppState();
-  const [busyGuardrailKey, setBusyGuardrailKey] = useState<string | null>(null);
-  const [localTopMode, setLocalTopMode] = useState<WorkflowTopMode | null>(null);
-  const [localPolicy, setLocalPolicy] = useState<ApprovalReleasePolicy | null>(null);
-
-  // Workflow Net UI states
+  const [localDiscussionEnabled, setLocalDiscussionEnabled] = useState<boolean | null>(null);
+  const [createPanelOpen, setCreatePanelOpen] = useState(false);
   const [promptInput, setPromptInput] = useState("");
   const [generating, setGenerating] = useState(false);
   const [distilling, setDistilling] = useState(false);
@@ -215,57 +123,52 @@ export function RoomWorkflowPanel({
     activeRun: null,
   });
 
-  const activeTopMode: WorkflowTopMode = useMemo(() => {
-    if (localTopMode) return localTopMode;
-    if (
-      group?.workflowTopMode === "none" ||
-      group?.workflowTopMode === "discuss" ||
-      group?.workflowTopMode === "execute"
-    ) {
-      return group.workflowTopMode;
-    }
-    if (group?.discussionState?.enabled) return "discuss";
-    return "none";
-  }, [localTopMode, group?.workflowTopMode, group?.discussionState?.enabled]);
+  // Reset optimistic toggle when switching rooms
+  useEffect(() => {
+    setLocalDiscussionEnabled(null);
+  }, [threadId]);
 
-  const discussionStyle: DiscussionStyleId = group?.discussionState?.style ?? "free";
+  // Listen for discussion toggles initiated from ChatStream (e.g. bot_dm)
+  useEffect(() => {
+    const onSync = (e: Event) => {
+      const detail = (
+        e as CustomEvent<{ threadId?: string; discussion?: DiscussionChannelState }>
+      ).detail;
+      if (detail?.threadId === threadId && detail.discussion) {
+        setCachedThreadDiscussion(threadId, detail.discussion);
+        setLocalDiscussionEnabled(Boolean(detail.discussion.enabled));
+      }
+    };
+    window.addEventListener(THREAD_DISCUSSION_SYNC_EVENT, onSync);
+    return () => window.removeEventListener(THREAD_DISCUSSION_SYNC_EVENT, onSync);
+  }, [threadId]);
 
-  const rhythms = useMemo(
-    () => resolveEffectiveRhythms(snapshot.coreWorkflows),
-    [snapshot.coreWorkflows],
-  );
+  const threadDiscussionState = useMemo(() => {
+    const matched = snapshot.threads.find((t) => t.id === threadId) as
+      | ((typeof snapshot.threads)[number] & { discussionState?: DiscussionChannelState | null })
+      | undefined;
+    return matched?.discussionState ?? null;
+  }, [snapshot.threads, threadId]);
 
-  const activeRhythm = useMemo(() => {
-    if (group?.activeRhythmId) {
-      const found = rhythms.find((r) => r.id === group.activeRhythmId);
-      if (found) return found;
-    }
-    return rhythms[0]!;
-  }, [rhythms, group?.activeRhythmId]);
-
-  const activeSlim = useMemo(
-    () => extractSlimFieldsFromRhythm(activeRhythm),
-    [activeRhythm],
-  );
-
-  const approvalPolicy: ApprovalReleasePolicy =
-    localPolicy ?? group?.approvalPolicy ?? "auto_internal";
+  const discussionEnabled =
+    localDiscussionEnabled !== null
+      ? localDiscussionEnabled
+      : group
+        ? Boolean(group.discussionState?.enabled)
+        : discussionEnabledProp !== undefined
+          ? discussionEnabledProp
+          : threadDiscussionState !== null
+            ? Boolean(threadDiscussionState.enabled)
+            : Boolean(getCachedThreadDiscussion(threadId)?.enabled);
 
   const allNets = snapshot.workflowNets ?? [];
 
-  const standingNets = useMemo(
+  const workflowPresets = useMemo(
     () =>
-      allNets
-        .filter((n) => n.kind === "standing")
-        .sort((a, b) => Number(b.enabled) - Number(a.enabled) || b.updatedAt - a.updatedAt),
-    [allNets],
-  );
-
-  const runTemplates = useMemo(
-    () =>
-      allNets
-        .filter((n) => n.kind === "run")
-        .sort((a, b) => Number(Boolean(b.builtIn)) - Number(Boolean(a.builtIn)) || b.updatedAt - a.updatedAt),
+      [...allNets].sort(
+        (a, b) =>
+          Number(Boolean(b.builtIn)) - Number(Boolean(a.builtIn)) || b.updatedAt - a.updatedAt,
+      ),
     [allNets],
   );
 
@@ -275,85 +178,39 @@ export function RoomWorkflowPanel({
     return m;
   }, [allNets]);
 
-  const threadRuns = useMemo(() => {
+  const activeRuns = useMemo(() => {
     const runs = (snapshot.workflowNetRuns ?? []).filter(
-      (r) => r.threadId === threadId || !r.threadId,
+      (r) =>
+        (r.threadId === threadId || !r.threadId) &&
+        (r.status === "running" || r.status === "waiting_gate"),
     );
-    return [...runs].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 8);
+    return [...runs].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 4);
   }, [snapshot.workflowNetRuns, threadId]);
 
-  const handleSelectTopMode = (next: WorkflowTopMode) => {
-    setLocalTopMode(next);
-    if (!group) return;
+  const handleToggleDiscussion = (nextEnabled: boolean) => {
+    setLocalDiscussionEnabled(nextEnabled);
     const nextDisc: DiscussionChannelState = {
-      enabled: next === "discuss",
-      style: discussionStyle,
+      enabled: nextEnabled,
+      style:
+        group?.discussionState?.style ??
+        threadDiscussionState?.style ??
+        getCachedThreadDiscussion(threadId)?.style ??
+        "free",
+      oneShotWriteUnlocked: false,
+      unlockedAt: null,
     };
-    if (next === "none") {
-      void updateGroup(group.id, {
-        workflowTopMode: "none",
-        activeRhythmId: null,
-        workflowMode: "chat",
-        discussionState: nextDisc,
-      }).finally(() => setLocalTopMode(null));
-    } else if (next === "discuss") {
-      void updateGroup(group.id, {
-        workflowTopMode: "discuss",
-        activeRhythmId: null,
-        workflowMode: "chat",
-        discussionState: nextDisc,
-      }).finally(() => setLocalTopMode(null));
-    } else {
-      void updateGroup(group.id, {
-        ...buildGroupPatchForRhythm(activeRhythm),
-        workflowTopMode: "execute",
-        discussionState: nextDisc,
-      }).finally(() => setLocalTopMode(null));
-    }
-  };
-
-  const handleSelectDiscussionStyle = (style: DiscussionStyleId) => {
-    if (!group) return;
-    const nextDisc: DiscussionChannelState = {
-      enabled: true,
-      style,
-    };
-    void updateGroup(group.id, {
-      workflowTopMode: "discuss",
-      discussionState: nextDisc,
-      activeRhythmId: null,
-      workflowMode: "chat",
-    });
-  };
-
-  const handlePatchActiveRhythmSlim = async (
-    patch: Partial<{
-      designFirst: RhythmDesignFirst;
-      execution: "auto" | "direct" | "tdd" | "verify_on_edit";
-      verification: "auto" | "off" | "basic_check" | "full_test";
-    }>,
-  ) => {
-    const nextSlim = {
-      ...activeSlim,
-      ...patch,
-      ...(patch.designFirst ? { specSplit: designFirstToSpecSplit(patch.designFirst) } : {}),
-    };
-    const updatedRhythm = slimFieldsToCoreWorkflowRhythm(activeRhythm, nextSlim);
-    const nextList = rhythms.map((r) => (r.id === updatedRhythm.id ? updatedRhythm : r));
-    await desktopApi.saveCoreWorkflows(nextList);
+    setCachedThreadDiscussion(threadId, nextDisc);
+    window.dispatchEvent(
+      new CustomEvent(THREAD_DISCUSSION_SYNC_EVENT, {
+        detail: { threadId, discussion: nextDisc },
+      }),
+    );
     if (group) {
-      await updateGroup(group.id, {
-        ...buildGroupPatchForRhythm(updatedRhythm),
-        workflowTopMode: "execute",
-      });
+      void updateGroup(group.id, {
+        workflowTopMode: nextEnabled ? "discuss" : "none",
+        discussionState: nextDisc,
+      }).finally(() => setLocalDiscussionEnabled(null));
     }
-    await refreshSnapshot();
-  };
-
-  const handleSelectApprovalPolicy = (next: ApprovalReleasePolicy) => {
-    setLocalPolicy(next);
-    if (!group) return;
-    void updateGroup(group.id, { approvalPolicy: next }).finally(() => setLocalPolicy(null));
   };
 
   const handleGenerateFromPrompt = async () => {
@@ -372,6 +229,7 @@ export function RoomWorkflowPanel({
         return;
       }
       setPromptInput("");
+      setCreatePanelOpen(false);
       await refreshSnapshot();
       setEditorState({
         open: true,
@@ -398,6 +256,7 @@ export function RoomWorkflowPanel({
         return;
       }
       setNetFeedback({ kind: "ok", text: `已沉淀为「${res.net.name}」` });
+      setCreatePanelOpen(false);
       await refreshSnapshot();
       setEditorState({
         open: true,
@@ -407,17 +266,6 @@ export function RoomWorkflowPanel({
       });
     } finally {
       setDistilling(false);
-    }
-  };
-
-  const handleToggleStandingNet = async (net: WorkflowNetDefinition) => {
-    if (busyNetId) return;
-    setBusyNetId(net.id);
-    try {
-      await desktopApi.updateWorkflowNet(net.id, { enabled: !net.enabled });
-      await refreshSnapshot();
-    } finally {
-      setBusyNetId(null);
     }
   };
 
@@ -487,600 +335,224 @@ export function RoomWorkflowPanel({
     }
   };
 
-  const guardrails = useMemo<GuardrailRowEntry[]>(() => {
-    const rows: GuardrailRowEntry[] = [];
-    if (project?.guardrailRules?.length) {
-      for (const rule of project.guardrailRules) {
-        rows.push({
-          key: `project:${project.id}:${rule.id}`,
-          scope: "project",
-          ownerId: project.id,
-          ownerLabel: project.name,
-          rule,
-        });
-      }
-    }
-    for (const bot of memberBots) {
-      const botRules = bot.callPolicy?.customGuardrails;
-      if (!botRules?.length) continue;
-      for (const rule of botRules) {
-        rows.push({
-          key: `bot:${bot.id}:${rule.id}`,
-          scope: "bot",
-          ownerId: bot.id,
-          ownerLabel: bot.name,
-          rule,
-        });
-      }
-    }
-    return rows;
-  }, [project, memberBots]);
-
-  const handleToggleGuardrail = async (entry: GuardrailRowEntry) => {
-    if (busyGuardrailKey) return;
-    setBusyGuardrailKey(entry.key);
-    const nextEnabled = entry.rule.enabled === false;
-    try {
-      if (entry.scope === "project") {
-        await desktopApi.updateProjectGuardrail(entry.ownerId, entry.rule.id, {
-          enabled: nextEnabled,
-        });
-      } else {
-        await desktopApi.updateBotGuardrail(entry.ownerId, entry.rule.id, {
-          enabled: nextEnabled,
-        });
-      }
-      await refreshSnapshot();
-    } finally {
-      setBusyGuardrailKey(null);
-    }
-  };
-
-  const handleDeleteGuardrail = async (entry: GuardrailRowEntry) => {
-    if (busyGuardrailKey) return;
-    setBusyGuardrailKey(entry.key);
-    try {
-      if (entry.scope === "project") {
-        await desktopApi.deleteProjectGuardrail(entry.ownerId, entry.rule.id);
-      } else {
-        await desktopApi.deleteBotGuardrail(entry.ownerId, entry.rule.id);
-      }
-      await refreshSnapshot();
-    } finally {
-      setBusyGuardrailKey(null);
-    }
+  const handleOpenMasterGraph = () => {
+    const preferred = activeRuns[0] ? (netById.get(activeRuns[0].netId) ?? null) : null;
+    setEditorState({
+      open: true,
+      net: preferred ?? workflowPresets[0] ?? null,
+      defaultKind: preferred?.kind ?? workflowPresets[0]?.kind ?? "run",
+      activeRun: activeRuns[0] ?? null,
+    });
   };
 
   return (
     <div className="flex h-full min-h-0 flex-col overflow-y-auto px-3 py-2.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-      {/* Section 1: 当前会话基础模式 + 放行策略 + 一句话生成工作流 */}
-      <section className="flex flex-col gap-2 pb-3">
-        <div className="flex items-center justify-between">
-          <span className="text-[11px] font-medium text-[var(--ink-tertiary)]">
-            当前会话基础模式
-          </span>
-          <span className="text-[10.5px] text-[var(--ink-muted)]">
-            {activeTopMode === "none"
-              ? "默认零束缚"
-              : activeTopMode === "discuss"
-                ? "只读模式"
-                : "可写执行"}
-          </span>
-        </div>
+      {/* Section 1: 顶部单行开关 — 讨论模式（获准再动手） */}
+      <section className="flex items-center justify-between gap-2 pb-2.5">
+        <span className="text-[12px] font-medium text-[var(--ink-primary)]">
+          讨论模式（获准再动手）
+        </span>
+        <Switch
+          checked={discussionEnabled}
+          onChange={handleToggleDiscussion}
+          ariaLabel="开关讨论模式"
+        />
+      </section>
 
-        <div
-          role="radiogroup"
-          aria-label="工作流模式"
-          className="grid grid-cols-3 gap-0.5 rounded-[9px] p-0.5"
-          style={{ border: "0.5px solid var(--edge-hairline)" }}
-        >
-          {TOP_MODE_OPTIONS.map((opt) => {
-            const active = activeTopMode === opt.value;
-            return (
-              <button
-                key={opt.value}
-                type="button"
-                role="radio"
-                aria-checked={active}
-                onClick={() => handleSelectTopMode(opt.value)}
-                title={opt.desc}
-                className={cn(
-                  "tp-press flex h-[27px] cursor-pointer items-center justify-center rounded-[7px] border-0 text-[11.5px] outline-none transition-all",
-                  active
-                    ? "bg-[var(--ink-primary)] font-medium text-[var(--bg-canvas)]"
-                    : "bg-transparent font-normal text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]",
-                )}
-              >
-                {opt.label}
-              </button>
-            );
-          })}
-        </div>
-
-        {activeTopMode === "discuss" ? (
-          <div className="grid grid-cols-2 gap-1 pt-0.5">
-            {DISCUSSION_STYLE_OPTIONS.map((opt) => {
-              const active = discussionStyle === opt.id;
-              return (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => handleSelectDiscussionStyle(opt.id)}
-                  className={cn(
-                    "tp-press flex h-[25px] cursor-pointer items-center justify-center rounded-[7px] text-[11px] outline-none transition-colors",
-                    active
-                      ? "bg-[var(--bg-active)] font-medium text-[var(--ink-primary)]"
-                      : "bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)]",
-                  )}
-                  style={{
-                    border: active
-                      ? "0.5px solid var(--edge-strong)"
-                      : "0.5px solid var(--edge-hairline)",
-                  }}
-                >
-                  {opt.label}
-                </button>
-              );
-            })}
-          </div>
-        ) : null}
-
-        {activeTopMode === "execute" ? (
-          <div className="flex flex-col gap-1.5 pt-0.5">
-            <div className="grid grid-cols-4 gap-0.5 rounded-[8px] p-0.5" style={{ border: "0.5px solid var(--edge-hairline)" }}>
-              {DESIGN_FIRST_OPTIONS.map((opt) => {
-                const active = activeSlim.designFirst === opt.value;
-                return (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    onClick={() => void handlePatchActiveRhythmSlim({ designFirst: opt.value })}
-                    className={cn(
-                      "tp-press flex h-[23px] cursor-pointer items-center justify-center rounded-[6px] border-0 text-[10.5px] outline-none",
-                      active
-                        ? "bg-[var(--bg-active)] font-medium text-[var(--ink-primary)]"
-                        : "bg-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
-                    )}
-                  >
-                    {opt.label}
-                  </button>
-                );
-              })}
-            </div>
-            <div className="grid grid-cols-4 gap-0.5 rounded-[8px] p-0.5" style={{ border: "0.5px solid var(--edge-hairline)" }}>
-              {EXECUTION_STYLE_OPTIONS.map((opt) => {
-                const active = activeSlim.execution === opt.value;
-                return (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    onClick={() => void handlePatchActiveRhythmSlim({ execution: opt.value })}
-                    className={cn(
-                      "tp-press flex h-[23px] cursor-pointer items-center justify-center rounded-[6px] border-0 text-[10.5px] outline-none",
-                      active
-                        ? "bg-[var(--bg-active)] font-medium text-[var(--ink-primary)]"
-                        : "bg-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
-                    )}
-                  >
-                    {opt.label}
-                  </button>
-                );
-              })}
-            </div>
-            <div className="grid grid-cols-4 gap-0.5 rounded-[8px] p-0.5" style={{ border: "0.5px solid var(--edge-hairline)" }}>
-              {VERIFICATION_OPTIONS.map((opt) => {
-                const active = activeSlim.verification === opt.value;
-                return (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    onClick={() => void handlePatchActiveRhythmSlim({ verification: opt.value })}
-                    className={cn(
-                      "tp-press flex h-[23px] cursor-pointer items-center justify-center rounded-[6px] border-0 text-[10.5px] outline-none",
-                      active
-                        ? "bg-[var(--bg-active)] font-medium text-[var(--ink-primary)]"
-                        : "bg-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
-                    )}
-                  >
-                    {opt.label}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        ) : null}
-
-        {/* Compact Approval Release Policy */}
-        <div className="flex items-center justify-between gap-2 pt-1">
-          <span className="shrink-0 text-[10.5px] text-[var(--ink-tertiary)]">放行策略</span>
-          <div
-            className="grid flex-1 grid-cols-2 gap-0.5 rounded-[8px] p-0.5"
-            style={{ border: "0.5px solid var(--edge-hairline)" }}
+      {/* Section 2: 中间工作流预设列表 */}
+      <section
+        className="flex flex-col gap-1.5 py-2.5"
+        style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[11px] font-medium text-[var(--ink-tertiary)]">工作流预设</span>
+          <button
+            type="button"
+            onClick={() => setCreatePanelOpen((v) => !v)}
+            className="tp-press inline-flex h-[22px] cursor-pointer items-center gap-0.5 rounded-[6px] border-0 bg-transparent px-1.5 text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
           >
-            {(
-              [
-                { value: "auto_internal" as const, label: "内部静默放行" },
-                { value: "strict" as const, label: "每步审批" },
-              ] as const
-            ).map((opt) => {
-              const active = approvalPolicy === opt.value;
-              return (
-                <button
-                  key={opt.value}
-                  type="button"
-                  onClick={() => handleSelectApprovalPolicy(opt.value)}
-                  className={cn(
-                    "tp-press flex h-[23px] cursor-pointer items-center justify-center rounded-[6px] border-0 text-[10.5px] outline-none transition-colors",
-                    active
-                      ? "bg-[var(--bg-active)] font-medium text-[var(--ink-primary)]"
-                      : "bg-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
-                  )}
-                >
-                  {opt.label}
-                </button>
-              );
-            })}
-          </div>
+            {createPanelOpen ? <X size={11} /> : <Plus size={11} />}
+            <span>{createPanelOpen ? "收起" : "新建"}</span>
+          </button>
         </div>
 
-        {/* 一句话生成工作流 + 1键沉淀当前对话为工作流 */}
-        <div className="flex flex-col gap-1.5 pt-1.5">
-          <div
-            className="flex items-center gap-1.5 rounded-[9px] px-2 py-1"
+        {/* Toggleable compact 1-sentence AI generator + 沉淀为工作流 */}
+        {createPanelOpen ? (
+          <div className="flex flex-col gap-1.5 pb-1.5">
+            <div
+              className="flex items-center gap-1.5 rounded-[8px] px-2 py-1"
+              style={{
+                background: "var(--bg-canvas)",
+                border: "0.5px solid var(--edge-hairline)",
+              }}
+            >
+              <Sparkles size={12} className="shrink-0 text-[var(--ink-tertiary)]" />
+              <input
+                value={promptInput}
+                onChange={(e) => setPromptInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    void handleGenerateFromPrompt();
+                  }
+                }}
+                placeholder="一句话生成工作流…"
+                className="h-[22px] min-w-0 flex-1 border-0 bg-transparent text-[11.5px] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
+              />
+              <button
+                type="button"
+                disabled={!promptInput.trim() || generating}
+                onClick={() => void handleGenerateFromPrompt()}
+                className="tp-press inline-flex h-[22px] shrink-0 cursor-pointer items-center rounded-[5px] border-0 bg-[var(--ink-primary)] px-2 text-[10.5px] font-medium text-[var(--bg-canvas)] disabled:opacity-40"
+              >
+                {generating ? <Loader2 size={10.5} className="animate-spin" /> : "生成"}
+              </button>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={distilling}
+                onClick={() => void handleDistillFromThread()}
+                className="tp-press flex h-[26px] flex-1 cursor-pointer items-center justify-center gap-1 rounded-[7px] bg-transparent px-2 text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)] disabled:opacity-50"
+                style={{ border: "0.5px solid var(--edge-hairline)" }}
+              >
+                {distilling ? <Loader2 size={11} className="animate-spin" /> : <Layers size={11} />}
+                <span>{distilling ? "沉淀中…" : "沉淀为工作流"}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setEditorState({
+                    open: true,
+                    net: null,
+                    defaultKind: "run",
+                    activeRun: null,
+                  })
+                }
+                className="tp-press inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1 rounded-[7px] bg-transparent px-2 text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+                style={{ border: "0.5px solid var(--edge-hairline)" }}
+              >
+                <GitBranch size={11} />
+                <span>空白图</span>
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        {netFeedback ? (
+          <span
+            className="text-[10.5px]"
             style={{
-              background: "var(--bg-canvas)",
-              border: "0.5px solid var(--edge-hairline)",
+              color:
+                netFeedback.kind === "ok"
+                  ? "var(--status-online, #10b981)"
+                  : "var(--status-danger, #ef4444)",
             }}
           >
-            <Sparkles size={12.5} className="shrink-0 text-[var(--ink-tertiary)]" />
-            <input
-              value={promptInput}
-              onChange={(e) => setPromptInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-                  e.preventDefault();
-                  void handleGenerateFromPrompt();
-                }
-              }}
-              placeholder="一句话生成：如收到 Bit2Go 邮件交给 Simon 分析后找我审批"
-              className="h-[24px] min-w-0 flex-1 border-0 bg-transparent text-[11.5px] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
-            />
-            <button
-              type="button"
-              disabled={!promptInput.trim() || generating}
-              onClick={() => void handleGenerateFromPrompt()}
-              className="tp-press inline-flex h-[24px] shrink-0 cursor-pointer items-center gap-1 rounded-[6px] border-0 bg-[var(--ink-primary)] px-2 text-[10.5px] font-medium text-[var(--bg-canvas)] disabled:opacity-40"
-            >
-              {generating ? <Loader2 size={11} className="animate-spin" /> : <span>生成</span>}
-            </button>
-          </div>
-
-          <button
-            type="button"
-            disabled={distilling}
-            onClick={() => void handleDistillFromThread()}
-            title="从当前会话的成功协作轨迹一键提炼为可复用工作流"
-            className="tp-press flex h-[28px] w-full cursor-pointer items-center justify-center gap-1.5 rounded-[8px] bg-transparent px-2.5 text-[11.5px] font-medium text-[var(--ink-secondary)] outline-none transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)] disabled:opacity-50"
-            style={{ border: "0.5px solid var(--edge-hairline)" }}
-          >
-            {distilling ? (
-              <Loader2 size={12} className="animate-spin" />
-            ) : (
-              <Layers size={12} strokeWidth={1.85} />
-            )}
-            <span>{distilling ? "正在从当前对话沉淀工作流…" : "沉淀为工作流"}</span>
-          </button>
-
-          {netFeedback ? (
-            <span
-              className="text-[10.5px]"
-              style={{
-                color:
-                  netFeedback.kind === "ok"
-                    ? "var(--status-online, #10b981)"
-                    : "var(--status-danger, #ef4444)",
-              }}
-            >
-              {netFeedback.text}
-            </span>
-          ) : null}
-        </div>
-      </section>
-
-      {/* Section 2: 常驻工作流（长期监听） */}
-      <section
-        className="flex flex-col gap-1.5 py-3"
-        style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
-      >
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-[11px] font-medium text-[var(--ink-tertiary)]">
-            常驻工作流（长期监听）
+            {netFeedback.text}
           </span>
-          <button
-            type="button"
-            onClick={() =>
-              setEditorState({
-                open: true,
-                net: null,
-                defaultKind: "standing",
-                activeRun: null,
-              })
-            }
-            className="tp-press inline-flex h-[20px] cursor-pointer items-center gap-0.5 rounded-[5px] border-0 bg-transparent px-1 text-[10.5px] text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
-          >
-            <Plus size={11} />
-            <span>新建</span>
-          </button>
-        </div>
+        ) : null}
 
-        {standingNets.length === 0 ? (
-          <div className="py-1.5 text-[11px] leading-[1.45] text-[var(--ink-muted)]">
-            暂无常驻监听工作流。可用上方一句话生成或点击「+ 新建」。
-          </div>
-        ) : (
-          <div className="flex flex-col">
-            {standingNets.map((net, idx) => {
-              const busy = busyNetId === net.id;
-              return (
-                <div
-                  key={net.id}
-                  className="flex flex-col gap-1.5 py-2"
-                  style={{
-                    borderTop: idx > 0 ? "0.5px solid var(--edge-hairline)" : undefined,
-                  }}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex min-w-0 flex-1 flex-col">
-                      <span
-                        className={cn(
-                          "truncate text-[12px] font-medium",
-                          net.enabled ? "text-[var(--ink-primary)]" : "text-[var(--ink-muted)]",
-                        )}
-                      >
-                        {net.name}
-                      </span>
-                      <span className="truncate text-[10px] text-[var(--ink-muted)]">
-                        {summarizeStandingTrigger(net)} · {net.nodes.length} 节点
-                      </span>
-                    </div>
-                    <Switch
-                      checked={net.enabled}
-                      disabled={busy}
-                      onChange={() => void handleToggleStandingNet(net)}
-                      ariaLabel={`开关常驻工作流 ${net.name}`}
-                    />
-                  </div>
-
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setEditorState({
-                          open: true,
-                          net,
-                          defaultKind: "standing",
-                          activeRun: null,
-                        })
-                      }
-                      className="tp-press inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-[6px] bg-transparent px-2 text-[10.5px] text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
-                      style={{ border: "0.5px solid var(--edge-hairline)" }}
-                    >
-                      <GitBranch size={10.5} />
-                      <span>结构图</span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => void handleRunNet(net)}
-                      className="tp-press inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-[6px] bg-transparent px-2 text-[10.5px] text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)] disabled:opacity-50"
-                      style={{ border: "0.5px solid var(--edge-hairline)" }}
-                    >
-                      {busy ? <Loader2 size={10.5} className="animate-spin" /> : <Play size={10} />}
-                      <span>测试触发</span>
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </section>
-
-      {/* Section 3: 运行中 & 一次性工作流（结束即归档） */}
-      <section
-        className="flex flex-col gap-2 py-3"
-        style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
-      >
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-[11px] font-medium text-[var(--ink-tertiary)]">
-            运行中 &amp; 一次性工作流（结束即归档）
-          </span>
-          <button
-            type="button"
-            onClick={() =>
-              setEditorState({
-                open: true,
-                net: null,
-                defaultKind: "run",
-                activeRun: null,
-              })
-            }
-            className="tp-press inline-flex h-[20px] cursor-pointer items-center gap-0.5 rounded-[5px] border-0 bg-transparent px-1 text-[10.5px] text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
-          >
-            <Plus size={11} />
-            <span>新建结构图</span>
-          </button>
-        </div>
-
-        {/* Active / Recent Runs */}
-        {threadRuns.length > 0 ? (
-          <div className="flex flex-col">
-            {threadRuns.map((run, idx) => {
+        {/* Active Runs (if any) */}
+        {activeRuns.length > 0 ? (
+          <div className="flex flex-col pb-1">
+            {activeRuns.map((run) => {
               const status = runStatusMeta(run.status);
               const linkedNet = netById.get(run.netId) ?? null;
-              const nodeIds = linkedNet
-                ? linkedNet.nodes.map((n) => ({ id: n.id, label: n.label }))
-                : Object.keys(run.nodeStates ?? {}).map((id) => ({ id, label: id }));
               const busy = busyRunId === run.id;
-
               return (
                 <div
                   key={run.id}
-                  className="flex flex-col gap-1.5 py-2"
-                  style={{
-                    borderTop: idx > 0 ? "0.5px solid var(--edge-hairline)" : undefined,
-                  }}
+                  className="flex items-center justify-between gap-2 py-1.5"
+                  style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex min-w-0 items-center gap-1.5">
-                      <span
-                        className={cn(
-                          "h-1.5 w-1.5 shrink-0 rounded-full",
-                          (run.status === "running" || run.status === "waiting_gate") &&
-                            "animate-pulse",
-                        )}
-                        style={{ background: status.color }}
-                      />
-                      <span className="truncate text-[12px] font-medium text-[var(--ink-primary)]">
-                        {run.netName}
-                      </span>
-                    </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!linkedNet) return;
+                      setEditorState({
+                        open: true,
+                        net: linkedNet,
+                        defaultKind: linkedNet.kind,
+                        activeRun: run,
+                      });
+                    }}
+                    className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 border-0 bg-transparent p-0 text-left"
+                  >
                     <span
-                      className="shrink-0 text-[10.5px] font-medium"
-                      style={{ color: status.color }}
-                    >
+                      className="h-1.5 w-1.5 shrink-0 rounded-full animate-pulse"
+                      style={{ background: status.color }}
+                    />
+                    <span className="truncate text-[11.5px] font-medium text-[var(--ink-primary)]">
+                      {run.netName}
+                    </span>
+                    <span className="shrink-0 text-[10px]" style={{ color: status.color }}>
                       {status.label}
                     </span>
-                  </div>
-
-                  {/* Clickable node progress pills */}
-                  {nodeIds.length > 0 ? (
-                    <div className="flex flex-wrap items-center gap-1">
-                      {nodeIds.map((node) => {
-                        const st = run.nodeStates?.[node.id]?.status;
-                        return (
-                          <button
-                            key={node.id}
-                            type="button"
-                            onClick={() => {
-                              if (!linkedNet) return;
-                              setEditorState({
-                                open: true,
-                                net: linkedNet,
-                                defaultKind: linkedNet.kind,
-                                activeRun: run,
-                              });
-                            }}
-                            className="tp-press inline-flex h-[20px] cursor-pointer items-center gap-1 rounded-[5px] bg-transparent px-1.5 text-[10px] text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)]"
-                            style={{ border: "0.5px solid var(--edge-hairline)" }}
-                          >
-                            <span
-                              className="h-1.5 w-1.5 shrink-0 rounded-full"
-                              style={{ background: nodeRunDotColor(st) }}
-                            />
-                            <span className="max-w-[78px] truncate">{node.label}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  ) : null}
-
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {linkedNet ? (
+                  </button>
+                  {run.status === "waiting_gate" ? (
+                    <div className="flex shrink-0 items-center gap-1">
                       <button
                         type="button"
-                        onClick={() =>
-                          setEditorState({
-                            open: true,
-                            net: linkedNet,
-                            defaultKind: linkedNet.kind,
-                            activeRun: run,
-                          })
-                        }
-                        className="tp-press inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-[6px] bg-transparent px-2 text-[10.5px] text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+                        disabled={busy}
+                        onClick={() => void handleResolveGate(run, "approve")}
+                        className="tp-press inline-flex h-[20px] cursor-pointer items-center gap-0.5 rounded-[5px] border-0 bg-[var(--ink-primary)] px-1.5 text-[10px] font-medium text-[var(--bg-canvas)] disabled:opacity-50"
+                      >
+                        <Check size={9.5} />
+                        <span>通过</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleResolveGate(run, "reject")}
+                        className="tp-press inline-flex h-[20px] cursor-pointer items-center rounded-[5px] bg-transparent px-1.5 text-[10px] text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] disabled:opacity-50"
                         style={{ border: "0.5px solid var(--edge-hairline)" }}
                       >
-                        <GitBranch size={10.5} />
-                        <span>查看图</span>
+                        驳回
                       </button>
-                    ) : null}
-
-                    {run.status === "waiting_gate" ? (
-                      <>
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => void handleResolveGate(run, "approve")}
-                          className="tp-press inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-[6px] border-0 bg-[var(--ink-primary)] px-2 text-[10.5px] font-medium text-[var(--bg-canvas)] disabled:opacity-50"
-                        >
-                          <Check size={10.5} />
-                          <span>通过</span>
-                        </button>
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => void handleResolveGate(run, "reject")}
-                          className="tp-press inline-flex h-[22px] cursor-pointer items-center rounded-[6px] bg-transparent px-2 text-[10.5px] text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] disabled:opacity-50"
-                          style={{ border: "0.5px solid var(--edge-hairline)" }}
-                        >
-                          驳回
-                        </button>
-                      </>
-                    ) : null}
-                  </div>
+                    </div>
+                  ) : null}
                 </div>
               );
             })}
           </div>
         ) : null}
 
-        {/* Quick-launch row of run templates */}
-        <div
-          className="flex flex-col pt-1"
-          style={{
-            borderTop: threadRuns.length > 0 ? "0.5px solid var(--edge-hairline)" : undefined,
-          }}
-        >
-          {runTemplates.length > 0
-            ? runTemplates.map((tpl, idx) => {
+        {/* Clean flat preset rows: title + 1-line description + subtle inline ▶ & 编辑 icon buttons */}
+        <div className="flex flex-col">
+          {workflowPresets.length > 0
+            ? workflowPresets.map((tpl, idx) => {
                 const busy = busyNetId === tpl.id;
                 return (
                   <div
                     key={tpl.id}
-                    className="flex items-center justify-between gap-2 py-1.5"
+                    className="group flex items-center justify-between gap-2 py-2"
                     style={{
                       borderTop: idx > 0 ? "0.5px solid var(--edge-hairline)" : undefined,
                     }}
                   >
                     <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                      <div className="flex min-w-0 items-center gap-1.5">
-                        <span className="truncate text-[11.5px] font-medium text-[var(--ink-primary)]">
-                          {tpl.name}
-                        </span>
-                        {tpl.builtIn ? (
-                          <span
-                            className="shrink-0 rounded-full px-1.5 py-[1px] text-[9.5px] font-medium text-[var(--ink-secondary)]"
-                            style={{ border: "0.5px solid var(--edge-hairline)" }}
-                          >
-                            内置
-                          </span>
-                        ) : null}
-                      </div>
-                      <span className="truncate text-[10px] text-[var(--ink-muted)]">
-                        {tpl.description?.trim()
-                          ? `${tpl.description.trim()} · ${tpl.nodes.length} 节点`
-                          : `${tpl.nodes.length} 节点`}
+                      <span className="truncate text-[12px] font-medium text-[var(--ink-primary)]">
+                        {tpl.name}
+                      </span>
+                      <span className="truncate text-[10.5px] text-[var(--ink-muted)]">
+                        {tpl.description?.trim() || `${tpl.nodes.length} 个节点`}
                       </span>
                     </div>
-                    <div className="flex shrink-0 items-center gap-1">
+                    <div className="flex shrink-0 items-center gap-0.5">
                       <button
                         type="button"
                         disabled={busy}
                         onClick={() => void handleRunNet(tpl)}
-                        className="tp-press inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-[6px] border-0 bg-[var(--ink-primary)] px-2 text-[10.5px] font-medium text-[var(--bg-canvas)] disabled:opacity-50"
+                        title="运行工作流"
+                        aria-label={`运行 ${tpl.name}`}
+                        className="tp-press inline-flex h-[24px] w-[24px] cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)] disabled:opacity-45"
                       >
-                        {busy ? <Loader2 size={10} className="animate-spin" /> : <Play size={9.5} />}
-                        <span>拉起运行</span>
+                        {busy ? (
+                          <Loader2 size={11.5} className="animate-spin" />
+                        ) : (
+                          <Play size={11.5} strokeWidth={1.9} />
+                        )}
                       </button>
                       <button
                         type="button"
@@ -1088,14 +560,15 @@ export function RoomWorkflowPanel({
                           setEditorState({
                             open: true,
                             net: tpl,
-                            defaultKind: "run",
+                            defaultKind: tpl.kind,
                             activeRun: null,
                           })
                         }
-                        className="tp-press inline-flex h-[22px] cursor-pointer items-center rounded-[6px] bg-transparent px-1.5 text-[10.5px] text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
-                        style={{ border: "0.5px solid var(--edge-hairline)" }}
+                        title="编辑工作流"
+                        aria-label={`编辑 ${tpl.name}`}
+                        className="tp-press inline-flex h-[24px] w-[24px] cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-tertiary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
                       >
-                        编辑图
+                        <Pencil size={11.5} strokeWidth={1.8} />
                       </button>
                     </div>
                   </div>
@@ -1106,45 +579,43 @@ export function RoomWorkflowPanel({
                 return (
                   <div
                     key={preset.key}
-                    className="flex items-center justify-between gap-2 py-1.5"
+                    className="group flex items-center justify-between gap-2 py-2"
                     style={{
                       borderTop: idx > 0 ? "0.5px solid var(--edge-hairline)" : undefined,
                     }}
                   >
                     <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                      <div className="flex min-w-0 items-center gap-1.5">
-                        <span className="truncate text-[11.5px] font-medium text-[var(--ink-primary)]">
-                          {preset.name}
-                        </span>
-                        <span
-                          className="shrink-0 rounded-full px-1.5 py-[1px] text-[9.5px] font-medium text-[var(--ink-secondary)]"
-                          style={{ border: "0.5px solid var(--edge-hairline)" }}
-                        >
-                          内置
-                        </span>
-                      </div>
-                      <span className="truncate text-[10px] text-[var(--ink-muted)]">
+                      <span className="truncate text-[12px] font-medium text-[var(--ink-primary)]">
+                        {preset.name}
+                      </span>
+                      <span className="truncate text-[10.5px] text-[var(--ink-muted)]">
                         {preset.description}
                       </span>
                     </div>
-                    <div className="flex shrink-0 items-center gap-1">
+                    <div className="flex shrink-0 items-center gap-0.5">
                       <button
                         type="button"
                         disabled={busy}
                         onClick={() => void handleLaunchFallbackPreset(preset, false)}
-                        className="tp-press inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-[6px] border-0 bg-[var(--ink-primary)] px-2 text-[10.5px] font-medium text-[var(--bg-canvas)] disabled:opacity-50"
+                        title="运行工作流"
+                        aria-label={`运行 ${preset.name}`}
+                        className="tp-press inline-flex h-[24px] w-[24px] cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)] disabled:opacity-45"
                       >
-                        {busy ? <Loader2 size={10} className="animate-spin" /> : <Play size={9.5} />}
-                        <span>拉起运行</span>
+                        {busy ? (
+                          <Loader2 size={11.5} className="animate-spin" />
+                        ) : (
+                          <Play size={11.5} strokeWidth={1.9} />
+                        )}
                       </button>
                       <button
                         type="button"
                         disabled={busy}
                         onClick={() => void handleLaunchFallbackPreset(preset, true)}
-                        className="tp-press inline-flex h-[22px] cursor-pointer items-center rounded-[6px] bg-transparent px-1.5 text-[10.5px] text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)] disabled:opacity-50"
-                        style={{ border: "0.5px solid var(--edge-hairline)" }}
+                        title="编辑工作流"
+                        aria-label={`编辑 ${preset.name}`}
+                        className="tp-press inline-flex h-[24px] w-[24px] cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-tertiary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)] disabled:opacity-45"
                       >
-                        编辑图
+                        <Pencil size={11.5} strokeWidth={1.8} />
                       </button>
                     </div>
                   </div>
@@ -1153,93 +624,20 @@ export function RoomWorkflowPanel({
         </div>
       </section>
 
-      {/* Section 4: 生效中的 Poteto 护栏与工程铁律 */}
+      {/* Section 3: 总工作流网络图入口 */}
       <section
-        className="flex flex-col gap-1.5 pt-3"
+        className="pt-2.5"
         style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
       >
-        <div className="flex items-center justify-between">
-          <span className="text-[11px] font-medium text-[var(--ink-tertiary)]">
-            生效中的 Poteto 护栏与工程铁律
-          </span>
-          <span className="tp-tabular text-[10.5px] text-[var(--ink-muted)]">
-            {guardrails.filter((g) => g.rule.enabled !== false).length}/{guardrails.length}
-          </span>
-        </div>
-
-        {guardrails.length === 0 ? (
-          <div className="py-2 text-[11px] leading-[1.5] text-[var(--ink-muted)]">
-            暂无护栏规则。在对话中纠偏 Bot 后可一键沉淀为 Poteto 护栏。
-          </div>
-        ) : (
-          <div className="flex flex-col">
-            {guardrails.map((entry, idx) => {
-              const enabled = entry.rule.enabled !== false;
-              const isHard = entry.rule.kind === "hard_block";
-              const hits = entry.rule.hitCount ?? 0;
-              const busy = busyGuardrailKey === entry.key;
-              return (
-                <div
-                  key={entry.key}
-                  className="group flex items-center justify-between gap-2 py-2"
-                  style={{
-                    borderTop: idx > 0 ? "0.5px solid var(--edge-hairline)" : undefined,
-                  }}
-                >
-                  <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                    {isHard ? (
-                      <ShieldAlert
-                        size={12}
-                        className="shrink-0"
-                        style={{ color: enabled ? "var(--status-warning)" : "var(--ink-muted)" }}
-                      />
-                    ) : (
-                      <ShieldCheck
-                        size={12}
-                        className="shrink-0"
-                        style={{ color: enabled ? "var(--ink-secondary)" : "var(--ink-muted)" }}
-                      />
-                    )}
-                    <div className="flex min-w-0 flex-1 flex-col">
-                      <span
-                        className={cn(
-                          "truncate text-[11.5px] font-medium",
-                          enabled ? "text-[var(--ink-primary)]" : "text-[var(--ink-muted)] line-through",
-                        )}
-                        title={entry.rule.description || entry.rule.name}
-                      >
-                        {entry.rule.name}
-                      </span>
-                      <span className="truncate text-[10px] text-[var(--ink-muted)]">
-                        {entry.ownerLabel}
-                        {hits > 0 ? ` · 已拦截 ${hits} 次` : ""}
-                      </span>
-                    </div>
-                  </div>
-
-                  <div className="flex shrink-0 items-center gap-1">
-                    <Switch
-                      checked={enabled}
-                      disabled={busy}
-                      onChange={() => void handleToggleGuardrail(entry)}
-                      ariaLabel={`开关护栏 ${entry.rule.name}`}
-                    />
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => void handleDeleteGuardrail(entry)}
-                      title="删除护栏"
-                      aria-label={`删除护栏 ${entry.rule.name}`}
-                      className="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded border-0 bg-transparent text-[var(--ink-muted)] opacity-0 transition-opacity hover:text-[var(--status-danger)] group-hover:opacity-100"
-                    >
-                      <Trash2 size={11} />
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
+        <button
+          type="button"
+          onClick={handleOpenMasterGraph}
+          className="tp-press flex h-[32px] w-full cursor-pointer items-center justify-center gap-1.5 rounded-[8px] bg-transparent px-3 text-[12px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+          style={{ border: "0.5px solid var(--edge-hairline)" }}
+        >
+          <GitBranch size={13} strokeWidth={1.8} />
+          <span>查看总工作流网络图</span>
+        </button>
       </section>
 
       {/* Visual Workflow Net Editor Modal */}

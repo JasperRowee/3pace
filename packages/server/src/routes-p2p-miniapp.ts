@@ -3262,6 +3262,12 @@ export function registerP2pAndMiniAppRoutes(
       return structuredClone(target);
     });
 
+    const prevPerms = ctx.store.getKv<Record<string, { allowIncomingControl: boolean; updatedAt: number }>>("friend_rc_perms") ?? {};
+    ctx.store.setKv("friend_rc_perms", {
+      ...prevPerms,
+      [friendId]: { allowIncomingControl: policy !== "off", updatedAt: Date.now() },
+    });
+
     if (policy === "off") {
       sync.endIncomingRemoteControlSessionsForFriend(friendId);
     }
@@ -3273,6 +3279,93 @@ export function registerP2pAndMiniAppRoutes(
         ok: true,
         friend: updatedFriend,
         policy,
+      },
+    };
+  };
+
+  const onGetFriendRemoteControlPermission = async (friendId: string): Promise<ExtRouteResult> => {
+    const friend = ctx.store.getSnapshot().friends.find((f) => f.id === friendId);
+    if (!friend) {
+      return {
+        handled: true,
+        status: 404,
+        payload: { ok: false, error: `Friend not found: ${friendId}` },
+      };
+    }
+    const perms = ctx.store.getKv<Record<string, { allowIncomingControl?: boolean; updatedAt?: number }>>("friend_rc_perms") ?? {};
+    const stored = perms[friendId];
+    const allowIncomingControl =
+      typeof stored?.allowIncomingControl === "boolean"
+        ? stored.allowIncomingControl
+        : (friend.remoteControlPolicy ?? "off") !== "off";
+    const peerOnline = friend.status === "online";
+    const peerAllowsMyControl: boolean | null = null;
+    return {
+      handled: true,
+      status: 200,
+      payload: {
+        ok: true,
+        friendId,
+        allowIncomingControl,
+        peerAllowsMyControl,
+        peerAllowsOutgoingControl: peerAllowsMyControl,
+        peerOnline,
+      },
+    };
+  };
+
+  const onPatchFriendRemoteControlPermission = async (
+    friendId: string,
+    body: Record<string, unknown>,
+  ): Promise<ExtRouteResult> => {
+    if (typeof body.allowIncomingControl !== "boolean") {
+      return {
+        handled: true,
+        status: 400,
+        payload: { ok: false, error: "allowIncomingControl must be a boolean" },
+      };
+    }
+    const allowIncomingControl = body.allowIncomingControl;
+    const existing = ctx.store.getSnapshot().friends.find((f) => f.id === friendId);
+    if (!existing) {
+      return {
+        handled: true,
+        status: 404,
+        payload: { ok: false, error: `Friend not found: ${friendId}` },
+      };
+    }
+
+    const prevPerms = ctx.store.getKv<Record<string, { allowIncomingControl: boolean; updatedAt: number }>>("friend_rc_perms") ?? {};
+    ctx.store.setKv("friend_rc_perms", {
+      ...prevPerms,
+      [friendId]: { allowIncomingControl, updatedAt: Date.now() },
+    });
+
+    ctx.store.mutate("friend_remote_control_permission_updated", (draft) => {
+      const target = draft.friends.find((f) => f.id === friendId);
+      if (!target) return;
+      if (!allowIncomingControl) {
+        target.remoteControlPolicy = "off";
+      } else if (!target.remoteControlPolicy || target.remoteControlPolicy === "off") {
+        target.remoteControlPolicy = "ask";
+      }
+    });
+
+    if (!allowIncomingControl) {
+      sync.endIncomingRemoteControlSessionsForFriend(friendId);
+    }
+
+    const peerAllowsMyControl: boolean | null = null;
+    return {
+      handled: true,
+      status: 200,
+      payload: {
+        ok: true,
+        friendId,
+        allowIncomingControl,
+        peerAllowsMyControl,
+        peerAllowsOutgoingControl: peerAllowsMyControl,
+        peerOnline: existing.status === "online",
       },
     };
   };
@@ -3438,6 +3531,9 @@ export function registerP2pAndMiniAppRoutes(
     app.get("/api/p2p/avatar/:botId", (req) => onAvatarGet(req.params?.botId ?? "", req.searchParams));
     app.get("/api/p2p/remote-control/session-status", (req) => onP2pRemoteControlSessionStatusGet(req.searchParams));
     app.get("/api/remote-control/incoming", () => onRemoteControlIncomingList());
+    app.get("/api/friends/:friendId/remote-control-permission", (req) =>
+      onGetFriendRemoteControlPermission(req.params?.friendId ?? ""),
+    );
     app.get("/api/remote-control/peers/:friendId/status", (req) =>
       onRemoteControlPeerStatus(req.params?.friendId ?? "", req.searchParams),
     );
@@ -3500,6 +3596,9 @@ export function registerP2pAndMiniAppRoutes(
     app.patch("/api/friends/:friendId/remote-control-policy", (req) =>
       onPatchFriendRemoteControlPolicy(req.params?.friendId ?? "", req.body ?? {}),
     );
+    app.patch("/api/friends/:friendId/remote-control-permission", (req) =>
+      onPatchFriendRemoteControlPermission(req.params?.friendId ?? "", req.body ?? {}),
+    );
     app.patch("/api/mini-apps/:id/state", (req) => onPatchMiniAppState(req.params?.id ?? "", req.body ?? {}));
     app.patch("/api/mini-apps/:id", (req) => onPatchMiniApp(req.params?.id ?? "", req.body ?? {}));
     app.patch("/api/plans/:id", (req) => onPatchPlan(req.params?.id ?? "", req.body ?? {}));
@@ -3522,6 +3621,8 @@ export function registerP2pAndMiniAppRoutes(
     if (pathname === "/api/plans") return onListPlans();
     const avatarParams = defaultMatchPath(pathname, "/api/p2p/avatar/:botId");
     if (avatarParams?.botId) return onAvatarGet(avatarParams.botId, searchParams);
+    const friendRcPermParams = defaultMatchPath(pathname, "/api/friends/:friendId/remote-control-permission");
+    if (friendRcPermParams?.friendId) return onGetFriendRemoteControlPermission(friendRcPermParams.friendId);
     const peerStatusParams = defaultMatchPath(pathname, "/api/remote-control/peers/:friendId/status");
     if (peerStatusParams?.friendId) return onRemoteControlPeerStatus(peerStatusParams.friendId, searchParams);
     const peerScreenParams = defaultMatchPath(pathname, "/api/remote-control/peers/:friendId/screen");
@@ -3566,6 +3667,10 @@ export function registerP2pAndMiniAppRoutes(
       const patchFriendRcParams = matchPathFn(pathname, "/api/friends/:friendId/remote-control-policy");
       if (patchFriendRcParams?.friendId) {
         return onPatchFriendRemoteControlPolicy(patchFriendRcParams.friendId, body);
+      }
+      const patchFriendRcPermParams = matchPathFn(pathname, "/api/friends/:friendId/remote-control-permission");
+      if (patchFriendRcPermParams?.friendId) {
+        return onPatchFriendRemoteControlPermission(patchFriendRcPermParams.friendId, body);
       }
       const patchAppStateParams = matchPathFn(pathname, "/api/mini-apps/:id/state");
       if (patchAppStateParams?.id) return onPatchMiniAppState(patchAppStateParams.id, body);

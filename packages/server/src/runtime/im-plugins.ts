@@ -408,6 +408,7 @@ function buildPluginStatus(
   let binaryPath: string | null = persisted?.binaryPath ?? null;
   let connected = Boolean(persisted?.connected);
   let enabled = Boolean(persisted?.enabled);
+  let notes = def.notes;
 
   if (def.id === "imessage") {
     const dbPath = getMacMessagesDbPath();
@@ -438,6 +439,16 @@ function buildPluginStatus(
     // Built-in Telegram Bot API support (no external npm package required)
     installed = true;
     binaryPath = "telegram-bot-api";
+    const secretsFile = loadImPluginSecrets(dataDir);
+    const botToken =
+      secretsFile.secrets.telegram?.botToken?.trim() ||
+      secretsFile.secrets.telegram?.token?.trim() ||
+      "";
+    if (!botToken) {
+      connected = false;
+      notes =
+        "当前未配置 @BotFather Bot Token，无法读取消息；可粘贴 Bot Token 连接，或直接在 3pace 后台浏览器登录 web.telegram.org 读取个人号消息。";
+    }
   } else if (def.transport === "mcp") {
     const localPkg = resolveInstalledMcpPackagePath(dataDir, def);
     if (localPkg) {
@@ -459,7 +470,7 @@ function buildPluginStatus(
     binaryPath,
     domain: def.domain,
     accountLabel: persisted?.accountLabel ?? null,
-    notes: def.notes,
+    notes,
     ...(def.installCommand ? { installCommand: def.installCommand } : {}),
     setupGuide: def.setupGuide,
     lastCheckedAt: persisted?.lastCheckedAt ?? Date.now(),

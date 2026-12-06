@@ -239,6 +239,8 @@ export function createBrowserHost({
   /** @type {Map<string, string>} */
   const partitionUserAgents = new Map();
   let tabSeq = 1;
+  /** @type {{ roomId: string | null, bounds: { x: number, y: number, width: number, height: number } | null, attachedView: any }} */
+  let splitState = { roomId: null, bounds: null, attachedView: null };
 
   function persistProfiles() {
     try {
@@ -278,6 +280,12 @@ export function createBrowserHost({
   }
 
   function getRoomContentBounds(room) {
+    if (room?.splitAttached && splitState.roomId === room.roomId && splitState.bounds) {
+      return {
+        width: Math.round(splitState.bounds.width),
+        height: Math.round(splitState.bounds.height),
+      };
+    }
     if (room?.win && !room.win.isDestroyed()) {
       const b = room.win.getContentBounds();
       if (b && b.width > 0 && b.height > 0) {
@@ -322,8 +330,78 @@ export function createBrowserHost({
     }
   }
 
+  function removeViewFromMainWindow(view) {
+    if (!view) return;
+    const mainWin = typeof getMainWindow === "function" ? getMainWindow() : null;
+    if (mainWin && !mainWin.isDestroyed()) {
+      try {
+        mainWin.contentView.removeChildView(view);
+      } catch {
+        // ignore if already removed
+      }
+    }
+  }
+
+  function syncSplitActiveView(room) {
+    if (!room || !room.splitAttached || splitState.roomId !== room.roomId) return;
+    const mainWin = typeof getMainWindow === "function" ? getMainWindow() : null;
+    if (!mainWin || mainWin.isDestroyed()) {
+      room.splitAttached = false;
+      splitState = { roomId: null, bounds: null, attachedView: null };
+      if (room.win && !room.win.isDestroyed()) {
+        attachActiveTabView(room);
+      }
+      return;
+    }
+
+    const activeTab = getActiveTab(room);
+    const nextView = activeTab && !activeTab.view.webContents.isDestroyed() ? activeTab.view : null;
+
+    if (splitState.attachedView && splitState.attachedView !== nextView) {
+      removeViewFromMainWindow(splitState.attachedView);
+      splitState.attachedView = null;
+    }
+
+    if (nextView) {
+      if (room.win && !room.win.isDestroyed() && room.attachedView === nextView) {
+        try {
+          room.win.contentView.removeChildView(nextView);
+        } catch {
+          // ignore if already removed
+        }
+        room.attachedView = null;
+      }
+
+      if (splitState.attachedView !== nextView) {
+        try {
+          mainWin.contentView.addChildView(nextView);
+          splitState.attachedView = nextView;
+        } catch (err) {
+          console.warn(
+            "[3pace:browser-host] failed to attach split WebContentsView:",
+            err instanceof Error ? err.message : String(err),
+          );
+        }
+      }
+
+      if (splitState.bounds) {
+        try {
+          nextView.setBounds(splitState.bounds);
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    updateRoomWindowTitle(room);
+  }
+
   function attachActiveTabView(room) {
     if (!room || !room.win || room.win.isDestroyed()) return;
+    if (room.splitAttached && splitState.roomId === room.roomId) {
+      syncSplitActiveView(room);
+      return;
+    }
     const activeTab = getActiveTab(room);
     const nextView = activeTab ? activeTab.view : null;
 
@@ -351,6 +429,10 @@ export function createBrowserHost({
 
   function destroyTabView(room, tab) {
     if (!tab) return;
+    if (splitState.attachedView === tab.view) {
+      removeViewFromMainWindow(tab.view);
+      splitState.attachedView = null;
+    }
     if (room?.win && !room.win.isDestroyed() && room.attachedView === tab.view) {
       try {
         room.win.contentView.removeChildView(tab.view);
@@ -577,6 +659,7 @@ export function createBrowserHost({
       activeTabId: null,
       attachedView: null,
       detached: false,
+      splitAttached: false,
       activeBotName: null,
       lastScreenshotSize: null,
       closing: false,
@@ -601,6 +684,11 @@ export function createBrowserHost({
     });
 
     win.on("closed", () => {
+      if (room.splitAttached || splitState.roomId === roomId) {
+        removeViewFromMainWindow(splitState.attachedView);
+        splitState = { roomId: null, bounds: null, attachedView: null };
+        room.splitAttached = false;
+      }
       const current = rooms.get(roomId);
       if (current === room) {
         rooms.delete(roomId);
@@ -667,6 +755,7 @@ export function createBrowserHost({
       profileId,
       profiles: profileStore.profiles.map((p) => ({ ...p })),
       detached: running ? Boolean(room.detached) : false,
+      splitAttached: running ? Boolean(room.splitAttached) : false,
       activeBotName: running ? (room.activeBotName ?? null) : null,
       backend: "electron",
       ...extra,
@@ -1089,7 +1178,7 @@ export function createBrowserHost({
       let buf = null;
       let imgSize = null;
 
-      if (room.detached) {
+      if (room.detached || room.splitAttached) {
         const pageShot = await captureViaPage();
         if (pageShot) {
           buf = pageShot.buf;
@@ -1105,7 +1194,7 @@ export function createBrowserHost({
         }
       }
 
-      if (!buf && !room.detached && room.win && !room.win.isDestroyed()) {
+      if (!buf && !room.detached && !room.splitAttached && room.win && !room.win.isDestroyed()) {
         // On macOS, a never-shown or hidden BrowserWindow may lack a WindowServer surface.
         // Realize it invisibly (opacity=0, click-through, showInactive) without stealing focus or flashing.
         try {
@@ -1179,6 +1268,7 @@ export function createBrowserHost({
         roomId: room.roomId,
         profileId: room.profileId,
         detached: Boolean(room.detached),
+        splitAttached: Boolean(room.splitAttached),
         activeBotName: room.activeBotName ?? null,
       };
     } catch (err) {
@@ -1188,6 +1278,7 @@ export function createBrowserHost({
         roomId,
         profileId: room.profileId,
         detached: Boolean(room.detached),
+        splitAttached: Boolean(room.splitAttached),
         activeBotName: room.activeBotName ?? null,
         error: err instanceof Error ? err.message : String(err),
       };
@@ -1213,11 +1304,187 @@ export function createBrowserHost({
     return { x, y };
   }
 
+  function isValidBounds(bounds) {
+    return Boolean(
+      bounds &&
+        typeof bounds === "object" &&
+        typeof bounds.x === "number" &&
+        Number.isFinite(bounds.x) &&
+        typeof bounds.y === "number" &&
+        Number.isFinite(bounds.y) &&
+        typeof bounds.width === "number" &&
+        Number.isFinite(bounds.width) &&
+        typeof bounds.height === "number" &&
+        Number.isFinite(bounds.height),
+    );
+  }
+
+  async function attachSplit(payload = {}) {
+    const roomId = normalizeRoomId(payload?.roomId);
+    const rawBounds = payload?.bounds && typeof payload.bounds === "object" ? payload.bounds : payload;
+    const mainWin = typeof getMainWindow === "function" ? getMainWindow() : null;
+    if (!mainWin || mainWin.isDestroyed()) {
+      return {
+        ...buildStatus(roomId),
+        ok: false,
+        status: 400,
+        error: "主窗口尚未就绪",
+      };
+    }
+    if (!isValidBounds(rawBounds)) {
+      return {
+        ...buildStatus(roomId),
+        ok: false,
+        status: 400,
+        error: "attachSplit 需要有效的 bounds ({ x, y, width, height })",
+      };
+    }
+
+    const nextBounds = {
+      x: Math.round(rawBounds.x),
+      y: Math.round(rawBounds.y),
+      width: Math.max(100, Math.round(rawBounds.width)),
+      height: Math.max(100, Math.round(rawBounds.height)),
+    };
+
+    if (typeof payload?.profileId === "string" && payload.profileId.trim()) {
+      const safeProfileId = sanitizeProfileId(payload.profileId);
+      if (safeProfileId && profileStore.profiles.some((p) => p.id === safeProfileId)) {
+        await switchRoomProfile(roomId, safeProfileId);
+      }
+    }
+
+    const room = ensureRoom(roomId);
+    const activeTab = resolveTargetTab(room);
+
+    if (typeof payload?.url === "string" && payload.url.trim() && activeTab && !activeTab.view.webContents.isDestroyed()) {
+      let currentUrl = "";
+      try {
+        currentUrl = activeTab.view.webContents.getURL() || activeTab.url || "";
+      } catch {
+        currentUrl = activeTab.url || "";
+      }
+      if (!currentUrl || currentUrl === "about:blank") {
+        const check = validateBrowserUrl(payload.url);
+        if (check.ok) {
+          activeTab.url = check.url;
+          activeTab.view.webContents.loadURL(check.url).catch((err) => {
+            console.warn(
+              "[3pace:browser-host] attachSplit loadURL failed:",
+              err instanceof Error ? err.message : String(err),
+            );
+          });
+        }
+      }
+    }
+
+    if (splitState.roomId && splitState.roomId !== roomId) {
+      detachSplit({ roomId: splitState.roomId });
+    }
+
+    if (room.detached || (room.win && !room.win.isDestroyed() && room.win.isVisible())) {
+      try {
+        room.win.hide();
+      } catch {
+        // ignore
+      }
+    }
+    room.detached = false;
+
+    if (activeTab && room.win && !room.win.isDestroyed() && room.attachedView === activeTab.view) {
+      try {
+        room.win.contentView.removeChildView(activeTab.view);
+      } catch {
+        // ignore
+      }
+      room.attachedView = null;
+    }
+
+    room.splitAttached = true;
+    splitState = {
+      roomId,
+      bounds: nextBounds,
+      attachedView: splitState.roomId === roomId ? splitState.attachedView : null,
+    };
+
+    syncSplitActiveView(room);
+    return buildStatus(roomId);
+  }
+
+  function updateSplitBounds(payload = {}) {
+    const rawRoomId = payload?.roomId;
+    const rawBounds = payload?.bounds && typeof payload.bounds === "object" ? payload.bounds : payload;
+    const roomId =
+      rawRoomId !== undefined && rawRoomId !== null && String(rawRoomId).trim()
+        ? normalizeRoomId(rawRoomId)
+        : splitState.roomId;
+    if (!roomId || splitState.roomId !== roomId) {
+      return buildStatus(roomId || DEFAULT_ROOM_ID);
+    }
+    if (!isValidBounds(rawBounds) || rawBounds.width < 50 || rawBounds.height < 50) {
+      return buildStatus(roomId);
+    }
+
+    const nextBounds = {
+      x: Math.round(rawBounds.x),
+      y: Math.round(rawBounds.y),
+      width: Math.round(rawBounds.width),
+      height: Math.round(rawBounds.height),
+    };
+    splitState.bounds = nextBounds;
+
+    const room = rooms.get(roomId);
+    const activeTab = room ? getActiveTab(room) : null;
+    if (activeTab && !activeTab.view.webContents.isDestroyed()) {
+      try {
+        activeTab.view.setBounds(nextBounds);
+      } catch {
+        // ignore
+      }
+    }
+    return buildStatus(roomId);
+  }
+
+  function detachSplit({ roomId: rawRoomId } = {}) {
+    const hasExplicitRoom = rawRoomId !== undefined && rawRoomId !== null && String(rawRoomId).trim().length > 0;
+    const requestedRoomId = hasExplicitRoom ? normalizeRoomId(rawRoomId) : splitState.roomId;
+
+    if (!splitState.roomId || (requestedRoomId && splitState.roomId !== requestedRoomId)) {
+      return buildStatus(requestedRoomId || DEFAULT_ROOM_ID);
+    }
+
+    const activeSplitRoomId = splitState.roomId;
+    const prevAttachedView = splitState.attachedView;
+    const room = rooms.get(activeSplitRoomId);
+    const activeTab = room ? getActiveTab(room) : null;
+
+    if (prevAttachedView) {
+      removeViewFromMainWindow(prevAttachedView);
+    }
+    if (activeTab && activeTab.view !== prevAttachedView) {
+      removeViewFromMainWindow(activeTab.view);
+    }
+
+    splitState = { roomId: null, bounds: null, attachedView: null };
+
+    if (room) {
+      room.splitAttached = false;
+      if (room.win && !room.win.isDestroyed()) {
+        attachActiveTabView(room);
+      }
+    }
+
+    return buildStatus(activeSplitRoomId);
+  }
+
   function detachRoom(rawRoomId) {
     const roomId = normalizeRoomId(rawRoomId);
     const room = ensureRoom(roomId);
     if (room.tabs.length === 0) {
       createTabInRoom(room, { url: "about:blank", activate: true });
+    }
+    if (room.splitAttached || splitState.roomId === roomId) {
+      detachSplit({ roomId });
     }
     positionAndShowDetachedWindow(room);
     return buildStatus(roomId);
@@ -1226,6 +1493,9 @@ export function createBrowserHost({
   function dockRoomBackground(rawRoomId) {
     const roomId = normalizeRoomId(rawRoomId);
     const room = rooms.get(roomId);
+    if (room && (room.splitAttached || splitState.roomId === roomId)) {
+      detachSplit({ roomId });
+    }
     if (room && room.win && !room.win.isDestroyed()) {
       try {
         room.win.hide();
@@ -1320,7 +1590,7 @@ export function createBrowserHost({
       return switchRoomProfile(roomId, payload?.profileId);
     }
 
-    if (action === "detach" || action === "popout") {
+    if (action === "detach" || action === "popout" || action === "popout_window") {
       return detachRoom(roomId);
     }
 
@@ -1586,6 +1856,11 @@ export function createBrowserHost({
 
   function destroyRoom(room) {
     if (!room) return;
+    if (room.splitAttached || splitState.roomId === room.roomId) {
+      removeViewFromMainWindow(splitState.attachedView);
+      splitState = { roomId: null, bounds: null, attachedView: null };
+      room.splitAttached = false;
+    }
     room.closing = true;
     rooms.delete(room.roomId);
     for (const tab of room.tabs) {
@@ -1617,6 +1892,9 @@ export function createBrowserHost({
   }
 
   function destroyAll() {
+    if (splitState.roomId || splitState.attachedView) {
+      detachSplit();
+    }
     for (const room of Array.from(rooms.values())) {
       destroyRoom(room);
     }
@@ -1632,6 +1910,9 @@ export function createBrowserHost({
     navigate,
     captureScreenshot,
     dispatchAction,
+    attachSplit,
+    updateSplitBounds,
+    detachSplit,
     detachRoom,
     dockRoomBackground,
     stopRoom,

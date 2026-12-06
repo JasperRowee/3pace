@@ -83,6 +83,10 @@ export interface LiveBrowserPanelProps {
   active?: boolean;
   /** Optional compact styling when rendered inside the narrow right floating dock */
   compact?: boolean;
+  /** Open same-window Antigravity-style right split-pane browser */
+  onExpandSplitBrowser?: () => void;
+  /** Whether the same-window split browser pane is currently open */
+  splitBrowserOpen?: boolean;
 }
 
 export function LiveBrowserPanel({
@@ -90,6 +94,8 @@ export function LiveBrowserPanel({
   initialUrl,
   active = true,
   compact = true,
+  onExpandSplitBrowser,
+  splitBrowserOpen = false,
 }: LiveBrowserPanelProps) {
   const [running, setRunning] = useState(false);
   const [detached, setDetached] = useState(false);
@@ -378,6 +384,20 @@ export function LiveBrowserPanel({
 
   const handleToggleDetach = async () => {
     if (togglingDetach) return;
+    if (onExpandSplitBrowser && !detached) {
+      setTogglingDetach(true);
+      setError(null);
+      try {
+        if (!running) {
+          const started = await handleLaunch();
+          if (!started) return;
+        }
+        onExpandSplitBrowser();
+      } finally {
+        setTogglingDetach(false);
+      }
+      return;
+    }
     setTogglingDetach(true);
     setError(null);
     try {
@@ -696,7 +716,7 @@ export function LiveBrowserPanel({
         </button>
 
         <div className="flex shrink-0 items-center gap-1">
-          {/* Prominent 侧面展开 / 收进后台 button */}
+          {/* Prominent 展开 / 收进后台 button */}
           <button
             type="button"
             disabled={togglingDetach || launching}
@@ -704,24 +724,30 @@ export function LiveBrowserPanel({
             title={
               detached
                 ? "收进后台小屏预览（保持页面与登录态）"
-                : "侧面展开独立浏览器窗口进行操作"
+                : splitBrowserOpen
+                  ? "浏览器已在右侧分屏展开"
+                  : "在主窗口右侧展开分屏浏览器"
             }
             className={cn(
               "tp-press inline-flex h-[24px] shrink-0 cursor-pointer items-center gap-1 rounded-[6px] px-2 text-[11px] font-medium outline-none transition-colors disabled:opacity-45",
-              detached
+              detached || splitBrowserOpen
                 ? "bg-[var(--bg-active)] text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
                 : "border-0 bg-[var(--ink-primary)] text-[var(--bg-canvas)] hover:opacity-90",
             )}
-            style={detached ? { border: "0.5px solid var(--edge-strong)" } : undefined}
+            style={
+              detached || splitBrowserOpen
+                ? { border: "0.5px solid var(--edge-strong)" }
+                : undefined
+            }
           >
             {togglingDetach ? (
               <Loader2 size={11} className="animate-spin" />
-            ) : detached ? (
+            ) : detached || splitBrowserOpen ? (
               <PanelRightClose size={11.5} strokeWidth={1.85} />
             ) : (
               <PanelRightOpen size={11.5} strokeWidth={1.85} />
             )}
-            <span>{detached ? "收进后台" : "侧面展开"}</span>
+            <span>{detached ? "收进后台" : splitBrowserOpen ? "已展开" : "展开"}</span>
           </button>
 
           {/* Subtle icon button: 系统 Chrome 打开 (Google OAuth fallback) */}

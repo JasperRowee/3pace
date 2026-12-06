@@ -18,6 +18,10 @@ import { MobileTabBar, type MobileTabId } from "./MobileTabBar.tsx";
 import { ChatDetailScreen } from "./screens/ChatDetailScreen.tsx";
 import { DocAndCodeViewer } from "./screens/DocAndCodeViewer.tsx";
 import { MiniAppViewerScreen } from "./screens/MiniAppViewerScreen.tsx";
+import {
+  MobileIncomingShareSheet,
+  type IncomingSharePayload,
+} from "./screens/MobileIncomingShareSheet.tsx";
 import { SheetMobileViewer } from "./screens/SheetMobileViewer.tsx";
 import { ChatsTab } from "./tabs/ChatsTab.tsx";
 import { ContactsTab } from "./tabs/ContactsTab.tsx";
@@ -109,6 +113,7 @@ export function MobileApp({
   const [miniAppSignedInOverrides, setMiniAppSignedInOverrides] = useState<Record<string, boolean>>({});
   const [engines, setEngines] = useState<EngineAccountStatus[]>(loadCachedEngines);
   const [enginesLoading, setEnginesLoading] = useState(false);
+  const [incomingShare, setIncomingShare] = useState<IncomingSharePayload | null>(null);
 
   const mountedFoldersRef = useRef(snapshot.mountedFolders);
   mountedFoldersRef.current = snapshot.mountedFolders;
@@ -282,6 +287,59 @@ export function MobileApp({
     window.addEventListener("3pace:open-notification", onOpenNotification);
     return () => window.removeEventListener("3pace:open-notification", onOpenNotification);
   }, [onRefresh]);
+
+  // External Share Target (?share_text=...&share_url=...&share_title=... or window "3pace:incoming-share")
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    try {
+      const url = new URL(window.location.href);
+      const shareTitle = url.searchParams.get("share_title")?.trim() || "";
+      const shareText = url.searchParams.get("share_text")?.trim() || "";
+      const shareUrl = url.searchParams.get("share_url")?.trim() || "";
+      if (shareTitle || shareText || shareUrl) {
+        setIncomingShare({
+          ...(shareTitle ? { title: shareTitle } : {}),
+          ...(shareText ? { text: shareText } : {}),
+          ...(shareUrl ? { url: shareUrl } : {}),
+        });
+        url.searchParams.delete("share_title");
+        url.searchParams.delete("share_text");
+        url.searchParams.delete("share_url");
+        const cleaned = `${url.pathname}${url.search}${url.hash}`;
+        window.history.replaceState(null, "", cleaned);
+      }
+    } catch {
+      // Ignore invalid URL environments
+    }
+
+    const onIncomingShare = (e: Event) => {
+      const detail = (
+        e as CustomEvent<
+          | {
+              title?: string;
+              text?: string;
+              url?: string;
+              share_title?: string;
+              share_text?: string;
+              share_url?: string;
+            }
+          | undefined
+        >
+      ).detail;
+      if (!detail) return;
+      const title = (detail.title ?? detail.share_title ?? "").trim();
+      const text = (detail.text ?? detail.share_text ?? "").trim();
+      const url = (detail.url ?? detail.share_url ?? "").trim();
+      if (!title && !text && !url) return;
+      setIncomingShare({
+        ...(title ? { title } : {}),
+        ...(text ? { text } : {}),
+        ...(url ? { url } : {}),
+      });
+    };
+    window.addEventListener("3pace:incoming-share", onIncomingShare);
+    return () => window.removeEventListener("3pace:incoming-share", onIncomingShare);
+  }, []);
 
   const needsYouCount = useMemo(
     () => snapshot.needsYou.filter((n) => !n.actionCardId || !cardStatusOverrides[n.actionCardId]).length,
@@ -666,6 +724,32 @@ export function MobileApp({
           onRefresh={onRefresh}
           onToggleSignedInLocal={(id, s) => setMiniAppSignedInOverrides((p) => ({ ...p, [id]: s }))}
           onBack={popScreen}
+        />
+      )}
+
+      {incomingShare && (
+        <MobileIncomingShareSheet
+          payload={incomingShare}
+          snapshot={snapshot}
+          api={api}
+          defaultThreadId={
+            topScreen?.kind === "thread"
+              ? topScreen.threadId
+              : isSplitWide && activeTab === "chats"
+                ? effectiveSplitThreadId
+                : null
+          }
+          onSent={(targetThreadId) => {
+            setIncomingShare(null);
+            setActiveTab("chats");
+            if (isSplitWide) {
+              setSelectedSplitThreadId(targetThreadId);
+              setStack([]);
+            } else {
+              setStack([{ kind: "thread", threadId: targetThreadId }]);
+            }
+          }}
+          onClose={() => setIncomingShare(null)}
         />
       )}
       </div>

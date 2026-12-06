@@ -34,9 +34,116 @@ let bridgeServer = null;
 let bridgeUrl = null;
 let bridgeToken = null;
 let mainWindow = null;
+let mainWindowReady = false;
 let creatingWindowPromise = null;
 let isQuitting = false;
 let cachedFoldersStatus = null;
+
+const MAX_PENDING_SHARES = 50;
+/** @type {Array<{ files: string[], filePaths: string[], url?: string, text?: string, receivedAt: number }>} */
+const pendingIncomingShares = [];
+/** @type {string[]} */
+let pendingOpenFilesBatch = [];
+let pendingOpenFilesTimer = null;
+
+function parseIncomingShareUrl(rawUrl) {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) return null;
+  let parsed;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return null;
+  }
+  if (parsed.protocol.toLowerCase() !== "threepace:") return null;
+  const host = (parsed.hostname || "").toLowerCase();
+  const pathname = (parsed.pathname || "").replace(/^\/+/, "").toLowerCase();
+  if (host !== "share" && pathname !== "share") return null;
+
+  const urlParam = parsed.searchParams.get("url")?.trim() || undefined;
+  const textParam = parsed.searchParams.get("text")?.trim() || undefined;
+  const files = parsed.searchParams
+    .getAll("file")
+    .map((f) => f.trim())
+    .filter(Boolean);
+
+  if (files.length === 0 && !urlParam && !textParam) return null;
+  return {
+    files,
+    filePaths: files,
+    ...(urlParam ? { url: urlParam } : {}),
+    ...(textParam ? { text: textParam } : {}),
+  };
+}
+
+function enqueueIncomingShare(rawPayload) {
+  const rawFiles = Array.isArray(rawPayload?.files)
+    ? rawPayload.files
+    : Array.isArray(rawPayload?.filePaths)
+      ? rawPayload.filePaths
+      : [];
+  const cleanFiles = Array.from(
+    new Set(
+      rawFiles
+        .filter((f) => typeof f === "string" && f.trim().length > 0)
+        .map((f) => f.trim()),
+    ),
+  );
+  const url = typeof rawPayload?.url === "string" && rawPayload.url.trim() ? rawPayload.url.trim() : undefined;
+  const text = typeof rawPayload?.text === "string" && rawPayload.text.trim() ? rawPayload.text.trim() : undefined;
+
+  if (cleanFiles.length === 0 && !url && !text) return;
+
+  const payload = {
+    files: cleanFiles,
+    filePaths: cleanFiles,
+    ...(url ? { url } : {}),
+    ...(text ? { text } : {}),
+    receivedAt: Date.now(),
+  };
+
+  const win = getMainWindow();
+  if (win && !win.isDestroyed() && mainWindowReady) {
+    try {
+      if (win.isMinimized()) win.restore();
+      win.show();
+      win.focus();
+      win.webContents.send("threePace:incomingShare", payload);
+      return;
+    } catch {
+      // Fall through to queue if webContents send fails
+    }
+  }
+
+  pendingIncomingShares.push(payload);
+  while (pendingIncomingShares.length > MAX_PENDING_SHARES) {
+    pendingIncomingShares.shift();
+  }
+
+  if (app.isReady() && !getMainWindow()) {
+    void createMainWindow();
+  }
+}
+
+function queueOpenFilePath(filePath) {
+  if (typeof filePath !== "string" || !filePath.trim()) return;
+  const normalized = filePath.trim();
+  if (!pendingOpenFilesBatch.includes(normalized)) {
+    pendingOpenFilesBatch.push(normalized);
+  }
+  if (pendingOpenFilesTimer) {
+    clearTimeout(pendingOpenFilesTimer);
+  }
+  pendingOpenFilesTimer = setTimeout(() => {
+    pendingOpenFilesTimer = null;
+    const files = pendingOpenFilesBatch.splice(0, pendingOpenFilesBatch.length);
+    if (files.length > 0) {
+      enqueueIncomingShare({ files });
+    }
+  }, 150);
+  if (typeof pendingOpenFilesTimer.unref === "function") {
+    pendingOpenFilesTimer.unref();
+  }
+}
 
 function getMainWindow() {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -958,6 +1065,27 @@ async function ensureElectronBridgeServer() {
         return;
       }
 
+      if (method === "POST" && pathname === "/browser/split-attach") {
+        const body = await readBridgeJsonBody(req);
+        const result = await browserHost.attachSplit(body);
+        sendBridgeJson(res, result.status ?? (result.ok ? 200 : 400), result);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/browser/split-bounds") {
+        const body = await readBridgeJsonBody(req);
+        const result = browserHost.updateSplitBounds(body);
+        sendBridgeJson(res, result.status ?? (result.ok ? 200 : 400), result);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/browser/split-detach") {
+        const body = await readBridgeJsonBody(req);
+        const result = browserHost.detachSplit(body);
+        sendBridgeJson(res, result.status ?? (result.ok ? 200 : 400), result);
+        return;
+      }
+
       if (method === "GET" && pathname === "/browser/profiles") {
         const roomId = reqUrl.searchParams.get("roomId") || undefined;
         sendBridgeJson(res, 200, browserHost.listProfiles(roomId));
@@ -1706,6 +1834,26 @@ function registerIpcHandlers() {
   ipcMain.handle("threePace:browserDock", async (_event, roomId) => {
     return browserHost.dockRoomBackground(roomId);
   });
+
+  ipcMain.handle("threePace:browserAttachSplit", async (_event, payload) => {
+    return browserHost.attachSplit(payload);
+  });
+
+  ipcMain.handle("threePace:browserUpdateSplitBounds", async (_event, payload) => {
+    return browserHost.updateSplitBounds(payload);
+  });
+
+  ipcMain.handle("threePace:browserDetachSplit", async (_event, payload) => {
+    return browserHost.detachSplit(typeof payload === "string" ? { roomId: payload } : payload);
+  });
+
+  ipcMain.handle("threePace:browserPopoutWindow", async (_event, roomId) => {
+    return browserHost.detachRoom(typeof roomId === "object" && roomId !== null ? roomId.roomId : roomId);
+  });
+
+  ipcMain.handle("threePace:consumePendingShares", async () => {
+    return pendingIncomingShares.splice(0, pendingIncomingShares.length);
+  });
 }
 
 const ALLOWED_LOCAL_ORIGINS = new Set([
@@ -1751,9 +1899,20 @@ async function createMainWindowImpl() {
 
   win.__threePaceMainWindow = true;
   mainWindow = win;
+  mainWindowReady = false;
+  win.webContents.on("did-finish-load", () => {
+    if (mainWindow === win && !win.isDestroyed()) {
+      mainWindowReady = true;
+    }
+  });
+  win.on("close", () => {
+    // Detach any split-pane WebContentsView back to its background room window before mainWindow closes
+    browserHost.detachSplit();
+  });
   win.on("closed", () => {
     if (mainWindow === win) {
       mainWindow = null;
+      mainWindowReady = false;
     }
     if (process.platform !== "darwin") {
       browserHost.destroyAll();
@@ -1856,7 +2015,28 @@ const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
   app.quit();
 } else {
-  app.on("second-instance", () => {
+  app.on("open-file", (event, filePath) => {
+    event.preventDefault();
+    queueOpenFilePath(filePath);
+  });
+
+  app.on("open-url", (event, rawUrl) => {
+    event.preventDefault();
+    const parsed = parseIncomingShareUrl(rawUrl);
+    if (parsed) {
+      enqueueIncomingShare(parsed);
+    }
+  });
+
+  app.on("second-instance", (_event, argv) => {
+    if (Array.isArray(argv)) {
+      for (const arg of argv) {
+        if (typeof arg === "string" && arg.startsWith("threepace://")) {
+          const parsed = parseIncomingShareUrl(arg);
+          if (parsed) enqueueIncomingShare(parsed);
+        }
+      }
+    }
     const win = getMainWindow();
     if (win) {
       if (win.isMinimized()) win.restore();
@@ -1867,7 +2047,17 @@ if (!gotSingleInstanceLock) {
     }
   });
 
-  app.whenReady().then(() => createMainWindow());
+  app.whenReady().then(() => {
+    try {
+      app.setAsDefaultProtocolClient("threepace");
+    } catch (err) {
+      console.warn(
+        "[3pace] failed to register threepace:// protocol:",
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+    return createMainWindow();
+  });
 
   app.on("activate", () => {
     const win = getMainWindow();

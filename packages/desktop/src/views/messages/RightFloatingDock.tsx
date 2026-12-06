@@ -92,13 +92,24 @@ import {
   formatWakeupTriggerLabel,
   resolveTaskMessageId,
 } from "../RightDock.tsx";
+import {
+  RemoteScreenControlModal,
+  type RemoteScreenControlTarget,
+} from "../RemoteScreenControlModal.tsx";
 
 const API_ORIGIN =
   typeof window !== "undefined" && window.location.protocol === "file:"
     ? "http://127.0.0.1:19300"
     : "";
 
-export type DockSection = "screen" | "files" | "skills" | "workflow" | "tasks" | "settings";
+export type DockSection =
+  | "screen"
+  | "files"
+  | "skills"
+  | "workflow"
+  | "tasks"
+  | "settings"
+  | "remote";
 export type ScreenSubTab = "browser" | "terminal" | "control";
 
 export interface InlineFileItem {
@@ -125,6 +136,16 @@ const DOCK_BUTTONS: ReadonlyArray<{
   { id: "skills", label: "技能", Icon: Sparkles },
   { id: "workflow", label: "工作流", Icon: SlidersHorizontal },
   { id: "tasks", label: "任务", Icon: ListChecks },
+  { id: "settings", label: "设置", Icon: Settings },
+];
+
+const FRIEND_DM_DOCK_BUTTONS: ReadonlyArray<{
+  id: DockSection;
+  label: string;
+  Icon: typeof Monitor;
+}> = [
+  { id: "files", label: "文件", Icon: FileText },
+  { id: "remote", label: "远程控制", Icon: Monitor },
   { id: "settings", label: "设置", Icon: Settings },
 ];
 
@@ -1646,6 +1667,8 @@ function InlineScreenPanel({
   onSelectScreenKind,
   onUpdateSharedScreen,
   onChangeDisplayMode,
+  onExpandSplitBrowser,
+  splitBrowserOpen,
   pendingTerminalCommand,
   onConsumePendingTerminalCommand,
 }: {
@@ -1664,6 +1687,8 @@ function InlineScreenPanel({
     miniAppId?: string | null;
   }) => void;
   onChangeDisplayMode: (mode: ScreenDisplayMode) => void;
+  onExpandSplitBrowser?: () => void;
+  splitBrowserOpen?: boolean;
   pendingTerminalCommand?: { id: number; command: string } | null;
   onConsumePendingTerminalCommand?: () => void;
 }) {
@@ -1745,6 +1770,8 @@ function InlineScreenPanel({
             active={panelVisible && activeSubTab === "browser"}
             initialUrl={sharedScreen?.browserUrl}
             compact={true}
+            onExpandSplitBrowser={onExpandSplitBrowser}
+            splitBrowserOpen={splitBrowserOpen}
           />
         </div>
       ) : null}
@@ -4292,6 +4319,162 @@ function DockSettingsTab({
 /* RightFloatingDock: Top Card (Avatar + Name + 3×2 Grid) + Bottom Inline Card */
 /* -------------------------------------------------------------------------- */
 
+function FriendRemoteControlPanel({
+  friend,
+}: {
+  friend?: { id: string; name: string; status?: string };
+}) {
+  const [allowIncoming, setAllowIncoming] = useState(false);
+  const [peerAllowsOutgoing, setPeerAllowsOutgoing] = useState<boolean | undefined>(undefined);
+  const [peerOnline, setPeerOnline] = useState<boolean>(friend?.status === "online");
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [remoteTarget, setRemoteTarget] = useState<RemoteScreenControlTarget | null>(null);
+
+  const friendId = friend?.id ?? "";
+  const friendName = friend?.name ?? "好友";
+
+  useEffect(() => {
+    setPeerOnline(friend?.status === "online");
+  }, [friend?.status]);
+
+  useEffect(() => {
+    if (!friendId) {
+      setLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+    void desktopApi
+      .getFriendRemoteControlPermission(friendId)
+      .then((res) => {
+        if (cancelled) return;
+        setAllowIncoming(Boolean(res.allowIncomingControl));
+        if (res.peerAllowsOutgoingControl !== undefined) {
+          setPeerAllowsOutgoing(Boolean(res.peerAllowsOutgoingControl));
+        }
+        if (res.peerOnline !== undefined) {
+          setPeerOnline(Boolean(res.peerOnline));
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [friendId]);
+
+  const handleToggleAllowIncoming = async (next: boolean) => {
+    if (!friendId || saving) return;
+    setSaving(true);
+    setAllowIncoming(next);
+    setError(null);
+    try {
+      const res = await desktopApi.setFriendRemoteControlPermission(friendId, next);
+      if (!res.ok) {
+        setAllowIncoming(!next);
+        setError(res.error ?? "更新权限失败");
+      } else {
+        setAllowIncoming(Boolean(res.allowIncomingControl));
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  if (!friend) {
+    return (
+      <div className="px-3 py-6 text-center text-[11.5px] text-[var(--ink-muted)]">
+        未找到好友信息
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex flex-col px-3 py-2.5">
+      {/* Section 1: 允许对方控制我的电脑 */}
+      <section className="flex flex-col gap-1.5 pb-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+            <span className="text-[12px] font-medium text-[var(--ink-primary)]">
+              允许对方控制我的电脑
+            </span>
+            <span className="text-[10.5px] leading-[1.4] text-[var(--ink-muted)]">
+              开启后，{friendName} 可向你发起远程屏幕控制请求
+            </span>
+          </div>
+          <Switch
+            checked={allowIncoming}
+            disabled={loading || saving}
+            onChange={(next) => void handleToggleAllowIncoming(next)}
+            ariaLabel="允许对方控制我的电脑"
+          />
+        </div>
+        {error ? (
+          <span className="text-[10.5px]" style={{ color: "var(--status-danger)" }}>
+            {error}
+          </span>
+        ) : null}
+      </section>
+
+      {/* Section 2: 控制对方的电脑 */}
+      <section
+        className="flex flex-col gap-2.5 pt-3"
+        style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[12px] font-medium text-[var(--ink-primary)]">
+            控制对方的电脑
+          </span>
+          <span className="inline-flex items-center gap-1 text-[10.5px] text-[var(--ink-secondary)]">
+            <span
+              className="h-1.5 w-1.5 rounded-full"
+              style={{
+                background: peerOnline ? "var(--status-online)" : "var(--ink-muted)",
+              }}
+            />
+            <span>{peerOnline ? "对方已在线" : "对方离线"}</span>
+          </span>
+        </div>
+
+        <div className="flex items-center justify-between text-[11px] text-[var(--ink-tertiary)]">
+          <span>对方授权状态</span>
+          <span className="font-medium text-[var(--ink-secondary)]">
+            {peerAllowsOutgoing === true
+              ? "已授权控制"
+              : peerAllowsOutgoing === false
+                ? "暂未授权"
+                : "发起时向对方确认"}
+          </span>
+        </div>
+
+        <button
+          type="button"
+          onClick={() =>
+            setRemoteTarget({
+              mode: "peer",
+              friendId: friend.id,
+              friendName: friend.name,
+            })
+          }
+          className="tp-press flex h-[32px] w-full cursor-pointer items-center justify-center gap-1.5 rounded-[8px] border-0 bg-[var(--ink-primary)] px-3 text-[12px] font-medium text-[var(--bg-canvas)] transition-opacity hover:opacity-90"
+        >
+          <Monitor size={13} strokeWidth={1.85} />
+          <span>发起远程控制</span>
+        </button>
+      </section>
+
+      <RemoteScreenControlModal
+        target={remoteTarget}
+        onClose={() => setRemoteTarget(null)}
+      />
+    </div>
+  );
+}
+
 export interface RightFloatingDockProps {
   visible: boolean;
   activeSection: DockSection;
@@ -4308,6 +4491,8 @@ export interface RightFloatingDockProps {
     miniAppId?: string | null;
   }) => void;
   onChangeScreenDisplayMode: (mode: ScreenDisplayMode) => void;
+  onExpandSplitBrowser?: () => void;
+  splitBrowserOpen?: boolean;
   onExpandFileSidebar: (item: InlineFileItem) => void;
   onMentionBot?: (botName: string) => void;
   onInsertText?: (text: string) => void;
@@ -4328,6 +4513,8 @@ export function RightFloatingDock({
   onSelectScreenKind,
   onUpdateSharedScreen,
   onChangeScreenDisplayMode,
+  onExpandSplitBrowser,
+  splitBrowserOpen,
   onExpandFileSidebar,
   onMentionBot,
   onInsertText,
@@ -4412,6 +4599,20 @@ export function RightFloatingDock({
           : "离线 · 好友直连"
         : thread?.subtitle ?? "";
 
+  const isFriendDm = thread?.kind === "friend_dm";
+  const dockButtons = isFriendDm ? FRIEND_DM_DOCK_BUTTONS : DOCK_BUTTONS;
+
+  useEffect(() => {
+    if (!thread) return;
+    if (isFriendDm) {
+      if (activeSection !== "files" && activeSection !== "remote" && activeSection !== "settings") {
+        onSelectSection("remote");
+      }
+    } else if (activeSection === "remote") {
+      onSelectSection("tasks");
+    }
+  }, [thread, isFriendDm, activeSection, onSelectSection]);
+
   if (!thread) return null;
 
   return (
@@ -4462,9 +4663,12 @@ export function RightFloatingDock({
           style={{ background: "var(--edge-hairline)" }}
         />
 
-        {/* 2 Columns × 3 Rows Grid: 屏幕 / 文件 / 技能 / 工作流 / 任务 / 设置 */}
-        <nav aria-label="工作区切换" className="grid grid-cols-2 gap-1.5">
-          {DOCK_BUTTONS.map(({ id, label, Icon }) => {
+        {/* Friend DM: 3 clean tabs (文件 / 远程控制 / 设置); Group & Bot DM: 2×3 Grid */}
+        <nav
+          aria-label="工作区切换"
+          className={cn("grid gap-1.5", isFriendDm ? "grid-cols-3" : "grid-cols-2")}
+        >
+          {dockButtons.map(({ id, label, Icon }) => {
             const isActive = activeSection === id;
             const showDot =
               (id === "screen" && (Boolean(sharedScreen?.activeKind) || runningProcCount > 0)) ||
@@ -4518,9 +4722,15 @@ export function RightFloatingDock({
           boxShadow: "var(--shadow-float)",
         }}
       >
-        {activeSection === "tasks" ? <InlineTasksPanel focusedBotId={focusedBotId} /> : null}
+        {activeSection === "remote" && isFriendDm ? (
+          <FriendRemoteControlPanel friend={dmFriend} />
+        ) : null}
 
-        {activeSection === "screen" ? (
+        {activeSection === "tasks" && !isFriendDm ? (
+          <InlineTasksPanel focusedBotId={focusedBotId} />
+        ) : null}
+
+        {activeSection === "screen" && !isFriendDm ? (
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
             <InlineScreenPanel
               threadId={thread.id}
@@ -4533,6 +4743,8 @@ export function RightFloatingDock({
               onSelectScreenKind={onSelectScreenKind}
               onUpdateSharedScreen={onUpdateSharedScreen}
               onChangeDisplayMode={onChangeScreenDisplayMode}
+              onExpandSplitBrowser={onExpandSplitBrowser}
+              splitBrowserOpen={splitBrowserOpen}
               pendingTerminalCommand={pendingTerminalCommand}
               onConsumePendingTerminalCommand={onConsumePendingTerminalCommand}
             />
@@ -4549,7 +4761,7 @@ export function RightFloatingDock({
           />
         ) : null}
 
-        {activeSection === "skills" ? (
+        {activeSection === "skills" && !isFriendDm ? (
           <RoomSkillsPanel
             threadId={thread.id}
             group={group}
@@ -4558,7 +4770,7 @@ export function RightFloatingDock({
           />
         ) : null}
 
-        {activeSection === "workflow" ? (
+        {activeSection === "workflow" && !isFriendDm ? (
           <RoomWorkflowPanel
             threadId={thread.id}
             group={group}

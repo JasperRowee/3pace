@@ -725,6 +725,9 @@ export function WorkflowNetEditorModal({
 
   return createPortal(
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="工作流编辑器"
       className="fixed inset-0 z-[120] flex items-center justify-center p-4"
       style={{ background: "rgba(15, 18, 24, 0.36)", backdropFilter: "blur(6px)" }}
       onClick={onClose}

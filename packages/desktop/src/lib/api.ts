@@ -3089,6 +3089,113 @@ export const desktopApi = {
       error: res.data?.error ?? (!res.ok ? `取消运行失败 (HTTP ${res.status})` : undefined),
     };
   },
+
+  async ingestSharedFiles(payload: {
+    threadId: string;
+    filePaths?: string[];
+    text?: string;
+    url?: string;
+  }): Promise<{ ok: boolean; messageId?: string; ingestedCount?: number; error?: string }> {
+    const res = await reqJson<{
+      ok?: boolean;
+      messageId?: string;
+      message?: { id?: string };
+      ingestedCount?: number;
+      uploadedCount?: number;
+      error?: string;
+    }>("/api/share/ingest-files", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      messageId: res.data?.messageId ?? res.data?.message?.id,
+      ingestedCount: res.data?.ingestedCount ?? res.data?.uploadedCount ?? 0,
+      error: res.data?.error ?? (!res.ok ? `转发失败 (HTTP ${res.status})` : undefined),
+    };
+  },
+
+  async getFriendRemoteControlPermission(friendId: string): Promise<{
+    ok: boolean;
+    allowIncomingControl: boolean;
+    peerAllowsOutgoingControl: boolean | null;
+    peerOnline?: boolean;
+    error?: string;
+  }> {
+    const res = await reqJson<{
+      ok?: boolean;
+      allowIncomingControl?: boolean;
+      peerAllowsOutgoingControl?: boolean | null;
+      peerAllowsMyControl?: boolean | null;
+      peerOnline?: boolean;
+      error?: string;
+    }>(`/api/friends/${encodeURIComponent(friendId)}/remote-control-permission`);
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      allowIncomingControl: Boolean(res.data?.allowIncomingControl),
+      peerAllowsOutgoingControl:
+        res.data?.peerAllowsOutgoingControl ?? res.data?.peerAllowsMyControl ?? null,
+      peerOnline: res.data?.peerOnline,
+      error: res.data?.error ?? (!res.ok ? `获取远程控制权限失败 (HTTP ${res.status})` : undefined),
+    };
+  },
+
+  async setFriendRemoteControlPermission(
+    friendId: string,
+    allowIncomingControl: boolean,
+  ): Promise<{
+    ok: boolean;
+    allowIncomingControl: boolean;
+    peerAllowsOutgoingControl: boolean | null;
+    peerOnline?: boolean;
+    error?: string;
+  }> {
+    const res = await reqJson<{
+      ok?: boolean;
+      allowIncomingControl?: boolean;
+      peerAllowsOutgoingControl?: boolean | null;
+      peerAllowsMyControl?: boolean | null;
+      peerOnline?: boolean;
+      error?: string;
+    }>(`/api/friends/${encodeURIComponent(friendId)}/remote-control-permission`, {
+      method: "PATCH",
+      body: JSON.stringify({ allowIncomingControl }),
+    });
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      allowIncomingControl:
+        res.data?.allowIncomingControl !== undefined
+          ? Boolean(res.data.allowIncomingControl)
+          : allowIncomingControl,
+      peerAllowsOutgoingControl:
+        res.data?.peerAllowsOutgoingControl ?? res.data?.peerAllowsMyControl ?? null,
+      peerOnline: res.data?.peerOnline,
+      error: res.data?.error ?? (!res.ok ? `更新远程控制权限失败 (HTTP ${res.status})` : undefined),
+    };
+  },
+
+  async triggerHeartbeatTestBriefing(): Promise<{
+    ok: boolean;
+    summary?: string;
+    createdCount?: number;
+    error?: string;
+  }> {
+    const res = await reqJson<{
+      ok?: boolean;
+      summary?: string;
+      createdCount?: number;
+      error?: string;
+    }>("/api/assistant/heartbeat/test-briefing", {
+      method: "POST",
+      body: "{}",
+    });
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      summary: res.data?.summary,
+      createdCount: res.data?.createdCount,
+      error: res.data?.error ?? (!res.ok ? `测试简报发送失败 (HTTP ${res.status})` : undefined),
+    };
+  },
 };
 
 export interface IdeTerminalSessionInfo {

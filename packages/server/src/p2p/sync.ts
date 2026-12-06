@@ -9035,8 +9035,10 @@ export class P2pSyncCoordinator {
       };
     }
 
+    const rcPerms = this.store.getKv<Record<string, { allowIncomingControl?: boolean }>>("friend_rc_perms");
+    const explicitPerm = rcPerms?.[friend.id];
     const policy = friend.remoteControlPolicy ?? "off";
-    if (policy === "off") {
+    if (explicitPerm?.allowIncomingControl === false || policy === "off") {
       return {
         ok: false,
         status: "disabled",
@@ -9185,7 +9187,9 @@ export class P2pSyncCoordinator {
       };
     }
     const friend = this.store.getSnapshot().friends.find((f) => f.id === session.friendId && !f.removedByPeer);
-    if (!friend || (friend.remoteControlPolicy ?? "off") === "off") {
+    const rcPerms = this.store.getKv<Record<string, { allowIncomingControl?: boolean }>>("friend_rc_perms");
+    const explicitPerm = friend ? rcPerms?.[friend.id] : undefined;
+    if (!friend || explicitPerm?.allowIncomingControl === false || (friend.remoteControlPolicy ?? "off") === "off") {
       session.status = "ended";
       return { ok: false, status: 403, error: "对方已关闭好友远程控制权限" };
     }

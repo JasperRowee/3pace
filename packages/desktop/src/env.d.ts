@@ -14,6 +14,30 @@ export interface PrintToPdfResult {
   error?: string;
 }
 
+export interface BrowserSplitBoundsRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface BrowserSplitBoundsPayload {
+  roomId?: string;
+  bounds: BrowserSplitBoundsRect;
+  url?: string;
+  profileId?: string;
+}
+
+export interface IncomingSharePayload {
+  id?: string;
+  filePaths?: string[];
+  files?: string[];
+  url?: string;
+  text?: string;
+  source?: string;
+  receivedAt?: number;
+}
+
 export interface ThreePaceElectronBridge {
   isElectron: true;
   pickFolder: () => Promise<string | null>;
@@ -21,8 +45,26 @@ export interface ThreePaceElectronBridge {
   setLoginItem: (enabled: boolean) => Promise<boolean>;
   revealInFinder: (absPath: string) => Promise<boolean>;
   copyFileToClipboard?: (absPath: string) => Promise<boolean>;
+  openExternalPath?: (absPath: string) => Promise<boolean>;
+  openWithApp?: (absPath: string, appName: string) => Promise<boolean>;
+  showNativeShareMenu?: (
+    payload: Record<string, unknown>,
+  ) => Promise<{ ok?: boolean; error?: string }>;
+  setDockBadge?: (count: number) => Promise<boolean>;
   getPathForFile?: (file: File) => string;
   printToPdf?: (payload: PrintToPdfPayload) => Promise<PrintToPdfResult>;
+  browserDetach?: (roomId?: string) => Promise<{ ok?: boolean; error?: string }>;
+  browserDock?: (roomId?: string) => Promise<{ ok?: boolean; error?: string }>;
+  browserAttachSplit?: (
+    payload: BrowserSplitBoundsPayload,
+  ) => Promise<{ ok?: boolean; error?: string; url?: string; title?: string }>;
+  browserUpdateSplitBounds?: (
+    payload: BrowserSplitBoundsPayload,
+  ) => Promise<{ ok?: boolean; error?: string }>;
+  browserDetachSplit?: (payload: { roomId?: string }) => Promise<{ ok?: boolean; error?: string }>;
+  browserPopoutWindow?: (payload: { roomId?: string }) => Promise<{ ok?: boolean; error?: string }>;
+  onIncomingShare?: (listener: (payload: IncomingSharePayload) => void) => () => void;
+  consumePendingShares?: () => Promise<IncomingSharePayload[]>;
 }
 
 export interface ThreePaceDesktopBridge {

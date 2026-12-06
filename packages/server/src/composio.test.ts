@@ -155,8 +155,8 @@ describe("Composio API v3.1 Integration & 28-App Catalog", () => {
         return send(200, {
           items: [
             { slug: "gmail", name: "Gmail" },
-            { slug: "perplexityai", name: "Perplexity AI", description: "AI 联网深度搜索与引用问答", categories: ["data", "search"] },
-            { slug: "attio", name: "Attio CRM", description: "新一代关系型客户与交易管道管理", categories: ["crm", "sales"] },
+            { slug: "databricks", name: "Databricks", description: "云端大数据湖仓与 SQL 分析", categories: ["data", "search"] },
+            { slug: "brex", name: "Brex", description: "企业卡与财务费用报销管理", categories: ["crm", "sales"] },
           ],
         });
       }
@@ -218,7 +218,7 @@ describe("Composio API v3.1 Integration & 28-App Catalog", () => {
     expect(CURATED_APPS.length).toBeGreaterThanOrEqual(85);
     const categories = new Set(CURATED_APPS.map((a) => a.category));
     expect(categories).toEqual(
-      new Set(["谷歌套件", "办公协作", "研发设计", "社交消息", "商业财务", "苹果与本地", "数据与云"]),
+      new Set(["谷歌套件", "办公协作", "研发设计", "社交消息", "商业财务", "AI 与检索", "数据与云"]),
     );
 
     const getRes = await handleComposioGetRoute(store, "/api/composio/status");
@@ -268,12 +268,12 @@ describe("Composio API v3.1 Integration & 28-App Catalog", () => {
     expect(mcpEntry?.commandOrUrl).toBe(`${mockOrigin}/mcp/trs_mock_1`);
     expect(mcpEntry?.enabled).toBe(true);
 
-    // Verify 88 curated + 2 dynamic v3 toolkits merge: gmail ACTIVE, github DISCONNECTED, perplexityai & attio dynamically merged
+    // Verify curated + 2 dynamic v3 toolkits merge: gmail ACTIVE, github DISCONNECTED, databricks & brex dynamically merged
     expect(status.apps).toHaveLength(CURATED_APPS.length + 2);
     const gmail = status.apps.find((a) => a.slug === "gmail");
     const github = status.apps.find((a) => a.slug === "github");
-    const perplexity = status.apps.find((a) => a.slug === "perplexityai");
-    const attio = status.apps.find((a) => a.slug === "attio");
+    const databricks = status.apps.find((a) => a.slug === "databricks");
+    const brex = status.apps.find((a) => a.slug === "brex");
     expect(gmail?.connected).toBe(true);
     expect(gmail?.status).toBe("ACTIVE");
     expect(gmail?.accounts).toMatchObject([
@@ -287,8 +287,8 @@ describe("Composio API v3.1 Integration & 28-App Catalog", () => {
     ]);
     expect(github?.connected).toBe(false);
     expect(github?.status).toBe("DISCONNECTED");
-    expect(perplexity?.category).toBe("数据与云");
-    expect(attio?.category).toBe("商业财务");
+    expect(databricks?.category).toBe("数据与云");
+    expect(brex?.category).toBe("商业财务");
 
     // Reuses existing session on subsequent status calls
     const statusAgain = await getComposioStatus(store);

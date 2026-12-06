@@ -6,6 +6,7 @@ import type {
   AiEngineId,
   ArenaMediaKind,
   AssistantHeartbeatConfig,
+  ChatAttachment,
   DocItem,
   EventTriggerRule,
   InboxItem,
@@ -54,7 +55,8 @@ import {
   submitArenaV2HumanScores,
 } from "./ai/model-lab-arena.ts";
 import { resolveThreadExecutionWorkspace, runSinglePrompt, stopThreadAiRun } from "./ai/runner.ts";
-import { dispatchBotToThread, pushMessageToP2pIfRegistered, unlockThreadOneShotGreenlight } from "./chat-engine.ts";
+import { saveUploadedAttachment } from "./attachments.ts";
+import { dispatchBotToThread, postThreadMessage, pushMessageToP2pIfRegistered, unlockThreadOneShotGreenlight } from "./chat-engine.ts";
 import type { ThreePaceStore } from "./db.ts";
 import { type WorkspaceImportOptions, importWorkspaceBackupReadOnly } from "./migrate.ts";
 import {
@@ -75,9 +77,14 @@ import {
 import {
   addHeartbeatFeedbackRule,
   loadAssistantHeartbeatConfig,
+  manageAssistantHeartbeat,
   normalizeInboxItemBucket,
   runAssistantHeartbeatOnce,
   saveAssistantHeartbeatConfig,
+  sendAssistantTestBriefing,
+  type ExtendedAssistantHeartbeatConfig,
+  type HeartbeatCustomCheck,
+  type ManageHeartbeatInput,
 } from "./runtime/assistant-heartbeat.ts";
 import {
   execRealProcessCommand,
@@ -2220,8 +2227,17 @@ export async function handleExtendedMutationRoute(
     return { handled: true, status: 200, payload: { ok: true, coreWorkflow: updated } };
   }
 
+  if (method === "POST" && pathname === "/api/internal/collab/manage-heartbeat") {
+    const res = manageAssistantHeartbeat(store, store.dataDir, body as ManageHeartbeatInput);
+    return {
+      handled: true,
+      status: res.ok ? 200 : 400,
+      payload: res,
+    };
+  }
+
   if (method === "PATCH" && pathname === "/api/assistant/heartbeat") {
-    const patch: Partial<AssistantHeartbeatConfig> = {};
+    const patch: Partial<ExtendedAssistantHeartbeatConfig> = {};
     if (typeof body.enabled === "boolean") patch.enabled = body.enabled;
     if (typeof body.intervalMinutes === "number" && Number.isFinite(body.intervalMinutes)) {
       patch.intervalMinutes = body.intervalMinutes;
@@ -2248,11 +2264,159 @@ export async function handleExtendedMutationRoute(
     if (Array.isArray(body.excludeRules)) {
       patch.excludeRules = body.excludeRules.filter((x): x is string => typeof x === "string");
     }
+    if (Array.isArray(body.dailyBriefingTimes)) {
+      patch.dailyBriefingTimes = body.dailyBriefingTimes.filter((x): x is string => typeof x === "string");
+    }
+    if (Array.isArray(body.customChecks)) {
+      patch.customChecks = body.customChecks as HeartbeatCustomCheck[];
+    }
     const config = saveAssistantHeartbeatConfig(store.dataDir, patch);
     store.mutate("assistant_heartbeat_updated", (snap) => {
       snap.assistantHeartbeat = config;
     });
     return { handled: true, status: 200, payload: { ok: true, config } };
+  }
+
+  if (method === "POST" && pathname === "/api/assistant/heartbeat/test-briefing") {
+    const res = sendAssistantTestBriefing(store, store.dataDir);
+    if (!res.ok) {
+      return { handled: true, status: 404, payload: { ok: false, error: res.error || res.summary } };
+    }
+    return {
+      handled: true,
+      status: 200,
+      payload: { ok: true, messageId: res.messageId, threadId: res.threadId, summary: res.summary },
+    };
+  }
+
+  if (method === "POST" && pathname === "/api/share/ingest-files") {
+    const threadId = typeof body.threadId === "string" ? body.threadId.trim() : "";
+    if (!threadId) {
+      return { handled: true, status: 400, payload: { ok: false, error: "threadId is required" } };
+    }
+    const threadExists = store.getSnapshot().threads.some((t) => t.id === threadId);
+    if (!threadExists) {
+      return { handled: true, status: 404, payload: { ok: false, error: `Thread not found: ${threadId}` } };
+    }
+
+    const rawPaths = Array.isArray(body.filePaths)
+      ? body.filePaths.filter((p): p is string => typeof p === "string" && p.trim().length > 0).map((p) => p.trim())
+      : [];
+    const textPart = typeof body.text === "string" ? body.text.trim() : "";
+    const urlPart = typeof body.url === "string" ? body.url.trim() : "";
+
+    const MAX_SHARE_FILES = 20;
+    const MAX_SHARE_FILE_BYTES = 100 * 1024 * 1024; // 100 MB per file
+
+    if (rawPaths.length === 0 && !textPart && !urlPart) {
+      return {
+        handled: true,
+        status: 400,
+        payload: { ok: false, error: "At least one of filePaths, text, or url is required" },
+      };
+    }
+
+    if (rawPaths.length > MAX_SHARE_FILES) {
+      return {
+        handled: true,
+        status: 400,
+        payload: { ok: false, error: `Too many files: maximum ${MAX_SHARE_FILES} files allowed per share` },
+      };
+    }
+
+    const validatedPaths: string[] = [];
+    for (const rawPath of rawPaths) {
+      const expanded = rawPath.startsWith("~/") ? path.join(os.homedir(), rawPath.slice(2)) : rawPath;
+      const resolved = path.resolve(expanded);
+      if (isProtectedSharePath(resolved, store.dataDir)) {
+        return {
+          handled: true,
+          status: 403,
+          payload: { ok: false, error: `Protected path is not allowed for sharing: ${rawPath}` },
+        };
+      }
+      if (!fs.existsSync(resolved)) {
+        return {
+          handled: true,
+          status: 400,
+          payload: { ok: false, error: `File does not exist: ${rawPath}` },
+        };
+      }
+      let realPath: string;
+      try {
+        realPath = fs.realpathSync(resolved);
+      } catch {
+        return {
+          handled: true,
+          status: 403,
+          payload: { ok: false, error: `Unable to resolve real path for sharing: ${rawPath}` },
+        };
+      }
+      if (isProtectedSharePath(realPath, store.dataDir)) {
+        return {
+          handled: true,
+          status: 403,
+          payload: { ok: false, error: `Protected symlink target is not allowed for sharing: ${rawPath}` },
+        };
+      }
+      const stat = fs.statSync(realPath);
+      if (!stat.isFile()) {
+        return {
+          handled: true,
+          status: 400,
+          payload: { ok: false, error: `Path is not a regular file: ${rawPath}` },
+        };
+      }
+      if (stat.size > MAX_SHARE_FILE_BYTES) {
+        return {
+          handled: true,
+          status: 413,
+          payload: { ok: false, error: `File exceeds maximum allowed size of 100 MB: ${rawPath}` },
+        };
+      }
+      validatedPaths.push(realPath);
+    }
+
+    const attachments: ChatAttachment[] = [];
+    for (const filePath of validatedPaths) {
+      const saved = saveUploadedAttachment(store, {
+        name: path.basename(filePath),
+        sourcePath: filePath,
+      });
+      attachments.push(saved.attachment);
+    }
+
+    let messageText = textPart;
+    if (urlPart) {
+      if (!messageText) {
+        messageText = urlPart;
+      } else if (!messageText.includes(urlPart)) {
+        messageText = `${messageText}\n${urlPart}`;
+      }
+    }
+    if (!messageText && attachments.length > 0) {
+      messageText = `分享了 ${attachments.length} 个文件`;
+    }
+
+    const posted = postThreadMessage(store, threadId, {
+      text: messageText,
+      ...(attachments.length > 0 ? { attachments } : {}),
+    });
+    const postedMsg =
+      ("userMessage" in posted ? posted.userMessage : null) ??
+      ("message" in posted ? posted.message : null);
+    return {
+      handled: true,
+      status: 200,
+      payload: {
+        ok: true,
+        message: postedMsg,
+        messageId: postedMsg?.id ?? null,
+        uploadedCount: attachments.length,
+        ingestedCount: attachments.length,
+        attachments,
+      },
+    };
   }
 
   if (method === "POST" && pathname === "/api/assistant/heartbeat/run") {
@@ -2890,4 +3054,24 @@ function extractSkillMetaFromMarkdown(md: string): { name: string; description: 
     if (h1?.[1]) name = h1[1].trim();
   }
   return { name, description };
+}
+
+function isProtectedSharePath(resolvedPath: string, dataDir: string): boolean {
+  const normalized = path.resolve(resolvedPath);
+  const lower = normalized.toLowerCase();
+  if (lower === "/applications/3pace.app" || lower.startsWith("/applications/3pace.app/")) return true;
+  if (lower.includes(".app/contents/") || lower.endsWith(".app/contents")) return true;
+  if (lower === "/system" || lower.startsWith("/system/")) return true;
+  if (lower === "/library" || lower.startsWith("/library/")) return true;
+
+  const sshDir = path.resolve(os.homedir(), ".ssh").toLowerCase();
+  if (lower === sshDir || lower.startsWith(`${sshDir}${path.sep}`)) return true;
+
+  const homeP2pKey = path.resolve(os.homedir(), ".3pace", "p2p-secret.key").toLowerCase();
+  if (lower === homeP2pKey) return true;
+
+  const dataP2pKey = path.resolve(dataDir, "p2p-secret.key").toLowerCase();
+  if (lower === dataP2pKey) return true;
+
+  return false;
 }

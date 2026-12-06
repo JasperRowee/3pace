@@ -12,6 +12,20 @@ const pdfBridge = {
 const browserBridge = {
   browserDetach: (roomId) => ipcRenderer.invoke("threePace:browserDetach", roomId),
   browserDock: (roomId) => ipcRenderer.invoke("threePace:browserDock", roomId),
+  browserAttachSplit: (payload) => ipcRenderer.invoke("threePace:browserAttachSplit", payload),
+  browserUpdateSplitBounds: (payload) => ipcRenderer.invoke("threePace:browserUpdateSplitBounds", payload),
+  browserDetachSplit: (payload) => ipcRenderer.invoke("threePace:browserDetachSplit", payload),
+  browserPopoutWindow: (roomId) => ipcRenderer.invoke("threePace:browserPopoutWindow", roomId),
+};
+
+const incomingShareBridge = {
+  onIncomingShare: (cb) => {
+    if (typeof cb !== "function") return () => {};
+    const handler = (_e, payload) => cb(payload);
+    ipcRenderer.on("threePace:incomingShare", handler);
+    return () => ipcRenderer.removeListener("threePace:incomingShare", handler);
+  },
+  consumePendingShares: () => ipcRenderer.invoke("threePace:consumePendingShares"),
 };
 
 contextBridge.exposeInMainWorld("threePace", {
@@ -28,6 +42,7 @@ contextBridge.exposeInMainWorld("threePace", {
   ...macPermBridge,
   ...pdfBridge,
   ...browserBridge,
+  ...incomingShareBridge,
   getPathForFile: (file) => {
     try {
       return webUtils && typeof webUtils.getPathForFile === "function" ? webUtils.getPathForFile(file) : "";
@@ -42,4 +57,5 @@ contextBridge.exposeInMainWorld("threePaceDesktop", {
   ...macPermBridge,
   ...pdfBridge,
   ...browserBridge,
+  ...incomingShareBridge,
 });

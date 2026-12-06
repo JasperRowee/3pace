@@ -121,8 +121,9 @@ export function ChatInspectorSheet({
     thread.kind === "bot_dm"
       ? snapshot.bots.find((b) => b.id === thread.targetId || b.dmThreadId === thread.id)
       : undefined;
+  const isFriendDm = thread.kind === "friend_dm";
   const targetDmFriend =
-    thread.kind === "friend_dm"
+    isFriendDm
       ? snapshot.friends.find((f) => f.id === thread.targetId || f.dmThreadId === thread.id)
       : undefined;
   const assistantBotId = snapshot.me.assistantBotId ?? snapshot.bots[0]?.id;
@@ -166,6 +167,35 @@ export function ChatInspectorSheet({
   const [clearedHint, setClearedHint] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
+
+  // Friend 1v1 incoming remote-control permission state
+  const [allowIncomingControl, setAllowIncomingControl] = useState<boolean>(
+    () => (targetDmFriend?.remoteControlPolicy ?? "off") !== "off",
+  );
+  const [remoteControlSaving, setRemoteControlSaving] = useState(false);
+
+  useEffect(() => {
+    setAllowIncomingControl((targetDmFriend?.remoteControlPolicy ?? "off") !== "off");
+  }, [targetDmFriend?.id, targetDmFriend?.remoteControlPolicy]);
+
+  useEffect(() => {
+    if (!isFriendDm || !targetDmFriend || tab !== "settings") return;
+    let active = true;
+    void api.getFriendRemoteControlPermission(targetDmFriend.id).then((res) => {
+      if (active && res.ok) {
+        setAllowIncomingControl(res.allowIncomingControl);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [isFriendDm, targetDmFriend?.id, tab, api]);
+
+  useEffect(() => {
+    if (isFriendDm && (tab === "project" || tab === "tasks")) {
+      setTab("members");
+    }
+  }, [isFriendDm, tab]);
 
   // Wakeup action state
   const [wakeupBusyId, setWakeupBusyId] = useState<string | null>(null);
@@ -354,6 +384,23 @@ export function ChatInspectorSheet({
     setPinnedLocal(next);
     onTogglePinnedLocal?.(thread.id, next);
     await api.updateThreadFlags(thread.id, { pinned: next });
+  };
+
+  const handleToggleFriendRemoteControl = async () => {
+    if (!targetDmFriend || remoteControlSaving) return;
+    const next = !allowIncomingControl;
+    setAllowIncomingControl(next);
+    setRemoteControlSaving(true);
+    try {
+      const res = await api.setFriendRemoteControlPermission(targetDmFriend.id, next);
+      if (res.ok) {
+        setAllowIncomingControl(res.allowIncomingControl);
+      } else {
+        setAllowIncomingControl(!next);
+      }
+    } finally {
+      setRemoteControlSaving(false);
+    }
   };
 
   const handleToggleHeartbeat = async () => {
@@ -571,7 +618,7 @@ export function ChatInspectorSheet({
             {group?.name ?? thread.title} · 会话详情
           </span>
           <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-            {onOpenBrowser && (
+            {onOpenBrowser && !isFriendDm && (
               <button
                 type="button"
                 aria-label="打开电脑浏览器"
@@ -618,20 +665,24 @@ export function ChatInspectorSheet({
               >
                 {t("dock.members", "成员")}
               </button>
-              <button
-                type="button"
-                onClick={() => setTab("project")}
-                className={`tp-capsule-pill ${tab === "project" ? "is-active" : ""}`}
-              >
-                规范
-              </button>
-              <button
-                type="button"
-                onClick={() => setTab("tasks")}
-                className={`tp-capsule-pill ${tab === "tasks" ? "is-active" : ""}`}
-              >
-                {t("dock.tasks", "任务")} {threadTasks.length + pendingWakeups.length + threadDiffs.length > 0 ? `· ${threadTasks.length + pendingWakeups.length + threadDiffs.length}` : ""}
-              </button>
+              {!isFriendDm && (
+                <button
+                  type="button"
+                  onClick={() => setTab("project")}
+                  className={`tp-capsule-pill ${tab === "project" ? "is-active" : ""}`}
+                >
+                  规范
+                </button>
+              )}
+              {!isFriendDm && (
+                <button
+                  type="button"
+                  onClick={() => setTab("tasks")}
+                  className={`tp-capsule-pill ${tab === "tasks" ? "is-active" : ""}`}
+                >
+                  {t("dock.tasks", "任务")} {threadTasks.length + pendingWakeups.length + threadDiffs.length > 0 ? `· ${threadTasks.length + pendingWakeups.length + threadDiffs.length}` : ""}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setTab("settings")}
@@ -1874,8 +1925,8 @@ export function ChatInspectorSheet({
                 </div>
               )}
 
-              {/* Room Computer Browser Tool */}
-              {onOpenBrowser && (
+              {/* Room Computer Browser Tool (AI rooms only) */}
+              {onOpenBrowser && !isFriendDm && (
                 <button
                   type="button"
                   onClick={onOpenBrowser}
@@ -2148,35 +2199,97 @@ export function ChatInspectorSheet({
                 </div>
               )}
 
-              {/* Compact Context */}
-              <button
-                type="button"
-                disabled={compacting}
-                onClick={() => void handleCompactThread()}
-                style={{
-                  width: "100%",
-                  padding: "11px 12px",
-                  borderRadius: 13,
-                  border: "1px solid var(--m-border)",
-                  background: "var(--m-surface)",
-                  color: "var(--m-ink)",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  fontSize: 13.5,
-                  fontWeight: 550,
-                  cursor: "pointer",
-                  opacity: compacting ? 0.6 : 1,
-                }}
-              >
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                  <Minimize2 size={15} style={{ color: "var(--m-ink-2)" }} />
-                  <span>压缩上下文</span>
-                </span>
-                <span style={{ fontSize: 12, color: compactedHint ? "#16A34A" : "var(--m-ink-3)" }}>
-                  {compacting ? "压缩中…" : compactedHint ? "已压缩" : "整理长对话摘要"}
-                </span>
-              </button>
+              {/* Friend 1v1 Remote Control Permission */}
+              {isFriendDm && targetDmFriend && (
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 12,
+                    padding: "11px 12px",
+                    borderRadius: 13,
+                    border: "1px solid var(--m-border)",
+                    background: "var(--m-surface)",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                    <Shield size={15} style={{ color: "var(--m-ink-2)", flexShrink: 0 }} />
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 13.5, fontWeight: 500, color: "var(--m-ink)" }}>
+                        允许远程协助
+                      </div>
+                      <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 1 }}>
+                        允许 {targetDmFriend.name} 请求控制我的电脑（每次需确认）
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={allowIncomingControl}
+                    disabled={remoteControlSaving}
+                    onClick={() => void handleToggleFriendRemoteControl()}
+                    style={{
+                      width: 44,
+                      height: 26,
+                      borderRadius: 999,
+                      border: "none",
+                      padding: 3,
+                      background: allowIncomingControl ? "var(--m-capsule-bg)" : "var(--m-subtle)",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      justifyContent: allowIncomingControl ? "flex-end" : "flex-start",
+                      cursor: remoteControlSaving ? "default" : "pointer",
+                      transition: "background-color 140ms ease",
+                      opacity: remoteControlSaving ? 0.65 : 1,
+                      flexShrink: 0,
+                    }}
+                  >
+                    <span
+                      style={{
+                        width: 20,
+                        height: 20,
+                        borderRadius: 999,
+                        background: allowIncomingControl ? "var(--m-capsule-ink)" : "var(--m-surface)",
+                        boxShadow: "0 1px 3px rgba(0, 0, 0, 0.2)",
+                      }}
+                    />
+                  </button>
+                </div>
+              )}
+
+              {/* Compact Context (AI rooms only) */}
+              {!isFriendDm && (
+                <button
+                  type="button"
+                  disabled={compacting}
+                  onClick={() => void handleCompactThread()}
+                  style={{
+                    width: "100%",
+                    padding: "11px 12px",
+                    borderRadius: 13,
+                    border: "1px solid var(--m-border)",
+                    background: "var(--m-surface)",
+                    color: "var(--m-ink)",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    fontSize: 13.5,
+                    fontWeight: 550,
+                    cursor: "pointer",
+                    opacity: compacting ? 0.6 : 1,
+                  }}
+                >
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                    <Minimize2 size={15} style={{ color: "var(--m-ink-2)" }} />
+                    <span>压缩上下文</span>
+                  </span>
+                  <span style={{ fontSize: 12, color: compactedHint ? "#16A34A" : "var(--m-ink-3)" }}>
+                    {compacting ? "压缩中…" : compactedHint ? "已压缩" : "整理长对话摘要"}
+                  </span>
+                </button>
+              )}
 
               {/* Clear Chat History (Inline 2-step confirmation) */}
               <div

@@ -21,15 +21,12 @@ import { cn } from "@3pace/ui";
 import {
   Check,
   ChevronDown,
-  Loader2,
   Lock,
-  Play,
   Unlock,
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { siClaude } from "simple-icons";
-import { desktopApi } from "../../lib/api.ts";
 import { BrandLogo } from "../studio/BrandLogo.tsx";
 import {
   formatEffortLabel,
@@ -1260,10 +1257,11 @@ export interface ComposerControlsProps {
   onRefreshSnapshot?: () => Promise<void>;
   onOpenWorkflowPanel?: () => void;
   onGreenlightSuccess?: () => void;
+  threadKind?: "group" | "bot_dm" | "friend_dm";
 }
 
 export function ComposerControls({
-  threadId,
+  threadKind,
   group,
   dmBot,
   modelOptions,
@@ -1272,19 +1270,11 @@ export function ComposerControls({
   onChangeWorkflowTopMode,
   onChangeDiscussion,
   onUpdateBot,
-  onRefreshSnapshot,
-  onGreenlightSuccess,
 }: ComposerControlsProps) {
   const [dmModelAnchor, setDmModelAnchor] = useState<{ x: number; y: number } | null>(null);
-  const [greenlighting, setGreenlighting] = useState(false);
 
-  const effectiveThreadId = threadId ?? group?.threadId ?? dmBot?.dmThreadId ?? "";
   const isLockedMode = Boolean(discussion.enabled);
   const isOneShotUnlocked = Boolean(isLockedMode && discussion.oneShotWriteUnlocked);
-
-  useEffect(() => {
-    setGreenlighting(false);
-  }, [effectiveThreadId]);
 
   const dmModelLabel = useMemo(() => {
     if (!dmBot) return "";
@@ -1292,7 +1282,7 @@ export function ComposerControls({
     return matched ? matched.label : formatModelLabel(dmBot.model);
   }, [dmBot, modelOptions]);
 
-  if (!group && !dmBot) return null;
+  if (threadKind === "friend_dm" || (!group && !dmBot)) return null;
 
   const handleToggleApprovalLock = () => {
     if (isLockedMode) {
@@ -1313,27 +1303,6 @@ export function ComposerControls({
         oneShotWriteUnlocked: false,
         unlockedAt: null,
       });
-    }
-  };
-
-  const handleGreenlight = async () => {
-    if (greenlighting || !effectiveThreadId) return;
-    setGreenlighting(true);
-    try {
-      const res = await desktopApi.greenlightThread(effectiveThreadId);
-      if (!res.ok) return;
-      const nextState: DiscussionChannelState = res.discussionState ?? {
-        ...discussion,
-        enabled: true,
-        style: discussion.style ?? "free",
-        oneShotWriteUnlocked: true,
-        unlockedAt: Date.now(),
-      };
-      onChangeDiscussion(nextState);
-      onGreenlightSuccess?.();
-      await onRefreshSnapshot?.();
-    } finally {
-      setGreenlighting(false);
     }
   };
 
@@ -1384,23 +1353,6 @@ export function ComposerControls({
           </>
         )}
       </button>
-
-      {isLockedMode && !isOneShotUnlocked ? (
-        <button
-          type="button"
-          disabled={greenlighting || !effectiveThreadId}
-          onClick={() => void handleGreenlight()}
-          title="放行下一次回复执行写操作与命令（完成后自动重新锁定）"
-          className="tp-press inline-flex h-[24px] shrink-0 cursor-pointer items-center gap-1 rounded-full border-0 bg-[var(--ink-primary)] px-2.5 text-[11.5px] font-medium text-[var(--bg-canvas)] outline-none whitespace-nowrap transition-opacity hover:opacity-90 disabled:opacity-50"
-        >
-          {greenlighting ? (
-            <Loader2 size={10.5} className="shrink-0 animate-spin" />
-          ) : (
-            <Play size={9.5} fill="currentColor" className="shrink-0" />
-          )}
-          <span>确认开工</span>
-        </button>
-      ) : null}
     </div>
   );
 

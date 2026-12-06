@@ -157,18 +157,18 @@ const TOP_ROUTING_MENU_OPTIONS: ReadonlyArray<{
 }> = [
   {
     id: "mention_only",
-    label: "仅 @ 触发",
-    subtitle: "不 @ 就不发给 AI，人跟人放心聊",
+    label: "仅提及时回复",
+    subtitle: "不 @ 不打扰，适合多人聊天",
   },
   {
     id: "auto",
-    label: "智能自动分派",
-    subtitle: "按话题与空闲成员智能分配响应",
+    label: "智能分配",
+    subtitle: "自动挑最合适的成员回复",
   },
   {
     id: "by_member",
-    label: "按默认成员 / 提及路由",
-    subtitle: "按 @成员 或群默认主理成员响应",
+    label: "默认主理人",
+    subtitle: "未 @ 时固定由默认成员响应",
   },
 ];
 
@@ -805,12 +805,12 @@ export function TopRoomPill({
 
   const routingTooltip =
     currentGroupRouting === "mention_only"
-      ? "仅 @ 触发 · 点击切换路由"
+      ? "仅提及时回复 · 点击切换"
       : currentGroupRouting === "auto"
-        ? "智能分派 · 点击切换路由"
+        ? "智能分配 · 点击切换"
         : currentGroupRouting.startsWith("model:")
-          ? `指定模型 ${selectedModelRoutingLabel ?? ""} · 点击切换路由`
-          : "按默认成员 / 提及路由 · 点击切换路由";
+          ? `指定模型回复：${selectedModelRoutingLabel ?? ""} · 点击切换`
+          : "默认主理人 · 点击切换";
 
   return (
     <>
@@ -1270,7 +1270,7 @@ export function TopRoomPill({
             <div
               ref={routingPopoverRef}
               role="dialog"
-              aria-label="切换群聊发送路由"
+              aria-label="群聊回复方式"
               className="flex w-[280px] flex-col gap-0.5 rounded-[14px] p-1.5 select-none"
               style={{
                 position: "fixed",
@@ -1283,7 +1283,7 @@ export function TopRoomPill({
               }}
             >
               <div className="px-2 pt-1 pb-1 text-[10.5px] font-medium text-[var(--ink-muted)]">
-                群聊发送路由（仅影响本机发送）
+                群聊回复方式
               </div>
               {TOP_ROUTING_MENU_OPTIONS.map((opt) => {
                 const selected = currentGroupRouting === opt.id;
@@ -1343,7 +1343,7 @@ export function TopRoomPill({
                     style={{ background: "var(--edge-hairline)" }}
                   />
                   <div className="px-2 py-0.5 text-[10.5px] font-medium text-[var(--ink-muted)]">
-                    指定本群模型直发
+                    指定模型回复
                   </div>
                   <div className="flex max-h-[180px] flex-col gap-0.5 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
                     {groupedRoomModels.map((entry) => {

@@ -341,6 +341,7 @@ describe("3-Primitive Chorus3 Collaboration & Workflow Core", () => {
       "start_blind_review",
       "start_task_loop",
       "contact_member",
+      "manage_heartbeat",
       "browser_status",
       "browser_navigate",
       "browser_screenshot",

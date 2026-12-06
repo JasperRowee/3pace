@@ -6,16 +6,24 @@ export interface SwitchProps {
   onChange: (next: boolean) => void;
   disabled?: boolean;
   label?: string;
+  ariaLabel?: string;
   className?: string;
 }
 
-export function Switch({ checked, onChange, disabled = false, label, className }: SwitchProps) {
+export function Switch({
+  checked,
+  onChange,
+  disabled = false,
+  label,
+  ariaLabel,
+  className,
+}: SwitchProps) {
   return (
     <button
       type="button"
       role="switch"
       aria-checked={checked}
-      aria-label={label}
+      aria-label={ariaLabel || label}
       disabled={disabled}
       onClick={() => {
         if (!disabled) onChange(!checked);

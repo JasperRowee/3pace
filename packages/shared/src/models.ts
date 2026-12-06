@@ -445,6 +445,12 @@ export interface DiscussionChannelState {
   enabled: boolean;
   style: DiscussionStyleId;
   thinking?: "none" | "low" | "medium" | "high";
+  /**
+   * When `enabled` ("获准再动手") is active, an explicit greenlight (phrase or button click)
+   * grants a single-delivery write unlock that automatically re-locks after the turn completes.
+   */
+  oneShotWriteUnlocked?: boolean;
+  unlockedAt?: number | null;
 }
 
 /**
@@ -978,6 +984,12 @@ export interface WorkflowNetNodeConfig {
   botName?: string | null;
   access?: "read" | "write";
   instruction?: string;
+  /** Optional TDD / blind / interview execution hints */
+  tddMode?: boolean;
+  blindMode?: boolean;
+  interviewFirst?: boolean;
+  /** Stop-hook verification retries when verifyCommand fails on an agent/parallel node */
+  maxVerifyRetries?: number;
   /** parallel */
   branches?: WorkflowNetParallelBranch[];
   /** loop */
@@ -1047,10 +1059,92 @@ export interface WorkflowNetRun {
   currentNodeId?: string | null;
   pendingGateCardId?: string | null;
   nodeStates: Record<string, WorkflowNetNodeRunState>;
+  /** Structured per-node output map supporting {{nodeId.output}} & {{prev.output}} interpolation */
+  outputs?: Record<string, string>;
   contextSummary?: string;
   startedAt: number;
   finishedAt?: number | null;
   updatedAt: number;
+}
+
+export interface BrowserProfileInfo {
+  id: string;
+  name: string;
+  builtIn?: boolean;
+  createdAt?: number;
+}
+
+export interface LiveBrowserTabInfo {
+  id: string;
+  title: string;
+  url: string;
+  active: boolean;
+  botName?: string | null;
+}
+
+export type LiveBrowserActionType =
+  | "back"
+  | "forward"
+  | "reload"
+  | "click"
+  | "wheel"
+  | "type"
+  | "key"
+  | "select_tab"
+  | "new_tab"
+  | "close_tab"
+  | "popout"
+  | "detach"
+  | "dock_background"
+  | "open_system_chrome"
+  | "set_profile"
+  | "create_profile";
+
+export interface LiveBrowserActionPayload {
+  roomId?: string;
+  action: LiveBrowserActionType;
+  x?: number;
+  y?: number;
+  deltaY?: number;
+  text?: string;
+  key?: string;
+  tabId?: string;
+  url?: string;
+  profileId?: string;
+  profileName?: string;
+  botName?: string;
+}
+
+export interface LiveBrowserStatusResponse {
+  ok: boolean;
+  running: boolean;
+  url: string;
+  title: string;
+  tabs: LiveBrowserTabInfo[];
+  roomId?: string;
+  profileId?: string;
+  profiles?: BrowserProfileInfo[];
+  detached?: boolean;
+  activeBotName?: string | null;
+  backend?: "electron" | "chrome_cdp";
+  profileDir?: string;
+  port?: number | null;
+  chromeAvailable?: boolean;
+  error?: string;
+}
+
+export interface LiveBrowserScreenshotResponse {
+  ok: boolean;
+  dataUrl?: string;
+  width?: number;
+  height?: number;
+  url?: string;
+  title?: string;
+  roomId?: string;
+  profileId?: string;
+  detached?: boolean;
+  activeBotName?: string | null;
+  error?: string;
 }
 
 /**

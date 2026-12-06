@@ -8,6 +8,7 @@ import readline from "node:readline";
 const SERVER_URL = (process.env.THREEPACE_SERVER_URL || "http://127.0.0.1:19300").replace(/\/+$/, "");
 const DEFAULT_THREAD_ID = process.env.THREEPACE_THREAD_ID || "";
 const DEFAULT_BOT_ID = process.env.THREEPACE_BOT_ID || "";
+const DEFAULT_BOT_NAME = process.env.THREEPACE_BOT_NAME || "";
 
 const SAFE_COLLAB_ANNOTATIONS = {
   readOnlyHint: true,
@@ -436,6 +437,253 @@ const TOOLS = [
       required: ["prompt"],
     },
   },
+  {
+    name: "dispatch_parallel_tasks",
+    description:
+      "Dispatch 2 to 5 parallel subtasks directly to room Bots or subagent workers even without an attached workflow. Returns tracked taskLineId and taskIds immediately.",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: {
+          type: "string",
+          description: "Optional title for the parallel dispatch task card.",
+        },
+        tasks: {
+          type: "array",
+          minItems: 2,
+          maxItems: 5,
+          items: {
+            type: "object",
+            properties: {
+              title: { type: "string" },
+              role: { type: "string" },
+              task: { type: "string" },
+              prompt: { type: "string" },
+              botId: { type: "string" },
+              botName: { type: "string" },
+            },
+          },
+          description: "2 to 5 parallel subtasks to execute concurrently.",
+        },
+        threadId: {
+          type: "string",
+          description: "Optional thread ID (defaults to THREEPACE_THREAD_ID).",
+        },
+        fromBotId: {
+          type: "string",
+          description: "Optional delegating bot ID (defaults to THREEPACE_BOT_ID).",
+        },
+      },
+      required: ["tasks"],
+    },
+  },
+  {
+    name: "start_blind_review",
+    description:
+      "Launch an independent blind multi-Bot comparison on a prompt across 2+ room Bots so each answers independently before comparison.",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        prompt: {
+          type: "string",
+          description: "Prompt sent independently to each participating Bot.",
+        },
+        title: {
+          type: "string",
+          description: "Optional title for the blind review card.",
+        },
+        botIds: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional list of Bot IDs to include in blind comparison.",
+        },
+        botNames: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional list of Bot names to include in blind comparison.",
+        },
+        threadId: {
+          type: "string",
+          description: "Optional thread ID (defaults to THREEPACE_THREAD_ID).",
+        },
+        fromBotId: {
+          type: "string",
+          description: "Optional initiating bot ID (defaults to THREEPACE_BOT_ID).",
+        },
+      },
+      required: ["prompt"],
+    },
+  },
+  {
+    name: "start_task_loop",
+    description:
+      "Start an iterative convergence loop in the current thread with a goal, optional shell verifyCommand, and maxRounds guard.",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        goal: {
+          type: "string",
+          description: "Target goal the loop should converge on.",
+        },
+        verifyCommand: {
+          type: "string",
+          description: "Optional deterministic shell command run after each round (exit 0 = pass).",
+        },
+        maxRounds: {
+          type: "integer",
+          description: "Optional max rounds cap (1-50, default 5).",
+        },
+        threadId: {
+          type: "string",
+          description: "Optional thread ID (defaults to THREEPACE_THREAD_ID).",
+        },
+        botId: {
+          type: "string",
+          description: "Optional executing bot ID (defaults to THREEPACE_BOT_ID).",
+        },
+      },
+      required: ["goal"],
+    },
+  },
+  {
+    name: "contact_member",
+    description:
+      "Send a targeted handoff or question message to a specific member Bot in the room/workspace by botName or botId and record the collaboration turn.",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        botName: {
+          type: "string",
+          description: "Target member Bot display name.",
+        },
+        botId: {
+          type: "string",
+          description: "Target member Bot ID.",
+        },
+        message: {
+          type: "string",
+          description: "Targeted handoff or question message.",
+        },
+        threadId: {
+          type: "string",
+          description: "Optional parent thread ID (defaults to THREEPACE_THREAD_ID).",
+        },
+        fromBotId: {
+          type: "string",
+          description: "Optional sender bot ID (defaults to THREEPACE_BOT_ID).",
+        },
+      },
+      required: ["message"],
+    },
+  },
+  {
+    name: "browser_status",
+    description:
+      "Inspect the current room's shared Live Browser status (URL, title, tabs, active profile, detached state).",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        roomId: {
+          type: "string",
+          description: "Optional room/thread ID (defaults to THREEPACE_THREAD_ID).",
+        },
+        botName: {
+          type: "string",
+          description: "Optional acting bot name.",
+        },
+      },
+    },
+  },
+  {
+    name: "browser_navigate",
+    description:
+      "Navigate the room's shared Live Browser to an http(s) URL (preserving shared profile logins and cookies).",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        url: {
+          type: "string",
+          description: "Target http:// or https:// URL.",
+        },
+        roomId: {
+          type: "string",
+          description: "Optional room/thread ID (defaults to THREEPACE_THREAD_ID).",
+        },
+        botName: {
+          type: "string",
+          description: "Optional acting bot name.",
+        },
+      },
+      required: ["url"],
+    },
+  },
+  {
+    name: "browser_screenshot",
+    description:
+      "Capture a screenshot of the room's shared Live Browser active tab (returns base64 dataUrl, dimensions, URL, title).",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        format: {
+          type: "string",
+          enum: ["jpeg", "png"],
+          description: "Image format (default jpeg).",
+        },
+        quality: {
+          type: "integer",
+          description: "JPEG quality 10-100 (default 78).",
+        },
+        roomId: {
+          type: "string",
+          description: "Optional room/thread ID (defaults to THREEPACE_THREAD_ID).",
+        },
+        botName: {
+          type: "string",
+          description: "Optional acting bot name.",
+        },
+      },
+    },
+  },
+  {
+    name: "browser_action",
+    description:
+      "Execute an interactive action in the room's shared Live Browser (click, type, key, wheel, back, forward, reload, select_tab, new_tab, close_tab, detach, dock_background, set_profile, create_profile, open_system_chrome).",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          description: "Browser action name.",
+        },
+        roomId: {
+          type: "string",
+          description: "Optional room/thread ID (defaults to THREEPACE_THREAD_ID).",
+        },
+        botName: {
+          type: "string",
+          description: "Optional acting bot name.",
+        },
+        x: { type: "number" },
+        y: { type: "number" },
+        deltaY: { type: "number" },
+        text: { type: "string" },
+        key: { type: "string" },
+        tabId: { type: "string" },
+        url: { type: "string" },
+        profileId: { type: "string" },
+        profileName: { type: "string" },
+      },
+      required: ["action"],
+    },
+  },
 ];
 
 function sendJson(msg) {
@@ -611,6 +859,90 @@ async function handleToolCall(name, args = {}) {
       threadId: safeArgs.threadId || DEFAULT_THREAD_ID || null,
       ...(typeof safeArgs.projectId === "string" ? { projectId: safeArgs.projectId } : {}),
       createdBy: "bot",
+    });
+  }
+
+  if (name === "dispatch_parallel_tasks") {
+    return await callServer("POST", "/api/internal/collab/dispatch-parallel", {
+      threadId: safeArgs.threadId || DEFAULT_THREAD_ID,
+      fromBotId: safeArgs.fromBotId || DEFAULT_BOT_ID,
+      tasks: Array.isArray(safeArgs.tasks) ? safeArgs.tasks : [],
+      ...(typeof safeArgs.title === "string" && safeArgs.title.trim() ? { title: safeArgs.title.trim() } : {}),
+    });
+  }
+
+  if (name === "start_blind_review") {
+    return await callServer("POST", "/api/internal/collab/blind-review", {
+      threadId: safeArgs.threadId || DEFAULT_THREAD_ID,
+      fromBotId: safeArgs.fromBotId || DEFAULT_BOT_ID,
+      prompt: typeof safeArgs.prompt === "string" ? safeArgs.prompt : "",
+      ...(typeof safeArgs.title === "string" && safeArgs.title.trim() ? { title: safeArgs.title.trim() } : {}),
+      ...(Array.isArray(safeArgs.botIds) ? { botIds: safeArgs.botIds } : {}),
+      ...(Array.isArray(safeArgs.botNames) ? { botNames: safeArgs.botNames } : {}),
+    });
+  }
+
+  if (name === "start_task_loop") {
+    return await callServer("POST", "/api/internal/collab/start-loop", {
+      threadId: safeArgs.threadId || DEFAULT_THREAD_ID,
+      botId: safeArgs.botId || DEFAULT_BOT_ID,
+      goal: typeof safeArgs.goal === "string" ? safeArgs.goal : "",
+      ...(typeof safeArgs.verifyCommand === "string" && safeArgs.verifyCommand.trim()
+        ? { verifyCommand: safeArgs.verifyCommand.trim() }
+        : {}),
+      ...(typeof safeArgs.maxRounds === "number" && Number.isFinite(safeArgs.maxRounds)
+        ? { maxRounds: safeArgs.maxRounds }
+        : {}),
+    });
+  }
+
+  if (name === "contact_member") {
+    return await callServer("POST", "/api/internal/collab/contact-member", {
+      threadId: safeArgs.threadId || DEFAULT_THREAD_ID,
+      fromBotId: safeArgs.fromBotId || DEFAULT_BOT_ID,
+      ...(typeof safeArgs.botId === "string" && safeArgs.botId.trim() ? { botId: safeArgs.botId.trim() } : {}),
+      ...(typeof safeArgs.botName === "string" && safeArgs.botName.trim()
+        ? { botName: safeArgs.botName.trim() }
+        : {}),
+      message: typeof safeArgs.message === "string" ? safeArgs.message : "",
+    });
+  }
+
+  if (name === "browser_status") {
+    const roomId = (typeof safeArgs.roomId === "string" && safeArgs.roomId.trim()) || DEFAULT_THREAD_ID;
+    const qs = roomId ? `?roomId=${encodeURIComponent(roomId)}` : "";
+    return await callServer("GET", `/api/browser/status${qs}`);
+  }
+
+  if (name === "browser_navigate") {
+    const roomId = (typeof safeArgs.roomId === "string" && safeArgs.roomId.trim()) || DEFAULT_THREAD_ID;
+    const botName = (typeof safeArgs.botName === "string" && safeArgs.botName.trim()) || DEFAULT_BOT_NAME;
+    return await callServer("POST", "/api/browser/navigate", {
+      url: typeof safeArgs.url === "string" ? safeArgs.url : "",
+      ...(roomId ? { roomId } : {}),
+      ...(botName ? { botName } : {}),
+    });
+  }
+
+  if (name === "browser_screenshot") {
+    const qs = new URLSearchParams();
+    const roomId = (typeof safeArgs.roomId === "string" && safeArgs.roomId.trim()) || DEFAULT_THREAD_ID;
+    if (roomId) qs.set("roomId", roomId);
+    if (safeArgs.format === "png" || safeArgs.format === "jpeg") qs.set("format", safeArgs.format);
+    if (typeof safeArgs.quality === "number" && Number.isFinite(safeArgs.quality)) {
+      qs.set("quality", String(Math.round(safeArgs.quality)));
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return await callServer("GET", `/api/browser/screenshot${suffix}`);
+  }
+
+  if (name === "browser_action") {
+    const roomId = (typeof safeArgs.roomId === "string" && safeArgs.roomId.trim()) || DEFAULT_THREAD_ID;
+    const botName = (typeof safeArgs.botName === "string" && safeArgs.botName.trim()) || DEFAULT_BOT_NAME;
+    return await callServer("POST", "/api/browser/action", {
+      ...safeArgs,
+      ...(roomId ? { roomId } : {}),
+      ...(botName ? { botName } : {}),
     });
   }
 

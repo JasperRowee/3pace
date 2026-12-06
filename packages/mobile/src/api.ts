@@ -5,6 +5,7 @@ import type {
   Bot,
   BotCallPolicy,
   BotGuardrailRule,
+  BrowserProfileInfo,
   ChatAttachment,
   CloudSyncConfig,
   DefaultResponderMode,
@@ -19,6 +20,9 @@ import type {
   GroupRecipientRouting,
   I18nStateSnapshot,
   InterviewSession,
+  LiveBrowserActionPayload,
+  LiveBrowserScreenshotResponse,
+  LiveBrowserStatusResponse,
   LocalFileNode,
   MiniAppItem,
   MountedFolder,
@@ -458,6 +462,18 @@ export interface MobileApiClient {
     comment?: string,
   ) => Promise<{ ok: boolean; run?: WorkflowNetRun; error?: string }>;
   cancelWorkflowNetRun: (runId: string) => Promise<{ ok: boolean; run?: WorkflowNetRun; error?: string }>;
+  browserStatus: (roomId?: string) => Promise<LiveBrowserStatusResponse>;
+  browserLaunch: (url?: string, roomId?: string, profileId?: string) => Promise<LiveBrowserStatusResponse>;
+  browserNavigate: (url: string, roomId?: string, tabId?: string) => Promise<LiveBrowserStatusResponse>;
+  browserScreenshot: (roomId?: string, tabId?: string) => Promise<LiveBrowserScreenshotResponse>;
+  browserAction: (payload: LiveBrowserActionPayload) => Promise<LiveBrowserStatusResponse>;
+  browserProfiles: () => Promise<{ ok: boolean; profiles: BrowserProfileInfo[] }>;
+  browserCreateProfile: (
+    name: string,
+  ) => Promise<{ ok: boolean; profile?: BrowserProfileInfo; profiles?: BrowserProfileInfo[] }>;
+  greenlightThread: (
+    threadId: string,
+  ) => Promise<{ ok: boolean; discussionState?: DiscussionChannelState }>;
 }
 
 const PAIR_TOKEN_STORAGE_KEY = "3pace-pair-token";
@@ -2184,6 +2200,186 @@ export function createMobileApi(
         ok: Boolean(res.ok && res.data?.ok !== false),
         run: res.data?.run,
         error: res.data?.error ?? (!res.ok ? "取消运行失败" : undefined),
+      };
+    },
+
+    async browserStatus(roomId) {
+      const qs = roomId ? `?roomId=${encodeURIComponent(roomId)}` : "";
+      const res = await requestJson<LiveBrowserStatusResponse>(
+        `${base}/api/browser/status${qs}`,
+        { cache: "no-store" },
+      );
+      if (!res.ok || !res.data) {
+        return {
+          ok: false,
+          running: false,
+          url: "",
+          title: "",
+          tabs: [],
+          roomId,
+          error: res.data?.error ?? "获取电脑浏览器状态失败",
+        };
+      }
+      return {
+        ...res.data,
+        ok: res.data.ok !== false,
+        running: Boolean(res.data.running),
+        url: res.data.url ?? "",
+        title: res.data.title ?? "",
+        tabs: Array.isArray(res.data.tabs) ? res.data.tabs : [],
+      };
+    },
+
+    async browserLaunch(url, roomId, profileId) {
+      const res = await requestJson<LiveBrowserStatusResponse>(`${base}/api/browser/launch`, {
+        method: "POST",
+        body: JSON.stringify({
+          ...(url ? { url } : {}),
+          ...(roomId ? { roomId } : {}),
+          ...(profileId ? { profileId } : {}),
+        }),
+      });
+      if (!res.ok || !res.data) {
+        return {
+          ok: false,
+          running: false,
+          url: url ?? "",
+          title: "",
+          tabs: [],
+          roomId,
+          profileId,
+          error: res.data?.error ?? "启动电脑后台浏览器失败",
+        };
+      }
+      return {
+        ...res.data,
+        ok: res.data.ok !== false,
+        running: Boolean(res.data.running),
+        url: res.data.url ?? "",
+        title: res.data.title ?? "",
+        tabs: Array.isArray(res.data.tabs) ? res.data.tabs : [],
+      };
+    },
+
+    async browserNavigate(url, roomId, tabId) {
+      const res = await requestJson<LiveBrowserStatusResponse>(`${base}/api/browser/navigate`, {
+        method: "POST",
+        body: JSON.stringify({
+          url,
+          ...(roomId ? { roomId } : {}),
+          ...(tabId ? { tabId } : {}),
+        }),
+      });
+      if (!res.ok || !res.data) {
+        return {
+          ok: false,
+          running: false,
+          url,
+          title: "",
+          tabs: [],
+          roomId,
+          error: res.data?.error ?? "打开网址失败",
+        };
+      }
+      return {
+        ...res.data,
+        ok: res.data.ok !== false,
+        running: Boolean(res.data.running),
+        url: res.data.url ?? url,
+        title: res.data.title ?? "",
+        tabs: Array.isArray(res.data.tabs) ? res.data.tabs : [],
+      };
+    },
+
+    async browserScreenshot(roomId, tabId) {
+      const params = new URLSearchParams();
+      if (roomId) params.set("roomId", roomId);
+      if (tabId) params.set("tabId", tabId);
+      params.set("format", "jpeg");
+      params.set("quality", "78");
+      const qs = params.toString();
+      const res = await requestJson<LiveBrowserScreenshotResponse>(
+        `${base}/api/browser/screenshot${qs ? `?${qs}` : ""}`,
+        { cache: "no-store" },
+      );
+      if (!res.ok || !res.data) {
+        return {
+          ok: false,
+          roomId,
+          error: res.data?.error ?? "获取浏览器画面失败",
+        };
+      }
+      return {
+        ...res.data,
+        ok: res.data.ok !== false,
+      };
+    },
+
+    async browserAction(payload) {
+      const res = await requestJson<LiveBrowserStatusResponse>(`${base}/api/browser/action`, {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok || !res.data) {
+        return {
+          ok: false,
+          running: false,
+          url: "",
+          title: "",
+          tabs: [],
+          roomId: payload.roomId,
+          error: res.data?.error ?? "浏览器操作失败",
+        };
+      }
+      return {
+        ...res.data,
+        ok: res.data.ok !== false,
+        running: res.data.running ?? true,
+        url: res.data.url ?? "",
+        title: res.data.title ?? "",
+        tabs: Array.isArray(res.data.tabs) ? res.data.tabs : [],
+      };
+    },
+
+    async browserProfiles() {
+      const res = await requestJson<{ ok?: boolean; profiles?: BrowserProfileInfo[] }>(
+        `${base}/api/browser/profiles`,
+        { cache: "no-store" },
+      );
+      return {
+        ok: Boolean(res.ok && res.data?.ok !== false),
+        profiles: Array.isArray(res.data?.profiles) ? res.data.profiles : [],
+      };
+    },
+
+    async browserCreateProfile(name) {
+      const res = await requestJson<{
+        ok?: boolean;
+        profile?: BrowserProfileInfo;
+        profiles?: BrowserProfileInfo[];
+      }>(`${base}/api/browser/profiles`, {
+        method: "POST",
+        body: JSON.stringify({ name }),
+      });
+      return {
+        ok: Boolean(res.ok && res.data?.ok !== false),
+        profile: res.data?.profile,
+        profiles: Array.isArray(res.data?.profiles) ? res.data.profiles : undefined,
+      };
+    },
+
+    async greenlightThread(threadId) {
+      const res = await requestJson<{ ok?: boolean; discussionState?: DiscussionChannelState }>(
+        `${base}/api/threads/${encodeURIComponent(threadId)}/greenlight`,
+        {
+          method: "POST",
+          body: "{}",
+        },
+      );
+      if (res.ok) await refresh();
+      return {
+        ok: Boolean(res.ok && res.data?.ok !== false),
+        discussionState: res.data?.discussionState,
       };
     },
   };

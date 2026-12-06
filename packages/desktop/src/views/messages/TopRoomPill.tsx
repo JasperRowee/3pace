@@ -7,12 +7,25 @@ import {
   type Bot,
   type EngineAccountStatus,
   type Group,
+  type GroupRecipientRouting,
   type MausState,
+  type ModelFamily,
   type Project,
   type ThreadSummary,
 } from "@3pace/shared";
 import { BotAvatar, PersonAvatar, cn } from "@3pace/ui";
-import { Check, FileText, Globe, Monitor, Square, Terminal } from "lucide-react";
+import {
+  AtSign,
+  Bot as BotIcon,
+  Check,
+  FileText,
+  Globe,
+  Monitor,
+  Sparkles,
+  Square,
+  Terminal,
+  Users,
+} from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { createPortal } from "react-dom";
 import { ThreadFace } from "../../components/ThreadFace.tsx";
@@ -21,8 +34,14 @@ import {
   type RemoteScreenControlTarget,
 } from "../RemoteScreenControlModal.tsx";
 import { BrandLogo } from "../studio/BrandLogo.tsx";
-import { SimpleModelMenu } from "./ComposerControls.tsx";
-import { formatModelLabel, type QuickModelOption } from "./modelHelpers.ts";
+import { ModelBrandIcon, SimpleModelMenu } from "./ComposerControls.tsx";
+import {
+  formatModelLabel,
+  GROUP_ROUTING_CHANGED_EVENT,
+  resolveEffectiveGroupRouting,
+  writeLocalGroupRouting,
+  type QuickModelOption,
+} from "./modelHelpers.ts";
 
 export type BotTurnLifecyclePhase = "idle" | "queued" | "starting" | "thinking";
 
@@ -127,8 +146,41 @@ function resolveQuickPlatformId(
 }
 
 const HOVER_CARD_WIDTH = 348;
+const ROUTING_POPOVER_WIDTH = 280;
 const HOVER_OPEN_DELAY_MS = 100;
 const HOVER_CLOSE_DELAY_MS = 220;
+
+const TOP_ROUTING_MENU_OPTIONS: ReadonlyArray<{
+  id: "mention_only" | "auto" | "by_member";
+  label: string;
+  subtitle: string;
+}> = [
+  {
+    id: "mention_only",
+    label: "仅 @ 触发",
+    subtitle: "不 @ 就不发给 AI，人跟人放心聊",
+  },
+  {
+    id: "auto",
+    label: "智能自动分派",
+    subtitle: "按话题与空闲成员智能分配响应",
+  },
+  {
+    id: "by_member",
+    label: "按默认成员 / 提及路由",
+    subtitle: "按 @成员 或群默认主理成员响应",
+  },
+];
+
+interface TopGroupedRoomModel {
+  normKey: string;
+  modelId: string;
+  engine: AiEngineId;
+  label: string;
+  family: ModelFamily;
+  bots: Bot[];
+  idleCount: number;
+}
 
 export function TopRoomPill({
   thread,
@@ -156,10 +208,14 @@ export function TopRoomPill({
     bot: Bot;
     anchor: { x: number; y: number };
   } | null>(null);
+  const [routingPopover, setRoutingPopover] = useState<{ left: number; top: number } | null>(null);
+  const [routingTick, setRoutingTick] = useState(0);
   const [rcTarget, setRcTarget] = useState<RemoteScreenControlTarget | null>(null);
   const hoverOpenTimerRef = useRef<number | null>(null);
   const hoverCloseTimerRef = useRef<number | null>(null);
   const hoverCardRef = useRef<HTMLDivElement | null>(null);
+  const routingPopoverRef = useRef<HTMLDivElement | null>(null);
+  const routingTriggerRef = useRef<HTMLButtonElement | null>(null);
   const pillContainerRef = useRef<HTMLDivElement | null>(null);
 
   const clearHoverOpenTimer = () => {
@@ -227,14 +283,129 @@ export function TopRoomPill({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hoverCard]);
 
+  // Sync local group routing changes dispatched from other surfaces
+  useEffect(() => {
+    if (!group) return;
+    const onRoutingChanged = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ groupId?: string }>).detail;
+      if (!detail?.groupId || detail.groupId === group.id) {
+        setRoutingTick((t) => t + 1);
+      }
+    };
+    window.addEventListener(GROUP_ROUTING_CHANGED_EVENT, onRoutingChanged);
+    return () => window.removeEventListener(GROUP_ROUTING_CHANGED_EVENT, onRoutingChanged);
+  }, [group?.id]);
+
+  // Dismiss routing popover cleanly on outside click or Escape
+  useEffect(() => {
+    if (!routingPopover) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (
+        routingPopoverRef.current?.contains(target) ||
+        routingTriggerRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setRoutingPopover(null);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setRoutingPopover(null);
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [routingPopover]);
+
   // Reset transient hover/menu when switching rooms
   useEffect(() => {
     clearHoverOpenTimer();
     clearHoverCloseTimer();
     setHoverCard(null);
     setContextModelBot(null);
+    setRoutingPopover(null);
     setRcTarget(null);
   }, [thread.id]);
+
+  const currentGroupRouting: GroupRecipientRouting = useMemo(() => {
+    void routingTick;
+    return resolveEffectiveGroupRouting(group);
+  }, [group, routingTick]);
+
+  const groupedRoomModels = useMemo<TopGroupedRoomModel[]>(() => {
+    if (!group) return [];
+    const map = new Map<string, TopGroupedRoomModel>();
+    for (const bot of memberBots) {
+      const raw = bot.model.trim();
+      const normKey = raw.toLowerCase();
+      if (!normKey) continue;
+      const isIdle = !bot.busy && bot.turnPhase !== "thinking" && bot.turnPhase !== "starting";
+      const existing = map.get(normKey);
+      if (existing) {
+        existing.bots.push(bot);
+        if (isIdle) existing.idleCount += 1;
+      } else {
+        const optMatch = modelOptions.find((o) => o.model.toLowerCase() === normKey);
+        map.set(normKey, {
+          normKey,
+          modelId: raw,
+          engine: bot.engine,
+          label: optMatch ? optMatch.label : formatModelLabel(raw),
+          family: detectModelFamily(raw, bot.engine),
+          bots: [bot],
+          idleCount: isIdle ? 1 : 0,
+        });
+      }
+    }
+    return [...map.values()];
+  }, [group, memberBots, modelOptions]);
+
+  const selectedModelRoutingLabel = useMemo(() => {
+    if (!currentGroupRouting.startsWith("model:")) return null;
+    const slug = currentGroupRouting.slice(6).trim();
+    const norm = slug.toLowerCase();
+    const inRoom = groupedRoomModels.find((m) => m.normKey === norm);
+    if (inRoom) return inRoom.label;
+    const inOpts = modelOptions.find((o) => o.model.toLowerCase() === norm);
+    return inOpts ? inOpts.label : formatModelLabel(slug);
+  }, [currentGroupRouting, groupedRoomModels, modelOptions]);
+
+  const handleSelectGroupRouting = (nextRouting: GroupRecipientRouting) => {
+    if (!group) return;
+    writeLocalGroupRouting(group.id, nextRouting);
+    setRoutingTick((t) => t + 1);
+    setRoutingPopover(null);
+  };
+
+  const handleToggleRoutingPopover = (e: ReactMouseEvent<HTMLButtonElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    closeHoverCardImmediately();
+    if (routingPopover) {
+      setRoutingPopover(null);
+      return;
+    }
+    const r = e.currentTarget.getBoundingClientRect();
+    const pad = 10;
+    const rawLeft = r.left + r.width / 2 - ROUTING_POPOVER_WIDTH / 2;
+    const clampedLeft =
+      typeof window !== "undefined"
+        ? Math.min(
+            Math.max(pad, rawLeft),
+            Math.max(pad, window.innerWidth - ROUTING_POPOVER_WIDTH - pad),
+          )
+        : rawLeft;
+    setRoutingPopover({
+      left: clampedLeft,
+      top: r.bottom + 8,
+    });
+  };
 
   const scheduleOpenHoverCardFor = (bot: Bot, el: HTMLElement) => {
     clearHoverCloseTimer();
@@ -361,6 +532,12 @@ export function TopRoomPill({
       phase === "thinking" ||
       phase === "starting" ||
       bot.busy;
+    const highlightAsActiveRecipient =
+      Boolean(group) &&
+      (currentGroupRouting === "by_member" || currentGroupRouting.startsWith("model:")) &&
+      recipientBotIds.has(bot.id) &&
+      !isAwaitingUser &&
+      !isRunningTask;
     const mascotState: MausState | undefined =
       isRunningTask && phase !== "starting"
         ? "thinking"
@@ -399,6 +576,8 @@ export function TopRoomPill({
             !isAwaitingUser &&
               isRunningTask &&
               "ring-2 ring-[var(--ink-primary)]/55 ring-offset-1 ring-offset-[var(--bg-elevated)] animate-pulse",
+            highlightAsActiveRecipient &&
+              "ring-[1.5px] ring-[var(--ink-primary)]/40 ring-offset-1 ring-offset-[var(--bg-elevated)]",
           )}
         >
           {/* Dashed ring overlay for queued phase */}
@@ -620,10 +799,18 @@ export function TopRoomPill({
     () => (thread.kind === "friend_dm" ? snapshot.friends.find((f) => f.id === thread.targetId) : undefined),
     [thread.kind, thread.targetId, snapshot.friends],
   );
-  // Keep `project`, `recipientBotIds`, and `onOpenBotScreen` referenced cleanly for prop compatibility
+  // Keep `project` and `onOpenBotScreen` referenced cleanly for prop compatibility
   void project;
-  void recipientBotIds;
   void onOpenBotScreen;
+
+  const routingTooltip =
+    currentGroupRouting === "mention_only"
+      ? "仅 @ 触发 · 点击切换路由"
+      : currentGroupRouting === "auto"
+        ? "智能分派 · 点击切换路由"
+        : currentGroupRouting.startsWith("model:")
+          ? `指定模型 ${selectedModelRoutingLabel ?? ""} · 点击切换路由`
+          : "按默认成员 / 提及路由 · 点击切换路由";
 
   return (
     <>
@@ -664,6 +851,46 @@ export function TopRoomPill({
                 </span>
               ) : null}
             </div>
+
+            {/* Subtle 1×14 hairline + 28×28 circular monochrome group routing badge (Group chats ONLY) */}
+            <span
+              className="h-[14px] w-px shrink-0 bg-[var(--edge-hairline)]"
+              aria-hidden="true"
+            />
+            <button
+              ref={routingTriggerRef}
+              type="button"
+              title={routingTooltip}
+              aria-label={routingTooltip}
+              aria-expanded={Boolean(routingPopover)}
+              onMouseDown={(e) => {
+                if (composerActive) e.preventDefault();
+              }}
+              onClick={handleToggleRoutingPopover}
+              className={cn(
+                "tp-press relative flex h-[28px] w-[28px] shrink-0 cursor-pointer items-center justify-center rounded-full border-0 p-0 outline-none transition-colors",
+                currentGroupRouting === "mention_only"
+                  ? "bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+                  : "bg-[var(--bg-subtle)] text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]",
+                Boolean(routingPopover) && "bg-[var(--bg-active)] text-[var(--ink-primary)]",
+              )}
+            >
+              {currentGroupRouting === "mention_only" ? (
+                <AtSign size={13} strokeWidth={1.9} />
+              ) : currentGroupRouting === "auto" ? (
+                <Sparkles size={13} strokeWidth={1.9} />
+              ) : currentGroupRouting.startsWith("model:") ? (
+                <>
+                  <BotIcon size={13} strokeWidth={1.9} />
+                  <span
+                    aria-hidden="true"
+                    className="absolute right-[5px] bottom-[5px] h-[4.5px] w-[4.5px] rounded-full bg-[var(--ink-primary)]"
+                  />
+                </>
+              ) : (
+                <Users size={13} strokeWidth={1.9} />
+              )}
+            </button>
           </>
         ) : dmBot ? (
           <>
@@ -1032,6 +1259,150 @@ export function TopRoomPill({
                   ) : null}
                 </>
               )}
+            </div>,
+            document.body,
+          )
+        : null}
+
+      {/* Portal Group Routing Popover (280px Apple/macOS flat hairline floating card) */}
+      {group && routingPopover && typeof document !== "undefined"
+        ? createPortal(
+            <div
+              ref={routingPopoverRef}
+              role="dialog"
+              aria-label="切换群聊发送路由"
+              className="flex w-[280px] flex-col gap-0.5 rounded-[14px] p-1.5 select-none"
+              style={{
+                position: "fixed",
+                left: routingPopover.left,
+                top: routingPopover.top,
+                zIndex: 9560,
+                background: "var(--bg-elevated)",
+                border: "0.5px solid var(--edge-strong)",
+                boxShadow: "var(--shadow-popover)",
+              }}
+            >
+              <div className="px-2 pt-1 pb-1 text-[10.5px] font-medium text-[var(--ink-muted)]">
+                群聊发送路由（仅影响本机发送）
+              </div>
+              {TOP_ROUTING_MENU_OPTIONS.map((opt) => {
+                const selected = currentGroupRouting === opt.id;
+                const Icon =
+                  opt.id === "mention_only" ? AtSign : opt.id === "auto" ? Sparkles : Users;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onMouseDown={(e) => {
+                      if (composerActive) e.preventDefault();
+                    }}
+                    onClick={() => handleSelectGroupRouting(opt.id)}
+                    className={cn(
+                      "tp-press flex w-full cursor-pointer items-center justify-between gap-2 rounded-[9px] border-0 px-2 py-1.5 text-left outline-none transition-colors",
+                      selected
+                        ? "bg-[var(--bg-active)]"
+                        : "bg-transparent hover:bg-[var(--bg-hover)]",
+                    )}
+                  >
+                    <span className="flex min-w-0 items-start gap-2">
+                      <Icon
+                        size={13}
+                        strokeWidth={1.9}
+                        className={cn(
+                          "mt-0.5 shrink-0",
+                          selected ? "text-[var(--ink-primary)]" : "text-[var(--ink-secondary)]",
+                        )}
+                      />
+                      <span className="flex min-w-0 flex-col">
+                        <span
+                          className={cn(
+                            "text-[12px] text-[var(--ink-primary)]",
+                            selected && "font-medium",
+                          )}
+                        >
+                          {opt.label}
+                        </span>
+                        <span className="text-[10.5px] leading-[1.35] text-[var(--ink-tertiary)]">
+                          {opt.subtitle}
+                        </span>
+                      </span>
+                    </span>
+                    <span className="inline-flex w-3.5 shrink-0 items-center justify-center">
+                      {selected ? (
+                        <Check size={12.5} strokeWidth={2.25} className="text-[var(--ink-primary)]" />
+                      ) : null}
+                    </span>
+                  </button>
+                );
+              })}
+
+              {groupedRoomModels.length > 0 ? (
+                <>
+                  <div
+                    className="my-1 h-[0.5px] w-full shrink-0"
+                    style={{ background: "var(--edge-hairline)" }}
+                  />
+                  <div className="px-2 py-0.5 text-[10.5px] font-medium text-[var(--ink-muted)]">
+                    指定本群模型直发
+                  </div>
+                  <div className="flex max-h-[180px] flex-col gap-0.5 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                    {groupedRoomModels.map((entry) => {
+                      const selected =
+                        currentGroupRouting.toLowerCase() === `model:${entry.normKey}`;
+                      return (
+                        <button
+                          key={entry.normKey}
+                          type="button"
+                          onMouseDown={(e) => {
+                            if (composerActive) e.preventDefault();
+                          }}
+                          onClick={() => handleSelectGroupRouting(`model:${entry.modelId}`)}
+                          className={cn(
+                            "tp-press flex w-full cursor-pointer items-center justify-between gap-2 rounded-[9px] border-0 px-2 py-1.5 text-left outline-none transition-colors",
+                            selected
+                              ? "bg-[var(--bg-active)]"
+                              : "bg-transparent hover:bg-[var(--bg-hover)]",
+                          )}
+                        >
+                          <span className="flex min-w-0 items-center gap-1.5">
+                            <ModelBrandIcon
+                              family={entry.family}
+                              model={entry.modelId}
+                              engine={entry.engine}
+                              size={12.5}
+                            />
+                            <span
+                              className={cn(
+                                "truncate text-[12px] text-[var(--ink-primary)]",
+                                selected && "font-medium",
+                              )}
+                            >
+                              {entry.label}
+                            </span>
+                          </span>
+                          <span className="flex shrink-0 items-center gap-1.5">
+                            <span
+                              className="h-1.5 w-1.5 rounded-full"
+                              style={{
+                                background:
+                                  entry.idleCount > 0 ? "var(--status-online)" : "var(--ink-muted)",
+                              }}
+                              title={entry.idleCount > 0 ? `${entry.idleCount} 位空闲` : "忙碌中"}
+                            />
+                            {selected ? (
+                              <Check
+                                size={12.5}
+                                strokeWidth={2.25}
+                                className="text-[var(--ink-primary)]"
+                              />
+                            ) : null}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </>
+              ) : null}
             </div>,
             document.body,
           )

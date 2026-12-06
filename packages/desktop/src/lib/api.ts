@@ -14,6 +14,7 @@ import type {
   AssistantHeartbeatConfig,
   Bot,
   BotGuardrailRule,
+  BrowserProfileInfo,
   ChatAttachment,
   CloudSyncConfig,
   CloudSyncShareGrant,
@@ -35,6 +36,11 @@ import type {
   ImPluginStatus,
   InterviewSession,
   LanguagePackPayload,
+  LiveBrowserActionPayload,
+  LiveBrowserActionType,
+  LiveBrowserScreenshotResponse,
+  LiveBrowserStatusResponse,
+  LiveBrowserTabInfo,
   SharedScreenKind,
   TeamPermissionsConfig,
   TeamRole,
@@ -94,7 +100,18 @@ export interface ModelLabJudgeResult {
 export type ModelLabEffortLevel = "low" | "medium" | "high" | "max";
 export type ModelLabSystemPromptMode = "none" | "default" | "bot" | "custom";
 
-export type { ModelTierId, ModelTierRoutingConfig, ModelTierSlot, TierRoutingDomainId };
+export type {
+  BrowserProfileInfo,
+  LiveBrowserActionPayload,
+  LiveBrowserActionType,
+  LiveBrowserScreenshotResponse,
+  LiveBrowserStatusResponse,
+  LiveBrowserTabInfo,
+  ModelTierId,
+  ModelTierRoutingConfig,
+  ModelTierSlot,
+  TierRoutingDomainId,
+};
 
 export interface ModelTierRoutingResponse {
   ok: boolean;
@@ -451,6 +468,24 @@ export const desktopApi = {
       ok: Boolean(res.ok && (res.data?.ok ?? true)),
       loopState: res.data?.loopState,
       error: res.data?.error,
+    };
+  },
+
+  async greenlightThread(
+    threadId: string,
+  ): Promise<{ ok: boolean; discussionState?: DiscussionChannelState | null; error?: string }> {
+    const res = await reqJson<{
+      ok?: boolean;
+      discussionState?: DiscussionChannelState | null;
+      error?: string;
+    }>(`/api/threads/${encodeURIComponent(threadId)}/greenlight`, {
+      method: "POST",
+      body: "{}",
+    });
+    return {
+      ok: Boolean(res.ok && (res.data?.ok ?? true)),
+      discussionState: res.data?.discussionState,
+      error: res.data?.error ?? (!res.ok ? `放行执行失败 (HTTP ${res.status})` : undefined),
     };
   },
 
@@ -2676,9 +2711,10 @@ export const desktopApi = {
     };
   },
 
-  // --- Live Real Chrome Browser (CDP) ---
-  async browserStatus(): Promise<LiveBrowserStatusResponse> {
-    const res = await reqJson<LiveBrowserStatusResponse>("/api/browser/status");
+  // --- Live Browser (Electron background / Real Chrome CDP, per-room & shared Profiles) ---
+  async browserStatus(roomId?: string): Promise<LiveBrowserStatusResponse> {
+    const qs = roomId ? `?roomId=${encodeURIComponent(roomId)}` : "";
+    const res = await reqJson<LiveBrowserStatusResponse>(`/api/browser/status${qs}`);
     if (!res.ok || !res.data) {
       return {
         ok: false,
@@ -2686,6 +2722,7 @@ export const desktopApi = {
         url: "",
         title: "",
         tabs: [],
+        roomId,
         profileDir: "",
         chromeAvailable: false,
         error: res.data?.error ?? (!res.ok ? `获取浏览器状态失败 (HTTP ${res.status})` : undefined),
@@ -2696,13 +2733,22 @@ export const desktopApi = {
       ok: res.data.ok !== false,
       running: Boolean(res.data.running),
       tabs: Array.isArray(res.data.tabs) ? res.data.tabs : [],
+      profiles: Array.isArray(res.data.profiles) ? res.data.profiles : undefined,
     };
   },
 
-  async browserLaunch(url?: string): Promise<LiveBrowserStatusResponse> {
+  async browserLaunch(
+    url?: string,
+    roomId?: string,
+    profileId?: string,
+  ): Promise<LiveBrowserStatusResponse> {
+    const body: Record<string, string> = {};
+    if (url) body.url = url;
+    if (roomId) body.roomId = roomId;
+    if (profileId) body.profileId = profileId;
     const res = await reqJson<LiveBrowserStatusResponse>("/api/browser/launch", {
       method: "POST",
-      body: JSON.stringify(url ? { url } : {}),
+      body: JSON.stringify(body),
     });
     if (!res.ok || !res.data) {
       return {
@@ -2711,6 +2757,8 @@ export const desktopApi = {
         url: url ?? "",
         title: "",
         tabs: [],
+        roomId,
+        profileId,
         profileDir: "",
         chromeAvailable: false,
         error: res.data?.error ?? (!res.ok ? `启动实时浏览器失败 (HTTP ${res.status})` : undefined),
@@ -2721,13 +2769,21 @@ export const desktopApi = {
       ok: res.data.ok !== false,
       running: Boolean(res.data.running),
       tabs: Array.isArray(res.data.tabs) ? res.data.tabs : [],
+      profiles: Array.isArray(res.data.profiles) ? res.data.profiles : undefined,
     };
   },
 
-  async browserNavigate(url: string): Promise<LiveBrowserStatusResponse> {
+  async browserNavigate(
+    url: string,
+    roomId?: string,
+    tabId?: string,
+  ): Promise<LiveBrowserStatusResponse> {
+    const body: Record<string, string> = { url };
+    if (roomId) body.roomId = roomId;
+    if (tabId) body.tabId = tabId;
     const res = await reqJson<LiveBrowserStatusResponse>("/api/browser/navigate", {
       method: "POST",
-      body: JSON.stringify({ url }),
+      body: JSON.stringify(body),
     });
     if (!res.ok || !res.data) {
       return {
@@ -2736,6 +2792,7 @@ export const desktopApi = {
         url,
         title: "",
         tabs: [],
+        roomId,
         profileDir: "",
         chromeAvailable: true,
         error: res.data?.error ?? (!res.ok ? `跳转失败 (HTTP ${res.status})` : undefined),
@@ -2746,11 +2803,21 @@ export const desktopApi = {
       ok: res.data.ok !== false,
       running: Boolean(res.data.running),
       tabs: Array.isArray(res.data.tabs) ? res.data.tabs : [],
+      profiles: Array.isArray(res.data.profiles) ? res.data.profiles : undefined,
     };
   },
 
-  async browserScreenshot(): Promise<LiveBrowserScreenshotResponse> {
-    const res = await reqJson<LiveBrowserScreenshotResponse>("/api/browser/screenshot");
+  async browserScreenshot(
+    roomId?: string,
+    tabId?: string,
+  ): Promise<LiveBrowserScreenshotResponse> {
+    const params = new URLSearchParams();
+    if (roomId) params.set("roomId", roomId);
+    if (tabId) params.set("tabId", tabId);
+    const qs = params.toString();
+    const res = await reqJson<LiveBrowserScreenshotResponse>(
+      `/api/browser/screenshot${qs ? `?${qs}` : ""}`,
+    );
     if (!res.ok || !res.data) {
       return {
         ok: false,
@@ -2759,6 +2826,7 @@ export const desktopApi = {
         height: 840,
         url: "",
         title: "",
+        roomId,
         error: res.data?.error ?? (!res.ok ? `获取画面失败 (HTTP ${res.status})` : undefined),
       };
     }
@@ -2768,11 +2836,19 @@ export const desktopApi = {
     };
   },
 
-  async browserAction(payload: LiveBrowserActionPayload): Promise<{
+  async browserAction(
+    payload: LiveBrowserActionPayload & { activate?: boolean },
+  ): Promise<{
     ok: boolean;
     url?: string;
     title?: string;
     tabs?: LiveBrowserTabInfo[];
+    roomId?: string;
+    profileId?: string;
+    profile?: BrowserProfileInfo;
+    profiles?: BrowserProfileInfo[];
+    detached?: boolean;
+    activeBotName?: string | null;
     error?: string;
   }> {
     const res = await reqJson<{
@@ -2780,6 +2856,12 @@ export const desktopApi = {
       url?: string;
       title?: string;
       tabs?: LiveBrowserTabInfo[];
+      roomId?: string;
+      profileId?: string;
+      profile?: BrowserProfileInfo;
+      profiles?: BrowserProfileInfo[];
+      detached?: boolean;
+      activeBotName?: string | null;
       error?: string;
     }>("/api/browser/action", {
       method: "POST",
@@ -2790,18 +2872,67 @@ export const desktopApi = {
       url: res.data?.url,
       title: res.data?.title,
       tabs: Array.isArray(res.data?.tabs) ? res.data?.tabs : undefined,
+      roomId: res.data?.roomId,
+      profileId: res.data?.profileId,
+      profile: res.data?.profile,
+      profiles: Array.isArray(res.data?.profiles) ? res.data?.profiles : undefined,
+      detached: res.data?.detached,
+      activeBotName: res.data?.activeBotName,
       error: res.data?.error ?? (!res.ok ? `操作失败 (HTTP ${res.status})` : undefined),
     };
   },
 
-  async browserStop(): Promise<{ ok: boolean; error?: string }> {
+  async browserStop(roomId?: string): Promise<{ ok: boolean; error?: string }> {
     const res = await reqJson<{ ok?: boolean; error?: string }>("/api/browser/stop", {
       method: "POST",
-      body: "{}",
+      body: JSON.stringify(roomId ? { roomId } : {}),
     });
     return {
       ok: Boolean(res.ok && res.data?.ok !== false),
       error: res.data?.error ?? (!res.ok ? `停止浏览器失败 (HTTP ${res.status})` : undefined),
+    };
+  },
+
+  async browserProfiles(): Promise<{
+    ok: boolean;
+    profiles: BrowserProfileInfo[];
+    error?: string;
+  }> {
+    const res = await reqJson<{
+      ok?: boolean;
+      profiles?: BrowserProfileInfo[];
+      error?: string;
+    }>("/api/browser/profiles");
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      profiles: Array.isArray(res.data?.profiles) ? res.data.profiles : [],
+      error: res.data?.error ?? (!res.ok ? `获取账号身份失败 (HTTP ${res.status})` : undefined),
+    };
+  },
+
+  async browserCreateProfile(name: string): Promise<{
+    ok: boolean;
+    profile?: BrowserProfileInfo;
+    profileId?: string;
+    profiles?: BrowserProfileInfo[];
+    error?: string;
+  }> {
+    const res = await reqJson<{
+      ok?: boolean;
+      profile?: BrowserProfileInfo;
+      profileId?: string;
+      profiles?: BrowserProfileInfo[];
+      error?: string;
+    }>("/api/browser/profiles", {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    });
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      profile: res.data?.profile,
+      profileId: res.data?.profileId,
+      profiles: Array.isArray(res.data?.profiles) ? res.data.profiles : undefined,
+      error: res.data?.error ?? (!res.ok ? `新建账号身份失败 (HTTP ${res.status})` : undefined),
     };
   },
 
@@ -2882,6 +3013,25 @@ export const desktopApi = {
     };
   },
 
+  async distillWorkflowNet(payload: {
+    threadId: string;
+    name?: string;
+    hint?: string;
+  }): Promise<{ ok: boolean; net?: WorkflowNetDefinition; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; net?: WorkflowNetDefinition; error?: string }>(
+      "/api/workflow-nets/distill",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    );
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      net: res.data?.net,
+      error: res.data?.error ?? (!res.ok ? `沉淀工作流失败 (HTTP ${res.status})` : undefined),
+    };
+  },
+
   async runWorkflowNet(
     id: string,
     payload: { threadId: string; inputText?: string; requesterName?: string },
@@ -2940,58 +3090,6 @@ export const desktopApi = {
     };
   },
 };
-
-export interface LiveBrowserTabInfo {
-  id: string;
-  title?: string;
-  url?: string;
-  active?: boolean;
-}
-
-export interface LiveBrowserStatusResponse {
-  ok: boolean;
-  running: boolean;
-  url: string;
-  title: string;
-  tabs: LiveBrowserTabInfo[];
-  profileDir?: string;
-  chromeAvailable?: boolean;
-  error?: string;
-}
-
-export interface LiveBrowserScreenshotResponse {
-  ok: boolean;
-  dataUrl: string;
-  width: number;
-  height: number;
-  url: string;
-  title: string;
-  error?: string;
-}
-
-export type LiveBrowserActionType =
-  | "back"
-  | "forward"
-  | "reload"
-  | "click"
-  | "wheel"
-  | "type"
-  | "key"
-  | "select_tab"
-  | "new_tab"
-  | "close_tab"
-  | "popout";
-
-export interface LiveBrowserActionPayload {
-  action: LiveBrowserActionType;
-  x?: number;
-  y?: number;
-  deltaY?: number;
-  text?: string;
-  key?: string;
-  tabId?: string;
-  url?: string;
-}
 
 export interface IdeTerminalSessionInfo {
   id: string;

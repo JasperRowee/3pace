@@ -8,7 +8,6 @@ import {
   type ChatAttachment,
   type CoreWorkflowRhythm,
   type DiscussionChannelState,
-  type DiscussionStyleId,
   type EngineAccountStatus,
   type FileContextCapsule,
   type Group,
@@ -33,6 +32,7 @@ import {
   Copy,
   Forward,
   GitBranch,
+  Globe,
   Layers,
   Repeat,
   Search,
@@ -65,6 +65,7 @@ import {
   MobileForwardSheet,
   type ForwardSourcePayload,
 } from "./MobileForwardSheet.tsx";
+import { MobileBrowserScreenSheet } from "./MobileBrowserScreenSheet.tsx";
 import { MobileWorkflowNetSheet } from "./MobileWorkflowNetSheet.tsx";
 
 interface LiveMobileStream {
@@ -73,38 +74,6 @@ interface LiveMobileStream {
   text: string;
   startedAt: number;
 }
-
-const DISCUSSION_STYLES: ReadonlyArray<{
-  id: DiscussionStyleId;
-  label: string;
-  shortLabel: string;
-  subtitle: string;
-}> = [
-  {
-    id: "free",
-    label: "自由讨论",
-    shortLabel: "自由讨论",
-    subtitle: "只读自由讨论与头脑风暴，不改文件",
-  },
-  {
-    id: "listen_collect",
-    label: "倾听收集",
-    shortLabel: "倾听收集",
-    subtitle: "先倾听并结构化整理你的想法，不急于下结论",
-  },
-  {
-    id: "research_first",
-    label: "先调研再聊",
-    shortLabel: "先调研",
-    subtitle: "先只读查阅代码与文档事实再给结论",
-  },
-  {
-    id: "interview",
-    label: "采访式追问",
-    shortLabel: "采访追问",
-    subtitle: "逐条向你提问澄清边界与决策点",
-  },
-];
 
 type AbstractExecutionEffort = "auto" | "low" | "medium" | "high" | "max";
 
@@ -232,6 +201,8 @@ export function ChatDetailScreen({
   const [localGroupRouting, setLocalGroupRouting] = useState<GroupRecipientRouting | null>(null);
   const [workflowTab, setWorkflowTab] = useState<WorkflowTopMode>("none");
   const [workflowNetSheetOpen, setWorkflowNetSheetOpen] = useState(false);
+  const [browserSheetOpen, setBrowserSheetOpen] = useState(false);
+  const [greenlighting, setGreenlighting] = useState(false);
   const [localApprovalPolicy, setLocalApprovalPolicy] = useState<"auto_internal" | "strict" | null>(null);
   const [localDiscussionOverride, setLocalDiscussionOverride] = useState<DiscussionChannelState | null>(null);
   const [executionEffort, setExecutionEffort] = useState<AbstractExecutionEffort>("auto");
@@ -380,11 +351,64 @@ export function ChatDetailScreen({
 
   const effectiveDiscussionState = useMemo<DiscussionChannelState>(() => {
     const raw = localDiscussionOverride ?? targetGroup?.discussionState;
-    const style: DiscussionStyleId =
-      raw?.style && DISCUSSION_STYLES.some((s) => s.id === raw.style) ? raw.style : "free";
-    const enabled = workflowTab === "discuss";
-    return { enabled, style };
-  }, [localDiscussionOverride, targetGroup?.discussionState, workflowTab]);
+    const enabled =
+      localDiscussionOverride !== null
+        ? Boolean(localDiscussionOverride.enabled)
+        : targetGroup
+          ? workflowTab === "discuss" || targetGroup.discussionState?.enabled === true
+          : false;
+    return {
+      enabled,
+      style: "free",
+      oneShotWriteUnlocked: enabled ? Boolean(raw?.oneShotWriteUnlocked) : false,
+      unlockedAt: enabled ? (raw?.unlockedAt ?? null) : null,
+    };
+  }, [localDiscussionOverride, targetGroup, workflowTab]);
+
+  const handleToggleApprovalGatedMode = (enabled: boolean) => {
+    const nextState: DiscussionChannelState = {
+      enabled,
+      style: "free",
+      oneShotWriteUnlocked: false,
+      unlockedAt: null,
+    };
+    const nextTopMode: WorkflowTopMode = enabled
+      ? "discuss"
+      : targetGroup?.activeRhythmId
+        ? "execute"
+        : "none";
+    setWorkflowTab(nextTopMode);
+    setLocalDiscussionOverride(nextState);
+    if (targetGroup) {
+      void api.updateGroupMembers(targetGroup.id, {
+        workflowTopMode: nextTopMode,
+        discussionState: nextState,
+      });
+    }
+  };
+
+  const handleGreenlight = async () => {
+    if (greenlighting) return;
+    setGreenlighting(true);
+    try {
+      const res = await api.greenlightThread(thread.id);
+      if (res.ok) {
+        setLocalDiscussionOverride(
+          res.discussionState ?? {
+            enabled: true,
+            style: "free",
+            oneShotWriteUnlocked: true,
+            unlockedAt: Date.now(),
+          },
+        );
+        showBatchToast("已确认开工 · 本轮放行写入");
+      } else {
+        showBatchToast("放行失败，请检查宿主机连接");
+      }
+    } finally {
+      setGreenlighting(false);
+    }
+  };
   const groupBots = useMemo(
     () => (targetGroup ? targetGroup.memberBotIds.map((id) => botMap.get(id)).filter((b): b is Bot => Boolean(b)) : []),
     [targetGroup, botMap],
@@ -486,6 +510,8 @@ export function ChatDetailScreen({
 
   useEffect(() => {
     setSelectedHeaderBotId(null);
+    setBrowserSheetOpen(false);
+    setLocalDiscussionOverride(null);
     setReplyingTo(null);
     setClearedAfterTs(0);
     setReactionOverrides({});
@@ -1061,15 +1087,21 @@ export function ChatDetailScreen({
       ...(replyToId ? { replyToId } : {}),
       workMode: effectiveMode,
       ...(targetGroup ? { recipientRouting: effectiveGroupRouting, workflowTopMode: workflowTab } : {}),
-      ...(targetGroup && workflowTab === "discuss"
-        ? { discussion: { ...effectiveDiscussionState, enabled: true } }
-        : {}),
-      ...(workflowTab === "execute" && executionEffort !== "auto" ? { dispatchEffort: executionEffort } : {}),
-      ...(workflowTab === "execute" ? { designFirst: designFirstMode } : {}),
+      ...(effectiveDiscussionState.enabled ? { discussion: effectiveDiscussionState } : {}),
+      ...(!effectiveDiscussionState.enabled && executionEffort !== "auto" ? { dispatchEffort: executionEffort } : {}),
+      ...(!effectiveDiscussionState.enabled ? { designFirst: designFirstMode } : {}),
       ...(effectiveLoopEnabled
         ? { loopEnabled: true, loopMaxRounds: effectiveLoopMaxRounds }
         : { loopEnabled: false }),
     });
+    if (effectiveDiscussionState.enabled && effectiveDiscussionState.oneShotWriteUnlocked) {
+      setLocalDiscussionOverride({
+        enabled: true,
+        style: "free",
+        oneShotWriteUnlocked: false,
+        unlockedAt: null,
+      });
+    }
   };
 
   const handlePickBot = async (messageId: string, botId: string) => {
@@ -1699,53 +1731,79 @@ export function ChatDetailScreen({
               </div>
             )}
 
-            {/* Right: Details Button inside the same unified pill */}
-            <button
-              type="button"
-              aria-label="会话详情与设置"
-              onClick={() => {
-                setSelectedHeaderBotId(null);
-                setInspectorOpen(true);
-              }}
-              className="tp-tap"
-              style={{
-                position: "relative",
-                width: 34,
-                minWidth: 34,
-                height: 34,
-                minHeight: 34,
-                borderRadius: 999,
-                border: "none",
-                background: "transparent",
-                color: "var(--m-ink)",
-                flexShrink: 0,
-              }}
-            >
-              <SlidersHorizontal size={16} strokeWidth={2} />
-              {inspectorBadge > 0 && (
-                <span
-                  className="tp-tabular"
-                  style={{
-                    position: "absolute",
-                    top: 3,
-                    right: 2,
-                    minWidth: 14,
-                    height: 14,
-                    padding: "0 3.5px",
-                    borderRadius: 999,
-                    background: "var(--m-capsule-bg)",
-                    color: "var(--m-capsule-ink)",
-                    fontSize: 9,
-                    fontWeight: 700,
-                    display: "inline-flex",
-                    alignItems: "center",
-                    justifyContent: "center",
-                  }}
-                >
-                  {inspectorBadge}
-                </span>
-              )}
-            </button>
+            {/* Right: Computer Browser + Details Buttons inside the same unified pill */}
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 2, flexShrink: 0 }}>
+              <button
+                type="button"
+                aria-label="电脑浏览器"
+                title="电脑浏览器"
+                onClick={() => {
+                  setSelectedHeaderBotId(null);
+                  setBrowserSheetOpen(true);
+                }}
+                className="tp-tap"
+                style={{
+                  position: "relative",
+                  width: 34,
+                  minWidth: 34,
+                  height: 34,
+                  minHeight: 34,
+                  borderRadius: 999,
+                  border: "none",
+                  background: "transparent",
+                  color: "var(--m-ink)",
+                  flexShrink: 0,
+                }}
+              >
+                <Globe size={16} strokeWidth={1.9} />
+              </button>
+              <button
+                type="button"
+                aria-label="会话详情与设置"
+                onClick={() => {
+                  setSelectedHeaderBotId(null);
+                  setInspectorOpen(true);
+                }}
+                className="tp-tap"
+                style={{
+                  position: "relative",
+                  width: 34,
+                  minWidth: 34,
+                  height: 34,
+                  minHeight: 34,
+                  borderRadius: 999,
+                  border: "none",
+                  background: "transparent",
+                  color: "var(--m-ink)",
+                  flexShrink: 0,
+                }}
+              >
+                <SlidersHorizontal size={16} strokeWidth={2} />
+                {inspectorBadge > 0 && (
+                  <span
+                    className="tp-tabular"
+                    style={{
+                      position: "absolute",
+                      top: 3,
+                      right: 2,
+                      minWidth: 14,
+                      height: 14,
+                      padding: "0 3.5px",
+                      borderRadius: 999,
+                      background: "var(--m-capsule-bg)",
+                      color: "var(--m-capsule-ink)",
+                      fontSize: 9,
+                      fontWeight: 700,
+                      display: "inline-flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                    }}
+                  >
+                    {inspectorBadge}
+                  </span>
+                )}
+              </button>
+            </div>
             </div>
 
             {/* Integrated Downward-Growing Compact Member Drawer (grows seamlessly from the top nav bar) */}
@@ -2494,168 +2552,102 @@ export function ChatDetailScreen({
                   };
                 };
 
-                const selectDiscussion = (nextStyle: DiscussionStyleId, closeAfter: boolean) => {
-                  const nextState: DiscussionChannelState = {
-                    enabled: true,
-                    style: nextStyle,
-                  };
-                  setWorkflowTab("discuss");
-                  setLocalDiscussionOverride(nextState);
-                  if (targetGroup) {
-                    void api.updateGroupMembers(targetGroup.id, {
-                      workflowTopMode: "discuss",
-                      discussionState: nextState,
-                      activeRhythmId: null,
-                      workflowMode: "chat",
-                    });
-                  }
-                  if (closeAfter) setModeSheet(null);
-                };
-
-                const selectTopMode = (nextMode: WorkflowTopMode) => {
-                  setWorkflowTab(nextMode);
-                  if (!targetGroup) return;
-                  if (nextMode === "none") {
-                    const nextDisc: DiscussionChannelState = {
-                      ...effectiveDiscussionState,
-                      enabled: false,
-                    };
-                    setLocalDiscussionOverride(nextDisc);
-                    void api.updateGroupMembers(targetGroup.id, {
-                      workflowTopMode: "none",
-                      activeRhythmId: null,
-                      workflowMode: "chat",
-                      discussionState: nextDisc,
-                    });
-                  } else if (nextMode === "discuss") {
-                    const nextDisc: DiscussionChannelState = {
-                      enabled: true,
-                      style: effectiveDiscussionState.style,
-                    };
-                    setLocalDiscussionOverride(nextDisc);
-                    void api.updateGroupMembers(targetGroup.id, {
-                      workflowTopMode: "discuss",
-                      activeRhythmId: null,
-                      workflowMode: "chat",
-                      discussionState: nextDisc,
-                    });
-                  } else {
-                    const nextDisc: DiscussionChannelState = {
-                      ...effectiveDiscussionState,
-                      enabled: false,
-                    };
-                    setLocalDiscussionOverride(nextDisc);
-                    void api.updateGroupMembers(targetGroup.id, {
-                      workflowTopMode: "execute",
-                      discussionState: nextDisc,
-                    });
-                  }
-                };
-
                 return (
                   <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                    {/* 3-State Segmented Switcher: 无 / 只读 / 可写 */}
-                    {targetGroup && (
-                      <div
-                        style={{
-                          display: "grid",
-                          gridTemplateColumns: "1fr 1fr 1fr",
-                          gap: 4,
-                          padding: 3,
-                          borderRadius: 11,
-                          background: "var(--m-subtle)",
-                          marginBottom: 2,
-                        }}
-                      >
-                        {(
-                          [
-                            { id: "none" as const, label: "无" },
-                            { id: "discuss" as const, label: "只读" },
-                            { id: "execute" as const, label: "可写" },
-                          ] as const
-                        ).map((tab) => {
-                          const active = workflowTab === tab.id;
-                          return (
-                            <button
-                              key={tab.id}
-                              type="button"
-                              onClick={() => selectTopMode(tab.id)}
-                              className="tp-tap"
-                              style={{
-                                height: 30,
-                                minHeight: 30,
-                                borderRadius: 8.5,
-                                border: "none",
-                                background: active ? "var(--m-surface)" : "transparent",
-                                boxShadow: active ? "0 1px 4px rgba(0,0,0,0.08)" : "none",
-                                color: active ? "var(--m-ink)" : "var(--m-ink-3)",
-                                fontSize: 12.5,
-                                fontWeight: active ? 650 : 500,
-                              }}
-                            >
-                              {tab.label}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    )}
+                    {/* Binary Mode Switcher: 自由 vs 获准再动手 */}
+                    <div
+                      style={{
+                        display: "grid",
+                        gridTemplateColumns: "1fr 1fr",
+                        gap: 4,
+                        padding: 3,
+                        borderRadius: 11,
+                        background: "var(--m-subtle)",
+                        marginBottom: 2,
+                      }}
+                    >
+                      {(
+                        [
+                          { enabled: false, label: "自由" },
+                          { enabled: true, label: "获准再动手" },
+                        ] as const
+                      ).map((opt) => {
+                        const active = effectiveDiscussionState.enabled === opt.enabled;
+                        return (
+                          <button
+                            key={opt.label}
+                            type="button"
+                            onClick={() => handleToggleApprovalGatedMode(opt.enabled)}
+                            className="tp-tap"
+                            style={{
+                              height: 30,
+                              minHeight: 30,
+                              borderRadius: 8.5,
+                              border: "none",
+                              background: active ? "var(--m-surface)" : "transparent",
+                              boxShadow: active ? "0 1px 4px rgba(0,0,0,0.08)" : "none",
+                              color: active ? "var(--m-ink)" : "var(--m-ink-3)",
+                              fontSize: 12.5,
+                              fontWeight: active ? 650 : 500,
+                            }}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
 
-                    {/* State 0: 无 (Plain Chat, no discussion or execution workflow) */}
-                    {targetGroup && workflowTab === "none" ? (
+                    {effectiveDiscussionState.enabled ? (
                       <div
                         style={{
                           padding: "10px 11px",
                           borderRadius: 12,
                           background: "var(--m-card-soft)",
                           border: "0.5px solid var(--m-border)",
-                          fontSize: 12,
-                          lineHeight: 1.5,
-                          color: "var(--m-ink-2)",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 8,
                         }}
                       >
-                        默认零束缚，满血缓存，不注入额外工作流约束。需要时可随时切至「只读」或「可写」。
+                        <div style={{ fontSize: 12, lineHeight: 1.5, color: "var(--m-ink-2)" }}>
+                          Bot 先讨论与梳理方案，不改文件不执行破坏性操作；点击「确认开工」后单轮放行写入。
+                        </div>
+                        <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                          <button
+                            type="button"
+                            disabled={greenlighting || Boolean(effectiveDiscussionState.oneShotWriteUnlocked)}
+                            onClick={() => {
+                              void handleGreenlight();
+                              setModeSheet(null);
+                            }}
+                            className="tp-tap"
+                            style={{
+                              height: 28,
+                              minHeight: 28,
+                              padding: "0 12px",
+                              borderRadius: 999,
+                              border: "none",
+                              background: effectiveDiscussionState.oneShotWriteUnlocked
+                                ? "rgba(22, 163, 74, 0.12)"
+                                : "var(--m-capsule-bg)",
+                              color: effectiveDiscussionState.oneShotWriteUnlocked
+                                ? "#15803D"
+                                : "var(--m-capsule-ink)",
+                              fontSize: 12,
+                              fontWeight: 600,
+                            }}
+                          >
+                            {effectiveDiscussionState.oneShotWriteUnlocked
+                              ? "本轮已放行"
+                              : greenlighting
+                                ? "放行中…"
+                                : "确认开工"}
+                          </button>
+                        </div>
                       </div>
-                    ) : targetGroup && workflowTab === "discuss" ? (
-                      <>
-                        {/* State 1: 讨论 — Only the 4 clean discussion styles */}
-                        {DISCUSSION_STYLES.map((styleOpt, idx) => {
-                          const active =
-                            effectiveDiscussionState.enabled && effectiveDiscussionState.style === styleOpt.id;
-                          return (
-                            <button
-                              key={styleOpt.id}
-                              type="button"
-                              onClick={() => selectDiscussion(styleOpt.id, true)}
-                              className={idx > 0 ? "tp-hairline-t tp-tap" : "tp-tap"}
-                              style={{
-                                width: "100%",
-                                padding: "8px 8px",
-                                border: "none",
-                                background: "transparent",
-                                color: "var(--m-ink)",
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: 8,
-                                textAlign: "left",
-                              }}
-                            >
-                              <div style={{ minWidth: 0 }}>
-                                <div style={{ fontSize: 13, fontWeight: active ? 680 : 560 }}>
-                                  {styleOpt.label}
-                                </div>
-                                <div style={{ fontSize: 11, color: "var(--m-ink-3)", marginTop: 1 }}>
-                                  {styleOpt.subtitle}
-                                </div>
-                              </div>
-                              {active && <Check size={14} strokeWidth={2.2} style={{ flexShrink: 0 }} />}
-                            </button>
-                          );
-                        })}
-                      </>
                     ) : (
                       <>
-                        {/* Tab 2: 执行 — Continuous Loop + Abstract Effort Tiers + Workflow Rhythms */}
+                        {/* Continuous Loop + Abstract Effort Tiers + Workflow Rhythms */}
                         <div
                           style={{
                             padding: "8px 9px",
@@ -3416,25 +3408,19 @@ export function ChatDetailScreen({
                 {(() => {
                   const rhythms = snapshot.coreWorkflows ?? [];
                   const activeRhythm = rhythms.find((r) => r.id === targetGroup.activeRhythmId);
-                  const activeDiscussionStyle = DISCUSSION_STYLES.find(
-                    (s) => s.id === effectiveDiscussionState.style,
-                  );
-                  const isExecuteActive = workflowTab === "execute";
-                  const isDiscussActive = workflowTab === "discuss";
-                  const isOn = isExecuteActive || isDiscussActive || loopEnabled || modeSheet === "workflow";
-                  const label = isExecuteActive
-                    ? activeRhythm
+                  const isGated = effectiveDiscussionState.enabled;
+                  const isOn = Boolean(activeRhythm) || loopEnabled || isGated || modeSheet === "workflow";
+                  const label = isGated
+                    ? effectiveDiscussionState.oneShotWriteUnlocked
+                      ? "获准再动手 · 已放行"
+                      : "获准再动手"
+                    : activeRhythm
                       ? loopEnabled
-                        ? `可写 · ${activeRhythm.name} · 循环`
-                        : `可写 · ${activeRhythm.name}`
-                      : loopEnabled
-                        ? `可写 · ${loopMaxRounds ? `${loopMaxRounds}轮` : "循环"}`
-                        : "可写"
-                    : isDiscussActive
-                      ? `只读 · ${activeDiscussionStyle?.shortLabel ?? "自由讨论"}`
+                        ? `${activeRhythm.name} · 循环`
+                        : activeRhythm.name
                       : loopEnabled
                         ? `持续循环${loopMaxRounds ? ` · ${loopMaxRounds}轮` : ""}`
-                        : "无";
+                        : "工作流";
                   return (
                     <button
                       type="button"
@@ -3574,6 +3560,13 @@ export function ChatDetailScreen({
           onCancelReply={() => setReplyingTo(null)}
           workMode={workMode}
           onWorkModeChange={setWorkMode}
+          approvalGatedMode={effectiveDiscussionState.enabled}
+          onToggleApprovalGatedMode={
+            targetGroup || targetBot ? handleToggleApprovalGatedMode : undefined
+          }
+          oneShotWriteUnlocked={Boolean(effectiveDiscussionState.oneShotWriteUnlocked)}
+          onGreenlight={targetGroup || targetBot ? handleGreenlight : undefined}
+          greenlighting={greenlighting}
           loopEnabled={loopEnabled}
           loopMaxRounds={loopMaxRounds}
           onUploadAttachment={(file) => api.uploadAttachment(file)}
@@ -3603,6 +3596,10 @@ export function ChatDetailScreen({
           onPreviewArtifact={(art) => {
             setInspectorOpen(false);
             setPreviewTarget({ artifact: art });
+          }}
+          onOpenBrowser={() => {
+            setInspectorOpen(false);
+            setBrowserSheetOpen(true);
           }}
           onThreadCleared={() => {
             setClearedAfterTs(Date.now());
@@ -3883,6 +3880,13 @@ export function ChatDetailScreen({
         api={api}
         onClose={() => setWorkflowNetSheetOpen(false)}
       />
+      <MobileBrowserScreenSheet
+        open={browserSheetOpen}
+        roomId={thread.id}
+        roomTitle={thread.title}
+        api={api}
+        onClose={() => setBrowserSheetOpen(false)}
+      />
     </>
   );
 
@@ -3917,6 +3921,7 @@ export function ChatDetailScreen({
         Boolean(previewTarget) ||
         Boolean(forwardSource) ||
         workflowNetSheetOpen ||
+        browserSheetOpen ||
         multiSelectMode ||
         Boolean(batchForwardMode)
       }

@@ -7,11 +7,9 @@ import {
   type Bot,
   type CoreWorkflowRhythm,
   type DiscussionChannelState,
-  type DiscussionStyleId,
   type EngineAccountStatus,
   type EngineQuotaReading,
   type Group,
-  type GroupRecipientRouting,
   type ModelFamily,
   type RhythmDesignFirst,
   type SkillItem,
@@ -19,27 +17,14 @@ import {
   type WorkflowExecutionMode,
   type WorkflowTopMode,
 } from "@3pace/shared";
-import { BotAvatar, cn } from "@3pace/ui";
+import { cn } from "@3pace/ui";
 import {
-  AtSign,
-  BrainCircuit,
   Check,
   ChevronDown,
-  ChevronLeft,
-  GitBranch,
-  Hand,
-  ListChecks,
-  MessageSquare,
-  Pencil,
+  Loader2,
+  Lock,
   Play,
-  Plus,
-  Repeat,
-  Scale,
-  Sparkles,
-  Trash2,
-  Users,
-  Workflow,
-  Zap,
+  Unlock,
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -91,25 +76,12 @@ export function designFirstToSpecSplit(mode: SlimDesignFirst): SlimTriState {
   return "auto";
 }
 
-const DESIGN_FIRST_OPTIONS: ReadonlyArray<{ value: SlimDesignFirst; label: string; desc: string }> = [
-  { value: "auto", label: "自动", desc: "小事直接干，大改自动先设计" },
-  { value: "off", label: "直接干", desc: "跳过设计，最快" },
-  { value: "self_design", label: "自主想透再干", desc: "先只读输出完整架构与规则，结束后自动唤醒执行" },
-  { value: "align_first", label: "先拍板再干", desc: "自动弹出 ≤5 题采访卡对齐关键分歧后执行" },
-];
-
 const WORK_MODE_OPTIONS: ReadonlyArray<{ value: SlimWorkMode; label: string }> = [
   { value: "auto", label: "自动" },
   { value: "solo", label: "自己做" },
   { value: "parallel", label: "并行" },
   { value: "self_claim", label: "自领" },
   { value: "blind", label: "盲选" },
-];
-
-const TRI_STATE_OPTIONS: ReadonlyArray<{ value: SlimTriState; label: string }> = [
-  { value: "auto", label: "自动" },
-  { value: "off", label: "关闭" },
-  { value: "on", label: "开启" },
 ];
 
 const MODEL_TIER_OPTIONS: ReadonlyArray<{ value: SlimModelTier; label: string }> = [
@@ -140,13 +112,6 @@ const VERIFICATION_OPTIONS: ReadonlyArray<{ value: SlimVerification; label: stri
   { value: "off", label: "关闭" },
   { value: "basic_check", label: "基础校验" },
   { value: "full_test", label: "全量测试" },
-];
-
-const VERIFIER_MODEL_OPTIONS: ReadonlyArray<{ value: SlimVerifierModelKind; label: string }> = [
-  { value: "auto", label: "自动" },
-  { value: "self", label: "本人" },
-  { value: "same_model", label: "同模型" },
-  { value: "specific", label: "指定模型" },
 ];
 
 function isDispatchWorkMode(mode: SlimWorkMode): boolean {
@@ -506,63 +471,6 @@ export function resolveEffectiveRhythms(coreWorkflows?: CoreWorkflowRhythm[]): C
   return DEFAULT_CORE_WORKFLOW_RHYTHMS;
 }
 
-function getWorkflowRhythmIcon(rhythm: CoreWorkflowRhythm) {
-  switch (rhythm.id) {
-    case "smart":
-      return Sparkles;
-    case "fast-direct":
-      return Zap;
-    case "daily":
-      return ListChecks;
-    case "parallel":
-      return GitBranch;
-    case "pool":
-      return Hand;
-    case "blind-pk":
-      return Scale;
-    default: {
-      const mode = extractSlimFieldsFromRhythm(rhythm).workMode;
-      if (mode === "parallel") return GitBranch;
-      if (mode === "self_claim") return Hand;
-      if (mode === "blind") return Scale;
-      if (mode === "solo") return ListChecks;
-      return Workflow;
-    }
-  }
-}
-
-const DISCUSSION_STYLE_OPTIONS: Array<{
-  id: DiscussionStyleId;
-  label: string;
-  shortLabel: string;
-  subtitle: string;
-}> = [
-  {
-    id: "free",
-    label: "自由讨论",
-    shortLabel: "自由讨论",
-    subtitle: "只读自由讨论与头脑风暴，不改文件",
-  },
-  {
-    id: "listen_collect",
-    label: "倾听收集",
-    shortLabel: "倾听收集",
-    subtitle: "先倾听并结构化整理你的想法，不急于下结论",
-  },
-  {
-    id: "research_first",
-    label: "先调研再聊",
-    shortLabel: "先调研",
-    subtitle: "先只读查阅代码与文档事实再给结论",
-  },
-  {
-    id: "interview",
-    label: "采访式追问",
-    shortLabel: "采访追问",
-    subtitle: "逐条向你提问澄清边界与决策点",
-  },
-];
-
 function clampFloatingCoords(
   anchorX: number,
   anchorY: number,
@@ -582,13 +490,6 @@ function clampFloatingCoords(
   }
   return { left, top: Math.max(pad, top) };
 }
-
-const LOOP_ROUND_OPTIONS: ReadonlyArray<{ value: number | null; label: string }> = [
-  { value: 5, label: "5 轮" },
-  { value: 10, label: "10 轮" },
-  { value: 20, label: "20 轮" },
-  { value: null, label: "不限" },
-];
 
 function resolveExtraBrandSlug(model?: string | null, engine?: AiEngineId | string | null): string | null {
   const m = (model ?? "").trim().toLowerCase();
@@ -1253,180 +1154,6 @@ export function SimpleModelMenu({
   );
 }
 
-/* -------------------------------------------------------------------------- */
-/* Floating Popover Shell                                                     */
-/* -------------------------------------------------------------------------- */
-
-function FloatingPopoverShell({
-  open,
-  anchor,
-  width,
-  onClose,
-  ariaLabel,
-  children,
-}: {
-  open: boolean;
-  anchor: { x: number; y: number } | null;
-  width: number;
-  onClose: () => void;
-  ariaLabel: string;
-  children: React.ReactNode;
-}) {
-  const ref = useRef<HTMLDivElement | null>(null);
-  const [coords, setCoords] = useState<{ left: number; top: number }>({ left: 0, top: 0 });
-
-  useLayoutEffect(() => {
-    if (!open || !anchor) return;
-    const el = ref.current;
-    const updatePosition = () => {
-      const h = el?.offsetHeight ?? 260;
-      const next = clampFloatingCoords(anchor.x, anchor.y, width, h, true);
-      setCoords((prev) => (prev.left === next.left && prev.top === next.top ? prev : next));
-    };
-    updatePosition();
-
-    if (!el || typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(() => updatePosition());
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [open, anchor?.x, anchor?.y, width]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onPointerDown = (e: PointerEvent) => {
-      if (ref.current?.contains(e.target as Node | null)) return;
-      onClose();
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener("pointerdown", onPointerDown, true);
-    window.addEventListener("keydown", onKeyDown);
-    window.addEventListener("resize", onClose);
-    return () => {
-      window.removeEventListener("pointerdown", onPointerDown, true);
-      window.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("resize", onClose);
-    };
-  }, [open, onClose]);
-
-  if (!open || !anchor || typeof document === "undefined") return null;
-
-  return createPortal(
-    <div
-      ref={ref}
-      role="dialog"
-      aria-label={ariaLabel}
-      style={{
-        position: "fixed",
-        left: coords.left,
-        top: coords.top,
-        width,
-        zIndex: 9600,
-        background: "var(--bg-elevated)",
-        color: "var(--ink-primary)",
-        border: "0.5px solid var(--edge-strong)",
-        borderRadius: 14,
-        boxShadow: "var(--shadow-popover)",
-      }}
-    >
-      {children}
-    </div>,
-    document.body,
-  );
-}
-
-/* -------------------------------------------------------------------------- */
-/* Segmented Row Helper for Slim 7-Dimension Workflow Editor                  */
-/* -------------------------------------------------------------------------- */
-
-function WorkflowSegmentedRow<T extends string>({
-  label,
-  hint,
-  options,
-  value,
-  lockedValue,
-  onChange,
-}: {
-  label: string;
-  hint?: string;
-  options: ReadonlyArray<{ value: T; label: string }>;
-  value: T;
-  lockedValue?: T;
-  onChange: (next: T) => void;
-}) {
-  const effectiveValue = lockedValue ?? value;
-  return (
-    <div className="flex flex-col gap-1">
-      <div className="flex items-center justify-between gap-2 px-0.5">
-        <span className="text-[11px] font-medium text-[var(--ink-secondary)]">{label}</span>
-        {hint ? (
-          <span className="text-[10px] text-[var(--ink-muted)]">{hint}</span>
-        ) : null}
-      </div>
-      <div
-        role="group"
-        aria-label={label}
-        className="grid gap-0.5 rounded-[8px] p-0.5"
-        style={{
-          gridTemplateColumns: `repeat(${options.length}, minmax(0, 1fr))`,
-          background: "var(--bg-subtle)",
-          border: "0.5px solid var(--edge-hairline)",
-        }}
-      >
-        {options.map((opt) => {
-          const active = effectiveValue === opt.value;
-          const disabled = lockedValue !== undefined && opt.value !== lockedValue;
-          return (
-            <button
-              key={opt.value}
-              type="button"
-              disabled={disabled}
-              onClick={() => {
-                if (!disabled) onChange(opt.value);
-              }}
-              className={cn(
-                "h-6 truncate rounded-[6px] border-0 px-1 text-[11px] outline-none focus:outline-none transition-colors",
-                disabled
-                  ? "cursor-not-allowed bg-transparent text-[var(--ink-muted)] opacity-45"
-                  : active
-                    ? "cursor-pointer bg-[var(--ink-primary)] font-medium text-[var(--bg-canvas)]"
-                    : "cursor-pointer bg-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
-              )}
-            >
-              {opt.label}
-            </button>
-          );
-        })}
-      </div>
-    </div>
-  );
-}
-
-interface WorkflowEditorDraft {
-  mode: "create" | "edit";
-  id: string;
-  builtIn: boolean;
-  name: string;
-  slim: SlimWorkflowFields;
-}
-
-const DEFAULT_NEW_SLIM_FIELDS: SlimWorkflowFields = {
-  workMode: "auto",
-  designFirst: "auto",
-  specSplit: "auto",
-  approvalMode: "auto",
-  modelTier: "auto",
-  effortLevel: "auto",
-  execution: "auto",
-  verification: "auto",
-  verifierModel: "auto",
-  verifierModelId: "",
-};
-
 export function GroupRoutingSegmentedControl({
   group,
   compact = false,
@@ -1507,6 +1234,7 @@ export function GroupRoutingSegmentedControl({
 /* -------------------------------------------------------------------------- */
 
 export interface ComposerControlsProps {
+  threadId?: string;
   group: Group | undefined;
   dmBot: Bot | undefined;
   memberBots: Bot[];
@@ -1520,132 +1248,43 @@ export interface ComposerControlsProps {
   workflowTopMode?: WorkflowTopMode;
   discussion: DiscussionChannelState;
   thinkingPresets?: ThinkingModulePreset[];
-  activeThinkingPreset: ThinkingModulePreset | undefined;
+  activeThinkingPreset?: ThinkingModulePreset | undefined;
   onChangeWorkflowTopMode?: (next: WorkflowTopMode) => void;
   onChangeArmedRhythm?: (rhythmId: string | null, rhythm?: CoreWorkflowRhythm) => void;
   onChangeLoop?: (next: { loopEnabled: boolean; loopMaxRounds: number | null }) => void;
   onChangeDiscussion: (next: DiscussionChannelState) => void;
   onUpdateBot: (botId: string, patch: Partial<Bot>) => Promise<void>;
-  onUpdateGroup: (groupId: string, patch: Partial<Group>) => Promise<void>;
-  onSelectThinkingPreset: (presetId: string | null) => Promise<void>;
+  onUpdateGroup?: (groupId: string, patch: Partial<Group>) => Promise<void>;
+  onSelectThinkingPreset?: (presetId: string | null) => Promise<void>;
   onInsertText?: (text: string) => void;
   onRefreshSnapshot?: () => Promise<void>;
   onOpenWorkflowPanel?: () => void;
-}
-
-interface GroupedRoomModel {
-  normKey: string;
-  modelId: string;
-  engine: AiEngineId;
-  label: string;
-  family: ModelFamily;
-  bots: Bot[];
-  idleCount: number;
+  onGreenlightSuccess?: () => void;
 }
 
 export function ComposerControls({
+  threadId,
   group,
   dmBot,
-  memberBots,
   modelOptions,
   liveEngines,
-  coreWorkflows,
-  armedRhythmId,
-  loopEnabled = false,
-  loopMaxRounds = 10,
-  workflowTopMode,
   discussion,
-  thinkingPresets = [],
-  activeThinkingPreset,
   onChangeWorkflowTopMode,
-  onChangeArmedRhythm,
-  onChangeLoop,
   onChangeDiscussion,
   onUpdateBot,
-  onUpdateGroup,
-  onSelectThinkingPreset,
   onRefreshSnapshot,
-  onOpenWorkflowPanel,
+  onGreenlightSuccess,
 }: ComposerControlsProps) {
   const [dmModelAnchor, setDmModelAnchor] = useState<{ x: number; y: number } | null>(null);
-  const [routingAnchor, setRoutingAnchor] = useState<{ x: number; y: number } | null>(null);
-  const [workflowAnchor, setWorkflowAnchor] = useState<{ x: number; y: number } | null>(null);
-  const [thinkingAnchor, setThinkingAnchor] = useState<{ x: number; y: number } | null>(null);
-  const [routingTick, setRoutingTick] = useState(0);
+  const [greenlighting, setGreenlighting] = useState(false);
 
-  // Inline workflow preset editor state & optimistic list cache
-  const [editingDraft, setEditingDraft] = useState<WorkflowEditorDraft | null>(null);
-  const [savingWorkflow, setSavingWorkflow] = useState(false);
-  const [optimisticRhythms, setOptimisticRhythms] = useState<CoreWorkflowRhythm[] | null>(null);
-
-  // Local fallback state when in DM (no group object)
-  const [dmRhythmId, setDmRhythmId] = useState<string | null>(null);
+  const effectiveThreadId = threadId ?? group?.threadId ?? dmBot?.dmThreadId ?? "";
+  const isLockedMode = Boolean(discussion.enabled);
+  const isOneShotUnlocked = Boolean(isLockedMode && discussion.oneShotWriteUnlocked);
 
   useEffect(() => {
-    const onRoutingChanged = (ev: Event) => {
-      const detail = (ev as CustomEvent<{ groupId?: string }>).detail;
-      if (!group || !detail?.groupId || detail.groupId === group.id) {
-        setRoutingTick((t) => t + 1);
-      }
-    };
-    window.addEventListener(GROUP_ROUTING_CHANGED_EVENT, onRoutingChanged);
-    return () => window.removeEventListener(GROUP_ROUTING_CHANGED_EVENT, onRoutingChanged);
-  }, [group?.id]);
-
-  useEffect(() => {
-    setOptimisticRhythms(null);
-  }, [coreWorkflows]);
-
-  const effectiveRhythms = useMemo(
-    () => optimisticRhythms ?? resolveEffectiveRhythms(coreWorkflows),
-    [optimisticRhythms, coreWorkflows],
-  );
-
-  const builtInRhythms = useMemo(
-    () => effectiveRhythms.filter((r) => r.builtIn !== false),
-    [effectiveRhythms],
-  );
-  const customRhythms = useMemo(
-    () => effectiveRhythms.filter((r) => r.builtIn === false),
-    [effectiveRhythms],
-  );
-
-  const activeRhythm = useMemo<CoreWorkflowRhythm>(() => {
-    const candidateId = armedRhythmId ?? group?.activeRhythmId ?? dmRhythmId;
-    if (candidateId) {
-      const exact = effectiveRhythms.find((r) => r.id === candidateId);
-      if (exact) return exact;
-    }
-    if (
-      group?.workflowMode === "solo" ||
-      group?.workflowMode === "parallel" ||
-      group?.workflowMode === "self_claim" ||
-      group?.workflowMode === "blind"
-    ) {
-      const byMode = effectiveRhythms.find(
-        (r) => extractSlimFieldsFromRhythm(r).workMode === group.workflowMode,
-      );
-      if (byMode) return byMode;
-    }
-    return (
-      effectiveRhythms.find((r) => r.id === "smart") ??
-      effectiveRhythms[0] ??
-      DEFAULT_CORE_WORKFLOW_RHYTHMS[0]!
-    );
-  }, [armedRhythmId, group?.activeRhythmId, group?.workflowMode, dmRhythmId, effectiveRhythms]);
-
-  const verifierModelOptions = useMemo(() => {
-    const seen = new Set<string>();
-    const out: Array<{ model: string; label: string }> = [];
-    for (const opt of modelOptions) {
-      const id = opt.model.trim();
-      const norm = id.toLowerCase();
-      if (!id || seen.has(norm)) continue;
-      seen.add(norm);
-      out.push({ model: id, label: opt.label });
-    }
-    return out;
-  }, [modelOptions]);
+    setGreenlighting(false);
+  }, [effectiveThreadId]);
 
   const dmModelLabel = useMemo(() => {
     if (!dmBot) return "";
@@ -1653,1063 +1292,116 @@ export function ComposerControls({
     return matched ? matched.label : formatModelLabel(dmBot.model);
   }, [dmBot, modelOptions]);
 
-  // Group member models grouped by normalized bot.model
-  const groupedRoomModels = useMemo<GroupedRoomModel[]>(() => {
-    const map = new Map<string, GroupedRoomModel>();
-    for (const bot of memberBots) {
-      const raw = bot.model.trim();
-      const normKey = raw.toLowerCase();
-      if (!normKey) continue;
-      const isIdle = !bot.busy && bot.turnPhase !== "thinking" && bot.turnPhase !== "starting";
-      const existing = map.get(normKey);
-      if (existing) {
-        existing.bots.push(bot);
-        if (isIdle) existing.idleCount += 1;
-      } else {
-        const optMatch = modelOptions.find((o) => o.model.toLowerCase() === normKey);
-        map.set(normKey, {
-          normKey,
-          modelId: raw,
-          engine: bot.engine,
-          label: optMatch ? optMatch.label : formatModelLabel(raw),
-          family: detectModelFamily(raw, bot.engine),
-          bots: [bot],
-          idleCount: isIdle ? 1 : 0,
-        });
-      }
-    }
-    return [...map.values()];
-  }, [memberBots, modelOptions]);
+  if (!group && !dmBot) return null;
 
-  const currentRouting: GroupRecipientRouting = useMemo(() => {
-    void routingTick;
-    return resolveEffectiveGroupRouting(group);
-  }, [group, routingTick]);
-
-  const handleSelectGroupRouting = (nextRouting: GroupRecipientRouting) => {
-    if (!group) return;
-    writeLocalGroupRouting(group.id, nextRouting);
-    setRoutingTick((t) => t + 1);
-    setRoutingAnchor(null);
-  };
-
-  const effectiveTopMode: WorkflowTopMode = useMemo(() => {
-    if (workflowTopMode === "none" || workflowTopMode === "discuss" || workflowTopMode === "execute") {
-      return workflowTopMode;
-    }
-    if (group?.workflowTopMode === "none" || group?.workflowTopMode === "discuss" || group?.workflowTopMode === "execute") {
-      return group.workflowTopMode;
-    }
-    if (discussion.enabled) return "discuss";
-    return "none";
-  }, [workflowTopMode, group?.workflowTopMode, discussion.enabled]);
-
-  const effectiveDiscussionStyle: DiscussionStyleId = useMemo(() => {
-    const matched = DISCUSSION_STYLE_OPTIONS.find((s) => s.id === discussion.style);
-    return matched ? matched.id : "free";
-  }, [discussion.style]);
-
-  const handleSwitchMode = (mode: WorkflowTopMode) => {
-    onChangeWorkflowTopMode?.(mode);
-    if (mode === "discuss") {
-      onChangeDiscussion({
-        ...discussion,
-        enabled: true,
-        style: effectiveDiscussionStyle,
-      });
-    } else {
+  const handleToggleApprovalLock = () => {
+    if (isLockedMode) {
+      onChangeWorkflowTopMode?.("none");
       onChangeDiscussion({
         ...discussion,
         enabled: false,
-        style: effectiveDiscussionStyle,
+        style: "free",
+        oneShotWriteUnlocked: false,
+        unlockedAt: null,
+      });
+    } else {
+      onChangeWorkflowTopMode?.("discuss");
+      onChangeDiscussion({
+        ...discussion,
+        enabled: true,
+        style: "free",
+        oneShotWriteUnlocked: false,
+        unlockedAt: null,
       });
     }
   };
 
-  const handleSelectDiscussionStyle = (style: DiscussionStyleId) => {
-    onChangeWorkflowTopMode?.("discuss");
-    onChangeDiscussion({
-      ...discussion,
-      enabled: true,
-      style,
-    });
-  };
-
-  const selectedModelRoutingMeta = useMemo(() => {
-    if (!currentRouting.startsWith("model:")) return null;
-    const slug = currentRouting.slice(6).trim();
-    const norm = slug.toLowerCase();
-    const inRoom = groupedRoomModels.find((m) => m.normKey === norm);
-    if (inRoom) {
-      return { family: inRoom.family, modelId: inRoom.modelId, engine: inRoom.engine, label: inRoom.label };
-    }
-    const inOpts = modelOptions.find((o) => o.model.toLowerCase() === norm);
-    return {
-      family: inOpts ? inOpts.family : detectModelFamily(slug, null),
-      modelId: inOpts ? inOpts.model : slug,
-      engine: inOpts?.engine ?? null,
-      label: inOpts ? inOpts.label : formatModelLabel(slug),
-    };
-  }, [currentRouting, groupedRoomModels, modelOptions]);
-
-  const discussionStyleShortLabel = useMemo(() => {
-    const found = DISCUSSION_STYLE_OPTIONS.find((s) => s.id === effectiveDiscussionStyle);
-    return found ? found.shortLabel : "自由讨论";
-  }, [effectiveDiscussionStyle]);
-
-  const visibleThinkingPresets = useMemo(
-    () => thinkingPresets.filter((p) => p.id !== "preset_none"),
-    [thinkingPresets],
-  );
-  const effectiveThinkingPreset = useMemo(
-    () =>
-      activeThinkingPreset && activeThinkingPreset.id !== "preset_none"
-        ? activeThinkingPreset
-        : null,
-    [activeThinkingPreset],
-  );
-
-  const closeWorkflowPopover = () => {
-    setWorkflowAnchor(null);
-    setEditingDraft(null);
-  };
-
-  const handleSelectRhythm = (rhythm: CoreWorkflowRhythm, closeAfter = true) => {
-    setDmRhythmId(rhythm.id);
-    onChangeWorkflowTopMode?.("execute");
-    if (onChangeArmedRhythm) {
-      onChangeArmedRhythm(rhythm.id, rhythm);
-    } else if (group) {
-      void onUpdateGroup(group.id, { ...buildGroupPatchForRhythm(rhythm), workflowTopMode: "execute" });
-    }
-    if (closeAfter) {
-      closeWorkflowPopover();
-    }
-  };
-
-  const handleOpenEditRhythm = (rhythm: CoreWorkflowRhythm) => {
-    setEditingDraft({
-      mode: "edit",
-      id: rhythm.id,
-      builtIn: rhythm.builtIn !== false,
-      name: rhythm.name,
-      slim: extractSlimFieldsFromRhythm(rhythm),
-    });
-  };
-
-  const handleOpenCreateRhythm = () => {
-    setEditingDraft({
-      mode: "create",
-      id: "",
-      builtIn: false,
-      name: "",
-      slim: { ...DEFAULT_NEW_SLIM_FIELDS },
-    });
-  };
-
-  const handleSaveWorkflowDraft = async () => {
-    if (!editingDraft || savingWorkflow) return;
-    setSavingWorkflow(true);
+  const handleGreenlight = async () => {
+    if (greenlighting || !effectiveThreadId) return;
+    setGreenlighting(true);
     try {
-      const targetId =
-        editingDraft.mode === "edit" && editingDraft.id
-          ? editingDraft.id
-          : `wf-custom-${Date.now().toString(36)}`;
-      const existing =
-        editingDraft.mode === "edit"
-          ? effectiveRhythms.find((r) => r.id === targetId)
-          : undefined;
-      const saved = slimFieldsToCoreWorkflowRhythm(
-        {
-          ...(existing ?? {}),
-          id: targetId,
-          builtIn: editingDraft.builtIn,
-          name: editingDraft.name.trim() || "未命名工作流",
-        },
-        editingDraft.slim,
-      );
-      const nextList =
-        editingDraft.mode === "edit"
-          ? effectiveRhythms.map((r) => (r.id === targetId ? saved : r))
-          : [...effectiveRhythms, saved];
-
-      setOptimisticRhythms(nextList);
-      const ok = await desktopApi.saveCoreWorkflows(nextList);
-      if (!ok) {
-        setOptimisticRhythms(null);
-        return;
-      }
-      if (editingDraft.mode === "create" || activeRhythm.id === saved.id) {
-        handleSelectRhythm(saved, false);
-      }
-      setEditingDraft(null);
+      const res = await desktopApi.greenlightThread(effectiveThreadId);
+      if (!res.ok) return;
+      const nextState: DiscussionChannelState = res.discussionState ?? {
+        ...discussion,
+        enabled: true,
+        style: discussion.style ?? "free",
+        oneShotWriteUnlocked: true,
+        unlockedAt: Date.now(),
+      };
+      onChangeDiscussion(nextState);
+      onGreenlightSuccess?.();
       await onRefreshSnapshot?.();
-    } catch {
-      setOptimisticRhythms(null);
     } finally {
-      setSavingWorkflow(false);
+      setGreenlighting(false);
     }
   };
 
-  const handleDeleteWorkflowDraft = async () => {
-    if (!editingDraft || editingDraft.builtIn || savingWorkflow) return;
-    setSavingWorkflow(true);
-    try {
-      const nextList = effectiveRhythms.filter((r) => r.id !== editingDraft.id);
-      const fallbackList = nextList.length > 0 ? nextList : DEFAULT_CORE_WORKFLOW_RHYTHMS;
-      setOptimisticRhythms(fallbackList);
-      const ok = await desktopApi.saveCoreWorkflows(fallbackList);
-      if (!ok) {
-        setOptimisticRhythms(null);
-        return;
-      }
-      if (activeRhythm.id === editingDraft.id && fallbackList[0]) {
-        handleSelectRhythm(fallbackList[0], false);
-      }
-      setEditingDraft(null);
-      await onRefreshSnapshot?.();
-    } catch {
-      setOptimisticRhythms(null);
-    } finally {
-      setSavingWorkflow(false);
-    }
-  };
-
-  if (!group && !dmBot) return null;
-
-  const activeRhythmSubtitle =
-    activeRhythm.description?.trim() ||
-    buildSlimWorkflowSummary(extractSlimFieldsFromRhythm(activeRhythm));
-
-  const ActiveRhythmIcon = getWorkflowRhythmIcon(activeRhythm);
-
-  const renderPresetRow = (rhythm: CoreWorkflowRhythm) => {
-    const selected = activeRhythm.id === rhythm.id;
-    const RhythmIcon = getWorkflowRhythmIcon(rhythm);
-    const subtitle =
-      rhythm.description?.trim() || buildSlimWorkflowSummary(extractSlimFieldsFromRhythm(rhythm));
-    return (
-      <div
-        key={rhythm.id}
-        className={cn(
-          "group flex w-full items-center gap-1 rounded-[9px] transition-colors",
-          selected ? "bg-[var(--bg-raised)]" : "bg-transparent hover:bg-[var(--bg-hover)]",
-        )}
-      >
-        <button
-          type="button"
-          onClick={() => handleSelectRhythm(rhythm, true)}
-          className="flex min-w-0 flex-1 items-center justify-between gap-2 border-0 bg-transparent py-1.5 pr-1 pl-2 text-left cursor-pointer outline-none focus:outline-none"
-        >
-          <span className="flex min-w-0 flex-1 items-start gap-2">
-            <RhythmIcon
-              size={13}
-              strokeWidth={1.9}
-              className="mt-0.5 shrink-0 text-[var(--ink-secondary)]"
-            />
-            <div className="min-w-0 flex-1">
-              <div
-                className={cn(
-                  "truncate text-[12.5px] text-[var(--ink-primary)]",
-                  selected && "font-medium",
-                )}
-              >
-                {rhythm.name}
-              </div>
-              <div className="truncate text-[11px] text-[var(--ink-tertiary)]">{subtitle}</div>
-            </div>
-          </span>
-          <span className="inline-flex w-3.5 shrink-0 items-center justify-center">
-            {selected ? <Check size={13} strokeWidth={2.25} /> : null}
-          </span>
-        </button>
-        <button
-          type="button"
-          aria-label={`编辑 ${rhythm.name}`}
-          title={`编辑 ${rhythm.name}`}
-          onClick={(e) => {
-            e.stopPropagation();
-            handleOpenEditRhythm(rhythm);
-          }}
-          className="mr-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] border-0 bg-transparent p-0 text-[var(--ink-tertiary)] opacity-0 transition-opacity hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)] group-hover:opacity-100 focus-visible:opacity-100 cursor-pointer outline-none"
-        >
-          <Pencil size={11.5} />
-        </button>
-      </div>
-    );
-  };
-
-  const renderSharedControls = () => (
-    <>
-      {/* 2. Unified 3-State Mode & Workflow Pill: 无 | 只读 | 可写 */}
+  const renderApprovalLockControls = () => (
+    <div className="inline-flex items-center gap-1.5">
       <button
         type="button"
+        onClick={handleToggleApprovalLock}
+        aria-pressed={isLockedMode}
         title={
-          effectiveTopMode === "none"
-            ? "当前为默认零束缚（无工作流提示词注入，满血缓存）"
-            : effectiveTopMode === "discuss"
-              ? `只读模式：${discussionStyleShortLabel}（讨论/调研/审阅，不动手但如实汇报能力）`
-              : `可写模式：${activeRhythm.name}${loopEnabled ? ` · 持续循环（${loopMaxRounds === null ? "不限轮次" : `最多 ${loopMaxRounds} 轮`}）` : ""}${activeRhythmSubtitle ? ` — ${activeRhythmSubtitle}` : ""}`
+          !isLockedMode
+            ? "当前为自由模式（可直接执行）· 点击开启「获准再动手」"
+            : isOneShotUnlocked
+              ? "已放行本次执行（发送后自动恢复锁定）· 点击切回自由模式"
+              : "获准再动手：先讨论出方案，不直接改动文件 · 点击切回自由模式"
         }
         className={cn(
-          BORDERLESS_CONTROL_CLS,
-          effectiveTopMode !== "none" && "font-medium text-[var(--ink-primary)]",
+          "tp-press inline-flex h-[26px] cursor-pointer items-center gap-1.5 rounded-full px-2.5 text-[12px] outline-none select-none whitespace-nowrap transition-colors",
+          !isLockedMode
+            ? "border-0 bg-transparent font-normal text-[var(--ink-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+            : "font-medium text-[var(--ink-primary)]",
         )}
-        onClick={(e) => {
-          const r = e.currentTarget.getBoundingClientRect();
-          setEditingDraft(null);
-          setWorkflowAnchor((curr) => (curr ? null : { x: r.left, y: r.top }));
-        }}
+        style={
+          !isLockedMode
+            ? undefined
+            : isOneShotUnlocked
+              ? {
+                  background: "color-mix(in srgb, var(--status-online) 12%, transparent)",
+                  border: "0.5px solid color-mix(in srgb, var(--status-online) 34%, transparent)",
+                }
+              : {
+                  background: "color-mix(in srgb, var(--status-warning) 10%, transparent)",
+                  border: "0.5px solid color-mix(in srgb, var(--status-warning) 30%, transparent)",
+                }
+        }
       >
-        {effectiveTopMode === "none" ? (
+        {!isLockedMode ? (
+          <span>自由</span>
+        ) : isOneShotUnlocked ? (
           <>
-            <Workflow size={12.5} strokeWidth={1.8} className="shrink-0 opacity-75" />
-            <span className="max-w-[120px] truncate">无</span>
-          </>
-        ) : effectiveTopMode === "discuss" ? (
-          <>
-            <MessageSquare size={12.5} strokeWidth={1.9} className="shrink-0" />
-            <span className="max-w-[156px] truncate">只读 · {discussionStyleShortLabel}</span>
+            <Unlock size={11.5} strokeWidth={2} className="shrink-0 text-[var(--status-online)]" />
+            <span>已放行本次执行</span>
           </>
         ) : (
           <>
-            {loopEnabled ? (
-              <Repeat size={12.5} strokeWidth={1.95} className="shrink-0" />
-            ) : (
-              <ActiveRhythmIcon size={12.5} strokeWidth={1.9} className="shrink-0" />
-            )}
-            <span className="max-w-[156px] truncate">
-              {loopEnabled ? `可写 · ${activeRhythm.name} · 循环` : `可写 · ${activeRhythm.name}`}
-            </span>
+            <Lock size={11.5} strokeWidth={2} className="shrink-0 opacity-85" />
+            <span>获准再动手</span>
           </>
         )}
-        <ChevronDown size={11} className="opacity-65" />
       </button>
 
-      {/* 3. 思考模块 (Frameless plain-text + icon + ChevronDown, NO extra pill or ×) */}
-      <button
-        type="button"
-        title={
-          effectiveThinkingPreset
-            ? `当前思考模块：${effectiveThinkingPreset.name}（单项技能请在输入框输入 / 调用）`
-            : "选择思考模块预设（单项技能请在输入框输入 / 调用）"
-        }
-        className={cn(
-          BORDERLESS_CONTROL_CLS,
-          effectiveThinkingPreset && "font-medium text-[var(--ink-primary)]",
-        )}
-        onClick={(e) => {
-          const r = e.currentTarget.getBoundingClientRect();
-          setThinkingAnchor((curr) => (curr ? null : { x: r.left, y: r.top }));
-        }}
-      >
-        <BrainCircuit size={13} strokeWidth={1.85} className="shrink-0" />
-        <span className="max-w-[124px] truncate">
-          {effectiveThinkingPreset ? effectiveThinkingPreset.name : "思考模块"}
-        </span>
-        <ChevronDown size={11} className="opacity-65" />
-      </button>
-
-      {/* Popover: Unified 讨论 / 执行 Mode & Workflow Panel */}
-      <FloatingPopoverShell
-        open={Boolean(workflowAnchor)}
-        anchor={workflowAnchor}
-        width={editingDraft ? 344 : 304}
-        ariaLabel="讨论与执行模式配置"
-        onClose={closeWorkflowPopover}
-      >
-        {editingDraft ? (
-          <div className="flex max-h-[min(78vh,520px)] flex-col overflow-hidden">
-            {/* Editor Header */}
-            <div
-              className="flex items-center justify-between gap-2 px-2.5 py-2"
-              style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
-            >
-              <button
-                type="button"
-                onClick={() => setEditingDraft(null)}
-                className="inline-flex items-center gap-1 rounded-[7px] border-0 bg-transparent px-1 py-0.5 text-[12px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] cursor-pointer outline-none"
-              >
-                <ChevronLeft size={13} />
-                <span>{editingDraft.mode === "create" ? "新建工作流" : "编辑工作流"}</span>
-              </button>
-              {editingDraft.mode === "edit" && !editingDraft.builtIn ? (
-                <button
-                  type="button"
-                  disabled={savingWorkflow}
-                  onClick={() => void handleDeleteWorkflowDraft()}
-                  title="删除自定义工作流"
-                  className="inline-flex items-center gap-1 rounded-[6px] border-0 bg-transparent px-1.5 py-0.5 text-[11px] text-[var(--ink-tertiary)] hover:bg-[var(--bg-hover)] hover:text-red-500 cursor-pointer outline-none"
-                >
-                  <Trash2 size={11.5} />
-                  <span>删除</span>
-                </button>
-              ) : null}
-            </div>
-
-            {/* Editor Body (Slim 7 Conditional Dimensions) */}
-            <div className="flex flex-1 flex-col gap-2.5 overflow-y-auto px-3 py-2.5">
-              {/* Preset Name */}
-              <div className="flex flex-col gap-1">
-                <label className="px-0.5 text-[11px] font-medium text-[var(--ink-secondary)]">
-                  名称
-                </label>
-                <input
-                  type="text"
-                  value={editingDraft.name}
-                  autoFocus={editingDraft.mode === "create"}
-                  placeholder="输入工作流名称，如 深度重构"
-                  onChange={(e) =>
-                    setEditingDraft((prev) => (prev ? { ...prev, name: e.target.value } : null))
-                  }
-                  className="h-7.5 w-full rounded-[8px] px-2.5 text-[12.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] outline-none focus:ring-1 focus:ring-[var(--ink-primary)]/25"
-                  style={{
-                    background: "var(--bg-subtle)",
-                    border: "0.5px solid var(--edge-hairline)",
-                  }}
-                />
-              </div>
-
-              {/* 1. 工作方式 (workMode) */}
-              <WorkflowSegmentedRow
-                label="工作方式"
-                options={WORK_MODE_OPTIONS}
-                value={editingDraft.slim.workMode}
-                onChange={(nextWorkMode) =>
-                  setEditingDraft((prev) => {
-                    if (!prev) return null;
-                    const nextDesignFirst: SlimDesignFirst =
-                      nextWorkMode === "self_claim" &&
-                      (prev.slim.designFirst === "auto" || prev.slim.designFirst === "off")
-                        ? "self_design"
-                        : prev.slim.designFirst;
-                    return {
-                      ...prev,
-                      slim: {
-                        ...prev.slim,
-                        workMode: nextWorkMode,
-                        designFirst: nextDesignFirst,
-                        specSplit: designFirstToSpecSplit(nextDesignFirst),
-                        verification:
-                          nextWorkMode === "blind"
-                            ? "off"
-                            : prev.slim.workMode === "blind"
-                              ? "auto"
-                              : prev.slim.verification,
-                      },
-                    };
-                  })
-                }
-              />
-
-              {/* 2. 先行设计 (designFirst) — 4 modes, synced with specSplit */}
-              {(() => {
-                const requireDesign = editingDraft.slim.workMode === "self_claim";
-                const effectiveDf: SlimDesignFirst =
-                  requireDesign &&
-                  (editingDraft.slim.designFirst === "auto" ||
-                    editingDraft.slim.designFirst === "off")
-                    ? "self_design"
-                    : editingDraft.slim.designFirst;
-                const activeOpt =
-                  DESIGN_FIRST_OPTIONS.find((o) => o.value === effectiveDf) ??
-                  DESIGN_FIRST_OPTIONS[0]!;
-                return (
-                  <div className="flex flex-col gap-1">
-                    <div className="flex items-center justify-between gap-2 px-0.5">
-                      <span className="text-[11px] font-medium text-[var(--ink-secondary)]">
-                        先行设计
-                      </span>
-                      {requireDesign ? (
-                        <span className="text-[10px] text-[var(--ink-muted)]">自领需先设计</span>
-                      ) : null}
-                    </div>
-                    <div
-                      role="group"
-                      aria-label="先行设计"
-                      className="grid grid-cols-2 gap-0.5 rounded-[8px] p-0.5"
-                      style={{
-                        background: "var(--bg-subtle)",
-                        border: "0.5px solid var(--edge-hairline)",
-                      }}
-                    >
-                      {DESIGN_FIRST_OPTIONS.map((opt) => {
-                        const active = effectiveDf === opt.value;
-                        const disabled =
-                          requireDesign && (opt.value === "auto" || opt.value === "off");
-                        return (
-                          <button
-                            key={opt.value}
-                            type="button"
-                            disabled={disabled}
-                            title={opt.desc}
-                            onClick={() => {
-                              if (disabled) return;
-                              setEditingDraft((prev) =>
-                                prev
-                                  ? {
-                                      ...prev,
-                                      slim: {
-                                        ...prev.slim,
-                                        designFirst: opt.value,
-                                        specSplit: designFirstToSpecSplit(opt.value),
-                                      },
-                                    }
-                                  : null,
-                              );
-                            }}
-                            className={cn(
-                              "h-6.5 truncate rounded-[6px] border-0 px-1.5 text-[11px] outline-none focus:outline-none transition-colors",
-                              disabled
-                                ? "cursor-not-allowed bg-transparent text-[var(--ink-muted)] opacity-45"
-                                : active
-                                  ? "cursor-pointer bg-[var(--ink-primary)] font-medium text-[var(--bg-canvas)]"
-                                  : "cursor-pointer bg-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
-                            )}
-                          >
-                            {opt.label}
-                          </button>
-                        );
-                      })}
-                    </div>
-                    <div className="px-0.5 text-[10.5px] leading-[1.35] text-[var(--ink-muted)]">
-                      {activeOpt.desc}
-                    </div>
-                  </div>
-                );
-              })()}
-
-              {/* 3. 执行审批 (approvalMode) */}
-              <WorkflowSegmentedRow
-                label="执行审批"
-                options={TRI_STATE_OPTIONS}
-                value={editingDraft.slim.approvalMode}
-                onChange={(approvalMode) =>
-                  setEditingDraft((prev) =>
-                    prev ? { ...prev, slim: { ...prev.slim, approvalMode } } : null,
-                  )
-                }
-              />
-
-              {/* 4. 模型档次 (modelTier) — ONLY shown for parallel / self_claim / blind */}
-              {isDispatchWorkMode(editingDraft.slim.workMode) ? (
-                <WorkflowSegmentedRow
-                  label="模型档次"
-                  options={MODEL_TIER_OPTIONS}
-                  value={editingDraft.slim.modelTier}
-                  onChange={(modelTier) =>
-                    setEditingDraft((prev) =>
-                      prev ? { ...prev, slim: { ...prev.slim, modelTier } } : null,
-                    )
-                  }
-                />
-              ) : null}
-
-              {/* 5. 思考强度 (effortLevel) */}
-              <WorkflowSegmentedRow
-                label="思考强度"
-                options={EFFORT_LEVEL_OPTIONS}
-                value={editingDraft.slim.effortLevel}
-                onChange={(effortLevel) =>
-                  setEditingDraft((prev) =>
-                    prev ? { ...prev, slim: { ...prev.slim, effortLevel } } : null,
-                  )
-                }
-              />
-
-              {/* 6. 执行方式 (execution) */}
-              <WorkflowSegmentedRow
-                label="执行方式"
-                options={EXECUTION_OPTIONS}
-                value={editingDraft.slim.execution}
-                onChange={(execution) =>
-                  setEditingDraft((prev) =>
-                    prev ? { ...prev, slim: { ...prev.slim, execution } } : null,
-                  )
-                }
-              />
-
-              {/* 7. 验收方式 (verification) — ONLY shown when workMode !== "blind" */}
-              {editingDraft.slim.workMode !== "blind" ? (
-                <WorkflowSegmentedRow
-                  label="验收方式"
-                  options={VERIFICATION_OPTIONS}
-                  value={editingDraft.slim.verification}
-                  onChange={(verification) =>
-                    setEditingDraft((prev) =>
-                      prev ? { ...prev, slim: { ...prev.slim, verification } } : null,
-                    )
-                  }
-                />
-              ) : null}
-
-              {/* 8. 验收模型 (verifierModel) — ONLY shown when workMode !== "blind" && verification !== "off" */}
-              {editingDraft.slim.workMode !== "blind" &&
-              editingDraft.slim.verification !== "off" ? (
-                <div className="flex flex-col gap-1.5">
-                  <WorkflowSegmentedRow
-                    label="验收模型"
-                    options={VERIFIER_MODEL_OPTIONS}
-                    value={editingDraft.slim.verifierModel}
-                    onChange={(verifierModel) =>
-                      setEditingDraft((prev) => {
-                        if (!prev) return null;
-                        const defaultModelId =
-                          verifierModel === "specific" && !prev.slim.verifierModelId
-                            ? (verifierModelOptions[0]?.model ?? "")
-                            : prev.slim.verifierModelId;
-                        return {
-                          ...prev,
-                          slim: {
-                            ...prev.slim,
-                            verifierModel,
-                            verifierModelId: defaultModelId,
-                          },
-                        };
-                      })
-                    }
-                  />
-                  {editingDraft.slim.verifierModel === "specific" ? (
-                    <select
-                      aria-label="选择指定验收模型"
-                      value={editingDraft.slim.verifierModelId}
-                      onChange={(e) =>
-                        setEditingDraft((prev) =>
-                          prev
-                            ? {
-                                ...prev,
-                                slim: { ...prev.slim, verifierModelId: e.target.value },
-                              }
-                            : null,
-                        )
-                      }
-                      className="h-7 w-full rounded-[8px] px-2 text-[11.5px] text-[var(--ink-primary)] outline-none cursor-pointer"
-                      style={{
-                        background: "var(--bg-subtle)",
-                        border: "0.5px solid var(--edge-hairline)",
-                      }}
-                    >
-                      {verifierModelOptions.length === 0 ? (
-                        <option value="">暂无可选模型</option>
-                      ) : null}
-                      {editingDraft.slim.verifierModelId &&
-                      !verifierModelOptions.some(
-                        (o) =>
-                          o.model.toLowerCase() ===
-                          editingDraft.slim.verifierModelId.toLowerCase(),
-                      ) ? (
-                        <option value={editingDraft.slim.verifierModelId}>
-                          {formatModelLabel(editingDraft.slim.verifierModelId)}
-                        </option>
-                      ) : null}
-                      {verifierModelOptions.map((opt) => (
-                        <option key={opt.model} value={opt.model}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
-                  ) : null}
-                </div>
-              ) : null}
-            </div>
-
-            {/* Editor Footer */}
-            <div
-              className="flex items-center justify-end gap-1.5 px-3 py-2"
-              style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
-            >
-              <button
-                type="button"
-                disabled={savingWorkflow}
-                onClick={() => setEditingDraft(null)}
-                className="h-7 rounded-[7px] border-0 bg-transparent px-2.5 text-[12px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer outline-none"
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                disabled={savingWorkflow || !editingDraft.name.trim()}
-                onClick={() => void handleSaveWorkflowDraft()}
-                className={cn(
-                  "h-7 rounded-[7px] border-0 px-3 text-[12px] font-medium outline-none transition-opacity",
-                  savingWorkflow || !editingDraft.name.trim()
-                    ? "cursor-not-allowed bg-[var(--ink-primary)] text-[var(--bg-canvas)] opacity-45"
-                    : "cursor-pointer bg-[var(--ink-primary)] text-[var(--bg-canvas)] hover:opacity-90",
-                )}
-              >
-                {savingWorkflow ? "保存中…" : "保存"}
-              </button>
-            </div>
-          </div>
-        ) : (
-          <div className="flex flex-col gap-2 p-2">
-            {/* Unified 3-State Switcher: 无 (None) | 只读 (Discuss) | 可写 (Execute) */}
-            <div
-              role="tablist"
-              aria-label="切换无、只读或可写模式"
-              className="grid grid-cols-3 gap-1 rounded-[9px] p-0.5"
-              style={{
-                background: "var(--bg-subtle)",
-                border: "0.5px solid var(--edge-hairline)",
-              }}
-            >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={effectiveTopMode === "none"}
-                onClick={() => handleSwitchMode("none")}
-                className={cn(
-                  "flex h-7 items-center justify-center gap-1 rounded-[7px] border-0 text-[12px] cursor-pointer outline-none transition-colors",
-                  effectiveTopMode === "none"
-                    ? "bg-[var(--bg-elevated)] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
-                    : "bg-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
-                )}
-              >
-                <Zap size={12} strokeWidth={1.9} />
-                <span>无</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={effectiveTopMode === "discuss"}
-                onClick={() => handleSwitchMode("discuss")}
-                className={cn(
-                  "flex h-7 items-center justify-center gap-1 rounded-[7px] border-0 text-[12px] cursor-pointer outline-none transition-colors",
-                  effectiveTopMode === "discuss"
-                    ? "bg-[var(--bg-elevated)] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
-                    : "bg-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
-                )}
-              >
-                <MessageSquare size={12} strokeWidth={1.9} />
-                <span>只读</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={effectiveTopMode === "execute"}
-                onClick={() => handleSwitchMode("execute")}
-                className={cn(
-                  "flex h-7 items-center justify-center gap-1 rounded-[7px] border-0 text-[12px] cursor-pointer outline-none transition-colors",
-                  effectiveTopMode === "execute"
-                    ? "bg-[var(--bg-elevated)] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
-                    : "bg-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
-                )}
-              >
-                <Play size={11.5} strokeWidth={2} />
-                <span>可写</span>
-              </button>
-            </div>
-
-            {effectiveTopMode === "none" ? (
-              <div
-                className="flex flex-col gap-1 rounded-[10px] px-2.5 py-2.5"
-                style={{
-                  background: "var(--bg-subtle)",
-                  border: "0.5px solid var(--edge-hairline)",
-                }}
-              >
-                <div className="text-[12.5px] font-medium text-[var(--ink-primary)]">
-                  默认快速直聊
-                </div>
-                <div className="text-[11px] leading-[1.45] text-[var(--ink-tertiary)]">
-                  零工作流提示词注入，无额外模式约束，响应最快；适合日常问答与轻量沟通。
-                </div>
-              </div>
-            ) : effectiveTopMode === "discuss" ? (
-              <div className="flex flex-col gap-2">
-                <div className="px-1 text-[11px] leading-[1.4] text-[var(--ink-tertiary)]">
-                  只读代码与资料、专注讨论出方案，不改文件
-                </div>
-
-                {/* Discussion Styles (4 clean styles only) */}
-                <div className="flex flex-col gap-0.5">
-                  <div className="px-1 pb-0.5 text-[11px] font-medium text-[var(--ink-muted)]">
-                    讨论风格
-                  </div>
-                  {DISCUSSION_STYLE_OPTIONS.map((opt) => {
-                    const checked = effectiveDiscussionStyle === opt.id;
-                    return (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() => {
-                          handleSelectDiscussionStyle(opt.id);
-                          closeWorkflowPopover();
-                        }}
-                        className={cn(
-                          "flex w-full items-center justify-between gap-2 rounded-[9px] border-0 px-2 py-1.5 text-left cursor-pointer outline-none focus:outline-none transition-colors",
-                          checked
-                            ? "bg-[var(--bg-raised)]"
-                            : "bg-transparent hover:bg-[var(--bg-hover)]",
-                        )}
-                      >
-                        <div className="min-w-0 flex-1">
-                          <div
-                            className={cn(
-                              "text-[12.5px] text-[var(--ink-primary)]",
-                              checked && "font-medium",
-                            )}
-                          >
-                            {opt.label}
-                          </div>
-                          <div className="truncate text-[11px] text-[var(--ink-tertiary)]">
-                            {opt.subtitle}
-                          </div>
-                        </div>
-                        <span className="inline-flex w-3.5 shrink-0 items-center justify-center">
-                          {checked ? <Check size={13} strokeWidth={2.25} /> : null}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            ) : (
-              <div className="flex flex-col gap-1.5">
-                {/* Orthogonal Top-Level 持续循环 (Loop) Toggle */}
-                <div
-                  className="flex flex-col gap-2 rounded-[10px] px-2 py-2"
-                  style={{
-                    background: loopEnabled ? "var(--bg-raised)" : "var(--bg-subtle)",
-                    border: "0.5px solid var(--edge-hairline)",
-                  }}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex min-w-0 items-start gap-2">
-                      <Repeat
-                        size={13}
-                        strokeWidth={2}
-                        className={cn(
-                          "mt-0.5 shrink-0",
-                          loopEnabled ? "text-[var(--ink-primary)]" : "text-[var(--ink-secondary)]",
-                        )}
-                      />
-                      <div className="min-w-0 flex-1">
-                        <div className="text-[12.5px] font-medium leading-tight text-[var(--ink-primary)]">
-                          持续循环
-                        </div>
-                        <div className="mt-0.5 text-[10.5px] leading-[1.35] text-[var(--ink-tertiary)]">
-                          自动多轮推进与校验，叠加于任意工作流之上
-                        </div>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={loopEnabled}
-                      aria-label="切换持续循环"
-                      onClick={() => {
-                        onChangeLoop?.({
-                          loopEnabled: !loopEnabled,
-                          loopMaxRounds: loopMaxRounds === undefined ? 10 : loopMaxRounds,
-                        });
-                      }}
-                      className="relative inline-flex h-[18px] w-[32px] shrink-0 cursor-pointer items-center rounded-full border-0 p-0 outline-none transition-colors"
-                      style={{
-                        background: loopEnabled ? "var(--ink-primary)" : "var(--edge-strong)",
-                      }}
-                    >
-                      <span
-                        className="block h-[14px] w-[14px] rounded-full transition-transform duration-150"
-                        style={{
-                          background: loopEnabled ? "var(--bg-canvas)" : "var(--bg-elevated)",
-                          transform: loopEnabled ? "translateX(16px)" : "translateX(2px)",
-                          boxShadow: "0 1px 2px rgba(0,0,0,0.16)",
-                        }}
-                      />
-                    </button>
-                  </div>
-
-                  {loopEnabled ? (
-                    <div className="flex items-center justify-between gap-2 pt-0.5">
-                      <span className="shrink-0 text-[10.5px] text-[var(--ink-tertiary)]">轮次上限</span>
-                      <div
-                        role="radiogroup"
-                        aria-label="循环轮次上限"
-                        className="grid flex-1 grid-cols-4 gap-0.5 rounded-[7px] p-0.5"
-                        style={{
-                          background: "var(--bg-subtle)",
-                          border: "0.5px solid var(--edge-hairline)",
-                        }}
-                      >
-                        {LOOP_ROUND_OPTIONS.map((opt) => {
-                          const selected = loopMaxRounds === opt.value;
-                          return (
-                            <button
-                              key={opt.label}
-                              type="button"
-                              role="radio"
-                              aria-checked={selected}
-                              onClick={() =>
-                                onChangeLoop?.({
-                                  loopEnabled: true,
-                                  loopMaxRounds: opt.value,
-                                })
-                              }
-                              className={cn(
-                                "h-[22px] cursor-pointer rounded-[5px] border-0 px-1 text-[10.5px] outline-none transition-colors",
-                                selected
-                                  ? "bg-[var(--ink-primary)] font-medium text-[var(--bg-canvas)]"
-                                  : "bg-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
-                              )}
-                            >
-                              {opt.label}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  ) : null}
-                </div>
-
-                <div style={{ height: 0.5, background: "var(--edge-hairline)" }} />
-
-                <div className="px-1.5 pt-0.5 text-[11px] font-medium text-[var(--ink-muted)]">
-                  工作流节奏
-                </div>
-
-                <div className="flex max-h-[280px] flex-col gap-0.5 overflow-y-auto">
-                  {builtInRhythms.map((r) => renderPresetRow(r))}
-
-                  {customRhythms.length > 0 ? (
-                    <>
-                      <div
-                        className="my-1"
-                        style={{ height: 0.5, background: "var(--edge-hairline)" }}
-                      />
-                      {customRhythms.map((r) => renderPresetRow(r))}
-                    </>
-                  ) : null}
-                </div>
-
-                <div style={{ height: 0.5, background: "var(--edge-hairline)" }} />
-
-                <button
-                  type="button"
-                  onClick={handleOpenCreateRhythm}
-                  className="flex w-full items-center gap-1.5 rounded-[8px] border-0 bg-transparent px-2 py-1.5 text-left text-[12px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer outline-none transition-colors"
-                >
-                  <Plus size={13} className="shrink-0" />
-                  <span>新建工作流</span>
-                </button>
-              </div>
-            )}
-
-            {onOpenWorkflowPanel ? (
-              <div
-                className="flex items-center justify-end pt-1"
-                style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
-              >
-                <button
-                  type="button"
-                  onClick={() => {
-                    closeWorkflowPopover();
-                    onOpenWorkflowPanel();
-                  }}
-                  className="tp-press inline-flex h-[24px] cursor-pointer items-center gap-1 rounded-[6px] border-0 bg-transparent px-2 text-[11px] font-medium text-[var(--ink-tertiary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
-                >
-                  <span>更多配置 →</span>
-                </button>
-              </div>
-            ) : null}
-          </div>
-        )}
-      </FloatingPopoverShell>
-
-      {/* Popover: 思考模块选择 (280px) */}
-      <FloatingPopoverShell
-        open={Boolean(thinkingAnchor)}
-        anchor={thinkingAnchor}
-        width={280}
-        ariaLabel="选择思考模块"
-        onClose={() => setThinkingAnchor(null)}
-      >
-        <div className="flex flex-col gap-1.5 p-2">
-          <div className="flex items-center justify-between gap-2 px-1.5 pt-0.5">
-            <span className="text-[11.5px] font-medium text-[var(--ink-secondary)]">思考模块</span>
-            <span className="text-[10.5px] text-[var(--ink-muted)]">单项技能用 / 调用</span>
-          </div>
-
-          <div className="flex max-h-[260px] flex-col gap-0.5 overflow-y-auto">
-            <button
-              type="button"
-              onClick={() => {
-                void onSelectThinkingPreset(null);
-                setThinkingAnchor(null);
-              }}
-              className={cn(
-                "flex w-full items-center justify-between gap-2 rounded-[9px] border-0 px-2 py-1.5 text-left cursor-pointer outline-none focus:outline-none transition-colors",
-                !effectiveThinkingPreset
-                  ? "bg-[var(--bg-raised)]"
-                  : "bg-transparent hover:bg-[var(--bg-hover)]",
-              )}
-            >
-              <div className="min-w-0 flex-1">
-                <div
-                  className={cn(
-                    "truncate text-[12.5px] text-[var(--ink-primary)]",
-                    !effectiveThinkingPreset && "font-medium",
-                  )}
-                >
-                  无
-                </div>
-                <div className="truncate text-[11px] text-[var(--ink-tertiary)]">
-                  不使用思考模块，按模型默认方式响应
-                </div>
-              </div>
-              <span className="inline-flex w-3.5 shrink-0 items-center justify-center">
-                {!effectiveThinkingPreset ? <Check size={13} strokeWidth={2.25} /> : null}
-              </span>
-            </button>
-
-            {visibleThinkingPresets.length === 0 ? (
-              <div className="px-2 py-3 text-center text-[11.5px] text-[var(--ink-muted)]">
-                暂无思考模块，可前往「插件」创建
-              </div>
-            ) : (
-              visibleThinkingPresets.map((preset) => {
-                const selected = effectiveThinkingPreset?.id === preset.id;
-                return (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    onClick={() => {
-                      void onSelectThinkingPreset(preset.id);
-                      setThinkingAnchor(null);
-                    }}
-                    className={cn(
-                      "flex w-full items-center justify-between gap-2 rounded-[9px] border-0 px-2 py-1.5 text-left cursor-pointer outline-none focus:outline-none transition-colors",
-                      selected
-                        ? "bg-[var(--bg-raised)]"
-                        : "bg-transparent hover:bg-[var(--bg-hover)]",
-                    )}
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div
-                        className={cn(
-                          "truncate text-[12.5px] text-[var(--ink-primary)]",
-                          selected && "font-medium",
-                        )}
-                      >
-                        {preset.name}
-                      </div>
-                      {preset.description ? (
-                        <div className="truncate text-[11px] text-[var(--ink-tertiary)]">
-                          {preset.description}
-                        </div>
-                      ) : null}
-                    </div>
-                    <span className="inline-flex w-3.5 shrink-0 items-center justify-center">
-                      {selected ? <Check size={13} strokeWidth={2.25} /> : null}
-                    </span>
-                  </button>
-                );
-              })
-            )}
-          </div>
-        </div>
-      </FloatingPopoverShell>
-    </>
+      {isLockedMode && !isOneShotUnlocked ? (
+        <button
+          type="button"
+          disabled={greenlighting || !effectiveThreadId}
+          onClick={() => void handleGreenlight()}
+          title="放行下一次回复执行写操作与命令（完成后自动重新锁定）"
+          className="tp-press inline-flex h-[24px] shrink-0 cursor-pointer items-center gap-1 rounded-full border-0 bg-[var(--ink-primary)] px-2.5 text-[11.5px] font-medium text-[var(--bg-canvas)] outline-none whitespace-nowrap transition-opacity hover:opacity-90 disabled:opacity-50"
+        >
+          {greenlighting ? (
+            <Loader2 size={10.5} className="shrink-0 animate-spin" />
+          ) : (
+            <Play size={9.5} fill="currentColor" className="shrink-0" />
+          )}
+          <span>确认开工</span>
+        </button>
+      ) : null}
+    </div>
   );
 
   /* ======================================================================== */
@@ -2722,7 +1414,10 @@ export function ComposerControls({
     const dmMappedEffort = mapWorkflowEffortToNative(dmBot.effortLevel, dmBot.engine, dmBot.model);
     const effortText =
       dmNativeOptions.length > 0
-        ? formatEffortLabel(dmMappedEffort ?? dmNativeOptions[Math.floor((dmNativeOptions.length - 1) / 2)]?.value)
+        ? formatEffortLabel(
+            dmMappedEffort ??
+              dmNativeOptions[Math.floor((dmNativeOptions.length - 1) / 2)]?.value,
+          )
         : null;
     return (
       <>
@@ -2776,7 +1471,7 @@ export function ComposerControls({
           </button>
         )}
 
-        {renderSharedControls()}
+        {renderApprovalLockControls()}
 
         <SimpleModelMenu
           open={Boolean(dmModelAnchor)}
@@ -2793,235 +1488,10 @@ export function ComposerControls({
   }
 
   /* ======================================================================== */
-  /* GROUP CHAT COMPOSER CONTROLS                                             */
+  /* GROUP CHAT COMPOSER CONTROLS (Ultra-clean: binary lock + greenlight)     */
   /* ======================================================================== */
   if (group) {
-    const activeRoutingOption = GROUP_ROUTING_OPTIONS.find((o) => o.id === currentRouting);
-    const routingTitle = selectedModelRoutingMeta
-      ? `指定模型：${selectedModelRoutingMeta.label}（回车直发该模型）`
-      : currentRouting === "mention_only"
-        ? "仅 @ 触发：不 @ 就不发给 AI，人跟人放心聊"
-        : currentRouting === "auto"
-          ? "按模型匹配：回车自动匹配最合适的 AI 成员响应"
-          : "按成员：按 @成员 或群默认主理成员响应";
-
-    return (
-      <>
-        {/* 1. Group Routing Trigger (仅 @ 触发 / 按成员 / 按模型匹配 / specific model) */}
-        <button
-          type="button"
-          title={routingTitle}
-          className={cn(
-            BORDERLESS_CONTROL_CLS,
-            (selectedModelRoutingMeta || currentRouting === "mention_only") &&
-              "font-medium text-[var(--ink-primary)]",
-          )}
-          onClick={(e) => {
-            const r = e.currentTarget.getBoundingClientRect();
-            setRoutingAnchor((curr) => (curr ? null : { x: r.left, y: r.top }));
-          }}
-        >
-          {selectedModelRoutingMeta ? (
-            <>
-              <ModelBrandIcon
-                family={selectedModelRoutingMeta.family}
-                model={selectedModelRoutingMeta.modelId}
-                engine={selectedModelRoutingMeta.engine}
-                size={12.5}
-              />
-              <span className="max-w-[152px] truncate">{selectedModelRoutingMeta.label}</span>
-            </>
-          ) : currentRouting === "mention_only" ? (
-            <>
-              <AtSign size={12.5} className="shrink-0" />
-              <span>仅 @ 触发</span>
-            </>
-          ) : currentRouting === "auto" ? (
-            <>
-              <Sparkles size={12.5} className="shrink-0" />
-              <span>按模型匹配</span>
-            </>
-          ) : (
-            <>
-              <Users size={12.5} className="shrink-0" />
-              <span>{activeRoutingOption?.shortLabel ?? "按成员"}</span>
-            </>
-          )}
-          <ChevronDown size={11} className="opacity-65" />
-        </button>
-
-        {renderSharedControls()}
-
-        {/* Group Routing & Model Floating Menu (292px) */}
-        <FloatingPopoverShell
-          open={Boolean(routingAnchor)}
-          anchor={routingAnchor}
-          width={292}
-          ariaLabel="群聊发送路由"
-          onClose={() => setRoutingAnchor(null)}
-        >
-          <div className="flex flex-col gap-0.5 p-1.5">
-            <div className="px-2 pt-0.5 pb-1 text-[11px] font-medium text-[var(--ink-muted)]">
-              本地发送路由（仅影响你的发送行为）
-            </div>
-            {GROUP_ROUTING_OPTIONS.map((opt) => {
-              const selected = currentRouting === opt.id;
-              const Icon =
-                opt.id === "mention_only" ? AtSign : opt.id === "auto" ? Sparkles : Users;
-              return (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => handleSelectGroupRouting(opt.id)}
-                  className={cn(
-                    "flex w-full items-center justify-between gap-2 rounded-[9px] border-0 px-2.5 py-2 text-left cursor-pointer outline-none focus:outline-none transition-colors",
-                    selected
-                      ? "bg-[var(--bg-raised)]"
-                      : "bg-transparent hover:bg-[var(--bg-hover)]",
-                  )}
-                >
-                  <span className="flex min-w-0 items-start gap-2">
-                    <Icon size={13.5} className="mt-0.5 shrink-0 text-[var(--ink-secondary)]" />
-                    <span className="flex min-w-0 flex-col">
-                      <span
-                        className={cn(
-                          "text-[12.5px] text-[var(--ink-primary)]",
-                          selected && "font-medium",
-                        )}
-                      >
-                        {opt.label}
-                      </span>
-                      <span className="text-[11px] text-[var(--ink-tertiary)]">{opt.subtitle}</span>
-                    </span>
-                  </span>
-                  <span className="inline-flex w-3.5 shrink-0 items-center justify-center">
-                    {selected ? <Check size={13} strokeWidth={2.25} /> : null}
-                  </span>
-                </button>
-              );
-            })}
-
-            {/* Direct list of available models */}
-            {groupedRoomModels.length > 0 ? (
-              <>
-                <div style={{ height: 0.5, background: "var(--edge-hairline)", margin: "4px 6px" }} />
-                <div className="px-2 py-0.5 text-[11px] font-medium text-[var(--ink-muted)]">
-                  指定模型直发
-                </div>
-                <div className="flex max-h-[220px] flex-col gap-0.5 overflow-y-auto">
-                  {groupedRoomModels.map((entry) => {
-                    const isSelected = currentRouting.toLowerCase() === `model:${entry.normKey}`;
-                    return (
-                      <button
-                        key={entry.normKey}
-                        type="button"
-                        onClick={() => handleSelectGroupRouting(`model:${entry.modelId}`)}
-                        className={cn(
-                          "flex w-full flex-col gap-1 rounded-[9px] border-0 px-2.5 py-2 text-left cursor-pointer outline-none focus:outline-none transition-colors",
-                          isSelected
-                            ? "bg-[var(--bg-raised)]"
-                            : "bg-transparent hover:bg-[var(--bg-hover)]",
-                        )}
-                      >
-                        <div className="flex w-full items-center justify-between gap-2">
-                          <span className="flex min-w-0 items-center gap-1.5">
-                            <ModelBrandIcon
-                              family={entry.family}
-                              model={entry.modelId}
-                              engine={entry.engine}
-                              size={13}
-                            />
-                            <span
-                              className={cn(
-                                "truncate text-[12.5px] text-[var(--ink-primary)]",
-                                isSelected && "font-medium",
-                              )}
-                            >
-                              {entry.label}
-                            </span>
-                          </span>
-
-                          <span className="flex shrink-0 items-center gap-1.5">
-                            <span className="inline-flex items-center gap-1 text-[11px] text-[var(--ink-tertiary)]">
-                              <span
-                                className="h-1.5 w-1.5 rounded-full"
-                                style={{
-                                  background:
-                                    entry.idleCount > 0 ? "var(--status-online)" : "var(--ink-muted)",
-                                }}
-                              />
-                              <span>
-                                {entry.idleCount > 0 ? `${entry.idleCount} 人可用` : "均忙碌"}
-                              </span>
-                            </span>
-                            {isSelected ? <Check size={12.5} strokeWidth={2.25} /> : null}
-                          </span>
-                        </div>
-
-                        <div className="flex items-center gap-1.5 pl-4.5">
-                          <div className="flex items-center -space-x-1">
-                            {entry.bots.slice(0, 4).map((b) => (
-                              <BotAvatar key={b.id} bot={b} size={13} staticOnly />
-                            ))}
-                          </div>
-                          <span className="truncate text-[11px] text-[var(--ink-tertiary)]">
-                            {entry.bots.map((b) => b.name).join(" · ")}
-                          </span>
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-              </>
-            ) : modelOptions.length > 0 ? (
-              <>
-                <div style={{ height: 0.5, background: "var(--edge-hairline)", margin: "4px 6px" }} />
-                <div className="px-2 py-0.5 text-[11px] font-medium text-[var(--ink-muted)]">
-                  指定模型直发
-                </div>
-                <div className="flex max-h-[220px] flex-col gap-0.5 overflow-y-auto">
-                  {modelOptions.slice(0, 12).map((opt) => {
-                    const norm = opt.model.trim().toLowerCase();
-                    const isSelected = currentRouting.toLowerCase() === `model:${norm}`;
-                    return (
-                      <button
-                        key={opt.model}
-                        type="button"
-                        onClick={() => handleSelectGroupRouting(`model:${opt.model}`)}
-                        className={cn(
-                          "flex w-full items-center justify-between gap-2 rounded-[9px] border-0 px-2.5 py-1.5 text-left cursor-pointer outline-none focus:outline-none transition-colors",
-                          isSelected
-                            ? "bg-[var(--bg-raised)]"
-                            : "bg-transparent hover:bg-[var(--bg-hover)]",
-                        )}
-                      >
-                        <span className="flex min-w-0 items-center gap-1.5">
-                          <ModelBrandIcon
-                            family={opt.family}
-                            model={opt.model}
-                            engine={opt.engine}
-                            size={13}
-                          />
-                          <span
-                            className={cn(
-                              "truncate text-[12.5px] text-[var(--ink-primary)]",
-                              isSelected && "font-medium",
-                            )}
-                          >
-                            {opt.label}
-                          </span>
-                        </span>
-                        {isSelected ? <Check size={12.5} strokeWidth={2.25} /> : null}
-                      </button>
-                    );
-                  })}
-                </div>
-              </>
-            ) : null}
-          </div>
-        </FloatingPopoverShell>
-      </>
-    );
+    return renderApprovalLockControls();
   }
 
   return null;

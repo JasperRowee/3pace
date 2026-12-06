@@ -17,6 +17,7 @@ import { Switch, cn } from "@3pace/ui";
 import {
   Check,
   GitBranch,
+  Layers,
   Loader2,
   Play,
   Plus,
@@ -146,17 +147,32 @@ function nodeRunDotColor(status?: WorkflowNetNodeRunState["status"]): string {
 const FALLBACK_RUN_PRESETS: ReadonlyArray<{
   key: string;
   name: string;
+  description: string;
   prompt: string;
 }> = [
   {
-    key: "preset-design-parallel-gate",
-    name: "设计→并行派单→审批",
-    prompt: "先设计方案，再并行派单给多个 Bot 执行，最后找我审批拍板",
+    key: "preset-design-tdd-parallel-review",
+    name: "先设计 → TDD 并行派单 → 统一终审",
+    description: "架构先行，多路 TDD 并行实现后统一审查交付",
+    prompt: "先设计架构方案，再按 TDD 并行派单给多个 Bot 实现，最后统一终审验收",
   },
   {
-    key: "preset-loop-research-doc",
-    name: "循环调研→写文档",
-    prompt: "循环调研收集信息并验证，然后整理输出写入文档",
+    key: "preset-interview-direct",
+    name: "采访对齐 → 直接执行",
+    description: "先澄清关键边界与决策点，确认后高效直出",
+    prompt: "先采访对齐需求与边界条件，再直接执行实现并验证",
+  },
+  {
+    key: "preset-blind-arena",
+    name: "多模型盲选",
+    description: "多模型独立作答匿名对比，择优采纳最佳方案",
+    prompt: "使用多模型盲选并行产出候选方案，匿名评审对比后由我择优采纳",
+  },
+  {
+    key: "preset-loop-grind",
+    name: "循环攻坚",
+    description: "自动多轮迭代修复与命令验收，直至全部通过",
+    prompt: "循环攻坚模式：每轮修改后自动执行校验命令，失败自动复盘重试直到通过",
   },
 ];
 
@@ -181,7 +197,10 @@ export function RoomWorkflowPanel({
   // Workflow Net UI states
   const [promptInput, setPromptInput] = useState("");
   const [generating, setGenerating] = useState(false);
-  const [netFeedback, setNetFeedback] = useState<string | null>(null);
+  const [distilling, setDistilling] = useState(false);
+  const [netFeedback, setNetFeedback] = useState<{ kind: "ok" | "error"; text: string } | null>(
+    null,
+  );
   const [busyNetId, setBusyNetId] = useState<string | null>(null);
   const [busyRunId, setBusyRunId] = useState<string | null>(null);
   const [editorState, setEditorState] = useState<{
@@ -349,7 +368,7 @@ export function RoomWorkflowPanel({
         projectId: project?.id ?? null,
       });
       if (!res.ok || !res.net) {
-        setNetFeedback(res.error ?? "生成失败，请稍后重试");
+        setNetFeedback({ kind: "error", text: res.error ?? "生成失败，请稍后重试" });
         return;
       }
       setPromptInput("");
@@ -362,6 +381,32 @@ export function RoomWorkflowPanel({
       });
     } finally {
       setGenerating(false);
+    }
+  };
+
+  const handleDistillFromThread = async () => {
+    if (distilling) return;
+    setDistilling(true);
+    setNetFeedback(null);
+    try {
+      const res = await desktopApi.distillWorkflowNet({ threadId });
+      if (!res.ok || !res.net) {
+        setNetFeedback({
+          kind: "error",
+          text: res.error ?? "沉淀失败：当前会话暂无可提炼的协作步骤",
+        });
+        return;
+      }
+      setNetFeedback({ kind: "ok", text: `已沉淀为「${res.net.name}」` });
+      await refreshSnapshot();
+      setEditorState({
+        open: true,
+        net: res.net,
+        defaultKind: res.net.kind,
+        activeRun: null,
+      });
+    } finally {
+      setDistilling(false);
     }
   };
 
@@ -386,7 +431,7 @@ export function RoomWorkflowPanel({
         requesterName: snapshot.me.name,
       });
       if (!res.ok) {
-        setNetFeedback(res.error ?? "启动失败");
+        setNetFeedback({ kind: "error", text: res.error ?? "启动失败" });
       }
       await refreshSnapshot();
     } finally {
@@ -408,7 +453,7 @@ export function RoomWorkflowPanel({
         projectId: project?.id ?? null,
       });
       if (!gen.ok || !gen.net) {
-        setNetFeedback(gen.error ?? "创建模板失败");
+        setNetFeedback({ kind: "error", text: gen.error ?? "创建模板失败" });
         return;
       }
       await refreshSnapshot();
@@ -678,8 +723,8 @@ export function RoomWorkflowPanel({
           </div>
         </div>
 
-        {/* 一句话生成工作流 */}
-        <div className="flex flex-col gap-1 pt-1.5">
+        {/* 一句话生成工作流 + 1键沉淀当前对话为工作流 */}
+        <div className="flex flex-col gap-1.5 pt-1.5">
           <div
             className="flex items-center gap-1.5 rounded-[9px] px-2 py-1"
             style={{
@@ -709,8 +754,35 @@ export function RoomWorkflowPanel({
               {generating ? <Loader2 size={11} className="animate-spin" /> : <span>生成</span>}
             </button>
           </div>
+
+          <button
+            type="button"
+            disabled={distilling}
+            onClick={() => void handleDistillFromThread()}
+            title="从当前会话的成功协作轨迹一键提炼为可复用工作流"
+            className="tp-press flex h-[28px] w-full cursor-pointer items-center justify-center gap-1.5 rounded-[8px] bg-transparent px-2.5 text-[11.5px] font-medium text-[var(--ink-secondary)] outline-none transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)] disabled:opacity-50"
+            style={{ border: "0.5px solid var(--edge-hairline)" }}
+          >
+            {distilling ? (
+              <Loader2 size={12} className="animate-spin" />
+            ) : (
+              <Layers size={12} strokeWidth={1.85} />
+            )}
+            <span>{distilling ? "正在从当前对话沉淀工作流…" : "沉淀为工作流"}</span>
+          </button>
+
           {netFeedback ? (
-            <span className="text-[10.5px] text-[var(--status-danger,#ef4444)]">{netFeedback}</span>
+            <span
+              className="text-[10.5px]"
+              style={{
+                color:
+                  netFeedback.kind === "ok"
+                    ? "var(--status-online, #10b981)"
+                    : "var(--status-danger, #ef4444)",
+              }}
+            >
+              {netFeedback.text}
+            </span>
           ) : null}
         </div>
       </section>
@@ -775,7 +847,7 @@ export function RoomWorkflowPanel({
                       checked={net.enabled}
                       disabled={busy}
                       onChange={() => void handleToggleStandingNet(net)}
-                      label={`开关常驻工作流 ${net.name}`}
+                      ariaLabel={`开关常驻工作流 ${net.name}`}
                     />
                   </div>
 
@@ -980,12 +1052,24 @@ export function RoomWorkflowPanel({
                       borderTop: idx > 0 ? "0.5px solid var(--edge-hairline)" : undefined,
                     }}
                   >
-                    <div className="flex min-w-0 flex-1 flex-col">
-                      <span className="truncate text-[11.5px] font-medium text-[var(--ink-primary)]">
-                        {tpl.name}
-                      </span>
+                    <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <span className="truncate text-[11.5px] font-medium text-[var(--ink-primary)]">
+                          {tpl.name}
+                        </span>
+                        {tpl.builtIn ? (
+                          <span
+                            className="shrink-0 rounded-full px-1.5 py-[1px] text-[9.5px] font-medium text-[var(--ink-secondary)]"
+                            style={{ border: "0.5px solid var(--edge-hairline)" }}
+                          >
+                            内置
+                          </span>
+                        ) : null}
+                      </div>
                       <span className="truncate text-[10px] text-[var(--ink-muted)]">
-                        {tpl.nodes.length} 节点
+                        {tpl.description?.trim()
+                          ? `${tpl.description.trim()} · ${tpl.nodes.length} 节点`
+                          : `${tpl.nodes.length} 节点`}
                       </span>
                     </div>
                     <div className="flex shrink-0 items-center gap-1">
@@ -1027,9 +1111,22 @@ export function RoomWorkflowPanel({
                       borderTop: idx > 0 ? "0.5px solid var(--edge-hairline)" : undefined,
                     }}
                   >
-                    <span className="min-w-0 flex-1 truncate text-[11.5px] font-medium text-[var(--ink-primary)]">
-                      {preset.name}
-                    </span>
+                    <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <span className="truncate text-[11.5px] font-medium text-[var(--ink-primary)]">
+                          {preset.name}
+                        </span>
+                        <span
+                          className="shrink-0 rounded-full px-1.5 py-[1px] text-[9.5px] font-medium text-[var(--ink-secondary)]"
+                          style={{ border: "0.5px solid var(--edge-hairline)" }}
+                        >
+                          内置
+                        </span>
+                      </div>
+                      <span className="truncate text-[10px] text-[var(--ink-muted)]">
+                        {preset.description}
+                      </span>
+                    </div>
                     <div className="flex shrink-0 items-center gap-1">
                       <button
                         type="button"
@@ -1125,7 +1222,7 @@ export function RoomWorkflowPanel({
                       checked={enabled}
                       disabled={busy}
                       onChange={() => void handleToggleGuardrail(entry)}
-                      label={`开关护栏 ${entry.rule.name}`}
+                      ariaLabel={`开关护栏 ${entry.rule.name}`}
                     />
                     <button
                       type="button"

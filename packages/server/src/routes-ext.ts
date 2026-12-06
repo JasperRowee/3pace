@@ -53,8 +53,8 @@ import {
   stopArenaV2Contestant,
   submitArenaV2HumanScores,
 } from "./ai/model-lab-arena.ts";
-import { runSinglePrompt, stopThreadAiRun } from "./ai/runner.ts";
-import { dispatchBotToThread, pushMessageToP2pIfRegistered } from "./chat-engine.ts";
+import { resolveThreadExecutionWorkspace, runSinglePrompt, stopThreadAiRun } from "./ai/runner.ts";
+import { dispatchBotToThread, pushMessageToP2pIfRegistered, unlockThreadOneShotGreenlight } from "./chat-engine.ts";
 import type { ThreePaceStore } from "./db.ts";
 import { type WorkspaceImportOptions, importWorkspaceBackupReadOnly } from "./migrate.ts";
 import {
@@ -96,9 +96,11 @@ import { scanSkillSecurity } from "./runtime/skill-security.ts";
 import {
   type LiveBrowserActionPayload,
   captureLiveBrowserScreenshot,
+  createBrowserProfile,
   dispatchLiveBrowserAction,
   getLiveBrowserStatus,
   launchLiveBrowser,
+  listBrowserProfiles,
   navigateLiveBrowser,
   stopLiveBrowser,
 } from "./runtime/live-browser.ts";
@@ -133,16 +135,20 @@ import {
   runScriptRoutine,
 } from "./runtime/script-routines.ts";
 import {
+  type WorkflowNetAgentExecutor,
   cancelWorkflowNetRun,
   createWorkflowNet,
   deleteWorkflowNet,
+  distillWorkflowNetFromThread,
   generateWorkflowNetFromPrompt,
+  getWorkflowNetRun,
   listWorkflowNetRuns,
   listWorkflowNets,
   resolveWorkflowNetGate,
   startWorkflowNetRun,
   updateWorkflowNet,
 } from "./runtime/workflow-net.ts";
+import { invokeRegisteredTool } from "./tool-registry.ts";
 import {
   allocateWorktree,
   getWorktreeDiff,
@@ -919,20 +925,29 @@ export async function handleExtendedGetRoute(
     return { handled: true, status: res.status ?? (res.ok ? 200 : 404), payload: res };
   }
 
-  // v0.3.3 Real Chrome + CDP Live Browser GET routes
+  // v0.3.3 / v0.4.1 Room-Scoped Multi-Profile Live Browser GET routes (+ Electron bridge proxy)
   if (cleanPath === "/api/browser/status") {
-    const status = await getLiveBrowserStatus(store.dataDir);
+    const roomId = (searchParams ?? query)?.get("roomId") || undefined;
+    const status = await getLiveBrowserStatus(store.dataDir, { ...(roomId ? { roomId } : {}) });
     return { handled: true, status: 200, payload: status };
   }
   if (cleanPath === "/api/browser/screenshot") {
-    const rawFormat = query?.get("format");
-    const rawQuality = query?.get("quality");
+    const qs = searchParams ?? query;
+    const rawFormat = qs?.get("format");
+    const rawQuality = qs?.get("quality");
+    const roomId = qs?.get("roomId") || undefined;
     const format = rawFormat === "png" ? "png" : "jpeg";
     const quality = rawQuality ? Number(rawQuality) : undefined;
     const res = await captureLiveBrowserScreenshot({
       format,
       ...(typeof quality === "number" && Number.isFinite(quality) ? { quality } : {}),
+      ...(roomId ? { roomId } : {}),
     });
+    return { handled: true, status: res.ok ? 200 : 400, payload: res };
+  }
+  if (cleanPath === "/api/browser/profiles") {
+    const roomId = (searchParams ?? query)?.get("roomId") || undefined;
+    const res = await listBrowserProfiles(roomId);
     return { handled: true, status: res.ok ? 200 : 400, payload: res };
   }
 
@@ -1109,6 +1124,79 @@ export async function handleExtendedMutationRoute(
   if (method === "POST" && pathname === "/api/migrate/import") {
     const res = importWorkspaceBackupReadOnly(store, body as WorkspaceImportOptions);
     return { handled: true, status: 200, payload: res };
+  }
+
+  const greenlightParams = method === "POST" ? matchPath(pathname, "/api/threads/:threadId/greenlight") : null;
+  if (greenlightParams?.threadId) {
+    const threadId = decodeURIComponent(greenlightParams.threadId);
+    const unlocked = unlockThreadOneShotGreenlight(store, threadId);
+    if (!unlocked.ok) {
+      return { handled: true, status: 404, payload: { ok: false, error: unlocked.error } };
+    }
+    const autoTrigger = body.autoTrigger === true;
+    const customPrompt = typeof body.prompt === "string" && body.prompt.trim() ? body.prompt.trim() : null;
+    const payload: Record<string, unknown> = {
+      ok: true,
+      discussionState: unlocked.discussionState,
+      ...(autoTrigger || customPrompt ? { prompt: customPrompt || "按已确认的方案开工执行吧" } : {}),
+    };
+    return { handled: true, status: 200, payload };
+  }
+
+  if (method === "POST" && pathname === "/api/internal/collab/dispatch-parallel") {
+    const res = invokeRegisteredTool(store, {
+      tool: "dispatch_parallel_tasks",
+      botId: typeof body.fromBotId === "string" ? body.fromBotId : undefined,
+      threadId: typeof body.threadId === "string" ? body.threadId : undefined,
+      args: body,
+    });
+    return {
+      handled: true,
+      status: res.ok ? 200 : 400,
+      payload: res.ok ? { ok: true, ...(res.data ?? {}) } : { ok: false, code: res.code, error: res.reason },
+    };
+  }
+
+  if (method === "POST" && pathname === "/api/internal/collab/blind-review") {
+    const res = invokeRegisteredTool(store, {
+      tool: "start_blind_review",
+      botId: typeof body.fromBotId === "string" ? body.fromBotId : undefined,
+      threadId: typeof body.threadId === "string" ? body.threadId : undefined,
+      args: body,
+    });
+    return {
+      handled: true,
+      status: res.ok ? 200 : 400,
+      payload: res.ok ? { ok: true, ...(res.data ?? {}) } : { ok: false, code: res.code, error: res.reason },
+    };
+  }
+
+  if (method === "POST" && pathname === "/api/internal/collab/start-loop") {
+    const res = invokeRegisteredTool(store, {
+      tool: "start_task_loop",
+      botId: typeof body.botId === "string" ? body.botId : undefined,
+      threadId: typeof body.threadId === "string" ? body.threadId : undefined,
+      args: body,
+    });
+    return {
+      handled: true,
+      status: res.ok ? 200 : 400,
+      payload: res.ok ? { ok: true, ...(res.data ?? {}) } : { ok: false, code: res.code, error: res.reason },
+    };
+  }
+
+  if (method === "POST" && pathname === "/api/internal/collab/contact-member") {
+    const res = invokeRegisteredTool(store, {
+      tool: "contact_member",
+      botId: typeof body.fromBotId === "string" ? body.fromBotId : undefined,
+      threadId: typeof body.threadId === "string" ? body.threadId : undefined,
+      args: body,
+    });
+    return {
+      handled: true,
+      status: res.ok ? 200 : 400,
+      payload: res.ok ? { ok: true, ...(res.data ?? {}) } : { ok: false, code: res.code, error: res.reason },
+    };
   }
 
   if (method === "POST" && pathname === "/api/internal/collab/coordinate") {
@@ -2589,7 +2677,16 @@ export async function handleExtendedMutationRoute(
     return { handled: true, status: res.status ?? (res.ok ? 200 : 404), payload: res };
   }
 
-  // ── Real Chrome + CDP Live Browser Controller (Mutation Routes) ───────────
+  // ── Room-Scoped, Multi-Profile Live Browser Controller (+ Electron Bridge Proxy) ──
+  if (method === "POST" && pathname === "/api/browser/profiles") {
+    const res = await createBrowserProfile({
+      name: typeof body.name === "string" ? body.name : "",
+      ...(typeof body.roomId === "string" && body.roomId.trim() ? { roomId: body.roomId.trim() } : {}),
+      ...(typeof body.activate === "boolean" ? { activate: body.activate } : {}),
+    });
+    return { handled: true, status: res.ok ? 200 : 400, payload: res };
+  }
+
   if (method === "POST" && pathname === "/api/browser/launch") {
     const res = await launchLiveBrowser(store.dataDir, {
       ...(typeof body.url === "string" && body.url.trim() ? { url: body.url.trim() } : {}),
@@ -2597,12 +2694,21 @@ export async function handleExtendedMutationRoute(
       ...(typeof body.profileDir === "string" && body.profileDir.trim()
         ? { profileDir: body.profileDir.trim() }
         : {}),
+      ...(typeof body.profileId === "string" && body.profileId.trim()
+        ? { profileId: body.profileId.trim() }
+        : {}),
+      ...(typeof body.roomId === "string" && body.roomId.trim() ? { roomId: body.roomId.trim() } : {}),
+      ...(typeof body.botName === "string" && body.botName.trim() ? { botName: body.botName.trim() } : {}),
     });
     return { handled: true, status: res.ok ? 200 : 400, payload: res };
   }
 
   if (method === "POST" && pathname === "/api/browser/navigate") {
-    const res = await navigateLiveBrowser(String(body.url ?? ""), store.dataDir);
+    const res = await navigateLiveBrowser(String(body.url ?? ""), store.dataDir, {
+      ...(typeof body.roomId === "string" && body.roomId.trim() ? { roomId: body.roomId.trim() } : {}),
+      ...(typeof body.tabId === "string" && body.tabId.trim() ? { tabId: body.tabId.trim() } : {}),
+      ...(typeof body.botName === "string" && body.botName.trim() ? { botName: body.botName.trim() } : {}),
+    });
     return { handled: true, status: res.ok ? 200 : 400, payload: res };
   }
 
@@ -2612,11 +2718,58 @@ export async function handleExtendedMutationRoute(
   }
 
   if (method === "POST" && pathname === "/api/browser/stop") {
-    const res = await stopLiveBrowser();
+    const res = await stopLiveBrowser({
+      ...(typeof body.roomId === "string" && body.roomId.trim() ? { roomId: body.roomId.trim() } : {}),
+    });
     return { handled: true, status: 200, payload: res };
   }
 
-  // ── v0.4.0 Unified Workflow Net (Mutation Routes) ─────────────────────────
+  // ── v0.4.0 / v0.4.1 Unified Workflow Net (Mutation Routes) ────────────────
+  const buildRealWorkflowAgentExecutor = (dryRun?: boolean): WorkflowNetAgentExecutor | undefined => {
+    if (dryRun === true || process.env.THREE_PACE_TEST_MODE === "1" || process.env.VITEST) {
+      return undefined;
+    }
+    const availableEngines = getEngineStatuses(store.dataDir, store).filter((e) => e.available);
+    if (availableEngines.length === 0) return undefined;
+    return async (ctx) => {
+      const snapNow = store.getSnapshot();
+      const targetBot =
+        (ctx.botId ? snapNow.bots.find((b) => b.id === ctx.botId) : undefined) ??
+        (ctx.botName
+          ? snapNow.bots.find((b) => b.name.toLowerCase() === ctx.botName!.trim().toLowerCase())
+          : undefined) ??
+        snapNow.bots.find((b) => b.isRemoteFriendBot !== true) ??
+        null;
+      if (!targetBot || targetBot.isRemoteFriendBot === true) {
+        const label = ctx.botName ?? "AI";
+        return {
+          output: `[${label} · ${ctx.access}] 完成「${ctx.node.label}」：${ctx.prompt.slice(0, 200)}`,
+          botName: label,
+        };
+      }
+      const ws = resolveThreadExecutionWorkspace(snapNow, ctx.threadId);
+      const reply = await runSinglePrompt(store, {
+        bot: targetBot,
+        systemContext: `You are ${targetBot.name} executing Workflow Net "${ctx.run.netName}" node "${ctx.node.label}" (access=${ctx.access}).`,
+        userPrompt: ctx.prompt,
+        threadId: ctx.threadId,
+        cwd: ws.cwd,
+        addDirs: ws.addDirs,
+        readOnly: ctx.access === "read",
+      });
+      return { output: reply.trim(), botName: targetBot.name };
+    };
+  };
+
+  if (method === "POST" && pathname === "/api/workflow-nets/distill") {
+    const res = distillWorkflowNetFromThread(store, {
+      threadId: typeof body.threadId === "string" ? body.threadId : "",
+      ...(typeof body.name === "string" && body.name.trim() ? { name: body.name.trim() } : {}),
+      ...(typeof body.hint === "string" && body.hint.trim() ? { hint: body.hint.trim() } : {}),
+    });
+    return { handled: true, status: res.status ?? (res.ok ? 200 : 400), payload: res };
+  }
+
   if (method === "POST" && pathname === "/api/workflow-nets/generate") {
     const res = generateWorkflowNetFromPrompt(store, {
       prompt: typeof body.prompt === "string" ? body.prompt : "",
@@ -2634,10 +2787,16 @@ export async function handleExtendedMutationRoute(
 
   const wfGateParams = method === "POST" ? matchPath(pathname, "/api/workflow-nets/runs/:runId/gate") : null;
   if (wfGateParams?.runId) {
+    const runId = decodeURIComponent(wfGateParams.runId);
+    const existingRun = getWorkflowNetRun(store, runId);
+    const ws = resolveThreadExecutionWorkspace(store.getSnapshot(), existingRun?.threadId ?? undefined);
     const decision = body.decision === "reject" ? "reject" : "approve";
-    const res = await resolveWorkflowNetGate(store, decodeURIComponent(wfGateParams.runId), {
+    const executor = buildRealWorkflowAgentExecutor(body.dryRun === true);
+    const res = await resolveWorkflowNetGate(store, runId, {
       decision,
       ...(typeof body.comment === "string" ? { comment: body.comment } : {}),
+      ...(ws.cwd ? { cwd: ws.cwd } : {}),
+      ...(executor ? { executeAgentNode: executor } : {}),
     });
     return { handled: true, status: res.status ?? (res.ok ? 200 : 400), payload: res };
   }
@@ -2656,12 +2815,17 @@ export async function handleExtendedMutationRoute(
         : typeof body.inputText === "string"
           ? body.inputText
           : undefined;
+    const threadIdArg = typeof body.threadId === "string" ? body.threadId : null;
+    const ws = resolveThreadExecutionWorkspace(store.getSnapshot(), threadIdArg ?? undefined);
+    const executor = buildRealWorkflowAgentExecutor(body.dryRun === true);
     const res = await startWorkflowNetRun(store, decodeURIComponent(wfRunParams.id), {
-      threadId: typeof body.threadId === "string" ? body.threadId : null,
+      threadId: threadIdArg,
       requesterUserId: typeof body.requesterUserId === "string" ? body.requesterUserId : null,
       requesterName: typeof body.requesterName === "string" ? body.requesterName : null,
       ...(triggerInput !== undefined ? { triggerInput } : {}),
       ...(typeof body.dryRun === "boolean" ? { dryRun: body.dryRun } : {}),
+      ...(ws.cwd ? { cwd: ws.cwd } : {}),
+      ...(executor ? { executeAgentNode: executor } : {}),
     });
     return { handled: true, status: res.status ?? (res.ok ? 200 : 400), payload: res };
   }

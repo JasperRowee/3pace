@@ -19,6 +19,7 @@ import {
   shell,
   systemPreferences,
 } from "electron";
+import { createBrowserHost, isBrowserHostWindow } from "./browser-host.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -32,9 +33,29 @@ let ipcRegistered = false;
 let bridgeServer = null;
 let bridgeUrl = null;
 let bridgeToken = null;
+let mainWindow = null;
 let creatingWindowPromise = null;
 let isQuitting = false;
 let cachedFoldersStatus = null;
+
+function getMainWindow() {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    return mainWindow;
+  }
+  const found = BrowserWindow.getAllWindows().find(
+    (w) => !w.isDestroyed() && !isBrowserHostWindow(w) && w.__threePaceMainWindow === true,
+  );
+  if (found) {
+    mainWindow = found;
+    return found;
+  }
+  return null;
+}
+
+const browserHost = createBrowserHost({
+  getMainWindow,
+  isQuitting: () => isQuitting,
+});
 
 const MAC_PRIVACY_URLS = {
   full_disk: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
@@ -896,6 +917,67 @@ async function ensureElectronBridgeServer() {
         return;
       }
 
+      if (method === "GET" && pathname === "/browser/status") {
+        const roomId = reqUrl.searchParams.get("roomId") || undefined;
+        const result = browserHost.getStatus(roomId);
+        sendBridgeJson(res, result.status ?? (result.ok ? 200 : 400), result);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/browser/launch") {
+        const body = await readBridgeJsonBody(req);
+        const result = await browserHost.launch(body);
+        sendBridgeJson(res, result.status ?? (result.ok ? 200 : 400), result);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/browser/navigate") {
+        const body = await readBridgeJsonBody(req);
+        const result = await browserHost.navigate(body);
+        sendBridgeJson(res, result.status ?? (result.ok ? 200 : 400), result);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/browser/screenshot") {
+        const roomId = reqUrl.searchParams.get("roomId") || undefined;
+        const format = reqUrl.searchParams.get("format") || undefined;
+        const qualityParam = reqUrl.searchParams.get("quality");
+        const quality = qualityParam !== null ? Number(qualityParam) : undefined;
+        const result = await browserHost.captureScreenshot(roomId, {
+          format,
+          quality: Number.isFinite(quality) ? quality : undefined,
+        });
+        sendBridgeJson(res, result.status ?? (result.ok ? 200 : 400), result);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/browser/action") {
+        const body = await readBridgeJsonBody(req);
+        const result = await browserHost.dispatchAction(body);
+        sendBridgeJson(res, result.status ?? (result.ok ? 200 : 400), result);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/browser/profiles") {
+        const roomId = reqUrl.searchParams.get("roomId") || undefined;
+        sendBridgeJson(res, 200, browserHost.listProfiles(roomId));
+        return;
+      }
+
+      if (method === "POST" && pathname === "/browser/profiles") {
+        const body = await readBridgeJsonBody(req);
+        const result = await browserHost.createProfile(body);
+        sendBridgeJson(res, result.status ?? (result.ok ? 200 : 400), result);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/browser/stop") {
+        const body = await readBridgeJsonBody(req);
+        const result = browserHost.stopRoom(body?.roomId, { all: Boolean(body?.all) });
+        sendBridgeJson(res, 200, result);
+        return;
+      }
+
       sendBridgeJson(res, 404, { ok: false, error: "not_found" });
     } catch (err) {
       sendBridgeJson(res, 500, {
@@ -1219,7 +1301,8 @@ function registerIpcHandlers() {
   ipcMain.handle("threePace:isElectron", () => true);
 
   ipcMain.handle("threePace:pickFolder", async () => {
-    const win = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];
+    const focused = BrowserWindow.getFocusedWindow();
+    const win = (focused && !isBrowserHostWindow(focused) ? focused : null) ?? getMainWindow();
     const options = { properties: ["openDirectory"] };
     const result = win ? await dialog.showOpenDialog(win, options) : await dialog.showOpenDialog(options);
     if (result.canceled || !result.filePaths.length) return null;
@@ -1510,10 +1593,11 @@ function registerIpcHandlers() {
       }
 
       const shareMenu = new ShareMenu(sharingItem);
+      const focused = BrowserWindow.getFocusedWindow();
       const win =
         BrowserWindow.fromWebContents(event.sender) ??
-        BrowserWindow.getFocusedWindow() ??
-        BrowserWindow.getAllWindows()[0];
+        (focused && !isBrowserHostWindow(focused) ? focused : null) ??
+        getMainWindow();
       const popupOpts = {};
       if (win && !win.isDestroyed()) {
         popupOpts.window = win;
@@ -1578,10 +1662,11 @@ function registerIpcHandlers() {
         preferCSSPageSize: true,
       });
 
+      const focused = BrowserWindow.getFocusedWindow();
       const parentWin =
         BrowserWindow.fromWebContents(event.sender) ??
-        BrowserWindow.getFocusedWindow() ??
-        BrowserWindow.getAllWindows().find((w) => w !== hiddenWin && !w.isDestroyed());
+        (focused && !isBrowserHostWindow(focused) && focused !== hiddenWin ? focused : null) ??
+        getMainWindow();
 
       const defaultPath = path.join(app.getPath("downloads"), safeFilename);
       const saveOpts = {
@@ -1612,6 +1697,14 @@ function registerIpcHandlers() {
         }
       }
     }
+  });
+
+  ipcMain.handle("threePace:browserDetach", async (_event, roomId) => {
+    return browserHost.detachRoom(roomId);
+  });
+
+  ipcMain.handle("threePace:browserDock", async (_event, roomId) => {
+    return browserHost.dockRoomBackground(roomId);
   });
 }
 
@@ -1654,6 +1747,17 @@ async function createMainWindowImpl() {
       nodeIntegration: false,
       preload: path.join(__dirname, "preload.cjs"),
     },
+  });
+
+  win.__threePaceMainWindow = true;
+  mainWindow = win;
+  win.on("closed", () => {
+    if (mainWindow === win) {
+      mainWindow = null;
+    }
+    if (process.platform !== "darwin") {
+      browserHost.destroyAll();
+    }
   });
 
   win.webContents.setWindowOpenHandler(({ url }) => {
@@ -1731,9 +1835,10 @@ async function createMainWindowImpl() {
 }
 
 function createMainWindow() {
-  const existing = BrowserWindow.getAllWindows().find((w) => !w.isDestroyed());
+  const existing = getMainWindow();
   if (existing) {
     if (existing.isMinimized()) existing.restore();
+    existing.show();
     existing.focus();
     return Promise.resolve(existing);
   }
@@ -1752,18 +1857,26 @@ if (!gotSingleInstanceLock) {
   app.quit();
 } else {
   app.on("second-instance", () => {
-    const win = BrowserWindow.getAllWindows()[0];
+    const win = getMainWindow();
     if (win) {
       if (win.isMinimized()) win.restore();
+      win.show();
       win.focus();
+    } else {
+      void createMainWindow();
     }
   });
 
   app.whenReady().then(() => createMainWindow());
 
   app.on("activate", () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
+    const win = getMainWindow();
+    if (!win) {
       void createMainWindow();
+    } else {
+      if (win.isMinimized()) win.restore();
+      win.show();
+      win.focus();
     }
   });
 
@@ -1774,6 +1887,7 @@ if (!gotSingleInstanceLock) {
   });
 
   app.on("before-quit", (event) => {
+    browserHost.destroyAll();
     closeElectronBridgeServer();
     if (spawnedServer && !isQuitting) {
       event.preventDefault();
@@ -1788,6 +1902,7 @@ if (!gotSingleInstanceLock) {
 
   app.on("will-quit", () => {
     isQuitting = true;
+    browserHost.destroyAll();
     closeElectronBridgeServer();
     killSpawnedServerSync(true);
   });

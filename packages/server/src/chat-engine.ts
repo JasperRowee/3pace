@@ -1139,6 +1139,175 @@ const DISCUSSION_STYLE_GUIDES: Record<DiscussionChannelState["style"], string> =
 const DISCUSS_WRITE_INTENT_RE =
   /(帮我改|修改代码|改一下代码|改代码|写代码|帮我写|实现这个|实现一下|重构|创建文件|新建文件|删除文件|运行命令|执行命令|执行脚本|部署到|修复\s*bug|改\s*bug|提交\s*pr|提交代码|git\s+(?:commit|push|merge)|edit\s+(?:the\s+)?file|write\s+(?:the\s+)?code|implement\s+|refactor\s+|create\s+(?:a\s+)?file|delete\s+(?:the\s+)?file|run\s+(?:the\s+)?(?:command|tests|script)|deploy\s+to|fix\s+(?:the\s+)?bug)/i;
 
+const GREENLIGHT_CAVEAT_ZH_RE =
+  /(?:但是|不过|但|还有|另外|顺便|顺带|再加|再改|再看|再查|还要|需要改|需要看|先讨论|讨论一下|聊一下|先别|别动手|别改|先不|暂缓|等等|稍等|如果|除非|怎么处理|好不好|行不行|能不能|可以吗|吗$|呢$)/u;
+
+const GREENLIGHT_CAVEAT_EN_RE =
+  /\b(?:but|however|also|except|wait|hold\s+on|don'?t|do\s+not|not\s+yet|unless|before|what\s+about|how\s+about|maybe|question|discuss)\b/i;
+
+const GREENLIGHT_EXACT_RE = new RegExp(
+  "^(?:(?:好的|好|行|嗯|ok|okay|yes|yep|yeah|sure|lgtm|没问题|方案没问题|方案不错|同意|确认)[,，、\\s]+)?" +
+    "(?:" +
+    "开工(?:吧|了|啦)?|" +
+    "开始干(?:吧|活|活吧)?|" +
+    "去改(?:吧)?|" +
+    "动手(?:吧)?|" +
+    "按这个(?:做|改|来|执行|实现|办)(?:吧)?|" +
+    "照这个(?:做|改|来|执行|实现|办)(?:吧)?|" +
+    "按(?:已确认的)?方案(?:开工|执行|开工执行|做|改|来|实现)(?:吧)?|" +
+    "直接(?:改|做|写|执行|实现|开工|动手)(?:吧)?|" +
+    "确认(?:开工|执行|动手|开始)(?:吧)?|" +
+    "批准(?:执行|开工|改动|修改)(?:吧)?|" +
+    "可以(?:开始|开工|动手|改|做|执行)(?:了|吧)?|" +
+    "开始(?:实现|编码|写代码|改动|修改|执行)(?:吧)?|" +
+    "go\\s+ahead(?:\\s+and\\s+(?:do\\s+it|implement(?:\\s+it)?|build(?:\\s+it)?|code(?:\\s+it)?|make\\s+the\\s+changes?))?|" +
+    "start\\s+(?:coding|implementing|building|working)|" +
+    "proceed(?:\\s+with\\s+(?:the\\s+)?(?:plan|implementation|changes?))?|" +
+    "let'?s\\s+(?:build|code|implement|do|ship)\\s+it|" +
+    "ship\\s+it|" +
+    "approved?,?\\s+(?:go\\s+ahead|proceed|start\\s+coding)|" +
+    "make\\s+the\\s+changes?|" +
+    "implement\\s+(?:it|this|the\\s+plan)" +
+    ")$",
+  "iu",
+);
+
+/**
+ * Pure predicate for 「获准再动手」 mode: returns true ONLY when the user's message is a
+ * clear, unambiguous execution go-ahead without unresolved follow-up modifications,
+ * conditions, caveats, or questions.
+ */
+export function isExplicitExecutionGreenlight(text: string): boolean {
+  const raw = String(text ?? "").trim();
+  if (!raw) return false;
+  if (/[?？]/.test(raw)) return false;
+  // Strip optional leading @BotName mentions (one or more)
+  const withoutMentions = raw.replace(/^(?:@[\w\u4e00-\u9fa5.-]+\s+)+/u, "").trim();
+  if (!withoutMentions || withoutMentions.length > 64) return false;
+  // Strip minor trailing non-question punctuation
+  const normalized = withoutMentions.replace(/[!！。.~～…\s]+$/u, "").trim();
+  if (!normalized) return false;
+  if (GREENLIGHT_CAVEAT_ZH_RE.test(normalized) || GREENLIGHT_CAVEAT_EN_RE.test(normalized)) {
+    return false;
+  }
+  return GREENLIGHT_EXACT_RE.test(normalized);
+}
+
+const THREAD_DISCUSSION_KV_KEY = "thread_discussion_states";
+
+function getThreadKvDiscussionState(store: ThreePaceStore, threadId: string): DiscussionChannelState | null {
+  const map = store.getKv<Record<string, DiscussionChannelState>>(THREAD_DISCUSSION_KV_KEY);
+  if (!map || typeof map !== "object") return null;
+  const entry = map[threadId];
+  return entry && typeof entry === "object" ? entry : null;
+}
+
+function setThreadKvDiscussionState(
+  store: ThreePaceStore,
+  threadId: string,
+  state: DiscussionChannelState | null,
+): void {
+  const existing = store.getKv<Record<string, DiscussionChannelState>>(THREAD_DISCUSSION_KV_KEY);
+  const next: Record<string, DiscussionChannelState> =
+    existing && typeof existing === "object" ? { ...existing } : {};
+  if (state) {
+    next[threadId] = state;
+  } else {
+    delete next[threadId];
+  }
+  store.setKv(THREAD_DISCUSSION_KV_KEY, next);
+}
+
+export function unlockThreadOneShotGreenlight(
+  store: ThreePaceStore,
+  threadId: string,
+): { ok: true; discussionState: DiscussionChannelState } | { ok: false; error: string } {
+  const preSnap = store.getSnapshot();
+  const thread = preSnap.threads.find((t) => t.id === threadId);
+  if (!thread) {
+    return { ok: false, error: `Thread not found: ${threadId}` };
+  }
+  const now = Date.now();
+  const existingGroup =
+    thread.kind === "group"
+      ? preSnap.groups.find((g) => g.id === thread.targetId || g.threadId === threadId)
+      : undefined;
+
+  if (existingGroup) {
+    const nextState = store.mutate("thread_greenlight_unlocked", (snap) => {
+      const grp = snap.groups.find((g) => g.id === existingGroup.id);
+      const base = grp?.discussionState;
+      const updated: DiscussionChannelState = {
+        ...(base ?? { style: "auto" }),
+        enabled: true,
+        style: base?.style ?? "auto",
+        oneShotWriteUnlocked: true,
+        unlockedAt: now,
+      };
+      if (grp) {
+        grp.discussionState = updated;
+        grp.updatedAt = now;
+      }
+      return updated;
+    });
+    return { ok: true, discussionState: nextState };
+  }
+
+  const baseKv = getThreadKvDiscussionState(store, threadId);
+  const updatedKv: DiscussionChannelState = {
+    ...(baseKv ?? { style: "auto" }),
+    enabled: true,
+    style: baseKv?.style ?? "auto",
+    oneShotWriteUnlocked: true,
+    unlockedAt: now,
+  };
+  setThreadKvDiscussionState(store, threadId, updatedKv);
+  store.broadcast({ type: "snapshot_updated", reason: "thread_greenlight_unlocked", at: now });
+  return { ok: true, discussionState: updatedKv };
+}
+
+export function relockThreadOneShotGreenlight(
+  store: ThreePaceStore,
+  threadId: string,
+): DiscussionChannelState | null {
+  const preSnap = store.getSnapshot();
+  const thread = preSnap.threads.find((t) => t.id === threadId);
+  const existingGroup =
+    thread?.kind === "group"
+      ? preSnap.groups.find((g) => g.id === thread.targetId || g.threadId === threadId)
+      : preSnap.groups.find((g) => g.threadId === threadId);
+
+  if (existingGroup?.discussionState?.enabled) {
+    const now = Date.now();
+    return store.mutate("thread_greenlight_relocked", (snap) => {
+      const grp = snap.groups.find((g) => g.id === existingGroup.id);
+      if (!grp?.discussionState) return null;
+      grp.discussionState = {
+        ...grp.discussionState,
+        enabled: true,
+        oneShotWriteUnlocked: false,
+        unlockedAt: null,
+      };
+      grp.updatedAt = now;
+      return grp.discussionState;
+    });
+  }
+
+  const kvState = getThreadKvDiscussionState(store, threadId);
+  if (kvState?.enabled) {
+    const updatedKv: DiscussionChannelState = {
+      ...kvState,
+      enabled: true,
+      oneShotWriteUnlocked: false,
+      unlockedAt: null,
+    };
+    setThreadKvDiscussionState(store, threadId, updatedKv);
+    store.broadcast({ type: "snapshot_updated", reason: "thread_greenlight_relocked", at: Date.now() });
+    return updatedKv;
+  }
+  return null;
+}
+
 export function detectWriteIntentInDiscussMode(text: string): boolean {
   const trimmed = String(text ?? "").trim();
   if (!trimmed) return false;
@@ -1149,6 +1318,7 @@ export function buildDiscussionDirective(discussion: DiscussionChannelState): st
   const styleGuide = DISCUSSION_STYLE_GUIDES[discussion.style] ?? DISCUSSION_STYLE_GUIDES.free;
   return [
     `[Read-Only Turn Mode · 只读模式 (${discussion.style})]`,
+    "当前房间处于「获准再动手」只读讨论阶段：请充分调研、分析、回答疑问并给出清晰方案，等待用户明确说「开工/去改吧」或点击「确认开工」后再修改代码或执行写入操作。",
     "【本轮模式 vs 真实能力】本轮处于「只读模式」，本条回复中请勿修改代码文件、写入文档/表格或执行具有写副作用的终端命令，仅做只读分析与讨论。",
     "你依然保留你本机/项目的真实读写与执行能力；本轮仅处于「只读模式」暂不动手修改。如果用户询问你「能不能写入/有没有权限做某事」，必须按你的真实底层能力如实回答（例如：可以，切到可写/执行模式即可立即动手），绝不可谎称自己没有权限！",
     `讨论风格：${styleGuide}`,
@@ -1260,6 +1430,7 @@ export interface PostThreadExecOptions {
     onDelta: (delta: string) => void;
     userPrompt: string;
     systemContext: string;
+    readOnly?: boolean;
   }) => Promise<string>;
 }
 
@@ -2019,6 +2190,8 @@ function scheduleBotTurnWithHandoff(
     taskStepId?: string | null;
     promptText?: string;
     workflowSnapshot?: TurnWorkflowSnapshot;
+    readOnly?: boolean;
+    relockGreenlightAfterTurn?: boolean;
   },
   chain: HandoffChainContext,
 ): Message | null {
@@ -2027,34 +2200,41 @@ function scheduleBotTurnWithHandoff(
   }
   let immediatePlaceholder: Message | null = null;
   const boundCustomRunner = chain.customRunner
-    ? (ctx: { signal: AbortSignal; onDelta: (delta: string) => void; userPrompt: string; systemContext: string }) =>
+    ? (ctx: { signal: AbortSignal; onDelta: (delta: string) => void; userPrompt: string; systemContext: string; readOnly?: boolean }) =>
         chain.customRunner!({ ...ctx, bot, threadId })
     : undefined;
 
-  enqueueBotTurn(store, bot.id, threadId, () =>
-    runQueuedBotAiTurn(
-      store,
-      {
-        threadId,
-        bot,
-        userMsg,
-        promptText: runOpts.promptText,
-        isGroup: runOpts.isGroup,
-        contextCapsule: chain.contextCapsule ?? null,
-        allowConcurrentInThread: runOpts.allowConcurrentInThread,
-        taskLineId: runOpts.taskLineId ?? null,
-        taskStepId: runOpts.taskStepId ?? null,
-        workflowSnapshot: runOpts.workflowSnapshot,
-        customRunner: boundCustomRunner,
-        onTurnComplete: (info: TurnCompleteInfo) => {
-          handleBotTurnCompleteHandoff(store, info, chain);
+  enqueueBotTurn(store, bot.id, threadId, async () => {
+    try {
+      await runQueuedBotAiTurn(
+        store,
+        {
+          threadId,
+          bot,
+          userMsg,
+          promptText: runOpts.promptText,
+          isGroup: runOpts.isGroup,
+          contextCapsule: chain.contextCapsule ?? null,
+          allowConcurrentInThread: runOpts.allowConcurrentInThread,
+          taskLineId: runOpts.taskLineId ?? null,
+          taskStepId: runOpts.taskStepId ?? null,
+          workflowSnapshot: runOpts.workflowSnapshot,
+          readOnly: runOpts.readOnly,
+          customRunner: boundCustomRunner,
+          onTurnComplete: (info: TurnCompleteInfo) => {
+            handleBotTurnCompleteHandoff(store, info, chain);
+          },
         },
-      },
-      (placeholder) => {
-        immediatePlaceholder = placeholder;
-      },
-    ),
-  );
+        (placeholder) => {
+          immediatePlaceholder = placeholder;
+        },
+      );
+    } finally {
+      if (runOpts.relockGreenlightAfterTurn) {
+        relockThreadOneShotGreenlight(store, threadId);
+      }
+    }
+  });
   return immediatePlaceholder;
 }
 
@@ -2553,8 +2733,19 @@ export function postThreadMessage(
         : undefined;
 
     if (group) {
+      const prevOneShotUnlocked = Boolean(group.discussionState?.oneShotWriteUnlocked);
+      const prevUnlockedAt = group.discussionState?.unlockedAt ?? null;
       if (body.recipientRouting) group.recipientRouting = body.recipientRouting;
-      if (body.discussion !== undefined) group.discussionState = body.discussion;
+      if (body.discussion !== undefined) {
+        group.discussionState = body.discussion
+          ? {
+              ...body.discussion,
+              // Never trust client-supplied oneShotWriteUnlocked; only preserve server-persisted unlock
+              oneShotWriteUnlocked: body.discussion.enabled ? prevOneShotUnlocked : false,
+              unlockedAt: body.discussion.enabled && prevOneShotUnlocked ? prevUnlockedAt : null,
+            }
+          : null;
+      }
       if (body.rhythmId !== undefined) group.activeRhythmId = body.rhythmId;
       if (typeof body.loopEnabled === "boolean") group.loopEnabled = body.loopEnabled;
       if (body.loopMaxRounds !== undefined) {
@@ -2576,8 +2767,23 @@ export function postThreadMessage(
             : thread.loopMaxRounds;
     }
 
+    const kvDiscussion = !group ? getThreadKvDiscussionState(store, threadId) : null;
+    const dmBaseDiscussion = !group
+      ? (body.discussion !== undefined ? body.discussion : kvDiscussion)
+      : null;
+    const dmEffectiveDiscussion: DiscussionChannelState | null = dmBaseDiscussion
+      ? {
+          ...dmBaseDiscussion,
+          // Never trust client-supplied oneShotWriteUnlocked on DM threads; only trust server-persisted kvDiscussion
+          oneShotWriteUnlocked: Boolean(dmBaseDiscussion.enabled && kvDiscussion?.oneShotWriteUnlocked),
+          unlockedAt:
+            dmBaseDiscussion.enabled && kvDiscussion?.oneShotWriteUnlocked
+              ? (kvDiscussion.unlockedAt ?? null)
+              : null,
+        }
+      : null;
     const effectiveDiscussion: DiscussionChannelState | null =
-      body.discussion !== undefined ? body.discussion : (group?.discussionState ?? null);
+      group ? (group.discussionState ?? null) : dmEffectiveDiscussion;
     const effectiveRhythmId =
       body.rhythmId !== undefined ? body.rhythmId : (group?.activeRhythmId ?? null);
     const activeRhythm = effectiveRhythmId
@@ -2592,14 +2798,45 @@ export function postThreadMessage(
         ? body.designFirst
         : undefined;
 
-    const effectiveTopMode: WorkflowTopMode = resolveEffectiveWorkflowTopMode(group, {
-      workflowTopMode: body.workflowTopMode,
-      discussion: body.discussion,
-      workflowMode: body.workflowMode,
-      designFirst: explicitDesignFirst,
-      rhythm: body.rhythmId !== undefined ? (activeRhythm ?? null) : undefined,
-    });
-    const isReadOnlyDiscussion = effectiveTopMode === "discuss";
+    const isDiscussionApprovalMode = Boolean(effectiveDiscussion?.enabled);
+    const serverPersistedOneShotUnlocked = Boolean(
+      group ? group.discussionState?.oneShotWriteUnlocked : kvDiscussion?.oneShotWriteUnlocked,
+    );
+    const oneShotGreenlightGranted =
+      isDiscussionApprovalMode &&
+      (serverPersistedOneShotUnlocked || isExplicitExecutionGreenlight(body.text));
+
+    const consumeOneShotGreenlight = () => {
+      if (!oneShotGreenlightGranted) return;
+      if (group?.discussionState) {
+        group.discussionState = {
+          ...group.discussionState,
+          enabled: true,
+          oneShotWriteUnlocked: false,
+          unlockedAt: null,
+        };
+        group.updatedAt = now;
+      } else if (kvDiscussion?.enabled) {
+        setThreadKvDiscussionState(store, threadId, {
+          ...kvDiscussion,
+          enabled: true,
+          oneShotWriteUnlocked: false,
+          unlockedAt: null,
+        });
+      }
+    };
+
+    const effectiveTopMode: WorkflowTopMode = oneShotGreenlightGranted
+      ? "execute"
+      : resolveEffectiveWorkflowTopMode(group, {
+          workflowTopMode: body.workflowTopMode,
+          discussion: effectiveDiscussion,
+          workflowMode: body.workflowMode,
+          designFirst: explicitDesignFirst,
+          rhythm: body.rhythmId !== undefined ? (activeRhythm ?? null) : undefined,
+        });
+    const isReadOnlyDiscussion = oneShotGreenlightGranted ? false : effectiveTopMode === "discuss";
+    const turnReadOnly: boolean = isReadOnlyDiscussion;
     const isWorkflowNone = effectiveTopMode === "none";
     const suggestedSingleTurnUpgrade: "execute" | undefined =
       isReadOnlyDiscussion && detectWriteIntentInDiscussMode(body.text) ? "execute" : undefined;
@@ -2818,6 +3055,7 @@ export function postThreadMessage(
       thread.lastMessageAt = replyMsg.createdAt;
       helpers.emitMessage(replyMsg);
       botMessages.push(replyMsg);
+      consumeOneShotGreenlight();
       return { response: { ok: true, message: userMsg, botMessages, thread, reviewDiff: createdReview }, deferredAiList: [] };
     }
 
@@ -3032,6 +3270,9 @@ export function postThreadMessage(
     }
 
     if (useRealAsyncRun) {
+      // Synchronously consume one-shot greenlight before releasing store.mutate so a concurrent
+      // second message sent while this turn is running cannot also escape read-only mode.
+      consumeOneShotGreenlight();
       const initialVisitedIds = respondingBots.map((rb) => rb.id);
       return {
         response: {
@@ -3069,12 +3310,17 @@ export function postThreadMessage(
             leadBotId: bot.id,
             initialVisitedIds,
             workflowSnapshot: turnWorkflowSnapshot,
+            readOnly: turnReadOnly,
+            relockGreenlightAfterTurn: false,
             loopEnabled: effectiveLoopEnabled && idx === 0,
             loopMaxRounds: effectiveLoopMaxRounds,
           };
         }),
       };
     }
+
+    // Synchronous test-mode delivery: auto re-lock oneShotWriteUnlocked after delivery while keeping enabled=true
+    consumeOneShotGreenlight();
 
     const projHint = project ? `（遵循《${project.name}》共享规范）` : "";
     const capsuleHint = capsuleDoc ? `已读取关联资产《${capsuleDoc.title}》。` : "";
@@ -3187,6 +3433,8 @@ export function postThreadMessage(
         taskStepId: deferred.taskStepId,
         promptText: runPrompt,
         workflowSnapshot: deferred.workflowSnapshot,
+        readOnly: deferred.readOnly,
+        relockGreenlightAfterTurn: deferred.relockGreenlightAfterTurn,
       },
       {
         handoffDepth: 0,

@@ -6,6 +6,8 @@ import {
   type CellFormat,
   type DocItem,
   type FileAccessLevel,
+  type LiveBrowserActionPayload,
+  type LiveBrowserActionType,
   type Message,
   canFileAccessManage,
 } from "@3pace/shared";
@@ -28,14 +30,17 @@ import {
   makeId,
   resolveGroupApprovalPolicy,
 } from "./permissions.ts";
+import { createAssignments, spawnWorkers } from "./runtime/assignments.ts";
 import { isImPluginId, listImPlugins, queryImPluginMessages } from "./runtime/im-plugins.ts";
 import { commitDesignSpec, createInterviewCardSync } from "./runtime/interview.ts";
 import {
   captureLiveBrowserScreenshot,
   dispatchLiveBrowserAction,
+  getLiveBrowserStatus,
   navigateLiveBrowser,
   validateBrowserUrl,
 } from "./runtime/live-browser.ts";
+import { startThreadLoop } from "./runtime/loop-engine.ts";
 import { savePersistentMemory, type SaveMemoryAction, type SaveMemoryScope } from "./runtime/memory-ops.ts";
 import { notifyPairedMobiles } from "./runtime/push-notify.ts";
 import { createWakeup } from "./runtime/wakeups.ts";
@@ -101,11 +106,17 @@ export const TOOL_DESCRIPTORS: ToolDescriptor[] = [
   { name: "save_memory", category: "project", description: "持久化保存长期记忆（bot_general 通用记忆、bot_private 主人私密记忆、user_profile 用户画像），自动去重", surface: "doc_write" },
   { name: "start_interview_card", category: "project", description: "向用户弹出结构化交互对齐问卷卡（最多 5 个关键决策题及推荐默认值），用于在编码前快速对齐关键决策", surface: "read" },
   { name: "commit_design_spec", category: "docs", description: "将设计规格书（Spec Markdown）落盘为工作区文档并在当前会话发送规格卡片，可选自动唤醒第 2 轮进入编码实施", surface: "doc_write" },
-  { name: "browser_navigate", category: "browser", description: "在持久化真实 Chrome Live Browser 中导航到指定 http(s) URL（保留登录态与 Cookie）", surface: "browser" },
-  { name: "browser_screenshot", category: "browser", description: "截取当前真实 Chrome Live Browser 页面快照（dataUrl + 尺寸 + 标题）", surface: "read" },
+  { name: "browser_status", category: "browser", description: "读取当前房间 Live Browser 状态（URL、标题、标签页、Profile 与分离状态）", surface: "read" },
+  { name: "browser_navigate", category: "browser", description: "在房间共享 Live Browser 中导航到指定 http(s) URL（保留登录态与 Cookie）", surface: "browser" },
+  { name: "browser_screenshot", category: "browser", description: "截取当前房间 Live Browser 页面快照（dataUrl + 尺寸 + 标题）", surface: "read" },
+  { name: "browser_action", category: "browser", description: "在房间共享 Live Browser 中执行交互/标签页/Profile 操作（click/type/key/wheel/new_tab/close_tab/detach/dock_background/set_profile 等）", surface: "browser" },
   { name: "browser_click", category: "browser", description: "在真实 Chrome Live Browser 指定坐标 (x, y) 模拟真实鼠标点击", surface: "browser" },
   { name: "browser_type", category: "browser", description: "在真实 Chrome Live Browser 当前焦点输入框中输入文本", surface: "browser" },
   { name: "create_workflow_net", category: "automation", description: "根据自然语言描述生成并保存可视化 Workflow Net 工作流网（支持常驻触发与临时编排 DAG）", surface: "read" },
+  { name: "dispatch_parallel_tasks", category: "automation", description: "无需绑定工作流即可直接并行派发 2–5 个子任务给房间成员 Bot 或子代理执行并追踪任务 ID", surface: "read" },
+  { name: "start_blind_review", category: "automation", description: "向 2 个以上房间 Bot 发起独立盲选作答并汇总对比，避免互相干扰", surface: "read" },
+  { name: "start_task_loop", category: "automation", description: "在当前会话启动带验收命令与最大轮次保护的持续迭代攻坚循环（Loop）", surface: "read" },
+  { name: "contact_member", category: "automation", description: "向房间/工作区内的指定成员 Bot（按 botName 或 botId）发送定向交接或协作提问并记录派单", surface: "read" },
 ];
 
 export interface ToolInvokeInput {
@@ -268,6 +279,346 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
       return { ok: false, status: "confirmation_required", code: "WORKFLOW_NET_CREATE_FAILED", reason: res.error };
     }
     return { ok: true, status: "executed", code: "OK", data: res as unknown as Record<string, unknown> };
+  }
+
+  if (input.tool === "dispatch_parallel_tasks") {
+    const args = input.args ?? {};
+    const snapNow = store.getSnapshot();
+    const rawTasks = Array.isArray(args.tasks) ? args.tasks : [];
+    if (rawTasks.length < 2 || rawTasks.length > 5) {
+      return {
+        ok: false,
+        status: "confirmation_required",
+        code: "INVALID_ARGS",
+        reason: "dispatch_parallel_tasks 需要 2 到 5 个并行子任务（tasks.length 必须在 2–5 之间）",
+      };
+    }
+    const fromBot =
+      snapNow.bots.find((b) => b.id === (typeof args.fromBotId === "string" ? args.fromBotId : input.botId)) ??
+      snapNow.bots[0];
+    const resolvedThreadId =
+      (typeof args.threadId === "string" && args.threadId.trim()) ||
+      input.threadId ||
+      fromBot?.dmThreadId ||
+      snapNow.threads[0]?.id ||
+      "";
+    if (!resolvedThreadId || !fromBot) {
+      return {
+        ok: false,
+        status: "confirmation_required",
+        code: "INVALID_CONTEXT",
+        reason: "无法定位目标会话或派单 Bot",
+      };
+    }
+    const group = snapNow.groups.find((g) => g.threadId === resolvedThreadId);
+    const roomBots = group
+      ? snapNow.bots.filter((b) => group.memberBotIds.includes(b.id) && b.isRemoteFriendBot !== true)
+      : snapNow.bots.filter((b) => b.isRemoteFriendBot !== true);
+
+    const workers = rawTasks.map((item, idx) => {
+      const obj = item && typeof item === "object" ? (item as Record<string, unknown>) : null;
+      const taskText = typeof item === "string"
+        ? item.trim()
+        : String(obj?.task ?? obj?.prompt ?? obj?.instruction ?? obj?.title ?? "").trim();
+      const targetRef = String(obj?.botId ?? obj?.botName ?? "").trim().toLowerCase();
+      const matchedBot = targetRef
+        ? snapNow.bots.find(
+            (b) => b.id.toLowerCase() === targetRef || b.name.trim().toLowerCase() === targetRef,
+          )
+        : roomBots[idx % Math.max(1, roomBots.length)];
+      const role =
+        (typeof obj?.role === "string" && obj.role.trim()) ||
+        (typeof obj?.title === "string" && obj.title.trim()) ||
+        (matchedBot ? `${matchedBot.name} · 子任务 ${idx + 1}` : `并行子任务 ${idx + 1}`);
+      return {
+        role,
+        engine: matchedBot?.engine ?? fromBot.engine,
+        model: matchedBot?.model ?? fromBot.model,
+        task: taskText || role,
+      };
+    });
+
+    const spawnRes = spawnWorkers(store, {
+      parentThreadId: resolvedThreadId,
+      fromBotId: fromBot.id,
+      mode: "parallel",
+      title:
+        typeof args.title === "string" && args.title.trim()
+          ? args.title.trim()
+          : `并行派单 (${workers.length} 子任务)`,
+      workers,
+      approved: true,
+      triggerAsync: process.env.THREE_PACE_TEST_MODE !== "1" && !process.env.VITEST,
+    });
+    if (!spawnRes.ok) {
+      return {
+        ok: false,
+        status: "confirmation_required",
+        code: "DISPATCH_PARALLEL_FAILED",
+        reason: spawnRes.error || "并行派单失败",
+      };
+    }
+    const taskIds = spawnRes.workers.map((w) => w.id);
+    return {
+      ok: true,
+      status: "executed",
+      code: "OK",
+      data: {
+        mode: "parallel",
+        threadId: resolvedThreadId,
+        taskLineId: spawnRes.taskLineId,
+        taskIds,
+        workers: spawnRes.workers,
+      },
+    };
+  }
+
+  if (input.tool === "start_blind_review") {
+    const args = input.args ?? {};
+    const snapNow = store.getSnapshot();
+    const prompt = typeof args.prompt === "string" ? args.prompt.trim() : "";
+    if (!prompt) {
+      return {
+        ok: false,
+        status: "confirmation_required",
+        code: "INVALID_ARGS",
+        reason: "start_blind_review 需要非空的 prompt",
+      };
+    }
+    const fromBot =
+      snapNow.bots.find((b) => b.id === (typeof args.fromBotId === "string" ? args.fromBotId : input.botId)) ??
+      snapNow.bots[0];
+    const resolvedThreadId =
+      (typeof args.threadId === "string" && args.threadId.trim()) ||
+      input.threadId ||
+      fromBot?.dmThreadId ||
+      snapNow.threads[0]?.id ||
+      "";
+    if (!resolvedThreadId || !fromBot) {
+      return {
+        ok: false,
+        status: "confirmation_required",
+        code: "INVALID_CONTEXT",
+        reason: "无法定位目标会话或发起 Bot",
+      };
+    }
+
+    const requestedRefs: string[] = [
+      ...(Array.isArray(args.botIds) ? args.botIds : []),
+      ...(Array.isArray(args.botNames) ? args.botNames : []),
+    ]
+      .map((x) => String(x ?? "").trim())
+      .filter(Boolean);
+
+    const group = snapNow.groups.find((g) => g.threadId === resolvedThreadId);
+    const localBots = snapNow.bots.filter((b) => b.isRemoteFriendBot !== true);
+    const roomBots = group
+      ? localBots.filter((b) => group.memberBotIds.includes(b.id))
+      : localBots;
+
+    const selectedBots: Bot[] = [];
+    const seen = new Set<string>();
+    const addBot = (b?: Bot) => {
+      if (b && !seen.has(b.id)) {
+        seen.add(b.id);
+        selectedBots.push(b);
+      }
+    };
+    for (const ref of requestedRefs) {
+      const lower = ref.toLowerCase();
+      addBot(localBots.find((b) => b.id.toLowerCase() === lower || b.name.trim().toLowerCase() === lower));
+    }
+    if (selectedBots.length < 2) {
+      for (const b of roomBots) {
+        addBot(b);
+        if (selectedBots.length >= 3) break;
+      }
+    }
+    if (selectedBots.length < 2) {
+      for (const b of localBots) {
+        addBot(b);
+        if (selectedBots.length >= 2) break;
+      }
+    }
+    if (selectedBots.length < 2) {
+      return {
+        ok: false,
+        status: "confirmation_required",
+        code: "INSUFFICIENT_BOTS",
+        reason: "start_blind_review 至少需要 2 个可用 Bot 参与盲选对比",
+      };
+    }
+
+    const workers = selectedBots.slice(0, 4).map((b, idx) => ({
+      role: `盲选候选 ${String.fromCharCode(65 + idx)} · ${b.name}`,
+      engine: b.engine,
+      model: b.model,
+      task: prompt,
+    }));
+
+    const spawnRes = spawnWorkers(store, {
+      parentThreadId: resolvedThreadId,
+      fromBotId: fromBot.id,
+      mode: "blind",
+      title:
+        typeof args.title === "string" && args.title.trim()
+          ? args.title.trim()
+          : `盲选对比 · ${prompt.slice(0, 32)}`,
+      workers,
+      approved: true,
+      triggerAsync: process.env.THREE_PACE_TEST_MODE !== "1" && !process.env.VITEST,
+    });
+    if (!spawnRes.ok) {
+      return {
+        ok: false,
+        status: "confirmation_required",
+        code: "BLIND_REVIEW_FAILED",
+        reason: spawnRes.error || "启动盲选对比失败",
+      };
+    }
+    return {
+      ok: true,
+      status: "executed",
+      code: "OK",
+      data: {
+        mode: "blind",
+        threadId: resolvedThreadId,
+        taskLineId: spawnRes.taskLineId,
+        participants: selectedBots.slice(0, 4).map((b) => ({ id: b.id, name: b.name, engine: b.engine, model: b.model })),
+        workers: spawnRes.workers,
+      },
+    };
+  }
+
+  if (input.tool === "start_task_loop") {
+    const args = input.args ?? {};
+    const snapNow = store.getSnapshot();
+    const goal = typeof args.goal === "string" ? args.goal.trim() : "";
+    if (!goal) {
+      return {
+        ok: false,
+        status: "confirmation_required",
+        code: "INVALID_ARGS",
+        reason: "start_task_loop 需要非空的 goal 目标描述",
+      };
+    }
+    const bot =
+      snapNow.bots.find((b) => b.id === (typeof args.botId === "string" ? args.botId : input.botId)) ??
+      snapNow.bots[0];
+    const resolvedThreadId =
+      (typeof args.threadId === "string" && args.threadId.trim()) ||
+      input.threadId ||
+      bot?.dmThreadId ||
+      snapNow.threads[0]?.id ||
+      "";
+    if (!resolvedThreadId || !bot) {
+      return {
+        ok: false,
+        status: "confirmation_required",
+        code: "INVALID_CONTEXT",
+        reason: "无法定位目标会话或执行 Bot",
+      };
+    }
+    const maxRounds =
+      typeof args.maxRounds === "number" && Number.isFinite(args.maxRounds)
+        ? Math.max(1, Math.min(50, Math.round(args.maxRounds)))
+        : 5;
+    const verifyCommand =
+      typeof args.verifyCommand === "string" && args.verifyCommand.trim()
+        ? args.verifyCommand.trim()
+        : null;
+    const started = startThreadLoop(store, {
+      threadId: resolvedThreadId,
+      botId: bot.id,
+      goalPrompt: goal,
+      maxRounds,
+      verifyCommand,
+    });
+    return {
+      ok: true,
+      status: "executed",
+      code: "OK",
+      data: {
+        threadId: resolvedThreadId,
+        loop: started.loopState,
+        taskLineId: started.taskLineId,
+        cardMessageId: started.cardMessageId,
+        roundPrompt: started.roundPrompt,
+      },
+    };
+  }
+
+  if (input.tool === "contact_member") {
+    const args = input.args ?? {};
+    const snapNow = store.getSnapshot();
+    const message = typeof args.message === "string" ? args.message.trim() : "";
+    const targetRef = String(args.botId ?? args.botName ?? "").trim();
+    if (!targetRef || !message) {
+      return {
+        ok: false,
+        status: "confirmation_required",
+        code: "INVALID_ARGS",
+        reason: "contact_member 需要指定目标成员 botId/botName 以及非空 message",
+      };
+    }
+    const fromBot =
+      snapNow.bots.find((b) => b.id === (typeof args.fromBotId === "string" ? args.fromBotId : input.botId)) ??
+      snapNow.bots[0];
+    const targetLower = targetRef.toLowerCase();
+    const targetBot = snapNow.bots.find(
+      (b) => b.id.toLowerCase() === targetLower || b.name.trim().toLowerCase() === targetLower,
+    );
+    if (!targetBot) {
+      return {
+        ok: false,
+        status: "confirmation_required",
+        code: "MEMBER_NOT_FOUND",
+        reason: `未找到目标成员 Bot: ${targetRef}`,
+      };
+    }
+    if (fromBot && targetBot.id === fromBot.id) {
+      return {
+        ok: false,
+        status: "confirmation_required",
+        code: "SELF_CONTACT_DISALLOWED",
+        reason: "不能向自己发起 contact_member 交接",
+      };
+    }
+    const resolvedThreadId =
+      (typeof args.threadId === "string" && args.threadId.trim()) ||
+      input.threadId ||
+      fromBot?.dmThreadId ||
+      snapNow.threads[0]?.id ||
+      "";
+    const group = snapNow.groups.find((g) => g.threadId === resolvedThreadId);
+    const assignRes = createAssignments(store, {
+      parentThreadId: resolvedThreadId,
+      fromBotId: fromBot?.id ?? "bot_system",
+      botIds: [targetBot.id],
+      message,
+      ...(group ? { groupId: group.id } : {}),
+    });
+    if (!assignRes.ok) {
+      return {
+        ok: false,
+        status: "confirmation_required",
+        code: "CONTACT_MEMBER_FAILED",
+        reason: assignRes.error || "联系成员失败",
+      };
+    }
+    const receipt = assignRes.receipts[0];
+    return {
+      ok: true,
+      status: "executed",
+      code: "OK",
+      data: {
+        assignment: receipt,
+        receipts: assignRes.receipts,
+        targetBotId: targetBot.id,
+        targetBotName: targetBot.name,
+        targetThreadId: receipt?.targetThreadId ?? targetBot.dmThreadId,
+      },
+    };
   }
 
   if (input.tool === "start_interview_card") {
@@ -1013,68 +1364,113 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
         };
       }
 
+      case "browser_status": {
+        const roomId = typeof args.roomId === "string" && args.roomId.trim() ? args.roomId.trim() : threadId;
+        const botName = typeof args.botName === "string" && args.botName.trim() ? args.botName.trim() : bot.name;
+        consumeApprovedOnceIfNeeded();
+        return {
+          ok: true,
+          status: "executed",
+          code: "OK",
+          data: { dispatched: true, action: "status", roomId, botName },
+        };
+      }
+
       case "browser_navigate": {
         const url = typeof args.url === "string" ? args.url.trim() : "";
+        const roomId = typeof args.roomId === "string" && args.roomId.trim() ? args.roomId.trim() : threadId;
+        const botName = typeof args.botName === "string" && args.botName.trim() ? args.botName.trim() : bot.name;
         const check = validateBrowserUrl(url);
         if (!check.ok) {
           return { ok: false, status: "confirmation_required", code: "INVALID_ARGS", reason: check.error };
         }
         consumeApprovedOnceIfNeeded();
         if (!input._skipAsyncDispatch) {
-          void navigateLiveBrowser(check.url, store.dataDir).catch(() => {});
+          void navigateLiveBrowser(check.url, store.dataDir, { roomId, botName }).catch(() => {});
         }
         return {
           ok: true,
           status: "executed",
           code: "OK",
-          data: { dispatched: true, action: "navigate", url: check.url },
+          data: { dispatched: true, action: "navigate", url: check.url, roomId, botName },
         };
       }
 
       case "browser_screenshot": {
         const format = args.format === "png" ? "png" : "jpeg";
         const quality = typeof args.quality === "number" ? args.quality : undefined;
+        const roomId = typeof args.roomId === "string" && args.roomId.trim() ? args.roomId.trim() : threadId;
+        const botName = typeof args.botName === "string" && args.botName.trim() ? args.botName.trim() : bot.name;
         consumeApprovedOnceIfNeeded();
         return {
           ok: true,
           status: "executed",
           code: "OK",
-          data: { dispatched: true, action: "screenshot", format, quality },
+          data: { dispatched: true, action: "screenshot", format, quality, roomId, botName },
+        };
+      }
+
+      case "browser_action": {
+        const action = typeof args.action === "string" ? args.action.trim() : "";
+        const roomId = typeof args.roomId === "string" && args.roomId.trim() ? args.roomId.trim() : threadId;
+        const botName = typeof args.botName === "string" && args.botName.trim() ? args.botName.trim() : bot.name;
+        if (!action) {
+          return { ok: false, status: "confirmation_required", code: "INVALID_ARGS", reason: "browser_action 需要指定 action" };
+        }
+        consumeApprovedOnceIfNeeded();
+        const payload: LiveBrowserActionPayload = {
+          ...(args as unknown as LiveBrowserActionPayload),
+          action: action as LiveBrowserActionType,
+          roomId,
+          botName,
+        };
+        if (!input._skipAsyncDispatch) {
+          void dispatchLiveBrowserAction(payload, store.dataDir).catch(() => {});
+        }
+        return {
+          ok: true,
+          status: "executed",
+          code: "OK",
+          data: { dispatched: true, action, roomId, botName },
         };
       }
 
       case "browser_click": {
         const x = Number(args.x);
         const y = Number(args.y);
+        const roomId = typeof args.roomId === "string" && args.roomId.trim() ? args.roomId.trim() : threadId;
+        const botName = typeof args.botName === "string" && args.botName.trim() ? args.botName.trim() : bot.name;
         if (!Number.isFinite(x) || !Number.isFinite(y)) {
           return { ok: false, status: "confirmation_required", code: "INVALID_ARGS", reason: "browser_click 需要有效的 x, y 坐标" };
         }
         consumeApprovedOnceIfNeeded();
         if (!input._skipAsyncDispatch) {
-          void dispatchLiveBrowserAction({ action: "click", x, y }, store.dataDir).catch(() => {});
+          void dispatchLiveBrowserAction({ action: "click", x, y, roomId, botName }, store.dataDir).catch(() => {});
         }
         return {
           ok: true,
           status: "executed",
           code: "OK",
-          data: { dispatched: true, action: "click", x, y },
+          data: { dispatched: true, action: "click", x, y, roomId, botName },
         };
       }
 
       case "browser_type": {
         const text = typeof args.text === "string" ? args.text : "";
+        const roomId = typeof args.roomId === "string" && args.roomId.trim() ? args.roomId.trim() : threadId;
+        const botName = typeof args.botName === "string" && args.botName.trim() ? args.botName.trim() : bot.name;
         if (!text) {
           return { ok: false, status: "confirmation_required", code: "INVALID_ARGS", reason: "browser_type 需要非空 text" };
         }
         consumeApprovedOnceIfNeeded();
         if (!input._skipAsyncDispatch) {
-          void dispatchLiveBrowserAction({ action: "type", text }, store.dataDir).catch(() => {});
+          void dispatchLiveBrowserAction({ action: "type", text, roomId, botName }, store.dataDir).catch(() => {});
         }
         return {
           ok: true,
           status: "executed",
           code: "OK",
-          data: { dispatched: true, action: "type", textLength: text.length },
+          data: { dispatched: true, action: "type", textLength: text.length, roomId, botName },
         };
       }
 
@@ -1174,9 +1570,35 @@ export async function invokeBrowserToolAsync(
     return gate;
   }
   const args = input.args ?? {};
+  const snapNow = store.getSnapshot();
+  const botObj = snapNow.bots.find((b) => b.id === input.botId) ?? snapNow.bots[0];
+  const roomId =
+    (typeof args.roomId === "string" && args.roomId.trim()) ||
+    input.threadId ||
+    botObj?.dmThreadId ||
+    undefined;
+  const botName =
+    (typeof args.botName === "string" && args.botName.trim()) ||
+    botObj?.name ||
+    undefined;
   switch (input.tool) {
+    case "browser_status": {
+      const res = await getLiveBrowserStatus(store.dataDir, { roomId });
+      return {
+        ok: res.ok,
+        status: "executed",
+        code: res.ok ? "OK" : "BROWSER_ERROR",
+        ...(res.error ? { reason: res.error } : {}),
+        data: { ...res },
+      };
+    }
     case "browser_navigate": {
-      const res = await navigateLiveBrowser(String(args.url ?? ""), store.dataDir);
+      const tabId = typeof args.tabId === "string" && args.tabId.trim() ? args.tabId.trim() : undefined;
+      const res = await navigateLiveBrowser(String(args.url ?? ""), store.dataDir, {
+        roomId,
+        ...(tabId ? { tabId } : {}),
+        botName,
+      });
       return {
         ok: res.ok,
         status: "executed",
@@ -1188,7 +1610,25 @@ export async function invokeBrowserToolAsync(
     case "browser_screenshot": {
       const format = args.format === "png" ? "png" : "jpeg";
       const quality = typeof args.quality === "number" ? args.quality : undefined;
-      const res = await captureLiveBrowserScreenshot({ format, quality });
+      const res = await captureLiveBrowserScreenshot({ format, quality, roomId });
+      return {
+        ok: res.ok,
+        status: "executed",
+        code: res.ok ? "OK" : "BROWSER_ERROR",
+        ...(res.error ? { reason: res.error } : {}),
+        data: { ...res },
+      };
+    }
+    case "browser_action": {
+      const res = await dispatchLiveBrowserAction(
+        {
+          ...(args as unknown as LiveBrowserActionPayload),
+          action: String(args.action ?? "") as LiveBrowserActionType,
+          roomId,
+          botName,
+        },
+        store.dataDir,
+      );
       return {
         ok: res.ok,
         status: "executed",
@@ -1199,7 +1639,7 @@ export async function invokeBrowserToolAsync(
     }
     case "browser_click": {
       const res = await dispatchLiveBrowserAction(
-        { action: "click", x: Number(args.x), y: Number(args.y) },
+        { action: "click", x: Number(args.x), y: Number(args.y), roomId, botName },
         store.dataDir,
       );
       return {
@@ -1212,7 +1652,7 @@ export async function invokeBrowserToolAsync(
     }
     case "browser_type": {
       const res = await dispatchLiveBrowserAction(
-        { action: "type", text: String(args.text ?? "") },
+        { action: "type", text: String(args.text ?? ""), roomId, botName },
         store.dataDir,
       );
       return {

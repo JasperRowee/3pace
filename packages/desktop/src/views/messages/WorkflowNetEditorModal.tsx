@@ -282,7 +282,14 @@ function summarizeNodePill(node: WorkflowNetNode, botNameById: Map<string, strin
     case "agent": {
       const botLabel = (c.botId && botNameById.get(c.botId)) || c.botName || "自动选择 Bot";
       const accessLabel = c.access === "write" ? "可写" : "只读";
-      return `${botLabel} · ${accessLabel}`;
+      const tags: string[] = [];
+      if (c.tddMode) tags.push("TDD");
+      if (c.blindMode) tags.push("盲选");
+      if (c.interviewFirst) tags.push("先采访");
+      if (c.verifyCommand?.trim()) tags.push("Stop Hook");
+      return tags.length > 0
+        ? `${botLabel} · ${accessLabel} · ${tags.join(" / ")}`
+        : `${botLabel} · ${accessLabel}`;
     }
     case "parallel": {
       const count = c.branches?.length ?? 0;
@@ -497,6 +504,48 @@ export function WorkflowNetEditorModal({
       ...prev,
       edges: prev.edges.filter((e) => e.id !== edgeId),
     }));
+  };
+
+  const handleInsertStepOnEdge = (edge: WorkflowNetEdge) => {
+    const newNode: WorkflowNetNode = {
+      id: uid("node"),
+      type: "agent",
+      label: "新增步骤",
+      x: CANVAS_PAD_X,
+      y: CANVAS_PAD_Y,
+      config: {
+        botId: null,
+        botName: null,
+        access: "write",
+        instruction: "",
+        verifyCommand: "",
+        maxVerifyRetries: 2,
+      },
+    };
+    setDraft((prev) => {
+      const nextNodes = [...prev.nodes, newNode];
+      const nextEdges = [
+        ...prev.edges.filter((e) => e.id !== edge.id),
+        {
+          id: uid("edge"),
+          from: edge.from,
+          to: newNode.id,
+          ...(edge.condition ? { condition: edge.condition } : {}),
+        },
+        {
+          id: uid("edge"),
+          from: newNode.id,
+          to: edge.to,
+        },
+      ];
+      return {
+        ...prev,
+        nodes: computeAutoLayout(nextNodes, nextEdges),
+        edges: nextEdges,
+      };
+    });
+    setSelectedNodeId(newNode.id);
+    setHoveredEdgeId(null);
   };
 
   const handleAutoLayout = () => {
@@ -741,7 +790,7 @@ export function WorkflowNetEditorModal({
                 <Switch
                   checked={draft.enabled}
                   onChange={(checked) => setDraft((prev) => ({ ...prev, enabled: checked }))}
-                  label="启用或暂停常驻工作流"
+                  ariaLabel="启用或暂停常驻工作流"
                 />
                 <span className="text-[11.5px] text-[var(--ink-secondary)]">
                   {draft.enabled ? "监听中" : "已暂停"}
@@ -1055,7 +1104,7 @@ export function WorkflowNetEditorModal({
                             <g className="pointer-events-none">
                               <rect
                                 x={midX - 36}
-                                y={midY - 10}
+                                y={isBackward ? midY - 10 : midY - 26}
                                 width={72}
                                 height={18}
                                 rx={9}
@@ -1065,7 +1114,7 @@ export function WorkflowNetEditorModal({
                               />
                               <text
                                 x={midX}
-                                y={midY + 2.5}
+                                y={isBackward ? midY + 2.5 : midY - 13.5}
                                 textAnchor="middle"
                                 fontSize={10}
                                 fill={hovered ? "#ef4444" : "var(--ink-secondary)"}
@@ -1078,6 +1127,57 @@ export function WorkflowNetEditorModal({
                       );
                     })}
                   </svg>
+
+                  {/* Edge Midpoint "+ 插入步骤" Quick Insert Buttons (Forward Edges) */}
+                  {draft.edges.map((edge) => {
+                    const fromNode = nodeById.get(edge.from);
+                    const toNode = nodeById.get(edge.to);
+                    if (!fromNode || !toNode) return null;
+                    const isBackward = toNode.x + NODE_W / 2 < fromNode.x + NODE_W / 2;
+                    if (isBackward) return null;
+
+                    const x1 = fromNode.x + NODE_W;
+                    const y1 = fromNode.y + NODE_H / 2;
+                    const x2 = toNode.x;
+                    const y2 = toNode.y + NODE_H / 2;
+                    const midX = (x1 + x2) / 2;
+                    const midY = (y1 + y2) / 2;
+                    const hovered = hoveredEdgeId === edge.id;
+
+                    return (
+                      <div
+                        key={`insert-${edge.id}`}
+                        className="absolute z-[5] -translate-x-1/2 -translate-y-1/2"
+                        style={{ left: midX, top: midY }}
+                        onMouseEnter={() => setHoveredEdgeId(edge.id)}
+                        onMouseLeave={() => setHoveredEdgeId(null)}
+                      >
+                        <button
+                          type="button"
+                          title="在此两步之间插入新步骤（自动重连与排版）"
+                          aria-label="插入步骤"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleInsertStepOnEdge(edge);
+                          }}
+                          className={cn(
+                            "tp-press inline-flex h-[22px] cursor-pointer items-center justify-center gap-1 rounded-full px-1.5 text-[10px] font-medium outline-none transition-all",
+                            hovered
+                              ? "bg-[var(--ink-primary)] text-[var(--bg-canvas)] shadow-sm"
+                              : "bg-[var(--bg-canvas)] text-[var(--ink-secondary)] hover:bg-[var(--ink-primary)] hover:text-[var(--bg-canvas)]",
+                          )}
+                          style={{
+                            border: hovered
+                              ? "0.5px solid var(--ink-primary)"
+                              : "0.5px solid var(--edge-strong)",
+                          }}
+                        >
+                          <Plus size={11} strokeWidth={2.2} />
+                          {hovered ? <span className="pr-0.5 whitespace-nowrap">插入步骤</span> : null}
+                        </button>
+                      </div>
+                    );
+                  })}
 
                   {/* Draggable Nodes Layer */}
                   {draft.nodes.map((node) => {
@@ -1185,7 +1285,7 @@ export function WorkflowNetEditorModal({
                   className="m-0 pt-2 text-[11px] leading-[1.5] text-[var(--ink-muted)]"
                   style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
                 >
-                  点击画布中的任意节点可编辑其配置与连线；点击箭头连线可直接断开。
+                  点击画布中的节点可编辑配置；点击任意连线中点的「+」可直接插入步骤并自动重连排版；点击箭头连线可断开。
                 </p>
 
                 {draft.id && !draft.builtIn ? (
@@ -1391,6 +1491,98 @@ export function WorkflowNetEditorModal({
                           className="w-full resize-y rounded-[8px] bg-transparent p-2 text-[12px] leading-[1.45] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
                           style={{ border: "0.5px solid var(--edge-hairline)" }}
                         />
+                        <span className="font-mono-code text-[10px] leading-[1.4] text-[var(--ink-muted)]">
+                          支持引用上游输出 {"{{nodeId.output}}"} / {"{{prev.output}}"}
+                        </span>
+                      </div>
+
+                      {/* Execution Hint Chips: TDD / 盲选 / 先采访 */}
+                      <div className="flex flex-col gap-1">
+                        <span className="text-[11px] text-[var(--ink-tertiary)]">执行约束（可选）</span>
+                        <div className="grid grid-cols-3 gap-1">
+                          {(
+                            [
+                              { key: "tddMode" as const, label: "TDD" },
+                              { key: "blindMode" as const, label: "盲选" },
+                              { key: "interviewFirst" as const, label: "先采访" },
+                            ] as const
+                          ).map((item) => {
+                            const active = Boolean(selectedNode.config[item.key]);
+                            return (
+                              <button
+                                key={item.key}
+                                type="button"
+                                onClick={() =>
+                                  updateSelectedNode((n) => ({
+                                    ...n,
+                                    config: { ...n.config, [item.key]: !active },
+                                  }))
+                                }
+                                className={cn(
+                                  "tp-press h-[24px] cursor-pointer rounded-[6px] text-[11px] outline-none transition-colors",
+                                  active
+                                    ? "bg-[var(--ink-primary)] font-medium text-[var(--bg-canvas)]"
+                                    : "bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]",
+                                )}
+                                style={{
+                                  border: active
+                                    ? "0.5px solid var(--ink-primary)"
+                                    : "0.5px solid var(--edge-hairline)",
+                                }}
+                              >
+                                {item.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      {/* Stop Hook Verify Command + Max Verify Retries */}
+                      <div
+                        className="flex flex-col gap-2 pt-2"
+                        style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+                      >
+                        <div className="flex flex-col gap-1">
+                          <label className="text-[11px] text-[var(--ink-tertiary)]">
+                            验收命令 (Stop Hook)
+                          </label>
+                          <input
+                            value={selectedNode.config.verifyCommand ?? ""}
+                            onChange={(e) =>
+                              updateSelectedNode((n) => ({
+                                ...n,
+                                config: { ...n.config, verifyCommand: e.target.value },
+                              }))
+                            }
+                            placeholder="如：pnpm test 或 pnpm typecheck"
+                            className="font-mono-code h-[30px] w-full rounded-[7px] bg-transparent px-2.5 text-[11.5px] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
+                            style={{ border: "0.5px solid var(--edge-hairline)" }}
+                          />
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2">
+                          <label className="text-[11px] text-[var(--ink-tertiary)]">
+                            最大重试次数
+                          </label>
+                          <input
+                            type="number"
+                            min={0}
+                            max={10}
+                            value={selectedNode.config.maxVerifyRetries ?? 2}
+                            onChange={(e) => {
+                              const raw = Number(e.target.value);
+                              const val = Number.isFinite(raw)
+                                ? Math.min(10, Math.max(0, Math.round(raw)))
+                                : 0;
+                              updateSelectedNode((n) => ({
+                                ...n,
+                                config: { ...n.config, maxVerifyRetries: val },
+                              }));
+                            }}
+                            className="tp-tabular h-[28px] w-[68px] rounded-[7px] bg-transparent px-2 text-right text-[12px] text-[var(--ink-primary)] outline-none"
+                            style={{ border: "0.5px solid var(--edge-hairline)" }}
+                          />
+                        </div>
                       </div>
                     </>
                   ) : null}
@@ -1792,6 +1984,9 @@ export function WorkflowNetEditorModal({
                               className="w-full resize-y rounded-[8px] bg-transparent p-2 text-[12px] leading-[1.45] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
                               style={{ border: "0.5px solid var(--edge-hairline)" }}
                             />
+                            <span className="font-mono-code text-[10px] leading-[1.4] text-[var(--ink-muted)]">
+                              支持引用上游输出 {"{{nodeId.output}}"} / {"{{prev.output}}"}
+                            </span>
                           </div>
                         </>
                       )}

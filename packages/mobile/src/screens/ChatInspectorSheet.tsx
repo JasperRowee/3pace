@@ -18,6 +18,7 @@ import {
   ArrowUpRight,
   Bell,
   Check,
+  Globe,
   Loader2,
   Minimize2,
   Pin,
@@ -48,6 +49,7 @@ export interface ChatInspectorSheetProps {
   onOpenThread?: (threadId: string) => void;
   onJumpToMessage?: (messageId: string) => void;
   onPreviewArtifact?: (artifact: ArtifactItem) => void;
+  onOpenBrowser?: () => void;
   onThreadCleared?: () => void;
   onGroupDeleted?: () => void;
   onClose: () => void;
@@ -100,6 +102,7 @@ export function ChatInspectorSheet({
   onOpenThread,
   onJumpToMessage,
   onPreviewArtifact,
+  onOpenBrowser,
   onThreadCleared,
   onGroupDeleted,
   onClose,
@@ -567,15 +570,41 @@ export function ChatInspectorSheet({
           >
             {group?.name ?? thread.title} · 会话详情
           </span>
-          <button
-            type="button"
-            aria-label="关闭会话详情"
-            className="tp-tap"
-            onClick={onClose}
-            style={{ border: "none", background: "transparent", color: "var(--m-ink-3)", minWidth: 32, minHeight: 32 }}
-          >
-            <X size={18} />
-          </button>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+            {onOpenBrowser && (
+              <button
+                type="button"
+                aria-label="打开电脑浏览器"
+                className="tp-tap"
+                onClick={onOpenBrowser}
+                style={{
+                  height: 30,
+                  minHeight: 30,
+                  minWidth: 0,
+                  padding: "0 10px",
+                  borderRadius: 999,
+                  border: "0.5px solid var(--m-border)",
+                  background: "var(--m-subtle)",
+                  color: "var(--m-ink)",
+                  fontSize: 12,
+                  fontWeight: 550,
+                  gap: 5,
+                }}
+              >
+                <Globe size={13.5} strokeWidth={1.9} />
+                <span>电脑浏览器</span>
+              </button>
+            )}
+            <button
+              type="button"
+              aria-label="关闭会话详情"
+              className="tp-tap"
+              onClick={onClose}
+              style={{ border: "none", background: "transparent", color: "var(--m-ink-3)", minWidth: 32, minHeight: 32 }}
+            >
+              <X size={18} />
+            </button>
+          </div>
         </div>
 
         {/* 4 Clean Tabs: 成员 · 规范 · 任务 · 设置 */}
@@ -1843,6 +1872,36 @@ export function ChatInspectorSheet({
                     ]}
                   />
                 </div>
+              )}
+
+              {/* Room Computer Browser Tool */}
+              {onOpenBrowser && (
+                <button
+                  type="button"
+                  onClick={onOpenBrowser}
+                  style={{
+                    width: "100%",
+                    padding: "11px 12px",
+                    borderRadius: 13,
+                    border: "1px solid var(--m-border)",
+                    background: "var(--m-surface)",
+                    color: "var(--m-ink)",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    fontSize: 13.5,
+                    fontWeight: 550,
+                    cursor: "pointer",
+                  }}
+                >
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                    <Globe size={15} style={{ color: "var(--m-ink-2)" }} />
+                    <span>电脑浏览器</span>
+                  </span>
+                  <span style={{ fontSize: 12, color: "var(--m-ink-3)" }}>
+                    远程查看与操作
+                  </span>
+                </button>
               )}
 
               {/* Pin Conversation Toggle */}

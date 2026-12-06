@@ -1,63 +1,45 @@
 import { type ChildProcess, execFile, spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
+import type {
+  BrowserProfileInfo,
+  LiveBrowserActionPayload as SharedLiveBrowserActionPayload,
+  LiveBrowserScreenshotResponse,
+  LiveBrowserStatusResponse,
+  LiveBrowserTabInfo,
+} from "@3pace/shared";
 
-export interface LiveBrowserTab {
-  id: string;
-  title: string;
-  url: string;
-  active: boolean;
-}
-
-export interface LiveBrowserStatus {
-  ok: boolean;
-  running: boolean;
-  url: string;
-  title: string;
-  tabs: LiveBrowserTab[];
-  profileDir: string;
-  port?: number | null;
-  chromeAvailable: boolean;
-  error?: string;
-}
-
-export interface LiveBrowserScreenshotResult {
-  ok: boolean;
-  dataUrl?: string;
-  width?: number;
-  height?: number;
-  url?: string;
-  title?: string;
-  error?: string;
-}
+export type LiveBrowserTab = LiveBrowserTabInfo;
+export type LiveBrowserStatus = LiveBrowserStatusResponse;
+export type LiveBrowserScreenshotResult = LiveBrowserScreenshotResponse;
+export type LiveBrowserActionPayload = SharedLiveBrowserActionPayload;
 
 export interface LiveBrowserLaunchOptions {
   url?: string;
   headless?: boolean;
   profileDir?: string;
+  profileId?: string;
+  roomId?: string;
+  botName?: string;
 }
 
-export interface LiveBrowserActionPayload {
-  action:
-    | "back"
-    | "forward"
-    | "reload"
-    | "click"
-    | "wheel"
-    | "type"
-    | "key"
-    | "select_tab"
-    | "new_tab"
-    | "close_tab"
-    | "popout";
-  x?: number;
-  y?: number;
-  deltaY?: number;
-  text?: string;
-  key?: string;
-  tabId?: string;
-  url?: string;
+export interface BrowserProfilesResponse {
+  ok: boolean;
+  roomId: string;
+  profileId: string;
+  profiles: BrowserProfileInfo[];
+  roomProfiles?: Record<string, string>;
+  profile?: BrowserProfileInfo;
+  backend: "electron" | "chrome_cdp";
+  error?: string;
+}
+
+interface BrowserProfilesRegistry {
+  profiles: BrowserProfileInfo[];
+  roomProfiles: Record<string, string>;
 }
 
 interface CdpTargetInfo {
@@ -78,6 +60,7 @@ interface LiveBrowserState {
   child: ChildProcess | null;
   port: number | null;
   profileDir: string;
+  profileId: string;
   headless: boolean;
   ws: WebSocket | null;
   activeTargetId: string | null;
@@ -86,11 +69,18 @@ interface LiveBrowserState {
   loadListeners: Set<() => void>;
 }
 
+const DEFAULT_PROFILE: BrowserProfileInfo = {
+  id: "default",
+  name: "默认",
+  builtIn: true,
+};
+
 const state: LiveBrowserState = {
   child: null,
   port: null,
   profileDir: "",
-  headless: false,
+  profileId: "default",
+  headless: true,
   ws: null,
   activeTargetId: null,
   nextMsgId: 1,
@@ -98,7 +88,244 @@ const state: LiveBrowserState = {
   loadListeners: new Set(),
 };
 
+const roomActiveTargetId = new Map<string, string>();
+const roomBotName = new Map<string, string | null>();
+const roomDetached = new Map<string, boolean>();
+const tabBotNames = new Map<string, string>();
+
 let launchInFlight: Promise<LiveBrowserStatus> | null = null;
+
+function normalizeRoomId(roomId?: string | null): string {
+  const trimmed = typeof roomId === "string" ? roomId.trim() : "";
+  return trimmed || "default";
+}
+
+function sanitizeProfileId(raw: string): string {
+  const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48);
+  return cleaned || "default";
+}
+
+// ── Electron Bridge Proxy Helpers ─────────────────────────────────────────────
+
+function getElectronBrowserBridgeConfig(): { url: string; token: string } | null {
+  const url = process.env.THREE_PACE_ELECTRON_BRIDGE_URL?.trim();
+  const token = process.env.THREE_PACE_ELECTRON_BRIDGE_TOKEN?.trim();
+  if (!url || !token) return null;
+  return { url: url.replace(/\/+$/, ""), token };
+}
+
+async function callElectronBrowserBridge<T extends object>(
+  method: "GET" | "POST",
+  bridgePath: string,
+  body?: Record<string, unknown>,
+  timeoutMs = 15_000,
+): Promise<T | null> {
+  const bridge = getElectronBrowserBridgeConfig();
+  if (!bridge) return null;
+  try {
+    const headers: Record<string, string> = {
+      "X-ThreePace-Bridge-Token": bridge.token,
+      Authorization: `Bearer ${bridge.token}`,
+    };
+    if (body !== undefined) {
+      headers["Content-Type"] = "application/json";
+    }
+    const res = await fetch(`${bridge.url}${bridgePath}`, {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (res.status === 404) {
+      // Older Electron bridge without /browser/* routes -> allow fallback to Chrome CDP
+      return null;
+    }
+    const text = await res.text();
+    if (!text) {
+      return { ok: res.ok, backend: "electron" } as unknown as T;
+    }
+    const parsed = JSON.parse(text) as Record<string, unknown>;
+    if (parsed && typeof parsed === "object") {
+      if (!("backend" in parsed)) {
+        parsed.backend = "electron";
+      }
+      return parsed as T;
+    }
+    return null;
+  } catch {
+    // Bridge unreachable -> gracefully fall back to Chrome CDP mode
+    return null;
+  }
+}
+
+// ── Global Shared Profile Registry (~/.3pace/browser-profiles.json) ───────────
+
+export function resolveBrowserProfilesFilePath(): string {
+  const override = process.env.THREE_PACE_BROWSER_PROFILES_PATH?.trim();
+  if (override) return override;
+  return path.join(os.homedir(), ".3pace", "browser-profiles.json");
+}
+
+function ensureBuiltInProfile(profiles: BrowserProfileInfo[]): BrowserProfileInfo[] {
+  const out: BrowserProfileInfo[] = [];
+  const seen = new Set<string>();
+  const existingDefault = profiles.find((p) => p && p.id === "default");
+  out.push({
+    id: "default",
+    name: existingDefault?.name?.trim() || DEFAULT_PROFILE.name,
+    builtIn: true,
+    ...(typeof existingDefault?.createdAt === "number" ? { createdAt: existingDefault.createdAt } : {}),
+  });
+  seen.add("default");
+
+  for (const p of profiles) {
+    if (!p || typeof p !== "object") continue;
+    const id = typeof p.id === "string" ? p.id.trim() : "";
+    const name = typeof p.name === "string" ? p.name.trim() : "";
+    if (!id || !name || seen.has(id)) continue;
+    seen.add(id);
+    out.push({
+      id,
+      name,
+      builtIn: Boolean(p.builtIn),
+      ...(typeof p.createdAt === "number" ? { createdAt: p.createdAt } : {}),
+    });
+  }
+  return out;
+}
+
+export function loadBrowserProfilesRegistry(): BrowserProfilesRegistry {
+  const filePath = resolveBrowserProfilesFilePath();
+  try {
+    if (fs.existsSync(filePath)) {
+      const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as Partial<BrowserProfilesRegistry>;
+      const profiles = ensureBuiltInProfile(Array.isArray(raw.profiles) ? raw.profiles : []);
+      const validIds = new Set(profiles.map((p) => p.id));
+      const roomProfiles: Record<string, string> = {};
+      if (raw.roomProfiles && typeof raw.roomProfiles === "object") {
+        for (const [k, v] of Object.entries(raw.roomProfiles)) {
+          if (typeof v === "string" && validIds.has(v)) {
+            roomProfiles[k] = v;
+          }
+        }
+      }
+      return { profiles, roomProfiles };
+    }
+  } catch {
+    // fallback to default registry on malformed/unreadable file
+  }
+  return {
+    profiles: [{ ...DEFAULT_PROFILE }],
+    roomProfiles: {},
+  };
+}
+
+function saveBrowserProfilesRegistry(reg: BrowserProfilesRegistry): void {
+  const filePath = resolveBrowserProfilesFilePath();
+  const normalized: BrowserProfilesRegistry = {
+    profiles: ensureBuiltInProfile(reg.profiles),
+    roomProfiles: { ...reg.roomProfiles },
+  };
+  try {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(normalized, null, 2), "utf8");
+    fs.renameSync(tmpPath, filePath);
+  } catch {
+    // ignore disk write errors in read-only test sandboxes
+  }
+}
+
+export function getRoomProfileId(roomId?: string | null): string {
+  const reg = loadBrowserProfilesRegistry();
+  const key = normalizeRoomId(roomId);
+  const mapped = reg.roomProfiles[key];
+  if (mapped && reg.profiles.some((p) => p.id === mapped)) {
+    return mapped;
+  }
+  return "default";
+}
+
+export async function listBrowserProfiles(roomId?: string): Promise<BrowserProfilesResponse> {
+  const normRoom = normalizeRoomId(roomId);
+  const qs = `?roomId=${encodeURIComponent(normRoom)}`;
+  const bridged = await callElectronBrowserBridge<BrowserProfilesResponse>("GET", `/browser/profiles${qs}`);
+  if (bridged) {
+    return {
+      ...bridged,
+      roomId: bridged.roomId ?? normRoom,
+      profileId: bridged.profileId ?? "default",
+      profiles: Array.isArray(bridged.profiles) ? bridged.profiles : [{ ...DEFAULT_PROFILE }],
+      backend: "electron",
+    };
+  }
+  const reg = loadBrowserProfilesRegistry();
+  const profileId = reg.roomProfiles[normRoom] && reg.profiles.some((p) => p.id === reg.roomProfiles[normRoom])
+    ? reg.roomProfiles[normRoom]!
+    : "default";
+  return {
+    ok: true,
+    roomId: normRoom,
+    profileId,
+    profiles: reg.profiles,
+    roomProfiles: reg.roomProfiles,
+    backend: "chrome_cdp",
+  };
+}
+
+export async function createBrowserProfile(input: {
+  name: string;
+  roomId?: string;
+  activate?: boolean;
+}): Promise<BrowserProfilesResponse> {
+  const name = typeof input.name === "string" ? input.name.trim() : "";
+  const normRoom = normalizeRoomId(input.roomId);
+  if (!name) {
+    const reg = loadBrowserProfilesRegistry();
+    return {
+      ok: false,
+      roomId: normRoom,
+      profileId: getRoomProfileId(normRoom),
+      profiles: reg.profiles,
+      backend: "chrome_cdp",
+      error: "Profile 名称不能为空",
+    };
+  }
+
+  const bridged = await callElectronBrowserBridge<BrowserProfilesResponse>("POST", "/browser/profiles", {
+    name,
+    roomId: normRoom,
+    ...(typeof input.activate === "boolean" ? { activate: input.activate } : {}),
+  });
+  if (bridged) {
+    return { ...bridged, backend: "electron" };
+  }
+
+  const reg = loadBrowserProfilesRegistry();
+  const profile: BrowserProfileInfo = {
+    id: `prof_${crypto.randomBytes(4).toString("hex")}`,
+    name: name.slice(0, 48),
+    builtIn: false,
+    createdAt: Date.now(),
+  };
+  reg.profiles.push(profile);
+  if (input.activate && input.roomId) {
+    reg.roomProfiles[normRoom] = profile.id;
+  }
+  saveBrowserProfilesRegistry(reg);
+
+  return {
+    ok: true,
+    roomId: normRoom,
+    profileId: reg.roomProfiles[normRoom] ?? "default",
+    profile,
+    profiles: reg.profiles,
+    roomProfiles: reg.roomProfiles,
+    backend: "chrome_cdp",
+  };
+}
+
+// ── Chrome Executable & URL Validation ────────────────────────────────────────
 
 export function resolveChromeExecutablePath(): string | null {
   const envPath = process.env.CHROME_PATH?.trim();
@@ -211,15 +438,17 @@ async function fetchCdpTargets(port: number): Promise<CdpTargetInfo[]> {
   }
 }
 
-async function connectToTarget(target: CdpTargetInfo): Promise<void> {
+async function connectToTarget(target: CdpTargetInfo, roomId?: string): Promise<void> {
   if (!target.webSocketDebuggerUrl) {
     throw new Error(`目标页面缺少 webSocketDebuggerUrl (${target.id})`);
   }
+  const normRoom = normalizeRoomId(roomId);
   if (
     state.ws &&
     state.ws.readyState === WebSocket.OPEN &&
     state.activeTargetId === target.id
   ) {
+    roomActiveTargetId.set(normRoom, target.id);
     return;
   }
   closeWebSocket();
@@ -246,6 +475,7 @@ async function connectToTarget(target: CdpTargetInfo): Promise<void> {
       clearTimeout(openTimer);
       state.ws = ws;
       state.activeTargetId = target.id;
+      roomActiveTargetId.set(normRoom, target.id);
       resolve();
     });
 
@@ -299,12 +529,14 @@ async function connectToTarget(target: CdpTargetInfo): Promise<void> {
   await sendCdp("Runtime.enable").catch(() => {});
 }
 
-async function ensureConnectedPage(): Promise<CdpTargetInfo | null> {
+async function ensureConnectedPage(roomId?: string): Promise<CdpTargetInfo | null> {
   if (!state.port) return null;
   const targets = await fetchCdpTargets(state.port);
   if (targets.length === 0) return null;
 
-  let chosen = targets.find((t) => t.id === state.activeTargetId && t.webSocketDebuggerUrl);
+  const normRoom = normalizeRoomId(roomId);
+  const preferredId = roomActiveTargetId.get(normRoom) ?? state.activeTargetId;
+  let chosen = targets.find((t) => t.id === preferredId && t.webSocketDebuggerUrl);
   if (!chosen) {
     chosen = targets.find((t) => Boolean(t.webSocketDebuggerUrl)) ?? targets[0]!;
   }
@@ -313,7 +545,7 @@ async function ensureConnectedPage(): Promise<CdpTargetInfo | null> {
     state.ws.readyState !== WebSocket.OPEN ||
     state.activeTargetId !== chosen.id
   ) {
-    await connectToTarget(chosen);
+    await connectToTarget(chosen, normRoom);
   }
   return chosen;
 }
@@ -360,21 +592,31 @@ async function waitForPageLoad(timeoutMs = 3000): Promise<void> {
     const timer = setTimeout(finish, timeoutMs);
     state.loadListeners.add(finish);
   });
-  // Brief settle for title/DOM hydration
   await new Promise((r) => setTimeout(r, 120));
 }
 
-function defaultProfileDir(dataDir: string): string {
-  return path.join(dataDir, "chrome-profile");
+function profileDirForId(dataDir: string, profileId: string): string {
+  if (!profileId || profileId === "default") {
+    return path.join(dataDir, "chrome-profile");
+  }
+  return path.join(dataDir, "chrome-profiles", sanitizeProfileId(profileId));
 }
 
 function isProcessAlive(): boolean {
   return Boolean(state.child && state.child.exitCode === null && !state.child.killed && state.port);
 }
 
-async function buildStatus(dataDir: string): Promise<LiveBrowserStatus> {
+async function buildStatus(dataDir: string, roomId?: string): Promise<LiveBrowserStatus> {
+  const normRoom = normalizeRoomId(roomId);
+  const reg = loadBrowserProfilesRegistry();
+  const profileId =
+    reg.roomProfiles[normRoom] && reg.profiles.some((p) => p.id === reg.roomProfiles[normRoom])
+      ? reg.roomProfiles[normRoom]!
+      : "default";
   const chromeAvailable = Boolean(resolveChromeExecutablePath());
-  const profileDir = state.profileDir || defaultProfileDir(dataDir);
+  const profileDir = state.profileDir || profileDirForId(dataDir, profileId);
+  const detached = Boolean(roomDetached.get(normRoom));
+  const activeBotName = roomBotName.get(normRoom) ?? null;
 
   if (!isProcessAlive() || !state.port) {
     return {
@@ -383,6 +625,12 @@ async function buildStatus(dataDir: string): Promise<LiveBrowserStatus> {
       url: "",
       title: "",
       tabs: [],
+      roomId: normRoom,
+      profileId,
+      profiles: reg.profiles,
+      detached,
+      activeBotName,
+      backend: "chrome_cdp",
       profileDir,
       port: null,
       chromeAvailable,
@@ -397,20 +645,29 @@ async function buildStatus(dataDir: string): Promise<LiveBrowserStatus> {
       url: "",
       title: "",
       tabs: [],
+      roomId: normRoom,
+      profileId,
+      profiles: reg.profiles,
+      detached,
+      activeBotName,
+      backend: "chrome_cdp",
       profileDir,
       port: null,
       chromeAvailable,
     };
   }
 
-  const active = targets.find((t) => t.id === state.activeTargetId) ?? targets[0]!;
+  const preferredId = roomActiveTargetId.get(normRoom) ?? state.activeTargetId;
+  const active = targets.find((t) => t.id === preferredId) ?? targets[0]!;
   state.activeTargetId = active.id;
+  roomActiveTargetId.set(normRoom, active.id);
 
   const tabs: LiveBrowserTab[] = targets.map((t) => ({
     id: t.id,
     title: t.title || t.url || "New Tab",
     url: t.url || "about:blank",
     active: t.id === active.id,
+    botName: tabBotNames.get(t.id) ?? null,
   }));
 
   return {
@@ -419,31 +676,76 @@ async function buildStatus(dataDir: string): Promise<LiveBrowserStatus> {
     url: active.url || "about:blank",
     title: active.title || active.url || "",
     tabs,
+    roomId: normRoom,
+    profileId,
+    profiles: reg.profiles,
+    detached,
+    activeBotName,
+    backend: "chrome_cdp",
     profileDir,
     port: state.port,
     chromeAvailable,
   };
 }
 
-export async function getLiveBrowserStatus(dataDir: string): Promise<LiveBrowserStatus> {
-  return await buildStatus(dataDir);
+export async function getLiveBrowserStatus(
+  dataDir: string,
+  opts?: { roomId?: string },
+): Promise<LiveBrowserStatus> {
+  const normRoom = normalizeRoomId(opts?.roomId);
+  const qs = `?roomId=${encodeURIComponent(normRoom)}`;
+  const bridged = await callElectronBrowserBridge<LiveBrowserStatus>("GET", `/browser/status${qs}`);
+  if (bridged) {
+    return { ...bridged, roomId: bridged.roomId ?? normRoom, backend: "electron" };
+  }
+  return await buildStatus(dataDir, normRoom);
 }
 
 export async function launchLiveBrowser(
   dataDir: string,
   opts?: LiveBrowserLaunchOptions,
 ): Promise<LiveBrowserStatus> {
+  const normRoom = normalizeRoomId(opts?.roomId);
+  if (opts?.botName?.trim()) {
+    roomBotName.set(normRoom, opts.botName.trim());
+  }
+
+  const bridged = await callElectronBrowserBridge<LiveBrowserStatus>("POST", "/browser/launch", {
+    roomId: normRoom,
+    ...(opts?.url ? { url: opts.url } : {}),
+    ...(typeof opts?.headless === "boolean" ? { headless: opts.headless } : {}),
+    ...(opts?.profileDir ? { profileDir: opts.profileDir } : {}),
+    ...(opts?.profileId ? { profileId: opts.profileId } : {}),
+    ...(opts?.botName ? { botName: opts.botName } : {}),
+  });
+  if (bridged) {
+    return { ...bridged, roomId: bridged.roomId ?? normRoom, backend: "electron" };
+  }
+
   if (launchInFlight) {
     const existing = await launchInFlight;
     if (existing.ok && existing.running && opts?.url) {
-      return await navigateLiveBrowser(opts.url, dataDir);
+      return await navigateLiveBrowser(opts.url, dataDir, { roomId: normRoom, botName: opts.botName });
     }
     return existing;
   }
 
   const runLaunch = async (): Promise<LiveBrowserStatus> => {
     const chromePath = resolveChromeExecutablePath();
-    const targetProfileDir = opts?.profileDir?.trim() || defaultProfileDir(dataDir);
+    const reg = loadBrowserProfilesRegistry();
+    const requestedProfileId = opts?.profileId?.trim();
+    if (requestedProfileId && reg.profiles.some((p) => p.id === requestedProfileId)) {
+      reg.roomProfiles[normRoom] = requestedProfileId;
+      saveBrowserProfilesRegistry(reg);
+    }
+    const effectiveProfileId =
+      reg.roomProfiles[normRoom] && reg.profiles.some((p) => p.id === reg.roomProfiles[normRoom])
+        ? reg.roomProfiles[normRoom]!
+        : "default";
+    const targetProfileDir = opts?.profileDir?.trim() || profileDirForId(dataDir, effectiveProfileId);
+    // Default headless: true (--headless=new) so fallback Chrome NEVER pops up unexpectedly!
+    const headless = opts?.headless !== false;
+
     if (!chromePath) {
       return {
         ok: false,
@@ -451,6 +753,12 @@ export async function launchLiveBrowser(
         url: "",
         title: "",
         tabs: [],
+        roomId: normRoom,
+        profileId: effectiveProfileId,
+        profiles: reg.profiles,
+        detached: Boolean(roomDetached.get(normRoom)),
+        activeBotName: roomBotName.get(normRoom) ?? null,
+        backend: "chrome_cdp",
         profileDir: targetProfileDir,
         port: null,
         chromeAvailable: false,
@@ -468,6 +776,12 @@ export async function launchLiveBrowser(
           url: "",
           title: "",
           tabs: [],
+          roomId: normRoom,
+          profileId: effectiveProfileId,
+          profiles: reg.profiles,
+          detached: Boolean(roomDetached.get(normRoom)),
+          activeBotName: roomBotName.get(normRoom) ?? null,
+          backend: "chrome_cdp",
           profileDir: targetProfileDir,
           port: state.port,
           chromeAvailable: true,
@@ -481,25 +795,26 @@ export async function launchLiveBrowser(
     if (isProcessAlive() && state.port) {
       const targets = await fetchCdpTargets(state.port);
       if (targets.length > 0) {
-        const sameProfile = !opts?.profileDir || path.resolve(state.profileDir) === path.resolve(targetProfileDir);
+        const sameProfile = path.resolve(state.profileDir) === path.resolve(targetProfileDir);
         const sameHeadless = opts?.headless === undefined || opts.headless === state.headless;
         if (sameProfile && sameHeadless) {
-          await ensureConnectedPage();
+          await ensureConnectedPage(normRoom);
           if (validatedUrl) {
-            return await navigateLiveBrowser(validatedUrl, dataDir);
+            return await navigateLiveBrowser(validatedUrl, dataDir, {
+              roomId: normRoom,
+              botName: opts?.botName,
+            });
           }
-          return await buildStatus(dataDir);
+          return await buildStatus(dataDir, normRoom);
         }
-        // Profile or headless mode changed explicitly -> restart cleanly
-        await stopLiveBrowser();
+        await stopLiveBrowserInternal();
       } else {
-        await stopLiveBrowser();
+        await stopLiveBrowserInternal();
       }
     }
 
     fs.mkdirSync(targetProfileDir, { recursive: true });
     const port = await allocateFreeLoopbackPort();
-    const headless = opts?.headless === true;
 
     // CRITICAL: NEVER pass --enable-automation so Google login is NOT blocked!
     const args: string[] = [
@@ -525,6 +840,7 @@ export async function launchLiveBrowser(
     state.child = child;
     state.port = port;
     state.profileDir = targetProfileDir;
+    state.profileId = effectiveProfileId;
     state.headless = headless;
     state.activeTargetId = null;
 
@@ -537,7 +853,6 @@ export async function launchLiveBrowser(
       }
     });
 
-    // Wait for CDP endpoint to become ready
     const deadline = Date.now() + 12_000;
     let readyTarget: CdpTargetInfo | null = null;
     while (Date.now() < deadline) {
@@ -554,13 +869,19 @@ export async function launchLiveBrowser(
     }
 
     if (!readyTarget) {
-      await stopLiveBrowser();
+      await stopLiveBrowserInternal();
       return {
         ok: false,
         running: false,
         url: "",
         title: "",
         tabs: [],
+        roomId: normRoom,
+        profileId: effectiveProfileId,
+        profiles: reg.profiles,
+        detached: Boolean(roomDetached.get(normRoom)),
+        activeBotName: roomBotName.get(normRoom) ?? null,
+        backend: "chrome_cdp",
         profileDir: targetProfileDir,
         port: null,
         chromeAvailable: true,
@@ -568,11 +889,14 @@ export async function launchLiveBrowser(
       };
     }
 
-    await connectToTarget(readyTarget);
+    if (opts?.botName?.trim()) {
+      tabBotNames.set(readyTarget.id, opts.botName.trim());
+    }
+    await connectToTarget(readyTarget, normRoom);
     if (validatedUrl) {
       await waitForPageLoad(2500);
     }
-    return await buildStatus(dataDir);
+    return await buildStatus(dataDir, normRoom);
   };
 
   launchInFlight = runLaunch().finally(() => {
@@ -581,28 +905,62 @@ export async function launchLiveBrowser(
   return await launchInFlight;
 }
 
-export async function navigateLiveBrowser(url: string, dataDir?: string): Promise<LiveBrowserStatus> {
+export async function navigateLiveBrowser(
+  url: string,
+  dataDir?: string,
+  opts?: { roomId?: string; tabId?: string; botName?: string },
+): Promise<LiveBrowserStatus> {
+  const normRoom = normalizeRoomId(opts?.roomId);
   const check = validateBrowserUrl(url);
-  const profileDir = state.profileDir || (dataDir ? defaultProfileDir(dataDir) : "");
-  const chromeAvailable = Boolean(resolveChromeExecutablePath());
 
   if (!check.ok) {
+    const reg = loadBrowserProfilesRegistry();
+    const profileId = getRoomProfileId(normRoom);
     return {
       ok: false,
       running: isProcessAlive(),
       url: "",
       title: "",
       tabs: [],
-      profileDir,
+      roomId: normRoom,
+      profileId,
+      profiles: reg.profiles,
+      detached: Boolean(roomDetached.get(normRoom)),
+      activeBotName: roomBotName.get(normRoom) ?? null,
+      backend: getElectronBrowserBridgeConfig() ? "electron" : "chrome_cdp",
+      profileDir: state.profileDir || (dataDir ? profileDirForId(dataDir, profileId) : ""),
       port: state.port,
-      chromeAvailable,
+      chromeAvailable: Boolean(resolveChromeExecutablePath()),
       error: check.error,
     };
   }
 
+  if (opts?.botName?.trim()) {
+    roomBotName.set(normRoom, opts.botName.trim());
+  }
+
+  const bridged = await callElectronBrowserBridge<LiveBrowserStatus>("POST", "/browser/navigate", {
+    roomId: normRoom,
+    url: check.url,
+    ...(opts?.tabId?.trim() ? { tabId: opts.tabId.trim() } : {}),
+    ...(opts?.botName ? { botName: opts.botName } : {}),
+  });
+  if (bridged) {
+    return { ...bridged, roomId: bridged.roomId ?? normRoom, backend: "electron" };
+  }
+
+  const effectiveDataDir = dataDir || path.dirname(state.profileDir || ".");
+  const profileId = getRoomProfileId(normRoom);
+  const profileDir = state.profileDir || profileDirForId(effectiveDataDir, profileId);
+  const chromeAvailable = Boolean(resolveChromeExecutablePath());
+
   if (!isProcessAlive() || !state.port) {
     if (dataDir) {
-      return await launchLiveBrowser(dataDir, { url: check.url });
+      return await launchLiveBrowser(dataDir, {
+        url: check.url,
+        roomId: normRoom,
+        botName: opts?.botName,
+      });
     }
     return {
       ok: false,
@@ -610,6 +968,12 @@ export async function navigateLiveBrowser(url: string, dataDir?: string): Promis
       url: "",
       title: "",
       tabs: [],
+      roomId: normRoom,
+      profileId,
+      profiles: loadBrowserProfilesRegistry().profiles,
+      detached: Boolean(roomDetached.get(normRoom)),
+      activeBotName: roomBotName.get(normRoom) ?? null,
+      backend: "chrome_cdp",
       profileDir,
       port: null,
       chromeAvailable,
@@ -618,11 +982,14 @@ export async function navigateLiveBrowser(url: string, dataDir?: string): Promis
   }
 
   try {
-    await ensureConnectedPage();
+    const target = await ensureConnectedPage(normRoom);
+    if (target && opts?.botName?.trim()) {
+      tabBotNames.set(target.id, opts.botName.trim());
+    }
     const loadWait = waitForPageLoad(3000);
     await sendCdp("Page.navigate", { url: check.url });
     await loadWait;
-    return await buildStatus(dataDir || path.dirname(profileDir || "."));
+    return await buildStatus(effectiveDataDir, normRoom);
   } catch (err) {
     return {
       ok: false,
@@ -630,6 +997,12 @@ export async function navigateLiveBrowser(url: string, dataDir?: string): Promis
       url: "",
       title: "",
       tabs: [],
+      roomId: normRoom,
+      profileId,
+      profiles: loadBrowserProfilesRegistry().profiles,
+      detached: Boolean(roomDetached.get(normRoom)),
+      activeBotName: roomBotName.get(normRoom) ?? null,
+      backend: "chrome_cdp",
       profileDir,
       port: state.port,
       chromeAvailable,
@@ -641,18 +1014,40 @@ export async function navigateLiveBrowser(url: string, dataDir?: string): Promis
 export async function captureLiveBrowserScreenshot(opts?: {
   format?: "jpeg" | "png";
   quality?: number;
+  roomId?: string;
 }): Promise<LiveBrowserScreenshotResult> {
-  if (!isProcessAlive() || !state.port) {
-    return { ok: false, error: "Live browser 尚未启动" };
-  }
+  const normRoom = normalizeRoomId(opts?.roomId);
   const format = opts?.format === "png" ? "png" : "jpeg";
   const quality =
     typeof opts?.quality === "number" && Number.isFinite(opts.quality)
       ? Math.max(10, Math.min(100, Math.round(opts.quality)))
       : 78;
 
+  const qs = new URLSearchParams();
+  qs.set("format", format);
+  qs.set("quality", String(quality));
+  qs.set("roomId", normRoom);
+  const bridged = await callElectronBrowserBridge<LiveBrowserScreenshotResult>(
+    "GET",
+    `/browser/screenshot?${qs.toString()}`,
+  );
+  if (bridged) {
+    return { ...bridged, roomId: bridged.roomId ?? normRoom };
+  }
+
+  if (!isProcessAlive() || !state.port) {
+    return {
+      ok: false,
+      roomId: normRoom,
+      profileId: getRoomProfileId(normRoom),
+      detached: Boolean(roomDetached.get(normRoom)),
+      activeBotName: roomBotName.get(normRoom) ?? null,
+      error: "Live browser 尚未启动",
+    };
+  }
+
   try {
-    const target = await ensureConnectedPage();
+    const target = await ensureConnectedPage(normRoom);
     const shotParams: Record<string, unknown> = { format };
     if (format === "jpeg") {
       shotParams.quality = quality;
@@ -660,7 +1055,7 @@ export async function captureLiveBrowserScreenshot(opts?: {
     const shot = await sendCdp("Page.captureScreenshot", shotParams, 10000);
     const data = typeof shot.data === "string" ? shot.data : "";
     if (!data) {
-      return { ok: false, error: "未能获取页面截图数据" };
+      return { ok: false, roomId: normRoom, error: "未能获取页面截图数据" };
     }
 
     let width = 1280;
@@ -697,10 +1092,15 @@ export async function captureLiveBrowserScreenshot(opts?: {
       height,
       url,
       title,
+      roomId: normRoom,
+      profileId: getRoomProfileId(normRoom),
+      detached: Boolean(roomDetached.get(normRoom)),
+      activeBotName: roomBotName.get(normRoom) ?? null,
     };
   } catch (err) {
     return {
       ok: false,
+      roomId: normRoom,
       error: err instanceof Error ? err.message : String(err),
     };
   }
@@ -723,9 +1123,138 @@ export async function dispatchLiveBrowserAction(
   payload: LiveBrowserActionPayload,
   dataDir?: string,
 ): Promise<LiveBrowserStatus> {
+  const normRoom = normalizeRoomId(payload.roomId);
+  if (payload.botName?.trim()) {
+    roomBotName.set(normRoom, payload.botName.trim());
+  }
+
+  // Normalize popout -> detach alias before sending to bridge or handling locally
+  const normalizedAction = payload.action === "popout" ? "detach" : payload.action;
+
+  const bridged = await callElectronBrowserBridge<LiveBrowserStatus>("POST", "/browser/action", {
+    ...payload,
+    roomId: normRoom,
+    action: normalizedAction,
+  });
+  if (bridged) {
+    return { ...bridged, roomId: bridged.roomId ?? normRoom, backend: "electron" };
+  }
+
   const effectiveDataDir = dataDir || path.dirname(state.profileDir || ".");
-  const profileDir = state.profileDir || defaultProfileDir(effectiveDataDir);
   const chromeAvailable = Boolean(resolveChromeExecutablePath());
+
+  // Profile & window-state actions that work even before Chrome is launched
+  if (normalizedAction === "set_profile") {
+    const targetProfileId = String(payload.profileId ?? "").trim();
+    const reg = loadBrowserProfilesRegistry();
+    if (!targetProfileId || !reg.profiles.some((p) => p.id === targetProfileId)) {
+      const currentStatus = await buildStatus(effectiveDataDir, normRoom);
+      return {
+        ...currentStatus,
+        ok: false,
+        error: `未找到浏览器 Profile: ${targetProfileId || "(空)"}`,
+      };
+    }
+    reg.roomProfiles[normRoom] = targetProfileId;
+    saveBrowserProfilesRegistry(reg);
+
+    if (isProcessAlive() && state.profileId !== targetProfileId) {
+      const prevStatus = await buildStatus(effectiveDataDir, normRoom);
+      const prevUrl = prevStatus.url && /^https?:\/\//i.test(prevStatus.url) ? prevStatus.url : undefined;
+      await stopLiveBrowserInternal();
+      return await launchLiveBrowser(effectiveDataDir, {
+        roomId: normRoom,
+        profileId: targetProfileId,
+        headless: state.headless,
+        ...(prevUrl ? { url: prevUrl } : {}),
+      });
+    }
+    return await buildStatus(effectiveDataDir, normRoom);
+  }
+
+  if (normalizedAction === "create_profile") {
+    const profileName = String(payload.profileName ?? payload.text ?? "").trim();
+    const created = await createBrowserProfile({
+      name: profileName,
+      roomId: payload.roomId ? normRoom : undefined,
+      activate: Boolean(payload.roomId),
+    });
+    const status = await buildStatus(effectiveDataDir, normRoom);
+    if (!created.ok) {
+      return { ...status, ok: false, error: created.error };
+    }
+    return { ...status, ok: true, profiles: created.profiles, profileId: created.profileId };
+  }
+
+  if (normalizedAction === "detach") {
+    roomDetached.set(normRoom, true);
+    if (isProcessAlive() && state.headless && process.env.THREE_PACE_TEST_MODE !== "1" && !process.env.VITEST) {
+      const prevStatus = await buildStatus(effectiveDataDir, normRoom);
+      const prevUrl = prevStatus.url && /^https?:\/\//i.test(prevStatus.url) ? prevStatus.url : undefined;
+      await stopLiveBrowserInternal();
+      return await launchLiveBrowser(effectiveDataDir, {
+        roomId: normRoom,
+        headless: false,
+        profileDir: state.profileDir || undefined,
+        ...(prevUrl ? { url: prevUrl } : {}),
+      });
+    }
+    if (
+      process.platform === "darwin" &&
+      isProcessAlive() &&
+      process.env.THREE_PACE_TEST_MODE !== "1" &&
+      !process.env.VITEST
+    ) {
+      await new Promise<void>((resolve) => {
+        execFile("open", ["-a", "Google Chrome"], () => resolve());
+      });
+    }
+    return await buildStatus(effectiveDataDir, normRoom);
+  }
+
+  if (normalizedAction === "dock_background") {
+    roomDetached.set(normRoom, false);
+    if (isProcessAlive() && !state.headless && process.env.THREE_PACE_TEST_MODE !== "1" && !process.env.VITEST) {
+      const prevStatus = await buildStatus(effectiveDataDir, normRoom);
+      const prevUrl = prevStatus.url && /^https?:\/\//i.test(prevStatus.url) ? prevStatus.url : undefined;
+      await stopLiveBrowserInternal();
+      return await launchLiveBrowser(effectiveDataDir, {
+        roomId: normRoom,
+        headless: true,
+        profileDir: state.profileDir || undefined,
+        ...(prevUrl ? { url: prevUrl } : {}),
+      });
+    }
+    return await buildStatus(effectiveDataDir, normRoom);
+  }
+
+  if (normalizedAction === "open_system_chrome") {
+    const current = await buildStatus(effectiveDataDir, normRoom);
+    const rawUrl = (payload.url?.trim() || current.url || "").trim();
+    if (rawUrl) {
+      const check = validateBrowserUrl(rawUrl);
+      if (!check.ok) {
+        return { ...current, ok: false, error: check.error };
+      }
+      if (process.platform === "darwin" && process.env.THREE_PACE_TEST_MODE !== "1" && !process.env.VITEST) {
+        await new Promise<void>((resolve) => {
+          execFile("open", ["-a", "Google Chrome", check.url], () => resolve());
+        });
+      }
+    } else if (
+      process.platform === "darwin" &&
+      process.env.THREE_PACE_TEST_MODE !== "1" &&
+      !process.env.VITEST
+    ) {
+      await new Promise<void>((resolve) => {
+        execFile("open", ["-a", "Google Chrome"], () => resolve());
+      });
+    }
+    return { ...current, ok: true };
+  }
+
+  const profileId = getRoomProfileId(normRoom);
+  const profileDir = state.profileDir || profileDirForId(effectiveDataDir, profileId);
 
   if (!isProcessAlive() || !state.port) {
     return {
@@ -734,6 +1263,12 @@ export async function dispatchLiveBrowserAction(
       url: "",
       title: "",
       tabs: [],
+      roomId: normRoom,
+      profileId,
+      profiles: loadBrowserProfilesRegistry().profiles,
+      detached: Boolean(roomDetached.get(normRoom)),
+      activeBotName: roomBotName.get(normRoom) ?? null,
+      backend: "chrome_cdp",
       profileDir,
       port: null,
       chromeAvailable,
@@ -742,9 +1277,12 @@ export async function dispatchLiveBrowserAction(
   }
 
   try {
-    await ensureConnectedPage();
+    const target = await ensureConnectedPage(normRoom);
+    if (target && payload.botName?.trim()) {
+      tabBotNames.set(target.id, payload.botName.trim());
+    }
 
-    switch (payload.action) {
+    switch (normalizedAction) {
       case "click": {
         const x = Number(payload.x ?? 0);
         const y = Number(payload.y ?? 0);
@@ -837,7 +1375,7 @@ export async function dispatchLiveBrowserAction(
         const entries = Array.isArray(hist.entries)
           ? (hist.entries as Array<{ id: number }>)
           : [];
-        const nextIndex = payload.action === "back" ? currentIndex - 1 : currentIndex + 1;
+        const nextIndex = normalizedAction === "back" ? currentIndex - 1 : currentIndex + 1;
         const targetEntry = entries[nextIndex];
         if (targetEntry) {
           const loadWait = waitForPageLoad(2500);
@@ -858,10 +1396,10 @@ export async function dispatchLiveBrowserAction(
         const tabId = String(payload.tabId ?? "").trim();
         if (!tabId) throw new Error("select_tab 需要 tabId");
         const targets = await fetchCdpTargets(state.port);
-        const target = targets.find((t) => t.id === tabId);
-        if (!target) throw new Error(`未找到标签页: ${tabId}`);
+        const found = targets.find((t) => t.id === tabId);
+        if (!found) throw new Error(`未找到标签页: ${tabId}`);
         await sendCdp("Target.activateTarget", { targetId: tabId }).catch(() => {});
-        await connectToTarget(target);
+        await connectToTarget(found, normRoom);
         break;
       }
 
@@ -878,7 +1416,10 @@ export async function dispatchLiveBrowserAction(
         const targets = await fetchCdpTargets(state.port);
         const newTarget = targets.find((t) => t.id === newTargetId) ?? targets[targets.length - 1];
         if (newTarget) {
-          await connectToTarget(newTarget);
+          if (payload.botName?.trim()) {
+            tabBotNames.set(newTarget.id, payload.botName.trim());
+          }
+          await connectToTarget(newTarget, normRoom);
           if (targetUrl !== "about:blank") {
             await waitForPageLoad(2500);
           }
@@ -887,32 +1428,27 @@ export async function dispatchLiveBrowserAction(
       }
 
       case "close_tab": {
-        const tabId = String(payload.tabId ?? state.activeTargetId ?? "").trim();
+        const tabId = String(payload.tabId ?? roomActiveTargetId.get(normRoom) ?? state.activeTargetId ?? "").trim();
         if (!tabId) throw new Error("close_tab 需要 tabId");
         await sendCdp("Target.closeTarget", { targetId: tabId });
+        tabBotNames.delete(tabId);
         if (state.activeTargetId === tabId) {
           closeWebSocket();
           state.activeTargetId = null;
         }
-        await new Promise((r) => setTimeout(r, 150));
-        await ensureConnectedPage().catch(() => {});
-        break;
-      }
-
-      case "popout": {
-        if (process.platform === "darwin") {
-          await new Promise<void>((resolve) => {
-            execFile("open", ["-a", "Google Chrome"], () => resolve());
-          });
+        if (roomActiveTargetId.get(normRoom) === tabId) {
+          roomActiveTargetId.delete(normRoom);
         }
+        await new Promise((r) => setTimeout(r, 150));
+        await ensureConnectedPage(normRoom).catch(() => {});
         break;
       }
 
       default:
-        throw new Error(`不支持的浏览器操作: ${String((payload as { action?: unknown }).action)}`);
+        throw new Error(`不支持的浏览器操作: ${String(normalizedAction)}`);
     }
 
-    return await buildStatus(effectiveDataDir);
+    return await buildStatus(effectiveDataDir, normRoom);
   } catch (err) {
     return {
       ok: false,
@@ -920,6 +1456,12 @@ export async function dispatchLiveBrowserAction(
       url: "",
       title: "",
       tabs: [],
+      roomId: normRoom,
+      profileId,
+      profiles: loadBrowserProfilesRegistry().profiles,
+      detached: Boolean(roomDetached.get(normRoom)),
+      activeBotName: roomBotName.get(normRoom) ?? null,
+      backend: "chrome_cdp",
       profileDir,
       port: state.port,
       chromeAvailable,
@@ -928,7 +1470,7 @@ export async function dispatchLiveBrowserAction(
   }
 }
 
-export async function stopLiveBrowser(): Promise<{ ok: true; stopped: boolean }> {
+async function stopLiveBrowserInternal(): Promise<{ ok: true; stopped: boolean }> {
   const child = state.child;
   closeWebSocket();
   state.child = null;
@@ -967,4 +1509,14 @@ export async function stopLiveBrowser(): Promise<{ ok: true; stopped: boolean }>
   });
 
   return { ok: true, stopped: true };
+}
+
+export async function stopLiveBrowser(opts?: { roomId?: string }): Promise<{ ok: true; stopped: boolean }> {
+  const bridged = await callElectronBrowserBridge<{ ok: true; stopped: boolean }>("POST", "/browser/stop", {
+    roomId: normalizeRoomId(opts?.roomId),
+  });
+  if (bridged && typeof bridged.stopped === "boolean") {
+    return { ok: true, stopped: bridged.stopped };
+  }
+  return await stopLiveBrowserInternal();
 }

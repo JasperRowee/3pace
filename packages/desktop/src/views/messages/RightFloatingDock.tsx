@@ -1737,10 +1737,11 @@ function InlineScreenPanel({
         })}
       </div>
 
-      {/* Sub-tab 1: 浏览器 (Real Chrome + CDP Live Browser) */}
+      {/* Sub-tab 1: 浏览器 (Per-room background browser / Real Chrome CDP) */}
       {activeSubTab === "browser" ? (
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
           <LiveBrowserPanel
+            roomId={threadId}
             active={panelVisible && activeSubTab === "browser"}
             initialUrl={sharedScreen?.browserUrl}
             compact={true}
@@ -4551,6 +4552,7 @@ export function RightFloatingDock({
         {activeSection === "skills" ? (
           <RoomSkillsPanel
             threadId={thread.id}
+            group={group}
             memberBots={memberBots}
             onInsertText={onInsertText}
           />

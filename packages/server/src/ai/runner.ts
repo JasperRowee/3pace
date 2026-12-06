@@ -2890,7 +2890,10 @@ export async function runSinglePrompt(
   const effectiveReadOnly =
     typeof opts.readOnly === "boolean"
       ? opts.readOnly
-      : resolveEffectiveWorkflowTopMode(groupForRo) === "discuss";
+      : Boolean(
+          groupForRo?.discussionState?.enabled &&
+            groupForRo.discussionState.oneShotWriteUnlocked !== true,
+        ) || resolveEffectiveWorkflowTopMode(groupForRo) === "discuss";
 
   let effectiveSystemContext = opts.systemContext;
   if (!opts.rawPromptMode) {
@@ -3912,6 +3915,8 @@ export interface StartThreadAiRunParams {
   trackTaskLine?: boolean;
   omitReplyTo?: boolean;
   workflowSnapshot?: TurnWorkflowSnapshot;
+  /** Explicit physical CLI read-only override for this turn (used by 「获准再动手」 greenlight state machine) */
+  readOnly?: boolean;
   isWorkflowDeliveryTurn?: boolean;
   blindResult?: LiveTaskBlindResult;
   customWorkerRunner?: WorkerCustomRunner;
@@ -3920,6 +3925,7 @@ export interface StartThreadAiRunParams {
     onDelta: (delta: string) => void;
     userPrompt: string;
     systemContext: string;
+    readOnly?: boolean;
   }) => Promise<string>;
   onTurnComplete?: (info: TurnCompleteInfo) => void;
 }
@@ -4476,9 +4482,19 @@ export function startThreadAiRun(
   void (async () => {
     let finalOutput = "";
     let runErr: unknown = null;
+    const turnReadOnly =
+      typeof params.readOnly === "boolean"
+        ? params.readOnly
+        : effectiveWorkflowSnapshot.workflowTopMode === "discuss";
     try {
       const workPromise = params.customRunner
-        ? params.customRunner({ signal: run.controller.signal, onDelta, userPrompt: runPromptForModel, systemContext })
+        ? params.customRunner({
+            signal: run.controller.signal,
+            onDelta,
+            userPrompt: runPromptForModel,
+            systemContext,
+            readOnly: turnReadOnly,
+          })
         : isCadencePreviewEnabled(store.dataDir)
           ? runCadencePreview({
               bot: params.bot,
@@ -4522,6 +4538,7 @@ export function startThreadAiRun(
               resumeDynamicContext: splitCtx.resumeDynamicContext,
               userPrompt: runPromptForModel,
               threadId: params.threadId,
+              readOnly: turnReadOnly,
               userMessageId: params.userMsg.id,
               assistantMessageId: suppressVisiblePlaceholder ? undefined : placeholder.id,
               imagePaths: (params.userMsg.attachments ?? [])

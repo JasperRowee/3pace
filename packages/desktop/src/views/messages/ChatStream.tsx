@@ -818,11 +818,11 @@ export function ChatStream({
   }, [draft]);
 
   const hasDiscussExecutionConflict = useMemo(() => {
-    if (activeWorkflowTopMode !== "discuss") return false;
+    if (!activeDiscussion.enabled || activeDiscussion.oneShotWriteUnlocked) return false;
     const trimmed = draft.trim();
     if (trimmed.length < 3 || trimmed.startsWith("/")) return false;
     return DISCUSS_EXEC_INTENT_RE.test(trimmed);
-  }, [activeWorkflowTopMode, draft]);
+  }, [activeDiscussion.enabled, activeDiscussion.oneShotWriteUnlocked, draft]);
 
   const handleChangeWorkflowTopMode = useCallback(
     (next: WorkflowTopMode) => {
@@ -2276,6 +2276,10 @@ export function ChatStream({
     const loopEnabledToSend = effectiveTurnTopMode === "execute" ? activeLoopEnabled : false;
     const loopMaxRoundsToSend = effectiveTurnTopMode === "execute" ? activeLoopMaxRounds : null;
 
+    const consumedDmOneShotUnlock = Boolean(
+      !group && activeDiscussion?.enabled && activeDiscussion?.oneShotWriteUnlocked,
+    );
+
     setDraft("");
     setCaretIndex(0);
     setPendingAttachments([]);
@@ -2283,6 +2287,17 @@ export function ChatStream({
     setReplyTo(null);
     setSingleTurnExecuteOverride(false);
     setConflictBannerDismissed(false);
+    if (consumedDmOneShotUnlock) {
+      setDmDiscussionByThread((prev) => ({
+        ...prev,
+        [sendThreadId]: {
+          ...activeDiscussion,
+          enabled: true,
+          oneShotWriteUnlocked: false,
+          unlockedAt: null,
+        },
+      }));
+    }
     isNearBottomRef.current = true;
     requestAnimationFrame(() => pinToBottom());
 
@@ -2352,6 +2367,12 @@ export function ChatStream({
       });
     } catch {
       setAwaitingBotReply(null);
+      if (consumedDmOneShotUnlock && !isUnmountedRef.current) {
+        setDmDiscussionByThread((prev) => ({
+          ...prev,
+          [sendThreadId]: activeDiscussion,
+        }));
+      }
       // Roll back draft, attachments, replyTo, and contextCapsule cleanly on failure
       if (!isUnmountedRef.current && currentThreadIdRef.current === sendThreadId) {
         setDraft((curr) => (curr ? curr : rawDraft));
@@ -3470,17 +3491,24 @@ export function ChatStream({
                 <span className="inline-flex min-w-0 items-center gap-1.5">
                   <Sparkles size={12} strokeWidth={2} className="shrink-0 text-amber-600 dark:text-amber-400" />
                   <span className="truncate">
-                    当前为只读「讨论」模式，检测到执行/修改请求
+                    当前为「获准再动手」模式，检测到执行/修改请求
                   </span>
                 </span>
                 <div className="flex shrink-0 items-center gap-1">
                   <button
                     type="button"
-                    onClick={() => setSingleTurnExecuteOverride(true)}
+                    onClick={async () => {
+                      if (!currentThreadId) return;
+                      const res = await desktopApi.greenlightThread(currentThreadId);
+                      if (res?.discussionState) {
+                        handleChangeDiscussion(res.discussionState);
+                      }
+                      setConflictBannerDismissed(true);
+                    }}
                     className="tp-press inline-flex h-[22px] items-center gap-1 rounded-[7px] border-0 bg-[var(--ink-primary)] px-2.5 text-[11px] font-medium text-[var(--bg-canvas)] hover:opacity-90 cursor-pointer"
                   >
                     <Play size={10} strokeWidth={2.2} />
-                    <span>仅本轮切换为执行</span>
+                    <span>确认开工（放行本次）</span>
                   </button>
                   <button
                     type="button"
@@ -3652,10 +3680,10 @@ export function ChatStream({
                 placeholder={
                   isRecipientBusy
                     ? `${occupiedRecipients.map((b) => b.name).join("、")} 正在回复…现在发送将排队或可立即插话`
-                    : singleTurnExecuteOverride
-                      ? "仅本轮执行模式：输入指令后发送，发送后自动恢复讨论模式…"
-                      : activeWorkflowTopMode === "discuss"
-                        ? "只读讨论模式：只分析讨论，不改动任何文件…"
+                    : singleTurnExecuteOverride || (activeDiscussion.enabled && activeDiscussion.oneShotWriteUnlocked)
+                      ? "已放行本次执行：输入指令后发送，完成后自动恢复「获准再动手」…"
+                      : activeDiscussion.enabled
+                        ? "获准再动手模式：先讨论出方案不改文件，点「确认开工」放行执行…"
                         : group
                           ? `给 ${thread.title} 发消息——用 @ 点名成员，输入 / 调用技能，或粘贴截图`
                           : `给 ${thread.title} 发消息（支持拖入文件或 ⌘V 粘贴图片）`
@@ -3682,6 +3710,7 @@ export function ChatStream({
               </button>
 
               <ComposerControls
+                threadId={thread.id}
                 group={group}
                 dmBot={dmBot}
                 memberBots={memberBots}
@@ -3716,6 +3745,12 @@ export function ChatStream({
                 }}
                 onRefreshSnapshot={refreshSnapshot}
                 onOpenWorkflowPanel={onOpenWorkflowPanel}
+                onGreenlightSuccess={() => {
+                  setConflictBannerDismissed(true);
+                  window.requestAnimationFrame(() => {
+                    inputRef.current?.focus();
+                  });
+                }}
               />
 
               <span className="flex-1" />

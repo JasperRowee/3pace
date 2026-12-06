@@ -211,6 +211,249 @@ function createBuiltInWorkflowNets(): WorkflowNetDefinition[] {
       ],
     },
     {
+      id: "tpl_design_tdd_parallel_review",
+      name: "先设计 → TDD 并行派单 → 统一终审",
+      description: "先只读输出架构设计方案，再以红-绿-重构 TDD 并行派单实现，统一终审验收后由派单人确认收口",
+      kind: "run",
+      enabled: true,
+      builtIn: true,
+      threadId: null,
+      projectId: null,
+      createdBy: "user",
+      createdAt: baseTs + 4,
+      updatedAt: baseTs + 4,
+      nodes: [
+        {
+          id: "n_trigger",
+          type: "trigger",
+          label: "手动启动",
+          x: 60,
+          y: 140,
+          config: { triggerKind: "manual" },
+        },
+        {
+          id: "n_design",
+          type: "agent",
+          label: "先只读设计方案",
+          x: 300,
+          y: 140,
+          config: {
+            access: "read",
+            instruction: "先只读调研上下文与代码结构，输出清晰架构设计、模块边界、数据契约与测试用例清单",
+          },
+        },
+        {
+          id: "n_parallel",
+          type: "parallel",
+          label: "TDD 并行派单执行",
+          x: 540,
+          y: 140,
+          config: {
+            tddMode: true,
+            branches: [
+              {
+                id: "b_tdd_1",
+                label: "分支 A · 核心逻辑 (TDD)",
+                access: "write",
+                instruction:
+                  "严格按 Red-Green-Refactor TDD 落地核心实现（先写失败断言再最小实现转绿并重构），遵循设计方案：\n{{n_design.output}}",
+              },
+              {
+                id: "b_tdd_2",
+                label: "分支 B · 集成与边界验证 (TDD)",
+                access: "write",
+                instruction:
+                  "严格按 Red-Green-Refactor TDD 补全接口集成、边界条件与回归测试，遵循设计方案：\n{{n_design.output}}",
+              },
+            ],
+          },
+        },
+        {
+          id: "n_review",
+          type: "agent",
+          label: "统一终审验收",
+          x: 780,
+          y: 140,
+          config: {
+            access: "read",
+            instruction:
+              "只读终审所有并行分支产出，检查契约一致性、边界缺陷、测试覆盖率并输出验收结论：\n{{n_parallel.output}}",
+          },
+        },
+        {
+          id: "n_gate",
+          type: "gate",
+          label: "最终确认收口",
+          x: 1020,
+          y: 140,
+          config: { approverKind: "requester" },
+        },
+      ],
+      edges: [
+        { id: "e_1", from: "n_trigger", to: "n_design" },
+        { id: "e_2", from: "n_design", to: "n_parallel" },
+        { id: "e_3", from: "n_parallel", to: "n_review" },
+        { id: "e_4", from: "n_review", to: "n_gate" },
+      ],
+    },
+    {
+      id: "tpl_interview_then_execute",
+      name: "采访对齐 → 直接执行",
+      description: "先只读采访对齐关键需求与约束，经确认需求清单后按方案直接落地执行",
+      kind: "run",
+      enabled: true,
+      builtIn: true,
+      threadId: null,
+      projectId: null,
+      createdBy: "user",
+      createdAt: baseTs + 5,
+      updatedAt: baseTs + 5,
+      nodes: [
+        {
+          id: "n_trigger",
+          type: "trigger",
+          label: "手动启动",
+          x: 60,
+          y: 140,
+          config: { triggerKind: "manual" },
+        },
+        {
+          id: "n_interview",
+          type: "agent",
+          label: "需求采访对齐",
+          x: 300,
+          y: 140,
+          config: {
+            access: "read",
+            interviewFirst: true,
+            instruction: "先只读梳理需求盲点，向用户提出 ≤5 个关键决策问题并附推荐默认值，收敛清晰需求清单",
+          },
+        },
+        {
+          id: "n_gate",
+          type: "gate",
+          label: "确认需求清单",
+          x: 540,
+          y: 140,
+          config: { approverKind: "requester" },
+        },
+        {
+          id: "n_execute",
+          type: "agent",
+          label: "按确认方案落地",
+          x: 780,
+          y: 140,
+          config: {
+            access: "write",
+            instruction: "严格按照已确认的需求清单完成实现与验证：\n{{n_interview.output}}",
+          },
+        },
+      ],
+      edges: [
+        { id: "e_1", from: "n_trigger", to: "n_interview" },
+        { id: "e_2", from: "n_interview", to: "n_gate" },
+        { id: "e_3", from: "n_gate", to: "n_execute" },
+      ],
+    },
+    {
+      id: "tpl_multi_model_blind_arena",
+      name: "多模型盲选",
+      description: "多候选独立盲答不互相参考，随后统一盲审对比各方案优劣并给出最终裁决",
+      kind: "run",
+      enabled: true,
+      builtIn: true,
+      threadId: null,
+      projectId: null,
+      createdBy: "user",
+      createdAt: baseTs + 6,
+      updatedAt: baseTs + 6,
+      nodes: [
+        {
+          id: "n_trigger",
+          type: "trigger",
+          label: "手动启动",
+          x: 60,
+          y: 140,
+          config: { triggerKind: "manual" },
+        },
+        {
+          id: "n_blind",
+          type: "parallel",
+          label: "盲选独立作答",
+          x: 300,
+          y: 140,
+          config: {
+            blindMode: true,
+            branches: [
+              {
+                id: "b_blind_1",
+                label: "候选方案 A",
+                access: "read",
+                instruction: "独立完成问题分析与完整方案作答，不参考其他候选输出",
+              },
+              {
+                id: "b_blind_2",
+                label: "候选方案 B",
+                access: "read",
+                instruction: "独立完成问题分析与完整方案作答，不参考其他候选输出",
+              },
+            ],
+          },
+        },
+        {
+          id: "n_judge",
+          type: "agent",
+          label: "盲审对比与裁决",
+          x: 540,
+          y: 140,
+          config: {
+            access: "read",
+            instruction: "客观对比以下盲选候选输出，按准确度、完整性与可执行性评分并给出最终推荐：\n{{n_blind.output}}",
+          },
+        },
+      ],
+      edges: [
+        { id: "e_1", from: "n_trigger", to: "n_blind" },
+        { id: "e_2", from: "n_blind", to: "n_judge" },
+      ],
+    },
+    {
+      id: "tpl_loop_converge",
+      name: "循环攻坚",
+      description: "持续迭代定位修复并自动运行验证命令，直至验收命令退出码为 0 或达到上限轮次",
+      kind: "run",
+      enabled: true,
+      builtIn: true,
+      threadId: null,
+      projectId: null,
+      createdBy: "user",
+      createdAt: baseTs + 7,
+      updatedAt: baseTs + 7,
+      nodes: [
+        {
+          id: "n_trigger",
+          type: "trigger",
+          label: "手动启动",
+          x: 60,
+          y: 140,
+          config: { triggerKind: "manual" },
+        },
+        {
+          id: "n_loop",
+          type: "loop",
+          label: "持续迭代直至验收通过",
+          x: 300,
+          y: 140,
+          config: {
+            maxRounds: 5,
+            verifyCommand: "pnpm test",
+            instruction: "定位失败原因、执行最小精准修复并持续迭代直至验收命令全部通过",
+          },
+        },
+      ],
+      edges: [{ id: "e_1", from: "n_trigger", to: "n_loop" }],
+    },
+    {
       id: "tpl_research_loop",
       name: "多轮循环调研 → 写文档",
       description: "最多 3 轮循环调研收敛结论，完成后自动追加写入工作区文档",
@@ -811,7 +1054,49 @@ export function generateWorkflowNetFromPrompt(
   });
 }
 
-// ── Real DAG Execution Engine ─────────────────────────────────────────────────
+// ── Real DAG Execution Engine (v2: Interpolation, Real Bot Exec & Stop Hook) ──
+
+export interface WorkflowNetAgentExecContext {
+  threadId: string;
+  botId?: string | null;
+  botName?: string | null;
+  access: "read" | "write";
+  prompt: string;
+  run: WorkflowNetRun;
+  node: WorkflowNetNode;
+  branch?: WorkflowNetParallelBranch;
+}
+
+export type WorkflowNetAgentExecutor = (
+  ctx: WorkflowNetAgentExecContext,
+) => Promise<{ output: string; botName?: string }>;
+
+/**
+ * Structured template variable interpolation supporting:
+ * - `{{nodeId.output}}` -> outputs[nodeId]
+ * - `{{prev.output}}`   -> prevOutput ?? summary
+ * - `{{summary}}`       -> summary ?? prevOutput
+ */
+export function interpolateWorkflowTemplate(
+  template: string,
+  outputs: Record<string, string>,
+  prevOutput?: string,
+  summary?: string,
+): string {
+  const raw = String(template ?? "");
+  if (!raw.includes("{{")) return raw;
+  const effectivePrev = prevOutput ?? summary ?? "";
+  const effectiveSummary = summary ?? prevOutput ?? "";
+  return raw.replace(/\{\{\s*([a-zA-Z0-9_-]+(?:\.output)?)\s*\}\}/g, (match, key: string) => {
+    if (key === "prev.output") return effectivePrev;
+    if (key === "summary") return effectiveSummary;
+    if (key.endsWith(".output")) {
+      const nodeId = key.slice(0, -".output".length);
+      return nodeId in outputs ? (outputs[nodeId] ?? "") : "";
+    }
+    return match;
+  });
+}
 
 function assertSafeShellCommand(cmd: string): void {
   const trimmed = String(cmd ?? "").trim();
@@ -828,13 +1113,19 @@ function assertSafeShellCommand(cmd: string): void {
 async function execShellCommandBounded(
   cmd: string,
   timeoutMs: number,
+  opts?: { cwd?: string; env?: Record<string, string> },
 ): Promise<{ exitCode: number; output: string }> {
   assertSafeShellCommand(cmd);
   return await new Promise((resolve) => {
     execFile(
       "/bin/sh",
       ["-lc", cmd],
-      { timeout: timeoutMs, maxBuffer: 512 * 1024 },
+      {
+        timeout: timeoutMs,
+        maxBuffer: 512 * 1024,
+        ...(opts?.cwd ? { cwd: opts.cwd } : {}),
+        env: { ...process.env, ...(opts?.env ?? {}) },
+      },
       (err, stdout, stderr) => {
         const out = `${stdout ?? ""}${stdout && stderr ? "\n" : ""}${stderr ?? ""}`.trim();
         if (!err) {
@@ -898,6 +1189,79 @@ interface DagExecContext {
   dryRun: boolean;
   triggerInput?: string;
   stepCount: number;
+  prevOutput?: string;
+  cwd?: string;
+  executeAgentNode?: WorkflowNetAgentExecutor;
+}
+
+async function runStopVerificationHook(params: {
+  verifyCmd: string;
+  maxVerifyRetries: number;
+  initialOutput: string;
+  run: WorkflowNetRun;
+  node: WorkflowNetNode;
+  botId?: string | null;
+  botName?: string | null;
+  access: "read" | "write";
+  cwd?: string;
+  executeAgentNode?: WorkflowNetAgentExecutor;
+}): Promise<{ ok: true; output: string } | { ok: false; output: string; error: string }> {
+  const { verifyCmd, maxVerifyRetries, run, node, botId, botName, access, cwd, executeAgentNode } = params;
+  let currentOutput = params.initialOutput;
+
+  let res = await execShellCommandBounded(verifyCmd, 15_000, {
+    cwd,
+    env: {
+      THREE_PACE_PREV_OUTPUT: currentOutput.slice(0, 8000),
+      THREE_PACE_WORKFLOW_SUMMARY: (run.contextSummary ?? "").slice(0, 8000),
+    },
+  });
+  if (res.exitCode === 0) {
+    return { ok: true, output: currentOutput };
+  }
+
+  for (let attempt = 1; attempt <= maxVerifyRetries; attempt++) {
+    if (executeAgentNode) {
+      const fixPrompt = [
+        `[Stop Verification Hook Failed · Attempt ${attempt}/${maxVerifyRetries}]`,
+        `节点「${node.label}」执行后的验收命令失败：\`${verifyCmd}\` (exitCode=${res.exitCode})`,
+        "",
+        "[验证失败输出 stdout/stderr]",
+        res.output || "(无输出)",
+        "",
+        "[上一轮产出]",
+        currentOutput,
+        "",
+        "请根据上述失败输出修复问题，使验收命令退出码为 0。",
+      ].join("\n");
+      const fixRes = await executeAgentNode({
+        threadId: run.threadId,
+        botId,
+        botName,
+        access,
+        prompt: fixPrompt,
+        run,
+        node,
+      });
+      currentOutput = fixRes.output;
+    }
+    res = await execShellCommandBounded(verifyCmd, 15_000, {
+      cwd,
+      env: {
+        THREE_PACE_PREV_OUTPUT: currentOutput.slice(0, 8000),
+        THREE_PACE_WORKFLOW_SUMMARY: (run.contextSummary ?? "").slice(0, 8000),
+      },
+    });
+    if (res.exitCode === 0) {
+      return { ok: true, output: currentOutput };
+    }
+  }
+
+  return {
+    ok: false,
+    output: currentOutput,
+    error: `Stop verification failed after ${maxVerifyRetries} retries (exit=${res.exitCode}): ${res.output || verifyCmd}`,
+  };
 }
 
 async function executeDagFromQueue(
@@ -909,6 +1273,7 @@ async function executeDagFromQueue(
 ): Promise<WorkflowNetRun> {
   const nodeMap = new Map(net.nodes.map((n) => [n.id, n]));
   const queue = [...initialQueue];
+  run.outputs = run.outputs ?? {};
 
   while (queue.length > 0) {
     if (ctx.stepCount >= MAX_WORKFLOW_NET_STEPS) {
@@ -938,6 +1303,8 @@ async function executeDagFromQueue(
         const output = ctx.triggerInput
           ? `Triggered (${triggerKind}): ${ctx.triggerInput}`
           : `Triggered (${triggerKind}) at ${new Date(startedAt).toISOString()}`;
+        run.outputs[node.id] = output;
+        ctx.prevOutput = output;
         run.nodeStates[node.id] = {
           status: "done",
           output,
@@ -948,9 +1315,79 @@ async function executeDagFromQueue(
       } else if (node.type === "agent") {
         const bot = resolveTargetBot(store, run.threadId, node.config.botId, node.config.botName);
         const access = node.config.access === "write" ? "write" : "read";
-        const botLabel = bot?.name ?? node.config.botName ?? "AI";
-        const instruction = node.config.instruction?.trim() || node.label;
-        const output = `[${botLabel} · ${access}] 完成「${node.label}」：${instruction.slice(0, 200)}`;
+        const rawInstruction = node.config.instruction?.trim() || node.label;
+        const interpolated = interpolateWorkflowTemplate(
+          rawInstruction,
+          run.outputs,
+          ctx.prevOutput,
+          run.contextSummary,
+        );
+        const modeHints: string[] = [];
+        if (node.config.tddMode) {
+          modeHints.push("[TDD 模式] 严格遵循 Red-Green-Refactor：先写失败断言再最小实现转绿并重构。");
+        }
+        if (node.config.interviewFirst) {
+          modeHints.push("[先采访对齐] 列出关键决策问题与推荐默认值，确认需求清单后再落地。");
+        }
+        const finalPrompt = modeHints.length > 0 ? `${modeHints.join("\n")}\n\n${interpolated}` : interpolated;
+
+        let output: string;
+        if (ctx.executeAgentNode) {
+          const execRes = await ctx.executeAgentNode({
+            threadId: run.threadId,
+            botId: bot?.id ?? node.config.botId ?? null,
+            botName: bot?.name ?? node.config.botName ?? null,
+            access,
+            prompt: finalPrompt,
+            run,
+            node,
+          });
+          output = execRes.output;
+        } else {
+          const botLabel = bot?.name ?? node.config.botName ?? "AI";
+          output = `[${botLabel} · ${access}] 完成「${node.label}」：${interpolated.slice(0, 200)}`;
+        }
+
+        const verifyCmd = typeof node.config.verifyCommand === "string" ? node.config.verifyCommand.trim() : "";
+        if (verifyCmd) {
+          const maxRetries =
+            typeof node.config.maxVerifyRetries === "number" && Number.isFinite(node.config.maxVerifyRetries)
+              ? Math.max(0, Math.min(10, Math.floor(node.config.maxVerifyRetries)))
+              : 2;
+          const verified = await runStopVerificationHook({
+            verifyCmd,
+            maxVerifyRetries: maxRetries,
+            initialOutput: output,
+            run,
+            node,
+            botId: bot?.id ?? node.config.botId ?? null,
+            botName: bot?.name ?? node.config.botName ?? null,
+            access,
+            cwd: ctx.cwd,
+            executeAgentNode: ctx.executeAgentNode,
+          });
+          output = verified.output;
+          if (!verified.ok) {
+            run.outputs[node.id] = output;
+            ctx.prevOutput = output;
+            run.nodeStates[node.id] = {
+              status: "failed",
+              output,
+              error: verified.error,
+              startedAt,
+              finishedAt: Date.now(),
+            };
+            run.status = "failed";
+            run.currentNodeId = null;
+            run.finishedAt = Date.now();
+            run.contextSummary = verified.error;
+            upsertWorkflowNetRun(store, run);
+            return run;
+          }
+        }
+
+        run.outputs[node.id] = output;
+        ctx.prevOutput = output;
         run.nodeStates[node.id] = {
           status: "done",
           output,
@@ -965,14 +1402,84 @@ async function executeDagFromQueue(
             const bot = resolveTargetBot(store, run.threadId, br.botId, br.botName);
             const access = br.access === "write" ? "write" : "read";
             const botLabel = bot?.name ?? br.botName ?? `Worker-${idx + 1}`;
-            const instr = br.instruction?.trim() || br.label;
-            return `- [${botLabel} · ${access}] ${br.label}: ${instr.slice(0, 120)}`;
+            const rawInstr = br.instruction?.trim() || br.label;
+            const interpolated = interpolateWorkflowTemplate(
+              rawInstr,
+              run.outputs ?? {},
+              ctx.prevOutput,
+              run.contextSummary,
+            );
+            const branchHints: string[] = [];
+            if (node.config.tddMode) {
+              branchHints.push("[TDD 模式] Red-Green-Refactor");
+            }
+            if (node.config.blindMode) {
+              branchHints.push("[盲选独立作答] 请独立给出完整方案，不要参考其他候选。");
+            }
+            const branchPrompt = branchHints.length > 0 ? `${branchHints.join("\n")}\n\n${interpolated}` : interpolated;
+
+            if (ctx.executeAgentNode) {
+              const execRes = await ctx.executeAgentNode({
+                threadId: run.threadId,
+                botId: bot?.id ?? br.botId ?? null,
+                botName: bot?.name ?? br.botName ?? null,
+                access,
+                prompt: branchPrompt,
+                run,
+                node,
+                branch: br,
+              });
+              const resolvedName = execRes.botName || botLabel;
+              return `- [${resolvedName} · ${access}] ${br.label}: ${execRes.output}`;
+            }
+            return `- [${botLabel} · ${access}] ${br.label}: ${interpolated.slice(0, 120)}`;
           }),
         );
-        const output =
+        let output =
           branchOutputs.length > 0
             ? `并行完成 (${branchOutputs.length} 分支):\n${branchOutputs.join("\n")}`
             : "并行节点无配置分支（已跳过）";
+
+        const verifyCmd = typeof node.config.verifyCommand === "string" ? node.config.verifyCommand.trim() : "";
+        if (verifyCmd) {
+          const maxRetries =
+            typeof node.config.maxVerifyRetries === "number" && Number.isFinite(node.config.maxVerifyRetries)
+              ? Math.max(0, Math.min(10, Math.floor(node.config.maxVerifyRetries)))
+              : 2;
+          const verified = await runStopVerificationHook({
+            verifyCmd,
+            maxVerifyRetries: maxRetries,
+            initialOutput: output,
+            run,
+            node,
+            botId: branches[0]?.botId ?? null,
+            botName: branches[0]?.botName ?? null,
+            access: branches.some((b) => b.access === "write") ? "write" : "read",
+            cwd: ctx.cwd,
+            executeAgentNode: ctx.executeAgentNode,
+          });
+          output = verified.output;
+          if (!verified.ok) {
+            run.outputs[node.id] = output;
+            ctx.prevOutput = output;
+            run.nodeStates[node.id] = {
+              status: "failed",
+              output,
+              error: verified.error,
+              startedAt,
+              finishedAt: Date.now(),
+            };
+            run.status = "failed";
+            run.currentNodeId = null;
+            run.finishedAt = Date.now();
+            run.contextSummary = verified.error;
+            upsertWorkflowNetRun(store, run);
+            return run;
+          }
+        }
+
+        run.outputs[node.id] = output;
+        ctx.prevOutput = output;
         run.nodeStates[node.id] = {
           status: "done",
           output,
@@ -983,24 +1490,95 @@ async function executeDagFromQueue(
       } else if (node.type === "loop") {
         const maxRounds = Math.min(10, Math.max(1, Number(node.config.maxRounds) || 2));
         const verifyCmd = typeof node.config.verifyCommand === "string" ? node.config.verifyCommand.trim() : "";
+        const rawInstruction = node.config.instruction?.trim() || node.label;
+        const interpolated = interpolateWorkflowTemplate(
+          rawInstruction,
+          run.outputs,
+          ctx.prevOutput,
+          run.contextSummary,
+        );
+        const bot = resolveTargetBot(store, run.threadId, node.config.botId, node.config.botName);
         const roundLogs: string[] = [];
         let passed = false;
 
-        for (let round = 1; round <= maxRounds; round++) {
-          if (verifyCmd) {
-            const res = await execShellCommandBounded(verifyCmd, 10_000);
-            roundLogs.push(`Round ${round}: exit=${res.exitCode}${res.output ? ` (${res.output})` : ""}`);
-            if (res.exitCode === 0) {
-              passed = true;
-              break;
+        if (verifyCmd) {
+          let lastRes = await execShellCommandBounded(verifyCmd, 10_000, {
+            cwd: ctx.cwd,
+            env: {
+              THREE_PACE_PREV_OUTPUT: (ctx.prevOutput ?? "").slice(0, 8000),
+              THREE_PACE_WORKFLOW_SUMMARY: (run.contextSummary ?? "").slice(0, 8000),
+            },
+          });
+          roundLogs.push(`Round 1: exit=${lastRes.exitCode}${lastRes.output ? ` (${lastRes.output})` : ""}`);
+          if (lastRes.exitCode === 0) {
+            passed = true;
+          } else if (ctx.executeAgentNode) {
+            for (let round = 1; round <= maxRounds; round++) {
+              const stepRes = await ctx.executeAgentNode({
+                threadId: run.threadId,
+                botId: bot?.id ?? node.config.botId ?? null,
+                botName: bot?.name ?? node.config.botName ?? null,
+                access: node.config.access === "read" ? "read" : "write",
+                prompt: `[Loop Round ${round}/${maxRounds}] 验收命令 \`${verifyCmd}\` 失败 (exit=${lastRes.exitCode}):\n${lastRes.output}\n\n目标：${interpolated}`,
+                run,
+                node,
+              });
+              roundLogs.push(`Round ${round} fix: ${stepRes.output.slice(0, 200)}`);
+              lastRes = await execShellCommandBounded(verifyCmd, 10_000, {
+                cwd: ctx.cwd,
+                env: {
+                  THREE_PACE_PREV_OUTPUT: (ctx.prevOutput ?? "").slice(0, 8000),
+                  THREE_PACE_WORKFLOW_SUMMARY: (run.contextSummary ?? "").slice(0, 8000),
+                },
+              });
+              roundLogs.push(
+                `Round ${round} verify: exit=${lastRes.exitCode}${lastRes.output ? ` (${lastRes.output})` : ""}`,
+              );
+              if (lastRes.exitCode === 0) {
+                passed = true;
+                break;
+              }
             }
           } else {
-            roundLogs.push(`Round ${round}/${maxRounds}: ${node.config.instruction || node.label}`);
-            passed = true;
+            for (let round = 2; round <= maxRounds; round++) {
+              lastRes = await execShellCommandBounded(verifyCmd, 10_000, {
+                cwd: ctx.cwd,
+                env: {
+                  THREE_PACE_PREV_OUTPUT: (ctx.prevOutput ?? "").slice(0, 8000),
+                  THREE_PACE_WORKFLOW_SUMMARY: (run.contextSummary ?? "").slice(0, 8000),
+                },
+              });
+              roundLogs.push(`Round ${round}: exit=${lastRes.exitCode}${lastRes.output ? ` (${lastRes.output})` : ""}`);
+              if (lastRes.exitCode === 0) {
+                passed = true;
+                break;
+              }
+            }
+          }
+        } else {
+          for (let round = 1; round <= maxRounds; round++) {
+            if (ctx.executeAgentNode) {
+              const stepRes = await ctx.executeAgentNode({
+                threadId: run.threadId,
+                botId: bot?.id ?? node.config.botId ?? null,
+                botName: bot?.name ?? node.config.botName ?? null,
+                access: node.config.access === "write" ? "write" : "read",
+                prompt: `[Loop Round ${round}/${maxRounds}]\n${interpolated}`,
+                run,
+                node,
+              });
+              roundLogs.push(`Round ${round}/${maxRounds}: ${stepRes.output}`);
+              passed = true;
+            } else {
+              roundLogs.push(`Round ${round}/${maxRounds}: ${interpolated}`);
+              passed = true;
+            }
           }
         }
 
         const output = roundLogs.join("\n");
+        run.outputs[node.id] = output;
+        ctx.prevOutput = output;
         run.nodeStates[node.id] = {
           status: verifyCmd && !passed ? "failed" : "done",
           output,
@@ -1063,12 +1641,23 @@ async function executeDagFromQueue(
       } else if (node.type === "action") {
         const actionKind = node.config.actionKind ?? "post_message";
         if (actionKind === "script") {
-          const cmd = typeof node.config.command === "string" && node.config.command.trim()
-            ? node.config.command.trim()
-            : "echo ok";
-          const res = await execShellCommandBounded(cmd, 15_000);
+          // Keep script command literal (never unquoted-interpolate templates into shell command)
+          // and pass previous/summary outputs safely via environment variables.
+          const cmd =
+            typeof node.config.command === "string" && node.config.command.trim()
+              ? node.config.command.trim()
+              : "echo ok";
+          const res = await execShellCommandBounded(cmd, 15_000, {
+            cwd: ctx.cwd,
+            env: {
+              THREE_PACE_PREV_OUTPUT: (ctx.prevOutput ?? "").slice(0, 8000),
+              THREE_PACE_WORKFLOW_SUMMARY: (run.contextSummary ?? "").slice(0, 8000),
+            },
+          });
           scriptExitCode = res.exitCode;
           const output = `exit=${res.exitCode}${res.output ? `\n${res.output}` : ""}`;
+          run.outputs[node.id] = output;
+          ctx.prevOutput = output;
           run.nodeStates[node.id] = {
             status: "done",
             output,
@@ -1081,7 +1670,13 @@ async function executeDagFromQueue(
             (typeof node.config.targetThreadId === "string" && node.config.targetThreadId.trim()) ||
             run.threadId;
           const tpl = node.config.messageTemplate?.trim() || "{{summary}}";
-          const text = tpl.replace(/\{\{summary\}\}/g, run.contextSummary || `${net.name} 执行完成`);
+          const fallbackSummary = run.contextSummary || `${net.name} 执行完成`;
+          const text = interpolateWorkflowTemplate(
+            tpl,
+            run.outputs,
+            ctx.prevOutput ?? fallbackSummary,
+            fallbackSummary,
+          );
           const bot = resolveTargetBot(store, targetThreadId, null, null);
           const now = Date.now();
           store.mutate("workflow_net_post_message", (draft, helpers) => {
@@ -1104,15 +1699,24 @@ async function executeDagFromQueue(
             }
             helpers.emitMessage(msg);
           });
+          const output = `已发送消息到会话 ${targetThreadId}`;
+          run.outputs[node.id] = output;
+          ctx.prevOutput = output;
           run.nodeStates[node.id] = {
             status: "done",
-            output: `已发送消息到会话 ${targetThreadId}`,
+            output,
             startedAt,
             finishedAt: Date.now(),
           };
         } else if (actionKind === "append_doc") {
           const tpl = node.config.messageTemplate?.trim() || "## 工作流产出\n\n{{summary}}";
-          const section = tpl.replace(/\{\{summary\}\}/g, run.contextSummary || `${net.name} 执行完成`);
+          const fallbackSummary = run.contextSummary || `${net.name} 执行完成`;
+          const section = interpolateWorkflowTemplate(
+            tpl,
+            run.outputs,
+            ctx.prevOutput ?? fallbackSummary,
+            fallbackSummary,
+          );
           const now = Date.now();
           const docId = store.mutate("workflow_net_append_doc", (draft) => {
             const targetId = node.config.targetDocId?.trim();
@@ -1139,9 +1743,12 @@ async function executeDagFromQueue(
             draft.docs.unshift(newDoc);
             return newDoc.id;
           });
+          const output = `已写入文档 ${docId}`;
+          run.outputs[node.id] = output;
+          ctx.prevOutput = output;
           run.nodeStates[node.id] = {
             status: "done",
-            output: `已写入文档 ${docId}`,
+            output,
             startedAt,
             finishedAt: Date.now(),
           };
@@ -1187,16 +1794,20 @@ async function executeDagFromQueue(
   return run;
 }
 
+export interface WorkflowNetRunOptions {
+  threadId?: string | null;
+  requesterUserId?: string | null;
+  requesterName?: string | null;
+  triggerInput?: string;
+  dryRun?: boolean;
+  cwd?: string;
+  executeAgentNode?: WorkflowNetAgentExecutor;
+}
+
 export async function startWorkflowNetRun(
   store: ThreePaceStore,
   netId: string,
-  opts?: {
-    threadId?: string | null;
-    requesterUserId?: string | null;
-    requesterName?: string | null;
-    triggerInput?: string;
-    dryRun?: boolean;
-  },
+  opts?: WorkflowNetRunOptions,
 ): Promise<{ ok: boolean; status?: number; error?: string; run?: WorkflowNetRun }> {
   const net = getWorkflowNet(store, netId);
   if (!net) {
@@ -1228,6 +1839,7 @@ export async function startWorkflowNetRun(
     currentNodeId: null,
     pendingGateCardId: null,
     nodeStates,
+    outputs: {},
     startedAt: now,
     finishedAt: null,
     updatedAt: now,
@@ -1251,6 +1863,8 @@ export async function startWorkflowNetRun(
     dryRun: opts?.dryRun === true || process.env.THREE_PACE_TEST_MODE === "1",
     triggerInput: opts?.triggerInput,
     stepCount: 0,
+    cwd: opts?.cwd,
+    executeAgentNode: opts?.executeAgentNode,
   });
   return { ok: true, run: finalRun };
 }
@@ -1258,7 +1872,12 @@ export async function startWorkflowNetRun(
 export async function resolveWorkflowNetGate(
   store: ThreePaceStore,
   runId: string,
-  body: { decision: "approve" | "reject"; comment?: string },
+  body: {
+    decision: "approve" | "reject";
+    comment?: string;
+    cwd?: string;
+    executeAgentNode?: WorkflowNetAgentExecutor;
+  },
 ): Promise<{ ok: boolean; status?: number; error?: string; run?: WorkflowNetRun }> {
   const run = getWorkflowNetRun(store, runId);
   if (!run) return { ok: false, status: 404, error: `Workflow Net run not found: ${runId}` };
@@ -1267,6 +1886,8 @@ export async function resolveWorkflowNetGate(
   }
   const net = getWorkflowNet(store, run.netId);
   if (!net) return { ok: false, status: 404, error: `Workflow Net not found: ${run.netId}` };
+
+  run.outputs = run.outputs ?? {};
 
   const gateNodeId =
     run.currentNodeId ||
@@ -1288,11 +1909,13 @@ export async function resolveWorkflowNetGate(
 
   const now = Date.now();
   if (decision === "approve") {
+    const gateOutput = comment ? `已审批通过：${comment}` : "已审批通过";
     if (gateNode) {
+      run.outputs[gateNode.id] = gateOutput;
       run.nodeStates[gateNode.id] = {
         ...run.nodeStates[gateNode.id],
         status: "done",
-        output: comment ? `已审批通过：${comment}` : "已审批通过",
+        output: gateOutput,
         finishedAt: now,
       };
     }
@@ -1305,6 +1928,9 @@ export async function resolveWorkflowNetGate(
     const resumed = await executeDagFromQueue(store, net, run, nextNodeIds, {
       dryRun: process.env.THREE_PACE_TEST_MODE === "1",
       stepCount: Object.values(run.nodeStates).filter((s) => s.status === "done").length,
+      prevOutput: run.contextSummary,
+      cwd: body.cwd,
+      executeAgentNode: body.executeAgentNode,
     });
     return { ok: true, run: resumed };
   }
@@ -1312,10 +1938,12 @@ export async function resolveWorkflowNetGate(
   // Reject path
   const rejectTarget = gateNode?.config.rejectTargetNodeId?.trim() || null;
   if (gateNode) {
+    const rejectOutput = comment ? `审批驳回：${comment}` : "审批驳回";
+    run.outputs[gateNode.id] = rejectOutput;
     run.nodeStates[gateNode.id] = {
       ...run.nodeStates[gateNode.id],
       status: "skipped",
-      output: comment ? `审批驳回：${comment}` : "审批驳回",
+      output: rejectOutput,
       finishedAt: now,
     };
   }
@@ -1328,6 +1956,9 @@ export async function resolveWorkflowNetGate(
     const resumed = await executeDagFromQueue(store, net, run, [rejectTarget], {
       dryRun: process.env.THREE_PACE_TEST_MODE === "1",
       stepCount: completedSoFar,
+      prevOutput: run.contextSummary,
+      cwd: body.cwd,
+      executeAgentNode: body.executeAgentNode,
     });
     return { ok: true, run: resumed };
   }
@@ -1337,6 +1968,24 @@ export async function resolveWorkflowNetGate(
   run.finishedAt = now;
   upsertWorkflowNetRun(store, run);
   return { ok: true, run };
+}
+
+export async function resumeWorkflowNetRun(
+  store: ThreePaceStore,
+  runId: string,
+  opts?: {
+    decision?: "approve" | "reject";
+    comment?: string;
+    cwd?: string;
+    executeAgentNode?: WorkflowNetAgentExecutor;
+  },
+): Promise<{ ok: boolean; status?: number; error?: string; run?: WorkflowNetRun }> {
+  return await resolveWorkflowNetGate(store, runId, {
+    decision: opts?.decision === "reject" ? "reject" : "approve",
+    comment: opts?.comment,
+    cwd: opts?.cwd,
+    executeAgentNode: opts?.executeAgentNode,
+  });
 }
 
 export function cancelWorkflowNetRun(
@@ -1354,4 +2003,236 @@ export function cancelWorkflowNetRun(
   run.finishedAt = Date.now();
   upsertWorkflowNetRun(store, run);
   return { ok: true, run };
+}
+
+// ── Distill Thread History into Reusable Workflow Net ("沉淀为工作流") ─────────
+
+export function distillWorkflowNetFromThread(
+  store: ThreePaceStore,
+  input: {
+    threadId: string;
+    name?: string;
+    hint?: string;
+  },
+): { ok: boolean; status?: number; error?: string; net?: WorkflowNetDefinition } {
+  const threadId = typeof input.threadId === "string" ? input.threadId.trim() : "";
+  if (!threadId) {
+    return { ok: false, status: 400, error: "threadId is required to distill a Workflow Net" };
+  }
+
+  const snap = store.getSnapshot();
+  const thread = snap.threads.find((t) => t.id === threadId);
+  const recentMsgs = (snap.messagesByThread[threadId] ?? []).slice(-40);
+  const threadTasks = (snap.taskLines ?? []).filter((t) => t.threadId === threadId).slice(0, 6);
+  const threadRuns = listWorkflowNetRuns(store, { threadId }).slice(0, 3);
+  if (!thread && recentMsgs.length === 0 && threadTasks.length === 0 && threadRuns.length === 0) {
+    return { ok: false, status: 404, error: `Thread not found: ${threadId}` };
+  }
+
+  const group =
+    thread?.kind === "group"
+      ? snap.groups.find((g) => g.id === thread.targetId || g.threadId === threadId)
+      : snap.groups.find((g) => g.threadId === threadId);
+  const threadTitle = thread?.title || group?.name || threadRuns[0]?.netName || "会话";
+  const hint = typeof input.hint === "string" ? input.hint.trim() : "";
+
+  // Collect participating bots in chronological order of appearance
+  const seenBotIds = new Set<string>();
+  const participantBots: Bot[] = [];
+  const pushBotById = (botId?: string | null) => {
+    if (!botId || seenBotIds.has(botId)) return;
+    const found = snap.bots.find((b) => b.id === botId);
+    if (found) {
+      seenBotIds.add(found.id);
+      participantBots.push(found);
+    }
+  };
+  for (const m of recentMsgs) {
+    if (m.role === "bot" && m.senderBotId) pushBotById(m.senderBotId);
+  }
+  for (const tl of threadTasks) {
+    pushBotById(tl.leadBotId);
+    for (const sub of tl.subagents ?? []) pushBotById(sub.botId);
+  }
+  if (group) {
+    for (const bid of group.memberBotIds ?? []) pushBotById(bid);
+  }
+  if (participantBots.length === 0 && snap.bots[0]) {
+    participantBots.push(snap.bots[0]);
+  }
+
+  const userGoalSummary =
+    recentMsgs
+      .filter((m) => m.role === "user" && m.text.trim().length > 0)
+      .slice(-3)
+      .map((m) => m.text.trim().replace(/\s+/g, " "))
+      .join(" / ")
+      .slice(0, 180) ||
+    hint ||
+    threadTitle;
+
+  const hadParallelWork =
+    threadTasks.some(
+      (t) =>
+        t.liveTaskCard?.mode === "parallel" ||
+        (t.liveTaskCard?.workers?.length ?? 0) >= 2 ||
+        (t.subagents?.length ?? 0) >= 2,
+    ) ||
+    participantBots.length >= 2 ||
+    /并行|分头|parallel/i.test(hint);
+
+  const hadApprovalGate =
+    recentMsgs.some((m) => Boolean(m.actionCard)) ||
+    threadRuns.some((r) => Object.values(r.nodeStates).some((st) => st.output?.includes("审批"))) ||
+    /审批|确认|gate|approve/i.test(hint);
+
+  const hadWriteStep =
+    recentMsgs.some((m) => (m.reviewDiffIds?.length ?? 0) > 0) ||
+    recentMsgs.some((m) => /修改|实现|修复|写代码|落盘|提交|PR|Diff/i.test(m.text)) ||
+    /修改|实现|落地|写代码|write|tdd/i.test(hint);
+
+  const hadReviewStep =
+    recentMsgs.some((m) => /终审|验收|审查|review|测试通过/i.test(m.text)) ||
+    /终审|验收|审查|review/i.test(hint);
+
+  const primaryBot = participantBots[0] ?? null;
+  const secondaryBot = participantBots[1] ?? null;
+
+  const nodes: WorkflowNetNode[] = [
+    {
+      id: "n_trigger",
+      type: "trigger",
+      label: "手动启动",
+      x: 60,
+      y: 140,
+      config: { triggerKind: "manual" },
+    },
+    {
+      id: "n_design",
+      type: "agent",
+      label: primaryBot ? `${primaryBot.name} · 调研与方案设计` : "调研与方案设计",
+      x: 300,
+      y: 140,
+      config: {
+        botId: primaryBot?.id ?? null,
+        botName: primaryBot?.name ?? null,
+        access: "read",
+        instruction: `基于会话经验先只读分析并输出清晰方案：${userGoalSummary}`,
+      },
+    },
+  ];
+
+  if (hadParallelWork && hadWriteStep) {
+    const branchBots =
+      participantBots.length >= 2 ? participantBots.slice(0, 3) : [primaryBot, secondaryBot];
+    nodes.push({
+      id: "n_parallel",
+      type: "parallel",
+      label: "并行协作实施",
+      x: 540,
+      y: 140,
+      config: {
+        tddMode: /tdd|测试先行/i.test(hint),
+        branches: branchBots.map((b, idx) => ({
+          id: `b_distill_${idx + 1}`,
+          label: b ? `${b.name} · 实施分支 ${idx + 1}` : `实施分支 ${idx + 1}`,
+          botId: b?.id ?? null,
+          botName: b?.name ?? null,
+          access: "write",
+          instruction: `按前置设计方案落地子任务 ${idx + 1}：\n{{n_design.output}}`,
+        })),
+      },
+    });
+  } else if (hadWriteStep) {
+    nodes.push({
+      id: "n_execute",
+      type: "agent",
+      label: (secondaryBot ?? primaryBot)
+        ? `${(secondaryBot ?? primaryBot)!.name} · 方案落地执行`
+        : "方案落地执行",
+      x: 540,
+      y: 140,
+      config: {
+        botId: (secondaryBot ?? primaryBot)?.id ?? null,
+        botName: (secondaryBot ?? primaryBot)?.name ?? null,
+        access: "write",
+        instruction: `严格按照设计方案实施并验证：\n{{n_design.output}}`,
+      },
+    });
+  }
+
+  if (hadReviewStep) {
+    const reviewerBot = primaryBot ?? secondaryBot;
+    nodes.push({
+      id: "n_review",
+      type: "agent",
+      label: reviewerBot ? `${reviewerBot.name} · 验收终审` : "验收终审",
+      x: 0,
+      y: 140,
+      config: {
+        botId: reviewerBot?.id ?? null,
+        botName: reviewerBot?.name ?? null,
+        access: "read",
+        instruction: "对前序产出执行只读终审、边界检查与验收总结：\n{{prev.output}}",
+      },
+    });
+  }
+
+  if (hadApprovalGate) {
+    nodes.push({
+      id: "n_gate",
+      type: "gate",
+      label: "最终确认收口",
+      x: 0,
+      y: 140,
+      config: { approverKind: "requester" },
+    });
+  }
+
+  // Ensure at least 3 meaningful nodes (trigger + design + post/execute) even on sparse threads
+  if (nodes.length < 3) {
+    nodes.push({
+      id: "n_deliver",
+      type: "action",
+      label: "汇总结果发回会话",
+      x: 0,
+      y: 140,
+      config: {
+        actionKind: "post_message",
+        targetThreadId: threadId,
+        messageTemplate: "沉淀工作流执行完成：\n{{prev.output}}",
+      },
+    });
+  }
+
+  const edges: WorkflowNetEdge[] = [];
+  for (let i = 0; i < nodes.length; i++) {
+    nodes[i]!.x = 60 + i * 240;
+    nodes[i]!.y = 140;
+    if (i > 0) {
+      edges.push({
+        id: `e_${i}`,
+        from: nodes[i - 1]!.id,
+        to: nodes[i]!.id,
+      });
+    }
+  }
+
+  const derivedName =
+    (typeof input.name === "string" && input.name.trim()) ||
+    `${threadTitle} · 沉淀工作流`;
+
+  return createWorkflowNet(store, {
+    name: derivedName,
+    description: hint
+      ? `从会话「${threadTitle}」沉淀：${hint}`
+      : `从会话「${threadTitle}」的真实协作流程自动沉淀（${nodes.length} 个节点）`,
+    kind: "run",
+    enabled: true,
+    threadId,
+    projectId: thread?.projectId ?? group?.projectId ?? null,
+    nodes,
+    edges,
+    createdBy: "user",
+  });
 }

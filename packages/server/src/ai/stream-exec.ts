@@ -655,23 +655,34 @@ export function buildCliEngineArgs(
     ? ["--append-system-prompt", trimmedSystemPrompt]
     : [];
 
+  const isReadOnly = options?.readOnly === true;
+
   if (engine === "codex") {
-    const autoFlags =
-      options?.autoApprove !== false
+    const autoFlags = isReadOnly
+      ? ["--sandbox", "read-only"]
+      : options?.autoApprove !== false
         ? ["--dangerously-bypass-approvals-and-sandbox"]
         : ["-s", "workspace-write"];
-    const resumeAutoFlags =
-      options?.autoApprove !== false ? ["--dangerously-bypass-approvals-and-sandbox"] : [];
+    const resumeAutoFlags = isReadOnly
+      ? []
+      : options?.autoApprove !== false
+        ? ["--dangerously-bypass-approvals-and-sandbox"]
+        : [];
+    const resumeSandboxFlags = isReadOnly ? ["--sandbox", "read-only"] : [];
     const cwdFlags = validCwd ? ["-C", validCwd] : [];
     const addDirFlags = validAddDirs.flatMap((dir) => ["--add-dir", dir]);
     if (resumeId) {
-      return ["exec", ...codexOverrides, ...codexEffortFlags, ...codexSystemPromptFlags, ...cwdFlags, "resume", "--skip-git-repo-check", "--json", ...resumeAutoFlags, ...imageFlags, resumeId, prompt];
+      return ["exec", ...codexOverrides, ...codexEffortFlags, ...codexSystemPromptFlags, ...resumeSandboxFlags, ...cwdFlags, "resume", "--skip-git-repo-check", "--json", ...resumeAutoFlags, ...imageFlags, resumeId, prompt];
     }
     return ["exec", ...codexOverrides, ...codexEffortFlags, ...codexSystemPromptFlags, "--skip-git-repo-check", "--json", ...autoFlags, ...cwdFlags, ...addDirFlags, ...imageFlags, prompt];
   }
   if (engine === "claude") {
-    const permissionMode = options?.autoApprove === true ? "bypassPermissions" : "acceptEdits";
-    const readOnlyFlags = options?.readOnly
+    const permissionMode = isReadOnly
+      ? "plan"
+      : options?.autoApprove === true
+        ? "bypassPermissions"
+        : "acceptEdits";
+    const readOnlyFlags = isReadOnly
       ? ["--disallowedTools", "Edit,Write,NotebookEdit,Bash"]
       : [];
     return [
@@ -697,7 +708,11 @@ export function buildCliEngineArgs(
       prompt,
       "--output-format",
       "stream-json",
-      ...(options?.autoApprove !== false ? ["--dangerously-skip-permissions"] : []),
+      ...(isReadOnly
+        ? ["--mode", "plan", "--sandbox"]
+        : options?.autoApprove !== false
+          ? ["--dangerously-skip-permissions"]
+          : []),
       ...(agyGeminiEffort ? ["--effort", agyGeminiEffort] : []),
       ...validAddDirs.flatMap((dir) => ["--add-dir", dir]),
       ...(resumeId ? ["--resume", resumeId] : []),

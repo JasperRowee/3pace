@@ -39,6 +39,7 @@ import {
 import { savePersistentMemory, type SaveMemoryAction, type SaveMemoryScope } from "./runtime/memory-ops.ts";
 import { notifyPairedMobiles } from "./runtime/push-notify.ts";
 import { createWakeup } from "./runtime/wakeups.ts";
+import { generateWorkflowNetFromPrompt } from "./runtime/workflow-net.ts";
 import { applyBoardOrSlideOp, applyDocEdit, applyLocalRepoDiff, applySheetCenterAndOps } from "./tool-doc-ops.ts";
 import {
   type MiniAppDomCommand,
@@ -104,6 +105,7 @@ export const TOOL_DESCRIPTORS: ToolDescriptor[] = [
   { name: "browser_screenshot", category: "browser", description: "截取当前真实 Chrome Live Browser 页面快照（dataUrl + 尺寸 + 标题）", surface: "read" },
   { name: "browser_click", category: "browser", description: "在真实 Chrome Live Browser 指定坐标 (x, y) 模拟真实鼠标点击", surface: "browser" },
   { name: "browser_type", category: "browser", description: "在真实 Chrome Live Browser 当前焦点输入框中输入文本", surface: "browser" },
+  { name: "create_workflow_net", category: "automation", description: "根据自然语言描述生成并保存可视化 Workflow Net 工作流网（支持常驻触发与临时编排 DAG）", surface: "read" },
 ];
 
 export interface ToolInvokeInput {
@@ -240,6 +242,32 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
       return { ok: false, status: "confirmation_required", code: "MEMORY_SAVE_FAILED", reason: saved.error };
     }
     return { ok: true, status: "executed", code: "OK", data: saved as unknown as Record<string, unknown> };
+  }
+
+  if (input.tool === "create_workflow_net") {
+    const args = input.args ?? {};
+    const snapNow = store.getSnapshot();
+    const resolvedThreadId =
+      (typeof args.threadId === "string" && args.threadId.trim()) ||
+      input.threadId ||
+      snapNow.bots.find((b) => b.id === input.botId)?.dmThreadId ||
+      snapNow.threads[0]?.id ||
+      null;
+    const res = generateWorkflowNetFromPrompt(store, {
+      prompt: typeof args.prompt === "string" ? args.prompt : "",
+      threadId: resolvedThreadId,
+      projectId:
+        typeof args.projectId === "string"
+          ? args.projectId
+          : input.projectId !== undefined
+            ? input.projectId
+            : null,
+      createdBy: "bot",
+    });
+    if (!res.ok) {
+      return { ok: false, status: "confirmation_required", code: "WORKFLOW_NET_CREATE_FAILED", reason: res.error };
+    }
+    return { ok: true, status: "executed", code: "OK", data: res as unknown as Record<string, unknown> };
   }
 
   if (input.tool === "start_interview_card") {

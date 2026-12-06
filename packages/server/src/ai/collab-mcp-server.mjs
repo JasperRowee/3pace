@@ -412,6 +412,30 @@ const TOOLS = [
       required: ["specMarkdown"],
     },
   },
+  {
+    name: "create_workflow_net",
+    description:
+      "Generate and persist a visual Workflow Net DAG (standing trigger flow or ephemeral run-time flow) directly from a natural-language prompt.",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        prompt: {
+          type: "string",
+          description: "Natural-language description of the workflow net (triggers, teammates, parallel/loop/gate/action steps).",
+        },
+        threadId: {
+          type: "string",
+          description: "Optional thread ID (defaults to THREEPACE_THREAD_ID).",
+        },
+        projectId: {
+          type: "string",
+          description: "Optional project ID to attach the workflow net to.",
+        },
+      },
+      required: ["prompt"],
+    },
+  },
 ];
 
 function sendJson(msg) {
@@ -578,6 +602,15 @@ async function handleToolCall(name, args = {}) {
       ...(typeof safeArgs.autoWakeExecution === "boolean"
         ? { autoWakeExecution: safeArgs.autoWakeExecution }
         : {}),
+    });
+  }
+
+  if (name === "create_workflow_net") {
+    return await callServer("POST", "/api/workflow-nets/generate", {
+      prompt: typeof safeArgs.prompt === "string" ? safeArgs.prompt : "",
+      threadId: safeArgs.threadId || DEFAULT_THREAD_ID || null,
+      ...(typeof safeArgs.projectId === "string" ? { projectId: safeArgs.projectId } : {}),
+      createdBy: "bot",
     });
   }
 

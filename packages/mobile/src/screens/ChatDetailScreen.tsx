@@ -65,6 +65,7 @@ import {
   MobileForwardSheet,
   type ForwardSourcePayload,
 } from "./MobileForwardSheet.tsx";
+import { MobileWorkflowNetSheet } from "./MobileWorkflowNetSheet.tsx";
 
 interface LiveMobileStream {
   messageId: string;
@@ -230,6 +231,7 @@ export function ChatDetailScreen({
   const [botEffortOverrides, setBotEffortOverrides] = useState<Record<string, Bot["effortLevel"]>>({});
   const [localGroupRouting, setLocalGroupRouting] = useState<GroupRecipientRouting | null>(null);
   const [workflowTab, setWorkflowTab] = useState<WorkflowTopMode>("none");
+  const [workflowNetSheetOpen, setWorkflowNetSheetOpen] = useState(false);
   const [localApprovalPolicy, setLocalApprovalPolicy] = useState<"auto_internal" | "strict" | null>(null);
   const [localDiscussionOverride, setLocalDiscussionOverride] = useState<DiscussionChannelState | null>(null);
   const [executionEffort, setExecutionEffort] = useState<AbstractExecutionEffort>("auto");
@@ -2251,24 +2253,71 @@ export function ChatDetailScreen({
                         ? "切换方案"
                         : "斜杠命令"}
               </span>
-              <button
-                type="button"
-                onClick={() => setModeSheet(null)}
-                style={{
-                  width: 22,
-                  height: 22,
-                  borderRadius: 999,
-                  border: "none",
-                  background: "var(--m-subtle)",
-                  color: "var(--m-ink-3)",
-                  display: "inline-flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                  cursor: "pointer",
-                }}
-              >
-                <X size={12} />
-              </button>
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                {modeSheet === "workflow" && (() => {
+                  const activeRun = (snapshot.workflowNetRuns ?? []).find(
+                    (r) =>
+                      (r.threadId === thread.id || !r.threadId) &&
+                      (r.status === "waiting_gate" || r.status === "running"),
+                  );
+                  return (
+                    <button
+                      type="button"
+                      className="tp-tap"
+                      onClick={() => {
+                        setModeSheet(null);
+                        setWorkflowNetSheetOpen(true);
+                      }}
+                      style={{
+                        height: 22,
+                        minHeight: 22,
+                        padding: "0 8px",
+                        borderRadius: 999,
+                        border: "0.5px solid var(--m-border)",
+                        background: "var(--m-surface)",
+                        color: "var(--m-ink)",
+                        fontSize: 11,
+                        fontWeight: 560,
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 4,
+                        cursor: "pointer",
+                      }}
+                    >
+                      <GitBranch size={10.5} />
+                      <span>工作流网络</span>
+                      {activeRun && (
+                        <span
+                          style={{
+                            width: 5.5,
+                            height: 5.5,
+                            borderRadius: 999,
+                            background: activeRun.status === "waiting_gate" ? "#f43f5e" : "#3b82f6",
+                          }}
+                        />
+                      )}
+                    </button>
+                  );
+                })()}
+                <button
+                  type="button"
+                  onClick={() => setModeSheet(null)}
+                  style={{
+                    width: 22,
+                    height: 22,
+                    borderRadius: 999,
+                    border: "none",
+                    background: "var(--m-subtle)",
+                    color: "var(--m-ink-3)",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    cursor: "pointer",
+                  }}
+                >
+                  <X size={12} />
+                </button>
+              </div>
             </div>
 
             <div
@@ -3826,6 +3875,14 @@ export function ChatDetailScreen({
           </div>
         </div>
       )}
+      <MobileWorkflowNetSheet
+        open={workflowNetSheetOpen}
+        threadId={thread.id}
+        projectId={targetGroup?.projectId ?? null}
+        snapshot={snapshot}
+        api={api}
+        onClose={() => setWorkflowNetSheetOpen(false)}
+      />
     </>
   );
 
@@ -3859,6 +3916,7 @@ export function ChatDetailScreen({
         Boolean(selectedHeaderBotId) ||
         Boolean(previewTarget) ||
         Boolean(forwardSource) ||
+        workflowNetSheetOpen ||
         multiSelectMode ||
         Boolean(batchForwardMode)
       }

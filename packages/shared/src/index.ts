@@ -113,6 +113,8 @@ declare module "./models.ts" {
     scriptRoutines?: import("./models.ts").ScriptRoutineConfig[];
     eventTriggers?: import("./models.ts").EventTriggerRule[];
     cloudSync?: import("./models.ts").CloudSyncConfig;
+    workflowNets?: import("./models.ts").WorkflowNetDefinition[];
+    workflowNetRuns?: import("./models.ts").WorkflowNetRun[];
   }
 
   interface MiniAppItem {

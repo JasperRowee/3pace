@@ -336,6 +336,7 @@ describe("3-Primitive Chorus3 Collaboration & Workflow Core", () => {
       "save_memory",
       "start_interview_card",
       "commit_design_spec",
+      "create_workflow_net",
     ]);
 
     const callRes = responses.find((r) => r.id === 3) as { result?: { content?: Array<{ text: string }> } };

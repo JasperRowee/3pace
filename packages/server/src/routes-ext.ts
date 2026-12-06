@@ -16,6 +16,7 @@ import type {
   ScriptRoutineConfig,
   SkillItem,
   WorkflowExecutionMode,
+  WorkflowNetDefinition,
 } from "@3pace/shared";
 import {
   type AddEngineAccountInput,
@@ -131,6 +132,17 @@ import {
   patchScriptRoutine,
   runScriptRoutine,
 } from "./runtime/script-routines.ts";
+import {
+  cancelWorkflowNetRun,
+  createWorkflowNet,
+  deleteWorkflowNet,
+  generateWorkflowNetFromPrompt,
+  listWorkflowNetRuns,
+  listWorkflowNets,
+  resolveWorkflowNetGate,
+  startWorkflowNetRun,
+  updateWorkflowNet,
+} from "./runtime/workflow-net.ts";
 import {
   allocateWorktree,
   getWorktreeDiff,
@@ -922,6 +934,27 @@ export async function handleExtendedGetRoute(
       ...(typeof quality === "number" && Number.isFinite(quality) ? { quality } : {}),
     });
     return { handled: true, status: res.ok ? 200 : 400, payload: res };
+  }
+
+  // v0.4.0 Unified Workflow Net GET routes
+  if (cleanPath === "/api/workflow-nets") {
+    const nets = listWorkflowNets(store);
+    return { handled: true, status: 200, payload: { ok: true, nets, workflowNets: nets } };
+  }
+  if (cleanPath === "/api/workflow-nets/runs") {
+    const netId = (searchParams ?? query)?.get("netId") || undefined;
+    const threadId = (searchParams ?? query)?.get("threadId") || undefined;
+    return {
+      handled: true,
+      status: 200,
+      payload: {
+        ok: true,
+        runs: listWorkflowNetRuns(store, {
+          ...(netId ? { netId } : {}),
+          ...(threadId ? { threadId } : {}),
+        }),
+      },
+    };
   }
 
   return { handled: false };
@@ -2581,6 +2614,72 @@ export async function handleExtendedMutationRoute(
   if (method === "POST" && pathname === "/api/browser/stop") {
     const res = await stopLiveBrowser();
     return { handled: true, status: 200, payload: res };
+  }
+
+  // ── v0.4.0 Unified Workflow Net (Mutation Routes) ─────────────────────────
+  if (method === "POST" && pathname === "/api/workflow-nets/generate") {
+    const res = generateWorkflowNetFromPrompt(store, {
+      prompt: typeof body.prompt === "string" ? body.prompt : "",
+      threadId: typeof body.threadId === "string" ? body.threadId : null,
+      projectId: typeof body.projectId === "string" ? body.projectId : null,
+      createdBy: body.createdBy === "bot" ? "bot" : "user",
+    });
+    return { handled: true, status: res.status ?? (res.ok ? 200 : 400), payload: res };
+  }
+
+  if (method === "POST" && pathname === "/api/workflow-nets") {
+    const res = createWorkflowNet(store, body as Partial<WorkflowNetDefinition>);
+    return { handled: true, status: res.status ?? (res.ok ? 200 : 400), payload: res };
+  }
+
+  const wfGateParams = method === "POST" ? matchPath(pathname, "/api/workflow-nets/runs/:runId/gate") : null;
+  if (wfGateParams?.runId) {
+    const decision = body.decision === "reject" ? "reject" : "approve";
+    const res = await resolveWorkflowNetGate(store, decodeURIComponent(wfGateParams.runId), {
+      decision,
+      ...(typeof body.comment === "string" ? { comment: body.comment } : {}),
+    });
+    return { handled: true, status: res.status ?? (res.ok ? 200 : 400), payload: res };
+  }
+
+  const wfCancelParams = method === "POST" ? matchPath(pathname, "/api/workflow-nets/runs/:runId/cancel") : null;
+  if (wfCancelParams?.runId) {
+    const res = cancelWorkflowNetRun(store, decodeURIComponent(wfCancelParams.runId));
+    return { handled: true, status: res.status ?? (res.ok ? 200 : 400), payload: res };
+  }
+
+  const wfRunParams = method === "POST" ? matchPath(pathname, "/api/workflow-nets/:id/run") : null;
+  if (wfRunParams?.id) {
+    const triggerInput =
+      typeof body.triggerInput === "string"
+        ? body.triggerInput
+        : typeof body.inputText === "string"
+          ? body.inputText
+          : undefined;
+    const res = await startWorkflowNetRun(store, decodeURIComponent(wfRunParams.id), {
+      threadId: typeof body.threadId === "string" ? body.threadId : null,
+      requesterUserId: typeof body.requesterUserId === "string" ? body.requesterUserId : null,
+      requesterName: typeof body.requesterName === "string" ? body.requesterName : null,
+      ...(triggerInput !== undefined ? { triggerInput } : {}),
+      ...(typeof body.dryRun === "boolean" ? { dryRun: body.dryRun } : {}),
+    });
+    return { handled: true, status: res.status ?? (res.ok ? 200 : 400), payload: res };
+  }
+
+  const wfPatchParams = method === "PATCH" ? matchPath(pathname, "/api/workflow-nets/:id") : null;
+  if (wfPatchParams?.id) {
+    const res = updateWorkflowNet(
+      store,
+      decodeURIComponent(wfPatchParams.id),
+      body as Partial<WorkflowNetDefinition>,
+    );
+    return { handled: true, status: res.status ?? (res.ok ? 200 : 400), payload: res };
+  }
+
+  const wfDeleteParams = method === "DELETE" ? matchPath(pathname, "/api/workflow-nets/:id") : null;
+  if (wfDeleteParams?.id) {
+    const res = deleteWorkflowNet(store, decodeURIComponent(wfDeleteParams.id));
+    return { handled: true, status: res.status ?? (res.ok ? 200 : 400), payload: res };
   }
 
   return { handled: false };

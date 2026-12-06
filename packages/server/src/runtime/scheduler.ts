@@ -7,6 +7,7 @@ import { makeId } from "../permissions.ts";
 import { checkPlanRemindersAndResets } from "./plans.ts";
 import { classifyMessagePushKind, notifyPairedMobiles } from "./push-notify.ts";
 import { listScriptRoutines, runScriptRoutine } from "./script-routines.ts";
+import { listWorkflowNets, startWorkflowNetRun } from "./workflow-net.ts";
 
 function matchCronField(expr: string, value: number, isDow = false): boolean {
   const trimmed = expr.trim();
@@ -292,6 +293,33 @@ export class RoutineScheduler {
       }
     } catch {
       // Isolate script routine scheduling errors from regular routines
+    }
+
+    // Background scheduling of Standing Workflow Nets with cron triggers (per-minute dedupe)
+    try {
+      const localTz = Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Singapore";
+      const nets = listWorkflowNets(this.store);
+      for (const net of nets) {
+        if (net.kind !== "standing" || !net.enabled) continue;
+        const cronTrigger = net.nodes.find(
+          (n) => n.type === "trigger" && n.config.triggerKind === "cron" && typeof n.config.schedule === "string" && n.config.schedule.trim(),
+        );
+        if (!cronTrigger?.config.schedule) continue;
+        const netKey = `wfnet:${net.id}`;
+        if (this.runningIds.has(netKey)) continue;
+        const { matched, minuteKey } = matchesScriptSchedule(cronTrigger.config.schedule, now, localTz);
+        if (!matched) continue;
+        if (this.lastFiredKey.get(netKey) === minuteKey) continue;
+        this.lastFiredKey.set(netKey, minuteKey);
+        this.runningIds.add(netKey);
+        void startWorkflowNetRun(this.store, net.id, {
+          triggerInput: `cron:${cronTrigger.config.schedule}`,
+        })
+          .catch(() => { /* workflow net run errors recorded in run state */ })
+          .finally(() => { this.runningIds.delete(netKey); });
+      }
+    } catch {
+      // Isolate standing workflow net scheduling errors
     }
   }
 

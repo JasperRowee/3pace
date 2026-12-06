@@ -84,6 +84,7 @@ import {
   listScriptRoutines,
 } from "./runtime/script-routines.ts";
 import { cancelWakeup, createWakeup, fireWakeupNow, listWakeups } from "./runtime/wakeups.ts";
+import { listWorkflowNetRuns, listWorkflowNets, resolveWorkflowNetGate } from "./runtime/workflow-net.ts";
 import { getSystemPermissionsStatusAsync, requestMacPermission } from "./system-permissions.ts";
 import { TOOL_DESCRIPTORS, type ToolInvokeInput, invokeBrowserToolAsync, invokeRegisteredTool } from "./tool-registry.ts";
 
@@ -289,6 +290,8 @@ export function createRequestHandler(
             scriptRoutines: listScriptRoutines(store),
             eventTriggers: listEventTriggers(store),
             cloudSync: getPublicCloudSyncConfig(store),
+            workflowNets: listWorkflowNets(store),
+            workflowNetRuns: listWorkflowNetRuns(store),
           },
           req,
         );
@@ -1094,6 +1097,25 @@ export function createRequestHandler(
                 actorName: typeof body.actorName === "string" ? body.actorName : undefined,
               }
             : undefined;
+        const cardId = params.cardId!;
+        // If this ActionCard belongs to a paused WorkflowNetRun gate, resume/reject the DAG directly
+        // without triggering resolveActionCard's execution_plan silentResume bot turn.
+        const pendingWfRun = listWorkflowNetRuns(store).find(
+          (r) => r.status === "waiting_gate" && r.pendingGateCardId === cardId,
+        );
+        if (pendingWfRun) {
+          const gateDecision = resolution === "denied" ? "reject" : "approve";
+          const gateRes = await resolveWorkflowNetGate(store, pendingWfRun.id, {
+            decision: gateDecision,
+            comment: typeof body.comment === "string" ? body.comment : undefined,
+          });
+          sendJson(res, gateRes.status ?? (gateRes.ok ? 200 : 400), {
+            ok: gateRes.ok,
+            workflowNetRun: gateRes.run,
+            ...(gateRes.error ? { error: gateRes.error } : {}),
+          });
+          return;
+        }
         sendJson(res, 200, resolveActionCard(store, params.cardId!, resolution, actor));
         return;
       }

@@ -955,6 +955,104 @@ export interface CloudSyncConfig {
   lastError?: string | null;
 }
 
+/** 5. Unified Workflow Net (Standing Triggered Flows + Ephemeral Run-Time Flows) */
+export type WorkflowNetKind = "standing" | "run";
+export type WorkflowNetNodeType = "trigger" | "agent" | "parallel" | "loop" | "gate" | "action";
+
+export interface WorkflowNetParallelBranch {
+  id: string;
+  label: string;
+  botId?: string | null;
+  botName?: string | null;
+  access?: "read" | "write";
+  instruction?: string;
+}
+
+export interface WorkflowNetNodeConfig {
+  /** trigger */
+  triggerKind?: "manual" | "email" | "webhook" | "cron" | "script_fail";
+  matchFilter?: string;
+  schedule?: string;
+  /** agent */
+  botId?: string | null;
+  botName?: string | null;
+  access?: "read" | "write";
+  instruction?: string;
+  /** parallel */
+  branches?: WorkflowNetParallelBranch[];
+  /** loop */
+  maxRounds?: number;
+  verifyCommand?: string;
+  intervalMs?: number;
+  /** gate */
+  approverKind?: "requester" | "owner";
+  rejectTargetNodeId?: string | null;
+  /** action (zero-AI) */
+  actionKind?: "script" | "post_message" | "append_doc";
+  command?: string;
+  targetThreadId?: string;
+  targetDocId?: string;
+  messageTemplate?: string;
+}
+
+export interface WorkflowNetNode {
+  id: string;
+  type: WorkflowNetNodeType;
+  label: string;
+  x: number;
+  y: number;
+  config: WorkflowNetNodeConfig;
+}
+
+export interface WorkflowNetEdge {
+  id: string;
+  from: string;
+  to: string;
+  condition?: string;
+}
+
+export interface WorkflowNetDefinition {
+  id: string;
+  name: string;
+  description?: string;
+  kind: WorkflowNetKind;
+  enabled: boolean;
+  builtIn?: boolean;
+  threadId?: string | null;
+  projectId?: string | null;
+  nodes: WorkflowNetNode[];
+  edges: WorkflowNetEdge[];
+  createdBy?: "user" | "bot";
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface WorkflowNetNodeRunState {
+  status: "pending" | "running" | "waiting_gate" | "done" | "failed" | "skipped";
+  output?: string;
+  error?: string;
+  startedAt?: number;
+  finishedAt?: number;
+}
+
+export interface WorkflowNetRun {
+  id: string;
+  netId: string;
+  netName: string;
+  threadId: string;
+  kind: WorkflowNetKind;
+  status: "running" | "waiting_gate" | "completed" | "failed" | "cancelled";
+  requesterUserId?: string | null;
+  requesterName?: string | null;
+  currentNodeId?: string | null;
+  pendingGateCardId?: string | null;
+  nodeStates: Record<string, WorkflowNetNodeRunState>;
+  contextSummary?: string;
+  startedAt: number;
+  finishedAt?: number | null;
+  updatedAt: number;
+}
+
 /**
  * Google Workspace-style collaborator access level:
  * - "viewer" (legacy "read"): view/use only

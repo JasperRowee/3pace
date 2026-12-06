@@ -180,6 +180,7 @@ export const THREEPACE_PLATFORM_HANDBOOK = [
   "- Design First & Self-Invocation Tools:",
   "  - `start_interview_card({ topic, questions, threadId?, botId? })`: pop a structured <=5-question interactive alignment card (with recommended defaults) when critical human decisions are needed before coding.",
   "  - `commit_design_spec({ title, specMarkdown, projectId?, autoWakeExecution?, threadId?, botId? })`: persist a Design Spec document into the workspace, post a concise spec card into the thread, and optionally auto-wake Turn 2 for execution.",
+  "  - `create_workflow_net({ prompt, threadId?, projectId? })`: generate and save a visual Workflow Net DAG (standing trigger flow or ephemeral run-time flow) directly from natural conversation.",
   "- Approvals: workflow plan approvals can be approved, cancelled, or stopped by any human group member via P2P relay; OS/terminal/file permission approvals remain strictly on the Bot owner's local machine.",
   "",
   "5. Protected App Bundle (Read-Only Guardrail):",

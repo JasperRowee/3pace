@@ -70,6 +70,8 @@ import type {
   UsageHeatmapResponse,
   WorkflowDefinition,
   WorkflowExecutionMode,
+  WorkflowNetDefinition,
+  WorkflowNetRun,
   WorkflowTopMode,
 } from "@3pace/shared";
 
@@ -2800,6 +2802,141 @@ export const desktopApi = {
     return {
       ok: Boolean(res.ok && res.data?.ok !== false),
       error: res.data?.error ?? (!res.ok ? `停止浏览器失败 (HTTP ${res.status})` : undefined),
+    };
+  },
+
+  async listWorkflowNets(): Promise<WorkflowNetDefinition[]> {
+    const res = await reqJson<{
+      ok?: boolean;
+      nets?: WorkflowNetDefinition[];
+      workflowNets?: WorkflowNetDefinition[];
+    }>("/api/workflow-nets");
+    const list = res.data?.workflowNets ?? res.data?.nets;
+    return res.ok && Array.isArray(list) ? list : [];
+  },
+
+  async createWorkflowNet(
+    payload: Partial<WorkflowNetDefinition>,
+  ): Promise<{ ok: boolean; net?: WorkflowNetDefinition; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; net?: WorkflowNetDefinition; error?: string }>(
+      "/api/workflow-nets",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    );
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      net: res.data?.net,
+      error: res.data?.error ?? (!res.ok ? `创建工作流网络失败 (HTTP ${res.status})` : undefined),
+    };
+  },
+
+  async updateWorkflowNet(
+    id: string,
+    patch: Partial<WorkflowNetDefinition>,
+  ): Promise<{ ok: boolean; net?: WorkflowNetDefinition; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; net?: WorkflowNetDefinition; error?: string }>(
+      `/api/workflow-nets/${encodeURIComponent(id)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      },
+    );
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      net: res.data?.net,
+      error: res.data?.error ?? (!res.ok ? `更新工作流网络失败 (HTTP ${res.status})` : undefined),
+    };
+  },
+
+  async deleteWorkflowNet(id: string): Promise<{ ok: boolean; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; error?: string }>(
+      `/api/workflow-nets/${encodeURIComponent(id)}`,
+      {
+        method: "DELETE",
+      },
+    );
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      error: res.data?.error ?? (!res.ok ? `删除工作流网络失败 (HTTP ${res.status})` : undefined),
+    };
+  },
+
+  async generateWorkflowNet(payload: {
+    prompt: string;
+    threadId?: string | null;
+    projectId?: string | null;
+  }): Promise<{ ok: boolean; net?: WorkflowNetDefinition; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; net?: WorkflowNetDefinition; error?: string }>(
+      "/api/workflow-nets/generate",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    );
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      net: res.data?.net,
+      error: res.data?.error ?? (!res.ok ? `生成工作流网络失败 (HTTP ${res.status})` : undefined),
+    };
+  },
+
+  async runWorkflowNet(
+    id: string,
+    payload: { threadId: string; inputText?: string; requesterName?: string },
+  ): Promise<{ ok: boolean; run?: WorkflowNetRun; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; run?: WorkflowNetRun; error?: string }>(
+      `/api/workflow-nets/${encodeURIComponent(id)}/run`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    );
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      run: res.data?.run,
+      error: res.data?.error ?? (!res.ok ? `运行工作流网络失败 (HTTP ${res.status})` : undefined),
+    };
+  },
+
+  async listWorkflowNetRuns(threadId?: string): Promise<WorkflowNetRun[]> {
+    const qs = threadId ? `?threadId=${encodeURIComponent(threadId)}` : "";
+    const res = await reqJson<{ ok?: boolean; runs?: WorkflowNetRun[] }>(`/api/workflow-nets/runs${qs}`);
+    return res.ok && Array.isArray(res.data?.runs) ? res.data.runs : [];
+  },
+
+  async resolveWorkflowNetGate(
+    runId: string,
+    decision: "approve" | "reject",
+    comment?: string,
+  ): Promise<{ ok: boolean; run?: WorkflowNetRun; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; run?: WorkflowNetRun; error?: string }>(
+      `/api/workflow-nets/runs/${encodeURIComponent(runId)}/gate`,
+      {
+        method: "POST",
+        body: JSON.stringify(comment !== undefined ? { decision, comment } : { decision }),
+      },
+    );
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      run: res.data?.run,
+      error: res.data?.error ?? (!res.ok ? `审批操作失败 (HTTP ${res.status})` : undefined),
+    };
+  },
+
+  async cancelWorkflowNetRun(runId: string): Promise<{ ok: boolean; run?: WorkflowNetRun; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; run?: WorkflowNetRun; error?: string }>(
+      `/api/workflow-nets/runs/${encodeURIComponent(runId)}/cancel`,
+      {
+        method: "POST",
+        body: "{}",
+      },
+    );
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      run: res.data?.run,
+      error: res.data?.error ?? (!res.ok ? `取消运行失败 (HTTP ${res.status})` : undefined),
     };
   },
 };

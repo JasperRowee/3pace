@@ -29,6 +29,8 @@ import type {
   SkillSharePayload,
   TeamCustomPermission,
   UsageHeatmapResponse,
+  WorkflowNetDefinition,
+  WorkflowNetRun,
   WorkflowTopMode,
 } from "@3pace/shared";
 
@@ -431,6 +433,31 @@ export interface MobileApiClient {
     adminSecret?: string;
   }) => Promise<MobileCloudSyncTestResult>;
   triggerCloudSyncNow: () => Promise<MobileCloudSyncSyncNowResult>;
+  listWorkflowNets: () => Promise<WorkflowNetDefinition[]>;
+  createWorkflowNet: (
+    payload: Partial<WorkflowNetDefinition>,
+  ) => Promise<{ ok: boolean; net?: WorkflowNetDefinition; error?: string }>;
+  updateWorkflowNet: (
+    id: string,
+    patch: Partial<WorkflowNetDefinition>,
+  ) => Promise<{ ok: boolean; net?: WorkflowNetDefinition; error?: string }>;
+  deleteWorkflowNet: (id: string) => Promise<{ ok: boolean; error?: string }>;
+  generateWorkflowNet: (payload: {
+    prompt: string;
+    threadId?: string | null;
+    projectId?: string | null;
+  }) => Promise<{ ok: boolean; net?: WorkflowNetDefinition; error?: string }>;
+  runWorkflowNet: (
+    id: string,
+    payload: { threadId: string; inputText?: string; requesterName?: string },
+  ) => Promise<{ ok: boolean; run?: WorkflowNetRun; error?: string }>;
+  listWorkflowNetRuns: (threadId?: string) => Promise<WorkflowNetRun[]>;
+  resolveWorkflowNetGate: (
+    runId: string,
+    decision: "approve" | "reject",
+    comment?: string,
+  ) => Promise<{ ok: boolean; run?: WorkflowNetRun; error?: string }>;
+  cancelWorkflowNetRun: (runId: string) => Promise<{ ok: boolean; run?: WorkflowNetRun; error?: string }>;
 }
 
 const PAIR_TOKEN_STORAGE_KEY = "3pace-pair-token";
@@ -2030,6 +2057,134 @@ export function createMobileApi(
       } catch {
         return { ok: false, error: "网络异常，同步失败" };
       }
+    },
+
+    async listWorkflowNets() {
+      const res = await requestJson<{
+        ok?: boolean;
+        nets?: WorkflowNetDefinition[];
+        workflowNets?: WorkflowNetDefinition[];
+      }>(`${base}/api/workflow-nets`);
+      const list = res.data?.workflowNets ?? res.data?.nets;
+      return res.ok && Array.isArray(list) ? list : [];
+    },
+
+    async createWorkflowNet(payload) {
+      const res = await requestJson<{ ok?: boolean; net?: WorkflowNetDefinition; error?: string }>(
+        `${base}/api/workflow-nets`,
+        {
+          method: "POST",
+          body: JSON.stringify(payload),
+        },
+      );
+      if (res.ok) await refresh();
+      return {
+        ok: Boolean(res.ok && res.data?.ok !== false),
+        net: res.data?.net,
+        error: res.data?.error ?? (!res.ok ? "创建工作流失败" : undefined),
+      };
+    },
+
+    async updateWorkflowNet(id, patch) {
+      const res = await requestJson<{ ok?: boolean; net?: WorkflowNetDefinition; error?: string }>(
+        `${base}/api/workflow-nets/${encodeURIComponent(id)}`,
+        {
+          method: "PATCH",
+          body: JSON.stringify(patch),
+        },
+      );
+      if (res.ok) await refresh();
+      return {
+        ok: Boolean(res.ok && res.data?.ok !== false),
+        net: res.data?.net,
+        error: res.data?.error ?? (!res.ok ? "更新工作流失败" : undefined),
+      };
+    },
+
+    async deleteWorkflowNet(id) {
+      const res = await requestJson<{ ok?: boolean; error?: string }>(
+        `${base}/api/workflow-nets/${encodeURIComponent(id)}`,
+        {
+          method: "DELETE",
+        },
+      );
+      if (res.ok) await refresh();
+      return {
+        ok: Boolean(res.ok && res.data?.ok !== false),
+        error: res.data?.error ?? (!res.ok ? "删除工作流失败" : undefined),
+      };
+    },
+
+    async generateWorkflowNet(payload) {
+      const res = await requestJson<{ ok?: boolean; net?: WorkflowNetDefinition; error?: string }>(
+        `${base}/api/workflow-nets/generate`,
+        {
+          method: "POST",
+          body: JSON.stringify(payload),
+        },
+      );
+      if (res.ok) await refresh();
+      return {
+        ok: Boolean(res.ok && res.data?.ok !== false),
+        net: res.data?.net,
+        error: res.data?.error ?? (!res.ok ? "生成工作流失败" : undefined),
+      };
+    },
+
+    async runWorkflowNet(id, payload) {
+      const res = await requestJson<{ ok?: boolean; run?: WorkflowNetRun; error?: string }>(
+        `${base}/api/workflow-nets/${encodeURIComponent(id)}/run`,
+        {
+          method: "POST",
+          body: JSON.stringify(payload),
+        },
+      );
+      if (res.ok) await refresh();
+      return {
+        ok: Boolean(res.ok && res.data?.ok !== false),
+        run: res.data?.run,
+        error: res.data?.error ?? (!res.ok ? "启动工作流失败" : undefined),
+      };
+    },
+
+    async listWorkflowNetRuns(threadId) {
+      const qs = threadId ? `?threadId=${encodeURIComponent(threadId)}` : "";
+      const res = await requestJson<{ ok?: boolean; runs?: WorkflowNetRun[] }>(
+        `${base}/api/workflow-nets/runs${qs}`,
+      );
+      return res.ok && Array.isArray(res.data?.runs) ? res.data.runs : [];
+    },
+
+    async resolveWorkflowNetGate(runId, decision, comment) {
+      const res = await requestJson<{ ok?: boolean; run?: WorkflowNetRun; error?: string }>(
+        `${base}/api/workflow-nets/runs/${encodeURIComponent(runId)}/gate`,
+        {
+          method: "POST",
+          body: JSON.stringify(comment !== undefined ? { decision, comment } : { decision }),
+        },
+      );
+      if (res.ok) await refresh();
+      return {
+        ok: Boolean(res.ok && res.data?.ok !== false),
+        run: res.data?.run,
+        error: res.data?.error ?? (!res.ok ? "审批操作失败" : undefined),
+      };
+    },
+
+    async cancelWorkflowNetRun(runId) {
+      const res = await requestJson<{ ok?: boolean; run?: WorkflowNetRun; error?: string }>(
+        `${base}/api/workflow-nets/runs/${encodeURIComponent(runId)}/cancel`,
+        {
+          method: "POST",
+          body: "{}",
+        },
+      );
+      if (res.ok) await refresh();
+      return {
+        ok: Boolean(res.ok && res.data?.ok !== false),
+        run: res.data?.run,
+        error: res.data?.error ?? (!res.ok ? "取消运行失败" : undefined),
+      };
     },
   };
 }

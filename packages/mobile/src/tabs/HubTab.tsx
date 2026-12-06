@@ -167,6 +167,9 @@ export function HubTab({
     title: string;
     visibility: "private" | "shared";
     grants: FileAccessGrant[];
+    ownerName?: string | null;
+    sharedByName?: string | null;
+    isOwner?: boolean;
   } | null>(null);
 
   const botMap = useMemo(
@@ -648,6 +651,9 @@ export function HubTab({
                               title: app.name,
                               visibility: app.visibility ?? "private",
                               grants: app.accessGrants ?? [],
+                              ownerName: app.ownerName || snapshot.me.name,
+                              sharedByName: app.sharedByName,
+                              isOwner: !app.sharedByName && !app.sharedByFriendId,
                             });
                           }}
                           onKeyDown={(e) => {
@@ -660,6 +666,9 @@ export function HubTab({
                                 title: app.name,
                                 visibility: app.visibility ?? "private",
                                 grants: app.accessGrants ?? [],
+                                ownerName: app.ownerName || snapshot.me.name,
+                                sharedByName: app.sharedByName,
+                                isOwner: !app.sharedByName && !app.sharedByFriendId,
                               });
                             }
                           }}
@@ -835,8 +844,13 @@ export function HubTab({
                         )}
                       </div>
                       <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 2 }}>
-                        {doc.kind.toUpperCase()} · {doc.visibility === "shared" ? "已共享" : "私密"} ·{" "}
-                        {formatShortTime(doc.updatedAt)}
+                        {doc.kind.toUpperCase()} ·{" "}
+                        {doc.isRemoteShared
+                          ? `来自 ${doc.sharedByName || doc.ownerName || "好友"}`
+                          : doc.visibility === "shared"
+                            ? `我的 · 已共享 ${doc.grants?.length ?? 0}`
+                            : "我的"}{" "}
+                        · {formatShortTime(doc.updatedAt)}
                       </div>
                     </div>
                     {!doc.isRemoteShared && (
@@ -852,6 +866,9 @@ export function HubTab({
                             title: doc.title,
                             visibility: doc.visibility,
                             grants: doc.grants ?? [],
+                            ownerName: doc.ownerName || snapshot.me.name,
+                            sharedByName: doc.sharedByName,
+                            isOwner: !doc.isRemoteShared,
                           });
                         }}
                         onKeyDown={(e) => {
@@ -864,6 +881,9 @@ export function HubTab({
                               title: doc.title,
                               visibility: doc.visibility,
                               grants: doc.grants ?? [],
+                              ownerName: doc.ownerName || snapshot.me.name,
+                              sharedByName: doc.sharedByName,
+                              isOwner: !doc.isRemoteShared,
                             });
                           }
                         }}
@@ -969,8 +989,13 @@ export function HubTab({
                         )}
                       </div>
                       <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 2 }}>
-                        表格 · {sheet.visibility === "shared" ? "已共享" : "私密"} ·{" "}
-                        {formatShortTime(sheet.updatedAt)}
+                        表格 ·{" "}
+                        {sheet.isRemoteShared
+                          ? `来自 ${sheet.sharedByName || sheet.ownerName || "好友"}`
+                          : sheet.visibility === "shared"
+                            ? `我的 · 已共享 ${sheet.grants?.length ?? 0}`
+                            : "我的"}{" "}
+                        · {formatShortTime(sheet.updatedAt)}
                       </div>
                     </div>
                     {!sheet.isRemoteShared && (
@@ -986,6 +1011,9 @@ export function HubTab({
                             title: sheet.title,
                             visibility: sheet.visibility,
                             grants: sheet.grants ?? [],
+                            ownerName: sheet.ownerName || snapshot.me.name,
+                            sharedByName: sheet.sharedByName,
+                            isOwner: !sheet.isRemoteShared,
                           });
                         }}
                         onKeyDown={(e) => {
@@ -998,6 +1026,9 @@ export function HubTab({
                               title: sheet.title,
                               visibility: sheet.visibility,
                               grants: sheet.grants ?? [],
+                              ownerName: sheet.ownerName || snapshot.me.name,
+                              sharedByName: sheet.sharedByName,
+                              isOwner: !sheet.isRemoteShared,
                             });
                           }
                         }}
@@ -2030,6 +2061,9 @@ export function HubTab({
           resourceTitle={shareTarget.title}
           initialVisibility={shareTarget.visibility}
           initialGrants={shareTarget.grants}
+          ownerName={shareTarget.ownerName}
+          sharedByName={shareTarget.sharedByName}
+          isOwner={shareTarget.isOwner}
           friends={snapshot.friends}
           projects={snapshot.projects}
           api={api}

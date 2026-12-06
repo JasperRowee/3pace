@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { SERVER_PORT } from "@3pace/shared";
 import { stopAllAiRuns } from "./ai/runner.ts";
 import { recoverInterruptedRunsOnStartup } from "./chat-engine.ts";
+import { pruneOrphanGroupBotIds } from "./crud-handlers.ts";
 import { ThreePaceStore, resolveDataDir } from "./db.ts";
 import { startCloudSyncLoop, stopCloudSyncLoop } from "./p2p/cloud-sync.ts";
 import { IrohP2pEngine } from "./p2p/iroh.ts";
@@ -21,6 +22,7 @@ import { setUpdaterEventBroadcaster } from "./runtime/updater.ts";
 import { hydrateWakeupWatchers, stopAllWakeupWatchers } from "./runtime/wakeups.ts";
 
 export { ThreePaceStore, resolveDataDir } from "./db.ts";
+export { pruneOrphanGroupBotIds } from "./crud-handlers.ts";
 export {
   checkBotCallPermission,
   checkFileAccess,
@@ -54,6 +56,7 @@ export async function startThreePaceServer(options: ServerOptions = {}): Promise
   const requestedPort = options.port ?? Number(process.env.PORT || SERVER_PORT);
   const dataDir = resolveDataDir(options.dataDir);
   const store = new ThreePaceStore(dataDir);
+  pruneOrphanGroupBotIds(store);
   const p2p = new IrohP2pEngine(store);
   const scheduler = new RoutineScheduler(store);
   const heartbeatScheduler = new AssistantHeartbeatScheduler(store, dataDir);

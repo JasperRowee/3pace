@@ -37,6 +37,7 @@ import {
   Play,
   Repeat,
   Reply,
+  Shield,
   SmilePlus,
   Sparkles,
   Square,
@@ -315,6 +316,7 @@ function MessageActionPopover({
   onOpenPickBot,
   onTogglePin,
   onToggleSpeak,
+  onOpenGuardrail,
 }: {
   open: boolean;
   anchorRect?: { top: number; bottom: number; left: number; right: number; width: number; height: number } | null;
@@ -333,6 +335,7 @@ function MessageActionPopover({
   onOpenPickBot?: () => void;
   onTogglePin?: () => void;
   onToggleSpeak?: () => void;
+  onOpenGuardrail?: () => void;
 }) {
   const [emojiPickerOpen, setEmojiPickerOpen] = useState(false);
   const popoverRef = useRef<HTMLDivElement | null>(null);
@@ -399,6 +402,14 @@ function MessageActionPopover({
       icon: <Pin size={18} strokeWidth={1.8} />,
       onClick: onTogglePin,
       active: effectivePinned,
+    });
+  }
+  if (msg.role === "bot" && onOpenGuardrail) {
+    actions.push({
+      key: "guardrail",
+      label: "立护栏",
+      icon: <Shield size={18} strokeWidth={1.8} />,
+      onClick: onOpenGuardrail,
     });
   }
   if (isTtsSupported() && msg.text && onToggleSpeak) {
@@ -855,6 +866,13 @@ export interface ChatMessageItemProps {
   onOpenCapsule: (capsule: FileContextCapsule) => void;
   onOpenAttachment?: (att: ChatAttachment, resolvedUrl: string) => boolean;
   onOpenLocalFileLink?: (filePath: string, label: string) => void;
+  projectId?: string | null;
+  onCreateGuardrail?: (payload: {
+    scope: "bot" | "project";
+    botId?: string;
+    mistakeText: string;
+    sourceMessageId: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
   precedingUserMsgIsMe?: boolean;
 }
 
@@ -1291,12 +1309,19 @@ export function ChatMessageItem({
   onOpenCapsule,
   onOpenAttachment,
   onOpenLocalFileLink,
+  projectId,
+  onCreateGuardrail,
   precedingUserMsgIsMe = false,
 }: ChatMessageItemProps) {
   const [copied, setCopied] = useState(false);
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
   const [pickOpen, setPickOpen] = useState(false);
   const [actionSheetOpen, setActionSheetOpen] = useState(false);
+  const [guardrailSheetOpen, setGuardrailSheetOpen] = useState(false);
+  const [guardrailDraft, setGuardrailDraft] = useState("");
+  const [guardrailScope, setGuardrailScope] = useState<"bot" | "project">("bot");
+  const [guardrailSaving, setGuardrailSaving] = useState(false);
+  const [guardrailFeedback, setGuardrailFeedback] = useState<{ tone: "ok" | "err"; text: string } | null>(null);
   const [actionAnchorRect, setActionAnchorRect] = useState<{
     top: number;
     bottom: number;
@@ -1663,6 +1688,174 @@ export function ChatMessageItem({
       </div>
     ) : null;
 
+  const handleOpenGuardrailSheet = () => {
+    setActionSheetOpen(false);
+    setGuardrailDraft("");
+    setGuardrailScope("bot");
+    setGuardrailFeedback(null);
+    setGuardrailSheetOpen(true);
+  };
+
+  const handleSubmitGuardrail = async () => {
+    const trimmed = guardrailDraft.trim();
+    if (!trimmed || !onCreateGuardrail || guardrailSaving) return;
+    setGuardrailSaving(true);
+    setGuardrailFeedback(null);
+    try {
+      const res = await onCreateGuardrail({
+        scope: guardrailScope,
+        botId: msg.senderBotId ?? fallbackBot?.id,
+        mistakeText: trimmed,
+        sourceMessageId: msg.id,
+      });
+      if (res.ok) {
+        setGuardrailFeedback({ tone: "ok", text: "已立好护栏，后续将自动生效" });
+        setGuardrailDraft("");
+        window.setTimeout(() => {
+          setGuardrailSheetOpen(false);
+          setGuardrailFeedback(null);
+        }, 900);
+      } else {
+        setGuardrailFeedback({ tone: "err", text: res.error ?? "创建护栏失败，请重试" });
+      }
+    } catch {
+      setGuardrailFeedback({ tone: "err", text: "网络异常，创建失败" });
+    } finally {
+      setGuardrailSaving(false);
+    }
+  };
+
+  const renderGuardrailSheet = () => {
+    if (!guardrailSheetOpen || typeof document === "undefined") return null;
+    return createPortal(
+      <div
+        className="tp-sheet-backdrop"
+        style={{ zIndex: 130 }}
+        onClick={() => !guardrailSaving && setGuardrailSheetOpen(false)}
+      >
+        <div
+          className="tp-sheet-panel tp-safe-bottom"
+          style={{ padding: "14px 16px 18px", display: "flex", flexDirection: "column", gap: 12 }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <Shield size={15} strokeWidth={2} style={{ color: "var(--m-ink)" }} />
+              <span style={{ fontSize: 15, fontWeight: 650, color: "var(--m-ink)" }}>
+                立护栏 · 避免再犯
+              </span>
+            </div>
+            <button
+              type="button"
+              aria-label="关闭立护栏弹窗"
+              disabled={guardrailSaving}
+              onClick={() => setGuardrailSheetOpen(false)}
+              className="tp-tap"
+              style={{ border: "none", background: "transparent", color: "var(--m-ink-3)", minWidth: 28, minHeight: 28 }}
+            >
+              <X size={16} />
+            </button>
+          </div>
+
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <input
+              autoFocus
+              type="text"
+              value={guardrailDraft}
+              onChange={(e) => setGuardrailDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  void handleSubmitGuardrail();
+                }
+              }}
+              placeholder="用一句话说明以后别再犯什么，如：改库前必须先备份…"
+              style={{
+                flex: 1,
+                height: 38,
+                borderRadius: 10,
+                border: "0.5px solid var(--m-border)",
+                background: "var(--m-surface)",
+                color: "var(--m-ink)",
+                padding: "0 11px",
+                fontSize: 13,
+                outline: "none",
+              }}
+            />
+            <button
+              type="button"
+              disabled={!guardrailDraft.trim() || guardrailSaving}
+              onClick={() => void handleSubmitGuardrail()}
+              className="tp-tap"
+              style={{
+                height: 38,
+                minHeight: 38,
+                padding: "0 14px",
+                borderRadius: 10,
+                border: "none",
+                background: guardrailDraft.trim() ? "var(--m-capsule-bg)" : "var(--m-subtle)",
+                color: guardrailDraft.trim() ? "var(--m-capsule-ink)" : "var(--m-ink-3)",
+                fontSize: 13,
+                fontWeight: 600,
+                flexShrink: 0,
+              }}
+            >
+              {guardrailSaving ? "保存中…" : "立护栏"}
+            </button>
+          </div>
+
+          {projectId && (
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <span style={{ fontSize: 11.5, color: "var(--m-ink-3)" }}>生效范围</span>
+              <div style={{ display: "inline-flex", padding: 2, borderRadius: 999, background: "var(--m-subtle)" }}>
+                {(
+                  [
+                    { id: "bot" as const, label: "仅此 Bot" },
+                    { id: "project" as const, label: "整个项目" },
+                  ] as const
+                ).map((opt) => {
+                  const active = guardrailScope === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setGuardrailScope(opt.id)}
+                      style={{
+                        height: 24,
+                        padding: "0 10px",
+                        borderRadius: 999,
+                        border: "none",
+                        background: active ? "var(--m-surface)" : "transparent",
+                        color: active ? "var(--m-ink)" : "var(--m-ink-3)",
+                        fontSize: 11,
+                        fontWeight: active ? 600 : 450,
+                        cursor: "pointer",
+                      }}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {guardrailFeedback && (
+            <div
+              style={{
+                fontSize: 12,
+                color: guardrailFeedback.tone === "ok" ? "var(--status-online, #16a34a)" : "#DC2626",
+              }}
+            >
+              {guardrailFeedback.text}
+            </div>
+          )}
+        </div>
+      </div>,
+      document.body,
+    );
+  };
+
   const renderActionPopover = () => (
     <MessageActionPopover
       open={actionSheetOpen}
@@ -1681,6 +1874,7 @@ export function ChatMessageItem({
       onMultiSelect={onEnterMultiSelect ? () => onEnterMultiSelect(msg.id) : undefined}
       onOpenPickBot={canPickBot ? () => setPickOpen(true) : undefined}
       onTogglePin={onTogglePin ? () => onTogglePin(msg.id) : undefined}
+      onOpenGuardrail={msg.role === "bot" && onCreateGuardrail ? handleOpenGuardrailSheet : undefined}
       onToggleSpeak={
         isTtsSupported() && msg.text
           ? () => (onToggleSpeak ? onToggleSpeak(msg) : speakMessage(msg.id, msg.text, { apiBase }))
@@ -2985,7 +3179,33 @@ export function ChatMessageItem({
                       onToggleReaction={onToggleReaction ? (emoji) => onToggleReaction(msg.id, emoji) : undefined}
                     />
                   )}
-                  <span className="tp-msg-time">{formatShortTime(msg.createdAt)}</span>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 8, marginLeft: "auto" }}>
+                    {!isStreaming && onCreateGuardrail && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleOpenGuardrailSheet();
+                        }}
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 3,
+                          border: "none",
+                          background: "transparent",
+                          padding: "1px 4px",
+                          color: "var(--m-ink-3)",
+                          fontSize: 10.5,
+                          fontWeight: 500,
+                          cursor: "pointer",
+                        }}
+                      >
+                        <Shield size={10.5} strokeWidth={1.9} />
+                        <span>立护栏</span>
+                      </button>
+                    )}
+                    <span className="tp-msg-time">{formatShortTime(msg.createdAt)}</span>
+                  </div>
                 </div>
               </>
             )}
@@ -3007,6 +3227,7 @@ export function ChatMessageItem({
       </div>
 
       {renderActionPopover()}
+      {renderGuardrailSheet()}
       {renderLightbox()}
     </div>,
   );

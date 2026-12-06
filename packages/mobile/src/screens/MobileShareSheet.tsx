@@ -1,7 +1,26 @@
 import React, { useEffect, useMemo, useState } from "react";
-import type { FileAccessGrant, Friend, Project } from "@3pace/shared";
+import {
+  normalizeFileAccessLevel,
+  type CanonicalFileAccessLevel,
+  type FileAccessGrant,
+  type Friend,
+  type Project,
+} from "@3pace/shared";
 import { PersonAvatar } from "@3pace/ui";
-import { AlertCircle, Check, FolderKanban, Globe, Loader2, Lock, Plus, Share2, Users, X } from "lucide-react";
+import {
+  AlertCircle,
+  ArrowRightLeft,
+  Check,
+  Crown,
+  FolderKanban,
+  Globe,
+  Loader2,
+  Lock,
+  Plus,
+  Share2,
+  Users,
+  X,
+} from "lucide-react";
 import { appendAuthTokenToUrl, type MobileApiClient } from "../api.ts";
 
 export interface MobileShareSheetProps {
@@ -14,7 +33,11 @@ export interface MobileShareSheetProps {
   friends: Friend[];
   projects: Project[];
   api: MobileApiClient;
+  ownerName?: string | null;
+  sharedByName?: string | null;
+  isOwner?: boolean;
   onSaved?: (visibility: "private" | "shared", accessGrants: FileAccessGrant[]) => void;
+  onOwnerTransferred?: () => void;
   onClose: () => void;
 }
 
@@ -37,19 +60,27 @@ export function MobileShareSheet({
   friends,
   projects,
   api,
+  ownerName,
+  sharedByName,
+  isOwner = true,
   onSaved,
+  onOwnerTransferred,
   onClose,
 }: MobileShareSheetProps) {
   const [visibility, setVisibility] = useState<"private" | "shared">(initialVisibility);
   const [grants, setGrants] = useState<FileAccessGrant[]>(initialGrants);
   const [pickerTab, setPickerTab] = useState<"friend" | "project">("friend");
   const [saving, setSaving] = useState(false);
+  const [transferConfirmGrantId, setTransferConfirmGrantId] = useState<string | null>(null);
+  const [transferringId, setTransferringId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open) return;
     setVisibility(initialVisibility);
     setGrants(Array.isArray(initialGrants) ? initialGrants : []);
+    setTransferConfirmGrantId(null);
+    setTransferringId(null);
     setErrorMsg(null);
   }, [open, resourceId, initialVisibility, initialGrants]);
 
@@ -82,18 +113,42 @@ export function MobileShareSheet({
       targetKind,
       targetId,
       targetName,
-      access: "read",
+      access: "viewer",
     };
     setGrants((prev) => [...prev, nextGrant]);
     setVisibility("shared");
   };
 
-  const updateGrantAccess = (grantId: string, access: "read" | "write") => {
+  const updateGrantAccess = (grantId: string, access: CanonicalFileAccessLevel) => {
     setGrants((prev) => prev.map((g) => (g.id === grantId ? { ...g, access } : g)));
   };
 
   const removeGrant = (grantId: string) => {
+    if (transferConfirmGrantId === grantId) setTransferConfirmGrantId(null);
     setGrants((prev) => prev.filter((g) => g.id !== grantId));
+  };
+
+  const handleTransferOwner = async (grant: FileAccessGrant) => {
+    if (!isOwner || grant.targetKind !== "friend" || transferringId) return;
+    setTransferringId(grant.id);
+    setErrorMsg(null);
+    try {
+      const res =
+        resourceKind === "doc"
+          ? await api.transferDocOwner(resourceId, { newOwnerFriendId: grant.targetId })
+          : await api.transferMiniAppOwner(resourceId, { newOwnerFriendId: grant.targetId });
+      if (res.ok) {
+        setTransferConfirmGrantId(null);
+        onOwnerTransferred?.();
+        onClose();
+      } else {
+        setErrorMsg(res.error ?? "移交主人失败，请稍后重试");
+      }
+    } catch {
+      setErrorMsg("网络异常，移交主人失败");
+    } finally {
+      setTransferringId(null);
+    }
   };
 
   const handleSave = async () => {
@@ -184,6 +239,40 @@ export function MobileShareSheet({
 
         {/* Scrollable Body */}
         <div className="tp-scroll-y" style={{ padding: 16, display: "flex", flexDirection: "column", gap: 14 }}>
+          {/* Owner / Sharer Header Strip */}
+          <div
+            className="tp-hairline-b"
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              paddingBottom: 10,
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+              <Crown size={13.5} style={{ color: "var(--m-ink-2)", flexShrink: 0 }} />
+              <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--m-ink)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                {isOwner
+                  ? `主人：${ownerName || "我"}`
+                  : `由 ${sharedByName || ownerName || "好友"} 共享给你`}
+              </span>
+            </div>
+            <span
+              style={{
+                fontSize: 10.5,
+                fontWeight: 550,
+                padding: "2px 8px",
+                borderRadius: 999,
+                background: "var(--m-subtle)",
+                color: "var(--m-ink-2)",
+                flexShrink: 0,
+              }}
+            >
+              {isOwner ? "所有者" : `主人：${ownerName || sharedByName || "好友"}`}
+            </span>
+          </div>
+
           {/* Google Workspace Style Visibility Switcher */}
           <div>
             <div style={{ fontSize: 12, fontWeight: 600, color: "var(--m-ink-3)", marginBottom: 8 }}>
@@ -270,121 +359,203 @@ export function MobileShareSheet({
                     暂未指定协作者，请在下方添加好友或团队
                   </div>
                 ) : (
-                  <div
-                    style={{
-                      borderRadius: 13,
-                      border: "0.5px solid var(--m-border)",
-                      background: "var(--m-surface)",
-                      overflow: "hidden",
-                    }}
-                  >
-                    {grants.map((g, idx) => (
-                      <div
-                        key={g.id}
-                        className={idx > 0 ? "tp-hairline-t" : undefined}
-                        style={{
-                          padding: "9px 11px",
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 8,
-                        }}
-                      >
-                        <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
-                          <span
-                            style={{
-                              width: 28,
-                              height: 28,
-                              borderRadius: 999,
-                              background: "var(--m-subtle)",
-                              color: "var(--m-ink-2)",
-                              display: "inline-flex",
-                              alignItems: "center",
-                              justifyContent: "center",
-                              flexShrink: 0,
-                            }}
-                          >
-                            {g.targetKind === "project" ? <FolderKanban size={13} /> : <Users size={13} />}
-                          </span>
-                          <div style={{ minWidth: 0 }}>
-                            <div
-                              style={{
-                                fontSize: 13,
-                                fontWeight: 550,
-                                color: "var(--m-ink)",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                            >
-                              {g.targetName}
-                            </div>
-                            <div style={{ fontSize: 10.5, color: "var(--m-ink-3)" }}>
-                              {g.targetKind === "project" ? "团队成员" : "P2P 好友"}
-                            </div>
-                          </div>
-                        </div>
-
-                        <div style={{ display: "inline-flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
+                  <div>
+                    {grants.map((g, idx) => {
+                      const normAccess = normalizeFileAccessLevel(g.access);
+                      const isConfirmingTransfer = transferConfirmGrantId === g.id;
+                      const isTransferring = transferringId === g.id;
+                      return (
+                        <div
+                          key={g.id}
+                          className={idx > 0 ? "tp-hairline-t" : undefined}
+                          style={{
+                            padding: "10px 2px",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 7,
+                          }}
+                        >
                           <div
                             style={{
-                              display: "inline-flex",
-                              padding: 2,
-                              borderRadius: 999,
-                              background: "var(--m-subtle)",
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 8,
                             }}
                           >
-                            {(
-                              [
-                                { value: "read" as const, label: "可查看" },
-                                { value: "write" as const, label: "可编辑" },
-                              ] as const
-                            ).map((perm) => {
-                              const active = g.access === perm.value;
-                              return (
-                                <button
-                                  key={perm.value}
-                                  type="button"
-                                  onClick={() => updateGrantAccess(g.id, perm.value)}
+                            <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
+                              <span
+                                style={{
+                                  width: 28,
+                                  height: 28,
+                                  borderRadius: 999,
+                                  background: "var(--m-subtle)",
+                                  color: "var(--m-ink-2)",
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  justifyContent: "center",
+                                  flexShrink: 0,
+                                }}
+                              >
+                                {g.targetKind === "project" ? <FolderKanban size={13} /> : <Users size={13} />}
+                              </span>
+                              <div style={{ minWidth: 0 }}>
+                                <div
                                   style={{
-                                    height: 24,
-                                    padding: "0 8px",
-                                    borderRadius: 999,
+                                    fontSize: 13,
+                                    fontWeight: 550,
+                                    color: "var(--m-ink)",
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                    whiteSpace: "nowrap",
+                                  }}
+                                >
+                                  {g.targetName}
+                                </div>
+                                <div style={{ fontSize: 10.5, color: "var(--m-ink-3)" }}>
+                                  {g.targetKind === "project" ? "团队成员" : "P2P 好友"}
+                                </div>
+                              </div>
+                            </div>
+
+                            <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                              <div
+                                style={{
+                                  display: "inline-flex",
+                                  padding: 2,
+                                  borderRadius: 999,
+                                  background: "var(--m-subtle)",
+                                }}
+                              >
+                                {(
+                                  [
+                                    { value: "viewer" as const, label: "查看者" },
+                                    { value: "maintainer" as const, label: "维护者" },
+                                    { value: "admin" as const, label: "管理员" },
+                                  ] as const
+                                ).map((perm) => {
+                                  const active = normAccess === perm.value;
+                                  return (
+                                    <button
+                                      key={perm.value}
+                                      type="button"
+                                      onClick={() => updateGrantAccess(g.id, perm.value)}
+                                      style={{
+                                        height: 24,
+                                        padding: "0 7px",
+                                        borderRadius: 999,
+                                        border: "none",
+                                        background: active ? "var(--m-surface)" : "transparent",
+                                        color: active ? "var(--m-ink)" : "var(--m-ink-3)",
+                                        boxShadow: active ? "0 1px 2px rgba(0,0,0,0.08)" : "none",
+                                        fontSize: 10.5,
+                                        fontWeight: active ? 600 : 450,
+                                        cursor: "pointer",
+                                      }}
+                                    >
+                                      {perm.label}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                              <button
+                                type="button"
+                                aria-label={`移除 ${g.targetName}`}
+                                onClick={() => removeGrant(g.id)}
+                                className="tp-tap"
+                                style={{
+                                  width: 24,
+                                  minWidth: 24,
+                                  height: 24,
+                                  minHeight: 24,
+                                  borderRadius: 999,
+                                  border: "none",
+                                  background: "transparent",
+                                  color: "var(--m-ink-3)",
+                                }}
+                              >
+                                <X size={13.5} />
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* Inline "移交主人" action for owners on friend grants */}
+                          {isOwner && g.targetKind === "friend" && (
+                            <div
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "flex-end",
+                                gap: 6,
+                                paddingLeft: 36,
+                              }}
+                            >
+                              {isConfirmingTransfer ? (
+                                <>
+                                  <span style={{ fontSize: 11, color: "var(--m-ink-3)" }}>
+                                    移交后对方将成为主人：
+                                  </span>
+                                  <button
+                                    type="button"
+                                    disabled={isTransferring}
+                                    onClick={() => setTransferConfirmGrantId(null)}
+                                    style={{
+                                      height: 22,
+                                      padding: "0 8px",
+                                      borderRadius: 999,
+                                      border: "0.5px solid var(--m-border)",
+                                      background: "transparent",
+                                      color: "var(--m-ink-2)",
+                                      fontSize: 10.5,
+                                      cursor: "pointer",
+                                    }}
+                                  >
+                                    取消
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isTransferring}
+                                    onClick={() => void handleTransferOwner(g)}
+                                    style={{
+                                      height: 22,
+                                      padding: "0 9px",
+                                      borderRadius: 999,
+                                      border: "none",
+                                      background: "var(--m-capsule-bg)",
+                                      color: "var(--m-capsule-ink)",
+                                      fontSize: 10.5,
+                                      fontWeight: 600,
+                                      cursor: "pointer",
+                                    }}
+                                  >
+                                    {isTransferring ? "移交中…" : "确认移交"}
+                                  </button>
+                                </>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setTransferConfirmGrantId(g.id)}
+                                  style={{
+                                    display: "inline-flex",
+                                    alignItems: "center",
+                                    gap: 4,
                                     border: "none",
-                                    background: active ? "var(--m-surface)" : "transparent",
-                                    color: active ? "var(--m-ink)" : "var(--m-ink-3)",
-                                    boxShadow: active ? "0 1px 2px rgba(0,0,0,0.08)" : "none",
+                                    background: "transparent",
+                                    padding: "2px 4px",
+                                    color: "var(--m-ink-3)",
                                     fontSize: 11,
-                                    fontWeight: active ? 600 : 450,
                                     cursor: "pointer",
                                   }}
                                 >
-                                  {perm.label}
+                                  <ArrowRightLeft size={10.5} />
+                                  <span>移交主人</span>
                                 </button>
-                              );
-                            })}
-                          </div>
-                          <button
-                            type="button"
-                            aria-label={`移除 ${g.targetName}`}
-                            onClick={() => removeGrant(g.id)}
-                            className="tp-tap"
-                            style={{
-                              width: 26,
-                              minWidth: 26,
-                              height: 26,
-                              minHeight: 26,
-                              borderRadius: 999,
-                              border: "none",
-                              background: "transparent",
-                              color: "var(--m-ink-3)",
-                            }}
-                          >
-                            <X size={13.5} />
-                          </button>
+                              )}
+                            </div>
+                          )}
                         </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>

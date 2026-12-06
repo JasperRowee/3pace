@@ -1,5 +1,11 @@
 import React, { useState } from "react";
-import type { AppBootstrapSnapshot, DocItem, DocKind, LocalFileNode } from "@3pace/shared";
+import {
+  normalizeFileAccessLevel,
+  type AppBootstrapSnapshot,
+  type DocItem,
+  type DocKind,
+  type LocalFileNode,
+} from "@3pace/shared";
 import { Badge, SegmentedControl } from "@3pace/ui";
 import {
   ChevronRight,
@@ -132,6 +138,30 @@ export function HubDocsSection({
     return <FileText size={18} strokeWidth={1.75} />;
   };
 
+  const renderDocOwnerMeta = (doc: DocItem): { text: string; roleLabel?: string } => {
+    if (!doc.isRemoteShared) {
+      const grantCount = doc.visibility === "shared" ? (doc.grants?.length ?? 0) : 0;
+      return {
+        text: grantCount > 0 ? `我的 · 已共享 ${grantCount}` : "我的",
+      };
+    }
+    const sharer = doc.sharedByName || doc.ownerName || "好友";
+    const myKeys = new Set(
+      [snapshot.me.id, snapshot.me.irohNodeId, snapshot.me.name]
+        .filter((v): v is string => Boolean(v && v.trim()))
+        .map((v) => v.trim().toLowerCase()),
+    );
+    const matched = (doc.grants ?? []).find((g) => {
+      if (g.targetKind === "project" && doc.projectId && g.targetId === doc.projectId) return true;
+      const tid = (g.targetId ?? "").trim().toLowerCase();
+      const tname = (g.targetName ?? "").trim().toLowerCase();
+      return tid === "me" || myKeys.has(tid) || myKeys.has(tname);
+    });
+    const norm = normalizeFileAccessLevel(matched?.access);
+    const roleLabel = norm === "admin" ? "管理员" : norm === "maintainer" ? "维护者" : "仅查看";
+    return { text: `来自 ${sharer}`, roleLabel };
+  };
+
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       <div style={{ overflowX: "auto" }}>
@@ -149,20 +179,21 @@ export function HubDocsSection({
       </div>
 
       {scope !== "repo" && (
-        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-          {filteredDocs.map((doc) => {
+        <div style={{ display: "flex", flexDirection: "column" }}>
+          {filteredDocs.map((doc, idx) => {
             const projName = doc.projectId ? projectMap.get(doc.projectId) : null;
+            const ownerMeta = renderDocOwnerMeta(doc);
             return (
               <button
                 key={doc.id}
                 type="button"
                 onClick={() => onOpenDoc(doc.id)}
-                className="tp-hairline-box"
+                className={idx > 0 ? "tp-hairline-t" : undefined}
                 style={{
                   width: "100%",
-                  borderRadius: 12,
-                  padding: "12px 13px",
-                  background: "var(--bg-panel)",
+                  border: "none",
+                  padding: "11px 2px",
+                  background: "transparent",
                   color: "var(--ink-primary)",
                   display: "flex",
                   alignItems: "center",
@@ -172,10 +203,9 @@ export function HubDocsSection({
                 }}
               >
                 <div
-                  className="tp-hairline-box"
                   style={{
-                    width: 38,
-                    height: 38,
+                    width: 36,
+                    height: 36,
                     borderRadius: 10,
                     background: "var(--bg-subtle)",
                     display: "flex",
@@ -203,8 +233,24 @@ export function HubDocsSection({
                       </div>
                     ) : null;
                   })()}
-                  <div style={{ fontSize: 11.5, color: "var(--ink-tertiary)", marginTop: 3 }}>
-                    {doc.visibility === "shared" ? "已授权共享" : "默认私密"} · {formatShortTime(doc.updatedAt)}
+                  <div style={{ fontSize: 11.5, color: "var(--ink-tertiary)", marginTop: 3, display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
+                    <span>{ownerMeta.text}</span>
+                    {ownerMeta.roleLabel && (
+                      <span
+                        style={{
+                          fontSize: 10,
+                          fontWeight: 550,
+                          padding: "1px 6px",
+                          borderRadius: 999,
+                          background: "var(--bg-subtle)",
+                          color: "var(--ink-secondary)",
+                        }}
+                      >
+                        {ownerMeta.roleLabel}
+                      </span>
+                    )}
+                    <span>·</span>
+                    <span>{formatShortTime(doc.updatedAt)}</span>
                   </div>
                 </div>
                 {!doc.isRemoteShared && (
@@ -366,6 +412,9 @@ export function HubDocsSection({
           resourceTitle={shareDocTarget.title}
           initialVisibility={shareDocTarget.visibility}
           initialGrants={shareDocTarget.grants ?? []}
+          ownerName={shareDocTarget.ownerName || snapshot.me.name}
+          sharedByName={shareDocTarget.sharedByName}
+          isOwner={!shareDocTarget.isRemoteShared}
           friends={snapshot.friends}
           projects={snapshot.projects}
           api={api}

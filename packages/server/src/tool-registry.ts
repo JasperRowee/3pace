@@ -1,18 +1,20 @@
-import type {
-  ActionCardPayload,
-  AppBootstrapSnapshot,
-  Bot,
-  CellAlign,
-  CellFormat,
-  DocItem,
-  Message,
+import {
+  type ActionCardPayload,
+  type AppBootstrapSnapshot,
+  type Bot,
+  type CellAlign,
+  type CellFormat,
+  type DocItem,
+  type FileAccessLevel,
+  type Message,
+  canFileAccessManage,
 } from "@3pace/shared";
 import {
   generateImage,
   generateVideo,
   listAvailableMediaCapabilities,
 } from "./ai/media-gen.ts";
-import { pushMessageToP2pIfRegistered } from "./chat-engine.ts";
+import { dispatchBotToThread, pushMessageToP2pIfRegistered } from "./chat-engine.ts";
 import type { StoreHelpers, ThreePaceStore } from "./db.ts";
 import { getP2pSyncCoordinator } from "./p2p/sync.ts";
 import {
@@ -26,6 +28,7 @@ import {
   makeId,
 } from "./permissions.ts";
 import { isImPluginId, listImPlugins, queryImPluginMessages } from "./runtime/im-plugins.ts";
+import { commitDesignSpec, createInterviewCardSync } from "./runtime/interview.ts";
 import { savePersistentMemory, type SaveMemoryAction, type SaveMemoryScope } from "./runtime/memory-ops.ts";
 import { notifyPairedMobiles } from "./runtime/push-notify.ts";
 import { createWakeup } from "./runtime/wakeups.ts";
@@ -88,6 +91,8 @@ export const TOOL_DESCRIPTORS: ToolDescriptor[] = [
   { name: "im_read_messages", category: "im", description: "读取已连接的外部 IM 插件消息（支持 telegram / feishu / lark / imessage），支持关键词筛选与条数限制", surface: "read" },
   { name: "schedule_wakeup", category: "automation", description: "注册零 Token 事件驱动唤醒器（支持 on_bot_complete / on_process_exit / on_file_change / after_delay），满足条件时自动唤醒目标成员", surface: "read" },
   { name: "save_memory", category: "project", description: "持久化保存长期记忆（bot_general 通用记忆、bot_private 主人私密记忆、user_profile 用户画像），自动去重", surface: "doc_write" },
+  { name: "start_interview_card", category: "project", description: "向用户弹出结构化交互对齐问卷卡（最多 5 个关键决策题及推荐默认值），用于在编码前快速对齐关键决策", surface: "read" },
+  { name: "commit_design_spec", category: "docs", description: "将设计规格书（Spec Markdown）落盘为工作区文档并在当前会话发送规格卡片，可选自动唤醒第 2 轮进入编码实施", surface: "doc_write" },
 ];
 
 export interface ToolInvokeInput {
@@ -209,6 +214,92 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
     return { ok: true, status: "executed", code: "OK", data: saved as unknown as Record<string, unknown> };
   }
 
+  if (input.tool === "start_interview_card") {
+    const args = input.args ?? {};
+    const snapNow = store.getSnapshot();
+    const resolvedThreadId =
+      (typeof args.threadId === "string" && args.threadId.trim()) ||
+      input.threadId ||
+      snapNow.bots.find((b) => b.id === input.botId)?.dmThreadId ||
+      snapNow.threads[0]?.id ||
+      "";
+    const res = createInterviewCardSync(store, {
+      threadId: resolvedThreadId,
+      botId: typeof args.botId === "string" && args.botId.trim() ? args.botId.trim() : input.botId,
+      topic: typeof args.topic === "string" ? args.topic : "",
+      questions: Array.isArray(args.questions)
+        ? (args.questions as import("@3pace/shared").InterviewQuestion[])
+        : undefined,
+    });
+    if (!res.ok) {
+      return { ok: false, status: "confirmation_required", code: "INTERVIEW_START_FAILED", reason: res.error };
+    }
+    if (res.message) {
+      pushMessageToP2pIfRegistered(store, resolvedThreadId, res.message);
+    }
+    return { ok: true, status: "executed", code: "OK", data: res as unknown as Record<string, unknown> };
+  }
+
+  if (input.tool === "commit_design_spec") {
+    const args = input.args ?? {};
+    const snapNow = store.getSnapshot();
+    const resolvedThreadId =
+      (typeof args.threadId === "string" && args.threadId.trim()) ||
+      input.threadId ||
+      snapNow.bots.find((b) => b.id === input.botId)?.dmThreadId ||
+      snapNow.threads[0]?.id ||
+      "";
+    const res = commitDesignSpec(store, {
+      threadId: resolvedThreadId,
+      botId: typeof args.botId === "string" && args.botId.trim() ? args.botId.trim() : input.botId,
+      title: typeof args.title === "string" ? args.title : undefined,
+      specMarkdown: typeof args.specMarkdown === "string" ? args.specMarkdown : "",
+      projectId:
+        typeof args.projectId === "string"
+          ? args.projectId
+          : input.projectId !== undefined
+            ? input.projectId
+            : undefined,
+      autoWakeExecution: args.autoWakeExecution === true,
+      skipAutoWake: args.skipAutoWake === true,
+    });
+    if (!res.ok) {
+      return { ok: false, status: "confirmation_required", code: "DESIGN_SPEC_COMMIT_FAILED", reason: res.error };
+    }
+    if (res.message && res.threadId) {
+      pushMessageToP2pIfRegistered(store, res.threadId, res.message);
+    }
+    if (res.doc && res.doc.visibility === "shared" && (store.getSnapshot().friends ?? []).length > 0) {
+      void getP2pSyncCoordinator(store).pushDocUpdate(res.doc).catch(() => {});
+    }
+    let autoWokeExecution = false;
+    if (
+      res.shouldAutoWake &&
+      res.botId &&
+      res.threadId &&
+      res.autoWakeText &&
+      process.env.THREE_PACE_TEST_MODE !== "1" &&
+      !process.env.VITEST
+    ) {
+      try {
+        dispatchBotToThread(store, {
+          fromBotId: res.botId,
+          targetThreadId: res.threadId,
+          text: res.autoWakeText,
+        });
+        autoWokeExecution = true;
+      } catch {
+        autoWokeExecution = false;
+      }
+    }
+    return {
+      ok: true,
+      status: "executed",
+      code: "OK",
+      data: { ...res, autoWokeExecution } as unknown as Record<string, unknown>,
+    };
+  }
+
   const sideEffects: {
     p2pMessageToPush: { threadId: string; message: Message } | null;
     updatedDocToPush: DocItem | null;
@@ -298,17 +389,47 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
       }
     };
 
-    const guardrailActionSummary = `${input.tool} ${typeof args.summary === "string" ? args.summary : ""} ${typeof args.command === "string" ? args.command : ""} ${typeof args.script === "string" ? args.script : ""} ${targetDoc?.title ?? ""}`.trim();
-    const guardrail = evaluateBotCustomGuardrails(bot, input.tool, guardrailActionSummary);
+    const guardrailFilePath =
+      typeof args.filePath === "string"
+        ? args.filePath
+        : typeof args.path === "string"
+          ? args.path
+          : typeof args.relativePath === "string"
+            ? args.relativePath
+            : typeof args.targetPath === "string"
+              ? args.targetPath
+              : "";
+    const guardrailActionSummary = `${input.tool} ${guardrailFilePath} ${typeof args.summary === "string" ? args.summary : ""} ${typeof args.command === "string" ? args.command : ""} ${typeof args.script === "string" ? args.script : ""} ${targetDoc?.title ?? ""}`.trim();
+    const guardrail = evaluateBotCustomGuardrails(bot, input.tool, guardrailActionSummary, {
+      projectRules: project?.guardrailRules,
+      filePath: guardrailFilePath || null,
+    });
+    const bumpGuardrailHit = () => {
+      if (!guardrail.ruleId) return;
+      if (guardrail.scope === "project" && project && Array.isArray(project.guardrailRules)) {
+        const matched = project.guardrailRules.find((r) => r.id === guardrail.ruleId);
+        if (matched) matched.hitCount = (matched.hitCount ?? 0) + 1;
+      } else if (Array.isArray(bot.callPolicy?.customGuardrails)) {
+        const matched = bot.callPolicy.customGuardrails.find((r) => r.id === guardrail.ruleId);
+        if (matched) matched.hitCount = (matched.hitCount ?? 0) + 1;
+      }
+    };
     if (guardrail.policy === "deny") {
+      bumpGuardrailHit();
       return {
         ok: false,
         status: "confirmation_required",
         code: "BOT_CUSTOM_GUARDRAIL_DENIED",
-        reason: `Bot「${bot.name}」的自定义护栏规则「${guardrail.ruleName}」禁止执行此操作（${input.tool}）。`,
+        reason: `硬护栏规则「${guardrail.ruleName}」已静默拦截此操作（${input.tool}）。请遵守该约束并改用合规替代方案，无需打扰用户审批。`,
+        data: {
+          ruleId: guardrail.ruleId,
+          ruleName: guardrail.ruleName,
+          scope: guardrail.scope ?? "bot",
+        },
       };
     }
     if (guardrail.policy === "confirm" && !approvedCard) {
+      bumpGuardrailHit();
       const reason = `Bot「${bot.name}」触发自定义护栏规则「${guardrail.ruleName}」，需人工确认后才能执行（${input.tool}）。`;
       const guardrailDecision: PermissionDecision = {
         allowed: false,
@@ -443,7 +564,15 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
         const targetKind = (args.targetKind as "friend" | "project") ?? "friend";
         const targetId = String(args.targetId ?? "");
         const targetName = String(args.targetName ?? targetId);
-        const access = (args.access as "read" | "write") ?? "read";
+        const rawAccess = args.access;
+        const access: FileAccessLevel =
+          rawAccess === "viewer" ||
+          rawAccess === "maintainer" ||
+          rawAccess === "admin" ||
+          rawAccess === "read" ||
+          rawAccess === "write"
+            ? rawAccess
+            : "viewer";
         if (doc.projectId && targetKind === "friend" && !approvedCard) {
           const docProj = snap.projects.find((p) => p.id === doc.projectId);
           if (docProj && !docProj.memberFriendIds.includes(targetId)) {
@@ -451,11 +580,19 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
             if (!pp.allowed) return recordCardResult(pp, doc.title);
           }
         }
-        if (doc.ownerId !== callerUserId && !approvedCard) {
+        const callerCanManage =
+          doc.ownerId === callerUserId ||
+          (doc.grants ?? []).some(
+            (g) =>
+              canFileAccessManage(g.access) &&
+              ((g.targetKind === "friend" && g.targetId === callerUserId) ||
+                (g.targetKind === "project" && userProjectIds.includes(g.targetId))),
+          );
+        if (!callerCanManage && !approvedCard) {
           const created = createActionCardAndNeedsYou(snap, helpers, {
             threadId, bot, kind: "permission_confirm", surface: "file_share", targetName: doc.title,
             actionSummary: `${callerUserId} 请求为 ${targetName} 开通《${doc.title}》的 ${access} 权限`,
-            pendingOp: { kind: "file_share_grant", docId: doc.id, targetKind, targetId, targetName, access, summary: `授权 ${targetName} 访问《${doc.title}》` },
+            pendingOp: { kind: "file_share_grant", docId: doc.id, targetKind, targetId, targetName, access: access === "viewer" || access === "read" ? "read" : "write", summary: `授权 ${targetName} 访问《${doc.title}》` },
           });
           sideEffects.p2pMessageToPush = { threadId: created.message.threadId, message: structuredClone(created.message) };
           return { ok: false, status: "confirmation_required", code: "FILE_ACCESS_REQUIRED", reason: created.card.actionSummary, actionCard: created.card, needsYou: created.needsYou };

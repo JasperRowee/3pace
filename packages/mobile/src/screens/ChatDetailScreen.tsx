@@ -1,6 +1,7 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   getNativeEffortOptions,
+  normalizeDesignFirstMode,
   type ActionCardPayload,
   type AppBootstrapSnapshot,
   type Bot,
@@ -15,6 +16,7 @@ import {
   type Message,
   type MessageReaction,
   type ReviewDiffItem,
+  type RhythmDesignFirst,
   type ServerEvent,
   type SkillSharePayload,
   type ThreadSummary,
@@ -114,6 +116,16 @@ const EXECUTION_EFFORT_OPTIONS: ReadonlyArray<{
   { value: "medium", label: "中" },
   { value: "high", label: "高" },
   { value: "max", label: "最高" },
+];
+
+const DESIGN_FIRST_OPTIONS: ReadonlyArray<{
+  value: RhythmDesignFirst;
+  label: string;
+}> = [
+  { value: "auto", label: "自动" },
+  { value: "off", label: "直接干" },
+  { value: "self_design", label: "自主想透再干" },
+  { value: "align_first", label: "先拍板再干" },
 ];
 
 function readSavedGroupRouting(groupId: string): GroupRecipientRouting | null {
@@ -220,6 +232,7 @@ export function ChatDetailScreen({
   const [workflowTab, setWorkflowTab] = useState<WorkflowTopMode>("none");
   const [localDiscussionOverride, setLocalDiscussionOverride] = useState<DiscussionChannelState | null>(null);
   const [executionEffort, setExecutionEffort] = useState<AbstractExecutionEffort>("auto");
+  const [designFirstMode, setDesignFirstMode] = useState<RhythmDesignFirst>("auto");
   const lastSentGuardRef = useRef<{ sig: string; at: number } | null>(null);
   const [previewTarget, setPreviewTarget] = useState<MobileFilePreviewTarget | null>(null);
   const [forwardSource, setForwardSource] = useState<ForwardSourcePayload | null>(null);
@@ -1049,6 +1062,7 @@ export function ChatDetailScreen({
         ? { discussion: { ...effectiveDiscussionState, enabled: true } }
         : {}),
       ...(workflowTab === "execute" && executionEffort !== "auto" ? { dispatchEffort: executionEffort } : {}),
+      ...(workflowTab === "execute" ? { designFirst: designFirstMode } : {}),
       ...(effectiveLoopEnabled
         ? { loopEnabled: true, loopMaxRounds: effectiveLoopMaxRounds }
         : { loopEnabled: false }),
@@ -2149,6 +2163,19 @@ export function ChatDetailScreen({
                 onOpenCapsule={openCapsule}
                 onOpenAttachment={handleOpenAttachment}
                 onOpenLocalFileLink={handleOpenLocalFileLink}
+                projectId={targetGroup?.projectId ?? null}
+                onCreateGuardrail={
+                  isRemovedByPeer
+                    ? undefined
+                    : async (payload) =>
+                        api.createGuardrailFromMistake({
+                          botId: payload.scope === "bot" ? (payload.botId || targetBot?.id) : undefined,
+                          projectId: payload.scope === "project" ? (targetGroup?.projectId ?? undefined) : undefined,
+                          scope: payload.scope,
+                          mistakeText: payload.mistakeText,
+                          sourceMessageId: payload.sourceMessageId,
+                        })
+                }
                 precedingUserMsgIsMe={precedingUserMsgIsMeByMsgId.get(msg.id) ?? false}
               />
             </div>
@@ -2397,10 +2424,14 @@ export function ChatDetailScreen({
                   }
                   const workflowMode: Group["workflowMode"] =
                     resolvedWorkMode === "auto" ? "chat" : resolvedWorkMode;
+                  const resolvedDesignFirst = normalizeDesignFirstMode(rhythm);
                   const specEnabled =
                     resolvedWorkMode === "self_claim"
                       ? true
-                      : rhythm.specSplit === "on" || (!rhythm.specSplit && rhythm.execution === "sdd");
+                      : resolvedDesignFirst !== "off" &&
+                        (resolvedDesignFirst === "self_design" ||
+                          resolvedDesignFirst === "align_first" ||
+                          rhythm.execution === "sdd");
                   const requirePlanApproval =
                     rhythm.approvalMode === "on" ||
                     (!rhythm.approvalMode &&
@@ -2673,6 +2704,48 @@ export function ChatDetailScreen({
                                     key={opt.value}
                                     type="button"
                                     onClick={() => setExecutionEffort(opt.value)}
+                                    className="tp-tap"
+                                    style={{
+                                      height: 25,
+                                      minHeight: 25,
+                                      padding: "0 9px",
+                                      borderRadius: 999,
+                                      border: active ? "1px solid var(--m-ink)" : "1px solid var(--m-border)",
+                                      background: active ? "var(--m-capsule-bg)" : "var(--m-surface)",
+                                      color: active ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
+                                      fontSize: 11.5,
+                                      fontWeight: active ? 600 : 450,
+                                    }}
+                                  >
+                                    {opt.label}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+
+                          {/* 先行设计 (Design-First Mode: 自动 / 直接干 / 自主想透再干 / 先拍板再干) */}
+                          <div
+                            className="tp-hairline-t"
+                            style={{
+                              paddingTop: 8,
+                              display: "flex",
+                              alignItems: "flex-start",
+                              justifyContent: "space-between",
+                              gap: 8,
+                            }}
+                          >
+                            <span style={{ fontSize: 11.5, color: "var(--m-ink-3)", flexShrink: 0, lineHeight: "25px" }}>
+                              先行设计
+                            </span>
+                            <div style={{ display: "inline-flex", alignItems: "center", gap: 5, flexWrap: "wrap", justifyContent: "flex-end" }}>
+                              {DESIGN_FIRST_OPTIONS.map((opt) => {
+                                const active = designFirstMode === opt.value;
+                                return (
+                                  <button
+                                    key={opt.value}
+                                    type="button"
+                                    onClick={() => setDesignFirstMode(opt.value)}
                                     className="tp-tap"
                                     style={{
                                       height: 25,

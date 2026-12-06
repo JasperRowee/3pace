@@ -1,16 +1,19 @@
 import crypto from "node:crypto";
-import type {
-  ActionCardPayload,
-  AppBootstrapSnapshot,
-  Bot,
-  DocItem,
-  Group,
-  Message,
-  NeedsYouItem,
-  Project,
-  TeamPermissionDomain,
-  TeamPermissionsConfig,
-  TeamRole,
+import {
+  type ActionCardPayload,
+  type AppBootstrapSnapshot,
+  type Bot,
+  type BotGuardrailRule,
+  type DocItem,
+  type Group,
+  type Message,
+  type NeedsYouItem,
+  type Project,
+  type TeamPermissionDomain,
+  type TeamPermissionsConfig,
+  type TeamRole,
+  canFileAccessManage,
+  canFileAccessWrite,
 } from "@3pace/shared";
 import type { PendingCardOp, StoreHelpers } from "./db.ts";
 
@@ -163,18 +166,20 @@ export function checkProjectContentPolicy(params: {
   return { allowed: true, requiresConfirmation: false, code: "OK", surface: "file_share", reason: "Allowed" };
 }
 
-/** Permission Engine 3: Google Workspace File Access Model */
+/** Permission Engine 3: Google Workspace 4-Tier File Access Model (viewer / maintainer / admin / owner) */
 export function checkFileAccess(params: {
   doc: DocItem;
   userId: string;
   userProjectIds: string[];
-  requiredAccess: "read" | "write";
+  requiredAccess: "read" | "write" | "viewer" | "maintainer" | "admin" | "manage";
 }): PermissionDecision {
   const { doc, userId, userProjectIds, requiredAccess } = params;
   if (doc.ownerId === userId) {
     return { allowed: true, requiresConfirmation: false, code: "OK", surface: "file_share", reason: "Owner access" };
   }
 
+  const normalizedRequired: "read" | "write" =
+    requiredAccess === "read" || requiredAccess === "viewer" ? "read" : "write";
   const makeFileOp = (reason: string): PendingCardOp => ({
     kind: "file_share_grant",
     docId: doc.id,
@@ -183,20 +188,30 @@ export function checkFileAccess(params: {
     callerUserId: userId,
     projectId: doc.projectId ?? null,
     blockedCode: "FILE_ACCESS_REQUIRED",
-    requiredAccess,
-    access: requiredAccess,
+    requiredAccess: normalizedRequired,
+    access: normalizedRequired,
     summary: reason,
   });
 
-  const matching = doc.grants.filter(
+  const matching = (doc.grants ?? []).filter(
     (g) => (g.targetKind === "friend" && g.targetId === userId) || (g.targetKind === "project" && userProjectIds.includes(g.targetId)),
   );
   if (matching.length === 0) {
     const reason = `文件《${doc.title}》默认私有或未向 ${userId} 授权，需所有者授予访问权限。`;
     return deny("FILE_ACCESS_REQUIRED", "file_share", reason, undefined, makeFileOp(reason));
   }
-  if (requiredAccess === "write" && !matching.some((g) => g.access === "write")) {
-    const reason = `调用者对《${doc.title}》仅有只读权限 (read)，写入需升级授权。`;
+  if (requiredAccess === "admin" || requiredAccess === "manage") {
+    if (!matching.some((g) => canFileAccessManage(g.access))) {
+      const reason = `调用者对《${doc.title}》缺少管理员权限 (admin)，无法管理协作者权限。`;
+      return deny("FILE_ACCESS_REQUIRED", "file_share", reason, undefined, makeFileOp(reason));
+    }
+    return { allowed: true, requiresConfirmation: false, code: "OK", surface: "file_share", reason: "Admin granted" };
+  }
+  if (
+    (requiredAccess === "write" || requiredAccess === "maintainer") &&
+    !matching.some((g) => canFileAccessWrite(g.access))
+  ) {
+    const reason = `调用者对《${doc.title}》仅有查看权限 (viewer)，写入需升级为维护者或管理员授权。`;
     return deny("FILE_ACCESS_REQUIRED", "file_share", reason, undefined, makeFileOp(reason));
   }
   return { allowed: true, requiresConfirmation: false, code: "OK", surface: "file_share", reason: "Granted" };
@@ -696,6 +711,7 @@ export interface BotGuardrailEvalResult {
   policy: "allow" | "confirm" | "deny";
   ruleName?: string;
   ruleId?: string;
+  scope?: "bot" | "project";
 }
 
 const GUARDRAIL_DOMAIN_KEYWORDS: Array<{ ruleKeywords: string[]; actionKeywords: string[] }> = [
@@ -721,46 +737,91 @@ const GUARDRAIL_DOMAIN_KEYWORDS: Array<{ ruleKeywords: string[]; actionKeywords:
   },
 ];
 
+const GUARDRAIL_STOPWORDS = new Set([
+  "do",
+  "not",
+  "to",
+  "in",
+  "on",
+  "no",
+  "the",
+  "for",
+  "run",
+  "use",
+  "edit",
+  "不要",
+  "禁止",
+  "不能",
+  "不准",
+  "必须",
+]);
+
 export function evaluateBotCustomGuardrails(
   bot: Pick<Bot, "callPolicy"> | null | undefined,
   toolName: string,
   actionSummary = "",
+  opts?: { projectRules?: BotGuardrailRule[]; filePath?: string | null },
 ): BotGuardrailEvalResult {
-  const rules = bot?.callPolicy?.customGuardrails;
-  if (!Array.isArray(rules) || rules.length === 0) {
+  const botRules = Array.isArray(bot?.callPolicy?.customGuardrails) ? bot!.callPolicy!.customGuardrails : [];
+  const projRules = Array.isArray(opts?.projectRules) ? opts!.projectRules : [];
+  const taggedRules: Array<{ rule: BotGuardrailRule; scope: "bot" | "project" }> = [
+    ...botRules.map((rule) => ({ rule, scope: (rule.scope ?? "bot") as "bot" | "project" })),
+    ...projRules.map((rule) => ({ rule, scope: (rule.scope ?? "project") as "bot" | "project" })),
+  ];
+  if (taggedRules.length === 0) {
     return { policy: "allow" };
   }
-  const haystack = `${toolName} ${actionSummary}`.toLowerCase().trim();
+  const haystack = `${toolName} ${opts?.filePath ?? ""} ${actionSummary}`.toLowerCase().trim();
   if (!haystack) return { policy: "allow" };
 
   let matchedConfirm: BotGuardrailEvalResult | null = null;
 
-  for (const rule of rules) {
-    if (!rule || typeof rule.name !== "string" || !rule.name.trim()) continue;
+  for (const { rule, scope } of taggedRules) {
+    if (!rule || rule.enabled === false) continue;
+    // Only enforce hard_block or legacy rules (policy deny/confirm); soft_rule is prompt-only guidance.
+    if (rule.kind === "soft_rule") continue;
+    if (rule.policy !== "deny" && rule.policy !== "confirm") continue;
+    if (typeof rule.name !== "string" || !rule.name.trim()) continue;
+
     const ruleName = rule.name.trim();
-    const ruleText = `${ruleName} ${rule.description ?? ""}`.toLowerCase();
-    const ruleTokens = ruleText
-      .split(/[\s,，、/|;:：()（）【】[\]]+/)
-      .map((t) => t.trim())
-      .filter((t) => t.length >= 2);
+    const pattern = typeof rule.pattern === "string" ? rule.pattern.trim().toLowerCase() : "";
+    if (pattern.length > 0) {
+      // Deterministic match on explicit pattern only — never match arbitrary words from rule.name/description
+      if (!haystack.includes(pattern)) continue;
+    } else {
+      const ruleText = `${ruleName} ${rule.description ?? ""}`.toLowerCase();
+      const ruleTokens = ruleText
+        .split(/[\s,，、/|;:：()（）【】[\]]+/)
+        .map((t) => t.trim())
+        .filter((t) => {
+          if (!t || GUARDRAIL_STOPWORDS.has(t)) return false;
+          const isAscii = /^[\x00-\x7F]+$/.test(t);
+          return isAscii ? t.length >= 3 : t.length >= 2;
+        });
 
-    const directMatch =
-      haystack.includes(ruleName.toLowerCase()) ||
-      ruleTokens.some((tok) => haystack.includes(tok));
+      const tokenMatch = ruleTokens.some((tok) => {
+        const isAscii = /^[\x00-\x7F]+$/.test(tok);
+        if (!isAscii) return haystack.includes(tok);
+        const escaped = tok.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        return new RegExp(`(?:^|[^a-z0-9_])${escaped}(?:$|[^a-z0-9_])`, "i").test(haystack);
+      });
 
-    const domainMatch = GUARDRAIL_DOMAIN_KEYWORDS.some(
-      (group) =>
-        group.ruleKeywords.some((rk) => ruleText.includes(rk)) &&
-        group.actionKeywords.some((ak) => haystack.includes(ak)),
-    );
+      const directMatch = haystack.includes(ruleName.toLowerCase()) || tokenMatch;
 
-    if (!directMatch && !domainMatch) continue;
+      const domainMatch = GUARDRAIL_DOMAIN_KEYWORDS.some(
+        (group) =>
+          group.ruleKeywords.some((rk) => ruleText.includes(rk)) &&
+          group.actionKeywords.some((ak) => haystack.includes(ak)),
+      );
+
+      if (!directMatch && !domainMatch) continue;
+    }
 
     if (rule.policy === "deny") {
-      return { policy: "deny", ruleName, ruleId: rule.id };
+      return { policy: "deny", ruleName, ruleId: rule.id, scope };
     }
     if (rule.policy === "confirm" && !matchedConfirm) {
-      matchedConfirm = { policy: "confirm", ruleName, ruleId: rule.id };
+      matchedConfirm = { policy: "confirm", ruleName, ruleId: rule.id, scope };
     }
   }
 

@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import type {
   AppBootstrapSnapshot,
   BotCallPolicy,
+  BotGuardrailRule,
   Friend,
   Project,
   ProjectContentPolicy,
@@ -16,6 +17,7 @@ import {
   Lock,
   MessageSquare,
   Plus,
+  Shield,
   Trash2,
   UserPlus,
   Users,
@@ -171,6 +173,13 @@ export function ContactsTab({
   const [projectCustomPermsOverrides, setProjectCustomPermsOverrides] = useState<
     Record<string, TeamCustomPermission[]>
   >({});
+  const [projectGuardrailsOverrides, setProjectGuardrailsOverrides] = useState<
+    Record<string, BotGuardrailRule[]>
+  >({});
+  const [busyProjGrId, setBusyProjGrId] = useState<string | null>(null);
+  const [addingProjGrOpen, setAddingProjGrOpen] = useState(false);
+  const [newProjGrName, setNewProjGrName] = useState("");
+  const [newProjGrKind, setNewProjGrKind] = useState<"hard_block" | "soft_rule">("soft_rule");
   const [addingTeamPermOpen, setAddingTeamPermOpen] = useState(false);
   const [newTeamPermName, setNewTeamPermName] = useState("");
   const [newTeamPermDesc, setNewTeamPermDesc] = useState("");
@@ -1493,14 +1502,7 @@ export function ContactsTab({
                       <Lock size={13} />
                       <span>项目共享内容限制（对成员自有 Bot 强制生效）</span>
                     </div>
-                    <div
-                      style={{
-                        borderRadius: 14,
-                        border: "1px solid var(--m-border)",
-                        background: "var(--m-surface)",
-                        overflow: "hidden",
-                      }}
-                    >
+                    <div>
                       {PROJECT_POLICY_ITEMS.map((item, idx) => (
                         <div
                           key={item.key}
@@ -1510,7 +1512,7 @@ export function ContactsTab({
                             alignItems: "center",
                             justifyContent: "space-between",
                             gap: 10,
-                            padding: "10px 13px",
+                            padding: "10px 2px",
                           }}
                         >
                           <span style={{ fontSize: 13, color: "var(--m-ink-2)" }}>
@@ -1526,6 +1528,307 @@ export function ContactsTab({
                       ))}
                     </div>
                   </div>
+
+                  {/* 3.5 项目护栏与工程铁律 (Poteto Guardrails Slim Row UI) */}
+                  {(() => {
+                    const rules =
+                      projectGuardrailsOverrides[selectedProject.id] ??
+                      selectedProject.guardrailRules ??
+                      [];
+                    const hardRules = rules.filter((r) => r.kind !== "soft_rule");
+                    const softRules = rules.filter((r) => r.kind === "soft_rule");
+
+                    const handleAddProjGuardrail = async () => {
+                      const trimmed = newProjGrName.trim();
+                      if (!trimmed) return;
+                      const rule: BotGuardrailRule = {
+                        id: `pgr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                        name: trimmed,
+                        kind: newProjGrKind,
+                        scope: "project",
+                        enabled: true,
+                        policy: "confirm",
+                        createdAt: Date.now(),
+                      };
+                      const next = [...rules, rule];
+                      setProjectGuardrailsOverrides((prev) => ({ ...prev, [selectedProject.id]: next }));
+                      await api.updateProject(selectedProject.id, { guardrailRules: next });
+                      setNewProjGrName("");
+                      setAddingProjGrOpen(false);
+                    };
+
+                    const handleToggleProjGuardrail = async (ruleId: string, enabled: boolean) => {
+                      if (busyProjGrId === ruleId) return;
+                      setBusyProjGrId(ruleId);
+                      const next = rules.map((r) => (r.id === ruleId ? { ...r, enabled } : r));
+                      setProjectGuardrailsOverrides((prev) => ({ ...prev, [selectedProject.id]: next }));
+                      try {
+                        const res = await api.updateProjectGuardrail(selectedProject.id, ruleId, { enabled });
+                        if (!res.ok) {
+                          await api.updateProject(selectedProject.id, { guardrailRules: next });
+                        }
+                      } finally {
+                        setBusyProjGrId(null);
+                      }
+                    };
+
+                    const handleDeleteProjGuardrail = async (ruleId: string) => {
+                      if (busyProjGrId === ruleId) return;
+                      setBusyProjGrId(ruleId);
+                      const next = rules.filter((r) => r.id !== ruleId);
+                      setProjectGuardrailsOverrides((prev) => ({ ...prev, [selectedProject.id]: next }));
+                      try {
+                        const res = await api.deleteProjectGuardrail(selectedProject.id, ruleId);
+                        if (!res.ok) {
+                          await api.updateProject(selectedProject.id, { guardrailRules: next });
+                        }
+                      } finally {
+                        setBusyProjGrId(null);
+                      }
+                    };
+
+                    const renderProjRuleRow = (rule: BotGuardrailRule, idx: number) => {
+                      const isEnabled = rule.enabled !== false;
+                      const isSoft = rule.kind === "soft_rule";
+                      const hits = typeof rule.hitCount === "number" && rule.hitCount > 0 ? rule.hitCount : 0;
+                      const pillLabel = isSoft
+                        ? "软铁律"
+                        : rule.policy === "deny"
+                          ? "禁止"
+                          : rule.policy === "confirm"
+                            ? "需确认"
+                            : "允许";
+                      return (
+                        <div
+                          key={rule.id}
+                          className={idx > 0 ? "tp-hairline-t" : undefined}
+                          style={{
+                            padding: "9px 2px",
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 8,
+                            opacity: isEnabled ? 1 : 0.52,
+                          }}
+                        >
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                              <span style={{ fontSize: 12.5, fontWeight: 550, color: "var(--m-ink)" }}>
+                                {rule.name}
+                              </span>
+                              {hits > 0 && (
+                                <span
+                                  style={{
+                                    fontSize: 10,
+                                    fontWeight: 600,
+                                    padding: "1px 6px",
+                                    borderRadius: 999,
+                                    background: "rgba(22,163,74,0.12)",
+                                    color: "var(--status-online, #16a34a)",
+                                  }}
+                                >
+                                  已拦截 {hits} 次
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                          <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                            <span
+                              style={{
+                                fontSize: 10.5,
+                                fontWeight: 550,
+                                padding: "2px 7px",
+                                borderRadius: 999,
+                                background: "var(--m-subtle)",
+                                color: "var(--m-ink-2)",
+                              }}
+                            >
+                              {pillLabel}
+                            </span>
+                            <Switch
+                              checked={isEnabled}
+                              onChange={(next) => void handleToggleProjGuardrail(rule.id, next)}
+                            />
+                            <button
+                              type="button"
+                              aria-label={`删除护栏 ${rule.name}`}
+                              onClick={() => void handleDeleteProjGuardrail(rule.id)}
+                              className="tp-tap"
+                              style={{
+                                width: 24,
+                                minWidth: 24,
+                                height: 24,
+                                minHeight: 24,
+                                borderRadius: 999,
+                                border: "none",
+                                background: "transparent",
+                                color: "var(--m-ink-3)",
+                              }}
+                            >
+                              <Trash2 size={12.5} />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    };
+
+                    return (
+                      <div className="tp-hairline-t" style={{ paddingTop: 14 }}>
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 8,
+                            marginBottom: 8,
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, fontWeight: 650 }}>
+                            <Shield size={13} />
+                            <span>项目护栏与工程铁律（{rules.length}）</span>
+                          </div>
+                          {!addingProjGrOpen && (
+                            <button
+                              type="button"
+                              onClick={() => setAddingProjGrOpen(true)}
+                              className="tp-tap"
+                              style={{
+                                height: 26,
+                                minHeight: 26,
+                                padding: "0 10px",
+                                borderRadius: 999,
+                                border: "0.5px solid var(--m-border)",
+                                background: "var(--m-surface)",
+                                color: "var(--m-ink)",
+                                fontSize: 11.5,
+                                fontWeight: 600,
+                                gap: 3,
+                              }}
+                            >
+                              <Plus size={12} />
+                              <span>添加护栏</span>
+                            </button>
+                          )}
+                        </div>
+
+                        {addingProjGrOpen && (
+                          <div
+                            className="tp-hairline-b"
+                            style={{ marginBottom: 8, paddingBottom: 10, display: "flex", flexDirection: "column", gap: 7 }}
+                          >
+                            <div style={{ display: "inline-flex", padding: 2, borderRadius: 999, background: "var(--m-subtle)", alignSelf: "flex-start" }}>
+                              {(
+                                [
+                                  { id: "soft_rule" as const, label: "工程铁律" },
+                                  { id: "hard_block" as const, label: "硬拦截护栏" },
+                                ] as const
+                              ).map((k) => {
+                                const active = newProjGrKind === k.id;
+                                return (
+                                  <button
+                                    key={k.id}
+                                    type="button"
+                                    onClick={() => setNewProjGrKind(k.id)}
+                                    style={{
+                                      height: 24,
+                                      padding: "0 9px",
+                                      borderRadius: 999,
+                                      border: "none",
+                                      background: active ? "var(--m-surface)" : "transparent",
+                                      color: active ? "var(--m-ink)" : "var(--m-ink-3)",
+                                      fontSize: 11,
+                                      fontWeight: active ? 600 : 450,
+                                      cursor: "pointer",
+                                    }}
+                                  >
+                                    {k.label}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                              <input
+                                type="text"
+                                value={newProjGrName}
+                                onChange={(e) => setNewProjGrName(e.target.value)}
+                                placeholder="输入项目护栏或工程铁律…"
+                                style={{
+                                  flex: 1,
+                                  height: 34,
+                                  borderRadius: 9,
+                                  border: "0.5px solid var(--m-border)",
+                                  background: "var(--m-surface)",
+                                  color: "var(--m-ink)",
+                                  padding: "0 10px",
+                                  fontSize: 12.5,
+                                  outline: "none",
+                                }}
+                              />
+                              <button
+                                type="button"
+                                onClick={() => setAddingProjGrOpen(false)}
+                                className="tp-tap"
+                                style={{
+                                  height: 32,
+                                  padding: "0 10px",
+                                  borderRadius: 999,
+                                  border: "0.5px solid var(--m-border)",
+                                  background: "transparent",
+                                  color: "var(--m-ink-2)",
+                                  fontSize: 11.5,
+                                }}
+                              >
+                                取消
+                              </button>
+                              <button
+                                type="button"
+                                disabled={!newProjGrName.trim()}
+                                onClick={() => void handleAddProjGuardrail()}
+                                className="tp-tap"
+                                style={{
+                                  height: 32,
+                                  padding: "0 12px",
+                                  borderRadius: 999,
+                                  border: "none",
+                                  background: newProjGrName.trim() ? "var(--m-capsule-bg)" : "var(--m-subtle)",
+                                  color: newProjGrName.trim() ? "var(--m-capsule-ink)" : "var(--m-ink-3)",
+                                  fontSize: 11.5,
+                                  fontWeight: 600,
+                                }}
+                              >
+                                添加
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        {rules.length === 0 ? (
+                          <div style={{ fontSize: 12, color: "var(--m-ink-3)", padding: "4px 2px" }}>
+                            暂无项目级护栏，可在群聊消息下点「立护栏」或点击右上角添加。
+                          </div>
+                        ) : (
+                          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                            {hardRules.length > 0 && (
+                              <div>
+                                <div style={{ fontSize: 10.5, fontWeight: 600, color: "var(--m-ink-3)", marginBottom: 2 }}>
+                                  硬拦截护栏 · {hardRules.length}
+                                </div>
+                                {hardRules.map((rule, idx) => renderProjRuleRow(rule, idx))}
+                              </div>
+                            )}
+                            {softRules.length > 0 && (
+                              <div className={hardRules.length > 0 ? "tp-hairline-t" : undefined} style={hardRules.length > 0 ? { paddingTop: 8 } : undefined}>
+                                <div style={{ fontSize: 10.5, fontWeight: 600, color: "var(--m-ink-3)", marginBottom: 2 }}>
+                                  工程铁律 · {softRules.length}/15
+                                </div>
+                                {softRules.map((rule, idx) => renderProjRuleRow(rule, idx))}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
 
                   {/* 4. 团队自定义权限 (+ 添加自定义权限) */}
                   {(() => {
@@ -1725,33 +2028,17 @@ export function ContactsTab({
                         )}
 
                         {customPerms.length === 0 ? (
-                          <div
-                            style={{
-                              padding: "11px 12px",
-                              borderRadius: 12,
-                              border: "0.5px dashed var(--m-border-strong)",
-                              background: "var(--m-card-soft)",
-                              fontSize: 12,
-                              color: "var(--m-ink-3)",
-                            }}
-                          >
+                          <div style={{ fontSize: 12, color: "var(--m-ink-3)", padding: "4px 2px" }}>
                             暂无自定义团队权限，可按需添加（如资金交易、发版部署等）
                           </div>
                         ) : (
-                          <div
-                            style={{
-                              borderRadius: 14,
-                              border: "1px solid var(--m-border)",
-                              background: "var(--m-surface)",
-                              overflow: "hidden",
-                            }}
-                          >
+                          <div>
                             {customPerms.map((perm, idx) => (
                               <div
                                 key={perm.id}
                                 className={idx > 0 ? "tp-hairline-t" : undefined}
                                 style={{
-                                  padding: "10px 12px",
+                                  padding: "10px 2px",
                                   display: "flex",
                                   alignItems: "center",
                                   justifyContent: "space-between",

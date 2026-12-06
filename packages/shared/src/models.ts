@@ -261,6 +261,17 @@ export interface BotGuardrailRule {
   name: string;
   description?: string;
   policy: "allow" | "confirm" | "deny";
+  /** Poteto-style classification: deterministic server-side block/confirm vs concise soft engineering rule (capped <= 15) */
+  kind?: "hard_block" | "soft_rule";
+  scope?: "bot" | "project";
+  /** Optional path/tool/command match pattern for deterministic hard_block enforcement */
+  pattern?: string;
+  /** Default true; 1-click toggle without deleting */
+  enabled?: boolean;
+  /** Number of times this guardrail intercepted/prevented a mistake */
+  hitCount?: number;
+  sourceMessageId?: string;
+  createdAt?: number;
 }
 
 export interface TeamCustomPermission {
@@ -375,6 +386,14 @@ export type WorkflowItem = WorkflowDefinition;
 
 export type RhythmWorkMode = "auto" | "solo" | "dispatch" | "parallel" | "self_claim" | "blind";
 export type RhythmSpecSplit = "auto" | "off" | "on";
+/**
+ * Design-First mode (evolution of specSplit):
+ * - "auto": small tasks run directly; complex/multi-module/permission/UI changes run Design First
+ * - "off": skip design phase, execute immediately
+ * - "self_design": Turn 1 read-only self-interview & architecture spec -> auto-wakes Turn 2 execution
+ * - "align_first": Turn 1 designs clear parts & pops <=5-question Interview Card -> commits Spec & executes
+ */
+export type RhythmDesignFirst = "auto" | "off" | "self_design" | "align_first";
 export type RhythmApprovalMode = "auto" | "off" | "on";
 export type RhythmExecution = "auto" | "direct" | "confirm_first" | "verify_on_edit" | "tdd" | "sdd";
 export type RhythmEffort = "auto" | "low" | "medium" | "high" | "max";
@@ -398,6 +417,7 @@ export interface CoreWorkflowRhythm {
   description?: string;
   workMode: RhythmWorkMode;
   specSplit?: RhythmSpecSplit;
+  designFirst?: RhythmDesignFirst;
   approvalMode?: RhythmApprovalMode;
   execution: RhythmExecution;
   effortLevel?: RhythmEffort;
@@ -923,12 +943,20 @@ export interface CloudSyncConfig {
   lastError?: string | null;
 }
 
+/**
+ * Google Workspace-style collaborator access level:
+ * - "viewer" (legacy "read"): view/use only
+ * - "maintainer" (legacy "write"): edit content/code/config
+ * - "admin": edit + manage collaborator access
+ */
+export type FileAccessLevel = "viewer" | "maintainer" | "admin" | "read" | "write";
+
 export interface FileAccessGrant {
   id: string;
   targetKind: "friend" | "project";
   targetId: string;
   targetName: string;
-  access: "read" | "write";
+  access: FileAccessLevel;
 }
 
 export type CellAlign = "left" | "center" | "right";
@@ -1265,10 +1293,12 @@ export interface EngineModelOption {
 }
 
 export interface AccountQuotaGuard {
-  /** Subscription mode: max single-turn consumption % of total window quota (e.g. 10) */
+  /** Subscription mode: max single-turn consumption % / reserve threshold (e.g. 10) */
   maxSingleTurnPct?: number | null;
-  /** Subscription mode: max daily consumption % of total window quota (e.g. 30) */
+  /** Subscription mode: max 5-hour / daily window consumption % (ONLY compared against 5h window, NEVER 7d cumulative) */
   maxDailyPct?: number | null;
+  /** Subscription mode: max 7-day weekly window consumption % (explicitly separate from maxDailyPct) */
+  maxWeeklyPct?: number | null;
   /** API mode: max single-turn total tokens (e.g. 50000) */
   maxSingleTurnTokens?: number | null;
   /** API mode: max daily total tokens (e.g. 500000) */

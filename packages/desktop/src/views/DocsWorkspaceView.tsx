@@ -1,4 +1,14 @@
-import type { DocKind, LocalFileNode, MountedFolder } from "@3pace/shared";
+import {
+  canFileAccessManage,
+  canFileAccessWrite,
+  normalizeFileAccessLevel,
+  type DocItem,
+  type DocKind,
+  type LocalFileNode,
+  type MountedFolder,
+  type Project,
+  type UserProfile,
+} from "@3pace/shared";
 import { Button, IconButton, SplitPane, cn } from "@3pace/ui";
 import {
   ArrowLeft,
@@ -14,7 +24,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { EmptyState } from "../components/Page.tsx";
 import { ShareAccessModal } from "../components/ShareAccessModal.tsx";
-import { desktopApi } from "../lib/api.ts";
+import { desktopApi, normalizeNodeId } from "../lib/api.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
 import { SlideEditor } from "./docs/BoardAndSlideEditors.tsx";
 import { BoardEditor } from "./docs/BoardEditor.tsx";
@@ -46,6 +56,88 @@ function findFirstFileNode(nodes: LocalFileNode[]): LocalFileNode | null {
     }
   }
   return null;
+}
+
+function resolveDocOwnerMeta(
+  doc: DocItem,
+  me: UserProfile,
+  projects: Project[],
+  localNodeId: string | null,
+): {
+  isOwner: boolean;
+  ownerName: string;
+  sharedByName?: string;
+  badgeText: string;
+  roleLabel?: "管理员" | "维护者" | "仅查看";
+  canManageShare: boolean;
+} {
+  const isRemote = isDocSharedWithMe(doc, localNodeId);
+  if (!isRemote) {
+    const grantCount = doc.visibility === "shared" ? (doc.grants?.length ?? 0) : 0;
+    return {
+      isOwner: true,
+      ownerName: doc.ownerName || me.name || "我",
+      badgeText: grantCount > 0 ? `我的 · 已共享给 ${grantCount} 人` : "我的",
+      canManageShare: true,
+    };
+  }
+  const sharer = doc.sharedByName || doc.ownerName || "好友";
+  const myIds = new Set(
+    [me.id, me.irohNodeId, me.name]
+      .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+      .flatMap((v) => {
+        const trimmed = v.trim().toLowerCase();
+        const normNode = normalizeNodeId(v);
+        return normNode && normNode !== trimmed ? [trimmed, normNode] : [trimmed];
+      }),
+  );
+  const grants = Array.isArray(doc.grants) ? doc.grants : [];
+  const selfGrant = grants.find((g) => {
+    if (g.targetKind !== "friend") return false;
+    const rawTarget = (g.targetId ?? "").trim().toLowerCase();
+    const normTarget = normalizeNodeId(g.targetId);
+    const normName = (g.targetName ?? "").trim().toLowerCase();
+    return (
+      rawTarget === "me" ||
+      (rawTarget.length > 0 && myIds.has(rawTarget)) ||
+      (normTarget.length > 0 && myIds.has(normTarget)) ||
+      (normName.length > 0 && myIds.has(normName))
+    );
+  });
+  const projectGrant =
+    !selfGrant && doc.projectId
+      ? grants.find((g) => g.targetKind === "project" && g.targetId === doc.projectId)
+      : undefined;
+  const matched = selfGrant ?? projectGrant;
+  const project = doc.projectId ? projects.find((p) => p.id === doc.projectId) : null;
+  const policyBlocksWrite =
+    project?.contentPolicy &&
+    !(doc.kind === "sheet"
+      ? project.contentPolicy.allowMemberSheetWrite
+      : project.contentPolicy.allowMemberDocEdit);
+
+  let roleLabel: "管理员" | "维护者" | "仅查看" = "仅查看";
+  let canManageShare = false;
+  if (matched) {
+    const norm = normalizeFileAccessLevel(matched.access);
+    if (canFileAccessManage(norm)) {
+      roleLabel = "管理员";
+      canManageShare = true;
+    } else if (canFileAccessWrite(norm) && !policyBlocksWrite) {
+      roleLabel = "维护者";
+    }
+  } else if (doc.visibility === "shared" && (doc.projectId || doc.groupId) && !policyBlocksWrite) {
+    roleLabel = "维护者";
+  }
+
+  return {
+    isOwner: false,
+    ownerName: doc.ownerName || sharer,
+    sharedByName: sharer,
+    badgeText: `来自 ${sharer}`,
+    roleLabel,
+    canManageShare,
+  };
 }
 
 export function DocsWorkspaceView() {
@@ -288,6 +380,10 @@ export function DocsWorkspaceView() {
   const localNodeId =
     snapshot.me.irohNodeId ?? (snapshot.me as typeof snapshot.me & { nodeId?: string | null }).nodeId ?? null;
   const activeDocIsRemote = activeDoc ? isDocSharedWithMe(activeDoc, localNodeId) : false;
+  const activeDocMeta = useMemo(
+    () => (activeDoc ? resolveDocOwnerMeta(activeDoc, snapshot.me, snapshot.projects, localNodeId) : null),
+    [activeDoc, snapshot.me, snapshot.projects, localNodeId],
+  );
   const activeDocReadOnly = useMemo(
     () => (activeDoc ? isDocReadOnlyForLocalUser(activeDoc, snapshot.me, snapshot.projects) : false),
     [activeDoc, snapshot.me, snapshot.projects],
@@ -448,7 +544,27 @@ export function DocsWorkspaceView() {
                           className="flex items-center justify-between gap-2 pt-2"
                           style={{ borderTop: "0.5px solid var(--edge-hairline)", fontSize: 11, color: "var(--ink-muted)" }}
                         >
-                          <span className="truncate">来自 {doc.ownerName || "协作者"}</span>
+                          {(() => {
+                            const meta = resolveDocOwnerMeta(doc, snapshot.me, snapshot.projects, localNodeId);
+                            return (
+                              <span className="flex min-w-0 items-center gap-1.5 truncate">
+                                <span className="truncate">{meta.badgeText}</span>
+                                {meta.roleLabel ? (
+                                  <span
+                                    className="shrink-0 rounded-full px-1.5 py-[1px]"
+                                    style={{
+                                      fontSize: 10,
+                                      fontWeight: 500,
+                                      background: "var(--bg-subtle)",
+                                      color: "var(--ink-secondary)",
+                                    }}
+                                  >
+                                    {meta.roleLabel}
+                                  </span>
+                                ) : null}
+                              </span>
+                            );
+                          })()}
                           <span className="tp-tabular shrink-0">
                             {new Date(doc.updatedAt).toLocaleDateString()}
                           </span>
@@ -564,8 +680,29 @@ export function DocsWorkspaceView() {
                 />
                 <span className="shrink-0" style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-muted)" }}>
                   {KIND_LABEL[activeDoc.kind] ?? activeDoc.kind}
-                  {activeDocReadOnly ? " · 只读" : ""}
                 </span>
+                {activeDocMeta ? (
+                  <span
+                    className="hidden shrink-0 items-center gap-1.5 sm:inline-flex"
+                    style={{ fontSize: 11.5, color: "var(--ink-muted)" }}
+                  >
+                    <span>·</span>
+                    <span>{activeDocMeta.badgeText}</span>
+                    {activeDocMeta.roleLabel ? (
+                      <span
+                        className="rounded-full px-1.5 py-[1px]"
+                        style={{
+                          fontSize: 10.5,
+                          fontWeight: 500,
+                          background: "var(--bg-subtle)",
+                          color: "var(--ink-secondary)",
+                        }}
+                      >
+                        {activeDocMeta.roleLabel}
+                      </span>
+                    ) : null}
+                  </span>
+                ) : null}
               </>
             ) : null}
           </div>
@@ -771,6 +908,10 @@ export function DocsWorkspaceView() {
           accessGrants={activeDoc.grants ?? []}
           friends={snapshot.friends}
           projects={snapshot.projects}
+          ownerId={activeDoc.ownerId}
+          ownerName={activeDocMeta?.ownerName ?? activeDoc.ownerName}
+          sharedByName={activeDocMeta?.isOwner ? undefined : (activeDocMeta?.sharedByName ?? activeDoc.sharedByName ?? undefined)}
+          isOwner={activeDocMeta?.isOwner ?? !activeDocIsRemote}
           onClose={() => setShareOpen(false)}
           onSaved={async ({ visibility, accessGrants }) => {
             await updateDocOptimistic(activeDoc.id, { visibility, grants: accessGrants });

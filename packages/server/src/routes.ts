@@ -1291,7 +1291,19 @@ export function createRequestHandler(
         return;
       }
       if (method === "PATCH" && (params = matchPath(pathname, "/api/bots/:botId"))) return sendJson(res, 200, crud.patchBot(params.botId!, body));
-      if (method === "DELETE" && (params = matchPath(pathname, "/api/bots/:botId"))) return sendJson(res, 200, crud.deleteBot(params.botId!));
+      if (method === "DELETE" && (params = matchPath(pathname, "/api/bots/:botId"))) {
+        const deleted = crud.deleteBot(params.botId!);
+        if (deleted.ok && Array.isArray(deleted.affectedGroupIds) && deleted.affectedGroupIds.length > 0) {
+          const snapAfter = store.getSnapshot();
+          for (const gid of deleted.affectedGroupIds) {
+            const grp = snapAfter.groups.find((g) => g.id === gid);
+            if (grp && grp.memberFriendIds.length > 0) {
+              void p2pMiniApp.sync.sendGroupInvite(grp).catch(() => {});
+            }
+          }
+        }
+        return sendJson(res, 200, deleted);
+      }
 
       if (method === "POST" && pathname === "/api/docs") {
         const created = crud.createDoc(body);
@@ -1415,6 +1427,15 @@ export function createRequestHandler(
           filename,
           url: `/api/attachments/${encodeURIComponent(filename)}`,
         });
+      }
+      if (method === "POST" && (params = matchPath(pathname, "/api/docs/:docId/transfer-owner"))) {
+        const transferred = crud.transferDocOwner(params.docId!, {
+          newOwnerFriendId: typeof body.newOwnerFriendId === "string" ? body.newOwnerFriendId : undefined,
+        });
+        if (transferred.ok && transferred.doc) {
+          void p2pMiniApp.sync.pushDocUpdate(transferred.doc).catch(() => {});
+        }
+        return sendJson(res, 200, transferred);
       }
       if (method === "POST" && (params = matchPath(pathname, "/api/docs/:docId/share"))) {
         const preSnap = store.getSnapshot();

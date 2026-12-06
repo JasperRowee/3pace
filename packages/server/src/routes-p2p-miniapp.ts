@@ -1,8 +1,12 @@
 import {
+  canFileAccessManage,
+  canFileAccessWrite,
   inferMiniAppKind,
+  normalizeFileAccessLevel,
   normalizeMiniAppPermissions,
   type ChatAttachment,
   type DocItem,
+  type FileAccessLevel,
   type Friend,
   type Message,
   type MiniAppAutomation,
@@ -1528,7 +1532,12 @@ export function registerP2pAndMiniAppRoutes(
         ? (body.appKind as MiniAppKind)
         : undefined;
     const url = typeof body.url === "string" ? body.url.trim() : undefined;
-    const htmlContent = typeof body.htmlContent === "string" ? body.htmlContent : undefined;
+    const htmlContent =
+      typeof body.htmlContent === "string"
+        ? body.htmlContent
+        : typeof body.html === "string"
+          ? body.html
+          : undefined;
     const iconMode: MiniAppIconMode = body.iconMode === "preset" ? "preset" : "auto";
     const iconPreset = typeof body.iconPreset === "string" && body.iconPreset.trim() ? body.iconPreset.trim() : undefined;
     const cachedIconDataUrl =
@@ -1555,6 +1564,10 @@ export function registerP2pAndMiniAppRoutes(
           resolvedProjectId = linkedGroup.projectId;
         }
       }
+      const sanitizeAccess = (raw: unknown): FileAccessLevel =>
+        raw === "viewer" || raw === "maintainer" || raw === "admin" || raw === "read" || raw === "write"
+          ? raw
+          : normalizeFileAccessLevel(undefined);
       const rawAccessGrants = Array.isArray(body.accessGrants)
         ? body.accessGrants
             .filter((g): g is Record<string, unknown> => Boolean(g && typeof g === "object"))
@@ -1563,7 +1576,7 @@ export function registerP2pAndMiniAppRoutes(
               targetKind: (g.targetKind === "project" ? "project" : "friend") as "friend" | "project",
               targetId: String(g.targetId ?? "").trim(),
               targetName: String(g.targetName ?? g.targetId ?? "").trim(),
-              access: (g.access === "write" ? "write" : "read") as "read" | "write",
+              access: sanitizeAccess(g.access),
             }))
             .filter((g) => g.targetId.length > 0)
         : [];
@@ -1601,8 +1614,16 @@ export function registerP2pAndMiniAppRoutes(
         sessionSignedIn: typeof body.sessionSignedIn === "boolean" ? body.sessionSignedIn : true,
         visibility: resolvedVisibility,
         accessGrants: rawAccessGrants,
+        ownerName:
+          typeof body.ownerName === "string" && body.ownerName.trim()
+            ? body.ownerName.trim()
+            : snap.me.name,
+        ...(typeof body.sharedByName === "string" ? { sharedByName: body.sharedByName } : {}),
+        ...(typeof body.sharedByFriendId === "string" ? { sharedByFriendId: body.sharedByFriendId } : {}),
         updatedAt: Date.now(),
       };
+      (appItem as MiniAppItem & { ownerId?: string; ownerNodeId?: string | null }).ownerId = snap.me.id;
+      (appItem as MiniAppItem & { ownerId?: string; ownerNodeId?: string | null }).ownerNodeId = snap.me.irohNodeId ?? null;
       snap.miniApps.push(appItem);
       return { ok: true, miniApp: appItem };
     });
@@ -1623,17 +1644,26 @@ export function registerP2pAndMiniAppRoutes(
       if (!target) return { ok: false, error: `MiniApp not found: ${appId}` };
 
       const prevUrl = target.url ?? "";
+      const prevKind = target.kind;
 
       if (typeof body.name === "string" && body.name.trim()) target.name = body.name.trim();
       if (typeof body.description === "string") target.description = body.description.trim();
       if (body.kind === "url" || body.kind === "html") target.kind = body.kind;
       if (typeof body.url === "string") target.url = body.url.trim();
-      if (typeof body.htmlContent === "string") target.htmlContent = body.htmlContent;
+      if (typeof body.htmlContent === "string") {
+        target.htmlContent = body.htmlContent;
+      } else if (typeof body.html === "string") {
+        target.htmlContent = body.html;
+      }
       if (body.projectId === null || typeof body.projectId === "string") {
         target.projectId = body.projectId || null;
       }
-      if (body.appKind === "web" || body.appKind === "ide" || body.appKind === "automation") {
-        target.appKind = body.appKind;
+      const explicitAppKind =
+        body.appKind === "web" || body.appKind === "ide" || body.appKind === "automation"
+          ? (body.appKind as MiniAppKind)
+          : undefined;
+      if (explicitAppKind) {
+        target.appKind = explicitAppKind;
       }
       if (typeof body.localPath === "string") {
         target.localPath = body.localPath.trim() || undefined;
@@ -1666,6 +1696,10 @@ export function registerP2pAndMiniAppRoutes(
         target.visibility = body.visibility;
       }
       if (Array.isArray(body.accessGrants)) {
+        const sanitizeAccess = (raw: unknown): FileAccessLevel =>
+          raw === "viewer" || raw === "maintainer" || raw === "admin" || raw === "read" || raw === "write"
+            ? raw
+            : normalizeFileAccessLevel(undefined);
         target.accessGrants = body.accessGrants
           .filter((g): g is Record<string, unknown> => Boolean(g && typeof g === "object"))
           .map((g) => ({
@@ -1673,7 +1707,7 @@ export function registerP2pAndMiniAppRoutes(
             targetKind: (g.targetKind === "project" ? "project" : "friend") as "friend" | "project",
             targetId: String(g.targetId ?? "").trim(),
             targetName: String(g.targetName ?? g.targetId ?? "").trim(),
-            access: (g.access === "write" ? "write" : "read") as "read" | "write",
+            access: sanitizeAccess(g.access),
           }))
           .filter((g) => g.targetId.length > 0);
       }
@@ -1697,7 +1731,12 @@ export function registerP2pAndMiniAppRoutes(
       target.readDefaultAllow = mergedPerms.readDefaultAllow;
       target.writeRequiresConfirmCard = mergedPerms.writeRequiresConfirm;
 
-      target.appKind = inferMiniAppKind(target);
+      if (!explicitAppKind && target.kind !== prevKind) {
+        // Re-infer appKind cleanly when switching between URL and HTML modes without losing state
+        target.appKind = inferMiniAppKind({ kind: target.kind, url: target.url });
+      } else {
+        target.appKind = inferMiniAppKind(target);
+      }
       target.updatedAt = Date.now();
       return { ok: true, miniApp: target };
     });
@@ -1718,9 +1757,36 @@ export function registerP2pAndMiniAppRoutes(
     }
     const prevAuthorizedFriendIds = resolveAuthorizedMiniAppFriendIds(preSnap, existing);
     const result = ctx.store.mutate("mini_app_shared", (snap) => {
-      const target = snap.miniApps.find((a) => a.id === appId);
-      if (!target) return { ok: false as const, error: `MiniApp not found: ${appId}` };
+      const target = snap.miniApps.find((a) => a.id === appId) as
+        | (MiniAppItem & { ownerId?: string | null; ownerFriendId?: string | null; ownerNodeId?: string | null })
+        | undefined;
+      if (!target) return { ok: false as const, status: 404, error: `MiniApp not found: ${appId}` };
+
+      const normMyNode = (snap.me.irohNodeId ?? "").replace(/^iroh:\/\//i, "").trim().toLowerCase();
+      const normOwnerNode = (target.ownerNodeId ?? "").replace(/^iroh:\/\//i, "").trim().toLowerCase();
+      const isOwner =
+        (!target.ownerFriendId || target.ownerFriendId === snap.me.id) &&
+        (!target.ownerId || target.ownerId === snap.me.id || target.ownerId === "me") &&
+        (!normOwnerNode || !normMyNode || normOwnerNode === normMyNode);
+      if (!isOwner) {
+        const hasAdminGrant = (target.accessGrants ?? []).some(
+          (g) =>
+            g.targetKind === "friend" &&
+            canFileAccessManage(g.access) &&
+            (g.targetId === snap.me.id ||
+              g.targetId === "me" ||
+              (Boolean(normMyNode) && g.targetId.replace(/^iroh:\/\//i, "").trim().toLowerCase() === normMyNode)),
+        );
+        if (!hasAdminGrant) {
+          return { ok: false as const, status: 403, error: "仅小程序所有者或管理员 (admin) 可修改共享权限" };
+        }
+      }
+
       if (Array.isArray(body.accessGrants)) {
+        const sanitizeAccess = (raw: unknown): FileAccessLevel =>
+          raw === "viewer" || raw === "maintainer" || raw === "admin" || raw === "read" || raw === "write"
+            ? raw
+            : normalizeFileAccessLevel(undefined);
         target.accessGrants = body.accessGrants
           .filter((g): g is Record<string, unknown> => Boolean(g && typeof g === "object"))
           .map((g) => ({
@@ -1728,7 +1794,7 @@ export function registerP2pAndMiniAppRoutes(
             targetKind: (g.targetKind === "project" ? "project" : "friend") as "friend" | "project",
             targetId: String(g.targetId ?? "").trim(),
             targetName: String(g.targetName ?? g.targetId ?? "").trim(),
-            access: (g.access === "write" ? "write" : "read") as "read" | "write",
+            access: sanitizeAccess(g.access),
           }))
           .filter((g) => g.targetId.length > 0);
       }
@@ -1744,8 +1810,9 @@ export function registerP2pAndMiniAppRoutes(
           target.visibility = "private";
         }
       }
+      if (!target.ownerName) target.ownerName = snap.me.name;
       target.updatedAt = Date.now();
-      return { ok: true as const, miniApp: structuredClone(target) };
+      return { ok: true as const, status: 200, miniApp: structuredClone(target) };
     });
     if (result.ok && result.miniApp) {
       const postSnap = ctx.store.getSnapshot();
@@ -1757,7 +1824,79 @@ export function registerP2pAndMiniAppRoutes(
         void sync.pushMiniAppRevoke(result.miniApp.id, revokedFriendIds, result.miniApp.projectId ?? null).catch(() => {});
       }
     }
-    return { handled: true, status: result.ok ? 200 : 404, payload: result };
+    return { handled: true, status: result.status ?? (result.ok ? 200 : 404), payload: result };
+  };
+
+  const onTransferMiniAppOwner = async (
+    appId: string,
+    body: Record<string, unknown>,
+  ): Promise<ExtRouteResult> => {
+    const newOwnerFriendId =
+      typeof body.newOwnerFriendId === "string" ? body.newOwnerFriendId.trim() : "";
+    if (!newOwnerFriendId) {
+      return {
+        handled: true,
+        status: 400,
+        payload: { ok: false, error: "newOwnerFriendId is required" },
+      };
+    }
+
+    const result = ctx.store.mutate("mini_app_owner_transferred", (snap) => {
+      const target = snap.miniApps.find((a) => a.id === appId) as
+        | (MiniAppItem & { ownerId?: string | null; ownerFriendId?: string | null; ownerNodeId?: string | null })
+        | undefined;
+      if (!target) {
+        return { ok: false as const, status: 404, error: `MiniApp not found: ${appId}` };
+      }
+
+      const normMyNode = (snap.me.irohNodeId ?? "").replace(/^iroh:\/\//i, "").trim().toLowerCase();
+      const normOwnerNode = (target.ownerNodeId ?? "").replace(/^iroh:\/\//i, "").trim().toLowerCase();
+      const isCurrentOwner =
+        (!target.ownerFriendId || target.ownerFriendId === snap.me.id) &&
+        (!target.ownerId || target.ownerId === snap.me.id || target.ownerId === "me") &&
+        (!normOwnerNode || !normMyNode || normOwnerNode === normMyNode);
+      if (!isCurrentOwner) {
+        return { ok: false as const, status: 403, error: "仅当前小程序所有者可转让所有权" };
+      }
+
+      const targetFriend = snap.friends.find((f) => f.id === newOwnerFriendId);
+      if (!targetFriend) {
+        return { ok: false as const, status: 404, error: `Target friend not found: ${newOwnerFriendId}` };
+      }
+
+      const targetNormNode = (targetFriend.irohNodeId ?? "").replace(/^iroh:\/\//i, "").trim().toLowerCase();
+      const prevGrants = Array.isArray(target.accessGrants) ? target.accessGrants : [];
+      target.accessGrants = prevGrants.filter((g) => {
+        if (g.targetKind !== "friend") return true;
+        if (g.targetId === targetFriend.id) return false;
+        const gNorm = g.targetId.replace(/^iroh:\/\//i, "").trim().toLowerCase();
+        if (targetNormNode && gNorm === targetNormNode) return false;
+        if (g.targetId === snap.me.id || g.targetId === "me") return false;
+        if (normMyNode && gNorm === normMyNode) return false;
+        return true;
+      });
+      target.accessGrants.push({
+        id: makeShortId("grant"),
+        targetKind: "friend",
+        targetId: snap.me.id,
+        targetName: snap.me.name || "我",
+        access: "maintainer",
+      });
+
+      target.ownerId = targetFriend.id;
+      target.ownerFriendId = targetFriend.id;
+      target.ownerName = targetFriend.name;
+      target.ownerNodeId = targetFriend.irohNodeId || null;
+      target.sharedByName = targetFriend.name;
+      target.sharedByFriendId = targetFriend.id;
+      target.updatedAt = Date.now();
+      return { ok: true as const, status: 200, miniApp: structuredClone(target) };
+    });
+
+    if (result.ok && result.miniApp) {
+      void sync.pushMiniAppUpdate(result.miniApp).catch(() => {});
+    }
+    return { handled: true, status: result.status, payload: result };
   };
 
   const onDeleteMiniApp = async (appId: string): Promise<ExtRouteResult> => {
@@ -3353,6 +3492,7 @@ export function registerP2pAndMiniAppRoutes(
     app.post("/api/mini-apps/:id/launch", (req) => onLaunchMiniApp(req.params?.id ?? "", req.body ?? {}));
     app.post("/api/mini-apps/:id/stop", (req) => onStopMiniApp(req.params?.id ?? ""));
     app.post("/api/mini-apps/:id/share", (req) => onShareMiniApp(req.params?.id ?? "", req.body ?? {}));
+    app.post("/api/mini-apps/:id/transfer-owner", (req) => onTransferMiniAppOwner(req.params?.id ?? "", req.body ?? {}));
     app.post("/api/plans", (req) => onCreatePlan(req.body ?? {}));
     app.post("/api/plans/:id/dispatch", (req) => onDispatchPlan(req.params?.id ?? "", req.body ?? {}));
   }
@@ -3511,6 +3651,9 @@ export function registerP2pAndMiniAppRoutes(
 
     const shareAppParams = matchPathFn(pathname, "/api/mini-apps/:id/share");
     if (shareAppParams?.id) return onShareMiniApp(shareAppParams.id, body);
+
+    const transferAppOwnerParams = matchPathFn(pathname, "/api/mini-apps/:id/transfer-owner");
+    if (transferAppOwnerParams?.id) return onTransferMiniAppOwner(transferAppOwnerParams.id, body);
 
     const rcRespondParams = matchPathFn(pathname, "/api/remote-control/incoming/:sessionId/respond");
     if (rcRespondParams?.sessionId) return onRemoteControlIncomingRespond(rcRespondParams.sessionId, body);

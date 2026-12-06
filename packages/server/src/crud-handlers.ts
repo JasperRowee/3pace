@@ -30,6 +30,50 @@ import {
 } from "./permissions.ts";
 import { loadUserSettings } from "./runtime/settings-store.ts";
 
+export function pruneOrphanGroupBotIds(
+  store: ThreePaceStore,
+): { prunedCount: number; affectedGroupIds: string[] } {
+  const initial = store.getSnapshot();
+  const validBotIds = new Set(initial.bots.map((b) => b.id));
+  let needsPrune = false;
+  for (const g of initial.groups) {
+    if (Array.isArray(g.memberBotIds) && g.memberBotIds.some((id) => !validBotIds.has(id))) {
+      needsPrune = true;
+      break;
+    }
+    if (g.defaultResponder?.kind === "bot" && !validBotIds.has(g.defaultResponder.botId)) {
+      needsPrune = true;
+      break;
+    }
+  }
+  if (!needsPrune) {
+    return { prunedCount: 0, affectedGroupIds: [] };
+  }
+  return store.mutate("groups_pruned_orphan_bots", (snap) => {
+    const valid = new Set(snap.bots.map((b) => b.id));
+    let prunedCount = 0;
+    const affectedGroupIds: string[] = [];
+    for (const g of snap.groups) {
+      const before = Array.isArray(g.memberBotIds) ? g.memberBotIds : [];
+      const cleaned = [...new Set(before.filter((id) => valid.has(id)))];
+      const removedHere = before.length - cleaned.length;
+      let changed = removedHere > 0;
+      if (removedHere > 0) {
+        g.memberBotIds = cleaned;
+        prunedCount += removedHere;
+      }
+      if (g.defaultResponder?.kind === "bot" && !valid.has(g.defaultResponder.botId)) {
+        g.defaultResponder = g.memberFriendIds.length > 0 ? { kind: "mention_only" } : { kind: "auto" };
+        changed = true;
+      }
+      if (changed) {
+        affectedGroupIds.push(g.id);
+      }
+    }
+    return { prunedCount, affectedGroupIds };
+  });
+}
+
 function makeHttpError(status: number, message: string): Error & { status: number } {
   const err = new Error(message) as Error & { status: number };
   err.status = status;
@@ -60,6 +104,15 @@ function sanitizeBotGuardrails(raw: unknown): BotGuardrailRule[] {
         ? { description: obj.description.trim() }
         : {}),
       policy: sanitizeGuardrailPolicy(obj.policy),
+      ...(obj.kind === "hard_block" || obj.kind === "soft_rule" ? { kind: obj.kind } : {}),
+      ...(obj.scope === "bot" || obj.scope === "project" ? { scope: obj.scope } : {}),
+      ...(typeof obj.pattern === "string" && obj.pattern.trim() ? { pattern: obj.pattern.trim() } : {}),
+      ...(typeof obj.enabled === "boolean" ? { enabled: obj.enabled } : {}),
+      ...(typeof obj.hitCount === "number" && Number.isFinite(obj.hitCount) ? { hitCount: Math.max(0, Math.round(obj.hitCount)) } : {}),
+      ...(typeof obj.sourceMessageId === "string" && obj.sourceMessageId.trim()
+        ? { sourceMessageId: obj.sourceMessageId.trim() }
+        : {}),
+      ...(typeof obj.createdAt === "number" && Number.isFinite(obj.createdAt) ? { createdAt: obj.createdAt } : {}),
     });
   }
   return out;
@@ -1364,9 +1417,20 @@ export function handleEntityMutations(store: ThreePaceStore) {
         for (const tid of removedThreadIds) {
           delete snap.messagesByThread[tid];
         }
+        const validBotIds = new Set(snap.bots.map((b) => b.id));
+        const affectedGroupIds: string[] = [];
+        const now = Date.now();
         for (const group of snap.groups) {
-          group.memberBotIds = group.memberBotIds.filter((id) => id !== botId);
-          if (group.defaultResponder?.kind === "bot" && group.defaultResponder.botId === botId) {
+          const hadBot = group.memberBotIds.includes(botId);
+          const nextBotIds = [...new Set(group.memberBotIds.filter((id) => id !== botId && validBotIds.has(id)))];
+          if (hadBot || nextBotIds.length !== group.memberBotIds.length) {
+            group.memberBotIds = nextBotIds;
+            if (hadBot) {
+              group.updatedAt = now;
+              affectedGroupIds.push(group.id);
+            }
+          }
+          if (group.defaultResponder?.kind === "bot" && (group.defaultResponder.botId === botId || !validBotIds.has(group.defaultResponder.botId))) {
             group.defaultResponder = group.memberFriendIds.length > 0 ? { kind: "mention_only" } : { kind: "auto" };
           }
         }
@@ -1387,7 +1451,7 @@ export function handleEntityMutations(store: ThreePaceStore) {
         if (snap.me.assistantBotId === botId) {
           snap.me.assistantBotId = null;
         }
-        return { ok: true, deletedId: botId };
+        return { ok: true, deletedId: botId, affectedGroupIds };
       });
     },
 

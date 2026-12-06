@@ -477,6 +477,7 @@ export function AccountDetailModal({
   // Per-account Quota Guard state
   const [draftMaxSingleTurnPct, setDraftMaxSingleTurnPct] = useState<string>("");
   const [draftMaxDailyPct, setDraftMaxDailyPct] = useState<string>("");
+  const [draftMaxWeeklyPct, setDraftMaxWeeklyPct] = useState<string>("");
   const [draftMaxSingleTurnTokens, setDraftMaxSingleTurnTokens] = useState<string>("");
   const [draftMaxDailyTokens, setDraftMaxDailyTokens] = useState<string>("");
   const [draftOnLimitAction, setDraftOnLimitAction] = useState<"fallback" | "warn" | "block">("fallback");
@@ -565,6 +566,11 @@ export function AccountDetailModal({
     setDraftMaxDailyPct(
       typeof g?.maxDailyPct === "number" && Number.isFinite(g.maxDailyPct)
         ? String(g.maxDailyPct)
+        : "",
+    );
+    setDraftMaxWeeklyPct(
+      typeof g?.maxWeeklyPct === "number" && Number.isFinite(g.maxWeeklyPct)
+        ? String(g.maxWeeklyPct)
         : "",
     );
     setDraftMaxSingleTurnTokens(
@@ -985,15 +991,25 @@ export function AccountDetailModal({
         if (draftMaxDailyPct.trim()) {
           const n = Number(draftMaxDailyPct.trim());
           if (!Number.isFinite(n) || n <= 0 || n > 100) {
-            setFeedback({ tone: "error", text: "单日累计上限占比请输入 1 至 100 之间的数字" });
+            setFeedback({ tone: "error", text: "5h / 单日窗口上限请输入 1 至 100 之间的数字" });
             return;
           }
           maxDailyPct = Math.round(n * 10) / 10;
         }
-        if (maxSingleTurnPct !== null || maxDailyPct !== null) {
+        let maxWeeklyPct: number | null = null;
+        if (draftMaxWeeklyPct.trim()) {
+          const n = Number(draftMaxWeeklyPct.trim());
+          if (!Number.isFinite(n) || n <= 0 || n > 100) {
+            setFeedback({ tone: "error", text: "7 天周窗口上限请输入 1 至 100 之间的数字" });
+            return;
+          }
+          maxWeeklyPct = Math.round(n * 10) / 10;
+        }
+        if (maxSingleTurnPct !== null || maxDailyPct !== null || maxWeeklyPct !== null) {
           quotaGuard = {
             maxSingleTurnPct,
             maxDailyPct,
+            maxWeeklyPct,
             maxSingleTurnTokens: null,
             maxDailyTokens: null,
             onLimitAction: draftOnLimitAction,
@@ -1022,6 +1038,7 @@ export function AccountDetailModal({
           quotaGuard = {
             maxSingleTurnPct: null,
             maxDailyPct: null,
+            maxWeeklyPct: null,
             maxSingleTurnTokens,
             maxDailyTokens,
             onLimitAction: draftOnLimitAction,
@@ -1041,6 +1058,7 @@ export function AccountDetailModal({
         if (clearAll) {
           setDraftMaxSingleTurnPct("");
           setDraftMaxDailyPct("");
+          setDraftMaxWeeklyPct("");
           setDraftMaxSingleTurnTokens("");
           setDraftMaxDailyTokens("");
         }
@@ -1644,7 +1662,7 @@ export function AccountDetailModal({
                 <span>额度保护</span>
               </span>
               <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
-                {isSubscriptionAccount ? "按订阅窗口百分比约束单次与单日消耗" : "按 API Token 数量约束单次与单日上限"}
+                {isSubscriptionAccount ? "按订阅窗口百分比独立约束 5h/单日、7 天周与单次消耗" : "按 API Token 数量约束单次与单日上限"}
               </span>
             </div>
 
@@ -1656,41 +1674,67 @@ export function AccountDetailModal({
               }}
             >
               {isSubscriptionAccount ? (
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <label className="flex flex-col gap-1">
-                    <span style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
-                      单次任务最高消耗占比 (%)
-                    </span>
-                    <input
-                      type="number"
-                      min={1}
-                      max={100}
-                      step="1"
-                      value={draftMaxSingleTurnPct}
-                      disabled={isBusy}
-                      onChange={(e) => setDraftMaxSingleTurnPct(e.target.value)}
-                      placeholder="如 10（留空不限）"
-                      className="tp-input tp-tabular"
-                      style={{ height: 32, fontSize: 12.5, background: "var(--bg-elevated)" }}
-                    />
-                  </label>
-                  <label className="flex flex-col gap-1">
-                    <span style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
-                      单日累计上限占比 (%)
-                    </span>
-                    <input
-                      type="number"
-                      min={1}
-                      max={100}
-                      step="1"
-                      value={draftMaxDailyPct}
-                      disabled={isBusy}
-                      onChange={(e) => setDraftMaxDailyPct(e.target.value)}
-                      placeholder="如 30（留空不限）"
-                      className="tp-input tp-tabular"
-                      style={{ height: 32, fontSize: 12.5, background: "var(--bg-elevated)" }}
-                    />
-                  </label>
+                <div className="flex flex-col gap-2.5">
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <label className="flex flex-col gap-1">
+                      <span style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                        5h / 单日窗口上限 (%)
+                      </span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={100}
+                        step="1"
+                        value={draftMaxDailyPct}
+                        disabled={isBusy}
+                        onChange={(e) => setDraftMaxDailyPct(e.target.value)}
+                        placeholder="如 30（留空不限）"
+                        className="tp-input tp-tabular"
+                        style={{ height: 32, fontSize: 12.5, background: "var(--bg-elevated)" }}
+                      />
+                    </label>
+                    <label className="flex flex-col gap-1">
+                      <span style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                        7 天周窗口上限 (%)
+                      </span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={100}
+                        step="1"
+                        value={draftMaxWeeklyPct}
+                        disabled={isBusy}
+                        onChange={(e) => setDraftMaxWeeklyPct(e.target.value)}
+                        placeholder="如 80（留空不限）"
+                        className="tp-input tp-tabular"
+                        style={{ height: 32, fontSize: 12.5, background: "var(--bg-elevated)" }}
+                      />
+                    </label>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <label className="flex flex-col gap-1">
+                      <span style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                        单次任务最高消耗占比 (%)
+                      </span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={100}
+                        step="1"
+                        value={draftMaxSingleTurnPct}
+                        disabled={isBusy}
+                        onChange={(e) => setDraftMaxSingleTurnPct(e.target.value)}
+                        placeholder="如 10（留空不限）"
+                        className="tp-input tp-tabular"
+                        style={{ height: 32, fontSize: 12.5, background: "var(--bg-elevated)" }}
+                      />
+                    </label>
+                  </div>
+
+                  <p className="m-0 leading-[1.45]" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                    5h / 单日窗口上限仅在 5h 窗口可用时生效，不会误按 7 天总计触发；7 天周窗口上限独立校验。
+                  </p>
                 </div>
               ) : (
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">

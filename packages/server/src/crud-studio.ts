@@ -1,23 +1,29 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type {
-  AppBootstrapSnapshot,
-  Bot,
-  CoreWorkflowRhythm,
-  DocItem,
-  FileAccessGrant,
-  McpServerItem,
-  Message,
-  MiniAppItem,
-  MountedFolder,
-  RoutineItem,
-  SkillItem,
-  SkillModelRule,
-  SkillOverrideAction,
-  ThinkingModulePreset,
-  WorkflowDefinition,
-  WorkflowStepDef,
+import {
+  type AppBootstrapSnapshot,
+  type Bot,
+  type CoreWorkflowRhythm,
+  type DocItem,
+  type FileAccessGrant,
+  type FileAccessLevel,
+  type McpServerItem,
+  type Message,
+  type MiniAppItem,
+  type MountedFolder,
+  type RoutineItem,
+  type SkillItem,
+  type SkillModelRule,
+  type SkillOverrideAction,
+  type ThinkingModulePreset,
+  type WorkflowDefinition,
+  type WorkflowStepDef,
+  canFileAccessManage,
+  canFileAccessWrite,
+  inferMiniAppKind,
+  normalizeDesignFirstMode,
+  normalizeFileAccessLevel,
 } from "@3pace/shared";
 import type { ThreePaceStore } from "./db.ts";
 import { redactSecrets, redactSecretsInText } from "./fs-ops.ts";
@@ -122,6 +128,19 @@ function resolveSafeBot(snap: AppBootstrapSnapshot, botId?: string | null): Bot 
   };
 }
 
+function sanitizeFileAccessLevel(raw: unknown): FileAccessLevel {
+  if (
+    raw === "viewer" ||
+    raw === "maintainer" ||
+    raw === "admin" ||
+    raw === "read" ||
+    raw === "write"
+  ) {
+    return raw;
+  }
+  return normalizeFileAccessLevel(undefined);
+}
+
 function sanitizeFileAccessGrants(raw: unknown): FileAccessGrant[] {
   if (!Array.isArray(raw)) return [];
   const out: FileAccessGrant[] = [];
@@ -131,7 +150,7 @@ function sanitizeFileAccessGrants(raw: unknown): FileAccessGrant[] {
     const targetId = typeof obj.targetId === "string" ? obj.targetId.trim() : "";
     if (!targetId) continue;
     const targetKind: FileAccessGrant["targetKind"] = obj.targetKind === "project" ? "project" : "friend";
-    const access: FileAccessGrant["access"] = obj.access === "write" ? "write" : "read";
+    const access: FileAccessGrant["access"] = sanitizeFileAccessLevel(obj.access);
     out.push({
       id: typeof obj.id === "string" && obj.id.trim() ? obj.id.trim() : makeId("grant"),
       targetKind,
@@ -169,6 +188,8 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
           kind: body.kind ?? "doc",
           ownerId: body.ownerId ?? snap.me.id,
           ownerName: body.ownerName ?? snap.me.name,
+          ...(body.sharedByName !== undefined ? { sharedByName: body.sharedByName } : {}),
+          ...(body.sharedByFriendId !== undefined ? { sharedByFriendId: body.sharedByFriendId } : {}),
           ...(body.ownerNodeId !== undefined
             ? { ownerNodeId: body.ownerNodeId }
             : snap.me.irohNodeId && !body.isRemoteShared && (!body.ownerId || body.ownerId === snap.me.id)
@@ -199,6 +220,7 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
         visibility?: "private" | "shared";
         accessGrants?: FileAccessGrant[];
         grants?: FileAccessGrant[];
+        actorUserId?: string;
       },
     ) {
       return store.mutate("doc_shared", (snap) => {
@@ -207,6 +229,33 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
           const err = new Error(`Doc not found: ${docId}`) as Error & { status?: number };
           err.status = 404;
           throw err;
+        }
+        const actorId = typeof body.actorUserId === "string" && body.actorUserId.trim()
+          ? body.actorUserId.trim()
+          : snap.me.id;
+        const isLocalActor = actorId === snap.me.id || actorId === "me";
+        const normMyNode = normalizeNodeId(snap.me.irohNodeId);
+        const normDocOwnerNode = normalizeNodeId(doc.ownerNodeId);
+        const isRemoteOwnedDoc =
+          doc.isRemoteShared === true ||
+          (Boolean(normDocOwnerNode) && (!normMyNode || normDocOwnerNode !== normMyNode));
+        const isOwner = isLocalActor
+          ? !isRemoteOwnedDoc && (doc.ownerId === actorId || doc.ownerId === snap.me.id)
+          : doc.ownerId === actorId;
+        if (!isOwner) {
+          const userProjectIds = getUserProjectIds(snap, actorId);
+          const manageCheck = checkFileAccess({ doc, userId: actorId, userProjectIds, requiredAccess: "admin" });
+          const nodeAdminGrant =
+            isLocalActor &&
+            Boolean(normMyNode) &&
+            (doc.grants ?? []).some(
+              (g) => g.targetKind === "friend" && canFileAccessManage(g.access) && normalizeNodeId(g.targetId) === normMyNode,
+            );
+          if (!manageCheck.allowed && !nodeAdminGrant) {
+            const err = new Error("仅文件所有者或管理员 (admin) 可修改共享权限") as Error & { status?: number };
+            err.status = 403;
+            throw err;
+          }
         }
         const incomingGrants = body.accessGrants !== undefined ? body.accessGrants : body.grants;
         if (incomingGrants !== undefined) {
@@ -224,6 +273,76 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
             doc.visibility = "private";
           }
         }
+        if (!doc.ownerName) doc.ownerName = snap.me.name;
+        doc.updatedAt = Date.now();
+        return { ok: true, doc: structuredClone(doc) };
+      });
+    },
+
+    transferDocOwner(docId: string, body: { newOwnerFriendId?: string }) {
+      const targetFriendId = typeof body.newOwnerFriendId === "string" ? body.newOwnerFriendId.trim() : "";
+      if (!targetFriendId) {
+        const err = new Error("newOwnerFriendId is required") as Error & { status?: number };
+        err.status = 400;
+        throw err;
+      }
+      return store.mutate("doc_owner_transferred", (snap) => {
+        const doc = snap.docs.find((d) => d.id === docId);
+        if (!doc) {
+          const err = new Error(`Doc not found: ${docId}`) as Error & { status?: number };
+          err.status = 404;
+          throw err;
+        }
+        const normMyNode = normalizeNodeId(snap.me.irohNodeId);
+        const normDocOwnerNode = normalizeNodeId(doc.ownerNodeId);
+        const normDocOwner = normalizeNodeId(doc.ownerId);
+        const isRemoteOwnedDoc =
+          doc.isRemoteShared === true ||
+          (Boolean(normDocOwnerNode) && (!normMyNode || normDocOwnerNode !== normMyNode));
+        const isCurrentOwner =
+          !isRemoteOwnedDoc &&
+          (doc.ownerId === snap.me.id ||
+            doc.ownerId === "me" ||
+            Boolean(normMyNode && normDocOwner && normMyNode === normDocOwner) ||
+            Boolean(normMyNode && normDocOwnerNode && normMyNode === normDocOwnerNode));
+        if (!isCurrentOwner) {
+          const err = new Error("仅当前文档所有者可转让所有权") as Error & { status?: number };
+          err.status = 403;
+          throw err;
+        }
+        const targetFriend = snap.friends.find((f) => f.id === targetFriendId);
+        if (!targetFriend) {
+          const err = new Error(`Target friend not found: ${targetFriendId}`) as Error & { status?: number };
+          err.status = 404;
+          throw err;
+        }
+
+        const targetNormNode = normalizeNodeId(targetFriend.irohNodeId);
+        // Remove target friend's old grant and previous owner's duplicate grant if any
+        doc.grants = (doc.grants ?? []).filter((g) => {
+          if (g.targetKind !== "friend") return true;
+          if (g.targetId === targetFriend.id) return false;
+          if (targetNormNode && normalizeNodeId(g.targetId) === targetNormNode) return false;
+          if (g.targetId === snap.me.id || g.targetId === "me") return false;
+          if (normMyNode && normalizeNodeId(g.targetId) === normMyNode) return false;
+          return true;
+        });
+
+        // Retain previous owner as explicit maintainer so they keep edit/maintenance rights
+        doc.grants.push({
+          id: makeId("grant"),
+          targetKind: "friend",
+          targetId: snap.me.id,
+          targetName: snap.me.name || "我",
+          access: "maintainer",
+        });
+
+        doc.ownerId = targetFriend.id;
+        doc.ownerName = targetFriend.name;
+        doc.ownerNodeId = targetFriend.irohNodeId || null;
+        doc.isRemoteShared = true;
+        doc.sharedByName = targetFriend.name;
+        doc.sharedByFriendId = targetFriend.id;
         doc.updatedAt = Date.now();
         return { ok: true, doc: structuredClone(doc) };
       });
@@ -338,7 +457,7 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
               (isLocalActor && (g.targetId === snap.me.id || g.targetId === "me" || (normMyNode && normalizeNodeId(g.targetId) === normMyNode)))),
         );
         const hasExplicitReadOnlySelfGrant =
-          explicitSelfGrants.length > 0 && !explicitSelfGrants.some((g) => g.access === "write");
+          explicitSelfGrants.length > 0 && !explicitSelfGrants.some((g) => canFileAccessWrite(g.access));
         const isSharedWorkspaceDocForLocal =
           isLocalActor &&
           doc.visibility === "shared" &&
@@ -350,7 +469,7 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
           let fa = checkFileAccess({ doc, userId: actorId, userProjectIds, requiredAccess: "write" });
           if (!fa.allowed && isLocalActor && normMyNode) {
             const nodeGrant = (doc.grants ?? []).some(
-              (g) => g.targetKind === "friend" && g.access === "write" && normalizeNodeId(g.targetId) === normMyNode,
+              (g) => g.targetKind === "friend" && canFileAccessWrite(g.access) && normalizeNodeId(g.targetId) === normMyNode,
             );
             if (nodeGrant) {
               fa = { allowed: true, requiresConfirmation: false, code: "OK", surface: "file_share", reason: "Granted" };
@@ -468,12 +587,15 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
           description: body.description ?? "",
           kind: body.kind ?? "url",
           url: body.url,
-          htmlContent: body.htmlContent,
+          htmlContent: body.htmlContent ?? (body as { html?: string }).html,
           readDefaultAllow: body.readDefaultAllow ?? sec.readDefaultAllow,
           writeRequiresConfirmCard: body.writeRequiresConfirmCard ?? sec.writeConfirmCard,
           sessionSignedIn: body.sessionSignedIn ?? true,
           visibility,
           accessGrants,
+          ownerName: body.ownerName ?? snap.me.name,
+          ...(body.sharedByName !== undefined ? { sharedByName: body.sharedByName } : {}),
+          ...(body.sharedByFriendId !== undefined ? { sharedByFriendId: body.sharedByFriendId } : {}),
           updatedAt: Date.now(),
         };
         snap.miniApps.push(app);
@@ -481,11 +603,24 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
       });
     },
 
-    patchMiniApp(appId: string, body: Partial<MiniAppItem>) {
+    patchMiniApp(appId: string, body: Partial<MiniAppItem> & { html?: string }) {
       return store.mutate("mini_app_patched", (snap) => {
         const app = snap.miniApps.find((a) => a.id === appId);
         if (!app) throw new Error(`MiniApp not found: ${appId}`);
-        Object.assign(app, body, { id: app.id, updatedAt: Date.now() });
+        const prevKind = app.kind;
+        const { html, ...rest } = body;
+        Object.assign(app, rest, { id: app.id, updatedAt: Date.now() });
+        if (typeof html === "string" && body.htmlContent === undefined) {
+          app.htmlContent = html;
+        }
+        if (body.accessGrants !== undefined) {
+          app.accessGrants = sanitizeFileAccessGrants(body.accessGrants);
+        }
+        if (body.kind && body.kind !== prevKind && body.appKind === undefined) {
+          app.appKind = inferMiniAppKind({ kind: app.kind, url: app.url });
+        } else {
+          app.appKind = inferMiniAppKind(app);
+        }
         return { ok: true, miniApp: app };
       });
     },
@@ -770,6 +905,10 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
           .map((r) => {
             const workMode = r.workMode ?? "auto";
             const specSplit = workMode === "self_claim" ? "on" : (r.specSplit ?? "auto");
+            const designFirst = normalizeDesignFirstMode({
+              designFirst: r.designFirst,
+              specSplit,
+            });
             const effortLevel = r.effortLevel ?? r.defaultEffort ?? "auto";
             return {
               id: typeof r.id === "string" && r.id.trim() ? r.id.trim() : makeId("rhythm"),
@@ -778,6 +917,7 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
               ...(typeof r.description === "string" ? { description: r.description } : {}),
               workMode,
               specSplit,
+              designFirst,
               ...(r.approvalMode ? { approvalMode: r.approvalMode } : {}),
               execution: r.execution ?? "auto",
               effortLevel,

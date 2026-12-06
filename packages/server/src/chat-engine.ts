@@ -13,12 +13,16 @@ import {
   type GroupRecipientRouting,
   type Message,
   type ReviewDiffItem,
+  type RhythmDesignFirst,
   type SkillItem,
   type TaskLineItem,
   type ThinkingModulePreset,
   type WorkflowExecutionMode,
   type WorkflowTopMode,
+  canFileAccessManage,
+  canFileAccessWrite,
   compileSkillForModel,
+  normalizeDesignFirstMode,
 } from "@3pace/shared";
 import {
   detectPromptScoreboardDomain,
@@ -1150,7 +1154,10 @@ function buildDiscussionDirective(discussion: DiscussionChannelState): string {
   ].join("\n");
 }
 
-function buildCoreRhythmDirective(rhythm: CoreWorkflowRhythm): string {
+function buildCoreRhythmDirective(
+  rhythm: CoreWorkflowRhythm,
+  designFirstOverride?: RhythmDesignFirst,
+): string {
   const directives: string[] = [];
   if (rhythm.workMode === "solo") directives.push("工作模式：独立闭环完成当前任务（自己做）。");
   else if (rhythm.workMode === "dispatch") directives.push("工作模式：主责统筹拆解并组织任务派发协同（派单）。");
@@ -1159,8 +1166,26 @@ function buildCoreRhythmDirective(rhythm: CoreWorkflowRhythm): string {
   else if (rhythm.workMode === "blind") directives.push("工作模式：模型竞争盲评，调用 `spawn_workers({ mode: 'blind', ... })` 让多候选独立解题。");
 
   const effectiveSpecSplit = rhythm.workMode === "self_claim" ? "on" : rhythm.specSplit;
+  const designFirst = normalizeDesignFirstMode({
+    designFirst: designFirstOverride ?? rhythm.designFirst,
+    specSplit: effectiveSpecSplit,
+  });
+  if (designFirst === "self_design") {
+    directives.push(
+      "先行设计（自主设计）：第 1 轮严格为只读设计轮，先对数据结构、归属权限、同步/边界条件、UI 清晰度与验证计划做自我推演并输出架构规格，严禁直接改代码；结束时调用 `commit_design_spec({ title, specMarkdown, autoWakeExecution: true })` 落盘规格书并自动唤醒第 2 轮进入编码实施。",
+    );
+  } else if (designFirst === "align_first") {
+    directives.push(
+      "先行设计（先对齐再做）：明确部分自主设计，最多通过 `start_interview_card` 抛出 ≤5 个关键决策题（附推荐默认值）与用户对齐，确认后再调用 `commit_design_spec` 落盘规格书并实施。",
+    );
+  } else if (designFirst === "auto") {
+    directives.push(
+      "先行设计（智能判断）：简单明确的小任务直接执行零开销；涉及多模块、架构调整、权限变更或大型 UI 改造的任务主动走先行设计流程。",
+    );
+  } else {
+    directives.push("先行设计：已关闭，跳过前置设计直接推进。");
+  }
   if (effectiveSpecSplit === "on") directives.push("拆单规范：先拆分为结构化 Tickets（明确范围与验收标准）再实施。");
-  else if (effectiveSpecSplit === "off") directives.push("拆单规范：无需前置拆单，直接推进。");
 
   if (rhythm.approvalMode === "on" || rhythm.requirePlanApproval) {
     directives.push("确认门禁：动手修改或派发前需暂停在 `awaiting_approval` 等待用户确认。");
@@ -2420,6 +2445,7 @@ export function postThreadMessage(
     targetBotId?: string;
     workflowTopMode?: WorkflowTopMode;
     workflowMode?: "chat" | "orchestrated" | WorkflowExecutionMode;
+    designFirst?: RhythmDesignFirst;
     recipientRouting?: GroupRecipientRouting;
     discussion?: DiscussionChannelState | null;
     rhythmId?: string | null;
@@ -2531,10 +2557,19 @@ export function postThreadMessage(
       ? (snap.coreWorkflows ?? []).find((r) => r.id === effectiveRhythmId)
       : undefined;
 
+    const explicitDesignFirst: RhythmDesignFirst | undefined =
+      body.designFirst === "auto" ||
+      body.designFirst === "off" ||
+      body.designFirst === "self_design" ||
+      body.designFirst === "align_first"
+        ? body.designFirst
+        : undefined;
+
     const effectiveTopMode: WorkflowTopMode = resolveEffectiveWorkflowTopMode(group, {
       workflowTopMode: body.workflowTopMode,
       discussion: body.discussion,
       workflowMode: body.workflowMode,
+      designFirst: explicitDesignFirst,
       rhythm: body.rhythmId !== undefined ? (activeRhythm ?? null) : undefined,
     });
     const isReadOnlyDiscussion = effectiveTopMode === "discuss";
@@ -2843,6 +2878,7 @@ export function postThreadMessage(
       workflowTopMode: effectiveTopMode,
       discussion: effectiveDiscussion,
       workflowMode: body.workflowMode,
+      designFirst: explicitDesignFirst,
       rhythm: isWorkflowNone ? null : activeRhythm,
       workflow: isWorkflowNone ? undefined : activeWorkflow,
       domain: detectPromptScoreboardDomain(body.text),
@@ -2877,7 +2913,7 @@ export function postThreadMessage(
     if (isReadOnlyDiscussion) {
       promptPrefixes.push(buildDiscussionDirective(effectiveDiscussion ?? { enabled: true, style: "free" }));
     } else if (!isWorkflowNone && activeRhythm) {
-      promptPrefixes.push(buildCoreRhythmDirective(activeRhythm));
+      promptPrefixes.push(buildCoreRhythmDirective(activeRhythm, explicitDesignFirst));
       if (isLeadDispatchMode && isGroup && group && group.memberBotIds.length >= 2 && !isNarrowSoloDocEdit) {
         const peerBots = snap.bots.filter(
           (b) => group.memberBotIds.includes(b.id) && b.id !== bot.id,
@@ -3498,7 +3534,11 @@ export function resolveActionCard(
           const targetName = pendingOp?.targetName ?? friendObj?.name ?? projObj?.name ?? targetId;
           const requestedAccess = pendingOp?.requiredAccess ?? pendingOp?.access ?? (resolution === "approved_always" ? "write" : "read");
           const prevGrant = doc.grants.find((g) => g.targetKind === targetKind && g.targetId === targetId);
-          const finalAccess = prevGrant?.access === "write" || requestedAccess === "write" ? "write" : "read";
+          const finalAccess = canFileAccessManage(prevGrant?.access)
+            ? "admin"
+            : canFileAccessWrite(prevGrant?.access) || canFileAccessWrite(requestedAccess)
+              ? "write"
+              : "read";
           doc.grants = doc.grants.filter((g) => !(g.targetKind === targetKind && g.targetId === targetId));
           doc.grants.push({ id: makeId("grant"), targetKind, targetId, targetName, access: finalAccess });
           doc.visibility = "shared";

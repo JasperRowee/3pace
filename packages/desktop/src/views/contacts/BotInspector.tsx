@@ -27,6 +27,8 @@ import { BotAppearanceModal } from "./BotAppearanceModal.tsx";
 import { resolveBotAffiliation } from "./botAffiliation.ts";
 
 const DEFAULT_ACCOUNT_KEY = "__default__";
+const API_ORIGIN =
+  typeof window !== "undefined" && window.location.protocol === "file:" ? "http://127.0.0.1:19300" : "";
 
 export function BotInspector({ bot, onDeleted }: { bot: Bot; onDeleted?: () => void }) {
   const { snapshot, updateBot, openThread, refreshSnapshot } = useAppState();
@@ -44,7 +46,9 @@ export function BotInspector({ bot, onDeleted }: { bot: Bot; onDeleted?: () => v
   const [addingGuardrail, setAddingGuardrail] = useState(false);
   const [newGuardrailName, setNewGuardrailName] = useState("");
   const [newGuardrailDesc, setNewGuardrailDesc] = useState("");
+  const [newGuardrailKind, setNewGuardrailKind] = useState<"hard_block" | "soft_rule">("hard_block");
   const [newGuardrailPolicy, setNewGuardrailPolicy] = useState<BotGuardrailRule["policy"]>("confirm");
+  const [busyGuardrailId, setBusyGuardrailId] = useState<string | null>(null);
 
   const slashCommands = bot.slashCommands ?? [];
 
@@ -166,50 +170,206 @@ export function BotInspector({ bot, onDeleted }: { bot: Bot; onDeleted?: () => v
   };
 
   const customGuardrails: BotGuardrailRule[] = policy.customGuardrails ?? [];
+  const hardGuardrails = customGuardrails.filter((g) => g.kind !== "soft_rule");
+  const softGuardrails = customGuardrails.filter((g) => g.kind === "soft_rule");
 
   const handleAddGuardrail = (presetName?: string) => {
     const cleanName = (presetName ?? newGuardrailName).trim();
     if (!cleanName || isRemote) return;
     if (customGuardrails.some((g) => g.name.trim() === cleanName)) return;
+    const kind = presetName ? "hard_block" : newGuardrailKind;
     const rule: BotGuardrailRule = {
       id: `gr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
       name: cleanName,
       description: presetName ? undefined : newGuardrailDesc.trim() || undefined,
-      policy: presetName ? "confirm" : newGuardrailPolicy,
+      kind,
+      scope: "bot",
+      enabled: true,
+      policy: presetName ? "confirm" : kind === "soft_rule" ? "confirm" : newGuardrailPolicy,
+      createdAt: Date.now(),
     };
     patchPolicy({ customGuardrails: [...customGuardrails, rule] });
     if (!presetName) {
       setNewGuardrailName("");
       setNewGuardrailDesc("");
+      setNewGuardrailKind("hard_block");
       setNewGuardrailPolicy("confirm");
       setAddingGuardrail(false);
     }
   };
 
-  const handleUpdateGuardrailPolicy = (id: string, nextPolicy: BotGuardrailRule["policy"]) => {
-    if (isRemote) return;
-    patchPolicy({
-      customGuardrails: customGuardrails.map((g) => (g.id === id ? { ...g, policy: nextPolicy } : g)),
-    });
+  const handlePatchGuardrail = async (
+    ruleId: string,
+    patch: Partial<Pick<BotGuardrailRule, "enabled" | "policy" | "name" | "description">>,
+  ) => {
+    if (isRemote || busyGuardrailId === ruleId) return;
+    setBusyGuardrailId(ruleId);
+    try {
+      const res = await fetch(
+        `${API_ORIGIN}/api/bots/${encodeURIComponent(bot.id)}/guardrails/${encodeURIComponent(ruleId)}`,
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(patch),
+        },
+      );
+      if (res.ok) {
+        await refreshSnapshot();
+        return;
+      }
+      // Fallback to direct bot policy patch if server endpoint returns non-2xx
+      patchPolicy({
+        customGuardrails: customGuardrails.map((g) => (g.id === ruleId ? { ...g, ...patch } : g)),
+      });
+    } catch {
+      patchPolicy({
+        customGuardrails: customGuardrails.map((g) => (g.id === ruleId ? { ...g, ...patch } : g)),
+      });
+    } finally {
+      setBusyGuardrailId(null);
+    }
   };
 
-  const handleDeleteGuardrail = (id: string) => {
-    if (isRemote) return;
-    patchPolicy({
-      customGuardrails: customGuardrails.filter((g) => g.id !== id),
-    });
+  const handleDeleteGuardrail = async (ruleId: string) => {
+    if (isRemote || busyGuardrailId === ruleId) return;
+    setBusyGuardrailId(ruleId);
+    try {
+      const res = await fetch(
+        `${API_ORIGIN}/api/bots/${encodeURIComponent(bot.id)}/guardrails/${encodeURIComponent(ruleId)}`,
+        { method: "DELETE" },
+      );
+      if (res.ok) {
+        await refreshSnapshot();
+        return;
+      }
+      patchPolicy({
+        customGuardrails: customGuardrails.filter((g) => g.id !== ruleId),
+      });
+    } catch {
+      patchPolicy({
+        customGuardrails: customGuardrails.filter((g) => g.id !== ruleId),
+      });
+    } finally {
+      setBusyGuardrailId(null);
+    }
+  };
+
+  const renderGuardrailSlimRow = (rule: BotGuardrailRule, idx: number) => {
+    const isEnabled = rule.enabled !== false;
+    const isSoft = rule.kind === "soft_rule";
+    const hits = typeof rule.hitCount === "number" && rule.hitCount > 0 ? rule.hitCount : 0;
+    const isBusy = busyGuardrailId === rule.id;
+    const nextPolicy: BotGuardrailRule["policy"] =
+      rule.policy === "deny" ? "confirm" : rule.policy === "confirm" ? "allow" : "deny";
+    const policyLabel = isSoft
+      ? "软铁律"
+      : rule.policy === "deny"
+        ? "禁止"
+        : rule.policy === "confirm"
+          ? "需确认"
+          : "允许";
+    const policyStyle = isSoft
+      ? { background: "var(--bg-subtle)", color: "var(--ink-secondary)" }
+      : rule.policy === "deny"
+        ? {
+            background: "color-mix(in srgb, var(--status-danger) 12%, transparent)",
+            color: "var(--status-danger)",
+          }
+        : rule.policy === "confirm"
+          ? {
+              background: "color-mix(in srgb, var(--status-warning) 14%, transparent)",
+              color: "var(--status-warning)",
+            }
+          : { background: "var(--bg-subtle)", color: "var(--ink-secondary)" };
+
+    return (
+      <div
+        key={rule.id}
+        className="flex items-center justify-between gap-3 py-2.5 transition-opacity"
+        style={{
+          borderTop: idx > 0 ? "0.5px solid var(--edge-hairline)" : undefined,
+          opacity: isEnabled ? 1 : 0.55,
+        }}
+      >
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <span
+            className="truncate text-[12.5px] font-medium text-[var(--ink-primary)]"
+            title={rule.description ? `${rule.name} — ${rule.description}` : rule.name}
+          >
+            {rule.name}
+          </span>
+          {rule.pattern ? (
+            <span
+              className="font-mono-code hidden shrink-0 truncate rounded px-1.5 py-[1px] text-[10.5px] sm:inline-block"
+              style={{ background: "var(--bg-subtle)", color: "var(--ink-tertiary)", maxWidth: 140 }}
+              title={rule.pattern}
+            >
+              {rule.pattern}
+            </span>
+          ) : null}
+          {rule.description ? (
+            <span className="hidden truncate text-[11.5px] text-[var(--ink-muted)] md:inline">
+              {rule.description}
+            </span>
+          ) : null}
+          {hits > 0 ? (
+            <span
+              className="tp-tabular shrink-0 rounded-full px-1.5 py-[1px] text-[10px] font-medium"
+              style={{
+                background: "color-mix(in srgb, var(--status-online) 12%, transparent)",
+                color: "var(--status-online)",
+              }}
+            >
+              已拦截 {hits} 次
+            </span>
+          ) : null}
+        </div>
+
+        <div className="flex shrink-0 items-center gap-2">
+          <button
+            type="button"
+            disabled={isSoft || isBusy}
+            title={isSoft ? "软铁律（自动注入系统提示）" : "点击切换拦截策略"}
+            onClick={() => {
+              if (!isSoft) void handlePatchGuardrail(rule.id, { policy: nextPolicy });
+            }}
+            className="rounded-full border-0 px-2 py-0.5 text-[10.5px] font-medium transition-opacity disabled:cursor-default"
+            style={{
+              ...policyStyle,
+              cursor: isSoft ? "default" : "pointer",
+            }}
+          >
+            {policyLabel}
+          </button>
+
+          <Switch
+            checked={isEnabled}
+            disabled={isBusy}
+            onChange={(next) => void handlePatchGuardrail(rule.id, { enabled: next })}
+          />
+
+          <button
+            type="button"
+            title="删除护栏"
+            disabled={isBusy}
+            onClick={() => void handleDeleteGuardrail(rule.id)}
+            className="tp-icon-btn hover:text-red-500 disabled:opacity-40"
+            style={{ width: 24, height: 24 }}
+          >
+            <Trash2 size={12} />
+          </button>
+        </div>
+      </div>
+    );
   };
 
   return (
-    <div className="mx-auto flex w-full max-w-[880px] flex-col gap-5">
+    <div className="mx-auto flex w-full max-w-[840px] flex-col">
       {/* Read-Only Banner for Remote Friend Bots */}
       {isRemote ? (
         <div
-          className="flex items-center justify-between gap-3 rounded-[14px] px-4 py-3"
-          style={{
-            background: "var(--bg-elevated)",
-            border: "0.5px solid var(--edge-hairline)",
-          }}
+          className="mb-4 flex items-center justify-between gap-3 py-2.5"
+          style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
         >
           <div className="flex min-w-0 items-center gap-2.5">
             <Shield size={14.5} className="shrink-0 text-[var(--ink-secondary)]" />
@@ -219,10 +379,7 @@ export function BotInspector({ bot, onDeleted }: { bot: Bot; onDeleted?: () => v
           </div>
           <span
             className="shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)]"
-            style={{
-              background: "var(--bg-subtle)",
-              border: "0.5px solid var(--edge-hairline)",
-            }}
+            style={{ background: "var(--bg-subtle)" }}
           >
             只读
           </span>
@@ -230,10 +387,7 @@ export function BotInspector({ bot, onDeleted }: { bot: Bot; onDeleted?: () => v
       ) : null}
 
       {/* Header + Affiliation & Membership Summary + Clean Meta Selectors */}
-      <div
-        className="flex flex-col gap-4 rounded-[16px] p-5"
-        style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
-      >
+      <div className="flex flex-col gap-4 pb-6">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="flex min-w-0 items-center gap-4">
             {isRemote ? (
@@ -253,7 +407,7 @@ export function BotInspector({ bot, onDeleted }: { bot: Bot; onDeleted?: () => v
 
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
-                <span style={{ fontSize: 18.5, fontWeight: 500, color: "var(--ink-primary)" }}>{bot.name}</span>
+                <span style={{ fontSize: 18.5, fontWeight: 550, color: "var(--ink-primary)" }}>{bot.name}</span>
                 <Badge tone={bot.busy ? "online" : "neutral"}>{bot.title || "AI 成员"}</Badge>
 
                 {isRemote ? (
@@ -262,9 +416,8 @@ export function BotInspector({ bot, onDeleted }: { bot: Bot; onDeleted?: () => v
                     style={{
                       fontSize: 11,
                       fontWeight: 500,
-                      background: "var(--bg-elevated)",
+                      background: "var(--bg-subtle)",
                       color: "var(--ink-secondary)",
-                      border: "0.5px solid var(--edge-hairline)",
                     }}
                   >
                     好友机器人 · 来自 {bot.ownerName || "好友"}
@@ -279,9 +432,8 @@ export function BotInspector({ bot, onDeleted }: { bot: Bot; onDeleted?: () => v
                         fontWeight: 500,
                         background: affiliation.isExclusive
                           ? "color-mix(in srgb, var(--status-online) 12%, transparent)"
-                          : "var(--bg-elevated)",
+                          : "var(--bg-subtle)",
                         color: affiliation.isExclusive ? "var(--status-online)" : "var(--ink-secondary)",
-                        border: affiliation.isExclusive ? "none" : "0.5px solid var(--edge-hairline)",
                       }}
                     >
                       {affiliation.badgeLabel}
@@ -325,8 +477,7 @@ export function BotInspector({ bot, onDeleted }: { bot: Bot; onDeleted?: () => v
                       onClick={() => openThread(grp.threadId)}
                       className="tp-press inline-flex items-center gap-1 rounded-full px-2 py-0.5 transition-colors hover:bg-[var(--bg-hover)]"
                       style={{
-                        background: "var(--bg-elevated)",
-                        border: "0.5px solid var(--edge-hairline)",
+                        background: "var(--bg-subtle)",
                         color: "var(--ink-secondary)",
                         fontSize: 11,
                         fontWeight: 500,
@@ -375,10 +526,9 @@ export function BotInspector({ bot, onDeleted }: { bot: Bot; onDeleted?: () => v
         {/* Engine Account & Runtime Selector Strip (hidden/read-only for Remote Friend Bot) */}
         {!isRemote ? (
           <div
-            className="grid grid-cols-1 gap-3.5 pt-4 md:grid-cols-2"
+            className="grid grid-cols-1 gap-4 pt-4 md:grid-cols-2"
             style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
           >
-
             <div>
               <div
                 className="flex items-center gap-1.5"
@@ -426,15 +576,15 @@ export function BotInspector({ bot, onDeleted }: { bot: Bot; onDeleted?: () => v
         ) : null}
       </div>
 
-      {/* Dual-Layer Memory (hidden for remote friend bots except read-only summary) */}
+      {/* Dual-Layer Memory — Flat Hairline Section */}
       {!isRemote ? (
         <div
-          className="flex flex-col gap-4 rounded-[16px] p-5"
-          style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
+          className="flex flex-col gap-3.5 py-6"
+          style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
         >
           <div className="flex items-center justify-between gap-2">
             <div>
-              <div style={{ fontSize: 14, fontWeight: 500 }}>双层记忆隔离架构</div>
+              <div style={{ fontSize: 14, fontWeight: 550, color: "var(--ink-primary)" }}>双层记忆隔离架构</div>
               <div className="mt-0.5" style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>
                 通用方法论跨群复用，主人私密记忆在多人合作群默认自动隔离
               </div>
@@ -456,7 +606,7 @@ export function BotInspector({ bot, onDeleted }: { bot: Bot; onDeleted?: () => v
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
             <div className="flex flex-col gap-1.5">
               <div className="flex items-center justify-between">
-                <span style={{ fontSize: 12.5, fontWeight: 500 }}>通用技能与方法论记忆</span>
+                <span style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-secondary)" }}>通用技能与方法论记忆</span>
                 <Badge>跨群可用</Badge>
               </div>
               <textarea
@@ -464,7 +614,7 @@ export function BotInspector({ bot, onDeleted }: { bot: Bot; onDeleted?: () => v
                 value={memGeneral}
                 onChange={(e) => setMemGeneral(e.target.value)}
                 placeholder="工作习惯、代码规范、SOP，可在被拉入的合作群正常发挥…"
-                className="tp-textarea font-mono-code w-full rounded-[12px] p-3"
+                className="tp-textarea font-mono-code w-full rounded-[10px] p-3"
                 style={{
                   background: "var(--bg-elevated)",
                   border: "0.5px solid var(--edge-hairline)",
@@ -475,7 +625,7 @@ export function BotInspector({ bot, onDeleted }: { bot: Bot; onDeleted?: () => v
 
             <div className="flex flex-col gap-1.5">
               <div className="flex items-center justify-between">
-                <span style={{ fontSize: 12.5, fontWeight: 500 }}>主人私密记忆</span>
+                <span style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-secondary)" }}>主人私密记忆</span>
                 <Badge tone="warning">外部群默认隔离</Badge>
               </div>
               <textarea
@@ -483,7 +633,7 @@ export function BotInspector({ bot, onDeleted }: { bot: Bot; onDeleted?: () => v
                 value={memPrivate}
                 onChange={(e) => setMemPrivate(e.target.value)}
                 placeholder="与主人的私聊上下文、私人偏好与未共享文件，多人群聊自动屏蔽…"
-                className="tp-textarea font-mono-code w-full rounded-[12px] p-3"
+                className="tp-textarea font-mono-code w-full rounded-[10px] p-3"
                 style={{
                   background: "var(--bg-elevated)",
                   border: "0.5px solid var(--edge-hairline)",
@@ -495,25 +645,24 @@ export function BotInspector({ bot, onDeleted }: { bot: Bot; onDeleted?: () => v
         </div>
       ) : null}
 
-      {/* Calm Hairline Call Policy (only editable for own bots; read-only summary for remote bots) */}
+      {/* Calm Hairline Call Policy & Poteto Guardrails — Flat macOS Settings Rows */}
       {!isRemote ? (
         <div
-          className="flex flex-col gap-3.5 rounded-[16px] p-5"
-          style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
+          className="flex flex-col gap-5 py-6"
+          style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
         >
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <Shield size={14.5} style={{ color: "var(--ink-secondary)" }} />
-              <span style={{ fontSize: 14, fontWeight: 500 }}>本机硬件调用权限护栏</span>
+              <span style={{ fontSize: 14, fontWeight: 550, color: "var(--ink-primary)" }}>
+                本机硬件调用权限护栏
+              </span>
             </div>
             <Badge>{bot.ownerDeviceName}</Badge>
           </div>
 
-          <div
-            className="rounded-[12px] px-4 py-3"
-            style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
-          >
-            <div style={{ fontSize: 12, fontWeight: 500, marginBottom: 8 }}>允许谁调用该 Bot</div>
+          <div className="flex flex-col gap-2">
+            <div style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-tertiary)" }}>允许谁调用该 Bot</div>
             <div className="flex flex-wrap items-center gap-3">
               <Checkbox
                 checked={allowAllInGroups}
@@ -539,15 +688,11 @@ export function BotInspector({ bot, onDeleted }: { bot: Bot; onDeleted?: () => v
             </div>
           </div>
 
-          <div
-            className="flex flex-col divide-y overflow-hidden rounded-[12px]"
-            style={{
-              background: "var(--bg-elevated)",
-              border: "0.5px solid var(--edge-hairline)",
-              borderColor: "var(--edge-hairline)",
-            }}
-          >
-            <div className="flex items-center justify-between px-4 py-2.5" style={{ borderColor: "var(--edge-hairline)" }}>
+          <div className="flex flex-col">
+            <div
+              className="flex items-center justify-between py-2.5"
+              style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+            >
               <div>
                 <div style={{ fontSize: 13, fontWeight: 500 }}>允许对话与只读查询</div>
                 <div style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>响应聊天提问、检索已授权上下文</div>
@@ -555,7 +700,10 @@ export function BotInspector({ bot, onDeleted }: { bot: Bot; onDeleted?: () => v
               <Switch checked={policy.allowChatAndRead} onChange={(v) => patchPolicy({ allowChatAndRead: v })} />
             </div>
 
-            <div className="flex items-center justify-between px-4 py-2.5" style={{ borderColor: "var(--edge-hairline)" }}>
+            <div
+              className="flex items-center justify-between py-2.5"
+              style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+            >
               <div>
                 <div style={{ fontSize: 13, fontWeight: 500 }}>允许改写文档与表格</div>
                 <div style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>在共享文档和表格中直接生成修改差异</div>
@@ -563,7 +711,10 @@ export function BotInspector({ bot, onDeleted }: { bot: Bot; onDeleted?: () => v
               <Switch checked={policy.allowDocAndSheetWrite} onChange={(v) => patchPolicy({ allowDocAndSheetWrite: v })} />
             </div>
 
-            <div className="flex items-center justify-between px-4 py-2.5" style={{ borderColor: "var(--edge-hairline)" }}>
+            <div
+              className="flex items-center justify-between py-2.5"
+              style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+            >
               <div>
                 <div style={{ fontSize: 13, fontWeight: 500 }}>允许执行本机 Shell 命令</div>
                 <div style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>运行构建、测试与脚本命令</div>
@@ -571,7 +722,10 @@ export function BotInspector({ bot, onDeleted }: { bot: Bot; onDeleted?: () => v
               <Switch checked={policy.allowShellExecution} onChange={(v) => patchPolicy({ allowShellExecution: v })} />
             </div>
 
-            <div className="flex items-center justify-between px-4 py-2.5" style={{ borderColor: "var(--edge-hairline)" }}>
+            <div
+              className="flex items-center justify-between py-2.5"
+              style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+            >
               <div>
                 <div style={{ fontSize: 13, fontWeight: 500 }}>允许操作小程序 & 浏览器</div>
                 <div style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>驱动小程序 DOM 或浏览器自动化点击填表</div>
@@ -582,7 +736,10 @@ export function BotInspector({ bot, onDeleted }: { bot: Bot; onDeleted?: () => v
               />
             </div>
 
-            <div className="flex items-center justify-between px-4 py-2.5" style={{ borderColor: "var(--edge-hairline)" }}>
+            <div
+              className="flex items-center justify-between py-2.5"
+              style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+            >
               <div className="min-w-0 pr-3">
                 <div className="flex items-center gap-1.5" style={{ fontSize: 13, fontWeight: 500 }}>
                   <MonitorCog size={13.5} style={{ color: "var(--ink-secondary)" }} />
@@ -595,7 +752,10 @@ export function BotInspector({ bot, onDeleted }: { bot: Bot; onDeleted?: () => v
               <Switch checked={Boolean(policy.allowOsControl)} onChange={(v) => patchPolicy({ allowOsControl: v })} />
             </div>
 
-            <div className="flex items-center justify-between px-4 py-2.5" style={{ borderColor: "var(--edge-hairline)" }}>
+            <div
+              className="flex items-center justify-between py-2.5"
+              style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+            >
               <div>
                 <div style={{ fontSize: 13, fontWeight: 500 }}>允许外部群引用主人私密记忆</div>
                 <div style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
@@ -609,18 +769,18 @@ export function BotInspector({ bot, onDeleted }: { bot: Bot; onDeleted?: () => v
             </div>
           </div>
 
-          {/* Custom Guardrail Rules (+ 添加自定义护栏) */}
+          {/* Poteto Guardrails Slim Row UI (硬拦截护栏 + 工程铁律) */}
           <div
-            className="flex flex-col gap-2.5 rounded-[12px] p-3.5"
-            style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+            className="flex flex-col gap-3 pt-4"
+            style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <div style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}>
-                  自定义护栏规则 ({customGuardrails.length})
+                <div style={{ fontSize: 13, fontWeight: 550, color: "var(--ink-primary)" }}>
+                  自定义护栏与工程铁律 ({customGuardrails.length})
                 </div>
                 <div style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
-                  按需追加任意敏感动作规则，支持独立设为「允许 / 需确认 / 禁止」
+                  硬拦截护栏在服务端强校验拦截；工程铁律自动注入提醒，单 Bot 精简上限 15 条
                 </div>
               </div>
               <Button size="xs" variant="secondary" onClick={() => setAddingGuardrail((v) => !v)}>
@@ -630,8 +790,8 @@ export function BotInspector({ bot, onDeleted }: { bot: Bot; onDeleted?: () => v
 
             {addingGuardrail ? (
               <div
-                className="flex flex-col gap-2 rounded-[10px] p-2.5"
-                style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
+                className="flex flex-col gap-2 py-2.5"
+                style={{ borderTop: "0.5px solid var(--edge-hairline)", borderBottom: "0.5px solid var(--edge-hairline)" }}
               >
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>快速预设：</span>
@@ -642,7 +802,7 @@ export function BotInspector({ bot, onDeleted }: { bot: Bot; onDeleted?: () => v
                       onClick={() => handleAddGuardrail(preset)}
                       className="tp-press rounded-full px-2 py-0.5 text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
                       style={{
-                        background: "var(--bg-elevated)",
+                        background: "var(--bg-subtle)",
                         border: "0.5px solid var(--edge-hairline)",
                       }}
                     >
@@ -651,6 +811,14 @@ export function BotInspector({ bot, onDeleted }: { bot: Bot; onDeleted?: () => v
                   ))}
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    value={newGuardrailKind}
+                    onChange={(e) => setNewGuardrailKind(e.target.value as "hard_block" | "soft_rule")}
+                    className="tp-input h-8 px-2 text-[12px]"
+                  >
+                    <option value="hard_block">硬拦截护栏</option>
+                    <option value="soft_rule">工程铁律</option>
+                  </select>
                   <input
                     autoFocus
                     type="text"
@@ -664,18 +832,24 @@ export function BotInspector({ bot, onDeleted }: { bot: Bot; onDeleted?: () => v
                         setAddingGuardrail(false);
                       }
                     }}
-                    placeholder="输入护栏名称，如：访问生产数据库"
+                    placeholder={
+                      newGuardrailKind === "soft_rule"
+                        ? "输入一句话工程铁律，如：修改 DB 前必须先写回滚脚本"
+                        : "输入护栏名称，如：访问生产数据库"
+                    }
                     className="tp-input h-8 min-w-[180px] flex-1 px-2.5 text-[12px]"
                   />
-                  <select
-                    value={newGuardrailPolicy}
-                    onChange={(e) => setNewGuardrailPolicy(e.target.value as BotGuardrailRule["policy"])}
-                    className="tp-input h-8 px-2 text-[12px]"
-                  >
-                    <option value="allow">允许</option>
-                    <option value="confirm">需确认</option>
-                    <option value="deny">禁止</option>
-                  </select>
+                  {newGuardrailKind === "hard_block" ? (
+                    <select
+                      value={newGuardrailPolicy}
+                      onChange={(e) => setNewGuardrailPolicy(e.target.value as BotGuardrailRule["policy"])}
+                      className="tp-input h-8 px-2 text-[12px]"
+                    >
+                      <option value="allow">允许</option>
+                      <option value="confirm">需确认</option>
+                      <option value="deny">禁止</option>
+                    </select>
+                  ) : null}
                   <Button size="xs" variant="ghost" onClick={() => setAddingGuardrail(false)}>
                     取消
                   </Button>
@@ -698,94 +872,53 @@ export function BotInspector({ bot, onDeleted }: { bot: Bot; onDeleted?: () => v
               </div>
             ) : null}
 
-            {customGuardrails.length > 0 ? (
-              <div className="flex flex-col gap-1.5">
-                {customGuardrails.map((rule) => (
-                  <div
-                    key={rule.id}
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] px-3 py-2"
-                    style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className="truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
-                        {rule.name}
-                      </div>
-                      {rule.description ? (
-                        <div className="truncate text-[11px] text-[var(--ink-tertiary)]">
-                          {rule.description}
-                        </div>
-                      ) : null}
-                    </div>
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      <div
-                        className="inline-flex items-center rounded-full p-0.5"
-                        style={{
-                          background: "var(--bg-elevated)",
-                          border: "0.5px solid var(--edge-hairline)",
-                        }}
-                      >
-                        {(
-                          [
-                            { val: "allow", label: "允许" },
-                            { val: "confirm", label: "需确认" },
-                            { val: "deny", label: "禁止" },
-                          ] as const
-                        ).map((opt) => {
-                          const active = rule.policy === opt.val;
-                          return (
-                            <button
-                              key={opt.val}
-                              type="button"
-                              onClick={() => handleUpdateGuardrailPolicy(rule.id, opt.val)}
-                              className="rounded-full border-0 px-2 py-0.5 text-[11px] cursor-pointer transition-colors"
-                              style={{
-                                fontWeight: active ? 500 : 400,
-                                background: active
-                                  ? opt.val === "deny"
-                                    ? "var(--status-danger)"
-                                    : opt.val === "confirm"
-                                      ? "#d97706"
-                                      : "var(--ink-primary)"
-                                  : "transparent",
-                                color: active ? "#ffffff" : "var(--ink-secondary)",
-                              }}
-                            >
-                              {opt.label}
-                            </button>
-                          );
-                        })}
-                      </div>
-                      <button
-                        type="button"
-                        title="删除护栏"
-                        onClick={() => handleDeleteGuardrail(rule.id)}
-                        className="tp-icon-btn hover:text-red-500"
-                        style={{ width: 24, height: 24 }}
-                      >
-                        <Trash2 size={12} />
-                      </button>
-                    </div>
-                  </div>
-                ))}
+            {customGuardrails.length === 0 ? (
+              <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>
+                尚未添加自定义护栏；可在任意 Bot 消息下点「立护栏」从失误一键沉淀，或点击上方添加。
               </div>
             ) : (
-              <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>
-                尚未添加自定义护栏；默认已启用上方基础安全开关。
+              <div className="flex flex-col gap-3">
+                {hardGuardrails.length > 0 ? (
+                  <div className="flex flex-col">
+                    <div
+                      className="pb-1 text-[11px] font-medium uppercase tracking-wide"
+                      style={{ color: "var(--ink-muted)" }}
+                    >
+                      硬拦截护栏 · {hardGuardrails.length}
+                    </div>
+                    {hardGuardrails.map((rule, idx) => renderGuardrailSlimRow(rule, idx))}
+                  </div>
+                ) : null}
+
+                {softGuardrails.length > 0 ? (
+                  <div
+                    className="flex flex-col pt-2"
+                    style={hardGuardrails.length > 0 ? { borderTop: "0.5px solid var(--edge-hairline)" } : undefined}
+                  >
+                    <div
+                      className="pb-1 text-[11px] font-medium uppercase tracking-wide"
+                      style={{ color: "var(--ink-muted)" }}
+                    >
+                      工程铁律 · {softGuardrails.length}/15
+                    </div>
+                    {softGuardrails.map((rule, idx) => renderGuardrailSlimRow(rule, idx))}
+                  </div>
+                ) : null}
               </div>
             )}
           </div>
         </div>
       ) : null}
 
-      {/* Bot-specific Slash Commands */}
+      {/* Bot-specific Slash Commands — Flat Hairline Section */}
       <div
-        className="flex flex-col gap-3 rounded-[16px] p-5"
-        style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
+        className="flex flex-col gap-3 py-6"
+        style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
       >
         <div className="flex items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-2">
             <Terminal size={14.5} style={{ color: "var(--ink-secondary)", flexShrink: 0 }} />
-            <span style={{ fontSize: 14, fontWeight: 500 }}>专属斜杠命令</span>
+            <span style={{ fontSize: 14, fontWeight: 550, color: "var(--ink-primary)" }}>专属斜杠命令</span>
             <span className="truncate" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
               {isRemote ? `群聊打 /@${bot.name} 触发` : `私聊打 / 或群聊打 /@${bot.name} 触发`}
             </span>
@@ -799,8 +932,8 @@ export function BotInspector({ bot, onDeleted }: { bot: Bot; onDeleted?: () => v
 
         {!isRemote && addingCmd ? (
           <div
-            className="flex flex-col gap-2.5 rounded-[12px] p-3.5"
-            style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+            className="flex flex-col gap-2.5 py-2.5"
+            style={{ borderTop: "0.5px solid var(--edge-hairline)", borderBottom: "0.5px solid var(--edge-hairline)" }}
           >
             <div className="grid grid-cols-2 gap-2">
               <input
@@ -843,19 +976,12 @@ export function BotInspector({ bot, onDeleted }: { bot: Bot; onDeleted?: () => v
             {isRemote ? "该好友机器人暂未开放专属斜杠命令。" : "还没有专属命令，点击右上角添加。"}
           </div>
         ) : (
-          <div
-            className="flex flex-col divide-y overflow-hidden rounded-[12px]"
-            style={{
-              background: "var(--bg-elevated)",
-              border: "0.5px solid var(--edge-hairline)",
-              borderColor: "var(--edge-hairline)",
-            }}
-          >
-            {slashCommands.map((cmd) => (
+          <div className="flex flex-col">
+            {slashCommands.map((cmd, idx) => (
               <div
                 key={cmd.id}
-                className="flex items-center justify-between gap-3 px-3.5 py-2.5"
-                style={{ borderColor: "var(--edge-hairline)" }}
+                className="flex items-center justify-between gap-3 py-2.5"
+                style={idx > 0 ? { borderTop: "0.5px solid var(--edge-hairline)" } : undefined}
               >
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2">

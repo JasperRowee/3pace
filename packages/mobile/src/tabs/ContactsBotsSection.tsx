@@ -47,7 +47,9 @@ export function ContactsBotsSection({
   const [addingGuardrailOpen, setAddingGuardrailOpen] = useState(false);
   const [newGuardrailName, setNewGuardrailName] = useState("");
   const [newGuardrailDesc, setNewGuardrailDesc] = useState("");
+  const [newGuardrailKind, setNewGuardrailKind] = useState<"hard_block" | "soft_rule">("hard_block");
   const [newGuardrailPolicy, setNewGuardrailPolicy] = useState<"allow" | "confirm" | "deny">("confirm");
+  const [busyGuardrailId, setBusyGuardrailId] = useState<string | null>(null);
 
   const visibleBots = useMemo(
     () => bots.filter((b) => !deletedBotIds[b.id]),
@@ -450,14 +452,7 @@ export function ContactsBotsSection({
                       <span>调用权限与隐私隔离（在 {selectedBot.ownerDeviceName} 生效）</span>
                     </div>
 
-                    <div
-                      style={{
-                        borderRadius: 14,
-                        border: "1px solid var(--m-border)",
-                        background: "var(--m-surface)",
-                        overflow: "hidden",
-                      }}
-                    >
+                    <div>
                       {POLICY_TOGGLES.map((item, idx) => {
                         const isPrivacy = item.key === "exposeOwnerPrivateMemoryInGroups";
                         return (
@@ -469,7 +464,7 @@ export function ContactsBotsSection({
                               alignItems: "center",
                               justifyContent: "space-between",
                               gap: 12,
-                              padding: "11px 13px",
+                              padding: "10px 2px",
                             }}
                           >
                             <div style={{ flex: 1, minWidth: 0 }}>
@@ -505,9 +500,11 @@ export function ContactsBotsSection({
                     </div>
                   </div>
 
-                  {/* Bot Custom Guardrails (+ 添加自定义护栏) */}
+                  {/* Bot Poteto Guardrails Slim Row UI */}
                   {(() => {
                     const guardrails = selectedPolicy.customGuardrails ?? [];
+                    const hardGuardrails = guardrails.filter((g) => g.kind !== "soft_rule");
+                    const softGuardrails = guardrails.filter((g) => g.kind === "soft_rule");
                     const policyOptions: ReadonlyArray<{
                       value: "allow" | "confirm" | "deny";
                       label: string;
@@ -523,17 +520,183 @@ export function ContactsBotsSection({
                         id: `gr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
                         name: trimmed,
                         ...(newGuardrailDesc.trim() ? { description: newGuardrailDesc.trim() } : {}),
-                        policy: newGuardrailPolicy,
+                        kind: newGuardrailKind,
+                        scope: "bot",
+                        enabled: true,
+                        policy: newGuardrailKind === "soft_rule" ? "confirm" : newGuardrailPolicy,
+                        createdAt: Date.now(),
                       };
                       await saveCustomGuardrails(selectedBot, [...guardrails, rule]);
                       setNewGuardrailName("");
                       setNewGuardrailDesc("");
+                      setNewGuardrailKind("hard_block");
                       setNewGuardrailPolicy("confirm");
                       setAddingGuardrailOpen(false);
                     };
 
+                    const handlePatchRule = async (
+                      ruleId: string,
+                      patch: Partial<Pick<BotGuardrailRule, "enabled" | "policy">>,
+                    ) => {
+                      if (busyGuardrailId === ruleId) return;
+                      setBusyGuardrailId(ruleId);
+                      const nextList = guardrails.map((r) => (r.id === ruleId ? { ...r, ...patch } : r));
+                      onUpdateBotPolicyLocal(selectedBot.id, { ...selectedPolicy, customGuardrails: nextList });
+                      try {
+                        const res = await api.updateBotGuardrail(selectedBot.id, ruleId, patch);
+                        if (!res.ok) {
+                          await api.updateBotPolicy(selectedBot.id, { ...selectedPolicy, customGuardrails: nextList });
+                        }
+                      } finally {
+                        setBusyGuardrailId(null);
+                      }
+                    };
+
+                    const handleDeleteRule = async (ruleId: string) => {
+                      if (busyGuardrailId === ruleId) return;
+                      setBusyGuardrailId(ruleId);
+                      const nextList = guardrails.filter((r) => r.id !== ruleId);
+                      onUpdateBotPolicyLocal(selectedBot.id, { ...selectedPolicy, customGuardrails: nextList });
+                      try {
+                        const res = await api.deleteBotGuardrail(selectedBot.id, ruleId);
+                        if (!res.ok) {
+                          await api.updateBotPolicy(selectedBot.id, { ...selectedPolicy, customGuardrails: nextList });
+                        }
+                      } finally {
+                        setBusyGuardrailId(null);
+                      }
+                    };
+
+                    const renderSlimGuardrailRow = (rule: BotGuardrailRule, idx: number) => {
+                      const isEnabled = rule.enabled !== false;
+                      const isSoft = rule.kind === "soft_rule";
+                      const hits = typeof rule.hitCount === "number" && rule.hitCount > 0 ? rule.hitCount : 0;
+                      const isBusy = busyGuardrailId === rule.id;
+                      const nextPolicy: BotGuardrailRule["policy"] =
+                        rule.policy === "deny" ? "confirm" : rule.policy === "confirm" ? "allow" : "deny";
+                      const pillLabel = isSoft
+                        ? "软铁律"
+                        : rule.policy === "deny"
+                          ? "禁止"
+                          : rule.policy === "confirm"
+                            ? "需确认"
+                            : "允许";
+                      const pillBg = isSoft
+                        ? "var(--m-subtle)"
+                        : rule.policy === "deny"
+                          ? "rgba(220,38,38,0.12)"
+                          : rule.policy === "confirm"
+                            ? "rgba(217,119,6,0.14)"
+                            : "var(--m-subtle)";
+                      const pillColor = isSoft
+                        ? "var(--m-ink-2)"
+                        : rule.policy === "deny"
+                          ? "#DC2626"
+                          : rule.policy === "confirm"
+                            ? "#D97706"
+                            : "var(--m-ink-2)";
+
+                      return (
+                        <div
+                          key={rule.id}
+                          className={idx > 0 ? "tp-hairline-t" : undefined}
+                          style={{
+                            padding: "9px 2px",
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 8,
+                            opacity: isEnabled ? 1 : 0.52,
+                          }}
+                        >
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                              <span
+                                style={{
+                                  fontSize: 12.5,
+                                  fontWeight: 550,
+                                  color: "var(--m-ink)",
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                  maxWidth: "100%",
+                                }}
+                              >
+                                {rule.name}
+                              </span>
+                              {hits > 0 && (
+                                <span
+                                  style={{
+                                    fontSize: 10,
+                                    fontWeight: 600,
+                                    padding: "1px 6px",
+                                    borderRadius: 999,
+                                    background: "rgba(22,163,74,0.12)",
+                                    color: "var(--status-online, #16a34a)",
+                                    flexShrink: 0,
+                                  }}
+                                >
+                                  已拦截 {hits} 次
+                                </span>
+                              )}
+                            </div>
+                            {rule.description && (
+                              <div style={{ fontSize: 11, color: "var(--m-ink-3)", marginTop: 1 }}>
+                                {rule.description}
+                              </div>
+                            )}
+                          </div>
+                          <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                            <button
+                              type="button"
+                              disabled={isSoft || isBusy}
+                              onClick={() => {
+                                if (!isSoft) void handlePatchRule(rule.id, { policy: nextPolicy });
+                              }}
+                              style={{
+                                height: 22,
+                                padding: "0 7px",
+                                borderRadius: 999,
+                                border: "none",
+                                background: pillBg,
+                                color: pillColor,
+                                fontSize: 10.5,
+                                fontWeight: 550,
+                                cursor: isSoft ? "default" : "pointer",
+                              }}
+                            >
+                              {pillLabel}
+                            </button>
+                            <Switch
+                              checked={isEnabled}
+                              onChange={(next) => void handlePatchRule(rule.id, { enabled: next })}
+                            />
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              aria-label={`删除护栏 ${rule.name}`}
+                              onClick={() => void handleDeleteRule(rule.id)}
+                              className="tp-tap"
+                              style={{
+                                width: 24,
+                                minWidth: 24,
+                                height: 24,
+                                minHeight: 24,
+                                borderRadius: 999,
+                                border: "none",
+                                background: "transparent",
+                                color: "var(--m-ink-3)",
+                              }}
+                            >
+                              <Trash2 size={12.5} />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    };
+
                     return (
-                      <div style={{ marginTop: 16 }}>
+                      <div className="tp-hairline-t" style={{ marginTop: 14, paddingTop: 14 }}>
                         <div
                           style={{
                             display: "flex",
@@ -549,12 +712,12 @@ export function ContactsBotsSection({
                               alignItems: "center",
                               gap: 6,
                               fontSize: 12,
-                              fontWeight: 500,
+                              fontWeight: 550,
                               color: "var(--m-ink-3)",
                             }}
                           >
                             <Shield size={13} />
-                            <span>自定义护栏规则（{guardrails.length}）</span>
+                            <span>自定义护栏与工程铁律（{guardrails.length}）</span>
                           </div>
                           {!addingGuardrailOpen && (
                             <button
@@ -582,22 +745,54 @@ export function ContactsBotsSection({
 
                         {addingGuardrailOpen && (
                           <div
+                            className="tp-hairline-b"
                             style={{
-                              marginBottom: 8,
-                              padding: 10,
-                              borderRadius: 12,
-                              border: "0.5px solid var(--m-border)",
-                              background: "var(--m-card-soft)",
+                              marginBottom: 10,
+                              paddingBottom: 10,
                               display: "flex",
                               flexDirection: "column",
                               gap: 7,
                             }}
                           >
+                            <div style={{ display: "inline-flex", padding: 2, borderRadius: 999, background: "var(--m-subtle)", alignSelf: "flex-start" }}>
+                              {(
+                                [
+                                  { id: "hard_block" as const, label: "硬拦截护栏" },
+                                  { id: "soft_rule" as const, label: "工程铁律" },
+                                ] as const
+                              ).map((k) => {
+                                const active = newGuardrailKind === k.id;
+                                return (
+                                  <button
+                                    key={k.id}
+                                    type="button"
+                                    onClick={() => setNewGuardrailKind(k.id)}
+                                    style={{
+                                      height: 24,
+                                      padding: "0 9px",
+                                      borderRadius: 999,
+                                      border: "none",
+                                      background: active ? "var(--m-surface)" : "transparent",
+                                      color: active ? "var(--m-ink)" : "var(--m-ink-3)",
+                                      fontSize: 11,
+                                      fontWeight: active ? 600 : 450,
+                                      cursor: "pointer",
+                                    }}
+                                  >
+                                    {k.label}
+                                  </button>
+                                );
+                              })}
+                            </div>
                             <input
                               type="text"
                               value={newGuardrailName}
                               onChange={(e) => setNewGuardrailName(e.target.value)}
-                              placeholder="护栏名称（如：修改生产配置、删除数据库）"
+                              placeholder={
+                                newGuardrailKind === "soft_rule"
+                                  ? "一句话工程铁律（如：改库前先写回滚脚本）"
+                                  : "护栏名称（如：修改生产配置、删除数据库）"
+                              }
                               style={{
                                 width: "100%",
                                 height: 34,
@@ -630,31 +825,35 @@ export function ContactsBotsSection({
                               }}
                             />
                             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                              <div style={{ display: "inline-flex", padding: 2, borderRadius: 999, background: "var(--m-subtle)" }}>
-                                {policyOptions.map((opt) => {
-                                  const active = newGuardrailPolicy === opt.value;
-                                  return (
-                                    <button
-                                      key={opt.value}
-                                      type="button"
-                                      onClick={() => setNewGuardrailPolicy(opt.value)}
-                                      style={{
-                                        height: 24,
-                                        padding: "0 9px",
-                                        borderRadius: 999,
-                                        border: "none",
-                                        background: active ? "var(--m-surface)" : "transparent",
-                                        color: active ? "var(--m-ink)" : "var(--m-ink-3)",
-                                        fontSize: 11,
-                                        fontWeight: active ? 600 : 450,
-                                        cursor: "pointer",
-                                      }}
-                                    >
-                                      {opt.label}
-                                    </button>
-                                  );
-                                })}
-                              </div>
+                              {newGuardrailKind === "hard_block" ? (
+                                <div style={{ display: "inline-flex", padding: 2, borderRadius: 999, background: "var(--m-subtle)" }}>
+                                  {policyOptions.map((opt) => {
+                                    const active = newGuardrailPolicy === opt.value;
+                                    return (
+                                      <button
+                                        key={opt.value}
+                                        type="button"
+                                        onClick={() => setNewGuardrailPolicy(opt.value)}
+                                        style={{
+                                          height: 24,
+                                          padding: "0 9px",
+                                          borderRadius: 999,
+                                          border: "none",
+                                          background: active ? "var(--m-surface)" : "transparent",
+                                          color: active ? "var(--m-ink)" : "var(--m-ink-3)",
+                                          fontSize: 11,
+                                          fontWeight: active ? 600 : 450,
+                                          cursor: "pointer",
+                                        }}
+                                      >
+                                        {opt.label}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              ) : (
+                                <span style={{ fontSize: 11, color: "var(--m-ink-3)" }}>上限 15 条</span>
+                              )}
                               <div style={{ display: "inline-flex", gap: 6 }}>
                                 <button
                                   type="button"
@@ -702,108 +901,27 @@ export function ContactsBotsSection({
                         )}
 
                         {guardrails.length === 0 ? (
-                          <div
-                            style={{
-                              padding: "11px 12px",
-                              borderRadius: 12,
-                              border: "0.5px dashed var(--m-border-strong)",
-                              background: "var(--m-card-soft)",
-                              fontSize: 12,
-                              color: "var(--m-ink-3)",
-                            }}
-                          >
-                            暂无自定义护栏，点击上方按钮添加需要拦截或二次确认的行为
+                          <div style={{ fontSize: 12, color: "var(--m-ink-3)", padding: "4px 2px" }}>
+                            暂无自定义护栏，可在聊天消息下点「立护栏」或点击右上角添加。
                           </div>
                         ) : (
-                          <div
-                            style={{
-                              borderRadius: 14,
-                              border: "1px solid var(--m-border)",
-                              background: "var(--m-surface)",
-                              overflow: "hidden",
-                            }}
-                          >
-                            {guardrails.map((rule, idx) => (
-                              <div
-                                key={rule.id}
-                                className={idx > 0 ? "tp-hairline-t" : undefined}
-                                style={{
-                                  padding: "10px 12px",
-                                  display: "flex",
-                                  alignItems: "center",
-                                  justifyContent: "space-between",
-                                  gap: 8,
-                                }}
-                              >
-                                <div style={{ minWidth: 0, flex: 1 }}>
-                                  <div style={{ fontSize: 13, fontWeight: 550, color: "var(--m-ink)" }}>
-                                    {rule.name}
-                                  </div>
-                                  {rule.description && (
-                                    <div style={{ fontSize: 11, color: "var(--m-ink-3)", marginTop: 1 }}>
-                                      {rule.description}
-                                    </div>
-                                  )}
+                          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                            {hardGuardrails.length > 0 && (
+                              <div>
+                                <div style={{ fontSize: 10.5, fontWeight: 600, color: "var(--m-ink-3)", marginBottom: 2 }}>
+                                  硬拦截护栏 · {hardGuardrails.length}
                                 </div>
-                                <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-                                  <div style={{ display: "inline-flex", padding: 2, borderRadius: 999, background: "var(--m-subtle)" }}>
-                                    {policyOptions.map((opt) => {
-                                      const active = rule.policy === opt.value;
-                                      return (
-                                        <button
-                                          key={opt.value}
-                                          type="button"
-                                          onClick={() =>
-                                            void saveCustomGuardrails(
-                                              selectedBot,
-                                              guardrails.map((r) =>
-                                                r.id === rule.id ? { ...r, policy: opt.value } : r,
-                                              ),
-                                            )
-                                          }
-                                          style={{
-                                            height: 23,
-                                            padding: "0 7px",
-                                            borderRadius: 999,
-                                            border: "none",
-                                            background: active ? "var(--m-surface)" : "transparent",
-                                            color: active ? "var(--m-ink)" : "var(--m-ink-3)",
-                                            fontSize: 10.5,
-                                            fontWeight: active ? 600 : 450,
-                                            cursor: "pointer",
-                                          }}
-                                        >
-                                          {opt.label}
-                                        </button>
-                                      );
-                                    })}
-                                  </div>
-                                  <button
-                                    type="button"
-                                    aria-label={`删除护栏 ${rule.name}`}
-                                    onClick={() =>
-                                      void saveCustomGuardrails(
-                                        selectedBot,
-                                        guardrails.filter((r) => r.id !== rule.id),
-                                      )
-                                    }
-                                    className="tp-tap"
-                                    style={{
-                                      width: 24,
-                                      minWidth: 24,
-                                      height: 24,
-                                      minHeight: 24,
-                                      borderRadius: 999,
-                                      border: "none",
-                                      background: "transparent",
-                                      color: "var(--m-ink-3)",
-                                    }}
-                                  >
-                                    <Trash2 size={12.5} />
-                                  </button>
-                                </div>
+                                {hardGuardrails.map((rule, idx) => renderSlimGuardrailRow(rule, idx))}
                               </div>
-                            ))}
+                            )}
+                            {softGuardrails.length > 0 && (
+                              <div className={hardGuardrails.length > 0 ? "tp-hairline-t" : undefined} style={hardGuardrails.length > 0 ? { paddingTop: 8 } : undefined}>
+                                <div style={{ fontSize: 10.5, fontWeight: 600, color: "var(--m-ink-3)", marginBottom: 2 }}>
+                                  工程铁律 · {softGuardrails.length}/15
+                                </div>
+                                {softGuardrails.map((rule, idx) => renderSlimGuardrailRow(rule, idx))}
+                              </div>
+                            )}
                           </div>
                         )}
                       </div>

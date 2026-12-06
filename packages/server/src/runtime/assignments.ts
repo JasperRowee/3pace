@@ -1,21 +1,22 @@
 import fs from "node:fs";
 import path from "node:path";
-import type {
-  AiEngineId,
-  AppBootstrapSnapshot,
-  AssignmentItem,
-  AssignmentStatus,
-  Bot,
-  LiveTaskBlindResult,
-  LiveTaskCardPayload,
-  LiveTaskClaimItem,
-  LiveTaskWorkerSlot,
-  Message,
-  RhythmModelTier,
-  ScoreboardDomainId,
-  SubagentRun,
-  TaskLineItem,
-  WorkflowExecutionMode,
+import {
+  type AiEngineId,
+  type AppBootstrapSnapshot,
+  type AssignmentItem,
+  type AssignmentStatus,
+  type Bot,
+  type LiveTaskBlindResult,
+  type LiveTaskCardPayload,
+  type LiveTaskClaimItem,
+  type LiveTaskWorkerSlot,
+  type Message,
+  type RhythmModelTier,
+  type ScoreboardDomainId,
+  type SubagentRun,
+  type TaskLineItem,
+  type WorkflowExecutionMode,
+  normalizeDesignFirstMode,
 } from "@3pace/shared";
 import {
   detectPromptScoreboardDomain,
@@ -1864,13 +1865,17 @@ export function spawnWorkers(
       : isWorkflowExecutionMode(parentGroup?.workflowMode)
         ? parentGroup.workflowMode
         : "parallel";
+  const resolvedDesignFirst = normalizeDesignFirstMode({
+    designFirst: turnWf?.designFirst ?? activeRhythm?.designFirst,
+    specSplit: turnWf?.specSplit ?? activeRhythm?.specSplit,
+  });
   const specEnabled =
     mode === "self_claim"
       ? true
       : (input.specEnabled ??
-          (turnWf?.specSplit === "on"
+          (turnWf?.specSplit === "on" || resolvedDesignFirst === "self_design" || resolvedDesignFirst === "align_first"
             ? true
-            : turnWf?.specSplit === "off"
+            : turnWf?.specSplit === "off" || resolvedDesignFirst === "off"
               ? false
               : Boolean(parentGroup?.specEnabled)));
   const approvalRequired =

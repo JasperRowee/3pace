@@ -337,6 +337,81 @@ const TOOLS = [
       required: ["scope", "content"],
     },
   },
+  {
+    name: "start_interview_card",
+    description:
+      "Pop a structured interactive alignment questionnaire card (<=5 critical human decision questions with options and recommended defaults) into the current thread before coding.",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        topic: {
+          type: "string",
+          description: "Short topic title for the design alignment interview.",
+        },
+        questions: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string" },
+              prompt: { type: "string" },
+              options: { type: "array", items: { type: "string" } },
+              multiSelect: { type: "boolean" },
+              recommended: { type: "string" },
+            },
+            required: ["prompt", "options"],
+          },
+          description: "Up to 5 critical human decision questions with recommended defaults.",
+        },
+        threadId: {
+          type: "string",
+          description: "Optional thread ID (defaults to THREEPACE_THREAD_ID).",
+        },
+        botId: {
+          type: "string",
+          description: "Optional bot ID (defaults to THREEPACE_BOT_ID).",
+        },
+      },
+      required: ["topic"],
+    },
+  },
+  {
+    name: "commit_design_spec",
+    description:
+      "Persist a finalized Design Spec markdown document into 3pace Docs, post a concise spec card into the thread, and optionally auto-wake Turn 2 for execution.",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: {
+          type: "string",
+          description: "Title of the Design Spec document.",
+        },
+        specMarkdown: {
+          type: "string",
+          description: "Full Markdown content of the Design Spec.",
+        },
+        projectId: {
+          type: "string",
+          description: "Optional project ID to attach the Spec document to.",
+        },
+        autoWakeExecution: {
+          type: "boolean",
+          description: "When true, automatically wakes Turn 2 execution referencing the committed Spec doc.",
+        },
+        threadId: {
+          type: "string",
+          description: "Optional thread ID (defaults to THREEPACE_THREAD_ID).",
+        },
+        botId: {
+          type: "string",
+          description: "Optional bot ID (defaults to THREEPACE_BOT_ID).",
+        },
+      },
+      required: ["specMarkdown"],
+    },
+  },
 ];
 
 function sendJson(msg) {
@@ -481,6 +556,28 @@ async function handleToolCall(name, args = {}) {
       content: typeof safeArgs.content === "string" ? safeArgs.content : "",
       action: safeArgs.action === "replace" ? "replace" : "append",
       botId: safeArgs.botId || DEFAULT_BOT_ID,
+    });
+  }
+
+  if (name === "start_interview_card") {
+    return await callServer("POST", "/api/interview/start", {
+      threadId: safeArgs.threadId || DEFAULT_THREAD_ID,
+      botId: safeArgs.botId || DEFAULT_BOT_ID,
+      topic: typeof safeArgs.topic === "string" ? safeArgs.topic : "",
+      ...(Array.isArray(safeArgs.questions) ? { questions: safeArgs.questions } : {}),
+    });
+  }
+
+  if (name === "commit_design_spec") {
+    return await callServer("POST", "/api/design-spec/commit", {
+      threadId: safeArgs.threadId || DEFAULT_THREAD_ID,
+      botId: safeArgs.botId || DEFAULT_BOT_ID,
+      ...(typeof safeArgs.title === "string" ? { title: safeArgs.title } : {}),
+      specMarkdown: typeof safeArgs.specMarkdown === "string" ? safeArgs.specMarkdown : "",
+      ...(typeof safeArgs.projectId === "string" ? { projectId: safeArgs.projectId } : {}),
+      ...(typeof safeArgs.autoWakeExecution === "boolean"
+        ? { autoWakeExecution: safeArgs.autoWakeExecution }
+        : {}),
     });
   }
 

@@ -1,5 +1,6 @@
 import type {
   Bot,
+  BotGuardrailRule,
   Friend,
   FriendRemoteControlPolicy,
   Project,
@@ -456,6 +457,101 @@ export function ProjectInspector({
   const canEditPermissions = localRole === "owner" || localRole === "admin";
 
   const projectCustomPermissions: TeamCustomPermission[] = project.customPermissions ?? [];
+  const projectGuardrails: BotGuardrailRule[] = project.guardrailRules ?? [];
+  const projectHardGuardrails = projectGuardrails.filter((g) => g.kind !== "soft_rule");
+  const projectSoftGuardrails = projectGuardrails.filter((g) => g.kind === "soft_rule");
+
+  const [addingProjectGuardrail, setAddingProjectGuardrail] = useState(false);
+  const [newProjGrName, setNewProjGrName] = useState("");
+  const [newProjGrKind, setNewProjGrKind] = useState<"hard_block" | "soft_rule">("soft_rule");
+  const [newProjGrPolicy, setNewProjGrPolicy] = useState<BotGuardrailRule["policy"]>("confirm");
+  const [busyProjGrId, setBusyProjGrId] = useState<string | null>(null);
+
+  const apiOrigin =
+    typeof window !== "undefined" && window.location.protocol === "file:" ? "http://127.0.0.1:19300" : "";
+
+  const handleAddProjectGuardrail = async () => {
+    const cleanName = newProjGrName.trim();
+    if (!cleanName || !canEditPermissions) return;
+    if (projectGuardrails.some((g) => g.name.trim() === cleanName)) return;
+    const rule: BotGuardrailRule = {
+      id: `pgr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      name: cleanName,
+      kind: newProjGrKind,
+      scope: "project",
+      enabled: true,
+      policy: newProjGrKind === "soft_rule" ? "confirm" : newProjGrPolicy,
+      createdAt: Date.now(),
+    };
+    setPermSaving(true);
+    setPermError(null);
+    try {
+      await updateProject(project.id, { guardrailRules: [...projectGuardrails, rule] });
+      setNewProjGrName("");
+      setAddingProjectGuardrail(false);
+    } catch {
+      setPermError("保存项目护栏失败");
+    } finally {
+      setPermSaving(false);
+    }
+  };
+
+  const handlePatchProjectGuardrail = async (
+    ruleId: string,
+    patch: Partial<Pick<BotGuardrailRule, "enabled" | "policy">>,
+  ) => {
+    if (!canEditPermissions || busyProjGrId === ruleId) return;
+    setBusyProjGrId(ruleId);
+    setPermError(null);
+    try {
+      const res = await fetch(
+        `${apiOrigin}/api/projects/${encodeURIComponent(project.id)}/guardrails/${encodeURIComponent(ruleId)}`,
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(patch),
+        },
+      );
+      if (res.ok) {
+        await refreshSnapshot();
+        return;
+      }
+      await updateProject(project.id, {
+        guardrailRules: projectGuardrails.map((g) => (g.id === ruleId ? { ...g, ...patch } : g)),
+      });
+    } catch {
+      await updateProject(project.id, {
+        guardrailRules: projectGuardrails.map((g) => (g.id === ruleId ? { ...g, ...patch } : g)),
+      });
+    } finally {
+      setBusyProjGrId(null);
+    }
+  };
+
+  const handleDeleteProjectGuardrail = async (ruleId: string) => {
+    if (!canEditPermissions || busyProjGrId === ruleId) return;
+    setBusyProjGrId(ruleId);
+    setPermError(null);
+    try {
+      const res = await fetch(
+        `${apiOrigin}/api/projects/${encodeURIComponent(project.id)}/guardrails/${encodeURIComponent(ruleId)}`,
+        { method: "DELETE" },
+      );
+      if (res.ok) {
+        await refreshSnapshot();
+        return;
+      }
+      await updateProject(project.id, {
+        guardrailRules: projectGuardrails.filter((g) => g.id !== ruleId),
+      });
+    } catch {
+      await updateProject(project.id, {
+        guardrailRules: projectGuardrails.filter((g) => g.id !== ruleId),
+      });
+    } finally {
+      setBusyProjGrId(null);
+    }
+  };
 
   const handleSaveCustomPermissions = async (nextList: TeamCustomPermission[]) => {
     if (!canEditPermissions) return;
@@ -681,13 +777,121 @@ export function ProjectInspector({
 
   const mdDirty = projMd !== (project.sharedMarkdown ?? "");
 
-  return (
-    <div className="mx-auto flex w-full max-w-[880px] flex-col gap-5">
-      {/* Top Header with Project Meta & Associated Group Pills */}
+  const renderProjectGuardrailRow = (rule: BotGuardrailRule, idx: number) => {
+    const isEnabled = rule.enabled !== false;
+    const isSoft = rule.kind === "soft_rule";
+    const hits = typeof rule.hitCount === "number" && rule.hitCount > 0 ? rule.hitCount : 0;
+    const isBusy = busyProjGrId === rule.id;
+    const nextPolicy: BotGuardrailRule["policy"] =
+      rule.policy === "deny" ? "confirm" : rule.policy === "confirm" ? "allow" : "deny";
+    const policyLabel = isSoft
+      ? "软铁律"
+      : rule.policy === "deny"
+        ? "禁止"
+        : rule.policy === "confirm"
+          ? "需确认"
+          : "允许";
+    const policyStyle = isSoft
+      ? { background: "var(--bg-subtle)", color: "var(--ink-secondary)" }
+      : rule.policy === "deny"
+        ? {
+            background: "color-mix(in srgb, var(--status-danger) 12%, transparent)",
+            color: "var(--status-danger)",
+          }
+        : rule.policy === "confirm"
+          ? {
+              background: "color-mix(in srgb, var(--status-warning) 14%, transparent)",
+              color: "var(--status-warning)",
+            }
+          : { background: "var(--bg-subtle)", color: "var(--ink-secondary)" };
+
+    return (
       <div
-        className="flex flex-col gap-4 rounded-[16px] p-5"
-        style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+        key={rule.id}
+        className="flex items-center justify-between gap-3 py-2.5 transition-opacity"
+        style={{
+          borderTop: idx > 0 ? "0.5px solid var(--edge-hairline)" : undefined,
+          opacity: isEnabled ? 1 : 0.55,
+        }}
       >
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <span
+            className="truncate text-[12.5px] font-medium text-[var(--ink-primary)]"
+            title={rule.description ? `${rule.name} — ${rule.description}` : rule.name}
+          >
+            {rule.name}
+          </span>
+          {rule.pattern ? (
+            <span
+              className="font-mono-code hidden shrink-0 truncate rounded px-1.5 py-[1px] text-[10.5px] sm:inline-block"
+              style={{ background: "var(--bg-subtle)", color: "var(--ink-tertiary)", maxWidth: 140 }}
+              title={rule.pattern}
+            >
+              {rule.pattern}
+            </span>
+          ) : null}
+          {rule.description ? (
+            <span className="hidden truncate text-[11.5px] text-[var(--ink-muted)] md:inline">
+              {rule.description}
+            </span>
+          ) : null}
+          {hits > 0 ? (
+            <span
+              className="tp-tabular shrink-0 rounded-full px-1.5 py-[1px] text-[10px] font-medium"
+              style={{
+                background: "color-mix(in srgb, var(--status-online) 12%, transparent)",
+                color: "var(--status-online)",
+              }}
+            >
+              已拦截 {hits} 次
+            </span>
+          ) : null}
+        </div>
+
+        <div className="flex shrink-0 items-center gap-2">
+          <button
+            type="button"
+            disabled={!canEditPermissions || isSoft || isBusy}
+            title={isSoft ? "项目软铁律（自动注入群聊 Bot 系统提示）" : "点击切换拦截策略"}
+            onClick={() => {
+              if (!isSoft && canEditPermissions) void handlePatchProjectGuardrail(rule.id, { policy: nextPolicy });
+            }}
+            className="rounded-full border-0 px-2 py-0.5 text-[10.5px] font-medium transition-opacity disabled:cursor-default"
+            style={{
+              ...policyStyle,
+              cursor: isSoft || !canEditPermissions ? "default" : "pointer",
+            }}
+          >
+            {policyLabel}
+          </button>
+
+          <Switch
+            checked={isEnabled}
+            disabled={!canEditPermissions || isBusy}
+            onChange={(next) => void handlePatchProjectGuardrail(rule.id, { enabled: next })}
+          />
+
+          {canEditPermissions ? (
+            <button
+              type="button"
+              title="删除护栏"
+              disabled={isBusy}
+              onClick={() => void handleDeleteProjectGuardrail(rule.id)}
+              className="tp-icon-btn hover:text-red-500 disabled:opacity-40"
+              style={{ width: 24, height: 24 }}
+            >
+              <Trash2 size={12} />
+            </button>
+          ) : null}
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <div className="mx-auto flex w-full max-w-[840px] flex-col">
+      {/* Top Header with Project Meta & Associated Group Pills — Flat De-Gray-Card */}
+      <div className="flex flex-col gap-4 pb-6">
         <div className="flex items-start justify-between gap-4">
           <div className="flex min-w-0 flex-1 items-start gap-3.5">
             <button
@@ -885,10 +1089,10 @@ export function ProjectInspector({
 
       {projectTab === "overview" ? (
         <>
-      {/* Borderless / Subtle-Fill Member Selection Card (Zero heavy black borders!) */}
+      {/* Flat Hairline Member Section (De-Gray-Card) */}
       <div
-        className="flex flex-col gap-4 rounded-[16px] p-5"
-        style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+        className="flex flex-col gap-5 py-6"
+        style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -1202,10 +1406,10 @@ export function ProjectInspector({
         </div>
       </div>
 
-      {/* Clean Collapsible / Previewable 3pace.md Card */}
+      {/* Clean Collapsible / Previewable 3pace.md Section — Flat Hairline */}
       <div
-        className="flex flex-col gap-3 rounded-[16px] p-5"
-        style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+        className="flex flex-col gap-3 py-6"
+        style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex min-w-0 items-center gap-2.5">
@@ -1326,11 +1530,11 @@ export function ProjectInspector({
 
         </>
       ) : (
-        /* Unified 「权限」 Panel */
-        <div className="flex flex-col gap-5">
+        /* Unified 「权限」 Panel — Flat macOS Settings Sections */
+        <div className="flex flex-col">
           {permError ? (
             <div
-              className="flex items-center justify-between gap-2 rounded-[12px] px-4 py-2.5"
+              className="mb-4 flex items-center justify-between gap-2 rounded-[10px] px-3.5 py-2"
               style={{
                 background: "color-mix(in srgb, var(--status-danger) 8%, transparent)",
                 border: "0.5px solid color-mix(in srgb, var(--status-danger) 24%, transparent)",
@@ -1351,14 +1555,14 @@ export function ProjectInspector({
 
           {/* 1. 成员角色 */}
           <div
-            className="flex flex-col gap-3.5 rounded-[16px] p-5"
-            style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+            className="flex flex-col gap-3.5 py-6"
+            style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
           >
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div>
                 <div className="flex items-center gap-2">
                   <Shield size={14.5} style={{ color: "var(--ink-secondary)" }} />
-                  <span style={{ fontSize: 14, fontWeight: 500, color: "var(--ink-primary)" }}>成员角色</span>
+                  <span style={{ fontSize: 14, fontWeight: 550, color: "var(--ink-primary)" }}>成员角色</span>
                 </div>
                 <div className="mt-1" style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-tertiary)" }}>
                   主人可解散/管管理员；管理员可拉人/踢成员/配权限；所有人仅管自己名下机器人
@@ -1370,7 +1574,6 @@ export function ProjectInspector({
                   fontSize: 11,
                   fontWeight: 500,
                   background: "var(--bg-subtle)",
-                  border: "0.5px solid var(--edge-hairline)",
                   color: "var(--ink-secondary)",
                 }}
               >
@@ -1378,15 +1581,8 @@ export function ProjectInspector({
               </span>
             </div>
 
-            <div
-              className="flex flex-col divide-y overflow-hidden rounded-[12px]"
-              style={{
-                background: "var(--bg-elevated)",
-                border: "0.5px solid var(--edge-hairline)",
-                borderColor: "var(--edge-hairline)",
-              }}
-            >
-              {teamMembers.map((member) => {
+            <div className="flex flex-col">
+              {teamMembers.map((member, idx) => {
                 const isMemberOwner = member.role === "owner";
                 const canChangeRole = isOwner && !member.isMe && !isMemberOwner;
                 const isBusy = roleBusyKey === member.key;
@@ -1394,8 +1590,8 @@ export function ProjectInspector({
                 return (
                   <div
                     key={member.key}
-                    className="flex items-center justify-between gap-3 px-4 py-2.5"
-                    style={{ borderColor: "var(--edge-hairline)" }}
+                    className="flex items-center justify-between gap-3 py-2.5"
+                    style={idx > 0 ? { borderTop: "0.5px solid var(--edge-hairline)" } : undefined}
                   >
                     <div className="flex min-w-0 items-center gap-2.5">
                       <PersonAvatar name={member.name} avatarUrl={member.avatarUrl} size={28} />
@@ -1454,7 +1650,6 @@ export function ProjectInspector({
                             fontWeight: 500,
                             background: isMemberOwner ? "var(--ink-primary)" : "var(--bg-subtle)",
                             color: isMemberOwner ? "var(--bg-canvas)" : "var(--ink-secondary)",
-                            border: isMemberOwner ? "0.5px solid var(--ink-primary)" : "0.5px solid var(--edge-hairline)",
                           }}
                         >
                           {TEAM_ROLE_LABEL[member.role]}
@@ -1467,10 +1662,127 @@ export function ProjectInspector({
             </div>
           </div>
 
+          {/* 1.5 项目护栏与工程铁律 (Poteto Guardrails Slim Row UI) */}
+          <div
+            className="flex flex-col gap-3.5 py-6"
+            style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+          >
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <div className="flex items-center gap-2">
+                  <Shield size={14.5} style={{ color: "var(--ink-secondary)" }} />
+                  <span style={{ fontSize: 14, fontWeight: 550, color: "var(--ink-primary)" }}>
+                    项目护栏与工程铁律 ({projectGuardrails.length})
+                  </span>
+                </div>
+                <div className="mt-1" style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-tertiary)" }}>
+                  对本项目内所有群聊与 Bot 生效；支持从消息一键「立护栏」沉淀并在此单行启停
+                </div>
+              </div>
+              {canEditPermissions ? (
+                <Button size="xs" variant="secondary" onClick={() => setAddingProjectGuardrail((v) => !v)}>
+                  <Plus size={12} /> 添加自定义护栏
+                </Button>
+              ) : null}
+            </div>
+
+            {addingProjectGuardrail && canEditPermissions ? (
+              <div
+                className="flex flex-wrap items-center gap-2 py-2.5"
+                style={{ borderTop: "0.5px solid var(--edge-hairline)", borderBottom: "0.5px solid var(--edge-hairline)" }}
+              >
+                <select
+                  value={newProjGrKind}
+                  onChange={(e) => setNewProjGrKind(e.target.value as "hard_block" | "soft_rule")}
+                  className="tp-input h-8 px-2 text-[12px]"
+                >
+                  <option value="soft_rule">工程铁律</option>
+                  <option value="hard_block">硬拦截护栏</option>
+                </select>
+                <input
+                  autoFocus
+                  type="text"
+                  value={newProjGrName}
+                  onChange={(e) => setNewProjGrName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void handleAddProjectGuardrail();
+                    } else if (e.key === "Escape") {
+                      setAddingProjectGuardrail(false);
+                    }
+                  }}
+                  placeholder={
+                    newProjGrKind === "soft_rule"
+                      ? "例如：禁止在未确认时修改数据库迁移脚本"
+                      : "输入硬拦截护栏名称…"
+                  }
+                  className="tp-input h-8 min-w-[200px] flex-1 px-2.5 text-[12px]"
+                />
+                {newProjGrKind === "hard_block" ? (
+                  <select
+                    value={newProjGrPolicy}
+                    onChange={(e) => setNewProjGrPolicy(e.target.value as BotGuardrailRule["policy"])}
+                    className="tp-input h-8 px-2 text-[12px]"
+                  >
+                    <option value="confirm">需确认</option>
+                    <option value="deny">禁止</option>
+                    <option value="allow">允许</option>
+                  </select>
+                ) : null}
+                <Button size="xs" variant="ghost" onClick={() => setAddingProjectGuardrail(false)}>
+                  取消
+                </Button>
+                <Button
+                  size="xs"
+                  variant="primary"
+                  disabled={permSaving || !newProjGrName.trim()}
+                  onClick={() => void handleAddProjectGuardrail()}
+                >
+                  添加
+                </Button>
+              </div>
+            ) : null}
+
+            {projectGuardrails.length === 0 ? (
+              <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>
+                暂无项目级护栏；可在项目群聊中任意 Bot 回复下点「立护栏」，或点击右上角添加。
+              </div>
+            ) : (
+              <div className="flex flex-col gap-3">
+                {projectHardGuardrails.length > 0 ? (
+                  <div className="flex flex-col">
+                    <div
+                      className="pb-1 text-[11px] font-medium uppercase tracking-wide"
+                      style={{ color: "var(--ink-muted)" }}
+                    >
+                      硬拦截护栏 · {projectHardGuardrails.length}
+                    </div>
+                    {projectHardGuardrails.map((rule, idx) => renderProjectGuardrailRow(rule, idx))}
+                  </div>
+                ) : null}
+                {projectSoftGuardrails.length > 0 ? (
+                  <div
+                    className="flex flex-col pt-2"
+                    style={projectHardGuardrails.length > 0 ? { borderTop: "0.5px solid var(--edge-hairline)" } : undefined}
+                  >
+                    <div
+                      className="pb-1 text-[11px] font-medium uppercase tracking-wide"
+                      style={{ color: "var(--ink-muted)" }}
+                    >
+                      工程铁律 · {projectSoftGuardrails.length}/15
+                    </div>
+                    {projectSoftGuardrails.map((rule, idx) => renderProjectGuardrailRow(rule, idx))}
+                  </div>
+                ) : null}
+              </div>
+            )}
+          </div>
+
           {/* 2. 简化团队权限 + 自定义权限 (customPermissions) */}
           <div
-            className="flex flex-col gap-3.5 rounded-[16px] p-5"
-            style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+            className="flex flex-col gap-3.5 py-6"
+            style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
           >
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div>
@@ -1562,24 +1874,21 @@ export function ProjectInspector({
             ) : null}
 
             {projectCustomPermissions.length === 0 ? (
-              <div
-                className="rounded-[12px] px-4 py-3 text-[12px] text-[var(--ink-tertiary)]"
-                style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
-              >
+              <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>
                 常规协作权限默认开启；点击右上角「+ 添加自定义权限」即可为「资金交易」「生产发布」「删除数据」等关键动作设置团队审批策略。
               </div>
             ) : (
-              <div className="flex flex-col gap-2">
-                {projectCustomPermissions.map((perm) => {
+              <div className="flex flex-col">
+                {projectCustomPermissions.map((perm, idx) => {
                   const isExpanded = expandedCustomPermId === perm.id;
                   const overrideCount = Object.keys(perm.memberOverrides ?? {}).length;
                   return (
                     <div
                       key={perm.id}
-                      className="flex flex-col overflow-hidden rounded-[12px]"
-                      style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
+                      className="flex flex-col"
+                      style={idx > 0 ? { borderTop: "0.5px solid var(--edge-hairline)" } : undefined}
                     >
-                      <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2 py-2.5">
                         <div className="flex min-w-0 items-center gap-2">
                           <span className="truncate text-[13px] font-medium text-[var(--ink-primary)]">
                             {perm.name}
@@ -1738,8 +2047,8 @@ export function ProjectInspector({
           <>
           {/* Legacy 6 大业务直通权限矩阵 */}
           <div
-            className="flex flex-col gap-3.5 rounded-[16px] p-5"
-            style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+            className="flex flex-col gap-3.5 py-6"
+            style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
           >
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div>
@@ -1851,8 +2160,8 @@ export function ProjectInspector({
 
           {/* 3. 多人审批（多签）规则 + 自定义规则 */}
           <div
-            className="flex flex-col gap-4 rounded-[16px] p-5"
-            style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+            className="flex flex-col gap-4 py-6"
+            style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
           >
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div>
@@ -2058,10 +2367,9 @@ export function ProjectInspector({
           {/* 4. Danger Zone: 解散团队 (Owner Only) */}
           {isOwner ? (
             <div
-              className="flex flex-col gap-3 rounded-[16px] p-5"
+              className="flex flex-col gap-3 py-6"
               style={{
-                background: "var(--bg-elevated)",
-                border: "0.5px solid color-mix(in srgb, var(--status-danger, #ef4444) 28%, var(--edge-hairline))",
+                borderTop: "0.5px solid color-mix(in srgb, var(--status-danger, #ef4444) 24%, var(--edge-hairline))",
               }}
             >
               <div className="flex flex-wrap items-center justify-between gap-3">
@@ -2609,12 +2917,9 @@ export function FriendInspector({
           : "等待对方通过验证";
 
   return (
-    <div className="mx-auto flex w-full max-w-[880px] flex-col gap-5">
-      {/* Friend Header Card */}
-      <div
-        className="flex flex-wrap items-center justify-between gap-4 rounded-[16px] p-5"
-        style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
-      >
+    <div className="mx-auto flex w-full max-w-[840px] flex-col">
+      {/* Friend Header — Flat De-Gray-Card */}
+      <div className="flex flex-wrap items-center justify-between gap-4 pb-6">
         <div className="flex items-center gap-4">
           <span className="relative inline-flex shrink-0">
             <PersonAvatar name={friend.name || "好友"} avatarUrl={friend.avatarUrl} size={52} online={false} />
@@ -2691,13 +2996,13 @@ export function FriendInspector({
         </div>
       </div>
 
-      {/* 2-Column Calm Body: P2P Node Info & Quick Group Invite */}
-      <div className="grid grid-cols-1 gap-5 md:grid-cols-2">
+      {/* 2-Column Calm Body: P2P Node Info & Quick Group Invite — Flat Hairline */}
+      <div
+        className="grid grid-cols-1 gap-6 py-6 md:grid-cols-2"
+        style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+      >
         {/* P2P Connection Status & Node Ticket */}
-        <div
-          className="flex flex-col justify-between gap-4 rounded-[16px] p-5"
-          style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
-        >
+        <div className="flex flex-col justify-between gap-4">
           <div className="flex flex-col gap-3">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
@@ -2797,10 +3102,7 @@ export function FriendInspector({
         </div>
 
         {/* Pull Into Group Quick Selector & Shared Groups */}
-        <div
-          className="flex flex-col justify-between gap-4 rounded-[16px] p-5"
-          style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
-        >
+        <div className="flex flex-col justify-between gap-4">
           <div className="flex flex-col gap-3">
             <div className="flex items-center gap-2">
               <Users size={14.5} style={{ color: "var(--ink-secondary)" }} />
@@ -2868,16 +3170,16 @@ export function FriendInspector({
         </div>
       </div>
 
-      {/* Streamlined Friend Device Permissions (Screen View / Control Toggles) */}
+      {/* Streamlined Friend Device Permissions (Screen View / Control Toggles) — Flat Hairline */}
       <div
-        className="flex flex-col gap-3.5 rounded-[16px] p-5"
-        style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+        className="flex flex-col gap-3.5 py-6"
+        style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <Monitor size={15} style={{ color: "var(--ink-secondary)" }} />
             <div>
-              <div style={{ fontSize: 14, fontWeight: 500, color: "var(--ink-primary)" }}>
+              <div style={{ fontSize: 14, fontWeight: 550, color: "var(--ink-primary)" }}>
                 好友设备权限（屏幕查看与控制）
               </div>
               <div className="mt-0.5" style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>
@@ -2904,15 +3206,11 @@ export function FriendInspector({
           </Button>
         </div>
 
-        <div
-          className="flex flex-col divide-y overflow-hidden rounded-[12px]"
-          style={{
-            background: "var(--bg-subtle)",
-            border: "0.5px solid var(--edge-hairline)",
-            borderColor: "var(--edge-hairline)",
-          }}
-        >
-          <div className="flex items-center justify-between gap-3 px-4 py-3" style={{ borderColor: "var(--edge-hairline)" }}>
+        <div className="flex flex-col">
+          <div
+            className="flex items-center justify-between gap-3 py-3"
+            style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+          >
             <div className="min-w-0">
               <div style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
                 允许查看与请求屏幕协助
@@ -2929,7 +3227,10 @@ export function FriendInspector({
             />
           </div>
 
-          <div className="flex items-center justify-between gap-3 px-4 py-3" style={{ borderColor: "var(--edge-hairline)" }}>
+          <div
+            className="flex items-center justify-between gap-3 py-3"
+            style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+          >
             <div className="min-w-0">
               <div style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
                 信任直连免确认控制键鼠

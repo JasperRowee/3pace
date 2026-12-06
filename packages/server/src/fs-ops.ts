@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import type { AppBootstrapSnapshot, LocalFileNode, MountedFolder } from "@3pace/shared";
+import type { AppBootstrapSnapshot, BotGuardrailRule, LocalFileNode, MountedFolder } from "@3pace/shared";
 
 const IGNORED_NAMES = new Set(["node_modules", ".git", "dist", ".DS_Store", ".turbo", "coverage"]);
 
@@ -54,6 +54,34 @@ export function assertNotProtectedAppBundle(targetPath: string): void {
     err.status = 403;
     throw err;
   }
+}
+
+export function assertNotBlockedByHardGuardrails(
+  targetPath: string,
+  rules?: BotGuardrailRule[] | null,
+): { blocked: boolean; rule?: BotGuardrailRule } {
+  const cleanTarget = String(targetPath ?? "").trim();
+  if (!cleanTarget || !Array.isArray(rules) || rules.length === 0) {
+    return { blocked: false };
+  }
+  const targetNorm = normalizeMacPathForCompare(cleanTarget);
+  for (const rule of rules) {
+    if (!rule || rule.enabled === false) continue;
+    if (rule.kind === "soft_rule") continue;
+    if (rule.policy !== "deny") continue;
+    const pat = typeof rule.pattern === "string" ? rule.pattern.trim() : "";
+    if (!pat) continue;
+    const patNorm = normalizeMacPathForCompare(pat);
+    if (patNorm && targetNorm.includes(patNorm)) {
+      const err = new Error(
+        `Guardrail hard_block 「${rule.name}」 blocked file operation on ${cleanTarget} (pattern: ${pat})`,
+      ) as Error & { status?: number; ruleId?: string };
+      err.status = 403;
+      err.ruleId = rule.id;
+      throw err;
+    }
+  }
+  return { blocked: false };
 }
 
 function isIgnoredWorkspaceEntry(currentDir: string, rootAbs: string, entry: fs.Dirent): boolean {

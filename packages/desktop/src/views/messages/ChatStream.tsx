@@ -2999,6 +2999,7 @@ export function ChatStream({
               showWakeMember={wakeMemberMessageIds.has(msg.id)}
               threadKind={thread.kind}
               threadTargetId={thread.targetId}
+              projectId={resolvedProjectId}
               readReceipts={thread.readReceipts}
               multiSelectMode={multiSelectMode}
               isSelected={selectedMessageIds.has(msg.id)}

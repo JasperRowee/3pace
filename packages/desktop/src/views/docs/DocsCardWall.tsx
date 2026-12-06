@@ -1,4 +1,13 @@
-import type { DocItem, DocKind, MountedFolder } from "@3pace/shared";
+import {
+  canFileAccessManage,
+  canFileAccessWrite,
+  normalizeFileAccessLevel,
+  type DocItem,
+  type DocKind,
+  type MountedFolder,
+  type Project,
+  type UserProfile,
+} from "@3pace/shared";
 import { Button, Modal, cn } from "@3pace/ui";
 import {
   ChevronDown,
@@ -21,7 +30,7 @@ import {
 import { useEffect, useRef, useState } from "react";
 import { EmptyState } from "../../components/Page.tsx";
 import { ProjectLogo } from "../../components/ProjectLogo.tsx";
-import { desktopApi } from "../../lib/api.ts";
+import { desktopApi, normalizeNodeId } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
 import { isDocSharedWithMe, type DocsNavFilter } from "./DocsLeftTree.tsx";
 import {
@@ -89,6 +98,71 @@ function fmtTime(ts: number): string {
   if (m < 60) return `${m} 分钟前`;
   const h = Math.round(m / 60);
   return h < 24 ? `${h} 小时前` : `${Math.round(h / 24)} 天前`;
+}
+
+function resolveDocAccessBadge(
+  doc: DocItem,
+  me: UserProfile,
+  projects: Project[],
+  localNodeId: string | null,
+): { isRemote: boolean; label: string; roleLabel?: "管理员" | "维护者" | "仅查看" } {
+  const isRemote = isDocSharedWithMe(doc, localNodeId);
+  if (!isRemote) {
+    const grantCount = doc.visibility === "shared" ? (doc.grants?.length ?? 0) : 0;
+    return {
+      isRemote: false,
+      label: grantCount > 0 ? `我的 · 已共享 ${grantCount}` : "我的",
+    };
+  }
+  const sharer = doc.sharedByName || doc.ownerName || "好友";
+  const myIds = new Set(
+    [me.id, me.irohNodeId, me.name]
+      .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+      .flatMap((v) => {
+        const trimmed = v.trim().toLowerCase();
+        const normNode = normalizeNodeId(v);
+        return normNode && normNode !== trimmed ? [trimmed, normNode] : [trimmed];
+      }),
+  );
+  const grants = Array.isArray(doc.grants) ? doc.grants : [];
+  const selfGrant = grants.find((g) => {
+    if (g.targetKind !== "friend") return false;
+    const rawTarget = (g.targetId ?? "").trim().toLowerCase();
+    const normTarget = normalizeNodeId(g.targetId);
+    const normName = (g.targetName ?? "").trim().toLowerCase();
+    return (
+      rawTarget === "me" ||
+      (rawTarget.length > 0 && myIds.has(rawTarget)) ||
+      (normTarget.length > 0 && myIds.has(normTarget)) ||
+      (normName.length > 0 && myIds.has(normName))
+    );
+  });
+  const projectGrant =
+    !selfGrant && doc.projectId
+      ? grants.find((g) => g.targetKind === "project" && g.targetId === doc.projectId)
+      : undefined;
+  const matched = selfGrant ?? projectGrant;
+  const project = doc.projectId ? projects.find((p) => p.id === doc.projectId) : null;
+  const policyBlocksWrite =
+    project?.contentPolicy &&
+    !(doc.kind === "sheet"
+      ? project.contentPolicy.allowMemberSheetWrite
+      : project.contentPolicy.allowMemberDocEdit);
+
+  let roleLabel: "管理员" | "维护者" | "仅查看" = "仅查看";
+  if (matched) {
+    const norm = normalizeFileAccessLevel(matched.access);
+    if (canFileAccessManage(norm)) roleLabel = "管理员";
+    else if (canFileAccessWrite(norm) && !policyBlocksWrite) roleLabel = "维护者";
+  } else if (doc.visibility === "shared" && (doc.projectId || doc.groupId) && !policyBlocksWrite) {
+    roleLabel = "维护者";
+  }
+
+  return {
+    isRemote: true,
+    label: `来自 ${sharer}`,
+    roleLabel,
+  };
 }
 
 interface ParsedDocLine {
@@ -904,7 +978,8 @@ export function DocsCardWall({
             {docs.map((doc) => {
               const Icon = KIND_ICON[doc.kind] ?? FileText;
               const proj = snapshot.projects.find((p) => p.id === doc.projectId);
-              const isRemoteDoc = isDocSharedWithMe(doc, localNodeId);
+              const ownership = resolveDocAccessBadge(doc, snapshot.me, snapshot.projects, localNodeId);
+              const isRemoteDoc = ownership.isRemote;
               return (
                 <div
                   key={doc.id}
@@ -995,9 +1070,22 @@ export function DocsCardWall({
                     </div>
                     <div className="flex items-center gap-1.5" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
                       <span className="inline-flex items-center gap-1 truncate">
-                        {doc.visibility === "shared" ? <Globe size={11} /> : <Lock size={11} />}
-                        {proj ? proj.name : doc.visibility === "shared" ? "已共享" : "私有"}
+                        {doc.visibility === "shared" || isRemoteDoc ? <Globe size={11} /> : <Lock size={11} />}
+                        {proj ? proj.name : ownership.label}
                       </span>
+                      {ownership.roleLabel ? (
+                        <>
+                          <span>·</span>
+                          <span className="shrink-0" style={{ color: "var(--ink-secondary)", fontWeight: 500 }}>
+                            {ownership.roleLabel}
+                          </span>
+                        </>
+                      ) : proj ? (
+                        <>
+                          <span>·</span>
+                          <span className="truncate">{ownership.label}</span>
+                        </>
+                      ) : null}
                       <span>·</span>
                       <span className="tp-tabular shrink-0">{fmtTime(doc.updatedAt)}</span>
                     </div>

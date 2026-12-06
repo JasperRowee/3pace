@@ -40,6 +40,7 @@ import {
   RefreshCw,
   Repeat,
   RotateCcw,
+  Shield,
   ShieldAlert,
   Sparkles,
   Square,
@@ -89,6 +90,7 @@ export interface MessageBubbleRowProps {
   showWakeMember?: boolean;
   threadKind?: ThreadSummary["kind"];
   threadTargetId?: string;
+  projectId?: string | null;
   readReceipts?: Record<string, ThreadReadReceipt>;
   multiSelectMode?: boolean;
   isSelected?: boolean;
@@ -1838,6 +1840,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
   showWakeMember = false,
   threadKind,
   threadTargetId,
+  projectId,
   readReceipts,
   multiSelectMode = false,
   isSelected = false,
@@ -1868,8 +1871,17 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
   const [emojiPickerOpen, setEmojiPickerOpen] = useState(false);
   const [pickingBotId, setPickingBotId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<MessageFeedback>(() => readMessageFeedback(msg.id));
+  const [guardrailOpen, setGuardrailOpen] = useState(false);
+  const [guardrailNote, setGuardrailNote] = useState("");
+  const [guardrailScope, setGuardrailScope] = useState<"bot" | "project">("bot");
+  const [guardrailSaving, setGuardrailSaving] = useState(false);
+  const [guardrailError, setGuardrailError] = useState<string | null>(null);
+  const [guardrailDownNudge, setGuardrailDownNudge] = useState(false);
+  const [guardrailBadge, setGuardrailBadge] = useState<string | null>(null);
   const pickPopoverRef = useRef<HTMLDivElement | null>(null);
+  const guardrailPopoverRef = useRef<HTMLDivElement | null>(null);
   const copyTimerRef = useRef<number | null>(null);
+  const guardrailBadgeTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     return () => {
@@ -1877,20 +1889,50 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
         window.clearTimeout(copyTimerRef.current);
         copyTimerRef.current = null;
       }
+      if (guardrailBadgeTimerRef.current !== null) {
+        window.clearTimeout(guardrailBadgeTimerRef.current);
+        guardrailBadgeTimerRef.current = null;
+      }
     };
   }, []);
 
   useEffect(() => {
     setFeedback(readMessageFeedback(msg.id));
+    setGuardrailOpen(false);
+    setGuardrailNote("");
+    setGuardrailError(null);
+    setGuardrailDownNudge(false);
+    setGuardrailBadge(null);
   }, [msg.id]);
 
   const handleToggleFeedback = (kind: "up" | "down") => {
-    setFeedback((prev) => {
-      const next: MessageFeedback = prev === kind ? null : kind;
-      writeMessageFeedback(msg.id, next);
-      return next;
-    });
+    const next: MessageFeedback = feedback === kind ? null : kind;
+    setFeedback(next);
+    writeMessageFeedback(msg.id, next);
+    if (kind === "down" && next === "down") {
+      setGuardrailDownNudge(true);
+    } else {
+      setGuardrailDownNudge(false);
+    }
   };
+
+  useEffect(() => {
+    if (!guardrailOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (guardrailSaving) return;
+      if (guardrailPopoverRef.current?.contains(e.target as Node | null)) return;
+      setGuardrailOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !guardrailSaving) setGuardrailOpen(false);
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [guardrailOpen, guardrailSaving]);
 
   const speakingMessageId = useSyncExternalStore(subscribeTts, getSpeakingMessageId);
   const isSpeaking = speakingMessageId === msg.id;
@@ -1972,6 +2014,70 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
 
   const isRemoteBot = Boolean(resolvedBot?.isRemoteFriendBot);
   const canApproveLiveTask = !liveTaskLeadBot?.isRemoteFriendBot || Boolean(isTriggeredByMe);
+
+  const effectiveProjectId = useMemo(() => {
+    if (projectId) return projectId;
+    const matchedThread = snapshot.threads.find((t) => t.id === msg.threadId);
+    if (matchedThread?.projectId) return matchedThread.projectId;
+    const matchedGroup = snapshot.groups.find((g) => g.threadId === msg.threadId);
+    return matchedGroup?.projectId ?? null;
+  }, [projectId, snapshot.threads, snapshot.groups, msg.threadId]);
+
+  const handleOpenGuardrail = (forceOpen?: boolean) => {
+    setGuardrailError(null);
+    setGuardrailDownNudge(false);
+    setGuardrailOpen((prev) => {
+      const next = forceOpen !== undefined ? forceOpen : !prev;
+      if (next) {
+        const hasBot = Boolean(resolvedBot?.id ?? msg.senderBotId ?? rawMsg.botId);
+        setGuardrailScope(!hasBot && effectiveProjectId ? "project" : "bot");
+      }
+      return next;
+    });
+  };
+
+  const handleSubmitGuardrail = async () => {
+    const trimmed = guardrailNote.trim();
+    if (!trimmed || guardrailSaving) return;
+    const effectiveScope: "bot" | "project" = effectiveProjectId ? guardrailScope : "bot";
+    const targetBotId = resolvedBot?.id ?? msg.senderBotId ?? rawMsg.botId ?? undefined;
+    setGuardrailSaving(true);
+    setGuardrailError(null);
+    try {
+      const res = await desktopApi.createGuardrailFromMistake({
+        threadId: msg.threadId,
+        messageId: msg.id,
+        botId: targetBotId,
+        projectId: effectiveProjectId ?? undefined,
+        note: trimmed,
+        scope: effectiveScope,
+      });
+      if (!res.ok) {
+        setGuardrailError(res.error ?? "沉淀护栏失败，请重试");
+        return;
+      }
+      setGuardrailOpen(false);
+      setGuardrailNote("");
+      setGuardrailDownNudge(false);
+      const badge =
+        res.kind === "hard_block"
+          ? "已沉淀为硬拦截护栏"
+          : `已写入工程铁律 · ${res.activeSoftCount ?? 1}/${res.maxSoftCount ?? 15}`;
+      setGuardrailBadge(badge);
+      if (guardrailBadgeTimerRef.current !== null) {
+        window.clearTimeout(guardrailBadgeTimerRef.current);
+      }
+      guardrailBadgeTimerRef.current = window.setTimeout(() => {
+        setGuardrailBadge(null);
+        guardrailBadgeTimerRef.current = null;
+      }, 8000);
+      void onRefresh();
+    } catch {
+      setGuardrailError("无法连接本机服务，请重试");
+    } finally {
+      setGuardrailSaving(false);
+    }
+  };
 
   const localActorIds = useMemo(() => {
     const ids = new Set<string>(["me"]);
@@ -2431,6 +2537,21 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
           >
             <ThumbsDown size={13} />
           </Tool>
+          <button
+            type="button"
+            aria-label="立护栏"
+            title="将这次问题沉淀为护栏"
+            onClick={() => handleOpenGuardrail()}
+            className={cn(
+              "tp-press inline-flex h-[26px] items-center gap-1 rounded-full border-0 px-2 text-[11.5px] font-medium transition-colors cursor-pointer outline-none",
+              guardrailOpen
+                ? "bg-[var(--bg-raised)] text-[var(--ink-primary)]"
+                : "bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
+            )}
+          >
+            <Shield size={12.5} className="shrink-0" />
+            <span>立护栏</span>
+          </button>
           <Tool label="重新生成" disabled={busyAction} onClick={() => void handleRegenerate()}>
             <RotateCcw size={13} className={busyAction ? "animate-spin" : undefined} />
           </Tool>
@@ -2467,7 +2588,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
     </>
   );
 
-  const keepToolsVisible = isSpeaking || pickOpen || emojiPickerOpen;
+  const keepToolsVisible = isSpeaking || pickOpen || emojiPickerOpen || guardrailOpen;
 
   if (msg.role === "user") {
     const showUserTextBubble = !editing && !isSyntheticAttachmentText && !isRedundantSkillShareText;
@@ -3289,6 +3410,148 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
                     {bubbleTime}
                   </span>
                 ) : null}
+              </div>
+            ) : null}
+
+            {/* Poteto 1-Click Inline Guardrail Composer / Nudge / Confirmation */}
+            {guardrailOpen && msg.role === "bot" && !isRemoteHuman ? (
+              <div
+                ref={guardrailPopoverRef}
+                role="dialog"
+                aria-label="沉淀护栏"
+                className="mt-1 flex w-full max-w-[440px] flex-col gap-2 rounded-[12px] p-2.5"
+                style={{
+                  background: "var(--bg-elevated)",
+                  border: "0.5px solid var(--edge-strong)",
+                  boxShadow: "var(--shadow-popover)",
+                }}
+              >
+                <input
+                  type="text"
+                  autoFocus
+                  value={guardrailNote}
+                  disabled={guardrailSaving}
+                  placeholder="输入一句大白话，如：不要动 seed-studio.ts / 改完前端必须先跑验收"
+                  onChange={(e) => {
+                    setGuardrailNote(e.target.value);
+                    if (guardrailError) setGuardrailError(null);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      void handleSubmitGuardrail();
+                    } else if (e.key === "Escape") {
+                      e.preventDefault();
+                      if (!guardrailSaving) setGuardrailOpen(false);
+                    }
+                  }}
+                  className="h-8 w-full rounded-[8px] px-2.5 text-[12.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] outline-none focus:ring-1 focus:ring-[var(--ink-primary)]/20"
+                  style={{
+                    background: "var(--bg-subtle)",
+                    border: "0.5px solid var(--edge-hairline)",
+                  }}
+                />
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  {effectiveProjectId ? (
+                    <div
+                      role="group"
+                      aria-label="护栏作用范围"
+                      className="inline-flex items-center rounded-[7px] p-0.5"
+                      style={{
+                        background: "var(--bg-subtle)",
+                        border: "0.5px solid var(--edge-hairline)",
+                      }}
+                    >
+                      <button
+                        type="button"
+                        disabled={guardrailSaving}
+                        onClick={() => setGuardrailScope("bot")}
+                        className={cn(
+                          "h-6 rounded-[5.5px] border-0 px-2 text-[11px] transition-colors cursor-pointer outline-none",
+                          guardrailScope === "bot"
+                            ? "bg-[var(--bg-elevated)] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
+                            : "bg-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
+                        )}
+                      >
+                        仅此 Bot
+                      </button>
+                      <button
+                        type="button"
+                        disabled={guardrailSaving}
+                        onClick={() => setGuardrailScope("project")}
+                        className={cn(
+                          "h-6 rounded-[5.5px] border-0 px-2 text-[11px] transition-colors cursor-pointer outline-none",
+                          guardrailScope === "project"
+                            ? "bg-[var(--bg-elevated)] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
+                            : "bg-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
+                        )}
+                      >
+                        当前项目
+                      </button>
+                    </div>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 text-[11px] text-[var(--ink-muted)]">
+                      <Shield size={11} />
+                      <span>仅此 Bot</span>
+                    </span>
+                  )}
+
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={guardrailSaving}
+                      onClick={() => setGuardrailOpen(false)}
+                      className="h-6.5 rounded-[7px] border-0 bg-transparent px-2 text-[11.5px] text-[var(--ink-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer outline-none"
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      disabled={guardrailSaving || !guardrailNote.trim()}
+                      onClick={() => void handleSubmitGuardrail()}
+                      className={cn(
+                        "tp-press inline-flex h-6.5 items-center gap-1 rounded-[7px] border-0 px-2.5 text-[11.5px] font-medium outline-none transition-opacity",
+                        guardrailSaving || !guardrailNote.trim()
+                          ? "cursor-not-allowed bg-[var(--ink-primary)] text-[var(--bg-canvas)] opacity-45"
+                          : "cursor-pointer bg-[var(--ink-primary)] text-[var(--bg-canvas)] hover:opacity-90",
+                      )}
+                    >
+                      {guardrailSaving ? (
+                        <Loader2 size={11.5} className="animate-spin" />
+                      ) : (
+                        <Shield size={11.5} />
+                      )}
+                      <span>沉淀护栏</span>
+                    </button>
+                  </div>
+                </div>
+                {guardrailError ? (
+                  <div className="text-[11px] text-red-500">{guardrailError}</div>
+                ) : null}
+              </div>
+            ) : !guardrailOpen && guardrailDownNudge && feedback === "down" && msg.role === "bot" && !isRemoteHuman ? (
+              <div className="mt-0.5 flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleOpenGuardrail(true)}
+                  className="inline-flex items-center gap-1 border-0 bg-transparent p-0 text-[11.5px] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] underline-offset-2 hover:underline cursor-pointer outline-none"
+                >
+                  <Shield size={11.5} />
+                  <span>顺手立一条护栏？</span>
+                </button>
+              </div>
+            ) : null}
+
+            {guardrailBadge ? (
+              <div
+                className="mt-0.5 inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)]"
+                style={{
+                  background: "var(--bg-subtle)",
+                  border: "0.5px solid var(--edge-hairline)",
+                }}
+              >
+                <Check size={11} style={{ color: "var(--status-online)" }} />
+                <span>{guardrailBadge}</span>
               </div>
             ) : null}
           </div>

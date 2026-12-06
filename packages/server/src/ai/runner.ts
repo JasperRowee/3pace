@@ -18,6 +18,7 @@ import {
   type Message,
   type ReviewDiffItem,
   type RhythmApprovalMode,
+  type RhythmDesignFirst,
   type RhythmEffort,
   type RhythmExecution,
   type RhythmModelTier,
@@ -33,6 +34,7 @@ import {
   type WorkflowDefinition,
   type WorkflowExecutionMode,
   type WorkflowTopMode,
+  normalizeDesignFirstMode,
   compileSkillForModel,
   mapWorkflowEffortToNative,
 } from "@3pace/shared";
@@ -66,6 +68,7 @@ import {
   evaluateAccountQuotaGuard,
   findNextAvailableSameEngineAccount,
   getEngineStatuses,
+  isAccountRateLimited,
   isRateLimitOrQuotaError,
   markAccountRateLimited,
   resolveAccountExecutionContext,
@@ -122,6 +125,7 @@ export interface TurnWorkflowSnapshot {
   workflowTopMode?: WorkflowTopMode;
   mode?: WorkflowExecutionMode | "auto";
   specSplit?: RhythmSpecSplit;
+  designFirst?: RhythmDesignFirst;
   approvalMode?: RhythmApprovalMode;
   modelTier?: RhythmModelTier;
   effortLevel?: RhythmEffort;
@@ -172,7 +176,10 @@ export const THREEPACE_PLATFORM_HANDBOOK = [
   "4. Workflow Modes & Approval Boundaries:",
   "- None mode (`workflowTopMode: \"none\"`): zero workflow/rhythm overhead — answer directly and concisely.",
   "- Discuss mode (`workflowTopMode: \"discuss\"`): strictly read-only brainstorming (`free` / `listen_collect` / `research_first` / `interview`); do not edit files or run mutating commands.",
-  "- Execute mode (`workflowTopMode: \"execute\"`): `solo` / `parallel` / `self_claim` / `blind` execution, optional Ticket split, plan approval gate for substantive edits, and fast direct answers for read-only Q&A.",
+  "- Execute mode (`workflowTopMode: \"execute\"`): `solo` / `parallel` / `self_claim` / `blind` execution, Design First (`auto` / `off` / `self_design` / `align_first`), optional Ticket split, plan approval gate for substantive edits, and fast direct answers for read-only Q&A.",
+  "- Design First & Self-Invocation Tools:",
+  "  - `start_interview_card({ topic, questions, threadId?, botId? })`: pop a structured <=5-question interactive alignment card (with recommended defaults) when critical human decisions are needed before coding.",
+  "  - `commit_design_spec({ title, specMarkdown, projectId?, autoWakeExecution?, threadId?, botId? })`: persist a Design Spec document into the workspace, post a concise spec card into the thread, and optionally auto-wake Turn 2 for execution.",
   "- Approvals: workflow plan approvals can be approved, cancelled, or stopped by any human group member via P2P relay; OS/terminal/file permission approvals remain strictly on the Bot owner's local machine.",
   "",
   "5. Protected App Bundle (Read-Only Guardrail):",
@@ -302,6 +309,7 @@ export function resolveEffectiveWorkflowTopMode(
     workflowTopMode?: WorkflowTopMode;
     discussion?: DiscussionChannelState | null;
     workflowMode?: "chat" | "orchestrated" | WorkflowExecutionMode;
+    designFirst?: RhythmDesignFirst;
     rhythm?: CoreWorkflowRhythm | null;
     specEnabled?: boolean;
     requirePlanApproval?: boolean;
@@ -329,6 +337,7 @@ export function resolveEffectiveWorkflowTopMode(
       group?.activeRhythmId ||
       (overrides?.workflowMode && overrides.workflowMode !== "chat") ||
       (group?.workflowMode && group.workflowMode !== "chat") ||
+      (overrides?.designFirst && overrides.designFirst !== "off") ||
       overrides?.specEnabled ||
       group?.specEnabled ||
       overrides?.requirePlanApproval ||
@@ -346,6 +355,7 @@ export function resolveTurnWorkflowSnapshot(
     workflowTopMode?: WorkflowTopMode;
     discussion?: DiscussionChannelState | null;
     workflowMode?: "chat" | "orchestrated" | WorkflowExecutionMode;
+    designFirst?: RhythmDesignFirst;
     rhythm?: CoreWorkflowRhythm | null;
     workflow?: WorkflowDefinition;
     domain?: ScoreboardDomainId;
@@ -366,6 +376,7 @@ export function resolveTurnWorkflowSnapshot(
       workflowTopMode: "none",
       mode: "auto",
       specSplit: "auto",
+      designFirst: "off",
       approvalMode: "auto",
       modelTier: "auto",
       effortLevel: "auto",
@@ -382,6 +393,7 @@ export function resolveTurnWorkflowSnapshot(
       workflowTopMode: "discuss",
       mode: "auto",
       specSplit: "auto",
+      designFirst: "auto",
       approvalMode: "auto",
       modelTier: "auto",
       effortLevel: "auto",
@@ -476,11 +488,27 @@ export function resolveTurnWorkflowSnapshot(
   const execution: RhythmExecution = activeRhythm?.execution ?? "auto";
   const verification: RhythmVerification = activeRhythm?.verification ?? "auto";
   const verifierModel: string = activeRhythm?.verifierModel ?? "auto";
+  const explicitDesignFirst =
+    overrides?.designFirst === "auto" ||
+    overrides?.designFirst === "off" ||
+    overrides?.designFirst === "self_design" ||
+    overrides?.designFirst === "align_first"
+      ? overrides.designFirst
+      : undefined;
+  const designFirst: RhythmDesignFirst = explicitDesignFirst
+    ? explicitDesignFirst
+    : isExplicitChatMode
+      ? "off"
+      : normalizeDesignFirstMode({
+          designFirst: activeRhythm?.designFirst,
+          specSplit,
+        });
 
   return {
     workflowTopMode,
     mode,
     specSplit,
+    designFirst,
     approvalMode,
     modelTier,
     effortLevel,
@@ -1001,8 +1029,14 @@ function supportsCliSessionResume(engine: CliEngineId): boolean {
   return engine === "claude" || engine === "codex" || engine === "antigravity-acp" || engine === "antigravity";
 }
 
-function cliSessionKey(threadId: string, botId: string, engine: CliEngineId): string {
-  return `${threadId}::${botId}::${engine}`;
+export function cliSessionKey(
+  threadId: string,
+  botId: string,
+  engine: CliEngineId,
+  accountId?: string | null,
+): string {
+  const cleanAcc = typeof accountId === "string" ? accountId.trim() : "";
+  return cleanAcc ? `${threadId}::${botId}::${engine}::${cleanAcc}` : `${threadId}::${botId}::${engine}`;
 }
 
 function getCliSessionsFilePath(dataDir: string): string {
@@ -1078,9 +1112,20 @@ export function getCliSessionSlot(
   threadId: string,
   botId: string,
   engine: CliEngineId,
+  accountId?: string | null,
 ): CliSessionSlot | undefined {
   const map = getCliSessionMap(dataDir);
-  return map.get(cliSessionKey(threadId, botId, engine));
+  const scopedKey = cliSessionKey(threadId, botId, engine, accountId);
+  const direct = map.get(scopedKey);
+  if (direct) return direct;
+  // Clean backward-compatible read fallback ONLY for the default account so switched accounts
+  // NEVER reuse the previous account's sessionId.
+  const cleanAcc = typeof accountId === "string" ? accountId.trim() : "";
+  const defaultId = `default_${engine}`;
+  if (cleanAcc === defaultId || (engine === "antigravity-acp" && cleanAcc === "default_antigravity")) {
+    return map.get(cliSessionKey(threadId, botId, engine));
+  }
+  return undefined;
 }
 
 export function setCliSessionSlot(
@@ -1090,11 +1135,12 @@ export function setCliSessionSlot(
   engine: CliEngineId,
   sessionId: string,
   lastSeenMessageId?: string,
+  accountId?: string | null,
 ): void {
   const cleanId = sessionId.trim();
   if (!cleanId) return;
   const map = getCliSessionMap(dataDir);
-  const key = cliSessionKey(threadId, botId, engine);
+  const key = cliSessionKey(threadId, botId, engine, accountId);
   const prev = map.get(key);
   const nextLastSeen = lastSeenMessageId?.trim() || prev?.lastSeenMessageId;
   const slot: CliSessionSlot = {
@@ -1113,11 +1159,12 @@ function updateCliSessionLastSeen(
   botId: string,
   engine: CliEngineId,
   lastSeenMessageId: string,
+  accountId?: string | null,
 ): void {
   const cleanMsgId = lastSeenMessageId.trim();
   if (!cleanMsgId) return;
   const map = getCliSessionMap(dataDir);
-  const key = cliSessionKey(threadId, botId, engine);
+  const key = cliSessionKey(threadId, botId, engine, accountId);
   const prev = map.get(key);
   if (!prev) return;
   prev.lastSeenMessageId = cleanMsgId;
@@ -1125,12 +1172,28 @@ function updateCliSessionLastSeen(
   persistCliSessions(dataDir, map);
 }
 
-function deleteCliSessionSlot(dataDir: string, threadId: string, botId: string, engine: CliEngineId): void {
+function deleteCliSessionSlot(
+  dataDir: string,
+  threadId: string,
+  botId: string,
+  engine: CliEngineId,
+  accountId?: string | null,
+): void {
   const map = getCliSessionMap(dataDir);
-  const key = cliSessionKey(threadId, botId, engine);
+  const key = cliSessionKey(threadId, botId, engine, accountId);
   if (map.delete(key)) {
     persistCliSessions(dataDir, map);
   }
+}
+
+export function clearCliSessionSlot(
+  dataDir: string,
+  threadId: string,
+  botId: string,
+  engine: CliEngineId,
+  accountId?: string | null,
+): void {
+  deleteCliSessionSlot(dataDir, threadId, botId, engine, accountId);
 }
 
 export function clearBotCliSessionsForThread(threadId: string, dataDir?: string): number {
@@ -1589,6 +1652,10 @@ export function buildSplitPromptContext(
       ? effectiveWf.mode
       : null;
   const roomSpecEnabled = !isWorkflowNone && effectiveWf.specSplit === "on";
+  const effectiveDesignFirst = normalizeDesignFirstMode({
+    designFirst: effectiveWf.designFirst,
+    specSplit: effectiveWf.specSplit,
+  });
   const rawActiveSkillIds = isWorkflowNone
     ? []
     : effectiveWf.activeSkillIds !== undefined
@@ -1602,6 +1669,7 @@ export function buildSplitPromptContext(
     !isWorkflowNone &&
     (roomWorkflowMode ||
       roomSpecEnabled ||
+      effectiveDesignFirst !== "off" ||
       requirePlanApproval ||
       effectiveWf.approvalMode === "off" ||
       (effectiveWf.verification && effectiveWf.verification !== "auto" && effectiveWf.verification !== "off" && effectiveWf.verification !== "none") ||
@@ -1617,6 +1685,7 @@ export function buildSplitPromptContext(
     if (roomWorkflowMode) {
       wfLines.push(`- workflowMode: ${modeDesc[roomWorkflowMode]}`);
     }
+    wfLines.push(`- designFirst: ${effectiveDesignFirst}`);
     wfLines.push(`- specSplit: ${effectiveWf.specSplit ?? "auto"}`);
     wfLines.push(`- specEnabled: ${roomSpecEnabled ? "true（必须将工作拆分为结构化 Tickets，明确标题、范围与验收标准后再执行或派单）" : "false"}`);
     wfLines.push(`- approvalMode: ${effectiveWf.approvalMode ?? "auto"}`);
@@ -1661,6 +1730,33 @@ export function buildSplitPromptContext(
       }
     }
     parts.push(wfLines.join("\n"));
+  }
+
+  if (!isReadOnlyDiscussion && !isWorkflowNone && effectiveDesignFirst === "self_design") {
+    parts.push(
+      [
+        "[Design First — Self-Design Mode (designFirst: self_design)]",
+        "Turn 1 is a STRICTLY READ-ONLY Design Turn. Do NOT edit code or run mutating commands yet.",
+        "Conduct a thorough self-interview covering: (1) Data Shape & Contracts, (2) Ownership & Permissions, (3) Sync & Edge Cases, (4) UI Clarity, and (5) Verification Plan.",
+        "End Turn 1 by calling `commit_design_spec({ title, specMarkdown, autoWakeExecution: true })` to persist the Spec doc and automatically wake Turn 2 for implementation.",
+      ].join("\n"),
+    );
+  } else if (!isReadOnlyDiscussion && !isWorkflowNone && effectiveDesignFirst === "align_first") {
+    parts.push(
+      [
+        "[Design First — Align First Mode (designFirst: align_first)]",
+        "Design all clear/deterministic parts yourself first. For critical ambiguous human decisions (<= 5 questions, each with concrete options and a recommended default), call `start_interview_card({ topic, questions })` and wait for user alignment.",
+        "Once aligned, call `commit_design_spec({ title, specMarkdown, autoWakeExecution: true })` to persist the Design Spec before executing code changes.",
+      ].join("\n"),
+    );
+  } else if (!isReadOnlyDiscussion && !isWorkflowNone && effectiveDesignFirst === "auto") {
+    parts.push(
+      [
+        "[Design First — Smart Auto (designFirst: auto)]",
+        "Small, clear, or read-only tasks execute directly with zero extra overhead.",
+        "For multi-module changes, architecture refactors, permission/sync changes, or major UI overhauls, follow Design First cleanly using `start_interview_card` (when human alignment is needed) and `commit_design_spec`.",
+      ].join("\n"),
+    );
   }
 
   if (!isReadOnlyDiscussion && !isWorkflowNone && roomSpecEnabled) {
@@ -1991,14 +2087,29 @@ export function buildSplitPromptContext(
     }
   }
 
-  if (Array.isArray(bot.callPolicy?.customGuardrails) && bot.callPolicy.customGuardrails.length > 0) {
-    const guardrailLines = bot.callPolicy.customGuardrails.map((rule) => {
+  const botGuardrails = Array.isArray(bot.callPolicy?.customGuardrails) ? bot.callPolicy.customGuardrails : [];
+  const projectGuardrails = Array.isArray(project?.guardrailRules) ? project.guardrailRules : [];
+
+  // Legacy custom guardrails (without explicit Poteto `kind`) stay visible when enabled
+  const legacyGuardrails = botGuardrails.filter((r) => r.enabled !== false && r.kind === undefined);
+  if (legacyGuardrails.length > 0) {
+    const guardrailLines = legacyGuardrails.map((rule) => {
       const policyLabel =
         rule.policy === "deny" ? "DENY (strictly forbidden)" : rule.policy === "confirm" ? "CONFIRM (must ask approval first)" : "ALLOW";
       const desc = rule.description?.trim() ? ` — ${rule.description.trim()}` : "";
       return `- ${rule.name} [${policyLabel}]${desc}`;
     });
     parts.push(`[Bot Custom Guardrails]\n${guardrailLines.join("\n")}`);
+  }
+
+  // Poteto-style soft rules: inject ONLY enabled `soft_rule` items (both Bot & Project), capped at <= 15 concise bullets
+  const activeSoftRules = [
+    ...botGuardrails.filter((r) => r.enabled !== false && r.kind === "soft_rule"),
+    ...projectGuardrails.filter((r) => r.enabled !== false && r.kind === "soft_rule"),
+  ].slice(0, 15);
+  if (activeSoftRules.length > 0) {
+    const softBullets = activeSoftRules.map((rule) => `- ${rule.name.trim()}`);
+    parts.push(`[Engineering Guardrails (Soft Rules)]\n${softBullets.join("\n")}`);
   }
 
   const now = new Date();
@@ -2823,6 +2934,8 @@ export async function runSinglePrompt(
   }
 
   // Per-account Quota Guard enforcement before executing a turn
+  const initialAccountId = opts.bot.accountProfileId ?? null;
+  const initialEngine = opts.bot.engine;
   let effectiveBot: Bot = opts.bot;
   let guardMaxSingleTurnTokens: number | null = null;
   const primaryGuard = evaluateAccountQuotaGuard(
@@ -2945,23 +3058,30 @@ export async function runSinglePrompt(
           currentAccountId,
           store,
         );
-        if (sameEngineAlt) {
+        if (sameEngineAlt && !isAccountRateLimited(effectiveBot.engine, sameEngineAlt.id).limited) {
           const altQ = sameEngineAlt.quota;
+          const altHasLiveQuota = Boolean(altQ && (altQ.fiveHourAvailable || altQ.sevenDayAvailable));
+          const primaryExhausted =
+            (fiveHrLeft !== null && fiveHrLeft <= 0) ||
+            (sevenDayLeft !== null && sevenDayLeft <= 0);
           const altFiveHrLeft =
             altQ?.fiveHourAvailable && typeof altQ.fiveHourLeftPct === "number"
               ? altQ.fiveHourLeftPct
               : altQ?.fiveHourAvailable && typeof altQ.fiveHourUsedPct === "number"
                 ? Math.max(0, 100 - altQ.fiveHourUsedPct)
-                : 100;
+                : null;
           const altSevenDayLeft =
             altQ?.sevenDayAvailable && typeof altQ.sevenDayLeftPct === "number"
               ? altQ.sevenDayLeftPct
               : altQ?.sevenDayAvailable && typeof altQ.weeklyUsedPct === "number"
                 ? Math.max(0, 100 - altQ.weeklyUsedPct)
-                : 100;
-          const isBackupHealthier =
-            (lowFiveHr && altFiveHrLeft > (fiveHrLeft ?? 0) + 5) ||
-            (lowSevenDay && altSevenDayLeft > (sevenDayLeft ?? 0) + 5);
+                : null;
+          // NEVER switch proactively to an uncached backup unless the primary is actually exhausted (<= 0%)
+          const isBackupHealthier = primaryExhausted
+            ? (altFiveHrLeft === null || altFiveHrLeft > 0) && (altSevenDayLeft === null || altSevenDayLeft > 0)
+            : altHasLiveQuota &&
+              ((lowFiveHr && altFiveHrLeft !== null && altFiveHrLeft > (fiveHrLeft ?? 0) + 5) ||
+                (lowSevenDay && altSevenDayLeft !== null && altSevenDayLeft > (sevenDayLeft ?? 0) + 5));
           if (isBackupHealthier) {
             effectiveBot = {
               ...effectiveBot,
@@ -3041,6 +3161,7 @@ export async function runSinglePrompt(
       const primaryModel = effectiveBot.model || creds.model;
       const agenticCwdActive = Boolean(!opts.rawPromptMode && effectiveCwd && fs.existsSync(effectiveCwd));
       let hitRateLimit = false;
+      let rateLimitReason = "";
 
       const releaseIpSlot = await acquireEngineIpSlot(
         compatEngine,
@@ -3076,6 +3197,7 @@ export async function runSinglePrompt(
               resetStreamBeforeRetry();
               if (isRateLimitOrQuotaError(ocErr)) {
                 hitRateLimit = true;
+                rateLimitReason = ocErr instanceof Error ? ocErr.message : String(ocErr);
               }
             }
           }
@@ -3119,6 +3241,7 @@ export async function runSinglePrompt(
             resetStreamBeforeRetry();
             if (isRateLimitOrQuotaError(err)) {
               hitRateLimit = true;
+              rateLimitReason = err instanceof Error ? err.message : String(err);
             } else if (fallbackSpec.model && fallbackSpec.model !== primaryModel && !run.controller.signal.aborted) {
               try {
                 return await runOpenAiStream(
@@ -3142,6 +3265,7 @@ export async function runSinglePrompt(
                 resetStreamBeforeRetry();
                 if (isRateLimitOrQuotaError(fbErr)) {
                   hitRateLimit = true;
+                  rateLimitReason = fbErr instanceof Error ? fbErr.message : String(fbErr);
                 }
               }
             }
@@ -3152,7 +3276,9 @@ export async function runSinglePrompt(
       }
 
       if (hitRateLimit && !run.controller.signal.aborted) {
-        markAccountRateLimited(compatEngine, currentCompatCtx.profile.id);
+        markAccountRateLimited(compatEngine, currentCompatCtx.profile.id, {
+          reason: rateLimitReason || "HTTP 429 / quota exhausted",
+        });
         const nextSameEngine = findNextAvailableSameEngineAccount(
           store.dataDir,
           compatEngine,
@@ -3214,23 +3340,26 @@ export async function runSinglePrompt(
         (eng === "claude" || eng === "codex") && !opts.rawPromptMode && Boolean(effectiveSystemContext.trim());
       const cliPromptForEng = usesNativeCliSystemPrompt ? effectiveUserPrompt : fullPrompt;
       const cliSystemPromptForEng = usesNativeCliSystemPrompt ? effectiveSystemContext : undefined;
-      const canResume = Boolean(accAttempt === 0 && opts.threadId && supportsCliSessionResume(eng));
+      const activeAccountId = currentCliCtx.profile.id;
+      const canSaveSession = Boolean(opts.threadId && supportsCliSessionResume(eng));
+      const canResume = Boolean(accAttempt === 0 && canSaveSession);
       const onSessionId =
-        canResume || opts.onSessionId
+        canSaveSession || opts.onSessionId
           ? (sessionId: string) => {
-              if (canResume) {
-                setCliSessionSlot(store.dataDir, opts.threadId!, opts.bot.id, eng, sessionId);
+              if (canSaveSession) {
+                setCliSessionSlot(store.dataDir, opts.threadId!, opts.bot.id, eng, sessionId, undefined, activeAccountId);
               }
               opts.onSessionId?.(sessionId);
             }
           : undefined;
       const markTurnLastSeen = () => {
-        if (canResume && opts.assistantMessageId) {
-          updateCliSessionLastSeen(store.dataDir, opts.threadId!, opts.bot.id, eng, opts.assistantMessageId);
+        if (canSaveSession && opts.assistantMessageId) {
+          updateCliSessionLastSeen(store.dataDir, opts.threadId!, opts.bot.id, eng, opts.assistantMessageId, activeAccountId);
         }
       };
 
       let hitRateLimit = false;
+      let rateLimitReason = "";
       const releaseIpSlot = await acquireEngineIpSlot(
         eng,
         currentCliCtx.profile.id,
@@ -3240,13 +3369,17 @@ export async function runSinglePrompt(
         const explicitResumeId =
           idx === 0 &&
           accAttempt === 0 &&
+          effectiveBot.engine === initialEngine &&
+          (effectiveBot.accountProfileId ?? null) === initialAccountId &&
           typeof opts.resumeSessionId === "string" &&
           opts.resumeSessionId.trim() &&
           supportsCliSessionResume(eng)
             ? opts.resumeSessionId.trim()
             : undefined;
         const existingSlot =
-          !explicitResumeId && canResume ? getCliSessionSlot(store.dataDir, opts.threadId!, opts.bot.id, eng) : undefined;
+          !explicitResumeId && canResume
+            ? getCliSessionSlot(store.dataDir, opts.threadId!, opts.bot.id, eng, activeAccountId)
+            : undefined;
         const resumeTargetSessionId = explicitResumeId ?? existingSlot?.sessionId;
         if (resumeTargetSessionId && !run.controller.signal.aborted) {
           const excludeIds = new Set<string>(
@@ -3297,17 +3430,19 @@ export async function runSinglePrompt(
             }
             if (run.controller.signal.aborted) return "";
             if (!explicitResumeId && opts.threadId) {
-              deleteCliSessionSlot(store.dataDir, opts.threadId, opts.bot.id, eng);
+              deleteCliSessionSlot(store.dataDir, opts.threadId, opts.bot.id, eng, activeAccountId);
             }
           } catch (resumeErr) {
             if (run.controller.signal.aborted) return "";
             resetStreamBeforeRetry();
             if (!explicitResumeId && opts.threadId) {
-              deleteCliSessionSlot(store.dataDir, opts.threadId, opts.bot.id, eng);
+              deleteCliSessionSlot(store.dataDir, opts.threadId, opts.bot.id, eng, activeAccountId);
             }
             if (isRateLimitOrQuotaError(resumeErr)) {
-              errors.push(`${eng}: ${resumeErr instanceof Error ? resumeErr.message : String(resumeErr)}`);
+              const msg = resumeErr instanceof Error ? resumeErr.message : String(resumeErr);
+              errors.push(`${eng}: ${msg}`);
               hitRateLimit = true;
+              rateLimitReason = msg;
             }
           }
         }
@@ -3342,10 +3477,12 @@ export async function runSinglePrompt(
               return text;
             }
           } catch (err) {
-            errors.push(`${eng}: ${err instanceof Error ? err.message : String(err)}`);
+            const msg = err instanceof Error ? err.message : String(err);
+            errors.push(`${eng}: ${msg}`);
             resetStreamBeforeRetry();
             if (isRateLimitOrQuotaError(err)) {
               hitRateLimit = true;
+              rateLimitReason = msg;
             }
           }
         }
@@ -3389,10 +3526,12 @@ export async function runSinglePrompt(
               return fbText;
             }
           } catch (fbErr) {
-            errors.push(`${eng} (${fallbackSpec.model}): ${fbErr instanceof Error ? fbErr.message : String(fbErr)}`);
+            const msg = fbErr instanceof Error ? fbErr.message : String(fbErr);
+            errors.push(`${eng} (${fallbackSpec.model}): ${msg}`);
             resetStreamBeforeRetry();
             if (isRateLimitOrQuotaError(fbErr)) {
               hitRateLimit = true;
+              rateLimitReason = msg;
             }
           }
         }
@@ -3401,7 +3540,9 @@ export async function runSinglePrompt(
       }
 
       if (hitRateLimit && !run.controller.signal.aborted) {
-        markAccountRateLimited(eng, currentCliCtx.profile.id);
+        markAccountRateLimited(eng, currentCliCtx.profile.id, {
+          reason: rateLimitReason || "HTTP 429 / quota exhausted",
+        });
         const nextSameEngine = findNextAvailableSameEngineAccount(
           store.dataDir,
           eng,

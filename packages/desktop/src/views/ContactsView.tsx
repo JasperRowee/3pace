@@ -700,18 +700,15 @@ export function ContactsView() {
           };
 
           return (
-            <div className="mx-auto flex w-full max-w-[760px] flex-col gap-5">
-              <div
-                className="flex flex-col gap-4 rounded-[16px] p-5"
-                style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
-              >
+            <div className="mx-auto flex w-full max-w-[780px] flex-col">
+              {/* Group Header — Flat De-Gray-Card */}
+              <div className="flex flex-col gap-4 pb-6">
                 <div className="flex flex-wrap items-start justify-between gap-4">
                   <div className="flex min-w-0 items-center gap-3.5">
                     <span
                       className="flex h-11 w-11 shrink-0 items-center justify-center rounded-[12px]"
                       style={{
-                        background: "var(--bg-elevated)",
-                        border: "0.5px solid var(--edge-hairline)",
+                        background: "var(--bg-subtle)",
                         color: "var(--ink-secondary)",
                       }}
                     >
@@ -721,7 +718,7 @@ export function ContactsView() {
                       <div className="flex flex-wrap items-center gap-2">
                         <h2
                           className="truncate"
-                          style={{ fontSize: 18, fontWeight: 500, letterSpacing: "-0.015em", margin: 0 }}
+                          style={{ fontSize: 18, fontWeight: 550, letterSpacing: "-0.015em", margin: 0 }}
                         >
                           {activeGroup.name}
                         </h2>
@@ -735,9 +732,8 @@ export function ContactsView() {
                             className="tp-press inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 transition-colors hover:bg-[var(--bg-hover)]"
                             style={{
                               background: "var(--bg-subtle)",
-                              border: "0.5px solid var(--edge-hairline)",
                               fontSize: 11,
-                              fontWeight: 400,
+                              fontWeight: 450,
                               color: "var(--ink-secondary)",
                             }}
                           >
@@ -821,246 +817,243 @@ export function ContactsView() {
                 ) : null}
               </div>
 
+              {/* Human Members — Flat Hairline Rows */}
               <div
-                className="flex flex-col gap-4 rounded-[16px] p-5"
-                style={{ background: "var(--bg-card)", border: "0.5px solid var(--edge-hairline)" }}
+                className="flex flex-col gap-3 py-6"
+                style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
               >
-                <div>
-                  <div className="flex items-center justify-between gap-2">
-                    <div style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>
-                      群成员 ({1 + groupFriends.length})
-                    </div>
-                    {canInviteFriends ? (
-                      <Button
-                        size="xs"
-                        variant="secondary"
-                        onClick={() => setGroupInviteFriendsOpen((v) => !v)}
-                      >
-                        <UserPlus size={11.5} />
-                        <span>{groupInviteFriendsOpen ? "收起邀请" : "+ 邀请好友"}</span>
-                      </Button>
-                    ) : null}
+                <div className="flex items-center justify-between gap-2">
+                  <div style={{ fontSize: 13.5, fontWeight: 550, color: "var(--ink-primary)" }}>
+                    群成员 ({1 + groupFriends.length})
                   </div>
-
-                  {groupInviteFriendsOpen && canInviteFriends ? (
-                    <div
-                      className="mt-2.5 flex flex-col gap-2 rounded-[12px] p-3"
-                      style={{
-                        background: "var(--bg-elevated)",
-                        border: "0.5px dashed var(--edge-strong)",
-                      }}
-                    >
-                      {invitableFriends.length === 0 ? (
-                        <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>
-                          暂无可邀请的其他好友
-                        </div>
-                      ) : (
-                        <div className="flex flex-wrap gap-1.5">
-                          {invitableFriends.map((fr) => (
-                            <button
-                              key={fr.id}
-                              type="button"
-                              onClick={() => void handleInviteGroupFriend(fr.id)}
-                              className="tp-press inline-flex cursor-pointer items-center gap-1.5 rounded-full px-2.5 py-1 text-[12px] transition-colors hover:bg-[var(--bg-hover)]"
-                              style={{
-                                background: "var(--bg-card)",
-                                border: "0.5px solid var(--edge-hairline)",
-                                color: "var(--ink-primary)",
-                              }}
-                            >
-                              <PersonAvatar name={fr.name} avatarUrl={fr.avatarUrl} size={18} />
-                              <span>{fr.name}</span>
-                              <Plus size={11} style={{ color: "var(--ink-tertiary)" }} />
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  ) : null}
-
-                  <div className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-2">
-                    <div
-                      className="flex items-center gap-2.5 rounded-[12px] px-3 py-2"
-                      style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
-                    >
-                      <PersonAvatar name={snapshot.me.name || "我"} avatarUrl={snapshot.me.avatarUrl} size={28} />
-                      <div className="min-w-0">
-                        <div className="truncate" style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}>
-                          {snapshot.me.name || "我"}
-                        </div>
-                        <div style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-tertiary)" }}>
-                          {isGroupOwner ? "我 · 群主" : "我"}
-                        </div>
-                      </div>
-                    </div>
-                    {groupFriends.map((fr) => (
-                      <div
-                        key={fr.id}
-                        className="flex items-center justify-between gap-2.5 rounded-[12px] px-3 py-2"
-                        style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
-                      >
-                        <div className="flex min-w-0 items-center gap-2.5">
-                          <PersonAvatar name={fr.name} avatarUrl={fr.avatarUrl} size={28} />
-                          <div className="min-w-0">
-                            <div className="truncate" style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}>
-                              {fr.name}
-                            </div>
-                            <div className="truncate" style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-tertiary)" }}>
-                              {fr.note || "协作好友"}
-                            </div>
-                          </div>
-                        </div>
-                        {isGroupOwner ? (
-                          <button
-                            type="button"
-                            aria-label={`移出 ${fr.name}`}
-                            title="移出群聊"
-                            onClick={() =>
-                              void updateGroup(activeGroup.id, {
-                                memberFriendIds: (activeGroup.memberFriendIds ?? []).filter((id) => id !== fr.id),
-                              })
-                            }
-                            className="tp-icon-btn tp-icon-btn-sm shrink-0"
-                          >
-                            <UserMinus size={12.5} />
-                          </button>
-                        ) : null}
-                      </div>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="pt-3" style={{ borderTop: "0.5px solid var(--edge-hairline)" }}>
-                  <div className="flex items-center justify-between gap-2">
-                    <div style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>
-                      群内机器人 ({groupBots.length})
-                    </div>
+                  {canInviteFriends ? (
                     <Button
                       size="xs"
                       variant="secondary"
-                      onClick={() => setGroupAddBotsOpen((v) => !v)}
+                      onClick={() => setGroupInviteFriendsOpen((v) => !v)}
                     >
-                      <Plus size={11.5} />
-                      <span>{groupAddBotsOpen ? "收起添加" : "+ 添加机器人"}</span>
+                      <UserPlus size={11.5} />
+                      <span>{groupInviteFriendsOpen ? "收起邀请" : "+ 邀请好友"}</span>
                     </Button>
-                  </div>
-
-                  {groupAddBotsOpen ? (
-                    <div
-                      className="mt-2.5 flex flex-col gap-2 rounded-[12px] p-3"
-                      style={{
-                        background: "var(--bg-elevated)",
-                        border: "0.5px dashed var(--edge-strong)",
-                      }}
-                    >
-                      {addableBots.length === 0 ? (
-                        <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>
-                          所有可用的本机机器人均已在该群聊中
-                        </div>
-                      ) : (
-                        <div className="flex flex-wrap gap-1.5">
-                          {addableBots.map((b) => (
-                            <button
-                              key={b.id}
-                              type="button"
-                              onClick={() => void handleAddGroupBot(b.id)}
-                              className="tp-press inline-flex cursor-pointer items-center gap-1.5 rounded-full px-2.5 py-1 text-[12px] transition-colors hover:bg-[var(--bg-hover)]"
-                              style={{
-                                background: "var(--bg-card)",
-                                border: "0.5px solid var(--edge-hairline)",
-                                color: "var(--ink-primary)",
-                              }}
-                            >
-                              <BotAvatar bot={b} size={18} staticOnly />
-                              <span>{b.name}</span>
-                              <Plus size={11} style={{ color: "var(--ink-tertiary)" }} />
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                    </div>
                   ) : null}
+                </div>
 
-                  {groupBots.length === 0 ? (
-                    <div className="mt-2" style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-muted)" }}>
-                      暂无机器人成员
-                    </div>
-                  ) : (
-                    <div className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-2">
-                      {groupBots.map((bot) => {
-                        const isRemote = Boolean(bot.isRemoteFriendBot);
-                        const canRemoveBot = !isRemote || isGroupOwner;
-                        return (
-                          <div
-                            key={bot.id}
-                            className="flex items-center justify-between gap-2.5 rounded-[12px] px-3 py-2"
-                            style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+                {groupInviteFriendsOpen && canInviteFriends ? (
+                  <div
+                    className="flex flex-col gap-2 py-2.5"
+                    style={{
+                      borderTop: "0.5px solid var(--edge-hairline)",
+                      borderBottom: "0.5px solid var(--edge-hairline)",
+                    }}
+                  >
+                    {invitableFriends.length === 0 ? (
+                      <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>
+                        暂无可邀请的其他好友
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap gap-1.5">
+                        {invitableFriends.map((fr) => (
+                          <button
+                            key={fr.id}
+                            type="button"
+                            onClick={() => void handleInviteGroupFriend(fr.id)}
+                            className="tp-press inline-flex cursor-pointer items-center gap-1.5 rounded-full px-2.5 py-1 text-[12px] transition-colors hover:bg-[var(--bg-hover)]"
+                            style={{
+                              background: "var(--bg-subtle)",
+                              color: "var(--ink-primary)",
+                            }}
                           >
-                            <div className="flex min-w-0 items-center gap-2.5">
-                              <BotAvatar bot={bot} size={28} />
-                              <div className="min-w-0">
-                                <div className="truncate" style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}>
-                                  {bot.name}
-                                </div>
-                                <div className="truncate" style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-tertiary)" }}>
-                                  {bot.title || bot.model}
-                                </div>
+                            <PersonAvatar name={fr.name} avatarUrl={fr.avatarUrl} size={18} />
+                            <span>{fr.name}</span>
+                            <Plus size={11} style={{ color: "var(--ink-tertiary)" }} />
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ) : null}
+
+                <div className="flex flex-col">
+                  <div className="flex items-center gap-2.5 py-2.5">
+                    <PersonAvatar name={snapshot.me.name || "我"} avatarUrl={snapshot.me.avatarUrl} size={28} />
+                    <div className="min-w-0">
+                      <div className="truncate" style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}>
+                        {snapshot.me.name || "我"}
+                      </div>
+                      <div style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-tertiary)" }}>
+                        {isGroupOwner ? "我 · 群主" : "我"}
+                      </div>
+                    </div>
+                  </div>
+                  {groupFriends.map((fr) => (
+                    <div
+                      key={fr.id}
+                      className="flex items-center justify-between gap-2.5 py-2.5"
+                      style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+                    >
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <PersonAvatar name={fr.name} avatarUrl={fr.avatarUrl} size={28} />
+                        <div className="min-w-0">
+                          <div className="truncate" style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}>
+                            {fr.name}
+                          </div>
+                          <div className="truncate" style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-tertiary)" }}>
+                            {fr.note || "协作好友"}
+                          </div>
+                        </div>
+                      </div>
+                      {isGroupOwner ? (
+                        <button
+                          type="button"
+                          aria-label={`移出 ${fr.name}`}
+                          title="移出群聊"
+                          onClick={() =>
+                            void updateGroup(activeGroup.id, {
+                              memberFriendIds: (activeGroup.memberFriendIds ?? []).filter((id) => id !== fr.id),
+                            })
+                          }
+                          className="tp-icon-btn tp-icon-btn-sm shrink-0"
+                        >
+                          <UserMinus size={12.5} />
+                        </button>
+                      ) : null}
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Group Bots — Flat Hairline Rows */}
+              <div
+                className="flex flex-col gap-3 py-6"
+                style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div style={{ fontSize: 13.5, fontWeight: 550, color: "var(--ink-primary)" }}>
+                    群内机器人 ({groupBots.length})
+                  </div>
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    onClick={() => setGroupAddBotsOpen((v) => !v)}
+                  >
+                    <Plus size={11.5} />
+                    <span>{groupAddBotsOpen ? "收起添加" : "+ 添加机器人"}</span>
+                  </Button>
+                </div>
+
+                {groupAddBotsOpen ? (
+                  <div
+                    className="flex flex-col gap-2 py-2.5"
+                    style={{
+                      borderTop: "0.5px solid var(--edge-hairline)",
+                      borderBottom: "0.5px solid var(--edge-hairline)",
+                    }}
+                  >
+                    {addableBots.length === 0 ? (
+                      <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>
+                        所有可用的本机机器人均已在该群聊中
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap gap-1.5">
+                        {addableBots.map((b) => (
+                          <button
+                            key={b.id}
+                            type="button"
+                            onClick={() => void handleAddGroupBot(b.id)}
+                            className="tp-press inline-flex cursor-pointer items-center gap-1.5 rounded-full px-2.5 py-1 text-[12px] transition-colors hover:bg-[var(--bg-hover)]"
+                            style={{
+                              background: "var(--bg-subtle)",
+                              color: "var(--ink-primary)",
+                            }}
+                          >
+                            <BotAvatar bot={b} size={18} staticOnly />
+                            <span>{b.name}</span>
+                            <Plus size={11} style={{ color: "var(--ink-tertiary)" }} />
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ) : null}
+
+                {groupBots.length === 0 ? (
+                  <div style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-muted)" }}>
+                    暂无机器人成员
+                  </div>
+                ) : (
+                  <div className="flex flex-col">
+                    {groupBots.map((bot, idx) => {
+                      const isRemote = Boolean(bot.isRemoteFriendBot);
+                      const canRemoveBot = !isRemote || isGroupOwner;
+                      return (
+                        <div
+                          key={bot.id}
+                          className="flex items-center justify-between gap-2.5 py-2.5"
+                          style={idx > 0 ? { borderTop: "0.5px solid var(--edge-hairline)" } : undefined}
+                        >
+                          <div className="flex min-w-0 items-center gap-2.5">
+                            <BotAvatar bot={bot} size={28} />
+                            <div className="min-w-0">
+                              <div className="truncate" style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}>
+                                {bot.name}
+                              </div>
+                              <div className="truncate" style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-tertiary)" }}>
+                                {bot.title || bot.model}
                               </div>
                             </div>
-                            <div className="flex shrink-0 items-center gap-1">
-                              {isRemote ? (
-                                <span
-                                  className="shrink-0 rounded-full px-2 py-0.5"
-                                  style={{
-                                    fontSize: 10.5,
-                                    fontWeight: 400,
-                                    background: "var(--bg-subtle)",
-                                    border: "0.5px solid var(--edge-hairline)",
-                                    color: "var(--ink-tertiary)",
-                                  }}
-                                >
-                                  来自 {bot.ownerName || "好友"} · 只读
-                                </span>
-                              ) : (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setSection("bots");
-                                    setSelectedId(bot.id);
-                                  }}
-                                  className="tp-press shrink-0 rounded-full px-2.5 py-0.5 transition-colors hover:bg-[var(--bg-hover)]"
-                                  style={{
-                                    fontSize: 11,
-                                    fontWeight: 400,
-                                    color: "var(--ink-secondary)",
-                                    border: "0.5px solid var(--edge-hairline)",
-                                  }}
-                                >
-                                  查看
-                                </button>
-                              )}
-                              {canRemoveBot ? (
-                                <button
-                                  type="button"
-                                  aria-label={`移出 ${bot.name}`}
-                                  title="移出群聊"
-                                  onClick={() =>
-                                    void updateGroup(activeGroup.id, {
-                                      memberBotIds: (activeGroup.memberBotIds ?? []).filter((id) => id !== bot.id),
-                                    })
-                                  }
-                                  className="tp-icon-btn tp-icon-btn-sm shrink-0"
-                                >
-                                  <UserMinus size={12.5} />
-                                </button>
-                              ) : null}
-                            </div>
                           </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            {isRemote ? (
+                              <span
+                                className="shrink-0 rounded-full px-2 py-0.5"
+                                style={{
+                                  fontSize: 10.5,
+                                  fontWeight: 400,
+                                  background: "var(--bg-subtle)",
+                                  color: "var(--ink-tertiary)",
+                                }}
+                              >
+                                来自 {bot.ownerName || "好友"} · 只读
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSection("bots");
+                                  setSelectedId(bot.id);
+                                }}
+                                className="tp-press shrink-0 rounded-full px-2.5 py-0.5 transition-colors hover:bg-[var(--bg-hover)]"
+                                style={{
+                                  fontSize: 11,
+                                  fontWeight: 400,
+                                  color: "var(--ink-secondary)",
+                                  border: "0.5px solid var(--edge-hairline)",
+                                }}
+                              >
+                                查看
+                              </button>
+                            )}
+                            {canRemoveBot ? (
+                              <button
+                                type="button"
+                                aria-label={`移出 ${bot.name}`}
+                                title="移出群聊"
+                                onClick={() =>
+                                  void updateGroup(activeGroup.id, {
+                                    memberBotIds: (activeGroup.memberBotIds ?? []).filter((id) => id !== bot.id),
+                                  })
+                                }
+                                className="tp-icon-btn tp-icon-btn-sm shrink-0"
+                              >
+                                <UserMinus size={12.5} />
+                              </button>
+                            ) : null}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             </div>
           );

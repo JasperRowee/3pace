@@ -3,7 +3,29 @@ import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import path from "node:path";
-import type { Bot, ChatAttachment, DocItem, FileAccessGrant, Friend, Group, InboxItem, LiveTaskCardPayload, LiveTaskWorkerSlot, Message, MiniAppItem, NeedsYouItem, Project, ProjectNormDoc, TeamCustomPermission, ThreadReadReceipt, ThreadSummary, WorkflowExecutionMode } from "@3pace/shared";
+import {
+  type Bot,
+  type ChatAttachment,
+  type DocItem,
+  type FileAccessGrant,
+  type Friend,
+  type Group,
+  type InboxItem,
+  type LiveTaskCardPayload,
+  type LiveTaskWorkerSlot,
+  type Message,
+  type MiniAppItem,
+  type NeedsYouItem,
+  type Project,
+  type ProjectNormDoc,
+  type TeamCustomPermission,
+  type ThreadReadReceipt,
+  type ThreadSummary,
+  type WorkflowExecutionMode,
+  canFileAccessManage,
+  canFileAccessWrite,
+  normalizeFileAccessLevel,
+} from "@3pace/shared";
 import { getEngineStatuses } from "../ai/engines.ts";
 import { renderBotAvatarSvg } from "../avatar-svg.ts";
 import { dispatchIncomingPeerMessageToLocalBots, type P2pPeerRunContext } from "../chat-engine.ts";
@@ -546,14 +568,14 @@ export function canPeerWriteExistingDoc(
       )
     : [];
   const hasExplicitReadOnlyFriendGrant =
-    explicitFriendGrants.length > 0 && !explicitFriendGrants.some((g) => g.access === "write");
+    explicitFriendGrants.length > 0 && !explicitFriendGrants.some((g) => canFileAccessWrite(g.access));
   if (hasExplicitReadOnlyFriendGrant) return false;
 
   const senderHasWriteGrant =
     Array.isArray(existingDoc.grants) &&
     existingDoc.grants.some(
       (g) =>
-        g.access === "write" &&
+        canFileAccessWrite(g.access) &&
         ((g.targetKind === "friend" &&
           (g.targetId === senderFriend.id ||
             (Boolean(senderRawNodeId) && normalizeRawNodeId(g.targetId) === senderRawNodeId))) ||
@@ -646,6 +668,16 @@ export function canPeerReadMiniApp(
   if (!friend || friend.removedByPeer || friend.status === "pending_in" || friend.status === "pending_out") {
     return false;
   }
+  const appWithOwner = app as MiniAppItem & { ownerId?: string | null; ownerFriendId?: string | null; ownerNodeId?: string | null };
+  const friendRaw = normalizeRawNodeId(friend.irohNodeId);
+  const ownerNodeRaw = normalizeRawNodeId(appWithOwner.ownerNodeId ?? "");
+  if (
+    appWithOwner.ownerFriendId === friend.id ||
+    appWithOwner.ownerId === friend.id ||
+    (Boolean(friendRaw) && Boolean(ownerNodeRaw) && friendRaw === ownerNodeRaw)
+  ) {
+    return true;
+  }
   const matchingGrants = getMatchingMiniAppGrantsForFriend(snap, app, friend);
   if (app.visibility === "private") {
     return matchingGrants.length > 0;
@@ -667,6 +699,15 @@ export function canPeerWriteMiniApp(
     return false;
   }
   const friendRaw = normalizeRawNodeId(rawNodeId || friend.irohNodeId);
+  const appWithOwner = app as MiniAppItem & { ownerId?: string | null; ownerFriendId?: string | null; ownerNodeId?: string | null };
+  const ownerNodeRaw = normalizeRawNodeId(appWithOwner.ownerNodeId ?? "");
+  if (
+    appWithOwner.ownerFriendId === friend.id ||
+    appWithOwner.ownerId === friend.id ||
+    (Boolean(friendRaw) && Boolean(ownerNodeRaw) && friendRaw === ownerNodeRaw)
+  ) {
+    return true;
+  }
   const explicitFriendGrants = Array.isArray(app.accessGrants)
     ? app.accessGrants.filter(
         (g) =>
@@ -676,11 +717,11 @@ export function canPeerWriteMiniApp(
       )
     : [];
   const hasExplicitReadOnlyFriendGrant =
-    explicitFriendGrants.length > 0 && !explicitFriendGrants.some((g) => g.access === "write");
+    explicitFriendGrants.length > 0 && !explicitFriendGrants.some((g) => canFileAccessWrite(g.access));
   if (hasExplicitReadOnlyFriendGrant) return false;
 
   const matchingGrants = getMatchingMiniAppGrantsForFriend(snap, app, friend, rawNodeId);
-  const hasExplicitWriteGrant = matchingGrants.some((g) => g.access === "write");
+  const hasExplicitWriteGrant = matchingGrants.some((g) => canFileAccessWrite(g.access));
   const hasOnlyReadGrants = matchingGrants.length > 0 && !hasExplicitWriteGrant;
 
   if (app.visibility === "private") {
@@ -765,6 +806,16 @@ export function resolveAuthorizedDocFriendIds(
         }
       }
     }
+  }
+
+  if (doc.ownerId || doc.ownerNodeId) {
+    const ownerNodeRaw = normalizeRawNodeId(doc.ownerNodeId ?? "");
+    const ownerFriend = snap.friends.find(
+      (f) =>
+        f.id === doc.ownerId ||
+        (Boolean(ownerNodeRaw) && normalizeRawNodeId(f.irohNodeId) === ownerNodeRaw),
+    );
+    if (ownerFriend) targetFriendIds.add(ownerFriend.id);
   }
 
   return Array.from(targetFriendIds).filter((fid) => {
@@ -927,7 +978,7 @@ function sanitizeDocForP2p(
           targetKind: "friend",
           targetId: targetCanonicalNode,
           targetName: targetFriend.name,
-          access: g.access === "write" ? "write" : "read",
+          access: normalizeFileAccessLevel(g.access),
         });
       }
     }
@@ -939,7 +990,8 @@ function sanitizeDocForP2p(
     kind: doc.kind,
     ownerId: canonicalOwnerId,
     ...(canonicalOwnerNodeId ? { ownerNodeId: canonicalOwnerNodeId } : {}),
-    ownerName: doc.ownerName,
+    ownerName: doc.ownerName || snap?.me.name || "",
+    ...(doc.sharedByName ?? snap?.me.name ? { sharedByName: doc.sharedByName ?? snap?.me.name } : {}),
     projectId: doc.projectId ?? null,
     groupId: doc.groupId ?? null,
     visibility: doc.visibility === "private" ? "private" : "shared",
@@ -955,7 +1007,108 @@ function sanitizeDocForP2p(
   };
 }
 
-function sanitizeMiniAppForP2p(app: MiniAppItem): Partial<MiniAppItem> {
+export function sanitizeMiniAppForP2p(
+  app: MiniAppItem,
+  snapOrMeName?: ReturnType<ThreePaceStore["getSnapshot"]> | string,
+  targetFriend?: Friend,
+): Partial<MiniAppItem> & { ownerId?: string | null; ownerFriendId?: string | null; ownerNodeId?: string | null } {
+  const snap = typeof snapOrMeName === "object" && snapOrMeName !== null ? snapOrMeName : undefined;
+  const meName = typeof snapOrMeName === "string" ? snapOrMeName : snap?.me.name;
+  const appWithOwner = app as MiniAppItem & {
+    ownerId?: string | null;
+    ownerFriendId?: string | null;
+    ownerNodeId?: string | null;
+  };
+
+  let canonicalOwnerId: string | null = appWithOwner.ownerId ?? null;
+  let canonicalOwnerNodeId: string | null = null;
+  const existingOwnerNodeRaw = normalizeRawNodeId(appWithOwner.ownerNodeId ?? "");
+  const ownerIdRaw = normalizeRawNodeId(appWithOwner.ownerId ?? "");
+
+  if (snap) {
+    const myRawId = normalizeRawNodeId(snap.me.irohNodeId);
+    const myCanonicalNode = myRawId ? `iroh://${myRawId}` : (snap.me.irohNodeId || "");
+    if (existingOwnerNodeRaw) {
+      canonicalOwnerNodeId = `iroh://${existingOwnerNodeRaw}`;
+      canonicalOwnerId = canonicalOwnerNodeId;
+    } else if (
+      (!appWithOwner.ownerFriendId || appWithOwner.ownerFriendId === snap.me.id) &&
+      (!appWithOwner.ownerId ||
+        appWithOwner.ownerId === snap.me.id ||
+        appWithOwner.ownerId === "me" ||
+        appWithOwner.ownerId === "u_me" ||
+        (myRawId && ownerIdRaw === myRawId))
+    ) {
+      if (myCanonicalNode) {
+        canonicalOwnerNodeId = myCanonicalNode;
+        canonicalOwnerId = myCanonicalNode;
+      }
+    } else {
+      const matchedFriend = snap.friends.find(
+        (f) =>
+          f.id === appWithOwner.ownerFriendId ||
+          f.id === appWithOwner.ownerId ||
+          (ownerIdRaw && normalizeRawNodeId(f.irohNodeId) === ownerIdRaw),
+      );
+      if (matchedFriend?.irohNodeId) {
+        const friendRaw = normalizeRawNodeId(matchedFriend.irohNodeId);
+        if (friendRaw) {
+          canonicalOwnerNodeId = `iroh://${friendRaw}`;
+          canonicalOwnerId = canonicalOwnerNodeId;
+        }
+      } else if (appWithOwner.ownerId?.startsWith("iroh://") && ownerIdRaw) {
+        canonicalOwnerNodeId = `iroh://${ownerIdRaw}`;
+        canonicalOwnerId = canonicalOwnerNodeId;
+      }
+    }
+  } else if (existingOwnerNodeRaw) {
+    canonicalOwnerNodeId = `iroh://${existingOwnerNodeRaw}`;
+    canonicalOwnerId = canonicalOwnerNodeId;
+  }
+
+  // Canonicalize recipient-scoped friend grants (mirroring sanitizeDocForP2p) so admin/maintainer/viewer peers receive grants cleanly
+  const scopedGrants: NonNullable<MiniAppItem["accessGrants"]> = [];
+  if (targetFriend && Array.isArray(app.accessGrants) && app.accessGrants.length > 0) {
+    const targetRaw = normalizeRawNodeId(targetFriend.irohNodeId);
+    const targetCanonicalNode = targetRaw ? `iroh://${targetRaw}` : targetFriend.irohNodeId?.trim() || "";
+    const myRawId = snap ? normalizeRawNodeId(snap.me.irohNodeId) : "";
+    const myCanonicalNode = myRawId ? `iroh://${myRawId}` : (snap?.me.irohNodeId?.trim() || "");
+    const targetIsNewOwner = Boolean(
+      targetRaw && canonicalOwnerNodeId && normalizeRawNodeId(canonicalOwnerNodeId) === targetRaw,
+    );
+    for (const g of app.accessGrants) {
+      if (!g || g.targetKind !== "friend") continue;
+      const gRaw = normalizeRawNodeId(g.targetId);
+      const matchesTarget =
+        Boolean(targetCanonicalNode) &&
+        (g.targetId === targetFriend.id || (Boolean(targetRaw) && gRaw === targetRaw));
+      if (matchesTarget) {
+        scopedGrants.push({
+          id: typeof g.id === "string" && g.id.trim() ? g.id : `gr_p2p_${targetRaw.slice(0, 8)}`,
+          targetKind: "friend",
+          targetId: targetCanonicalNode,
+          targetName: targetFriend.name,
+          access: normalizeFileAccessLevel(g.access),
+        });
+        continue;
+      }
+      if (
+        targetIsNewOwner &&
+        snap &&
+        myCanonicalNode &&
+        (g.targetId === snap.me.id || g.targetId === "me" || (Boolean(myRawId) && gRaw === myRawId))
+      ) {
+        scopedGrants.push({
+          id: typeof g.id === "string" && g.id.trim() ? g.id : `gr_p2p_${myRawId.slice(0, 8)}`,
+          targetKind: "friend",
+          targetId: myCanonicalNode,
+          targetName: snap.me.name,
+          access: normalizeFileAccessLevel(g.access),
+        });
+      }
+    }
+  }
+
   return {
     id: app.id,
     name: app.name,
@@ -971,6 +1124,12 @@ function sanitizeMiniAppForP2p(app: MiniAppItem): Partial<MiniAppItem> {
     readDefaultAllow: app.readDefaultAllow,
     writeRequiresConfirmCard: app.writeRequiresConfirmCard,
     ...(app.permissions ? { permissions: { ...app.permissions } } : {}),
+    visibility: app.visibility === "private" ? "private" : "shared",
+    accessGrants: scopedGrants,
+    ...(app.ownerName || meName ? { ownerName: app.ownerName || meName } : {}),
+    ...(app.sharedByName || meName ? { sharedByName: app.sharedByName || meName } : {}),
+    ...(canonicalOwnerId ? { ownerId: canonicalOwnerId } : {}),
+    ...(canonicalOwnerNodeId ? { ownerNodeId: canonicalOwnerNodeId } : {}),
     ...(app.stateData && typeof app.stateData === "object" && !Array.isArray(app.stateData)
       ? { stateData: structuredClone(app.stateData) }
       : {}),
@@ -1050,7 +1209,7 @@ function upsertIncomingDocIntoSnapshot(
         targetKind: "friend",
         targetId: snap.me.id,
         targetName: snap.me.name,
-        access: g.access === "write" ? "write" : "read",
+        access: normalizeFileAccessLevel(g.access),
       });
     }
   }
@@ -1074,17 +1233,43 @@ function upsertIncomingDocIntoSnapshot(
     if (existing.visibility !== "private" && (item.visibility === "private" || item.visibility === "shared")) {
       existing.visibility = item.visibility;
     }
-    // Only accept grant updates from the verified doc owner so non-owners cannot escalate their own access
-    if (opts?.senderFriend && Array.isArray(item.grants)) {
+    // Only accept grant/ownership updates from the verified doc owner or admin collaborator
+    if (opts?.senderFriend) {
       const existingOwnerNodeRaw = normalizeRawNodeId(existing.ownerNodeId ?? "");
       const existingOwnerIdRaw = normalizeRawNodeId(existing.ownerId ?? "");
       const senderIsDocOwner =
         existing.ownerId === opts.senderFriend.id ||
         (Boolean(existingOwnerNodeRaw) && existingOwnerNodeRaw === opts.senderRawNodeId) ||
         (Boolean(existingOwnerIdRaw) && existingOwnerIdRaw === opts.senderRawNodeId);
-      if (senderIsDocOwner) {
+      const senderIsDocAdmin = (existing.grants ?? []).some(
+        (g) =>
+          g.targetKind === "friend" &&
+          canFileAccessManage(g.access) &&
+          (g.targetId === opts.senderFriend.id ||
+            (Boolean(opts.senderRawNodeId) && normalizeRawNodeId(g.targetId) === opts.senderRawNodeId)),
+      );
+      if ((senderIsDocOwner || senderIsDocAdmin) && Array.isArray(item.grants)) {
         existing.grants = incomingSelfGrants;
       }
+      if (senderIsDocOwner && typeof item.ownerNodeId === "string" && item.ownerNodeId.trim()) {
+        const nextOwnerRaw = normalizeRawNodeId(item.ownerNodeId);
+        if (nextOwnerRaw && nextOwnerRaw !== existingOwnerNodeRaw) {
+          if (myRawId && nextOwnerRaw === myRawId) {
+            existing.ownerId = snap.me.id;
+            existing.ownerName = snap.me.name;
+            existing.ownerNodeId = `iroh://${myRawId}`;
+            existing.isRemoteShared = false;
+          } else {
+            const matchedFriend = snap.friends.find((f) => normalizeRawNodeId(f.irohNodeId) === nextOwnerRaw);
+            existing.ownerId = matchedFriend?.id ?? `iroh://${nextOwnerRaw}`;
+            existing.ownerName = matchedFriend?.name ?? (typeof item.ownerName === "string" ? item.ownerName : existing.ownerName);
+            existing.ownerNodeId = `iroh://${nextOwnerRaw}`;
+            existing.isRemoteShared = true;
+          }
+        }
+      }
+      if (!existing.sharedByName) existing.sharedByName = opts.senderFriend.name;
+      if (!existing.sharedByFriendId) existing.sharedByFriendId = opts.senderFriend.id;
     }
     if (typeof item.content === "string") existing.content = item.content;
     if (Array.isArray(item.sheets)) existing.sheets = item.sheets;
@@ -1144,6 +1329,10 @@ function upsertIncomingDocIntoSnapshot(
       typeof item.ownerName === "string" && item.ownerName.trim()
         ? item.ownerName.trim()
         : (opts?.senderFriend?.name || "P2P 好友"),
+    sharedByName:
+      opts?.senderFriend?.name ??
+      (typeof item.sharedByName === "string" && item.sharedByName.trim() ? item.sharedByName.trim() : null),
+    sharedByFriendId: opts?.senderFriend?.id ?? null,
     projectId,
     groupId,
     visibility: item.visibility === "private" ? "private" : "shared",
@@ -1166,9 +1355,11 @@ function upsertIncomingMiniAppIntoSnapshot(
   raw: unknown,
   fallbackProjectId: string | null,
   now: number,
+  senderFriend?: Friend | null,
+  senderRawNodeId?: string,
 ): MiniAppItem | null {
   if (!raw || typeof raw !== "object") return null;
-  const item = raw as Partial<MiniAppItem>;
+  const item = raw as Partial<MiniAppItem> & { ownerId?: string | null; ownerFriendId?: string | null; ownerNodeId?: string | null };
   const id = typeof item.id === "string" ? item.id.trim() : "";
   const name = typeof item.name === "string" ? item.name.trim() : "";
   if (!id || !name) return null;
@@ -1177,8 +1368,54 @@ function upsertIncomingMiniAppIntoSnapshot(
   const projectId = typeof item.projectId === "string" && item.projectId.trim() ? item.projectId.trim() : fallbackProjectId;
   const updatedAt = typeof item.updatedAt === "number" && Number.isFinite(item.updatedAt) ? item.updatedAt : now;
 
-  const existing = snap.miniApps.find((a) => a.id === id);
+  const myRawId = normalizeRawNodeId(snap.me.irohNodeId);
+  const resolvedSenderRaw = normalizeRawNodeId(senderRawNodeId || senderFriend?.irohNodeId || "");
+  const rawIncomingOwnerNode =
+    normalizeRawNodeId(item.ownerNodeId ?? "") ||
+    (typeof item.ownerId === "string" && item.ownerId.trim().startsWith("iroh://")
+      ? normalizeRawNodeId(item.ownerId)
+      : "");
+  const incomingTargetsMeAsOwner = Boolean(myRawId && rawIncomingOwnerNode && rawIncomingOwnerNode === myRawId);
+
+  const incomingGrants: NonNullable<MiniAppItem["accessGrants"]> = [];
+  if (Array.isArray(item.accessGrants) && item.accessGrants.length > 0) {
+    for (const g of item.accessGrants) {
+      if (!g || typeof g !== "object" || g.targetKind !== "friend") continue;
+      const gRaw = normalizeRawNodeId(g.targetId);
+      if (myRawId && gRaw && gRaw === myRawId) {
+        incomingGrants.push({
+          id: typeof g.id === "string" && g.id.trim() ? g.id : `gr_p2p_${myRawId.slice(0, 8)}`,
+          targetKind: "friend",
+          targetId: snap.me.id,
+          targetName: snap.me.name,
+          access: normalizeFileAccessLevel(g.access),
+        });
+      } else if (
+        incomingTargetsMeAsOwner &&
+        senderFriend &&
+        resolvedSenderRaw &&
+        gRaw &&
+        gRaw === resolvedSenderRaw
+      ) {
+        incomingGrants.push({
+          id: typeof g.id === "string" && g.id.trim() ? g.id : `gr_p2p_${resolvedSenderRaw.slice(0, 8)}`,
+          targetKind: "friend",
+          targetId: senderFriend.id,
+          targetName: senderFriend.name,
+          access: normalizeFileAccessLevel(g.access),
+        });
+      }
+    }
+  }
+
+  const existing = snap.miniApps.find((a) => a.id === id) as
+    | (MiniAppItem & { ownerId?: string | null; ownerFriendId?: string | null; ownerNodeId?: string | null })
+    | undefined;
   if (existing) {
+    // Enforce write authorization before mutating an existing MiniApp
+    if (senderFriend && !canPeerWriteMiniApp(snap, existing, senderFriend, resolvedSenderRaw)) {
+      return null;
+    }
     // Respect updatedAt LWW: ignore strictly older incoming snapshots
     if (typeof existing.updatedAt === "number" && Number.isFinite(existing.updatedAt) && updatedAt < existing.updatedAt) {
       return null;
@@ -1193,6 +1430,84 @@ function upsertIncomingMiniAppIntoSnapshot(
     if (item.iconMode) existing.iconMode = item.iconMode;
     if (item.iconPreset) existing.iconPreset = item.iconPreset;
     if (item.cachedIconDataUrl) existing.cachedIconDataUrl = item.cachedIconDataUrl;
+
+    // Only accept ownership / grant / visibility updates from verified owner or admin collaborator
+    const existingOwnerNodeRaw = normalizeRawNodeId(existing.ownerNodeId ?? "");
+    const existingOwnerIdRaw = normalizeRawNodeId(existing.ownerId ?? "");
+    const existingIsLocalOwner =
+      (!existing.ownerFriendId || existing.ownerFriendId === snap.me.id) &&
+      (!existing.ownerId ||
+        existing.ownerId === snap.me.id ||
+        existing.ownerId === "me" ||
+        existing.ownerId === "u_me") &&
+      (!existingOwnerNodeRaw || (Boolean(myRawId) && existingOwnerNodeRaw === myRawId));
+
+    const senderIsAppOwner = Boolean(
+      senderFriend &&
+        !existingIsLocalOwner &&
+        (existing.ownerFriendId === senderFriend.id ||
+          existing.ownerId === senderFriend.id ||
+          (Boolean(existingOwnerNodeRaw) && Boolean(resolvedSenderRaw) && existingOwnerNodeRaw === resolvedSenderRaw) ||
+          (Boolean(existingOwnerIdRaw) && Boolean(resolvedSenderRaw) && existingOwnerIdRaw === resolvedSenderRaw)),
+    );
+    const senderIsAppAdmin = Boolean(
+      senderFriend &&
+        (existing.accessGrants ?? []).some(
+          (g) =>
+            g.targetKind === "friend" &&
+            canFileAccessManage(g.access) &&
+            (g.targetId === senderFriend.id ||
+              (Boolean(resolvedSenderRaw) && normalizeRawNodeId(g.targetId) === resolvedSenderRaw)),
+        ),
+    );
+
+    let transferredToMe = false;
+    if (senderIsAppOwner) {
+      if (rawIncomingOwnerNode && rawIncomingOwnerNode !== existingOwnerNodeRaw) {
+        if (myRawId && rawIncomingOwnerNode === myRawId) {
+          existing.ownerId = snap.me.id;
+          existing.ownerFriendId = null;
+          existing.ownerNodeId = `iroh://${myRawId}`;
+          existing.ownerName = snap.me.name;
+          existing.sharedByName = null;
+          existing.sharedByFriendId = null;
+          transferredToMe = true;
+        } else {
+          const matchedFriend = snap.friends.find(
+            (f) => normalizeRawNodeId(f.irohNodeId) === rawIncomingOwnerNode,
+          );
+          existing.ownerId = matchedFriend?.id ?? `iroh://${rawIncomingOwnerNode}`;
+          existing.ownerFriendId = matchedFriend?.id ?? null;
+          existing.ownerNodeId = `iroh://${rawIncomingOwnerNode}`;
+          existing.ownerName =
+            matchedFriend?.name ??
+            (typeof item.ownerName === "string" && item.ownerName.trim()
+              ? item.ownerName.trim()
+              : existing.ownerName);
+          if (matchedFriend) {
+            existing.sharedByName = matchedFriend.name;
+            existing.sharedByFriendId = matchedFriend.id;
+          }
+        }
+      } else if (typeof item.ownerName === "string" && item.ownerName.trim()) {
+        existing.ownerName = item.ownerName.trim();
+      }
+    }
+
+    if (senderIsAppOwner || senderIsAppAdmin) {
+      if (Array.isArray(item.accessGrants)) {
+        existing.accessGrants = incomingGrants;
+      }
+      if (item.visibility === "private" || item.visibility === "shared") {
+        existing.visibility = item.visibility;
+      }
+    }
+
+    if (senderFriend && !transferredToMe && !existingIsLocalOwner) {
+      if (!existing.sharedByName) existing.sharedByName = senderFriend.name;
+      if (!existing.sharedByFriendId) existing.sharedByFriendId = senderFriend.id;
+    }
+
     if (typeof item.readDefaultAllow === "boolean") existing.readDefaultAllow = item.readDefaultAllow;
     if (typeof item.writeRequiresConfirmCard === "boolean") existing.writeRequiresConfirmCard = item.writeRequiresConfirmCard;
     if (item.permissions) existing.permissions = { ...item.permissions };
@@ -1214,7 +1529,39 @@ function upsertIncomingMiniAppIntoSnapshot(
     return existing;
   }
 
-  const created: MiniAppItem = {
+  let resolvedOwnerId: string | null = null;
+  let resolvedOwnerFriendId: string | null = null;
+  let resolvedOwnerNodeId: string | null = null;
+  let resolvedOwnerName: string | null = null;
+  let resolvedSharedByName: string | null = null;
+  let resolvedSharedByFriendId: string | null = null;
+
+  if (incomingTargetsMeAsOwner) {
+    resolvedOwnerId = snap.me.id;
+    resolvedOwnerFriendId = null;
+    resolvedOwnerNodeId = `iroh://${myRawId}`;
+    resolvedOwnerName = snap.me.name;
+    resolvedSharedByName = null;
+    resolvedSharedByFriendId = null;
+  } else {
+    const ownerNodeRaw = rawIncomingOwnerNode || resolvedSenderRaw || "";
+    resolvedOwnerNodeId = ownerNodeRaw ? `iroh://${ownerNodeRaw}` : null;
+    const matchedOwnerFriend = ownerNodeRaw
+      ? snap.friends.find((f) => normalizeRawNodeId(f.irohNodeId) === ownerNodeRaw)
+      : undefined;
+    resolvedOwnerId = matchedOwnerFriend?.id ?? resolvedOwnerNodeId ?? senderFriend?.id ?? null;
+    resolvedOwnerFriendId = matchedOwnerFriend?.id ?? senderFriend?.id ?? null;
+    resolvedOwnerName =
+      typeof item.ownerName === "string" && item.ownerName.trim()
+        ? item.ownerName.trim()
+        : (matchedOwnerFriend?.name ?? senderFriend?.name ?? null);
+    resolvedSharedByName =
+      senderFriend?.name ??
+      (typeof item.sharedByName === "string" && item.sharedByName.trim() ? item.sharedByName.trim() : null);
+    resolvedSharedByFriendId = senderFriend?.id ?? null;
+  }
+
+  const created: MiniAppItem & { ownerId?: string | null; ownerFriendId?: string | null; ownerNodeId?: string | null } = {
     id,
     name,
     description: typeof item.description === "string" ? item.description : "",
@@ -1229,6 +1576,8 @@ function upsertIncomingMiniAppIntoSnapshot(
     readDefaultAllow: typeof item.readDefaultAllow === "boolean" ? item.readDefaultAllow : true,
     writeRequiresConfirmCard: typeof item.writeRequiresConfirmCard === "boolean" ? item.writeRequiresConfirmCard : true,
     ...(item.permissions ? { permissions: { ...item.permissions } } : {}),
+    visibility: item.visibility === "private" ? "private" : "shared",
+    ...(incomingGrants.length > 0 ? { accessGrants: incomingGrants } : {}),
     ...(item.stateData && typeof item.stateData === "object" && !Array.isArray(item.stateData)
       ? {
           stateData: structuredClone(item.stateData as Record<string, unknown>),
@@ -1239,6 +1588,12 @@ function upsertIncomingMiniAppIntoSnapshot(
         }
       : {}),
     sessionSignedIn: false,
+    ...(resolvedOwnerId ? { ownerId: resolvedOwnerId } : {}),
+    ...(resolvedOwnerFriendId ? { ownerFriendId: resolvedOwnerFriendId } : {}),
+    ...(resolvedOwnerNodeId ? { ownerNodeId: resolvedOwnerNodeId } : {}),
+    ownerName: resolvedOwnerName,
+    sharedByName: resolvedSharedByName,
+    sharedByFriendId: resolvedSharedByFriendId,
     updatedAt,
   };
   snap.miniApps.push(created);
@@ -2906,7 +3261,7 @@ export class P2pSyncCoordinator {
             if (targetFriend) return canPeerReadMiniApp(snap, a, targetFriend);
             return a.visibility !== "private";
           })
-          .map(sanitizeMiniAppForP2p)
+          .map((a) => sanitizeMiniAppForP2p(a, snap, targetFriend))
       : [];
 
     const memberProfiles = this.buildMemberProfilesForIds(snap, group.memberFriendIds);
@@ -3354,6 +3709,10 @@ export class P2pSyncCoordinator {
         snap.groups.push(group);
       }
 
+      // Root ghost-bot cleanup: strip any memberBotIds that do not exist in snap.bots
+      const validBotIdsAfterMerge = new Set(snap.bots.map((b) => b.id));
+      group.memberBotIds = [...new Set((group.memberBotIds ?? []).filter((id) => validBotIdsAfterMerge.has(id)))];
+
       const projectName = group.projectId
         ? (snap.projects.find((p) => p.id === group!.projectId)?.name ?? upsertedProject?.name ?? null)
         : null;
@@ -3401,7 +3760,7 @@ export class P2pSyncCoordinator {
       const rawMiniApps = Array.isArray(body.miniApps) ? body.miniApps : [];
       let syncedMiniAppsCount = 0;
       for (const rawApp of rawMiniApps) {
-        if (upsertIncomingMiniAppIntoSnapshot(snap, rawApp, group.projectId ?? null, now)) {
+        if (upsertIncomingMiniAppIntoSnapshot(snap, rawApp, group.projectId ?? null, now, friend, rawId)) {
           syncedMiniAppsCount += 1;
         }
       }
@@ -3781,7 +4140,7 @@ export class P2pSyncCoordinator {
         if (targetFriend) return canPeerReadMiniApp(snap, a, targetFriend);
         return a.visibility !== "private";
       })
-      .map(sanitizeMiniAppForP2p);
+      .map((a) => sanitizeMiniAppForP2p(a, snap, targetFriend));
 
     const memberProfiles = this.buildMemberProfilesForIds(snap, project.memberFriendIds);
     const serializedPerms = project.permissions
@@ -4161,7 +4520,7 @@ export class P2pSyncCoordinator {
       const rawMiniApps = Array.isArray(body.miniApps) ? body.miniApps : [];
       let syncedMiniAppsCount = 0;
       for (const rawApp of rawMiniApps) {
-        if (upsertIncomingMiniAppIntoSnapshot(snap, rawApp, project.id, now)) {
+        if (upsertIncomingMiniAppIntoSnapshot(snap, rawApp, project.id, now, friend, rawId)) {
           syncedMiniAppsCount += 1;
         }
       }
@@ -6097,7 +6456,7 @@ export class P2pSyncCoordinator {
 
     const myRawId = normalizeRawNodeId(snap.me.irohNodeId);
     const seen = new Set<string>();
-    const targets: Array<{ peerNodeId: string; peerUrl?: string | null }> = [];
+    const targets: Array<{ friend: Friend; peerNodeId: string; peerUrl?: string | null }> = [];
     for (const fid of targetFriendIds) {
       const friend = snap.friends.find((f) => f.id === fid);
       if (!friend || friend.removedByPeer || friend.status === "pending_in" || friend.status === "pending_out") {
@@ -6110,18 +6469,20 @@ export class P2pSyncCoordinator {
         continue;
       }
       seen.add(dedupKey);
-      targets.push({ peerNodeId: nodeId, peerUrl: this.resolvePeerHttpUrl(nodeId, friend.note) });
+      targets.push({ friend, peerNodeId: nodeId, peerUrl: this.resolvePeerHttpUrl(nodeId, friend.note) });
     }
 
-    const payload = {
-      fromNodeId: snap.me.irohNodeId || status?.nodeId || "iroh://local",
-      fromName: snap.me.name,
-      miniApp: sanitizeMiniAppForP2p(miniApp),
-    };
+    const fromNodeId = snap.me.irohNodeId || status?.nodeId || "iroh://local";
+    const fromName = snap.me.name;
 
     const results: PushPeerDeliveryResult[] = [];
     let delivered = 0;
     for (const target of targets) {
+      const payload = {
+        fromNodeId,
+        fromName,
+        miniApp: sanitizeMiniAppForP2p(miniApp, snap, target.friend),
+      };
       const cursor = this.ensureCursor(target.peerNodeId, target.peerUrl);
       const res = await this.sendPeerRequest(
         target.peerNodeId,
@@ -6136,7 +6497,7 @@ export class P2pSyncCoordinator {
         this.enqueueOutbox({
           peerNodeId: target.peerNodeId,
           reqPath: "/api/p2p/sync/miniapp",
-          dedupeKey: `miniapp-sync:${miniApp.id}`,
+          dedupeKey: `miniapp-sync:${miniApp.id}:${normalizeRawNodeId(target.peerNodeId) || target.peerNodeId}`,
           body: payload as unknown as Record<string, unknown>,
           lastError: res.error ?? "MiniApp sync delivery failed",
         });
@@ -6323,6 +6684,8 @@ export class P2pSyncCoordinator {
         { ...rawApp, updatedAt: incomingUpdatedAt },
         rawApp.projectId ?? existingApp?.projectId ?? null,
         now,
+        friend,
+        rawId,
       );
       if (!upserted) {
         return { ok: true, miniAppId: existingApp?.id ?? appId, skippedStale: true };
@@ -8103,7 +8466,7 @@ export class P2pSyncCoordinator {
         if (sinceTs > 0 && typeof a.updatedAt === "number" && a.updatedAt <= sinceTs) return false;
         return true;
       })
-      .map(sanitizeMiniAppForP2p);
+      .map((a) => sanitizeMiniAppForP2p(a, latestSnap, friend));
 
     const missed = this.exportMissedSince(sinceTs, {
       fromNodeId: rawFromInput || `iroh://${rawId}`,
@@ -8232,7 +8595,9 @@ export class P2pSyncCoordinator {
     const rawMiniApps = Array.isArray(res.data.miniApps) ? (res.data.miniApps as Array<Record<string, unknown>>) : [];
     let syncedMiniApps = 0;
     if (rawMiniApps.length > 0) {
+      const peerRawForApps = normalizeRawNodeId(peerNodeId) || peerNodeId;
       syncedMiniApps = this.store.mutate("p2p_reconcile_miniapps", (draft) => {
+        const recFriend = draft.friends.find((f) => normalizeRawNodeId(f.irohNodeId) === peerRawForApps);
         let count = 0;
         const ts = Date.now();
         for (const rawApp of rawMiniApps) {
@@ -8240,7 +8605,7 @@ export class P2pSyncCoordinator {
             rawApp && typeof rawApp === "object" && typeof rawApp.projectId === "string"
               ? rawApp.projectId
               : null;
-          if (upsertIncomingMiniAppIntoSnapshot(draft, rawApp, fallbackProj, ts)) {
+          if (upsertIncomingMiniAppIntoSnapshot(draft, rawApp, fallbackProj, ts, recFriend, peerRawForApps)) {
             count += 1;
           }
         }

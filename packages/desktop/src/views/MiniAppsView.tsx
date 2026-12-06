@@ -1,6 +1,7 @@
 import {
   inferMiniAppKind,
   isLocalMiniAppUrl,
+  normalizeFileAccessLevel,
   normalizeMiniAppPermissions,
   type Bot,
   type MiniAppAutomation,
@@ -10,6 +11,7 @@ import {
   type MiniAppKind,
   type Project,
   type ServerEvent,
+  type UserProfile,
 } from "@3pace/shared";
 import {
   ActionCardView,
@@ -56,7 +58,7 @@ import { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useMemo,
 import { EmptyState } from "../components/Page.tsx";
 import { ShareAccessModal } from "../components/ShareAccessModal.tsx";
 import type { ElectronWebviewElement } from "../env.d.ts";
-import { desktopApi } from "../lib/api.ts";
+import { desktopApi, normalizeNodeId } from "../lib/api.ts";
 import { Markdown } from "../lib/markdown.tsx";
 import { useAppState } from "../state/AppStateContext.tsx";
 import { MINI_APP_ICON_PRESETS, MiniAppIcon } from "./miniapps/MiniAppIcon.tsx";
@@ -1037,9 +1039,95 @@ function makeLocalAutoId(): string {
   return `auto_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
 }
 
+const DEFAULT_HTML_MINIAPP_TEMPLATE = `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>3pace 小程序</title>
+  <style>
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, sans-serif; padding: 24px; color: #111; background: #fff; }
+    h1 { font-size: 20px; margin: 0 0 8px; }
+    p { font-size: 13px; color: #666; margin: 0; }
+  </style>
+</head>
+<body>
+  <h1>内置小程序</h1>
+  <p>可直接在此编写 HTML / CSS / JS，或召唤右侧 AI 共同修改。</p>
+</body>
+</html>`;
+
+interface MiniAppOwnershipInfo {
+  isOwner: boolean;
+  ownerName: string;
+  sharedByName?: string;
+  metaText: string;
+  roleLabel?: "管理员" | "维护者" | "仅查看";
+}
+
+function resolveMiniAppOwnership(app: MiniAppItem, me: UserProfile): MiniAppOwnershipInfo {
+  const meName = (me.name || "").trim();
+  const rawOwner = (app.ownerName || "").trim();
+  const rawSharer = (app.sharedByName || "").trim();
+  const isSharedFromPeer = Boolean(
+    app.sharedByFriendId ||
+      rawSharer ||
+      (rawOwner && rawOwner !== "我" && (!meName || rawOwner.toLowerCase() !== meName.toLowerCase())),
+  );
+
+  if (!isSharedFromPeer) {
+    const sharedCount = app.visibility === "shared" ? (app.accessGrants?.length ?? 0) : 0;
+    return {
+      isOwner: true,
+      ownerName: rawOwner || meName || "我",
+      metaText: sharedCount > 0 ? `主人：我 · 已共享给 ${sharedCount} 人` : "我的",
+    };
+  }
+
+  const myIds = new Set(
+    [me.id, me.irohNodeId, me.name]
+      .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+      .flatMap((v) => {
+        const trimmed = v.trim().toLowerCase();
+        const normNode = normalizeNodeId(v);
+        return normNode && normNode !== trimmed ? [trimmed, normNode] : [trimmed];
+      }),
+  );
+  const grants = Array.isArray(app.accessGrants) ? app.accessGrants : [];
+  const selfGrant = grants.find((g) => {
+    if (g.targetKind !== "friend") return false;
+    const rawTarget = (g.targetId ?? "").trim().toLowerCase();
+    const normTarget = normalizeNodeId(g.targetId);
+    const normName = (g.targetName ?? "").trim().toLowerCase();
+    return (
+      rawTarget === "me" ||
+      (rawTarget.length > 0 && myIds.has(rawTarget)) ||
+      (normTarget.length > 0 && myIds.has(normTarget)) ||
+      (normName.length > 0 && myIds.has(normName))
+    );
+  });
+  const projectGrant =
+    !selfGrant && app.projectId
+      ? grants.find((g) => g.targetKind === "project" && g.targetId === app.projectId)
+      : undefined;
+  const level = normalizeFileAccessLevel((selfGrant ?? projectGrant)?.access);
+  const roleLabel: "管理员" | "维护者" | "仅查看" =
+    level === "admin" ? "管理员" : level === "maintainer" ? "维护者" : "仅查看";
+  const sharer = rawSharer || rawOwner || "好友";
+
+  return {
+    isOwner: false,
+    ownerName: rawOwner || sharer,
+    sharedByName: sharer,
+    metaText: `由 ${sharer} 共享`,
+    roleLabel,
+  };
+}
+
 function MiniAppWallCard({
   app,
   projectName,
+  ownership,
   isRunning,
   onOpen,
   onEdit,
@@ -1047,6 +1135,7 @@ function MiniAppWallCard({
 }: {
   app: MiniAppItem;
   projectName?: string | null;
+  ownership: MiniAppOwnershipInfo;
   isRunning?: boolean;
   onOpen: () => void;
   onEdit: () => void;
@@ -1058,16 +1147,18 @@ function MiniAppWallCard({
   const autoCount = (app.automations ?? []).length;
 
   const subtitle =
-    appKind === "ide"
-      ? domain || app.localPath || app.startCommand || app.description || "本地 IDE 程序"
-      : appKind === "automation"
-        ? app.description || domain || app.startCommand || "专属自动化程序"
-        : domain || app.description || "网页应用";
+    app.kind === "html"
+      ? app.description || "内置 HTML / JS 代码程序"
+      : appKind === "ide"
+        ? domain || app.localPath || app.startCommand || app.description || "本地 IDE 程序"
+        : appKind === "automation"
+          ? app.description || domain || app.startCommand || "专属自动化程序"
+          : domain || app.description || "网页应用";
 
   const secondaryHint =
-    appKind === "web" && domain && app.description
+    app.kind === "url" && appKind === "web" && domain && app.description
       ? app.description
-      : appKind === "ide" && (app.localPath || app.startCommand) && domain
+      : app.kind === "url" && appKind === "ide" && (app.localPath || app.startCommand) && domain
         ? app.startCommand || app.localPath
         : null;
 
@@ -1092,7 +1183,7 @@ function MiniAppWallCard({
       {/* Left: 44x44 Crisp App Icon */}
       <MiniAppIcon app={app} size={44} />
 
-      {/* Middle: App Name + Type Badge + Project Tag + Automation Count */}
+      {/* Middle: App Name + Type Badge + Project Tag + Automation Count + Owner/Sharer */}
       <div className="min-w-0 flex-1">
         <div className="flex flex-wrap items-center gap-1.5">
           <span
@@ -1115,7 +1206,7 @@ function MiniAppWallCard({
             {isRunning ? (
               <span className="h-1.5 w-1.5 rounded-full" style={{ background: "var(--status-online)" }} />
             ) : null}
-            {isRunning ? "运行中" : kindMeta.shortLabel}
+            {isRunning ? "运行中" : app.kind === "html" ? "内置代码" : kindMeta.shortLabel}
           </span>
 
           {projectName ? (
@@ -1167,6 +1258,23 @@ function MiniAppWallCard({
             {secondaryHint}
           </div>
         ) : null}
+
+        <div className="mt-1 flex flex-wrap items-center gap-1.5" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+          <span className="truncate">{ownership.metaText}</span>
+          {ownership.roleLabel ? (
+            <span
+              className="inline-flex shrink-0 items-center rounded-full px-1.5 py-[1px]"
+              style={{
+                fontSize: 10,
+                fontWeight: 500,
+                background: "var(--bg-subtle)",
+                color: "var(--ink-secondary)",
+              }}
+            >
+              {ownership.roleLabel}
+            </span>
+          ) : null}
+        </div>
       </div>
 
       {/* Right: Clean Hover Actions (打开 / 设置) */}
@@ -1239,11 +1347,13 @@ function MiniAppEditorModal({
   const [activeTab, setActiveTab] = useState<ModalTab>("basic");
 
   // Tab 1: 基础与启动
+  const [sourceKind, setSourceKind] = useState<"url" | "html">("url");
   const [appKind, setAppKind] = useState<MiniAppKind>("web");
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [projectId, setProjectId] = useState<string>("");
   const [url, setUrl] = useState("https://");
+  const [htmlContent, setHtmlContent] = useState("");
   const [localPath, setLocalPath] = useState("");
   const [startCommand, setStartCommand] = useState("");
   const [iconMode, setIconMode] = useState<MiniAppIconMode>("auto");
@@ -1292,17 +1402,25 @@ function MiniAppEditorModal({
     if (current) {
       const inferredKind = inferMiniAppKind(current);
       const perms = normalizeMiniAppPermissions(current);
+      setSourceKind(current.kind === "html" ? "html" : "url");
       setAppKind(inferredKind);
       setName(current.name);
       setDescription(current.description ?? "");
       setProjectId(current.projectId ?? "");
       setUrl(current.url ?? (inferredKind === "web" ? "https://" : ""));
+      setHtmlContent(current.htmlContent ?? "");
       setLocalPath(current.localPath ?? "");
       setStartCommand(current.startCommand ?? "");
       setIconMode(current.iconMode === "preset" ? "preset" : "auto");
       setIconPreset(
         (current.iconPreset as MiniAppIconPreset | undefined) ||
-          (inferredKind === "ide" ? "terminal" : inferredKind === "automation" ? "zap" : "globe"),
+          (current.kind === "html"
+            ? "code"
+            : inferredKind === "ide"
+              ? "terminal"
+              : inferredKind === "automation"
+                ? "zap"
+                : "globe"),
       );
       setCachedIconDataUrl(current.cachedIconDataUrl);
 
@@ -1319,11 +1437,13 @@ function MiniAppEditorModal({
       }
       setAutomations(current.automations ? [...current.automations] : []);
     } else {
+      setSourceKind("url");
       setAppKind("web");
       setName("");
       setDescription("");
       setProjectId("");
       setUrl("https://");
+      setHtmlContent("");
       setLocalPath("");
       setStartCommand("");
       setIconMode("auto");
@@ -1345,6 +1465,22 @@ function MiniAppEditorModal({
     ],
     [projects],
   );
+
+  const handleSourceKindChange = (nextSource: "url" | "html") => {
+    setSourceKind(nextSource);
+    if (nextSource === "html") {
+      if (!htmlContent.trim()) {
+        setHtmlContent(DEFAULT_HTML_MINIAPP_TEMPLATE);
+      }
+      if (appKind === "web") setAppKind("ide");
+      if (iconMode === "preset") setIconPreset("code");
+    } else {
+      if (!url.trim()) setUrl("https://");
+      if (iconMode === "preset") {
+        setIconPreset(appKind === "ide" ? "terminal" : appKind === "automation" ? "zap" : "globe");
+      }
+    }
+  };
 
   const handleKindChange = (nextKind: MiniAppKind) => {
     setAppKind(nextKind);
@@ -1461,13 +1597,19 @@ function MiniAppEditorModal({
         isolateSession,
         ...(botAccessScope === "selected" ? { allowedBotIds } : { allowedBotIds: undefined }),
       };
-      const payload: Partial<MiniAppItem> = {
+      const payload: Partial<MiniAppItem> & { html?: string } = {
         name: name.trim(),
         description: description.trim(),
-        kind: editingApp?.kind ?? "url",
-        appKind,
+        kind: sourceKind,
+        appKind: sourceKind === "html" ? (appKind === "automation" ? "automation" : "ide") : appKind,
         projectId: projectId || null,
-        url: cleanUrl || undefined,
+        url: sourceKind === "url" ? cleanUrl || undefined : cleanUrl || undefined,
+        ...(sourceKind === "html"
+          ? {
+              htmlContent: htmlContent || DEFAULT_HTML_MINIAPP_TEMPLATE,
+              html: htmlContent || DEFAULT_HTML_MINIAPP_TEMPLATE,
+            }
+          : {}),
         localPath: localPath.trim() || undefined,
         startCommand: startCommand.trim() || undefined,
         iconMode,
@@ -1485,7 +1627,7 @@ function MiniAppEditorModal({
         : await desktopApi.createMiniApp({
             ...payload,
             name: name.trim(),
-            kind: "url",
+            kind: sourceKind,
           });
       if (!ok) {
         setSaveError("保存小程序失败，请检查本机服务连接后重试");
@@ -1502,14 +1644,14 @@ function MiniAppEditorModal({
     () => ({
       id: editingApp?.id ?? "__draft__",
       name: name.trim() || "小程序",
-      kind: (editingApp?.kind ?? "url") as "url" | "html",
+      kind: sourceKind,
       url: url.trim(),
       appKind,
       iconMode,
       iconPreset,
       cachedIconDataUrl,
     }),
-    [editingApp?.id, editingApp?.kind, name, url, appKind, iconMode, iconPreset, cachedIconDataUrl],
+    [editingApp?.id, sourceKind, name, url, appKind, iconMode, iconPreset, cachedIconDataUrl],
   );
 
   return (
@@ -1581,19 +1723,34 @@ function MiniAppEditorModal({
 
         {/* TAB 1: 基础与启动 */}
         {activeTab === "basic" ? (
-          <div className="flex flex-col gap-3.5">
+          <div className="flex flex-col gap-4">
+            {/* URL ↔ Built-in Code Mode Switcher */}
             <div className="flex flex-col gap-1.5">
-              <span style={{ fontSize: 12, fontWeight: 550, color: "var(--ink-secondary)" }}>应用类型</span>
+              <span style={{ fontSize: 12, fontWeight: 550, color: "var(--ink-secondary)" }}>运行模式</span>
               <SegmentedControl
-                value={appKind}
-                onChange={handleKindChange}
+                value={sourceKind}
+                onChange={handleSourceKindChange}
                 options={[
-                  { value: "web", label: "网页应用" },
-                  { value: "ide", label: "本地 IDE 程序" },
-                  { value: "automation", label: "自动化程序" },
+                  { value: "url", label: "网页 URL" },
+                  { value: "html", label: "内置代码程序" },
                 ]}
               />
             </div>
+
+            {sourceKind === "url" ? (
+              <div className="flex flex-col gap-1.5">
+                <span style={{ fontSize: 12, fontWeight: 550, color: "var(--ink-secondary)" }}>应用分类</span>
+                <SegmentedControl
+                  value={appKind}
+                  onChange={handleKindChange}
+                  options={[
+                    { value: "web", label: "网页应用" },
+                    { value: "ide", label: "本地 IDE 程序" },
+                    { value: "automation", label: "自动化程序" },
+                  ]}
+                />
+              </div>
+            ) : null}
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <label className="flex flex-col gap-1">
@@ -1602,7 +1759,15 @@ function MiniAppEditorModal({
                   type="text"
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  placeholder={appKind === "ide" ? "如：Mask Lab" : appKind === "automation" ? "如：日报巡检" : "如：管理后台"}
+                  placeholder={
+                    sourceKind === "html"
+                      ? "如：团队看板 / 计算器"
+                      : appKind === "ide"
+                        ? "如：Mask Lab"
+                        : appKind === "automation"
+                          ? "如：日报巡检"
+                          : "如：管理后台"
+                  }
                   className="tp-input w-full"
                 />
               </label>
@@ -1630,8 +1795,35 @@ function MiniAppEditorModal({
               />
             </label>
 
-            {/* Dynamic target fields by appKind */}
-            {appKind === "web" ? (
+            {/* Dynamic target fields by sourceKind & appKind */}
+            {sourceKind === "html" ? (
+              <div className="flex flex-col gap-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
+                    内置 HTML / CSS / JS 源码
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setHtmlContent(DEFAULT_HTML_MINIAPP_TEMPLATE)}
+                    className="border-0 bg-transparent p-0 text-[11.5px] cursor-pointer hover:underline"
+                    style={{ color: "var(--ink-tertiary)" }}
+                  >
+                    填入示例模板
+                  </button>
+                </div>
+                <textarea
+                  rows={8}
+                  value={htmlContent}
+                  onChange={(e) => setHtmlContent(e.target.value)}
+                  placeholder="<!doctype html><html>...</html>"
+                  className="tp-textarea font-mono-code w-full"
+                  style={{ fontSize: 11.5, lineHeight: 1.5 }}
+                />
+                <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                  保存后将在独立沙箱中即时渲染，支持通过右侧 AI 直接迭代界面与 P2P 共享。
+                </span>
+              </div>
+            ) : appKind === "web" ? (
               <label className="flex flex-col gap-1">
                 <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>网页地址 (URL)</span>
                 <input
@@ -1704,14 +1896,14 @@ function MiniAppEditorModal({
               </div>
             )}
 
-            {/* Icon Settings */}
+            {/* Icon Settings — Flat macOS Settings Row */}
             <div
-              className="flex flex-col gap-3 rounded-[12px] p-3"
-              style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+              className="flex flex-col gap-3 pt-3.5"
+              style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
             >
               <div className="flex items-center justify-between gap-3">
                 <div className="flex items-center gap-2.5">
-                  <MiniAppIcon app={previewApp} size={40} />
+                  <MiniAppIcon app={previewApp} size={36} />
                   <div>
                     <div style={{ fontSize: 12.5, fontWeight: 550, color: "var(--ink-primary)" }}>图标设置</div>
                     <div style={{ fontSize: 11, color: "var(--ink-muted)" }}>
@@ -1724,13 +1916,13 @@ function MiniAppEditorModal({
                   value={iconMode}
                   onChange={setIconMode}
                   options={[
-                    { value: "auto", label: "自动默认图标" },
-                    { value: "preset", label: "选择系统图标" },
+                    { value: "auto", label: "自动图标" },
+                    { value: "preset", label: "系统图标" },
                   ]}
                 />
               </div>
 
-              {iconMode === "auto" && appKind === "web" ? (
+              {iconMode === "auto" && sourceKind === "url" && appKind === "web" ? (
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <button
                     type="button"
@@ -1765,7 +1957,7 @@ function MiniAppEditorModal({
                         title={preset.label}
                         className="flex flex-col items-center justify-center gap-1 rounded-[9px] py-2 transition-colors"
                         style={{
-                          background: active ? "var(--bg-card)" : "transparent",
+                          background: active ? "var(--bg-subtle)" : "transparent",
                           border: active
                             ? "1px solid var(--ink-primary)"
                             : "0.5px solid var(--edge-hairline)",
@@ -1783,64 +1975,55 @@ function MiniAppEditorModal({
           </div>
         ) : null}
 
-        {/* TAB 2: 权限设置 */}
+        {/* TAB 2: 权限设置 — De-Gray-Card Flat Hairline Rows */}
         {activeTab === "permissions" ? (
-          <div className="flex flex-col gap-3">
-            <div
-              className="flex flex-col divide-y rounded-[12px]"
-              style={{
-                background: "var(--bg-elevated)",
-                border: "0.5px solid var(--edge-hairline)",
-                borderColor: "var(--edge-hairline)",
-              }}
-            >
-              <div className="flex items-center justify-between gap-4 px-3.5 py-3">
-                <div>
-                  <div style={{ fontSize: 13, fontWeight: 550, color: "var(--ink-primary)" }}>
-                    AI 读屏与只读查询默认放行
-                  </div>
-                  <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                    允许 Bot 读取当前页面文本与表格信息，无需每次手动确认。
-                  </div>
+          <div className="flex flex-col">
+            <div className="flex items-center justify-between gap-4 py-3">
+              <div>
+                <div style={{ fontSize: 13, fontWeight: 550, color: "var(--ink-primary)" }}>
+                  AI 读屏与只读查询默认放行
                 </div>
-                <Switch checked={readDefaultAllow} onChange={setReadDefaultAllow} />
-              </div>
-
-              <div
-                className="flex items-center justify-between gap-4 px-3.5 py-3"
-                style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
-              >
-                <div>
-                  <div style={{ fontSize: 13, fontWeight: 550, color: "var(--ink-primary)" }}>
-                    点击、填表、提交等写操作需「拍板确认卡」
-                  </div>
-                  <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                    Bot 执行修改或提交动作前，先弹出可交互确认卡等待你批准。
-                  </div>
+                <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                  允许 Bot 读取当前页面文本与表格信息，无需每次手动确认。
                 </div>
-                <Switch checked={writeRequiresConfirm} onChange={setWriteRequiresConfirm} />
               </div>
-
-              <div
-                className="flex items-center justify-between gap-4 px-3.5 py-3"
-                style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
-              >
-                <div>
-                  <div style={{ fontSize: 13, fontWeight: 550, color: "var(--ink-primary)" }}>
-                    独立登录态与 Cookie 隔离
-                  </div>
-                  <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                    为当前小程序分配独立会话分区，与其他站点登录态互不干扰。
-                  </div>
-                </div>
-                <Switch checked={isolateSession} onChange={setIsolateSession} />
-              </div>
+              <Switch checked={readDefaultAllow} onChange={setReadDefaultAllow} />
             </div>
 
-            {/* Authorized Bots Selector */}
             <div
-              className="flex flex-col gap-2.5 rounded-[12px] p-3.5"
-              style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+              className="flex items-center justify-between gap-4 py-3"
+              style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+            >
+              <div>
+                <div style={{ fontSize: 13, fontWeight: 550, color: "var(--ink-primary)" }}>
+                  点击、填表、提交等写操作需「拍板确认卡」
+                </div>
+                <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                  Bot 执行修改或提交动作前，先弹出可交互确认卡等待你批准。
+                </div>
+              </div>
+              <Switch checked={writeRequiresConfirm} onChange={setWriteRequiresConfirm} />
+            </div>
+
+            <div
+              className="flex items-center justify-between gap-4 py-3"
+              style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+            >
+              <div>
+                <div style={{ fontSize: 13, fontWeight: 550, color: "var(--ink-primary)" }}>
+                  独立登录态与 Cookie 隔离
+                </div>
+                <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                  为当前小程序分配独立会话分区，与其他站点登录态互不干扰。
+                </div>
+              </div>
+              <Switch checked={isolateSession} onChange={setIsolateSession} />
+            </div>
+
+            {/* Authorized Bots Selector — Flat Grouped Section */}
+            <div
+              className="flex flex-col gap-2.5 pt-3.5"
+              style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
             >
               <div className="flex items-center justify-between gap-3">
                 <div>
@@ -1873,7 +2056,7 @@ function MiniAppEditorModal({
                         onClick={() => toggleAllowedBot(bot.id)}
                         className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 transition-colors"
                         style={{
-                          background: selected ? "var(--bg-card)" : "transparent",
+                          background: selected ? "var(--bg-subtle)" : "transparent",
                           border: selected
                             ? "1px solid var(--ink-primary)"
                             : "0.5px solid var(--edge-hairline)",
@@ -1896,15 +2079,12 @@ function MiniAppEditorModal({
           </div>
         ) : null}
 
-        {/* TAB 3: 专属自动化 */}
+        {/* TAB 3: 专属自动化 — De-Gray-Card Flat Hairline List */}
         {activeTab === "automations" ? (
           <div className="flex flex-col gap-3">
             {automations.length === 0 && !addingAuto ? (
-              <div
-                className="flex flex-col items-center justify-center gap-2 rounded-[12px] px-4 py-8 text-center"
-                style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
-              >
-                <Zap size={20} strokeWidth={1.6} style={{ color: "var(--ink-tertiary)" }} />
+              <div className="flex flex-col items-center justify-center gap-1.5 py-7 text-center">
+                <Zap size={18} strokeWidth={1.6} style={{ color: "var(--ink-tertiary)" }} />
                 <div style={{ fontSize: 13, fontWeight: 550, color: "var(--ink-secondary)" }}>
                   还没有专属自动化
                 </div>
@@ -1915,29 +2095,28 @@ function MiniAppEditorModal({
             ) : null}
 
             {automations.length > 0 ? (
-              <div className="flex flex-col gap-2">
-                {automations.map((auto) => {
+              <div className="flex flex-col">
+                {automations.map((auto, idx) => {
                   const isRunning = runningAutoId === auto.id;
                   const feedback = autoFeedback[auto.id] || auto.lastSummary;
                   return (
                     <div
                       key={auto.id}
-                      className="flex flex-col gap-2 rounded-[12px] p-3"
-                      style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+                      className="flex flex-col gap-1.5 py-3"
+                      style={idx > 0 ? { borderTop: "0.5px solid var(--edge-hairline)" } : undefined}
                     >
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex min-w-0 items-center gap-2">
                           <span
                             className="truncate"
-                            style={{ fontSize: 13, fontWeight: 600, color: "var(--ink-primary)" }}
+                            style={{ fontSize: 13, fontWeight: 550, color: "var(--ink-primary)" }}
                           >
                             {auto.name}
                           </span>
                           <span
                             className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5"
                             style={{
-                              background: "var(--bg-card)",
-                              border: "0.5px solid var(--edge-hairline)",
+                              background: "var(--bg-subtle)",
                               fontSize: 10.5,
                               color: "var(--ink-tertiary)",
                             }}
@@ -1997,16 +2176,8 @@ function MiniAppEditorModal({
                       ) : null}
 
                       {feedback ? (
-                        <div
-                          className="rounded-[8px] px-2.5 py-1.5"
-                          style={{
-                            background: "var(--bg-card)",
-                            border: "0.5px solid var(--edge-hairline)",
-                            fontSize: 11,
-                            color: "var(--ink-tertiary)",
-                          }}
-                        >
-                          {feedback}
+                        <div style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                          最近运行：{feedback}
                         </div>
                       ) : null}
                     </div>
@@ -2018,8 +2189,8 @@ function MiniAppEditorModal({
             {/* Inline Compact Add Automation Form */}
             {addingAuto ? (
               <div
-                className="flex flex-col gap-2.5 rounded-[12px] p-3.5"
-                style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-strong)" }}
+                className="flex flex-col gap-2.5 pt-3.5"
+                style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
               >
                 <div className="flex items-center justify-between">
                   <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ink-primary)" }}>
@@ -2086,20 +2257,24 @@ function MiniAppEditorModal({
                 </div>
               </div>
             ) : (
-              <button
-                type="button"
-                onClick={() => setAddingAuto(true)}
-                className="flex items-center justify-center gap-1.5 rounded-[11px] py-2.5 transition-colors hover:bg-[var(--bg-hover)]"
-                style={{
-                  border: "0.5px dashed var(--edge-strong)",
-                  fontSize: 12.5,
-                  fontWeight: 550,
-                  color: "var(--ink-secondary)",
-                }}
+              <div
+                className="pt-2"
+                style={automations.length > 0 ? { borderTop: "0.5px solid var(--edge-hairline)" } : undefined}
               >
-                <Plus size={13.5} />
-                <span>添加专属自动化</span>
-              </button>
+                <button
+                  type="button"
+                  onClick={() => setAddingAuto(true)}
+                  className="inline-flex items-center gap-1.5 rounded-[8px] px-2.5 py-1.5 transition-colors hover:bg-[var(--bg-hover)] cursor-pointer border-0 bg-transparent"
+                  style={{
+                    fontSize: 12.5,
+                    fontWeight: 550,
+                    color: "var(--ink-secondary)",
+                  }}
+                >
+                  <Plus size={13.5} />
+                  <span>添加专属自动化</span>
+                </button>
+              </div>
             )}
           </div>
         ) : null}
@@ -2511,6 +2686,7 @@ export function MiniAppsView() {
                       key={app.id}
                       app={app}
                       projectName={resolveAppProjectName(app)}
+                      ownership={resolveMiniAppOwnership(app, snapshot.me)}
                       isRunning={proc?.status === "running"}
                       onOpen={() => handleOpenCard(app.id)}
                       onEdit={() => handleOpenEdit(app)}
@@ -2529,6 +2705,7 @@ export function MiniAppsView() {
   }
 
   // Opened Single Mini-App Mode
+  const activeOwnership = resolveMiniAppOwnership(activeApp, snapshot.me);
   const activePerms = normalizeMiniAppPermissions(activeApp);
   const activeKind = inferMiniAppKind(activeApp);
   const partition =
@@ -2599,11 +2776,30 @@ export function MiniAppsView() {
               {domainLabel ? (
                 <span
                   className="font-mono-code hidden truncate rounded-full px-2.5 py-0.5 sm:inline-block"
-                  style={{ background: "var(--bg-subtle)", fontSize: 11.5, color: "var(--ink-tertiary)", maxWidth: 260 }}
+                  style={{ background: "var(--bg-subtle)", fontSize: 11.5, color: "var(--ink-tertiary)", maxWidth: 220 }}
                 >
                   {domainLabel}
                 </span>
               ) : null}
+              <span
+                className="hidden shrink-0 items-center gap-1 md:inline-flex"
+                style={{ fontSize: 11.5, color: "var(--ink-muted)" }}
+              >
+                <span>{activeOwnership.metaText}</span>
+                {activeOwnership.roleLabel ? (
+                  <span
+                    className="rounded-full px-1.5 py-[1px]"
+                    style={{
+                      fontSize: 10.5,
+                      fontWeight: 500,
+                      background: "var(--bg-subtle)",
+                      color: "var(--ink-secondary)",
+                    }}
+                  >
+                    {activeOwnership.roleLabel}
+                  </span>
+                ) : null}
+              </span>
             </div>
           </div>
 
@@ -2857,13 +3053,13 @@ export function MiniAppsView() {
             />
           ) : (
             <div className="flex flex-1 flex-col overflow-y-auto px-8 py-8" style={{ background: "var(--bg-canvas)" }}>
-              <div className="mx-auto flex w-full max-w-[720px] flex-col gap-5">
+              <div className="mx-auto flex w-full max-w-[720px] flex-col">
                 <div
-                  className="flex flex-wrap items-center justify-between gap-4 rounded-[16px] p-5"
-                  style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+                  className="flex flex-wrap items-center justify-between gap-4 pb-5"
+                  style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
                 >
                   <div className="flex min-w-0 items-center gap-3.5">
-                    <MiniAppIcon app={activeApp} size={48} />
+                    <MiniAppIcon app={activeApp} size={46} />
                     <div className="min-w-0">
                       <div className="flex items-center gap-2">
                         <h2 className="m-0 truncate" style={{ fontSize: 16, fontWeight: 600, color: "var(--ink-primary)" }}>
@@ -2908,7 +3104,7 @@ export function MiniAppsView() {
                   <EmptyState
                     icon={<Zap size={22} strokeWidth={1.6} />}
                     title="尚未配置专属自动化任务"
-                    body="在小程序设置中新增自动化任务或填写网页地址后，即可在此一键执行。"
+                    body="在小程序设置中新增自动化任务、填写网页地址或切换内置代码程序后，即可在此使用。"
                     action={
                       <Button size="sm" variant="primary" onClick={() => handleOpenEdit(activeApp)}>
                         <Plus size={13} /> 添加自动化任务
@@ -2916,22 +3112,22 @@ export function MiniAppsView() {
                     }
                   />
                 ) : (
-                  <div className="flex flex-col gap-2.5">
-                    <div style={{ fontSize: 12, fontWeight: 550, color: "var(--ink-tertiary)" }}>
+                  <div className="flex flex-col pt-5">
+                    <div className="pb-2" style={{ fontSize: 12, fontWeight: 550, color: "var(--ink-tertiary)" }}>
                       专属自动化任务（{(activeApp.automations ?? []).length}）
                     </div>
-                    {(activeApp.automations ?? []).map((auto) => {
+                    {(activeApp.automations ?? []).map((auto, idx) => {
                       const isRunningThis = runningAutoId === auto.id;
                       const feedbackText = autoRunFeedback[auto.id] || auto.lastSummary;
                       return (
                         <div
                           key={auto.id}
-                          className="flex flex-col gap-2 rounded-[14px] p-4"
-                          style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+                          className="flex flex-col gap-1.5 py-3.5"
+                          style={idx > 0 ? { borderTop: "0.5px solid var(--edge-hairline)" } : undefined}
                         >
                           <div className="flex items-center justify-between gap-3">
                             <div className="flex min-w-0 items-center gap-2">
-                              <span className="truncate" style={{ fontSize: 13.5, fontWeight: 600, color: "var(--ink-primary)" }}>
+                              <span className="truncate" style={{ fontSize: 13.5, fontWeight: 550, color: "var(--ink-primary)" }}>
                                 {auto.name}
                               </span>
                               <span
@@ -2971,15 +3167,8 @@ export function MiniAppsView() {
                             </div>
                           ) : null}
                           {feedbackText ? (
-                            <div
-                              className="rounded-[9px] px-3 py-2"
-                              style={{
-                                background: "var(--bg-subtle)",
-                                fontSize: 11.5,
-                                color: "var(--ink-secondary)",
-                              }}
-                            >
-                              {feedbackText}
+                            <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                              最近运行：{feedbackText}
                             </div>
                           ) : null}
                         </div>
@@ -3108,6 +3297,9 @@ export function MiniAppsView() {
         accessGrants={activeApp.accessGrants ?? []}
         friends={snapshot.friends}
         projects={snapshot.projects}
+        ownerName={activeOwnership.ownerName}
+        sharedByName={activeOwnership.sharedByName}
+        isOwner={activeOwnership.isOwner}
         onClose={() => setShareOpen(false)}
         onSaved={async () => {
           await refreshSnapshot();

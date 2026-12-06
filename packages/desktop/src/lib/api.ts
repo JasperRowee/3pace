@@ -12,6 +12,7 @@ import type {
   ArenaV2Session,
   AssistantHeartbeatConfig,
   Bot,
+  BotGuardrailRule,
   ChatAttachment,
   CloudSyncConfig,
   CloudSyncShareGrant,
@@ -23,6 +24,7 @@ import type {
   EngineAccountStatus,
   EventTriggerRule,
   FileAccessGrant,
+  FileAccessLevel,
   FileContextCapsule,
   Group,
   GroupRecipientRouting,
@@ -50,6 +52,7 @@ import type {
   ModelTierSlot,
   ModuleRoutingRule,
   Project,
+  RhythmDesignFirst,
   RoutineItem,
   RuntimeEnvironmentStatus,
   SandboxSessionItem,
@@ -337,6 +340,7 @@ export const desktopApi = {
     recipientRouting?: GroupRecipientRouting;
     discussion?: DiscussionChannelState | null;
     rhythmId?: string | null;
+    designFirst?: RhythmDesignFirst;
     loopEnabled?: boolean;
     loopMaxRounds?: number | null;
   }): Promise<boolean> {
@@ -2222,7 +2226,10 @@ export const desktopApi = {
 
   async shareDoc(
     docId: string,
-    payload: { visibility: "private" | "shared"; accessGrants: FileAccessGrant[] },
+    payload: {
+      visibility: "private" | "shared";
+      accessGrants: Array<Omit<FileAccessGrant, "access"> & { access: FileAccessLevel }>;
+    },
   ): Promise<{ ok: boolean; doc?: DocItem; error?: string }> {
     const res = await reqJson<{ ok?: boolean; doc?: DocItem; error?: string }>(
       `/api/docs/${encodeURIComponent(docId)}/share`,
@@ -2233,13 +2240,172 @@ export const desktopApi = {
 
   async shareMiniApp(
     appId: string,
-    payload: { visibility: "private" | "shared"; accessGrants: FileAccessGrant[] },
+    payload: {
+      visibility: "private" | "shared";
+      accessGrants: Array<Omit<FileAccessGrant, "access"> & { access: FileAccessLevel }>;
+    },
   ): Promise<{ ok: boolean; miniApp?: MiniAppItem; error?: string }> {
     const res = await reqJson<{ ok?: boolean; miniApp?: MiniAppItem; error?: string }>(
       `/api/mini-apps/${encodeURIComponent(appId)}/share`,
       { method: "POST", body: JSON.stringify(payload) },
     );
     return { ok: res.ok && res.data?.ok !== false, miniApp: res.data?.miniApp, error: res.data?.error };
+  },
+
+  async transferDocOwner(
+    docId: string,
+    newOwnerFriendId: string,
+  ): Promise<{ ok: boolean; doc?: DocItem; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; doc?: DocItem; error?: string }>(
+      `/api/docs/${encodeURIComponent(docId)}/transfer-owner`,
+      { method: "POST", body: JSON.stringify({ newOwnerFriendId }) },
+    );
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      doc: res.data?.doc,
+      error: res.data?.error ?? (!res.ok ? `移交文档主人失败 (HTTP ${res.status})` : undefined),
+    };
+  },
+
+  async transferMiniAppOwner(
+    id: string,
+    newOwnerFriendId: string,
+  ): Promise<{ ok: boolean; miniApp?: MiniAppItem; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; miniApp?: MiniAppItem; error?: string }>(
+      `/api/mini-apps/${encodeURIComponent(id)}/transfer-owner`,
+      { method: "POST", body: JSON.stringify({ newOwnerFriendId }) },
+    );
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      miniApp: res.data?.miniApp,
+      error: res.data?.error ?? (!res.ok ? `移交小应用主人失败 (HTTP ${res.status})` : undefined),
+    };
+  },
+
+  async createGuardrailFromMistake(payload: {
+    threadId?: string;
+    messageId?: string;
+    botId?: string;
+    projectId?: string;
+    note: string;
+    scope?: "bot" | "project";
+  }): Promise<{
+    ok: boolean;
+    rule?: BotGuardrailRule;
+    kind?: "hard_block" | "soft_rule";
+    activeSoftCount?: number;
+    maxSoftCount?: number;
+    error?: string;
+  }> {
+    const res = await reqJson<{
+      ok?: boolean;
+      rule?: BotGuardrailRule;
+      kind?: "hard_block" | "soft_rule";
+      activeSoftCount?: number;
+      maxSoftCount?: number;
+      error?: string;
+    }>("/api/guardrails/from-mistake", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      rule: res.data?.rule,
+      kind: res.data?.kind ?? res.data?.rule?.kind,
+      activeSoftCount: res.data?.activeSoftCount,
+      maxSoftCount: res.data?.maxSoftCount,
+      error: res.data?.error ?? (!res.ok ? `沉淀护栏失败 (HTTP ${res.status})` : undefined),
+    };
+  },
+
+  async updateBotGuardrail(
+    botId: string,
+    ruleId: string,
+    patch: {
+      enabled?: boolean;
+      policy?: BotGuardrailRule["policy"];
+      name?: string;
+      description?: string;
+    },
+  ): Promise<{ ok: boolean; rule?: BotGuardrailRule; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; rule?: BotGuardrailRule; error?: string }>(
+      `/api/bots/${encodeURIComponent(botId)}/guardrails/${encodeURIComponent(ruleId)}`,
+      { method: "PATCH", body: JSON.stringify(patch) },
+    );
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      rule: res.data?.rule,
+      error: res.data?.error ?? (!res.ok ? `更新护栏失败 (HTTP ${res.status})` : undefined),
+    };
+  },
+
+  async deleteBotGuardrail(
+    botId: string,
+    ruleId: string,
+  ): Promise<{ ok: boolean; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; error?: string }>(
+      `/api/bots/${encodeURIComponent(botId)}/guardrails/${encodeURIComponent(ruleId)}`,
+      { method: "DELETE" },
+    );
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      error: res.data?.error ?? (!res.ok ? `删除护栏失败 (HTTP ${res.status})` : undefined),
+    };
+  },
+
+  async updateProjectGuardrail(
+    projectId: string,
+    ruleId: string,
+    patch: {
+      enabled?: boolean;
+      policy?: BotGuardrailRule["policy"];
+      name?: string;
+      description?: string;
+    },
+  ): Promise<{ ok: boolean; rule?: BotGuardrailRule; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; rule?: BotGuardrailRule; error?: string }>(
+      `/api/projects/${encodeURIComponent(projectId)}/guardrails/${encodeURIComponent(ruleId)}`,
+      { method: "PATCH", body: JSON.stringify(patch) },
+    );
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      rule: res.data?.rule,
+      error: res.data?.error ?? (!res.ok ? `更新项目护栏失败 (HTTP ${res.status})` : undefined),
+    };
+  },
+
+  async deleteProjectGuardrail(
+    projectId: string,
+    ruleId: string,
+  ): Promise<{ ok: boolean; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; error?: string }>(
+      `/api/projects/${encodeURIComponent(projectId)}/guardrails/${encodeURIComponent(ruleId)}`,
+      { method: "DELETE" },
+    );
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      error: res.data?.error ?? (!res.ok ? `删除项目护栏失败 (HTTP ${res.status})` : undefined),
+    };
+  },
+
+  async commitDesignSpec(payload: {
+    threadId: string;
+    botId: string;
+    title: string;
+    specMarkdown: string;
+    projectId?: string | null;
+    autoWakeExecution?: boolean;
+  }): Promise<{ ok: boolean; doc?: DocItem; docId?: string; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; doc?: DocItem; docId?: string; error?: string }>(
+      "/api/design-spec/commit",
+      { method: "POST", body: JSON.stringify(payload) },
+    );
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      doc: res.data?.doc,
+      docId: res.data?.docId ?? res.data?.doc?.id,
+      error: res.data?.error ?? (!res.ok ? `提交设计规格失败 (HTTP ${res.status})` : undefined),
+    };
   },
 
   async getCloudSyncConfig(): Promise<{

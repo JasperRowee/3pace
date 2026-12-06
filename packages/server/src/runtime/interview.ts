@@ -1,4 +1,4 @@
-import type { Bot, InterviewQuestion, InterviewSession, Message } from "@3pace/shared";
+import type { Bot, DocItem, InterviewQuestion, InterviewSession, Message } from "@3pace/shared";
 import { getEngineStatuses } from "../ai/engines.ts";
 import { runSinglePrompt } from "../ai/runner.ts";
 import type { ThreePaceStore } from "../db.ts";
@@ -562,4 +562,185 @@ export function getInterviewSession(
   const answeredSet = new Set(session.answeredIds);
   const remainingCount = session.questions.filter((q) => !answeredSet.has(q.id)).length;
   return { ok: true, session, currentPage, remainingCount };
+}
+
+/**
+ * Synchronous interview card creation for Bot self-invocation (`start_interview_card`).
+ */
+export function createInterviewCardSync(
+  store: ThreePaceStore,
+  input: {
+    threadId: string;
+    botId?: string;
+    topic: string;
+    questions?: InterviewQuestion[];
+  },
+): {
+  ok: boolean;
+  error?: string;
+  status?: number;
+  session?: InterviewSession;
+  message?: Message | null;
+  currentPage?: InterviewQuestion[];
+  remainingCount?: number;
+} {
+  const threadId = String(input.threadId ?? "").trim();
+  const topic = String(input.topic ?? "").trim();
+  if (!threadId) return { ok: false, status: 400, error: "threadId is required" };
+  if (!topic) return { ok: false, status: 400, error: "topic is required" };
+
+  const snap = store.getSnapshot();
+  const thread = snap.threads.find((t) => t.id === threadId);
+  if (!thread) return { ok: false, status: 404, error: `Thread not found: ${threadId}` };
+
+  const bot =
+    (input.botId ? snap.bots.find((b) => b.id === input.botId) : undefined) ??
+    snap.bots[0];
+  if (!bot) return { ok: false, status: 400, error: "No bot available for interview" };
+
+  const supplied = sanitizeQuestions(input.questions);
+  const questions =
+    supplied.length > 0 ? supplied.slice(0, 12) : buildDeterministicInitialQuestions(topic).slice(0, 5);
+
+  const now = Date.now();
+  const session: InterviewSession = {
+    id: makeId("intv"),
+    threadId,
+    botId: bot.id,
+    topic,
+    status: "active",
+    pageSize: DEFAULT_INTERVIEW_PAGE_SIZE,
+    questions,
+    answeredIds: [],
+    summaryMarkdown: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  const map = loadInterviewMap(store);
+  map[session.id] = session;
+  saveInterviewMap(store, map);
+
+  const message = syncInterviewMessageInStore(store, session, "interview_started", true);
+  const currentPage = getCurrentPageQuestions(session);
+  const remainingCount = session.questions.length - session.answeredIds.length;
+  return { ok: true, session, message, currentPage, remainingCount };
+}
+
+export interface CommitDesignSpecInput {
+  threadId: string;
+  botId?: string;
+  title?: string;
+  specMarkdown: string;
+  projectId?: string | null;
+  autoWakeExecution?: boolean;
+  skipAutoWake?: boolean;
+}
+
+export interface CommitDesignSpecResult {
+  ok: boolean;
+  status?: number;
+  error?: string;
+  doc?: DocItem;
+  message?: Message;
+  botId?: string;
+  threadId?: string;
+  shouldAutoWake?: boolean;
+  autoWakeText?: string;
+}
+
+export function commitDesignSpec(
+  store: ThreePaceStore,
+  input: CommitDesignSpecInput,
+): CommitDesignSpecResult {
+  const threadId = String(input.threadId ?? "").trim();
+  const specMarkdown = String(input.specMarkdown ?? "").trim();
+  if (!threadId) return { ok: false, status: 400, error: "threadId is required" };
+  if (!specMarkdown) return { ok: false, status: 400, error: "specMarkdown is required" };
+
+  const title =
+    typeof input.title === "string" && input.title.trim()
+      ? input.title.trim()
+      : "设计规格书";
+
+  const committed = store.mutate<CommitDesignSpecResult>("design_spec_committed", (snap, helpers) => {
+    const thread = snap.threads.find((t) => t.id === threadId);
+    if (!thread) return { ok: false, status: 404, error: `Thread not found: ${threadId}` };
+
+    const group = snap.groups.find(
+      (g) => g.threadId === threadId || (thread.kind === "group" && g.id === thread.targetId),
+    );
+    const bot =
+      (input.botId ? snap.bots.find((b) => b.id === input.botId) : undefined) ??
+      (thread.kind === "bot_dm" ? snap.bots.find((b) => b.id === thread.targetId) : undefined) ??
+      (group?.memberBotIds?.[0] ? snap.bots.find((b) => b.id === group.memberBotIds[0]) : undefined) ??
+      snap.bots[0];
+
+    const resolvedProjectId =
+      input.projectId !== undefined
+        ? input.projectId
+        : (group?.projectId ?? thread.projectId ?? null);
+
+    const now = Date.now();
+    const isGroupShared = Boolean(group && (group.memberFriendIds ?? []).length > 0);
+    const doc: DocItem = {
+      id: makeId("doc"),
+      kind: "doc",
+      title,
+      projectId: resolvedProjectId,
+      groupId: group?.id ?? null,
+      ownerId: snap.me.id,
+      ownerName: snap.me.name || "我",
+      ...(snap.me.irohNodeId ? { ownerNodeId: snap.me.irohNodeId } : {}),
+      visibility: isGroupShared ? "shared" : "private",
+      grants: [],
+      content: specMarkdown,
+      createdBy: bot ? "bot" : "person",
+      createdByBotId: bot?.id ?? null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    snap.docs.unshift(doc);
+
+    const previewLines = specMarkdown
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .slice(0, 6)
+      .join("\n");
+    const summaryBlock = previewLines.length > 360 ? `${previewLines.slice(0, 360)}…` : previewLines;
+
+    const msg: Message = {
+      id: makeId("msg"),
+      threadId,
+      role: bot ? "bot" : "system",
+      ...(bot ? { senderBotId: bot.id } : {}),
+      senderName: bot ? bot.name : "3pace",
+      kind: "text",
+      text: `📐 已提交设计规格书《${doc.title}》（Doc ID: \`${doc.id}\`）\n\n${summaryBlock}`,
+      createdAt: now,
+    };
+    const list = snap.messagesByThread[threadId] ?? [];
+    list.push(msg);
+    snap.messagesByThread[threadId] = list;
+    thread.lastMessagePreview = `📐 设计规格书：${doc.title}`.slice(0, 80);
+    thread.lastMessageAt = now;
+    helpers.emitMessage(msg);
+
+    const shouldAutoWake = Boolean(input.autoWakeExecution === true && !input.skipAutoWake && bot);
+    const autoWakeText = `[Design Spec Committed · Turn 2 Execution] 设计规格书《${doc.title}》(docId: ${doc.id}) 已落盘。请严格按此规格书进入第 2 轮编码实施并完成自检验证。`;
+
+    return {
+      ok: true,
+      status: 200,
+      doc: structuredClone(doc),
+      message: structuredClone(msg),
+      botId: bot?.id,
+      threadId,
+      shouldAutoWake,
+      autoWakeText,
+    };
+  });
+
+  return committed;
 }

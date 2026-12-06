@@ -95,10 +95,16 @@ import { scanSkillSecurity } from "./runtime/skill-security.ts";
 import { savePersistentMemory, type SaveMemoryAction, type SaveMemoryScope } from "./runtime/memory-ops.ts";
 import {
   cancelInterviewSession,
+  commitDesignSpec,
   getInterviewSession,
   startInterviewSession,
   submitInterviewAnswers,
 } from "./runtime/interview.ts";
+import {
+  createGuardrailFromMistake,
+  deleteGuardrailRule,
+  toggleGuardrailRule,
+} from "./runtime/guardrails.ts";
 import {
   advanceLoopRoundWithVerify,
   getActiveRuntimeJobs,
@@ -1230,6 +1236,136 @@ export async function handleExtendedMutationRoute(
     return { handled: true, status: res.status ?? (res.ok ? 200 : 404), payload: res };
   }
 
+  // v0.3.2 Design First Spec Commit route
+  if (method === "POST" && pathname === "/api/design-spec/commit") {
+    const res = commitDesignSpec(store, {
+      threadId: String(body.threadId ?? ""),
+      botId: typeof body.botId === "string" ? body.botId : undefined,
+      title: typeof body.title === "string" ? body.title : undefined,
+      specMarkdown: String(body.specMarkdown ?? ""),
+      projectId:
+        body.projectId === null
+          ? null
+          : typeof body.projectId === "string" && body.projectId.trim()
+            ? body.projectId.trim()
+            : undefined,
+      autoWakeExecution: body.autoWakeExecution === true,
+      skipAutoWake: body.skipAutoWake === true,
+    });
+    if (res.ok && res.message && res.threadId) {
+      pushMessageToP2pIfRegistered(store, res.threadId, res.message);
+    }
+    let autoWokeExecution = false;
+    if (
+      res.ok &&
+      res.shouldAutoWake &&
+      res.botId &&
+      res.threadId &&
+      res.autoWakeText &&
+      process.env.THREE_PACE_TEST_MODE !== "1" &&
+      !process.env.VITEST
+    ) {
+      try {
+        dispatchBotToThread(store, {
+          fromBotId: res.botId,
+          targetThreadId: res.threadId,
+          text: res.autoWakeText,
+        });
+        autoWokeExecution = true;
+      } catch {
+        autoWokeExecution = false;
+      }
+    }
+    return {
+      handled: true,
+      status: res.status ?? (res.ok ? 200 : 400),
+      payload: { ...res, autoWokeExecution },
+    };
+  }
+
+  // v0.3.2 Poteto Mistake-to-Guardrail Engine routes
+  if (method === "POST" && pathname === "/api/guardrails/from-mistake") {
+    const rawNote =
+      typeof body.note === "string" && body.note.trim()
+        ? body.note
+        : typeof body.mistakeText === "string"
+          ? body.mistakeText
+          : String(body.note ?? body.mistakeText ?? "");
+    const rawMessageId =
+      typeof body.messageId === "string" && body.messageId.trim()
+        ? body.messageId
+        : typeof body.sourceMessageId === "string" && body.sourceMessageId.trim()
+          ? body.sourceMessageId
+          : undefined;
+    const res = createGuardrailFromMistake(store, {
+      threadId: typeof body.threadId === "string" ? body.threadId : undefined,
+      messageId: rawMessageId,
+      botId: typeof body.botId === "string" ? body.botId : undefined,
+      projectId: typeof body.projectId === "string" ? body.projectId : undefined,
+      note: rawNote,
+      scope: body.scope === "project" ? "project" : body.scope === "bot" ? "bot" : undefined,
+    });
+    return { handled: true, status: res.status ?? (res.ok ? 200 : 400), payload: res };
+  }
+  const patchBotGuardrailParams =
+    method === "PATCH" ? matchPath(pathname, "/api/bots/:botId/guardrails/:ruleId") : null;
+  if (patchBotGuardrailParams?.botId && patchBotGuardrailParams?.ruleId) {
+    const res = toggleGuardrailRule(store, {
+      scope: "bot",
+      targetId: patchBotGuardrailParams.botId,
+      ruleId: patchBotGuardrailParams.ruleId,
+      patch: {
+        ...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
+        ...(body.policy === "allow" || body.policy === "confirm" || body.policy === "deny"
+          ? { policy: body.policy }
+          : {}),
+        ...(typeof body.name === "string" ? { name: body.name } : {}),
+        ...(typeof body.description === "string" ? { description: body.description } : {}),
+        ...(typeof body.pattern === "string" ? { pattern: body.pattern } : {}),
+      },
+    });
+    return { handled: true, status: res.status ?? (res.ok ? 200 : 404), payload: res };
+  }
+  const deleteBotGuardrailParams =
+    method === "DELETE" ? matchPath(pathname, "/api/bots/:botId/guardrails/:ruleId") : null;
+  if (deleteBotGuardrailParams?.botId && deleteBotGuardrailParams?.ruleId) {
+    const res = deleteGuardrailRule(store, {
+      scope: "bot",
+      targetId: deleteBotGuardrailParams.botId,
+      ruleId: deleteBotGuardrailParams.ruleId,
+    });
+    return { handled: true, status: res.status ?? (res.ok ? 200 : 404), payload: res };
+  }
+  const patchProjectGuardrailParams =
+    method === "PATCH" ? matchPath(pathname, "/api/projects/:projectId/guardrails/:ruleId") : null;
+  if (patchProjectGuardrailParams?.projectId && patchProjectGuardrailParams?.ruleId) {
+    const res = toggleGuardrailRule(store, {
+      scope: "project",
+      targetId: patchProjectGuardrailParams.projectId,
+      ruleId: patchProjectGuardrailParams.ruleId,
+      patch: {
+        ...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
+        ...(body.policy === "allow" || body.policy === "confirm" || body.policy === "deny"
+          ? { policy: body.policy }
+          : {}),
+        ...(typeof body.name === "string" ? { name: body.name } : {}),
+        ...(typeof body.description === "string" ? { description: body.description } : {}),
+        ...(typeof body.pattern === "string" ? { pattern: body.pattern } : {}),
+      },
+    });
+    return { handled: true, status: res.status ?? (res.ok ? 200 : 404), payload: res };
+  }
+  const deleteProjectGuardrailParams =
+    method === "DELETE" ? matchPath(pathname, "/api/projects/:projectId/guardrails/:ruleId") : null;
+  if (deleteProjectGuardrailParams?.projectId && deleteProjectGuardrailParams?.ruleId) {
+    const res = deleteGuardrailRule(store, {
+      scope: "project",
+      targetId: deleteProjectGuardrailParams.projectId,
+      ruleId: deleteProjectGuardrailParams.ruleId,
+    });
+    return { handled: true, status: res.status ?? (res.ok ? 200 : 404), payload: res };
+  }
+
   // v0.3.0 Restart Task Protection & Loop Engine 2.0 routes
   if (method === "POST" && pathname === "/api/runtime/prepare-restart") {
     const mode = body.mode === "wait_round" ? "wait_round" : "checkpoint_now";
@@ -1874,6 +2010,14 @@ export async function handleExtendedMutationRoute(
       }
       if (body.specSplit === "auto" || body.specSplit === "off" || body.specSplit === "on") {
         rhythm.specSplit = body.specSplit;
+      }
+      if (
+        body.designFirst === "auto" ||
+        body.designFirst === "off" ||
+        body.designFirst === "self_design" ||
+        body.designFirst === "align_first"
+      ) {
+        rhythm.designFirst = body.designFirst;
       }
       if (rhythm.workMode === "self_claim") {
         rhythm.specSplit = "on";

@@ -144,6 +144,15 @@ if (!fs.existsSync(publicMcpSrc)) {
 fs.mkdirSync(path.dirname(publicMcpDest), { recursive: true });
 fs.copyFileSync(publicMcpSrc, publicMcpDest);
 
+// Copy standalone collab MCP server script alongside server-bundle.mjs so COLLAB_MCP_SERVER_PATH resolves in packaged DMG
+const collabMcpSrc = path.join(REPO_ROOT, "packages/server/src/ai/collab-mcp-server.mjs");
+const collabMcpDest = path.join(appDir, "packages/server/dist/collab-mcp-server.mjs");
+if (!fs.existsSync(collabMcpSrc)) {
+  throw new Error(`Required collab MCP server script missing: ${collabMcpSrc}`);
+}
+fs.mkdirSync(path.dirname(collabMcpDest), { recursive: true });
+fs.copyFileSync(collabMcpSrc, collabMcpDest);
+
 const TARGET_ARCH = ARCH;
 
 // Copy native @number0/iroh (+ platform binary) into Contents/Resources/app/node_modules/@number0

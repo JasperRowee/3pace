@@ -2,6 +2,7 @@ import {
   detectModelFamily,
   getNativeEffortOptions,
   mapWorkflowEffortToNative,
+  normalizeDesignFirstMode,
   type AiEngineId,
   type Bot,
   type CoreWorkflowRhythm,
@@ -12,6 +13,7 @@ import {
   type Group,
   type GroupRecipientRouting,
   type ModelFamily,
+  type RhythmDesignFirst,
   type SkillItem,
   type ThinkingModulePreset,
   type WorkflowExecutionMode,
@@ -62,6 +64,7 @@ const BORDERLESS_CONTROL_CLS =
 /* -------------------------------------------------------------------------- */
 
 export type SlimWorkMode = "auto" | "solo" | "parallel" | "self_claim" | "blind";
+export type SlimDesignFirst = RhythmDesignFirst;
 export type SlimTriState = "auto" | "off" | "on";
 export type SlimModelTier = "auto" | "flagship" | "sub_flagship" | "mainstream" | "value";
 export type SlimEffortLevel = "auto" | "low" | "medium" | "high" | "max";
@@ -71,6 +74,7 @@ export type SlimVerifierModelKind = "auto" | "self" | "same_model" | "specific";
 
 export interface SlimWorkflowFields {
   workMode: SlimWorkMode;
+  designFirst: SlimDesignFirst;
   specSplit: SlimTriState;
   approvalMode: SlimTriState;
   modelTier: SlimModelTier;
@@ -80,6 +84,19 @@ export interface SlimWorkflowFields {
   verifierModel: SlimVerifierModelKind;
   verifierModelId: string;
 }
+
+export function designFirstToSpecSplit(mode: SlimDesignFirst): SlimTriState {
+  if (mode === "off") return "off";
+  if (mode === "self_design" || mode === "align_first") return "on";
+  return "auto";
+}
+
+const DESIGN_FIRST_OPTIONS: ReadonlyArray<{ value: SlimDesignFirst; label: string; desc: string }> = [
+  { value: "auto", label: "自动", desc: "小事直接干，大改自动先设计" },
+  { value: "off", label: "直接干", desc: "跳过设计，最快" },
+  { value: "self_design", label: "自主想透再干", desc: "先只读输出完整架构与规则，结束后自动唤醒执行" },
+  { value: "align_first", label: "先拍板再干", desc: "自动弹出 ≤5 题采访卡对齐关键分歧后执行" },
+];
 
 const WORK_MODE_OPTIONS: ReadonlyArray<{ value: SlimWorkMode; label: string }> = [
   { value: "auto", label: "自动" },
@@ -152,14 +169,17 @@ export function extractSlimFieldsFromRhythm(r: CoreWorkflowRhythm): SlimWorkflow
     else workMode = "parallel";
   }
 
-  let specSplit: SlimTriState = "auto";
-  if (workMode === "self_claim") {
-    specSplit = "on";
-  } else if (r.specSplit === "auto" || r.specSplit === "off" || r.specSplit === "on") {
-    specSplit = r.specSplit;
-  } else if (r.execution === "sdd") {
-    specSplit = "on";
+  let designFirst: SlimDesignFirst = normalizeDesignFirstMode({
+    designFirst: r.designFirst,
+    specSplit: r.specSplit,
+  });
+  if (!r.designFirst && !r.specSplit && r.execution === "sdd") {
+    designFirst = "self_design";
   }
+  if (workMode === "self_claim" && (designFirst === "auto" || designFirst === "off")) {
+    designFirst = "self_design";
+  }
+  const specSplit: SlimTriState = designFirstToSpecSplit(designFirst);
 
   let approvalMode: SlimTriState = "auto";
   if (r.approvalMode === "auto" || r.approvalMode === "off" || r.approvalMode === "on") {
@@ -239,6 +259,7 @@ export function extractSlimFieldsFromRhythm(r: CoreWorkflowRhythm): SlimWorkflow
 
   return {
     workMode,
+    designFirst,
     specSplit,
     approvalMode,
     modelTier,
@@ -255,10 +276,16 @@ export function buildSlimWorkflowSummary(slim: SlimWorkflowFields): string {
   const workLabel = WORK_MODE_OPTIONS.find((o) => o.value === slim.workMode)?.label;
   if (slim.workMode !== "auto" && workLabel) parts.push(workLabel);
 
-  if (slim.workMode === "self_claim") {
-    parts.push("必开规格");
-  } else if (slim.specSplit === "on") {
-    parts.push("开规格");
+  const effectiveDesignFirst: SlimDesignFirst =
+    slim.workMode === "self_claim" && (slim.designFirst === "auto" || slim.designFirst === "off")
+      ? "self_design"
+      : slim.designFirst;
+  if (effectiveDesignFirst === "self_design") {
+    parts.push("自主想透再干");
+  } else if (effectiveDesignFirst === "align_first") {
+    parts.push("先拍板再干");
+  } else if (effectiveDesignFirst === "off") {
+    parts.push("直接干");
   }
 
   if (isDispatchWorkMode(slim.workMode) && slim.modelTier !== "auto") {
@@ -293,7 +320,11 @@ export function slimFieldsToCoreWorkflowRhythm(
   base: Partial<CoreWorkflowRhythm> & { id: string; name: string },
   slim: SlimWorkflowFields,
 ): CoreWorkflowRhythm {
-  const effectiveSpecSplit: SlimTriState = slim.workMode === "self_claim" ? "on" : slim.specSplit;
+  const effectiveDesignFirst: SlimDesignFirst =
+    slim.workMode === "self_claim" && (slim.designFirst === "auto" || slim.designFirst === "off")
+      ? "self_design"
+      : slim.designFirst;
+  const effectiveSpecSplit: SlimTriState = designFirstToSpecSplit(effectiveDesignFirst);
   const effectiveVerification: SlimVerification =
     slim.workMode === "blind" ? "off" : slim.verification;
   const effectiveModelTier: SlimModelTier = isDispatchWorkMode(slim.workMode)
@@ -319,6 +350,7 @@ export function slimFieldsToCoreWorkflowRhythm(
 
   const normalizedSlim: SlimWorkflowFields = {
     ...slim,
+    designFirst: effectiveDesignFirst,
     specSplit: effectiveSpecSplit,
     verification: effectiveVerification,
     modelTier: effectiveModelTier,
@@ -330,6 +362,7 @@ export function slimFieldsToCoreWorkflowRhythm(
     name: base.name.trim() || "未命名工作流",
     description: buildSlimWorkflowSummary(normalizedSlim),
     workMode: slim.workMode,
+    designFirst: effectiveDesignFirst,
     specSplit: effectiveSpecSplit,
     approvalMode: slim.approvalMode,
     dispatchStrategy,
@@ -365,6 +398,7 @@ export const DEFAULT_CORE_WORKFLOW_RHYTHMS: CoreWorkflowRhythm[] = [
     name: "智能",
     description: "全自动，按任务智能选择",
     workMode: "auto",
+    designFirst: "auto",
     specSplit: "auto",
     approvalMode: "auto",
     execution: "auto",
@@ -379,8 +413,9 @@ export const DEFAULT_CORE_WORKFLOW_RHYTHMS: CoreWorkflowRhythm[] = [
     id: "fast-direct",
     builtIn: true,
     name: "轻量直出",
-    description: "自己做 · 直出 · 轻度思考 · 免验收",
+    description: "自己做 · 直接干 · 直出 · 轻度思考 · 免验收",
     workMode: "solo",
+    designFirst: "off",
     specSplit: "off",
     approvalMode: "off",
     execution: "direct",
@@ -398,6 +433,7 @@ export const DEFAULT_CORE_WORKFLOW_RHYTHMS: CoreWorkflowRhythm[] = [
     name: "日常任务",
     description: "自己做 · 测试先行 · 中等思考 · 基础校验",
     workMode: "solo",
+    designFirst: "auto",
     specSplit: "auto",
     approvalMode: "off",
     execution: "tdd",
@@ -413,8 +449,9 @@ export const DEFAULT_CORE_WORKFLOW_RHYTHMS: CoreWorkflowRhythm[] = [
     id: "parallel",
     builtIn: true,
     name: "并行任务",
-    description: "并行 · 开规格 · 主力模型 · 边改边验",
+    description: "并行 · 自主想透再干 · 主力模型 · 边改边验",
     workMode: "parallel",
+    designFirst: "self_design",
     specSplit: "on",
     approvalMode: "off",
     execution: "verify_on_edit",
@@ -430,8 +467,9 @@ export const DEFAULT_CORE_WORKFLOW_RHYTHMS: CoreWorkflowRhythm[] = [
     id: "pool",
     builtIn: true,
     name: "自领任务",
-    description: "自领 · 必开规格 · 性价比模型 · 基础校验",
+    description: "自领 · 自主想透再干 · 性价比模型 · 基础校验",
     workMode: "self_claim",
+    designFirst: "self_design",
     specSplit: "on",
     approvalMode: "off",
     execution: "direct",
@@ -449,6 +487,7 @@ export const DEFAULT_CORE_WORKFLOW_RHYTHMS: CoreWorkflowRhythm[] = [
     name: "模型竞争",
     description: "盲选 · 主力模型 · 多模型同题对比择优",
     workMode: "blind",
+    designFirst: "auto",
     specSplit: "auto",
     approvalMode: "off",
     execution: "direct",
@@ -1377,6 +1416,7 @@ interface WorkflowEditorDraft {
 
 const DEFAULT_NEW_SLIM_FIELDS: SlimWorkflowFields = {
   workMode: "auto",
+  designFirst: "auto",
   specSplit: "auto",
   approvalMode: "auto",
   modelTier: "auto",
@@ -2036,13 +2076,18 @@ export function ComposerControls({
                 onChange={(nextWorkMode) =>
                   setEditingDraft((prev) => {
                     if (!prev) return null;
+                    const nextDesignFirst: SlimDesignFirst =
+                      nextWorkMode === "self_claim" &&
+                      (prev.slim.designFirst === "auto" || prev.slim.designFirst === "off")
+                        ? "self_design"
+                        : prev.slim.designFirst;
                     return {
                       ...prev,
                       slim: {
                         ...prev.slim,
                         workMode: nextWorkMode,
-                        specSplit:
-                          nextWorkMode === "self_claim" ? "on" : prev.slim.specSplit,
+                        designFirst: nextDesignFirst,
+                        specSplit: designFirstToSpecSplit(nextDesignFirst),
                         verification:
                           nextWorkMode === "blind"
                             ? "off"
@@ -2055,19 +2100,82 @@ export function ComposerControls({
                 }
               />
 
-              {/* 2. 规格拆分 (specSplit) — locked to 开启 when self_claim */}
-              <WorkflowSegmentedRow
-                label="规格拆分"
-                hint={editingDraft.slim.workMode === "self_claim" ? "自领必开" : undefined}
-                options={TRI_STATE_OPTIONS}
-                value={editingDraft.slim.specSplit}
-                lockedValue={editingDraft.slim.workMode === "self_claim" ? "on" : undefined}
-                onChange={(specSplit) =>
-                  setEditingDraft((prev) =>
-                    prev ? { ...prev, slim: { ...prev.slim, specSplit } } : null,
-                  )
-                }
-              />
+              {/* 2. 先行设计 (designFirst) — 4 modes, synced with specSplit */}
+              {(() => {
+                const requireDesign = editingDraft.slim.workMode === "self_claim";
+                const effectiveDf: SlimDesignFirst =
+                  requireDesign &&
+                  (editingDraft.slim.designFirst === "auto" ||
+                    editingDraft.slim.designFirst === "off")
+                    ? "self_design"
+                    : editingDraft.slim.designFirst;
+                const activeOpt =
+                  DESIGN_FIRST_OPTIONS.find((o) => o.value === effectiveDf) ??
+                  DESIGN_FIRST_OPTIONS[0]!;
+                return (
+                  <div className="flex flex-col gap-1">
+                    <div className="flex items-center justify-between gap-2 px-0.5">
+                      <span className="text-[11px] font-medium text-[var(--ink-secondary)]">
+                        先行设计
+                      </span>
+                      {requireDesign ? (
+                        <span className="text-[10px] text-[var(--ink-muted)]">自领需先设计</span>
+                      ) : null}
+                    </div>
+                    <div
+                      role="group"
+                      aria-label="先行设计"
+                      className="grid grid-cols-2 gap-0.5 rounded-[8px] p-0.5"
+                      style={{
+                        background: "var(--bg-subtle)",
+                        border: "0.5px solid var(--edge-hairline)",
+                      }}
+                    >
+                      {DESIGN_FIRST_OPTIONS.map((opt) => {
+                        const active = effectiveDf === opt.value;
+                        const disabled =
+                          requireDesign && (opt.value === "auto" || opt.value === "off");
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            disabled={disabled}
+                            title={opt.desc}
+                            onClick={() => {
+                              if (disabled) return;
+                              setEditingDraft((prev) =>
+                                prev
+                                  ? {
+                                      ...prev,
+                                      slim: {
+                                        ...prev.slim,
+                                        designFirst: opt.value,
+                                        specSplit: designFirstToSpecSplit(opt.value),
+                                      },
+                                    }
+                                  : null,
+                              );
+                            }}
+                            className={cn(
+                              "h-6.5 truncate rounded-[6px] border-0 px-1.5 text-[11px] outline-none focus:outline-none transition-colors",
+                              disabled
+                                ? "cursor-not-allowed bg-transparent text-[var(--ink-muted)] opacity-45"
+                                : active
+                                  ? "cursor-pointer bg-[var(--ink-primary)] font-medium text-[var(--bg-canvas)]"
+                                  : "cursor-pointer bg-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
+                            )}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <div className="px-0.5 text-[10.5px] leading-[1.35] text-[var(--ink-muted)]">
+                      {activeOpt.desc}
+                    </div>
+                  </div>
+                );
+              })()}
 
               {/* 3. 执行审批 (approvalMode) */}
               <WorkflowSegmentedRow

@@ -1119,9 +1119,9 @@ function RightMenuBody({
 
         {hasDetails && isExpanded ? (
           <div
-            className="mx-2 mb-1.5 mt-1 flex flex-col gap-2.5 rounded-[10px] px-2.5 py-2"
+            className="mr-2 mb-1.5 ml-5 mt-1 flex flex-col gap-2.5 pl-3 py-1"
             style={{
-              background: "color-mix(in srgb, var(--bg-subtle) 72%, transparent)",
+              borderLeft: "1px solid var(--edge-hairline)",
             }}
           >
             {hasSteps ? (
@@ -1162,10 +1162,7 @@ function RightMenuBody({
                     {st.assigneeName ? (
                       <span
                         className="mt-[1px] shrink-0 rounded-full px-1.5 py-[1px] text-[10px] leading-[1.35] text-[var(--ink-tertiary)]"
-                        style={{
-                          background: "var(--bg-elevated)",
-                          border: "0.5px solid var(--edge-hairline)",
-                        }}
+                        style={{ background: "var(--bg-subtle)" }}
                       >
                         {st.assigneeName}
                       </span>
@@ -1178,7 +1175,7 @@ function RightMenuBody({
             {hasSubagents ? (
               <div
                 className={cn(
-                  "flex flex-col gap-1.5",
+                  "flex flex-col gap-1",
                   hasSteps && "pt-2",
                 )}
                 style={hasSteps ? { borderTop: "0.5px solid var(--edge-hairline)" } : undefined}
@@ -1189,8 +1186,8 @@ function RightMenuBody({
                     {doneSubagents}/{subagents.length}
                   </span>
                 </div>
-                <div className="flex flex-col gap-1.5">
-                  {subagents.map((sub) => {
+                <div className="flex flex-col">
+                  {subagents.map((sub, subIdx) => {
                     const statusText =
                       sub.status === "running"
                         ? "执行中"
@@ -1207,11 +1204,8 @@ function RightMenuBody({
                     return (
                       <div
                         key={sub.id}
-                        className="flex flex-col gap-0.5 rounded-[8px] px-2 py-1.5"
-                        style={{
-                          background: "var(--bg-elevated)",
-                          border: "0.5px solid var(--edge-hairline)",
-                        }}
+                        className="flex flex-col gap-0.5 py-1.5"
+                        style={subIdx > 0 ? { borderTop: "0.5px solid var(--edge-hairline)" } : undefined}
                       >
                         <button
                           type="button"
@@ -1246,10 +1240,7 @@ function RightMenuBody({
                             {sub.model ? (
                               <span
                                 className="max-w-[104px] truncate rounded-full px-1.5 py-[1px] text-[9.5px] leading-[1.3] text-[var(--ink-tertiary)]"
-                                style={{
-                                  background: "var(--bg-subtle)",
-                                  border: "0.5px solid var(--edge-hairline)",
-                                }}
+                                style={{ background: "var(--bg-subtle)" }}
                                 title={sub.model}
                               >
                                 {sub.model}
@@ -1286,13 +1277,7 @@ function RightMenuBody({
                           </p>
                         ) : null}
                         {isSubExpanded && fullText ? (
-                          <div
-                            className="mt-1 max-h-[180px] overflow-y-auto rounded-[7px] px-2 py-1.5 text-[10.5px] leading-[1.5] whitespace-pre-wrap text-[var(--ink-secondary)]"
-                            style={{
-                              background: "var(--bg-subtle)",
-                              border: "0.5px solid var(--edge-hairline)",
-                            }}
-                          >
+                          <div className="mt-1 max-h-[180px] overflow-y-auto pl-[17px] text-[10.5px] leading-[1.5] whitespace-pre-wrap text-[var(--ink-secondary)]">
                             {fullText}
                           </div>
                         ) : null}

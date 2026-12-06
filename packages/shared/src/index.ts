@@ -85,6 +85,13 @@ declare module "./models.ts" {
 
   interface Project {
     customPermissions?: import("./models.ts").TeamCustomPermission[];
+    /** Project-level Poteto soft engineering rules & hard guardrails */
+    guardrailRules?: import("./models.ts").BotGuardrailRule[];
+  }
+
+  interface DocItem {
+    sharedByName?: string | null;
+    sharedByFriendId?: string | null;
   }
 
   interface Group {
@@ -123,7 +130,42 @@ declare module "./models.ts" {
     /** Explicit Google Workspace-style sharing grants */
     accessGrants?: import("./models.ts").FileAccessGrant[];
     visibility?: "private" | "shared";
+    ownerName?: string | null;
+    sharedByName?: string | null;
+    sharedByFriendId?: string | null;
   }
+}
+
+export type CanonicalFileAccessLevel = "viewer" | "maintainer" | "admin";
+
+export function normalizeFileAccessLevel(
+  access?: import("./models.ts").FileAccessLevel | null,
+): CanonicalFileAccessLevel {
+  if (access === "admin") return "admin";
+  if (access === "maintainer" || access === "write") return "maintainer";
+  return "viewer";
+}
+
+export function canFileAccessWrite(access?: import("./models.ts").FileAccessLevel | null): boolean {
+  const norm = normalizeFileAccessLevel(access);
+  return norm === "maintainer" || norm === "admin";
+}
+
+export function canFileAccessManage(access?: import("./models.ts").FileAccessLevel | null): boolean {
+  return normalizeFileAccessLevel(access) === "admin";
+}
+
+export function normalizeDesignFirstMode(input?: {
+  designFirst?: import("./models.ts").RhythmDesignFirst | null;
+  specSplit?: import("./models.ts").RhythmSpecSplit | null;
+}): import("./models.ts").RhythmDesignFirst {
+  const df = input?.designFirst;
+  if (df === "auto" || df === "off" || df === "self_design" || df === "align_first") {
+    return df;
+  }
+  if (input?.specSplit === "off") return "off";
+  if (input?.specSplit === "on") return "self_design";
+  return "auto";
 }
 
 export type MiniApp = MiniAppItem;

@@ -844,6 +844,7 @@ export function sanitizeAccountQuotaGuard(
   };
   const maxSingleTurnPct = clampPct(input.maxSingleTurnPct);
   const maxDailyPct = clampPct(input.maxDailyPct);
+  const maxWeeklyPct = clampPct(input.maxWeeklyPct);
   const maxSingleTurnTokens = clampTokens(input.maxSingleTurnTokens);
   const maxDailyTokens = clampTokens(input.maxDailyTokens);
   const rawAction = input.onLimitAction;
@@ -853,6 +854,7 @@ export function sanitizeAccountQuotaGuard(
   const hasAnyLimit =
     (maxSingleTurnPct !== undefined && maxSingleTurnPct !== null) ||
     (maxDailyPct !== undefined && maxDailyPct !== null) ||
+    (maxWeeklyPct !== undefined && maxWeeklyPct !== null) ||
     (maxSingleTurnTokens !== undefined && maxSingleTurnTokens !== null) ||
     (maxDailyTokens !== undefined && maxDailyTokens !== null);
 
@@ -863,6 +865,7 @@ export function sanitizeAccountQuotaGuard(
   return {
     ...(maxSingleTurnPct !== undefined ? { maxSingleTurnPct } : {}),
     ...(maxDailyPct !== undefined ? { maxDailyPct } : {}),
+    ...(maxWeeklyPct !== undefined ? { maxWeeklyPct } : {}),
     ...(maxSingleTurnTokens !== undefined ? { maxSingleTurnTokens } : {}),
     ...(maxDailyTokens !== undefined ? { maxDailyTokens } : {}),
     onLimitAction: onLimitAction ?? "warn",
@@ -2171,20 +2174,30 @@ export function evaluateAccountQuotaGuard(
   const reasons: string[] = [];
 
   if (isSubscriptionAccount) {
-    const windowUsedPct = quota?.fiveHourAvailable
-      ? quota.fiveHourUsedPct
-      : quota?.sevenDayAvailable
+    // Bug 1 Fix: maxDailyPct ONLY compares against 5-hour / daily window when fiveHourAvailable === true.
+    // NEVER compare 7-day cumulative weeklyUsedPct against maxDailyPct!
+    const fiveHourUsedPct =
+      quota?.fiveHourAvailable && typeof quota.fiveHourUsedPct === "number"
+        ? quota.fiveHourUsedPct
+        : null;
+    const weeklyUsedPct =
+      quota?.sevenDayAvailable && typeof quota.weeklyUsedPct === "number"
         ? quota.weeklyUsedPct
         : null;
     const windowLeftPct = quota?.fiveHourAvailable
-      ? (quota.fiveHourLeftPct ?? Math.max(0, 100 - quota.fiveHourUsedPct))
+      ? (quota.fiveHourLeftPct ?? Math.max(0, 100 - (quota.fiveHourUsedPct ?? 0)))
       : quota?.sevenDayAvailable
-        ? (quota.sevenDayLeftPct ?? Math.max(0, 100 - quota.weeklyUsedPct))
+        ? (quota.sevenDayLeftPct ?? Math.max(0, 100 - (quota.weeklyUsedPct ?? 0)))
         : null;
 
-    if (guard.maxDailyPct != null && windowUsedPct !== null && windowUsedPct >= guard.maxDailyPct) {
+    if (guard.maxDailyPct != null && fiveHourUsedPct !== null && fiveHourUsedPct >= guard.maxDailyPct) {
       reasons.push(
-        `账号「${profile?.label ?? engine}」当前窗口配额已用 ${windowUsedPct}%，达到上限 ${guard.maxDailyPct}%`,
+        `账号「${profile?.label ?? engine}」5h/日窗口配额已用 ${fiveHourUsedPct}%，达到上限 ${guard.maxDailyPct}%`,
+      );
+    }
+    if (guard.maxWeeklyPct != null && weeklyUsedPct !== null && weeklyUsedPct >= guard.maxWeeklyPct) {
+      reasons.push(
+        `账号「${profile?.label ?? engine}」7天累计配额已用 ${weeklyUsedPct}%，达到周上限 ${guard.maxWeeklyPct}%`,
       );
     }
     if (guard.maxSingleTurnPct != null && windowLeftPct !== null && windowLeftPct < guard.maxSingleTurnPct) {
@@ -2411,7 +2424,13 @@ export async function acquireEngineIpSlot(
 
 // ─── Same-Engine Multi-Account Cooldown & Auto-Failover ─────────────────────
 
-const accountRateLimitCooldowns = new Map<string, number>();
+interface AccountRateLimitRecord {
+  until: number;
+  reason?: string;
+}
+
+const DEFAULT_RATE_LIMIT_COOLDOWN_MS = 30 * 60_000;
+const accountRateLimitCooldowns = new Map<string, AccountRateLimitRecord>();
 
 function rateLimitKey(engine: AiEngineId, accountId: string): string {
   return `${engine}::${accountId}`;
@@ -2420,33 +2439,66 @@ function rateLimitKey(engine: AiEngineId, accountId: string): string {
 export function markAccountRateLimited(
   engine: AiEngineId,
   accountId: string,
-  cooldownMs = 15 * 60_000,
+  opts?: number | { cooldownMs?: number; resetsAtIso?: string | null; reason?: string },
 ): void {
-  const ttl = Math.max(1_000, Math.round(cooldownMs));
-  accountRateLimitCooldowns.set(rateLimitKey(engine, accountId), Date.now() + ttl);
+  const now = Date.now();
+  let until = now + DEFAULT_RATE_LIMIT_COOLDOWN_MS;
+  let reason: string | undefined;
+
+  if (typeof opts === "number") {
+    until = now + Math.max(1_000, Math.round(opts));
+  } else if (opts && typeof opts === "object") {
+    reason = typeof opts.reason === "string" && opts.reason.trim() ? opts.reason.trim() : undefined;
+    const parsedReset =
+      typeof opts.resetsAtIso === "string" && opts.resetsAtIso.trim()
+        ? Date.parse(opts.resetsAtIso.trim())
+        : NaN;
+    if (Number.isFinite(parsedReset) && parsedReset > now) {
+      until = parsedReset;
+    } else if (typeof opts.cooldownMs === "number" && Number.isFinite(opts.cooldownMs)) {
+      until = now + Math.max(1_000, Math.round(opts.cooldownMs));
+    }
+  }
+
+  accountRateLimitCooldowns.set(rateLimitKey(engine, accountId), {
+    until,
+    ...(reason ? { reason } : {}),
+  });
 }
 
 export function isAccountRateLimited(
   engine: AiEngineId,
   accountId: string,
   now = Date.now(),
-): boolean {
+): { limited: boolean; until?: number; reason?: string } {
   const key = rateLimitKey(engine, accountId);
-  const expiresAt = accountRateLimitCooldowns.get(key);
-  if (expiresAt === undefined) return false;
-  if (now >= expiresAt) {
+  const entry = accountRateLimitCooldowns.get(key);
+  if (!entry) return { limited: false };
+  if (now >= entry.until) {
     accountRateLimitCooldowns.delete(key);
-    return false;
+    return { limited: false };
   }
-  return true;
+  return {
+    limited: true,
+    until: entry.until,
+    ...(entry.reason ? { reason: entry.reason } : {}),
+  };
 }
 
-export function clearAccountRateLimitCooldowns(): void {
+export function clearAccountRateLimit(engine: AiEngineId, accountId: string): void {
+  accountRateLimitCooldowns.delete(rateLimitKey(engine, accountId));
+}
+
+export function clearAllAccountRateLimits(): void {
   accountRateLimitCooldowns.clear();
 }
 
+export function clearAccountRateLimitCooldowns(): void {
+  clearAllAccountRateLimits();
+}
+
 const RATE_LIMIT_ERROR_RE =
-  /\b429\b|rate[\s_-]?limit|too many requests|insufficient_quota|usage[\s_-]?limit|exceeded.*quota|\bquota\b.*(exceed|exhaust|limit|full|reach)/i;
+  /\b429\b|rate[\s_-]?limit|too many requests|insufficient_quota|usage[\s_-]?limit|exceeded.*quota|\bquota\b.*(exceed|exhaust|limit|full|reach)|you(?:'ve)?\s+(?:hit|reached)\s+(?:your\s+)?(?:usage\s+)?limit|out of extra usage/i;
 
 export function isRateLimitOrQuotaError(err: unknown): boolean {
   const text = err instanceof Error ? err.message : String(err ?? "");
@@ -2454,8 +2506,14 @@ export function isRateLimitOrQuotaError(err: unknown): boolean {
 }
 
 function scoreAccountRemainingQuota(acc: EngineAccountProfile, modelId?: string | null): number {
+  if (isAccountRateLimited(acc.engine, acc.id).limited) return -1;
   const q = acc.quota;
-  if (!q) return 100;
+  const scoped = getModelScopedLeftPct(q, modelId);
+  const hasKnownQuota = Boolean(q && (q.fiveHourAvailable || q.sevenDayAvailable || scoped));
+  // Neutral score for uncached accounts: strictly lower than known healthy accounts (>0% left),
+  // but still above exhausted (0%) and rate-limited (-1) accounts.
+  if (!hasKnownQuota || !q) return 50;
+
   let base = 100;
   if (q.fiveHourAvailable && typeof q.fiveHourLeftPct === "number") {
     base = Math.min(base, q.fiveHourLeftPct);
@@ -2467,11 +2525,10 @@ function scoreAccountRemainingQuota(acc: EngineAccountProfile, modelId?: string 
   } else if (q.sevenDayAvailable) {
     base = Math.min(base, Math.max(0, 100 - (q.weeklyUsedPct ?? 0)));
   }
-  const scoped = getModelScopedLeftPct(q, modelId);
   if (scoped) {
     base = Math.min(base, scoped.leftPct);
   }
-  return base;
+  return base <= 0 ? 0 : 100 + base;
 }
 
 export function findNextAvailableSameEngineAccount(
@@ -2493,7 +2550,7 @@ export function findNextAvailableSameEngineAccount(
   const candidates = engineStatus.accounts.filter((acc) => {
     if (excluded.has(acc.id)) return false;
     if (!acc.authenticated || acc.pending) return false;
-    if (isAccountRateLimited(engine, acc.id, now)) return false;
+    if (isAccountRateLimited(engine, acc.id, now).limited) return false;
     const guard = evaluateAccountQuotaGuard(dataDir, engine, acc.id, store);
     if (!guard.allowed) return false;
     const scoped = getModelScopedLeftPct(acc.quota, modelId);
@@ -2549,8 +2606,9 @@ export function resolveBestAvailableAccountForModel(
     if (!acc.authenticated || acc.pending) {
       return { healthy: false, reason: "账号未认证" };
     }
-    if (isAccountRateLimited(engine, acc.id, now)) {
-      return { healthy: false, reason: "账号处于限流冷却期" };
+    const rateLimitState = isAccountRateLimited(engine, acc.id, now);
+    if (rateLimitState.limited) {
+      return { healthy: false, reason: rateLimitState.reason ? `账号限流冷却中 (${rateLimitState.reason})` : "账号处于限流冷却期" };
     }
     if (!opts?.engineStatuses) {
       const guard = evaluateAccountQuotaGuard(dataDir, engine, acc.id, store);

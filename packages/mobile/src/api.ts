@@ -3,6 +3,7 @@ import type {
   AssistantHeartbeatConfig,
   Bot,
   BotCallPolicy,
+  BotGuardrailRule,
   ChatAttachment,
   CloudSyncConfig,
   DefaultResponderMode,
@@ -10,6 +11,7 @@ import type {
   DocItem,
   EngineAccountStatus,
   FileAccessGrant,
+  FileAccessLevel,
   FileContextCapsule,
   FriendRemoteControlPolicy,
   Group,
@@ -20,6 +22,7 @@ import type {
   MiniAppItem,
   MountedFolder,
   ProjectContentPolicy,
+  RhythmDesignFirst,
   SheetTab,
   SkillItem,
   SkillSharePayload,
@@ -27,6 +30,8 @@ import type {
   UsageHeatmapResponse,
   WorkflowTopMode,
 } from "@3pace/shared";
+
+export type { FileAccessLevel, RhythmDesignFirst };
 
 export interface ArtifactPreviewMeta {
   ok: boolean;
@@ -115,6 +120,7 @@ export interface MobileApiClient {
       discussion?: DiscussionChannelState | null;
       rhythmId?: string | null;
       dispatchEffort?: string;
+      designFirst?: RhythmDesignFirst;
       loopEnabled?: boolean;
       loopMaxRounds?: number | null;
       clientMsgId?: string;
@@ -280,10 +286,32 @@ export interface MobileApiClient {
       sharedMarkdown?: string;
       contentPolicy?: ProjectContentPolicy;
       customPermissions?: TeamCustomPermission[];
+      guardrailRules?: BotGuardrailRule[];
       memberFriendIds?: string[];
       botIds?: string[];
     },
   ) => Promise<boolean>;
+  createGuardrailFromMistake: (payload: {
+    botId?: string;
+    projectId?: string;
+    scope?: "bot" | "project";
+    kind?: "hard_block" | "soft_rule";
+    mistakeText: string;
+    sourceMessageId?: string;
+    policy?: BotGuardrailRule["policy"];
+  }) => Promise<{ ok: boolean; rule?: BotGuardrailRule; error?: string }>;
+  updateBotGuardrail: (
+    botId: string,
+    ruleId: string,
+    patch: Partial<Pick<BotGuardrailRule, "enabled" | "policy" | "name" | "description" | "kind" | "pattern">>,
+  ) => Promise<{ ok: boolean; rule?: BotGuardrailRule; error?: string }>;
+  deleteBotGuardrail: (botId: string, ruleId: string) => Promise<{ ok: boolean; error?: string }>;
+  updateProjectGuardrail: (
+    projectId: string,
+    ruleId: string,
+    patch: Partial<Pick<BotGuardrailRule, "enabled" | "policy" | "name" | "description" | "kind" | "pattern">>,
+  ) => Promise<{ ok: boolean; rule?: BotGuardrailRule; error?: string }>;
+  deleteProjectGuardrail: (projectId: string, ruleId: string) => Promise<{ ok: boolean; error?: string }>;
   updateBotPolicy: (botId: string, callPolicy: BotCallPolicy) => Promise<boolean>;
   updateBotModel: (
     botId: string,
@@ -373,6 +401,14 @@ export interface MobileApiClient {
   shareMiniApp: (
     appId: string,
     payload: { visibility: "private" | "shared"; accessGrants: FileAccessGrant[] },
+  ) => Promise<{ ok: boolean; miniApp?: MiniAppItem; error?: string }>;
+  transferDocOwner: (
+    docId: string,
+    payload: { newOwnerFriendId: string },
+  ) => Promise<{ ok: boolean; doc?: DocItem; error?: string }>;
+  transferMiniAppOwner: (
+    appId: string,
+    payload: { newOwnerFriendId: string },
   ) => Promise<{ ok: boolean; miniApp?: MiniAppItem; error?: string }>;
   runRoutine: (routineId: string) => Promise<boolean>;
   toggleRoutine: (routineId: string, enabled: boolean) => Promise<boolean>;
@@ -654,6 +690,7 @@ export function createMobileApi(
           ...(options && "discussion" in options ? { discussion: options.discussion } : {}),
           ...(options && "rhythmId" in options ? { rhythmId: options.rhythmId } : {}),
           ...(options?.dispatchEffort ? { dispatchEffort: options.dispatchEffort } : {}),
+          ...(options?.designFirst ? { designFirst: options.designFirst } : {}),
           ...(typeof options?.loopEnabled === "boolean" ? { loopEnabled: options.loopEnabled } : {}),
           ...(options && "loopMaxRounds" in options ? { loopMaxRounds: options.loopMaxRounds } : {}),
           ...(options?.clientMsgId ? { clientMsgId: options.clientMsgId } : {}),
@@ -1639,6 +1676,118 @@ export function createMobileApi(
         ok: Boolean(res.ok && res.data?.ok !== false),
         miniApp: res.data?.miniApp,
         error: res.data?.error ?? (res.ok ? undefined : "更新小应用共享设置失败"),
+      };
+    },
+
+    async transferDocOwner(docId, payload) {
+      const res = await requestJson<{ ok?: boolean; doc?: DocItem; error?: string }>(
+        `${base}/api/docs/${encodeURIComponent(docId)}/transfer-owner`,
+        {
+          method: "POST",
+          body: JSON.stringify(payload),
+        },
+      );
+      await refresh();
+      return {
+        ok: Boolean(res.ok && res.data?.ok !== false),
+        doc: res.data?.doc,
+        error: res.data?.error ?? (res.ok ? undefined : "移交文档主人失败"),
+      };
+    },
+
+    async transferMiniAppOwner(appId, payload) {
+      const res = await requestJson<{ ok?: boolean; miniApp?: MiniAppItem; error?: string }>(
+        `${base}/api/mini-apps/${encodeURIComponent(appId)}/transfer-owner`,
+        {
+          method: "POST",
+          body: JSON.stringify(payload),
+        },
+      );
+      await refresh();
+      return {
+        ok: Boolean(res.ok && res.data?.ok !== false),
+        miniApp: res.data?.miniApp,
+        error: res.data?.error ?? (res.ok ? undefined : "移交小程序主人失败"),
+      };
+    },
+
+    async createGuardrailFromMistake(payload) {
+      const res = await requestJson<{ ok?: boolean; rule?: BotGuardrailRule; error?: string }>(
+        `${base}/api/guardrails/from-mistake`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            ...payload,
+            note: payload.mistakeText,
+            messageId: payload.sourceMessageId,
+          }),
+        },
+      );
+      await refresh();
+      return {
+        ok: Boolean(res.ok && res.data?.ok !== false),
+        rule: res.data?.rule,
+        error: res.data?.error ?? (res.ok ? undefined : "创建护栏失败"),
+      };
+    },
+
+    async updateBotGuardrail(botId, ruleId, patch) {
+      const res = await requestJson<{ ok?: boolean; rule?: BotGuardrailRule; error?: string }>(
+        `${base}/api/bots/${encodeURIComponent(botId)}/guardrails/${encodeURIComponent(ruleId)}`,
+        {
+          method: "PATCH",
+          body: JSON.stringify(patch),
+        },
+      );
+      await refresh();
+      return {
+        ok: Boolean(res.ok && res.data?.ok !== false),
+        rule: res.data?.rule,
+        error: res.data?.error ?? (res.ok ? undefined : "更新 Bot 护栏失败"),
+      };
+    },
+
+    async deleteBotGuardrail(botId, ruleId) {
+      const res = await requestJson<{ ok?: boolean; error?: string }>(
+        `${base}/api/bots/${encodeURIComponent(botId)}/guardrails/${encodeURIComponent(ruleId)}`,
+        {
+          method: "DELETE",
+        },
+      );
+      await refresh();
+      return {
+        ok: Boolean(res.ok && res.data?.ok !== false),
+        error: res.data?.error ?? (res.ok ? undefined : "删除 Bot 护栏失败"),
+      };
+    },
+
+    async updateProjectGuardrail(projectId, ruleId, patch) {
+      const res = await requestJson<{ ok?: boolean; rule?: BotGuardrailRule; error?: string }>(
+        `${base}/api/projects/${encodeURIComponent(projectId)}/guardrails/${encodeURIComponent(ruleId)}`,
+        {
+          method: "PATCH",
+          body: JSON.stringify(patch),
+        },
+      );
+      await refresh();
+      return {
+        ok: Boolean(res.ok && res.data?.ok !== false),
+        rule: res.data?.rule,
+        error: res.data?.error ?? (res.ok ? undefined : "更新项目护栏失败"),
+      };
+    },
+
+    async deleteProjectGuardrail(projectId, ruleId) {
+      const res = await requestJson<{ ok?: boolean; error?: string }>(
+        `${base}/api/projects/${encodeURIComponent(projectId)}/guardrails/${encodeURIComponent(ruleId)}`,
+        {
+          method: "DELETE",
+        },
+      );
+      await refresh();
+      return {
+        ok: Boolean(res.ok && res.data?.ok !== false),
+        error: res.data?.error ?? (res.ok ? undefined : "删除项目护栏失败"),
       };
     },
 

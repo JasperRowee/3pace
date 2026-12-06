@@ -1,9 +1,18 @@
 import { z } from "zod";
 
-export const GROK_SHAPES = [
-  "blob", "pebble", "bean", "egg", "squircle", "tablet", "capsule", "cylinder", "hex", "gem", "crystal", "wedge", "shield",
-  "dome", "arch", "cloud", "teardrop", "leaf", "square", "sparkle", "clover", "flower", "heart", "house", "star", "pumpkin",
+export const THREE_PACE_SHAPES = [
+  "planet", "shield", "cat", "bear", "bunny", "ghost", "flame", "sprout", "crown", "bell",
+  "acorn", "trigon", "drop", "cloud", "pebble", "starlet", "heart", "diamond", "flower", "hexagon",
 ] as const;
+
+export type ThreePaceShape = (typeof THREE_PACE_SHAPES)[number];
+
+const LEGACY_GROK_SHAPES = [
+  "blob", "bean", "egg", "squircle", "tablet", "capsule", "cylinder", "hex", "gem", "crystal",
+  "wedge", "dome", "arch", "teardrop", "leaf", "square", "sparkle", "clover", "house", "star", "pumpkin",
+] as const;
+
+export const GROK_SHAPES = [...THREE_PACE_SHAPES, ...LEGACY_GROK_SHAPES] as const;
 
 export const GROK_COLORS = ["black", "brown", "red", "orange", "yellow", "green", "cyan", "blue", "violet", "magenta", "gray"] as const;
 
@@ -27,13 +36,14 @@ export function extraAvatarColorValue(id: string): string | null {
   return EXTRA_AVATAR_COLORS.find((c) => c.id === id)?.value ?? null;
 }
 
-export const GROK_PICKABLE_SHAPES = GROK_SHAPES.filter((s) => s !== "pumpkin");
+export const GROK_PICKABLE_SHAPES: readonly string[] = THREE_PACE_SHAPES;
 
 export const MAUS_STATES = [
   "sleeping", "waking", "idle", "listening", "thinking", "searching", "working", "excited", "surprised", "suspicious",
   "angry", "drowsy", "happy", "curious", "confused", "bored", "proud", "shy", "sad", "laughing", "scared", "playful",
   "celebrate", "orbit", "radar", "progress", "spawning", "humming", "loading", "dictating", "sending", "receiving",
   "uploading", "writing", "notifying", "alerting", "bouncing", "dragging", "powering-down",
+  "queued", "handoff", "approval",
 ] as const;
 
 export type MausState = (typeof MAUS_STATES)[number];

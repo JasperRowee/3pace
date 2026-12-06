@@ -1,25 +1,35 @@
-import { type CSSProperties, useEffect, useId, useRef, useState } from "react";
+import { type CSSProperties, useEffect, useMemo, useRef, useState } from "react";
 import {
-  colorValue, createAvatar, pinnedColor, resolveAvatar, STATES,
-  type AvatarController, type AvatarShape,
-} from "grok-bot-avatar-engine";
-import {
-  avatarCropRadius, clampAvatarFocus, clampAvatarZoom, extraAvatarColorValue, MAUS_STATES,
-  type BotAvatarCrop, type MausMotion, type MausState,
+  avatarCropRadius,
+  clampAvatarFocus,
+  clampAvatarZoom,
+  MAUS_STATES,
+  type BotAvatarCrop,
+  type MausMotion,
+  type MausState,
+  type ThreePaceShape,
 } from "@3pace/shared";
 import { cn } from "./cn";
+import {
+  createThreePaceBotController,
+  normalizeBotState,
+  renderThreePaceBotSvg,
+  resolveColorHex,
+  resolveThreePaceColor,
+  resolveThreePaceShape,
+  type ThreePaceBotController,
+} from "./threePaceBotEngine";
 
-const ENGINE_STATES = new Set<string>(STATES);
 const MAUS_STATE_SET = new Set<string>(MAUS_STATES);
 const BODY_DISSOLVING_STATES = new Set<string>([
   "thinking", "orbit", "radar", "progress", "spawning", "dictating",
   "sending", "receiving", "uploading", "bouncing", "writing", "alerting", "powering-down",
 ]);
 const MOTION_DURATION_MS = 1400;
-/** The engine's own sprite coverage; left at default. */
+/** Default optical fill ratio. */
 const DEFAULT_FILL = 0.6;
-/** How far a lone mascot is drawn past its box: the body then spans about 80% of the size in list views. */
-const BLEED = 1.32;
+/** Optical bleed so the 3D silhouette fills ~80% of its nominal slot in list views without clipping ears or rings. */
+const BLEED = 1.18;
 
 const MOTION_PRESETS: Record<
   Exclude<MausMotion, "none">,
@@ -56,45 +66,29 @@ export interface BotAvatarSource {
 }
 
 export interface BotLook {
-  shape: AvatarShape;
+  shape: ThreePaceShape;
   color: string;
   ink: string;
 }
 
-const SAFE_HEX_COLOR_RE = /^#[0-9a-fA-F]{3,8}$/;
-const SAFE_RGB_COLOR_RE = /^rgba?\([^<>'";]+\)$/;
-
-function resolveColorHex(raw?: string | null): string | null {
-  const c = raw?.trim();
-  if (!c) return null;
-  return (
-    colorValue(c) ??
-    extraAvatarColorValue(c) ??
-    (SAFE_HEX_COLOR_RE.test(c) || SAFE_RGB_COLOR_RE.test(c) ? c : null)
-  );
-}
-
 export function botLook(bot?: BotAvatarSource | string | null): BotLook {
   if (typeof bot === "string") {
-    const resolved = resolveAvatar(bot || "bot-default");
-    const color = pinnedColor(resolved.shape) ?? resolved.color;
-    return { shape: resolved.shape, color, ink: resolveColorHex(color) ?? "#18181b" };
+    const seed = bot || "bot-default";
+    const shape = resolveThreePaceShape(null, seed);
+    const { color, ink } = resolveThreePaceColor(null, seed);
+    return { shape, color, ink };
   }
   const seed = bot?.id || bot?.agentId || bot?.name || "bot-default";
-  // Omit avatarColor when calling resolveAvatar so extra colors never hit upstream `gn`
-  const base = resolveAvatar({ agentId: seed, avatarShape: bot?.avatarShape ?? undefined });
-  const pinned = pinnedColor(base.shape);
-  const customHex = resolveColorHex(bot?.avatarColor);
-  const color = pinned ?? (customHex && bot?.avatarColor ? bot.avatarColor : base.color);
-  const ink = (pinned ? resolveColorHex(pinned) : customHex) ?? resolveColorHex(base.color) ?? "#18181b";
-  return { shape: base.shape, color, ink };
+  const shape = resolveThreePaceShape(bot?.avatarShape, seed);
+  const { color, ink } = resolveThreePaceColor(bot?.avatarColor, seed);
+  return { shape, color, ink };
 }
 
-export function botInk(botOrColor?: BotAvatarSource | string | null, shapeOverride?: string | null): string {
-  const pinned = shapeOverride ? pinnedColor(shapeOverride) : null;
-  if (pinned) return resolveColorHex(pinned) ?? "#FF6700";
-  if (typeof botOrColor === "string") return resolveColorHex(botOrColor) ?? botLook(botOrColor).ink;
-  return botOrColor ? botLook(botOrColor).ink : "#18181b";
+export function botInk(botOrColor?: BotAvatarSource | string | null, _shapeOverride?: string | null): string {
+  if (typeof botOrColor === "string") {
+    return resolveColorHex(botOrColor) ?? botLook(botOrColor).ink;
+  }
+  return botOrColor ? botLook(botOrColor).ink : "#181A22";
 }
 
 export function stateForBot(
@@ -132,57 +126,71 @@ export interface GrokAvatarProps {
 }
 
 export function GrokAvatar({
-  agentId = "grok-bot", shape, color, state = "idle", motion, motionKey,
-  size = 32, fill = DEFAULT_FILL, playing = true, staticOnly = false,
-  followPointer = false, emphasized = false, className, style, title,
+  agentId = "grok-bot",
+  shape,
+  color,
+  state = "idle",
+  motion,
+  motionKey,
+  size = 32,
+  fill = DEFAULT_FILL,
+  playing = true,
+  staticOnly = false,
+  followPointer = false,
+  emphasized: _emphasized = false,
+  className,
+  style,
+  title,
 }: GrokAvatarProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
-  const ctrlRef = useRef<AvatarController | null>(null);
-  const svgId = `tp-av-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
+  const ctrlRef = useRef<ThreePaceBotController | null>(null);
   const [motionState, setMotionState] = useState<MausState | null>(null);
 
   const look = botLook({ agentId, avatarShape: shape ?? undefined, avatarColor: color ?? undefined });
-  const baseState = state && ENGINE_STATES.has(state) ? state : "idle";
-  const effectiveState = motionState ?? baseState;
-
-  // Mount using the engine's own fill, rebuilt whenever the look or size changes, with only the state followed live.
-  // Passing `fill` or pushing `body` through update() left the mesh clipped to a corner of its box.
+  const effectiveCoreState = normalizeBotState(motionState ?? state ?? "idle");
   const isStatic = staticOnly || !playing;
+
+  // Fast zero-timer static SVG when staticOnly or paused
+  const staticSvg = useMemo(() => {
+    if (!isStatic) return "";
+    return renderThreePaceBotSvg({
+      seed: agentId,
+      shape: look.shape,
+      color: look.ink,
+      state: effectiveCoreState,
+      size,
+      fill,
+    });
+  }, [isStatic, agentId, look.shape, look.ink, effectiveCoreState, size, fill]);
+
   useEffect(() => {
+    if (isStatic) return;
     const el = hostRef.current;
     if (!el) return;
-    el.replaceChildren();
-    let ctrl: AvatarController | null = null;
-    try {
-      ctrl = createAvatar(el, {
-        id: svgId, agentId, seed: agentId, shape: look.shape, color: look.ink, state: effectiveState,
-        size, isStatic, isFollowingPointer: !isStatic && followPointer, isEmphasized: emphasized,
-        ...(fill !== DEFAULT_FILL ? { fill } : {}),
-      } as Parameters<typeof createAvatar>[1]);
-    } catch {
-      ctrl = null;
-    }
+    const ctrl = createThreePaceBotController(el, {
+      seed: agentId,
+      shape: look.shape,
+      ink: look.ink,
+      state: effectiveCoreState,
+      size,
+      fill,
+      isStatic: false,
+      followPointer,
+      interactive: true,
+    });
     ctrlRef.current = ctrl;
     return () => {
       ctrlRef.current = null;
-      try {
-        ctrl?.destroy();
-      } catch {
-        /* already gone */
-      }
-      el.replaceChildren();
+      ctrl.destroy();
     };
-    // the state is followed below; rebuild only when the look changes
+    // State updates flow through setState() below without recreating the controller
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [svgId, agentId, look.shape, look.ink, size, fill, isStatic, followPointer, emphasized]);
+  }, [isStatic, agentId, look.shape, look.ink, size, fill, followPointer]);
 
   useEffect(() => {
-    try {
-      ctrlRef.current?.setState(effectiveState);
-    } catch {
-      /* renderer not ready */
-    }
-  }, [effectiveState]);
+    if (isStatic) return;
+    ctrlRef.current?.setState(effectiveCoreState);
+  }, [isStatic, effectiveCoreState]);
 
   useEffect(() => {
     if (!motion || motion === "none") {
@@ -192,11 +200,32 @@ export function GrokAvatar({
     const preset = MOTION_PRESETS[motion];
     if (!preset) return;
     setMotionState(preset.state);
-    // poke() reaches an undefined upstream helper (`ra`) and throws inside React's commit, blanking the page;
-    // blink() goes through the same frame path. The state change alone carries the motion.
+    if (!isStatic && preset.poke) {
+      ctrlRef.current?.poke(preset.poke);
+    }
     const timer = window.setTimeout(() => setMotionState(null), MOTION_DURATION_MS);
     return () => window.clearTimeout(timer);
-  }, [motion, motionKey]);
+  }, [motion, motionKey, isStatic]);
+
+  if (isStatic) {
+    return (
+      <div
+        title={title}
+        aria-hidden={title ? undefined : true}
+        className={cn("tp-grok-avatar", className)}
+        style={{
+          width: size,
+          height: size,
+          flexShrink: 0,
+          display: "inline-flex",
+          alignItems: "center",
+          justifyContent: "center",
+          ...style,
+        }}
+        dangerouslySetInnerHTML={{ __html: staticSvg }}
+      />
+    );
+  }
 
   return (
     <div
@@ -204,7 +233,17 @@ export function GrokAvatar({
       title={title}
       aria-hidden={title ? undefined : true}
       className={cn("tp-grok-avatar", className)}
-      style={{ width: size, height: size, flexShrink: 0, display: "inline-flex", alignItems: "center", justifyContent: "center", ...style }}
+      onMouseEnter={() => ctrlRef.current?.setHovered(true)}
+      onMouseLeave={() => ctrlRef.current?.setHovered(false)}
+      style={{
+        width: size,
+        height: size,
+        flexShrink: 0,
+        display: "inline-flex",
+        alignItems: "center",
+        justifyContent: "center",
+        ...style,
+      }}
     />
   );
 }
@@ -234,9 +273,25 @@ export interface BotAvatarProps {
 }
 
 export function BotAvatar({
-  bot, size = 32, state, motion, motionKey, crop, avatarUrl, zoom, focusX, focusY,
-  fill = DEFAULT_FILL, playing = true, staticOnly = false, followPointer = false, showBusyDot = false,
-  bleed = true, title, className, onClick,
+  bot,
+  size = 32,
+  state,
+  motion,
+  motionKey,
+  crop,
+  avatarUrl,
+  zoom,
+  focusX,
+  focusY,
+  fill = DEFAULT_FILL,
+  playing = true,
+  staticOnly = false,
+  followPointer = false,
+  showBusyDot = false,
+  bleed = true,
+  title,
+  className,
+  onClick,
 }: BotAvatarProps) {
   const [imgFailed, setImgFailed] = useState(false);
   const resolvedUrl = avatarUrl ?? bot?.avatarUrl ?? null;
@@ -261,28 +316,72 @@ export function BotAvatar({
       onClick={onClick}
       title={resolvedTitle}
       className={cn("tp-bot-avatar", className)}
-      style={{ position: "relative", width: size, height: size, flexShrink: 0, display: "inline-flex", alignItems: "center", justifyContent: "center", cursor: onClick ? "pointer" : undefined }}
+      style={{
+        position: "relative",
+        width: size,
+        height: size,
+        flexShrink: 0,
+        display: "inline-flex",
+        alignItems: "center",
+        justifyContent: "center",
+        cursor: onClick ? "pointer" : undefined,
+      }}
     >
       {useCustomImage && resolvedUrl ? (
-        <span style={{ width: size, height: size, borderRadius: avatarCropRadius(resolvedCrop), overflow: "hidden", border: "0.5px solid var(--edge-hairline)", background: "var(--bg-subtle)", display: "block" }}>
+        <span
+          style={{
+            width: size,
+            height: size,
+            borderRadius: avatarCropRadius(resolvedCrop),
+            overflow: "hidden",
+            border: "0.5px solid var(--edge-hairline)",
+            background: "var(--bg-subtle)",
+            display: "block",
+          }}
+        >
           <img
             src={resolvedUrl}
             alt={bot?.name ?? "Bot"}
             onError={() => setImgFailed(true)}
-            style={{ width: "100%", height: "100%", objectFit: "cover", objectPosition: `${Math.round(safeX * 100)}% ${Math.round(safeY * 100)}%`, transform: safeZoom > 1 ? `scale(${safeZoom})` : undefined, display: "block" }}
+            style={{
+              width: "100%",
+              height: "100%",
+              objectFit: "cover",
+              objectPosition: `${Math.round(safeX * 100)}% ${Math.round(safeY * 100)}%`,
+              transform: safeZoom > 1 ? `scale(${safeZoom})` : undefined,
+              display: "block",
+            }}
           />
         </span>
       ) : (
         <GrokAvatar
           agentId={bot?.id || bot?.agentId || bot?.name || "bot"}
-          shape={look.shape} color={look.ink} state={derivedState}
-          motion={motion} motionKey={motionKey} size={bleed ? Math.round(size * BLEED) : size} fill={fill}
-          playing={playing} staticOnly={staticOnly} followPointer={followPointer}
+          shape={look.shape}
+          color={look.ink}
+          state={derivedState}
+          motion={motion}
+          motionKey={motionKey}
+          size={bleed ? Math.round(size * BLEED) : size}
+          fill={fill}
+          playing={playing}
+          staticOnly={staticOnly}
+          followPointer={followPointer}
           style={bleed ? { margin: -Math.round((size * (BLEED - 1)) / 2) } : undefined}
         />
       )}
       {showBusyDot && bot?.busy ? (
-        <span style={{ position: "absolute", right: -1, bottom: -1, width: dotSize, height: dotSize, borderRadius: "50%", background: "var(--status-online)", border: "1.5px solid var(--bg-canvas)" }} />
+        <span
+          style={{
+            position: "absolute",
+            right: -1,
+            bottom: -1,
+            width: dotSize,
+            height: dotSize,
+            borderRadius: "50%",
+            background: "var(--status-online)",
+            border: "1.5px solid var(--bg-canvas)",
+          }}
+        />
       ) : null}
     </span>
   );

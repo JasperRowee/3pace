@@ -13,6 +13,30 @@ export {
 } from "./avatar";
 
 export {
+  THREE_PACE_FACES,
+  normalizeBotState,
+  quatFromEuler,
+  quatMultiply,
+  quatNormalize,
+  quatSlerp,
+  renderThreePaceBotSvg,
+  renderThreePaceSilhouetteSvg,
+  resolveThreePaceColor,
+  resolveThreePaceFace,
+  resolveThreePaceShape,
+  rotateVecByQuat,
+  stepSpring,
+  type BotPose,
+  type Quat,
+  type StaticBotSvgOptions,
+  type ThreePaceBotController,
+  type ThreePaceCoreState,
+  type ThreePaceFace,
+  type ThreePaceShape,
+  type Vec3,
+} from "./threePaceBotEngine";
+
+export {
   GroupAvatar,
   PersonAvatar,
   type GroupAvatarProps,

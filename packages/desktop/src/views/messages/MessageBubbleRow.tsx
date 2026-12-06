@@ -1886,7 +1886,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
 }: MessageBubbleRowProps) {
   const { snapshot } = useAppState();
   const [copied, setCopied] = useState(false);
-  const [nearTopSafeArea, setNearTopSafeArea] = useState(false);
+  const [nearBottomEdge, setNearBottomEdge] = useState(false);
   const [editing, setEditing] = useState(false);
   const [editDraft, setEditDraft] = useState(msg.text);
   const [busyAction, setBusyAction] = useState(false);
@@ -2635,7 +2635,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
             : undefined
         }
         onMouseEnter={(e) => {
-          setNearTopSafeArea(e.currentTarget.getBoundingClientRect().top < 96);
+          setNearBottomEdge(e.currentTarget.getBoundingClientRect().bottom > window.innerHeight - 130);
         }}
         className={cn(
           "group relative flex w-full items-start gap-2.5 overflow-visible transition-colors hover:z-20 focus-within:z-20",
@@ -2811,20 +2811,24 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
           {!editing && !multiSelectMode ? (
             <div
               className={cn(
-                "tp-hover-action-bar pointer-events-none absolute z-20 flex items-center justify-end gap-0.5 rounded-full px-1.5 py-0.5 text-[var(--ink-tertiary)] transition-opacity",
-                nearTopSafeArea ? "top-1.5 right-1.5" : "-top-[34px] right-0",
+                "pointer-events-none absolute z-20 max-w-full transition-opacity",
+                nearBottomEdge ? "bottom-1.5 right-1.5" : "top-full right-0 pt-1",
                 keepToolsVisible
                   ? "pointer-events-auto opacity-100"
                   : "opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100",
               )}
-              style={{
-                background: "color-mix(in srgb, var(--bg-elevated) 96%, transparent)",
-                border: "0.5px solid var(--edge-strong)",
-                boxShadow: "0 4px 14px rgba(0, 0, 0, 0.08)",
-                backdropFilter: "blur(10px)",
-              }}
             >
-              {tools}
+              <div
+                className="tp-hover-action-bar relative flex max-w-full flex-wrap items-center justify-end gap-0.5 rounded-[16px] px-1.5 py-0.5 text-[var(--ink-tertiary)]"
+                style={{
+                  background: "color-mix(in srgb, var(--bg-elevated) 96%, transparent)",
+                  border: "0.5px solid var(--edge-strong)",
+                  boxShadow: "0 4px 14px rgba(0, 0, 0, 0.08)",
+                  backdropFilter: "blur(10px)",
+                }}
+              >
+                {tools}
+              </div>
             </div>
           ) : null}
         </div>
@@ -3022,7 +3026,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
           : undefined
       }
       onMouseEnter={(e) => {
-        setNearTopSafeArea(e.currentTarget.getBoundingClientRect().top < 96);
+        setNearBottomEdge(e.currentTarget.getBoundingClientRect().bottom > window.innerHeight - 130);
       }}
       className={cn(
         "group relative flex w-full min-w-0 items-start gap-2.5 overflow-visible transition-colors hover:z-20 focus-within:z-20",
@@ -3593,21 +3597,28 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
         {!multiSelectMode ? (
           <div
             style={{
-              ...(nearTopSafeArea ? {} : { left: rowGutter }),
-              background: "color-mix(in srgb, var(--bg-elevated) 96%, transparent)",
-              border: "0.5px solid var(--edge-strong)",
-              boxShadow: "0 4px 14px rgba(0, 0, 0, 0.08)",
-              backdropFilter: "blur(10px)",
+              left: nearBottomEdge ? rowGutter + 6 : rowGutter,
+              maxWidth: `calc(100% - ${nearBottomEdge ? rowGutter + 6 : rowGutter}px)`,
             }}
             className={cn(
-              "tp-hover-action-bar pointer-events-none absolute z-20 flex items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[var(--ink-tertiary)] transition-opacity",
-              nearTopSafeArea ? "top-1 right-1" : "-top-[22px]",
+              "pointer-events-none absolute z-20 transition-opacity",
+              nearBottomEdge ? "bottom-1.5" : "top-full pt-1",
               keepToolsVisible
                 ? "pointer-events-auto opacity-100"
                 : "opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100",
             )}
           >
-            {tools}
+            <div
+              className="tp-hover-action-bar relative flex max-w-full flex-wrap items-center gap-0.5 rounded-[16px] px-1.5 py-0.5 text-[var(--ink-tertiary)]"
+              style={{
+                background: "color-mix(in srgb, var(--bg-elevated) 96%, transparent)",
+                border: "0.5px solid var(--edge-strong)",
+                boxShadow: "0 4px 14px rgba(0, 0, 0, 0.08)",
+                backdropFilter: "blur(10px)",
+              }}
+            >
+              {tools}
+            </div>
           </div>
         ) : null}
       </div>

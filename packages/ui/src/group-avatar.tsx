@@ -1,8 +1,8 @@
 import { useEffect, useId, useState } from "react";
-import { renderAvatarSvg } from "grok-bot-avatar-engine";
 import { Users } from "lucide-react";
 import { botLook, type BotAvatarSource } from "./avatar";
 import { cn } from "./cn";
+import { renderThreePaceBotSvg, renderThreePaceSilhouetteSvg } from "./threePaceBotEngine";
 
 /* A group's composite face: its first four bots overlapping, each cut out of the ones behind it along
    its own outline so the background shows between them. */
@@ -19,7 +19,7 @@ const PACK_SCALE: Record<2 | 3 | 4, number> = {
   4: 1 / (2 - OVERLAP),
 };
 /** How much of its box a generated mascot's body spans. */
-const MASCOT_FILL = 0.6;
+const MASCOT_FILL = 0.76;
 
 function slotsFor(count: number, size: number): Slot[] {
   if (count <= 0) return [];
@@ -41,12 +41,6 @@ function boxFor(slot: Slot, fill: number): Slot {
   const size = Math.round(slot.size / fill);
   const inset = (size - slot.size) / 2;
   return { left: slot.left - inset, top: slot.top - inset, size };
-}
-
-function mascotOutline(svg: string): string {
-  return svg
-    .replace(/ mask="url\(#[^)]*\)"/g, "")
-    .replace(/<path d="(M[^Z"]*Z)[^"]*"([^>]*?) fill-rule="evenodd"/g, '<path d="$1"$2');
 }
 
 const round = (v: number) => Math.round(v * 1000) / 1000;
@@ -88,14 +82,12 @@ function mascotSvgTemplateOf(bot: BotAvatarSource, size: number): string {
 
   let svg = "";
   try {
-    svg = renderAvatarSvg({
-      agentId: seed,
+    svg = renderThreePaceBotSvg({
       seed,
       shape: look.shape,
       color: look.ink,
-      state: "happy",
+      state: "idle",
       size,
-      isStatic: true,
       id: CANONICAL_MASCOT_SVG_ID,
     });
   } catch {
@@ -119,8 +111,16 @@ function outlineOf(bot: BotAvatarSource, size: number): string | null {
   if (outlineCache.has(key)) {
     return lruGet(outlineCache, key) ?? null;
   }
-  const raw = mascotSvgTemplateOf(bot, size);
-  const outline = raw ? mascotOutline(raw) : null;
+  let outline: string | null = null;
+  try {
+    outline = renderThreePaceSilhouetteSvg({
+      seed,
+      shape: look.shape,
+      size,
+    });
+  } catch {
+    outline = null;
+  }
   lruSet(outlineCache, key, outline);
   return outline;
 }

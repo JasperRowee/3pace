@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import type { DocItem } from "@3pace/shared";
 import { Download, ExternalLink, FileText, Globe, Share2 } from "lucide-react";
 import { formatPdfBytes } from "./docTemplates.ts";
@@ -34,33 +35,41 @@ export function PdfFileViewer({ doc, readOnly = false, onOpenShare }: PdfFileVie
   const fileName = doc.pdfFileName?.trim() || `${doc.title || "未命名文档"}.pdf`;
   const sizeLabel = formatPdfBytes(doc.pdfSizeBytes);
 
-  const handleDownload = async () => {
+  const [attempt, setAttempt] = useState(0);
+  const [attachment, setAttachment] = useState<{ source: string; attempt: number; url: string } | null>(null);
+  const current = attachment?.source === pdfUrl && attachment.attempt === attempt ? attachment : null;
+  const availableUrl = current?.url;
+  useEffect(() => {
     if (!pdfUrl) return;
-    try {
-      const res = await fetch(pdfUrl);
-      if (res.ok) {
-        const blob = await res.blob();
-        const objectUrl = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = objectUrl;
-        a.download = fileName.endsWith(".pdf") ? fileName : `${fileName}.pdf`;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
-        return;
+    const controller = new AbortController();
+    let objectUrl = "";
+    async function load() {
+      try {
+        const response = await fetch(pdfUrl, { signal: controller.signal });
+        if (!response.ok) throw new Error("PDF unavailable");
+        const blob = await response.blob();
+        const header = await blob.slice(0, 1024).text();
+        if (!header.includes("%PDF-")) throw new Error("Invalid PDF attachment");
+        if (controller.signal.aborted) return;
+        objectUrl = URL.createObjectURL(blob.slice(0, blob.size, "application/pdf"));
+      } catch {
+        if (controller.signal.aborted) return;
       }
-    } catch {
-      // Fallback to direct anchor download below
+      setAttachment({ source: pdfUrl, attempt, url: objectUrl });
     }
+    void load();
+    return () => {
+      controller.abort();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [pdfUrl, attempt]);
+
+  const handleDownload = () => {
+    if (!availableUrl) return;
     const a = document.createElement("a");
-    a.href = pdfUrl;
+    a.href = availableUrl;
     a.download = fileName.endsWith(".pdf") ? fileName : `${fileName}.pdf`;
-    a.target = "_blank";
-    a.rel = "noopener noreferrer";
-    document.body.appendChild(a);
     a.click();
-    a.remove();
   };
 
   const handleOpenInNewWindow = () => {
@@ -116,7 +125,7 @@ export function PdfFileViewer({ doc, readOnly = false, onOpenShare }: PdfFileVie
         <div className="flex shrink-0 items-center gap-1.5">
           <button
             type="button"
-            disabled={!pdfUrl}
+            disabled={!availableUrl}
             onClick={() => void handleDownload()}
             className="tp-press inline-flex h-[28px] cursor-pointer items-center gap-1.5 rounded-[7px] bg-transparent px-2.5 transition-colors hover:bg-[var(--bg-subtle)] disabled:cursor-not-allowed disabled:opacity-45"
             style={{
@@ -132,7 +141,7 @@ export function PdfFileViewer({ doc, readOnly = false, onOpenShare }: PdfFileVie
 
           <button
             type="button"
-            disabled={!pdfUrl}
+            disabled={!availableUrl}
             onClick={handleOpenInNewWindow}
             className="tp-press inline-flex h-[28px] cursor-pointer items-center gap-1.5 rounded-[7px] bg-transparent px-2.5 transition-colors hover:bg-[var(--bg-subtle)] disabled:cursor-not-allowed disabled:opacity-45"
             style={{
@@ -170,10 +179,10 @@ export function PdfFileViewer({ doc, readOnly = false, onOpenShare }: PdfFileVie
       </div>
 
       {/* Full-height inline PDF viewer or clean fallback */}
-      {pdfUrl ? (
+      {pdfUrl && !current ? <div role="status">正在加载 PDF…</div> : availableUrl ? (
         <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden" style={{ background: "var(--bg-subtle)" }}>
           <iframe
-            src={pdfUrl}
+            src={availableUrl}
             title={fileName}
             className="h-full w-full flex-1 border-0"
             style={{ background: "var(--bg-subtle)" }}
@@ -195,8 +204,9 @@ export function PdfFileViewer({ doc, readOnly = false, onOpenShare }: PdfFileVie
             暂时无法预览该 PDF 文件
           </div>
           <div style={{ fontSize: 12, color: "var(--ink-tertiary)", maxWidth: 340, lineHeight: 1.55 }}>
-            该文档缺少有效的 PDF 文件地址，可能是尚未完成同步或原始附件已被移除。
+            请检查网络后重试，或重新上传 PDF 附件。
           </div>
+          {pdfUrl && <button type="button" onClick={() => setAttempt(n => n + 1)}>重试加载 PDF</button>}
         </div>
       )}
     </div>

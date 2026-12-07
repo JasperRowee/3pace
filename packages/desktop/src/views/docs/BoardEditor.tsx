@@ -1,3 +1,4 @@
+import { DocSaveStatus } from "./DocSaveStatus";
 import type { BoardNode, DocItem } from "@3pace/shared";
 import { Badge, Button } from "@3pace/ui";
 import { Link2, Plus, Redo2, Trash2, Undo2, ZoomIn, ZoomOut } from "lucide-react";
@@ -316,7 +317,7 @@ export function BoardEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
                     color: saveStatus === "saving" ? "#2563EB" : "var(--ink-muted)",
                   }}
                 >
-                  {saveStatus === "saving" ? "保存中…" : "已保存"}
+                  <DocSaveStatus id={doc.id} pending={saveStatus === "saving"} readOnly={readOnly} />
                 </span>
               </div>
             </>
@@ -644,7 +645,13 @@ export function BoardEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
                   >
                     <div className="flex items-center justify-between gap-1">
                       {isEditingThis ? (
-                        <div className="flex w-full flex-col gap-1" onPointerDown={(e) => e.stopPropagation()}>
+                        <div
+                          className="flex w-full flex-col gap-1"
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onBlur={(e) => {
+                            if (!e.currentTarget.contains(e.relatedTarget)) commitInlineEdit(node.id);
+                          }}
+                        >
                           <input
                             autoFocus
                             type="text"
@@ -671,7 +678,6 @@ export function BoardEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
                             value={inlineSubDraft}
                             placeholder="副标题…"
                             onChange={(e) => setInlineSubDraft(e.target.value)}
-                            onBlur={() => commitInlineEdit(node.id)}
                             onKeyDown={(e) => {
                               if (e.key === "Enter") {
                                 e.preventDefault();

@@ -797,3 +797,23 @@ export function exportSheetTabCsv(tab: SheetTab): string {
     )
     .join("\n");
 }
+
+/** Structural insertions move absolute references along with their referenced cells. */
+export function shiftFormula(raw: string, axis: "row" | "column", index: number): string {
+  if (!raw.trimStart().startsWith("=")) return raw;
+  return raw.replace(/"(?:[^"]|"")*"|(?<![\w.$])(\$?)([a-z]+)(\$?)([1-9]\d*)(?![\w.(])/gi,
+    (token, colAnchor, letters, rowAnchor, digits) => {
+      if (!letters) return token;
+      if (axis === "row" && Number(digits) > index) return colAnchor + letters + rowAnchor + (Number(digits) + 1);
+      const column = letterToColIndex(letters);
+      if (axis === "column" && column >= index) return colAnchor + colIndexToLetter(column + 1) + rowAnchor + digits;
+      return token;
+    });
+}
+
+export function shiftSheetReferences(rows: SheetTab["rows"], axis: "row" | "column", index: number) {
+  return rows.map(row => row.map(cell => {
+    const raw = shiftFormula(cell.raw, axis, index);
+    return raw === cell.raw ? cell : { ...cell, raw };
+  }));
+}

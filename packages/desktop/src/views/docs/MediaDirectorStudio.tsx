@@ -1,3 +1,4 @@
+import { DocSaveStatus } from "./DocSaveStatus";
 import type { DocItem } from "@3pace/shared";
 import { Button, cn } from "@3pace/ui";
 import {
@@ -710,7 +711,7 @@ export function MediaDirectorStudio({ doc, readOnly = false }: { doc: DocItem; r
                   color: saveStatus === "saving" ? "#2563EB" : "var(--ink-muted)",
                 }}
               >
-                {saveStatus === "saving" ? "保存中…" : "已保存"}
+                <DocSaveStatus id={doc.id} pending={saveStatus === "saving"} readOnly={readOnly} />
               </span>
             </div>
           ) : null}
@@ -1091,7 +1092,7 @@ export function MediaDirectorStudio({ doc, readOnly = false }: { doc: DocItem; r
 
               {/* Scrubber Track */}
               <div className="relative flex flex-col gap-1.5">
-                <div className="relative flex h-7 w-full overflow-hidden rounded-[8px] bg-black/40 p-0.5 gap-0.5">
+                <div className="relative flex h-7 w-full overflow-x-auto overflow-y-hidden rounded-[8px] bg-black/40 p-0.5 gap-0.5">
                   {sceneTimeline.map((item) => {
                     const widthPct = (item.duration / totalDurationSec) * 100;
                     const isCurrent = activeTimelineItem?.scene.id === item.scene.id;

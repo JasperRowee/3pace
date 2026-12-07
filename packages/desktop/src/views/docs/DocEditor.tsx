@@ -1,3 +1,4 @@
+import { DocSaveStatus } from "./DocSaveStatus";
 import type { DocItem } from "@3pace/shared";
 import { cn } from "@3pace/ui";
 import {
@@ -484,6 +485,8 @@ function RichDocMarkdown({
       blocks.push(
         <div
           key={`h-${k++}`}
+          role="heading"
+          aria-level={level}
           id={`doc-h-${lineIdx}`}
           style={{
             ...st,
@@ -2296,11 +2299,7 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
           {stats.readMins > 0 ? <span>约 {stats.readMins} 分钟阅读</span> : null}
         </div>
         <div className="flex items-center gap-1.5">
-          <span
-            className={cn("inline-block h-1.5 w-1.5 rounded-full", saveState === "saving" && "animate-pulse")}
-            style={{ background: saveState === "saved" ? "#1E8E3E" : "#1A73E8" }}
-          />
-          <span>{saveState === "saved" ? "已保存" : "保存中…"}</span>
+          <DocSaveStatus id={doc.id} pending={saveState === "saving"} readOnly={readOnly} />
         </div>
       </div>
     </div>

@@ -1,3 +1,5 @@
+import { DocSaveStatus } from "./DocSaveStatus";
+import { slideContent } from "./slideSource";
 import type { DocItem, SlidePage } from "@3pace/shared";
 import { Button, cn } from "@3pace/ui";
 import {
@@ -34,32 +36,6 @@ const FALLBACK_SLIDES: SlidePage[] = [
 
 type SlideEditorMode = "visual" | "source";
 type SourceFormat = "json" | "html";
-
-function escapeHtmlText(raw: string): string {
-  return raw
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
-
-function slidesToSemanticHtml(slides: SlidePage[]): string {
-  return slides
-    .map((sl, idx) => {
-      const bulletsHtml = (sl.bullets ?? [])
-        .map((b) => `    <li>${escapeHtmlText(b)}</li>`)
-        .join("\n");
-      const notesAttr = sl.notes ? ` data-notes="${escapeHtmlText(sl.notes)}"` : "";
-      return `<section class="tp-slide" data-id="${escapeHtmlText(sl.id || `s-${idx + 1}`)}"${notesAttr}>
-  <h1>${escapeHtmlText(sl.title || "")}</h1>
-  <p class="subtitle">${escapeHtmlText(sl.subtitle ?? "")}</p>
-  <ul>
-${bulletsHtml}
-  </ul>
-</section>`;
-    })
-    .join("\n\n");
-}
 
 function parseSemanticHtmlToSlides(html: string): SlidePage[] | null {
   try {
@@ -126,7 +102,7 @@ export function SlideEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
       dirtyRef.current = false;
       void updateDocOptimistic(
         targetDocId,
-        customContent !== undefined ? { slides: payload, content: customContent } : { slides: payload },
+        { slides: payload, content: slideContent(payload, customContent ?? customHtmlRef.current ?? undefined) },
       );
       setSaveStatus("saved");
     },
@@ -159,7 +135,7 @@ export function SlideEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
       setSourceDraft(
         sourceFormat === "json"
           ? JSON.stringify(incoming, null, 2)
-          : nextCustomHtml ?? slidesToSemanticHtml(incoming),
+          : nextCustomHtml ?? slideContent(incoming),
       );
       return;
     }
@@ -191,17 +167,14 @@ export function SlideEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
     setDocsSelectionLabel(`第 ${safeIdx + 1} / ${slides.length} 页`);
   }, [safeIdx, slides.length, setDocsSelectionLabel]);
 
-  // Keep sourceDraft refreshed when switching into source mode or changing format, preserving custom HTML
-  useEffect(() => {
-    if (editorMode === "source") {
-      setSourceError(null);
-      setSourceDraft(
-        sourceFormat === "json"
-          ? JSON.stringify(slidesRef.current, null, 2)
-          : customHtmlRef.current ?? slidesToSemanticHtml(slidesRef.current),
-      );
-    }
-  }, [editorMode, sourceFormat]);
+  const openSource = (format: SourceFormat) => {
+    setSourceDraft(format === "json"
+      ? JSON.stringify(slidesRef.current, null, 2)
+      : customHtmlRef.current ?? slideContent(slidesRef.current));
+    setSourceError(null);
+    setSourceFormat(format);
+    setEditorMode("source");
+  };
 
   // Keyboard navigation during full-screen presentation
   useEffect(() => {
@@ -232,10 +205,9 @@ export function SlideEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
           future: [],
         }));
       }
-      if (customContent !== undefined) {
-        setCustomHtml(customContent);
-        customHtmlRef.current = customContent;
-      }
+      const content = slideContent(nextSlides, customContent);
+      setCustomHtml(content);
+      customHtmlRef.current = content;
       setSlides(nextSlides);
       slidesRef.current = nextSlides;
       if (immediate) {
@@ -251,7 +223,7 @@ export function SlideEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
         dirtyRef.current = false;
         void updateDocOptimistic(
           targetDocId,
-          customContent !== undefined ? { slides: slidesRef.current, content: customContent } : { slides: slidesRef.current },
+          { slides: nextSlides, content },
         );
         setSaveStatus("saved");
       }, 240);
@@ -445,7 +417,7 @@ export function SlideEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
                   color: saveStatus === "saving" ? "#2563EB" : "var(--ink-muted)",
                 }}
               >
-                {saveStatus === "saving" ? "保存中…" : "已保存"}
+                <DocSaveStatus id={doc.id} pending={saveStatus === "saving"} readOnly={readOnly} />
               </span>
             </div>
           ) : null}
@@ -484,7 +456,7 @@ export function SlideEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
             </button>
             <button
               type="button"
-              onClick={() => setEditorMode("source")}
+              onClick={() => openSource(sourceFormat)}
               className="inline-flex h-7 items-center gap-1.5 rounded-[7px] px-2.5 text-[12px] cursor-pointer border-0"
               style={{
                 background: editorMode === "source" ? "var(--bg-elevated)" : "transparent",
@@ -507,7 +479,7 @@ export function SlideEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
                 <button
                   key={fmt}
                   type="button"
-                  onClick={() => setSourceFormat(fmt)}
+                  onClick={() => openSource(fmt)}
                   className="h-6 rounded-[6px] px-2 text-[11px] uppercase cursor-pointer border-0"
                   style={{
                     background: sourceFormat === fmt ? "var(--bg-elevated)" : "transparent",

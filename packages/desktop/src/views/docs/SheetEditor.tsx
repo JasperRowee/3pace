@@ -1,3 +1,4 @@
+import { DocSaveStatus } from "./DocSaveStatus";
 import type { CellAlign, DocItem, SheetTab } from "@3pace/shared";
 import { cn } from "@3pace/ui";
 import { GripVertical, Plus, X } from "lucide-react";
@@ -5,6 +6,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   colIndexToLetter,
   createSheetEvalCache,
+  shiftSheetReferences,
   evaluateSheetCell,
   formatCellDisplay,
   formatCoordLabel,
@@ -764,7 +766,7 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
     commitTabPatch((t) => {
       const blank = Array.from({ length: colCount }, () => ({ raw: "" }));
       const nextRows = [...t.rows.slice(0, insertAt), blank, ...t.rows.slice(insertAt)];
-      return { ...t, rows: nextRows };
+      return { ...t, rows: shiftSheetReferences(nextRows, "row", insertAt) };
     });
     setSelStart({ r: insertAt, c: safeStartC });
     setSelEnd({ r: insertAt, c: safeStartC });
@@ -799,7 +801,7 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
         };
         return [...padded.slice(0, insertAt), inserted, ...padded.slice(insertAt)];
       });
-      return { ...t, colWidths: nextWidths, rows: nextRows };
+      return { ...t, colWidths: nextWidths, rows: shiftSheetReferences(nextRows, "column", insertAt) };
     });
     setSelStart({ r: safeStartR, c: insertAt });
     setSelEnd({ r: safeStartR, c: insertAt });
@@ -1356,6 +1358,7 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
       className="flex flex-1 min-h-0 flex-col overflow-hidden"
       style={{ background: isDark ? "#141517" : "#FFFFFF", fontFamily: MACOS_SHEET_FONT }}
     >
+      <div className="px-3 text-xs"><DocSaveStatus id={doc.id} readOnly={readOnly} /></div>
       <SheetToolbar
         isDark={isDark}
         readOnly={readOnly}

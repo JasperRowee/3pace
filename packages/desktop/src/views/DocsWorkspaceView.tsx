@@ -1,3 +1,4 @@
+import { useDocDraft } from "./docs/DocSaveStatus";
 import {
   canFileAccessManage,
   canFileAccessWrite,
@@ -196,7 +197,9 @@ export function DocsWorkspaceView() {
     prevDocIdRef.current = activeDocId;
   }, [activeDocId, activeLocalFile]);
 
-  const activeDoc = snapshot.docs.find((d) => d.id === activeDocId) ?? snapshot.docs[0];
+  const serverDoc = snapshot.docs.find((d) => d.id === activeDocId) ?? snapshot.docs[0];
+  const draft = useDocDraft(serverDoc?.id ?? "");
+  const activeDoc = useMemo(() => serverDoc && draft ? { ...serverDoc, ...draft.patch } : serverDoc, [serverDoc, draft]);
   const [titleDraft, setTitleDraft] = useState(activeDoc?.title ?? "");
 
   const flushTitleEdit = useCallback(() => {
@@ -848,7 +851,7 @@ export function DocsWorkspaceView() {
           />
         ) : activeDoc ? (
           activeDoc.kind === "sheet" ? (
-            <SheetEditor doc={activeDoc} readOnly={activeDocReadOnly} />
+            <SheetEditor key={activeDoc.id} doc={activeDoc} readOnly={activeDocReadOnly} />
           ) : activeDoc.kind === "pdf" ? (
             <PdfFileViewer
               doc={activeDoc}
@@ -858,17 +861,17 @@ export function DocsWorkspaceView() {
           ) : activeDoc.kind === "pdf_template" ? (
             <PdfTemplateEditor doc={activeDoc} readOnly={activeDocReadOnly} />
           ) : activeDoc.kind === "board" ? (
-            <BoardEditor doc={activeDoc} readOnly={activeDocReadOnly} />
+            <BoardEditor key={activeDoc.id} doc={activeDoc} readOnly={activeDocReadOnly} />
           ) : activeDoc.kind === "design" ? (
             <UiDesignCanvas doc={activeDoc} readOnly={activeDocReadOnly} />
           ) : activeDoc.kind === "code" ? (
             <CodeInteractiveEditor doc={activeDoc} readOnly={activeDocReadOnly} />
           ) : activeDoc.kind === "slide" ? (
-            <SlideEditor doc={activeDoc} readOnly={activeDocReadOnly} />
+            <SlideEditor key={activeDoc.id} doc={activeDoc} readOnly={activeDocReadOnly} />
           ) : activeDoc.kind === "media" ? (
-            <MediaDirectorStudio doc={activeDoc} readOnly={activeDocReadOnly} />
+            <MediaDirectorStudio key={activeDoc.id} doc={activeDoc} readOnly={activeDocReadOnly} />
           ) : (
-            <DocEditor doc={activeDoc} readOnly={activeDocReadOnly} />
+            <DocEditor key={activeDoc.id} doc={activeDoc} readOnly={activeDocReadOnly} />
           )
         ) : (
           <div className="flex-1 overflow-y-auto">

@@ -1,3 +1,4 @@
+import { docSaves } from "./docSaves";
 import type { AppBootstrapSnapshot, Bot, DocItem, Group, Message, MiniAppItem, Project, RoutineItem, ServerEvent } from "@3pace/shared";
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { desktopApi } from "../lib/api.ts";
@@ -753,7 +754,11 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
 
   const updateDocOptimistic = useCallback(async (docId: string, patch: Partial<DocItem>) => {
     setSnapshot((prev) => ({ ...prev, docs: prev.docs.map((d) => (d.id === docId ? { ...d, ...patch, updatedAt: Date.now() } : d)) }));
-    await desktopApi.patchDoc(docId, patch);
+    if (patch.content !== undefined || patch.slides || patch.boardNodes || patch.sheets) {
+      await docSaves.write(docId, patch, desktopApi.patchDoc);
+    } else {
+      await desktopApi.patchDoc(docId, patch);
+    }
   }, []);
 
   const createNewDoc = async (kind: DocItem["kind"], title: string, projectId?: string | null) => {

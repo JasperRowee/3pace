@@ -964,7 +964,8 @@ export async function handleMiniAppProxyRequest(
     p2pSync?: P2pSyncCoordinator;
   },
 ): Promise<void> {
-  const app = store.getSnapshot().miniApps.find((a) => a.id === appId);
+  const snap = store.getSnapshot();
+  const app = snap.miniApps.find((a) => a.id === appId);
   if (!app) {
     res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
     res.end(JSON.stringify({ ok: false, error: `MiniApp not found: ${appId}` }));
@@ -1078,6 +1079,89 @@ export async function handleMiniAppProxyRequest(
     forwardHeaders["content-length"] = String(bufferedReqBody.byteLength);
   }
 
+  const tryServeViaP2pTunnel = async (): Promise<boolean> => {
+    if (!options.p2pSync) return false;
+    const flatHeaders: Record<string, string> = {};
+    for (const [k, v] of Object.entries(forwardHeaders)) {
+      flatHeaders[k] = Array.isArray(v) ? v.join(", ") : v;
+    }
+    try {
+      const tunnelRes = await options.p2pSync.relayMiniAppProxyRequest(app, {
+        method,
+        subPath,
+        query: filteredQuery,
+        headers: flatHeaders,
+        ...(bufferedReqBody && bufferedReqBody.length > 0
+          ? { bodyBase64: bufferedReqBody.toString("base64") }
+          : {}),
+      });
+      if (res.headersSent) return true;
+      if (!tunnelRes.ok || typeof tunnelRes.bodyBase64 !== "string") {
+        return false;
+      }
+      const status = tunnelRes.status ?? 200;
+      const outHeaders = sanitizeProxyUpstreamHeaders(
+        tunnelRes.headers ?? {},
+        targetOrigin,
+        proxyBasePath,
+        setCookieHeader,
+      );
+      const rawBody = Buffer.from(tunnelRes.bodyBase64, "base64");
+      const rawContentType = String(outHeaders["content-type"] ?? "");
+      const isHtmlResponse =
+        status >= 200 &&
+        status < 300 &&
+        /\btext\/html\b/i.test(rawContentType) &&
+        method !== "HEAD";
+
+      if (isHtmlResponse) {
+        const rewritten = rewriteMiniAppProxyHtml(
+          rawBody.toString("utf8"),
+          proxyBasePath,
+          options.validAuthToken,
+          appId,
+        );
+        const outBuf = Buffer.from(rewritten, "utf8");
+        delete outHeaders["content-encoding"];
+        delete outHeaders["etag"];
+        outHeaders["content-length"] = String(outBuf.byteLength);
+        res.writeHead(status, outHeaders);
+        res.end(outBuf);
+      } else {
+        delete outHeaders["content-encoding"];
+        outHeaders["content-length"] = String(rawBody.byteLength);
+        res.writeHead(status, outHeaders);
+        res.end(method === "HEAD" ? undefined : rawBody);
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  // For remote-owned loopback URL MiniApps (e.g. a teammate's http://127.0.0.1:18766/),
+  // prefer the P2P tunnel to the app owner FIRST so we never accidentally hit an unrelated
+  // or stale local service occupying the same port on the viewer's machine.
+  const hostLower = resolvedTarget.hostname.toLowerCase();
+  const isLoopbackTarget =
+    hostLower === "127.0.0.1" || hostLower === "localhost" || hostLower === "::1" || hostLower === "[::1]";
+  const appMeta = app as MiniAppItem & { ownerNodeId?: string | null; ownerFriendId?: string | null };
+  const myRawNode =
+    parsePeerCard(snap.me.irohNodeId || "").rawNodeId ||
+    (snap.me.irohNodeId || "").replace(/^iroh:\/\//i, "").trim().toLowerCase();
+  const ownerRawNode =
+    parsePeerCard(appMeta.ownerNodeId || "").rawNodeId ||
+    (appMeta.ownerNodeId || "").replace(/^iroh:\/\//i, "").trim().toLowerCase();
+  const isRemoteOwnedMiniApp = Boolean(
+    appMeta.ownerFriendId || (ownerRawNode && myRawNode && ownerRawNode !== myRawNode),
+  );
+  if (isLoopbackTarget && isRemoteOwnedMiniApp && options.p2pSync) {
+    const servedViaTunnel = await tryServeViaP2pTunnel();
+    if (servedViaTunnel) {
+      return;
+    }
+  }
+
   await new Promise<void>((resolve) => {
     let settled = false;
     const finish = (): void => {
@@ -1183,65 +1267,14 @@ export async function handleMiniAppProxyRequest(
         finish();
       };
 
-      if (err.code === "ECONNREFUSED" && options.p2pSync) {
-        const flatHeaders: Record<string, string> = {};
-        for (const [k, v] of Object.entries(forwardHeaders)) {
-          flatHeaders[k] = Array.isArray(v) ? v.join(", ") : v;
-        }
-        void options.p2pSync
-          .relayMiniAppProxyRequest(app, {
-            method,
-            subPath,
-            query: filteredQuery,
-            headers: flatHeaders,
-            ...(bufferedReqBody && bufferedReqBody.length > 0
-              ? { bodyBase64: bufferedReqBody.toString("base64") }
-              : {}),
-          })
-          .then((tunnelRes) => {
-            if (res.headersSent) {
-              finish();
-              return;
-            }
-            if (!tunnelRes.ok || typeof tunnelRes.bodyBase64 !== "string") {
+      if (err.code === "ECONNREFUSED" && options.p2pSync && !(isLoopbackTarget && isRemoteOwnedMiniApp)) {
+        void tryServeViaP2pTunnel()
+          .then((served) => {
+            if (!served) {
               sendOfflineFallback();
-              return;
-            }
-            const status = tunnelRes.status ?? 200;
-            const outHeaders = sanitizeProxyUpstreamHeaders(
-              tunnelRes.headers ?? {},
-              targetOrigin,
-              proxyBasePath,
-              setCookieHeader,
-            );
-            const rawBody = Buffer.from(tunnelRes.bodyBase64, "base64");
-            const rawContentType = String(outHeaders["content-type"] ?? "");
-            const isHtmlResponse =
-              status >= 200 &&
-              status < 300 &&
-              /\btext\/html\b/i.test(rawContentType) &&
-              method !== "HEAD";
-
-            if (isHtmlResponse) {
-              const rewritten = rewriteMiniAppProxyHtml(
-                rawBody.toString("utf8"),
-                proxyBasePath,
-                options.validAuthToken,
-                appId,
-              );
-              const outBuf = Buffer.from(rewritten, "utf8");
-              delete outHeaders["content-encoding"];
-              delete outHeaders["etag"];
-              outHeaders["content-length"] = String(outBuf.byteLength);
-              res.writeHead(status, outHeaders);
-              res.end(outBuf);
             } else {
-              delete outHeaders["content-encoding"];
-              outHeaders["content-length"] = String(rawBody.byteLength);
-              res.writeHead(status, outHeaders);
-              res.end(method === "HEAD" ? undefined : rawBody);
+              finish();
             }
-            finish();
           })
           .catch(() => {
             sendOfflineFallback();

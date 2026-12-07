@@ -143,6 +143,7 @@ import {
   runScriptRoutine,
 } from "./runtime/script-routines.ts";
 import {
+  type DynamicLegoBlockSpec,
   type WorkflowNetAgentExecutor,
   cancelWorkflowNetRun,
   createWorkflowNet,
@@ -152,6 +153,7 @@ import {
   getWorkflowNetRun,
   listWorkflowNetRuns,
   listWorkflowNets,
+  resolveOrCreateDynamicWorkflowNet,
   resolveWorkflowNetGate,
   startWorkflowNetRun,
   updateWorkflowNet,
@@ -3038,6 +3040,58 @@ export async function handleExtendedMutationRoute(
       return { output: reply.trim(), botName: targetBot.name };
     };
   };
+
+  if (method === "POST" && pathname === "/api/internal/collab/run-workflow-net") {
+    const snapNow = store.getSnapshot();
+    const threadIdArg =
+      (typeof body.threadId === "string" && body.threadId.trim()) ||
+      snapNow.threads[0]?.id ||
+      snapNow.bots[0]?.dmThreadId ||
+      null;
+    const resolved = resolveOrCreateDynamicWorkflowNet(store, {
+      threadId: threadIdArg,
+      projectId: typeof body.projectId === "string" ? body.projectId : null,
+      netId: typeof body.netId === "string" ? body.netId : null,
+      netName: typeof body.netName === "string" ? body.netName : null,
+      triggerInput: typeof body.triggerInput === "string" ? body.triggerInput : undefined,
+      dynamicBlocks: Array.isArray(body.dynamicBlocks) ? (body.dynamicBlocks as DynamicLegoBlockSpec[]) : undefined,
+    });
+    if (!resolved.ok || !resolved.net) {
+      return {
+        handled: true,
+        status: resolved.status ?? 400,
+        payload: { ok: false, error: resolved.error || "Failed to resolve or create Workflow Net" },
+      };
+    }
+    const ws = resolveThreadExecutionWorkspace(snapNow, threadIdArg ?? undefined);
+    const executor = buildRealWorkflowAgentExecutor(body.dryRun === true);
+    const runRes = await startWorkflowNetRun(store, resolved.net.id, {
+      threadId: threadIdArg,
+      triggerInput: typeof body.triggerInput === "string" ? body.triggerInput : undefined,
+      async: true,
+      ...(typeof body.dryRun === "boolean" ? { dryRun: body.dryRun } : {}),
+      ...(ws.cwd ? { cwd: ws.cwd } : {}),
+      ...(executor ? { executeAgentNode: executor } : {}),
+    });
+    if (!runRes.ok || !runRes.run) {
+      return {
+        handled: true,
+        status: runRes.status ?? 400,
+        payload: { ok: false, error: runRes.error || "Failed to start Workflow Net run" },
+      };
+    }
+    return {
+      handled: true,
+      status: 200,
+      payload: {
+        ok: true,
+        runId: runRes.run.id,
+        netId: resolved.net.id,
+        netName: resolved.net.name,
+        status: runRes.run.status,
+      },
+    };
+  }
 
   if (method === "POST" && pathname === "/api/workflow-nets/distill") {
     const res = distillWorkflowNetFromThread(store, {

@@ -423,7 +423,10 @@ export function FilePreviewModal({ target, onClose }: FilePreviewModalProps) {
     previewKind !== "binary";
   const nativeBridge = typeof window !== "undefined" ? (window.threePace as NativeShareBridge | undefined) : undefined;
   const canReveal = Boolean(resolvedLocalPath && nativeBridge?.revealInFinder);
-  const canCopyFile = Boolean(resolvedLocalPath && nativeBridge?.copyFileToClipboard);
+  const canCopyFile = Boolean(
+    (resolvedLocalPath && nativeBridge?.copyFileToClipboard) ||
+      ((resolvedLocalPath || resolvedRawUrl) && window.threePace?.copyAttachmentToClipboard),
+  );
   const canNativeShare = Boolean(
     nativeBridge?.showNativeShareMenu && (resolvedLocalPath || (textContent && textContent.trim().length > 0)),
   );
@@ -451,9 +454,17 @@ export function FilePreviewModal({ target, onClose }: FilePreviewModalProps) {
   };
 
   const handleCopyFile = async () => {
-    if (!resolvedLocalPath || !window.threePace?.copyFileToClipboard) return;
+    if (!window.threePace?.copyAttachmentToClipboard && (!resolvedLocalPath || !window.threePace?.copyFileToClipboard)) {
+      return;
+    }
     try {
-      const ok = await window.threePace.copyFileToClipboard(resolvedLocalPath);
+      const ok = window.threePace?.copyAttachmentToClipboard
+        ? await window.threePace.copyAttachmentToClipboard({
+            localPath: resolvedLocalPath || undefined,
+            url: effectiveRawUrl || resolvedRawUrl || undefined,
+            name: resolvedName || undefined,
+          })
+        : await window.threePace!.copyFileToClipboard!(resolvedLocalPath!);
       if (ok) {
         setCopiedFile(true);
         window.setTimeout(() => setCopiedFile(false), 1600);

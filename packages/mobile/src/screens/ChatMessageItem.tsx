@@ -666,9 +666,36 @@ function MobileAttachmentsStrip({
   onPreview: (url: string) => void;
   onOpenAttachment?: (att: ChatAttachment, resolvedUrl: string) => boolean;
 }) {
+  const [copiedAttId, setCopiedAttId] = useState<string | null>(null);
+
   const resolveUrl = (att: ChatAttachment) => {
     const raw = att.url || (att.id ? `/api/files/raw?attachmentId=${encodeURIComponent(att.id)}` : "");
     return resolveMobileFileUrl(raw, apiBase);
+  };
+
+  const handleCopyAttachment = async (att: ChatAttachment, fullUrl: string) => {
+    try {
+      const isTextLike =
+        Boolean(att.mimeType?.startsWith("text/")) ||
+        /\.(txt|md|json|csv|ts|tsx|js|jsx|py|html|css|yml|yaml|xml|log)$/i.test(att.name || "");
+      if (isTextLike && fullUrl) {
+        const res = await fetch(fullUrl);
+        if (res.ok) {
+          const txt = await res.text();
+          await navigator.clipboard.writeText(txt);
+          setCopiedAttId(att.id);
+          window.setTimeout(() => setCopiedAttId((c) => (c === att.id ? null : c)), 1400);
+          return;
+        }
+      }
+      if (fullUrl) {
+        await navigator.clipboard.writeText(fullUrl);
+        setCopiedAttId(att.id);
+        window.setTimeout(() => setCopiedAttId((c) => (c === att.id ? null : c)), 1400);
+      }
+    } catch {
+      // Ignore clipboard errors in restricted frames
+    }
   };
 
   return (
@@ -707,36 +734,70 @@ function MobileAttachmentsStrip({
           );
         }
         return (
-          <a
+          <div
             key={att.id}
-            href={fullUrl || "#"}
-            target="_blank"
-            rel="noreferrer"
-            onClick={(e) => {
-              e.stopPropagation();
-              if (onOpenAttachment?.(att, fullUrl)) {
-                e.preventDefault();
-              } else if (!fullUrl) {
-                e.preventDefault();
-              }
-            }}
             style={{
               display: "inline-flex",
               alignItems: "center",
-              gap: 6,
-              padding: "6px 10px",
+              gap: 4,
+              padding: "4px 6px 4px 10px",
               borderRadius: 11,
               border: "1px solid var(--m-border)",
               background: "var(--m-card-soft)",
-              color: "var(--m-ink)",
-              fontSize: 12,
-              textDecoration: "none",
-              maxWidth: 240,
+              maxWidth: 260,
             }}
           >
-            <FileText size={13} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />
-            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{att.name}</span>
-          </a>
+            <a
+              href={fullUrl || "#"}
+              target="_blank"
+              rel="noreferrer"
+              onClick={(e) => {
+                e.stopPropagation();
+                if (onOpenAttachment?.(att, fullUrl)) {
+                  e.preventDefault();
+                } else if (!fullUrl) {
+                  e.preventDefault();
+                }
+              }}
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 6,
+                minWidth: 0,
+                flex: 1,
+                color: "var(--m-ink)",
+                fontSize: 12,
+                textDecoration: "none",
+              }}
+            >
+              <FileText size={13} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />
+              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{att.name}</span>
+            </a>
+            <button
+              type="button"
+              aria-label="复制文件"
+              title={copiedAttId === att.id ? "已复制" : "复制"}
+              onClick={(e) => {
+                e.stopPropagation();
+                void handleCopyAttachment(att, fullUrl);
+              }}
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                justifyContent: "center",
+                width: 22,
+                height: 22,
+                borderRadius: 6,
+                border: "none",
+                background: "transparent",
+                color: copiedAttId === att.id ? "var(--m-accent)" : "var(--m-ink-3)",
+                cursor: "pointer",
+                flexShrink: 0,
+              }}
+            >
+              {copiedAttId === att.id ? <Check size={12} /> : <Copy size={12} />}
+            </button>
+          </div>
         );
       })}
     </div>
@@ -1494,9 +1555,17 @@ export function ChatMessageItem({
   };
 
   const handleCopy = async () => {
-    if (!msg.text) return;
+    const text = (msg.text || "").trim();
+    if (!text && (!msg.attachments || msg.attachments.length === 0)) return;
     try {
-      await navigator.clipboard.writeText(msg.text);
+      if (text) {
+        await navigator.clipboard.writeText(msg.text);
+      } else if (msg.attachments && msg.attachments.length > 0) {
+        const first = msg.attachments[0]!;
+        const raw = first.url || (first.id ? `/api/files/raw?attachmentId=${encodeURIComponent(first.id)}` : "");
+        const fullUrl = resolveMobileFileUrl(raw, apiBase);
+        await navigator.clipboard.writeText(fullUrl || first.name);
+      }
     } catch {
       // Ignore in restricted frames
     }

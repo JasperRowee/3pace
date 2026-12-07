@@ -45,6 +45,7 @@ export interface ThreePaceElectronBridge {
   setLoginItem: (enabled: boolean) => Promise<boolean>;
   revealInFinder: (absPath: string) => Promise<boolean>;
   copyFileToClipboard?: (absPath: string) => Promise<boolean>;
+  copyAttachmentToClipboard?: (payload: { localPath?: string; url?: string; name?: string }) => Promise<boolean>;
   openExternalPath?: (absPath: string) => Promise<boolean>;
   openWithApp?: (absPath: string, appName: string) => Promise<boolean>;
   showNativeShareMenu?: (

@@ -1221,23 +1221,40 @@ export function ChatDetailScreen({
   };
 
   const mentionCandidates = useMemo(() => {
-    const bots = (targetGroup ? groupBots : targetBot ? [targetBot] : []).map((b) => ({
+    const toBotCandidate = (b: Bot) => ({
       id: `bot-${b.id}`,
       name: b.name,
       subtitle: b.model || "AI",
-    }));
-    const friends = (targetGroup
-      ? snapshot.friends.filter((f) => targetGroup.memberFriendIds.includes(f.id))
-      : targetFriend
-        ? [targetFriend]
-        : []
-    ).map((f) => ({
+    });
+    const toFriendCandidate = (f: { id: string; name: string }) => ({
       id: `friend-${f.id}`,
       name: f.name,
       subtitle: "好友",
-    }));
-    return [...bots, ...friends];
-  }, [targetGroup, groupBots, targetBot, snapshot.friends, targetFriend]);
+    });
+
+    if (targetGroup) {
+      const friends = snapshot.friends
+        .filter((f) => targetGroup.memberFriendIds.includes(f.id))
+        .map(toFriendCandidate);
+      const bots = groupBots.map(toBotCandidate);
+      return [...friends, ...bots];
+    }
+
+    if (thread.kind === "friend_dm") {
+      const friends = targetFriend ? [toFriendCandidate(targetFriend)] : [];
+      const bots = snapshot.bots.map(toBotCandidate);
+      return [...friends, ...bots];
+    }
+
+    if (thread.kind === "bot_dm") {
+      const orderedBots = targetBot
+        ? [targetBot, ...snapshot.bots.filter((b) => b.id !== targetBot.id)]
+        : snapshot.bots;
+      return orderedBots.map(toBotCandidate);
+    }
+
+    return [];
+  }, [targetGroup, groupBots, thread.kind, targetBot, snapshot.bots, snapshot.friends, targetFriend]);
 
   const conversationMembers = useMemo<InlineMentionMember[]>(() => {
     const resolveAvatar = (raw?: string | null) => resolveAuthedAvatarUrl(raw, normalizedApiBase);
@@ -1251,7 +1268,13 @@ export function ChatDetailScreen({
       members.push({ ...member, name: trimmed });
     };
 
-    const bots = targetGroup ? groupBots : targetBot ? [targetBot] : [];
+    const bots = targetGroup
+      ? groupBots
+      : targetBot
+        ? [targetBot, ...snapshot.bots.filter((b) => b.id !== targetBot.id)]
+        : thread.kind === "friend_dm" || thread.kind === "bot_dm"
+          ? snapshot.bots
+          : [];
     for (const b of bots) {
       pushMember({ id: `bot-${b.id}`, kind: "bot", name: b.name, bot: b });
     }
@@ -1280,7 +1303,7 @@ export function ChatDetailScreen({
     }
 
     return members;
-  }, [api.baseUrl, targetGroup, groupBots, targetBot, snapshot.friends, targetFriend, snapshot.me]);
+  }, [api.baseUrl, targetGroup, groupBots, thread.kind, targetBot, snapshot.bots, snapshot.friends, targetFriend, snapshot.me]);
 
   const handleResolveCard = async (
     cardId: string,
@@ -3444,7 +3467,7 @@ export function ChatDetailScreen({
         ) : (
           <>
             {/* Sleek Mode Strip (@ · Routing · Workflow · 方案) — always visible below the drawer */}
-            {!isRemovedByPeer && (targetGroup || targetBot) && (
+            {!isRemovedByPeer && (targetGroup || targetBot || mentionCandidates.length > 0) && (
           <div
             className="tp-no-scrollbar"
             style={{
@@ -3615,7 +3638,7 @@ export function ChatDetailScreen({
             ) : null}
 
             {/* Thinking Preset (方案) Quick Trigger */}
-            {(() => {
+            {(targetGroup || targetBot) && (() => {
               const presets = snapshot.thinkingPresets ?? [];
               const activePresetId =
                 activePresetOverride ??

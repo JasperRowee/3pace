@@ -1227,10 +1227,50 @@ function MessageAttachmentsList({
 }) {
   const [failedImgIds, setFailedImgIds] = useState<Record<string, boolean>>({});
   const [syncingIds, setSyncingIds] = useState<Record<string, boolean>>({});
+  const [copiedAttId, setCopiedAttId] = useState<string | null>(null);
 
   if (attachments.length === 0) return null;
   const images = attachments.filter((a) => a.kind === "image");
   const files = attachments.filter((a) => a.kind !== "image");
+
+  const handleCopyAttachment = async (att: ChatAttachment) => {
+    try {
+      const pendingSync = Boolean(failedImgIds[att.id]) || isAttachmentPendingP2pSync(att, isRemoteMessage);
+      if (pendingSync && !syncingIds[att.id]) {
+        await handleRetrySync(att.id);
+      }
+      const resolvedUrl = att.url ? resolveAttachmentUrl(att.url) : "";
+      let ok = false;
+      if (window.threePace?.copyAttachmentToClipboard) {
+        ok = await window.threePace.copyAttachmentToClipboard({
+          localPath: att.localPath,
+          url: resolvedUrl,
+          name: att.name,
+        });
+      } else if (att.localPath && window.threePace?.copyFileToClipboard) {
+        ok = await window.threePace.copyFileToClipboard(att.localPath);
+      } else if (att.kind === "image" && resolvedUrl && typeof ClipboardItem !== "undefined" && navigator.clipboard?.write) {
+        const res = await fetch(resolvedUrl);
+        if (res.ok) {
+          const blob = await res.blob();
+          const mime = blob.type && blob.type.startsWith("image/") ? blob.type : "image/png";
+          await navigator.clipboard.write([new ClipboardItem({ [mime]: blob })]);
+          ok = true;
+        }
+      } else if (resolvedUrl || att.name) {
+        await navigator.clipboard.writeText(att.localPath || resolvedUrl || att.name);
+        ok = true;
+      }
+      if (ok) {
+        setCopiedAttId(att.id);
+        window.setTimeout(() => {
+          setCopiedAttId((cur) => (cur === att.id ? null : cur));
+        }, 1400);
+      }
+    } catch {
+      // ignore clipboard errors
+    }
+  };
 
   const handleRetrySync = async (attId: string) => {
     if (syncingIds[attId]) return;
@@ -1333,6 +1373,22 @@ function MessageAttachmentsList({
                   ) : null}
                   <button
                     type="button"
+                    aria-label="复制图片"
+                    title={copiedAttId === img.id ? "已复制" : "复制图片"}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void handleCopyAttachment(img);
+                    }}
+                    className="inline-flex h-[24px] w-[24px] items-center justify-center rounded-full border-0 text-[var(--ink-primary)] cursor-pointer"
+                    style={{
+                      background: "color-mix(in srgb, var(--bg-elevated) 92%, transparent)",
+                      boxShadow: "0 0 0 0.5px var(--edge-strong)",
+                    }}
+                  >
+                    {copiedAttId === img.id ? <Check size={11.5} /> : <Copy size={11.5} />}
+                  </button>
+                  <button
+                    type="button"
                     aria-label="转发图片"
                     title="转发"
                     onClick={(e) => {
@@ -1407,6 +1463,17 @@ function MessageAttachmentsList({
                       <span>{isSyncing ? "同步中" : "重试同步"}</span>
                     </button>
                   ) : null}
+
+                  <button
+                    type="button"
+                    aria-label="复制文件"
+                    title={copiedAttId === file.id ? "已复制文件" : "复制文件"}
+                    onClick={() => void handleCopyAttachment(file)}
+                    className="tp-icon-btn opacity-0 transition-opacity group-hover/file:opacity-100 focus:opacity-100"
+                    style={{ width: 24, height: 24 }}
+                  >
+                    {copiedAttId === file.id ? <Check size={12.5} /> : <Copy size={12.5} />}
+                  </button>
 
                   <button
                     type="button"
@@ -2210,18 +2277,37 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
   }
 
   const handleCopy = () => {
+    const finishCopied = () => {
+      setCopied(true);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopied(false);
+      }, 1200);
+    };
+    const textToCopy = (msg.text || "").trim();
+    if (!textToCopy && (msg.attachments?.length ?? 0) > 0) {
+      const firstAtt = msg.attachments![0]!;
+      const resolvedUrl = firstAtt.url ? resolveAttachmentUrl(firstAtt.url) : "";
+      if (window.threePace?.copyAttachmentToClipboard) {
+        void window.threePace
+          .copyAttachmentToClipboard({
+            localPath: firstAtt.localPath,
+            url: resolvedUrl,
+            name: firstAtt.name,
+          })
+          .then((ok) => {
+            if (ok) finishCopied();
+          })
+          .catch(() => {});
+        return;
+      }
+    }
     void navigator.clipboard
       .writeText(msg.text)
-      .then(() => {
-        setCopied(true);
-        if (copyTimerRef.current !== null) {
-          window.clearTimeout(copyTimerRef.current);
-        }
-        copyTimerRef.current = window.setTimeout(() => {
-          copyTimerRef.current = null;
-          setCopied(false);
-        }, 1200);
-      })
+      .then(finishCopied)
       .catch(() => {});
   };
 

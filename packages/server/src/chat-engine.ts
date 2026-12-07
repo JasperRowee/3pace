@@ -495,9 +495,16 @@ export function pickRespondingBot(
     return explicitBot ?? slashInv?.bot ?? mentionedBot ?? null;
   }
 
-  // Priority 1 (bot_dm): always route to that DM's Bot
+  // Priority 1 (bot_dm): allow explicit @mention / slash / explicitBotId to override the DM's default Bot
   if (thread.kind === "bot_dm") {
-    return snap.bots.find((b) => b.id === thread.targetId) ?? snap.bots[0] ?? null;
+    return (
+      explicitBot ??
+      slashInv?.bot ??
+      mentionedBot ??
+      snap.bots.find((b) => b.id === thread.targetId) ??
+      snap.bots[0] ??
+      null
+    );
   }
 
   // Priority 2 (Explicit @mention, /@Bot slash command, or explicitBotId): unconditional
@@ -2903,7 +2910,12 @@ export function postThreadMessage(
     const bot = pickRespondingBot(snap, threadId, body.text, {
       explicitBotId:
         body.targetBotId ??
-        (!isModelPinned && !isMentionOnly && !explicitMentionedBot && !repliedToBot && activeLiveTaskLine?.liveTaskCard?.leadBotId
+        (thread.kind !== "friend_dm" &&
+        !isModelPinned &&
+        !isMentionOnly &&
+        !explicitMentionedBot &&
+        !repliedToBot &&
+        activeLiveTaskLine?.liveTaskCard?.leadBotId
           ? activeLiveTaskLine.liveTaskCard.leadBotId
           : contextualCapsuleBotId),
       replyToId: body.replyToId,

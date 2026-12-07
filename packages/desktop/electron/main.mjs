@@ -1487,9 +1487,7 @@ function registerIpcHandlers() {
     }
   });
 
-  ipcMain.handle("threePace:copyFileToClipboard", async (_event, absPath) => {
-    if (typeof absPath !== "string" || !absPath.trim()) return false;
-    const resolvedPath = path.resolve(absPath.trim());
+  const copyLocalPathToPasteboard = (resolvedPath) => {
     if (!fs.existsSync(resolvedPath)) return false;
     try {
       if (process.platform === "darwin") {
@@ -1522,6 +1520,43 @@ function registerIpcHandlers() {
       }
       clipboard.writeText(resolvedPath);
       return true;
+    } catch {
+      return false;
+    }
+  };
+
+  ipcMain.handle("threePace:copyFileToClipboard", async (_event, absPath) => {
+    if (typeof absPath !== "string" || !absPath.trim()) return false;
+    const resolvedPath = path.resolve(absPath.trim());
+    return copyLocalPathToPasteboard(resolvedPath);
+  });
+
+  ipcMain.handle("threePace:copyAttachmentToClipboard", async (_event, payload) => {
+    const rawLocalPath = typeof payload?.localPath === "string" ? payload.localPath.trim() : "";
+    if (rawLocalPath) {
+      const resolved = path.resolve(rawLocalPath);
+      if (fs.existsSync(resolved)) {
+        return copyLocalPathToPasteboard(resolved);
+      }
+    }
+    const rawUrl = typeof payload?.url === "string" ? payload.url.trim() : "";
+    if (!rawUrl) return false;
+    try {
+      const fetchUrl = rawUrl.startsWith("http://") || rawUrl.startsWith("https://")
+        ? rawUrl
+        : `http://127.0.0.1:${SERVER_PORT}${rawUrl.startsWith("/") ? rawUrl : `/${rawUrl}`}`;
+      const res = await fetch(fetchUrl);
+      if (!res.ok) return false;
+      const buf = Buffer.from(await res.arrayBuffer());
+      const rawName = typeof payload?.name === "string" && payload.name.trim()
+        ? payload.name.trim()
+        : path.basename(new URL(fetchUrl).pathname) || "attachment";
+      const safeName = rawName.replace(/[/\\:*?"<>|\x00-\x1f]/g, "_").slice(0, 180) || "attachment";
+      const clipDir = path.join(os.tmpdir(), "3pace-clipboard");
+      fs.mkdirSync(clipDir, { recursive: true });
+      const targetPath = path.join(clipDir, safeName);
+      fs.writeFileSync(targetPath, buf);
+      return copyLocalPathToPasteboard(targetPath);
     } catch {
       return false;
     }

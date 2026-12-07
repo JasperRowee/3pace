@@ -438,6 +438,65 @@ const TOOLS = [
     },
   },
   {
+    name: "run_workflow_net",
+    description:
+      "Execute an existing or ad-hoc Lego Workflow Net via 3pace's real Workflow Net engine (with real-time Task panel progress and approval gates). Prefer this whenever the user asks for multi-branch blind arena, parallel dispatch, or a named 3pace workflow.",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        threadId: {
+          type: "string",
+          description: "Optional thread ID (defaults to THREEPACE_THREAD_ID).",
+        },
+        netId: {
+          type: "string",
+          description: "Optional existing Workflow Net ID to run.",
+        },
+        netName: {
+          type: "string",
+          description: "Optional existing Workflow Net name (exact or substring) or title for dynamicBlocks.",
+        },
+        triggerInput: {
+          type: "string",
+          description: "Input prompt / goal fed into the workflow trigger.",
+        },
+        dynamicBlocks: {
+          type: "array",
+          description:
+            "Optional quick Lego workflow blocks (e.g. dispatch blind/parallel with branchDesignFirst/branchExecuteMode/effort, converge, test, return, requireApproval).",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string" },
+              label: { type: "string" },
+              blockKind: {
+                type: "string",
+                enum: ["interview", "design", "execute", "test", "dispatch", "converge", "return", "archive"],
+              },
+              requireApproval: { type: "boolean" },
+              effort: { type: "string", enum: ["low", "medium", "high"] },
+              executeMode: { type: "string", enum: ["direct", "tdd", "readonly"] },
+              testMethod: { type: "string", enum: ["unit_build", "browser_check", "script"] },
+              dispatchCategory: { type: "string", enum: ["blind", "parallel", "pool"] },
+              branchDesignFirst: { type: "boolean" },
+              branchExecuteMode: { type: "string", enum: ["direct", "tdd", "readonly"] },
+              branchTestAfter: { type: "boolean" },
+              convergeMode: { type: "string", enum: ["blind_judge", "merge", "present_all"] },
+              independentReview: { type: "boolean" },
+              reviewerBotId: { type: "string" },
+              reviewerBotName: { type: "string" },
+              returnTargetNodeId: { type: "string" },
+              returnMaxCount: { type: "integer" },
+              returnCondition: { type: "string", enum: ["on_fail", "always"] },
+              instruction: { type: "string" },
+            },
+          },
+        },
+      },
+    },
+  },
+  {
     name: "dispatch_parallel_tasks",
     description:
       "Dispatch 2 to 5 parallel subtasks directly to room Bots or subagent workers even without an attached workflow. Returns tracked taskLineId and taskIds immediately.",
@@ -968,6 +1027,16 @@ async function handleToolCall(name, args = {}) {
       threadId: safeArgs.threadId || DEFAULT_THREAD_ID || null,
       ...(typeof safeArgs.projectId === "string" ? { projectId: safeArgs.projectId } : {}),
       createdBy: "bot",
+    });
+  }
+
+  if (name === "run_workflow_net") {
+    return await callServer("POST", "/api/internal/collab/run-workflow-net", {
+      threadId: safeArgs.threadId || DEFAULT_THREAD_ID || null,
+      ...(typeof safeArgs.netId === "string" && safeArgs.netId.trim() ? { netId: safeArgs.netId.trim() } : {}),
+      ...(typeof safeArgs.netName === "string" && safeArgs.netName.trim() ? { netName: safeArgs.netName.trim() } : {}),
+      ...(typeof safeArgs.triggerInput === "string" ? { triggerInput: safeArgs.triggerInput } : {}),
+      ...(Array.isArray(safeArgs.dynamicBlocks) ? { dynamicBlocks: safeArgs.dynamicBlocks } : {}),
     });
   }
 

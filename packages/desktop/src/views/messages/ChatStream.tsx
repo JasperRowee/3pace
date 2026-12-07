@@ -1133,12 +1133,13 @@ export function ChatStream({
     [group, snapshot.friends],
   );
 
-  // Live Recipient Feedback calculation
+  // Live Recipient Feedback calculation (works in group, friend_dm, and bot_dm)
   const explicitMentionBots = useMemo<Bot[]>(() => {
-    if (!group || !draft) return [];
+    if (!draft) return [];
+    const pool = group ? memberBots : snapshot.bots;
     const matched: Bot[] = [];
     const lowerDraft = draft.toLowerCase();
-    for (const b of memberBots) {
+    for (const b of pool) {
       const needle = b.name.toLowerCase();
       if (!needle) continue;
       const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -1148,7 +1149,7 @@ export function ChatStream({
       }
     }
     return matched;
-  }, [group, draft, memberBots]);
+  }, [group, draft, memberBots, snapshot.bots]);
 
   const explicitMentionFriends = useMemo<Friend[]>(() => {
     if (!group || !draft || groupFriends.length === 0) return [];
@@ -1167,7 +1168,10 @@ export function ChatStream({
   }, [group, draft, groupFriends]);
 
   const recipientBots = useMemo<Bot[]>(() => {
-    if (!group) return dmBot ? [dmBot] : [];
+    if (!group) {
+      if (explicitMentionBots.length > 0) return explicitMentionBots;
+      return dmBot ? [dmBot] : [];
+    }
     if (explicitMentionBots.length > 0) return explicitMentionBots;
     // If user only @mentioned human friend(s) in the group, no AI bot is targeted
     if (explicitMentionFriends.length > 0) return [];
@@ -1624,12 +1628,14 @@ export function ChatStream({
           style={{ "--tp-chip-ink": chipInk } as CSSProperties}
         >
           <span className="tp-mention-editor-chip-at">
-            {atom.raw[0]}
+            <span className="tp-mention-editor-chip-at-glyph" aria-hidden="true">
+              {atom.raw[0]}
+            </span>
             <span className="tp-mention-editor-chip-face">
               {atom.candidate.bot ? (
                 <BotAvatar
                   bot={atom.candidate.bot}
-                  size={15}
+                  size={14}
                   staticOnly
                   bleed
                   title={null}
@@ -2467,10 +2473,13 @@ export function ChatStream({
               recipientBots[0]
             ? recipientBots[0].id
             : undefined
-        : undefined;
+        : !group && explicitMentionBots.length === 1
+          ? explicitMentionBots[0]!.id
+          : undefined;
 
     const expectsBotReply =
       thread.kind === "bot_dm" ||
+      (thread.kind === "friend_dm" && explicitMentionBots.length > 0) ||
       (thread.kind === "group" &&
         (isMentionOnlyRouting
           ? hasExplicitBotTarget
@@ -2478,7 +2487,7 @@ export function ChatStream({
     if (expectsBotReply) {
       setAwaitingBotReply({
         threadId: sendThreadId,
-        botId: dmBot?.id ?? singleRoutedBotId ?? targetIds[0] ?? null,
+        botId: singleRoutedBotId ?? targetIds[0] ?? dmBot?.id ?? null,
         at: Date.now(),
       });
     }

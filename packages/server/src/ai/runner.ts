@@ -83,6 +83,7 @@ import {
 import { generateImage, generateVideo } from "./media-gen.ts";
 import {
   type CliEngineId,
+  type CliToolEvent,
   type OpenAiToolDefinition,
   type OpenAiToolExecutor,
   type StreamRunHandle,
@@ -181,6 +182,7 @@ export const THREEPACE_PLATFORM_HANDBOOK = [
   "  - `start_interview_card({ topic, questions, threadId?, botId? })`: pop a structured <=5-question interactive alignment card (with recommended defaults) when critical human decisions are needed before coding.",
   "  - `commit_design_spec({ title, specMarkdown, projectId?, autoWakeExecution?, threadId?, botId? })`: persist a Design Spec document into the workspace, post a concise spec card into the thread, and optionally auto-wake Turn 2 for execution.",
   "  - `create_workflow_net({ prompt, threadId?, projectId? })`: generate and save a visual Workflow Net DAG (standing trigger flow or ephemeral run-time flow) directly from natural conversation.",
+  "  - `run_workflow_net({ threadId?, netId?, netName?, triggerInput?, dynamicBlocks? })`: execute a saved or ad-hoc Lego Workflow Net through 3pace's real workflow engine (with live Task progress & approval gates).",
   "- Approvals: workflow plan approvals can be approved, cancelled, or stopped by any human group member via P2P relay; OS/terminal/file permission approvals remain strictly on the Bot owner's local machine.",
   "",
   "5. Protected App Bundle (Read-Only Guardrail):",
@@ -841,6 +843,183 @@ function syncLiveTaskCardToolCallsInDraft(
   if (cardMsg) {
     cardMsg.liveTaskCard = structuredClone(tl.liveTaskCard);
   }
+}
+
+function normalizeSyncedToolName(raw: string): string {
+  const trimmed = raw.trim().toLowerCase();
+  const afterColon = trimmed.includes(":") ? trimmed.slice(trimmed.lastIndexOf(":") + 1) : trimmed;
+  const afterDoubleUnderscore = afterColon.includes("__")
+    ? afterColon.slice(afterColon.lastIndexOf("__") + 2)
+    : afterColon;
+  return afterDoubleUnderscore.trim();
+}
+
+function mapExternalStepStatus(raw: unknown): "pending" | "running" | "done" | "blocked" {
+  const s = String(raw ?? "").trim().toLowerCase();
+  if (s === "done" || s === "completed" || s === "skipped" || s === "finished") return "done";
+  if (s === "in_progress" || s === "running" || s === "active" || s === "working") return "running";
+  if (s === "failed" || s === "blocked" || s === "error") return "blocked";
+  return "pending";
+}
+
+function mirrorStepsToLiveTaskCardInDraft(
+  snap: AppBootstrapSnapshot,
+  threadId: string,
+  tl: TaskLineItem,
+  now: number,
+): void {
+  if (!tl.liveTaskCard) return;
+  tl.liveTaskCard.steps = tl.steps.map((s) => ({
+    id: s.id,
+    title: s.title,
+    status: s.status,
+  }));
+  tl.liveTaskCard.updatedAt = now;
+  const cardMsg = (snap.messagesByThread[threadId] ?? []).find(
+    (m) => m.kind === "task_card" && m.liveTaskCard?.taskLineId === tl.id,
+  );
+  if (cardMsg) {
+    cardMsg.liveTaskCard = structuredClone(tl.liveTaskCard);
+  }
+}
+
+export function syncToolEventToTaskLineInDraft(
+  snap: AppBootstrapSnapshot,
+  threadId: string,
+  taskLineId: string | null | undefined,
+  botId: string,
+  tool: CliToolEvent,
+): boolean {
+  const tl =
+    (taskLineId ? (snap.taskLines ?? []).find((t) => t.id === taskLineId) : undefined) ??
+    (snap.taskLines ?? []).find(
+      (t) =>
+        t.threadId === threadId &&
+        t.leadBotId === botId &&
+        (t.status === "running" || t.status === "waiting_user"),
+    );
+  if (!tl) return false;
+
+  const toolName = normalizeSyncedToolName(tool.name);
+  const input = tool.input ?? {};
+  const now = Date.now();
+  const botName = snap.bots.find((b) => b.id === botId)?.name;
+
+  if (toolName === "update_steps" || toolName === "todowrite" || toolName === "todo_write" || toolName === "update_plan") {
+    const rawList = input.steps ?? input.todos ?? input.plan;
+    if (!Array.isArray(rawList) || rawList.length === 0) return false;
+    const mapped: TaskLineItem["steps"] = [];
+    for (let i = 0; i < rawList.length; i += 1) {
+      const item = rawList[i];
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      const title = String(rec.title ?? rec.content ?? rec.step ?? rec.label ?? "").trim();
+      if (!title) continue;
+      mapped.push({
+        id: `sync_step_${i + 1}`,
+        title: title.slice(0, 80),
+        status: mapExternalStepStatus(rec.status),
+        ...(botName ? { assigneeName: botName } : {}),
+      });
+    }
+    if (mapped.length === 0) return false;
+    tl.steps = mapped;
+    const doneCount = mapped.filter((s) => s.status === "done").length;
+    tl.progressPct = Math.round((doneCount / mapped.length) * 100);
+    tl.updatedAt = now;
+    mirrorStepsToLiveTaskCardInDraft(snap, threadId, tl, now);
+    return true;
+  }
+
+  if (toolName === "invoke_subagent" || toolName === "spawn_subagent" || toolName === "task") {
+    const role = String(input.Role ?? input.role ?? input.subagent_type ?? input.TypeName ?? "").trim();
+    const prompt = String(input.Prompt ?? input.prompt ?? input.description ?? tool.summary ?? "").trim();
+    const title = role
+      ? prompt
+        ? `${role}: ${prompt.slice(0, 48)}`
+        : role
+      : prompt
+        ? `子代理: ${prompt.slice(0, 48)}`
+        : "子代理任务";
+    const keySlug = (role || title).toLowerCase().replace(/[^a-z0-9\u4e00-\u9fa5]+/g, "_").slice(0, 32) || "worker";
+    const stepId = `subagent_${keySlug}`;
+    const nextStatus: "running" | "done" = tool.state === "done" ? "done" : "running";
+
+    const existingStep =
+      tl.steps.find((s) => s.id === stepId) ??
+      (role ? tl.steps.find((s) => s.id.startsWith("subagent_") && s.assigneeName === role) : undefined);
+
+    if (existingStep) {
+      existingStep.status = nextStatus;
+      if (title.length > existingStep.title.length) existingStep.title = title.slice(0, 80);
+    } else {
+      tl.steps.push({
+        id: stepId,
+        title: title.slice(0, 80),
+        status: nextStatus,
+        assigneeName: role || botName || "Subagent",
+      });
+    }
+
+    tl.subagents ??= [];
+    const existingSub = tl.subagents.find((sub) => sub.id === stepId);
+    if (existingSub) {
+      existingSub.status = nextStatus;
+      if (prompt) existingSub.summary = prompt.slice(0, 120);
+    } else {
+      tl.subagents.push({
+        id: stepId,
+        role: role || "Subagent",
+        botId,
+        status: nextStatus,
+        summary: (prompt || title).slice(0, 120),
+        startedAt: now,
+      });
+    }
+
+    const total = tl.steps.length;
+    const doneCount = tl.steps.filter((s) => s.status === "done").length;
+    tl.progressPct = total > 0 ? Math.round((doneCount / total) * 100) : 0;
+    tl.updatedAt = now;
+    mirrorStepsToLiveTaskCardInDraft(snap, threadId, tl, now);
+    return true;
+  }
+
+  return false;
+}
+
+function markRunningSubagentStepsDoneInDraft(
+  snap: AppBootstrapSnapshot,
+  threadId: string,
+  taskLineId: string | null | undefined,
+  botId: string,
+): void {
+  const tl =
+    (taskLineId ? (snap.taskLines ?? []).find((t) => t.id === taskLineId) : undefined) ??
+    (snap.taskLines ?? []).find(
+      (t) => t.threadId === threadId && t.leadBotId === botId && t.status === "running",
+    );
+  if (!tl) return;
+  let changed = false;
+  for (const s of tl.steps) {
+    if (s.id.startsWith("subagent_") && s.status === "running") {
+      s.status = "done";
+      changed = true;
+    }
+  }
+  for (const sub of tl.subagents ?? []) {
+    if (sub.id.startsWith("subagent_") && sub.status === "running") {
+      sub.status = "done";
+      changed = true;
+    }
+  }
+  if (!changed) return;
+  const now = Date.now();
+  const total = tl.steps.length;
+  const doneCount = tl.steps.filter((s) => s.status === "done").length;
+  tl.progressPct = total > 0 ? Math.round((doneCount / total) * 100) : 0;
+  tl.updatedAt = now;
+  mirrorStepsToLiveTaskCardInDraft(snap, threadId, tl, now);
 }
 
 function emitTurnCompleteOnce(run: ActiveRun, info: TurnCompleteInfo): void {
@@ -1626,6 +1805,7 @@ export function buildSplitPromptContext(
         teammateSummary,
         "How to execute and collaborate:",
         "- CRITICAL RULE: Unless the user explicitly names a specific fixed teammate (e.g. `@Taffy` / \"让 Taffy 来\"), you MUST ALWAYS use `spawn_workers` for parallel tasks, multi-page testing, audits, research, or multi-part execution — NEVER write `@Teammate` in your reply text or call `coordinate_bots` as a substitute for ephemeral workers.",
+        "- WORKFLOW ENGINE RULE: When the user explicitly requests a multi-branch blind arena, parallel dispatch pipeline, or named 3pace Lego workflow (e.g. 「两路盲选」「多模型盲选」「并行派单」「先设计再TDD」), call `run_workflow_net({ threadId?, netId?, netName?, triggerInput?, dynamicBlocks? })` to execute via 3pace's real Workflow Net engine (with live Task progress & approval gates) instead of privately spawning opaque CLI subagents.",
         "- For heavy coding, research, audits, multi-page testing, or parallel multi-part execution, call `spawn_workers({ workers: [{ role, engine?, model?, task, resumeSessionId? }] })` (freely choose worker count and models) so you and fixed teammates stay responsive to chat, inspect, and dispatch. Temporary workers inherit Project Memory automatically, run concurrently without polluting the contacts/groups list, and return their outputs to resume you automatically. Pass `resumeSessionId` to continue a worker's exact CLI session for rework.",
         "- Call `list_bots` / `list_rooms` to inspect fixed teammates and rooms.",
         "- ONLY call `coordinate_bots({ botIds, message, groupId? })` when the user explicitly requests a specific fixed teammate by name/role. After calling `spawn_workers` or `coordinate_bots`, finish your turn immediately — do NOT poll or wait; their results will automatically resume you.",
@@ -2858,6 +3038,7 @@ export async function runSinglePrompt(
     onDelta?: (d: string) => void;
     onResetStream?: () => void;
     onStatus?: (statusText: string) => void;
+    onToolEvent?: (tool: CliToolEvent) => void;
     onActivity?: () => void;
   },
 ): Promise<string> {
@@ -2948,6 +3129,7 @@ export async function runSinglePrompt(
         opts.onActivity,
         {
           onStatus: opts.onStatus,
+          onToolEvent: opts.onToolEvent,
         },
       );
     } catch (err) {
@@ -3245,6 +3427,7 @@ export async function runSinglePrompt(
                 }),
                 maxToolIterations: 12,
                 onStatus: opts.onStatus,
+                onToolEvent: opts.onToolEvent,
               }
             : {};
 
@@ -3450,6 +3633,7 @@ export async function runSinglePrompt(
                   }
                 : {}),
               onStatus: opts.onStatus,
+              onToolEvent: opts.onToolEvent,
               onSessionId,
               onActivity: opts.onActivity,
             });
@@ -3498,6 +3682,7 @@ export async function runSinglePrompt(
                   }
                 : {}),
               onStatus: opts.onStatus,
+              onToolEvent: opts.onToolEvent,
               onSessionId,
               onActivity: opts.onActivity,
             });
@@ -3547,6 +3732,7 @@ export async function runSinglePrompt(
                   }
                 : {}),
               onStatus: opts.onStatus,
+              onToolEvent: opts.onToolEvent,
               onSessionId,
               onActivity: opts.onActivity,
             });
@@ -4422,12 +4608,30 @@ export function startThreadAiRun(
     });
   };
 
+  const onToolEvent = (tool: CliToolEvent) => {
+    resetIdleWatchdog();
+    if (activeRuns.get(runKey) !== run) return;
+    store.mutate("ai_tool_step_sync", (snap) => {
+      syncToolEventToTaskLineInDraft(snap, params.threadId, run.taskLineId, params.bot.id, tool);
+    });
+  };
+
   const onStatus = (statusText: string) => {
     resetIdleWatchdog();
     if (activeRuns.get(runKey) !== run) return;
     const clean = statusText.trim();
     if (!clean) return;
     const toolChanged = recordToolStatusOnRun(run, clean);
+    const parsedTool = parseToolStatus(clean);
+    if (parsedTool && normalizeSyncedToolName(parsedTool.name) === "invoke_subagent") {
+      store.mutate("ai_tool_step_sync", (snap) => {
+        syncToolEventToTaskLineInDraft(snap, params.threadId, run.taskLineId, params.bot.id, {
+          name: parsedTool.name,
+          state: "running",
+          summary: parsedTool.summary,
+        });
+      });
+    }
     if (clean === lastStatusText && !pendingStatusText && !toolChanged) return;
     const elapsed = Date.now() - lastStatusAt;
     if (elapsed >= STATUS_THROTTLE_MS) {
@@ -4474,6 +4678,9 @@ export function startThreadAiRun(
             }
           }
           syncLiveTaskCardToolCallsInDraft(snap, params.threadId, run.taskLineId, run.toolCalls);
+          if (finishedRunningTools) {
+            markRunningSubagentStepsDoneInDraft(snap, params.threadId, run.taskLineId, params.bot.id);
+          }
         }
       });
     }
@@ -4565,6 +4772,7 @@ export function startThreadAiRun(
                 }
               },
               onStatus,
+              onToolEvent,
               onActivity: resetIdleWatchdog,
             });
       workPromise.catch(() => { /* handled via Promise.race */ });

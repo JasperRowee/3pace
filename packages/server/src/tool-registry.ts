@@ -45,7 +45,12 @@ import { startThreadLoop } from "./runtime/loop-engine.ts";
 import { savePersistentMemory, type SaveMemoryAction, type SaveMemoryScope } from "./runtime/memory-ops.ts";
 import { notifyPairedMobiles } from "./runtime/push-notify.ts";
 import { createWakeup } from "./runtime/wakeups.ts";
-import { generateWorkflowNetFromPrompt } from "./runtime/workflow-net.ts";
+import {
+  type DynamicLegoBlockSpec,
+  generateWorkflowNetFromPrompt,
+  resolveOrCreateDynamicWorkflowNet,
+  startWorkflowNetRunAsync,
+} from "./runtime/workflow-net.ts";
 import { applyBoardOrSlideOp, applyDocEdit, applyLocalRepoDiff, applySheetCenterAndOps } from "./tool-doc-ops.ts";
 import {
   type MiniAppDomCommand,
@@ -116,6 +121,7 @@ export const TOOL_DESCRIPTORS: ToolDescriptor[] = [
   { name: "browser_click", category: "browser", description: "在真实 Chrome Live Browser 指定坐标 (x, y) 模拟真实鼠标点击", surface: "browser" },
   { name: "browser_type", category: "browser", description: "在真实 Chrome Live Browser 当前焦点输入框中输入文本", surface: "browser" },
   { name: "create_workflow_net", category: "automation", description: "根据自然语言描述生成并保存可视化 Workflow Net 工作流网（支持常驻触发与临时编排 DAG）", surface: "read" },
+  { name: "run_workflow_net", category: "automation", description: "通过 3pace 真实工作流引擎执行已保存或临时乐高编排的 Workflow Net（支持 netId / netName / dynamicBlocks），实时同步任务进度与审批卡", surface: "read" },
   { name: "dispatch_parallel_tasks", category: "automation", description: "无需绑定工作流即可直接并行派发 2–5 个子任务给房间成员 Bot 或子代理执行并追踪任务 ID", surface: "read" },
   { name: "start_blind_review", category: "automation", description: "向 2 个以上房间 Bot 发起独立盲选作答并汇总对比，避免互相干扰", surface: "read" },
   { name: "start_task_loop", category: "automation", description: "在当前会话启动带验收命令与最大轮次保护的持续迭代攻坚循环（Loop）", surface: "read" },
@@ -283,6 +289,62 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
       return { ok: false, status: "confirmation_required", code: "WORKFLOW_NET_CREATE_FAILED", reason: res.error };
     }
     return { ok: true, status: "executed", code: "OK", data: res as unknown as Record<string, unknown> };
+  }
+
+  if (input.tool === "run_workflow_net") {
+    const args = input.args ?? {};
+    const snapNow = store.getSnapshot();
+    const resolvedThreadId =
+      (typeof args.threadId === "string" && args.threadId.trim()) ||
+      input.threadId ||
+      snapNow.bots.find((b) => b.id === input.botId)?.dmThreadId ||
+      snapNow.threads[0]?.id ||
+      null;
+    const resolved = resolveOrCreateDynamicWorkflowNet(store, {
+      threadId: resolvedThreadId,
+      projectId:
+        typeof args.projectId === "string"
+          ? args.projectId
+          : input.projectId !== undefined
+            ? input.projectId
+            : null,
+      netId: typeof args.netId === "string" ? args.netId : null,
+      netName: typeof args.netName === "string" ? args.netName : null,
+      triggerInput: typeof args.triggerInput === "string" ? args.triggerInput : undefined,
+      dynamicBlocks: Array.isArray(args.dynamicBlocks) ? (args.dynamicBlocks as DynamicLegoBlockSpec[]) : undefined,
+    });
+    if (!resolved.ok || !resolved.net) {
+      return {
+        ok: false,
+        status: "confirmation_required",
+        code: "WORKFLOW_NET_RUN_FAILED",
+        reason: resolved.error || "无法定位或构建 Workflow Net",
+      };
+    }
+    const runRes = startWorkflowNetRunAsync(store, resolved.net.id, {
+      threadId: resolvedThreadId,
+      triggerInput: typeof args.triggerInput === "string" ? args.triggerInput : undefined,
+      dryRun: args.dryRun === true,
+    });
+    if (!runRes.ok || !runRes.run) {
+      return {
+        ok: false,
+        status: "confirmation_required",
+        code: "WORKFLOW_NET_RUN_FAILED",
+        reason: runRes.error || "启动 Workflow Net 失败",
+      };
+    }
+    return {
+      ok: true,
+      status: "executed",
+      code: "OK",
+      data: {
+        runId: runRes.run.id,
+        netId: resolved.net.id,
+        netName: resolved.net.name,
+        status: runRes.run.status,
+      },
+    };
   }
 
   if (input.tool === "dispatch_parallel_tasks") {

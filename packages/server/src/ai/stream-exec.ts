@@ -7,10 +7,18 @@ export interface StreamRunHandle {
   child?: ChildProcess;
 }
 
+export interface CliToolEvent {
+  name: string;
+  state?: "running" | "done";
+  input?: Record<string, unknown>;
+  summary?: string;
+}
+
 export type CliStreamEvent =
   | { kind: "text"; text: string }
   | { kind: "status"; statusText: string }
-  | { kind: "session"; sessionId: string };
+  | { kind: "session"; sessionId: string }
+  | { kind: "tool_event"; tool: CliToolEvent };
 
 export type CliEffortLevel = NonNullable<Bot["effortLevel"]>;
 
@@ -28,14 +36,80 @@ export interface RunCliEngineOptions {
   codexConfigOverrides?: string[];
   systemPrompt?: string;
   onStatus?: (statusText: string) => void;
+  onToolEvent?: (tool: CliToolEvent) => void;
   onSessionId?: (sessionId: string) => void;
   onActivity?: () => void;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+      try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          return parsed as Record<string, unknown>;
+        }
+      } catch {
+        return undefined;
+      }
+    }
+    return undefined;
+  }
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : undefined;
+}
+
+const TASK_SYNC_TOOL_NAMES = new Set([
+  "update_steps",
+  "todowrite",
+  "todo_write",
+  "update_plan",
+  "invoke_subagent",
+  "spawn_subagent",
+  "task",
+]);
+
+function isTaskSyncToolName(raw: string): boolean {
+  const lower = raw.trim().toLowerCase();
+  const afterColon = lower.includes(":") ? lower.slice(lower.lastIndexOf(":") + 1) : lower;
+  const normalized = afterColon.includes("__") ? afterColon.slice(afterColon.lastIndexOf("__") + 2) : afterColon;
+  return TASK_SYNC_TOOL_NAMES.has(normalized.trim());
+}
+
+function extractToolEventFromRecord(
+  rec: Record<string, unknown>,
+  fallbackState?: "running" | "done",
+): CliToolEvent | null {
+  const fnRec = asRecord(rec.function);
+  const toolInfo = asRecord(rec.tool_info);
+  const rawName =
+    rec.name ?? rec.tool_name ?? rec.tool ?? fnRec?.name ?? toolInfo?.name;
+  if (typeof rawName !== "string" || !rawName.trim()) return null;
+  if (!isTaskSyncToolName(rawName)) return null;
+  const input =
+    asRecord(rec.input) ??
+    asRecord(rec.tool_input) ??
+    asRecord(rec.arguments) ??
+    asRecord(rec.args) ??
+    asRecord(rec.params) ??
+    asRecord(fnRec?.arguments) ??
+    asRecord(toolInfo?.input) ??
+    asRecord(toolInfo?.arguments) ??
+    asRecord(toolInfo?.args);
+  const rawState = String(rec.state ?? rec.status ?? "").trim().toUpperCase();
+  const state: "running" | "done" =
+    rawState === "DONE" || rawState === "COMPLETED" || rawState === "SUCCESS" || rawState === "FINISHED"
+      ? "done"
+      : fallbackState ?? "running";
+  const summary = typeof rec.summary === "string" && rec.summary.trim() ? rec.summary.trim() : undefined;
+  return {
+    name: rawName.trim(),
+    state,
+    ...(input ? { input } : {}),
+    ...(summary ? { summary } : {}),
+  };
 }
 
 function formatToolStatus(name: unknown, fallback = "正在调用工具…"): string {
@@ -168,7 +242,13 @@ export function parseCliEvent(engine: AiEngineId, line: string): CliStreamEvent[
       }
       if (evt.type === "content_block_start") {
         const cb = asRecord(evt.content_block);
-        if (cb) pushStatus(extractBlockStatus(cb));
+        if (cb) {
+          pushStatus(extractBlockStatus(cb));
+          if (cb.type === "tool_use" || cb.type === "tool_call" || cb.type === "function_call") {
+            const te = extractToolEventFromRecord(cb, "running");
+            if (te) events.push({ kind: "tool_event", tool: te });
+          }
+        }
         return events;
       }
       if (evt.type === "content_block_delta") {
@@ -183,13 +263,20 @@ export function parseCliEvent(engine: AiEngineId, line: string): CliStreamEvent[
       if (evt.type === "assistant") {
         const content = asRecord(evt.message)?.content;
         if (Array.isArray(content)) {
+          let pushedStatus = false;
           for (const part of content) {
             const block = asRecord(part);
             if (block) {
-              const status = extractBlockStatus(block);
-              if (status) {
-                pushStatus(status);
-                break;
+              if (block.type === "tool_use" || block.type === "tool_call" || block.type === "function_call") {
+                const te = extractToolEventFromRecord(block, "running");
+                if (te) events.push({ kind: "tool_event", tool: te });
+              }
+              if (!pushedStatus) {
+                const status = extractBlockStatus(block);
+                if (status) {
+                  pushStatus(status);
+                  pushedStatus = true;
+                }
               }
             }
           }
@@ -216,6 +303,11 @@ export function parseCliEvent(engine: AiEngineId, line: string): CliStreamEvent[
           return events;
         }
         const itemStatus = extractBlockStatus(item);
+        if (item.type === "tool_call" || item.type === "mcp_tool_call" || item.type === "function_call" || item.type === "tool_use") {
+          const doneFallback = evt.type === "item.completed" ? "done" : "running";
+          const te = extractToolEventFromRecord(item, doneFallback);
+          if (te) events.push({ kind: "tool_event", tool: te });
+        }
         if (itemStatus) {
           pushStatus(itemStatus);
           return events;
@@ -288,6 +380,8 @@ export function parseCliEvent(engine: AiEngineId, line: string): CliStreamEvent[
         if (stepType === "tool" || typeof su.tool_name === "string") {
           const toolInfo = asRecord(su.tool_info);
           pushStatus(formatToolStatus(su.tool_name ?? toolInfo?.name));
+          const te = extractToolEventFromRecord(su, state === "DONE" || state === "COMPLETED" ? "done" : "running");
+          if (te) events.push({ kind: "tool_event", tool: te });
         } else if (
           stepType === "thinking" ||
           stepType === "thought" ||
@@ -384,6 +478,8 @@ export function parseCliEvent(engine: AiEngineId, line: string): CliStreamEvent[
               asRecord(nestedCall?.function)?.name,
           ),
         );
+        const te = extractToolEventFromRecord(nestedCall ?? evt, "running");
+        if (te) events.push({ kind: "tool_event", tool: te });
         return events;
       }
       if (evt.type === "step_start") {
@@ -770,6 +866,8 @@ export async function runCliEngine(
           }
         } else if (evt.kind === "status") {
           options?.onStatus?.(evt.statusText);
+        } else if (evt.kind === "tool_event") {
+          options?.onToolEvent?.(evt.tool);
         } else if (evt.kind === "text") {
           const trimmedAcc = accumulated.trim();
           const trimmedEvt = evt.text.trim();
@@ -990,6 +1088,7 @@ export interface RunOpenAiStreamOptions {
   toolExecutor?: OpenAiToolExecutor;
   maxToolIterations?: number;
   onStatus?: (statusText: string) => void;
+  onToolEvent?: (tool: CliToolEvent) => void;
 }
 
 interface ChatCompletionToolCall {
@@ -1254,6 +1353,7 @@ export async function runOpenAiStream(
           parsedArgs = { _raw: tc.function.arguments };
         }
       }
+      options.onToolEvent?.({ name: toolName, state: "running", input: parsedArgs });
       let resultText: string;
       try {
         const rawRes = await options.toolExecutor(toolName, parsedArgs);
@@ -1263,6 +1363,8 @@ export async function runOpenAiStream(
           ok: false,
           error: toolErr instanceof Error ? toolErr.message : String(toolErr),
         });
+      } finally {
+        options.onToolEvent?.({ name: toolName, state: "done", input: parsedArgs });
       }
       if (resultText.length > MAX_TOOL_OUTPUT_CHARS) {
         resultText = `${resultText.slice(0, MAX_TOOL_OUTPUT_CHARS)}\n...[truncated ${resultText.length - MAX_TOOL_OUTPUT_CHARS} chars]`;

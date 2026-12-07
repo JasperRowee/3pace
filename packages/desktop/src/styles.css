@@ -85,34 +85,48 @@ body,
 
 .tp-mention-editor-chip-at {
   position: relative;
+  display: inline;
+}
+
+.tp-mention-editor-chip-at-glyph {
   color: transparent;
+  -webkit-text-fill-color: transparent;
+  opacity: 0;
+  user-select: none;
 }
 
 .tp-mention-editor-chip-face {
   position: absolute;
   left: 50%;
   top: 50%;
-  transform: translate(calc(-50% - 2px), -50%);
+  transform: translate(-50%, -50%);
   line-height: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  pointer-events: none;
+  color: var(--ink-primary);
+  -webkit-text-fill-color: initial;
+  opacity: 1;
 }
 
 .tp-mention-editor textarea {
   position: relative;
   color: transparent;
+  -webkit-text-fill-color: transparent;
   caret-color: var(--ink-primary);
   background: transparent;
 }
 
 .tp-mention-editor textarea::placeholder {
   color: var(--ink-muted);
+  -webkit-text-fill-color: var(--ink-muted);
   opacity: 1;
 }
 
 .tp-mention-editor textarea::selection {
   color: var(--ink-primary);
+  -webkit-text-fill-color: var(--ink-primary);
   background: var(--bg-hover);
 }
 

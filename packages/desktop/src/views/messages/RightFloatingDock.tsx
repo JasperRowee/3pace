@@ -2394,14 +2394,19 @@ function InlineTasksPanel({ focusedBotId }: { focusedBotId?: string | null }) {
     const isStopping = Boolean(stoppingTaskIds[task.id]);
     const jumpMessageId = thread ? resolveTaskMessageId(task, threadMessages) : null;
 
+    const showActionRow = Boolean(
+      (thread && jumpMessageId) || (variant === "active" && isActiveTask),
+    );
+
     return (
       <div key={task.id} className="flex flex-col">
         <div
           className={cn(
-            "flex w-full items-start gap-1.5 rounded-[10px] px-2 py-2 transition-colors",
+            "flex w-full flex-col gap-1.5 rounded-[10px] px-2 py-2 transition-colors",
             hasDetails && "hover:bg-[var(--bg-subtle)]",
           )}
         >
+          {/* Row 1: Bot avatar + full-width title + compact progress badge */}
           <button
             type="button"
             onClick={() => {
@@ -2409,7 +2414,7 @@ function InlineTasksPanel({ focusedBotId }: { focusedBotId?: string | null }) {
               setExpandedTaskIds((prev) => ({ ...prev, [task.id]: !isExpanded }));
             }}
             className={cn(
-              "flex min-w-0 flex-1 items-start gap-2 border-0 bg-transparent p-0 text-left outline-none",
+              "flex w-full min-w-0 items-start gap-2 border-0 bg-transparent p-0 text-left outline-none",
               hasDetails ? "cursor-pointer" : "cursor-default",
             )}
           >
@@ -2417,10 +2422,10 @@ function InlineTasksPanel({ focusedBotId }: { focusedBotId?: string | null }) {
               <TaskBotBadge bot={bot} status={task.status} />
             </div>
             <div className="flex min-w-0 flex-1 flex-col gap-1">
-              <div className="flex items-start justify-between gap-1.5">
+              <div className="flex items-start justify-between gap-2">
                 <span
                   className={cn(
-                    "min-w-0 flex-1 text-[12px] leading-[1.38] text-[var(--ink-primary)] line-clamp-2",
+                    "min-w-0 flex-1 break-words text-[12px] leading-[1.4] text-[var(--ink-primary)] line-clamp-2",
                     variant === "active" ? "font-medium" : "font-normal",
                   )}
                 >
@@ -2471,47 +2476,53 @@ function InlineTasksPanel({ focusedBotId }: { focusedBotId?: string | null }) {
             </div>
           </button>
 
-          <div className="mt-0.5 flex shrink-0 items-center gap-1">
-            {thread && jumpMessageId ? (
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  dispatchJumpToMessage(thread.id, jumpMessageId);
-                }}
-                title="跳转到对应消息气泡"
-                className="tp-press inline-flex h-[20px] shrink-0 cursor-pointer items-center gap-0.5 rounded-full border-0 px-1.5 text-[10px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
-                style={{
-                  background: "var(--bg-subtle)",
-                  border: "0.5px solid var(--edge-hairline)",
-                }}
-              >
-                <span>前往气泡</span>
-                <ArrowUpRight size={10} strokeWidth={2} className="shrink-0" />
-              </button>
-            ) : null}
+          {/* Row 2: Action buttons on subtle hairline sub-row so title is never squeezed */}
+          {showActionRow ? (
+            <div
+              className="flex items-center justify-end gap-1.5 pl-[26px] pt-1"
+              style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+            >
+              {thread && jumpMessageId ? (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    dispatchJumpToMessage(thread.id, jumpMessageId);
+                  }}
+                  title="跳转到对应消息气泡"
+                  className="tp-press inline-flex h-[20px] shrink-0 cursor-pointer items-center gap-0.5 rounded-full border-0 px-2 text-[10px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+                  style={{
+                    background: "var(--bg-subtle)",
+                    border: "0.5px solid var(--edge-hairline)",
+                  }}
+                >
+                  <span>前往气泡</span>
+                  <ArrowUpRight size={10} strokeWidth={2} className="shrink-0" />
+                </button>
+              ) : null}
 
-            {variant === "active" && isActiveTask ? (
-              <button
-                type="button"
-                disabled={isStopping}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  void handleStopTaskLine(task.id);
-                }}
-                title="停止此任务"
-                className="tp-press inline-flex h-[20px] shrink-0 cursor-pointer items-center gap-1 rounded-full px-1.5 text-[10px] font-medium transition-colors disabled:opacity-50"
-                style={{
-                  background: "color-mix(in srgb, var(--status-danger) 10%, transparent)",
-                  border: "0.5px solid color-mix(in srgb, var(--status-danger) 28%, transparent)",
-                  color: "var(--status-danger)",
-                }}
-              >
-                <Square size={7} fill="currentColor" className="shrink-0" />
-                <span>{isStopping ? "停止中" : "停止"}</span>
-              </button>
-            ) : null}
-          </div>
+              {variant === "active" && isActiveTask ? (
+                <button
+                  type="button"
+                  disabled={isStopping}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void handleStopTaskLine(task.id);
+                  }}
+                  title="停止此任务"
+                  className="tp-press inline-flex h-[20px] shrink-0 cursor-pointer items-center gap-1 rounded-full px-2 text-[10px] font-medium transition-colors disabled:opacity-50"
+                  style={{
+                    background: "color-mix(in srgb, var(--status-danger) 10%, transparent)",
+                    border: "0.5px solid color-mix(in srgb, var(--status-danger) 28%, transparent)",
+                    color: "var(--status-danger)",
+                  }}
+                >
+                  <Square size={7} fill="currentColor" className="shrink-0" />
+                  <span>{isStopping ? "停止中" : "停止"}</span>
+                </button>
+              ) : null}
+            </div>
+          ) : null}
         </div>
 
         {hasDetails && isExpanded ? (

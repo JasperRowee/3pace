@@ -3,6 +3,7 @@ import type {
   Bot,
   DocItem,
   Message,
+  TaskLineItem,
   WorkflowNetDefinition,
   WorkflowNetEdge,
   WorkflowNetKind,
@@ -528,7 +529,89 @@ function saveWorkflowNetRuns(store: ThreePaceStore, runs: WorkflowNetRun[]): voi
   store.broadcast({ type: "snapshot_updated", reason: "workflow_net_run_updated", at: Date.now() });
 }
 
-function upsertWorkflowNetRun(store: ThreePaceStore, run: WorkflowNetRun): void {
+function mapWorkflowNodeStatusToTaskStep(
+  status: WorkflowNetNodeRunState["status"] | undefined,
+): "pending" | "running" | "done" | "blocked" {
+  if (status === "done" || status === "skipped") return "done";
+  if (status === "running") return "running";
+  if (status === "waiting_gate" || status === "failed") return "blocked";
+  return "pending";
+}
+
+function syncWorkflowNetRunToTaskLine(
+  store: ThreePaceStore,
+  run: WorkflowNetRun,
+  netOverride?: WorkflowNetDefinition | null,
+): void {
+  const net = netOverride ?? getWorkflowNet(store, run.netId);
+  if (!net) return;
+  const stepNodes = net.nodes.filter((n) => n.type !== "trigger");
+  if (stepNodes.length === 0) return;
+
+  const taskLineId = `tl_wf_${run.id}`;
+  const now = Date.now();
+  const steps: TaskLineItem["steps"] = stepNodes.map((n) => ({
+    id: n.id,
+    title: n.label || n.id,
+    status: mapWorkflowNodeStatusToTaskStep(run.nodeStates[n.id]?.status),
+    ...(n.config.botName ? { assigneeName: n.config.botName } : {}),
+  }));
+  const doneCount = steps.filter((s) => s.status === "done").length;
+  const progressPct =
+    run.status === "completed"
+      ? 100
+      : Math.round((doneCount / Math.max(1, steps.length)) * 100);
+  const tlStatus: TaskLineItem["status"] =
+    run.status === "completed"
+      ? "done"
+      : run.status === "waiting_gate"
+        ? "waiting_user"
+        : run.status === "failed" || run.status === "cancelled"
+          ? "failed"
+          : "running";
+
+  store.mutate("workflow_net_taskline_sync", (draft) => {
+    draft.taskLines ??= [];
+    const leadBotId =
+      stepNodes.find((n) => n.config.botId)?.config.botId ??
+      draft.bots[0]?.id ??
+      "bot_workflow";
+    const existing = draft.taskLines.find((t) => t.id === taskLineId);
+    if (existing) {
+      existing.title = net.name;
+      existing.status = tlStatus;
+      existing.steps = steps;
+      existing.progressPct = progressPct;
+      existing.updatedAt = now;
+      if (tlStatus === "done" || tlStatus === "failed") {
+        existing.completedAt = run.finishedAt ?? now;
+      } else {
+        existing.completedAt = null;
+      }
+    } else {
+      draft.taskLines.unshift({
+        id: taskLineId,
+        threadId: run.threadId,
+        title: net.name,
+        status: tlStatus,
+        leadBotId,
+        steps,
+        subagents: [],
+        progressPct,
+        createdAt: run.startedAt,
+        completedAt: tlStatus === "done" || tlStatus === "failed" ? (run.finishedAt ?? now) : null,
+        source: "live",
+        updatedAt: now,
+      });
+    }
+  });
+}
+
+function upsertWorkflowNetRun(
+  store: ThreePaceStore,
+  run: WorkflowNetRun,
+  netOverride?: WorkflowNetDefinition | null,
+): void {
   const runs = loadWorkflowNetRuns(store);
   const idx = runs.findIndex((r) => r.id === run.id);
   run.updatedAt = Date.now();
@@ -538,6 +621,7 @@ function upsertWorkflowNetRun(store: ThreePaceStore, run: WorkflowNetRun): void 
     runs[idx] = run;
   }
   saveWorkflowNetRuns(store, runs);
+  syncWorkflowNetRunToTaskLine(store, run, netOverride);
 }
 
 function sanitizeNodes(rawNodes: unknown): WorkflowNetNode[] {
@@ -1192,6 +1276,152 @@ interface DagExecContext {
   prevOutput?: string;
   cwd?: string;
   executeAgentNode?: WorkflowNetAgentExecutor;
+  lastCheckFailed?: boolean;
+}
+
+const EFFORT_LABELS: Record<string, string> = {
+  low: "低强度",
+  medium: "中强度",
+  high: "高强度",
+};
+
+const EXECUTE_MODE_LABELS: Record<string, string> = {
+  direct: "直出编辑",
+  tdd: "TDD 测试先行",
+  readonly: "只读调研",
+};
+
+const TEST_METHOD_LABELS: Record<string, string> = {
+  unit_build: "单测与构建",
+  browser_check: "浏览器真机自检",
+  script: "自定义脚本",
+};
+
+const DISPATCH_CATEGORY_LABELS: Record<string, string> = {
+  blind: "多路盲选",
+  parallel: "并行拆单",
+  pool: "自领任务池",
+};
+
+const CONVERGE_MODE_LABELS: Record<string, string> = {
+  blind_judge: "盲审选优",
+  merge: "多路合并",
+  present_all: "分别展示交付",
+};
+
+export function synthesizeLegoBlockInstruction(node: WorkflowNetNode): string {
+  const cfg = node.config;
+  const blockKind = cfg.blockKind;
+  if (!blockKind) return node.label;
+
+  const effortTag = cfg.effort ? `（${EFFORT_LABELS[cfg.effort] ?? cfg.effort}）` : "";
+
+  if (blockKind === "interview") {
+    return `【需求采访对齐${effortTag}】针对当前目标梳理关键未知点，提出不超过 5 个关键决策问题并附推荐默认值，收敛清晰需求清单。`;
+  }
+  if (blockKind === "design") {
+    return `【方案设计${effortTag}】只读调研代码与上下文，输出清晰架构设计、模块边界、数据契约与实施清单，不直接修改文件。`;
+  }
+  if (blockKind === "execute") {
+    const modeLabel = EXECUTE_MODE_LABELS[cfg.executeMode ?? "direct"] ?? "直出编辑";
+    const modeDetail =
+      cfg.executeMode === "tdd"
+        ? "严格遵循 Red-Green-Refactor：先写失败断言再最小实现转绿并重构"
+        : cfg.executeMode === "readonly"
+          ? "仅执行只读调研、分析与结论汇总，不修改任何文件"
+          : "直接编辑代码并落实改动";
+    return `【执行落地 · ${modeLabel}${effortTag}】${modeDetail}，聚焦节点「${node.label}」目标：\n{{prev.output}}`;
+  }
+  if (blockKind === "test") {
+    const methodLabel = TEST_METHOD_LABELS[cfg.testMethod ?? "unit_build"] ?? "单测与构建";
+    const methodDetail =
+      cfg.testMethod === "browser_check"
+        ? "在浏览器中进行真机交互自检、核对页面渲染与控制台报错"
+        : cfg.testMethod === "script"
+          ? `运行自定义验证脚本${cfg.verifyCommand ? `（${cfg.verifyCommand}）` : ""}并核验退出码`
+          : "运行单元测试、类型检查与构建验证，汇总通过/失败结果";
+    return `【验收测试 · ${methodLabel}${effortTag}】${methodDetail}，输出明确验收结论（通过/失败及原因）。`;
+  }
+  if (blockKind === "dispatch") {
+    const catLabel = DISPATCH_CATEGORY_LABELS[cfg.dispatchCategory ?? "parallel"] ?? "并行拆单";
+    const extras: string[] = [];
+    if (cfg.branchDesignFirst) extras.push("每路先只读设计方案");
+    if (cfg.branchExecuteMode) extras.push(`执行方式=${EXECUTE_MODE_LABELS[cfg.branchExecuteMode] ?? cfg.branchExecuteMode}`);
+    if (cfg.branchTestAfter) extras.push("完成后自测验证");
+    const extraText = extras.length > 0 ? `；分支要求：${extras.join("、")}` : "";
+    return `【分叉派单 · ${catLabel}${effortTag}】按要求并发推进当前分支任务${extraText}：\n{{prev.output}}`;
+  }
+  if (blockKind === "converge") {
+    const convLabel = CONVERGE_MODE_LABELS[cfg.convergeMode ?? "merge"] ?? "多路合并";
+    const reviewNote = cfg.independentReview
+      ? `；启用独立验收审查${cfg.reviewerBotName ? `（审查员：${cfg.reviewerBotName}）` : ""}`
+      : "";
+    return `【汇聚收口 · ${convLabel}${effortTag}】对前序分支结果进行${convLabel}${reviewNote}，输出最终结论与建议：\n{{prev.output}}`;
+  }
+  if (blockKind === "return") {
+    const maxCnt = Math.max(1, Math.min(5, Math.floor(Number(cfg.returnMaxCount) || 2)));
+    const condLabel = cfg.returnCondition === "always" ? "总是打回" : "失败时打回";
+    return `【打回重做】条件=${condLabel}，最多重试 ${maxCnt} 次。`;
+  }
+  if (blockKind === "archive") {
+    return `【归档沉淀${effortTag}】整理最终产出摘要并归档记录：\n{{prev.output}}`;
+  }
+  return node.label;
+}
+
+function createGateFallbackBot(run: WorkflowNetRun, bot: Bot | null): Bot {
+  return (
+    bot ??
+    ({
+      id: "bot_workflow",
+      name: "Workflow Net",
+      role: "Workflow Engine",
+      avatar: "⚡",
+      engine: "claude",
+      model: "sonnet",
+      status: "online",
+      dmThreadId: run.threadId,
+      permissions: {
+        allowShell: false,
+        allowBrowser: false,
+        allowFileWrite: false,
+        allowOsControl: false,
+      },
+    } as unknown as Bot)
+  );
+}
+
+function hasOutgoingReturnNode(net: WorkflowNetDefinition, nodeId: string): boolean {
+  const nodeMap = new Map(net.nodes.map((n) => [n.id, n]));
+  return net.edges.some((e) => e.from === nodeId && nodeMap.get(e.to)?.config.blockKind === "return");
+}
+
+function collectReachableNodesFrom(net: WorkflowNetDefinition, startId: string): Set<string> {
+  const visited = new Set<string>();
+  const stack = [startId];
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    if (visited.has(cur)) continue;
+    visited.add(cur);
+    for (const edge of net.edges) {
+      if (edge.from === cur && !visited.has(edge.to)) {
+        stack.push(edge.to);
+      }
+    }
+  }
+  return visited;
+}
+
+function detectFailureSignal(run: WorkflowNetRun, ctx: DagExecContext): boolean {
+  if (ctx.lastCheckFailed) return true;
+  if (Object.values(run.nodeStates).some((st) => st.status === "failed")) return true;
+  const text = (ctx.prevOutput ?? "").trim();
+  if (!text) return false;
+  if (/exit=[1-9]\d*/i.test(text)) return true;
+  if (/(?:验证失败|测试失败|未通过|不通过|\bFAIL(?:ED)?\b|\bREJECT(?:ED)?\b)/i.test(text) && !/(?:全部通过|exit=0)/i.test(text)) {
+    return true;
+  }
+  return false;
 }
 
 async function runStopVerificationHook(params: {
@@ -1298,7 +1528,48 @@ async function executeDagFromQueue(
     let scriptExitCode: number | null = null;
 
     try {
-      if (node.type === "trigger") {
+      if (node.config.blockKind === "return") {
+        const targetId = node.config.returnTargetNodeId?.trim() || null;
+        const maxCount = Math.max(1, Math.min(5, Math.floor(Number(node.config.returnMaxCount) || 2)));
+        const condition = node.config.returnCondition === "always" ? "always" : "on_fail";
+        const countKey = `__return_count:${node.id}`;
+        const prevCount = Number(run.outputs[countKey] ?? "0") || 0;
+        const shouldReturn = condition === "always" ? true : detectFailureSignal(run, ctx);
+
+        if (shouldReturn && targetId && nodeMap.has(targetId) && prevCount < maxCount) {
+          const nextCount = prevCount + 1;
+          run.outputs[countKey] = String(nextCount);
+          const targetNode = nodeMap.get(targetId)!;
+          const resetIds = collectReachableNodesFrom(net, targetId);
+          resetIds.add(node.id);
+          for (const rid of resetIds) {
+            run.nodeStates[rid] = { status: "pending" };
+            delete run.outputs[`__approved:${rid}`];
+          }
+          ctx.lastCheckFailed = false;
+          run.contextSummary = `打回重做 (${nextCount}/${maxCount}) → ${targetNode.label}`;
+          for (let qi = queue.length - 1; qi >= 0; qi -= 1) {
+            if (resetIds.has(queue[qi]!)) queue.splice(qi, 1);
+          }
+          queue.push(targetId);
+          upsertWorkflowNetRun(store, run, net);
+          continue;
+        }
+
+        const output =
+          shouldReturn && prevCount >= maxCount
+            ? `已达最大打回次数 (${prevCount}/${maxCount})，停止重试`
+            : "验收满足条件，无需打回";
+        run.outputs[node.id] = output;
+        ctx.prevOutput = output;
+        run.nodeStates[node.id] = {
+          status: "done",
+          output,
+          startedAt,
+          finishedAt: Date.now(),
+        };
+        run.contextSummary = output;
+      } else if (node.type === "trigger") {
         const triggerKind = node.config.triggerKind ?? "manual";
         const output = ctx.triggerInput
           ? `Triggered (${triggerKind}): ${ctx.triggerInput}`
@@ -1313,9 +1584,20 @@ async function executeDagFromQueue(
         };
         if (!run.contextSummary) run.contextSummary = output;
       } else if (node.type === "agent") {
-        const bot = resolveTargetBot(store, run.threadId, node.config.botId, node.config.botName);
-        const access = node.config.access === "write" ? "write" : "read";
-        const rawInstruction = node.config.instruction?.trim() || node.label;
+        const useReviewer = node.config.blockKind === "converge" && node.config.independentReview === true;
+        const resolvedBotId = useReviewer ? (node.config.reviewerBotId ?? node.config.botId) : node.config.botId;
+        const resolvedBotName = useReviewer ? (node.config.reviewerBotName ?? node.config.botName) : node.config.botName;
+        const bot = resolveTargetBot(store, run.threadId, resolvedBotId, resolvedBotName);
+        const access: "read" | "write" =
+          node.config.executeMode === "readonly" ||
+          node.config.blockKind === "interview" ||
+          node.config.blockKind === "design" ||
+          node.config.blockKind === "converge"
+            ? "read"
+            : node.config.access === "write" || node.config.blockKind === "execute"
+              ? "write"
+              : "read";
+        const rawInstruction = node.config.instruction?.trim() || synthesizeLegoBlockInstruction(node);
         const interpolated = interpolateWorkflowTemplate(
           rawInstruction,
           run.outputs,
@@ -1323,11 +1605,17 @@ async function executeDagFromQueue(
           run.contextSummary,
         );
         const modeHints: string[] = [];
-        if (node.config.tddMode) {
+        if (node.config.effort) {
+          modeHints.push(`[投入强度] ${EFFORT_LABELS[node.config.effort] ?? node.config.effort}`);
+        }
+        if (node.config.tddMode || node.config.executeMode === "tdd") {
           modeHints.push("[TDD 模式] 严格遵循 Red-Green-Refactor：先写失败断言再最小实现转绿并重构。");
         }
-        if (node.config.interviewFirst) {
+        if (node.config.interviewFirst || node.config.blockKind === "interview") {
           modeHints.push("[先采访对齐] 列出关键决策问题与推荐默认值，确认需求清单后再落地。");
+        }
+        if (node.config.blockKind === "converge" && node.config.convergeMode) {
+          modeHints.push(`[汇聚模式] ${CONVERGE_MODE_LABELS[node.config.convergeMode] ?? node.config.convergeMode}`);
         }
         const finalPrompt = modeHints.length > 0 ? `${modeHints.join("\n")}\n\n${interpolated}` : interpolated;
 
@@ -1335,8 +1623,8 @@ async function executeDagFromQueue(
         if (ctx.executeAgentNode) {
           const execRes = await ctx.executeAgentNode({
             threadId: run.threadId,
-            botId: bot?.id ?? node.config.botId ?? null,
-            botName: bot?.name ?? node.config.botName ?? null,
+            botId: bot?.id ?? resolvedBotId ?? null,
+            botName: bot?.name ?? resolvedBotName ?? null,
             access,
             prompt: finalPrompt,
             run,
@@ -1344,7 +1632,7 @@ async function executeDagFromQueue(
           });
           output = execRes.output;
         } else {
-          const botLabel = bot?.name ?? node.config.botName ?? "AI";
+          const botLabel = bot?.name ?? resolvedBotName ?? "AI";
           output = `[${botLabel} · ${access}] 完成「${node.label}」：${interpolated.slice(0, 200)}`;
         }
 
@@ -1360,8 +1648,8 @@ async function executeDagFromQueue(
             initialOutput: output,
             run,
             node,
-            botId: bot?.id ?? node.config.botId ?? null,
-            botName: bot?.name ?? node.config.botName ?? null,
+            botId: bot?.id ?? resolvedBotId ?? null,
+            botName: bot?.name ?? resolvedBotName ?? null,
             access,
             cwd: ctx.cwd,
             executeAgentNode: ctx.executeAgentNode,
@@ -1377,32 +1665,64 @@ async function executeDagFromQueue(
               startedAt,
               finishedAt: Date.now(),
             };
-            run.status = "failed";
-            run.currentNodeId = null;
-            run.finishedAt = Date.now();
-            run.contextSummary = verified.error;
-            upsertWorkflowNetRun(store, run);
-            return run;
+            ctx.lastCheckFailed = true;
+            if (!hasOutgoingReturnNode(net, node.id)) {
+              run.status = "failed";
+              run.currentNodeId = null;
+              run.finishedAt = Date.now();
+              run.contextSummary = verified.error;
+              upsertWorkflowNetRun(store, run, net);
+              return run;
+            }
           }
         }
 
-        run.outputs[node.id] = output;
-        ctx.prevOutput = output;
-        run.nodeStates[node.id] = {
-          status: "done",
-          output,
-          startedAt,
-          finishedAt: Date.now(),
-        };
-        run.contextSummary = output;
+        if (run.nodeStates[node.id]?.status !== "failed") {
+          run.outputs[node.id] = output;
+          ctx.prevOutput = output;
+          run.nodeStates[node.id] = {
+            status: "done",
+            output,
+            startedAt,
+            finishedAt: Date.now(),
+          };
+          run.contextSummary = output;
+        }
       } else if (node.type === "parallel") {
-        const branches = Array.isArray(node.config.branches) ? node.config.branches : [];
+        const rawBranches = Array.isArray(node.config.branches) ? node.config.branches : [];
+        const branches: WorkflowNetParallelBranch[] =
+          rawBranches.length > 0
+            ? rawBranches
+            : node.config.blockKind === "dispatch"
+              ? [
+                  {
+                    id: `${node.id}_b1`,
+                    label: node.config.dispatchCategory === "blind" ? "候选方案 A" : "分支 A",
+                    access: node.config.branchExecuteMode === "readonly" ? "read" : "write",
+                  },
+                  {
+                    id: `${node.id}_b2`,
+                    label: node.config.dispatchCategory === "blind" ? "候选方案 B" : "分支 B",
+                    access: node.config.branchExecuteMode === "readonly" ? "read" : "write",
+                  },
+                ]
+              : [];
+        const synthesizedNodeInstr = synthesizeLegoBlockInstruction(node);
         const branchOutputs = await Promise.all(
           branches.map(async (br, idx) => {
             const bot = resolveTargetBot(store, run.threadId, br.botId, br.botName);
-            const access = br.access === "write" ? "write" : "read";
+            const access =
+              br.access === "write"
+                ? "write"
+                : br.access === "read"
+                  ? "read"
+                  : node.config.branchExecuteMode === "readonly"
+                    ? "read"
+                    : node.config.blockKind === "dispatch"
+                      ? "write"
+                      : "read";
             const botLabel = bot?.name ?? br.botName ?? `Worker-${idx + 1}`;
-            const rawInstr = br.instruction?.trim() || br.label;
+            const rawInstr = br.instruction?.trim() || node.config.instruction?.trim() || synthesizedNodeInstr || br.label;
             const interpolated = interpolateWorkflowTemplate(
               rawInstr,
               run.outputs ?? {},
@@ -1410,11 +1730,22 @@ async function executeDagFromQueue(
               run.contextSummary,
             );
             const branchHints: string[] = [];
-            if (node.config.tddMode) {
+            if (node.config.effort) {
+              branchHints.push(`[投入强度] ${EFFORT_LABELS[node.config.effort] ?? node.config.effort}`);
+            }
+            if (node.config.branchDesignFirst) {
+              branchHints.push("[先设计再实现] 先输出清晰架构方案再开始编码实现。");
+            }
+            if (node.config.tddMode || node.config.branchExecuteMode === "tdd") {
               branchHints.push("[TDD 模式] Red-Green-Refactor");
             }
-            if (node.config.blindMode) {
+            if (node.config.branchTestAfter) {
+              branchHints.push("[完成后自测验证] 实现完成后运行测试/自检并汇报结果。");
+            }
+            if (node.config.blindMode || node.config.dispatchCategory === "blind") {
               branchHints.push("[盲选独立作答] 请独立给出完整方案，不要参考其他候选。");
+            } else if (node.config.dispatchCategory === "pool") {
+              branchHints.push("[自领任务池] 独立领取并完成当前子任务项。");
             }
             const branchPrompt = branchHints.length > 0 ? `${branchHints.join("\n")}\n\n${interpolated}` : interpolated;
 
@@ -1770,7 +2101,44 @@ async function executeDagFromQueue(
       return run;
     }
 
-    upsertWorkflowNetRun(store, run);
+    // Universal requireApproval sticker on ANY non-gate, non-trigger node
+    if (
+      node.type !== "gate" &&
+      node.type !== "trigger" &&
+      node.config.blockKind !== "return" &&
+      node.config.requireApproval === true &&
+      run.nodeStates[node.id]?.status === "done" &&
+      run.outputs[`__approved:${node.id}`] !== "1"
+    ) {
+      const approverKind = node.config.approverKind === "owner" ? "owner" : "requester";
+      const bot = resolveTargetBot(store, run.threadId, node.config.botId, node.config.botName);
+      const effectiveBot = createGateFallbackBot(run, bot);
+      const createdCardId = store.mutate("workflow_net_gate_created", (draft, helpers) => {
+        const cardRes = createActionCardAndNeedsYou(draft, helpers, {
+          threadId: run.threadId,
+          bot: effectiveBot,
+          kind: approverKind === "owner" ? "permission_confirm" : "execution_plan",
+          surface: "shell",
+          targetName: net.name,
+          actionSummary: `节点审批 · ${node.label}（${net.name}）`,
+          approvalScope: approverKind === "owner" ? "asset_security" : "business",
+          requesterUserId: run.requesterUserId ?? draft.me.id,
+          requesterName: run.requesterName ?? draft.me.name,
+        });
+        return cardRes.card.id;
+      });
+      run.status = "waiting_gate";
+      run.pendingGateCardId = createdCardId;
+      run.currentNodeId = node.id;
+      run.nodeStates[node.id] = {
+        ...run.nodeStates[node.id],
+        status: "waiting_gate",
+      };
+      upsertWorkflowNetRun(store, run, net);
+      return run;
+    }
+
+    upsertWorkflowNetRun(store, run, net);
 
     // Enqueue outgoing edges
     const outgoing = net.edges.filter((e) => e.from === node.id);
@@ -1803,6 +2171,260 @@ export interface WorkflowNetRunOptions {
   async?: boolean;
   cwd?: string;
   executeAgentNode?: WorkflowNetAgentExecutor;
+}
+
+export interface DynamicLegoBlockSpec {
+  id?: string;
+  label?: string;
+  type?: WorkflowNetNodeType;
+  blockKind?: WorkflowNetNode["config"]["blockKind"];
+  requireApproval?: boolean;
+  effort?: WorkflowNetNode["config"]["effort"];
+  executeMode?: WorkflowNetNode["config"]["executeMode"];
+  testMethod?: WorkflowNetNode["config"]["testMethod"];
+  dispatchCategory?: WorkflowNetNode["config"]["dispatchCategory"];
+  branchDesignFirst?: boolean;
+  branchExecuteMode?: WorkflowNetNode["config"]["branchExecuteMode"];
+  branchTestAfter?: boolean;
+  convergeMode?: WorkflowNetNode["config"]["convergeMode"];
+  independentReview?: boolean;
+  reviewerBotId?: string | null;
+  reviewerBotName?: string | null;
+  returnTargetNodeId?: string | null;
+  returnMaxCount?: number;
+  returnCondition?: "on_fail" | "always";
+  instruction?: string;
+  botId?: string | null;
+  botName?: string | null;
+  verifyCommand?: string;
+  branches?: WorkflowNetParallelBranch[];
+}
+
+export function resolveOrCreateDynamicWorkflowNet(
+  store: ThreePaceStore,
+  input: {
+    threadId?: string | null;
+    projectId?: string | null;
+    netId?: string | null;
+    netName?: string | null;
+    triggerInput?: string;
+    dynamicBlocks?: DynamicLegoBlockSpec[];
+  },
+): { ok: boolean; status?: number; error?: string; net?: WorkflowNetDefinition } {
+  const netId = typeof input.netId === "string" ? input.netId.trim() : "";
+  if (netId) {
+    const found = getWorkflowNet(store, netId);
+    if (found) return { ok: true, net: found };
+  }
+
+  const netName = typeof input.netName === "string" ? input.netName.trim() : "";
+  if (netName) {
+    const lower = netName.toLowerCase();
+    const all = listWorkflowNets(store);
+    const exact = all.find((n) => n.name.trim().toLowerCase() === lower);
+    if (exact) return { ok: true, net: exact };
+    const partial = all.find((n) => n.name.trim().toLowerCase().includes(lower));
+    if (partial) return { ok: true, net: partial };
+  }
+
+  const dynamicBlocks = Array.isArray(input.dynamicBlocks) ? input.dynamicBlocks : [];
+  if (dynamicBlocks.length > 0) {
+    const nodes: WorkflowNetNode[] = [
+      {
+        id: "n_trigger",
+        type: "trigger",
+        label: "手动启动",
+        x: 60,
+        y: 140,
+        config: { triggerKind: "manual" },
+      },
+    ];
+    for (let i = 0; i < dynamicBlocks.length; i += 1) {
+      const blk = dynamicBlocks[i];
+      if (!blk || typeof blk !== "object") continue;
+      const bk = blk.blockKind;
+      const nodeType: WorkflowNetNodeType =
+        blk.type && VALID_NODE_TYPES.has(blk.type)
+          ? blk.type
+          : bk === "dispatch"
+            ? "parallel"
+            : bk === "archive"
+              ? "action"
+              : "agent";
+      const id = typeof blk.id === "string" && blk.id.trim() ? blk.id.trim() : `n_blk_${i + 1}`;
+      const defaultLabel =
+        bk === "interview"
+          ? "需求采访"
+          : bk === "design"
+            ? "方案设计"
+            : bk === "execute"
+              ? "执行落地"
+              : bk === "test"
+                ? "验收测试"
+                : bk === "dispatch"
+                  ? blk.dispatchCategory === "blind"
+                    ? "多路盲选"
+                    : blk.dispatchCategory === "pool"
+                      ? "自领任务池"
+                      : "并行拆单"
+                  : bk === "converge"
+                    ? blk.convergeMode === "blind_judge"
+                      ? "盲审选优"
+                      : "汇聚收口"
+                    : bk === "return"
+                      ? "打回重做"
+                      : bk === "archive"
+                        ? "归档交付"
+                        : `步骤 ${i + 1}`;
+      const label = typeof blk.label === "string" && blk.label.trim() ? blk.label.trim() : defaultLabel;
+      const config: WorkflowNetNode["config"] = {
+        ...(bk ? { blockKind: bk } : {}),
+        ...(typeof blk.requireApproval === "boolean" ? { requireApproval: blk.requireApproval } : {}),
+        ...(blk.effort ? { effort: blk.effort } : {}),
+        ...(blk.executeMode ? { executeMode: blk.executeMode } : {}),
+        ...(blk.testMethod ? { testMethod: blk.testMethod } : {}),
+        ...(blk.dispatchCategory ? { dispatchCategory: blk.dispatchCategory } : {}),
+        ...(typeof blk.branchDesignFirst === "boolean" ? { branchDesignFirst: blk.branchDesignFirst } : {}),
+        ...(blk.branchExecuteMode ? { branchExecuteMode: blk.branchExecuteMode } : {}),
+        ...(typeof blk.branchTestAfter === "boolean" ? { branchTestAfter: blk.branchTestAfter } : {}),
+        ...(blk.convergeMode ? { convergeMode: blk.convergeMode } : {}),
+        ...(typeof blk.independentReview === "boolean" ? { independentReview: blk.independentReview } : {}),
+        ...(blk.reviewerBotId !== undefined ? { reviewerBotId: blk.reviewerBotId } : {}),
+        ...(blk.reviewerBotName !== undefined ? { reviewerBotName: blk.reviewerBotName } : {}),
+        ...(blk.returnTargetNodeId !== undefined ? { returnTargetNodeId: blk.returnTargetNodeId } : {}),
+        ...(typeof blk.returnMaxCount === "number" ? { returnMaxCount: blk.returnMaxCount } : {}),
+        ...(blk.returnCondition ? { returnCondition: blk.returnCondition } : {}),
+        ...(typeof blk.instruction === "string" && blk.instruction.trim() ? { instruction: blk.instruction.trim() } : {}),
+        ...(blk.botId !== undefined ? { botId: blk.botId } : {}),
+        ...(blk.botName !== undefined ? { botName: blk.botName } : {}),
+        ...(typeof blk.verifyCommand === "string" && blk.verifyCommand.trim() ? { verifyCommand: blk.verifyCommand.trim() } : {}),
+        ...(Array.isArray(blk.branches) ? { branches: blk.branches } : {}),
+        ...(nodeType === "action" && bk === "archive"
+          ? { actionKind: "post_message" as const, messageTemplate: "{{summary}}" }
+          : {}),
+      };
+      nodes.push({
+        id,
+        type: nodeType,
+        label,
+        x: 60 + nodes.length * 240,
+        y: 140,
+        config,
+      });
+    }
+    const edges: WorkflowNetEdge[] = [];
+    for (let i = 1; i < nodes.length; i += 1) {
+      edges.push({ id: `e_${i}`, from: nodes[i - 1]!.id, to: nodes[i]!.id });
+    }
+    const derivedName =
+      netName ||
+      nodes
+        .slice(1)
+        .map((n) => n.label)
+        .join(" → ")
+        .slice(0, 48) ||
+      "临时乐高工作流";
+    return createWorkflowNet(store, {
+      name: derivedName,
+      description: input.triggerInput ? input.triggerInput.slice(0, 160) : derivedName,
+      kind: "run",
+      enabled: true,
+      threadId: input.threadId ?? null,
+      projectId: input.projectId ?? null,
+      nodes,
+      edges,
+      createdBy: "bot",
+    });
+  }
+
+  if (typeof input.triggerInput === "string" && input.triggerInput.trim()) {
+    return generateWorkflowNetFromPrompt(store, {
+      prompt: input.triggerInput.trim(),
+      threadId: input.threadId ?? null,
+      projectId: input.projectId ?? null,
+      createdBy: "bot",
+    });
+  }
+
+  return { ok: false, status: 400, error: "Provide netId, netName, dynamicBlocks, or triggerInput to run a Workflow Net" };
+}
+
+export function startWorkflowNetRunAsync(
+  store: ThreePaceStore,
+  netId: string,
+  opts?: WorkflowNetRunOptions,
+): { ok: boolean; status?: number; error?: string; async?: boolean; run?: WorkflowNetRun } {
+  const net = getWorkflowNet(store, netId);
+  if (!net) {
+    return { ok: false, status: 404, error: `Workflow Net not found: ${netId}` };
+  }
+  const snap = store.getSnapshot();
+  const threadId =
+    (typeof opts?.threadId === "string" && opts.threadId.trim()) ||
+    net.threadId ||
+    snap.threads[0]?.id ||
+    snap.bots[0]?.dmThreadId ||
+    "thr_default";
+
+  const now = Date.now();
+  const nodeStates: Record<string, WorkflowNetNodeRunState> = {};
+  for (const n of net.nodes) {
+    nodeStates[n.id] = { status: "pending" };
+  }
+
+  const run: WorkflowNetRun = {
+    id: makeId("wfrun"),
+    netId: net.id,
+    netName: net.name,
+    threadId,
+    kind: net.kind,
+    status: "running",
+    requesterUserId: opts?.requesterUserId ?? snap.me.id,
+    requesterName: opts?.requesterName ?? snap.me.name,
+    currentNodeId: null,
+    pendingGateCardId: null,
+    nodeStates,
+    outputs: {},
+    startedAt: now,
+    finishedAt: null,
+    updatedAt: now,
+  };
+
+  upsertWorkflowNetRun(store, run, net);
+
+  const incomingTargets = new Set(net.edges.map((e) => e.to));
+  const triggerNodes = net.nodes.filter((n) => n.type === "trigger").map((n) => n.id);
+  const rootNodes = net.nodes.filter((n) => !incomingTargets.has(n.id)).map((n) => n.id);
+  const startNodeIds =
+    triggerNodes.length > 0
+      ? triggerNodes
+      : rootNodes.length > 0
+        ? rootNodes
+        : net.nodes[0]
+          ? [net.nodes[0].id]
+          : [];
+
+  const execOpts = {
+    dryRun: opts?.dryRun === true || process.env.THREE_PACE_TEST_MODE === "1",
+    triggerInput: opts?.triggerInput,
+    stepCount: 0,
+    cwd: opts?.cwd,
+    executeAgentNode: opts?.executeAgentNode,
+  };
+
+  const initialRunSnapshot = structuredClone(run);
+  setImmediate(() => {
+    void executeDagFromQueue(store, net, run, startNodeIds, execOpts).catch((err) => {
+      const failedAt = Date.now();
+      run.status = "failed";
+      run.outputs = { ...(run.outputs ?? {}), __error: err instanceof Error ? err.message : String(err) };
+      run.finishedAt = failedAt;
+      run.updatedAt = failedAt;
+      upsertWorkflowNetRun(store, run, net);
+    });
+  });
+
+  return { ok: true, async: true, run: initialRunSnapshot };
 }
 
 export async function startWorkflowNetRun(
@@ -1929,16 +2551,23 @@ export async function resolveWorkflowNetGate(
   if (decision === "approve") {
     const gateOutput = comment ? `已审批通过：${comment}` : "已审批通过";
     if (gateNode) {
-      run.outputs[gateNode.id] = gateOutput;
+      run.outputs[`__approved:${gateNode.id}`] = "1";
+      if (gateNode.type === "gate") {
+        run.outputs[gateNode.id] = gateOutput;
+      }
+      const preservedOutput =
+        gateNode.type === "gate"
+          ? gateOutput
+          : run.nodeStates[gateNode.id]?.output ?? run.outputs[gateNode.id] ?? gateOutput;
       run.nodeStates[gateNode.id] = {
         ...run.nodeStates[gateNode.id],
         status: "done",
-        output: gateOutput,
+        output: preservedOutput,
         finishedAt: now,
       };
     }
     run.status = "running";
-    upsertWorkflowNetRun(store, run);
+    upsertWorkflowNetRun(store, run, net);
 
     const nextNodeIds = gateNode
       ? net.edges.filter((e) => e.from === gateNode.id).map((e) => e.to)

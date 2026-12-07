@@ -1,17 +1,25 @@
 import type {
+  WorkflowBlockKind,
+  WorkflowConvergeMode,
+  WorkflowDispatchCategory,
+  WorkflowEffortLevel,
+  WorkflowExecuteMode,
   WorkflowNetDefinition,
   WorkflowNetEdge,
   WorkflowNetKind,
   WorkflowNetNode,
   WorkflowNetNodeRunState,
-  WorkflowNetNodeType,
   WorkflowNetParallelBranch,
   WorkflowNetRun,
+  WorkflowTestMethod,
 } from "@3pace/shared";
 import { Switch, cn } from "@3pace/ui";
 import {
+  ArrowDown,
+  ArrowUp,
   Check,
-  LayoutGrid,
+  ChevronDown,
+  ChevronRight,
   Loader2,
   Play,
   Plus,
@@ -19,310 +27,642 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import { desktopApi } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
 
-const NODE_W = 204;
-const NODE_H = 74;
-const COL_GAP = 272;
-const ROW_GAP = 114;
-const CANVAS_PAD_X = 56;
-const CANVAS_PAD_Y = 76;
+type TriggerKind = NonNullable<WorkflowNetNode["config"]["triggerKind"]>;
+type ActionKind = NonNullable<WorkflowNetNode["config"]["actionKind"]>;
 
-const ZOOM_LEVELS = [0.75, 1, 1.25] as const;
+interface TriggerDraftState {
+  nodeId: string;
+  triggerKind: TriggerKind;
+  matchFilter: string;
+  schedule: string;
+}
 
-const NODE_TYPE_META: Record<
-  WorkflowNetNodeType,
-  { label: string; shortLabel: string; dotColor: string; defaultLabel: string }
-> = {
-  trigger: {
-    label: "触发",
-    shortLabel: "触发",
-    dotColor: "#10b981",
-    defaultLabel: "触发入口",
-  },
-  agent: {
-    label: "AI 节点",
-    shortLabel: "AI",
-    dotColor: "#3b82f6",
-    defaultLabel: "AI 处理",
-  },
-  parallel: {
-    label: "并行分叉",
-    shortLabel: "并行",
-    dotColor: "#8b5cf6",
-    defaultLabel: "并行执行",
-  },
-  loop: {
-    label: "循环",
-    shortLabel: "循环",
-    dotColor: "#f59e0b",
-    defaultLabel: "迭代循环",
-  },
-  gate: {
-    label: "审批拍板",
-    shortLabel: "审批",
-    dotColor: "#f43f5e",
-    defaultLabel: "人工审批",
-  },
-  action: {
-    label: "零 AI 动作",
-    shortLabel: "动作",
-    dotColor: "#64748b",
-    defaultLabel: "自动化动作",
-  },
-};
+export interface LegoBlockMeta {
+  kind: WorkflowBlockKind;
+  icon: string;
+  title: string;
+  shortDesc: string;
+  defaultNodeType: WorkflowNetNode["type"];
+}
 
-const NODE_TYPE_ORDER: readonly WorkflowNetNodeType[] = [
-  "trigger",
-  "agent",
-  "parallel",
-  "loop",
-  "gate",
-  "action",
+export const LEGO_BLOCK_LIST: readonly LegoBlockMeta[] = [
+  {
+    kind: "interview",
+    icon: "💬",
+    title: "采访对齐",
+    shortDesc: "先澄清需求边界与关键决策点",
+    defaultNodeType: "agent",
+  },
+  {
+    kind: "design",
+    icon: "📐",
+    title: "方案设计",
+    shortDesc: "产出架构与实施计划",
+    defaultNodeType: "agent",
+  },
+  {
+    kind: "execute",
+    icon: "⚡",
+    title: "执行实现",
+    shortDesc: "直出编辑、TDD 或只读调研",
+    defaultNodeType: "agent",
+  },
+  {
+    kind: "test",
+    icon: "🧪",
+    title: "测试验证",
+    shortDesc: "单测构建、浏览器自检或脚本",
+    defaultNodeType: "agent",
+  },
+  {
+    kind: "dispatch",
+    icon: "🔀",
+    title: "派单分叉",
+    shortDesc: "多路盲选、并行拆单或任务池",
+    defaultNodeType: "parallel",
+  },
+  {
+    kind: "converge",
+    icon: "🧲",
+    title: "收拢",
+    shortDesc: "盲审选优、多路合并与独立验收",
+    defaultNodeType: "agent",
+  },
+  {
+    kind: "return",
+    icon: "↩",
+    title: "返回",
+    shortDesc: "未通过时回到前面步骤重试",
+    defaultNodeType: "loop",
+  },
+  {
+    kind: "archive",
+    icon: "📄",
+    title: "归档与通知",
+    shortDesc: "群里发总结、写文档或跑脚本",
+    defaultNodeType: "action",
+  },
 ];
 
-const TRIGGER_KIND_OPTIONS: ReadonlyArray<{
-  value: NonNullable<WorkflowNetNode["config"]["triggerKind"]>;
-  label: string;
-}> = [
-  { value: "manual", label: "手动触发" },
-  { value: "email", label: "收到邮件" },
+export const LEGO_BLOCK_META: Record<WorkflowBlockKind, LegoBlockMeta> = {
+  interview: LEGO_BLOCK_LIST[0]!,
+  design: LEGO_BLOCK_LIST[1]!,
+  execute: LEGO_BLOCK_LIST[2]!,
+  test: LEGO_BLOCK_LIST[3]!,
+  dispatch: LEGO_BLOCK_LIST[4]!,
+  converge: LEGO_BLOCK_LIST[5]!,
+  return: LEGO_BLOCK_LIST[6]!,
+  archive: LEGO_BLOCK_LIST[7]!,
+};
+
+const TRIGGER_KIND_OPTIONS: ReadonlyArray<{ value: TriggerKind; label: string }> = [
+  { value: "manual", label: "手动" },
+  { value: "email", label: "邮件" },
   { value: "webhook", label: "Webhook" },
-  { value: "cron", label: "定时 Cron" },
+  { value: "cron", label: "定时" },
   { value: "script_fail", label: "脚本报错" },
 ];
 
-const ACTION_KIND_OPTIONS: ReadonlyArray<{
-  value: NonNullable<WorkflowNetNode["config"]["actionKind"]>;
+const EFFORT_OPTIONS: ReadonlyArray<{ value: WorkflowEffortLevel; label: string }> = [
+  { value: "low", label: "低" },
+  { value: "medium", label: "中" },
+  { value: "high", label: "高" },
+];
+
+const EXECUTE_MODE_OPTIONS: ReadonlyArray<{ value: WorkflowExecuteMode; label: string }> = [
+  { value: "direct", label: "直出编辑" },
+  { value: "tdd", label: "TDD 测试先行" },
+  { value: "readonly", label: "只读调研" },
+];
+
+const TEST_METHOD_OPTIONS: ReadonlyArray<{ value: WorkflowTestMethod; label: string }> = [
+  { value: "unit_build", label: "单测与构建" },
+  { value: "browser_check", label: "浏览器真机自检" },
+  { value: "script", label: "自定义脚本" },
+];
+
+const DISPATCH_CATEGORY_OPTIONS: ReadonlyArray<{
+  value: WorkflowDispatchCategory;
   label: string;
 }> = [
-  { value: "script", label: "执行脚本" },
-  { value: "post_message", label: "发送消息" },
-  { value: "append_doc", label: "追加文档" },
+  { value: "blind", label: "多路盲选" },
+  { value: "parallel", label: "并行拆单" },
+  { value: "pool", label: "自领任务池" },
 ];
+
+const CONVERGE_MODE_OPTIONS: ReadonlyArray<{ value: WorkflowConvergeMode; label: string }> = [
+  { value: "blind_judge", label: "盲审选优" },
+  { value: "merge", label: "多路合并" },
+  { value: "present_all", label: "分别展示交付" },
+];
+
+const ARCHIVE_ACTION_OPTIONS: ReadonlyArray<{ value: ActionKind; label: string }> = [
+  { value: "post_message", label: "群里发总结" },
+  { value: "append_doc", label: "写入项目文档" },
+  { value: "script", label: "执行脚本" },
+];
+
+const RETURN_COUNT_OPTIONS = [1, 2, 3, 4, 5] as const;
 
 function uid(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
 }
 
-function createDefaultNodeConfig(type: WorkflowNetNodeType): WorkflowNetNode["config"] {
-  switch (type) {
-    case "trigger":
-      return { triggerKind: "manual", matchFilter: "", schedule: "" };
-    case "agent":
-      return { botId: null, botName: null, access: "read", instruction: "" };
-    case "parallel":
+/** Infer Lego blockKind for any existing/legacy WorkflowNetNode lacking config.blockKind */
+export function inferWorkflowBlockKind(node: WorkflowNetNode): WorkflowBlockKind {
+  if (node.config?.blockKind && LEGO_BLOCK_META[node.config.blockKind]) {
+    return node.config.blockKind;
+  }
+  const label = (node.label || "").toLowerCase();
+  const c = node.config ?? {};
+
+  if (node.type === "parallel") return "dispatch";
+  if (node.type === "loop") return "return";
+  if (node.type === "action") {
+    if (
+      c.actionKind === "script" &&
+      /测试|验证|校验|构建|自检|test|check|verify/i.test(label)
+    ) {
+      return "test";
+    }
+    return "archive";
+  }
+  // agent (or fallback)
+  if (c.interviewFirst || /采访|对齐|澄清|访谈|interview/i.test(label)) {
+    return "interview";
+  }
+  if (/收拢|终审|合并|盲审|评审|汇总|对比|converge|judge|review/i.test(label)) {
+    return "converge";
+  }
+  if (/设计|架构|方案|规划|blueprint|design|plan/i.test(label)) {
+    return "design";
+  }
+  if (/测试|验证|自检|验收|test|verify/i.test(label)) {
+    return "test";
+  }
+  return "execute";
+}
+
+/** Build a compact one-line Lego step preview for RoomWorkflowPanel */
+export function formatWorkflowStepsPreview(net: WorkflowNetDefinition): string {
+  const ordered = orderNonTriggerNodes(net.nodes, net.edges);
+  const labels: string[] = [];
+  for (const node of ordered) {
+    if (node.type === "gate") continue;
+    const kind = inferWorkflowBlockKind(node);
+    const meta = LEGO_BLOCK_META[kind];
+    labels.push(`${meta.icon} ${meta.title}`);
+  }
+  if (labels.length === 0) return net.description?.trim() || "空工作流";
+  return labels.join(" → ");
+}
+
+function createLegoStepNode(
+  kind: WorkflowBlockKind,
+  earlierSteps: readonly WorkflowNetNode[] = [],
+): WorkflowNetNode {
+  const meta = LEGO_BLOCK_META[kind];
+  const baseId = uid("step");
+  switch (kind) {
+    case "interview":
       return {
-        branches: [
-          { id: uid("br"), label: "分支 A", botId: null, botName: null, access: "read", instruction: "" },
-          { id: uid("br"), label: "分支 B", botId: null, botName: null, access: "read", instruction: "" },
-        ],
+        id: baseId,
+        type: "agent",
+        label: meta.title,
+        x: 0,
+        y: 0,
+        config: {
+          blockKind: "interview",
+          requireApproval: false,
+          botId: null,
+          botName: null,
+          access: "read",
+          effort: "medium",
+          interviewFirst: true,
+          instruction: "",
+        },
       };
-    case "loop":
-      return { maxRounds: 3, verifyCommand: "", intervalMs: undefined };
-    case "gate":
-      return { approverKind: "requester", rejectTargetNodeId: null };
-    case "action":
-      return { actionKind: "post_message", command: "", targetThreadId: "", messageTemplate: "" };
+    case "design":
+      return {
+        id: baseId,
+        type: "agent",
+        label: meta.title,
+        x: 0,
+        y: 0,
+        config: {
+          blockKind: "design",
+          requireApproval: false,
+          botId: null,
+          botName: null,
+          access: "read",
+          effort: "high",
+          instruction: "",
+        },
+      };
+    case "execute":
+      return {
+        id: baseId,
+        type: "agent",
+        label: meta.title,
+        x: 0,
+        y: 0,
+        config: {
+          blockKind: "execute",
+          requireApproval: false,
+          botId: null,
+          botName: null,
+          executeMode: "direct",
+          access: "write",
+          tddMode: false,
+          effort: "medium",
+          instruction: "",
+        },
+      };
+    case "test":
+      return {
+        id: baseId,
+        type: "agent",
+        label: meta.title,
+        x: 0,
+        y: 0,
+        config: {
+          blockKind: "test",
+          requireApproval: false,
+          testMethod: "unit_build",
+          actionKind: "script",
+          command: "",
+          botId: null,
+          botName: null,
+          access: "read",
+          instruction: "",
+        },
+      };
+    case "dispatch":
+      return {
+        id: baseId,
+        type: "parallel",
+        label: meta.title,
+        x: 0,
+        y: 0,
+        config: {
+          blockKind: "dispatch",
+          requireApproval: false,
+          dispatchCategory: "parallel",
+          blindMode: false,
+          effort: "medium",
+          branchDesignFirst: false,
+          branchExecuteMode: "direct",
+          branchTestAfter: true,
+          branches: [
+            { id: uid("br"), label: "分支 1", botId: null, botName: null, access: "write" },
+            { id: uid("br"), label: "分支 2", botId: null, botName: null, access: "write" },
+          ],
+          instruction: "",
+        },
+      };
+    case "converge":
+      return {
+        id: baseId,
+        type: "agent",
+        label: meta.title,
+        x: 0,
+        y: 0,
+        config: {
+          blockKind: "converge",
+          requireApproval: false,
+          convergeMode: "merge",
+          independentReview: false,
+          reviewerBotId: null,
+          reviewerBotName: null,
+          botId: null,
+          botName: null,
+          access: "write",
+          effort: "medium",
+          instruction: "",
+        },
+      };
+    case "return": {
+      const defaultTarget =
+        earlierSteps.length > 0 ? earlierSteps[earlierSteps.length - 1]!.id : null;
+      return {
+        id: baseId,
+        type: "loop",
+        label: meta.title,
+        x: 0,
+        y: 0,
+        config: {
+          blockKind: "return",
+          requireApproval: false,
+          returnTargetNodeId: defaultTarget,
+          returnMaxCount: 3,
+          maxRounds: 3,
+          returnCondition: "on_fail",
+          instruction: "",
+        },
+      };
+    }
+    case "archive":
+      return {
+        id: baseId,
+        type: "action",
+        label: meta.title,
+        x: 0,
+        y: 0,
+        config: {
+          blockKind: "archive",
+          requireApproval: false,
+          actionKind: "post_message",
+          command: "",
+          messageTemplate: "",
+          instruction: "",
+        },
+      };
   }
 }
 
-function createFreshDraftNet(
-  kind: WorkflowNetKind,
-  threadId: string,
-  projectId?: string | null,
-): WorkflowNetDefinition {
-  const now = Date.now();
-  const n1Id = uid("node");
-  const n2Id = uid("node");
-  const n3Id = uid("node");
-  return {
-    id: "",
-    name: kind === "standing" ? "新常驻工作流" : "新一次性工作流",
-    description: "",
-    kind,
-    enabled: kind === "standing",
-    threadId,
-    projectId: projectId ?? null,
-    nodes: [
-      {
-        id: n1Id,
-        type: "trigger",
-        label: kind === "standing" ? "事件触发" : "手动拉起",
-        x: CANVAS_PAD_X,
-        y: CANVAS_PAD_Y + 40,
-        config: { triggerKind: kind === "standing" ? "email" : "manual", matchFilter: "" },
-      },
-      {
-        id: n2Id,
-        type: "agent",
-        label: "AI 分析执行",
-        x: CANVAS_PAD_X + COL_GAP,
-        y: CANVAS_PAD_Y + 40,
-        config: { botId: null, access: "read", instruction: "" },
-      },
-      {
-        id: n3Id,
-        type: "gate",
-        label: "人工拍板",
-        x: CANVAS_PAD_X + COL_GAP * 2,
-        y: CANVAS_PAD_Y + 40,
-        config: { approverKind: "requester", rejectTargetNodeId: n2Id },
-      },
-    ],
-    edges: [
-      { id: uid("edge"), from: n1Id, to: n2Id },
-      { id: uid("edge"), from: n2Id, to: n3Id },
-    ],
-    createdBy: "user",
-    createdAt: now,
-    updatedAt: now,
-  };
-}
+function orderNonTriggerNodes(
+  nodes: readonly WorkflowNetNode[],
+  edges: readonly WorkflowNetEdge[],
+): WorkflowNetNode[] {
+  const byId = new Map<string, WorkflowNetNode>();
+  for (const n of nodes) byId.set(n.id, n);
 
-/** Topological left-to-right layout (Kahn's algorithm, cycle-safe) */
-function computeAutoLayout(nodes: WorkflowNetNode[], edges: WorkflowNetEdge[]): WorkflowNetNode[] {
-  if (nodes.length === 0) return nodes;
-  const nodeIds = new Set(nodes.map((n) => n.id));
-  const inDegree = new Map<string, number>();
   const adj = new Map<string, string[]>();
+  const inDeg = new Map<string, number>();
   for (const n of nodes) {
-    inDegree.set(n.id, 0);
     adj.set(n.id, []);
+    inDeg.set(n.id, 0);
   }
   for (const e of edges) {
-    if (!nodeIds.has(e.from) || !nodeIds.has(e.to) || e.from === e.to) continue;
+    if (!byId.has(e.from) || !byId.has(e.to) || e.from === e.to) continue;
     adj.get(e.from)!.push(e.to);
-    inDegree.set(e.to, (inDegree.get(e.to) ?? 0) + 1);
+    inDeg.set(e.to, (inDeg.get(e.to) ?? 0) + 1);
   }
 
-  const level = new Map<string, number>();
+  const ordered: WorkflowNetNode[] = [];
+  const visited = new Set<string>();
   const queue: string[] = [];
+
   for (const n of nodes) {
-    if ((inDegree.get(n.id) ?? 0) === 0) {
-      level.set(n.id, 0);
-      queue.push(n.id);
+    if (n.type === "trigger" || (inDeg.get(n.id) ?? 0) === 0) {
+      if (!visited.has(n.id)) {
+        visited.add(n.id);
+        queue.push(n.id);
+      }
     }
-  }
-  // If every node is in a cycle, seed from triggers or first node
-  if (queue.length === 0) {
-    const startNode = nodes.find((n) => n.type === "trigger") ?? nodes[0]!;
-    level.set(startNode.id, 0);
-    queue.push(startNode.id);
   }
 
   let head = 0;
-  const visited = new Set<string>(queue);
   while (head < queue.length) {
-    const cur = queue[head++]!;
-    const curLv = level.get(cur) ?? 0;
-    for (const next of adj.get(cur) ?? []) {
-      const nextDeg = (inDegree.get(next) ?? 1) - 1;
-      inDegree.set(next, nextDeg);
-      const proposed = curLv + 1;
-      if ((level.get(next) ?? -1) < proposed) {
-        level.set(next, proposed);
-      }
-      if (nextDeg <= 0 && !visited.has(next)) {
+    const id = queue[head++]!;
+    const node = byId.get(id);
+    if (node && node.type !== "trigger") {
+      ordered.push(node);
+    }
+    for (const next of adj.get(id) ?? []) {
+      if (!visited.has(next)) {
         visited.add(next);
         queue.push(next);
       }
     }
   }
 
-  // Place any remaining unvisited cycle nodes
-  let maxLv = 0;
-  for (const lv of level.values()) {
-    if (lv > maxLv) maxLv = lv;
-  }
   for (const n of nodes) {
-    if (!level.has(n.id)) {
-      maxLv += 1;
-      level.set(n.id, maxLv);
+    if (n.type !== "trigger" && !visited.has(n.id)) {
+      ordered.push(n);
     }
   }
+  return ordered;
+}
 
-  const columns = new Map<number, WorkflowNetNode[]>();
-  for (const n of nodes) {
-    const lv = level.get(n.id) ?? 0;
-    const col = columns.get(lv) ?? [];
-    col.push(n);
-    columns.set(lv, col);
+function hydrateLegoStep(
+  node: WorkflowNetNode,
+  earlierSteps: readonly WorkflowNetNode[],
+): WorkflowNetNode {
+  const kind = inferWorkflowBlockKind(node);
+  const c = node.config ?? {};
+  const nextConfig: WorkflowNetNode["config"] = {
+    ...c,
+    blockKind: kind,
+    requireApproval: Boolean(c.requireApproval),
+  };
+
+  if (kind === "design") {
+    nextConfig.effort = c.effort ?? "high";
+  } else if (kind === "execute") {
+    nextConfig.executeMode =
+      c.executeMode ?? (c.tddMode ? "tdd" : c.access === "read" ? "readonly" : "direct");
+    nextConfig.effort = c.effort ?? "medium";
+  } else if (kind === "test") {
+    nextConfig.testMethod =
+      c.testMethod ?? (node.type === "action" && c.actionKind === "script" ? "script" : "unit_build");
+  } else if (kind === "dispatch") {
+    nextConfig.dispatchCategory =
+      c.dispatchCategory ??
+      (c.blindMode || /盲选/.test(node.label)
+        ? "blind"
+        : /任务池|自领/.test(node.label)
+          ? "pool"
+          : "parallel");
+    nextConfig.effort = c.effort ?? "medium";
+    nextConfig.branchDesignFirst = Boolean(c.branchDesignFirst);
+    nextConfig.branchExecuteMode = c.branchExecuteMode ?? "direct";
+    nextConfig.branchTestAfter = c.branchTestAfter !== false;
+    const rawBranches = Array.isArray(c.branches) ? c.branches : [];
+    const normalizedBranches: WorkflowNetParallelBranch[] =
+      rawBranches.length >= 2
+        ? rawBranches.slice(0, 3).map((b, idx) => ({
+            ...b,
+            id: b.id || uid("br"),
+            label: b.label || `分支 ${idx + 1}`,
+          }))
+        : [
+            { id: uid("br"), label: "分支 1", botId: null, botName: null, access: "write" },
+            { id: uid("br"), label: "分支 2", botId: null, botName: null, access: "write" },
+          ];
+    nextConfig.branches = normalizedBranches;
+  } else if (kind === "converge") {
+    nextConfig.convergeMode =
+      c.convergeMode ?? (/盲审|选优/.test(node.label) ? "blind_judge" : "merge");
+    nextConfig.independentReview = Boolean(c.independentReview);
+    nextConfig.effort = c.effort ?? "medium";
+  } else if (kind === "return") {
+    const validTarget =
+      c.returnTargetNodeId && earlierSteps.some((s) => s.id === c.returnTargetNodeId)
+        ? c.returnTargetNodeId
+        : earlierSteps.length > 0
+          ? earlierSteps[earlierSteps.length - 1]!.id
+          : null;
+    nextConfig.returnTargetNodeId = validTarget;
+    nextConfig.returnMaxCount = Math.min(5, Math.max(1, c.returnMaxCount ?? c.maxRounds ?? 3));
+    nextConfig.maxRounds = nextConfig.returnMaxCount;
+    nextConfig.returnCondition = c.returnCondition ?? "on_fail";
+  } else if (kind === "archive") {
+    nextConfig.actionKind = c.actionKind ?? "post_message";
   }
 
-  const posById = new Map<string, { x: number; y: number }>();
-  for (const [lv, colNodes] of columns.entries()) {
-    colNodes.forEach((n, rowIdx) => {
-      posById.set(n.id, {
-        x: CANVAS_PAD_X + lv * COL_GAP,
-        y: CANVAS_PAD_Y + rowIdx * ROW_GAP,
-      });
+  return {
+    ...node,
+    config: nextConfig,
+  };
+}
+
+function parseNetToEditorState(
+  net: WorkflowNetDefinition | null,
+  defaultKind: WorkflowNetKind,
+  threadId: string,
+  projectId?: string | null,
+): {
+  id: string;
+  name: string;
+  description: string;
+  kind: WorkflowNetKind;
+  enabled: boolean;
+  builtIn: boolean;
+  threadId: string;
+  projectId: string | null;
+  trigger: TriggerDraftState;
+  steps: WorkflowNetNode[];
+} {
+  if (!net) {
+    const step1 = createLegoStepNode("design");
+    step1.config.requireApproval = true;
+    const step2 = createLegoStepNode("execute", [step1]);
+    const step3 = createLegoStepNode("test", [step1, step2]);
+    return {
+      id: "",
+      name: defaultKind === "standing" ? "新常驻工作流" : "新工作流",
+      description: "",
+      kind: defaultKind,
+      enabled: defaultKind === "standing",
+      builtIn: false,
+      threadId,
+      projectId: projectId ?? null,
+      trigger: {
+        nodeId: uid("trigger"),
+        triggerKind: defaultKind === "standing" ? "email" : "manual",
+        matchFilter: "",
+        schedule: "",
+      },
+      steps: [step1, step2, step3],
+    };
+  }
+
+  const triggerNode = net.nodes.find((n) => n.type === "trigger");
+  const trigger: TriggerDraftState = {
+    nodeId: triggerNode?.id ?? uid("trigger"),
+    triggerKind:
+      triggerNode?.config?.triggerKind ?? (net.kind === "standing" ? "email" : "manual"),
+    matchFilter: triggerNode?.config?.matchFilter ?? "",
+    schedule: triggerNode?.config?.schedule ?? "",
+  };
+
+  const ordered = orderNonTriggerNodes(net.nodes, net.edges);
+  const steps: WorkflowNetNode[] = [];
+  for (const node of ordered) {
+    if (node.type === "gate") {
+      // Convert legacy gate node into universal requireApproval sticker on preceding step
+      if (steps.length > 0) {
+        const prev = steps[steps.length - 1]!;
+        steps[steps.length - 1] = {
+          ...prev,
+          config: { ...prev.config, requireApproval: true },
+        };
+      }
+      continue;
+    }
+    steps.push(hydrateLegoStep(node, steps));
+  }
+
+  return {
+    id: net.id,
+    name: net.name,
+    description: net.description ?? "",
+    kind: net.kind,
+    enabled: net.enabled,
+    builtIn: Boolean(net.builtIn),
+    threadId: net.threadId ?? threadId,
+    projectId: net.projectId ?? projectId ?? null,
+    trigger,
+    steps,
+  };
+}
+
+function serializeEditorStateToPayload(state: {
+  name: string;
+  description: string;
+  kind: WorkflowNetKind;
+  enabled: boolean;
+  threadId: string;
+  projectId: string | null;
+  trigger: TriggerDraftState;
+  steps: WorkflowNetNode[];
+}): Partial<WorkflowNetDefinition> {
+  const triggerLabel =
+    TRIGGER_KIND_OPTIONS.find((o) => o.value === state.trigger.triggerKind)?.label ?? "手动";
+  const triggerNode: WorkflowNetNode = {
+    id: state.trigger.nodeId,
+    type: "trigger",
+    label: state.kind === "standing" ? `${triggerLabel}触发` : "手动拉起",
+    x: 56,
+    y: 96,
+    config: {
+      triggerKind: state.kind === "standing" ? state.trigger.triggerKind : "manual",
+      matchFilter: state.kind === "standing" ? state.trigger.matchFilter.trim() : "",
+      schedule: state.kind === "standing" ? state.trigger.schedule.trim() : "",
+    },
+  };
+
+  const positionedSteps: WorkflowNetNode[] = state.steps.map((step, idx) => ({
+    ...step,
+    x: 56 + (idx + 1) * 260,
+    y: 96,
+  }));
+
+  const nodes: WorkflowNetNode[] = [triggerNode, ...positionedSteps];
+  const edges: WorkflowNetEdge[] = [];
+  for (let i = 0; i < nodes.length - 1; i++) {
+    edges.push({
+      id: uid("edge"),
+      from: nodes[i]!.id,
+      to: nodes[i + 1]!.id,
     });
   }
 
-  return nodes.map((n) => {
-    const pos = posById.get(n.id);
-    return pos ? { ...n, x: pos.x, y: pos.y } : n;
-  });
+  return {
+    name: state.name.trim() || "未命名工作流",
+    description: state.description,
+    kind: state.kind,
+    enabled: state.kind === "standing" ? state.enabled : true,
+    threadId: state.threadId,
+    projectId: state.projectId,
+    nodes,
+    edges,
+  };
 }
 
-function summarizeNodePill(node: WorkflowNetNode, botNameById: Map<string, string>): string {
-  const c = node.config ?? {};
-  switch (node.type) {
-    case "trigger": {
-      const kindLabel =
-        TRIGGER_KIND_OPTIONS.find((o) => o.value === (c.triggerKind ?? "manual"))?.label ?? "手动";
-      if (c.matchFilter?.trim()) return `${kindLabel}: ${c.matchFilter.trim()}`;
-      if (c.schedule?.trim()) return `${kindLabel}: ${c.schedule.trim()}`;
-      return kindLabel;
-    }
-    case "agent": {
-      const botLabel = (c.botId && botNameById.get(c.botId)) || c.botName || "自动选择 Bot";
-      const accessLabel = c.access === "write" ? "可写" : "只读";
-      const tags: string[] = [];
-      if (c.tddMode) tags.push("TDD");
-      if (c.blindMode) tags.push("盲选");
-      if (c.interviewFirst) tags.push("先采访");
-      if (c.verifyCommand?.trim()) tags.push("Stop Hook");
-      return tags.length > 0
-        ? `${botLabel} · ${accessLabel} · ${tags.join(" / ")}`
-        : `${botLabel} · ${accessLabel}`;
-    }
-    case "parallel": {
-      const count = c.branches?.length ?? 0;
-      return `${count} 个并行分支`;
-    }
-    case "loop": {
-      const rounds = c.maxRounds ?? 3;
-      return c.verifyCommand?.trim() ? `≤${rounds} 轮 · 校验命令` : `≤${rounds} 轮循环`;
-    }
-    case "gate": {
-      return c.approverKind === "owner" ? "资产主人拍板" : "派单人拍板";
-    }
-    case "action": {
-      const kindLabel =
-        ACTION_KIND_OPTIONS.find((o) => o.value === (c.actionKind ?? "post_message"))?.label ?? "动作";
-      return kindLabel;
-    }
-  }
-}
-
-function runStateDotColor(status?: WorkflowNetNodeRunState["status"]): string | null {
+function runStateLabel(status?: WorkflowNetNodeRunState["status"]): {
+  label: string;
+  color: string;
+} | null {
   switch (status) {
     case "running":
-      return "#3b82f6";
+      return { label: "运行中", color: "#3b82f6" };
     case "waiting_gate":
-      return "#f43f5e";
+      return { label: "待拍板", color: "#f43f5e" };
     case "done":
-      return "#10b981";
+      return { label: "已完成", color: "#10b981" };
     case "failed":
-      return "#ef4444";
+      return { label: "失败", color: "#ef4444" };
     case "skipped":
+      return { label: "已跳过", color: "var(--ink-muted)" };
     case "pending":
-      return "var(--ink-muted)";
+      return { label: "等待中", color: "var(--ink-muted)" };
     default:
       return null;
   }
@@ -367,39 +707,27 @@ export function WorkflowNetEditorModal({
   onRunStarted,
 }: WorkflowNetEditorModalProps) {
   const { snapshot, refreshSnapshot } = useAppState();
-  const [draft, setDraft] = useState<WorkflowNetDefinition>(() =>
-    net ? structuredClone(net) : createFreshDraftNet(defaultKind, threadId, projectId),
+  const [editor, setEditor] = useState(() =>
+    parseNetToEditorState(net, defaultKind, threadId, projectId),
   );
-  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
-  const [zoom, setZoom] = useState<(typeof ZOOM_LEVELS)[number]>(1);
+  const [addMenuOpen, setAddMenuOpen] = useState(false);
+  const [expandedInstructionIds, setExpandedInstructionIds] = useState<Record<string, boolean>>({});
   const [saving, setSaving] = useState(false);
   const [running, setRunning] = useState(false);
   const [gateBusy, setGateBusy] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [feedback, setFeedback] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
-  const [hoveredEdgeId, setHoveredEdgeId] = useState<string | null>(null);
   const [localRun, setLocalRun] = useState<WorkflowNetRun | null>(activeRun ?? null);
-
-  const dragRef = useRef<{
-    nodeId: string;
-    startClientX: number;
-    startClientY: number;
-    origX: number;
-    origY: number;
-  } | null>(null);
 
   useEffect(() => {
     if (!open) return;
-    const nextDraft = net
-      ? structuredClone(net)
-      : createFreshDraftNet(defaultKind, threadId, projectId);
-    setDraft(nextDraft);
-    setSelectedNodeId(nextDraft.nodes[0]?.id ?? null);
+    setEditor(parseNetToEditorState(net, defaultKind, threadId, projectId));
+    setAddMenuOpen(false);
+    setExpandedInstructionIds({});
     setFeedback(null);
     setLocalRun(activeRun ?? null);
   }, [open, net, defaultKind, threadId, projectId, activeRun]);
 
-  // Keep live run synced with snapshot.workflowNetRuns if available
   const effectiveRun = useMemo(() => {
     const targetId = localRun?.id ?? activeRun?.id;
     if (!targetId) return null;
@@ -426,157 +754,53 @@ export function WorkflowNetEditorModal({
     return m;
   }, [snapshot.bots]);
 
-  const selectedNode = useMemo(
-    () => draft.nodes.find((n) => n.id === selectedNodeId) ?? null,
-    [draft.nodes, selectedNodeId],
-  );
-
-  const updateSelectedNode = useCallback(
-    (updater: (node: WorkflowNetNode) => WorkflowNetNode) => {
-      if (!selectedNodeId) return;
-      setDraft((prev) => ({
-        ...prev,
-        nodes: prev.nodes.map((n) => (n.id === selectedNodeId ? updater(n) : n)),
-      }));
-    },
-    [selectedNodeId],
-  );
-
-  const handleAddNode = (type: WorkflowNetNodeType) => {
-    const meta = NODE_TYPE_META[type];
-    const maxX = draft.nodes.reduce((acc, n) => Math.max(acc, n.x), CANVAS_PAD_X - COL_GAP);
-    const baseY =
-      draft.nodes.length > 0
-        ? draft.nodes[draft.nodes.length - 1]!.y
-        : CANVAS_PAD_Y + 40;
-    const newNode: WorkflowNetNode = {
-      id: uid("node"),
-      type,
-      label: meta.defaultLabel,
-      x: Math.round(maxX + COL_GAP),
-      y: Math.round(baseY),
-      config: createDefaultNodeConfig(type),
-    };
-    setDraft((prev) => {
-      const nextEdges = [...prev.edges];
-      if (selectedNodeId && prev.nodes.some((n) => n.id === selectedNodeId)) {
-        nextEdges.push({ id: uid("edge"), from: selectedNodeId, to: newNode.id });
-      }
-      return {
-        ...prev,
-        nodes: [...prev.nodes, newNode],
-        edges: nextEdges,
-      };
-    });
-    setSelectedNodeId(newNode.id);
-  };
-
-  const handleDeleteNode = (nodeId: string) => {
-    setDraft((prev) => ({
+  const updateStep = (stepId: string, updater: (step: WorkflowNetNode) => WorkflowNetNode) => {
+    setEditor((prev) => ({
       ...prev,
-      nodes: prev.nodes.filter((n) => n.id !== nodeId),
-      edges: prev.edges.filter((e) => e.from !== nodeId && e.to !== nodeId),
-    }));
-    if (selectedNodeId === nodeId) {
-      setSelectedNodeId(null);
-    }
-  };
-
-  const handleToggleOutgoingEdge = (fromId: string, toId: string) => {
-    if (fromId === toId) return;
-    setDraft((prev) => {
-      const exists = prev.edges.some((e) => e.from === fromId && e.to === toId);
-      if (exists) {
-        return {
-          ...prev,
-          edges: prev.edges.filter((e) => !(e.from === fromId && e.to === toId)),
-        };
-      }
-      return {
-        ...prev,
-        edges: [...prev.edges, { id: uid("edge"), from: fromId, to: toId }],
-      };
-    });
-  };
-
-  const handleDeleteEdge = (edgeId: string) => {
-    setDraft((prev) => ({
-      ...prev,
-      edges: prev.edges.filter((e) => e.id !== edgeId),
+      steps: prev.steps.map((s) => (s.id === stepId ? updater(s) : s)),
     }));
   };
 
-  const handleInsertStepOnEdge = (edge: WorkflowNetEdge) => {
-    const newNode: WorkflowNetNode = {
-      id: uid("node"),
-      type: "agent",
-      label: "新增步骤",
-      x: CANVAS_PAD_X,
-      y: CANVAS_PAD_Y,
-      config: {
-        botId: null,
-        botName: null,
-        access: "write",
-        instruction: "",
-        verifyCommand: "",
-        maxVerifyRetries: 2,
-      },
-    };
-    setDraft((prev) => {
-      const nextNodes = [...prev.nodes, newNode];
-      const nextEdges = [
-        ...prev.edges.filter((e) => e.id !== edge.id),
-        {
-          id: uid("edge"),
-          from: edge.from,
-          to: newNode.id,
-          ...(edge.condition ? { condition: edge.condition } : {}),
-        },
-        {
-          id: uid("edge"),
-          from: newNode.id,
-          to: edge.to,
-        },
-      ];
+  const handleAddBlock = (kind: WorkflowBlockKind) => {
+    setEditor((prev) => {
+      const nextStep = createLegoStepNode(kind, prev.steps);
       return {
         ...prev,
-        nodes: computeAutoLayout(nextNodes, nextEdges),
-        edges: nextEdges,
+        steps: [...prev.steps, nextStep],
       };
     });
-    setSelectedNodeId(newNode.id);
-    setHoveredEdgeId(null);
+    setAddMenuOpen(false);
   };
 
-  const handleAutoLayout = () => {
-    setDraft((prev) => ({
+  const handleMoveStep = (index: number, delta: -1 | 1) => {
+    setEditor((prev) => {
+      const target = index + delta;
+      if (target < 0 || target >= prev.steps.length) return prev;
+      const next = [...prev.steps];
+      const [item] = next.splice(index, 1);
+      next.splice(target, 0, item!);
+      return { ...prev, steps: next };
+    });
+  };
+
+  const handleDeleteStep = (stepId: string) => {
+    setEditor((prev) => ({
       ...prev,
-      nodes: computeAutoLayout(prev.nodes, prev.edges),
+      steps: prev.steps.filter((s) => s.id !== stepId),
     }));
   };
 
   const persistDraft = async (): Promise<WorkflowNetDefinition | null> => {
-    const trimmedName = draft.name.trim() || "未命名工作流";
-    const payload: Partial<WorkflowNetDefinition> = {
-      name: trimmedName,
-      description: draft.description ?? "",
-      kind: draft.kind,
-      enabled: draft.kind === "standing" ? draft.enabled : true,
-      threadId: draft.threadId ?? threadId,
-      projectId: draft.projectId ?? projectId ?? null,
-      nodes: draft.nodes,
-      edges: draft.edges,
-    };
-
-    const res = draft.id
-      ? await desktopApi.updateWorkflowNet(draft.id, payload)
+    const payload = serializeEditorStateToPayload(editor);
+    const res = editor.id
+      ? await desktopApi.updateWorkflowNet(editor.id, payload)
       : await desktopApi.createWorkflowNet(payload);
 
     if (!res.ok || !res.net) {
       setFeedback({ kind: "error", text: res.error ?? "保存失败" });
       return null;
     }
-    setDraft(structuredClone(res.net));
+    setEditor(parseNetToEditorState(res.net, res.net.kind, threadId, projectId));
     onSaved?.(res.net);
     await refreshSnapshot();
     return res.net;
@@ -589,14 +813,14 @@ export function WorkflowNetEditorModal({
     try {
       const saved = await persistDraft();
       if (saved) {
-        setFeedback({ kind: "ok", text: "已保存结构图" });
+        setFeedback({ kind: "ok", text: "已保存工作流" });
       }
     } finally {
       setSaving(false);
     }
   };
 
-  const handleRunNow = async () => {
+  const handleSaveAndRun = async () => {
     if (running) return;
     setRunning(true);
     setFeedback(null);
@@ -621,10 +845,10 @@ export function WorkflowNetEditorModal({
   };
 
   const handleDeleteNet = async () => {
-    if (!draft.id || deleting) return;
+    if (!editor.id || deleting) return;
     setDeleting(true);
     try {
-      const res = await desktopApi.deleteWorkflowNet(draft.id);
+      const res = await desktopApi.deleteWorkflowNet(editor.id);
       if (res.ok) {
         await refreshSnapshot();
         onClose();
@@ -668,72 +892,22 @@ export function WorkflowNetEditorModal({
     }
   };
 
-  // Pointer-capture drag handlers
-  const handleNodePointerDown = (e: React.PointerEvent<HTMLDivElement>, node: WorkflowNetNode) => {
-    if (e.button !== 0) return;
-    e.stopPropagation();
-    e.currentTarget.setPointerCapture(e.pointerId);
-    setSelectedNodeId(node.id);
-    dragRef.current = {
-      nodeId: node.id,
-      startClientX: e.clientX,
-      startClientY: e.clientY,
-      origX: node.x,
-      origY: node.y,
-    };
-  };
-
-  const handleNodePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    const drag = dragRef.current;
-    if (!drag) return;
-    const dx = (e.clientX - drag.startClientX) / zoom;
-    const dy = (e.clientY - drag.startClientY) / zoom;
-    const nextX = Math.max(16, Math.round(drag.origX + dx));
-    const nextY = Math.max(16, Math.round(drag.origY + dy));
-    setDraft((prev) => ({
-      ...prev,
-      nodes: prev.nodes.map((n) => (n.id === drag.nodeId ? { ...n, x: nextX, y: nextY } : n)),
-    }));
-  };
-
-  const handleNodePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (dragRef.current) {
-      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-        e.currentTarget.releasePointerCapture(e.pointerId);
-      }
-      dragRef.current = null;
-    }
-  };
-
-  const canvasBounds = useMemo(() => {
-    let maxX = 960;
-    let maxY = 580;
-    for (const n of draft.nodes) {
-      maxX = Math.max(maxX, n.x + NODE_W + 140);
-      maxY = Math.max(maxY, n.y + NODE_H + 140);
-    }
-    return { width: maxX, height: maxY };
-  }, [draft.nodes]);
-
-  const nodeById = useMemo(() => {
-    const map = new Map<string, WorkflowNetNode>();
-    for (const n of draft.nodes) map.set(n.id, n);
-    return map;
-  }, [draft.nodes]);
-
   if (!open) return null;
+
+  const selectClass =
+    "h-[26px] max-w-[160px] cursor-pointer rounded-[6px] bg-transparent px-2 text-[11.5px] text-[var(--ink-primary)] outline-none transition-colors hover:bg-[var(--bg-subtle)]";
 
   return createPortal(
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="工作流编辑器"
+      aria-label="工作流积木编辑器"
       className="fixed inset-0 z-[120] flex items-center justify-center p-4"
       style={{ background: "rgba(15, 18, 24, 0.36)", backdropFilter: "blur(6px)" }}
       onClick={onClose}
     >
       <div
-        className="flex h-[min(86vh,780px)] w-[min(94vw,1220px)] flex-col overflow-hidden rounded-[14px]"
+        className="flex h-[min(86vh,780px)] w-[min(92vw,760px)] flex-col overflow-hidden rounded-[14px]"
         style={{
           background: "var(--bg-canvas)",
           border: "0.5px solid var(--edge-hairline)",
@@ -743,38 +917,38 @@ export function WorkflowNetEditorModal({
       >
         {/* Top Bar */}
         <div
-          className="flex h-[52px] shrink-0 items-center justify-between gap-3 px-4"
+          className="flex h-[52px] shrink-0 items-center justify-between gap-2.5 px-4"
           style={{
             background: "var(--bg-surface)",
             borderBottom: "0.5px solid var(--edge-hairline)",
           }}
         >
-          <div className="flex min-w-0 flex-1 items-center gap-3">
+          <div className="flex min-w-0 flex-1 items-center gap-2.5">
             <input
-              value={draft.name}
-              onChange={(e) => setDraft((prev) => ({ ...prev, name: e.target.value }))}
+              value={editor.name}
+              onChange={(e) => setEditor((prev) => ({ ...prev, name: e.target.value }))}
               placeholder="输入工作流名称…"
-              className="h-[30px] w-[220px] min-w-[140px] rounded-[7px] bg-transparent px-2 text-[13.5px] font-medium text-[var(--ink-primary)] outline-none transition-colors hover:bg-[var(--bg-subtle)] focus:bg-[var(--bg-canvas)]"
+              className="h-[30px] w-[200px] min-w-[120px] flex-1 max-w-[260px] rounded-[7px] bg-transparent px-2 text-[13.5px] font-medium text-[var(--ink-primary)] outline-none transition-colors hover:bg-[var(--bg-subtle)] focus:bg-[var(--bg-canvas)]"
               style={{ border: "0.5px solid var(--edge-hairline)" }}
             />
 
-            {/* Segmented toggle: standing | run */}
+            {/* Kind pill: 单次运行 / 常驻触发 */}
             <div
               className="flex shrink-0 items-center gap-0.5 rounded-[8px] p-0.5"
               style={{ border: "0.5px solid var(--edge-hairline)" }}
             >
               {(
                 [
-                  { value: "standing" as const, label: "常驻工作流" },
-                  { value: "run" as const, label: "一次性工作流" },
+                  { value: "run" as const, label: "单次运行" },
+                  { value: "standing" as const, label: "常驻触发" },
                 ] as const
               ).map((opt) => {
-                const active = draft.kind === opt.value;
+                const active = editor.kind === opt.value;
                 return (
                   <button
                     key={opt.value}
                     type="button"
-                    onClick={() => setDraft((prev) => ({ ...prev, kind: opt.value }))}
+                    onClick={() => setEditor((prev) => ({ ...prev, kind: opt.value }))}
                     className={cn(
                       "tp-press h-[24px] cursor-pointer rounded-[6px] border-0 px-2.5 text-[11.5px] outline-none transition-colors",
                       active
@@ -788,1293 +962,1026 @@ export function WorkflowNetEditorModal({
               })}
             </div>
 
-            {draft.kind === "standing" ? (
-              <div className="flex shrink-0 items-center gap-1.5 pl-1">
+            {editor.kind === "standing" ? (
+              <div className="flex shrink-0 items-center gap-1.5">
                 <Switch
-                  checked={draft.enabled}
-                  onChange={(checked) => setDraft((prev) => ({ ...prev, enabled: checked }))}
-                  ariaLabel="启用或暂停常驻工作流"
+                  checked={editor.enabled}
+                  onChange={(checked) => setEditor((prev) => ({ ...prev, enabled: checked }))}
+                  ariaLabel="启用或暂停常驻触发"
                 />
-                <span className="text-[11.5px] text-[var(--ink-secondary)]">
-                  {draft.enabled ? "监听中" : "已暂停"}
+                <span className="text-[11px] text-[var(--ink-secondary)]">
+                  {editor.enabled ? "监听中" : "已暂停"}
                 </span>
               </div>
-            ) : null}
-
-            {feedback ? (
-              <span
-                className="truncate text-[11.5px]"
-                style={{
-                  color: feedback.kind === "ok" ? "var(--status-success, #10b981)" : "var(--status-danger, #ef4444)",
-                }}
-              >
-                {feedback.text}
-              </span>
             ) : null}
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
-            <button
-              type="button"
-              onClick={handleAutoLayout}
-              className="tp-press inline-flex h-[28px] cursor-pointer items-center gap-1.5 rounded-[7px] bg-transparent px-2.5 text-[11.5px] font-medium text-[var(--ink-secondary)] outline-none transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
-              style={{ border: "0.5px solid var(--edge-hairline)" }}
-            >
-              <LayoutGrid size={12.5} />
-              <span>自动排版</span>
-            </button>
+            {editor.id && !editor.builtIn ? (
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => void handleDeleteNet()}
+                title="删除此工作流"
+                className="tp-press inline-flex h-[28px] w-[28px] cursor-pointer items-center justify-center rounded-[7px] border-0 bg-transparent text-[var(--ink-tertiary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--status-danger)] disabled:opacity-45"
+              >
+                {deleting ? <Loader2 size={13} className="animate-spin" /> : <Trash2 size={13} />}
+              </button>
+            ) : null}
 
             <button
               type="button"
-              disabled={saving}
+              disabled={saving || running}
               onClick={() => void handleSave()}
-              className="tp-press inline-flex h-[28px] cursor-pointer items-center gap-1.5 rounded-[7px] bg-transparent px-2.5 text-[11.5px] font-medium text-[var(--ink-primary)] outline-none transition-colors hover:bg-[var(--bg-subtle)] disabled:opacity-50"
-              style={{ border: "0.5px solid var(--edge-strong)" }}
+              className="tp-press inline-flex h-[28px] cursor-pointer items-center gap-1 rounded-[7px] bg-transparent px-2.5 text-[12px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-45"
+              style={{ border: "0.5px solid var(--edge-hairline)" }}
             >
-              {saving ? <Loader2 size={12.5} className="animate-spin" /> : <Save size={12.5} />}
+              {saving ? <Loader2 size={12} className="animate-spin" /> : <Save size={12} />}
               <span>保存</span>
             </button>
 
             <button
               type="button"
-              disabled={running}
-              onClick={() => void handleRunNow()}
-              className="tp-press inline-flex h-[28px] cursor-pointer items-center gap-1.5 rounded-[7px] border-0 bg-[var(--ink-primary)] px-3 text-[11.5px] font-medium text-[var(--bg-canvas)] outline-none transition-opacity hover:opacity-90 disabled:opacity-50"
+              disabled={saving || running}
+              onClick={() => void handleSaveAndRun()}
+              className="tp-press inline-flex h-[28px] cursor-pointer items-center gap-1 rounded-[7px] border-0 bg-[var(--ink-primary)] px-2.5 text-[12px] font-medium text-[var(--bg-canvas)] disabled:opacity-45"
             >
-              {running ? <Loader2 size={12.5} className="animate-spin" /> : <Play size={12} />}
-              <span>立即运行</span>
+              {running ? <Loader2 size={12} className="animate-spin" /> : <Play size={11.5} />}
+              <span>保存并运行</span>
             </button>
 
             <button
               type="button"
-              aria-label="关闭工作流编辑器"
               onClick={onClose}
-              className="tp-icon-btn ml-1"
-              style={{ width: 28, height: 28 }}
+              aria-label="关闭"
+              className="tp-press inline-flex h-[28px] w-[28px] cursor-pointer items-center justify-center rounded-[7px] border-0 bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
             >
-              <X size={14} />
+              <X size={15} />
             </button>
           </div>
         </div>
 
-        {/* Main Workspace: Left/Center DAG Canvas + Right Hairline Inspector */}
-        <div className="flex min-h-0 flex-1 overflow-hidden">
-          {/* Canvas Column */}
-          <div className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
-            {/* Toolbar Strip */}
+        {/* Standing Trigger Selector Row */}
+        {editor.kind === "standing" ? (
+          <div
+            className="flex shrink-0 flex-wrap items-center gap-2 px-4 py-2"
+            style={{
+              background: "var(--bg-surface)",
+              borderBottom: "0.5px solid var(--edge-hairline)",
+            }}
+          >
+            <span className="text-[11px] font-medium text-[var(--ink-tertiary)]">触发方式</span>
             <div
-              className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-3 py-2"
-              style={{
-                background: "var(--bg-canvas)",
-                borderBottom: "0.5px solid var(--edge-hairline)",
-              }}
+              className="flex items-center gap-0.5 rounded-[7px] p-0.5"
+              style={{ border: "0.5px solid var(--edge-hairline)" }}
             >
-              <div className="flex flex-wrap items-center gap-1">
-                <span className="mr-1 text-[11px] font-medium text-[var(--ink-tertiary)]">
-                  + 添加节点
-                </span>
-                {NODE_TYPE_ORDER.map((t) => {
-                  const meta = NODE_TYPE_META[t];
-                  return (
-                    <button
-                      key={t}
-                      type="button"
-                      onClick={() => handleAddNode(t)}
-                      className="tp-press inline-flex h-[25px] cursor-pointer items-center gap-1.5 rounded-[7px] bg-transparent px-2 text-[11.5px] text-[var(--ink-secondary)] outline-none transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
-                      style={{ border: "0.5px solid var(--edge-hairline)" }}
-                    >
-                      <span
-                        className="h-2 w-2 shrink-0 rounded-full"
-                        style={{ background: meta.dotColor }}
-                      />
-                      <span>{meta.label}</span>
-                    </button>
-                  );
-                })}
-              </div>
-
-              {/* Zoom controls */}
-              <div
-                className="flex items-center gap-0.5 rounded-[7px] p-0.5"
-                style={{ border: "0.5px solid var(--edge-hairline)" }}
-              >
-                {ZOOM_LEVELS.map((z) => {
-                  const active = zoom === z;
-                  return (
-                    <button
-                      key={z}
-                      type="button"
-                      onClick={() => setZoom(z)}
-                      className={cn(
-                        "tp-tabular h-[21px] cursor-pointer rounded-[5px] border-0 px-2 text-[10.5px] outline-none transition-colors",
-                        active
-                          ? "bg-[var(--bg-active)] font-medium text-[var(--ink-primary)]"
-                          : "bg-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
-                      )}
-                    >
-                      {Math.round(z * 100)}%
-                    </button>
-                  );
-                })}
-              </div>
+              {TRIGGER_KIND_OPTIONS.map((opt) => {
+                const active = editor.trigger.triggerKind === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() =>
+                      setEditor((prev) => ({
+                        ...prev,
+                        trigger: { ...prev.trigger, triggerKind: opt.value },
+                      }))
+                    }
+                    className={cn(
+                      "tp-press h-[22px] cursor-pointer rounded-[5px] border-0 px-2 text-[11px] transition-colors",
+                      active
+                        ? "bg-[var(--ink-primary)] font-medium text-[var(--bg-canvas)]"
+                        : "bg-transparent text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
+                    )}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
             </div>
 
-            {/* Live Run Status Strip (if inspecting a run) */}
-            {effectiveRun ? (
-              <div
-                className="flex shrink-0 items-center justify-between gap-2 px-3.5 py-1.5 text-[11.5px]"
+            {editor.trigger.triggerKind === "cron" ? (
+              <input
+                value={editor.trigger.schedule}
+                onChange={(e) =>
+                  setEditor((prev) => ({
+                    ...prev,
+                    trigger: { ...prev.trigger, schedule: e.target.value },
+                  }))
+                }
+                placeholder="Cron 表达式（如 0 9 * * 1-5）"
+                className="h-[26px] min-w-[180px] flex-1 rounded-[6px] bg-transparent px-2 text-[11.5px] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
+                style={{ border: "0.5px solid var(--edge-hairline)" }}
+              />
+            ) : editor.trigger.triggerKind !== "manual" ? (
+              <input
+                value={editor.trigger.matchFilter}
+                onChange={(e) =>
+                  setEditor((prev) => ({
+                    ...prev,
+                    trigger: { ...prev.trigger, matchFilter: e.target.value },
+                  }))
+                }
+                placeholder={
+                  editor.trigger.triggerKind === "email"
+                    ? "发件人或主题过滤…"
+                    : editor.trigger.triggerKind === "webhook"
+                      ? "Webhook 路径标识…"
+                      : "报错脚本命令或关键词…"
+                }
+                className="h-[26px] min-w-[180px] flex-1 rounded-[6px] bg-transparent px-2 text-[11.5px] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
+                style={{ border: "0.5px solid var(--edge-hairline)" }}
+              />
+            ) : null}
+          </div>
+        ) : null}
+
+        {/* Active Run Status Banner */}
+        {effectiveRun ? (
+          <div
+            className="flex shrink-0 items-center justify-between gap-2 px-4 py-2 text-[11.5px]"
+            style={{
+              background: "color-mix(in srgb, var(--bg-subtle) 65%, transparent)",
+              borderBottom: "0.5px solid var(--edge-hairline)",
+            }}
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <span
+                className={cn(
+                  "h-2 w-2 shrink-0 rounded-full",
+                  (effectiveRun.status === "running" || effectiveRun.status === "waiting_gate") &&
+                    "animate-pulse",
+                )}
                 style={{
-                  background: "var(--bg-surface)",
-                  borderBottom: "0.5px solid var(--edge-hairline)",
+                  background:
+                    effectiveRun.status === "completed"
+                      ? "#10b981"
+                      : effectiveRun.status === "waiting_gate"
+                        ? "#f43f5e"
+                        : effectiveRun.status === "failed"
+                          ? "#ef4444"
+                          : "#3b82f6",
+                }}
+              />
+              <span className="font-medium text-[var(--ink-primary)]">
+                最近运行：{runStatusLabel(effectiveRun.status)}
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {effectiveRun.status === "waiting_gate" ? (
+                <>
+                  <button
+                    type="button"
+                    disabled={gateBusy}
+                    onClick={() => void handleResolveGate("approve")}
+                    className="tp-press inline-flex h-[22px] cursor-pointer items-center gap-0.5 rounded-[5px] border-0 bg-[var(--ink-primary)] px-2 text-[11px] font-medium text-[var(--bg-canvas)] disabled:opacity-50"
+                  >
+                    <Check size={10.5} />
+                    <span>通过</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={gateBusy}
+                    onClick={() => void handleResolveGate("reject")}
+                    className="tp-press inline-flex h-[22px] cursor-pointer items-center rounded-[5px] bg-transparent px-2 text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+                    style={{ border: "0.5px solid var(--edge-hairline)" }}
+                  >
+                    驳回
+                  </button>
+                </>
+              ) : null}
+              {effectiveRun.status === "running" || effectiveRun.status === "waiting_gate" ? (
+                <button
+                  type="button"
+                  disabled={gateBusy}
+                  onClick={() => void handleCancelRun()}
+                  className="tp-press inline-flex h-[22px] cursor-pointer items-center rounded-[5px] bg-transparent px-2 text-[11px] text-[var(--status-danger)] hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+                  style={{ border: "0.5px solid var(--edge-hairline)" }}
+                >
+                  取消运行
+                </button>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
+
+        {/* Vertical Lego Step Builder */}
+        <div className="flex-1 overflow-y-auto px-6 py-5">
+          <div className="mx-auto flex w-full max-w-[640px] flex-col">
+            {feedback ? (
+              <div
+                className="mb-3 rounded-[8px] px-3 py-1.5 text-[11.5px]"
+                style={{
+                  border: "0.5px solid var(--edge-hairline)",
+                  color:
+                    feedback.kind === "ok"
+                      ? "var(--status-online, #10b981)"
+                      : "var(--status-danger, #ef4444)",
                 }}
               >
-                <div className="flex min-w-0 items-center gap-2">
-                  <span
-                    className="h-2 w-2 shrink-0 rounded-full"
-                    style={{
-                      background:
-                        effectiveRun.status === "waiting_gate"
-                          ? "#f43f5e"
-                          : effectiveRun.status === "running"
-                            ? "#3b82f6"
-                            : effectiveRun.status === "completed"
-                              ? "#10b981"
-                              : "#ef4444",
-                    }}
-                  />
-                  <span className="font-medium text-[var(--ink-primary)]">
-                    实时运行 · {runStatusLabel(effectiveRun.status)}
-                  </span>
-                  {effectiveRun.contextSummary ? (
-                    <span className="truncate text-[var(--ink-tertiary)]">
-                      {effectiveRun.contextSummary}
-                    </span>
-                  ) : null}
-                </div>
-                <div className="flex shrink-0 items-center gap-1.5">
-                  {effectiveRun.status === "waiting_gate" ? (
-                    <>
-                      <button
-                        type="button"
-                        disabled={gateBusy}
-                        onClick={() => void handleResolveGate("approve")}
-                        className="tp-press inline-flex h-[24px] cursor-pointer items-center gap-1 rounded-[6px] border-0 bg-[var(--ink-primary)] px-2.5 text-[11px] font-medium text-[var(--bg-canvas)] disabled:opacity-50"
-                      >
-                        <Check size={11} />
-                        <span>通过</span>
-                      </button>
-                      <button
-                        type="button"
-                        disabled={gateBusy}
-                        onClick={() => void handleResolveGate("reject")}
-                        className="tp-press inline-flex h-[24px] cursor-pointer items-center rounded-[6px] bg-transparent px-2.5 text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] disabled:opacity-50"
-                        style={{ border: "0.5px solid var(--edge-hairline)" }}
-                      >
-                        驳回
-                      </button>
-                    </>
-                  ) : effectiveRun.status === "running" ? (
-                    <button
-                      type="button"
-                      disabled={gateBusy}
-                      onClick={() => void handleCancelRun()}
-                      className="tp-press inline-flex h-[24px] cursor-pointer items-center rounded-[6px] bg-transparent px-2 text-[11px] text-[var(--ink-secondary)] hover:text-[var(--status-danger)]"
-                      style={{ border: "0.5px solid var(--edge-hairline)" }}
-                    >
-                      取消运行
-                    </button>
-                  ) : null}
-                </div>
+                {feedback.text}
               </div>
             ) : null}
 
-            {/* Scrollable Interactive Dot-Grid Canvas */}
-            <div
-              className="relative min-h-0 flex-1 overflow-auto"
-              style={{
-                backgroundColor: "var(--bg-canvas)",
-                backgroundImage:
-                  "radial-gradient(circle, var(--edge-hairline) 1px, transparent 1px)",
-                backgroundSize: `${Math.round(20 * zoom)}px ${Math.round(20 * zoom)}px`,
-              }}
-              onClick={() => setSelectedNodeId(null)}
-            >
+            {editor.steps.length === 0 ? (
               <div
-                className="relative origin-top-left"
-                style={{
-                  width: canvasBounds.width * zoom,
-                  height: canvasBounds.height * zoom,
-                }}
+                className="flex flex-col items-center justify-center gap-1.5 rounded-[12px] px-6 py-10 text-center"
+                style={{ border: "0.5px dashed var(--edge-hairline)" }}
               >
-                <div
-                  className="relative origin-top-left"
-                  style={{
-                    width: canvasBounds.width,
-                    height: canvasBounds.height,
-                    transform: `scale(${zoom})`,
-                  }}
-                >
-                  {/* SVG Bezier Edges Layer */}
-                  <svg
-                    width={canvasBounds.width}
-                    height={canvasBounds.height}
-                    className="pointer-events-none absolute inset-0 overflow-visible"
-                  >
-                    <defs>
-                      <marker
-                        id="wf-arrow"
-                        markerWidth="8"
-                        markerHeight="8"
-                        refX="7"
-                        refY="4"
-                        orient="auto"
-                      >
-                        <path d="M 0 1 L 7 4 L 0 7 z" fill="var(--ink-tertiary)" />
-                      </marker>
-                      <marker
-                        id="wf-arrow-danger"
-                        markerWidth="8"
-                        markerHeight="8"
-                        refX="7"
-                        refY="4"
-                        orient="auto"
-                      >
-                        <path d="M 0 1 L 7 4 L 0 7 z" fill="#ef4444" />
-                      </marker>
-                    </defs>
-
-                    {draft.edges.map((edge) => {
-                      const fromNode = nodeById.get(edge.from);
-                      const toNode = nodeById.get(edge.to);
-                      if (!fromNode || !toNode) return null;
-
-                      const isBackward = toNode.x + NODE_W / 2 < fromNode.x + NODE_W / 2;
-                      let pathD: string;
-                      let midX: number;
-                      let midY: number;
-
-                      if (!isBackward) {
-                        const x1 = fromNode.x + NODE_W;
-                        const y1 = fromNode.y + NODE_H / 2;
-                        const x2 = toNode.x;
-                        const y2 = toNode.y + NODE_H / 2;
-                        const ctrlOffset = Math.max(48, Math.abs(x2 - x1) * 0.45);
-                        pathD = `M ${x1} ${y1} C ${x1 + ctrlOffset} ${y1}, ${x2 - ctrlOffset} ${y2}, ${x2} ${y2}`;
-                        midX = (x1 + x2) / 2;
-                        midY = (y1 + y2) / 2 - 8;
-                      } else {
-                        // Loop-back arc under the nodes
-                        const x1 = fromNode.x + NODE_W / 2;
-                        const y1 = fromNode.y + NODE_H;
-                        const x2 = toNode.x + NODE_W / 2;
-                        const y2 = toNode.y + NODE_H;
-                        const archY = Math.max(y1, y2) + 56;
-                        pathD = `M ${x1} ${y1} C ${x1} ${archY}, ${x2} ${archY}, ${x2} ${y2}`;
-                        midX = (x1 + x2) / 2;
-                        midY = archY - 12;
-                      }
-
-                      const hovered = hoveredEdgeId === edge.id;
-                      return (
-                        <g key={edge.id} className="pointer-events-auto">
-                          {/* Invisible wide click hit-target */}
-                          <path
-                            d={pathD}
-                            fill="none"
-                            stroke="transparent"
-                            strokeWidth={14}
-                            className="cursor-pointer"
-                            onMouseEnter={() => setHoveredEdgeId(edge.id)}
-                            onMouseLeave={() => setHoveredEdgeId(null)}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleDeleteEdge(edge.id);
-                            }}
-                          >
-                            <title>点击断开此连线</title>
-                          </path>
-                          {/* Visible Bezier stroke */}
-                          <path
-                            d={pathD}
-                            fill="none"
-                            stroke={hovered ? "#ef4444" : "var(--ink-tertiary)"}
-                            strokeWidth={hovered ? 2 : 1.35}
-                            strokeDasharray={isBackward ? "5 4" : undefined}
-                            markerEnd={hovered ? "url(#wf-arrow-danger)" : "url(#wf-arrow)"}
-                            className="pointer-events-none transition-colors"
-                          />
-                          {edge.condition || hovered ? (
-                            <g className="pointer-events-none">
-                              <rect
-                                x={midX - 36}
-                                y={isBackward ? midY - 10 : midY - 26}
-                                width={72}
-                                height={18}
-                                rx={9}
-                                fill="var(--bg-canvas)"
-                                stroke={hovered ? "#ef4444" : "var(--edge-hairline)"}
-                                strokeWidth={0.75}
-                              />
-                              <text
-                                x={midX}
-                                y={isBackward ? midY + 2.5 : midY - 13.5}
-                                textAnchor="middle"
-                                fontSize={10}
-                                fill={hovered ? "#ef4444" : "var(--ink-secondary)"}
-                              >
-                                {hovered ? "点击断开" : edge.condition}
-                              </text>
-                            </g>
-                          ) : null}
-                        </g>
-                      );
-                    })}
-                  </svg>
-
-                  {/* Edge Midpoint "+ 插入步骤" Quick Insert Buttons (Forward Edges) */}
-                  {draft.edges.map((edge) => {
-                    const fromNode = nodeById.get(edge.from);
-                    const toNode = nodeById.get(edge.to);
-                    if (!fromNode || !toNode) return null;
-                    const isBackward = toNode.x + NODE_W / 2 < fromNode.x + NODE_W / 2;
-                    if (isBackward) return null;
-
-                    const x1 = fromNode.x + NODE_W;
-                    const y1 = fromNode.y + NODE_H / 2;
-                    const x2 = toNode.x;
-                    const y2 = toNode.y + NODE_H / 2;
-                    const midX = (x1 + x2) / 2;
-                    const midY = (y1 + y2) / 2;
-                    const hovered = hoveredEdgeId === edge.id;
-
-                    return (
-                      <div
-                        key={`insert-${edge.id}`}
-                        className="absolute z-[5] -translate-x-1/2 -translate-y-1/2"
-                        style={{ left: midX, top: midY }}
-                        onMouseEnter={() => setHoveredEdgeId(edge.id)}
-                        onMouseLeave={() => setHoveredEdgeId(null)}
-                      >
-                        <button
-                          type="button"
-                          title="在此两步之间插入新步骤（自动重连与排版）"
-                          aria-label="插入步骤"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleInsertStepOnEdge(edge);
-                          }}
-                          className={cn(
-                            "tp-press inline-flex h-[22px] cursor-pointer items-center justify-center gap-1 rounded-full px-1.5 text-[10px] font-medium outline-none transition-all",
-                            hovered
-                              ? "bg-[var(--ink-primary)] text-[var(--bg-canvas)] shadow-sm"
-                              : "bg-[var(--bg-canvas)] text-[var(--ink-secondary)] hover:bg-[var(--ink-primary)] hover:text-[var(--bg-canvas)]",
-                          )}
-                          style={{
-                            border: hovered
-                              ? "0.5px solid var(--ink-primary)"
-                              : "0.5px solid var(--edge-strong)",
-                          }}
-                        >
-                          <Plus size={11} strokeWidth={2.2} />
-                          {hovered ? <span className="pr-0.5 whitespace-nowrap">插入步骤</span> : null}
-                        </button>
-                      </div>
-                    );
-                  })}
-
-                  {/* Draggable Nodes Layer */}
-                  {draft.nodes.map((node) => {
-                    const meta = NODE_TYPE_META[node.type];
-                    const selected = selectedNodeId === node.id;
-                    const nodeRun = effectiveRun?.nodeStates?.[node.id];
-                    const liveDot = runStateDotColor(nodeRun?.status);
-                    const pillText = summarizeNodePill(node, botNameById);
-
-                    return (
-                      <div
-                        key={node.id}
-                        role="button"
-                        tabIndex={0}
-                        onPointerDown={(e) => handleNodePointerDown(e, node)}
-                        onPointerMove={handleNodePointerMove}
-                        onPointerUp={handleNodePointerUp}
-                        onPointerCancel={handleNodePointerUp}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setSelectedNodeId(node.id);
-                        }}
-                        className="absolute flex select-none flex-col justify-between rounded-[10px] px-3 py-2.5 transition-shadow cursor-grab active:cursor-grabbing"
-                        style={{
-                          left: node.x,
-                          top: node.y,
-                          width: NODE_W,
-                          minHeight: NODE_H,
-                          background: "var(--bg-canvas)",
-                          border: selected
-                            ? "1.5px solid var(--ink-primary)"
-                            : "0.5px solid var(--edge-hairline)",
-                          boxShadow: selected
-                            ? "0 6px 20px rgba(0,0,0,0.08)"
-                            : "0 1px 3px rgba(0,0,0,0.04)",
-                          touchAction: "none",
-                        }}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex min-w-0 items-center gap-1.5">
-                            <span
-                              className="h-2 w-2 shrink-0 rounded-full"
-                              style={{ background: meta.dotColor }}
-                            />
-                            <span className="text-[10.5px] font-medium text-[var(--ink-tertiary)]">
-                              {meta.label}
-                            </span>
-                          </div>
-                          {liveDot ? (
-                            <span
-                              className={cn(
-                                "h-2 w-2 shrink-0 rounded-full",
-                                (nodeRun?.status === "running" ||
-                                  nodeRun?.status === "waiting_gate") &&
-                                  "animate-pulse",
-                              )}
-                              style={{ background: liveDot }}
-                              title={`运行状态: ${nodeRun?.status}`}
-                            />
-                          ) : null}
-                        </div>
-
-                        <div className="mt-1 truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
-                          {node.label || meta.defaultLabel}
-                        </div>
-
-                        <div className="mt-1 truncate text-[10.5px] text-[var(--ink-muted)]">
-                          {pillText}
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            </div>
-          </div>
-
-          {/* Right Flat Hairline Node Inspector */}
-          <aside
-            className="flex w-[312px] shrink-0 flex-col overflow-y-auto px-4 py-3 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-            style={{
-              background: "var(--bg-surface)",
-              borderLeft: "0.5px solid var(--edge-hairline)",
-            }}
-          >
-            {!selectedNode ? (
-              <div className="flex flex-col gap-3">
-                <div className="text-[11px] font-medium text-[var(--ink-tertiary)]">
-                  工作流属性
-                </div>
-                <div className="flex flex-col gap-1">
-                  <label className="text-[11px] text-[var(--ink-secondary)]">说明</label>
-                  <textarea
-                    rows={3}
-                    value={draft.description ?? ""}
-                    onChange={(e) =>
-                      setDraft((prev) => ({ ...prev, description: e.target.value }))
-                    }
-                    placeholder="简述这个工作流的触发条件与目标…"
-                    className="w-full resize-none rounded-[8px] bg-transparent p-2 text-[12px] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
-                    style={{ border: "0.5px solid var(--edge-hairline)" }}
-                  />
-                </div>
-                <p
-                  className="m-0 pt-2 text-[11px] leading-[1.5] text-[var(--ink-muted)]"
-                  style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
-                >
-                  点击画布中的节点可编辑配置；点击任意连线中点的「+」可直接插入步骤并自动重连排版；点击箭头连线可断开。
-                </p>
-
-                {draft.id && !draft.builtIn ? (
-                  <div
-                    className="pt-3"
-                    style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
-                  >
-                    <button
-                      type="button"
-                      disabled={deleting}
-                      onClick={() => void handleDeleteNet()}
-                      className="tp-press inline-flex h-[30px] w-full cursor-pointer items-center justify-center gap-1.5 rounded-[8px] bg-transparent text-[11.5px] font-medium text-[var(--status-danger,#ef4444)] outline-none hover:bg-[var(--bg-subtle)] disabled:opacity-50"
-                      style={{ border: "0.5px solid var(--edge-hairline)" }}
-                    >
-                      <Trash2 size={12.5} />
-                      <span>删除此工作流</span>
-                    </button>
-                  </div>
-                ) : null}
+                <span className="text-[12.5px] font-medium text-[var(--ink-secondary)]">
+                  还没有步骤
+                </span>
+                <span className="text-[11.5px] text-[var(--ink-muted)]">
+                  点击下方「+ 添加步骤」像搭积木一样组合工作流
+                </span>
               </div>
             ) : (
-              <div className="flex flex-col gap-3">
-                {/* Inspector Header: Type + Delete */}
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5">
-                    <span
-                      className="h-2 w-2 rounded-full"
-                      style={{ background: NODE_TYPE_META[selectedNode.type].dotColor }}
-                    />
-                    <span className="text-[11.5px] font-medium text-[var(--ink-secondary)]">
-                      {NODE_TYPE_META[selectedNode.type].label}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => handleDeleteNode(selectedNode.id)}
-                    className="tp-press inline-flex h-[24px] cursor-pointer items-center gap-1 rounded-[6px] border-0 bg-transparent px-1.5 text-[11px] text-[var(--ink-muted)] hover:text-[var(--status-danger,#ef4444)]"
-                    title="删除节点"
-                  >
-                    <Trash2 size={12} />
-                    <span>删除</span>
-                  </button>
-                </div>
+              editor.steps.map((step, idx) => {
+                const kind = inferWorkflowBlockKind(step);
+                const meta = LEGO_BLOCK_META[kind];
+                const cfg = step.config ?? {};
+                const requireApproval = Boolean(cfg.requireApproval);
+                const instructionOpen = Boolean(expandedInstructionIds[step.id]);
+                const hasInstruction = Boolean(cfg.instruction?.trim());
+                const earlierSteps = editor.steps.slice(0, idx);
+                const nodeRun = effectiveRun?.nodeStates?.[step.id];
+                const nodeRunMeta = runStateLabel(nodeRun?.status);
 
-                {/* Node Label */}
-                <div className="flex flex-col gap-1">
-                  <label className="text-[11px] text-[var(--ink-tertiary)]">节点名称</label>
-                  <input
-                    value={selectedNode.label}
-                    onChange={(e) =>
-                      updateSelectedNode((n) => ({ ...n, label: e.target.value }))
-                    }
-                    className="h-[30px] w-full rounded-[7px] bg-transparent px-2.5 text-[12px] text-[var(--ink-primary)] outline-none"
-                    style={{ border: "0.5px solid var(--edge-hairline)" }}
-                  />
-                </div>
-
-                {/* Contextual Config Fields */}
-                <div
-                  className="flex flex-col gap-2.5 pt-3"
-                  style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
-                >
-                  {selectedNode.type === "trigger" ? (
-                    <>
-                      <div className="flex flex-col gap-1">
-                        <label className="text-[11px] text-[var(--ink-tertiary)]">触发方式</label>
-                        <select
-                          value={selectedNode.config.triggerKind ?? "manual"}
-                          onChange={(e) =>
-                            updateSelectedNode((n) => ({
-                              ...n,
-                              config: {
-                                ...n.config,
-                                triggerKind: e.target
-                                  .value as WorkflowNetNode["config"]["triggerKind"],
-                              },
-                            }))
-                          }
-                          className="h-[30px] w-full rounded-[7px] bg-transparent px-2 text-[12px] text-[var(--ink-primary)] outline-none"
-                          style={{ border: "0.5px solid var(--edge-hairline)" }}
-                        >
-                          {TRIGGER_KIND_OPTIONS.map((opt) => (
-                            <option key={opt.value} value={opt.value}>
-                              {opt.label}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-
-                      <div className="flex flex-col gap-1">
-                        <label className="text-[11px] text-[var(--ink-tertiary)]">
-                          匹配关键词 (matchFilter)
-                        </label>
-                        <input
-                          value={selectedNode.config.matchFilter ?? ""}
-                          onChange={(e) =>
-                            updateSelectedNode((n) => ({
-                              ...n,
-                              config: { ...n.config, matchFilter: e.target.value },
-                            }))
-                          }
-                          placeholder="如：bit2go / invoice / prod"
-                          className="h-[30px] w-full rounded-[7px] bg-transparent px-2.5 text-[12px] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
-                          style={{ border: "0.5px solid var(--edge-hairline)" }}
-                        />
-                      </div>
-
-                      <div className="flex flex-col gap-1">
-                        <label className="text-[11px] text-[var(--ink-tertiary)]">
-                          定时表达式 (Cron)
-                        </label>
-                        <input
-                          value={selectedNode.config.schedule ?? ""}
-                          onChange={(e) =>
-                            updateSelectedNode((n) => ({
-                              ...n,
-                              config: { ...n.config, schedule: e.target.value },
-                            }))
-                          }
-                          placeholder="如：0 9 * * 1-5"
-                          className="h-[30px] w-full rounded-[7px] bg-transparent px-2.5 font-mono text-[11.5px] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
-                          style={{ border: "0.5px solid var(--edge-hairline)" }}
-                        />
-                      </div>
-                    </>
-                  ) : null}
-
-                  {selectedNode.type === "agent" ? (
-                    <>
-                      <div className="flex flex-col gap-1">
-                        <label className="text-[11px] text-[var(--ink-tertiary)]">执行 Bot</label>
-                        <select
-                          value={selectedNode.config.botId ?? ""}
-                          onChange={(e) => {
-                            const botId = e.target.value || null;
-                            const botName = botId ? botNameById.get(botId) ?? null : null;
-                            updateSelectedNode((n) => ({
-                              ...n,
-                              config: { ...n.config, botId, botName },
-                            }));
-                          }}
-                          className="h-[30px] w-full rounded-[7px] bg-transparent px-2 text-[12px] text-[var(--ink-primary)] outline-none"
-                          style={{ border: "0.5px solid var(--edge-hairline)" }}
-                        >
-                          <option value="">自动选择</option>
-                          {snapshot.bots.map((b) => (
-                            <option key={b.id} value={b.id}>
-                              {b.name}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-
-                      <div className="flex flex-col gap-1">
-                        <label className="text-[11px] text-[var(--ink-tertiary)]">读写权限</label>
+                return (
+                  <div key={step.id} className="flex flex-col">
+                    {/* Hairline vertical connector between steps */}
+                    {idx > 0 ? (
+                      <div className="flex justify-center py-0.5" aria-hidden="true">
                         <div
-                          className="grid grid-cols-2 gap-0.5 rounded-[8px] p-0.5"
-                          style={{ border: "0.5px solid var(--edge-hairline)" }}
-                        >
-                          {(
-                            [
-                              { value: "read" as const, label: "只读" },
-                              { value: "write" as const, label: "可写" },
-                            ] as const
-                          ).map((opt) => {
-                            const active = (selectedNode.config.access ?? "read") === opt.value;
-                            return (
-                              <button
-                                key={opt.value}
-                                type="button"
-                                onClick={() =>
-                                  updateSelectedNode((n) => ({
-                                    ...n,
-                                    config: { ...n.config, access: opt.value },
-                                  }))
-                                }
-                                className={cn(
-                                  "tp-press h-[25px] cursor-pointer rounded-[6px] border-0 text-[11.5px] outline-none",
-                                  active
-                                    ? "bg-[var(--ink-primary)] font-medium text-[var(--bg-canvas)]"
-                                    : "bg-transparent text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
-                                )}
-                              >
-                                {opt.label}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-
-                      <div className="flex flex-col gap-1">
-                        <label className="text-[11px] text-[var(--ink-tertiary)]">节点指令</label>
-                        <textarea
-                          rows={4}
-                          value={selectedNode.config.instruction ?? ""}
-                          onChange={(e) =>
-                            updateSelectedNode((n) => ({
-                              ...n,
-                              config: { ...n.config, instruction: e.target.value },
-                            }))
-                          }
-                          placeholder="描述该 AI 节点要完成的任务与输出要求…"
-                          className="w-full resize-y rounded-[8px] bg-transparent p-2 text-[12px] leading-[1.45] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
-                          style={{ border: "0.5px solid var(--edge-hairline)" }}
+                          className="h-4 w-px"
+                          style={{ background: "var(--edge-hairline)" }}
                         />
-                        <span className="font-mono-code text-[10px] leading-[1.4] text-[var(--ink-muted)]">
-                          支持引用上游输出 {"{{nodeId.output}}"} / {"{{prev.output}}"}
-                        </span>
                       </div>
+                    ) : null}
 
-                      {/* Execution Hint Chips: TDD / 盲选 / 先采访 */}
-                      <div className="flex flex-col gap-1">
-                        <span className="text-[11px] text-[var(--ink-tertiary)]">执行约束（可选）</span>
-                        <div className="grid grid-cols-3 gap-1">
-                          {(
-                            [
-                              { key: "tddMode" as const, label: "TDD" },
-                              { key: "blindMode" as const, label: "盲选" },
-                              { key: "interviewFirst" as const, label: "先采访" },
-                            ] as const
-                          ).map((item) => {
-                            const active = Boolean(selectedNode.config[item.key]);
-                            return (
-                              <button
-                                key={item.key}
-                                type="button"
-                                onClick={() =>
-                                  updateSelectedNode((n) => ({
-                                    ...n,
-                                    config: { ...n.config, [item.key]: !active },
-                                  }))
-                                }
-                                className={cn(
-                                  "tp-press h-[24px] cursor-pointer rounded-[6px] text-[11px] outline-none transition-colors",
-                                  active
-                                    ? "bg-[var(--ink-primary)] font-medium text-[var(--bg-canvas)]"
-                                    : "bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]",
-                                )}
-                                style={{
-                                  border: active
-                                    ? "0.5px solid var(--ink-primary)"
-                                    : "0.5px solid var(--edge-hairline)",
-                                }}
-                              >
-                                {item.label}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-
-                      {/* Stop Hook Verify Command + Max Verify Retries */}
-                      <div
-                        className="flex flex-col gap-2 pt-2"
-                        style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
-                      >
-                        <div className="flex flex-col gap-1">
-                          <label className="text-[11px] text-[var(--ink-tertiary)]">
-                            验收命令 (Stop Hook)
-                          </label>
-                          <input
-                            value={selectedNode.config.verifyCommand ?? ""}
-                            onChange={(e) =>
-                              updateSelectedNode((n) => ({
-                                ...n,
-                                config: { ...n.config, verifyCommand: e.target.value },
-                              }))
-                            }
-                            placeholder="如：pnpm test 或 pnpm typecheck"
-                            className="font-mono-code h-[30px] w-full rounded-[7px] bg-transparent px-2.5 text-[11.5px] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
-                            style={{ border: "0.5px solid var(--edge-hairline)" }}
-                          />
-                        </div>
-
-                        <div className="flex items-center justify-between gap-2">
-                          <label className="text-[11px] text-[var(--ink-tertiary)]">
-                            最大重试次数
-                          </label>
-                          <input
-                            type="number"
-                            min={0}
-                            max={10}
-                            value={selectedNode.config.maxVerifyRetries ?? 2}
-                            onChange={(e) => {
-                              const raw = Number(e.target.value);
-                              const val = Number.isFinite(raw)
-                                ? Math.min(10, Math.max(0, Math.round(raw)))
-                                : 0;
-                              updateSelectedNode((n) => ({
-                                ...n,
-                                config: { ...n.config, maxVerifyRetries: val },
-                              }));
-                            }}
-                            className="tp-tabular h-[28px] w-[68px] rounded-[7px] bg-transparent px-2 text-right text-[12px] text-[var(--ink-primary)] outline-none"
-                            style={{ border: "0.5px solid var(--edge-hairline)" }}
-                          />
-                        </div>
-                      </div>
-                    </>
-                  ) : null}
-
-                  {selectedNode.type === "parallel" ? (
-                    <div className="flex flex-col gap-2">
-                      <div className="flex items-center justify-between">
-                        <span className="text-[11px] text-[var(--ink-tertiary)]">
-                          并行分支 ({selectedNode.config.branches?.length ?? 0})
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const nextBranch: WorkflowNetParallelBranch = {
-                              id: uid("br"),
-                              label: `分支 ${(selectedNode.config.branches?.length ?? 0) + 1}`,
-                              botId: null,
-                              botName: null,
-                              access: "read",
-                              instruction: "",
-                            };
-                            updateSelectedNode((n) => ({
-                              ...n,
-                              config: {
-                                ...n.config,
-                                branches: [...(n.config.branches ?? []), nextBranch],
-                              },
-                            }));
-                          }}
-                          className="tp-press inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-[6px] bg-transparent px-2 text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
-                          style={{ border: "0.5px solid var(--edge-hairline)" }}
-                        >
-                          <Plus size={11} />
-                          <span>添加并行分支</span>
-                        </button>
-                      </div>
-
-                      <div className="flex flex-col">
-                        {(selectedNode.config.branches ?? []).map((br, idx) => (
-                          <div
-                            key={br.id}
-                            className="flex flex-col gap-1.5 py-2.5"
+                    {/* Lego Step Card */}
+                    <div
+                      className="flex flex-col gap-2.5 rounded-[12px] px-4 py-3 transition-colors"
+                      style={{
+                        background: "var(--bg-surface)",
+                        border: "0.5px solid var(--edge-hairline)",
+                      }}
+                    >
+                      {/* Card Header Row */}
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex min-w-0 items-center gap-2">
+                          <span
+                            className="tp-tabular inline-flex h-[20px] min-w-[20px] shrink-0 items-center justify-center rounded-full px-1 text-[10.5px] font-medium text-[var(--ink-secondary)]"
                             style={{
-                              borderTop: idx > 0 ? "0.5px solid var(--edge-hairline)" : undefined,
+                              border: "0.5px solid var(--edge-hairline)",
+                              background: "var(--bg-canvas)",
                             }}
                           >
-                            <div className="flex items-center gap-1.5">
-                              <input
-                                value={br.label}
-                                onChange={(e) => {
-                                  const val = e.target.value;
-                                  updateSelectedNode((n) => ({
-                                    ...n,
-                                    config: {
-                                      ...n.config,
-                                      branches: (n.config.branches ?? []).map((b) =>
-                                        b.id === br.id ? { ...b, label: val } : b,
-                                      ),
-                                    },
-                                  }));
-                                }}
-                                placeholder="分支名称"
-                                className="h-[26px] min-w-0 flex-1 rounded-[6px] bg-transparent px-2 text-[11.5px] text-[var(--ink-primary)] outline-none"
-                                style={{ border: "0.5px solid var(--edge-hairline)" }}
-                              />
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  updateSelectedNode((n) => ({
-                                    ...n,
-                                    config: {
-                                      ...n.config,
-                                      branches: (n.config.branches ?? []).filter(
-                                        (b) => b.id !== br.id,
-                                      ),
-                                    },
-                                  }))
-                                }
-                                className="inline-flex h-[24px] w-[24px] shrink-0 cursor-pointer items-center justify-center rounded border-0 bg-transparent text-[var(--ink-muted)] hover:text-[var(--status-danger,#ef4444)]"
-                                title="移除分支"
-                              >
-                                <X size={12} />
-                              </button>
-                            </div>
+                            {idx + 1}
+                          </span>
+                          <span className="shrink-0 text-[14px] leading-none" aria-hidden="true">
+                            {meta.icon}
+                          </span>
+                          <span className="truncate text-[13px] font-medium text-[var(--ink-primary)]">
+                            {meta.title}
+                          </span>
+                          {nodeRunMeta ? (
+                            <span
+                              className="shrink-0 rounded-full px-1.5 py-[1px] text-[10px] font-medium"
+                              style={{
+                                color: nodeRunMeta.color,
+                                border: `0.5px solid ${nodeRunMeta.color}`,
+                              }}
+                            >
+                              {nodeRunMeta.label}
+                            </span>
+                          ) : null}
+                        </div>
 
-                            <div className="flex items-center gap-1.5">
-                              <select
-                                value={br.botId ?? ""}
-                                onChange={(e) => {
-                                  const botId = e.target.value || null;
-                                  const botName = botId ? botNameById.get(botId) ?? null : null;
-                                  updateSelectedNode((n) => ({
-                                    ...n,
-                                    config: {
-                                      ...n.config,
-                                      branches: (n.config.branches ?? []).map((b) =>
-                                        b.id === br.id ? { ...b, botId, botName } : b,
-                                      ),
-                                    },
-                                  }));
-                                }}
-                                className="h-[26px] min-w-0 flex-1 rounded-[6px] bg-transparent px-1.5 text-[11px] text-[var(--ink-primary)] outline-none"
-                                style={{ border: "0.5px solid var(--edge-hairline)" }}
-                              >
-                                <option value="">自动选择 Bot</option>
-                                {snapshot.bots.map((bot) => (
-                                  <option key={bot.id} value={bot.id}>
-                                    {bot.name}
-                                  </option>
-                                ))}
-                              </select>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  updateSelectedNode((n) => ({
-                                    ...n,
-                                    config: {
-                                      ...n.config,
-                                      branches: (n.config.branches ?? []).map((b) =>
-                                        b.id === br.id
-                                          ? {
-                                              ...b,
-                                              access: b.access === "write" ? "read" : "write",
-                                            }
-                                          : b,
-                                      ),
-                                    },
-                                  }))
-                                }
-                                className="h-[26px] shrink-0 cursor-pointer rounded-[6px] bg-transparent px-2 text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)]"
-                                style={{ border: "0.5px solid var(--edge-hairline)" }}
-                              >
-                                {br.access === "write" ? "可写" : "只读"}
-                              </button>
-                            </div>
+                        {/* Universal ✋ 需我拍板 sticker + reorder + delete */}
+                        <div className="flex shrink-0 items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateStep(step.id, (s) => ({
+                                ...s,
+                                config: { ...s.config, requireApproval: !s.config.requireApproval },
+                              }))
+                            }
+                            aria-pressed={requireApproval}
+                            className="tp-press inline-flex h-[24px] cursor-pointer items-center gap-1 rounded-full px-2.5 text-[11px] font-medium transition-colors"
+                            style={
+                              requireApproval
+                                ? {
+                                    background:
+                                      "color-mix(in srgb, var(--status-warning, #f59e0b) 14%, transparent)",
+                                    border:
+                                      "0.5px solid color-mix(in srgb, var(--status-warning, #f59e0b) 45%, transparent)",
+                                    color: "var(--status-warning, #d97706)",
+                                  }
+                                : {
+                                    background: "transparent",
+                                    border: "0.5px solid var(--edge-hairline)",
+                                    color: "var(--ink-tertiary)",
+                                  }
+                            }
+                          >
+                            <span>✋</span>
+                            <span>需我拍板</span>
+                          </button>
 
-                            <input
-                              value={br.instruction ?? ""}
+                          <button
+                            type="button"
+                            disabled={idx === 0}
+                            onClick={() => handleMoveStep(idx, -1)}
+                            title="上移"
+                            aria-label="上移步骤"
+                            className="tp-press inline-flex h-[24px] w-[24px] cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-tertiary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)] disabled:opacity-30"
+                          >
+                            <ArrowUp size={12} />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={idx === editor.steps.length - 1}
+                            onClick={() => handleMoveStep(idx, 1)}
+                            title="下移"
+                            aria-label="下移步骤"
+                            className="tp-press inline-flex h-[24px] w-[24px] cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-tertiary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)] disabled:opacity-30"
+                          >
+                            <ArrowDown size={12} />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteStep(step.id)}
+                            title="删除步骤"
+                            aria-label="删除步骤"
+                            className="tp-press inline-flex h-[24px] w-[24px] cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-tertiary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--status-danger)]"
+                          >
+                            <X size={12.5} />
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Block-Specific Inline Controls */}
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-2 pl-[28px]">
+                        {/* 1. 💬 采访对齐 */}
+                        {kind === "interview" ? (
+                          <label className="flex items-center gap-1.5 text-[11.5px] text-[var(--ink-secondary)]">
+                            <span>执行角色</span>
+                            <select
+                              value={cfg.botId ?? ""}
                               onChange={(e) => {
-                                const val = e.target.value;
-                                updateSelectedNode((n) => ({
-                                  ...n,
+                                const botId = e.target.value || null;
+                                updateStep(step.id, (s) => ({
+                                  ...s,
                                   config: {
-                                    ...n.config,
-                                    branches: (n.config.branches ?? []).map((b) =>
-                                      b.id === br.id ? { ...b, instruction: val } : b,
-                                    ),
+                                    ...s.config,
+                                    botId,
+                                    botName: botId ? (botNameById.get(botId) ?? null) : null,
                                   },
                                 }));
                               }}
-                              placeholder="分支指令（可选）"
-                              className="h-[26px] w-full rounded-[6px] bg-transparent px-2 text-[11px] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
+                              className={selectClass}
                               style={{ border: "0.5px solid var(--edge-hairline)" }}
+                            >
+                              <option value="">自动选择 Bot</option>
+                              {snapshot.bots.map((b) => (
+                                <option key={b.id} value={b.id}>
+                                  {b.name}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                        ) : null}
+
+                        {/* 2. 📐 方案设计 */}
+                        {kind === "design" ? (
+                          <>
+                            <label className="flex items-center gap-1.5 text-[11.5px] text-[var(--ink-secondary)]">
+                              <span>模型 / Bot</span>
+                              <select
+                                value={cfg.botId ?? ""}
+                                onChange={(e) => {
+                                  const botId = e.target.value || null;
+                                  updateStep(step.id, (s) => ({
+                                    ...s,
+                                    config: {
+                                      ...s.config,
+                                      botId,
+                                      botName: botId ? (botNameById.get(botId) ?? null) : null,
+                                    },
+                                  }));
+                                }}
+                                className={selectClass}
+                                style={{ border: "0.5px solid var(--edge-hairline)" }}
+                              >
+                                <option value="">自动选择 Bot</option>
+                                {snapshot.bots.map((b) => (
+                                  <option key={b.id} value={b.id}>
+                                    {b.name}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                            <div className="flex items-center gap-1.5 text-[11.5px] text-[var(--ink-secondary)]">
+                              <span>思考深度</span>
+                              <SegmentedPills
+                                options={EFFORT_OPTIONS}
+                                value={cfg.effort ?? "high"}
+                                onChange={(effort) =>
+                                  updateStep(step.id, (s) => ({
+                                    ...s,
+                                    config: { ...s.config, effort },
+                                  }))
+                                }
+                              />
+                            </div>
+                          </>
+                        ) : null}
+
+                        {/* 3. ⚡ 执行实现 */}
+                        {kind === "execute" ? (
+                          <>
+                            <SegmentedPills
+                              options={EXECUTE_MODE_OPTIONS}
+                              value={cfg.executeMode ?? "direct"}
+                              onChange={(executeMode) =>
+                                updateStep(step.id, (s) => ({
+                                  ...s,
+                                  config: {
+                                    ...s.config,
+                                    executeMode,
+                                    tddMode: executeMode === "tdd",
+                                    access: executeMode === "readonly" ? "read" : "write",
+                                  },
+                                }))
+                              }
                             />
+                            <select
+                              value={cfg.botId ?? ""}
+                              onChange={(e) => {
+                                const botId = e.target.value || null;
+                                updateStep(step.id, (s) => ({
+                                  ...s,
+                                  config: {
+                                    ...s.config,
+                                    botId,
+                                    botName: botId ? (botNameById.get(botId) ?? null) : null,
+                                  },
+                                }));
+                              }}
+                              className={selectClass}
+                              style={{ border: "0.5px solid var(--edge-hairline)" }}
+                            >
+                              <option value="">自动选择 Bot</option>
+                              {snapshot.bots.map((b) => (
+                                <option key={b.id} value={b.id}>
+                                  {b.name}
+                                </option>
+                              ))}
+                            </select>
+                            <div className="flex items-center gap-1.5 text-[11.5px] text-[var(--ink-secondary)]">
+                              <span>深度</span>
+                              <SegmentedPills
+                                options={EFFORT_OPTIONS}
+                                value={cfg.effort ?? "medium"}
+                                onChange={(effort) =>
+                                  updateStep(step.id, (s) => ({
+                                    ...s,
+                                    config: { ...s.config, effort },
+                                  }))
+                                }
+                              />
+                            </div>
+                          </>
+                        ) : null}
+
+                        {/* 4. 🧪 测试验证 */}
+                        {kind === "test" ? (
+                          <div className="flex w-full flex-col gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <SegmentedPills
+                                options={TEST_METHOD_OPTIONS}
+                                value={cfg.testMethod ?? "unit_build"}
+                                onChange={(testMethod) =>
+                                  updateStep(step.id, (s) => ({
+                                    ...s,
+                                    type: testMethod === "script" ? "action" : "agent",
+                                    config: {
+                                      ...s.config,
+                                      testMethod,
+                                      actionKind: testMethod === "script" ? "script" : s.config.actionKind,
+                                    },
+                                  }))
+                                }
+                              />
+                            </div>
+                            {(cfg.testMethod ?? "unit_build") === "script" ? (
+                              <input
+                                value={cfg.command ?? ""}
+                                onChange={(e) =>
+                                  updateStep(step.id, (s) => ({
+                                    ...s,
+                                    config: { ...s.config, command: e.target.value },
+                                  }))
+                                }
+                                placeholder="输入校验命令，例如 pnpm test && pnpm build"
+                                className="font-mono-code h-[28px] w-full rounded-[6px] bg-transparent px-2.5 text-[11.5px] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
+                                style={{ border: "0.5px solid var(--edge-hairline)" }}
+                              />
+                            ) : null}
                           </div>
-                        ))}
-                      </div>
-                    </div>
-                  ) : null}
+                        ) : null}
 
-                  {selectedNode.type === "loop" ? (
-                    <>
-                      <div className="flex items-center justify-between gap-2">
-                        <label className="text-[11px] text-[var(--ink-tertiary)]">
-                          最大循环轮数 (1–10)
-                        </label>
-                        <input
-                          type="number"
-                          min={1}
-                          max={10}
-                          value={selectedNode.config.maxRounds ?? 3}
-                          onChange={(e) => {
-                            const val = Math.min(10, Math.max(1, Number(e.target.value) || 1));
-                            updateSelectedNode((n) => ({
-                              ...n,
-                              config: { ...n.config, maxRounds: val },
-                            }));
-                          }}
-                          className="tp-tabular h-[28px] w-[68px] rounded-[7px] bg-transparent px-2 text-right text-[12px] text-[var(--ink-primary)] outline-none"
-                          style={{ border: "0.5px solid var(--edge-hairline)" }}
-                        />
-                      </div>
+                        {/* 5. 🔀 派单分叉 */}
+                        {kind === "dispatch" ? (
+                          <div className="flex w-full flex-col gap-2.5">
+                            <div className="flex flex-wrap items-center gap-2.5">
+                              <SegmentedPills
+                                options={DISPATCH_CATEGORY_OPTIONS}
+                                value={cfg.dispatchCategory ?? "parallel"}
+                                onChange={(dispatchCategory) =>
+                                  updateStep(step.id, (s) => ({
+                                    ...s,
+                                    config: {
+                                      ...s.config,
+                                      dispatchCategory,
+                                      blindMode: dispatchCategory === "blind",
+                                    },
+                                  }))
+                                }
+                              />
+                              <SegmentedPills
+                                options={[
+                                  { value: "2" as const, label: "2路" },
+                                  { value: "3" as const, label: "3路" },
+                                ]}
+                                value={(cfg.branches?.length ?? 2) >= 3 ? "3" : "2"}
+                                onChange={(countStr) => {
+                                  const targetCount = countStr === "3" ? 3 : 2;
+                                  updateStep(step.id, (s) => {
+                                    const current = s.config.branches ?? [];
+                                    const nextBranches = [...current];
+                                    while (nextBranches.length < targetCount) {
+                                      nextBranches.push({
+                                        id: uid("br"),
+                                        label: `分支 ${nextBranches.length + 1}`,
+                                        botId: null,
+                                        botName: null,
+                                        access: "write",
+                                      });
+                                    }
+                                    return {
+                                      ...s,
+                                      config: {
+                                        ...s.config,
+                                        branches: nextBranches.slice(0, targetCount),
+                                      },
+                                    };
+                                  });
+                                }}
+                              />
+                              <div className="flex items-center gap-1.5 text-[11.5px] text-[var(--ink-secondary)]">
+                                <span>深度</span>
+                                <SegmentedPills
+                                  options={EFFORT_OPTIONS}
+                                  value={cfg.effort ?? "medium"}
+                                  onChange={(effort) =>
+                                    updateStep(step.id, (s) => ({
+                                      ...s,
+                                      config: { ...s.config, effort },
+                                    }))
+                                  }
+                                />
+                              </div>
+                            </div>
 
-                      <div className="flex flex-col gap-1">
-                        <label className="text-[11px] text-[var(--ink-tertiary)]">
-                          外部校验命令（可选）
-                        </label>
-                        <input
-                          value={selectedNode.config.verifyCommand ?? ""}
-                          onChange={(e) =>
-                            updateSelectedNode((n) => ({
-                              ...n,
-                              config: { ...n.config, verifyCommand: e.target.value },
-                            }))
-                          }
-                          placeholder="如：pnpm test"
-                          className="h-[30px] w-full rounded-[7px] bg-transparent px-2.5 font-mono text-[11.5px] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
-                          style={{ border: "0.5px solid var(--edge-hairline)" }}
-                        />
-                      </div>
+                            {/* Per-branch Bot selectors */}
+                            <div className="flex flex-wrap items-center gap-2">
+                              {(cfg.branches ?? []).map((br, bIdx) => (
+                                <label
+                                  key={br.id}
+                                  className="flex items-center gap-1 text-[11px] text-[var(--ink-tertiary)]"
+                                >
+                                  <span>{`路${bIdx + 1}`}</span>
+                                  <select
+                                    value={br.botId ?? ""}
+                                    onChange={(e) => {
+                                      const botId = e.target.value || null;
+                                      updateStep(step.id, (s) => ({
+                                        ...s,
+                                        config: {
+                                          ...s.config,
+                                          branches: (s.config.branches ?? []).map((item) =>
+                                            item.id === br.id
+                                              ? {
+                                                  ...item,
+                                                  botId,
+                                                  botName: botId
+                                                    ? (botNameById.get(botId) ?? null)
+                                                    : null,
+                                                }
+                                              : item,
+                                          ),
+                                        },
+                                      }));
+                                    }}
+                                    className={selectClass}
+                                    style={{ border: "0.5px solid var(--edge-hairline)" }}
+                                  >
+                                    <option value="">自动选择 Bot</option>
+                                    {snapshot.bots.map((b) => (
+                                      <option key={b.id} value={b.id}>
+                                        {b.name}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </label>
+                              ))}
+                            </div>
 
-                      <div className="flex items-center justify-between gap-2">
-                        <label className="text-[11px] text-[var(--ink-tertiary)]">
-                          轮次间隔 (ms，可选)
-                        </label>
-                        <input
-                          type="number"
-                          min={0}
-                          step={500}
-                          value={selectedNode.config.intervalMs ?? ""}
-                          onChange={(e) => {
-                            const raw = e.target.value.trim();
-                            updateSelectedNode((n) => ({
-                              ...n,
-                              config: {
-                                ...n.config,
-                                intervalMs: raw ? Math.max(0, Number(raw) || 0) : undefined,
-                              },
-                            }));
-                          }}
-                          placeholder="0"
-                          className="tp-tabular h-[28px] w-[90px] rounded-[7px] bg-transparent px-2 text-right text-[12px] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
-                          style={{ border: "0.5px solid var(--edge-hairline)" }}
-                        />
-                      </div>
-                    </>
-                  ) : null}
-
-                  {selectedNode.type === "gate" ? (
-                    <>
-                      <div className="flex flex-col gap-1">
-                        <label className="text-[11px] text-[var(--ink-tertiary)]">拍板人角色</label>
-                        <div
-                          className="grid grid-cols-2 gap-0.5 rounded-[8px] p-0.5"
-                          style={{ border: "0.5px solid var(--edge-hairline)" }}
-                        >
-                          {(
-                            [
-                              { value: "requester" as const, label: "派单人" },
-                              { value: "owner" as const, label: "资产主人" },
-                            ] as const
-                          ).map((opt) => {
-                            const active =
-                              (selectedNode.config.approverKind ?? "requester") === opt.value;
-                            return (
+                            {/* Inner-branch pipeline toggles */}
+                            <div
+                              className="flex flex-wrap items-center gap-1.5 rounded-[8px] px-2.5 py-1.5 text-[11px]"
+                              style={{
+                                border: "0.5px solid var(--edge-hairline)",
+                                background: "var(--bg-canvas)",
+                              }}
+                            >
+                              <span className="mr-0.5 text-[10.5px] text-[var(--ink-muted)]">
+                                路内流程
+                              </span>
                               <button
-                                key={opt.value}
                                 type="button"
                                 onClick={() =>
-                                  updateSelectedNode((n) => ({
-                                    ...n,
-                                    config: { ...n.config, approverKind: opt.value },
+                                  updateStep(step.id, (s) => ({
+                                    ...s,
+                                    config: {
+                                      ...s.config,
+                                      branchDesignFirst: !s.config.branchDesignFirst,
+                                    },
                                   }))
                                 }
                                 className={cn(
-                                  "tp-press h-[25px] cursor-pointer rounded-[6px] border-0 text-[11.5px] outline-none",
-                                  active
+                                  "tp-press inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-[5px] px-2 text-[11px] transition-colors",
+                                  cfg.branchDesignFirst
                                     ? "bg-[var(--ink-primary)] font-medium text-[var(--bg-canvas)]"
-                                    : "bg-transparent text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
+                                    : "bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)]",
                                 )}
+                                style={
+                                  cfg.branchDesignFirst
+                                    ? undefined
+                                    : { border: "0.5px solid var(--edge-hairline)" }
+                                }
                               >
-                                {opt.label}
+                                {cfg.branchDesignFirst ? <Check size={10} /> : null}
+                                <span>前置方案设计</span>
                               </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-
-                      <div className="flex flex-col gap-1">
-                        <label className="text-[11px] text-[var(--ink-tertiary)]">
-                          驳回后回退到节点（可选）
-                        </label>
-                        <select
-                          value={selectedNode.config.rejectTargetNodeId ?? ""}
-                          onChange={(e) =>
-                            updateSelectedNode((n) => ({
-                              ...n,
-                              config: {
-                                ...n.config,
-                                rejectTargetNodeId: e.target.value || null,
-                              },
-                            }))
-                          }
-                          className="h-[30px] w-full rounded-[7px] bg-transparent px-2 text-[12px] text-[var(--ink-primary)] outline-none"
-                          style={{ border: "0.5px solid var(--edge-hairline)" }}
-                        >
-                          <option value="">不回退（直接结束）</option>
-                          {draft.nodes
-                            .filter((n) => n.id !== selectedNode.id)
-                            .map((n) => (
-                              <option key={n.id} value={n.id}>
-                                {n.label}
-                              </option>
-                            ))}
-                        </select>
-                      </div>
-                    </>
-                  ) : null}
-
-                  {selectedNode.type === "action" ? (
-                    <>
-                      <div className="flex flex-col gap-1">
-                        <label className="text-[11px] text-[var(--ink-tertiary)]">动作类型</label>
-                        <select
-                          value={selectedNode.config.actionKind ?? "post_message"}
-                          onChange={(e) =>
-                            updateSelectedNode((n) => ({
-                              ...n,
-                              config: {
-                                ...n.config,
-                                actionKind: e.target
-                                  .value as WorkflowNetNode["config"]["actionKind"],
-                              },
-                            }))
-                          }
-                          className="h-[30px] w-full rounded-[7px] bg-transparent px-2 text-[12px] text-[var(--ink-primary)] outline-none"
-                          style={{ border: "0.5px solid var(--edge-hairline)" }}
-                        >
-                          {ACTION_KIND_OPTIONS.map((opt) => (
-                            <option key={opt.value} value={opt.value}>
-                              {opt.label}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-
-                      {(selectedNode.config.actionKind ?? "post_message") === "script" ? (
-                        <div className="flex flex-col gap-1">
-                          <label className="text-[11px] text-[var(--ink-tertiary)]">
-                            Shell 命令
-                          </label>
-                          <input
-                            value={selectedNode.config.command ?? ""}
-                            onChange={(e) =>
-                              updateSelectedNode((n) => ({
-                                ...n,
-                                config: { ...n.config, command: e.target.value },
-                              }))
-                            }
-                            placeholder="如：./scripts/notify.sh"
-                            className="h-[30px] w-full rounded-[7px] bg-transparent px-2.5 font-mono text-[11.5px] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
-                            style={{ border: "0.5px solid var(--edge-hairline)" }}
-                          />
-                        </div>
-                      ) : (
-                        <>
-                          {(selectedNode.config.actionKind ?? "post_message") === "post_message" ? (
-                            <div className="flex flex-col gap-1">
-                              <label className="text-[11px] text-[var(--ink-tertiary)]">
-                                目标会话 ID（留空为当前会话）
-                              </label>
-                              <input
-                                value={selectedNode.config.targetThreadId ?? ""}
-                                onChange={(e) =>
-                                  updateSelectedNode((n) => ({
-                                    ...n,
-                                    config: { ...n.config, targetThreadId: e.target.value },
+                              <span className="text-[var(--ink-muted)]">→</span>
+                              <SegmentedPills
+                                options={EXECUTE_MODE_OPTIONS}
+                                value={cfg.branchExecuteMode ?? "direct"}
+                                onChange={(branchExecuteMode) =>
+                                  updateStep(step.id, (s) => ({
+                                    ...s,
+                                    config: { ...s.config, branchExecuteMode },
                                   }))
                                 }
-                                placeholder={threadId}
-                                className="h-[30px] w-full rounded-[7px] bg-transparent px-2.5 text-[11.5px] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
-                                style={{ border: "0.5px solid var(--edge-hairline)" }}
                               />
-                            </div>
-                          ) : (
-                            <div className="flex flex-col gap-1">
-                              <label className="text-[11px] text-[var(--ink-tertiary)]">
-                                目标文档 ID
-                              </label>
-                              <input
-                                value={selectedNode.config.targetDocId ?? ""}
-                                onChange={(e) =>
-                                  updateSelectedNode((n) => ({
-                                    ...n,
-                                    config: { ...n.config, targetDocId: e.target.value },
+                              <span className="text-[var(--ink-muted)]">→</span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  updateStep(step.id, (s) => ({
+                                    ...s,
+                                    config: {
+                                      ...s.config,
+                                      branchTestAfter: !s.config.branchTestAfter,
+                                    },
                                   }))
                                 }
-                                placeholder="输入文档 ID"
-                                className="h-[30px] w-full rounded-[7px] bg-transparent px-2.5 text-[11.5px] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
-                                style={{ border: "0.5px solid var(--edge-hairline)" }}
-                              />
+                                className={cn(
+                                  "tp-press inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-[5px] px-2 text-[11px] transition-colors",
+                                  cfg.branchTestAfter
+                                    ? "bg-[var(--ink-primary)] font-medium text-[var(--bg-canvas)]"
+                                    : "bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)]",
+                                )}
+                                style={
+                                  cfg.branchTestAfter
+                                    ? undefined
+                                    : { border: "0.5px solid var(--edge-hairline)" }
+                                }
+                              >
+                                {cfg.branchTestAfter ? <Check size={10} /> : null}
+                                <span>后置测试验证</span>
+                              </button>
                             </div>
-                          )}
-
-                          <div className="flex flex-col gap-1">
-                            <label className="text-[11px] text-[var(--ink-tertiary)]">
-                              消息 / 追加模板
-                            </label>
-                            <textarea
-                              rows={3}
-                              value={selectedNode.config.messageTemplate ?? ""}
-                              onChange={(e) =>
-                                updateSelectedNode((n) => ({
-                                  ...n,
-                                  config: { ...n.config, messageTemplate: e.target.value },
-                                }))
-                              }
-                              placeholder="支持引用上游输出摘要…"
-                              className="w-full resize-y rounded-[8px] bg-transparent p-2 text-[12px] leading-[1.45] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
-                              style={{ border: "0.5px solid var(--edge-hairline)" }}
-                            />
-                            <span className="font-mono-code text-[10px] leading-[1.4] text-[var(--ink-muted)]">
-                              支持引用上游输出 {"{{nodeId.output}}"} / {"{{prev.output}}"}
-                            </span>
                           </div>
-                        </>
-                      )}
-                    </>
-                  ) : null}
-                </div>
+                        ) : null}
 
-                {/* Outgoing Connections */}
-                <div
-                  className="flex flex-col gap-2 pt-3"
-                  style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
-                >
-                  <span className="text-[11px] font-medium text-[var(--ink-tertiary)]">
-                    连向下一节点
-                  </span>
-                  {draft.nodes.filter((n) => n.id !== selectedNode.id).length === 0 ? (
-                    <span className="text-[11px] text-[var(--ink-muted)]">暂无其他节点可连接</span>
-                  ) : (
-                    <div className="flex flex-wrap gap-1.5">
-                      {draft.nodes
-                        .filter((n) => n.id !== selectedNode.id)
-                        .map((target) => {
-                          const connected = draft.edges.some(
-                            (e) => e.from === selectedNode.id && e.to === target.id,
-                          );
-                          return (
-                            <button
-                              key={target.id}
-                              type="button"
-                              onClick={() => handleToggleOutgoingEdge(selectedNode.id, target.id)}
-                              className={cn(
-                                "tp-press inline-flex h-[25px] cursor-pointer items-center gap-1.5 rounded-[7px] px-2 text-[11px] outline-none transition-colors",
-                                connected
-                                  ? "bg-[var(--ink-primary)] font-medium text-[var(--bg-canvas)]"
-                                  : "bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]",
-                              )}
-                              style={{
-                                border: connected
-                                  ? "0.5px solid var(--ink-primary)"
-                                  : "0.5px solid var(--edge-hairline)",
-                              }}
-                            >
-                              <span
-                                className="h-1.5 w-1.5 rounded-full"
-                                style={{
-                                  background: connected
-                                    ? "var(--bg-canvas)"
-                                    : NODE_TYPE_META[target.type].dotColor,
+                        {/* 6. 🧲 收拢 */}
+                        {kind === "converge" ? (
+                          <div className="flex w-full flex-col gap-2">
+                            <div className="flex flex-wrap items-center gap-2.5">
+                              <SegmentedPills
+                                options={CONVERGE_MODE_OPTIONS}
+                                value={cfg.convergeMode ?? "merge"}
+                                onChange={(convergeMode) =>
+                                  updateStep(step.id, (s) => ({
+                                    ...s,
+                                    config: { ...s.config, convergeMode },
+                                  }))
+                                }
+                              />
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  updateStep(step.id, (s) => ({
+                                    ...s,
+                                    config: {
+                                      ...s.config,
+                                      independentReview: !s.config.independentReview,
+                                    },
+                                  }))
+                                }
+                                className={cn(
+                                  "tp-press inline-flex h-[24px] cursor-pointer items-center gap-1 rounded-[6px] px-2 text-[11px] transition-colors",
+                                  cfg.independentReview
+                                    ? "bg-[var(--ink-primary)] font-medium text-[var(--bg-canvas)]"
+                                    : "bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)]",
+                                )}
+                                style={
+                                  cfg.independentReview
+                                    ? undefined
+                                    : { border: "0.5px solid var(--edge-hairline)" }
+                                }
+                              >
+                                {cfg.independentReview ? <Check size={10.5} /> : null}
+                                <span>收拢后独立验收</span>
+                              </button>
+                            </div>
+                            {cfg.independentReview ? (
+                              <label className="flex items-center gap-1.5 text-[11.5px] text-[var(--ink-secondary)]">
+                                <span>验收 Bot</span>
+                                <select
+                                  value={cfg.reviewerBotId ?? ""}
+                                  onChange={(e) => {
+                                    const reviewerBotId = e.target.value || null;
+                                    updateStep(step.id, (s) => ({
+                                      ...s,
+                                      config: {
+                                        ...s.config,
+                                        reviewerBotId,
+                                        reviewerBotName: reviewerBotId
+                                          ? (botNameById.get(reviewerBotId) ?? null)
+                                          : null,
+                                      },
+                                    }));
+                                  }}
+                                  className={selectClass}
+                                  style={{ border: "0.5px solid var(--edge-hairline)" }}
+                                >
+                                  <option value="">自动指派独立验收 Bot</option>
+                                  {snapshot.bots.map((b) => (
+                                    <option key={b.id} value={b.id}>
+                                      {b.name}
+                                    </option>
+                                  ))}
+                                </select>
+                              </label>
+                            ) : null}
+                          </div>
+                        ) : null}
+
+                        {/* 7. ↩ 返回 */}
+                        {kind === "return" ? (
+                          <div className="flex flex-wrap items-center gap-2.5 text-[11.5px] text-[var(--ink-secondary)]">
+                            <label className="flex items-center gap-1.5">
+                              <span>目标</span>
+                              <select
+                                value={cfg.returnTargetNodeId ?? ""}
+                                onChange={(e) =>
+                                  updateStep(step.id, (s) => ({
+                                    ...s,
+                                    config: {
+                                      ...s.config,
+                                      returnTargetNodeId: e.target.value || null,
+                                    },
+                                  }))
+                                }
+                                className={selectClass}
+                                style={{ border: "0.5px solid var(--edge-hairline)" }}
+                              >
+                                {earlierSteps.length === 0 ? (
+                                  <option value="">无前置步骤可返回</option>
+                                ) : (
+                                  earlierSteps.map((prevStep, pIdx) => {
+                                    const prevMeta = LEGO_BLOCK_META[inferWorkflowBlockKind(prevStep)];
+                                    return (
+                                      <option key={prevStep.id} value={prevStep.id}>
+                                        {`返回到第 ${pIdx + 1} 步（${prevMeta.title}）`}
+                                      </option>
+                                    );
+                                  })
+                                )}
+                              </select>
+                            </label>
+
+                            <div className="flex items-center gap-1.5">
+                              <span>最多次数</span>
+                              <SegmentedPills
+                                options={RETURN_COUNT_OPTIONS.map((n) => ({
+                                  value: String(n),
+                                  label: String(n),
+                                }))}
+                                value={String(cfg.returnMaxCount ?? cfg.maxRounds ?? 3)}
+                                onChange={(val) => {
+                                  const num = Number(val) || 3;
+                                  updateStep(step.id, (s) => ({
+                                    ...s,
+                                    config: {
+                                      ...s.config,
+                                      returnMaxCount: num,
+                                      maxRounds: num,
+                                    },
+                                  }));
                                 }}
                               />
-                              <span className="max-w-[140px] truncate">{target.label}</span>
-                            </button>
-                          );
-                        })}
-                    </div>
-                  )}
-                </div>
+                            </div>
 
-                {/* Live Run Output for selected node */}
-                {effectiveRun?.nodeStates?.[selectedNode.id] ? (
-                  <div
-                    className="flex flex-col gap-1.5 pt-3"
-                    style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
-                  >
-                    <span className="text-[11px] font-medium text-[var(--ink-tertiary)]">
-                      本次运行记录 · {effectiveRun.nodeStates[selectedNode.id]!.status}
-                    </span>
-                    {effectiveRun.nodeStates[selectedNode.id]!.error ? (
-                      <div className="text-[11px] leading-[1.45] text-[var(--status-danger,#ef4444)]">
-                        {effectiveRun.nodeStates[selectedNode.id]!.error}
+                            <span
+                              className="rounded-full px-2 py-0.5 text-[10.5px] text-[var(--ink-muted)]"
+                              style={{ border: "0.5px solid var(--edge-hairline)" }}
+                            >
+                              触发：测试/验收未通过时
+                            </span>
+                          </div>
+                        ) : null}
+
+                        {/* 8. 📄 归档与通知 */}
+                        {kind === "archive" ? (
+                          <div className="flex w-full flex-col gap-2">
+                            <SegmentedPills
+                              options={ARCHIVE_ACTION_OPTIONS}
+                              value={cfg.actionKind ?? "post_message"}
+                              onChange={(actionKind) =>
+                                updateStep(step.id, (s) => ({
+                                  ...s,
+                                  config: { ...s.config, actionKind },
+                                }))
+                              }
+                            />
+                            {cfg.actionKind === "script" ? (
+                              <input
+                                value={cfg.command ?? ""}
+                                onChange={(e) =>
+                                  updateStep(step.id, (s) => ({
+                                    ...s,
+                                    config: { ...s.config, command: e.target.value },
+                                  }))
+                                }
+                                placeholder="输入要执行的归档脚本命令…"
+                                className="font-mono-code h-[28px] w-full rounded-[6px] bg-transparent px-2.5 text-[11.5px] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
+                                style={{ border: "0.5px solid var(--edge-hairline)" }}
+                              />
+                            ) : null}
+                          </div>
+                        ) : null}
                       </div>
-                    ) : null}
-                    {effectiveRun.nodeStates[selectedNode.id]!.output ? (
-                      <div className="max-h-[140px] overflow-y-auto whitespace-pre-wrap text-[11px] leading-[1.45] text-[var(--ink-secondary)]">
-                        {effectiveRun.nodeStates[selectedNode.id]!.output}
+
+                      {/* Collapsed-by-default 补充要求（可选） */}
+                      <div className="pl-[28px]">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedInstructionIds((prev) => ({
+                              ...prev,
+                              [step.id]: !prev[step.id],
+                            }))
+                          }
+                          className="inline-flex cursor-pointer items-center gap-1 border-0 bg-transparent p-0 text-[11px] text-[var(--ink-muted)] transition-colors hover:text-[var(--ink-secondary)]"
+                        >
+                          {instructionOpen ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+                          <span>补充要求（可选）</span>
+                          {hasInstruction && !instructionOpen ? (
+                            <span
+                              className="h-1.5 w-1.5 rounded-full"
+                              style={{ background: "var(--ink-secondary)" }}
+                            />
+                          ) : null}
+                        </button>
+                        {instructionOpen ? (
+                          <textarea
+                            rows={2}
+                            value={cfg.instruction ?? ""}
+                            onChange={(e) =>
+                              updateStep(step.id, (s) => ({
+                                ...s,
+                                config: { ...s.config, instruction: e.target.value },
+                              }))
+                            }
+                            placeholder="填写这一步的额外约束、验收标准或上下文说明…"
+                            className="mt-1.5 block w-full resize-y rounded-[7px] bg-transparent px-2.5 py-1.5 text-[11.5px] leading-[1.45] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
+                            style={{ border: "0.5px solid var(--edge-hairline)" }}
+                          />
+                        ) : null}
                       </div>
-                    ) : null}
+                    </div>
                   </div>
-                ) : null}
-              </div>
+                );
+              })
             )}
-          </aside>
+
+            {/* Connector + Add Step Button & Picker Strip */}
+            <div className="flex flex-col items-center pt-1">
+              {editor.steps.length > 0 ? (
+                <div
+                  className="h-4 w-px"
+                  style={{ background: "var(--edge-hairline)" }}
+                  aria-hidden="true"
+                />
+              ) : null}
+
+              <button
+                type="button"
+                onClick={() => setAddMenuOpen((v) => !v)}
+                className="tp-press inline-flex h-[32px] cursor-pointer items-center gap-1.5 rounded-full bg-transparent px-4 text-[12px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+                style={{ border: "0.5px solid var(--edge-hairline)" }}
+              >
+                <Plus size={13} />
+                <span>添加步骤</span>
+              </button>
+
+              {addMenuOpen ? (
+                <div
+                  className="mt-2.5 grid w-full grid-cols-2 gap-1.5 rounded-[12px] p-2.5 sm:grid-cols-4"
+                  style={{
+                    background: "var(--bg-surface)",
+                    border: "0.5px solid var(--edge-hairline)",
+                  }}
+                >
+                  {LEGO_BLOCK_LIST.map((block) => (
+                    <button
+                      key={block.kind}
+                      type="button"
+                      onClick={() => handleAddBlock(block.kind)}
+                      className="tp-press flex cursor-pointer flex-col items-start gap-0.5 rounded-[8px] bg-transparent px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-subtle)]"
+                      style={{ border: "0.5px solid var(--edge-hairline)" }}
+                    >
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-[13px] leading-none">{block.icon}</span>
+                        <span className="text-[12px] font-medium text-[var(--ink-primary)]">
+                          {block.title}
+                        </span>
+                      </div>
+                      <span className="line-clamp-1 text-[10.5px] text-[var(--ink-muted)]">
+                        {block.shortDesc}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          </div>
         </div>
       </div>
     </div>,
     document.body,
+  );
+}
+
+function SegmentedPills<T extends string>({
+  options,
+  value,
+  onChange,
+}: {
+  options: ReadonlyArray<{ value: T; label: string }>;
+  value: T;
+  onChange: (value: T) => void;
+}) {
+  return (
+    <div
+      className="inline-flex items-center gap-0.5 rounded-[7px] p-0.5"
+      style={{ border: "0.5px solid var(--edge-hairline)" }}
+    >
+      {options.map((opt) => {
+        const active = value === opt.value;
+        return (
+          <button
+            key={opt.value}
+            type="button"
+            onClick={() => onChange(opt.value)}
+            className={cn(
+              "tp-press h-[22px] cursor-pointer rounded-[5px] border-0 px-2 text-[11px] outline-none transition-colors",
+              active
+                ? "bg-[var(--ink-primary)] font-medium text-[var(--bg-canvas)]"
+                : "bg-transparent text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
+            )}
+          >
+            {opt.label}
+          </button>
+        );
+      })}
+    </div>
   );
 }

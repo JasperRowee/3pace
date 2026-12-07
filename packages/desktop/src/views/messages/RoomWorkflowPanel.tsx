@@ -22,7 +22,10 @@ import {
 import { useEffect, useMemo, useState } from "react";
 import { desktopApi } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
-import { WorkflowNetEditorModal } from "./WorkflowNetEditorModal.tsx";
+import {
+  WorkflowNetEditorModal,
+  formatWorkflowStepsPreview,
+} from "./WorkflowNetEditorModal.tsx";
 
 export const THREAD_DISCUSSION_SYNC_EVENT = "3pace:thread-discussion-sync";
 export const ATTACH_WORKFLOW_EVENT = "3pace:attach-workflow";
@@ -354,14 +357,31 @@ export function RoomWorkflowPanel({
       >
         <div className="flex items-center justify-between gap-2">
           <span className="text-[11px] font-medium text-[var(--ink-tertiary)]">工作流预设</span>
-          <button
-            type="button"
-            onClick={() => setCreatePanelOpen((v) => !v)}
-            className="tp-press inline-flex h-[22px] cursor-pointer items-center gap-0.5 rounded-[6px] border-0 bg-transparent px-1.5 text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
-          >
-            {createPanelOpen ? <X size={11} /> : <Plus size={11} />}
-            <span>{createPanelOpen ? "收起" : "新建"}</span>
-          </button>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setCreatePanelOpen((v) => !v)}
+              title={createPanelOpen ? "收起 AI 生成" : "AI 一句话生成 / 沉淀工作流"}
+              className="tp-press inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-tertiary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+            >
+              {createPanelOpen ? <X size={11} /> : <Sparkles size={11} />}
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                setEditorState({
+                  open: true,
+                  net: null,
+                  defaultKind: "run",
+                  activeRun: null,
+                })
+              }
+              className="tp-press inline-flex h-[22px] cursor-pointer items-center gap-0.5 rounded-[6px] border-0 bg-transparent px-1.5 text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+            >
+              <Plus size={11} />
+              <span>新建工作流</span>
+            </button>
+          </div>
         </div>
 
         {/* Toggleable compact 1-sentence AI generator + 沉淀为工作流 */}
@@ -529,7 +549,7 @@ export function RoomWorkflowPanel({
                         {tpl.name}
                       </span>
                       <span className="truncate text-[10.5px] text-[var(--ink-muted)]">
-                        {tpl.description?.trim() || `${tpl.nodes.length} 个节点`}
+                        {formatWorkflowStepsPreview(tpl)}
                       </span>
                     </button>
                     <div className="flex shrink-0 items-center gap-0.5">
@@ -629,7 +649,7 @@ export function RoomWorkflowPanel({
           style={{ border: "0.5px solid var(--edge-hairline)" }}
         >
           <GitBranch size={13} strokeWidth={1.8} />
-          <span>查看总工作流网络图</span>
+          <span>打开工作流积木编辑器</span>
         </button>
       </section>
 

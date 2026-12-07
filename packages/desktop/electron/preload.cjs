@@ -35,6 +35,7 @@ contextBridge.exposeInMainWorld("threePace", {
   setLoginItem: (enabled) => ipcRenderer.invoke("3pace:set-login-item", Boolean(enabled)),
   revealInFinder: (absPath) => ipcRenderer.invoke("threePace:revealInFinder", absPath),
   copyFileToClipboard: (absPath) => ipcRenderer.invoke("threePace:copyFileToClipboard", absPath),
+  copyAttachmentToClipboard: (payload) => ipcRenderer.invoke("threePace:copyAttachmentToClipboard", payload),
   openExternalPath: (absPath) => ipcRenderer.invoke("threePace:openExternalPath", absPath),
   openWithApp: (absPath, appName) => ipcRenderer.invoke("threePace:openWithApp", absPath, appName),
   showNativeShareMenu: (payload) => ipcRenderer.invoke("threePace:showNativeShareMenu", payload),

@@ -964,6 +964,20 @@ export interface CloudSyncConfig {
 /** 5. Unified Workflow Net (Standing Triggered Flows + Ephemeral Run-Time Flows) */
 export type WorkflowNetKind = "standing" | "run";
 export type WorkflowNetNodeType = "trigger" | "agent" | "parallel" | "loop" | "gate" | "action";
+export type WorkflowBlockKind =
+  | "interview"
+  | "design"
+  | "execute"
+  | "test"
+  | "dispatch"
+  | "converge"
+  | "return"
+  | "archive";
+export type WorkflowEffortLevel = "low" | "medium" | "high";
+export type WorkflowExecuteMode = "direct" | "tdd" | "readonly";
+export type WorkflowDispatchCategory = "blind" | "parallel" | "pool";
+export type WorkflowTestMethod = "unit_build" | "browser_check" | "script";
+export type WorkflowConvergeMode = "blind_judge" | "merge" | "present_all";
 
 export interface WorkflowNetParallelBranch {
   id: string;
@@ -975,6 +989,30 @@ export interface WorkflowNetParallelBranch {
 }
 
 export interface WorkflowNetNodeConfig {
+  /** Lego block semantics (7 fixed blocks + optional archive) */
+  blockKind?: WorkflowBlockKind;
+  /** Universal approval sticker attachable to ANY block ("✋ 需我拍板") */
+  requireApproval?: boolean;
+  /** Thinking / execution effort level */
+  effort?: WorkflowEffortLevel;
+  /** Execute block mode: direct edit / TDD / read-only research */
+  executeMode?: WorkflowExecuteMode;
+  /** Test block method */
+  testMethod?: WorkflowTestMethod;
+  /** Dispatch (fork) block category & shared inner-branch pipeline toggles */
+  dispatchCategory?: WorkflowDispatchCategory;
+  branchDesignFirst?: boolean;
+  branchExecuteMode?: WorkflowExecuteMode;
+  branchTestAfter?: boolean;
+  /** Converge block mode & optional independent acceptance review */
+  convergeMode?: WorkflowConvergeMode;
+  independentReview?: boolean;
+  reviewerBotId?: string | null;
+  reviewerBotName?: string | null;
+  /** Return (retry/jump-back) block config */
+  returnTargetNodeId?: string | null;
+  returnMaxCount?: number;
+  returnCondition?: "on_fail" | "always";
   /** trigger */
   triggerKind?: "manual" | "email" | "webhook" | "cron" | "script_fail";
   matchFilter?: string;

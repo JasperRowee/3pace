@@ -571,19 +571,19 @@ export class ThreePaceStore {
       this.persistFullSnapshot(initial.snapshot, initial.reviewSheetSnapshots);
     } else {
       this.snapshot = this.loadFromSqlite();
-      // Boot migration: clear stale legacy solo+requirePlanApproval on groups with no workflow/rhythm configured
+      // Boot migration: clear stale legacy solo+requirePlanApproval on groups with no workflow configured
       let clearedStaleGroupApproval = false;
       for (const grp of this.snapshot.groups ?? []) {
         const grpAny = grp as unknown as { activeWorkflowNetId?: string | null };
         if (
-          !grp.workflowTopMode &&
-          !grp.activeRhythmId &&
+          (!grp.workflowTopMode || grp.workflowTopMode === "none") &&
           !grp.activeWorkflowId &&
           !grpAny.activeWorkflowNetId &&
           grp.workflowMode === "solo" &&
           grp.requirePlanApproval === true
         ) {
           grp.requirePlanApproval = false;
+          grp.workflowMode = "chat";
           grp.workflowTopMode = "none";
           clearedStaleGroupApproval = true;
         }

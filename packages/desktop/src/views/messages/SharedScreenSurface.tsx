@@ -33,6 +33,7 @@ import {
 import type { ElectronWebviewElement } from "../../env.d.ts";
 import { desktopApi } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
+import { executeWebviewDomCommand } from "../MiniAppsView.tsx";
 import { extractHostname, MiniAppIcon } from "../miniapps/MiniAppIcon.tsx";
 
 export type ScreenDisplayMode = "dock" | "sidebar";
@@ -861,6 +862,27 @@ function MiniAppPureScreen({
     return snapshot.miniApps.find((m) => m.id === miniAppId) ?? null;
   }, [snapshot.miniApps, miniAppId]);
 
+  const sharedWebviewRef = useRef<ElectronWebviewElement | null>(null);
+
+  useEffect(() => {
+    if (!chosen || chosen.kind !== "url" || !isElectron) return;
+    const appId = chosen.id;
+    const unsubscribe = desktopApi.subscribeEvents((ev) => {
+      if (ev.type !== "mini_app_dom_cmd" || ev.miniAppId !== appId) return;
+      const el = sharedWebviewRef.current;
+      if (!el) return;
+      void executeWebviewDomCommand(el, ev).then((outcome) => {
+        void desktopApi.postMiniAppDomResult(appId, {
+          requestId: ev.requestId,
+          ok: outcome.ok,
+          result: outcome.result,
+          error: outcome.error,
+        });
+      });
+    });
+    return unsubscribe;
+  }, [chosen, isElectron]);
+
   // Menu-first flow: when no miniAppId is selected, display a clean MiniApp Menu Grid
   if (!chosen) {
     if (snapshot.miniApps.length === 0) {
@@ -962,6 +984,9 @@ function MiniAppPureScreen({
     if (chosen.kind === "url" && chosen.url) {
       return isElectron ? (
         <webview
+          ref={(node) => {
+            sharedWebviewRef.current = node as ElectronWebviewElement | null;
+          }}
           key={`${chosen.id}:${partition}`}
           src={chosen.url}
           partition={partition}

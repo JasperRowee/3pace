@@ -238,7 +238,39 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   const refreshSnapshot = useCallback(async () => {
     const data = await desktopApi.fetchBootstrap();
     if (data) {
-      setSnapshot(data);
+      setSnapshot((prev) => {
+        // Preserve in-flight streaming text so mid-stream bootstrap refreshes never wipe live deltas back to ""
+        let mergedMessagesByThread: typeof data.messagesByThread | null = null;
+        for (const [tid, prevList] of Object.entries(prev.messagesByThread)) {
+          if (!prevList || prevList.length === 0) continue;
+          const streamingPrev = new Map<string, Message & { streaming?: boolean }>();
+          for (const pm of prevList) {
+            const pmExt = pm as Message & { streaming?: boolean };
+            if (pmExt.streaming === true && (pmExt.text ?? "").length > 0) {
+              streamingPrev.set(pm.id, pmExt);
+            }
+          }
+          if (streamingPrev.size === 0) continue;
+          const nextList = data.messagesByThread[tid];
+          if (!nextList) continue;
+          let changed = false;
+          const patched = nextList.map((nm) => {
+            const pm = streamingPrev.get(nm.id);
+            if (!pm) return nm;
+            const nextText = nm.text ?? "";
+            if (pm.text.length > nextText.length) {
+              changed = true;
+              return { ...nm, text: pm.text, streaming: true } as Message & { streaming?: boolean };
+            }
+            return nm;
+          });
+          if (changed) {
+            if (!mergedMessagesByThread) mergedMessagesByThread = { ...data.messagesByThread };
+            mergedMessagesByThread[tid] = patched;
+          }
+        }
+        return mergedMessagesByThread ? { ...data, messagesByThread: mergedMessagesByThread } : data;
+      });
       const assistantThread = data.bots.find((b) => b.id === data.me.assistantBotId)?.dmThreadId;
       setActiveThreadId((p) => (p && data.threads.some((t) => t.id === p) ? p : assistantThread || data.threads[0]?.id || ""));
       setDocsAiThreadId((p) => p || data.groups[0]?.threadId || data.bots[0]?.dmThreadId || data.threads[0]?.id || "");

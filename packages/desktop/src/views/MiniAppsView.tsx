@@ -334,7 +334,7 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
   }
 }
 
-async function executeWebviewDomCommand(
+export async function executeWebviewDomCommand(
   el: ElectronWebviewElement,
   ev: MiniAppDomCmdEvent,
 ): Promise<{ ok: boolean; result?: unknown; error?: string }> {

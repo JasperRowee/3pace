@@ -1437,28 +1437,16 @@ export function ChatStream({
 
   const wakeMemberMessageIds = useMemo(() => {
     const ids = new Set<string>();
-    if (!group || isRemovedByPeer || memberBots.length === 0 || anyGroupBotActiveOrQueued) {
+    if (!group || isRemovedByPeer || memberBots.length === 0) {
       return ids;
     }
     for (let i = 0; i < messages.length; i += 1) {
       const m = messages[i];
-      if (!m || m.role !== "user") continue;
-      let hasBotReply = false;
-      for (let j = i + 1; j < messages.length; j += 1) {
-        const next = messages[j];
-        if (!next) continue;
-        if (next.role === "user") break;
-        if (next.role === "bot") {
-          hasBotReply = true;
-          break;
-        }
-      }
-      if (!hasBotReply) {
-        ids.add(m.id);
-      }
+      if (!m || m.role === "system") continue;
+      ids.add(m.id);
     }
     return ids;
-  }, [group, isRemovedByPeer, memberBots.length, anyGroupBotActiveOrQueued, messages]);
+  }, [group, isRemovedByPeer, memberBots.length, messages]);
 
   const modelOptions = useMemo(
     () => buildLiveModelOptions(liveEngines, snapshot.models),

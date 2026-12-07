@@ -769,6 +769,7 @@ export function ChatsTab({
               <ChatThreadRow
                 key={t.id}
                 thread={t}
+                apiBase={api.baseUrl}
                 bot={t.kind === "bot_dm" ? botMap.get(t.targetId) : undefined}
                 groupBots={groupBots}
                 friend={t.kind === "friend_dm" ? friendMap.get(t.targetId) : undefined}

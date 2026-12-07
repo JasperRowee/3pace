@@ -1,5 +1,6 @@
 import type {
   ActionCardPayload,
+  AppBootstrapSnapshot,
   ApprovalReleasePolicy,
   AssistantHeartbeatConfig,
   Bot,
@@ -33,6 +34,7 @@ import type {
   SkillItem,
   SkillSharePayload,
   TeamCustomPermission,
+  ThreadReadReceipt,
   UsageHeatmapResponse,
   WorkflowNetDefinition,
   WorkflowNetRun,
@@ -687,8 +689,181 @@ export function getAuthHeaders(): Record<string, string> {
 export function appendAuthTokenToUrl(rawUrl: string): string {
   const token = getStoredPairToken();
   if (!token) return rawUrl;
+  if (/[?&]token=/.test(rawUrl)) return rawUrl;
   const sep = rawUrl.includes("?") ? "&" : "?";
   return `${rawUrl}${sep}token=${encodeURIComponent(token)}`;
+}
+
+/**
+ * Resolve any server-relative media/avatar URL (e.g. `/api/attachments/avatar-xxxx.jpg` or
+ * `/api/files/...`) into an absolute URL with the active pair auth token appended so images load
+ * reliably inside iOS standalone `WKWebView` (`file://`) over Tailscale/LAN.
+ */
+export function resolveAuthedMediaUrl(
+  rawUrl: string | null | undefined,
+  baseUrl?: string,
+): string | null {
+  const trimmed = rawUrl?.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("data:") || trimmed.startsWith("blob:")) {
+    return trimmed;
+  }
+  const cleanBase = (baseUrl ?? "").trim().replace(/\/+$/, "");
+  if (trimmed.startsWith("/")) {
+    const resolved = cleanBase ? `${cleanBase}${trimmed}` : trimmed;
+    return appendAuthTokenToUrl(resolved);
+  }
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (
+        parsed.pathname.startsWith("/api/attachments/") ||
+        parsed.pathname.startsWith("/api/files/")
+      ) {
+        return appendAuthTokenToUrl(trimmed);
+      }
+    } catch {
+      // Fall through to returning trimmed URL as-is
+    }
+    return trimmed;
+  }
+  return trimmed;
+}
+
+export function normalizeMessageMediaUrls(msg: Message, baseUrl?: string): Message {
+  const resolvedSenderAvatar = resolveAuthedMediaUrl(msg.senderAvatarUrl, baseUrl);
+  if (resolvedSenderAvatar === (msg.senderAvatarUrl ?? null)) {
+    return msg;
+  }
+  return {
+    ...msg,
+    senderAvatarUrl: resolvedSenderAvatar,
+  };
+}
+
+export function normalizeThreadReadReceiptMediaUrls(
+  receipt: ThreadReadReceipt,
+  baseUrl?: string,
+): ThreadReadReceipt {
+  const recExt = receipt as ThreadReadReceipt & { avatarUrl?: string | null };
+  const resolvedAvatar = resolveAuthedMediaUrl(recExt.avatar, baseUrl);
+  const hasAvatarUrl = "avatarUrl" in recExt;
+  const resolvedAvatarUrl = hasAvatarUrl
+    ? resolveAuthedMediaUrl(recExt.avatarUrl, baseUrl)
+    : undefined;
+  const avatarChanged = resolvedAvatar !== (recExt.avatar ?? null);
+  const avatarUrlChanged = hasAvatarUrl && resolvedAvatarUrl !== (recExt.avatarUrl ?? null);
+  if (!avatarChanged && !avatarUrlChanged) {
+    return receipt;
+  }
+  const next: ThreadReadReceipt & { avatarUrl?: string | null } = {
+    ...recExt,
+    avatar: resolvedAvatar,
+  };
+  if (hasAvatarUrl) {
+    next.avatarUrl = resolvedAvatarUrl ?? null;
+  }
+  return next;
+}
+
+export function normalizeSnapshotMediaUrls(
+  snap: AppBootstrapSnapshot,
+  baseUrl?: string,
+): AppBootstrapSnapshot {
+  const cleanBase = (baseUrl ?? "").trim().replace(/\/+$/, "");
+
+  const resolvedMeAvatar = resolveAuthedMediaUrl(snap.me?.avatarUrl, cleanBase);
+  const nextMe =
+    snap.me && resolvedMeAvatar !== (snap.me.avatarUrl ?? null)
+      ? { ...snap.me, avatarUrl: resolvedMeAvatar }
+      : snap.me;
+
+  let friendsChanged = false;
+  const nextFriends = Array.isArray(snap.friends)
+    ? snap.friends.map((f) => {
+        const resolved = resolveAuthedMediaUrl(f.avatarUrl, cleanBase);
+        if (resolved === (f.avatarUrl ?? null)) return f;
+        friendsChanged = true;
+        return { ...f, avatarUrl: resolved };
+      })
+    : snap.friends;
+
+  let botsChanged = false;
+  const nextBots = Array.isArray(snap.bots)
+    ? snap.bots.map((b) => {
+        const resolved = resolveAuthedMediaUrl(b.avatarUrl, cleanBase);
+        if (resolved === (b.avatarUrl ?? null)) return b;
+        botsChanged = true;
+        return { ...b, avatarUrl: resolved };
+      })
+    : snap.bots;
+
+  let threadsChanged = false;
+  const nextThreads = Array.isArray(snap.threads)
+    ? snap.threads.map((t) => {
+        if (!t.readReceipts) return t;
+        let receiptsChanged = false;
+        const nextReceipts: Record<string, ThreadReadReceipt> = {};
+        for (const [key, rec] of Object.entries(t.readReceipts)) {
+          const normRec = normalizeThreadReadReceiptMediaUrls(rec, cleanBase);
+          if (normRec !== rec) receiptsChanged = true;
+          nextReceipts[key] = normRec;
+        }
+        if (!receiptsChanged) return t;
+        threadsChanged = true;
+        return { ...t, readReceipts: nextReceipts };
+      })
+    : snap.threads;
+
+  let inboxChanged = false;
+  const nextInbox = Array.isArray(snap.inbox)
+    ? snap.inbox.map((item) => {
+        const resolved = resolveAuthedMediaUrl(item.fromAvatarUrl, cleanBase);
+        if (resolved === (item.fromAvatarUrl ?? null)) return item;
+        inboxChanged = true;
+        return { ...item, fromAvatarUrl: resolved };
+      })
+    : snap.inbox;
+
+  let messagesChanged = false;
+  const nextMessagesByThread: Record<string, Message[]> = {};
+  if (snap.messagesByThread && typeof snap.messagesByThread === "object") {
+    for (const [tid, list] of Object.entries(snap.messagesByThread)) {
+      if (!Array.isArray(list)) {
+        nextMessagesByThread[tid] = list;
+        continue;
+      }
+      let listChanged = false;
+      const nextList = list.map((m) => {
+        const normMsg = normalizeMessageMediaUrls(m, cleanBase);
+        if (normMsg !== m) listChanged = true;
+        return normMsg;
+      });
+      if (listChanged) messagesChanged = true;
+      nextMessagesByThread[tid] = listChanged ? nextList : list;
+    }
+  }
+
+  if (
+    nextMe === snap.me &&
+    !friendsChanged &&
+    !botsChanged &&
+    !threadsChanged &&
+    !inboxChanged &&
+    !messagesChanged
+  ) {
+    return snap;
+  }
+
+  return {
+    ...snap,
+    me: nextMe,
+    friends: friendsChanged ? nextFriends : snap.friends,
+    bots: botsChanged ? nextBots : snap.bots,
+    threads: threadsChanged ? nextThreads : snap.threads,
+    ...(snap.inbox !== undefined ? { inbox: inboxChanged ? nextInbox : snap.inbox } : {}),
+    messagesByThread: messagesChanged ? nextMessagesByThread : snap.messagesByThread,
+  };
 }
 
 async function requestJson<T = unknown>(
@@ -748,7 +923,9 @@ export function createMobileApi(
       const res = await requestJson<{ ok?: boolean; messages?: Message[] }>(
         `${base}/api/threads/${encodeURIComponent(threadId)}/messages?limit=${encodeURIComponent(String(limit))}`,
       );
-      return res.ok && Array.isArray(res.data?.messages) ? res.data.messages : [];
+      return res.ok && Array.isArray(res.data?.messages)
+        ? res.data.messages.map((m) => normalizeMessageMediaUrls(m, base))
+        : [];
     },
 
     async sendMessage(threadId, text, contextCapsule, attachments, options) {
@@ -843,7 +1020,11 @@ export function createMobileApi(
       });
       if (!res.ok || !res.data) return null;
       const p = res.data.profile ?? res.data;
-      return { name: p.name, avatarUrl: p.avatarUrl ?? null, online: res.data.online };
+      return {
+        name: p.name,
+        avatarUrl: resolveAuthedMediaUrl(p.avatarUrl, base),
+        online: res.data.online,
+      };
     },
 
     async updateMe(patch) {

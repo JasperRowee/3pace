@@ -14,7 +14,7 @@ import {
   Trash2,
   Users,
 } from "lucide-react";
-import type { MobileApiClient } from "../api.ts";
+import { resolveAuthedMediaUrl, type MobileApiClient } from "../api.ts";
 import { SwipeBackScreen } from "../components/SwipeBackScreen.tsx";
 import { formatShortTime } from "../format.ts";
 
@@ -27,11 +27,7 @@ const PRESENCE_OPTIONS: Array<{ value: UserPresence; label: string; dot: string 
 ];
 
 function resolveMediaUrl(url: string | null | undefined, apiBase: string): string | null {
-  if (!url) return null;
-  if (/^(https?:|data:|blob:)/i.test(url)) return url;
-  const cleanBase = apiBase.replace(/\/+$/, "");
-  if (!cleanBase) return url;
-  return `${cleanBase}${url.startsWith("/") ? "" : "/"}${url}`;
+  return resolveAuthedMediaUrl(url, apiBase);
 }
 
 async function cropAvatarTo256Jpeg(file: File): Promise<string> {

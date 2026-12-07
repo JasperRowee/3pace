@@ -8,7 +8,7 @@ import type {
 } from "@3pace/shared";
 import { PersonAvatar } from "@3pace/ui";
 import { ArrowLeft, Bell, Camera, Check, ChevronRight, Copy, Cpu, Download, Globe, Laptop, Loader2, Monitor, Moon, RefreshCw, Send, Server, Settings, Smartphone, Sun, Wifi, X } from "lucide-react";
-import { getAuthHeaders, recordAlternateApiUrls, type MobileApiClient } from "../api.ts";
+import { getAuthHeaders, recordAlternateApiUrls, resolveAuthedMediaUrl, type MobileApiClient } from "../api.ts";
 import { MobileCloudSyncCard } from "../components/MobileCloudSyncCard.tsx";
 import { MobileUsageHeatmapCard } from "../components/MobileUsageHeatmapCard.tsx";
 import { SwipeBackScreen } from "../components/SwipeBackScreen.tsx";
@@ -101,10 +101,7 @@ function normalizeRatePercent(rate: number): number {
 }
 
 function resolveMediaUrl(url: string | null | undefined, baseUrl?: string): string | null {
-  if (!url) return null;
-  if (url.startsWith("data:") || /^https?:\/\//i.test(url)) return url;
-  if (url.startsWith("/") && baseUrl) return `${baseUrl.replace(/\/+$/, "")}${url}`;
-  return url;
+  return resolveAuthedMediaUrl(url, baseUrl);
 }
 
 function getPresenceMeta(presence?: UserPresence) {

@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import type {
   BrowserProfileInfo,
   LiveBrowserScreenshotResponse,
@@ -226,6 +227,7 @@ export function MobileBrowserScreenSheet({
       setIsFullscreen(true);
     }
 
+    let orientationTimer: number | null = null;
     const handleOrientationOrResize = () => {
       const nextLandscape = isLandscapeViewport();
       if (nextLandscape && !lastLandscapeRef.current) {
@@ -233,12 +235,21 @@ export function MobileBrowserScreenSheet({
       }
       lastLandscapeRef.current = nextLandscape;
     };
+    const handleOrientationChange = () => {
+      handleOrientationOrResize();
+      if (orientationTimer !== null) window.clearTimeout(orientationTimer);
+      orientationTimer = window.setTimeout(() => {
+        orientationTimer = null;
+        handleOrientationOrResize();
+      }, 120);
+    };
 
     window.addEventListener("resize", handleOrientationOrResize);
-    window.addEventListener("orientationchange", handleOrientationOrResize);
+    window.addEventListener("orientationchange", handleOrientationChange);
     return () => {
+      if (orientationTimer !== null) window.clearTimeout(orientationTimer);
       window.removeEventListener("resize", handleOrientationOrResize);
-      window.removeEventListener("orientationchange", handleOrientationOrResize);
+      window.removeEventListener("orientationchange", handleOrientationChange);
     };
   }, [open, clearLongPressTimer]);
 
@@ -676,8 +687,9 @@ export function MobileBrowserScreenSheet({
   if (!open) return null;
 
   const isRunning = Boolean(status?.running);
+  const canEnterFullscreen = isRunning || loadingInitial || launching;
   const tabs = status?.tabs ?? [];
-  const effectiveFullscreen = isFullscreen && isRunning;
+  const effectiveFullscreen = isFullscreen && canEnterFullscreen;
 
   const hiddenKeyboardInput = (
     <input
@@ -873,7 +885,7 @@ export function MobileBrowserScreenSheet({
   );
 
   if (effectiveFullscreen) {
-    return (
+    const fullscreenView = (
       <>
         {hiddenKeyboardInput}
         <div
@@ -881,7 +893,9 @@ export function MobileBrowserScreenSheet({
           style={{
             position: "fixed",
             inset: 0,
-            zIndex: 100,
+            width: "100vw",
+            height: "100dvh",
+            zIndex: 9999,
             background: "#000000",
             display: "flex",
             alignItems: "center",
@@ -899,7 +913,7 @@ export function MobileBrowserScreenSheet({
                 top: "max(12px, env(safe-area-inset-top))",
                 left: "max(12px, env(safe-area-inset-left))",
                 maxWidth: "calc(100vw - 170px)",
-                zIndex: 102,
+                zIndex: 10000,
                 padding: "6px 10px",
                 borderRadius: 10,
                 background: "rgba(220, 38, 38, 0.92)",
@@ -937,7 +951,7 @@ export function MobileBrowserScreenSheet({
               position: "fixed",
               top: "max(12px, env(safe-area-inset-top))",
               right: "max(12px, env(safe-area-inset-right))",
-              zIndex: 103,
+              zIndex: 10001,
               display: "inline-flex",
               alignItems: "center",
               gap: 2,
@@ -1026,15 +1040,18 @@ export function MobileBrowserScreenSheet({
         </div>
       </>
     );
+    return typeof document !== "undefined"
+      ? createPortal(fullscreenView, document.body)
+      : fullscreenView;
   }
 
-  return (
+  const sheetOverlay = (
     <>
       {hiddenKeyboardInput}
       <div
         className="tp-sheet-backdrop"
         onClick={onClose}
-        style={{ zIndex: 96 }}
+        style={{ zIndex: 9998 }}
       >
       <div
         className="tp-sheet-panel tp-safe-bottom"
@@ -1100,7 +1117,7 @@ export function MobileBrowserScreenSheet({
           </div>
 
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-            {isRunning && (
+            {canEnterFullscreen && (
               <button
                 type="button"
                 aria-label={isFullscreen ? "退出全屏" : "全屏"}
@@ -1900,4 +1917,8 @@ export function MobileBrowserScreenSheet({
       </div>
     </>
   );
+
+  return typeof document !== "undefined"
+    ? createPortal(sheetOverlay, document.body)
+    : sheetOverlay;
 }

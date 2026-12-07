@@ -20,7 +20,7 @@ import {
   Users,
   X,
 } from "lucide-react";
-import type { MobileApiClient } from "../api.ts";
+import { resolveAuthedMediaUrl, type MobileApiClient } from "../api.ts";
 import { formatShortTime } from "../format.ts";
 import { useMobileI18n } from "../lib/i18n.tsx";
 
@@ -823,7 +823,7 @@ export function InboxSheet({
                           background: "var(--m-surface)",
                         }}
                       >
-                        <PersonAvatar name={item.fromName} avatarUrl={item.fromAvatarUrl} size={36} />
+                        <PersonAvatar name={item.fromName} avatarUrl={resolveAuthedMediaUrl(item.fromAvatarUrl, api.baseUrl)} size={36} />
                         <div style={{ flex: 1, minWidth: 0 }}>
                           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                             {unread && (
@@ -968,7 +968,7 @@ export function InboxSheet({
                         cursor: !isRead(item) && status !== "pending" ? "pointer" : "default",
                       }}
                     >
-                      <PersonAvatar name={item.fromName} avatarUrl={item.fromAvatarUrl} size={36} />
+                      <PersonAvatar name={item.fromName} avatarUrl={resolveAuthedMediaUrl(item.fromAvatarUrl, api.baseUrl)} size={36} />
                       <div style={{ flex: 1, minWidth: 0 }}>
                         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                           {unread && (

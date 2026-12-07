@@ -48,7 +48,7 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import { appendAuthTokenToUrl } from "../api.ts";
+import { appendAuthTokenToUrl, resolveAuthedMediaUrl } from "../api.ts";
 import { formatShortTime } from "../format.ts";
 import { resolveMobileFileUrl } from "../lib/nativeShare.ts";
 import { isTtsSupported, speakMessage } from "../lib/tts.ts";
@@ -1405,10 +1405,15 @@ export function ChatMessageItem({
       fallbackMembers.push({ id: `bot-${fallbackBot.id}`, kind: "bot", name: fallbackBot.name, bot: fallbackBot });
     }
     for (const f of friends) {
-      fallbackMembers.push({ id: `friend-${f.id}`, kind: "human", name: f.name, avatarUrl: f.avatarUrl });
+      fallbackMembers.push({
+        id: `friend-${f.id}`,
+        kind: "human",
+        name: f.name,
+        avatarUrl: resolveAuthedMediaUrl(f.avatarUrl, apiBase),
+      });
     }
     return compileMemberMatcher(fallbackMembers);
-  }, [conversationMembers, groupBots, fallbackBot, friends]);
+  }, [conversationMembers, groupBots, fallbackBot, friends, apiBase]);
 
   const isRemoteHuman = Boolean(
     msg.isRemoteFriend ||
@@ -2154,7 +2159,10 @@ export function ChatMessageItem({
   const senderDisplayName = isRemoteHuman
     ? (matchedFriend?.name ?? msg.senderName ?? "好友")
     : (msg.senderName ?? rawSenderBot?.name ?? "AI");
-  const remoteAvatarUrl = msg.senderAvatarUrl ?? matchedFriend?.avatarUrl ?? null;
+  const remoteAvatarUrl = resolveAuthedMediaUrl(
+    msg.senderAvatarUrl ?? matchedFriend?.avatarUrl ?? null,
+    apiBase,
+  );
 
   // ── 2. HUMAN TEAMMATE (Left-Aligned True Elevated IM Chat Bubble) ─────────
   if (isRemoteHuman) {

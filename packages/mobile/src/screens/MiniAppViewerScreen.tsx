@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   isLocalMiniAppUrl,
   normalizeMiniAppPermissions,
@@ -17,6 +18,8 @@ import {
   Globe,
   Loader2,
   LogOut,
+  Maximize2,
+  Minimize2,
   Play,
   RefreshCw,
   Share2,
@@ -60,6 +63,11 @@ function getNativeMiniAppBridge(): NativeMiniAppBridge | null {
   return bridge?.postMessage ? bridge : null;
 }
 
+function isLandscapeViewport(): boolean {
+  if (typeof window === "undefined") return false;
+  return window.innerWidth > window.innerHeight && window.innerWidth >= 520;
+}
+
 export function MiniAppViewerScreen({
   app,
   bots = [],
@@ -80,6 +88,8 @@ export function MiniAppViewerScreen({
   const [permSheetOpen, setPermSheetOpen] = useState(false);
   const [shareSheetOpen, setShareSheetOpen] = useState(false);
   const [savingPerms, setSavingPerms] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(() => isLandscapeViewport());
+  const lastLandscapeRef = useRef(isLandscapeViewport());
 
   const normalizedPerms = useMemo(() => normalizeMiniAppPermissions(app), [app]);
   const [draftPerms, setDraftPerms] = useState<MiniAppPermissions>(normalizedPerms);
@@ -93,6 +103,35 @@ export function MiniAppViewerScreen({
     !isHtmlApp && (isLocalMiniAppUrl(app.url) || Boolean(app.localPath) || Boolean(app.startCommand));
   const isExternalWebApp = !isHtmlApp && !isLocalApp && Boolean(app.url);
   const hasLocalServiceControl = Boolean(app.startCommand?.trim() || app.localPath?.trim());
+  const hasIframe = isHtmlApp || isLocalApp || (isExternalWebApp && Boolean(app.url));
+
+  // Auto-enter fullscreen on landscape rotation (allowing manual toggle/exit anytime)
+  useEffect(() => {
+    if (!hasIframe || typeof window === "undefined") return;
+    let orientationTimer: number | null = null;
+    const syncLandscape = () => {
+      const nextLandscape = isLandscapeViewport();
+      if (nextLandscape && !lastLandscapeRef.current) {
+        setIsFullscreen(true);
+      }
+      lastLandscapeRef.current = nextLandscape;
+    };
+    const handleOrientationChange = () => {
+      syncLandscape();
+      if (orientationTimer !== null) window.clearTimeout(orientationTimer);
+      orientationTimer = window.setTimeout(() => {
+        orientationTimer = null;
+        syncLandscape();
+      }, 120);
+    };
+    window.addEventListener("resize", syncLandscape);
+    window.addEventListener("orientationchange", handleOrientationChange);
+    return () => {
+      if (orientationTimer !== null) window.clearTimeout(orientationTimer);
+      window.removeEventListener("resize", syncLandscape);
+      window.removeEventListener("orientationchange", handleOrientationChange);
+    };
+  }, [hasIframe]);
 
   const authedRenderUrl = useMemo(
     () =>
@@ -219,6 +258,112 @@ export function MiniAppViewerScreen({
   };
 
   const modeBadgeLabel = isHtmlApp ? "团队小应用" : isLocalApp ? "Mac 本地服务" : "Web 应用";
+  const iframeSrc = isHtmlApp ? authedRenderUrl : isLocalApp ? authedProxyUrl : app.url ?? "";
+  const effectiveFullscreen = isFullscreen && hasIframe && Boolean(iframeSrc);
+
+  if (effectiveFullscreen) {
+    const fullscreenPortal = (
+      <div
+        style={{
+          position: "fixed",
+          inset: 0,
+          width: "100vw",
+          height: "100dvh",
+          zIndex: 9999,
+          background: "var(--m-canvas)",
+          display: "flex",
+          flexDirection: "column",
+          overflow: "hidden",
+        }}
+      >
+        <iframe
+          key={iframeKey}
+          title={app.name}
+          src={iframeSrc}
+          sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-downloads"
+          style={{
+            flex: 1,
+            width: "100%",
+            height: "100%",
+            border: "none",
+            background: "var(--m-canvas)",
+          }}
+        />
+
+        {/* Compact Translucent Top-Right Control Pill */}
+        <div
+          style={{
+            position: "fixed",
+            top: "max(12px, env(safe-area-inset-top))",
+            right: "max(12px, env(safe-area-inset-right))",
+            zIndex: 10000,
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 2,
+            padding: "4px",
+            borderRadius: 999,
+            background: "rgba(20, 20, 24, 0.68)",
+            backdropFilter: "blur(12px)",
+            WebkitBackdropFilter: "blur(12px)",
+            border: "0.5px solid rgba(255, 255, 255, 0.16)",
+            boxShadow: "0 6px 20px rgba(0, 0, 0, 0.34)",
+          }}
+        >
+          <button
+            type="button"
+            aria-label="刷新"
+            title="刷新"
+            onClick={() => setIframeKey((k) => k + 1)}
+            className="tp-tap"
+            style={{
+              width: 34,
+              minWidth: 34,
+              height: 32,
+              minHeight: 32,
+              borderRadius: 999,
+              border: "none",
+              background: "transparent",
+              color: "#ffffff",
+              fontSize: 16,
+              lineHeight: 1,
+              display: "inline-flex",
+              alignItems: "center",
+              justifyContent: "center",
+            }}
+          >
+            ↻
+          </button>
+          <button
+            type="button"
+            aria-label="退出全屏"
+            title="退出全屏"
+            onClick={() => setIsFullscreen(false)}
+            className="tp-tap"
+            style={{
+              width: 34,
+              minWidth: 34,
+              height: 32,
+              minHeight: 32,
+              borderRadius: 999,
+              border: "none",
+              background: "transparent",
+              color: "#ffffff",
+              fontSize: 14,
+              lineHeight: 1,
+              display: "inline-flex",
+              alignItems: "center",
+              justifyContent: "center",
+            }}
+          >
+            ✕
+          </button>
+        </div>
+      </div>
+    );
+    return typeof document !== "undefined"
+      ? createPortal(fullscreenPortal, document.body)
+      : fullscreenPortal;
+  }
 
   return (
     <SwipeBackScreen onBack={onBack}>
@@ -279,6 +424,30 @@ export function MiniAppViewerScreen({
           </div>
 
           <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+            {hasIframe && (
+              <button
+                type="button"
+                onClick={() => setIsFullscreen((v) => !v)}
+                className="tp-tap"
+                aria-label={isFullscreen ? "退出全屏" : "全屏"}
+                style={{
+                  height: 30,
+                  minHeight: 30,
+                  padding: "0 9px",
+                  borderRadius: 999,
+                  border: "0.5px solid var(--m-border)",
+                  background: isFullscreen ? "var(--m-capsule-bg)" : "var(--m-surface)",
+                  color: isFullscreen ? "var(--m-capsule-ink)" : "var(--m-ink)",
+                  fontSize: 12,
+                  fontWeight: 600,
+                  gap: 4,
+                }}
+              >
+                {isFullscreen ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
+                <span>全屏</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => setIframeKey((k) => k + 1)}

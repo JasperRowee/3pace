@@ -42,7 +42,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { appendAuthTokenToUrl, getAuthHeaders, type MobileApiClient } from "../api.ts";
+import { appendAuthTokenToUrl, getAuthHeaders, resolveAuthedMediaUrl, type MobileApiClient } from "../api.ts";
 import { SwipeBackScreen } from "../components/SwipeBackScreen.tsx";
 import { formatShortTime } from "../format.ts";
 import {
@@ -128,12 +128,7 @@ function writeSavedGroupRouting(groupId: string, value: GroupRecipientRouting): 
 }
 
 function resolveAuthedAvatarUrl(raw: string | null | undefined, base: string): string | null {
-  const trimmed = raw?.trim() || null;
-  if (!trimmed) return null;
-  if (trimmed.startsWith("/")) {
-    return appendAuthTokenToUrl(`${base}${trimmed}`);
-  }
-  return trimmed;
+  return resolveAuthedMediaUrl(raw, base);
 }
 
 const STALE_TASK_IDLE_MS = 30 * 60 * 1000;

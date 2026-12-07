@@ -2,11 +2,13 @@ import React, { useEffect, useRef, useState } from "react";
 import type { Bot, Friend, ThreadSummary } from "@3pace/shared";
 import { BotAvatar, GroupAvatar, PersonAvatar } from "@3pace/ui";
 import { EyeOff, Pin, PinOff } from "lucide-react";
+import { resolveAuthedMediaUrl } from "../api.ts";
 import { formatShortTime } from "../format.ts";
 import { formatBotPhaseWithActivity, isBotTurnActive } from "../lib/botTurnPhase.ts";
 
 export interface ChatThreadRowProps {
   thread: ThreadSummary;
+  apiBase?: string;
   bot?: Bot;
   groupBots?: Bot[];
   friend?: Friend;
@@ -45,6 +47,7 @@ function formatCleanPreview(raw: string): string {
 
 export function ChatThreadRow({
   thread,
+  apiBase,
   bot,
   groupBots = [],
   friend,
@@ -146,7 +149,7 @@ export function ChatThreadRow({
     return (
       <PersonAvatar
         name={friend?.name ?? thread.title}
-        avatarUrl={friend?.avatarUrl}
+        avatarUrl={resolveAuthedMediaUrl(friend?.avatarUrl, apiBase)}
         size={44}
         online={friend?.status === "online"}
       />

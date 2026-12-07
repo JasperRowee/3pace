@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { AppBootstrapSnapshot, Message, ThreadReadReceipt } from "@3pace/shared";
 import {
   appendAuthTokenToUrl,
   getAuthHeaders,
   getNativeConfig,
+  normalizeSnapshotMediaUrls,
   probeAndFailoverApiBase,
   recordAlternateApiUrls,
   type ThreePaceNativeConfig,
@@ -1067,12 +1068,20 @@ export function useStandaloneBridge({
     }
   }, [propOnRefresh, fetchAutoBootstrap]);
 
+  const rawSnapshot = propSnapshot ?? autoSnapshot;
+  const resolvedApiBase = effectiveApiBase || apiBase;
+  const normalizedSnapshot = useMemo(
+    () => normalizeSnapshotMediaUrls(rawSnapshot, resolvedApiBase),
+    // Include activePairToken so token updates re-resolve authed avatar URLs
+    [rawSnapshot, resolvedApiBase, activePairToken],
+  );
+
   return {
-    snapshot: propSnapshot ?? autoSnapshot,
+    snapshot: normalizedSnapshot,
     theme: propTheme ?? autoTheme,
     isOffline: propSnapshot ? false : isOffline,
     connectionState: propSnapshot || demoMode ? ("connected" as ConnectionState) : connectionState,
-    effectiveApiBase: effectiveApiBase || apiBase,
+    effectiveApiBase: resolvedApiBase,
     onToggleTheme: effectiveToggleTheme,
     onRefresh: effectiveRefresh,
   };

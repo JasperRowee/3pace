@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { AiEngineId, AppBootstrapSnapshot, Bot, EngineAccountStatus } from "@3pace/shared";
 import { BotAvatar, PersonAvatar } from "@3pace/ui";
 import { Check, Copy, Loader2, QrCode, X } from "lucide-react";
-import { getAuthHeaders, type MobileApiClient } from "../api.ts";
+import { getAuthHeaders, resolveAuthedMediaUrl, type MobileApiClient } from "../api.ts";
 import { BrandLogoIcon, brandDisplayName, engineToBrand } from "../lib/brandModels.tsx";
 
 export type CreateSheetMode = "group" | "bot" | "friend";
@@ -227,7 +227,7 @@ export function CreateGroupOrBotSheet({
             if (data.ok !== false && (prof?.name || prof?.avatarUrl)) {
               setPeerProfile({
                 name: prof.name,
-                avatarUrl: prof.avatarUrl ?? null,
+                avatarUrl: resolveAuthedMediaUrl(prof.avatarUrl, base),
                 bio: data.profile?.bio,
                 online: data.online !== false && data.reachable !== false,
               });
@@ -241,7 +241,7 @@ export function CreateGroupOrBotSheet({
           if (viaApi?.name || viaApi?.avatarUrl) {
             setPeerProfile({
               name: viaApi.name,
-              avatarUrl: viaApi.avatarUrl ?? null,
+              avatarUrl: resolveAuthedMediaUrl(viaApi.avatarUrl, base),
               online: viaApi.online,
             });
             setLookupState("found");
@@ -588,7 +588,7 @@ export function CreateGroupOrBotSheet({
                         >
                           <PersonAvatar
                             name={friend.name}
-                            avatarUrl={friend.avatarUrl}
+                            avatarUrl={resolveAuthedMediaUrl(friend.avatarUrl, base)}
                             size={22}
                             online={friend.status === "online"}
                           />
@@ -1132,7 +1132,7 @@ export function CreateGroupOrBotSheet({
                 >
                   <PersonAvatar
                     name={peerProfile.name || "好友"}
-                    avatarUrl={peerProfile.avatarUrl}
+                    avatarUrl={resolveAuthedMediaUrl(peerProfile.avatarUrl, base)}
                     size={38}
                     online={peerProfile.online}
                   />

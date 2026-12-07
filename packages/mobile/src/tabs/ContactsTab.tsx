@@ -23,7 +23,7 @@ import {
   Users,
   X,
 } from "lucide-react";
-import { getAuthHeaders, type MobileApiClient } from "../api.ts";
+import { getAuthHeaders, resolveAuthedMediaUrl, type MobileApiClient } from "../api.ts";
 import { formatShortTime } from "../format.ts";
 import { useMobileI18n } from "../lib/i18n.tsx";
 import { MobileRootHeader, type ConnectionState } from "../MobileHeader.tsx";
@@ -62,10 +62,7 @@ const PROJECT_POLICY_ITEMS: Array<{ key: keyof ProjectContentPolicy; label: stri
 ];
 
 function resolveMediaUrl(url: string | null | undefined, baseUrl: string): string | null {
-  if (!url) return null;
-  if (url.startsWith("data:") || /^https?:\/\//i.test(url)) return url;
-  if (url.startsWith("/")) return `${baseUrl.replace(/\/+$/, "")}${url}`;
-  return url;
+  return resolveAuthedMediaUrl(url, baseUrl);
 }
 
 function truncateNodeId(raw: string): string {

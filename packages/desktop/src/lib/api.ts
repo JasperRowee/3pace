@@ -77,6 +77,8 @@ import type {
   WorkflowDefinition,
   WorkflowExecutionMode,
   WorkflowNetDefinition,
+  WorkflowNetEdge,
+  WorkflowNetNode,
   WorkflowNetRun,
   WorkflowTopMode,
 } from "@3pace/shared";
@@ -334,6 +336,8 @@ export const desktopApi = {
       "ready",
       "snapshot_updated",
       "message_created",
+      "message_updated",
+      "message",
       "stream_delta",
       "stream_done",
       "process_log",
@@ -3097,6 +3101,30 @@ export const desktopApi = {
       ok: Boolean(res.ok && res.data?.ok !== false),
       run: res.data?.run,
       error: res.data?.error ?? (!res.ok ? `运行工作流网络失败 (HTTP ${res.status})` : undefined),
+    };
+  },
+
+  async runEphemeralWorkflowNet(payload: {
+    threadId: string;
+    name?: string;
+    nodes: WorkflowNetNode[];
+    edges: WorkflowNetEdge[];
+    triggerInput?: string;
+    requesterName?: string;
+    async?: boolean;
+    includeRecentContext?: boolean;
+  }): Promise<{ ok: boolean; run?: WorkflowNetRun; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; run?: WorkflowNetRun; error?: string }>(
+      "/api/workflow-nets/run-ephemeral",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    );
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      run: res.data?.run,
+      error: res.data?.error ?? (!res.ok ? `运行临时工作流失败 (HTTP ${res.status})` : undefined),
     };
   },
 

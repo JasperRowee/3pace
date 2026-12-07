@@ -2,8 +2,11 @@ import { execFile } from "node:child_process";
 import type {
   Bot,
   DocItem,
+  LiveTaskCardPayload,
+  LiveTaskWorkerSlot,
   Message,
   TaskLineItem,
+  WorkflowExecutionMode,
   WorkflowNetDefinition,
   WorkflowNetEdge,
   WorkflowNetKind,
@@ -336,26 +339,23 @@ function createBuiltInWorkflowNets(): WorkflowNetDefinition[] {
           x: 300,
           y: 140,
           config: {
+            blockKind: "interview",
+            requireApproval: true,
+            approverKind: "requester",
             access: "read",
             interviewFirst: true,
             instruction: "先只读梳理需求盲点，向用户提出 ≤5 个关键决策问题并附推荐默认值，收敛清晰需求清单",
           },
         },
         {
-          id: "n_gate",
-          type: "gate",
-          label: "确认需求清单",
-          x: 540,
-          y: 140,
-          config: { approverKind: "requester" },
-        },
-        {
           id: "n_execute",
           type: "agent",
           label: "按确认方案落地",
-          x: 780,
+          x: 540,
           y: 140,
           config: {
+            blockKind: "execute",
+            executeMode: "direct",
             access: "write",
             instruction: "严格按照已确认的需求清单完成实现与验证：\n{{n_interview.output}}",
           },
@@ -363,8 +363,7 @@ function createBuiltInWorkflowNets(): WorkflowNetDefinition[] {
       ],
       edges: [
         { id: "e_1", from: "n_trigger", to: "n_interview" },
-        { id: "e_2", from: "n_interview", to: "n_gate" },
-        { id: "e_3", from: "n_gate", to: "n_execute" },
+        { id: "e_2", from: "n_interview", to: "n_execute" },
       ],
     },
     {
@@ -395,6 +394,8 @@ function createBuiltInWorkflowNets(): WorkflowNetDefinition[] {
           x: 300,
           y: 140,
           config: {
+            blockKind: "dispatch",
+            dispatchCategory: "blind",
             blindMode: true,
             branches: [
               {
@@ -419,6 +420,8 @@ function createBuiltInWorkflowNets(): WorkflowNetDefinition[] {
           x: 540,
           y: 140,
           config: {
+            blockKind: "converge",
+            convergeMode: "blind_judge",
             access: "read",
             instruction: "客观对比以下盲选候选输出，按准确度、完整性与可执行性评分并给出最终推荐：\n{{n_blind.output}}",
           },
@@ -457,6 +460,8 @@ function createBuiltInWorkflowNets(): WorkflowNetDefinition[] {
           x: 300,
           y: 140,
           config: {
+            blockKind: "execute",
+            executeMode: "direct",
             maxRounds: 5,
             verifyCommand: "pnpm test",
             instruction: "定位失败原因、执行最小精准修复并持续迭代直至验收命令全部通过",
@@ -493,6 +498,8 @@ function createBuiltInWorkflowNets(): WorkflowNetDefinition[] {
           x: 300,
           y: 140,
           config: {
+            blockKind: "execute",
+            executeMode: "readonly",
             maxRounds: 3,
             instruction: "逐轮调研资料、交叉验证并收敛核心结论",
           },
@@ -504,6 +511,7 @@ function createBuiltInWorkflowNets(): WorkflowNetDefinition[] {
           x: 540,
           y: 140,
           config: {
+            blockKind: "archive",
             actionKind: "append_doc",
             messageTemplate: "## 调研报告\n\n{{summary}}",
           },
@@ -514,82 +522,85 @@ function createBuiltInWorkflowNets(): WorkflowNetDefinition[] {
         { id: "e_2", from: "n_loop", to: "n_doc" },
       ],
     },
-    {
-      id: "tpl_blind_2way_design_direct",
-      name: "两路盲选设计直出",
-      description: "两路独立匿名分支先设计再直出实现，汇总全部候选方案后由派单人拍板定案",
-      kind: "run",
-      enabled: true,
-      builtIn: true,
-      threadId: null,
-      projectId: null,
-      createdBy: "user",
-      createdAt: baseTs + 5,
-      updatedAt: baseTs + 5,
-      nodes: [
-        {
-          id: "n_trigger",
-          type: "trigger",
-          label: "手动启动",
-          x: 60,
-          y: 140,
-          config: { triggerKind: "manual" },
-        },
-        {
-          id: "n_dispatch",
-          type: "parallel",
-          label: "两路盲选设计直出",
-          x: 320,
-          y: 140,
-          config: {
-            blockKind: "dispatch",
-            dispatchCategory: "blind",
-            branchDesignFirst: true,
-            branchExecuteMode: "direct",
-            effort: "medium",
-            branches: [
-              {
-                id: "b_blind_1",
-                label: "候选方案 A",
-                access: "write",
-                instruction: "独立先完成简要设计，再直出完整实现方案（候选 A）",
-              },
-              {
-                id: "b_blind_2",
-                label: "候选方案 B",
-                access: "write",
-                instruction: "独立先完成简要设计，再直出完整实现方案（候选 B）",
-              },
-            ],
-          },
-        },
-        {
-          id: "n_converge",
-          type: "agent",
-          label: "呈现全部候选 → 拍板",
-          x: 600,
-          y: 140,
-          config: {
-            blockKind: "converge",
-            convergeMode: "present_all",
-            requireApproval: true,
-            approverKind: "requester",
-            access: "read",
-            effort: "medium",
-            instruction:
-              "并列呈现两路盲选候选方案的核心思路、取舍与产出对比，供派单人直接拍板选择：\n{{n_dispatch.output}}",
-          },
-        },
-      ],
-      edges: [
-        { id: "e_1", from: "n_trigger", to: "n_dispatch" },
-        { id: "e_2", from: "n_dispatch", to: "n_converge" },
-      ],
-    },
   ];
 }
 
 const BUILTIN_TEMPLATE_IDS = new Set(createBuiltInWorkflowNets().map((t) => t.id));
+const EPHEMERAL_WORKFLOW_NETS = new Map<string, WorkflowNetDefinition>();
+const MAX_EPHEMERAL_WORKFLOW_NETS = 100;
+
+function registerEphemeralWorkflowNet(net: WorkflowNetDefinition): void {
+  EPHEMERAL_WORKFLOW_NETS.set(net.id, net);
+  if (EPHEMERAL_WORKFLOW_NETS.size > MAX_EPHEMERAL_WORKFLOW_NETS) {
+    const oldestKey = EPHEMERAL_WORKFLOW_NETS.keys().next().value;
+    if (oldestKey) EPHEMERAL_WORKFLOW_NETS.delete(oldestKey);
+  }
+}
+
+export function truncateCleanMarkdown(raw: string, maxLen: number): string {
+  const normalized = raw.replace(/\r\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+  if (!normalized || normalized.length <= maxLen) return normalized;
+
+  // Collect Markdown link [text](url) and inline code `...` spans so we never split inside them
+  const protectedSpans: Array<[number, number]> = [];
+  const mdLinkRe = /\[[^\]\n]+\]\([^)\n]+\)/g;
+  let m: RegExpExecArray | null;
+  while ((m = mdLinkRe.exec(normalized)) !== null) {
+    protectedSpans.push([m.index, m.index + m[0].length]);
+  }
+  const inlineCodeRe = /`[^`\n]+`/g;
+  while ((m = inlineCodeRe.exec(normalized)) !== null) {
+    protectedSpans.push([m.index, m.index + m[0].length]);
+  }
+
+  const enclosingSpanStart = (pos: number): number | null => {
+    for (const [start, end] of protectedSpans) {
+      if (pos > start && pos < end) return start;
+    }
+    return null;
+  };
+
+  let cut = maxLen;
+  const minBoundary = Math.floor(maxLen * 0.55);
+  let bestBoundary = -1;
+  for (let i = Math.min(maxLen, normalized.length - 1); i >= minBoundary; i -= 1) {
+    const ch = normalized[i]!;
+    const prev = i > 0 ? normalized[i - 1] : "";
+    const isEndPunct =
+      ch === "。" ||
+      ch === "！" ||
+      ch === "？" ||
+      ch === "\n" ||
+      (ch === " " && (prev === "." || prev === "!" || prev === "?" || prev === ";"));
+    if (isEndPunct) {
+      const candidate = ch === "\n" || ch === " " ? i : i + 1;
+      if (enclosingSpanStart(candidate) === null) {
+        bestBoundary = candidate;
+        break;
+      }
+    }
+  }
+
+  if (bestBoundary > 0) {
+    cut = bestBoundary;
+  } else {
+    const spanStart = enclosingSpanStart(cut);
+    if (spanStart !== null && spanStart > 0) {
+      cut = spanStart;
+    }
+  }
+
+  let sliced = normalized.slice(0, cut).trimEnd();
+  // Strip dangling unclosed Markdown link opening like "[label](http..." or "[label"
+  sliced = sliced.replace(/\[[^\]\n]*\]\([^)\n]*$/, "").replace(/\[[^\]\n]*$/, "").trimEnd();
+  // Strip odd trailing backtick
+  const tickCount = (sliced.match(/`/g) ?? []).length;
+  if (tickCount % 2 === 1) {
+    const lastTick = sliced.lastIndexOf("`");
+    if (lastTick > 0) sliced = sliced.slice(0, lastTick).trimEnd();
+  }
+  return sliced ? `${sliced}…` : `${normalized.slice(0, Math.max(1, maxLen - 1))}…`;
+}
 
 function loadStoredWorkflowNets(store: ThreePaceStore): WorkflowNetDefinition[] {
   const raw = store.getKv<WorkflowNetDefinition[]>(WORKFLOW_NETS_KV_KEY);
@@ -625,20 +636,146 @@ function syncWorkflowNetRunToTaskLine(
   store: ThreePaceStore,
   run: WorkflowNetRun,
   netOverride?: WorkflowNetDefinition | null,
+  dryRunOverride?: boolean,
 ): void {
   const net = netOverride ?? getWorkflowNet(store, run.netId);
   if (!net) return;
   const stepNodes = net.nodes.filter((n) => n.type !== "trigger");
   if (stepNodes.length === 0) return;
 
+  const isDryRun =
+    typeof dryRunOverride === "boolean"
+      ? dryRunOverride
+      : run.outputs?.["__dryRun"] === "1";
+
   const taskLineId = `tl_wf_${run.id}`;
+  const cardMsgId = `msg_wfcard_${run.id}`;
   const now = Date.now();
-  const steps: TaskLineItem["steps"] = stepNodes.map((n) => ({
-    id: n.id,
-    title: n.label || n.id,
-    status: mapWorkflowNodeStatusToTaskStep(run.nodeStates[n.id]?.status),
-    ...(n.config.botName ? { assigneeName: n.config.botName } : {}),
-  }));
+  const snapRead = store.getSnapshot();
+
+  type RichTaskStep = TaskLineItem["steps"][number] & { detail?: string; botName?: string };
+  const steps: RichTaskStep[] = [];
+  const cardSteps: NonNullable<LiveTaskCardPayload["steps"]> = [];
+  const workers: LiveTaskWorkerSlot[] = [];
+
+  for (const n of stepNodes) {
+    const nodeState = run.nodeStates[n.id];
+    const nodeStepStatus = mapWorkflowNodeStatusToTaskStep(nodeState?.status);
+    const nodeBotName = run.outputs?.[`__botName:${n.id}`] || n.config.botName || undefined;
+
+    const explicitBranches = Array.isArray(n.config.branches) ? n.config.branches : [];
+    const hasRecordedBranchOutputs = Boolean(
+      n.type === "parallel" &&
+        Object.keys(run.outputs ?? {}).some((k) => k.startsWith(`__branchOut:${n.id}:`)),
+    );
+    const branchesToExpand: WorkflowNetParallelBranch[] =
+      n.type === "parallel"
+        ? explicitBranches.length > 0
+          ? explicitBranches
+          : !isDryRun && (hasRecordedBranchOutputs || n.config.blockKind === "dispatch")
+            ? [
+                {
+                  id: `${n.id}_b1`,
+                  label: n.config.dispatchCategory === "blind" ? "候选方案 A" : "分支 A",
+                  access: n.config.branchExecuteMode === "readonly" ? "read" : "write",
+                },
+                {
+                  id: `${n.id}_b2`,
+                  label: n.config.dispatchCategory === "blind" ? "候选方案 B" : "分支 B",
+                  access: n.config.branchExecuteMode === "readonly" ? "read" : "write",
+                },
+              ]
+            : []
+        : [];
+
+    if (branchesToExpand.length > 0) {
+      for (let bIdx = 0; bIdx < branchesToExpand.length; bIdx += 1) {
+        const br = branchesToExpand[bIdx]!;
+        const brOut = (run.outputs?.[`__branchOut:${n.id}:${br.id}`] ?? "").trim();
+        const brBotName =
+          run.outputs?.[`__branchBot:${n.id}:${br.id}`] ||
+          br.botName ||
+          nodeBotName ||
+          undefined;
+        const brBotId = run.outputs?.[`__branchBotId:${n.id}:${br.id}`] || br.botId || undefined;
+        const brRawStatus = run.outputs?.[`__branchStatus:${n.id}:${br.id}`];
+        const brStatus: "pending" | "running" | "done" | "blocked" =
+          nodeStepStatus === "blocked"
+            ? "blocked"
+            : brRawStatus === "done"
+              ? "done"
+              : brRawStatus === "failed"
+                ? "blocked"
+                : brRawStatus === "running"
+                  ? "running"
+                  : nodeStepStatus;
+        const brDetail = brOut
+          ? truncateCleanMarkdown(brOut, 220)
+          : br.instruction?.trim()
+            ? truncateCleanMarkdown(br.instruction.trim(), 160)
+            : undefined;
+        const stepId = `${n.id}:${br.id}`;
+        const stepTitle = `${n.label} · ${br.label}`;
+        steps.push({
+          id: stepId,
+          title: stepTitle,
+          status: brStatus,
+          ...(brBotName ? { assigneeName: brBotName, botName: brBotName } : {}),
+          ...(brDetail ? { detail: brDetail } : {}),
+        });
+        cardSteps.push({
+          id: stepId,
+          title: stepTitle,
+          status: brStatus,
+          ...(brDetail ? { prompt: brDetail } : {}),
+          ...(nodeState?.startedAt ? { startedAt: nodeState.startedAt } : {}),
+          ...(nodeState?.finishedAt ? { completedAt: nodeState.finishedAt } : {}),
+        });
+
+        const matchedBot =
+          (brBotId ? snapRead.bots.find((b) => b.id === brBotId) : undefined) ??
+          (brBotName ? snapRead.bots.find((b) => b.name.toLowerCase() === brBotName.toLowerCase()) : undefined) ??
+          snapRead.bots.find((b) => b.isRemoteFriendBot !== true) ??
+          snapRead.bots[0];
+        workers.push({
+          id: stepId,
+          role: br.label || `Worker-${bIdx + 1}`,
+          engine: matchedBot?.engine ?? "claude",
+          model: matchedBot?.model ?? "default",
+          task: truncateCleanMarkdown(br.instruction?.trim() || n.label || br.label, 160),
+          status: brStatus === "blocked" ? "failed" : brStatus,
+          ...(nodeState?.startedAt ? { startedAt: nodeState.startedAt } : {}),
+          ...(nodeState?.finishedAt ? { completedAt: nodeState.finishedAt } : {}),
+          ...(brDetail ? { summary: brDetail } : {}),
+          ...(brOut ? { output: truncateCleanMarkdown(brOut, 1200) } : {}),
+        });
+      }
+      continue;
+    }
+
+    const rawOut = (nodeState?.output ?? run.outputs?.[n.id] ?? nodeState?.error ?? "").trim();
+    const detail = rawOut
+      ? truncateCleanMarkdown(rawOut, 220)
+      : n.config.instruction?.trim()
+        ? truncateCleanMarkdown(n.config.instruction.trim(), 160)
+        : undefined;
+    steps.push({
+      id: n.id,
+      title: n.label || n.id,
+      status: nodeStepStatus,
+      ...(nodeBotName ? { assigneeName: nodeBotName, botName: nodeBotName } : {}),
+      ...(detail ? { detail } : {}),
+    });
+    cardSteps.push({
+      id: n.id,
+      title: n.label || n.id,
+      status: nodeStepStatus,
+      ...(detail ? { prompt: detail } : {}),
+      ...(nodeState?.startedAt ? { startedAt: nodeState.startedAt } : {}),
+      ...(nodeState?.finishedAt ? { completedAt: nodeState.finishedAt } : {}),
+    });
+  }
+
   const doneCount = steps.filter((s) => s.status === "done").length;
   const progressPct =
     run.status === "completed"
@@ -653,17 +790,72 @@ function syncWorkflowNetRunToTaskLine(
           ? "failed"
           : "running";
 
-  store.mutate("workflow_net_taskline_sync", (draft) => {
+  const hasBlind = stepNodes.some(
+    (n) =>
+      n.config.blindMode === true ||
+      n.config.dispatchCategory === "blind" ||
+      n.config.convergeMode === "blind_judge",
+  );
+  const hasPool = stepNodes.some((n) => n.config.dispatchCategory === "pool");
+  const hasParallel = stepNodes.some((n) => n.type === "parallel" || n.config.blockKind === "dispatch");
+  const cardMode: WorkflowExecutionMode = hasBlind
+    ? "blind"
+    : hasPool
+      ? "self_claim"
+      : hasParallel
+        ? "parallel"
+        : "solo";
+  const cardPhase: LiveTaskCardPayload["phase"] =
+    run.status === "completed"
+      ? "completed"
+      : run.status === "waiting_gate"
+        ? "awaiting_approval"
+        : run.status === "cancelled" || run.status === "failed"
+          ? "cancelled"
+          : "running";
+
+  let cardMessageForP2p: Message | null = null;
+  store.mutate("workflow_net_taskline_sync", (draft, helpers) => {
     draft.taskLines ??= [];
-    const leadBotId =
-      stepNodes.find((n) => n.config.botId)?.config.botId ??
-      draft.bots[0]?.id ??
-      "bot_workflow";
+    const thread = draft.threads.find((t) => t.id === run.threadId);
+    const group = thread?.kind === "group" ? draft.groups.find((g) => g.id === thread.targetId) : undefined;
+    const leadBot =
+      stepNodes
+        .map((n) => {
+          const bid = run.outputs?.[`__botId:${n.id}`] || n.config.botId;
+          return bid ? draft.bots.find((b) => b.id === bid) : undefined;
+        })
+        .find(Boolean) ??
+      (thread?.kind === "bot_dm" ? draft.bots.find((b) => b.id === thread.targetId) : undefined) ??
+      (group ? draft.bots.find((b) => group.memberBotIds.includes(b.id) && b.isRemoteFriendBot !== true) : undefined) ??
+      draft.bots.find((b) => b.isRemoteFriendBot !== true) ??
+      draft.bots[0];
+    const leadBotId = leadBot?.id ?? "bot_workflow";
+
+    const liveTaskCard: LiveTaskCardPayload = {
+      taskLineId,
+      mode: cardMode,
+      specEnabled: stepNodes.some((n) => n.config.blockKind === "design" || n.config.branchDesignFirst === true),
+      approvalRequired: stepNodes.some((n) => n.type === "gate" || n.config.requireApproval === true),
+      phase: cardPhase,
+      leadBotId,
+      title: run.netName || net.name,
+      startedAt: run.startedAt,
+      updatedAt: now,
+      steps: cardSteps,
+      ...(workers.length > 0 ? { workers } : {}),
+    };
+
     const existing = draft.taskLines.find((t) => t.id === taskLineId);
     if (existing) {
       existing.title = net.name;
       existing.status = tlStatus;
+      existing.leadBotId = leadBotId;
       existing.steps = steps;
+      existing.liveTaskCard = structuredClone(liveTaskCard);
+      if (!isDryRun && run.threadId) {
+        existing.cardMessageId = cardMsgId;
+      }
       existing.progressPct = progressPct;
       existing.updatedAt = now;
       if (tlStatus === "done" || tlStatus === "failed") {
@@ -680,6 +872,8 @@ function syncWorkflowNetRunToTaskLine(
         leadBotId,
         steps,
         subagents: [],
+        liveTaskCard: structuredClone(liveTaskCard),
+        cardMessageId: !isDryRun && run.threadId ? cardMsgId : null,
         progressPct,
         createdAt: run.startedAt,
         completedAt: tlStatus === "done" || tlStatus === "failed" ? (run.finishedAt ?? now) : null,
@@ -687,13 +881,46 @@ function syncWorkflowNetRunToTaskLine(
         updatedAt: now,
       });
     }
+
+    if (!isDryRun && run.threadId) {
+      const msgList = (draft.messagesByThread[run.threadId] ??= []);
+      const existingCard = msgList.find((m) => m.id === cardMsgId);
+      if (existingCard) {
+        existingCard.text = run.netName || net.name;
+        existingCard.liveTaskCard = structuredClone(liveTaskCard);
+        helpers.emitMessage(existingCard);
+        cardMessageForP2p = structuredClone(existingCard);
+      } else {
+        const cardMsg: Message = {
+          id: cardMsgId,
+          threadId: run.threadId,
+          role: "bot",
+          kind: "task_card",
+          senderBotId: leadBotId,
+          senderName: leadBot?.name ?? "工作流助手",
+          senderAvatarUrl: leadBot?.avatarUrl ?? null,
+          isRemoteFriend: false,
+          text: run.netName || net.name,
+          liveTaskCard: structuredClone(liveTaskCard),
+          createdAt: run.startedAt,
+        };
+        msgList.push(cardMsg);
+        helpers.emitMessage(cardMsg);
+        cardMessageForP2p = structuredClone(cardMsg);
+      }
+    }
   });
+
+  if (cardMessageForP2p && run.threadId) {
+    pushMessageToP2pIfRegistered(store, run.threadId, cardMessageForP2p);
+  }
 }
 
 function upsertWorkflowNetRun(
   store: ThreePaceStore,
   run: WorkflowNetRun,
   netOverride?: WorkflowNetDefinition | null,
+  dryRunOverride?: boolean,
 ): void {
   const runs = loadWorkflowNetRuns(store);
   const idx = runs.findIndex((r) => r.id === run.id);
@@ -704,7 +931,7 @@ function upsertWorkflowNetRun(
     runs[idx] = run;
   }
   saveWorkflowNetRuns(store, runs);
-  syncWorkflowNetRunToTaskLine(store, run, netOverride);
+  syncWorkflowNetRunToTaskLine(store, run, netOverride, dryRunOverride);
 }
 
 function sanitizeNodes(rawNodes: unknown): WorkflowNetNode[] {
@@ -761,7 +988,7 @@ export function listWorkflowNets(store: ThreePaceStore): WorkflowNetDefinition[]
 }
 
 export function getWorkflowNet(store: ThreePaceStore, id: string): WorkflowNetDefinition | null {
-  return listWorkflowNets(store).find((n) => n.id === id) ?? null;
+  return listWorkflowNets(store).find((n) => n.id === id) ?? EPHEMERAL_WORKFLOW_NETS.get(id) ?? null;
 }
 
 export function createWorkflowNet(
@@ -1714,8 +1941,12 @@ async function executeDagFromQueue(
             node,
           });
           output = execRes.output;
+          if (execRes.botName) run.outputs[`__botName:${node.id}`] = execRes.botName;
+          if (bot?.id ?? resolvedBotId) run.outputs[`__botId:${node.id}`] = (bot?.id ?? resolvedBotId)!;
         } else {
           const botLabel = bot?.name ?? resolvedBotName ?? "AI";
+          run.outputs[`__botName:${node.id}`] = botLabel;
+          if (bot?.id ?? resolvedBotId) run.outputs[`__botId:${node.id}`] = (bot?.id ?? resolvedBotId)!;
           output = `[${botLabel} · ${access}] 完成「${node.label}」：${interpolated.slice(0, 200)}`;
         }
 
@@ -1791,6 +2022,7 @@ async function executeDagFromQueue(
                 ]
               : [];
         const synthesizedNodeInstr = synthesizeLegoBlockInstruction(node);
+        const runOutputs = (run.outputs ??= {});
         const branchOutputs = await Promise.all(
           branches.map(async (br, idx) => {
             const bot = resolveTargetBot(store, run.threadId, br.botId, br.botName);
@@ -1808,7 +2040,7 @@ async function executeDagFromQueue(
             const rawInstr = br.instruction?.trim() || node.config.instruction?.trim() || synthesizedNodeInstr || br.label;
             const interpolated = interpolateWorkflowTemplate(
               rawInstr,
-              run.outputs ?? {},
+              runOutputs,
               ctx.prevOutput,
               run.contextSummary,
             );
@@ -1833,6 +2065,7 @@ async function executeDagFromQueue(
             const branchPrompt = branchHints.length > 0 ? `${branchHints.join("\n")}\n\n${interpolated}` : interpolated;
 
             if (ctx.executeAgentNode) {
+              runOutputs[`__branchStatus:${node.id}:${br.id}`] = "running";
               const execRes = await ctx.executeAgentNode({
                 threadId: run.threadId,
                 botId: bot?.id ?? br.botId ?? null,
@@ -1844,9 +2077,18 @@ async function executeDagFromQueue(
                 branch: br,
               });
               const resolvedName = execRes.botName || botLabel;
+              runOutputs[`__branchOut:${node.id}:${br.id}`] = execRes.output;
+              runOutputs[`__branchBot:${node.id}:${br.id}`] = resolvedName;
+              if (bot?.id ?? br.botId) runOutputs[`__branchBotId:${node.id}:${br.id}`] = (bot?.id ?? br.botId)!;
+              runOutputs[`__branchStatus:${node.id}:${br.id}`] = "done";
               return `- [${resolvedName} · ${access}] ${br.label}: ${execRes.output}`;
             }
-            return `- [${botLabel} · ${access}] ${br.label}: ${interpolated.slice(0, 120)}`;
+            const dryOut = interpolated.slice(0, 120);
+            runOutputs[`__branchOut:${node.id}:${br.id}`] = dryOut;
+            runOutputs[`__branchBot:${node.id}:${br.id}`] = botLabel;
+            if (bot?.id ?? br.botId) runOutputs[`__branchBotId:${node.id}:${br.id}`] = (bot?.id ?? br.botId)!;
+            runOutputs[`__branchStatus:${node.id}:${br.id}`] = "done";
+            return `- [${botLabel} · ${access}] ${br.label}: ${dryOut}`;
           }),
         );
         let output =
@@ -2258,20 +2500,60 @@ function postWorkflowNetCompletionSummary(
 ): Message | null {
   const threadId = run.threadId;
   if (!threadId) return null;
-  const stepLines: string[] = [];
+
+  const snapRead = store.getSnapshot();
+  const threadRead = snapRead.threads.find((t) => t.id === threadId);
+  const groupRead =
+    threadRead?.kind === "group"
+      ? snapRead.groups.find((g) => g.id === threadRead.targetId)
+      : undefined;
+
+  // Pick last/lead executing Bot, falling back to thread/default local Bot
+  let deliveryBot: Bot | undefined;
+  for (let i = net.nodes.length - 1; i >= 0; i -= 1) {
+    const node = net.nodes[i]!;
+    if (node.type === "trigger") continue;
+    const st = run.nodeStates[node.id];
+    if (!st || st.status !== "done") continue;
+    const bid = run.outputs?.[`__botId:${node.id}`] || node.config.botId;
+    const bname = run.outputs?.[`__botName:${node.id}`] || node.config.botName;
+    if (bid) {
+      deliveryBot = snapRead.bots.find((b) => b.id === bid);
+      if (deliveryBot) break;
+    }
+    if (bname) {
+      deliveryBot = snapRead.bots.find((b) => b.name.toLowerCase() === bname.trim().toLowerCase());
+      if (deliveryBot) break;
+    }
+  }
+  if (!deliveryBot && threadRead?.kind === "bot_dm") {
+    deliveryBot = snapRead.bots.find((b) => b.id === threadRead.targetId);
+  }
+  if (!deliveryBot && groupRead) {
+    deliveryBot = snapRead.bots.find(
+      (b) => groupRead.memberBotIds.includes(b.id) && b.isRemoteFriendBot !== true,
+    );
+  }
+  if (!deliveryBot) {
+    deliveryBot =
+      snapRead.bots.find((b) => b.isRemoteFriendBot !== true) ?? snapRead.bots[0];
+  }
+
+  const sections: string[] = [];
   for (const node of net.nodes) {
     if (node.type === "trigger") continue;
     const st = run.nodeStates[node.id];
     if (!st || st.status !== "done") continue;
     const rawOut = (st.output ?? run.outputs?.[node.id] ?? "").trim();
-    const preview = rawOut ? rawOut.replace(/\s+/g, " ").slice(0, 260) : "已完成";
-    const botTag = node.config.botName ? `（${node.config.botName}）` : "";
-    stepLines.push(`- **${node.label}**${botTag}：${preview}`);
+    const preview = rawOut ? truncateCleanMarkdown(rawOut, 480) : "已完成";
+    const resolvedBotName = run.outputs?.[`__botName:${node.id}`] || node.config.botName;
+    const botTag = resolvedBotName ? `（${resolvedBotName}）` : "";
+    sections.push(`#### ${node.label}${botTag}\n${preview}`);
   }
   const summaryText =
-    stepLines.length > 0
-      ? `✅ 工作流「${net.name}」已全部完成\n\n${stepLines.join("\n")}`
-      : `✅ 工作流「${net.name}」已全部完成。`;
+    sections.length > 0
+      ? `### 工作流「${net.name}」已全部完成\n\n${sections.join("\n\n")}`
+      : `### 工作流「${net.name}」已全部完成`;
 
   const now = Date.now();
   let created: Message | null = null;
@@ -2279,16 +2561,19 @@ function postWorkflowNetCompletionSummary(
     const msg: Message = {
       id: makeId("msg"),
       threadId,
-      role: "system",
+      role: "bot",
       kind: "text",
-      senderName: "3pace 工作流",
+      senderBotId: deliveryBot?.id,
+      senderName: deliveryBot?.name || "3pace 助手",
+      senderAvatarUrl: deliveryBot?.avatarUrl ?? null,
+      isRemoteFriend: false,
       text: summaryText,
       createdAt: now,
     };
     (snap.messagesByThread[threadId] ??= []).push(msg);
     const thread = snap.threads.find((t) => t.id === threadId);
     if (thread) {
-      thread.lastMessagePreview = summaryText.slice(0, 120);
+      thread.lastMessagePreview = truncateCleanMarkdown(summaryText.replace(/^#+\s*/gm, ""), 120);
       thread.lastMessageAt = now;
     }
     helpers.emitMessage(msg);
@@ -2510,6 +2795,7 @@ export function startWorkflowNetRunAsync(
     nodeStates[n.id] = { status: "pending" };
   }
 
+  const isDryRun = typeof opts?.dryRun === "boolean" ? opts.dryRun : process.env.THREE_PACE_TEST_MODE === "1";
   const run: WorkflowNetRun = {
     id: makeId("wfrun"),
     netId: net.id,
@@ -2522,13 +2808,13 @@ export function startWorkflowNetRunAsync(
     currentNodeId: null,
     pendingGateCardId: null,
     nodeStates,
-    outputs: {},
+    outputs: isDryRun ? { __dryRun: "1" } : {},
     startedAt: now,
     finishedAt: null,
     updatedAt: now,
   };
 
-  upsertWorkflowNetRun(store, run, net);
+  upsertWorkflowNetRun(store, run, net, isDryRun);
 
   const incomingTargets = new Set(net.edges.map((e) => e.to));
   const triggerNodes = net.nodes.filter((n) => n.type === "trigger").map((n) => n.id);
@@ -2543,7 +2829,7 @@ export function startWorkflowNetRunAsync(
           : [];
 
   const execOpts = {
-    dryRun: typeof opts?.dryRun === "boolean" ? opts.dryRun : process.env.THREE_PACE_TEST_MODE === "1",
+    dryRun: isDryRun,
     triggerInput: opts?.triggerInput,
     stepCount: 0,
     cwd: opts?.cwd,
@@ -2558,7 +2844,7 @@ export function startWorkflowNetRunAsync(
       run.outputs = { ...(run.outputs ?? {}), __error: err instanceof Error ? err.message : String(err) };
       run.finishedAt = failedAt;
       run.updatedAt = failedAt;
-      upsertWorkflowNetRun(store, run, net);
+      upsertWorkflowNetRun(store, run, net, isDryRun);
     });
   });
 
@@ -2588,6 +2874,7 @@ export async function startWorkflowNetRun(
     nodeStates[n.id] = { status: "pending" };
   }
 
+  const isDryRun = typeof opts?.dryRun === "boolean" ? opts.dryRun : process.env.THREE_PACE_TEST_MODE === "1";
   const run: WorkflowNetRun = {
     id: makeId("wfrun"),
     netId: net.id,
@@ -2600,13 +2887,13 @@ export async function startWorkflowNetRun(
     currentNodeId: null,
     pendingGateCardId: null,
     nodeStates,
-    outputs: {},
+    outputs: isDryRun ? { __dryRun: "1" } : {},
     startedAt: now,
     finishedAt: null,
     updatedAt: now,
   };
 
-  upsertWorkflowNetRun(store, run);
+  upsertWorkflowNetRun(store, run, net, isDryRun);
 
   const incomingTargets = new Set(net.edges.map((e) => e.to));
   const triggerNodes = net.nodes.filter((n) => n.type === "trigger").map((n) => n.id);
@@ -2621,7 +2908,7 @@ export async function startWorkflowNetRun(
           : [];
 
   const execOpts = {
-    dryRun: typeof opts?.dryRun === "boolean" ? opts.dryRun : process.env.THREE_PACE_TEST_MODE === "1",
+    dryRun: isDryRun,
     triggerInput: opts?.triggerInput,
     stepCount: 0,
     cwd: opts?.cwd,
@@ -2637,7 +2924,7 @@ export async function startWorkflowNetRun(
         run.outputs = { ...(run.outputs ?? {}), __error: err instanceof Error ? err.message : String(err) };
         run.finishedAt = failedAt;
         run.updatedAt = failedAt;
-        upsertWorkflowNetRun(store, run);
+        upsertWorkflowNetRun(store, run, net, isDryRun);
       });
     });
     return { ok: true, async: true, run: initialRunSnapshot };
@@ -2645,6 +2932,95 @@ export async function startWorkflowNetRun(
 
   const finalRun = await executeDagFromQueue(store, net, run, startNodeIds, execOpts);
   return { ok: true, run: finalRun };
+}
+
+export async function startEphemeralWorkflowNetRun(
+  store: ThreePaceStore,
+  input: {
+    name?: string;
+    description?: string;
+    nodes: unknown;
+    edges?: unknown;
+    threadId?: string | null;
+    projectId?: string | null;
+    createdBy?: "user" | "bot";
+  },
+  opts?: WorkflowNetRunOptions,
+): Promise<{
+  ok: boolean;
+  status?: number;
+  error?: string;
+  async?: boolean;
+  netId?: string;
+  netName?: string;
+  run?: WorkflowNetRun;
+}> {
+  const sanitizedNodes = sanitizeNodes(input.nodes);
+  if (sanitizedNodes.length === 0) {
+    return { ok: false, status: 400, error: "Ephemeral Workflow Net requires at least one node" };
+  }
+  const nodes: WorkflowNetNode[] = sanitizedNodes.some((n) => n.type === "trigger")
+    ? sanitizedNodes
+    : [
+        {
+          id: "n_trigger",
+          type: "trigger",
+          label: "手动启动",
+          x: 60,
+          y: 140,
+          config: { triggerKind: "manual" },
+        },
+        ...sanitizedNodes,
+      ];
+  let edges = sanitizeEdges(input.edges);
+  if (edges.length === 0 && nodes.length >= 2) {
+    edges = [];
+    for (let i = 1; i < nodes.length; i += 1) {
+      edges.push({ id: `e_${i}`, from: nodes[i - 1]!.id, to: nodes[i]!.id });
+    }
+  }
+  const now = Date.now();
+  const netName =
+    (typeof input.name === "string" && input.name.trim()) ||
+    nodes
+      .filter((n) => n.type !== "trigger")
+      .map((n) => n.label)
+      .join(" → ")
+      .slice(0, 60) ||
+    "临时工作流";
+  const ephemeralNet: WorkflowNetDefinition = {
+    id: makeId("wfeph"),
+    name: netName,
+    ...(typeof input.description === "string" && input.description.trim()
+      ? { description: input.description.trim() }
+      : {}),
+    kind: "run",
+    enabled: true,
+    builtIn: false,
+    threadId:
+      typeof input.threadId === "string" && input.threadId.trim()
+        ? input.threadId.trim()
+        : typeof opts?.threadId === "string" && opts.threadId.trim()
+          ? opts.threadId.trim()
+          : null,
+    projectId: typeof input.projectId === "string" && input.projectId.trim() ? input.projectId.trim() : null,
+    nodes,
+    edges,
+    createdBy: input.createdBy === "bot" ? "bot" : "user",
+    createdAt: now,
+    updatedAt: now,
+  };
+  // Keep strictly in-memory so one-off runs NEVER pollute persisted snap.workflowNets
+  registerEphemeralWorkflowNet(ephemeralNet);
+  const runRes = await startWorkflowNetRun(store, ephemeralNet.id, {
+    ...opts,
+    threadId: opts?.threadId ?? ephemeralNet.threadId,
+  });
+  return {
+    ...runRes,
+    netId: ephemeralNet.id,
+    netName: ephemeralNet.name,
+  };
 }
 
 export async function resolveWorkflowNetGate(

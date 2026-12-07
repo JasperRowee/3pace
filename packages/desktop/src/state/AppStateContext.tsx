@@ -1,4 +1,4 @@
-import type { AppBootstrapSnapshot, Bot, DocItem, Group, Message, MiniAppItem, Project, RoutineItem } from "@3pace/shared";
+import type { AppBootstrapSnapshot, Bot, DocItem, Group, Message, MiniAppItem, Project, RoutineItem, ServerEvent } from "@3pace/shared";
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { desktopApi } from "../lib/api.ts";
 import { applyTtsPrefs } from "../lib/tts.ts";
@@ -53,6 +53,35 @@ function fireDesktopNotification(title: string, body: string, onClick?: () => vo
   } catch {
     // ignore
   }
+}
+
+function buildThreadPreviewFromMessage(msg: Message): string {
+  const clean = (msg.text ?? "").replace(/\s+/g, " ").trim();
+  if (clean) return clean.slice(0, 120);
+  if (msg.attachments && msg.attachments.length > 0) {
+    return `[文件] ${msg.attachments[0]!.name}`.slice(0, 120);
+  }
+  if (msg.actionCard?.actionSummary) {
+    return msg.actionCard.actionSummary.slice(0, 120);
+  }
+  if (msg.liveTaskCard?.title) {
+    return msg.liveTaskCard.title.slice(0, 120);
+  }
+  return "";
+}
+
+function upsertMessageInThread(existing: Message[], incoming: Message): Message[] {
+  const idx = existing.findIndex((m) => m.id === incoming.id);
+  if (idx < 0) return [...existing, incoming];
+  return existing.map((m, i) => {
+    if (i !== idx) return m;
+    const merged = { ...m, ...incoming } as Message & { streaming?: boolean };
+    const incomingStreaming = (incoming as Message & { streaming?: boolean }).streaming;
+    if (incomingStreaming !== true) {
+      merged.streaming = incomingStreaming === false ? false : undefined;
+    }
+    return merged;
+  });
 }
 
 const AppStateContext = createContext<AppStateValue | null>(null);
@@ -241,7 +270,11 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
             const idx = existing.findIndex((m) => m.id === ev.messageId);
             const nextMsgs =
               idx >= 0
-                ? existing.map((m, i) => (i === idx ? { ...m, text: ev.text } : m))
+                ? existing.map((m, i) =>
+                    i === idx
+                      ? ({ ...m, text: ev.text, streaming: false } as Message & { streaming?: boolean })
+                      : m,
+                  )
                 : [
                     ...existing,
                     {
@@ -255,6 +288,20 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
                       createdAt: ev.at,
                     },
                   ];
+            const cleanDonePreview = ev.text.replace(/\s+/g, " ").trim().slice(0, 120);
+            const isLatestDone = nextMsgs.length > 0 && nextMsgs[nextMsgs.length - 1]!.id === ev.messageId;
+            const nextThreads =
+              isLatestDone && cleanDonePreview
+                ? prev.threads.map((t) =>
+                    t.id === ev.threadId
+                      ? {
+                          ...t,
+                          lastMessagePreview: cleanDonePreview,
+                          lastMessageAt: Math.max(t.lastMessageAt ?? 0, ev.at ?? Date.now()),
+                        }
+                      : t,
+                  )
+                : prev.threads;
             const nextBots = prev.bots.map((b) => (b.id === ev.botId ? { ...b, busy: false, turnPhase: "idle" as const } : b));
             if (!isViewingThreadNow(ev.threadId) && ev.text.trim() && markNotifiedOnce(ev.messageId)) {
               const th = prev.threads.find((t) => t.id === ev.threadId);
@@ -270,6 +317,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
             return {
               ...prev,
               bots: nextBots,
+              threads: nextThreads,
               messagesByThread: { ...prev.messagesByThread, [ev.threadId]: nextMsgs },
             };
           });
@@ -313,47 +361,74 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
           return;
         }
 
-        if (ev.type === "message_created") {
-          const incoming = ev.message;
-          if (incoming.kind === "action_card" && incoming.actionCard?.status === "pending") {
-            fireDesktopNotification(
-              `待你确认 · ${incoming.actionCard.botName}`,
-              incoming.actionCard.actionSummary,
-              () => {
-                setActiveSection("messages");
-                setActiveThreadId(ev.threadId);
-              },
-            );
-          } else if (
-            incoming.role !== "user" &&
-            incoming.role !== "system" &&
-            incoming.senderUserId !== snapshotRef.current.me.id &&
-            !isViewingThreadNow(ev.threadId)
-          ) {
-            const rawText = (incoming.text ?? "").replace(/\s+/g, " ").trim();
-            const attText =
-              incoming.attachments && incoming.attachments.length > 0
-                ? `[文件] ${incoming.attachments[0]!.name}`
-                : "";
-            const preview = rawText || attText;
-            if (preview && markNotifiedOnce(incoming.id)) {
-              const th = snapshotRef.current.threads.find((t) => t.id === ev.threadId);
-              const senderName = incoming.senderName?.trim() || th?.title || "3pace";
-              const title = th?.kind === "group" && th.title ? th.title : senderName;
-              const body = th?.kind === "group" ? `${senderName}：${preview}` : preview;
-              fireDesktopNotification(title, body, () => {
-                setActiveSection("messages");
-                setActiveThreadId(ev.threadId);
-              });
+        const rawMsgEv = ev as
+          | ServerEvent
+          | { type: "message" | "message_updated"; threadId?: string; message?: Message; at?: number };
+        if (
+          rawMsgEv.type === "message_created" ||
+          rawMsgEv.type === "message_updated" ||
+          rawMsgEv.type === "message"
+        ) {
+          const incoming = rawMsgEv.message;
+          const evThreadId = rawMsgEv.threadId || incoming?.threadId;
+          if (incoming && evThreadId) {
+            if (incoming.kind === "action_card" && incoming.actionCard?.status === "pending") {
+              fireDesktopNotification(
+                `待你确认 · ${incoming.actionCard.botName}`,
+                incoming.actionCard.actionSummary,
+                () => {
+                  setActiveSection("messages");
+                  setActiveThreadId(evThreadId);
+                },
+              );
+            } else if (
+              incoming.role !== "user" &&
+              incoming.role !== "system" &&
+              incoming.senderUserId !== snapshotRef.current.me.id &&
+              !(incoming as Message & { streaming?: boolean }).streaming &&
+              !isViewingThreadNow(evThreadId)
+            ) {
+              const rawText = (incoming.text ?? "").replace(/\s+/g, " ").trim();
+              const attText =
+                incoming.attachments && incoming.attachments.length > 0
+                  ? `[文件] ${incoming.attachments[0]!.name}`
+                  : "";
+              const preview = rawText || attText;
+              if (preview && markNotifiedOnce(incoming.id)) {
+                const th = snapshotRef.current.threads.find((t) => t.id === evThreadId);
+                const senderName = incoming.senderName?.trim() || th?.title || "3pace";
+                const title = th?.kind === "group" && th.title ? th.title : senderName;
+                const body = th?.kind === "group" ? `${senderName}：${preview}` : preview;
+                fireDesktopNotification(title, body, () => {
+                  setActiveSection("messages");
+                  setActiveThreadId(evThreadId);
+                });
+              }
             }
+            setSnapshot((prev) => {
+              const existing = prev.messagesByThread[evThreadId] ?? [];
+              const nextMsgs = upsertMessageInThread(existing, incoming);
+              const preview = buildThreadPreviewFromMessage(incoming);
+              const isLatest = nextMsgs.length > 0 && nextMsgs[nextMsgs.length - 1]!.id === incoming.id;
+              const nextThreads =
+                isLatest && preview
+                  ? prev.threads.map((t) =>
+                      t.id === evThreadId
+                        ? {
+                            ...t,
+                            lastMessagePreview: preview,
+                            lastMessageAt: Math.max(t.lastMessageAt ?? 0, incoming.createdAt ?? Date.now()),
+                          }
+                        : t,
+                    )
+                  : prev.threads;
+              return {
+                ...prev,
+                threads: nextThreads,
+                messagesByThread: { ...prev.messagesByThread, [evThreadId]: nextMsgs },
+              };
+            });
           }
-          setSnapshot((prev) => {
-            const existing = prev.messagesByThread[ev.threadId] ?? [];
-            const idx = existing.findIndex((m) => m.id === ev.message.id);
-            const nextMsgs =
-              idx >= 0 ? existing.map((m, i) => (i === idx ? ev.message : m)) : [...existing, ev.message];
-            return { ...prev, messagesByThread: { ...prev.messagesByThread, [ev.threadId]: nextMsgs } };
-          });
         }
 
         void refreshSnapshot();

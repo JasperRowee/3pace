@@ -1,23 +1,25 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type {
-  AccountQuotaGuard,
-  AiEngineId,
-  ArenaMediaKind,
-  AssistantHeartbeatConfig,
-  ChatAttachment,
-  DocItem,
-  EventTriggerRule,
-  InboxItem,
-  InterviewQuestion,
-  LiveTaskCardPayload,
-  LiveTaskWorkerSlot,
-  Message,
-  ScriptRoutineConfig,
-  SkillItem,
-  WorkflowExecutionMode,
-  WorkflowNetDefinition,
+import {
+  type AccountQuotaGuard,
+  type AiEngineId,
+  type ArenaMediaKind,
+  type AssistantHeartbeatConfig,
+  type Bot,
+  type ChatAttachment,
+  type DocItem,
+  type EventTriggerRule,
+  type InboxItem,
+  type InterviewQuestion,
+  type LiveTaskCardPayload,
+  type LiveTaskWorkerSlot,
+  type Message,
+  type ScriptRoutineConfig,
+  type SkillItem,
+  type WorkflowExecutionMode,
+  type WorkflowNetDefinition,
+  compileSkillForModel,
 } from "@3pace/shared";
 import {
   type AddEngineAccountInput,
@@ -155,6 +157,7 @@ import {
   listWorkflowNets,
   resolveOrCreateDynamicWorkflowNet,
   resolveWorkflowNetGate,
+  startEphemeralWorkflowNetRun,
   startWorkflowNetRun,
   updateWorkflowNet,
 } from "./runtime/workflow-net.ts";
@@ -3004,80 +3007,9 @@ export async function handleExtendedMutationRoute(
     return { handled: true, status: 200, payload: res };
   }
 
-  // ── v0.4.0 / v0.4.1 Unified Workflow Net (Mutation Routes) ────────────────
-  const buildRealWorkflowAgentExecutor = (dryRun?: boolean): WorkflowNetAgentExecutor | undefined => {
-    if (dryRun === true || process.env.THREE_PACE_TEST_MODE === "1" || process.env.VITEST) {
-      return undefined;
-    }
-    const availableEngines = getEngineStatuses(store.dataDir, store).filter((e) => e.available);
-    if (availableEngines.length === 0) return undefined;
-    return async (ctx) => {
-      const snapNow = store.getSnapshot();
-      const pinnedBot =
-        (ctx.botId ? snapNow.bots.find((b) => b.id === ctx.botId) : undefined) ??
-        (ctx.botName
-          ? snapNow.bots.find((b) => b.name.toLowerCase() === ctx.botName!.trim().toLowerCase())
-          : undefined) ??
-        null;
-      const explicitRemoteTarget = Boolean((ctx.botId || ctx.botName) && pinnedBot?.isRemoteFriendBot === true);
-
-      if (explicitRemoteTarget && pinnedBot) {
-        const dispatchText = `@${pinnedBot.name} [工作流「${ctx.run.netName}」· ${ctx.node.label}]\n${ctx.prompt}`;
-        const now = Date.now();
-        let dispatchedMsg: Message | null = null;
-        if (ctx.threadId) {
-          store.mutate("workflow_net_remote_dispatch", (draft, helpers) => {
-            const msg: Message = {
-              id: makeId("msg"),
-              threadId: ctx.threadId!,
-              role: "user",
-              kind: "text",
-              senderName: draft.me.name,
-              senderUserId: draft.me.id,
-              senderAvatarUrl: draft.me.avatarUrl ?? null,
-              text: dispatchText,
-              createdAt: now,
-            };
-            (draft.messagesByThread[ctx.threadId!] ??= []).push(msg);
-            const t = draft.threads.find((th) => th.id === ctx.threadId);
-            if (t) {
-              t.lastMessagePreview = dispatchText.slice(0, 120);
-              t.lastMessageAt = now;
-            }
-            helpers.emitMessage(msg);
-            dispatchedMsg = msg;
-          });
-          if (dispatchedMsg) {
-            pushMessageToP2pIfRegistered(store, ctx.threadId, dispatchedMsg);
-          }
-        }
-        const ownerHint = pinnedBot.ownerName ? `（${pinnedBot.ownerName} 的 Mac）` : "（队友的 Mac）";
-        return {
-          output: `已通过 P2P 向远程成员 @${pinnedBot.name}${ownerHint} 派发节点「${ctx.node.label}」，请等待对方执行并回传结果。`,
-          botName: pinnedBot.name,
-        };
-      }
-
-      const targetBot =
-        (pinnedBot && pinnedBot.isRemoteFriendBot !== true ? pinnedBot : null) ??
-        snapNow.bots.find((b) => b.isRemoteFriendBot !== true) ??
-        null;
-      if (!targetBot) {
-        throw new Error(`未找到可用的本地 Bot 来执行工作流节点「${ctx.node.label}」`);
-      }
-      const ws = resolveThreadExecutionWorkspace(snapNow, ctx.threadId);
-      const reply = await runSinglePrompt(store, {
-        bot: targetBot,
-        systemContext: `You are ${targetBot.name} executing Workflow Net "${ctx.run.netName}" node "${ctx.node.label}" (access=${ctx.access}).`,
-        userPrompt: ctx.prompt,
-        threadId: ctx.threadId,
-        cwd: ws.cwd,
-        addDirs: ws.addDirs,
-        readOnly: ctx.access === "read",
-      });
-      return { output: reply.trim(), botName: targetBot.name };
-    };
-  };
+  // ── v0.4.0 / v0.4.1 / v0.4.5 Unified Workflow Net (Mutation Routes) ───────
+  const buildRealWorkflowAgentExecutor = (dryRun?: boolean): WorkflowNetAgentExecutor | undefined =>
+    buildRealWorkflowAgentExecutorForStore(store, dryRun);
 
   if (method === "POST" && pathname === "/api/internal/collab/run-workflow-net") {
     const snapNow = store.getSnapshot();
@@ -3147,6 +3079,61 @@ export async function handleExtendedMutationRoute(
       projectId: typeof body.projectId === "string" ? body.projectId : null,
       createdBy: body.createdBy === "bot" ? "bot" : "user",
     });
+    return { handled: true, status: res.status ?? (res.ok ? 200 : 400), payload: res };
+  }
+
+  if (method === "POST" && pathname === "/api/workflow-nets/run-ephemeral") {
+    let triggerInput =
+      typeof body.triggerInput === "string"
+        ? body.triggerInput
+        : typeof body.inputText === "string"
+          ? body.inputText
+          : undefined;
+    const threadIdArg = typeof body.threadId === "string" ? body.threadId : null;
+    const snapNow = store.getSnapshot();
+
+    if (body.includeRecentContext !== false && threadIdArg) {
+      const trimmedInput = (triggerInput ?? "").trim();
+      if (trimmedInput.length < 240) {
+        const recentMsgs = (snapNow.messagesByThread[threadIdArg] ?? [])
+          .filter((m) => typeof m.text === "string" && m.text.trim().length > 0)
+          .slice(-5);
+        if (recentMsgs.length > 0) {
+          const summary = recentMsgs
+            .map((m) => `${m.senderName || m.role}: ${m.text.trim().slice(0, 300)}`)
+            .join("\n");
+          triggerInput = trimmedInput
+            ? `${trimmedInput}\n\n[最近对话上下文]\n${summary}`
+            : `[最近对话上下文]\n${summary}`;
+        }
+      }
+    }
+
+    const ws = resolveThreadExecutionWorkspace(snapNow, threadIdArg ?? undefined);
+    const executor = buildRealWorkflowAgentExecutor(body.dryRun === true);
+    const isAsyncRun = body.async !== false && body.dryRun !== true;
+    const res = await startEphemeralWorkflowNetRun(
+      store,
+      {
+        name: typeof body.name === "string" ? body.name : undefined,
+        description: typeof body.description === "string" ? body.description : undefined,
+        nodes: body.nodes,
+        edges: body.edges,
+        threadId: threadIdArg,
+        projectId: typeof body.projectId === "string" ? body.projectId : null,
+        createdBy: body.createdBy === "bot" ? "bot" : "user",
+      },
+      {
+        threadId: threadIdArg,
+        requesterUserId: typeof body.requesterUserId === "string" ? body.requesterUserId : null,
+        requesterName: typeof body.requesterName === "string" ? body.requesterName : null,
+        ...(triggerInput !== undefined ? { triggerInput } : {}),
+        ...(typeof body.dryRun === "boolean" ? { dryRun: body.dryRun } : {}),
+        ...(isAsyncRun ? { async: true } : {}),
+        ...(ws.cwd ? { cwd: ws.cwd } : {}),
+        ...(executor ? { executeAgentNode: executor } : {}),
+      },
+    );
     return { handled: true, status: res.status ?? (res.ok ? 200 : 400), payload: res };
   }
 
@@ -3238,6 +3225,217 @@ export async function handleExtendedMutationRoute(
   }
 
   return { handled: false };
+}
+
+export function buildWorkflowNodeSystemContext(
+  snapNow: ReturnType<ThreePaceStore["getSnapshot"]>,
+  threadId: string | undefined,
+  targetBot: Bot,
+  netName: string,
+  nodeLabel: string,
+  access: "read" | "write",
+): string {
+  const parts: string[] = [
+    `You are ${targetBot.name} executing Workflow Net "${netName}" node "${nodeLabel}" (access=${access}).`,
+  ];
+
+  const thread = threadId ? snapNow.threads.find((t) => t.id === threadId) : undefined;
+  const group =
+    thread?.kind === "group" ? snapNow.groups.find((g) => g.id === thread.targetId) : undefined;
+  const project = thread?.projectId
+    ? snapNow.projects.find((p) => p.id === thread.projectId)
+    : group?.projectId
+      ? snapNow.projects.find((p) => p.id === group.projectId)
+      : undefined;
+
+  // 1) Active Thinking Modules Preset Summary
+  const rawPresetId =
+    group && group.thinkingPresetId !== undefined
+      ? group.thinkingPresetId
+      : snapNow.activeThinkingPresetId;
+  const effectivePresetId =
+    typeof rawPresetId === "string" &&
+    rawPresetId.trim() &&
+    rawPresetId.trim() !== "none" &&
+    rawPresetId.trim() !== "preset_none"
+      ? rawPresetId.trim()
+      : null;
+  const resolvedPreset = effectivePresetId
+    ? (snapNow.thinkingPresets ?? []).find((p) => p.id === effectivePresetId)
+    : undefined;
+  if (resolvedPreset?.slotSkillMap) {
+    const seen = new Set<string>();
+    const sortedEntries = Object.entries(resolvedPreset.slotSkillMap).sort((a, b) => {
+      const idCmp = (a[1] ?? "").localeCompare(b[1] ?? "");
+      return idCmp !== 0 ? idCmp : a[0].localeCompare(b[0]);
+    });
+    const compiledModules: string[] = [];
+    let usedChars = 0;
+    const MAX_THINKING_CHARS = 3200;
+    for (const [slotName, skillId] of sortedEntries) {
+      if (!skillId || seen.has(skillId)) continue;
+      seen.add(skillId);
+      const skill = (snapNow.skills ?? []).find((s) => s.id === skillId && s.installed);
+      if (!skill) continue;
+      const compiled = compileSkillForModel(skill, targetBot.model, targetBot.engine).trim();
+      if (!compiled) continue;
+      const chunk = `### [${slotName}] ${skill.name}\n${compiled.slice(0, 600)}`;
+      if (usedChars + chunk.length > MAX_THINKING_CHARS && compiledModules.length > 0) break;
+      compiledModules.push(chunk);
+      usedChars += chunk.length + 2;
+    }
+    if (compiledModules.length > 0) {
+      parts.push(`[Active Thinking Modules — ${resolvedPreset.name}]\n${compiledModules.join("\n\n")}`);
+    }
+  }
+
+  // 2) Project Norms & Shared Design Specs
+  if (project) {
+    const activeNorms = (project.normDocs ?? [])
+      .filter((d) => d.alwaysLoad !== false && typeof d.content === "string" && d.content.trim().length > 0)
+      .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+    if (activeNorms.length > 0) {
+      const formattedNorms = activeNorms
+        .map((d) => `### [${d.slot}] ${d.title}\n${d.content.trim()}`)
+        .join("\n\n");
+      parts.push(`[Project: ${project.name} — Norms & Memory]\n${formattedNorms}`);
+    } else if (project.sharedMarkdown?.trim()) {
+      parts.push(`[Project: ${project.name}]\n${project.sharedMarkdown.trim()}`);
+    }
+  } else if (group?.normDocs?.length) {
+    const groupNorms = group.normDocs
+      .filter((d) => d.alwaysLoad !== false && typeof d.content === "string" && d.content.trim().length > 0)
+      .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+    if (groupNorms.length > 0) {
+      parts.push(
+        `[Group: ${group.name} — Norms & Memory]\n${groupNorms.map((d) => `### [${d.slot}] ${d.title}\n${d.content.trim()}`).join("\n\n")}`,
+      );
+    }
+  }
+
+  const sharedSpecProjectId = project?.id ?? thread?.projectId ?? group?.projectId ?? null;
+  if (sharedSpecProjectId || group) {
+    const SHARED_SPEC_TITLE_RE = /设计规范|规范|design|spec|记忆|memory|概览|overview|手册/i;
+    const MAX_SHARED_SPEC_CHARS = 3500;
+    const candidateDocs = (snapNow.docs ?? [])
+      .filter((doc) => {
+        const matchesScope =
+          (sharedSpecProjectId && doc.projectId === sharedSpecProjectId) ||
+          (group && doc.groupId === group.id);
+        if (!matchesScope) return false;
+        if (typeof doc.content !== "string" || doc.content.trim().length === 0) return false;
+        const isPinned = (doc as { pinned?: boolean }).pinned === true;
+        return isPinned || SHARED_SPEC_TITLE_RE.test(doc.title ?? "");
+      })
+      .sort((a, b) => {
+        const aPinned = (a as { pinned?: boolean }).pinned === true ? 0 : 1;
+        const bPinned = (b as { pinned?: boolean }).pinned === true ? 0 : 1;
+        return aPinned - bPinned || a.id.localeCompare(b.id);
+      });
+    if (candidateDocs.length > 0) {
+      const chunks: string[] = [];
+      let usedChars = 0;
+      for (const doc of candidateDocs) {
+        const header = `### ${doc.title}\n`;
+        const remaining = MAX_SHARED_SPEC_CHARS - usedChars - header.length;
+        if (remaining <= 40) break;
+        const body = doc.content.trim();
+        const snippet = body.length > remaining ? `${body.slice(0, Math.max(0, remaining - 1)).trimEnd()}…` : body;
+        chunks.push(`${header}${snippet}`);
+        usedChars += header.length + snippet.length + 2;
+      }
+      if (chunks.length > 0) {
+        parts.push(`[Project Shared Specs & Team Memory]\n${chunks.join("\n\n")}`);
+      }
+    }
+  }
+
+  return parts.join("\n\n");
+}
+
+export function buildRealWorkflowAgentExecutorForStore(
+  store: ThreePaceStore,
+  dryRun?: boolean,
+): WorkflowNetAgentExecutor | undefined {
+  if (dryRun === true || process.env.THREE_PACE_TEST_MODE === "1" || process.env.VITEST) {
+    return undefined;
+  }
+  const availableEngines = getEngineStatuses(store.dataDir, store).filter((e) => e.available);
+  if (availableEngines.length === 0) return undefined;
+  return async (ctx) => {
+    const snapNow = store.getSnapshot();
+    const pinnedBot =
+      (ctx.botId ? snapNow.bots.find((b) => b.id === ctx.botId) : undefined) ??
+      (ctx.botName
+        ? snapNow.bots.find((b) => b.name.toLowerCase() === ctx.botName!.trim().toLowerCase())
+        : undefined) ??
+      null;
+    const explicitRemoteTarget = Boolean((ctx.botId || ctx.botName) && pinnedBot?.isRemoteFriendBot === true);
+
+    if (explicitRemoteTarget && pinnedBot) {
+      const dispatchText = `@${pinnedBot.name} [工作流「${ctx.run.netName}」· ${ctx.node.label}]\n${ctx.prompt}`;
+      const now = Date.now();
+      let dispatchedMsg: Message | null = null;
+      if (ctx.threadId) {
+        store.mutate("workflow_net_remote_dispatch", (draft, helpers) => {
+          const msg: Message = {
+            id: makeId("msg"),
+            threadId: ctx.threadId!,
+            role: "user",
+            kind: "text",
+            senderName: draft.me.name,
+            senderUserId: draft.me.id,
+            senderAvatarUrl: draft.me.avatarUrl ?? null,
+            text: dispatchText,
+            createdAt: now,
+          };
+          (draft.messagesByThread[ctx.threadId!] ??= []).push(msg);
+          const t = draft.threads.find((th) => th.id === ctx.threadId);
+          if (t) {
+            t.lastMessagePreview = dispatchText.slice(0, 120);
+            t.lastMessageAt = now;
+          }
+          helpers.emitMessage(msg);
+          dispatchedMsg = msg;
+        });
+        if (dispatchedMsg) {
+          pushMessageToP2pIfRegistered(store, ctx.threadId, dispatchedMsg);
+        }
+      }
+      const ownerHint = pinnedBot.ownerName ? `（${pinnedBot.ownerName} 的 Mac）` : "（队友的 Mac）";
+      return {
+        output: `已通过 P2P 向远程成员 @${pinnedBot.name}${ownerHint} 派发节点「${ctx.node.label}」，请等待对方执行并回传结果。`,
+        botName: pinnedBot.name,
+      };
+    }
+
+    const targetBot =
+      (pinnedBot && pinnedBot.isRemoteFriendBot !== true ? pinnedBot : null) ??
+      snapNow.bots.find((b) => b.isRemoteFriendBot !== true) ??
+      null;
+    if (!targetBot) {
+      throw new Error(`未找到可用的本地 Bot 来执行工作流节点「${ctx.node.label}」`);
+    }
+    const ws = resolveThreadExecutionWorkspace(snapNow, ctx.threadId);
+    const systemContext = buildWorkflowNodeSystemContext(
+      snapNow,
+      ctx.threadId,
+      targetBot,
+      ctx.run.netName,
+      ctx.node.label,
+      ctx.access,
+    );
+    const reply = await runSinglePrompt(store, {
+      bot: targetBot,
+      systemContext,
+      userPrompt: ctx.prompt,
+      threadId: ctx.threadId,
+      cwd: ws.cwd,
+      addDirs: ws.addDirs,
+      readOnly: ctx.access === "read",
+    });
+    return { output: reply.trim(), botName: targetBot.name };
+  };
 }
 
 function normalizeSkillSourceUrl(rawUrl: string): string {

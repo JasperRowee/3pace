@@ -248,6 +248,130 @@ export function inferWorkflowBlockKind(node: WorkflowNetNode): WorkflowBlockKind
   return "execute";
 }
 
+/** Validate whether inserting `kind` at `insertIndex` obeys structural workflow grammar. */
+export function validateBlockInsertion(
+  steps: readonly WorkflowNetNode[],
+  insertIndex: number,
+  kind: WorkflowBlockKind,
+): { valid: boolean; reason?: string } {
+  const idx = Math.max(0, Math.min(insertIndex, steps.length));
+
+  // No step may ever be inserted after an archive block
+  for (let i = 0; i < idx; i += 1) {
+    if (inferWorkflowBlockKind(steps[i]!) === "archive") {
+      return { valid: false, reason: "归档通知之后不能再插入步骤" };
+    }
+  }
+
+  if (kind === "archive") {
+    if (idx < steps.length) {
+      return { valid: false, reason: "归档通知只能放在流程末尾" };
+    }
+    if (steps.some((s) => inferWorkflowBlockKind(s) === "archive")) {
+      return { valid: false, reason: "流程末尾已有归档通知" };
+    }
+    return { valid: true };
+  }
+
+  if (kind === "converge") {
+    let openDispatches = 0;
+    for (let i = 0; i < idx; i += 1) {
+      const k = inferWorkflowBlockKind(steps[i]!);
+      if (k === "dispatch") openDispatches += 1;
+      else if (k === "converge" && openDispatches > 0) openDispatches -= 1;
+    }
+    if (openDispatches <= 0) {
+      return { valid: false, reason: "需放在「派单分叉」之后" };
+    }
+    return { valid: true };
+  }
+
+  if (kind === "return") {
+    if (idx === 0) {
+      return { valid: false, reason: "不能作为第一步" };
+    }
+    if (idx > 0 && inferWorkflowBlockKind(steps[idx - 1]!) === "return") {
+      return { valid: false, reason: "不能连续放置返回" };
+    }
+    if (idx < steps.length && inferWorkflowBlockKind(steps[idx]!) === "return") {
+      return { valid: false, reason: "不能连续放置返回" };
+    }
+    return { valid: true };
+  }
+
+  if (kind === "interview") {
+    for (let i = 0; i < idx; i += 1) {
+      const k = inferWorkflowBlockKind(steps[i]!);
+      if (k === "execute" || k === "dispatch" || k === "archive") {
+        return { valid: false, reason: "采访对齐应放在执行之前" };
+      }
+    }
+    return { valid: true };
+  }
+
+  return { valid: true };
+}
+
+function validateWholeFlowOrder(
+  steps: readonly WorkflowNetNode[],
+): { valid: boolean; reason?: string } {
+  let openDispatches = 0;
+  let seenExecutionStage = false;
+  for (let i = 0; i < steps.length; i += 1) {
+    const k = inferWorkflowBlockKind(steps[i]!);
+    if (k === "archive" && i < steps.length - 1) {
+      return { valid: false, reason: "归档通知只能放在流程末尾" };
+    }
+    if (k === "return") {
+      if (i === 0) return { valid: false, reason: "不能作为第一步" };
+      if (inferWorkflowBlockKind(steps[i - 1]!) === "return") {
+        return { valid: false, reason: "不能连续放置返回" };
+      }
+    }
+    if (k === "interview" && seenExecutionStage) {
+      return { valid: false, reason: "采访对齐应放在执行之前" };
+    }
+    if (k === "converge") {
+      if (openDispatches <= 0) {
+        return { valid: false, reason: "需放在「派单分叉」之后" };
+      }
+      openDispatches -= 1;
+    }
+    if (k === "dispatch") {
+      openDispatches += 1;
+      seenExecutionStage = true;
+    } else if (k === "execute" || k === "archive") {
+      seenExecutionStage = true;
+    }
+  }
+  return { valid: true };
+}
+
+function validateStepReorder(
+  steps: readonly WorkflowNetNode[],
+  fromIndex: number,
+  slotIndex: number,
+): { valid: boolean; reason?: string; isNoOp?: boolean } {
+  if (fromIndex < 0 || fromIndex >= steps.length) {
+    return { valid: false, reason: "无效步骤" };
+  }
+  if (slotIndex === fromIndex || slotIndex === fromIndex + 1) {
+    return { valid: false, isNoOp: true };
+  }
+  const moved = steps[fromIndex]!;
+  const movedKind = inferWorkflowBlockKind(moved);
+  const remaining = steps.filter((_, i) => i !== fromIndex);
+  const targetIdx = Math.max(
+    0,
+    Math.min(fromIndex < slotIndex ? slotIndex - 1 : slotIndex, remaining.length),
+  );
+  const insertCheck = validateBlockInsertion(remaining, targetIdx, movedKind);
+  if (!insertCheck.valid) return insertCheck;
+  const simulated = [...remaining];
+  simulated.splice(targetIdx, 0, moved);
+  return validateWholeFlowOrder(simulated);
+}
+
 /** Build a compact one-line step preview */
 export function formatWorkflowStepsPreview(net: WorkflowNetDefinition): string {
   const ordered = orderNonTriggerNodes(net.nodes, net.edges);
@@ -688,7 +812,7 @@ function hydrateLegoStep(
     const rawBranches = Array.isArray(c.branches) ? c.branches : [];
     const normalizedBranches: WorkflowNetParallelBranch[] =
       rawBranches.length >= 2
-        ? rawBranches.slice(0, 3).map((b, idx) => ({
+        ? rawBranches.slice(0, 4).map((b, idx) => ({
             ...b,
             id: b.id || uid("br"),
             label: b.label || `分支 ${idx + 1}`,
@@ -729,6 +853,7 @@ function parseNetToEditorState(
   defaultKind: WorkflowNetKind,
   threadId: string,
   projectId?: string | null,
+  ephemeralMode = false,
 ): {
   id: string;
   name: string;
@@ -748,7 +873,11 @@ function parseNetToEditorState(
     const step3 = createLegoStepNode("test", [step1, step2]);
     return {
       id: "",
-      name: defaultKind === "standing" ? "新常驻工作流" : "新工作流",
+      name: ephemeralMode
+        ? "临时工作流"
+        : defaultKind === "standing"
+          ? "新常驻工作流"
+          : "新工作流",
       description: "",
       kind: defaultKind,
       enabled: defaultKind === "standing",
@@ -899,6 +1028,7 @@ export interface WorkflowNetEditorModalProps {
   net: WorkflowNetDefinition | null;
   defaultKind?: WorkflowNetKind;
   activeRun?: WorkflowNetRun | null;
+  ephemeralMode?: boolean;
   threadId: string;
   projectId?: string | null;
   onClose: () => void;
@@ -911,6 +1041,7 @@ export function WorkflowNetEditorModal({
   net,
   defaultKind = "run",
   activeRun,
+  ephemeralMode = false,
   threadId,
   projectId,
   onClose,
@@ -919,12 +1050,14 @@ export function WorkflowNetEditorModal({
 }: WorkflowNetEditorModalProps) {
   const { snapshot, refreshSnapshot } = useAppState();
   const [editor, setEditor] = useState(() =>
-    parseNetToEditorState(net, defaultKind, threadId, projectId),
+    parseNetToEditorState(net, defaultKind, threadId, projectId, ephemeralMode),
   );
   const [selectedStepId, setSelectedStepId] = useState<string | null>(null);
+  const [focusedBranchId, setFocusedBranchId] = useState<string | null>(null);
   const [slotMenuIndex, setSlotMenuIndex] = useState<number | null>(null);
   const [dragPayload, setDragPayload] = useState<DragPayload | null>(null);
   const [activeDropSlot, setActiveDropSlot] = useState<number | null>(null);
+  const [hoveredIllegalSlot, setHoveredIllegalSlot] = useState<number | null>(null);
   const [appliedQuickTemplateKey, setAppliedQuickTemplateKey] = useState<string | null>(null);
   const [expandedInstructionIds, setExpandedInstructionIds] = useState<Record<string, boolean>>({});
   const [saving, setSaving] = useState(false);
@@ -936,16 +1069,18 @@ export function WorkflowNetEditorModal({
 
   useEffect(() => {
     if (!open) return;
-    setEditor(parseNetToEditorState(net, defaultKind, threadId, projectId));
+    setEditor(parseNetToEditorState(net, defaultKind, threadId, projectId, ephemeralMode));
     setSelectedStepId(null);
+    setFocusedBranchId(null);
     setSlotMenuIndex(null);
     setDragPayload(null);
     setActiveDropSlot(null);
+    setHoveredIllegalSlot(null);
     setAppliedQuickTemplateKey(null);
     setExpandedInstructionIds({});
     setFeedback(null);
     setLocalRun(activeRun ?? null);
-  }, [open, net, defaultKind, threadId, projectId, activeRun]);
+  }, [open, net, defaultKind, threadId, projectId, activeRun, ephemeralMode]);
 
   const effectiveRun = useMemo(() => {
     const targetId = localRun?.id ?? activeRun?.id;
@@ -964,6 +1099,7 @@ export function WorkflowNetEditorModal({
           setSlotMenuIndex(null);
         } else if (selectedStepId !== null) {
           setSelectedStepId(null);
+          setFocusedBranchId(null);
         } else {
           onClose();
         }
@@ -1000,6 +1136,7 @@ export function WorkflowNetEditorModal({
         !trimmedName ||
         trimmedName === "新工作流" ||
         trimmedName === "新常驻工作流" ||
+        trimmedName === "临时工作流" ||
         QUICK_START_TEMPLATE_NAMES.has(trimmedName);
       return {
         ...prev,
@@ -1009,28 +1146,40 @@ export function WorkflowNetEditorModal({
     });
     setAppliedQuickTemplateKey(tpl.key);
     setSelectedStepId(null);
+    setFocusedBranchId(null);
     setSlotMenuIndex(null);
     setExpandedInstructionIds({});
     setFeedback(null);
   };
 
   const handleInsertBlockAt = (kind: WorkflowBlockKind, slotIndex: number) => {
-    let createdId: string | null = null;
+    const clamped = Math.max(0, Math.min(slotIndex, editor.steps.length));
+    const check = validateBlockInsertion(editor.steps, clamped, kind);
+    if (!check.valid) {
+      setFeedback({ kind: "error", text: check.reason ?? "当前位置不能插入此积木" });
+      return;
+    }
+    const nextStep = createLegoStepNode(kind, editor.steps.slice(0, clamped));
     setEditor((prev) => {
-      const clamped = Math.max(0, Math.min(slotIndex, prev.steps.length));
-      const nextStep = createLegoStepNode(kind, prev.steps.slice(0, clamped));
-      createdId = nextStep.id;
+      const safeIdx = Math.max(0, Math.min(clamped, prev.steps.length));
       const nextSteps = [...prev.steps];
-      nextSteps.splice(clamped, 0, nextStep);
+      nextSteps.splice(safeIdx, 0, nextStep);
       return { ...prev, steps: nextSteps };
     });
+    setFeedback(null);
     setSlotMenuIndex(null);
-    if (createdId) {
-      setSelectedStepId(createdId);
-    }
+    setSelectedStepId(nextStep.id);
+    setFocusedBranchId(null);
   };
 
   const handleReorderToSlot = (fromIndex: number, slotIndex: number) => {
+    const check = validateStepReorder(editor.steps, fromIndex, slotIndex);
+    if (!check.valid) {
+      if (!check.isNoOp && check.reason) {
+        setFeedback({ kind: "error", text: check.reason });
+      }
+      return;
+    }
     setEditor((prev) => {
       if (fromIndex < 0 || fromIndex >= prev.steps.length) return prev;
       const targetIndex = fromIndex < slotIndex ? slotIndex - 1 : slotIndex;
@@ -1041,6 +1190,35 @@ export function WorkflowNetEditorModal({
       nextSteps.splice(clamped, 0, moved!);
       return { ...prev, steps: nextSteps };
     });
+    setFeedback(null);
+  };
+
+  const handleAddDispatchBranch = (stepId: string) => {
+    let addedBranchId: string | null = null;
+    updateStep(stepId, (s) => {
+      const current = s.config.branches ?? [];
+      if (current.length >= 4) return s;
+      const nextId = uid("br");
+      addedBranchId = nextId;
+      return {
+        ...s,
+        config: {
+          ...s.config,
+          branches: [
+            ...current,
+            {
+              id: nextId,
+              label: `分支 ${current.length + 1}`,
+              botId: null,
+              botName: null,
+              access: "write",
+            },
+          ],
+        },
+      };
+    });
+    setSelectedStepId(stepId);
+    if (addedBranchId) setFocusedBranchId(addedBranchId);
   };
 
   const handleDeleteStep = (stepId: string) => {
@@ -1050,7 +1228,18 @@ export function WorkflowNetEditorModal({
     }));
     if (selectedStepId === stepId) {
       setSelectedStepId(null);
+      setFocusedBranchId(null);
     }
+  };
+
+  const getSlotDragValidation = (
+    slotIndex: number,
+  ): { valid: boolean; reason?: string; isNoOp?: boolean } => {
+    if (!dragPayload) return { valid: true };
+    if (dragPayload.kind === "palette") {
+      return validateBlockInsertion(editor.steps, slotIndex, dragPayload.blockKind);
+    }
+    return validateStepReorder(editor.steps, dragPayload.fromIndex, slotIndex);
   };
 
   const handleDropOnSlot = (e: DragEvent, slotIndex: number) => {
@@ -1059,6 +1248,7 @@ export function WorkflowNetEditorModal({
     const payload = dragPayload;
     setDragPayload(null);
     setActiveDropSlot(null);
+    setHoveredIllegalSlot(null);
 
     if (payload) {
       if (payload.kind === "palette") {
@@ -1081,6 +1271,29 @@ export function WorkflowNetEditorModal({
         handleReorderToSlot(fromIdx, slotIndex);
       }
     }
+  };
+
+  const handleRunOnceEphemeral = () => {
+    if (editor.steps.length === 0) {
+      setFeedback({ kind: "error", text: "请至少添加一个流程步骤" });
+      return;
+    }
+    const payload = serializeEditorStateToPayload(editor);
+    const nodes = payload.nodes ?? [];
+    const edges = payload.edges ?? [];
+    const netName = (payload.name || editor.name || "临时工作流").trim();
+    window.dispatchEvent(
+      new CustomEvent("3pace:attach-workflow", {
+        detail: {
+          threadId,
+          ephemeral: true,
+          netName,
+          nodes,
+          edges,
+        },
+      }),
+    );
+    onClose();
   };
 
   const persistDraft = async (): Promise<WorkflowNetDefinition | null> => {
@@ -1192,7 +1405,10 @@ export function WorkflowNetEditorModal({
     "h-[28px] w-full cursor-pointer rounded-[7px] bg-transparent px-2 text-[11.5px] text-[var(--ink-primary)] outline-none transition-colors hover:bg-[var(--bg-subtle)]";
 
   const renderSlotConnector = (slotIndex: number, isTrailing: boolean, isLeading = false) => {
-    const isDropOver = activeDropSlot === slotIndex;
+    const dragCheck = getSlotDragValidation(slotIndex);
+    const isDropLegal = !isDragging || dragCheck.valid;
+    const isDropOver = activeDropSlot === slotIndex && isDropLegal;
+    const isIllegalHover = isDragging && !dragCheck.valid && !dragCheck.isNoOp && hoveredIllegalSlot === slotIndex;
     const isMenuOpen = slotMenuIndex === slotIndex;
 
     if (isLeading && !isDragging && !isMenuOpen) {
@@ -1205,49 +1421,92 @@ export function WorkflowNetEditorModal({
         onDragOver={(e) => {
           e.preventDefault();
           e.stopPropagation();
+          if (isDragging && !dragCheck.valid) {
+            e.dataTransfer.dropEffect = "none";
+            if (activeDropSlot === slotIndex) setActiveDropSlot(null);
+            if (!dragCheck.isNoOp && hoveredIllegalSlot !== slotIndex) {
+              setHoveredIllegalSlot(slotIndex);
+            }
+            return;
+          }
+          e.dataTransfer.dropEffect = dragPayload?.kind === "node" ? "move" : "copy";
+          if (hoveredIllegalSlot === slotIndex) setHoveredIllegalSlot(null);
           if (activeDropSlot !== slotIndex) setActiveDropSlot(slotIndex);
         }}
         onDragLeave={() => {
           if (activeDropSlot === slotIndex) setActiveDropSlot(null);
+          if (hoveredIllegalSlot === slotIndex) setHoveredIllegalSlot(null);
         }}
-        onDrop={(e) => handleDropOnSlot(e, slotIndex)}
+        onDrop={(e) => {
+          if (isDragging && !dragCheck.valid) {
+            e.preventDefault();
+            e.stopPropagation();
+            setDragPayload(null);
+            setActiveDropSlot(null);
+            setHoveredIllegalSlot(null);
+            if (!dragCheck.isNoOp && dragCheck.reason) {
+              setFeedback({ kind: "error", text: dragCheck.reason });
+            }
+            return;
+          }
+          handleDropOnSlot(e, slotIndex);
+        }}
         onClick={(e) => e.stopPropagation()}
+        title={isDragging && !dragCheck.valid && dragCheck.reason ? dragCheck.reason : undefined}
         className={cn(
           "group/slot relative flex shrink-0 items-center justify-center transition-all duration-150",
           isDropOver
-            ? "mx-1 h-[64px] w-[58px]"
+            ? "mx-1.5 h-[68px] w-[58px]"
             : isDragging
-              ? "mx-0.5 h-[64px] w-[36px]"
+              ? "mx-1 h-[68px] w-[38px]"
               : isTrailing
-                ? "h-[64px] w-[40px]"
-                : "h-[64px] w-[34px]",
+                ? "h-[68px] w-[46px]"
+                : "h-[68px] w-[40px]",
         )}
       >
         {isDropOver ? (
           <div
             className="flex h-full w-full items-center justify-center rounded-[10px] transition-all"
             style={{
-              border: "1px dashed var(--ink-primary)",
-              background: "color-mix(in srgb, var(--ink-primary) 6%, transparent)",
+              border: "1.5px dashed var(--ink-primary)",
+              background: "color-mix(in srgb, var(--ink-primary) 7%, transparent)",
             }}
           >
             <Plus size={14} className="text-[var(--ink-primary)]" />
           </div>
         ) : isDragging ? (
           <div
-            className="flex h-[48px] w-[26px] items-center justify-center rounded-[8px] transition-all"
-            style={{
-              border: "0.5px dashed var(--edge-hairline)",
-              background: "color-mix(in srgb, var(--bg-subtle) 60%, transparent)",
-            }}
+            className={cn(
+              "flex h-[50px] w-[28px] items-center justify-center rounded-[8px] transition-all",
+              isDropLegal ? "opacity-100" : "cursor-not-allowed opacity-30",
+            )}
+            style={
+              isDropLegal
+                ? {
+                    border: "1px dashed color-mix(in srgb, var(--ink-primary) 45%, var(--edge-hairline))",
+                    background: "color-mix(in srgb, var(--ink-primary) 4%, transparent)",
+                  }
+                : {
+                    border: "0.5px dashed var(--edge-hairline)",
+                    background: "transparent",
+                  }
+            }
           >
-            <Plus size={11} className="text-[var(--ink-muted)]" />
+            {isDropLegal ? (
+              <Plus size={11} className="text-[var(--ink-secondary)]" />
+            ) : (
+              <X size={10} className="text-[var(--ink-muted)]" />
+            )}
           </div>
         ) : (
           <>
-            {/* Hairline arrow connector */}
-            <div className="pointer-events-none flex items-center text-[var(--ink-muted)] opacity-60">
-              <ArrowRight size={13} strokeWidth={1.6} />
+            {/* Hairline trunk + arrow connector */}
+            <div className="pointer-events-none flex w-full items-center justify-center text-[var(--ink-muted)] opacity-65">
+              <span
+                className="h-[1px] flex-1"
+                style={{ background: "var(--edge-strong)" }}
+              />
+              <ArrowRight size={12} strokeWidth={1.7} className="-ml-1 shrink-0" />
             </div>
             {/* Hover / trailing + button */}
             <button
@@ -1260,7 +1519,7 @@ export function WorkflowNetEditorModal({
                 isMenuOpen
                   ? "scale-100 bg-[var(--ink-primary)] text-[var(--bg-canvas)] opacity-100"
                   : isTrailing
-                    ? "bg-[var(--bg-surface)] text-[var(--ink-tertiary)] opacity-85 hover:scale-105 hover:text-[var(--ink-primary)]"
+                    ? "bg-[var(--bg-surface)] text-[var(--ink-tertiary)] opacity-90 hover:scale-105 hover:text-[var(--ink-primary)]"
                     : "bg-[var(--bg-surface)] text-[var(--ink-secondary)] opacity-0 hover:scale-105 hover:text-[var(--ink-primary)] group-hover/slot:opacity-100",
               )}
               style={
@@ -1276,27 +1535,64 @@ export function WorkflowNetEditorModal({
           </>
         )}
 
-        {/* Compact insert popover */}
+        {/* Subtle illegal drop reason hint on hover during drag */}
+        {isIllegalHover && dragCheck.reason ? (
+          <div
+            className="pointer-events-none absolute left-1/2 top-[calc(100%+4px)] z-30 -translate-x-1/2 whitespace-nowrap rounded-[6px] px-2 py-0.5 text-[10px] text-[var(--ink-secondary)]"
+            style={{
+              background: "var(--bg-surface)",
+              border: "0.5px solid var(--edge-hairline)",
+              boxShadow: "0 4px 12px rgba(0, 0, 0, 0.1)",
+            }}
+          >
+            {dragCheck.reason}
+          </div>
+        ) : null}
+
+        {/* Compact insert popover with strict legality checks */}
         {isMenuOpen ? (
           <div
-            className="absolute left-1/2 top-[calc(50%+16px)] z-30 w-[176px] -translate-x-1/2 rounded-[10px] p-1"
+            className="absolute left-1/2 top-[calc(50%+16px)] z-30 w-[210px] -translate-x-1/2 rounded-[10px] p-1"
             style={{
               background: "var(--bg-surface)",
               border: "0.5px solid var(--edge-hairline)",
               boxShadow: "0 12px 32px rgba(0, 0, 0, 0.16)",
             }}
           >
-            {LEGO_BLOCK_LIST.map((block) => (
-              <button
-                key={block.kind}
-                type="button"
-                onClick={() => handleInsertBlockAt(block.kind, slotIndex)}
-                className="flex h-[28px] w-full cursor-pointer items-center gap-2 rounded-[6px] border-0 bg-transparent px-2 text-left text-[11.5px] text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-subtle)]"
-              >
-                <BlockIcon kind={block.kind} size={12.5} className="text-[var(--ink-secondary)]" />
-                <span className="truncate font-medium">{block.title}</span>
-              </button>
-            ))}
+            {LEGO_BLOCK_LIST.map((block) => {
+              const check = validateBlockInsertion(editor.steps, slotIndex, block.kind);
+              return (
+                <button
+                  key={block.kind}
+                  type="button"
+                  disabled={!check.valid}
+                  title={check.valid ? block.shortDesc : check.reason}
+                  onClick={() => {
+                    if (check.valid) handleInsertBlockAt(block.kind, slotIndex);
+                  }}
+                  className={cn(
+                    "flex h-[28px] w-full items-center justify-between gap-2 rounded-[6px] border-0 bg-transparent px-2 text-left text-[11.5px] transition-colors",
+                    check.valid
+                      ? "cursor-pointer text-[var(--ink-primary)] hover:bg-[var(--bg-subtle)]"
+                      : "cursor-not-allowed text-[var(--ink-muted)] opacity-45",
+                  )}
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <BlockIcon
+                      kind={block.kind}
+                      size={12.5}
+                      className={check.valid ? "text-[var(--ink-secondary)]" : "text-[var(--ink-muted)]"}
+                    />
+                    <span className="truncate font-medium">{block.title}</span>
+                  </span>
+                  {!check.valid && check.reason ? (
+                    <span className="max-w-[92px] shrink-0 truncate text-[9.5px] text-[var(--ink-muted)]">
+                      {check.reason}
+                    </span>
+                  ) : null}
+                </button>
+              );
+            })}
           </div>
         ) : null}
       </div>
@@ -1409,6 +1705,20 @@ export function WorkflowNetEditorModal({
               </button>
             ) : null}
 
+            {!ephemeralMode ? (
+              <button
+                type="button"
+                disabled={saving || running || editor.steps.length === 0}
+                onClick={handleRunOnceEphemeral}
+                title="不保存到预设，直接挂载到当前会话输入框执行一次"
+                className="tp-press inline-flex h-[28px] cursor-pointer items-center gap-1 rounded-[7px] bg-transparent px-2.5 text-[12px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-45"
+                style={{ border: "0.5px solid var(--edge-hairline)" }}
+              >
+                <Zap size={11.5} />
+                <span>仅本次运行</span>
+              </button>
+            ) : null}
+
             <button
               type="button"
               disabled={saving || running}
@@ -1424,11 +1734,30 @@ export function WorkflowNetEditorModal({
               type="button"
               disabled={saving || running}
               onClick={() => void handleSaveAndRun()}
-              className="tp-press inline-flex h-[28px] cursor-pointer items-center gap-1 rounded-[7px] border-0 bg-[var(--ink-primary)] px-2.5 text-[12px] font-medium text-[var(--bg-canvas)] disabled:opacity-45"
+              className={cn(
+                "tp-press inline-flex h-[28px] cursor-pointer items-center gap-1 rounded-[7px] px-2.5 text-[12px] font-medium disabled:opacity-45",
+                ephemeralMode
+                  ? "bg-transparent text-[var(--ink-primary)] hover:bg-[var(--bg-subtle)]"
+                  : "border-0 bg-[var(--ink-primary)] text-[var(--bg-canvas)]",
+              )}
+              style={ephemeralMode ? { border: "0.5px solid var(--edge-hairline)" } : undefined}
             >
               {running ? <Loader2 size={12} className="animate-spin" /> : <Play size={11.5} />}
               <span>保存并运行</span>
             </button>
+
+            {ephemeralMode ? (
+              <button
+                type="button"
+                disabled={saving || running || editor.steps.length === 0}
+                onClick={handleRunOnceEphemeral}
+                title="不保存到预设，直接挂载到当前会话输入框执行一次"
+                className="tp-press inline-flex h-[28px] cursor-pointer items-center gap-1 rounded-[7px] border-0 bg-[var(--ink-primary)] px-2.5 text-[12px] font-medium text-[var(--bg-canvas)] disabled:opacity-45"
+              >
+                <Zap size={11.5} />
+                <span>仅本次运行</span>
+              </button>
+            ) : null}
 
             <button
               type="button"
@@ -1606,160 +1935,526 @@ export function WorkflowNetEditorModal({
               </div>
             ) : null}
 
-            {/* Main Airy Flowchart Canvas */}
+            {/* Main Airy Horizontal Structural Flowchart Canvas (ZERO wrapping / ZERO overlap) */}
             <div
-              className="relative flex flex-1 flex-col items-center justify-center overflow-y-auto px-8 py-10"
+              className="relative flex-1 overflow-x-auto overflow-y-auto px-10 py-14"
               style={{ background: "var(--bg-canvas)" }}
               onClick={() => {
                 setSelectedStepId(null);
+                setFocusedBranchId(null);
                 setSlotMenuIndex(null);
               }}
               onDragOver={(e) => {
                 e.preventDefault();
               }}
-              onDrop={(e) => handleDropOnSlot(e, editor.steps.length)}
+              onDrop={(e) => {
+                if (editor.steps.length === 0) {
+                  handleDropOnSlot(e, 0);
+                } else {
+                  const endCheck = getSlotDragValidation(editor.steps.length);
+                  if (endCheck.valid) {
+                    handleDropOnSlot(e, editor.steps.length);
+                  } else {
+                    e.preventDefault();
+                    setDragPayload(null);
+                    setActiveDropSlot(null);
+                    setHoveredIllegalSlot(null);
+                    if (!endCheck.isNoOp && endCheck.reason) {
+                      setFeedback({ kind: "error", text: endCheck.reason });
+                    }
+                  }
+                }
+              }}
             >
-              {editor.steps.length === 0 ? (
-                <div
-                  className="flex w-full max-w-[380px] flex-col items-center justify-center gap-2 rounded-[12px] px-6 py-12 text-center transition-colors"
-                  style={{
-                    border: isDragging
-                      ? "1px dashed var(--ink-primary)"
-                      : "0.5px dashed var(--edge-hairline)",
-                    background: isDragging
-                      ? "color-mix(in srgb, var(--ink-primary) 4%, transparent)"
-                      : "transparent",
-                  }}
-                >
-                  <span className="text-[12.5px] font-medium text-[var(--ink-secondary)]">
-                    画布为空
-                  </span>
-                  <span className="text-[11.5px] text-[var(--ink-muted)]">
-                    从下方拖拽或点击积木添加到流程
-                  </span>
-                </div>
-              ) : (
-                <div className="flex max-w-full flex-wrap items-center justify-center gap-y-5">
-                  {renderSlotConnector(0, false, true)}
+              <div className="mx-auto flex min-h-full min-w-max flex-col items-center justify-center">
+                {editor.steps.length === 0 ? (
+                  <div
+                    className="flex w-[360px] flex-col items-center justify-center gap-2 rounded-[12px] px-6 py-12 text-center transition-colors"
+                    style={{
+                      border: isDragging
+                        ? "1px dashed var(--ink-primary)"
+                        : "0.5px dashed var(--edge-hairline)",
+                      background: isDragging
+                        ? "color-mix(in srgb, var(--ink-primary) 4%, transparent)"
+                        : "transparent",
+                    }}
+                  >
+                    <span className="text-[12.5px] font-medium text-[var(--ink-secondary)]">
+                      画布为空
+                    </span>
+                    <span className="text-[11.5px] text-[var(--ink-muted)]">
+                      从下方拖拽或点击积木添加到流程
+                    </span>
+                  </div>
+                ) : (
+                  <div className="flex flex-nowrap items-center">
+                    {renderSlotConnector(0, false, true)}
 
-                  {editor.steps.map((step, idx) => {
-                    const kind = inferWorkflowBlockKind(step);
-                    const meta = LEGO_BLOCK_META[kind];
-                    const cfg = step.config ?? {};
-                    const requireApproval = Boolean(cfg.requireApproval);
-                    const isSelected = selectedStepId === step.id;
-                    const isBeingDragged =
-                      dragPayload?.kind === "node" && dragPayload.stepId === step.id;
-                    const subtitle = formatNodeSubtitle(step, editor.steps);
-                    const nodeRun = effectiveRun?.nodeStates?.[step.id];
-                    const nodeRunMeta = runStateLabel(nodeRun?.status);
+                    {editor.steps.map((step, idx) => {
+                      const kind = inferWorkflowBlockKind(step);
+                      const meta = LEGO_BLOCK_META[kind];
+                      const cfg = step.config ?? {};
+                      const requireApproval = Boolean(cfg.requireApproval);
+                      const isSelected = selectedStepId === step.id;
+                      const isBeingDragged =
+                        dragPayload?.kind === "node" && dragPayload.stepId === step.id;
+                      const subtitle = formatNodeSubtitle(step, editor.steps);
+                      const nodeRun = effectiveRun?.nodeStates?.[step.id];
+                      const nodeRunMeta = runStateLabel(nodeRun?.status);
 
-                    return (
-                      <div key={step.id} className="flex items-center">
-                        {/* Minimal Hairline Node Card (Zero form controls on card!) */}
-                        <div
-                          role="button"
-                          tabIndex={0}
-                          draggable
-                          onDragStart={(e) => {
-                            e.dataTransfer.effectAllowed = "move";
-                            e.dataTransfer.setData("application/x-3pace-node", step.id);
-                            setDragPayload({ kind: "node", stepId: step.id, fromIndex: idx });
-                            setSlotMenuIndex(null);
-                          }}
-                          onDragEnd={() => {
-                            setDragPayload(null);
-                            setActiveDropSlot(null);
-                          }}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setSelectedStepId(step.id);
-                            setSlotMenuIndex(null);
-                          }}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter" || e.key === " ") {
-                              e.preventDefault();
-                              e.stopPropagation();
-                              setSelectedStepId(step.id);
-                              setSlotMenuIndex(null);
-                            }
-                          }}
-                          className={cn(
-                            "relative flex min-h-[64px] w-[168px] cursor-grab flex-col justify-center gap-1.5 rounded-[10px] px-3 py-2.5 text-left transition-all active:cursor-grabbing",
-                            isBeingDragged && "opacity-40",
-                          )}
-                          style={{
-                            background: "var(--bg-surface)",
-                            border: isSelected
-                              ? "1.5px solid var(--ink-primary)"
-                              : "0.5px solid var(--edge-hairline)",
-                            boxShadow: isSelected
-                              ? "0 4px 14px rgba(0, 0, 0, 0.08)"
-                              : "0 1px 2px rgba(0, 0, 0, 0.02)",
-                          }}
-                        >
-                          {/* Top-right ✋ approval badge & run-state dot */}
-                          {requireApproval || nodeRunMeta ? (
-                            <div className="absolute right-2 top-1.5 flex items-center gap-1">
-                              {nodeRunMeta ? (
-                                <span
-                                  title={nodeRunMeta.label}
-                                  className="h-1.5 w-1.5 rounded-full"
-                                  style={{ background: nodeRunMeta.color }}
-                                />
-                              ) : null}
-                              {requireApproval ? (
-                                <span
-                                  title="需我拍板"
-                                  className="text-[11px] leading-none"
-                                  aria-label="需我拍板"
-                                >
-                                  ✋
-                                </span>
-                              ) : null}
-                            </div>
-                          ) : null}
+                      if (kind === "dispatch") {
+                        const branches =
+                          cfg.branches && cfg.branches.length >= 2
+                            ? cfg.branches
+                            : [
+                                { id: `${step.id}-b1`, label: "分支 1", botId: null, botName: null },
+                                { id: `${step.id}-b2`, label: "分支 2", botId: null, botName: null },
+                              ];
+                        const catTitle =
+                          cfg.dispatchCategory === "blind"
+                            ? "多路盲选"
+                            : cfg.dispatchCategory === "pool"
+                              ? "自领任务"
+                              : "并行拆单";
+                        const effortLabel =
+                          cfg.effort === "low" ? "低" : cfg.effort === "high" ? "高" : "中";
+                        const branchExecLabel =
+                          cfg.branchExecuteMode === "tdd"
+                            ? "TDD"
+                            : cfg.branchExecuteMode === "readonly"
+                              ? "只读调研"
+                              : "直出编辑";
+                        const innerPipeline: string[] = [
+                          ...(cfg.branchDesignFirst ? ["方案设计"] : []),
+                          branchExecLabel,
+                          ...(cfg.branchTestAfter !== false ? ["测试"] : []),
+                        ];
 
-                          {/* Icon + Step Title */}
-                          <div className="flex items-center gap-1.5 pr-4">
-                            <BlockIcon
-                              kind={kind}
-                              size={13}
-                              className="text-[var(--ink-secondary)]"
-                            />
-                            <span className="truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
-                              {meta.title}
-                            </span>
-                          </div>
+                        const ROW_H = 56;
+                        const ROW_GAP = 10;
+                        const SVG_W = 36;
+                        const stackH =
+                          branches.length * ROW_H + Math.max(0, branches.length - 1) * ROW_GAP;
+                        const midY = stackH / 2;
+                        const midX = SVG_W / 2;
+                        const strokeColor = isSelected
+                          ? "var(--ink-primary)"
+                          : "var(--edge-strong)";
 
-                          {/* Single short muted subtitle pill */}
-                          <div className="flex items-center">
-                            <span
-                              className="inline-flex max-w-full truncate rounded-[5px] px-1.5 py-[1px] text-[10.5px] leading-[1.35] text-[var(--ink-muted)]"
-                              style={{ background: "var(--bg-subtle)" }}
+                        const buildForkPath = (targetY: number) => {
+                          if (Math.abs(targetY - midY) < 1) {
+                            return `M 0 ${midY} L ${SVG_W} ${targetY}`;
+                          }
+                          const sign = targetY > midY ? 1 : -1;
+                          const r = Math.min(7, Math.abs(targetY - midY) / 2);
+                          return `M 0 ${midY} L ${midX - r} ${midY} Q ${midX} ${midY} ${midX} ${midY + sign * r} L ${midX} ${targetY - sign * r} Q ${midX} ${targetY} ${midX + r} ${targetY} L ${SVG_W} ${targetY}`;
+                        };
+
+                        const buildJoinPath = (sourceY: number) => {
+                          if (Math.abs(sourceY - midY) < 1) {
+                            return `M 0 ${sourceY} L ${SVG_W} ${midY}`;
+                          }
+                          const sign = midY > sourceY ? 1 : -1;
+                          const r = Math.min(7, Math.abs(midY - sourceY) / 2);
+                          return `M 0 ${sourceY} L ${midX - r} ${sourceY} Q ${midX} ${sourceY} ${midX} ${sourceY + sign * r} L ${midX} ${midY - sign * r} Q ${midX} ${midY} ${midX + r} ${midY} L ${SVG_W} ${midY}`;
+                        };
+
+                        return (
+                          <div key={step.id} className="flex shrink-0 flex-nowrap items-center">
+                            <div
+                              className={cn(
+                                "relative flex shrink-0 flex-nowrap items-center transition-opacity",
+                                isBeingDragged && "opacity-40",
+                              )}
                             >
-                              {subtitle}
-                            </span>
+                              {/* Left Fork Header Node */}
+                              <div
+                                role="button"
+                                tabIndex={0}
+                                draggable
+                                onDragStart={(e) => {
+                                  e.dataTransfer.effectAllowed = "move";
+                                  e.dataTransfer.setData("application/x-3pace-node", step.id);
+                                  setDragPayload({ kind: "node", stepId: step.id, fromIndex: idx });
+                                  setSlotMenuIndex(null);
+                                }}
+                                onDragEnd={() => {
+                                  setDragPayload(null);
+                                  setActiveDropSlot(null);
+                                  setHoveredIllegalSlot(null);
+                                }}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setSelectedStepId(step.id);
+                                  setFocusedBranchId(null);
+                                  setSlotMenuIndex(null);
+                                }}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter" || e.key === " ") {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    setSelectedStepId(step.id);
+                                    setFocusedBranchId(null);
+                                    setSlotMenuIndex(null);
+                                  }
+                                }}
+                                className="relative flex min-h-[68px] w-[142px] shrink-0 cursor-grab flex-col justify-center gap-1.5 rounded-[10px] px-3 py-2.5 text-left transition-all active:cursor-grabbing"
+                                style={{
+                                  background: "var(--bg-surface)",
+                                  border:
+                                    isSelected && !focusedBranchId
+                                      ? "1.5px solid var(--ink-primary)"
+                                      : isSelected
+                                        ? "1px solid color-mix(in srgb, var(--ink-primary) 55%, var(--edge-hairline))"
+                                        : "0.5px solid var(--edge-hairline)",
+                                  boxShadow: isSelected
+                                    ? "0 4px 14px rgba(0, 0, 0, 0.08)"
+                                    : "0 1px 2px rgba(0, 0, 0, 0.02)",
+                                }}
+                              >
+                                {requireApproval || nodeRunMeta ? (
+                                  <div className="absolute right-2 top-1.5 flex items-center gap-1">
+                                    {nodeRunMeta ? (
+                                      <span
+                                        title={nodeRunMeta.label}
+                                        className="h-1.5 w-1.5 rounded-full"
+                                        style={{ background: nodeRunMeta.color }}
+                                      />
+                                    ) : null}
+                                    {requireApproval ? (
+                                      <span
+                                        title="需我拍板"
+                                        className="text-[11px] leading-none"
+                                        aria-label="需我拍板"
+                                      >
+                                        ✋
+                                      </span>
+                                    ) : null}
+                                  </div>
+                                ) : null}
+
+                                <div className="flex items-center gap-1.5 pr-4">
+                                  <GitFork
+                                    size={13}
+                                    strokeWidth={1.85}
+                                    className="shrink-0 text-[var(--ink-secondary)]"
+                                  />
+                                  <span className="truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
+                                    {catTitle}
+                                  </span>
+                                </div>
+                                <div className="flex items-center">
+                                  <span
+                                    className="inline-flex max-w-full truncate rounded-[5px] px-1.5 py-[1px] text-[10.5px] leading-[1.35] text-[var(--ink-muted)]"
+                                    style={{ background: "var(--bg-subtle)" }}
+                                  >
+                                    {`${branches.length} 路并行 · 深度${effortLabel}`}
+                                  </span>
+                                </div>
+                              </div>
+
+                              {/* Left SVG Orthogonal Fork Lines */}
+                              <svg
+                                width={SVG_W}
+                                height={stackH}
+                                viewBox={`0 0 ${SVG_W} ${stackH}`}
+                                className="shrink-0 overflow-visible"
+                                aria-hidden="true"
+                              >
+                                {branches.map((br, bIdx) => {
+                                  const y = bIdx * (ROW_H + ROW_GAP) + ROW_H / 2;
+                                  const branchFocused = isSelected && focusedBranchId === br.id;
+                                  return (
+                                    <path
+                                      key={br.id}
+                                      d={buildForkPath(y)}
+                                      fill="none"
+                                      stroke={branchFocused ? "var(--ink-primary)" : strokeColor}
+                                      strokeWidth={branchFocused ? 1.6 : 1.15}
+                                      strokeLinecap="round"
+                                    />
+                                  );
+                                })}
+                              </svg>
+
+                              {/* Middle Stacked Parallel Branch Tracks */}
+                              <div
+                                className="relative flex shrink-0 flex-col"
+                                style={{ gap: ROW_GAP }}
+                              >
+                                {branches.map((br, bIdx) => {
+                                  const branchFocused = isSelected && focusedBranchId === br.id;
+                                  const assignedBot =
+                                    br.botName ||
+                                    (br.botId ? botNameById.get(br.botId) : null) ||
+                                    "自动 Bot";
+                                  return (
+                                    <button
+                                      key={br.id}
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setSelectedStepId(step.id);
+                                        setFocusedBranchId(br.id);
+                                        setSlotMenuIndex(null);
+                                      }}
+                                      style={{
+                                        height: ROW_H,
+                                        background: "var(--bg-surface)",
+                                        border: branchFocused
+                                          ? "1.5px solid var(--ink-primary)"
+                                          : isSelected
+                                            ? "0.75px solid color-mix(in srgb, var(--ink-primary) 40%, var(--edge-hairline))"
+                                            : "0.5px solid var(--edge-hairline)",
+                                        boxShadow: branchFocused
+                                          ? "0 4px 12px rgba(0, 0, 0, 0.08)"
+                                          : "0 1px 2px rgba(0, 0, 0, 0.02)",
+                                      }}
+                                      className="flex w-[212px] shrink-0 cursor-pointer flex-col justify-center gap-1 rounded-[9px] px-2.5 py-1.5 text-left transition-all hover:bg-[var(--bg-subtle)]/40"
+                                    >
+                                      <div className="flex w-full items-center justify-between gap-2">
+                                        <span className="truncate text-[11.5px] font-medium text-[var(--ink-primary)]">
+                                          {br.label || `分支 ${bIdx + 1}`}
+                                        </span>
+                                        <span
+                                          className="max-w-[98px] shrink-0 truncate rounded-full px-1.5 py-[1px] text-[10px] text-[var(--ink-secondary)]"
+                                          style={{ background: "var(--bg-subtle)" }}
+                                        >
+                                          {assignedBot}
+                                        </span>
+                                      </div>
+                                      <div className="flex w-full items-center gap-1 overflow-hidden">
+                                        {innerPipeline.map((stage, sIdx) => (
+                                          <span
+                                            key={`${br.id}-${stage}-${sIdx}`}
+                                            className="inline-flex shrink-0 items-center gap-1"
+                                          >
+                                            {sIdx > 0 ? (
+                                              <span className="text-[9.5px] text-[var(--ink-muted)]">
+                                                →
+                                              </span>
+                                            ) : null}
+                                            <span
+                                              className="rounded-[4px] px-1.5 py-[1px] text-[10px] leading-tight text-[var(--ink-muted)]"
+                                              style={{ background: "var(--bg-subtle)" }}
+                                            >
+                                              {stage}
+                                            </span>
+                                          </span>
+                                        ))}
+                                      </div>
+                                    </button>
+                                  );
+                                })}
+
+                                {/* Subtle + 加一路 button below tracks (up to 4 branches) */}
+                                {branches.length < 4 ? (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleAddDispatchBranch(step.id);
+                                    }}
+                                    className="tp-press absolute left-1/2 top-full mt-2 inline-flex h-[22px] -translate-x-1/2 cursor-pointer items-center gap-1 whitespace-nowrap rounded-full bg-[var(--bg-surface)] px-2.5 text-[10.5px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+                                    style={{ border: "0.5px dashed var(--edge-strong)" }}
+                                  >
+                                    <Plus size={10} strokeWidth={2.2} />
+                                    <span>加一路</span>
+                                  </button>
+                                ) : null}
+                              </div>
+
+                              {/* Right SVG Orthogonal Join Lines */}
+                              <svg
+                                width={SVG_W}
+                                height={stackH}
+                                viewBox={`0 0 ${SVG_W} ${stackH}`}
+                                className="shrink-0 overflow-visible"
+                                aria-hidden="true"
+                              >
+                                {branches.map((br, bIdx) => {
+                                  const y = bIdx * (ROW_H + ROW_GAP) + ROW_H / 2;
+                                  const branchFocused = isSelected && focusedBranchId === br.id;
+                                  return (
+                                    <path
+                                      key={br.id}
+                                      d={buildJoinPath(y)}
+                                      fill="none"
+                                      stroke={branchFocused ? "var(--ink-primary)" : strokeColor}
+                                      strokeWidth={branchFocused ? 1.6 : 1.15}
+                                      strokeLinecap="round"
+                                    />
+                                  );
+                                })}
+                              </svg>
+                            </div>
+
+                            {/* Drop-Target Connector after dispatch block */}
+                            {renderSlotConnector(idx + 1, idx === editor.steps.length - 1)}
                           </div>
+                        );
+                      }
+
+                      const returnTargetIdx =
+                        kind === "return"
+                          ? editor.steps.findIndex((s) => s.id === cfg.returnTargetNodeId)
+                          : -1;
+                      const returnMaxCount = cfg.returnMaxCount ?? cfg.maxRounds ?? 3;
+
+                      return (
+                        <div key={step.id} className="flex shrink-0 flex-nowrap items-center">
+                          <div className="relative flex shrink-0 flex-col items-center">
+                            {/* Minimal Hairline Node Card (Zero form controls on card!) */}
+                            <div
+                              role="button"
+                              tabIndex={0}
+                              draggable
+                              onDragStart={(e) => {
+                                e.dataTransfer.effectAllowed = "move";
+                                e.dataTransfer.setData("application/x-3pace-node", step.id);
+                                setDragPayload({ kind: "node", stepId: step.id, fromIndex: idx });
+                                setSlotMenuIndex(null);
+                              }}
+                              onDragEnd={() => {
+                                setDragPayload(null);
+                                setActiveDropSlot(null);
+                                setHoveredIllegalSlot(null);
+                              }}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedStepId(step.id);
+                                setFocusedBranchId(null);
+                                setSlotMenuIndex(null);
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter" || e.key === " ") {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  setSelectedStepId(step.id);
+                                  setFocusedBranchId(null);
+                                  setSlotMenuIndex(null);
+                                }
+                              }}
+                              className={cn(
+                                "relative flex min-h-[68px] w-[168px] shrink-0 cursor-grab flex-col justify-center gap-1.5 rounded-[10px] px-3 py-2.5 text-left transition-all active:cursor-grabbing",
+                                isBeingDragged && "opacity-40",
+                              )}
+                              style={{
+                                background: "var(--bg-surface)",
+                                border: isSelected
+                                  ? "1.5px solid var(--ink-primary)"
+                                  : "0.5px solid var(--edge-hairline)",
+                                boxShadow: isSelected
+                                  ? "0 4px 14px rgba(0, 0, 0, 0.08)"
+                                  : "0 1px 2px rgba(0, 0, 0, 0.02)",
+                              }}
+                            >
+                              {/* Top-right ✋ approval badge & run-state dot */}
+                              {requireApproval || nodeRunMeta ? (
+                                <div className="absolute right-2 top-1.5 flex items-center gap-1">
+                                  {nodeRunMeta ? (
+                                    <span
+                                      title={nodeRunMeta.label}
+                                      className="h-1.5 w-1.5 rounded-full"
+                                      style={{ background: nodeRunMeta.color }}
+                                    />
+                                  ) : null}
+                                  {requireApproval ? (
+                                    <span
+                                      title="需我拍板"
+                                      className="text-[11px] leading-none"
+                                      aria-label="需我拍板"
+                                    >
+                                      ✋
+                                    </span>
+                                  ) : null}
+                                </div>
+                              ) : null}
+
+                              {/* Icon + Step Title */}
+                              <div className="flex items-center gap-1.5 pr-4">
+                                <BlockIcon
+                                  kind={kind}
+                                  size={13}
+                                  className="text-[var(--ink-secondary)]"
+                                />
+                                <span className="truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
+                                  {meta.title}
+                                </span>
+                              </div>
+
+                              {/* Single short muted subtitle pill */}
+                              <div className="flex items-center">
+                                <span
+                                  className="inline-flex max-w-full truncate rounded-[5px] px-1.5 py-[1px] text-[10.5px] leading-[1.35] text-[var(--ink-muted)]"
+                                  style={{ background: "var(--bg-subtle)" }}
+                                >
+                                  {subtitle}
+                                </span>
+                              </div>
+                            </div>
+
+                            {/* Visual Return Loopback Indicator underneath `return` cards */}
+                            {kind === "return" ? (
+                              <div className="pointer-events-none absolute left-1/2 top-full mt-1.5 flex -translate-x-1/2 flex-col items-center">
+                                <svg
+                                  width="54"
+                                  height="10"
+                                  viewBox="0 0 54 10"
+                                  className="overflow-visible text-[var(--ink-muted)]"
+                                  aria-hidden="true"
+                                >
+                                  <path
+                                    d="M 46 0 L 46 5 Q 46 9 42 9 L 12 9 Q 8 9 8 5 L 8 2"
+                                    fill="none"
+                                    stroke="currentColor"
+                                    strokeWidth="1"
+                                    strokeDasharray="2.5 2.5"
+                                    opacity="0.7"
+                                  />
+                                  <path
+                                    d="M 5 4.5 L 8 1.5 L 11 4.5"
+                                    fill="none"
+                                    stroke="currentColor"
+                                    strokeWidth="1"
+                                    strokeLinecap="round"
+                                    strokeLinejoin="round"
+                                    opacity="0.7"
+                                  />
+                                </svg>
+                                <span
+                                  className="mt-0.5 whitespace-nowrap rounded-full px-2 py-[1px] text-[10px] text-[var(--ink-muted)]"
+                                  style={{
+                                    background: "var(--bg-surface)",
+                                    border: "0.5px dashed var(--edge-strong)",
+                                  }}
+                                >
+                                  {returnTargetIdx >= 0
+                                    ? `↩ 返回第 ${returnTargetIdx + 1} 步 · 最多 ${returnMaxCount} 次`
+                                    : `↩ 返回前序步骤 · 最多 ${returnMaxCount} 次`}
+                                </span>
+                              </div>
+                            ) : null}
+                          </div>
+
+                          {/* Drop-Target Connector after each node */}
+                          {renderSlotConnector(idx + 1, idx === editor.steps.length - 1)}
                         </div>
+                      );
+                    })}
+                  </div>
+                )}
 
-                        {/* Drop-Target Connector after each node */}
-                        {renderSlotConnector(idx + 1, idx === editor.steps.length - 1)}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-
-              {/* Subtle bottom canvas hint */}
-              {editor.steps.length > 0 && !selectedStep ? (
-                <span className="pointer-events-none mt-8 text-[11px] text-[var(--ink-muted)] opacity-75">
-                  点击节点编辑属性 · 拖拽节点或下方积木调整流程
-                </span>
-              ) : null}
+                {/* Subtle bottom canvas hint */}
+                {editor.steps.length > 0 && !selectedStep ? (
+                  <span className="pointer-events-none mt-12 text-[11px] text-[var(--ink-muted)] opacity-75">
+                    点击节点或分支编辑属性 · 拖拽节点或下方积木调整流程
+                  </span>
+                ) : null}
+              </div>
             </div>
 
-            {/* Bottom Block Palette Dock (single-row draggable Lego blocks) */}
+            {/* Bottom Block Palette Dock (single-row draggable Lego blocks with grammar legality) */}
             <div
               className="flex shrink-0 items-center gap-2 px-4 py-2.5"
               style={{
@@ -1771,30 +2466,72 @@ export function WorkflowNetEditorModal({
                 积木
               </span>
               <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-                {LEGO_BLOCK_LIST.map((block) => (
-                  <button
-                    key={block.kind}
-                    type="button"
-                    draggable
-                    onDragStart={(e) => {
-                      e.dataTransfer.effectAllowed = "copy";
-                      e.dataTransfer.setData("application/x-3pace-block", block.kind);
-                      setDragPayload({ kind: "palette", blockKind: block.kind });
-                      setSlotMenuIndex(null);
-                    }}
-                    onDragEnd={() => {
-                      setDragPayload(null);
-                      setActiveDropSlot(null);
-                    }}
-                    onClick={() => handleInsertBlockAt(block.kind, editor.steps.length)}
-                    title={`${block.title} — ${block.shortDesc}（拖拽到画布或点击追加）`}
-                    className="tp-press inline-flex h-[28px] shrink-0 cursor-grab items-center gap-1.5 rounded-[7px] bg-transparent px-2.5 text-[11.5px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)] active:cursor-grabbing"
-                    style={{ border: "0.5px solid var(--edge-hairline)" }}
-                  >
-                    <BlockIcon kind={block.kind} size={12} />
-                    <span>{block.title}</span>
-                  </button>
-                ))}
+                {LEGO_BLOCK_LIST.map((block) => {
+                  const appendCheck = validateBlockInsertion(
+                    editor.steps,
+                    editor.steps.length,
+                    block.kind,
+                  );
+                  let bestLegalSlot = appendCheck.valid ? editor.steps.length : -1;
+                  if (bestLegalSlot < 0) {
+                    for (let i = editor.steps.length; i >= 0; i -= 1) {
+                      if (validateBlockInsertion(editor.steps, i, block.kind).valid) {
+                        bestLegalSlot = i;
+                        break;
+                      }
+                    }
+                  }
+                  const hasAnyLegalSlot = bestLegalSlot >= 0;
+                  const disabledReason = !hasAnyLegalSlot
+                    ? appendCheck.reason ?? "当前流程暂无合法插入位置"
+                    : undefined;
+
+                  return (
+                    <button
+                      key={block.kind}
+                      type="button"
+                      draggable={hasAnyLegalSlot}
+                      disabled={!hasAnyLegalSlot}
+                      onDragStart={(e) => {
+                        if (!hasAnyLegalSlot) {
+                          e.preventDefault();
+                          return;
+                        }
+                        e.dataTransfer.effectAllowed = "copy";
+                        e.dataTransfer.setData("application/x-3pace-block", block.kind);
+                        setDragPayload({ kind: "palette", blockKind: block.kind });
+                        setSlotMenuIndex(null);
+                      }}
+                      onDragEnd={() => {
+                        setDragPayload(null);
+                        setActiveDropSlot(null);
+                        setHoveredIllegalSlot(null);
+                      }}
+                      onClick={() => {
+                        if (hasAnyLegalSlot) {
+                          handleInsertBlockAt(block.kind, bestLegalSlot);
+                        } else if (disabledReason) {
+                          setFeedback({ kind: "error", text: disabledReason });
+                        }
+                      }}
+                      title={
+                        hasAnyLegalSlot
+                          ? `${block.title} — ${block.shortDesc}（拖拽到合法槽位或点击添加）`
+                          : `${block.title} — ${disabledReason}`
+                      }
+                      className={cn(
+                        "tp-press inline-flex h-[28px] shrink-0 items-center gap-1.5 rounded-[7px] bg-transparent px-2.5 text-[11.5px] font-medium transition-colors",
+                        hasAnyLegalSlot
+                          ? "cursor-grab text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)] active:cursor-grabbing"
+                          : "cursor-not-allowed text-[var(--ink-muted)] opacity-45",
+                      )}
+                      style={{ border: "0.5px solid var(--edge-hairline)" }}
+                    >
+                      <BlockIcon kind={block.kind} size={12} />
+                      <span>{block.title}</span>
+                    </button>
+                  );
+                })}
               </div>
             </div>
           </div>
@@ -2100,10 +2837,17 @@ export function WorkflowNetEditorModal({
                                   options={[
                                     { value: "2" as const, label: "2路" },
                                     { value: "3" as const, label: "3路" },
+                                    { value: "4" as const, label: "4路" },
                                   ]}
-                                  value={(cfg.branches?.length ?? 2) >= 3 ? "3" : "2"}
+                                  value={
+                                    (cfg.branches?.length ?? 2) >= 4
+                                      ? "4"
+                                      : (cfg.branches?.length ?? 2) === 3
+                                        ? "3"
+                                        : "2"
+                                  }
                                   onChange={(countStr) => {
-                                    const targetCount = countStr === "3" ? 3 : 2;
+                                    const targetCount = Number(countStr) || 2;
                                     updateStep(selectedStep.id, (s) => {
                                       const current = s.config.branches ?? [];
                                       const nextBranches = [...current];
@@ -2144,45 +2888,85 @@ export function WorkflowNetEditorModal({
 
                             <InspectorField label="分支 Bot">
                               <div className="flex flex-col gap-1.5">
-                                {(cfg.branches ?? []).map((br, bIdx) => (
-                                  <div key={br.id} className="flex items-center gap-2">
-                                    <span className="w-[26px] shrink-0 text-[11px] text-[var(--ink-muted)]">
-                                      {`路${bIdx + 1}`}
-                                    </span>
-                                    <select
-                                      value={br.botId ?? ""}
-                                      onChange={(e) => {
-                                        const botId = e.target.value || null;
-                                        updateStep(selectedStep.id, (s) => ({
-                                          ...s,
-                                          config: {
-                                            ...s.config,
-                                            branches: (s.config.branches ?? []).map((item) =>
-                                              item.id === br.id
-                                                ? {
-                                                    ...item,
-                                                    botId,
-                                                    botName: botId
-                                                      ? (botNameById.get(botId) ?? null)
-                                                      : null,
-                                                  }
-                                                : item,
-                                            ),
-                                          },
-                                        }));
+                                {(cfg.branches ?? []).map((br, bIdx) => {
+                                  const isFocusedRow = focusedBranchId === br.id;
+                                  return (
+                                    <div
+                                      key={br.id}
+                                      onClick={() => setFocusedBranchId(br.id)}
+                                      className="flex items-center gap-1.5 rounded-[7px] px-1.5 py-1 transition-colors"
+                                      style={{
+                                        background: isFocusedRow
+                                          ? "color-mix(in srgb, var(--ink-primary) 5%, transparent)"
+                                          : "transparent",
+                                        border: isFocusedRow
+                                          ? "0.5px solid color-mix(in srgb, var(--ink-primary) 38%, transparent)"
+                                          : "0.5px solid transparent",
                                       }}
-                                      className={selectClass}
-                                      style={{ border: "0.5px solid var(--edge-hairline)" }}
                                     >
-                                      <option value="">自动选择 Bot</option>
-                                      {snapshot.bots.map((b) => (
-                                        <option key={b.id} value={b.id}>
-                                          {b.name}
-                                        </option>
-                                      ))}
-                                    </select>
-                                  </div>
-                                ))}
+                                      <span className="w-[34px] shrink-0 text-[11px] font-medium text-[var(--ink-muted)]">
+                                        {`分支${bIdx + 1}`}
+                                      </span>
+                                      <select
+                                        value={br.botId ?? ""}
+                                        onChange={(e) => {
+                                          const botId = e.target.value || null;
+                                          updateStep(selectedStep.id, (s) => ({
+                                            ...s,
+                                            config: {
+                                              ...s.config,
+                                              branches: (s.config.branches ?? []).map((item) =>
+                                                item.id === br.id
+                                                  ? {
+                                                      ...item,
+                                                      botId,
+                                                      botName: botId
+                                                        ? (botNameById.get(botId) ?? null)
+                                                        : null,
+                                                    }
+                                                  : item,
+                                              ),
+                                            },
+                                          }));
+                                        }}
+                                        className={selectClass}
+                                        style={{ border: "0.5px solid var(--edge-hairline)" }}
+                                      >
+                                        <option value="">自动选择 Bot</option>
+                                        {snapshot.bots.map((b) => (
+                                          <option key={b.id} value={b.id}>
+                                            {b.name}
+                                          </option>
+                                        ))}
+                                      </select>
+                                      {(cfg.branches?.length ?? 0) > 2 ? (
+                                        <button
+                                          type="button"
+                                          title="移除此分支"
+                                          aria-label={`移除分支 ${bIdx + 1}`}
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            updateStep(selectedStep.id, (s) => ({
+                                              ...s,
+                                              config: {
+                                                ...s.config,
+                                                branches: (s.config.branches ?? []).filter(
+                                                  (item) => item.id !== br.id,
+                                                ),
+                                              },
+                                            }));
+                                            if (focusedBranchId === br.id) {
+                                              setFocusedBranchId(null);
+                                            }
+                                          }}
+                                          className="tp-press inline-flex h-[24px] w-[24px] shrink-0 cursor-pointer items-center justify-center rounded-[5px] border-0 bg-transparent text-[var(--ink-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--status-danger)]"
+                                        >
+                                          <X size={11} />
+                                        </button>
+                                      ) : null}
+                                    </div>
+                                  );
+                                })}
                               </div>
                             </InspectorField>
 

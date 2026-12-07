@@ -19,6 +19,8 @@ import {
   type TaskLineItem,
   type ThinkingModulePreset,
   type WorkflowExecutionMode,
+  type WorkflowNetEdge,
+  type WorkflowNetNode,
   type WorkflowTopMode,
   canFileAccessManage,
   canFileAccessWrite,
@@ -67,6 +69,8 @@ import {
 } from "./runtime/loop-engine.ts";
 import { classifyMessagePushKind, notifyPairedMobiles } from "./runtime/push-notify.ts";
 import { loadUserSettings } from "./runtime/settings-store.ts";
+import { listWorkflowNetRuns, startEphemeralWorkflowNetRun } from "./runtime/workflow-net.ts";
+import { buildRealWorkflowAgentExecutorForStore } from "./routes-ext.ts";
 import {
   notifyBotCompletedForWakeups,
   registerWakeupDispatcher,
@@ -2703,6 +2707,249 @@ function handleBotTurnCompleteHandoff(
   );
 }
 
+export interface ExplicitWorkflowDirectiveSpec {
+  name: string;
+  description: string;
+  nodes: WorkflowNetNode[];
+  edges: WorkflowNetEdge[];
+}
+
+export function detectExplicitWorkflowDirective(rawText: string): ExplicitWorkflowDirectiveSpec | null {
+  const text = rawText.trim();
+  if (!text || text.length < 4) return null;
+  // Skip pure questions asking *about* a workflow rather than commanding one
+  if (/(?:好不好|行不行|是不是|是否|什么意思|怎么用|吗[？?]?|么[？?]?)$/.test(text)) {
+    return null;
+  }
+
+  // 1) Explicit Blind Multi-Model Arena ("按照两路盲选..." / "三路盲选..." / "多模型盲选...")
+  const blindMatch =
+    text.match(/(?:按照?|用|走|启动|执行)[^，。！？\n]{0,12}(两路盲选|三路盲选|多模型盲选)/) ??
+    text.match(/^(两路盲选|三路盲选|多模型盲选)(?:[：:，,\s]|来|做|实现|设计|输出|对比|直出)/);
+  if (blindMatch) {
+    const labelToken = blindMatch[1]!;
+    const branchCount = /三路盲选/.test(labelToken) ? 3 : 2;
+    const branchDesignFirst = /先设计|设计直出/.test(text);
+    const branchExecuteMode: "direct" | "tdd" | "readonly" = /tdd/i.test(text)
+      ? "tdd"
+      : /只读|分析|调研/.test(text)
+        ? "readonly"
+        : "direct";
+    const requireApproval = /审批|拍板|确认/.test(text);
+    const branchLetters = ["A", "B", "C"];
+    const branches = Array.from({ length: branchCount }, (_, idx) => ({
+      id: `b_blind_${idx + 1}`,
+      label: `候选方案 ${branchLetters[idx] ?? idx + 1}`,
+      access: (branchExecuteMode === "readonly" ? "read" : "write") as "read" | "write",
+      instruction: branchDesignFirst
+        ? `独立先完成简要设计，再按${branchExecuteMode === "tdd" ? " TDD " : "直出"}模式给出完整方案（候选 ${branchLetters[idx] ?? idx + 1}）`
+        : `独立完成问题分析与完整方案作答，不参考其他候选输出（候选 ${branchLetters[idx] ?? idx + 1}）`,
+    }));
+    const name = branchDesignFirst ? `${labelToken}设计直出` : labelToken;
+    return {
+      name,
+      description: text.slice(0, 160),
+      nodes: [
+        { id: "n_trigger", type: "trigger", label: "手动启动", x: 60, y: 140, config: { triggerKind: "manual" } },
+        {
+          id: "n_dispatch",
+          type: "parallel",
+          label: name,
+          x: 320,
+          y: 140,
+          config: {
+            blockKind: "dispatch",
+            dispatchCategory: "blind",
+            blindMode: true,
+            branchDesignFirst,
+            branchExecuteMode,
+            branches,
+          },
+        },
+        {
+          id: "n_converge",
+          type: "agent",
+          label: requireApproval ? "对比呈现 → 拍板" : "盲审对比与裁决",
+          x: 600,
+          y: 140,
+          config: {
+            blockKind: "converge",
+            convergeMode: requireApproval ? "present_all" : "blind_judge",
+            requireApproval,
+            ...(requireApproval ? { approverKind: "requester" as const } : {}),
+            access: "read",
+            instruction:
+              "客观对比以下盲选候选输出，总结优劣取舍并给出推荐方案：\n{{n_dispatch.output}}",
+          },
+        },
+      ],
+      edges: [
+        { id: "e_1", from: "n_trigger", to: "n_dispatch" },
+        { id: "e_2", from: "n_dispatch", to: "n_converge" },
+      ],
+    };
+  }
+
+  // 2) Explicit "先设计再/后(直出|并行|TDD)"
+  const designMatch = text.match(
+    /(?:按照?|用|走|启动|执行)?[^，。！？\n]{0,8}先设计[^，。！？\n]{0,10}(?:再|后|然后|->|→)[^，。！？\n]{0,8}(直出|直接实现|直接落地|并行|TDD|tdd)/i,
+  );
+  if (designMatch) {
+    const isTdd = /tdd/i.test(text);
+    const isParallel = /并行/.test(text);
+    const requireApproval = /审批|拍板|确认/.test(text);
+    const designNode: WorkflowNetNode = {
+      id: "n_design",
+      type: "agent",
+      label: "只读架构与方案设计",
+      x: 300,
+      y: 140,
+      config: {
+        blockKind: "design",
+        access: "read",
+        effort: "medium",
+        instruction: "先只读梳理上下文与模块边界，输出清晰的设计方案与实现拆解",
+      },
+    };
+    if (isParallel) {
+      const modeLabel = isTdd ? "先设计 → TDD 并行执行" : "先设计 → 并行执行";
+      return {
+        name: modeLabel,
+        description: text.slice(0, 160),
+        nodes: [
+          { id: "n_trigger", type: "trigger", label: "手动启动", x: 60, y: 140, config: { triggerKind: "manual" } },
+          designNode,
+          {
+            id: "n_dispatch",
+            type: "parallel",
+            label: isTdd ? "TDD 并行派单" : "并行派单执行",
+            x: 540,
+            y: 140,
+            config: {
+              blockKind: "dispatch",
+              dispatchCategory: "parallel",
+              branchExecuteMode: isTdd ? "tdd" : "direct",
+              ...(isTdd ? { tddMode: true } : {}),
+              branches: [
+                {
+                  id: "b_impl_1",
+                  label: isTdd ? "分支 A · 核心逻辑 (TDD)" : "分支 A · 核心实现",
+                  access: "write",
+                  instruction: "按设计方案落地核心模块实现：\n{{n_design.output}}",
+                },
+                {
+                  id: "b_impl_2",
+                  label: isTdd ? "分支 B · 集成与测试 (TDD)" : "分支 B · 集成与验证",
+                  access: "write",
+                  instruction: "按设计方案完成集成与测试验收：\n{{n_design.output}}",
+                },
+              ],
+            },
+          },
+          {
+            id: "n_converge",
+            type: "agent",
+            label: "汇聚收口验收",
+            x: 780,
+            y: 140,
+            config: {
+              blockKind: "converge",
+              convergeMode: "merge",
+              requireApproval,
+              ...(requireApproval ? { approverKind: "requester" as const } : {}),
+              access: "read",
+              instruction: "汇总所有并行分支产出并输出最终验收结论：\n{{n_dispatch.output}}",
+            },
+          },
+        ],
+        edges: [
+          { id: "e_1", from: "n_trigger", to: "n_design" },
+          { id: "e_2", from: "n_design", to: "n_dispatch" },
+          { id: "e_3", from: "n_dispatch", to: "n_converge" },
+        ],
+      };
+    }
+
+    const modeLabel = isTdd ? "先设计 → TDD 实现" : "先设计 → 直接落地";
+    return {
+      name: modeLabel,
+      description: text.slice(0, 160),
+      nodes: [
+        { id: "n_trigger", type: "trigger", label: "手动启动", x: 60, y: 140, config: { triggerKind: "manual" } },
+        designNode,
+        {
+          id: "n_execute",
+          type: "agent",
+          label: isTdd ? "TDD 实现与验证" : "直接落地实现",
+          x: 540,
+          y: 140,
+          config: {
+            blockKind: "execute",
+            executeMode: isTdd ? "tdd" : "direct",
+            ...(isTdd ? { tddMode: true } : {}),
+            requireApproval,
+            ...(requireApproval ? { approverKind: "requester" as const } : {}),
+            access: "write",
+            instruction: "严格按照设计方案完成实现与验证：\n{{n_design.output}}",
+          },
+        },
+      ],
+      edges: [
+        { id: "e_1", from: "n_trigger", to: "n_design" },
+        { id: "e_2", from: "n_design", to: "n_execute" },
+      ],
+    };
+  }
+
+  // 3) Explicit "先采访再/后执行"
+  const interviewMatch = text.match(
+    /(?:按照?|用|走|启动|执行)?[^，。！？\n]{0,8}先采访[^，。！？\n]{0,10}(?:再|后|然后|->|→)[^，。！？\n]{0,8}(?:执行|实现|落地|开发)/,
+  );
+  if (interviewMatch) {
+    return {
+      name: "先采访对齐 → 直接执行",
+      description: text.slice(0, 160),
+      nodes: [
+        { id: "n_trigger", type: "trigger", label: "手动启动", x: 60, y: 140, config: { triggerKind: "manual" } },
+        {
+          id: "n_interview",
+          type: "agent",
+          label: "需求采访对齐",
+          x: 300,
+          y: 140,
+          config: {
+            blockKind: "interview",
+            requireApproval: true,
+            approverKind: "requester",
+            interviewFirst: true,
+            access: "read",
+            instruction: "先只读梳理需求盲点，提出关键决策问题并附推荐默认值，收敛清晰需求清单",
+          },
+        },
+        {
+          id: "n_execute",
+          type: "agent",
+          label: "按确认方案落地",
+          x: 540,
+          y: 140,
+          config: {
+            blockKind: "execute",
+            executeMode: "direct",
+            access: "write",
+            instruction: "严格按照已确认的需求清单完成实现与验证：\n{{n_interview.output}}",
+          },
+        },
+      ],
+      edges: [
+        { id: "e_1", from: "n_trigger", to: "n_interview" },
+        { id: "e_2", from: "n_interview", to: "n_execute" },
+      ],
+    };
+  }
+
+  return null;
+}
+
 export function postThreadMessage(
   store: ThreePaceStore,
   threadId: string,
@@ -3341,6 +3588,44 @@ export function postThreadMessage(
       snap.taskLines.unshift(createdTaskLine);
     }
 
+    if (
+      process.env.THREE_PACE_TEST_MODE !== "1" &&
+      !execOpts?.customRunner &&
+      !isReadOnlyDiscussion &&
+      !bot.isRemoteFriendBot &&
+      !activeWorkflow &&
+      !createdTaskLine
+    ) {
+      const nlWorkflowSpec = detectExplicitWorkflowDirective(body.text);
+      const hasActiveWfRun = nlWorkflowSpec
+        ? listWorkflowNetRuns(store, { threadId }).some(
+            (r) => r.status === "running" || r.status === "waiting_gate",
+          )
+        : false;
+      if (nlWorkflowSpec && !hasActiveWfRun) {
+        consumeOneShotGreenlight();
+        return {
+          response: {
+            ok: true,
+            message: userMsg,
+            botMessages,
+            thread,
+            reviewDiff: null,
+            ...(suggestedSingleTurnUpgrade ? { suggestedSingleTurnUpgrade } : {}),
+          },
+          deferredAiList: [],
+          deferredEphemeralWorkflow: {
+            spec: nlWorkflowSpec,
+            threadId,
+            projectId: thread.projectId ?? null,
+            triggerInput: body.text,
+            requesterUserId: senderUserId,
+            requesterName: senderName,
+          },
+        };
+      }
+    }
+
     if (useRealAsyncRun) {
       // Synchronously consume one-shot greenlight before releasing store.mutate so a concurrent
       // second message sent while this turn is running cannot also escape read-only mode.
@@ -3477,6 +3762,36 @@ export function postThreadMessage(
       { kind: pushKind, threadId, title: pushTitle, body: pushBody },
       { baseDir: store.dataDir },
     ).catch(() => {});
+  }
+
+  if ("deferredEphemeralWorkflow" in tx && tx.deferredEphemeralWorkflow) {
+    const wfJob = tx.deferredEphemeralWorkflow;
+    const snapNow = store.getSnapshot();
+    const ws = resolveThreadExecutionWorkspace(snapNow, wfJob.threadId);
+    const executor = buildRealWorkflowAgentExecutorForStore(store, false);
+    void startEphemeralWorkflowNetRun(
+      store,
+      {
+        name: wfJob.spec.name,
+        description: wfJob.spec.description,
+        nodes: wfJob.spec.nodes,
+        edges: wfJob.spec.edges,
+        threadId: wfJob.threadId,
+        projectId: wfJob.projectId,
+        createdBy: "user",
+      },
+      {
+        threadId: wfJob.threadId,
+        requesterUserId: wfJob.requesterUserId,
+        requesterName: wfJob.requesterName,
+        triggerInput: wfJob.triggerInput,
+        dryRun: false,
+        async: true,
+        ...(ws.cwd ? { cwd: ws.cwd } : {}),
+        ...(executor ? { executeAgentNode: executor } : {}),
+      },
+    );
+    return tx.response;
   }
 
   for (const deferred of tx.deferredAiList) {
@@ -4288,6 +4603,24 @@ export function pickMessageForBot(
     }
 
     if (bot.isRemoteFriendBot === true) {
+      const wakeupText = `@${bot.name} 请处理上面这条消息`;
+      const wakeupMsg: Message = {
+        id: makeId("msg"),
+        threadId,
+        role: "user",
+        kind: "text",
+        senderUserId: snap.me.id,
+        senderName: snap.me.name,
+        senderAvatarUrl: snap.me.avatarUrl ?? null,
+        text: wakeupText,
+        replyToId: messageId,
+        createdAt: Date.now(),
+      };
+      (snap.messagesByThread[threadId] ??= []).push(wakeupMsg);
+      thread.hidden = false;
+      thread.lastMessagePreview = wakeupText;
+      thread.lastMessageAt = wakeupMsg.createdAt;
+      helpers.emitMessage(wakeupMsg);
       return {
         response: {
           ok: true,
@@ -4296,8 +4629,10 @@ export function pickMessageForBot(
           replyToId: messageId,
           explicitBotId: bot.id,
           botMessages: [] as Message[],
+          wakeupMessage: wakeupMsg,
         },
         deferred: null,
+        p2pWakeupMsg: wakeupMsg,
       };
     }
 
@@ -4350,6 +4685,10 @@ export function pickMessageForBot(
       deferred: null,
     };
   });
+
+  if ("p2pWakeupMsg" in tx && tx.p2pWakeupMsg) {
+    pushMessageToP2pIfRegistered(store, threadId, tx.p2pWakeupMsg);
+  }
 
   if ("botMessages" in tx.response && Array.isArray(tx.response.botMessages) && tx.response.botMessages.length > 0) {
     for (const syncBotMsg of tx.response.botMessages) {

@@ -3320,6 +3320,57 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
     Boolean(bubbleTime) &&
     canUseInlineTrailingTimestamp(bodyText);
 
+  const msgUsage =
+    !isRemoteHuman && msg.role === "bot"
+      ? (
+          msg as Message & {
+            usage?: {
+              inputTokens?: number;
+              cacheReadTokens?: number;
+              cacheHitRatio?: number;
+            };
+          }
+        ).usage
+      : undefined;
+  const cacheReadTokens =
+    typeof msgUsage?.cacheReadTokens === "number" && Number.isFinite(msgUsage.cacheReadTokens)
+      ? msgUsage.cacheReadTokens
+      : 0;
+  const cacheHitRatio = (() => {
+    if (cacheReadTokens <= 0) return null;
+    if (
+      typeof msgUsage?.cacheHitRatio === "number" &&
+      Number.isFinite(msgUsage.cacheHitRatio) &&
+      msgUsage.cacheHitRatio > 0
+    ) {
+      return Math.min(1, Math.max(0, msgUsage.cacheHitRatio));
+    }
+    const inputTokens =
+      typeof msgUsage?.inputTokens === "number" && Number.isFinite(msgUsage.inputTokens)
+        ? msgUsage.inputTokens
+        : 0;
+    const denom = inputTokens + cacheReadTokens;
+    if (denom <= 0) return null;
+    return Math.min(1, Math.max(0, cacheReadTokens / denom));
+  })();
+  const cacheHitBadge =
+    !isLiveDraft && cacheReadTokens > 0 && cacheHitRatio !== null ? (
+      <span
+        title={`Prompt 缓存命中 ${Math.round(cacheHitRatio * 100)}%（复用 ${cacheReadTokens.toLocaleString()} tokens${
+          typeof msgUsage?.inputTokens === "number" && msgUsage.inputTokens > 0
+            ? ` · 输入 ${msgUsage.inputTokens.toLocaleString()} tokens`
+            : ""
+        }）`}
+        className="tp-tabular inline-flex shrink-0 items-center rounded-full px-1.5 py-[1px] text-[10px] leading-tight text-[var(--ink-muted)] select-none"
+        style={{
+          background: "var(--bg-subtle)",
+          border: "0.5px solid var(--edge-hairline)",
+        }}
+      >
+        {`缓存 ${Math.round(cacheHitRatio * 100)}%`}
+      </span>
+    ) : null;
+
   const canBotInlineTime =
     !isRemoteHuman &&
     shouldRenderBotBubble &&
@@ -3329,6 +3380,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
     hasTextBody &&
     matchedDiffs.length === 0 &&
     !hasSettledScaffolding &&
+    !cacheHitBadge &&
     reactions.length === 0 &&
     Boolean(bubbleTime) &&
     canUseInlineTrailingTimestamp(bodyText);
@@ -3756,17 +3808,23 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
                         align="start"
                         onToggle={(emoji) => void handleToggleReaction(emoji)}
                       />
+                      <div className="ml-auto flex shrink-0 items-center gap-1.5">
+                        {cacheHitBadge}
+                        {bubbleTime ? (
+                          <span className="tp-tabular shrink-0 text-[10.5px] leading-none text-[var(--ink-muted)] select-none">
+                            {bubbleTime}
+                          </span>
+                        ) : null}
+                      </div>
+                    </div>
+                  ) : bubbleTime || cacheHitBadge ? (
+                    <div className="mt-1 flex items-center justify-end gap-1.5">
+                      {cacheHitBadge}
                       {bubbleTime ? (
-                        <span className="tp-tabular ml-auto shrink-0 text-[10.5px] leading-none text-[var(--ink-muted)] select-none">
+                        <span className="tp-tabular text-[10.5px] leading-none text-[var(--ink-muted)] select-none">
                           {bubbleTime}
                         </span>
                       ) : null}
-                    </div>
-                  ) : bubbleTime ? (
-                    <div className="mt-1 flex justify-end">
-                      <span className="tp-tabular text-[10.5px] leading-none text-[var(--ink-muted)] select-none">
-                        {bubbleTime}
-                      </span>
                     </div>
                   ) : null
                 ) : null}

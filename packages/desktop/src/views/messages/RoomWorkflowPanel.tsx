@@ -20,6 +20,7 @@ import {
   Plus,
   Sparkles,
   X,
+  Zap,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { desktopApi } from "../../lib/api.ts";
@@ -120,11 +121,13 @@ export function RoomWorkflowPanel({
     net: WorkflowNetDefinition | null;
     defaultKind: WorkflowNetKind;
     activeRun: WorkflowNetRun | null;
+    ephemeralMode: boolean;
   }>({
     open: false,
     net: null,
     defaultKind: "run",
     activeRun: null,
+    ephemeralMode: false,
   });
 
   // Reset optimistic toggle when switching rooms
@@ -250,6 +253,7 @@ export function RoomWorkflowPanel({
         net: res.net,
         defaultKind: res.net.kind,
         activeRun: null,
+        ephemeralMode: false,
       });
     } finally {
       setGenerating(false);
@@ -277,6 +281,7 @@ export function RoomWorkflowPanel({
         net: res.net,
         defaultKind: res.net.kind,
         activeRun: null,
+        ephemeralMode: false,
       });
     } finally {
       setDistilling(false);
@@ -316,6 +321,7 @@ export function RoomWorkflowPanel({
           net: gen.net,
           defaultKind: "run",
           activeRun: null,
+          ephemeralMode: false,
         });
       } else {
         handleAttachNetToComposer(gen.net);
@@ -343,6 +349,7 @@ export function RoomWorkflowPanel({
       net: preferred ?? workflowPresets[0] ?? null,
       defaultKind: preferred?.kind ?? workflowPresets[0]?.kind ?? "run",
       activeRun: activeRuns[0] ?? null,
+      ephemeralMode: false,
     });
   };
 
@@ -365,14 +372,14 @@ export function RoomWorkflowPanel({
         className="flex flex-col gap-1.5 py-2.5"
         style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
       >
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-[11px] font-medium text-[var(--ink-tertiary)]">工作流预设</span>
+        <div className="flex items-center justify-between gap-1.5">
+          <span className="shrink-0 text-[11px] font-medium text-[var(--ink-tertiary)]">工作流预设</span>
           <div className="flex items-center gap-1">
             <button
               type="button"
               onClick={() => setCreatePanelOpen((v) => !v)}
               title={createPanelOpen ? "收起 AI 生成" : "AI 一句话生成 / 沉淀工作流"}
-              className="tp-press inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-tertiary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+              className="tp-press inline-flex h-[22px] w-[22px] shrink-0 cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-tertiary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
             >
               {createPanelOpen ? <X size={11} /> : <Sparkles size={11} />}
             </button>
@@ -384,9 +391,28 @@ export function RoomWorkflowPanel({
                   net: null,
                   defaultKind: "run",
                   activeRun: null,
+                  ephemeralMode: true,
                 })
               }
-              className="tp-press inline-flex h-[22px] cursor-pointer items-center gap-0.5 rounded-[6px] border-0 bg-transparent px-1.5 text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+              title="临时拼装一次工作流，仅本次执行，不保存到预设"
+              className="tp-press inline-flex h-[22px] shrink-0 cursor-pointer items-center gap-0.5 whitespace-nowrap rounded-[6px] bg-transparent px-1.5 text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+              style={{ border: "0.5px solid var(--edge-hairline)" }}
+            >
+              <Zap size={10.5} />
+              <span>临时拼一次</span>
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                setEditorState({
+                  open: true,
+                  net: null,
+                  defaultKind: "run",
+                  activeRun: null,
+                  ephemeralMode: false,
+                })
+              }
+              className="tp-press inline-flex h-[22px] shrink-0 cursor-pointer items-center gap-0.5 whitespace-nowrap rounded-[6px] border-0 bg-transparent px-1.5 text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
             >
               <Plus size={11} />
               <span>新建工作流</span>
@@ -445,6 +471,7 @@ export function RoomWorkflowPanel({
                     net: null,
                     defaultKind: "run",
                     activeRun: null,
+                    ephemeralMode: false,
                   })
                 }
                 className="tp-press inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1 rounded-[7px] bg-transparent px-2 text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
@@ -493,6 +520,7 @@ export function RoomWorkflowPanel({
                         net: linkedNet,
                         defaultKind: linkedNet.kind,
                         activeRun: run,
+                        ephemeralMode: false,
                       });
                     }}
                     className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 border-0 bg-transparent p-0 text-left"
@@ -582,6 +610,7 @@ export function RoomWorkflowPanel({
                             net: tpl,
                             defaultKind: tpl.kind,
                             activeRun: null,
+                            ephemeralMode: false,
                           })
                         }
                         title="编辑工作流"
@@ -683,6 +712,7 @@ export function RoomWorkflowPanel({
                             net: tpl,
                             defaultKind: tpl.kind,
                             activeRun: null,
+                            ephemeralMode: false,
                           })
                         }
                         className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 border-0 bg-transparent p-0 text-left"
@@ -723,6 +753,7 @@ export function RoomWorkflowPanel({
                               net: tpl,
                               defaultKind: tpl.kind,
                               activeRun: null,
+                              ephemeralMode: false,
                             })
                           }
                           title="编辑工作流"
@@ -763,6 +794,7 @@ export function RoomWorkflowPanel({
         net={editorState.net}
         defaultKind={editorState.defaultKind}
         activeRun={editorState.activeRun}
+        ephemeralMode={editorState.ephemeralMode}
         threadId={threadId}
         projectId={project?.id ?? null}
         onClose={() => setEditorState((prev) => ({ ...prev, open: false }))}

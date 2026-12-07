@@ -17,6 +17,8 @@ import {
   type ReviewDiffItem,
   type SkillItem,
   type WorkflowExecutionMode,
+  type WorkflowNetEdge,
+  type WorkflowNetNode,
   type WorkflowTopMode,
 } from "@3pace/shared";
 import {
@@ -934,7 +936,16 @@ export function ChatStream({
   );
 
   const [attachedWorkflowByThread, setAttachedWorkflowByThread] = useState<
-    Record<string, { netId: string; netName: string } | null>
+    Record<
+      string,
+      {
+        netId?: string;
+        ephemeral?: boolean;
+        netName: string;
+        nodes?: WorkflowNetNode[];
+        edges?: WorkflowNetEdge[];
+      } | null
+    >
   >({});
   const attachedWorkflow = currentThreadId
     ? (attachedWorkflowByThread[currentThreadId] ?? null)
@@ -943,12 +954,33 @@ export function ChatStream({
   useEffect(() => {
     const onAttachWorkflow = (e: Event) => {
       const detail = (
-        e as CustomEvent<{ threadId?: string; netId?: string; netName?: string }>
+        e as CustomEvent<{
+          threadId?: string;
+          netId?: string;
+          ephemeral?: boolean;
+          netName?: string;
+          nodes?: WorkflowNetNode[];
+          edges?: WorkflowNetEdge[];
+        }>
       ).detail;
-      if (!detail?.threadId || !detail.netId || !detail.netName) return;
+      if (!detail?.threadId || !detail.netName) return;
+      const isEphemeral = Boolean(
+        detail.ephemeral && Array.isArray(detail.nodes) && Array.isArray(detail.edges),
+      );
+      if (!isEphemeral && !detail.netId) return;
       setAttachedWorkflowByThread((prev) => ({
         ...prev,
-        [detail.threadId!]: { netId: detail.netId!, netName: detail.netName! },
+        [detail.threadId!]: isEphemeral
+          ? {
+              ephemeral: true,
+              netName: detail.netName!,
+              nodes: detail.nodes,
+              edges: detail.edges,
+            }
+          : {
+              netId: detail.netId!,
+              netName: detail.netName!,
+            },
       }));
       if (detail.threadId === currentThreadId) {
         window.requestAnimationFrame(() => inputRef.current?.focus());
@@ -2167,8 +2199,16 @@ export function ChatStream({
       setAwaitingBotReply(null);
       return;
     }
-    const lastVisible = visibleMessages[visibleMessages.length - 1];
-    if (lastVisible && lastVisible.role === "bot" && (lastVisible.createdAt ?? 0) >= awaitingBotReply.at - 1000) {
+    const lastVisible = visibleMessages[visibleMessages.length - 1] as
+      | (Message & { streaming?: boolean; isRemoteFriend?: boolean; senderFriendId?: string | null })
+      | undefined;
+    if (
+      lastVisible &&
+      lastVisible.role === "bot" &&
+      !lastVisible.isRemoteFriend &&
+      !lastVisible.senderFriendId &&
+      (lastVisible.streaming === true || (lastVisible.createdAt ?? 0) >= awaitingBotReply.at - 1000)
+    ) {
       setAwaitingBotReply(null);
     }
   }, [awaitingBotReply, currentThreadId, visibleMessages]);
@@ -2495,15 +2535,30 @@ export function ChatStream({
         loopMaxRounds: loopMaxRoundsToSend,
       });
       if (wf) {
-        void desktopApi
-          .runWorkflowNet(wf.netId, {
-            threadId: sendThreadId,
-            triggerInput: finalText,
-            requesterName: snapshot.me.name,
-            async: true,
-            includeRecentContext: true,
-          })
-          .then(() => refreshSnapshot());
+        if (wf.ephemeral && wf.nodes && wf.edges) {
+          void desktopApi
+            .runEphemeralWorkflowNet({
+              threadId: sendThreadId,
+              name: wf.netName,
+              nodes: wf.nodes,
+              edges: wf.edges,
+              triggerInput: finalText,
+              requesterName: snapshot.me.name,
+              async: true,
+              includeRecentContext: true,
+            })
+            .then(() => refreshSnapshot());
+        } else if (wf.netId) {
+          void desktopApi
+            .runWorkflowNet(wf.netId, {
+              threadId: sendThreadId,
+              triggerInput: finalText,
+              requesterName: snapshot.me.name,
+              async: true,
+              includeRecentContext: true,
+            })
+            .then(() => refreshSnapshot());
+        }
       }
     } catch {
       setAwaitingBotReply(null);
@@ -2759,15 +2814,28 @@ export function ChatStream({
     if (messages.length === 0) return ids;
     let lastUserIdx = -1;
     for (let i = messages.length - 1; i >= 0; i -= 1) {
-      if (messages[i]?.role === "user") {
+      const candidate = messages[i] as (Message & { isRemoteFriend?: boolean }) | undefined;
+      if (candidate?.role === "user" || candidate?.isRemoteFriend) {
         lastUserIdx = i;
         break;
       }
     }
     const seenBotIds = new Set<string>();
     for (let i = messages.length - 1; i > lastUserIdx; i -= 1) {
-      const m = messages[i];
-      if (!m || m.role !== "bot") continue;
+      const m = messages[i] as
+        | (Message & {
+            streaming?: boolean;
+            isRemoteFriend?: boolean;
+            senderFriendId?: string | null;
+            toolCalls?: Array<{ status?: string }>;
+          })
+        | undefined;
+      if (!m || m.role !== "bot" || m.isRemoteFriend || m.senderFriendId) continue;
+      const hasRunningTool =
+        Array.isArray(m.toolCalls) && m.toolCalls.some((tc) => tc?.status === "running");
+      if (m.streaming === true || hasRunningTool) {
+        ids.add(m.id);
+      }
       const bid = m.senderBotId ?? (!group ? dmBot?.id : undefined);
       if (!bid || seenBotIds.has(bid)) continue;
       seenBotIds.add(bid);
@@ -2866,10 +2934,21 @@ export function ChatStream({
   const lastVisibleIsHuman = Boolean(
     lastVisibleMsg && (lastVisibleMsg.role === "user" || lastVisibleMsg.isRemoteFriend),
   );
+  const hasVisibleStreamingBot = visibleMessages.some((m) => {
+    if (m.role !== "bot") return false;
+    const raw = m as Message & {
+      streaming?: boolean;
+      isRemoteFriend?: boolean;
+      senderFriendId?: string | null;
+    };
+    if (raw.isRemoteFriend || raw.senderFriendId) return false;
+    return streamingMessageIds.has(m.id) || raw.streaming === true;
+  });
   const showInstantLiveDraft =
-    hasActiveSuppressedPlanning ||
-    isAwaitingInstantDraft ||
-    (isThreadBusy && lastVisibleIsHuman);
+    !hasVisibleStreamingBot &&
+    (hasActiveSuppressedPlanning ||
+      isAwaitingInstantDraft ||
+      (isThreadBusy && lastVisibleIsHuman));
 
   const instantLiveDraftBot = (() => {
     const suppressedBotId = suppressedPendingMessages[suppressedPendingMessages.length - 1]?.senderBotId;
@@ -3727,7 +3806,11 @@ export function ChatStream({
                   }}
                 >
                   <Zap size={11} strokeWidth={2} className="shrink-0 text-[var(--ink-secondary)]" />
-                  <span className="truncate">工作流：{attachedWorkflow.netName}</span>
+                  <span className="truncate">
+                    {attachedWorkflow.ephemeral
+                      ? `临时工作流：${attachedWorkflow.netName}`
+                      : `工作流：${attachedWorkflow.netName}`}
+                  </span>
                   <button
                     type="button"
                     aria-label="移除挂载的工作流"

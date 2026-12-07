@@ -14,11 +14,20 @@ export interface CliToolEvent {
   summary?: string;
 }
 
+export interface LlmTokenUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  cacheHitRatio: number;
+}
+
 export type CliStreamEvent =
   | { kind: "text"; text: string }
   | { kind: "status"; statusText: string }
   | { kind: "session"; sessionId: string }
-  | { kind: "tool_event"; tool: CliToolEvent };
+  | { kind: "tool_event"; tool: CliToolEvent }
+  | { kind: "usage"; usage: LlmTokenUsage };
 
 export type CliEffortLevel = NonNullable<Bot["effortLevel"]>;
 
@@ -38,6 +47,7 @@ export interface RunCliEngineOptions {
   onStatus?: (statusText: string) => void;
   onToolEvent?: (tool: CliToolEvent) => void;
   onSessionId?: (sessionId: string) => void;
+  onUsage?: (usage: LlmTokenUsage) => void;
   onActivity?: () => void;
 }
 
@@ -125,6 +135,60 @@ function formatCommandStatus(command: unknown): string {
     return `正在执行命令: ${compact.slice(0, 36)}`;
   }
   return "正在执行命令…";
+}
+
+function toNonNegInt(val: unknown): number {
+  return typeof val === "number" && Number.isFinite(val) && val > 0 ? Math.round(val) : 0;
+}
+
+export function extractTokenUsageFromRecord(rec: Record<string, unknown>): LlmTokenUsage | null {
+  const evtRec = asRecord(rec.event);
+  const candidates: Array<Record<string, unknown> | undefined> = [
+    asRecord(rec.usage),
+    asRecord(asRecord(rec.message)?.usage),
+    asRecord(asRecord(rec.result)?.usage),
+    asRecord(asRecord(rec.step_update)?.usage),
+    asRecord(asRecord(rec.response)?.usage),
+    asRecord(evtRec?.usage),
+    asRecord(asRecord(evtRec?.message)?.usage),
+    rec,
+  ];
+  for (const src of candidates) {
+    if (!src) continue;
+    const hasPromptTokens = typeof src.prompt_tokens === "number" || typeof src.promptTokens === "number";
+    const inputTokens = toNonNegInt(
+      src.input_tokens ?? src.prompt_tokens ?? src.inputTokens ?? src.promptTokens,
+    );
+    const outputTokens = toNonNegInt(
+      src.output_tokens ?? src.completion_tokens ?? src.outputTokens ?? src.completionTokens,
+    );
+    const promptDetails = asRecord(src.prompt_tokens_details) ?? asRecord(src.input_tokens_details);
+    const cacheReadTokens = toNonNegInt(
+      src.cache_read_input_tokens ??
+        src.cached_tokens ??
+        promptDetails?.cached_tokens ??
+        src.cacheReadTokens,
+    );
+    const cacheCreationTokens = toNonNegInt(
+      src.cache_creation_input_tokens ?? src.cacheCreationTokens,
+    );
+    if (inputTokens + outputTokens + cacheReadTokens + cacheCreationTokens === 0) continue;
+    const totalPrompt = hasPromptTokens
+      ? Math.max(inputTokens, cacheReadTokens + cacheCreationTokens)
+      : inputTokens + cacheReadTokens + cacheCreationTokens;
+    const cacheHitRatio =
+      totalPrompt > 0
+        ? Math.min(1, Math.max(0, Number((cacheReadTokens / totalPrompt).toFixed(4))))
+        : 0;
+    return {
+      inputTokens,
+      outputTokens,
+      cacheReadTokens,
+      cacheCreationTokens,
+      cacheHitRatio,
+    };
+  }
+  return null;
 }
 
 function extractSessionId(evt: Record<string, unknown>): string | null {
@@ -222,6 +286,10 @@ export function parseCliEvent(engine: AiEngineId, line: string): CliStreamEvent[
     const sessionId = extractSessionId(evt);
     if (sessionId) {
       events.push({ kind: "session", sessionId });
+    }
+    const usage = extractTokenUsageFromRecord(evt);
+    if (usage) {
+      events.push({ kind: "usage", usage });
     }
 
     if (engine === "claude") {
@@ -868,6 +936,8 @@ export async function runCliEngine(
           options?.onStatus?.(evt.statusText);
         } else if (evt.kind === "tool_event") {
           options?.onToolEvent?.(evt.tool);
+        } else if (evt.kind === "usage") {
+          options?.onUsage?.(evt.usage);
         } else if (evt.kind === "text") {
           const trimmedAcc = accumulated.trim();
           const trimmedEvt = evt.text.trim();
@@ -1089,6 +1159,7 @@ export interface RunOpenAiStreamOptions {
   maxToolIterations?: number;
   onStatus?: (statusText: string) => void;
   onToolEvent?: (tool: CliToolEvent) => void;
+  onUsage?: (usage: LlmTokenUsage) => void;
 }
 
 interface ChatCompletionToolCall {
@@ -1116,6 +1187,7 @@ async function executeSingleOpenAiTurn(
   signal: AbortSignal,
   onDelta: (chunk: string) => void,
   onActivity?: () => void,
+  onUsage?: (usage: LlmTokenUsage) => void,
 ): Promise<{ text: string; toolCalls: ChatCompletionToolCall[]; status: number }> {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (apiKey && apiKey.trim()) {
@@ -1151,6 +1223,8 @@ async function executeSingleOpenAiTurn(
     const msg = json.choices?.[0]?.message;
     const text = typeof msg?.content === "string" ? msg.content : "";
     if (text) onDelta(text);
+    const jsonUsage = extractTokenUsageFromRecord(json as unknown as Record<string, unknown>);
+    if (jsonUsage) onUsage?.(jsonUsage);
     const toolCalls: ChatCompletionToolCall[] = (msg?.tool_calls ?? [])
       .filter((tc) => Boolean(tc?.function?.name))
       .map((tc, idx) => ({
@@ -1188,6 +1262,8 @@ async function executeSingleOpenAiTurn(
         }>;
       };
       const delta = json.choices?.[0]?.delta;
+      const chunkUsage = extractTokenUsageFromRecord(json as unknown as Record<string, unknown>);
+      if (chunkUsage) onUsage?.(chunkUsage);
       if (typeof delta?.content === "string" && delta.content.length > 0) {
         turnText += delta.content;
         onDelta(delta.content);
@@ -1300,6 +1376,7 @@ export async function runOpenAiStream(
         signal,
         onDelta,
         onActivity,
+        options?.onUsage,
       );
     } catch (err) {
       const status = (err as { status?: number })?.status;
@@ -1314,6 +1391,7 @@ export async function runOpenAiStream(
           signal,
           onDelta,
           onActivity,
+          options?.onUsage,
         );
       } else {
         throw err;

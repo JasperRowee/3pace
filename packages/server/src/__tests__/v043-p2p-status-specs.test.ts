@@ -261,7 +261,7 @@ describe("v0.4.3 P2P envelope bloat fix, 8-state bot status, shared specs & work
     const matchedMsgs = msgs.filter((m) => m.id === streamMsgId);
     expect(matchedMsgs).toHaveLength(1);
     expect(matchedMsgs[0]!.text).toBe("正在分析架构...已完成初步方案！");
-    expect(matchedMsgs[0]!.isRemoteFriend).toBe(true);
+    expect(matchedMsgs[0]!.isRemoteFriend).toBe(false);
 
     // Transition back to idle
     const idleRes = sync.handleIncomingBotTurnStatus({
@@ -332,19 +332,16 @@ describe("v0.4.3 P2P envelope bloat fix, 8-state bot status, shared specs & work
     }
   });
 
-  it("4. Workflow net completion posts a visible summary message after final gate approval & includes 2-way blind preset", async () => {
+  it("4. Workflow net completion posts a visible summary message after final gate approval & keeps clean 8 built-in presets", async () => {
     const presets = listWorkflowNets(store);
-    const blindPreset = presets.find((n) => n.id === "tpl_blind_2way_design_direct");
+    expect(presets.filter((n) => n.builtIn)).toHaveLength(8);
+    expect(presets.find((n) => n.id === "tpl_blind_2way_design_direct")).toBeUndefined();
+    const blindPreset = presets.find((n) => n.id === "tpl_multi_model_blind_arena");
     expect(blindPreset).toBeDefined();
-    expect(blindPreset!.name).toBe("两路盲选设计直出");
     const dispatchNode = blindPreset!.nodes.find((n) => n.config.blockKind === "dispatch");
     const convergeNode = blindPreset!.nodes.find((n) => n.config.blockKind === "converge");
     expect(dispatchNode?.config.dispatchCategory).toBe("blind");
-    expect(dispatchNode?.config.branchDesignFirst).toBe(true);
-    expect(dispatchNode?.config.branchExecuteMode).toBe("direct");
-    expect(dispatchNode?.config.effort).toBe("medium");
-    expect(convergeNode?.config.convergeMode).toBe("present_all");
-    expect(convergeNode?.config.requireApproval).toBe(true);
+    expect(convergeNode?.config.convergeMode).toBe("blind_judge");
 
     // Run tpl_design_parallel_gate (which pauses at final gate n_gate)
     const startRes = await startWorkflowNetRun(store, "tpl_design_parallel_gate", {

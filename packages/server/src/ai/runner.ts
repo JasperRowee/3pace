@@ -85,6 +85,7 @@ import { generateImage, generateVideo } from "./media-gen.ts";
 import {
   type CliEngineId,
   type CliToolEvent,
+  type LlmTokenUsage,
   type OpenAiToolDefinition,
   type OpenAiToolExecutor,
   type StreamRunHandle,
@@ -112,6 +113,7 @@ export interface RecordedToolCall {
 
 type MessageWithToolCalls = Message & {
   toolCalls?: RecordedToolCall[];
+  usage?: LlmTokenUsage;
 };
 
 export interface TurnCompleteInfo {
@@ -2107,7 +2109,7 @@ export function buildSplitPromptContext(
         ? (snap.thinkingPresets ?? []).find((p) => p.id === effectivePresetId)
         : undefined;
 
-  if (!isReadOnlyDiscussion && resolvedPreset?.slotSkillMap) {
+  if (resolvedPreset?.slotSkillMap) {
     const preset = resolvedPreset;
     if (preset?.slotSkillMap) {
       const seenSkillIds = new Set<string>();
@@ -2125,9 +2127,22 @@ export function buildSplitPromptContext(
         if (skill) resolvedSlots.push({ slotName, skill });
       }
 
-      // Intent-aware compact selection when a preset has > 4 slots (e.g. preset_all_in with 10 slots)
-      let selectedSlots = resolvedSlots;
-      if (resolvedSlots.length > 4) {
+      // In read-only discussion mode, limit to read-safe analysis/design slots rather than skipping completely
+      const READ_SAFE_SLOT_RE =
+        /架构|规划|\bplan\b|\bui\b|设计|design|审查|review|调研|运营|research|\bops\b|文档|写作|\bdocs?\b|排查|调试|debug|分析|analysis/i;
+      const candidateSlots = isReadOnlyDiscussion
+        ? (() => {
+            const readSafe = resolvedSlots.filter(({ slotName, skill }) =>
+              READ_SAFE_SLOT_RE.test(`${slotName} ${skill.id} ${skill.slug}`),
+            );
+            return readSafe.length > 0 ? readSafe : resolvedSlots.slice(0, 3);
+          })()
+        : resolvedSlots;
+
+      // Prompt-cache stability: when <= 6 slots, keep ALL slots in deterministic order so the static prefix
+      // stays identical across turns instead of rotating. Only apply intent-aware compacting when > 6 slots.
+      let selectedSlots = candidateSlots;
+      if (candidateSlots.length > 6) {
         const latestUserText =
           userPrompt?.trim() ||
           [...(snap.messagesByThread[threadId] ?? [])]
@@ -2136,6 +2151,7 @@ export function buildSplitPromptContext(
           "";
         const promptLower = latestUserText.toLowerCase();
         const isCodingOrModTask =
+          !isReadOnlyDiscussion &&
           /(代码|实现|开发|修复|重构|改造|新增|优化|修改|接口|函数|组件|页面|bug|fix|implement|refactor|code|build|api|endpoint|test|pr|diff)/i.test(
             latestUserText,
           );
@@ -2193,7 +2209,7 @@ export function buildSplitPromptContext(
           },
         ];
 
-        const scored = resolvedSlots.map((entry, idx) => {
+        const scored = candidateSlots.map((entry, idx) => {
           let score = 0;
           const slotKey = `${entry.slotName} ${entry.skill.id} ${entry.skill.slug}`;
           for (const rule of SLOT_SIGNAL_PATTERNS) {
@@ -2216,7 +2232,10 @@ export function buildSplitPromptContext(
 
         scored.sort((a, b) => (b.score !== a.score ? b.score - a.score : a.idx - b.idx));
         const maxSlots = isCodingOrModTask ? 4 : 3;
-        selectedSlots = scored.slice(0, maxSlots).map((s) => s.entry);
+        selectedSlots = scored
+          .slice(0, maxSlots)
+          .sort((a, b) => a.idx - b.idx)
+          .map((s) => s.entry);
       }
 
       const compiledModules: string[] = [];
@@ -3079,6 +3098,7 @@ export async function runSinglePrompt(
     onResetStream?: () => void;
     onStatus?: (statusText: string) => void;
     onToolEvent?: (tool: CliToolEvent) => void;
+    onUsage?: (usage: LlmTokenUsage) => void;
     onActivity?: () => void;
   },
 ): Promise<string> {
@@ -3170,6 +3190,7 @@ export async function runSinglePrompt(
         {
           onStatus: opts.onStatus,
           onToolEvent: opts.onToolEvent,
+          onUsage: opts.onUsage,
         },
       );
     } catch (err) {
@@ -3485,6 +3506,7 @@ export async function runSinglePrompt(
                   effectiveBot.effortLevel,
                 engine: compatEngine,
                 maxTokens: guardMaxSingleTurnTokens,
+                onUsage: opts.onUsage,
                 ...toolOptions,
               },
             );
@@ -3509,6 +3531,7 @@ export async function runSinglePrompt(
                       effectiveBot.effortLevel,
                     engine: compatEngine,
                     maxTokens: guardMaxSingleTurnTokens,
+                    onUsage: opts.onUsage,
                     ...toolOptions,
                   },
                 );
@@ -3675,6 +3698,7 @@ export async function runSinglePrompt(
               onStatus: opts.onStatus,
               onToolEvent: opts.onToolEvent,
               onSessionId,
+              onUsage: opts.onUsage,
               onActivity: opts.onActivity,
             });
             if (resumedText) {
@@ -3724,6 +3748,7 @@ export async function runSinglePrompt(
               onStatus: opts.onStatus,
               onToolEvent: opts.onToolEvent,
               onSessionId,
+              onUsage: opts.onUsage,
               onActivity: opts.onActivity,
             });
             if (text) {
@@ -3774,6 +3799,7 @@ export async function runSinglePrompt(
               onStatus: opts.onStatus,
               onToolEvent: opts.onToolEvent,
               onSessionId,
+              onUsage: opts.onUsage,
               onActivity: opts.onActivity,
             });
             if (fbText) {
@@ -3836,6 +3862,7 @@ export async function runSinglePrompt(
             mapWorkflowEffortToNative(effectiveBot.effortLevel, fallbackSpec.engine ?? effectiveBot.engine, apiModel) ??
             effectiveBot.effortLevel,
           maxTokens: guardMaxSingleTurnTokens,
+          onUsage: opts.onUsage,
         },
       );
     } catch (err) {
@@ -4893,6 +4920,25 @@ export function startThreadAiRun(
   };
 
   let streamed = "";
+  let turnUsage: LlmTokenUsage | null = null;
+  const onUsage = (u: LlmTokenUsage) => {
+    if (!turnUsage) {
+      turnUsage = { ...u };
+      return;
+    }
+    const inputTokens = Math.max(turnUsage.inputTokens, u.inputTokens);
+    const outputTokens = Math.max(turnUsage.outputTokens, u.outputTokens);
+    const cacheReadTokens = Math.max(turnUsage.cacheReadTokens, u.cacheReadTokens);
+    const cacheCreationTokens = Math.max(turnUsage.cacheCreationTokens, u.cacheCreationTokens);
+    const denom = Math.max(inputTokens, inputTokens + cacheReadTokens + cacheCreationTokens);
+    const cacheHitRatio =
+      u.cacheHitRatio > 0 && u.cacheReadTokens >= turnUsage.cacheReadTokens
+        ? u.cacheHitRatio
+        : denom > 0
+          ? Math.min(1, Math.max(0, Number((cacheReadTokens / denom).toFixed(4))))
+          : 0;
+    turnUsage = { inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens, cacheHitRatio };
+  };
 
   void (async () => {
     let finalOutput = "";
@@ -4974,6 +5020,7 @@ export function startThreadAiRun(
               },
               onStatus,
               onToolEvent,
+              onUsage,
               onActivity: resetIdleWatchdog,
             });
       workPromise.catch(() => { /* handled via Promise.race */ });
@@ -5339,6 +5386,9 @@ export function startThreadAiRun(
             if (params.blindResult) {
               existingMsg.blindResult = structuredClone(params.blindResult);
             }
+            if (turnUsage) {
+              (existingMsg as MessageWithToolCalls).usage = { ...turnUsage };
+            }
             const runReviews = (snap.reviewDiffs ?? [])
               .filter((r) => r.threadId === params.threadId && r.botId === params.bot.id && r.createdAt >= startedAt - 1000)
               .map((r) => r.id);
@@ -5350,10 +5400,11 @@ export function startThreadAiRun(
             // Live Task Card was suppressing the bottom placeholder: now emit Lead's ONE clean final delivery message!
             markRunningToolCallsDone(run.toolCalls);
             resolvedText = cleanOutput || fallbackText;
-            const deliveryMsg: Message = {
+            const deliveryMsg: MessageWithToolCalls = {
               ...placeholder,
               text: resolvedText,
               ...(params.blindResult ? { blindResult: structuredClone(params.blindResult) } : {}),
+              ...(turnUsage ? { usage: { ...turnUsage } } : {}),
               createdAt: finishedAt,
             };
             autoAttachBotFileLinks(store, deliveryMsg);

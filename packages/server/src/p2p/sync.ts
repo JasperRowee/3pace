@@ -6355,12 +6355,17 @@ export class P2pSyncCoordinator {
       let upsertedMessageId: string | null = null;
       if (resolvedThread && partialText && messageId) {
         const list = (snap.messagesByThread[resolvedThread.id] ??= []);
-        const existing = list.find((m) => m.id === messageId);
+        const existing = list.find((m) => m.id === messageId) as (Message & { streaming?: boolean }) | undefined;
         if (existing) {
           existing.text = partialText;
+          existing.isRemoteFriend = false;
+          if (!existing.senderBotId) {
+            existing.senderBotId = matchedBot?.id || incomingBotId || undefined;
+          }
+          existing.streaming = rawPhase !== "idle";
           helpers.emitMessage(existing);
         } else {
-          const streamMsg: Message = {
+          const streamMsg: Message & { streaming?: boolean } = {
             id: messageId,
             threadId: resolvedThread.id,
             role: "bot",
@@ -6368,7 +6373,8 @@ export class P2pSyncCoordinator {
             senderName: matchedBot?.name || incomingBotName || "Remote Bot",
             senderBotId: matchedBot?.id || incomingBotId || undefined,
             senderAvatarUrl: matchedBot?.avatarUrl ?? null,
-            isRemoteFriend: true,
+            isRemoteFriend: false,
+            streaming: rawPhase !== "idle",
             text: partialText,
             createdAt: at,
           };
@@ -6380,12 +6386,14 @@ export class P2pSyncCoordinator {
         const list = (snap.messagesByThread[resolvedThread.id] ??= []);
         const errMsgId = messageId || makeId("p2p_bot_err");
         const errDisplay = `⚠️ ${matchedBot?.name || incomingBotName || "远程 Bot"} 执行遇到问题：${errorText}`;
-        const existing = list.find((m) => m.id === errMsgId);
+        const existing = list.find((m) => m.id === errMsgId) as (Message & { streaming?: boolean }) | undefined;
         if (existing) {
           existing.text = errDisplay;
+          existing.isRemoteFriend = false;
+          existing.streaming = false;
           helpers.emitMessage(existing);
         } else {
-          const errMsg: Message = {
+          const errMsg: Message & { streaming?: boolean } = {
             id: errMsgId,
             threadId: resolvedThread.id,
             role: "bot",
@@ -6393,7 +6401,8 @@ export class P2pSyncCoordinator {
             senderName: matchedBot?.name || incomingBotName || "Remote Bot",
             senderBotId: matchedBot?.id || incomingBotId || undefined,
             senderAvatarUrl: matchedBot?.avatarUrl ?? null,
-            isRemoteFriend: true,
+            isRemoteFriend: false,
+            streaming: false,
             text: errDisplay,
             createdAt: at,
           };
@@ -6401,6 +6410,17 @@ export class P2pSyncCoordinator {
           helpers.emitMessage(errMsg);
         }
         upsertedMessageId = errMsgId;
+      } else if (resolvedThread && rawPhase === "idle" && messageId) {
+        const list = snap.messagesByThread[resolvedThread.id] ?? [];
+        const existing = list.find((m) => m.id === messageId) as (Message & { streaming?: boolean }) | undefined;
+        if (existing) {
+          existing.streaming = false;
+          if (existing.role === "bot") {
+            existing.isRemoteFriend = false;
+          }
+          helpers.emitMessage(existing);
+          upsertedMessageId = messageId;
+        }
       }
 
       return {
@@ -8155,9 +8175,11 @@ export class P2pSyncCoordinator {
         const existingExt = existingAuthorizedMsg as Message & { streaming?: boolean; toolCalls?: unknown[] };
         const incomingToolCalls = incomingExt.toolCalls;
         const existingToolCalls = existingExt.toolCalls;
+        const incomingIsRemoteBot = msg.role === "bot" || Boolean(msg.senderBotId);
         const isRicherOrUpdated =
           (msg.text || "").trim().length > (existingAuthorizedMsg.text || "").trim().length ||
           (existingExt.streaming === true && incomingExt.streaming !== true) ||
+          (incomingIsRemoteBot && existingAuthorizedMsg.isRemoteFriend === true) ||
           (msg.attachments?.length ?? 0) > (existingAuthorizedMsg.attachments?.length ?? 0) ||
           (incomingToolCalls?.length ?? 0) > (existingToolCalls?.length ?? 0) ||
           (Boolean(msg.actionCard) && !existingAuthorizedMsg.actionCard) ||
@@ -8186,10 +8208,13 @@ export class P2pSyncCoordinator {
             if ((msg.text || "").trim().length > (target.text || "").trim().length || (msg.text?.trim() && msg.text !== target.text)) {
               target.text = msg.text;
             }
-            if (incomingExt.streaming !== undefined) {
+            if (incomingIsRemoteBot) {
+              target.isRemoteFriend = false;
+              targetExt.streaming = false;
+            } else if (incomingExt.streaming !== undefined) {
               targetExt.streaming = incomingExt.streaming;
             } else if (targetExt.streaming === true) {
-              delete targetExt.streaming;
+              targetExt.streaming = false;
             }
             if (hydratedAttachments && hydratedAttachments.length > (target.attachments?.length ?? 0)) {
               target.attachments = hydratedAttachments;
@@ -8463,7 +8488,11 @@ export class P2pSyncCoordinator {
                   externalizeInlineAvatar(this.store.dataDir, friend?.avatarUrl ?? externalizedMsgSenderAvatar ?? null),
                 senderBotId: undefined,
               }
-            : {}),
+            : normalizedRole === "bot"
+              ? {
+                  isRemoteFriend: false,
+                }
+              : {}),
         createdAt: typeof msg.createdAt === "number" && msg.createdAt > 0 ? msg.createdAt : Date.now(),
       };
 

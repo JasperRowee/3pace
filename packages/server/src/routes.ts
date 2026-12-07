@@ -78,6 +78,7 @@ import {
   extractValidRequestToken,
   isValidRemoteToken,
 } from "./runtime/remote-access.ts";
+import { resolveToolInvokeCaller } from "./runtime/mcp-session.ts";
 import { RemoteControlManager } from "./runtime/remote-control.ts";
 import { executeRoutineNow } from "./runtime/scheduler.ts";
 import { controlThreadLoop } from "./runtime/loop-engine.ts";
@@ -1973,7 +1974,12 @@ export function createRequestHandler(
       }
 
       if (method === "POST" && pathname === "/api/tools/invoke") {
-        const toolInput = body as unknown as ToolInvokeInput;
+        const callerRes = resolveToolInvokeCaller(req.headers, (body ?? {}) as unknown as ToolInvokeInput);
+        if (!callerRes.ok) {
+          sendJson(res, callerRes.status, { ok: false, code: callerRes.code, error: callerRes.error });
+          return;
+        }
+        const toolInput = callerRes.input;
         if (typeof toolInput?.tool === "string" && toolInput.tool.startsWith("browser_")) {
           const out = await invokeBrowserToolAsync(store, toolInput);
           sendJson(res, 200, out);

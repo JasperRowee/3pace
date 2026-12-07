@@ -12,10 +12,12 @@ import { createActionCardAndNeedsYou, makeId } from "../permissions.ts";
 
 export const SCRIPT_ROUTINES_KV_KEY = "script_routines";
 export const EVENT_TRIGGERS_KV_KEY = "event_triggers";
+export const DEFAULT_SCRIPT_ROUTINE_TIMEOUT_MS = 180_000;
 
 export type ExtendedScriptRoutineConfig = ScriptRoutineConfig & {
   miniAppId?: string | null;
   description?: string | null;
+  timeoutMs?: number | null;
 };
 
 export function listScriptRoutines(
@@ -49,6 +51,10 @@ export function createScriptRoutine(
     typeof body.miniAppId === "string" && body.miniAppId.trim() ? body.miniAppId.trim() : null;
   const description =
     typeof body.description === "string" && body.description.trim() ? body.description.trim() : null;
+  const timeoutMs =
+    typeof body.timeoutMs === "number" && Number.isFinite(body.timeoutMs) && body.timeoutMs > 0
+      ? Math.round(body.timeoutMs)
+      : undefined;
 
   const routine: ExtendedScriptRoutineConfig = {
     id: typeof body.id === "string" && body.id.trim() ? body.id.trim() : makeId("srtn"),
@@ -59,6 +65,7 @@ export function createScriptRoutine(
     cwd: typeof body.cwd === "string" && body.cwd.trim() ? body.cwd.trim() : null,
     ...(miniAppId !== null ? { miniAppId } : {}),
     ...(description !== null ? { description } : {}),
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     onFailureWakeBotId:
       typeof body.onFailureWakeBotId === "string" && body.onFailureWakeBotId.trim()
         ? body.onFailureWakeBotId.trim()
@@ -101,6 +108,14 @@ export function patchScriptRoutine(
     ...("description" in body
       ? { description: typeof body.description === "string" && body.description.trim() ? body.description.trim() : null }
       : {}),
+    ...("timeoutMs" in body
+      ? {
+          timeoutMs:
+            typeof body.timeoutMs === "number" && Number.isFinite(body.timeoutMs) && body.timeoutMs > 0
+              ? Math.round(body.timeoutMs)
+              : null,
+        }
+      : {}),
     ...("onFailureWakeBotId" in body
       ? {
           onFailureWakeBotId:
@@ -139,7 +154,7 @@ export function deleteScriptRoutine(
 async function execShellCommandZeroAi(
   command: string,
   cwd?: string | null,
-  timeoutMs = 30_000,
+  timeoutMs = DEFAULT_SCRIPT_ROUTINE_TIMEOUT_MS,
 ): Promise<{ exitCode: number; outputSnippet: string }> {
   return await new Promise((resolve) => {
     let stdout = "";
@@ -209,7 +224,11 @@ export async function runScriptRoutine(
   if (idx === -1) return { ok: false, status: 404, error: `Script routine not found: ${id}` };
   const routine = items[idx]!;
 
-  const { exitCode, outputSnippet } = await execShellCommandZeroAi(routine.command, routine.cwd);
+  const effectiveTimeoutMs =
+    typeof routine.timeoutMs === "number" && Number.isFinite(routine.timeoutMs) && routine.timeoutMs > 0
+      ? routine.timeoutMs
+      : DEFAULT_SCRIPT_ROUTINE_TIMEOUT_MS;
+  const { exitCode, outputSnippet } = await execShellCommandZeroAi(routine.command, routine.cwd, effectiveTimeoutMs);
   const now = Date.now();
   routine.lastRunAt = now;
   routine.lastExitCode = exitCode;

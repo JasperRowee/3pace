@@ -354,6 +354,9 @@ describe("3-Primitive Chorus3 Collaboration & Workflow Core", () => {
       "register_script_routine",
       "list_script_routines",
       "read_skill",
+      "macos_ui_tree",
+      "macos_ui_action",
+      "macos_jxa_run",
     ]);
 
     const callRes = responses.find((r) => r.id === 3) as { result?: { content?: Array<{ text: string }> } };

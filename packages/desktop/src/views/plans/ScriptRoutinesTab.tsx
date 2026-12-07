@@ -367,6 +367,13 @@ export function ScriptRoutinesTab({
                   </div>
                 </div>
 
+                {/* Optional description if provided by script routine */}
+                {(item as { description?: string | null }).description ? (
+                  <p className="m-0 text-[12px] leading-[1.5] text-[var(--ink-tertiary)]">
+                    {(item as { description?: string | null }).description}
+                  </p>
+                ) : null}
+
                 {/* Command Preview */}
                 <div
                   className="font-mono-code flex items-center justify-between gap-2 rounded-[9px] px-3 py-1.5 text-[12px] text-[var(--ink-secondary)]"

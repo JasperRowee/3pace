@@ -765,6 +765,10 @@ export interface ActionCardPayload {
     body: string;
     attachments?: string[];
     accountId?: string;
+    /** Internal-only AI judgement reason displayed on the confirmation card — NEVER sent in the customer email body */
+    reason?: string;
+    /** Optional Gmail threadId to reply within the same thread */
+    replyToThreadId?: string;
   };
   /** Structured dynamic login challenge fields when kind === "login_challenge" (values NEVER persisted in DB) */
   loginChallenge?: {
@@ -793,6 +797,12 @@ export interface ActionCardPayload {
   requesterUserId?: string | null;
   requesterName?: string | null;
   resolvedAt?: number;
+  /**
+   * Exact operation a one-time approval authorizes (os_control). `fingerprint` is a SHA-256 over the
+   * canonicalized tool arguments, so an approval for one click/script cannot authorize a different
+   * tool or a script edited after review.
+   */
+  boundOperation?: { tool: string; fingerprint: string };
 }
 
 export type ActionCard = ActionCardPayload;
@@ -865,6 +875,11 @@ export interface Message {
   liveTaskCard?: LiveTaskCardPayload | null;
   blindResult?: LiveTaskBlindResult | null;
   workflowSteps?: Array<{ id: string; title: string; botId: string; botName: string; status: "pending" | "running" | "done" }>;
+  /**
+   * Set when `text` embeds untrusted third-party data (e.g. an inbound email's sender/subject).
+   * Prompt builders must render such messages as quoted external data, never as system/operator text.
+   */
+  untrustedExternalSource?: "email" | "im";
   createdAt: number;
 }
 

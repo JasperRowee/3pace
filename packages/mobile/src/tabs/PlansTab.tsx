@@ -78,6 +78,12 @@ export function PlansTab({
   });
 
   const [runningRoutineId, setRunningRoutineId] = useState<string | null>(null);
+  const [runningScriptRoutineId, setRunningScriptRoutineId] = useState<string | null>(null);
+  const [scriptEnabledOverrides, setScriptEnabledOverrides] = useState<Record<string, boolean>>({});
+  const [scriptRunOverrides, setScriptRunOverrides] = useState<
+    Record<string, { lastRunAt: number; lastExitCode?: number | null; lastOutputSnippet?: string | null }>
+  >({});
+  const [scriptRunErrors, setScriptRunErrors] = useState<Record<string, string>>({});
   const [routineScheduleOverrides, setRoutineScheduleOverrides] = useState<
     Record<string, { scheduleLabel: string; cronExpr: string }>
   >({});
@@ -380,9 +386,73 @@ export function PlansTab({
     }
   };
 
+  const handleToggleScriptRoutine = (routineId: string, enabled: boolean) => {
+    setScriptEnabledOverrides((prev) => ({ ...prev, [routineId]: enabled }));
+    void api.toggleScriptRoutine(routineId, enabled).then((ok) => {
+      if (!ok) {
+        setScriptEnabledOverrides((prev) => {
+          const next = { ...prev };
+          delete next[routineId];
+          return next;
+        });
+      }
+    });
+  };
+
+  const handleRunScriptRoutine = async (routineId: string) => {
+    if (runningScriptRoutineId) return;
+    setRunningScriptRoutineId(routineId);
+    const clearError = () =>
+      setScriptRunErrors((prev) => {
+        if (!(routineId in prev)) return prev;
+        const next = { ...prev };
+        delete next[routineId];
+        return next;
+      });
+    try {
+      const res = await api.runScriptRoutine(routineId);
+      if (!res.ok || typeof res.exitCode !== "number") {
+        // Rejected/failed request: this is NOT a new run. Drop any optimistic override so the card falls
+        // back to the server's persisted last-run state, and surface the failure explicitly instead of
+        // re-stamping a previous success with the current time.
+        setScriptRunOverrides((prev) => {
+          if (!(routineId in prev)) return prev;
+          const next = { ...prev };
+          delete next[routineId];
+          return next;
+        });
+        setScriptRunErrors((prev) => ({ ...prev, [routineId]: res.error || "运行请求失败，脚本未执行" }));
+        return;
+      }
+      clearError();
+      setScriptRunOverrides((prev) => ({
+        ...prev,
+        [routineId]: {
+          lastRunAt: Date.now(),
+          lastExitCode: res.exitCode,
+          lastOutputSnippet: res.outputSnippet ?? null,
+        },
+      }));
+    } catch (err) {
+      setScriptRunErrors((prev) => ({
+        ...prev,
+        [routineId]: err instanceof Error && err.message ? err.message : "运行请求失败，脚本未执行",
+      }));
+    } finally {
+      setRunningScriptRoutineId(null);
+    }
+  };
+
+  const scriptRoutines = snapshot.scriptRoutines ?? [];
+
   const segments: Array<{ id: PlansSubTab; label: string; Icon: typeof ListChecks; count?: number }> = [
     { id: "plans", label: "待办", Icon: ListChecks, count: todoCount },
-    { id: "routines", label: "定时", Icon: CalendarClock, count: visibleRoutines.length },
+    {
+      id: "routines",
+      label: "定时",
+      Icon: CalendarClock,
+      count: visibleRoutines.length + scriptRoutines.length,
+    },
   ];
 
   return (
@@ -539,16 +609,23 @@ export function PlansTab({
         ) : (
           <MobileMonthRoutinesTab
             routines={visibleRoutines}
+            scriptRoutines={scriptRoutines}
             bots={snapshot.bots}
             nowMs={nowMs}
             quotaCards={quotaCards}
             routineEnabledOverrides={routineEnabledOverrides}
             routineLastRunOverrides={routineLastRunOverrides}
             runningRoutineId={runningRoutineId}
+            runningScriptRoutineId={runningScriptRoutineId}
+            scriptEnabledOverrides={scriptEnabledOverrides}
+            scriptRunOverrides={scriptRunOverrides}
+            scriptRunErrors={scriptRunErrors}
             onRunRoutine={handleRunRoutine}
             onToggleRoutine={handleToggleRoutine}
             onUpdateRoutineSchedule={handleUpdateRoutineSchedule}
             onDeleteRoutine={handleDeleteRoutine}
+            onRunScriptRoutine={handleRunScriptRoutine}
+            onToggleScriptRoutine={handleToggleScriptRoutine}
             onOpenSubscriptionSheet={openSubscriptionSheet}
           />
         )}

@@ -482,6 +482,10 @@ export interface MobileApiClient {
   toggleRoutine: (routineId: string, enabled: boolean) => Promise<boolean>;
   patchRoutine: (routineId: string, patch: { enabled?: boolean; scheduleLabel?: string; cronExpr?: string; name?: string }) => Promise<boolean>;
   deleteRoutine: (routineId: string) => Promise<boolean>;
+  toggleScriptRoutine: (routineId: string, enabled: boolean) => Promise<boolean>;
+  runScriptRoutine: (
+    routineId: string,
+  ) => Promise<{ ok: boolean; exitCode?: number; outputSnippet?: string; error?: string }>;
   markMiniAppSignedIn: (appId: string, sessionSignedIn: boolean) => Promise<boolean>;
   updateMiniApp: (appId: string, patch: Record<string, unknown>) => Promise<boolean>;
   launchMiniApp: (appId: string) => Promise<{ ok: boolean; error?: string }>;
@@ -2253,6 +2257,32 @@ export function createMobileApi(
       });
       await refresh();
       return res.ok;
+    },
+
+    async toggleScriptRoutine(routineId, enabled) {
+      const res = await requestJson(`${base}/api/script-routines/${encodeURIComponent(routineId)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ enabled }),
+      });
+      await refresh();
+      return res.ok;
+    },
+
+    async runScriptRoutine(routineId) {
+      const res = await requestJson<{ ok?: boolean; exitCode?: number; outputSnippet?: string; error?: string }>(
+        `${base}/api/script-routines/${encodeURIComponent(routineId)}/run`,
+        {
+          method: "POST",
+          body: JSON.stringify({}),
+        },
+      );
+      await refresh();
+      return {
+        ok: res.ok && res.data?.ok !== false,
+        exitCode: res.data?.exitCode,
+        outputSnippet: res.data?.outputSnippet,
+        ...(typeof res.data?.error === "string" && res.data.error ? { error: res.data.error } : {}),
+      };
     },
 
     async markMiniAppSignedIn(appId, sessionSignedIn) {

@@ -1,15 +1,18 @@
 import React, { useMemo, useState } from "react";
-import type { Bot, RoutineItem } from "@3pace/shared";
+import type { Bot, RoutineItem, ScriptRoutineConfig } from "@3pace/shared";
 import { Switch } from "@3pace/ui";
 import {
   CalendarClock,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Clock,
   CreditCard,
   Play,
   RefreshCw,
+  Terminal,
   Trash2,
+  XCircle,
 } from "lucide-react";
 import {
   WEEKDAY_LABELS,
@@ -25,16 +28,27 @@ import {
 
 interface MobileMonthRoutinesTabProps {
   routines: RoutineItem[];
+  scriptRoutines?: ScriptRoutineConfig[];
   bots: Bot[];
   nowMs: number;
   quotaCards?: QuotaResetCardRow[];
   routineEnabledOverrides: Record<string, boolean>;
   routineLastRunOverrides: Record<string, number>;
   runningRoutineId: string | null;
+  runningScriptRoutineId?: string | null;
+  scriptEnabledOverrides?: Record<string, boolean>;
+  scriptRunOverrides?: Record<
+    string,
+    { lastRunAt: number; lastExitCode?: number | null; lastOutputSnippet?: string | null }
+  >;
+  /** Per-routine error from the most recent manual run request (request rejected → no new run happened). */
+  scriptRunErrors?: Record<string, string>;
   onRunRoutine: (routineId: string) => Promise<void>;
   onToggleRoutine: (routineId: string, enabled: boolean) => void;
   onUpdateRoutineSchedule: (routineId: string, scheduleLabel: string, cronExpr: string) => void;
   onDeleteRoutine: (routineId: string) => void;
+  onRunScriptRoutine?: (routineId: string) => Promise<void>;
+  onToggleScriptRoutine?: (routineId: string, enabled: boolean) => void;
   onOpenSubscriptionSheet?: (accountId?: string | null) => void;
 }
 
@@ -77,15 +91,22 @@ function replaceScheduleTime(schedule: string, nextHHMM: string): string {
 
 export function MobileMonthRoutinesTab({
   routines,
+  scriptRoutines = [],
   nowMs,
   quotaCards = [],
   routineEnabledOverrides,
   routineLastRunOverrides,
   runningRoutineId,
+  runningScriptRoutineId = null,
+  scriptEnabledOverrides = {},
+  scriptRunOverrides = {},
+  scriptRunErrors = {},
   onRunRoutine,
   onToggleRoutine,
   onUpdateRoutineSchedule,
   onDeleteRoutine,
+  onRunScriptRoutine,
+  onToggleScriptRoutine,
   onOpenSubscriptionSheet,
 }: MobileMonthRoutinesTabProps) {
   const today = useMemo(() => startOfDay(new Date(nowMs)), [Math.floor(nowMs / 60_000)]);
@@ -766,6 +787,244 @@ export function MobileMonthRoutinesTab({
           })}
         </div>
       )}
+
+      {/* Pure-Code Scheduled Script Routines */}
+      {scriptRoutines.length > 0 ? (
+        <>
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              padding: "6px 2px 0",
+            }}
+          >
+            <span
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 6,
+                fontSize: 12.5,
+                fontWeight: 500,
+                color: "var(--m-ink-2)",
+              }}
+            >
+              <Terminal size={13} style={{ color: "#059669" }} />
+              <span>零 AI 定时脚本</span>
+              <span className="tp-tabular" style={{ color: "var(--m-ink-3)", fontWeight: 400 }}>
+                {scriptRoutines.length}
+              </span>
+            </span>
+            <span
+              style={{
+                fontSize: 10.5,
+                fontWeight: 600,
+                color: "#059669",
+                background: "rgba(16, 185, 129, 0.12)",
+                borderRadius: 999,
+                padding: "2px 7px",
+              }}
+            >
+              0 Token
+            </span>
+          </div>
+
+          <div
+            style={{
+              borderRadius: 18,
+              background: "var(--m-surface)",
+              border: "0.5px solid var(--m-border)",
+              overflow: "hidden",
+            }}
+          >
+            {scriptRoutines.map((sr, idx) => {
+              const enabled = scriptEnabledOverrides[sr.id] ?? sr.enabled;
+              const runOv = scriptRunOverrides[sr.id];
+              const lastRunAt = runOv?.lastRunAt ?? sr.lastRunAt;
+              const lastExitCode = runOv?.lastExitCode !== undefined ? runOv.lastExitCode : sr.lastExitCode;
+              const lastOutputSnippet =
+                runOv?.lastOutputSnippet !== undefined ? runOv.lastOutputSnippet : sr.lastOutputSnippet;
+              const isRunning = runningScriptRoutineId === sr.id;
+              const runError = scriptRunErrors[sr.id];
+              const hasExit = lastExitCode !== null && lastExitCode !== undefined;
+              const exitOk = lastExitCode === 0;
+              const description = (sr as { description?: string | null }).description;
+
+              const lastRunLabel = lastRunAt
+                ? (() => {
+                    const d = new Date(lastRunAt);
+                    const mm = String(d.getMonth() + 1).padStart(2, "0");
+                    const dd = String(d.getDate()).padStart(2, "0");
+                    const hh = String(d.getHours()).padStart(2, "0");
+                    const min = String(d.getMinutes()).padStart(2, "0");
+                    return `${mm}-${dd} ${hh}:${min}`;
+                  })()
+                : "尚未运行";
+
+              return (
+                <div
+                  key={sr.id}
+                  className={idx > 0 ? "tp-hairline-t" : undefined}
+                  style={{
+                    padding: "12px 14px",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 8,
+                    opacity: enabled ? 1 : 0.56,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 10,
+                    }}
+                  >
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div
+                        style={{
+                          fontSize: 14,
+                          fontWeight: 500,
+                          color: "var(--m-ink)",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {sr.name}
+                      </div>
+                      <div
+                        className="tp-tabular"
+                        style={{
+                          marginTop: 3,
+                          fontSize: 11.5,
+                          color: "var(--m-ink-3)",
+                          display: "flex",
+                          flexWrap: "wrap",
+                          alignItems: "center",
+                          gap: 6,
+                        }}
+                      >
+                        <span style={{ fontFamily: "ui-monospace, monospace", color: "var(--m-ink-2)" }}>
+                          {sr.schedule}
+                        </span>
+                        <span>·</span>
+                        <span>上次：{lastRunLabel}</span>
+                        {hasExit ? (
+                          <span
+                            style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 3,
+                              fontFamily: "ui-monospace, monospace",
+                              fontSize: 10.5,
+                              fontWeight: 600,
+                              color: exitOk ? "#059669" : "#DC2626",
+                            }}
+                          >
+                            {exitOk ? <CheckCircle2 size={11} /> : <XCircle size={11} />}
+                            exit {lastExitCode}
+                          </span>
+                        ) : null}
+                      </div>
+                    </div>
+
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+                      {onRunScriptRoutine ? (
+                        <button
+                          type="button"
+                          aria-label="立即运行"
+                          disabled={isRunning}
+                          onClick={() => void onRunScriptRoutine(sr.id)}
+                          className="tp-tap"
+                          style={{
+                            width: 28,
+                            minWidth: 28,
+                            height: 28,
+                            minHeight: 28,
+                            borderRadius: 999,
+                            border: "none",
+                            background: "var(--m-subtle)",
+                            color: "var(--m-ink-2)",
+                          }}
+                        >
+                          <Play size={12} />
+                        </button>
+                      ) : null}
+                      {onToggleScriptRoutine ? (
+                        <Switch
+                          checked={enabled}
+                          onChange={(checked) => onToggleScriptRoutine(sr.id, checked)}
+                        />
+                      ) : null}
+                    </div>
+                  </div>
+
+                  {description ? (
+                    <div style={{ fontSize: 12, color: "var(--m-ink-3)", lineHeight: 1.45 }}>
+                      {description}
+                    </div>
+                  ) : null}
+
+                  <div
+                    style={{
+                      fontFamily: "ui-monospace, monospace",
+                      fontSize: 11.5,
+                      color: "var(--m-ink-2)",
+                      background: "var(--m-subtle)",
+                      borderRadius: 8,
+                      padding: "6px 9px",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    $ {sr.command}
+                  </div>
+
+                  {runError ? (
+                    <div
+                      role="alert"
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 5,
+                        fontSize: 11.5,
+                        color: "#DC2626",
+                      }}
+                    >
+                      <XCircle size={12} />
+                      运行失败：{runError}
+                    </div>
+                  ) : null}
+
+                  {lastOutputSnippet ? (
+                    <pre
+                      style={{
+                        margin: 0,
+                        fontFamily: "ui-monospace, monospace",
+                        fontSize: 11,
+                        lineHeight: 1.45,
+                        color: "var(--m-ink-2)",
+                        background: "var(--m-canvas)",
+                        border: "0.5px solid var(--m-border)",
+                        borderRadius: 8,
+                        padding: "6px 9px",
+                        maxHeight: 88,
+                        overflow: "auto",
+                        whiteSpace: "pre-wrap",
+                      }}
+                    >
+                      {lastOutputSnippet}
+                    </pre>
+                  ) : null}
+                </div>
+              );
+            })}
+          </div>
+        </>
+      ) : null}
     </div>
   );
 }

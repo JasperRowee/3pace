@@ -9,6 +9,7 @@ const SERVER_URL = (process.env.THREEPACE_SERVER_URL || "http://127.0.0.1:19300"
 const DEFAULT_THREAD_ID = process.env.THREEPACE_THREAD_ID || "";
 const DEFAULT_BOT_ID = process.env.THREEPACE_BOT_ID || "";
 const DEFAULT_BOT_NAME = process.env.THREEPACE_BOT_NAME || "";
+const MCP_SESSION_TOKEN = process.env.THREEPACE_MCP_SESSION_TOKEN || "";
 
 const SAFE_COLLAB_ANNOTATIONS = {
   readOnlyHint: true,
@@ -743,6 +744,14 @@ const TOOLS = [
           type: "string",
           description: "Targeted handoff or question message.",
         },
+        targetGroup: {
+          type: "string",
+          description: "Optional target group room name or ID (e.g. 'Bit2Go') to post the handoff into and wake the target bot inside that group.",
+        },
+        groupName: {
+          type: "string",
+          description: "Alias for targetGroup (target group room display name).",
+        },
         threadId: {
           type: "string",
           description: "Optional parent thread ID (defaults to THREEPACE_THREAD_ID).",
@@ -1039,6 +1048,119 @@ const TOOLS = [
       required: ["skillId"],
     },
   },
+  {
+    name: "macos_ui_tree",
+    description:
+      "Read the structured macOS Accessibility UI tree (AXUIElement) of the frontmost or named app plus an incremental diff vs the previous snapshot. Read-only, zero-Computer-Use, and token-cheap.",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        appName: {
+          type: "string",
+          description: "Optional macOS application name (e.g. 'Finder', 'Safari', 'Notes'). Omit for frontmost app.",
+        },
+        maxDepth: {
+          type: "number",
+          description: "Maximum UI hierarchy traversal depth (1-8, default 4).",
+        },
+        maxNodes: {
+          type: "number",
+          description: "Maximum number of UI nodes to return (10-300, default 120).",
+        },
+        diffOnly: {
+          type: "boolean",
+          description: "When true and a previous snapshot exists for this app, omit full nodes and return only the incremental diff.",
+        },
+        resetSnapshot: {
+          type: "boolean",
+          description: "When true, ignore any cached snapshot and return a fresh baseline.",
+        },
+      },
+    },
+  },
+  {
+    name: "macos_ui_action",
+    description:
+      "Perform a semantic macOS Accessibility action (click, type, press_key, menu_item) on an element identified by role/name without pixel Computer Use. Gated by 3pace os_control permissions / ActionCard.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["click", "type", "press_key", "menu_item"],
+          description: "Semantic UI action to execute.",
+        },
+        appName: {
+          type: "string",
+          description: "Optional target macOS application name (defaults to frontmost app).",
+        },
+        role: {
+          type: "string",
+          description: "Optional AX role filter (e.g. 'AXButton', 'AXTextField').",
+        },
+        name: {
+          type: "string",
+          description: "Semantic element name/title/description substring to target.",
+        },
+        text: {
+          type: "string",
+          description: "Text to type when action is 'type'.",
+        },
+        key: {
+          type: "string",
+          description: "Key name or character when action is 'press_key' (e.g. 'enter', 'tab', 'c').",
+        },
+        modifiers: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional modifier keys for 'press_key' (e.g. ['cmd', 'shift']).",
+        },
+        menuPath: {
+          type: "array",
+          items: { type: "string" },
+          description: "Menu bar path for 'menu_item' (e.g. ['File', 'New Window']).",
+        },
+        approvedCardId: {
+          type: "string",
+          description: "Optional approved ActionCard ID if re-invoking after user confirmation.",
+        },
+      },
+      required: ["action"],
+    },
+  },
+  {
+    name: "macos_jxa_run",
+    description:
+      "Run a macOS JXA (JavaScript for Automation) or AppleScript automation script for native apps like Finder, Mail, Calendar, Notes, or Safari. Gated by 3pace os_control permissions / ActionCard.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        script: {
+          type: "string",
+          description: "JXA or AppleScript source code to run.",
+        },
+        language: {
+          type: "string",
+          enum: ["JavaScript", "AppleScript"],
+          description: "Script language (default 'JavaScript' for JXA).",
+        },
+        appName: {
+          type: "string",
+          description: "Optional label of the target app for ActionCard display.",
+        },
+        timeoutMs: {
+          type: "number",
+          description: "Execution timeout in milliseconds (1000-30000, default 10000).",
+        },
+        approvedCardId: {
+          type: "string",
+          description: "Optional approved ActionCard ID if re-invoking after user confirmation.",
+        },
+      },
+      required: ["script"],
+    },
+  },
 ];
 
 function sendJson(msg) {
@@ -1056,7 +1178,10 @@ function sendError(id, code, message) {
 async function callServer(method, endpoint, body) {
   const res = await fetch(`${SERVER_URL}${endpoint}`, {
     method,
-    headers: body ? { "Content-Type": "application/json" } : undefined,
+    headers: {
+      ...(body ? { "Content-Type": "application/json" } : {}),
+      ...(MCP_SESSION_TOKEN ? { "x-3pace-mcp-session": MCP_SESSION_TOKEN } : {}),
+    },
     body: body ? JSON.stringify(body) : undefined,
   });
   const text = await res.text();
@@ -1317,6 +1442,12 @@ async function handleToolCall(name, args = {}) {
       ...(typeof safeArgs.botName === "string" && safeArgs.botName.trim()
         ? { botName: safeArgs.botName.trim() }
         : {}),
+      ...(typeof safeArgs.targetGroup === "string" && safeArgs.targetGroup.trim()
+        ? { targetGroup: safeArgs.targetGroup.trim() }
+        : {}),
+      ...(typeof safeArgs.groupName === "string" && safeArgs.groupName.trim()
+        ? { groupName: safeArgs.groupName.trim() }
+        : {}),
       message: typeof safeArgs.message === "string" ? safeArgs.message : "",
     });
   }
@@ -1416,6 +1547,31 @@ async function handleToolCall(name, args = {}) {
       return { ok: false, error: "skillId is required" };
     }
     return await callServer("GET", `/api/internal/skills/${encodeURIComponent(skillId)}`);
+  }
+
+  if (name === "macos_ui_tree" || name === "macos_ui_action" || name === "macos_jxa_run") {
+    // Security: the bot/thread identity whose os_control policy is evaluated is bound to this MCP
+    // session (THREEPACE_BOT_ID / THREEPACE_THREAD_ID). Caller-supplied botId/threadId are ignored so
+    // a restricted bot cannot borrow another bot's allowOsControl policy.
+    if (!DEFAULT_BOT_ID) {
+      return { ok: false, error: `${name} requires a session-bound bot identity (THREEPACE_BOT_ID)` };
+    }
+    const {
+      botId: _ignoredBotId,
+      threadId: _ignoredThreadId,
+      approvedCardId: rawApprovedCardId,
+      callerUserId: _ignoredCallerUserId,
+      ...toolArgs
+    } = safeArgs;
+    return await callServer("POST", "/api/tools/invoke", {
+      tool: name,
+      botId: DEFAULT_BOT_ID,
+      ...(DEFAULT_THREAD_ID ? { threadId: DEFAULT_THREAD_ID } : {}),
+      ...(typeof rawApprovedCardId === "string" && rawApprovedCardId.trim()
+        ? { approvedCardId: rawApprovedCardId.trim() }
+        : {}),
+      args: toolArgs,
+    });
   }
 
   throw new Error(`Unknown tool: ${name}`);

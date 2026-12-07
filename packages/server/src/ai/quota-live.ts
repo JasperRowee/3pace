@@ -11,7 +11,7 @@ const execFileAsync = promisify(execFile);
 
 export const QUOTA_CACHE_TTL_MS = 45_000;
 export const QUOTA_FAILURE_COOLDOWN_MS = 4_000;
-const PROVIDER_TIMEOUT_MS = 3_500;
+export const PROVIDER_TIMEOUT_MS = 8_000;
 
 export interface LiveProviderQuotaSnapshot {
   fiveHourAvailable: boolean;
@@ -119,6 +119,20 @@ export function setCachedLiveQuota(
 
 export function clearLiveQuotaCache(): void {
   liveQuotaCache.clear();
+}
+
+export function invalidateLiveQuotaCache(): void {
+  for (const [key, entry] of liveQuotaCache.entries()) {
+    liveQuotaCache.set(key, {
+      expiresAt: 0,
+      snapshot: entry.snapshot,
+    });
+  }
+}
+
+export function deleteLiveQuotaCacheEntry(engine: AiEngineId, profileDir: string): void {
+  const family = canonicalQuotaFamily(engine);
+  liveQuotaCache.delete(makeCacheKey(family, profileDir));
 }
 
 function normalizeClaudeModelFamilyToken(raw: string): string | null {

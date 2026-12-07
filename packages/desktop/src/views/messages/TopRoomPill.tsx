@@ -21,9 +21,7 @@ import {
   AtSign,
   Bot as BotIcon,
   Check,
-  ChevronDown,
   FileText,
-  Gauge,
   Globe,
   Monitor,
   Sparkles,
@@ -67,10 +65,10 @@ function phaseStatusLabel(phase: BotTurnLifecyclePhase): string {
   return BOT_TURN_PHASE_LABELS[phase] ?? "思考中";
 }
 
-function mascotStateForPhase(bot: Bot, phase: BotTurnLifecyclePhase): MausState | undefined {
+function mascotStateForPhase(phase: BotTurnLifecyclePhase): MausState {
   const mapped = avatarStateForTurnPhase(phase);
   if (mapped) return mapped;
-  return bot.mascotExpression ?? undefined;
+  return "idle";
 }
 
 export interface TopRoomPillProps {
@@ -146,29 +144,8 @@ function resolveQuickPlatformId(
 
 const HOVER_CARD_WIDTH = 348;
 const ROUTING_POPOVER_WIDTH = 280;
-const EFFORT_POPOVER_WIDTH = 224;
 const HOVER_OPEN_DELAY_MS = 100;
 const HOVER_CLOSE_DELAY_MS = 220;
-
-type SimpleEffortTier = "low" | "medium" | "high";
-
-const TOP_EFFORT_OPTIONS: ReadonlyArray<{
-  id: SimpleEffortTier;
-  shortLabel: string;
-  label: string;
-  subtitle: string;
-}> = [
-  { id: "low", shortLabel: "低", label: "低 · 快速", subtitle: "轻度思考，极速响应日常对话" },
-  { id: "medium", shortLabel: "中", label: "中 · 均衡", subtitle: "速度与深度平衡，适合多数任务" },
-  { id: "high", shortLabel: "高", label: "高 · 深度", subtitle: "深度推理规划，适合复杂工程" },
-];
-
-function normalizeSimpleEffortTier(raw?: string | null): SimpleEffortTier {
-  const v = (raw ?? "").trim().toLowerCase();
-  if (v === "low" || v === "minimal" || v === "none") return "low";
-  if (v === "high" || v === "xhigh" || v === "max") return "high";
-  return "medium";
-}
 
 const TOP_ROUTING_MENU_OPTIONS: ReadonlyArray<{
   id: "mention_only" | "auto" | "by_member";
@@ -229,9 +206,10 @@ export function TopRoomPill({
     anchor: { x: number; y: number };
   } | null>(null);
   const [routingPopover, setRoutingPopover] = useState<{ left: number; top: number } | null>(null);
-  const [effortPopover, setEffortPopover] = useState<{ left: number; top: number } | null>(null);
-  const [optimisticEffort, setOptimisticEffort] = useState<SimpleEffortTier | null>(null);
-  const [savingEffort, setSavingEffort] = useState(false);
+  const [optimisticHoverEffort, setOptimisticHoverEffort] = useState<{
+    botId: string;
+    value: string;
+  } | null>(null);
   const [routingTick, setRoutingTick] = useState(0);
   const [rcTarget, setRcTarget] = useState<RemoteScreenControlTarget | null>(null);
   const hoverOpenTimerRef = useRef<number | null>(null);
@@ -239,8 +217,6 @@ export function TopRoomPill({
   const hoverCardRef = useRef<HTMLDivElement | null>(null);
   const routingPopoverRef = useRef<HTMLDivElement | null>(null);
   const routingTriggerRef = useRef<HTMLButtonElement | null>(null);
-  const effortPopoverRef = useRef<HTMLDivElement | null>(null);
-  const effortTriggerRef = useRef<HTMLButtonElement | null>(null);
   const pillContainerRef = useRef<HTMLDivElement | null>(null);
 
   const clearHoverOpenTimer = () => {
@@ -348,33 +324,6 @@ export function TopRoomPill({
     };
   }, [routingPopover]);
 
-  // Dismiss effort popover cleanly on outside click or Escape
-  useEffect(() => {
-    if (!effortPopover) return;
-    const onPointerDown = (e: PointerEvent) => {
-      const target = e.target as Node | null;
-      if (
-        effortPopoverRef.current?.contains(target) ||
-        effortTriggerRef.current?.contains(target)
-      ) {
-        return;
-      }
-      setEffortPopover(null);
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        setEffortPopover(null);
-      }
-    };
-    window.addEventListener("pointerdown", onPointerDown, true);
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.removeEventListener("pointerdown", onPointerDown, true);
-      window.removeEventListener("keydown", onKeyDown);
-    };
-  }, [effortPopover]);
-
   // Reset transient hover/menu when switching rooms
   useEffect(() => {
     clearHoverOpenTimer();
@@ -382,8 +331,7 @@ export function TopRoomPill({
     setHoverCard(null);
     setContextModelBot(null);
     setRoutingPopover(null);
-    setEffortPopover(null);
-    setOptimisticEffort(null);
+    setOptimisticHoverEffort(null);
     setRcTarget(null);
   }, [thread.id]);
 
@@ -591,10 +539,10 @@ export function TopRoomPill({
       recipientBotIds.has(bot.id) &&
       !isAwaitingUser &&
       !isRunningTask;
-    const mascotState: MausState | undefined =
+    const mascotState: MausState =
       isRunningTask && phase !== "starting"
         ? "thinking"
-        : mascotStateForPhase(bot, phase);
+        : mascotStateForPhase(phase);
     const activeSurfaceIcon =
       isRunningTask && bot.activeSurface === "web"
         ? Globe
@@ -840,8 +788,12 @@ export function TopRoomPill({
     () => (hoveredBot ? getNativeEffortOptions(hoveredBot.engine, hoveredBot.model) : []),
     [hoveredBot?.engine, hoveredBot?.model],
   );
+  const hoveredEffortRaw =
+    hoveredBot && optimisticHoverEffort?.botId === hoveredBot.id
+      ? optimisticHoverEffort.value
+      : hoveredBot?.effortLevel;
   const hoveredEffort = hoveredBot
-    ? (mapWorkflowEffortToNative(hoveredBot.effortLevel, hoveredBot.engine, hoveredBot.model) ??
+    ? (mapWorkflowEffortToNative(hoveredEffortRaw, hoveredBot.engine, hoveredBot.model) ??
       hoveredNativeEffortOptions[Math.floor((hoveredNativeEffortOptions.length - 1) / 2)]?.value)
     : undefined;
   const groupFriends = useMemo(
@@ -856,58 +808,13 @@ export function TopRoomPill({
   void project;
   void onOpenBotScreen;
 
-  const editableEffortBots = useMemo(() => {
-    if (dmBot && !dmBot.isRemoteFriendBot) return [dmBot];
-    if (group) return memberBots.filter((b) => !b.isRemoteFriendBot);
-    return [];
-  }, [dmBot, group, memberBots]);
-
-  const activeEffortTier: SimpleEffortTier = useMemo(() => {
-    if (optimisticEffort) return optimisticEffort;
-    const primaryBot = editableEffortBots[0];
-    return normalizeSimpleEffortTier(primaryBot?.effortLevel);
-  }, [optimisticEffort, editableEffortBots]);
-
-  const activeEffortMeta =
-    TOP_EFFORT_OPTIONS.find((o) => o.id === activeEffortTier) ?? TOP_EFFORT_OPTIONS[1]!;
-
-  const handleToggleEffortPopover = (e: ReactMouseEvent<HTMLButtonElement>) => {
-    e.preventDefault();
-    e.stopPropagation();
-    closeHoverCardImmediately();
-    setRoutingPopover(null);
-    if (effortPopover) {
-      setEffortPopover(null);
-      return;
+  useEffect(() => {
+    if (!hoveredBot || !optimisticHoverEffort) return;
+    if (optimisticHoverEffort.botId !== hoveredBot.id) return;
+    if (hoveredBot.effortLevel === optimisticHoverEffort.value) {
+      setOptimisticHoverEffort(null);
     }
-    const r = e.currentTarget.getBoundingClientRect();
-    const pad = 10;
-    const rawLeft = r.left + r.width / 2 - EFFORT_POPOVER_WIDTH / 2;
-    const clampedLeft =
-      typeof window !== "undefined"
-        ? Math.min(
-            Math.max(pad, rawLeft),
-            Math.max(pad, window.innerWidth - EFFORT_POPOVER_WIDTH - pad),
-          )
-        : rawLeft;
-    setEffortPopover({ left: clampedLeft, top: r.bottom + 8 });
-  };
-
-  const handleSelectEffortTier = async (nextTier: SimpleEffortTier) => {
-    if (editableEffortBots.length === 0 || savingEffort) return;
-    setOptimisticEffort(nextTier);
-    setEffortPopover(null);
-    setSavingEffort(true);
-    try {
-      await Promise.all(
-        editableEffortBots.map((b) => onUpdateBot(b.id, { effortLevel: nextTier })),
-      );
-    } catch {
-      setOptimisticEffort(null);
-    } finally {
-      setSavingEffort(false);
-    }
-  };
+  }, [hoveredBot?.id, hoveredBot?.effortLevel, optimisticHoverEffort]);
 
   const routingTooltip =
     currentGroupRouting === "mention_only"
@@ -1118,34 +1025,6 @@ export function TopRoomPill({
             ) : null}
           </div>
         )}
-
-        {editableEffortBots.length > 0 ? (
-          <>
-            <span className="h-[14px] w-px shrink-0 bg-[var(--edge-hairline)]" aria-hidden="true" />
-            <button
-              ref={effortTriggerRef}
-              type="button"
-              disabled={savingEffort}
-              title={`思考强度：${activeEffortMeta.shortLabel}（点击切换 低 / 中 / 高）`}
-              aria-label={`思考强度：${activeEffortMeta.shortLabel}`}
-              aria-expanded={Boolean(effortPopover)}
-              onMouseDown={(e) => {
-                if (composerActive) e.preventDefault();
-              }}
-              onClick={handleToggleEffortPopover}
-              className={cn(
-                "tp-press inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1 rounded-full border-0 px-2 text-[11.5px] font-medium whitespace-nowrap transition-colors outline-none",
-                effortPopover
-                  ? "bg-[var(--bg-active)] text-[var(--ink-primary)]"
-                  : "bg-[var(--bg-subtle)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
-              )}
-            >
-              <Gauge size={11.5} strokeWidth={1.9} className="shrink-0" />
-              <span>思考 {activeEffortMeta.shortLabel}</span>
-              <ChevronDown size={10.5} strokeWidth={2} className="shrink-0 opacity-70" />
-            </button>
-          </>
-        ) : null}
 
         {threadLiveStatus.badge ? (
           <>
@@ -1373,7 +1252,10 @@ export function TopRoomPill({
                                 }}
                                 onClick={() => {
                                   if (hoveredEffort !== opt.value) {
-                                    void onUpdateBot(hoveredBot.id, { effortLevel: opt.value }).catch(() => {});
+                                    setOptimisticHoverEffort({ botId: hoveredBot.id, value: opt.value });
+                                    void onUpdateBot(hoveredBot.id, { effortLevel: opt.value }).catch(() => {
+                                      setOptimisticHoverEffort(null);
+                                    });
                                   }
                                 }}
                                 className={cn(
@@ -1537,68 +1419,6 @@ export function TopRoomPill({
                   </div>
                 </>
               ) : null}
-            </div>,
-            document.body,
-          )
-        : null}
-
-      {/* Compact Thinking Effort Switcher Popover (低 / 中 / 高) */}
-      {effortPopover && editableEffortBots.length > 0 && typeof document !== "undefined"
-        ? createPortal(
-            <div
-              ref={effortPopoverRef}
-              role="menu"
-              aria-label="思考强度"
-              className="app-no-drag fixed z-[140] flex flex-col gap-0.5 rounded-[13px] p-1.5"
-              style={{
-                left: effortPopover.left,
-                top: effortPopover.top,
-                width: EFFORT_POPOVER_WIDTH,
-                background: "var(--bg-elevated)",
-                border: "0.5px solid var(--edge-strong)",
-                boxShadow: "var(--shadow-popover)",
-              }}
-            >
-              <div className="flex items-center justify-between px-2 py-1">
-                <span className="text-[11px] font-medium text-[var(--ink-tertiary)]">
-                  思考强度
-                </span>
-                {group && editableEffortBots.length > 1 ? (
-                  <span className="text-[10.5px] text-[var(--ink-muted)]">
-                    本群 {editableEffortBots.length} 位本机机器人
-                  </span>
-                ) : null}
-              </div>
-              {TOP_EFFORT_OPTIONS.map((opt) => {
-                const active = activeEffortTier === opt.id;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    role="menuitemradio"
-                    aria-checked={active}
-                    onClick={() => void handleSelectEffortTier(opt.id)}
-                    className={cn(
-                      "tp-press flex w-full cursor-pointer items-center justify-between gap-2 rounded-[9px] border-0 px-2.5 py-1.5 text-left transition-colors outline-none",
-                      active
-                        ? "bg-[var(--bg-active)] text-[var(--ink-primary)]"
-                        : "bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
-                    )}
-                  >
-                    <div className="min-w-0">
-                      <div className="text-[12px] font-medium text-[var(--ink-primary)]">
-                        {opt.label}
-                      </div>
-                      <div className="truncate text-[10.5px] text-[var(--ink-tertiary)]">
-                        {opt.subtitle}
-                      </div>
-                    </div>
-                    {active ? (
-                      <Check size={13} strokeWidth={2.2} className="shrink-0 text-[var(--ink-primary)]" />
-                    ) : null}
-                  </button>
-                );
-              })}
             </div>,
             document.body,
           )

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   type ActionCardPayload,
   type AppBootstrapSnapshot,
@@ -64,6 +65,11 @@ import {
   execOsOpenApp,
   execOsScreenshot,
 } from "./tool-os-ops.ts";
+import {
+  execMacosJxaRun,
+  execMacosUiAction,
+  execMacosUiTree,
+} from "./runtime/macos-hands.ts";
 
 export { applySheetCenterAndOps } from "./tool-doc-ops.ts";
 export {
@@ -107,6 +113,9 @@ export const TOOL_DESCRIPTORS: ToolDescriptor[] = [
   { name: "os_screenshot", category: "os", description: "静默截取屏幕快照保存至 ~/.3pace/screenshots/shot-<ts>.png（只读）", surface: "read" },
   { name: "os_open_app", category: "os", description: "唤起或切换 macOS 应用程序（受 allowOsControl 与 ActionCard 保护）", surface: "os_control" },
   { name: "os_applescript", category: "os", description: "执行 macOS AppleScript 系统控制脚本（未始终允许时强制生成 ActionCard）", surface: "os_control" },
+  { name: "macos_ui_tree", category: "os", description: "读取 macOS 前台或指定应用的语义无障碍树（AXUIElement）及与上次快照的增量 Diff（只读、零 Computer Use、极省 Token）", surface: "read" },
+  { name: "macos_ui_action", category: "os", description: "通过 macOS 无障碍语义定位执行 click/type/press_key/menu_item 操作（受 allowOsControl 与 ActionCard 保护）", surface: "os_control" },
+  { name: "macos_jxa_run", category: "os", description: "执行 macOS JXA (JavaScript for Automation) 或 AppleScript 自动化脚本控制 Finder/Mail/Calendar/Notes/Safari（受 allowOsControl 与 ActionCard 保护）", surface: "os_control" },
   { name: "generate_image", category: "media", description: "调用已绑定的多模态模型（OpenAI / Gemini / Grok / 豆包 / GLM / Qwen / 混元 / Fal 等）生成图片并保存到本地附件目录", surface: "read" },
   { name: "generate_video", category: "media", description: "调用已绑定的视频生成模型（Sora / Veo / 豆包 Seedance / MiniMax 海螺 / GLM CogVideoX / Fal 等）生成视频并保存到本地附件目录", surface: "read" },
   { name: "im_read_messages", category: "im", description: "读取已连接的外部 IM 插件消息（支持 telegram / feishu / lark / imessage），支持关键词筛选与条数限制", surface: "read" },
@@ -164,6 +173,54 @@ function resolveThread(snap: AppBootstrapSnapshot, bot: Bot, threadId?: string, 
 
 type ConsumableActionCard = ActionCardPayload & { consumedAt?: number };
 
+/**
+ * Runs an os_control side effect after the one-time approval was already spent in the store draft.
+ * A thrown error (osascript failure/timeout) is converted into a failed result instead of propagating,
+ * because a throw would roll back the store.mutate draft and silently "un-spend" the approval.
+ */
+function dispatchAfterApprovalSpent<T extends { ok: boolean; error?: string }>(run: () => T): T | { ok: false; error: string } {
+  try {
+    return run();
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message.slice(0, 240) : String(err) };
+  }
+}
+
+/** Identity/routing keys that never change what an operation does and are excluded from its fingerprint. */
+const OPERATION_FINGERPRINT_IGNORED_KEYS = new Set(["approvedCardId", "botId", "threadId", "callerUserId"]);
+
+function canonicalizeForFingerprint(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalizeForFingerprint);
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const v = (value as Record<string, unknown>)[key];
+      if (v !== undefined) out[key] = canonicalizeForFingerprint(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+/**
+ * Stable SHA-256 fingerprint of a tool invocation (tool name + canonicalized args). A one-time os_control
+ * approval is bound to this value so it cannot authorize a different tool or arguments edited after review.
+ */
+export function computeToolOperationFingerprint(tool: string, args: Record<string, unknown> | undefined): string {
+  const filtered: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(args ?? {})) {
+    if (!OPERATION_FINGERPRINT_IGNORED_KEYS.has(k)) filtered[k] = v;
+  }
+  return createHash("sha256")
+    .update(JSON.stringify([tool, canonicalizeForFingerprint(filtered)]))
+    .digest("hex");
+}
+
+/** Tools that drive the local Mac and must be evaluated against a real, explicitly identified bot. */
+function requiresBoundBotIdentity(tool: string, surface: ToolDescriptor["surface"]): boolean {
+  return surface === "os_control" || tool.startsWith("macos_");
+}
+
 function isApprovedCardSurfaceCompatible(
   cardSurface: ActionCardPayload["surface"],
   toolSurface: ToolDescriptor["surface"],
@@ -192,6 +249,7 @@ function toCardResult(
     approvalScope?: "business" | "asset_security";
     requesterUserId?: string | null;
     requesterName?: string | null;
+    boundOperation?: ActionCardPayload["boundOperation"];
   },
 ): { result: ToolInvokeResult; createdMessage: Message } {
   const defaultScope: "business" | "asset_security" =
@@ -212,6 +270,7 @@ function toCardResult(
     approvalScope: opts?.approvalScope ?? defaultScope,
     requesterUserId: opts?.requesterUserId ?? decision.pendingOp?.callerUserId ?? null,
     requesterName: opts?.requesterName ?? null,
+    ...(opts?.boundOperation ? { boundOperation: opts.boundOperation } : {}),
   });
   return {
     createdMessage: created.message,
@@ -235,6 +294,10 @@ export interface CreateEmailSendCardInput {
   body?: string;
   attachments?: string[];
   accountId?: string;
+  /** Internal-only AI judgement reason shown on the approval card — NEVER sent in the customer email body */
+  reason?: string;
+  /** Optional Gmail threadId to reply within the same thread */
+  replyToThreadId?: string;
   targetName?: string;
   actionSummary?: string;
 }
@@ -254,6 +317,11 @@ export function createEmailSendConfirmCard(
     ? input.attachments.filter((x): x is string => typeof x === "string" && x.trim().length > 0).map((x) => x.trim())
     : undefined;
   const accountId = typeof input.accountId === "string" && input.accountId.trim() ? input.accountId.trim() : undefined;
+  const reason = typeof input.reason === "string" && input.reason.trim() ? input.reason.trim() : undefined;
+  const replyToThreadId =
+    typeof input.replyToThreadId === "string" && input.replyToThreadId.trim()
+      ? input.replyToThreadId.trim()
+      : undefined;
 
   let createdP2p: { threadId: string; message: Message } | null = null;
   const created = store.mutate("email_send_card_created", (snap, helpers) => {
@@ -294,6 +362,8 @@ export function createEmailSendConfirmCard(
         body,
         ...(attachments && attachments.length > 0 ? { attachments } : {}),
         ...(accountId ? { accountId } : {}),
+        ...(reason ? { reason } : {}),
+        ...(replyToThreadId ? { replyToThreadId } : {}),
       },
       approvalScope: "asset_security",
       requesterUserId: snap.me.id,
@@ -511,6 +581,8 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
       body: typeof args.body === "string" ? args.body : "",
       attachments: Array.isArray(args.attachments) ? (args.attachments as string[]) : undefined,
       accountId: typeof args.accountId === "string" ? args.accountId : undefined,
+      reason: typeof args.reason === "string" ? args.reason : undefined,
+      replyToThreadId: typeof args.replyToThreadId === "string" ? args.replyToThreadId : undefined,
       targetName: typeof args.targetName === "string" ? args.targetName : undefined,
       actionSummary: typeof args.actionSummary === "string" ? args.actionSummary : undefined,
     });
@@ -998,13 +1070,34 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
       fromBot?.dmThreadId ||
       snapNow.threads[0]?.id ||
       "";
-    const group = snapNow.groups.find((g) => g.threadId === resolvedThreadId);
+    const requestedGroupRef = String(args.targetGroup ?? args.groupName ?? args.groupId ?? "").trim();
+    let targetGroup = snapNow.groups.find((g) => g.threadId === resolvedThreadId);
+    if (requestedGroupRef) {
+      const needle = requestedGroupRef.toLowerCase();
+      targetGroup =
+        snapNow.groups.find(
+          (g) =>
+            g.id === requestedGroupRef ||
+            g.threadId === requestedGroupRef ||
+            g.name.trim().toLowerCase() === needle,
+        ) ??
+        snapNow.groups.find((g) => g.name.trim().toLowerCase().includes(needle));
+      if (!targetGroup) {
+        return {
+          ok: false,
+          status: "confirmation_required",
+          code: "GROUP_NOT_FOUND",
+          reason: `未找到目标群聊: ${requestedGroupRef}`,
+        };
+      }
+    }
     const assignRes = createAssignments(store, {
       parentThreadId: resolvedThreadId,
       fromBotId: fromBot?.id ?? "bot_system",
       botIds: [targetBot.id],
       message,
-      ...(group ? { groupId: group.id } : {}),
+      ...(targetGroup ? { groupId: targetGroup.id } : {}),
+      ...(args.triggerAsync === true ? { triggerAsync: true } : {}),
     });
     if (!assignRes.ok) {
       return {
@@ -1024,7 +1117,8 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
         receipts: assignRes.receipts,
         targetBotId: targetBot.id,
         targetBotName: targetBot.name,
-        targetThreadId: receipt?.targetThreadId ?? targetBot.dmThreadId,
+        targetThreadId: receipt?.targetThreadId ?? targetGroup?.threadId ?? targetBot.dmThreadId,
+        ...(targetGroup ? { targetGroupId: targetGroup.id, targetGroupName: targetGroup.name } : {}),
       },
     };
   }
@@ -1160,6 +1254,19 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
     if (!descriptor) {
       return { ok: false, status: "confirmation_required", code: "UNKNOWN_TOOL", reason: `未知工具: ${input.tool}` };
     }
+    // Never evaluate macOS Hands / os_control under a fallback bot's policy: the caller must be a real bot.
+    if (requiresBoundBotIdentity(input.tool, descriptor.surface) && !snap.bots.some((b) => b.id === input.botId)) {
+      return {
+        ok: false,
+        status: "confirmation_required",
+        code: "BOT_NOT_FOUND",
+        reason: `${input.tool} 需要明确且存在的调用 Bot 身份（botId: ${input.botId ?? "<missing>"}）`,
+      };
+    }
+    const boundOperation: ActionCardPayload["boundOperation"] | undefined =
+      descriptor.surface === "os_control"
+        ? { tool: input.tool, fingerprint: computeToolOperationFingerprint(input.tool, args) }
+        : undefined;
 
     const docId = typeof args.docId === "string" && args.docId.trim() ? args.docId.trim() : undefined;
     const targetDoc = docId ? snap.docs.find((d) => d.id === docId) : undefined;
@@ -1181,6 +1288,7 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
       const built = toCardResult(snap, helpers, decision, bot, threadId, targetName, {
         requesterUserId: cardOpts?.requesterUserId ?? callerUserId,
         ...(cardOpts?.approvalScope ? { approvalScope: cardOpts.approvalScope } : {}),
+        ...(boundOperation && decision.surface === "os_control" ? { boundOperation } : {}),
       });
       sideEffects.p2pMessageToPush = { threadId: built.createdMessage.threadId, message: structuredClone(built.createdMessage) };
       return built.result;
@@ -1200,7 +1308,13 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
         const botMatches = !input.botId || candidate.botId === bot.id;
         const threadMatches = !input.threadId || foundMsg.threadId === threadId;
         const surfaceMatches = isApprovedCardSurfaceCompatible(candidate.surface, descriptor.surface);
-        if (statusOk && notConsumed && botMatches && threadMatches && surfaceMatches) {
+        // One-time os_control approvals authorize exactly the reviewed operation (same tool + same args).
+        const operationMatches =
+          descriptor.surface !== "os_control" ||
+          candidate.status !== "approved_once" ||
+          (candidate.boundOperation?.tool === input.tool &&
+            candidate.boundOperation.fingerprint === boundOperation?.fingerprint);
+        if (statusOk && notConsumed && botMatches && threadMatches && surfaceMatches && operationMatches) {
           approvedCard = candidate;
         }
         break;
@@ -1294,14 +1408,28 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
       if (!bp.allowed) {
         const osTarget =
           descriptor.surface === "os_control"
-            ? String(args.appName ?? args.app ?? (input.tool === "os_applescript" ? "macOS AppleScript" : bot.name))
+            ? String(
+                args.appName ??
+                  args.app ??
+                  (input.tool === "os_applescript"
+                    ? "macOS AppleScript"
+                    : input.tool === "macos_jxa_run"
+                      ? "macOS JXA"
+                      : input.tool === "macos_ui_action"
+                        ? "macOS Accessibility"
+                        : bot.name),
+              )
             : (targetDoc?.title ?? bot.name);
         const enrichedReason =
           descriptor.surface === "os_control" && input.tool === "os_open_app" && (args.appName || args.app)
             ? `${bp.reason}（目标应用：${String(args.appName ?? args.app)}）`
-            : descriptor.surface === "os_control" && input.tool === "os_applescript" && typeof args.script === "string"
+            : descriptor.surface === "os_control" &&
+                (input.tool === "os_applescript" || input.tool === "macos_jxa_run") &&
+                typeof args.script === "string"
               ? `${bp.reason}（脚本摘要：${args.script.slice(0, 60)}）`
-              : bp.reason;
+              : descriptor.surface === "os_control" && input.tool === "macos_ui_action"
+                ? `${bp.reason}（动作：${String(args.action ?? "click")} ${String(args.name ?? args.role ?? args.key ?? "")}）`
+                : bp.reason;
         return recordCardResult(
           { ...bp, reason: enrichedReason, pendingOp: bp.pendingOp ? { ...bp.pendingOp, summary: enrichedReason } : undefined },
           osTarget,
@@ -1673,21 +1801,55 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
       }
 
       case "os_open_app": {
-        const resOpen = execOsOpenApp(args);
+        // Security: spend the one-time approval BEFORE dispatch so a script that causes a side effect and
+        // then throws / times out cannot replay the same approval.
+        consumeApprovedOnceIfNeeded();
+        const resOpen = dispatchAfterApprovalSpent(() => execOsOpenApp(args));
         if (!resOpen.ok) {
           return { ok: false, status: "confirmation_required", code: "INVALID_ARGS", reason: resOpen.error };
         }
-        consumeApprovedOnceIfNeeded();
         return { ok: true, status: "executed", code: "OK", data: resOpen };
       }
 
       case "os_applescript": {
-        const resScript = execOsAppleScript(args);
+        // Security: spend the one-time approval BEFORE dispatch so a script that causes a side effect and
+        // then throws / times out cannot replay the same approval.
+        consumeApprovedOnceIfNeeded();
+        const resScript = dispatchAfterApprovalSpent(() => execOsAppleScript(args));
         if (!resScript.ok) {
           return { ok: false, status: "confirmation_required", code: "INVALID_ARGS", reason: resScript.error };
         }
-        consumeApprovedOnceIfNeeded();
         return { ok: true, status: "executed", code: "OK", data: resScript };
+      }
+
+      case "macos_ui_tree": {
+        const treeRes = execMacosUiTree(args, { botId: bot.id, threadId });
+        if (!treeRes.ok) {
+          return { ok: false, status: "confirmation_required", code: "MACOS_UI_TREE_FAILED", reason: treeRes.error };
+        }
+        return { ok: true, status: "executed", code: "OK", data: treeRes as unknown as Record<string, unknown> };
+      }
+
+      case "macos_ui_action": {
+        // Security: spend the one-time approval BEFORE dispatch so a script that causes a side effect and
+        // then throws / times out cannot replay the same approval.
+        consumeApprovedOnceIfNeeded();
+        const actionRes = dispatchAfterApprovalSpent(() => execMacosUiAction(args));
+        if (!actionRes.ok) {
+          return { ok: false, status: "confirmation_required", code: "INVALID_ARGS", reason: actionRes.error };
+        }
+        return { ok: true, status: "executed", code: "OK", data: actionRes as unknown as Record<string, unknown> };
+      }
+
+      case "macos_jxa_run": {
+        // Security: spend the one-time approval BEFORE dispatch so a script that causes a side effect and
+        // then throws / times out cannot replay the same approval.
+        consumeApprovedOnceIfNeeded();
+        const jxaRes = dispatchAfterApprovalSpent(() => execMacosJxaRun(args));
+        if (!jxaRes.ok) {
+          return { ok: false, status: "confirmation_required", code: "INVALID_ARGS", reason: jxaRes.error };
+        }
+        return { ok: true, status: "executed", code: "OK", data: jxaRes as unknown as Record<string, unknown> };
       }
 
       case "generate_image": {

@@ -18,15 +18,17 @@ import type { ThreePaceStore } from "../db.ts";
 import {
   clearLiveQuotaCache,
   computeClaudeKeychainServiceName,
+  deleteLiveQuotaCacheEntry,
   ensureMacKeychainSymlinkInProfileDir,
   extractCodexJwtSubscriptionMeta,
   getCachedLiveQuota,
   getModelScopedLeftPct,
   hydrateLiveQuotaCache,
+  invalidateLiveQuotaCache,
   refreshLiveEngineQuotas,
 } from "./quota-live.ts";
 
-export { clearLiveQuotaCache, getModelScopedLeftPct, refreshLiveEngineQuotas };
+export { clearLiveQuotaCache, getModelScopedLeftPct, invalidateLiveQuotaCache, refreshLiveEngineQuotas };
 
 export interface StoredEngineEntry {
   apiKey?: string;
@@ -968,7 +970,7 @@ export function saveEngineConfig(dataDir: string, input: SaveEngineConfigInput):
   const filePath = getEnginesConfigPath(dataDir);
   fs.writeFileSync(filePath, JSON.stringify(current, null, 2), { encoding: "utf8", mode: 0o600 });
   try { fs.chmodSync(filePath, 0o600); } catch { /* ignore on non-posix */ }
-  clearLiveQuotaCache();
+  invalidateLiveQuotaCache();
   if (input.engine && typeof input.apiKey === "string" && input.apiKey.trim().length > 0) {
     void ensureOpenCodeHarnessOnDemand();
   }
@@ -1123,6 +1125,8 @@ function getProfileAuthCandidates(engine: AiEngineId, profileDir: string): strin
       path.join(profileDir, "oauth_creds.json"),
       path.join(profileDir, ".gemini", "google_accounts.json"),
       path.join(profileDir, "google_accounts.json"),
+      path.join(profileDir, ".gemini", "antigravity", "antigravity_state.pbtxt"),
+      path.join(profileDir, "antigravity", "antigravity_state.pbtxt"),
     ];
   }
   if (engine === "grok") {
@@ -1503,7 +1507,7 @@ export function buildEngineLoginCommand(engine: AiEngineId, profileDir: string, 
           ? `env -u GEMINI_API_KEY -u GOOGLE_API_KEY GEMINI_FORCE_FILE_STORAGE=true GEMINI_CLI_HOME=${shellSingleQuote(profileDir)} XDG_CONFIG_HOME=${shellSingleQuote(xdgDir)} `
           : engine === "grok"
             ? `HOME=${shellSingleQuote(profileDir)} XDG_CONFIG_HOME=${shellSingleQuote(xdgDir)} `
-            : `HOME=${shellSingleQuote(profileDir)} XDG_CONFIG_HOME=${shellSingleQuote(xdgDir)} GEMINI_CLI_HOME=${shellSingleQuote(profileDir)} `;
+            : `HOME=${shellSingleQuote(profileDir)} XDG_CONFIG_HOME=${shellSingleQuote(xdgDir)} GEMINI_CLI_HOME=${shellSingleQuote(profileDir)} ANTIGRAVITY_APP_DATA_DIR=${shellSingleQuote(path.join(profileDir, ".gemini", "antigravity"))} `;
 
   if (engine === "codex") {
     return `${LOGIN_PATH_BOOTSTRAP}; if ! command -v codex >/dev/null 2>&1; then if command -v npm >/dev/null 2>&1; then echo "正在自动安装 Codex CLI..." && npm install -g @openai/codex; else echo "未检测到 Node.js / npm，请先安装 Node.js (https://nodejs.org) 或在 3pace 中改用 API Key 连接" && exit 1; fi; fi; ${envPrefix}codex login`;
@@ -1608,7 +1612,7 @@ export function addEngineAccount(
     stored.activeByEngine[meta.engine] = id;
   }
   writeStoredEngineAccounts(dataDir, stored);
-  clearLiveQuotaCache();
+  invalidateLiveQuotaCache();
 
   if (apiKey) {
     void ensureOpenCodeHarnessOnDemand();
@@ -1646,7 +1650,8 @@ export function deleteEngineAccount(
     stored.activeByEngine[target.engine] = `default_${target.engine}`;
   }
   writeStoredEngineAccounts(dataDir, stored);
-  clearLiveQuotaCache();
+  deleteLiveQuotaCacheEntry(target.engine, target.profileDir);
+  invalidateLiveQuotaCache();
 
   const safeProfilesRoot = path.resolve(path.join(dataDir, "engine-profiles"));
   const resolvedProfileDir = path.resolve(target.profileDir);
@@ -1744,7 +1749,7 @@ export function updateEngineAccount(
       };
     }
     writeStoredEngineAccounts(dataDir, stored);
-    clearLiveQuotaCache();
+    invalidateLiveQuotaCache();
     const engines = getEngineStatuses(dataDir, store);
     const defaultId = `default_${defaultEngine}`;
     const account = engines
@@ -1802,7 +1807,7 @@ export function updateEngineAccount(
   if (guardPatch !== undefined) target.quotaGuard = guardPatch;
 
   writeStoredEngineAccounts(dataDir, stored);
-  clearLiveQuotaCache();
+  invalidateLiveQuotaCache();
   if (typeof patch.apiKey === "string" && patch.apiKey.trim().length > 0) {
     void ensureOpenCodeHarnessOnDemand();
   }
@@ -1866,7 +1871,7 @@ export function setActiveEngineAccount(
   const normalizedId = isDefault ? defaultId : accountId;
   stored.activeByEngine[engine] = normalizedId;
   writeStoredEngineAccounts(dataDir, stored);
-  clearLiveQuotaCache();
+  invalidateLiveQuotaCache();
   return { ok: true, engine, activeAccountId: normalizedId, engines: getEngineStatuses(dataDir) };
 }
 
@@ -1963,7 +1968,7 @@ function startEngineLoginAuthWatcher(
       // ignore non-fatal persistence update
     }
 
-    clearLiveQuotaCache();
+    invalidateLiveQuotaCache();
     void refreshLiveEngineQuotas(dataDir, { force: true })
       .catch(() => {})
       .finally(() => {
@@ -2012,7 +2017,7 @@ export function launchEngineAccountLogin(
     fs.mkdirSync(path.join(profileDir, ".config"), { recursive: true, mode: 0o700 });
   }
 
-  clearLiveQuotaCache();
+  invalidateLiveQuotaCache();
   const baselineFingerprint = getProfileAuthFingerprint(engine, profileDir);
 
   const command = buildEngineLoginCommand(engine, profileDir, isDefault);

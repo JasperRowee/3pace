@@ -81,6 +81,55 @@ const ALLOWED_P2P_REMOTE_CONTROL_ACTIONS = new Set([
 
 const MAX_INLINE_ATTACHMENT_BYTES = 16 * 1024;
 const MAX_INLINE_DATA_URL_CHARS = Math.ceil((MAX_INLINE_ATTACHMENT_BYTES * 4) / 3) + 128;
+
+/**
+ * Strip approver-only fields from an ActionCard before it leaves this node. The internal AI judgement
+ * `emailDraft.reason` must only ever be visible to the local approver — never to shared-chat peers
+ * (who may be the very customer the email is addressed to).
+ */
+export function stripApproverOnlyActionCardFields(
+  card: Message["actionCard"],
+): Message["actionCard"] {
+  if (!card || !card.emailDraft || card.emailDraft.reason === undefined) return card;
+  const { reason: _approverOnlyReason, ...peerSafeDraft } = card.emailDraft;
+  return { ...card, emailDraft: peerSafeDraft };
+}
+
+/**
+ * Scrubs approver-only ActionCard fields (emailDraft.reason) from a queued/retried P2P request body.
+ * Outbox entries persisted by a pre-upgrade build may still carry the private reason; when an envelope
+ * is rewritten it is re-signed so the peer receives a consistent, freshly signed envelope.
+ * Returns the same object reference when nothing needed scrubbing.
+ */
+export function sanitizeQueuedP2pEnvelopeBody(
+  body: Record<string, unknown>,
+  resign: (unsigned: Omit<P2pMessageEnvelope, "signature">) => string | null,
+): Record<string, unknown> {
+  const message = body?.message as Message | undefined;
+  if (!message || typeof message !== "object" || !message.actionCard) return body;
+  const card = message.actionCard;
+  if (!card.emailDraft || card.emailDraft.reason === undefined) return body;
+  const scrubbed: Record<string, unknown> = {
+    ...body,
+    message: { ...message, actionCard: stripApproverOnlyActionCardFields(card) },
+  };
+  if (typeof scrubbed.signature === "string" && typeof scrubbed.envelopeId === "string") {
+    const { signature: _staleSignature, ...unsigned } = scrubbed as unknown as P2pMessageEnvelope;
+    const fresh = resign(unsigned);
+    if (fresh) scrubbed.signature = fresh;
+  }
+  return scrubbed;
+}
+
+/** Merge a peer-supplied ActionCard into a local one while keeping approver-only fields that peers never see. */
+function mergeIncomingActionCard(
+  existing: Message["actionCard"],
+  incoming: NonNullable<Message["actionCard"]>,
+): NonNullable<Message["actionCard"]> {
+  const localReason = existing?.emailDraft?.reason;
+  if (localReason === undefined || !incoming.emailDraft || existing?.id !== incoming.id) return incoming;
+  return { ...incoming, emailDraft: { ...incoming.emailDraft, reason: localReason } };
+}
 const MAX_P2P_ATTACHMENT_BLOB_BYTES = 20 * 1024 * 1024;
 const MAX_P2P_PROXY_RESPONSE_BYTES = 15 * 1024 * 1024;
 const MAX_P2P_PEER_FILE_BYTES = 15 * 1024 * 1024;
@@ -1964,7 +2013,7 @@ export class P2pSyncCoordinator {
           peerRawId,
           reqPath: e.reqPath,
           dedupeKey: e.dedupeKey,
-          body: e.body as Record<string, unknown>,
+          body: this.sanitizeOutboxBody(e.body as Record<string, unknown>),
           attempts: typeof e.attempts === "number" && Number.isFinite(e.attempts) ? Math.max(0, e.attempts) : 1,
           nextRetryAt: typeof e.nextRetryAt === "number" && Number.isFinite(e.nextRetryAt) ? e.nextRetryAt : Date.now(),
           createdAt: typeof e.createdAt === "number" && Number.isFinite(e.createdAt) ? e.createdAt : Date.now(),
@@ -1981,6 +2030,17 @@ export class P2pSyncCoordinator {
     this.atomicWriteJson(this.getOutboxPath(), this.outbox);
   }
 
+  /** Strips approver-only ActionCard fields from a queued body and re-signs envelopes we authored. */
+  private sanitizeOutboxBody(body: Record<string, unknown>): Record<string, unknown> {
+    return sanitizeQueuedP2pEnvelopeBody(body, (unsigned) => {
+      const myNodeId = this.store.getSnapshot().me.irohNodeId || "iroh://local";
+      // Only re-sign envelopes this node authored; relayed envelopes keep the origin signature.
+      if (unsigned.fromNodeId !== myNodeId) return null;
+      const canonical = canonicalEnvelopePayload(unsigned);
+      return this.p2p ? this.p2p.signPayload(canonical) : signEnvelopeFallback(unsigned.fromNodeId, canonical);
+    });
+  }
+
   private enqueueOutbox(params: {
     peerNodeId: string;
     reqPath: string;
@@ -1988,6 +2048,7 @@ export class P2pSyncCoordinator {
     body: Record<string, unknown>;
     lastError?: string;
   }): OutboxEntry {
+    params = { ...params, body: this.sanitizeOutboxBody(params.body) };
     const now = Date.now();
     const peerRawId = normalizeRawNodeId(params.peerNodeId) || params.peerNodeId.trim();
     const existing = this.outbox.find(
@@ -2079,6 +2140,12 @@ export class P2pSyncCoordinator {
         );
         const effectivePeerNodeId = latestFriend?.irohNodeId?.trim() || entry.peerNodeId;
         const peerUrl = this.resolvePeerHttpUrl(effectivePeerNodeId, latestFriend?.note);
+        // Never deliver a stale queued envelope that still carries approver-only fields.
+        const sanitizedBody = this.sanitizeOutboxBody(entry.body);
+        if (sanitizedBody !== entry.body) {
+          entry.body = sanitizedBody;
+          dirty = true;
+        }
         const res = await this.sendPeerRequest(
           effectivePeerNodeId,
           entry.reqPath,
@@ -8000,7 +8067,11 @@ export class P2pSyncCoordinator {
     };
   }
 
-  public buildOutboundMessageForP2p(message: Message): Message {
+  public buildOutboundMessageForP2p(rawMessage: Message): Message {
+    const message: Message =
+      rawMessage.actionCard?.emailDraft?.reason !== undefined
+        ? { ...rawMessage, actionCard: stripApproverOnlyActionCardFields(rawMessage.actionCard) }
+        : rawMessage;
     if (!Array.isArray(message.attachments) || message.attachments.length === 0) {
       return message;
     }
@@ -8502,7 +8573,7 @@ export class P2pSyncCoordinator {
             if (Array.isArray(incomingToolCalls) && incomingToolCalls.length >= (targetExt.toolCalls?.length ?? 0)) {
               targetExt.toolCalls = incomingToolCalls;
             }
-            if (msg.actionCard) target.actionCard = msg.actionCard;
+            if (msg.actionCard) target.actionCard = mergeIncomingActionCard(target.actionCard, msg.actionCard);
             if (msg.liveTaskCard) {
               target.liveTaskCard = msg.liveTaskCard;
               target.kind = "task_card";
@@ -8576,7 +8647,9 @@ export class P2pSyncCoordinator {
           JSON.stringify(msg.reactions) !== JSON.stringify(existingAuthorizedMsg.reactions ?? []);
         const incomingCardChanged =
           (msg.liveTaskCard && JSON.stringify(msg.liveTaskCard) !== JSON.stringify(existingAuthorizedMsg.liveTaskCard)) ||
-          (msg.actionCard && JSON.stringify(msg.actionCard) !== JSON.stringify(existingAuthorizedMsg.actionCard)) ||
+          (msg.actionCard &&
+            JSON.stringify(stripApproverOnlyActionCardFields(msg.actionCard)) !==
+              JSON.stringify(stripApproverOnlyActionCardFields(existingAuthorizedMsg.actionCard))) ||
           (msg.blindResult !== undefined &&
             JSON.stringify(msg.blindResult) !== JSON.stringify(existingAuthorizedMsg.blindResult)) ||
           (Boolean(msg.text?.trim()) && msg.text !== existingAuthorizedMsg.text) ||
@@ -8603,7 +8676,7 @@ export class P2pSyncCoordinator {
             } else if (msg.kind === "task_card") {
               target.kind = "task_card";
             }
-            if (msg.actionCard) target.actionCard = msg.actionCard;
+            if (msg.actionCard) target.actionCard = mergeIncomingActionCard(target.actionCard, msg.actionCard);
             if (msg.blindResult !== undefined) target.blindResult = msg.blindResult;
             if (Array.isArray(incomingToolCalls)) {
               (target as Message & { toolCalls?: unknown[] }).toolCalls = incomingToolCalls;

@@ -281,6 +281,8 @@ export function createActionCardAndNeedsYou(
     approvalScope?: "business" | "asset_security";
     requesterUserId?: string | null;
     requesterName?: string | null;
+    /** Binds a one-time approval to this exact tool + argument fingerprint (os_control). */
+    boundOperation?: ActionCardPayload["boundOperation"];
   },
 ): { card: ActionCardPayload; message: Message; needsYou: NeedsYouItem } {
   const now = Date.now();
@@ -312,6 +314,7 @@ export function createActionCardAndNeedsYou(
     approvalScope: resolvedApprovalScope,
     ...(resolvedRequesterUserId ? { requesterUserId: resolvedRequesterUserId } : {}),
     ...(resolvedRequesterName ? { requesterName: resolvedRequesterName } : {}),
+    ...(opts.boundOperation ? { boundOperation: { ...opts.boundOperation } } : {}),
   };
 
   const thread = snap.threads.find((t) => t.id === opts.threadId) ?? snap.threads[0];

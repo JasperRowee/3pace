@@ -9,7 +9,9 @@ export interface StreamRunHandle {
 
 export interface CliToolEvent {
   name: string;
-  state?: "running" | "done";
+  /** "error" = the tool call finished but failed (e.g. Claude tool_result with is_error: true). */
+  state?: "running" | "done" | "error";
+  toolUseId?: string;
   input?: Record<string, unknown>;
   summary?: string;
 }
@@ -79,6 +81,17 @@ const TASK_SYNC_TOOL_NAMES = new Set([
   "invoke_subagent",
   "spawn_subagent",
   "task",
+  "agent",
+  "taskcreate",
+  "taskupdate",
+  "tasklist",
+  "spawn_agent",
+  "wait_agent",
+  "send_input",
+  "todo_list",
+  "collab_tool_call",
+  "run_workflow",
+  "swarm",
 ]);
 
 function isTaskSyncToolName(raw: string): boolean {
@@ -88,6 +101,51 @@ function isTaskSyncToolName(raw: string): boolean {
   return TASK_SYNC_TOOL_NAMES.has(normalized.trim());
 }
 
+function extractToolUseId(rec: Record<string, unknown>, toolInfo?: Record<string, unknown>): string | undefined {
+  const candidates = [
+    rec.tool_use_id,
+    rec.toolUseId,
+    rec.tool_call_id,
+    rec.call_id,
+    rec.id,
+    rec.step_id,
+    toolInfo?.tool_use_id,
+    toolInfo?.tool_call_id,
+    toolInfo?.call_id,
+    toolInfo?.id,
+  ];
+  for (const c of candidates) {
+    if (typeof c === "string" && c.trim()) return c.trim();
+  }
+  return undefined;
+}
+
+function extractToolResultEvent(rec: Record<string, unknown>): CliToolEvent | null {
+  const toolUseId = extractToolUseId(rec);
+  if (!toolUseId) return null;
+  const rawName = rec.name ?? rec.tool_name ?? rec.tool;
+  const name = typeof rawName === "string" && rawName.trim() ? rawName.trim() : "tool_result";
+  const rawSummary =
+    typeof rec.summary === "string" && rec.summary.trim()
+      ? rec.summary.trim()
+      : typeof rec.content === "string" && rec.content.trim()
+        ? rec.content.trim().slice(0, 120)
+        : undefined;
+  const statusRaw = typeof rec.status === "string" ? rec.status.trim().toLowerCase() : "";
+  const isError =
+    rec.is_error === true ||
+    rec.isError === true ||
+    statusRaw === "error" ||
+    statusRaw === "failed" ||
+    statusRaw === "failure";
+  return {
+    name,
+    state: isError ? "error" : "done",
+    toolUseId,
+    ...(rawSummary ? { summary: rawSummary } : {}),
+  };
+}
+
 function extractToolEventFromRecord(
   rec: Record<string, unknown>,
   fallbackState?: "running" | "done",
@@ -95,7 +153,12 @@ function extractToolEventFromRecord(
   const fnRec = asRecord(rec.function);
   const toolInfo = asRecord(rec.tool_info);
   const rawName =
-    rec.name ?? rec.tool_name ?? rec.tool ?? fnRec?.name ?? toolInfo?.name;
+    rec.name ??
+    rec.tool_name ??
+    rec.tool ??
+    fnRec?.name ??
+    toolInfo?.name ??
+    (rec.type === "todo_list" || rec.type === "collab_tool_call" ? rec.type : undefined);
   if (typeof rawName !== "string" || !rawName.trim()) return null;
   if (!isTaskSyncToolName(rawName)) return null;
   const input =
@@ -107,16 +170,19 @@ function extractToolEventFromRecord(
     asRecord(fnRec?.arguments) ??
     asRecord(toolInfo?.input) ??
     asRecord(toolInfo?.arguments) ??
-    asRecord(toolInfo?.args);
+    asRecord(toolInfo?.args) ??
+    (rec.type === "todo_list" && Array.isArray(rec.items) ? rec : undefined);
   const rawState = String(rec.state ?? rec.status ?? "").trim().toUpperCase();
   const state: "running" | "done" =
     rawState === "DONE" || rawState === "COMPLETED" || rawState === "SUCCESS" || rawState === "FINISHED"
       ? "done"
       : fallbackState ?? "running";
   const summary = typeof rec.summary === "string" && rec.summary.trim() ? rec.summary.trim() : undefined;
+  const toolUseId = extractToolUseId(rec, toolInfo);
   return {
     name: rawName.trim(),
     state,
+    ...(toolUseId ? { toolUseId } : {}),
     ...(input ? { input } : {}),
     ...(summary ? { summary } : {}),
   };
@@ -507,7 +573,13 @@ export function parseCliEvent(engine: AiEngineId, line: string): CliStreamEvent[
         const inner = asRecord(evt.event);
         if (inner?.type === "content_block_start") {
           const cb = asRecord(inner.content_block);
-          if (cb) pushStatus(extractBlockStatus(cb));
+          if (cb) {
+            pushStatus(extractBlockStatus(cb));
+            if (cb.type === "tool_use" || cb.type === "tool_call" || cb.type === "function_call") {
+              const te = extractToolEventFromRecord(cb, "running");
+              if (te) events.push({ kind: "tool_event", tool: te });
+            }
+          }
         } else {
           const delta = asRecord(inner?.delta);
           if (delta?.type === "thinking_delta" || typeof delta?.thinking === "string") {
@@ -561,6 +633,24 @@ export function parseCliEvent(engine: AiEngineId, line: string): CliStreamEvent[
         }
         return events;
       }
+      if (evt.type === "user") {
+        const content = asRecord(evt.message)?.content;
+        if (Array.isArray(content)) {
+          for (const part of content) {
+            const block = asRecord(part);
+            if (block?.type === "tool_result") {
+              const tr = extractToolResultEvent(block);
+              if (tr) events.push({ kind: "tool_event", tool: tr });
+            }
+          }
+        }
+        return events;
+      }
+      if (evt.type === "tool_result") {
+        const tr = extractToolResultEvent(evt);
+        if (tr) events.push({ kind: "tool_event", tool: tr });
+        return events;
+      }
       if (evt.type === "result" && typeof evt.result === "string") {
         pushText(evt.result);
         return events;
@@ -581,7 +671,14 @@ export function parseCliEvent(engine: AiEngineId, line: string): CliStreamEvent[
           return events;
         }
         const itemStatus = extractBlockStatus(item);
-        if (item.type === "tool_call" || item.type === "mcp_tool_call" || item.type === "function_call" || item.type === "tool_use") {
+        if (
+          item.type === "tool_call" ||
+          item.type === "mcp_tool_call" ||
+          item.type === "function_call" ||
+          item.type === "tool_use" ||
+          item.type === "collab_tool_call" ||
+          item.type === "todo_list"
+        ) {
           const doneFallback = evt.type === "item.completed" ? "done" : "running";
           const te = extractToolEventFromRecord(item, doneFallback);
           if (te) events.push({ kind: "tool_event", tool: te });
@@ -705,7 +802,13 @@ export function parseCliEvent(engine: AiEngineId, line: string): CliStreamEvent[
         const inner = asRecord(evt.event);
         if (inner?.type === "content_block_start") {
           const cb = asRecord(inner.content_block);
-          if (cb) pushStatus(extractBlockStatus(cb));
+          if (cb) {
+            pushStatus(extractBlockStatus(cb));
+            if (cb.type === "tool_use" || cb.type === "tool_call" || cb.type === "function_call") {
+              const te = extractToolEventFromRecord(cb, "running");
+              if (te) events.push({ kind: "tool_event", tool: te });
+            }
+          }
         } else {
           const delta = asRecord(inner?.delta);
           if (
@@ -748,6 +851,11 @@ export function parseCliEvent(engine: AiEngineId, line: string): CliStreamEvent[
       }
       if (evt.type === "thinking" || evt.type === "thought") {
         pushStatus("正在思考…");
+        return events;
+      }
+      if (evt.type === "tool_result") {
+        const tr = extractToolResultEvent(evt);
+        if (tr) events.push({ kind: "tool_event", tool: tr });
         return events;
       }
       if (evt.type === "tool_call" || evt.type === "tool_use" || evt.type === "function_call") {
@@ -1130,9 +1238,11 @@ export async function runCliEngine(
   const validCwd = resolveExistingDir(options?.cwd);
 
   return new Promise<string>((resolve, reject) => {
+    const childEnv: NodeJS.ProcessEnv = { ...process.env, NO_COLOR: "1", ...(options?.env ?? {}) };
+    delete childEnv.THREEPACE_MCP_SESSION_SECRET;
     const child = spawn(binPath, args, {
       ...(validCwd ? { cwd: validCwd } : {}),
-      env: { ...process.env, NO_COLOR: "1", ...(options?.env ?? {}) },
+      env: childEnv,
       stdio: ["ignore", "pipe", "pipe"],
     });
     run.child = child;
@@ -1298,9 +1408,11 @@ export async function runOpenCodeHarness(
   const harnessEnv = buildOpenCodeHarnessEnv(engine, creds, options?.env);
 
   return new Promise<string>((resolve, reject) => {
+    const childEnv: NodeJS.ProcessEnv = { ...process.env, ...harnessEnv };
+    delete childEnv.THREEPACE_MCP_SESSION_SECRET;
     const child = spawn(binPath, args, {
       ...(validCwd ? { cwd: validCwd } : {}),
-      env: { ...process.env, ...harnessEnv },
+      env: childEnv,
       stdio: ["ignore", "pipe", "pipe"],
     });
     run.child = child;

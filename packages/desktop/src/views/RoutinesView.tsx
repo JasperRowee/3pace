@@ -6,6 +6,7 @@ import { desktopApi } from "../lib/api.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
 import { MonthRoutinesTab } from "./plans/MonthRoutinesTab.tsx";
 import { PlanEditorModal } from "./plans/PlanEditorModal.tsx";
+import { ScriptRoutinesTab } from "./plans/ScriptRoutinesTab.tsx";
 import { SubscriptionBillingModal } from "./plans/SubscriptionBillingModal.tsx";
 import {
   LOCAL_TZ,
@@ -84,7 +85,18 @@ const ROUTINE_PRESETS = [
 
 export function RoutinesView() {
   const { snapshot, updateRoutine, refreshSnapshot, setActiveSection, openThread } = useAppState();
-  const [activeTab, setActiveTab] = useState<PlansTab>("plans");
+  const [activeTab, setActiveTab] = useState<PlansTab>(() => {
+    try {
+      const initial = window.sessionStorage.getItem("3pace:routines-initial-tab");
+      if (initial === "routines" || initial === "plans") {
+        window.sessionStorage.removeItem("3pace:routines-initial-tab");
+        return initial;
+      }
+    } catch {
+      // ignore storage error
+    }
+    return "plans";
+  });
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   // Plans state
@@ -177,6 +189,17 @@ export function RoutinesView() {
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
     return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    const onOpenTab = (ev: Event) => {
+      const tab = (ev as CustomEvent<{ tab?: PlansTab }>).detail?.tab;
+      if (tab === "routines" || tab === "plans") {
+        setActiveTab(tab);
+      }
+    };
+    window.addEventListener("3pace:open-routines-tab", onOpenTab);
+    return () => window.removeEventListener("3pace:open-routines-tab", onOpenTab);
   }, []);
 
   useEffect(() => {
@@ -512,7 +535,12 @@ export function RoutinesView() {
                 {(
                   [
                     { id: "plans" as const, label: "待办与提醒", count: pendingTodoCount, Icon: ListChecks },
-                    { id: "routines" as const, label: "定时任务", count: snapshot.routines.length, Icon: Clock },
+                    {
+                      id: "routines" as const,
+                      label: "定时任务",
+                      count: snapshot.routines.length + (snapshot.scriptRoutines?.length ?? 0),
+                      Icon: Clock,
+                    },
                   ] as const
                 ).map(({ id, label, count, Icon }) => {
                   const selected = activeTab === id;
@@ -630,24 +658,40 @@ export function RoutinesView() {
               onEditSubscription={openBillingModal}
             />
           ) : (
-            <MonthRoutinesTab
-              routines={snapshot.routines}
-              quotaCards={quotaCards}
-              bots={snapshot.bots}
-              groups={snapshot.groups}
-              nowMs={nowMs}
-              runningId={runningId}
-              deletingRoutineId={deletingRoutineId}
-              onRunNow={handleRunNow}
-              onToggleRoutine={handleToggleRoutine}
-              onUpdateRoutine={handleUpdateRoutine}
-              onBatchToggleRoutines={handleBatchToggleRoutines}
-              onEditRoutine={openEditRoutineModal}
-              onDeleteRoutine={handleDeleteRoutine}
-              onOpenCreate={openCreateRoutineModal}
-              onGoToMessages={() => setActiveSection("messages")}
-              onEditSubscription={openBillingModal}
-            />
+            <div className="flex flex-col gap-8">
+              <MonthRoutinesTab
+                routines={snapshot.routines}
+                quotaCards={quotaCards}
+                bots={snapshot.bots}
+                groups={snapshot.groups}
+                nowMs={nowMs}
+                runningId={runningId}
+                deletingRoutineId={deletingRoutineId}
+                onRunNow={handleRunNow}
+                onToggleRoutine={handleToggleRoutine}
+                onUpdateRoutine={handleUpdateRoutine}
+                onBatchToggleRoutines={handleBatchToggleRoutines}
+                onEditRoutine={openEditRoutineModal}
+                onDeleteRoutine={handleDeleteRoutine}
+                onOpenCreate={openCreateRoutineModal}
+                onGoToMessages={() => setActiveSection("messages")}
+                onEditSubscription={openBillingModal}
+              />
+
+              {/* Unified Pure-Code Scheduled Scripts Section */}
+              <section
+                className="flex flex-col gap-3 pt-6"
+                style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+              >
+                <ScriptRoutinesTab
+                  initialItems={snapshot.scriptRoutines ?? []}
+                  bots={snapshot.bots}
+                  groups={snapshot.groups}
+                  threads={snapshot.threads}
+                  onRefreshSnapshot={refreshSnapshot}
+                />
+              </section>
+            </div>
           )}
         </div>
       </div>

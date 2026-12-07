@@ -3471,6 +3471,8 @@ export async function handleExtendedMutationRoute(
       body: typeof body.body === "string" ? body.body : "",
       attachments: Array.isArray(body.attachments) ? (body.attachments as string[]) : undefined,
       accountId: typeof body.accountId === "string" ? body.accountId : undefined,
+      reason: typeof body.reason === "string" ? body.reason : undefined,
+      replyToThreadId: typeof body.replyToThreadId === "string" ? body.replyToThreadId : undefined,
       targetName: typeof body.targetName === "string" ? body.targetName : undefined,
       actionSummary: typeof body.actionSummary === "string" ? body.actionSummary : undefined,
     });
@@ -3538,11 +3540,19 @@ export async function handleExtendedMutationRoute(
         : baseDraft.accountId
           ? { accountId: baseDraft.accountId }
           : {}),
+      ...(baseDraft.reason ? { reason: baseDraft.reason } : {}),
+      ...(typeof body.replyToThreadId === "string" && body.replyToThreadId.trim()
+        ? { replyToThreadId: body.replyToThreadId.trim() }
+        : baseDraft.replyToThreadId
+          ? { replyToThreadId: baseDraft.replyToThreadId }
+          : {}),
     };
     if (!finalDraft.to) {
       return { handled: true, status: 400, payload: { ok: false, sent: false, error: "收件人 (to) 不能为空" } };
     }
 
+    // IMPORTANT: finalDraft.reason is strictly internal-only for the user's review card
+    // and MUST NEVER be passed to GMAIL_SEND_EMAIL or injected into the customer email body.
     const sendRes = await executeComposioGmailTool(
       store,
       "GMAIL_SEND_EMAIL",
@@ -3551,6 +3561,7 @@ export async function handleExtendedMutationRoute(
         subject: finalDraft.subject,
         body: finalDraft.body,
         ...(finalDraft.cc ? { cc: finalDraft.cc } : {}),
+        ...(finalDraft.replyToThreadId ? { thread_id: finalDraft.replyToThreadId } : {}),
       },
       finalDraft.accountId,
     );

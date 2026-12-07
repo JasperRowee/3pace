@@ -6359,13 +6359,21 @@ export class P2pSyncCoordinator {
         const list = (snap.messagesByThread[resolvedThread.id] ??= []);
         const existing = list.find((m) => m.id === messageId) as (Message & { streaming?: boolean }) | undefined;
         if (existing) {
-          existing.text = partialText;
-          existing.isRemoteFriend = false;
-          if (!existing.senderBotId) {
-            existing.senderBotId = matchedBot?.id || incomingBotId || undefined;
+          const isLocalOwnedBotMsg =
+            existing.role === "bot" &&
+            Boolean(existing.senderBotId) &&
+            snap.bots.some((b) => b.id === existing.senderBotId && b.isRemoteFriendBot !== true);
+          const existingLen = (existing.text || "").trim().length;
+          const incomingLen = partialText.trim().length;
+          if (!isLocalOwnedBotMsg && incomingLen >= existingLen && incomingLen > 0) {
+            existing.text = partialText;
+            existing.isRemoteFriend = false;
+            if (!existing.senderBotId) {
+              existing.senderBotId = matchedBot?.id || incomingBotId || undefined;
+            }
+            existing.streaming = rawPhase !== "idle";
+            helpers.emitMessage(existing);
           }
-          existing.streaming = rawPhase !== "idle";
-          helpers.emitMessage(existing);
         } else {
           const streamMsg: Message & { streaming?: boolean } = {
             id: messageId,
@@ -8218,7 +8226,16 @@ export class P2pSyncCoordinator {
             if (!target) return null;
 
             const targetExt = target as Message & { streaming?: boolean; toolCalls?: unknown[] };
-            if ((msg.text || "").trim().length > (target.text || "").trim().length || (msg.text?.trim() && msg.text !== target.text)) {
+            const isLocalOwnedMsg =
+              (target.role === "bot" &&
+                Boolean(target.senderBotId) &&
+                snap.bots.some((b) => b.id === target.senderBotId && b.isRemoteFriendBot !== true)) ||
+              (target.role === "user" &&
+                target.isRemoteFriend !== true &&
+                (!target.senderUserId || target.senderUserId === "me" || target.senderUserId === snap.me.id));
+            const incomingTextTrim = (msg.text || "").trim();
+            const targetTextTrim = (target.text || "").trim();
+            if (!isLocalOwnedMsg && incomingTextTrim.length > targetTextTrim.length) {
               target.text = msg.text;
             }
             if (incomingIsRemoteBot) {
@@ -8332,7 +8349,16 @@ export class P2pSyncCoordinator {
               (target as Message & { toolCalls?: unknown[] }).toolCalls = incomingToolCalls;
             }
             let textUpdated = false;
-            if (msg.text?.trim() && (!target.text?.trim() || msg.text !== target.text)) {
+            const isLocalOwnedMsg =
+              (target.role === "bot" &&
+                Boolean(target.senderBotId) &&
+                snap.bots.some((b) => b.id === target.senderBotId && b.isRemoteFriendBot !== true)) ||
+              (target.role === "user" &&
+                target.isRemoteFriend !== true &&
+                (!target.senderUserId || target.senderUserId === "me" || target.senderUserId === snap.me.id));
+            const incomingTextTrim = (msg.text || "").trim();
+            const targetTextTrim = (target.text || "").trim();
+            if (!isLocalOwnedMsg && incomingTextTrim.length > targetTextTrim.length) {
               target.text = msg.text;
               textUpdated = true;
             }

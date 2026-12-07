@@ -671,6 +671,7 @@ export function useStandaloneBridge({
     let lastSseActivityAt = Date.now();
     let lastIncrementalMsgAt = 0;
     let hiddenSinceAt: number | null = null;
+    let hasConnectedOnce = false;
 
     const clearRetryTimer = () => {
       if (retryTimer !== null) {
@@ -812,6 +813,11 @@ export function useStandaloneBridge({
         clearRetryTimer();
         setIsOffline(false);
         setConnectionState("connected");
+        if (hasConnectedOnce) {
+          void fetchAutoBootstrap();
+        } else {
+          hasConnectedOnce = true;
+        }
       };
       nextEs.onmessage = (event) => {
         lastSseActivityAt = Date.now();
@@ -931,7 +937,7 @@ export function useStandaloneBridge({
       if (disposed) return;
       if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
       if (typeof navigator !== "undefined" && navigator.onLine === false) return;
-      if (Date.now() - lastSseActivityAt > 26_000) {
+      if (Date.now() - lastSseActivityAt > 35_000) {
         closeEventSource();
         void probeAndRecover(true);
       }

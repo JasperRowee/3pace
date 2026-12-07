@@ -373,7 +373,12 @@ export function createRequestHandler(
           "Cache-Control": "no-cache, no-transform",
           Connection: "keep-alive",
         });
-        res.write(`data: ${JSON.stringify({ type: "ready", at: Date.now() })}\n\n`);
+        req.socket?.setNoDelay?.(true);
+        req.socket?.setKeepAlive?.(true, 10_000);
+        const nowReady = Date.now();
+        res.write(`data: ${JSON.stringify({ type: "ready", at: nowReady })}\n\n`);
+        // Prompt reconnecting mobile/remote clients to backfill any messages missed during a brief cellular/Tailnet drop
+        res.write(`data: ${JSON.stringify({ type: "snapshot_updated", reason: "sse_connected", at: nowReady })}\n\n`);
         const unsubscribe = store.subscribe((evt) => {
           try {
             res.write(`data: ${JSON.stringify(evt)}\n\n`);
@@ -383,7 +388,7 @@ export function createRequestHandler(
           try {
             res.write(`event: ping\ndata: ${JSON.stringify({ type: "ping", at: Date.now() })}\n\n`);
           } catch {}
-        }, 12_000);
+        }, 8_000);
         heartbeat.unref?.();
         req.on("close", () => {
           clearInterval(heartbeat);

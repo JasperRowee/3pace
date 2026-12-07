@@ -3055,7 +3055,7 @@ export function ChatStream({
             ? "#3b82f6"
             : "var(--ink-primary)");
 
-  const instantLiveTaskLine = useMemo(() => {
+  const instantLiveTaskLine = (() => {
     if (!currentThreadId) return null;
     const candidates = snapshot.taskLines.filter(
       (tl) =>
@@ -3070,7 +3070,7 @@ export function ChatStream({
       if (byBot) return byBot;
     }
     return candidates.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))[0] ?? null;
-  }, [currentThreadId, snapshot.taskLines, instantLiveDraftBot?.id]);
+  })();
 
   return (
     <section

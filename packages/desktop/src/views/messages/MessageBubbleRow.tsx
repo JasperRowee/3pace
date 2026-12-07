@@ -3355,7 +3355,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
             ? "#3b82f6"
             : "var(--ink-primary)";
 
-  const activeLiveTaskLine = useMemo(() => {
+  const activeLiveTaskLine = (() => {
     if (isRemoteHuman) return null;
     const candidates = snapshot.taskLines.filter(
       (tl) =>
@@ -3376,7 +3376,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
       if (byBot) return byBot;
     }
     return candidates.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))[0] ?? null;
-  }, [isRemoteHuman, snapshot.taskLines, msg.threadId, msg.id, msg.liveTaskCard?.taskLineId, effectiveBot?.id]);
+  })();
 
   const hasRunningToolLive = Boolean(runningTool) && (isMessageLiveGenerating || Boolean(effectiveBot?.busy) || !msg.text.trim());
   const isEmptyPendingBotBubble =

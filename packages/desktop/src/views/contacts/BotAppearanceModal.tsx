@@ -52,7 +52,6 @@ export function BotAppearanceModal({
   const [draftTitle, setDraftTitle] = useState(bot.title);
   const [draftShape, setDraftShape] = useState<string>(initialLook.shape);
   const [draftColor, setDraftColor] = useState<string>(bot.avatarColor ?? initialLook.color);
-  const [draftExpression, setDraftExpression] = useState<MausState>(bot.mascotExpression ?? "idle");
   const [motionKey, setMotionKey] = useState(0);
   const [saving, setSaving] = useState(false);
 
@@ -69,7 +68,6 @@ export function BotAppearanceModal({
     setDraftTitle(bot.title);
     setDraftShape(look.shape);
     setDraftColor(bot.avatarColor ?? look.color);
-    setDraftExpression(bot.mascotExpression ?? "idle");
     setMotionKey((k) => k + 1);
     setSaving(false);
     // Intentionally reset only on open / bot.id transition so draft stays 100% isolated while editing
@@ -79,11 +77,8 @@ export function BotAppearanceModal({
   const handleRandomizeAppearance = () => {
     const nextShape = pickRandomExcept(GROK_PICKABLE_SHAPES, draftShape as (typeof GROK_PICKABLE_SHAPES)[number]);
     const nextColor = pickRandomExcept(AVATAR_COLORS, draftColor);
-    const exprIds = BOT_PREVIEW_EXPRESSIONS.map((e) => e.id);
-    const nextExpr = pickRandomExcept(exprIds, draftExpression);
     setDraftShape(nextShape);
     setDraftColor(nextColor);
-    setDraftExpression(nextExpr);
     setMotionKey((k) => k + 1);
   };
 
@@ -103,7 +98,7 @@ export function BotAppearanceModal({
         avatarShape: draftShape,
         avatarColor: draftColor,
         avatarCrop: "mascot",
-        mascotExpression: draftExpression,
+        mascotExpression: "idle",
       });
       onClose();
     } finally {
@@ -119,9 +114,9 @@ export function BotAppearanceModal({
       avatarShape: draftShape,
       avatarColor: draftColor,
       avatarCrop: "mascot" as const,
-      mascotExpression: draftExpression,
+      mascotExpression: "idle" as const,
     }),
-    [bot.id, bot.name, draftName, draftShape, draftColor, draftExpression],
+    [bot.id, bot.name, draftName, draftShape, draftColor],
   );
 
   return (
@@ -167,7 +162,7 @@ export function BotAppearanceModal({
               <BotAvatar
                 bot={previewBot}
                 size={64}
-                state={draftExpression}
+                state="idle"
                 motion="customize"
                 motionKey={motionKey}
                 followPointer
@@ -271,48 +266,45 @@ export function BotAppearanceModal({
           </div>
         </div>
 
-        {/* Shape Pills */}
+        {/* Visual Shape Thumbnails */}
         <div className="flex flex-col gap-2">
           <span style={{ fontSize: 12, fontWeight: 550, color: "var(--ink-secondary)" }}>形态轮廓</span>
-          <div className="flex max-h-[140px] flex-wrap gap-1.5 overflow-y-auto pr-1">
+          <div className="grid max-h-[210px] grid-cols-6 gap-2 overflow-y-auto pr-1 sm:grid-cols-8">
             {GROK_PICKABLE_SHAPES.map((shape) => {
               const active = draftShape === shape;
+              const shapeLabel = SHAPE_LABELS[shape] ?? shape;
               return (
                 <button
                   key={shape}
                   type="button"
+                  title={shapeLabel}
+                  aria-label={shapeLabel}
                   onClick={() => {
                     setDraftShape(shape);
                     setMotionKey((k) => k + 1);
                   }}
-                  className={`tp-chip${active ? " tp-is-active" : ""}`}
-                  style={{ height: 26, fontSize: 11.5, fontWeight: active ? 560 : 440 }}
-                >
-                  {SHAPE_LABELS[shape] ?? shape}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* Expression Selector */}
-        <div className="flex flex-col gap-2">
-          <span style={{ fontSize: 12, fontWeight: 550, color: "var(--ink-secondary)" }}>默认神态表情</span>
-          <div className="flex flex-wrap gap-1.5">
-            {BOT_PREVIEW_EXPRESSIONS.map((expr) => {
-              const active = draftExpression === expr.id;
-              return (
-                <button
-                  key={expr.id}
-                  type="button"
-                  onClick={() => {
-                    setDraftExpression(expr.id);
-                    setMotionKey((k) => k + 1);
+                  className="tp-press flex h-[48px] w-full items-center justify-center rounded-[12px] transition-all"
+                  style={{
+                    background: active ? "var(--bg-subtle)" : "var(--bg-card)",
+                    border: active
+                      ? "1.5px solid var(--ink-primary)"
+                      : "0.5px solid var(--edge-hairline)",
+                    boxShadow: active ? "var(--shadow-xs)" : "none",
                   }}
-                  className={`tp-chip${active ? " tp-is-active" : ""}`}
-                  style={{ height: 26, fontSize: 11.5, fontWeight: active ? 560 : 440 }}
                 >
-                  {expr.label}
+                  <BotAvatar
+                    bot={{
+                      id: `shape_preview_${shape}`,
+                      name: shapeLabel,
+                      avatarUrl: null,
+                      avatarShape: shape,
+                      avatarColor: draftColor,
+                      avatarCrop: "mascot",
+                      mascotExpression: "idle",
+                    }}
+                    size={32}
+                    state="idle"
+                  />
                 </button>
               );
             })}

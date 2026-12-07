@@ -5,7 +5,13 @@ export interface NameRegistrySnapshot {
   friends?: ReadonlyArray<Pick<Friend, "name"> & { handle?: string | null }>;
   bots?: ReadonlyArray<Pick<Bot, "id" | "name">>;
   projects?: ReadonlyArray<Pick<Project, "name">>;
-  threads?: ReadonlyArray<Pick<ThreadSummary, "title">>;
+  threads?: ReadonlyArray<
+    Pick<ThreadSummary, "title"> & {
+      kind?: string | null;
+      botId?: string | null;
+      participantBotIds?: ReadonlyArray<string> | null;
+    }
+  >;
 }
 
 export const BOT_NAME_POOL: readonly string[] = [
@@ -121,12 +127,24 @@ export function collectOccupiedNames(
     }
   }
 
-  // 5. Threads / Group chats
+  // 5. Group chats only (skip 1:1 DM threads — those mirror bot/friend names already checked above)
+  const excludedBotName = excludeBotId
+    ? normalizeName(snapshot.bots?.find((b) => b.id === excludeBotId)?.name)
+    : "";
   for (const thread of snapshot.threads ?? []) {
-    const tTitle = thread.title?.trim() ?? "";
-    if (tTitle) {
-      registerOccupied(occupied, tTitle, `群聊「${tTitle}」`);
+    const kind = (thread.kind ?? "").trim().toLowerCase();
+    if (kind === "dm" || kind === "direct" || kind === "bot_dm" || kind === "assistant") {
+      continue;
     }
+    if (excludeBotId && thread.botId && thread.botId === excludeBotId) {
+      continue;
+    }
+    const tTitle = thread.title?.trim() ?? "";
+    if (!tTitle) continue;
+    if (excludedBotName && normalizeName(tTitle) === excludedBotName && kind !== "group") {
+      continue;
+    }
+    registerOccupied(occupied, tTitle, `群聊「${tTitle}」`);
   }
 
   return occupied;
@@ -143,6 +161,12 @@ export function checkNameConflict(
 ): string | null {
   const key = normalizeName(candidate);
   if (!key) return null;
+  if (excludeBotId && snapshot?.bots) {
+    const selfBot = snapshot.bots.find((b) => b.id === excludeBotId);
+    if (selfBot && normalizeName(selfBot.name) === key) {
+      return null;
+    }
+  }
   const occupied = collectOccupiedNames(snapshot, excludeBotId);
   return occupied.get(key) ?? null;
 }

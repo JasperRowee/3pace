@@ -1,0 +1,341 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>3pace — 官网手机真机预览</title>
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+    <style>
+      :root {
+        --bg: #f4f5f7;
+        --panel: rgba(255, 255, 255, 0.88);
+        --ink: #0b0c0f;
+        --ink-2: #4b505c;
+        --ink-3: #838996;
+        --border: rgba(11, 12, 15, 0.1);
+        --bezel: #111216;
+      }
+      * { box-sizing: border-box; }
+      html, body {
+        margin: 0;
+        height: 100%;
+        background: radial-gradient(circle at 50% 0%, #ffffff 0%, var(--bg) 70%);
+        color: var(--ink);
+        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+        -webkit-font-smoothing: antialiased;
+        overflow: hidden;
+      }
+      .shell {
+        height: 100%;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+      }
+      .toolbar {
+        width: 100%;
+        padding: 12px 20px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        flex-wrap: wrap;
+        background: var(--panel);
+        backdrop-filter: blur(18px);
+        border-bottom: 0.5px solid var(--border);
+        z-index: 10;
+      }
+      .brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        font-size: 14px;
+        font-weight: 700;
+        letter-spacing: -0.02em;
+      }
+      .dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 999px;
+        background: #16a34a;
+      }
+      .tag {
+        padding: 3px 9px;
+        border-radius: 999px;
+        background: rgba(11, 12, 15, 0.06);
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--ink-2);
+      }
+      .group {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding: 3px;
+        border-radius: 12px;
+        background: rgba(11, 12, 15, 0.05);
+        border: 0.5px solid var(--border);
+      }
+      .seg-btn {
+        border: none;
+        background: transparent;
+        color: var(--ink-2);
+        font-size: 12.5px;
+        font-weight: 600;
+        padding: 6px 11px;
+        border-radius: 9px;
+        cursor: pointer;
+        font-family: inherit;
+        transition: background 140ms ease, color 140ms ease, box-shadow 140ms ease;
+      }
+      .seg-btn.is-active {
+        background: #ffffff;
+        color: var(--ink);
+        box-shadow: 0 1px 4px rgba(11, 12, 15, 0.09);
+      }
+      .seg-btn span {
+        color: var(--ink-3);
+        font-weight: 500;
+        margin-left: 4px;
+        font-variant-numeric: tabular-nums;
+      }
+      .actions {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+      }
+      .action-btn {
+        border: 0.5px solid var(--border);
+        background: #ffffff;
+        color: var(--ink);
+        font-size: 12.5px;
+        font-weight: 600;
+        padding: 7px 12px;
+        border-radius: 10px;
+        cursor: pointer;
+        text-decoration: none;
+        font-family: inherit;
+        font-variant-numeric: tabular-nums;
+      }
+      .action-btn.is-primary {
+        background: var(--ink);
+        color: #ffffff;
+        border-color: var(--ink);
+      }
+      .stage {
+        flex: 1;
+        width: 100%;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 18px 20px 26px;
+        overflow: hidden;
+      }
+      .device-wrap {
+        transform-origin: center center;
+        transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+      }
+      .phone-frame {
+        position: relative;
+        padding: 12px;
+        border-radius: 52px;
+        background: linear-gradient(160deg, #272930 0%, #111216 40%, #1a1c22 100%);
+        box-shadow:
+          0 34px 80px rgba(11, 12, 15, 0.22),
+          0 8px 22px rgba(11, 12, 15, 0.12),
+          inset 0 0 0 1.5px rgba(255, 255, 255, 0.14);
+      }
+      .phone-screen {
+        position: relative;
+        border-radius: 40px;
+        overflow: hidden;
+        background: #ffffff;
+        display: flex;
+        flex-direction: column;
+      }
+      .status-bar {
+        position: relative;
+        height: 46px;
+        padding: 0 24px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-size: 13px;
+        font-weight: 650;
+        font-variant-numeric: tabular-nums;
+        background: #ffffff;
+        color: #0b0c0f;
+        flex-shrink: 0;
+        z-index: 4;
+      }
+      .island {
+        position: absolute;
+        top: 9px;
+        left: 50%;
+        transform: translateX(-50%);
+        width: 112px;
+        height: 28px;
+        border-radius: 999px;
+        background: #0b0c0f;
+      }
+      .phone-frame.is-se {
+        border-radius: 38px;
+        padding: 12px;
+      }
+      .phone-frame.is-se .phone-screen {
+        border-radius: 24px;
+      }
+      .phone-frame.is-se .island {
+        display: none;
+      }
+      .phone-frame.is-se .status-bar {
+        height: 26px;
+        font-size: 11px;
+      }
+      iframe {
+        display: block;
+        border: none;
+        background: #ffffff;
+        flex-shrink: 0;
+      }
+      .home-indicator {
+        position: absolute;
+        left: 50%;
+        bottom: 8px;
+        transform: translateX(-50%);
+        width: 124px;
+        height: 4.5px;
+        border-radius: 999px;
+        background: rgba(11, 12, 15, 0.26);
+        pointer-events: none;
+        z-index: 5;
+      }
+      .footer-note {
+        position: fixed;
+        bottom: 10px;
+        left: 50%;
+        transform: translateX(-50%);
+        font-size: 12px;
+        color: var(--ink-3);
+        background: rgba(255, 255, 255, 0.78);
+        padding: 4px 12px;
+        border-radius: 999px;
+        border: 0.5px solid var(--border);
+        font-variant-numeric: tabular-nums;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="shell">
+      <div class="toolbar">
+        <div class="brand">
+          <span>3pace</span>
+          <span class="dot"></span>
+          <span class="tag">Mobile Preview</span>
+        </div>
+
+        <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
+          <div class="group" id="device-group">
+            <button type="button" class="seg-btn" data-device="se">iPhone SE <span>375×667</span></button>
+            <button type="button" class="seg-btn is-active" data-device="pro">iPhone 16 Pro <span>393×852</span></button>
+            <button type="button" class="seg-btn" data-device="max">16 Pro Max <span>430×932</span></button>
+          </div>
+
+          <div class="group" id="page-group">
+            <button type="button" class="seg-btn is-active" data-page="./index.html">首页</button>
+            <button type="button" class="seg-btn" data-page="./support.html">支持</button>
+            <button type="button" class="seg-btn" data-page="./privacy.html">隐私</button>
+            <button type="button" class="seg-btn" data-page="./terms.html">条款</button>
+          </div>
+        </div>
+
+        <div class="actions">
+          <button type="button" class="action-btn" id="fit-btn">自适应</button>
+          <a href="./index.html" target="_blank" rel="noopener noreferrer" class="action-btn is-primary" id="open-raw">打开桌面 / 原页 ↗</a>
+        </div>
+      </div>
+
+      <div class="stage" id="stage">
+        <div class="device-wrap" id="device-wrap">
+          <div class="phone-frame" id="phone-frame">
+            <div class="phone-screen">
+              <div class="status-bar">
+                <span>9:41</span>
+                <div class="island"></div>
+                <span>5G · 100%</span>
+              </div>
+              <iframe id="frame" src="./index.html" width="393" height="852" title="3pace Mobile Preview"></iframe>
+              <div class="home-indicator"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="footer-note" id="footer-note">iPhone 16 Pro · 393 × 852 · 快捷键 1 / 2 / 3 切换机型</div>
+    </div>
+
+    <script>
+      const DEVICES = {
+        se: { name: "iPhone SE", w: 375, h: 667, se: true },
+        pro: { name: "iPhone 16 Pro", w: 393, h: 852, se: false },
+        max: { name: "iPhone 16 Pro Max", w: 430, h: 932, se: false },
+      };
+      let current = "pro";
+      let autoFit = true;
+
+      const stage = document.getElementById("stage");
+      const wrap = document.getElementById("device-wrap");
+      const frame = document.getElementById("frame");
+      const phone = document.getElementById("phone-frame");
+      const fitBtn = document.getElementById("fit-btn");
+      const note = document.getElementById("footer-note");
+      const openRaw = document.getElementById("open-raw");
+
+      function updateScale() {
+        const d = DEVICES[current];
+        const availH = stage.clientHeight - 36;
+        const availW = stage.clientWidth - 40;
+        const barH = d.se ? 26 : 46;
+        const scale = autoFit ? Math.min(1, availH / (d.h + barH + 24), availW / (d.w + 24)) : 1;
+        wrap.style.transform = `scale(${scale.toFixed(3)})`;
+        fitBtn.textContent = autoFit ? `自适应 · ${Math.round(scale * 100)}%` : "原始 100%";
+        note.textContent = `${d.name} · ${d.w} × ${d.h} · ${Math.round(scale * 100)}% · 快捷键 1 / 2 / 3 切换机型`;
+      }
+
+      function setDevice(key) {
+        current = key;
+        const d = DEVICES[key];
+        frame.width = String(d.w);
+        frame.height = String(d.h - (d.se ? 26 : 46));
+        phone.classList.toggle("is-se", d.se);
+        document.querySelectorAll("#device-group .seg-btn").forEach((b) => {
+          b.classList.toggle("is-active", b.dataset.device === key);
+        });
+        updateScale();
+      }
+
+      document.querySelectorAll("#device-group .seg-btn").forEach((btn) => {
+        btn.addEventListener("click", () => setDevice(btn.dataset.device));
+      });
+      document.querySelectorAll("#page-group .seg-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const url = btn.dataset.page;
+          frame.src = url;
+          openRaw.href = url;
+          document.querySelectorAll("#page-group .seg-btn").forEach((b) => {
+            b.classList.toggle("is-active", b === btn);
+          });
+        });
+      });
+      fitBtn.addEventListener("click", () => {
+        autoFit = !autoFit;
+        updateScale();
+      });
+      window.addEventListener("resize", updateScale);
+      window.addEventListener("keydown", (e) => {
+        if (e.key === "1") setDevice("se");
+        if (e.key === "2") setDevice("pro");
+        if (e.key === "3") setDevice("max");
+      });
+      setDevice("pro");
+    </script>
+  </body>
+</html>

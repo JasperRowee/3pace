@@ -1,18 +1,21 @@
-import type {
-  ActionCardPayload,
-  Bot,
-  ChatAttachment,
-  Friend,
-  InterviewSession,
-  LiveTaskCardPayload,
-  LoopRunState,
-  Message,
-  MessageReaction,
-  ReviewDiffItem,
-  SkillItem,
-  SkillSharePayload,
-  ThreadReadReceipt,
-  ThreadSummary,
+import {
+  BOT_TURN_PHASE_LABELS,
+  isActiveBotTurnPhase,
+  type ActionCardPayload,
+  type Bot,
+  type BotTurnPhase,
+  type ChatAttachment,
+  type Friend,
+  type InterviewSession,
+  type LiveTaskCardPayload,
+  type LoopRunState,
+  type Message,
+  type MessageReaction,
+  type ReviewDiffItem,
+  type SkillItem,
+  type SkillSharePayload,
+  type ThreadReadReceipt,
+  type ThreadSummary,
 } from "@3pace/shared";
 import {
   BotAvatar,
@@ -23,6 +26,7 @@ import {
   FluentEmoji,
   PersonAvatar,
   QUICK_FLUENT_EMOJIS,
+  avatarStateForTurnPhase,
   botInk,
   cn,
 } from "@3pace/ui";
@@ -3202,7 +3206,32 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
       msg.liveTaskCard.phase !== "cancelled" &&
       msg.liveTaskCard.phase !== "awaiting_approval",
   );
-  const hasRunningToolLive = Boolean(runningTool) && (isStreaming || Boolean(bot?.busy) || !msg.text.trim());
+  const effectiveBot = resolvedBot ?? bot;
+  const msgRawStreaming = Boolean((msg as Message & { streaming?: boolean }).streaming);
+  const isMessageLiveGenerating = !isRemoteHuman && (isStreaming || msgRawStreaming);
+  const activeBotTurnPhase: BotTurnPhase | null = isMessageLiveGenerating
+    ? effectiveBot && isActiveBotTurnPhase(effectiveBot.turnPhase)
+      ? effectiveBot.turnPhase!
+      : effectiveBot?.busy || msgRawStreaming
+        ? "thinking"
+        : null
+    : null;
+  const activeBotPhaseLabel = activeBotTurnPhase ? BOT_TURN_PHASE_LABELS[activeBotTurnPhase] : null;
+  const activeBotPhaseActivity = activeBotTurnPhase
+    ? effectiveBot?.currentActivity?.trim() || null
+    : null;
+  const activeBotPhaseDotColor =
+    activeBotTurnPhase === "waiting_approval"
+      ? "#f59e0b"
+      : activeBotTurnPhase === "delegating"
+        ? "#6366f1"
+        : activeBotTurnPhase === "testing"
+          ? "#10b981"
+          : activeBotTurnPhase === "editing"
+            ? "#3b82f6"
+            : "var(--ink-primary)";
+
+  const hasRunningToolLive = Boolean(runningTool) && (isMessageLiveGenerating || Boolean(effectiveBot?.busy) || !msg.text.trim());
   const isEmptyPendingBotBubble =
     !isRemoteHuman &&
     !isAwaitingApproval &&
@@ -3216,7 +3245,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
   const isLiveDraft =
     !isRemoteHuman &&
     !isAwaitingApproval &&
-    (isStreaming ||
+    (isMessageLiveGenerating ||
       hasRunningToolLive ||
       isEmptyPendingBotBubble ||
       activeWorkflowStepCount > 0 ||
@@ -3243,6 +3272,11 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
     }
     if (activeWorkflowStepCount > 0) {
       return `协作中 · ${activeWorkflowStepCount} 项执行中`;
+    }
+    if (activeBotPhaseLabel) {
+      return activeBotPhaseActivity && activeBotPhaseActivity !== activeBotPhaseLabel
+        ? `${activeBotPhaseLabel} · ${activeBotPhaseActivity}`
+        : activeBotPhaseLabel;
     }
     return "草稿中 · 正在思考";
   })();
@@ -3342,14 +3376,45 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
         </div>
       ) : null}
       <div className={cn("relative flex min-w-0 flex-1 flex-col gap-1.5", multiSelectMode && "pointer-events-none")}>
-        <div className="flex items-center gap-2" style={{ paddingLeft: rowGutter }}>
+        <div className="flex min-w-0 items-center gap-2" style={{ paddingLeft: rowGutter }}>
           <span
-            className={isRemoteHuman ? "font-medium text-[var(--ink-secondary)]" : "text-[var(--ink-tertiary)]"}
+            className={cn(
+              "shrink-0",
+              isRemoteHuman ? "font-medium text-[var(--ink-secondary)]" : "text-[var(--ink-tertiary)]",
+            )}
             style={{ fontSize: 12.5 }}
           >
             {name}
           </span>
-          {msg.pinned ? <Pin size={11} style={{ color: "var(--ink-muted)" }} /> : null}
+          {activeBotPhaseLabel ? (
+            <span
+              className="inline-flex min-w-0 max-w-[320px] items-center gap-1.5 rounded-full px-2 py-0.5 text-[10.5px] leading-none"
+              style={{
+                background: "color-mix(in srgb, var(--bg-subtle) 82%, transparent)",
+                border: "0.5px solid var(--edge-hairline)",
+              }}
+              title={
+                activeBotPhaseActivity && activeBotPhaseActivity !== activeBotPhaseLabel
+                  ? `${activeBotPhaseLabel} · ${activeBotPhaseActivity}`
+                  : activeBotPhaseLabel
+              }
+            >
+              <span
+                aria-hidden="true"
+                className="inline-block h-1.5 w-1.5 shrink-0 rounded-full animate-pulse"
+                style={{ background: activeBotPhaseDotColor }}
+              />
+              <span className="shrink-0 font-medium text-[var(--ink-primary)]">
+                {activeBotPhaseLabel}
+              </span>
+              {activeBotPhaseActivity && activeBotPhaseActivity !== activeBotPhaseLabel ? (
+                <span className="truncate text-[var(--ink-tertiary)]">
+                  {activeBotPhaseActivity}
+                </span>
+              ) : null}
+            </span>
+          ) : null}
+          {msg.pinned ? <Pin size={11} className="shrink-0" style={{ color: "var(--ink-muted)" }} /> : null}
         </div>
         {quoted ? (
           <div style={{ paddingLeft: rowGutter }} className="flex min-w-0 max-w-full">
@@ -3389,6 +3454,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
                     avatarColor: rawMsg.senderAvatarColor ?? undefined,
                   }
                 }
+                state={activeBotTurnPhase ? (avatarStateForTurnPhase(activeBotTurnPhase) ?? undefined) : undefined}
                 size={BOT_AVATAR}
               />
             )}

@@ -1,22 +1,33 @@
-import type {
-  Bot,
-  BotSlashCommand,
-  ChatAttachment,
-  CoreWorkflowRhythm,
-  DiscussionChannelState,
-  EngineAccountStatus,
-  FileContextCapsule,
-  Friend,
-  Group,
-  GroupRecipientRouting,
-  InterviewSession,
-  Message,
-  ReviewDiffItem,
-  SkillItem,
-  WorkflowExecutionMode,
-  WorkflowTopMode,
+import {
+  BOT_TURN_PHASE_LABELS,
+  isActiveBotTurnPhase,
+  type Bot,
+  type BotSlashCommand,
+  type BotTurnPhase,
+  type ChatAttachment,
+  type CoreWorkflowRhythm,
+  type DiscussionChannelState,
+  type EngineAccountStatus,
+  type FileContextCapsule,
+  type Friend,
+  type Group,
+  type GroupRecipientRouting,
+  type InterviewSession,
+  type Message,
+  type ReviewDiffItem,
+  type SkillItem,
+  type WorkflowExecutionMode,
+  type WorkflowTopMode,
 } from "@3pace/shared";
-import { BotAvatar, ContextCapsuleChip, ContextMenu, PersonAvatar, botInk, cn } from "@3pace/ui";
+import {
+  BotAvatar,
+  ContextCapsuleChip,
+  ContextMenu,
+  PersonAvatar,
+  avatarStateForTurnPhase,
+  botInk,
+  cn,
+} from "@3pace/ui";
 import {
   ArrowUp,
   AtSign,
@@ -1102,9 +1113,9 @@ export function ChatStream({
 
   const isThreadBusy = useMemo(() => {
     if (dmBot) {
-      return Boolean(dmBot.busy || dmBot.turnPhase === "thinking" || dmBot.turnPhase === "starting");
+      return Boolean(dmBot.busy || isActiveBotTurnPhase(dmBot.turnPhase));
     }
-    return memberBots.some((b) => b.busy || b.turnPhase === "thinking" || b.turnPhase === "starting");
+    return memberBots.some((b) => b.busy || isActiveBotTurnPhase(b.turnPhase));
   }, [dmBot, memberBots]);
 
   const isSpecificThreadBusy = useCallback(
@@ -1113,14 +1124,14 @@ export function ChatStream({
       if (!th) return false;
       if (th.kind === "bot_dm") {
         const b = botMap.get(th.targetId);
-        return Boolean(b && (b.busy || b.turnPhase === "thinking" || b.turnPhase === "starting"));
+        return Boolean(b && (b.busy || isActiveBotTurnPhase(b.turnPhase)));
       }
       if (th.kind === "group") {
         const g = snapshot.groups.find((gr) => gr.id === th.targetId);
         if (!g) return false;
         return g.memberBotIds.some((id) => {
           const b = botMap.get(id);
-          return Boolean(b && (b.busy || b.turnPhase === "thinking" || b.turnPhase === "starting"));
+          return Boolean(b && (b.busy || isActiveBotTurnPhase(b.turnPhase)));
         });
       }
       return false;
@@ -1186,11 +1197,7 @@ export function ChatStream({
       return [];
     }
 
-    const isBotIdle = (b: Bot) =>
-      !b.busy &&
-      b.turnPhase !== "thinking" &&
-      b.turnPhase !== "starting" &&
-      b.turnPhase !== "queued";
+    const isBotIdle = (b: Bot) => !b.busy && !isActiveBotTurnPhase(b.turnPhase);
 
     if (effectiveGroupRouting.startsWith("model:")) {
       const targetModel = effectiveGroupRouting.slice(6).trim().toLowerCase();
@@ -1262,13 +1269,7 @@ export function ChatStream({
 
   const isBotOccupied = useCallback(
     (bot: Bot): boolean =>
-      Boolean(
-        bot.busy ||
-          bot.turnPhase === "starting" ||
-          bot.turnPhase === "thinking" ||
-          bot.turnPhase === "queued" ||
-          queuedBotIds.has(bot.id),
-      ),
+      Boolean(bot.busy || isActiveBotTurnPhase(bot.turnPhase) || queuedBotIds.has(bot.id)),
     [queuedBotIds],
   );
 
@@ -1286,13 +1287,7 @@ export function ChatStream({
       if (item.targetBotIds.length > 0) {
         return item.targetBotIds.some((id) => {
           const b = botMap.get(id);
-          return Boolean(
-            b &&
-              (b.busy ||
-                b.turnPhase === "starting" ||
-                b.turnPhase === "thinking" ||
-                b.turnPhase === "queued"),
-          );
+          return Boolean(b && (b.busy || isActiveBotTurnPhase(b.turnPhase)));
         });
       }
       return isSpecificThreadBusy(item.threadId);
@@ -1336,14 +1331,7 @@ export function ChatStream({
   }, [queuedMessages, queueFlushTick, isQueuedItemBlocked, sendMessage]);
 
   const anyGroupBotActiveOrQueued = useMemo(
-    () =>
-      memberBots.some(
-        (b) =>
-          b.busy ||
-          b.turnPhase === "starting" ||
-          b.turnPhase === "thinking" ||
-          b.turnPhase === "queued",
-      ),
+    () => memberBots.some((b) => b.busy || isActiveBotTurnPhase(b.turnPhase)),
     [memberBots],
   );
 
@@ -2784,7 +2772,7 @@ export function ChatStream({
       if (!bid || seenBotIds.has(bid)) continue;
       seenBotIds.add(bid);
       const b = botMap.get(bid);
-      if (b && (b.busy || b.turnPhase === "thinking")) {
+      if (b && (b.busy || isActiveBotTurnPhase(b.turnPhase))) {
         ids.add(m.id);
       }
     }
@@ -2891,10 +2879,27 @@ export function ChatStream({
     }
     if (dmBot) return dmBot;
     return (
-      memberBots.find((b) => b.busy || b.turnPhase === "thinking" || b.turnPhase === "starting") ??
+      memberBots.find((b) => b.busy || isActiveBotTurnPhase(b.turnPhase)) ??
       memberBots[0]
     );
   })();
+
+  const instantLivePhase: BotTurnPhase =
+    instantLiveDraftBot && isActiveBotTurnPhase(instantLiveDraftBot.turnPhase)
+      ? instantLiveDraftBot.turnPhase!
+      : "thinking";
+  const instantLivePhaseLabel = BOT_TURN_PHASE_LABELS[instantLivePhase];
+  const instantLiveAvatarState = avatarStateForTurnPhase(instantLivePhase) ?? "thinking";
+  const instantLivePhaseDotColor =
+    instantLivePhase === "waiting_approval"
+      ? "#f59e0b"
+      : instantLivePhase === "delegating"
+        ? "#6366f1"
+        : instantLivePhase === "testing"
+          ? "#10b981"
+          : instantLivePhase === "editing"
+            ? "#3b82f6"
+            : "var(--ink-primary)";
 
   return (
     <section
@@ -3216,7 +3221,7 @@ export function ChatStream({
             ));
           })()}
 
-          {/* 0ms Instant Live Draft Bubble (no bare unbubbled text flash) */}
+          {/* 0ms Instant Live Thinking / Activity Bubble (all 8 live states, local & P2P remote) */}
           {showInstantLiveDraft ? (
             <div className="flex w-full min-w-0 flex-col gap-1.5">
               {instantLiveDraftBot ? (
@@ -3229,7 +3234,11 @@ export function ChatStream({
               <div className="flex items-end gap-2">
                 <div className="shrink-0" style={{ width: 28 }}>
                   {instantLiveDraftBot ? (
-                    <BotAvatar bot={instantLiveDraftBot} size={28} />
+                    <BotAvatar
+                      bot={instantLiveDraftBot}
+                      state={instantLiveAvatarState}
+                      size={28}
+                    />
                   ) : (
                     <div
                       className="flex h-[28px] w-[28px] items-center justify-center rounded-full text-[11px] font-medium text-[var(--ink-secondary)]"
@@ -3240,27 +3249,36 @@ export function ChatStream({
                   )}
                 </div>
                 <div
-                  className="tp-bot-bubble-live tp-msg-bubble-body inline-flex max-w-[calc(100%-36px)] items-center gap-3 rounded-[16px] rounded-bl-[5px] px-3.5 py-2.5"
-                  style={{ fontSize: 13, lineHeight: 1.45, color: "var(--ink-secondary)" }}
+                  className="tp-bot-bubble-live tp-msg-bubble-body inline-flex max-w-[calc(100%-36px)] min-w-0 items-center gap-2.5 rounded-[16px] rounded-bl-[5px] px-3 py-2"
+                  style={{
+                    fontSize: 12.5,
+                    lineHeight: 1.4,
+                    color: "var(--ink-secondary)",
+                    border: "0.5px solid var(--edge-hairline)",
+                  }}
                 >
                   <div className="flex min-w-0 items-center gap-2">
                     <span
-                      aria-hidden="true"
-                      className="inline-flex items-center gap-1"
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium text-[var(--ink-primary)]"
+                      style={{
+                        background: "color-mix(in srgb, var(--bg-subtle) 85%, transparent)",
+                        border: "0.5px solid var(--edge-hairline)",
+                      }}
                     >
-                      <span className="inline-block h-1.5 w-1.5 rounded-full bg-[var(--ink-primary)]/60 animate-pulse" />
                       <span
-                        className="inline-block h-1.5 w-1.5 rounded-full bg-[var(--ink-primary)]/45 animate-pulse"
-                        style={{ animationDelay: "160ms" }}
+                        aria-hidden="true"
+                        className="inline-block h-1.5 w-1.5 shrink-0 rounded-full animate-pulse"
+                        style={{ background: instantLivePhaseDotColor }}
                       />
-                      <span
-                        className="inline-block h-1.5 w-1.5 rounded-full bg-[var(--ink-primary)]/30 animate-pulse"
-                        style={{ animationDelay: "320ms" }}
-                      />
+                      <span>{instantLivePhaseLabel}</span>
                     </span>
-                    {instantLiveDraftBot?.currentActivity ? (
-                      <span className="truncate text-[12.5px] text-[var(--ink-tertiary)]">
-                        {instantLiveDraftBot.currentActivity}
+                    {instantLiveDraftBot?.currentActivity?.trim() &&
+                    instantLiveDraftBot.currentActivity.trim() !== instantLivePhaseLabel ? (
+                      <span
+                        className="truncate text-[12px] text-[var(--ink-tertiary)]"
+                        title={instantLiveDraftBot.currentActivity.trim()}
+                      >
+                        {instantLiveDraftBot.currentActivity.trim()}
                       </span>
                     ) : null}
                   </div>
@@ -3269,7 +3287,8 @@ export function ChatStream({
                       type="button"
                       disabled={stopping}
                       onClick={() => void handleStop()}
-                      className="shrink-0 rounded-full border-0 bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer disabled:opacity-50"
+                      className="tp-press shrink-0 rounded-full bg-transparent px-2 py-0.5 text-[11px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer disabled:opacity-50"
+                      style={{ border: "0.5px solid var(--edge-hairline)" }}
                     >
                       {stopping ? "停止中…" : "停止"}
                     </button>

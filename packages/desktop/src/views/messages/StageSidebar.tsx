@@ -1,4 +1,4 @@
-import type { Bot } from "@3pace/shared";
+import { isActiveBotTurnPhase, type Bot } from "@3pace/shared";
 import { BotAvatar, Button, cn } from "@3pace/ui";
 import {
   Check,
@@ -225,7 +225,7 @@ function StageScreenViewport({
       if (match) return match;
     }
     const busy = candidateBots.find(
-      (b) => b.busy || b.turnPhase === "thinking" || b.turnPhase === "starting",
+      (b) => b.busy || isActiveBotTurnPhase(b.turnPhase),
     );
     return busy ?? candidateBots[0] ?? null;
   }, [candidateBots, selectedBotId]);
@@ -245,7 +245,7 @@ function StageScreenViewport({
 
   const isBotActive = Boolean(
     activeBot &&
-      (activeBot.busy || activeBot.turnPhase === "thinking" || activeBot.turnPhase === "starting"),
+      (activeBot.busy || isActiveBotTurnPhase(activeBot.turnPhase)),
   );
 
   return (
@@ -262,7 +262,7 @@ function StageScreenViewport({
             {candidateBots.map((bot) => {
               const selected = activeBot?.id === bot.id;
               const live =
-                bot.busy || bot.turnPhase === "thinking" || bot.turnPhase === "starting";
+                bot.busy || isActiveBotTurnPhase(bot.turnPhase);
               return (
                 <button
                   key={bot.id}

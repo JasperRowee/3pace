@@ -5,6 +5,7 @@ import {
   clampAvatarZoom,
   MAUS_STATES,
   type BotAvatarCrop,
+  type BotTurnPhase,
   type MausMotion,
   type MausState,
   type ThreePaceShape,
@@ -62,6 +63,7 @@ export interface BotAvatarSource {
   avatarFocusY?: number | null;
   mascotExpression?: MausState | string | null;
   busy?: boolean;
+  turnPhase?: BotTurnPhase | null;
   currentActivity?: string | null;
 }
 
@@ -91,10 +93,34 @@ export function botInk(botOrColor?: BotAvatarSource | string | null, _shapeOverr
   return botOrColor ? botLook(botOrColor).ink : "#181A22";
 }
 
+export function avatarStateForTurnPhase(phase?: BotTurnPhase | null): MausState | null {
+  switch (phase) {
+    case "queued":
+      return "queued";
+    case "reading":
+      return "searching";
+    case "editing":
+    case "testing":
+      return "working";
+    case "delegating":
+      return "handoff";
+    case "waiting_approval":
+      return "approval";
+    case "accepted":
+    case "starting":
+    case "thinking":
+      return "thinking";
+    default:
+      return null;
+  }
+}
+
 export function stateForBot(
-  bot?: Pick<BotAvatarSource, "busy" | "currentActivity" | "mascotExpression"> | null,
+  bot?: Pick<BotAvatarSource, "busy" | "turnPhase" | "currentActivity" | "mascotExpression"> | null,
 ): MausState {
   if (!bot) return "idle";
+  const phaseState = avatarStateForTurnPhase(bot.turnPhase);
+  if (phaseState) return phaseState;
   if (bot.busy) {
     if (bot.mascotExpression === "working" || bot.mascotExpression === "thinking") return bot.mascotExpression;
     const act = bot.currentActivity?.trim() ?? "";

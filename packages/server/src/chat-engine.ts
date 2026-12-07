@@ -5,6 +5,7 @@ import {
   type AppBootstrapSnapshot,
   type Bot,
   type BotSlashCommand,
+  type BotTurnPhase,
   type CoreWorkflowRhythm,
   type DiscussionChannelState,
   type FileContextCapsule,
@@ -1456,6 +1457,49 @@ interface HandoffChainContext {
   customRunner?: PostThreadExecOptions["customRunner"];
 }
 
+export interface P2pBotTurnStatusPayload {
+  threadId: string;
+  groupId?: string | null;
+  botId: string;
+  botName: string;
+  turnPhase: BotTurnPhase;
+  currentActivity?: string | null;
+  busy: boolean;
+  messageId?: string | null;
+  partialText?: string | null;
+  errorText?: string | null;
+  at: number;
+}
+
+type P2pBotStatusPusher = (payload: P2pBotTurnStatusPayload) => Promise<unknown>;
+const p2pBotStatusPushers = new WeakMap<ThreePaceStore, P2pBotStatusPusher>();
+
+export function registerP2pBotStatusPusher(store: ThreePaceStore, pusher: P2pBotStatusPusher): void {
+  p2pBotStatusPushers.set(store, pusher);
+}
+
+export function pushBotTurnStatusToP2pIfRegistered(
+  store: ThreePaceStore,
+  payload: P2pBotTurnStatusPayload,
+): void {
+  const pusher = p2pBotStatusPushers.get(store);
+  if (!pusher) return;
+  const snap = store.getSnapshot();
+  const thread = snap.threads.find((t) => t.id === payload.threadId);
+  if (!thread) return;
+  let groupId = payload.groupId ?? null;
+  if (thread.kind === "group") {
+    const group = snap.groups.find((g) => g.id === thread.targetId || g.threadId === thread.id);
+    if (!group || group.memberFriendIds.length === 0) return;
+    groupId = group.id;
+  } else if (thread.kind !== "friend_dm") {
+    return;
+  }
+  const bot = snap.bots.find((b) => b.id === payload.botId);
+  if (bot?.isRemoteFriendBot) return;
+  void pusher({ ...payload, groupId }).catch(() => {});
+}
+
 type P2pMessagePusher = (threadId: string, message: Message) => Promise<unknown>;
 const p2pMessagePushers = new WeakMap<ThreePaceStore, P2pMessagePusher>();
 
@@ -1760,6 +1804,22 @@ export function dispatchIncomingPeerMessageToLocalBots(
   const dispatchedBotIds = allowedBots.map((b) => b.id);
   const dispatchedBotNames = allowedBots.map((b) => b.name);
   const botMessages: Message[] = [];
+
+  // Immediately push lightweight "accepted" (已接单) feedback back to remote peer(s)
+  const acceptedAt = Date.now();
+  for (const bot of allowedBots) {
+    const isQueued = activeBotTurns.has(bot.id) || isThreadAiRunActive(undefined, bot.id);
+    pushBotTurnStatusToP2pIfRegistered(store, {
+      threadId,
+      groupId: group.id,
+      botId: bot.id,
+      botName: bot.name,
+      turnPhase: isQueued ? "queued" : "accepted",
+      currentActivity: isQueued ? "排队中" : "已接单",
+      busy: true,
+      at: acceptedAt,
+    });
+  }
 
   if (useRealAsyncRun) {
     const initialVisited = new Set(dispatchedBotIds);

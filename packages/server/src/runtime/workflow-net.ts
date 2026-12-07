@@ -13,6 +13,7 @@ import type {
   WorkflowNetParallelBranch,
   WorkflowNetRun,
 } from "@3pace/shared";
+import { pushMessageToP2pIfRegistered } from "../chat-engine.ts";
 import type { ThreePaceStore } from "../db.ts";
 import { assertNotProtectedAppBundle } from "../fs-ops.ts";
 import { createActionCardAndNeedsYou, makeId } from "../permissions.ts";
@@ -62,7 +63,9 @@ function createBuiltInWorkflowNets(): WorkflowNetDefinition[] {
           x: 300,
           y: 140,
           config: {
+            blockKind: "design",
             access: "read",
+            effort: "medium",
             instruction: "梳理架构与规则设计，输出清晰实现拆分清单（只读阶段）",
           },
         },
@@ -73,6 +76,9 @@ function createBuiltInWorkflowNets(): WorkflowNetDefinition[] {
           x: 540,
           y: 140,
           config: {
+            blockKind: "dispatch",
+            dispatchCategory: "parallel",
+            branchExecuteMode: "direct",
             branches: [
               {
                 id: "b_impl_1",
@@ -239,7 +245,9 @@ function createBuiltInWorkflowNets(): WorkflowNetDefinition[] {
           x: 300,
           y: 140,
           config: {
+            blockKind: "design",
             access: "read",
+            effort: "high",
             instruction: "先只读调研上下文与代码结构，输出清晰架构设计、模块边界、数据契约与测试用例清单",
           },
         },
@@ -250,6 +258,9 @@ function createBuiltInWorkflowNets(): WorkflowNetDefinition[] {
           x: 540,
           y: 140,
           config: {
+            blockKind: "dispatch",
+            dispatchCategory: "parallel",
+            branchExecuteMode: "tdd",
             tddMode: true,
             branches: [
               {
@@ -501,6 +512,78 @@ function createBuiltInWorkflowNets(): WorkflowNetDefinition[] {
       edges: [
         { id: "e_1", from: "n_trigger", to: "n_loop" },
         { id: "e_2", from: "n_loop", to: "n_doc" },
+      ],
+    },
+    {
+      id: "tpl_blind_2way_design_direct",
+      name: "两路盲选设计直出",
+      description: "两路独立匿名分支先设计再直出实现，汇总全部候选方案后由派单人拍板定案",
+      kind: "run",
+      enabled: true,
+      builtIn: true,
+      threadId: null,
+      projectId: null,
+      createdBy: "user",
+      createdAt: baseTs + 5,
+      updatedAt: baseTs + 5,
+      nodes: [
+        {
+          id: "n_trigger",
+          type: "trigger",
+          label: "手动启动",
+          x: 60,
+          y: 140,
+          config: { triggerKind: "manual" },
+        },
+        {
+          id: "n_dispatch",
+          type: "parallel",
+          label: "两路盲选设计直出",
+          x: 320,
+          y: 140,
+          config: {
+            blockKind: "dispatch",
+            dispatchCategory: "blind",
+            branchDesignFirst: true,
+            branchExecuteMode: "direct",
+            effort: "medium",
+            branches: [
+              {
+                id: "b_blind_1",
+                label: "候选方案 A",
+                access: "write",
+                instruction: "独立先完成简要设计，再直出完整实现方案（候选 A）",
+              },
+              {
+                id: "b_blind_2",
+                label: "候选方案 B",
+                access: "write",
+                instruction: "独立先完成简要设计，再直出完整实现方案（候选 B）",
+              },
+            ],
+          },
+        },
+        {
+          id: "n_converge",
+          type: "agent",
+          label: "呈现全部候选 → 拍板",
+          x: 600,
+          y: 140,
+          config: {
+            blockKind: "converge",
+            convergeMode: "present_all",
+            requireApproval: true,
+            approverKind: "requester",
+            access: "read",
+            effort: "medium",
+            instruction:
+              "并列呈现两路盲选候选方案的核心思路、取舍与产出对比，供派单人直接拍板选择：\n{{n_dispatch.output}}",
+          },
+        },
+      ],
+      edges: [
+        { id: "e_1", from: "n_trigger", to: "n_dispatch" },
+        { id: "e_2", from: "n_dispatch", to: "n_converge" },
       ],
     },
   ];
@@ -2157,9 +2240,64 @@ async function executeDagFromQueue(
     run.status = "completed";
     run.currentNodeId = null;
     run.finishedAt = Date.now();
-    upsertWorkflowNetRun(store, run);
+    upsertWorkflowNetRun(store, run, net);
+    if (!ctx.dryRun && run.threadId && run.outputs?.["__completion_summary_posted"] !== "1") {
+      run.outputs ??= {};
+      run.outputs["__completion_summary_posted"] = "1";
+      postWorkflowNetCompletionSummary(store, net, run);
+      upsertWorkflowNetRun(store, run, net);
+    }
   }
   return run;
+}
+
+function postWorkflowNetCompletionSummary(
+  store: ThreePaceStore,
+  net: WorkflowNetDefinition,
+  run: WorkflowNetRun,
+): Message | null {
+  const threadId = run.threadId;
+  if (!threadId) return null;
+  const stepLines: string[] = [];
+  for (const node of net.nodes) {
+    if (node.type === "trigger") continue;
+    const st = run.nodeStates[node.id];
+    if (!st || st.status !== "done") continue;
+    const rawOut = (st.output ?? run.outputs?.[node.id] ?? "").trim();
+    const preview = rawOut ? rawOut.replace(/\s+/g, " ").slice(0, 260) : "已完成";
+    const botTag = node.config.botName ? `（${node.config.botName}）` : "";
+    stepLines.push(`- **${node.label}**${botTag}：${preview}`);
+  }
+  const summaryText =
+    stepLines.length > 0
+      ? `✅ 工作流「${net.name}」已全部完成\n\n${stepLines.join("\n")}`
+      : `✅ 工作流「${net.name}」已全部完成。`;
+
+  const now = Date.now();
+  let created: Message | null = null;
+  store.mutate("workflow_net_completion_summary", (snap, helpers) => {
+    const msg: Message = {
+      id: makeId("msg"),
+      threadId,
+      role: "system",
+      kind: "text",
+      senderName: "3pace 工作流",
+      text: summaryText,
+      createdAt: now,
+    };
+    (snap.messagesByThread[threadId] ??= []).push(msg);
+    const thread = snap.threads.find((t) => t.id === threadId);
+    if (thread) {
+      thread.lastMessagePreview = summaryText.slice(0, 120);
+      thread.lastMessageAt = now;
+    }
+    helpers.emitMessage(msg);
+    created = msg;
+  });
+  if (created) {
+    pushMessageToP2pIfRegistered(store, threadId, created);
+  }
+  return created;
 }
 
 export interface WorkflowNetRunOptions {
@@ -2405,7 +2543,7 @@ export function startWorkflowNetRunAsync(
           : [];
 
   const execOpts = {
-    dryRun: opts?.dryRun === true || process.env.THREE_PACE_TEST_MODE === "1",
+    dryRun: typeof opts?.dryRun === "boolean" ? opts.dryRun : process.env.THREE_PACE_TEST_MODE === "1",
     triggerInput: opts?.triggerInput,
     stepCount: 0,
     cwd: opts?.cwd,
@@ -2483,7 +2621,7 @@ export async function startWorkflowNetRun(
           : [];
 
   const execOpts = {
-    dryRun: opts?.dryRun === true || process.env.THREE_PACE_TEST_MODE === "1",
+    dryRun: typeof opts?.dryRun === "boolean" ? opts.dryRun : process.env.THREE_PACE_TEST_MODE === "1",
     triggerInput: opts?.triggerInput,
     stepCount: 0,
     cwd: opts?.cwd,
@@ -2516,6 +2654,7 @@ export async function resolveWorkflowNetGate(
     decision: "approve" | "reject";
     comment?: string;
     cwd?: string;
+    dryRun?: boolean;
     executeAgentNode?: WorkflowNetAgentExecutor;
   },
 ): Promise<{ ok: boolean; status?: number; error?: string; run?: WorkflowNetRun }> {
@@ -2573,7 +2712,7 @@ export async function resolveWorkflowNetGate(
       ? net.edges.filter((e) => e.from === gateNode.id).map((e) => e.to)
       : [];
     const resumed = await executeDagFromQueue(store, net, run, nextNodeIds, {
-      dryRun: process.env.THREE_PACE_TEST_MODE === "1",
+      dryRun: typeof body.dryRun === "boolean" ? body.dryRun : process.env.THREE_PACE_TEST_MODE === "1",
       stepCount: Object.values(run.nodeStates).filter((s) => s.status === "done").length,
       prevOutput: run.contextSummary,
       cwd: body.cwd,
@@ -2601,7 +2740,7 @@ export async function resolveWorkflowNetGate(
       (s) => s.status === "done" || s.status === "skipped",
     ).length;
     const resumed = await executeDagFromQueue(store, net, run, [rejectTarget], {
-      dryRun: process.env.THREE_PACE_TEST_MODE === "1",
+      dryRun: typeof body.dryRun === "boolean" ? body.dryRun : process.env.THREE_PACE_TEST_MODE === "1",
       stepCount: completedSoFar,
       prevOutput: run.contextSummary,
       cwd: body.cwd,

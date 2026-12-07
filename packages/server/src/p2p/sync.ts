@@ -5,6 +5,7 @@ import https from "node:https";
 import path from "node:path";
 import {
   type Bot,
+  type BotTurnPhase,
   type ChatAttachment,
   type DocItem,
   type FileAccessGrant,
@@ -29,7 +30,11 @@ import {
 import { getEngineStatuses } from "../ai/engines.ts";
 import { externalizeInlineAvatar } from "../attachments.ts";
 import { renderBotAvatarSvg } from "../avatar-svg.ts";
-import { dispatchIncomingPeerMessageToLocalBots, type P2pPeerRunContext } from "../chat-engine.ts";
+import {
+  dispatchIncomingPeerMessageToLocalBots,
+  type P2pBotTurnStatusPayload,
+  type P2pPeerRunContext,
+} from "../chat-engine.ts";
 import type { ThreePaceStore } from "../db.ts";
 import {
   localizeTeamPermissionsFromP2p,
@@ -64,7 +69,8 @@ const ALLOWED_P2P_REMOTE_CONTROL_ACTIONS = new Set([
   "media_toggle",
 ]);
 
-const MAX_INLINE_ATTACHMENT_BYTES = 8 * 1024 * 1024;
+const MAX_INLINE_ATTACHMENT_BYTES = 16 * 1024;
+const MAX_INLINE_DATA_URL_CHARS = Math.ceil((MAX_INLINE_ATTACHMENT_BYTES * 4) / 3) + 128;
 const MAX_P2P_ATTACHMENT_BLOB_BYTES = 20 * 1024 * 1024;
 const MAX_P2P_PROXY_RESPONSE_BYTES = 15 * 1024 * 1024;
 const MAX_P2P_PEER_FILE_BYTES = 15 * 1024 * 1024;
@@ -121,6 +127,8 @@ function inferPeerFileMime(fileName: string): string {
 const PEER_STALE_MS = 60_000;
 const PEER_OFFLINE_FAILURE_THRESHOLD = 2;
 const OUTBOX_BACKOFF_MS = [5_000, 15_000, 45_000, 120_000, 300_000] as const;
+const OUTBOX_MAX_ATTEMPTS = 15;
+const OUTBOX_MAX_AGE_MS = 30 * 60 * 1000;
 const MAX_OUTBOX_ENTRIES = 500;
 const TEXT_PREVIEW_EXTENSIONS = new Set([
   ".md",
@@ -2014,6 +2022,19 @@ export class P2pSyncCoordinator {
       ? (normalizeRawNodeId(targetPeerRawId) || targetPeerRawId.trim())
       : null;
     const now = Date.now();
+    // Prune dead-letter outbox entries so one stale/poisoned item never blocks fresh messages.
+    const beforePruneLen = this.outbox.length;
+    this.outbox = this.outbox.filter((entry) => {
+      if (this.inFlightOutboxIds.has(entry.id)) return true;
+      const ageMs = now - (entry.createdAt || 0);
+      return entry.attempts < OUTBOX_MAX_ATTEMPTS && ageMs < OUTBOX_MAX_AGE_MS;
+    });
+    let dirty = this.outbox.length !== beforePruneLen;
+    if (this.outbox.length === 0) {
+      if (dirty) this.persistOutbox();
+      return { attempted: 0, delivered: 0, remaining: 0 };
+    }
+
     const candidates = this.outbox.filter((entry) => {
       if (this.inFlightOutboxIds.has(entry.id)) return false;
       if (normalizedTarget) {
@@ -2023,13 +2044,14 @@ export class P2pSyncCoordinator {
     });
 
     if (candidates.length === 0) {
+      if (dirty) this.persistOutbox();
       return { attempted: 0, delivered: 0, remaining: this.outbox.length };
     }
 
     let attempted = 0;
     let delivered = 0;
-    let dirty = false;
     const deliveredIds = new Set<string>();
+    const deadLetterIds = new Set<string>();
     const snap = this.store.getSnapshot();
 
     for (const entry of candidates) {
@@ -2046,7 +2068,7 @@ export class P2pSyncCoordinator {
           effectivePeerNodeId,
           entry.reqPath,
           entry.body,
-          { peerUrl, timeoutMs: 6_000 },
+          { peerUrl, timeoutMs: 12_000 },
         );
         if (res.ok) {
           delivered += 1;
@@ -2058,23 +2080,33 @@ export class P2pSyncCoordinator {
         } else {
           entry.attempts += 1;
           entry.lastError = res.error ?? "Outbox delivery failed";
-          const backoffIdx = Math.min(entry.attempts - 1, OUTBOX_BACKOFF_MS.length - 1);
-          entry.nextRetryAt = Date.now() + OUTBOX_BACKOFF_MS[backoffIdx]!;
+          const attemptNow = Date.now();
+          if (entry.attempts >= OUTBOX_MAX_ATTEMPTS || attemptNow - (entry.createdAt || 0) >= OUTBOX_MAX_AGE_MS) {
+            deadLetterIds.add(entry.id);
+          } else {
+            const backoffIdx = Math.min(entry.attempts - 1, OUTBOX_BACKOFF_MS.length - 1);
+            entry.nextRetryAt = attemptNow + OUTBOX_BACKOFF_MS[backoffIdx]!;
+          }
           dirty = true;
         }
       } catch (err) {
         entry.attempts += 1;
         entry.lastError = err instanceof Error ? err.message : String(err);
-        const backoffIdx = Math.min(entry.attempts - 1, OUTBOX_BACKOFF_MS.length - 1);
-        entry.nextRetryAt = Date.now() + OUTBOX_BACKOFF_MS[backoffIdx]!;
+        const attemptNow = Date.now();
+        if (entry.attempts >= OUTBOX_MAX_ATTEMPTS || attemptNow - (entry.createdAt || 0) >= OUTBOX_MAX_AGE_MS) {
+          deadLetterIds.add(entry.id);
+        } else {
+          const backoffIdx = Math.min(entry.attempts - 1, OUTBOX_BACKOFF_MS.length - 1);
+          entry.nextRetryAt = attemptNow + OUTBOX_BACKOFF_MS[backoffIdx]!;
+        }
         dirty = true;
       } finally {
         this.inFlightOutboxIds.delete(entry.id);
       }
     }
 
-    if (deliveredIds.size > 0) {
-      this.outbox = this.outbox.filter((e) => !deliveredIds.has(e.id));
+    if (deliveredIds.size > 0 || deadLetterIds.size > 0) {
+      this.outbox = this.outbox.filter((e) => !deliveredIds.has(e.id) && !deadLetterIds.has(e.id));
     }
     if (dirty) {
       this.persistOutbox();
@@ -2330,6 +2362,9 @@ export class P2pSyncCoordinator {
       }
       if (reqPath === "/api/p2p/sync/read-receipt") {
         return this.handleIncomingReadReceipt(body, remoteNodeId) as unknown as Record<string, unknown>;
+      }
+      if (reqPath === "/api/p2p/sync/bot-status") {
+        return this.handleIncomingBotTurnStatus(body, remoteNodeId) as unknown as Record<string, unknown>;
       }
       if (reqPath === "/api/p2p/sync/miniapp") {
         return this.handleIncomingMiniAppSync(body, remoteNodeId) as unknown as Record<string, unknown>;
@@ -6146,6 +6181,238 @@ export class P2pSyncCoordinator {
     };
   }
 
+  public async pushBotTurnStatus(
+    payload: P2pBotTurnStatusPayload,
+  ): Promise<{ ok: boolean; attempted: number; delivered: number }> {
+    const snap = this.store.getSnapshot();
+    const thread = snap.threads.find((t) => t.id === payload.threadId);
+    if (!thread || thread.kind === "bot_dm") {
+      return { ok: true, attempted: 0, delivered: 0 };
+    }
+    const group =
+      (payload.groupId ? snap.groups.find((g) => g.id === payload.groupId) : undefined) ??
+      snap.groups.find((g) => g.threadId === payload.threadId || g.id === thread.targetId);
+    const targets = this.resolveTargetFriendsForThread(payload.threadId);
+    if (targets.length === 0) {
+      return { ok: true, attempted: 0, delivered: 0 };
+    }
+    const status = this.p2p?.getStatus();
+    const myNodeId = snap.me.irohNodeId || status?.nodeId || "iroh://local";
+    const body: Record<string, unknown> = {
+      fromNodeId: myNodeId,
+      threadId: payload.threadId,
+      ...(group?.id ? { groupId: group.id } : {}),
+      botId: payload.botId,
+      botName: payload.botName,
+      turnPhase: payload.turnPhase,
+      currentActivity: payload.currentActivity ?? null,
+      busy: Boolean(payload.busy),
+      ...(payload.messageId ? { messageId: payload.messageId } : {}),
+      ...(typeof payload.partialText === "string" ? { partialText: payload.partialText.slice(0, 6000) } : {}),
+      ...(typeof payload.errorText === "string" ? { errorText: payload.errorText.slice(0, 400) } : {}),
+      at: payload.at || Date.now(),
+    };
+
+    // Fire-and-forget: never enqueue ephemeral bot status updates in persistent outbox.
+    const results = await Promise.all(
+      targets.map(async (target) => {
+        const cursor = this.ensureCursor(target.peerNodeId, target.peerUrl);
+        try {
+          const res = await this.sendPeerRequest(
+            target.peerNodeId,
+            "/api/p2p/sync/bot-status",
+            body,
+            { peerUrl: cursor.peerUrl, timeoutMs: 4_000 },
+          );
+          return res.ok;
+        } catch {
+          return false;
+        }
+      }),
+    );
+    const delivered = results.filter(Boolean).length;
+    return { ok: delivered > 0, attempted: targets.length, delivered };
+  }
+
+  public handleIncomingBotTurnStatus(
+    body: Record<string, unknown>,
+    remoteNodeId?: string,
+  ): {
+    ok: boolean;
+    botId?: string;
+    threadId?: string;
+    turnPhase?: BotTurnPhase;
+    upsertedMessageId?: string | null;
+    error?: string;
+  } {
+    const validPhases = new Set<BotTurnPhase>([
+      "idle",
+      "accepted",
+      "queued",
+      "starting",
+      "thinking",
+      "reading",
+      "editing",
+      "testing",
+      "delegating",
+      "waiting_approval",
+    ]);
+    const rawPhase = typeof body.turnPhase === "string" ? (body.turnPhase.trim() as BotTurnPhase) : null;
+    if (!rawPhase || !validPhases.has(rawPhase)) {
+      return { ok: false, error: "Invalid bot-status payload: unsupported turnPhase" };
+    }
+    const incomingBotId = typeof body.botId === "string" ? body.botId.trim() : "";
+    const incomingBotName = typeof body.botName === "string" ? body.botName.trim() : "";
+    if (!incomingBotId && !incomingBotName) {
+      return { ok: false, error: "Invalid bot-status payload: missing botId/botName" };
+    }
+    const incomingThreadId = typeof body.threadId === "string" ? body.threadId.trim() : "";
+    const incomingGroupId = typeof body.groupId === "string" && body.groupId.trim() ? body.groupId.trim() : null;
+    const rawFromInput =
+      typeof body.fromNodeId === "string" && body.fromNodeId.trim()
+        ? body.fromNodeId.trim()
+        : (remoteNodeId ?? "");
+    const rawFromId = rawFromInput ? normalizeRawNodeId(rawFromInput) : "";
+    const currentActivity =
+      typeof body.currentActivity === "string" ? body.currentActivity.slice(0, 120) : null;
+    const busy = typeof body.busy === "boolean" ? body.busy : rawPhase !== "idle" && rawPhase !== "waiting_approval";
+    const messageId =
+      typeof body.messageId === "string" && body.messageId.trim() ? body.messageId.trim() : null;
+    const partialText =
+      typeof body.partialText === "string" && body.partialText.length > 0 ? body.partialText : null;
+    const errorText =
+      typeof body.errorText === "string" && body.errorText.trim().length > 0 ? body.errorText.trim() : null;
+    const at =
+      typeof body.at === "number" && Number.isFinite(body.at) && body.at > 0 ? body.at : Date.now();
+
+    return this.store.mutate("p2p_remote_bot_status", (snap, helpers) => {
+      const friend = rawFromId
+        ? snap.friends.find(
+            (f) =>
+              normalizeRawNodeId(f.irohNodeId) === rawFromId &&
+              !f.removedByPeer &&
+              f.status !== "pending_in" &&
+              f.status !== "pending_out",
+          )
+        : undefined;
+      if (rawFromId && !friend) {
+        return { ok: false, error: "Rejected bot-status from unknown or unaccepted peer" };
+      }
+
+      let resolvedThread: ThreadSummary | undefined;
+      if (incomingGroupId) {
+        const grp = snap.groups.find((g) => g.id === incomingGroupId && !g.removedByPeer);
+        if (grp) {
+          resolvedThread = snap.threads.find((t) => t.id === grp.threadId || t.targetId === grp.id);
+        }
+      }
+      if (!resolvedThread && incomingThreadId) {
+        resolvedThread = snap.threads.find((t) => t.id === incomingThreadId);
+        if (!resolvedThread) {
+          const grp = snap.groups.find(
+            (g) => !g.removedByPeer && (g.threadId === incomingThreadId || g.id === incomingThreadId),
+          );
+          if (grp) {
+            resolvedThread = snap.threads.find((t) => t.id === grp.threadId || t.targetId === grp.id);
+          }
+        }
+      }
+      if (!resolvedThread && friend) {
+        resolvedThread = snap.threads.find(
+          (t) => t.kind === "friend_dm" && (t.id === friend.dmThreadId || t.targetId === friend.id),
+        );
+      }
+
+      const lowerBotName = incomingBotName.toLowerCase();
+      const matchedBot =
+        snap.bots.find(
+          (b) =>
+            b.isRemoteFriendBot === true &&
+            incomingBotId &&
+            (b.id === incomingBotId || b.id.endsWith(`:${incomingBotId}`)),
+        ) ??
+        (rawFromId && lowerBotName
+          ? snap.bots.find(
+              (b) =>
+                b.isRemoteFriendBot === true &&
+                normalizeRawNodeId(b.ownerNodeId) === rawFromId &&
+                b.name.trim().toLowerCase() === lowerBotName,
+            )
+          : undefined) ??
+        (lowerBotName
+          ? snap.bots.find(
+              (b) => b.isRemoteFriendBot === true && b.name.trim().toLowerCase() === lowerBotName,
+            )
+          : undefined) ??
+        (incomingBotId ? snap.bots.find((b) => b.id === incomingBotId) : undefined);
+
+      if (matchedBot) {
+        matchedBot.busy = busy;
+        matchedBot.turnPhase = rawPhase;
+        matchedBot.currentActivity = rawPhase === "idle" ? null : currentActivity;
+      }
+
+      let upsertedMessageId: string | null = null;
+      if (resolvedThread && partialText && messageId) {
+        const list = (snap.messagesByThread[resolvedThread.id] ??= []);
+        const existing = list.find((m) => m.id === messageId);
+        if (existing) {
+          existing.text = partialText;
+          helpers.emitMessage(existing);
+        } else {
+          const streamMsg: Message = {
+            id: messageId,
+            threadId: resolvedThread.id,
+            role: "bot",
+            kind: "text",
+            senderName: matchedBot?.name || incomingBotName || "Remote Bot",
+            senderBotId: matchedBot?.id || incomingBotId || undefined,
+            senderAvatarUrl: matchedBot?.avatarUrl ?? null,
+            isRemoteFriend: true,
+            text: partialText,
+            createdAt: at,
+          };
+          list.push(streamMsg);
+          helpers.emitMessage(streamMsg);
+        }
+        upsertedMessageId = messageId;
+      } else if (resolvedThread && errorText) {
+        const list = (snap.messagesByThread[resolvedThread.id] ??= []);
+        const errMsgId = messageId || makeId("p2p_bot_err");
+        const errDisplay = `⚠️ ${matchedBot?.name || incomingBotName || "远程 Bot"} 执行遇到问题：${errorText}`;
+        const existing = list.find((m) => m.id === errMsgId);
+        if (existing) {
+          existing.text = errDisplay;
+          helpers.emitMessage(existing);
+        } else {
+          const errMsg: Message = {
+            id: errMsgId,
+            threadId: resolvedThread.id,
+            role: "bot",
+            kind: "text",
+            senderName: matchedBot?.name || incomingBotName || "Remote Bot",
+            senderBotId: matchedBot?.id || incomingBotId || undefined,
+            senderAvatarUrl: matchedBot?.avatarUrl ?? null,
+            isRemoteFriend: true,
+            text: errDisplay,
+            createdAt: at,
+          };
+          list.push(errMsg);
+          helpers.emitMessage(errMsg);
+        }
+        upsertedMessageId = errMsgId;
+      }
+
+      return {
+        ok: true,
+        botId: matchedBot?.id ?? incomingBotId,
+        threadId: resolvedThread?.id ?? incomingThreadId,
+        turnPhase: rawPhase,
+        upsertedMessageId,
+      };
+    });
+  }
+
   public handleIncomingReadReceipt(
     body: Record<string, unknown>,
     remoteNodeId?: string,
@@ -7392,7 +7659,7 @@ export class P2pSyncCoordinator {
     opts?: { peerUrl?: string | null; method?: "GET" | "POST"; timeoutMs?: number },
   ): Promise<{ ok: boolean; transport: "iroh" | "http" | "none"; data?: Record<string, unknown>; error?: string }> {
     const method = opts?.method ?? "POST";
-    const timeoutMs = opts?.timeoutMs ?? 8_000;
+    const timeoutMs = opts?.timeoutMs ?? 12_000;
     let irohError: string | undefined;
 
     if (this.p2p && peerNodeId.startsWith("iroh://")) {
@@ -7453,7 +7720,7 @@ export class P2pSyncCoordinator {
     };
   }
 
-  private buildOutboundMessageForP2p(message: Message): Message {
+  public buildOutboundMessageForP2p(message: Message): Message {
     if (!Array.isArray(message.attachments) || message.attachments.length === 0) {
       return message;
     }
@@ -7463,6 +7730,14 @@ export class P2pSyncCoordinator {
       const copy: WireAttachment = { ...att };
       delete copy.localPath;
       delete copy.storagePath;
+      // Strip oversized pre-inlined data URLs so P2P envelopes stay small and never cause QUIC head-of-line blocking;
+      // receivers fetch missing blobs asynchronously via enqueueMissingAttachmentsForMessage.
+      if (typeof copy.inlineDataUrl === "string" && copy.inlineDataUrl.length > MAX_INLINE_DATA_URL_CHARS) {
+        delete copy.inlineDataUrl;
+      }
+      if (typeof copy.dataUrl === "string" && copy.dataUrl.length > MAX_INLINE_DATA_URL_CHARS) {
+        delete copy.dataUrl;
+      }
       if (filePath && !copy.inlineDataUrl) {
         try {
           if (fs.existsSync(filePath)) {
@@ -7501,7 +7776,7 @@ export class P2pSyncCoordinator {
           const b64 = rawDataUrl.slice(commaIdx + 1);
           try {
             const buf = Buffer.from(b64, "base64");
-            if (buf.length <= MAX_INLINE_ATTACHMENT_BYTES) {
+            if (buf.length <= MAX_P2P_ATTACHMENT_BLOB_BYTES) {
               const safeId =
                 (att.id || makeId("att")).replace(/[^a-zA-Z0-9_-]/g, "") || makeId("att");
               const safeName = sanitizeAttachmentFilename(att.name || "attachment");
@@ -7692,7 +7967,7 @@ export class P2pSyncCoordinator {
         target.peerNodeId,
         "/api/p2p/sync/envelope",
         envelope as unknown as Record<string, unknown>,
-        { peerUrl: cursor.peerUrl, timeoutMs: opts?.timeoutMs },
+        { peerUrl: cursor.peerUrl, timeoutMs: opts?.timeoutMs ?? 12_000 },
       );
       cursor.lastPushAt = Date.now();
       if (sendRes.ok) {
@@ -8646,7 +8921,7 @@ export class P2pSyncCoordinator {
         },
         sinceTs: effectiveSince,
       },
-      { peerUrl: cursor.peerUrl, timeoutMs: opts?.timeoutMs ?? 8_000 },
+      { peerUrl: cursor.peerUrl, timeoutMs: opts?.timeoutMs ?? 14_000 },
     );
 
     const now = Date.now();

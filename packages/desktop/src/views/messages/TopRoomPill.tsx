@@ -1,10 +1,13 @@
 import {
+  BOT_TURN_PHASE_LABELS,
   detectModelFamily,
   getNativeEffortOptions,
+  isActiveBotTurnPhase,
   mapWorkflowEffortToNative,
   type AiEngineId,
   type AppBootstrapSnapshot,
   type Bot,
+  type BotTurnPhase,
   type EngineAccountStatus,
   type Group,
   type GroupRecipientRouting,
@@ -13,7 +16,7 @@ import {
   type Project,
   type ThreadSummary,
 } from "@3pace/shared";
-import { BotAvatar, PersonAvatar, cn } from "@3pace/ui";
+import { BotAvatar, PersonAvatar, avatarStateForTurnPhase, cn } from "@3pace/ui";
 import {
   AtSign,
   Bot as BotIcon,
@@ -43,34 +46,23 @@ import {
   type QuickModelOption,
 } from "./modelHelpers.ts";
 
-export type BotTurnLifecyclePhase = "idle" | "queued" | "starting" | "thinking";
+export type BotTurnLifecyclePhase = BotTurnPhase;
 
 export function deriveBotTurnPhase(bot: Bot, hasQueuedMessage: boolean): BotTurnLifecyclePhase {
-  if (bot.turnPhase === "starting") return "starting";
-  if (bot.turnPhase === "thinking") return "thinking";
-  if (bot.turnPhase === "queued") return "queued";
+  if (isActiveBotTurnPhase(bot.turnPhase)) return bot.turnPhase!;
   if (bot.busy) return "thinking";
   if (hasQueuedMessage) return "queued";
   return "idle";
 }
 
 function phaseStatusLabel(phase: BotTurnLifecyclePhase): string {
-  switch (phase) {
-    case "queued":
-      return "排队中";
-    case "starting":
-      return "准备中";
-    case "thinking":
-      return "思考中";
-    default:
-      return "待命";
-  }
+  if (phase === "idle") return "待命";
+  return BOT_TURN_PHASE_LABELS[phase] ?? "思考中";
 }
 
 function mascotStateForPhase(bot: Bot, phase: BotTurnLifecyclePhase): MausState | undefined {
-  if (phase === "starting") return "listening";
-  if (phase === "thinking") return "thinking";
-  if (phase === "queued") return "idle";
+  const mapped = avatarStateForTurnPhase(phase);
+  if (mapped) return mapped;
   return bot.mascotExpression ?? undefined;
 }
 
@@ -345,7 +337,7 @@ export function TopRoomPill({
       const raw = bot.model.trim();
       const normKey = raw.toLowerCase();
       if (!normKey) continue;
-      const isIdle = !bot.busy && bot.turnPhase !== "thinking" && bot.turnPhase !== "starting";
+      const isIdle = !bot.busy && !isActiveBotTurnPhase(bot.turnPhase);
       const existing = map.get(normKey);
       if (existing) {
         existing.bots.push(bot);

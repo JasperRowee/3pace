@@ -1533,6 +1533,11 @@ export function registerP2pAndMiniAppRoutes(
     return { handled: true, status: result.ok ? 200 : 400, payload: result };
   };
 
+  const onSyncBotStatus = async (body: Record<string, unknown>): Promise<ExtRouteResult> => {
+    const result = sync.handleIncomingBotTurnStatus(body);
+    return { handled: true, status: result.ok ? 200 : 400, payload: result };
+  };
+
   const onSyncReconcile = async (body: Record<string, unknown>): Promise<ExtRouteResult> => {
     // Inbound reconcile request from a remote peer
     if (body.mode === "serve" || (typeof body.fromNodeId === "string" && !body.peerNodeId)) {
@@ -3728,6 +3733,7 @@ export function registerP2pAndMiniAppRoutes(
     app.post("/api/p2p/sync/pull", (req) => onSyncPull(req.body ?? {}));
     app.post("/api/p2p/sync/envelope", (req) => onSyncEnvelope(req.body ?? {}));
     app.post("/api/p2p/sync/read-receipt", (req) => onSyncReadReceipt(req.body ?? {}));
+    app.post("/api/p2p/sync/bot-status", (req) => onSyncBotStatus(req.body ?? {}));
     app.post("/api/p2p/sync/reconcile", (req) => onSyncReconcile(req.body ?? {}));
     app.post("/api/p2p/sync/miniapp", (req) => onSyncMiniApp(req.body ?? {}));
     app.post("/api/p2p/sync/miniapp-state", (req) => onSyncMiniAppState(req.body ?? {}));
@@ -3896,6 +3902,7 @@ export function registerP2pAndMiniAppRoutes(
     if (pathname === "/api/p2p/sync/pull") return onSyncPull(body);
     if (pathname === "/api/p2p/sync/envelope") return onSyncEnvelope(body);
     if (pathname === "/api/p2p/sync/read-receipt") return onSyncReadReceipt(body);
+    if (pathname === "/api/p2p/sync/bot-status") return onSyncBotStatus(body);
     if (pathname === "/api/p2p/sync/reconcile") return onSyncReconcile(body);
     if (pathname === "/api/p2p/sync/miniapp") return onSyncMiniApp(body);
     if (pathname === "/api/p2p/sync/miniapp-state") return onSyncMiniAppState(body);

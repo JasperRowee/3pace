@@ -53,6 +53,12 @@ import { formatShortTime } from "../format.ts";
 import { resolveMobileFileUrl } from "../lib/nativeShare.ts";
 import { isTtsSupported, speakMessage } from "../lib/tts.ts";
 import {
+  formatBotPhaseWithActivity,
+  getBotTurnPhaseDotColor,
+  getBotTurnPhaseLabel,
+  isBotTurnActive,
+} from "../lib/botTurnPhase.ts";
+import {
   MobileInterviewCard,
   type InterviewAnswerSubmission,
 } from "./MobileInterviewCard.tsx";
@@ -2375,8 +2381,9 @@ export function ChatMessageItem({
   const hasActiveTaskCard = Boolean(
     msg.liveTaskCard && !isTerminalTaskCard && !hasPendingTaskApproval && !isStaleZombieTaskCard,
   );
+  const isSenderBotActive = isBotTurnActive(rawSenderBot);
   const hasRunningToolLive =
-    Boolean(runningTool) && (isStreaming || Boolean(rawSenderBot?.busy) || !msg.text.trim());
+    Boolean(runningTool) && (isStreaming || isSenderBotActive || !msg.text.trim());
   const isEmptyPendingBotBubble =
     !isApprovalState &&
     !msg.text.trim() &&
@@ -2556,15 +2563,21 @@ export function ChatMessageItem({
     );
   };
 
+  const senderHasActivePhase = Boolean(rawSenderBot && isBotTurnActive(rawSenderBot));
+  const senderPhaseLabel = senderHasActivePhase ? getBotTurnPhaseLabel(rawSenderBot) : null;
+  const senderPhaseStatus = senderHasActivePhase ? formatBotPhaseWithActivity(rawSenderBot) : null;
+
   const liveStatusHeader = isConfirmBeforeRender
-    ? "思考中…"
+    ? senderPhaseStatus || "思考中…"
     : runningTool
-      ? `${runningTool.summary?.startsWith("正在") ? runningTool.summary : `调用 ${runningTool.name}`}`
+      ? senderPhaseLabel
+        ? `${senderPhaseLabel} · ${runningTool.summary?.startsWith("正在") ? runningTool.summary : `调用 ${runningTool.name}`}`
+        : `${runningTool.summary?.startsWith("正在") ? runningTool.summary : `调用 ${runningTool.name}`}`
       : runningWorkflowStep
         ? `${runningWorkflowStep.botName} · ${runningWorkflowStep.title}`
         : hasActiveTaskCard
           ? `${msg.liveTaskCard?.phase === "summarizing" ? "汇总结果中" : "并行执行中"}`
-          : "思考中…";
+          : senderPhaseStatus || "思考中…";
 
   const liveTaskStepCount =
     (msg.liveTaskCard?.steps?.length ?? 0) +
@@ -3021,7 +3034,14 @@ export function ChatMessageItem({
             <div className="tp-msg-bubble-bot-live-inner">
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                 <div style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                  <span className="tp-m-live-dot" />
+                  <span
+                    className="tp-m-live-dot"
+                    style={
+                      rawSenderBot?.turnPhase === "waiting_approval"
+                        ? { background: getBotTurnPhaseDotColor(rawSenderBot) }
+                        : undefined
+                    }
+                  />
                   <span
                     style={{
                       fontSize: 11.5,

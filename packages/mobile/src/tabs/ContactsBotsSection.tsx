@@ -4,6 +4,11 @@ import { BotAvatar, Switch } from "@3pace/ui";
 import { ChevronRight, Lock, MessageSquare, Plus, Shield, Trash2, X } from "lucide-react";
 import type { MobileApiClient } from "../api.ts";
 import { brandDisplayName, engineToBrand } from "../lib/brandModels.tsx";
+import {
+  getBotTurnPhaseDotColor,
+  getBotTurnPhaseLabel,
+  isBotTurnActive,
+} from "../lib/botTurnPhase.ts";
 
 export interface ContactsBotsSectionProps {
   bots: Bot[];
@@ -206,7 +211,7 @@ export function ContactsBotsSection({
             gap: 5,
             fontSize: 11.5,
             fontWeight: 550,
-            color: bot.busy ? "var(--status-online)" : "var(--m-ink-3)",
+            color: isBotTurnActive(bot) ? getBotTurnPhaseDotColor(bot) : "var(--m-ink-3)",
             flexShrink: 0,
           }}
         >
@@ -215,10 +220,10 @@ export function ContactsBotsSection({
               width: 6,
               height: 6,
               borderRadius: 999,
-              background: bot.busy ? "var(--status-online)" : "var(--m-ink-muted)",
+              background: isBotTurnActive(bot) ? getBotTurnPhaseDotColor(bot) : "var(--m-ink-muted)",
             }}
           />
-          <span>{bot.busy ? "执行中" : "待命"}</span>
+          <span>{isBotTurnActive(bot) ? getBotTurnPhaseLabel(bot) : "待命"}</span>
         </span>
 
         <ChevronRight size={15} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />
@@ -318,7 +323,9 @@ export function ContactsBotsSection({
                         padding: "2px 8px",
                         borderRadius: 999,
                         background: "var(--m-subtle)",
-                        color: selectedBot.busy ? "var(--status-online)" : "var(--m-ink-2)",
+                        color: isBotTurnActive(selectedBot)
+                          ? getBotTurnPhaseDotColor(selectedBot)
+                          : "var(--m-ink-2)",
                       }}
                     >
                       <span
@@ -326,10 +333,12 @@ export function ContactsBotsSection({
                           width: 5.5,
                           height: 5.5,
                           borderRadius: 999,
-                          background: selectedBot.busy ? "var(--status-online)" : "var(--m-ink-muted)",
+                          background: isBotTurnActive(selectedBot)
+                            ? getBotTurnPhaseDotColor(selectedBot)
+                            : "var(--m-ink-muted)",
                         }}
                       />
-                      {selectedBot.busy ? "执行中" : "待命"}
+                      {isBotTurnActive(selectedBot) ? getBotTurnPhaseLabel(selectedBot) : "待命"}
                     </span>
                   </div>
                   <div style={{ fontSize: 12.5, color: "var(--m-ink-2)", marginTop: 3 }}>

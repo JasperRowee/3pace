@@ -346,8 +346,8 @@ export interface Bot {
   skillIds: string[];
   slashCommands?: BotSlashCommand[];
   busy: boolean;
-  /** Fine-grained turn lifecycle for H3-style top bar presence rings */
-  turnPhase?: "idle" | "queued" | "starting" | "thinking";
+  /** Fine-grained 8-state turn lifecycle for live thinking feedback (local & P2P remote) */
+  turnPhase?: BotTurnPhase;
   /** Live surface the bot is currently touching (opens its live screen on click) */
   activeSurface?: "file" | "terminal" | "web" | null;
   /** Thinking effort level for CLI / reasoning models */
@@ -356,6 +356,35 @@ export interface Bot {
   currentActivity?: string | null;
   dmThreadId: string;
   createdAt: number;
+}
+
+export type BotTurnPhase =
+  | "idle"
+  | "accepted"
+  | "queued"
+  | "starting"
+  | "thinking"
+  | "reading"
+  | "editing"
+  | "testing"
+  | "delegating"
+  | "waiting_approval";
+
+export const BOT_TURN_PHASE_LABELS: Record<BotTurnPhase, string> = {
+  idle: "空闲",
+  accepted: "已接单",
+  queued: "排队中",
+  starting: "接单中",
+  thinking: "思考中",
+  reading: "查资料",
+  editing: "动手中",
+  testing: "测试验证中",
+  delegating: "派单协作中",
+  waiting_approval: "等你拍板",
+};
+
+export function isActiveBotTurnPhase(phase?: BotTurnPhase | null): boolean {
+  return Boolean(phase && phase !== "idle");
 }
 
 /** 2. Conversations & Groups (No private/shared split — ONLY who is pulled in!) */

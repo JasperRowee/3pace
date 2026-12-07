@@ -3,6 +3,7 @@ import type { Bot, Friend, ThreadSummary } from "@3pace/shared";
 import { BotAvatar, GroupAvatar, PersonAvatar } from "@3pace/ui";
 import { EyeOff, Pin, PinOff } from "lucide-react";
 import { formatShortTime } from "../format.ts";
+import { formatBotPhaseWithActivity, isBotTurnActive } from "../lib/botTurnPhase.ts";
 
 export interface ChatThreadRowProps {
   thread: ThreadSummary;
@@ -283,21 +284,30 @@ export function ChatThreadRow({
           </div>
 
           <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 3 }}>
-            <span
-              style={{
-                flex: 1,
-                fontSize: 13,
-                color: bot?.busy ? "var(--m-ink)" : "var(--m-ink-3)",
-                fontWeight: bot?.busy ? 500 : 400,
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-                whiteSpace: "nowrap",
-              }}
-            >
-              {bot?.busy && bot.currentActivity
-                ? `执行中 · ${bot.currentActivity}`
-                : formatCleanPreview(thread.lastMessagePreview)}
-            </span>
+            {(() => {
+              const activeGroupBot =
+                !bot && groupBots ? groupBots.find((gb) => isBotTurnActive(gb)) : undefined;
+              const liveBot = isBotTurnActive(bot) ? bot : activeGroupBot;
+              return (
+                <span
+                  style={{
+                    flex: 1,
+                    fontSize: 13,
+                    color: liveBot ? "var(--m-ink)" : "var(--m-ink-3)",
+                    fontWeight: liveBot ? 500 : 400,
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                  }}
+                >
+                  {liveBot
+                    ? activeGroupBot
+                      ? `${liveBot.name} · ${formatBotPhaseWithActivity(liveBot)}`
+                      : formatBotPhaseWithActivity(liveBot)
+                    : formatCleanPreview(thread.lastMessagePreview)}
+                </span>
+              );
+            })()}
             {thread.unreadCount > 0 && (
               <span
                 className="tp-tabular"

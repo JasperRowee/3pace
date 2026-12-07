@@ -531,6 +531,7 @@ export function RoomWorkflowPanel({
           {workflowPresets.length > 0
             ? workflowPresets.map((tpl, idx) => {
                 const busy = busyNetId === tpl.id;
+                const stepsPreview = formatWorkflowStepsPreview(tpl);
                 return (
                   <div
                     key={tpl.id}
@@ -543,13 +544,16 @@ export function RoomWorkflowPanel({
                       type="button"
                       onClick={() => handleAttachNetToComposer(tpl)}
                       className="flex min-w-0 flex-1 cursor-pointer flex-col gap-0.5 border-0 bg-transparent p-0 text-left"
-                      title={`点击将「${tpl.name}」挂载到输入框`}
+                      title={`点击将「${tpl.name}」挂载到输入框\n${stepsPreview}`}
                     >
-                      <span className="truncate text-[12px] font-medium text-[var(--ink-primary)]">
+                      <span className="w-full truncate text-[12px] font-medium leading-[1.35] text-[var(--ink-primary)]">
                         {tpl.name}
                       </span>
-                      <span className="truncate text-[10.5px] text-[var(--ink-muted)]">
-                        {formatWorkflowStepsPreview(tpl)}
+                      <span
+                        className="w-full truncate text-[10.5px] leading-[1.35] text-[var(--ink-muted)]"
+                        title={stepsPreview}
+                      >
+                        {stepsPreview}
                       </span>
                     </button>
                     <div className="flex shrink-0 items-center gap-0.5">

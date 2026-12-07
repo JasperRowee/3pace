@@ -17,6 +17,7 @@ import {
   dispatchBotToThread,
   pickMessageForBot,
   postThreadMessage,
+  registerP2pBotStatusPusher,
   registerP2pMessagePusher,
   resolveActionCard,
   resolveReviewDiff,
@@ -216,6 +217,7 @@ export function createRequestHandler(
   remoteAccessMgr.onStop(() => remoteControlMgr.stop());
   p2pMiniApp.sync.startBackgroundPullSync();
   registerP2pMessagePusher(store, (threadId, message) => p2pMiniApp.sync.pushMessageToPeers(threadId, message));
+  registerP2pBotStatusPusher(store, (payload) => p2pMiniApp.sync.pushBotTurnStatus(payload));
 
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const reqAcceptEncoding = req.headers["accept-encoding"];

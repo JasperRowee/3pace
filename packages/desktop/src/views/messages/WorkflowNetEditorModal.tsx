@@ -216,7 +216,8 @@ export function formatWorkflowStepsPreview(net: WorkflowNetDefinition): string {
     if (node.type === "gate") continue;
     const kind = inferWorkflowBlockKind(node);
     const meta = LEGO_BLOCK_META[kind];
-    labels.push(`${meta.icon} ${meta.title}`);
+    const approvalMark = node.config?.requireApproval ? "✋" : "";
+    labels.push(`${meta.icon} ${meta.title}${approvalMark}`);
   }
   if (labels.length === 0) return net.description?.trim() || "空工作流";
   return labels.join(" → ");
@@ -384,6 +385,119 @@ function createLegoStepNode(
       };
   }
 }
+
+interface QuickStartTemplate {
+  key: string;
+  name: string;
+  summary: string;
+  buildSteps: () => WorkflowNetNode[];
+}
+
+const QUICK_START_TEMPLATES: readonly QuickStartTemplate[] = [
+  {
+    key: "blind-2way-design-direct",
+    name: "两路盲选设计直出",
+    summary: "🔀 派单分叉(多路盲选 · 2路 · 中强度 · 设计→直出) → 🧲 收拢(分别展示交付 · ✋拍板)",
+    buildSteps: () => {
+      const dispatch = createLegoStepNode("dispatch");
+      dispatch.config = {
+        ...dispatch.config,
+        dispatchCategory: "blind",
+        blindMode: true,
+        effort: "medium",
+        branchDesignFirst: true,
+        branchExecuteMode: "direct",
+        branchTestAfter: false,
+        branches: [
+          { id: uid("br"), label: "分支 1", botId: null, botName: null, access: "write" },
+          { id: uid("br"), label: "分支 2", botId: null, botName: null, access: "write" },
+        ],
+      };
+      const converge = createLegoStepNode("converge", [dispatch]);
+      converge.config = {
+        ...converge.config,
+        convergeMode: "present_all",
+        independentReview: false,
+        requireApproval: true,
+      };
+      return [dispatch, converge];
+    },
+  },
+  {
+    key: "design-tdd-parallel-review",
+    name: "先设计 → TDD 并行 → 验收",
+    summary:
+      "📐 方案设计(✋拍板) → 🔀 派单分叉(并行拆单 · TDD · 后置测试) → 🧲 收拢(多路合并 · 独立验收) → ↩ 返回(第2步 · 最多2次)",
+    buildSteps: () => {
+      const design = createLegoStepNode("design");
+      design.config = {
+        ...design.config,
+        effort: "high",
+        requireApproval: true,
+      };
+      const dispatch = createLegoStepNode("dispatch", [design]);
+      dispatch.config = {
+        ...dispatch.config,
+        dispatchCategory: "parallel",
+        blindMode: false,
+        effort: "medium",
+        branchDesignFirst: false,
+        branchExecuteMode: "tdd",
+        branchTestAfter: true,
+        branches: [
+          { id: uid("br"), label: "分支 1", botId: null, botName: null, access: "write" },
+          { id: uid("br"), label: "分支 2", botId: null, botName: null, access: "write" },
+        ],
+      };
+      const converge = createLegoStepNode("converge", [design, dispatch]);
+      converge.config = {
+        ...converge.config,
+        convergeMode: "merge",
+        independentReview: true,
+        requireApproval: false,
+      };
+      const ret = createLegoStepNode("return", [design, dispatch, converge]);
+      ret.config = {
+        ...ret.config,
+        returnTargetNodeId: dispatch.id,
+        returnMaxCount: 2,
+        maxRounds: 2,
+        returnCondition: "on_fail",
+      };
+      return [design, dispatch, converge, ret];
+    },
+  },
+  {
+    key: "interview-direct-test",
+    name: "采访对齐 → 直出 → 自测",
+    summary: "💬 采访对齐(✋拍板) → ⚡ 执行实现(直出编辑) → 🧪 测试验证",
+    buildSteps: () => {
+      const interview = createLegoStepNode("interview");
+      interview.config = {
+        ...interview.config,
+        interviewFirst: true,
+        effort: "medium",
+        requireApproval: true,
+      };
+      const execute = createLegoStepNode("execute", [interview]);
+      execute.config = {
+        ...execute.config,
+        executeMode: "direct",
+        tddMode: false,
+        access: "write",
+        effort: "medium",
+      };
+      const test = createLegoStepNode("test", [interview, execute]);
+      test.config = {
+        ...test.config,
+        testMethod: "unit_build",
+      };
+      return [interview, execute, test];
+    },
+  },
+];
+
+const QUICK_START_TEMPLATE_NAMES = new Set(QUICK_START_TEMPLATES.map((t) => t.name));
 
 function orderNonTriggerNodes(
   nodes: readonly WorkflowNetNode[],
@@ -711,6 +825,7 @@ export function WorkflowNetEditorModal({
     parseNetToEditorState(net, defaultKind, threadId, projectId),
   );
   const [addMenuOpen, setAddMenuOpen] = useState(false);
+  const [appliedQuickTemplateKey, setAppliedQuickTemplateKey] = useState<string | null>(null);
   const [expandedInstructionIds, setExpandedInstructionIds] = useState<Record<string, boolean>>({});
   const [saving, setSaving] = useState(false);
   const [running, setRunning] = useState(false);
@@ -723,6 +838,7 @@ export function WorkflowNetEditorModal({
     if (!open) return;
     setEditor(parseNetToEditorState(net, defaultKind, threadId, projectId));
     setAddMenuOpen(false);
+    setAppliedQuickTemplateKey(null);
     setExpandedInstructionIds({});
     setFeedback(null);
     setLocalRun(activeRun ?? null);
@@ -759,6 +875,27 @@ export function WorkflowNetEditorModal({
       ...prev,
       steps: prev.steps.map((s) => (s.id === stepId ? updater(s) : s)),
     }));
+  };
+
+  const handleApplyQuickTemplate = (tpl: QuickStartTemplate) => {
+    const nextSteps = tpl.buildSteps();
+    setEditor((prev) => {
+      const trimmedName = prev.name.trim();
+      const shouldReplaceName =
+        !trimmedName ||
+        trimmedName === "新工作流" ||
+        trimmedName === "新常驻工作流" ||
+        QUICK_START_TEMPLATE_NAMES.has(trimmedName);
+      return {
+        ...prev,
+        name: shouldReplaceName ? tpl.name : prev.name,
+        steps: nextSteps,
+      };
+    });
+    setAppliedQuickTemplateKey(tpl.key);
+    setExpandedInstructionIds({});
+    setAddMenuOpen(false);
+    setFeedback(null);
   };
 
   const handleAddBlock = (kind: WorkflowBlockKind) => {
@@ -1180,6 +1317,48 @@ export function WorkflowNetEditorModal({
                 }}
               >
                 {feedback.text}
+              </div>
+            ) : null}
+
+            {/* 1-row Quick Start Templates strip for fresh/new workflows */}
+            {!editor.id ? (
+              <div
+                className="mb-4 flex items-center gap-2 rounded-[10px] px-3 py-2"
+                style={{
+                  background: "var(--bg-surface)",
+                  border: "0.5px solid var(--edge-hairline)",
+                }}
+              >
+                <span className="shrink-0 text-[11px] font-medium text-[var(--ink-tertiary)]">
+                  快捷起步模板
+                </span>
+                <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                  {QUICK_START_TEMPLATES.map((tpl) => {
+                    const active = appliedQuickTemplateKey === tpl.key;
+                    return (
+                      <button
+                        key={tpl.key}
+                        type="button"
+                        title={tpl.summary}
+                        onClick={() => handleApplyQuickTemplate(tpl)}
+                        className={cn(
+                          "tp-press inline-flex h-[24px] shrink-0 cursor-pointer items-center gap-1 rounded-full px-2.5 text-[11px] transition-colors",
+                          active
+                            ? "bg-[var(--ink-primary)] font-medium text-[var(--bg-canvas)]"
+                            : "bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]",
+                        )}
+                        style={
+                          active
+                            ? undefined
+                            : { border: "0.5px solid var(--edge-hairline)" }
+                        }
+                      >
+                        {active ? <Check size={10} strokeWidth={2.4} /> : null}
+                        <span>{tpl.name}</span>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             ) : null}
 

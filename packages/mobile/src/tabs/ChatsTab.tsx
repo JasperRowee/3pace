@@ -12,6 +12,12 @@ import { BotAvatar } from "@3pace/ui";
 import { ArrowRight, Bot as BotIcon, Mail, Pin, Plus, Search, UserPlus, Users, X } from "lucide-react";
 import type { MobileApiClient } from "../api.ts";
 import { useMobileI18n } from "../lib/i18n.tsx";
+import {
+  formatBotPhaseWithActivity,
+  getBotTurnPhaseDotColor,
+  getBotTurnPhaseLabel,
+  isBotTurnActive,
+} from "../lib/botTurnPhase.ts";
 import { NeedsYouSheet } from "../screens/NeedsYouSheet.tsx";
 import { ChatThreadRow } from "./ChatThreadRow.tsx";
 import { ConnectionStatusDot, type ConnectionState } from "../MobileHeader.tsx";
@@ -254,10 +260,12 @@ export function ChatsTab({
     { value: "bot_dm", label: "AI" },
   ] as const;
 
+  const assistantActive = isBotTurnActive(assistantBot);
+
   const assistantPreview = useMemo(() => {
     if (!assistantBot) return "";
-    if (assistantBot.busy) {
-      return assistantBot.currentActivity ? `执行中 · ${assistantBot.currentActivity}` : "正在思考…";
+    if (isBotTurnActive(assistantBot)) {
+      return formatBotPhaseWithActivity(assistantBot);
     }
     const clean = formatSpotlightPreview(assistantThread?.lastMessagePreview);
     return clean || assistantBot.title || "个人专属助理 · 点击开始对话";
@@ -593,12 +601,16 @@ export function ChatsTab({
                     fontWeight: 500,
                     padding: "1.5px 7px",
                     borderRadius: 999,
-                    background: assistantBot.busy ? "rgba(22, 163, 74, 0.12)" : "var(--m-surface)",
-                    color: assistantBot.busy ? "#16A34A" : "var(--m-ink-3)",
+                    background: assistantActive
+                      ? assistantBot.turnPhase === "waiting_approval"
+                        ? "rgba(217, 119, 6, 0.14)"
+                        : "rgba(22, 163, 74, 0.12)"
+                      : "var(--m-surface)",
+                    color: assistantActive ? getBotTurnPhaseDotColor(assistantBot) : "var(--m-ink-3)",
                     border: "0.5px solid var(--m-hairline)",
                   }}
                 >
-                  {assistantBot.busy ? "处理中" : "主助理"}
+                  {assistantActive ? getBotTurnPhaseLabel(assistantBot) : "主助理"}
                 </span>
                 {assistantThread?.pinned && (
                   <Pin
@@ -614,7 +626,7 @@ export function ChatsTab({
                 style={{
                   maxWidth: "90%",
                   fontSize: 12.5,
-                  color: assistantBot.busy ? "var(--m-ink-2)" : "var(--m-ink-3)",
+                  color: assistantActive ? "var(--m-ink-2)" : "var(--m-ink-3)",
                   overflow: "hidden",
                   textOverflow: "ellipsis",
                   whiteSpace: "nowrap",

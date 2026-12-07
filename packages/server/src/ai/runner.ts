@@ -9,6 +9,7 @@ import {
   type AppBootstrapSnapshot,
   BUILTIN_SKILL_I18N,
   type Bot,
+  type BotTurnPhase,
   type CoreWorkflowRhythm,
   type DiscussionChannelState,
   type FileContextCapsule,
@@ -39,7 +40,7 @@ import {
   mapWorkflowEffortToNative,
 } from "@3pace/shared";
 import { saveUploadedAttachment } from "../attachments.ts";
-import { pushMessageToP2pIfRegistered } from "../chat-engine.ts";
+import { pushBotTurnStatusToP2pIfRegistered, pushMessageToP2pIfRegistered } from "../chat-engine.ts";
 import type { ThreePaceStore } from "../db.ts";
 import { makeId } from "../permissions.ts";
 import { isPathInsideAnyRoot, resolveCanonicalPathForBoundary } from "../tool-doc-ops.ts";
@@ -1836,6 +1837,7 @@ export function buildSplitPromptContext(
     [
       "[Persistent Memory & Passive Wakeups]",
       `- Whenever the user asks you to remember a preference, rule, fact, or personal context (e.g. "记住 xxx"), you MUST call \`save_memory({ scope: "bot_general" | "bot_private" | "user_profile", content, action?: "append" | "replace" })\` (or \`POST ${collabServerUrl}/api/internal/memory/save\`) to persist it — never merely reply "记住了" without calling \`save_memory\`.`,
+      `- Whenever the user asks to「列为设计规范 / 记住这个规范 / 写入团队记忆」, ALWAYS create or update a synced 3pace project doc (\`doc_create\` / \`doc_update\`) in addition to any local repo file, so teammates and their AIs across machines immediately share it.`,
       `- To wait passively with zero token cost for another teammate, a background process exit, a file change, or a timer, call \`schedule_wakeup({ triggerKind: "on_bot_complete" | "on_process_exit" | "on_file_change" | "after_delay", instruction, ... })\` (or \`POST ${collabServerUrl}/api/internal/wakeups\`) and finish your turn.`,
       "【屏幕与小程序操控优先级】操作网页优先使用 browser_*（房间后台浏览器）；操作当前已打开的小程序优先使用 miniapp_read_page / miniapp_action（直接操控小程序 DOM，不抢占用户鼠标）；运行命令优先使用终端/Shell。严禁为了操作网页或小程序去开启 Computer Use（本机屏幕接管），仅当用户明确要求操作外部 macOS 桌面软件时才允许使用 Computer Use。",
     ].join("\n"),
@@ -2290,6 +2292,44 @@ export function buildSplitPromptContext(
         .map((d) => `### [${d.slot}] ${d.title}\n${d.content.trim()}`)
         .join("\n\n");
       parts.push(`[Group: ${group.name} — Norms & Memory]\n${formattedGroupNorms}`);
+    }
+  }
+
+  const sharedSpecProjectId = project?.id ?? thread?.projectId ?? group?.projectId ?? null;
+  if (sharedSpecProjectId || group) {
+    const SHARED_SPEC_TITLE_RE = /设计规范|规范|design|spec|记忆|memory|概览|overview|手册/i;
+    const MAX_SHARED_SPEC_CHARS = 3500;
+    const candidateDocs = (snap.docs ?? [])
+      .filter((doc) => {
+        const matchesScope =
+          (sharedSpecProjectId && doc.projectId === sharedSpecProjectId) ||
+          (group && doc.groupId === group.id);
+        if (!matchesScope) return false;
+        if (typeof doc.content !== "string" || doc.content.trim().length === 0) return false;
+        const isPinned = (doc as { pinned?: boolean }).pinned === true;
+        return isPinned || SHARED_SPEC_TITLE_RE.test(doc.title ?? "");
+      })
+      .sort((a, b) => {
+        const aPinned = (a as { pinned?: boolean }).pinned === true ? 0 : 1;
+        const bPinned = (b as { pinned?: boolean }).pinned === true ? 0 : 1;
+        return aPinned - bPinned || a.id.localeCompare(b.id);
+      });
+
+    if (candidateDocs.length > 0) {
+      const chunks: string[] = [];
+      let usedChars = 0;
+      for (const doc of candidateDocs) {
+        const header = `### ${doc.title}\n`;
+        const remaining = MAX_SHARED_SPEC_CHARS - usedChars - header.length;
+        if (remaining <= 40) break;
+        const body = doc.content.trim();
+        const snippet = body.length > remaining ? `${body.slice(0, Math.max(0, remaining - 1)).trimEnd()}…` : body;
+        chunks.push(`${header}${snippet}`);
+        usedChars += header.length + snippet.length + 2;
+      }
+      if (chunks.length > 0) {
+        parts.push(`[Project Shared Specs & Team Memory]\n${chunks.join("\n\n")}`);
+      }
     }
   }
 
@@ -4141,6 +4181,102 @@ function extractRawUserRequest(userMsgText: string, fallbackPrompt: string): str
   return (userMarkerMatch?.[1] ?? fallbackPrompt).trim();
 }
 
+const READ_TOOL_NAMES = new Set([
+  "read_file",
+  "read",
+  "view_file",
+  "grep",
+  "grep_search",
+  "ripgrep",
+  "find_by_name",
+  "find_files",
+  "glob",
+  "list_dir",
+  "ls",
+  "search_web",
+  "web_search",
+  "fetch",
+  "web_fetch",
+  "miniapp_read_page",
+  "doc_read",
+  "doc_list",
+  "read_url_content",
+]);
+
+const EDIT_TOOL_NAMES = new Set([
+  "edit_file",
+  "edit",
+  "write_file",
+  "write",
+  "write_to_file",
+  "multi_replace",
+  "multi_replace_file_content",
+  "replace_file_content",
+  "apply_patch",
+  "notebook_edit",
+  "miniapp_action",
+  "doc_create",
+  "doc_update",
+]);
+
+const DELEGATE_TOOL_NAMES = new Set([
+  "invoke_subagent",
+  "run_workflow_net",
+  "update_steps",
+  "spawn_workers",
+  "task",
+]);
+
+const TEST_CMD_RE = /\b(test|vitest|jest|tsc|typecheck|build|pytest|lint|eslint|cargo\s+test|go\s+test|check)\b/i;
+
+export function classifyToolTurnPhase(
+  toolName: string,
+  summary?: string | null,
+): { turnPhase: BotTurnPhase; currentActivity: string } {
+  const normalized = toolName
+    .trim()
+    .toLowerCase()
+    .replace(/^mcp__[^_]+__/, "")
+    .replace(/^3pace__/, "");
+  if (!normalized) {
+    return { turnPhase: "thinking", currentActivity: "思考中" };
+  }
+  if (
+    DELEGATE_TOOL_NAMES.has(normalized) ||
+    normalized.startsWith("dispatch_") ||
+    normalized.startsWith("delegate_") ||
+    normalized.startsWith("handoff_")
+  ) {
+    return { turnPhase: "delegating", currentActivity: "派单协作中" };
+  }
+  if (
+    normalized === "run_command" ||
+    normalized === "bash" ||
+    normalized === "shell" ||
+    normalized === "exec" ||
+    normalized === "terminal"
+  ) {
+    if (summary && TEST_CMD_RE.test(summary)) {
+      return { turnPhase: "testing", currentActivity: "正在测试验证" };
+    }
+    return { turnPhase: "editing", currentActivity: "正在动手中" };
+  }
+  if (READ_TOOL_NAMES.has(normalized) || normalized.startsWith("read_") || normalized.startsWith("list_")) {
+    return { turnPhase: "reading", currentActivity: "正在查资料 / 读代码" };
+  }
+  if (
+    EDIT_TOOL_NAMES.has(normalized) ||
+    normalized.startsWith("browser_") ||
+    normalized.startsWith("write_") ||
+    normalized.startsWith("edit_")
+  ) {
+    return { turnPhase: "editing", currentActivity: "正在动手中" };
+  }
+  return { turnPhase: "thinking", currentActivity: "思考中" };
+}
+
+const STREAM_P2P_PUSH_INTERVAL_MS = 1_500;
+
 export function startThreadAiRun(
   store: ThreePaceStore,
   params: StartThreadAiRunParams,
@@ -4191,14 +4327,14 @@ export function startThreadAiRun(
     const bot = snap.bots.find((b) => b.id === params.bot.id);
     if (bot) {
       bot.busy = true;
-      bot.turnPhase = "starting";
+      bot.turnPhase = "accepted";
       bot.currentActivity = steer.steered
         ? `正在调整方向：${cleanUserTitle.slice(0, 24)}`
         : blindOrch
           ? `正在筹备盲评候选：${cleanUserTitle.slice(0, 24)}`
           : planOrch
             ? `正在规划拆解任务：${cleanUserTitle.slice(0, 24)}`
-            : `正在响应：${cleanUserTitle.slice(0, 28)}`;
+            : "已接单";
     }
     if (params.trackTaskLine !== false) {
       snap.taskLines ??= [];
@@ -4576,6 +4712,35 @@ export function startThreadAiRun(
   let lastStatusAt = 0;
   let pendingStatusText: string | null = null;
   let pendingStatusTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastPushedPhase: BotTurnPhase = "accepted";
+  let lastPartialPushAt = 0;
+  let lastPushedPartialLen = 0;
+
+  const pushP2pPhase = (
+    turnPhase: BotTurnPhase,
+    currentActivity: string | null,
+    opts?: { busy?: boolean; partialText?: string | null; errorText?: string | null; force?: boolean },
+  ) => {
+    const busy = opts?.busy ?? (turnPhase !== "idle" && turnPhase !== "waiting_approval");
+    const hasExtra = Boolean(opts?.partialText || opts?.errorText);
+    if (!opts?.force && !hasExtra && turnPhase === lastPushedPhase) return;
+    lastPushedPhase = turnPhase;
+    pushBotTurnStatusToP2pIfRegistered(store, {
+      threadId: params.threadId,
+      botId: params.bot.id,
+      botName: params.bot.name,
+      turnPhase,
+      currentActivity,
+      busy,
+      messageId: suppressVisiblePlaceholder ? null : placeholder.id,
+      ...(typeof opts?.partialText === "string" ? { partialText: opts.partialText } : {}),
+      ...(typeof opts?.errorText === "string" ? { errorText: opts.errorText } : {}),
+      at: Date.now(),
+    });
+  };
+
+  // Push immediate "accepted" (已接单) state to remote peers
+  pushP2pPhase("accepted", "已接单", { busy: true, force: true });
 
   const clearPendingStatus = () => {
     if (pendingStatusTimer) {
@@ -4585,15 +4750,28 @@ export function startThreadAiRun(
     pendingStatusText = null;
   };
 
-  const applyStatus = (statusText: string) => {
+  const applyStatus = (statusText: string, explicitPhase?: { turnPhase: BotTurnPhase; currentActivity: string }) => {
     if (activeRuns.get(runKey) !== run) return;
     lastStatusText = statusText;
     lastStatusAt = Date.now();
+    const parsedTool = explicitPhase ? null : parseToolStatus(statusText);
+    const derived = explicitPhase ?? (parsedTool ? classifyToolTurnPhase(parsedTool.name, parsedTool.summary) : null);
+    let nextPhase: BotTurnPhase | null = derived?.turnPhase ?? null;
+    let nextActivity = derived?.currentActivity ?? statusText;
     store.mutate("ai_stage", (snap) => {
       const b = snap.bots.find((item) => item.id === params.bot.id);
       if (b) {
-        b.currentActivity = statusText;
-        if (b.turnPhase === "starting") b.turnPhase = "thinking";
+        if (derived) {
+          b.turnPhase = derived.turnPhase;
+          b.currentActivity = derived.currentActivity;
+        } else {
+          b.currentActivity = statusText;
+          if (b.turnPhase === "starting" || b.turnPhase === "accepted") {
+            b.turnPhase = "thinking";
+            nextPhase = "thinking";
+            nextActivity = "思考中";
+          }
+        }
       }
       if (run.toolCalls.length > 0) {
         if (!suppressVisiblePlaceholder) {
@@ -4606,14 +4784,26 @@ export function startThreadAiRun(
         syncLiveTaskCardToolCallsInDraft(snap, params.threadId, run.taskLineId, run.toolCalls);
       }
     });
+    if (nextPhase) {
+      pushP2pPhase(nextPhase, nextActivity);
+    }
   };
 
   const onToolEvent = (tool: CliToolEvent) => {
     resetIdleWatchdog();
     if (activeRuns.get(runKey) !== run) return;
+    const classified = tool.state === "done"
+      ? { turnPhase: "thinking" as BotTurnPhase, currentActivity: "思考中" }
+      : classifyToolTurnPhase(tool.name, tool.summary);
     store.mutate("ai_tool_step_sync", (snap) => {
+      const b = snap.bots.find((item) => item.id === params.bot.id);
+      if (b) {
+        b.turnPhase = classified.turnPhase;
+        b.currentActivity = classified.currentActivity;
+      }
       syncToolEventToTaskLineInDraft(snap, params.threadId, run.taskLineId, params.bot.id, tool);
     });
+    pushP2pPhase(classified.turnPhase, classified.currentActivity);
   };
 
   const onStatus = (statusText: string) => {
@@ -4661,7 +4851,7 @@ export function startThreadAiRun(
     if (!markedThinking || finishedRunningTools) {
       markedThinking = true;
       clearPendingStatus();
-      lastStatusText = needsPlanOrchestration ? "正在拆解执行计划…" : "正在生成回复…";
+      lastStatusText = needsPlanOrchestration ? "正在拆解执行计划…" : "思考中";
       lastStatusAt = Date.now();
       store.mutate("ai_run_thinking", (snap) => {
         const b = snap.bots.find((item) => item.id === params.bot.id);
@@ -4683,11 +4873,22 @@ export function startThreadAiRun(
           }
         }
       });
+      pushP2pPhase("thinking", "思考中");
     }
     streamed += delta;
     run.streamedText = streamed;
     if (!suppressVisiblePlaceholder) {
-      store.broadcast({ type: "stream_delta", threadId: params.threadId, messageId: placeholder.id, botId: params.bot.id, delta, at: Date.now() });
+      const nowMs = Date.now();
+      store.broadcast({ type: "stream_delta", threadId: params.threadId, messageId: placeholder.id, botId: params.bot.id, delta, at: nowMs });
+      if (nowMs - lastPartialPushAt >= STREAM_P2P_PUSH_INTERVAL_MS && streamed.length > lastPushedPartialLen) {
+        lastPartialPushAt = nowMs;
+        lastPushedPartialLen = streamed.length;
+        pushP2pPhase("thinking", "思考中", {
+          busy: true,
+          partialText: streamed.slice(0, 6000),
+          force: true,
+        });
+      }
     }
   };
 
@@ -4997,11 +5198,12 @@ export function startThreadAiRun(
             const b = draft.bots.find((item) => item.id === params.bot.id);
             if (b) {
               b.busy = false;
-              b.turnPhase = "idle";
+              b.turnPhase = "waiting_approval";
               b.activeSurface = null;
-              b.currentActivity = null;
+              b.currentActivity = "等你拍板";
             }
           });
+          pushP2pPhase("waiting_approval", "等你拍板", { busy: false, force: true });
           if (createdCardMessage) {
             pushMessageToP2pIfRegistered(store, params.threadId, createdCardMessage);
           }
@@ -5050,12 +5252,13 @@ export function startThreadAiRun(
           const keepLeadBusyForWorkers = ownHasActiveWorkers || hasOtherActiveDispatchedCard;
           if (bot && !keepLeadBusyForWorkers) {
             bot.busy = false;
-            bot.turnPhase = "idle";
+            bot.turnPhase = ownAwaitingApproval ? "waiting_approval" : "idle";
             bot.activeSurface = null;
-            bot.currentActivity = null;
+            bot.currentActivity = ownAwaitingApproval ? "等你拍板" : null;
           } else if (bot && keepLeadBusyForWorkers) {
             bot.busy = true;
-            bot.turnPhase = "thinking";
+            bot.turnPhase = "delegating";
+            bot.currentActivity = "派单协作中";
           }
 
           if (ownTl?.liveTaskCard && !ownAwaitingApproval && !ownHasActiveWorkers) {
@@ -5198,6 +5401,20 @@ export function startThreadAiRun(
         if (completedTaskCardForP2p) {
           pushMessageToP2pIfRegistered(store, params.threadId, completedTaskCardForP2p);
         }
+
+        const postBot = store.getSnapshot().bots.find((b) => b.id === params.bot.id);
+        const terminalPhase: BotTurnPhase = postBot?.turnPhase ?? "idle";
+        const terminalError =
+          isFailure && runErr
+            ? (runErr instanceof Error ? runErr.message : String(runErr)).slice(0, 240)
+            : isFailure
+              ? "执行失败，请稍后重试"
+              : null;
+        pushP2pPhase(terminalPhase, postBot?.currentActivity ?? null, {
+          busy: Boolean(postBot?.busy),
+          ...(terminalError ? { errorText: terminalError } : {}),
+          force: true,
+        });
 
         if (emittedDeliveryMessage) {
           store.broadcast({

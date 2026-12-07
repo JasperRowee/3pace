@@ -3013,19 +3013,57 @@ export async function handleExtendedMutationRoute(
     if (availableEngines.length === 0) return undefined;
     return async (ctx) => {
       const snapNow = store.getSnapshot();
-      const targetBot =
+      const pinnedBot =
         (ctx.botId ? snapNow.bots.find((b) => b.id === ctx.botId) : undefined) ??
         (ctx.botName
           ? snapNow.bots.find((b) => b.name.toLowerCase() === ctx.botName!.trim().toLowerCase())
           : undefined) ??
+        null;
+      const explicitRemoteTarget = Boolean((ctx.botId || ctx.botName) && pinnedBot?.isRemoteFriendBot === true);
+
+      if (explicitRemoteTarget && pinnedBot) {
+        const dispatchText = `@${pinnedBot.name} [工作流「${ctx.run.netName}」· ${ctx.node.label}]\n${ctx.prompt}`;
+        const now = Date.now();
+        let dispatchedMsg: Message | null = null;
+        if (ctx.threadId) {
+          store.mutate("workflow_net_remote_dispatch", (draft, helpers) => {
+            const msg: Message = {
+              id: makeId("msg"),
+              threadId: ctx.threadId!,
+              role: "user",
+              kind: "text",
+              senderName: draft.me.name,
+              senderUserId: draft.me.id,
+              senderAvatarUrl: draft.me.avatarUrl ?? null,
+              text: dispatchText,
+              createdAt: now,
+            };
+            (draft.messagesByThread[ctx.threadId!] ??= []).push(msg);
+            const t = draft.threads.find((th) => th.id === ctx.threadId);
+            if (t) {
+              t.lastMessagePreview = dispatchText.slice(0, 120);
+              t.lastMessageAt = now;
+            }
+            helpers.emitMessage(msg);
+            dispatchedMsg = msg;
+          });
+          if (dispatchedMsg) {
+            pushMessageToP2pIfRegistered(store, ctx.threadId, dispatchedMsg);
+          }
+        }
+        const ownerHint = pinnedBot.ownerName ? `（${pinnedBot.ownerName} 的 Mac）` : "（队友的 Mac）";
+        return {
+          output: `已通过 P2P 向远程成员 @${pinnedBot.name}${ownerHint} 派发节点「${ctx.node.label}」，请等待对方执行并回传结果。`,
+          botName: pinnedBot.name,
+        };
+      }
+
+      const targetBot =
+        (pinnedBot && pinnedBot.isRemoteFriendBot !== true ? pinnedBot : null) ??
         snapNow.bots.find((b) => b.isRemoteFriendBot !== true) ??
         null;
-      if (!targetBot || targetBot.isRemoteFriendBot === true) {
-        const label = ctx.botName ?? "AI";
-        return {
-          output: `[${label} · ${ctx.access}] 完成「${ctx.node.label}」：${ctx.prompt.slice(0, 200)}`,
-          botName: label,
-        };
+      if (!targetBot) {
+        throw new Error(`未找到可用的本地 Bot 来执行工作流节点「${ctx.node.label}」`);
       }
       const ws = resolveThreadExecutionWorkspace(snapNow, ctx.threadId);
       const reply = await runSinglePrompt(store, {

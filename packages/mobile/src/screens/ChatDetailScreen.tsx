@@ -53,6 +53,12 @@ import {
 } from "../lib/brandModels.tsx";
 import { speakMessage, stopSpeaking, subscribeTts } from "../lib/tts.ts";
 import {
+  formatBotPhaseWithActivity,
+  getBotTurnPhaseDotColor,
+  getBotTurnPhaseLabel,
+  isBotTurnActive,
+} from "../lib/botTurnPhase.ts";
+import {
   ChatComposerBar,
   type ExternalMentionInsert,
   type MobileComposerWorkMode,
@@ -760,12 +766,17 @@ export function ChatDetailScreen({
   const streamingBotIds = useMemo(() => new Set(activeStreams.map((s) => s.botId)), [activeStreams]);
 
   const busyBots = useMemo(() => {
-    if (targetBot) return targetBot.busy ? [targetBot] : [];
+    if (targetBot) return isBotTurnActive(targetBot) ? [targetBot] : [];
     if (targetGroup) {
-      return snapshot.bots.filter((b) => targetGroup.memberBotIds.includes(b.id) && b.busy);
+      return groupBots.filter((b) => isBotTurnActive(b));
     }
     return [];
-  }, [snapshot.bots, targetBot, targetGroup]);
+  }, [groupBots, targetBot, targetGroup]);
+
+  const liveThinkingBots = useMemo(
+    () => busyBots.filter((b) => !streamingBotIds.has(b.id)),
+    [busyBots, streamingBotIds],
+  );
 
   const isBotBusy = busyBots.length > 0 || activeStreams.length > 0;
 
@@ -1462,26 +1473,34 @@ export function ChatDetailScreen({
       return { dotColor: "#D97706", text: "待你审批" };
     }
     if (busyBots.length > 0 || activeStreams.length > 0) {
-      const firstName =
-        busyBots[0]?.name ??
-        (activeStreams[0] ? botMap.get(activeStreams[0].botId)?.name : undefined) ??
-        "AI";
+      const primaryBot =
+        busyBots[0] ?? (activeStreams[0] ? botMap.get(activeStreams[0].botId) : undefined);
+      const firstName = primaryBot?.name ?? "AI";
+      const phaseLabel = getBotTurnPhaseLabel(primaryBot);
+      const detail = formatBotPhaseWithActivity(primaryBot);
       return {
-        dotColor: "#16A34A",
-        text: busyBots.length > 1 ? `${firstName} 等 ${busyBots.length} 位执行中` : `${firstName} 执行中`,
+        dotColor: getBotTurnPhaseDotColor(primaryBot),
+        text:
+          busyBots.length > 1
+            ? `${firstName} 等 ${busyBots.length} 位 · ${phaseLabel}`
+            : `${firstName} · ${detail}`,
       };
     }
     return null;
   }, [threadNeedsApproval, busyBots, activeStreams, botMap]);
 
-  const contextHint = isBotBusy
-    ? `${busyBots[0]?.name ?? "AI"} · ${busyBots[0]?.currentActivity ?? "实时输出中…"}`
-    : thread.projectName
-      ? thread.projectName
-      : "";
+  const contextHint = useMemo(() => {
+    if (isBotBusy) {
+      const primaryBot =
+        busyBots[0] ?? (activeStreams[0] ? botMap.get(activeStreams[0].botId) : undefined);
+      return `${primaryBot?.name ?? "AI"} · ${formatBotPhaseWithActivity(primaryBot, "实时输出中…")}`;
+    }
+    return thread.projectName ? thread.projectName : "";
+  }, [isBotBusy, busyBots, activeStreams, botMap, thread.projectName]);
 
   const isSelectedBotBusy = Boolean(
-    selectedHeaderBot && (selectedHeaderBot.busy || streamingBotIds.has(selectedHeaderBot.id)),
+    selectedHeaderBot &&
+      (isBotTurnActive(selectedHeaderBot) || streamingBotIds.has(selectedHeaderBot.id)),
   );
 
   const screenContent = (
@@ -1578,13 +1597,15 @@ export function ChatDetailScreen({
                   }}
                 >
                   {headerBots.map((bot) => {
-                    const botBusy = Boolean(bot.busy || streamingBotIds.has(bot.id));
+                    const botBusy = Boolean(isBotTurnActive(bot) || streamingBotIds.has(bot.id));
+                    const botPhaseLabel = getBotTurnPhaseLabel(bot);
+                    const botDotColor = getBotTurnPhaseDotColor(bot);
                     const isSelected = selectedHeaderBotId === bot.id;
                     return (
                       <button
                         key={bot.id}
                         type="button"
-                        aria-label={`${bot.name}${botBusy ? "（执行中）" : ""}`}
+                        aria-label={`${bot.name}${botBusy ? `（${botPhaseLabel}）` : ""}`}
                         onClick={() => setSelectedHeaderBotId((prev) => (prev === bot.id ? null : bot.id))}
                         style={{
                           position: "relative",
@@ -1595,7 +1616,7 @@ export function ChatDetailScreen({
                           border: isSelected
                             ? "1.5px solid var(--m-ink)"
                             : botBusy
-                              ? "1.5px solid #16A34A"
+                              ? `1.5px solid ${botDotColor}`
                               : "1px solid transparent",
                           background: "transparent",
                           display: "inline-flex",
@@ -1695,13 +1716,15 @@ export function ChatDetailScreen({
                 {headerBots.length > 0 ? (
                   <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
                     {headerBots.map((bot) => {
-                      const botBusy = Boolean(bot.busy || streamingBotIds.has(bot.id));
+                      const botBusy = Boolean(isBotTurnActive(bot) || streamingBotIds.has(bot.id));
+                      const botPhaseLabel = getBotTurnPhaseLabel(bot);
+                      const botDotColor = getBotTurnPhaseDotColor(bot);
                       const isSelected = selectedHeaderBotId === bot.id;
                       return (
                         <button
                           key={bot.id}
                           type="button"
-                          aria-label={`${bot.name}${botBusy ? "（执行中）" : ""}`}
+                          aria-label={`${bot.name}${botBusy ? `（${botPhaseLabel}）` : ""}`}
                           onClick={() => setSelectedHeaderBotId((prev) => (prev === bot.id ? null : bot.id))}
                           style={{
                             position: "relative",
@@ -1712,7 +1735,7 @@ export function ChatDetailScreen({
                             border: isSelected
                               ? "1.5px solid var(--m-ink)"
                               : botBusy
-                                ? "1.5px solid #16A34A"
+                                ? `1.5px solid ${botDotColor}`
                                 : "1px solid transparent",
                             background: "transparent",
                             display: "inline-flex",
@@ -1984,12 +2007,15 @@ export function ChatDetailScreen({
                                 fontWeight: 620,
                                 padding: "1.5px 6px",
                                 borderRadius: 999,
-                                background: "rgba(22, 163, 74, 0.12)",
-                                color: "#16A34A",
+                                background:
+                                  selectedHeaderBot.turnPhase === "waiting_approval"
+                                    ? "rgba(217, 119, 6, 0.14)"
+                                    : "rgba(22, 163, 74, 0.12)",
+                                color: getBotTurnPhaseDotColor(selectedHeaderBot),
                                 flexShrink: 0,
                               }}
                             >
-                              执行中
+                              {getBotTurnPhaseLabel(selectedHeaderBot)}
                             </span>
                           )}
                         </div>
@@ -2379,6 +2405,50 @@ export function ChatDetailScreen({
                 )}
             </div>
           ))}
+
+          {liveThinkingBots.length > 0 && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 6, paddingTop: 2 }}>
+              {liveThinkingBots.map((bot) => {
+                const dotColor = getBotTurnPhaseDotColor(bot);
+                const statusText = `${bot.name} · ${formatBotPhaseWithActivity(bot)}`;
+                return (
+                  <div
+                    key={bot.id}
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 7,
+                      alignSelf: "flex-start",
+                      maxWidth: "92%",
+                      padding: "6px 11px 6px 7px",
+                      borderRadius: 999,
+                      border: "0.5px solid var(--m-border)",
+                      background: "var(--m-surface)",
+                      boxShadow: "0 1px 3px rgba(0, 0, 0, 0.04)",
+                    }}
+                  >
+                    <BotAvatar bot={bot} size={20} showBusyDot />
+                    <span
+                      className="tp-m-live-dot"
+                      style={{ background: dotColor, flexShrink: 0 }}
+                    />
+                    <span
+                      style={{
+                        fontSize: 12,
+                        fontWeight: 550,
+                        color: "var(--m-ink-2)",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {statusText}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       </div>
 

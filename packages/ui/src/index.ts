@@ -3,6 +3,7 @@ export { cn } from "./cn";
 export {
   BotAvatar,
   GrokAvatar,
+  avatarStateForTurnPhase,
   botInk,
   botLook,
   stateForBot,

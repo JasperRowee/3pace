@@ -14,15 +14,36 @@ export function getBotTurnPhaseLabel(bot?: Pick<Bot, "turnPhase"> | null, fallba
   return fallback;
 }
 
-/** Stage label combined with currentActivity (avoids duplicating the stage prefix). */
+function normalizeStageText(text: string): string {
+  return text
+    .trim()
+    .replace(/^正在/, "")
+    .replace(/[….\s]+$/g, "")
+    .toLowerCase();
+}
+
+/** Stage label combined with currentActivity (avoids duplicating the stage prefix or redundant restatements). */
 export function formatBotPhaseWithActivity(
   bot?: Pick<Bot, "turnPhase" | "currentActivity"> | null,
   fallback = "思考中",
 ): string {
   const phaseLabel = getBotTurnPhaseLabel(bot, fallback);
   const activity = bot?.currentActivity?.trim();
-  if (!activity || activity === phaseLabel) return phaseLabel;
-  if (activity.startsWith(phaseLabel)) return activity;
+  if (!activity) return phaseLabel;
+  const normPhase = normalizeStageText(phaseLabel);
+  const normActivity = normalizeStageText(activity);
+  if (
+    !normActivity ||
+    normActivity === normPhase ||
+    normPhase.includes(normActivity) ||
+    activity === phaseLabel
+  ) {
+    return phaseLabel;
+  }
+  if (activity.startsWith(phaseLabel)) {
+    const rest = activity.slice(phaseLabel.length).replace(/^[\s·•:：\-—…]+/, "").trim();
+    return rest ? `${phaseLabel} · ${rest}` : phaseLabel;
+  }
   return `${phaseLabel} · ${activity}`;
 }
 

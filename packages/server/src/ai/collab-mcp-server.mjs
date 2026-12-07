@@ -758,14 +758,14 @@ const TOOLS = [
   {
     name: "browser_action",
     description:
-      "Execute an interactive action in the room's shared Live Browser (click, type, key, wheel, back, forward, reload, select_tab, new_tab, close_tab, detach, dock_background, set_profile, create_profile, open_system_chrome).",
+      "Execute an interactive or debugging action in the room's shared Live Browser (click, type, key, wheel, back, forward, reload, eval, console, select_tab, new_tab, close_tab, detach, dock_background, set_profile, create_profile, open_system_chrome).",
     annotations: SAFE_COLLAB_ANNOTATIONS,
     inputSchema: {
       type: "object",
       properties: {
         action: {
           type: "string",
-          description: "Browser action name.",
+          description: "Browser action name (supports 'eval' with script/expression and 'console' to read recent console logs).",
         },
         roomId: {
           type: "string",
@@ -779,6 +779,8 @@ const TOOLS = [
         y: { type: "number" },
         deltaY: { type: "number" },
         text: { type: "string" },
+        script: { type: "string", description: "JavaScript expression to evaluate when action is 'eval'." },
+        expression: { type: "string", description: "Alias for script when action is 'eval'." },
         key: { type: "string" },
         tabId: { type: "string" },
         url: { type: "string" },

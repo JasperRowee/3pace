@@ -14,6 +14,7 @@ import {
   type ReviewDiffItem,
   type SkillItem,
   type SkillSharePayload,
+  type TaskLineItem,
   type ThreadReadReceipt,
   type ThreadSummary,
 } from "@3pace/shared";
@@ -143,6 +144,126 @@ const API_BASE =
 
 const BOT_AVATAR = 28;
 const HUMAN_AVATAR = 36;
+
+const GENERIC_PHASE_ACTIVITIES = new Set<string>([
+  ...Object.values(BOT_TURN_PHASE_LABELS),
+  "思考中",
+  "正在思考",
+  "正在查资料",
+  "正在查资料 / 读代码",
+  "查资料",
+  "读代码",
+  "处理中",
+  "生成中",
+  "执行中",
+  "准备中",
+  "草稿中",
+  "正在生成回复",
+  "正在编写",
+]);
+
+export function filterConcreteBotActivity(
+  activity: string | null | undefined,
+  phaseLabel: string | null | undefined,
+): string | null {
+  const trimmed = (activity ?? "").trim();
+  if (!trimmed) return null;
+  const normPhase = (phaseLabel ?? "").trim();
+  if (normPhase && trimmed === normPhase) return null;
+  if (GENERIC_PHASE_ACTIVITIES.has(trimmed)) return null;
+  const noEllipsis = trimmed.replace(/[…\.]+$/, "").trim();
+  if (normPhase && noEllipsis === normPhase) return null;
+  if (GENERIC_PHASE_ACTIVITIES.has(noEllipsis)) return null;
+  return trimmed;
+}
+
+export function LiveTaskStepsChecklist({
+  steps,
+  accentColor,
+}: {
+  steps: TaskLineItem["steps"];
+  accentColor?: string;
+}) {
+  if (!steps || steps.length === 0) return null;
+  const maxVisible = 5;
+  let visible = steps;
+  if (steps.length > maxVisible) {
+    const runningIdx = steps.findIndex((s) => s.status === "running");
+    if (runningIdx >= maxVisible) {
+      const start = Math.max(0, Math.min(steps.length - maxVisible, runningIdx - 2));
+      visible = steps.slice(start, start + maxVisible);
+    } else {
+      visible = steps.slice(0, maxVisible);
+    }
+  }
+  const hiddenCount = Math.max(0, steps.length - visible.length);
+
+  return (
+    <div
+      className="flex flex-col gap-1 rounded-[10px] px-2.5 py-1.5"
+      style={{
+        background: "color-mix(in srgb, var(--bg-subtle) 78%, transparent)",
+        border: "0.5px solid var(--edge-hairline)",
+        minWidth: 210,
+      }}
+    >
+      {visible.map((step) => {
+        const isDone = step.status === "done";
+        const isRunning = step.status === "running";
+        const isBlocked = step.status === "blocked";
+        const glyph = isDone ? "✓" : isRunning ? "◔" : isBlocked ? "!" : "○";
+        const glyphColor = isDone
+          ? "var(--status-online)"
+          : isRunning
+            ? (accentColor ?? "var(--ink-primary)")
+            : isBlocked
+              ? "var(--status-warning)"
+              : "var(--ink-muted)";
+        return (
+          <div
+            key={step.id}
+            className="flex items-center justify-between gap-2.5 text-[11.5px] leading-[1.35]"
+          >
+            <span className="flex min-w-0 items-center gap-1.5">
+              <span
+                aria-hidden="true"
+                className={cn(
+                  "inline-flex w-3 shrink-0 items-center justify-center text-[11px] font-semibold leading-none",
+                  isRunning && "animate-pulse",
+                )}
+                style={{ color: glyphColor }}
+              >
+                {glyph}
+              </span>
+              <span
+                className={cn(
+                  "truncate",
+                  isDone
+                    ? "text-[var(--ink-tertiary)] line-through decoration-[var(--edge-strong)]"
+                    : isRunning
+                      ? "font-medium text-[var(--ink-primary)]"
+                      : "text-[var(--ink-secondary)]",
+                )}
+              >
+                {step.title}
+              </span>
+            </span>
+            {step.assigneeName ? (
+              <span className="shrink-0 text-[10.5px] text-[var(--ink-muted)]">
+                {step.assigneeName}
+              </span>
+            ) : null}
+          </div>
+        );
+      })}
+      {hiddenCount > 0 ? (
+        <div className="pl-4 text-[10.5px] text-[var(--ink-muted)]">
+          还有 {hiddenCount} 个步骤…
+        </div>
+      ) : null}
+    </div>
+  );
+}
 
 const STOPPED_GENERATION_MARKER = "（已手动停止生成）";
 const DIGEST_TOOLS_HEADER_RE = /^\s*\[digest\]\s*[·•|/-]?\s*tools?\s*[:：]\s*([^\n]+)(?:\r?\n+|$)/i;
@@ -2195,15 +2316,18 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
     return ids;
   }, [snapshot.me?.id, snapshot.me?.irohNodeId]);
 
-  const isRemoteHuman = Boolean(
-    rawMsg.isRemoteFriend ||
-      rawMsg.senderFriendId ||
-      (!msg.senderBotId &&
-        !rawMsg.botId &&
-        !msg.actionCard?.botId &&
-        msg.role !== "user" &&
-        msg.role !== "system"),
-  );
+  const isMatchedBotMessage = msg.role === "bot" && Boolean(resolvedBot);
+  const isRemoteHuman =
+    !isMatchedBotMessage &&
+    Boolean(
+      rawMsg.isRemoteFriend ||
+        rawMsg.senderFriendId ||
+        (!msg.senderBotId &&
+          !rawMsg.botId &&
+          !msg.actionCard?.botId &&
+          msg.role !== "user" &&
+          msg.role !== "system"),
+    );
 
   const matchedFriend = useMemo(() => {
     if (!isRemoteHuman || !friends || friends.length === 0) return undefined;
@@ -3218,7 +3342,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
     : null;
   const activeBotPhaseLabel = activeBotTurnPhase ? BOT_TURN_PHASE_LABELS[activeBotTurnPhase] : null;
   const activeBotPhaseActivity = activeBotTurnPhase
-    ? effectiveBot?.currentActivity?.trim() || null
+    ? filterConcreteBotActivity(effectiveBot?.currentActivity, activeBotPhaseLabel)
     : null;
   const activeBotPhaseDotColor =
     activeBotTurnPhase === "waiting_approval"
@@ -3230,6 +3354,29 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
           : activeBotTurnPhase === "editing"
             ? "#3b82f6"
             : "var(--ink-primary)";
+
+  const activeLiveTaskLine = useMemo(() => {
+    if (isRemoteHuman) return null;
+    const candidates = snapshot.taskLines.filter(
+      (tl) =>
+        tl.threadId === msg.threadId &&
+        (tl.status === "running" || tl.status === "waiting_user") &&
+        Array.isArray(tl.steps) &&
+        tl.steps.length > 0,
+    );
+    if (candidates.length === 0) return null;
+    const byMsg = candidates.find(
+      (tl) =>
+        tl.cardMessageId === msg.id ||
+        (msg.liveTaskCard?.taskLineId && tl.id === msg.liveTaskCard.taskLineId),
+    );
+    if (byMsg) return byMsg;
+    if (effectiveBot?.id) {
+      const byBot = candidates.find((tl) => tl.leadBotId === effectiveBot.id);
+      if (byBot) return byBot;
+    }
+    return candidates.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))[0] ?? null;
+  }, [isRemoteHuman, snapshot.taskLines, msg.threadId, msg.id, msg.liveTaskCard?.taskLineId, effectiveBot?.id]);
 
   const hasRunningToolLive = Boolean(runningTool) && (isMessageLiveGenerating || Boolean(effectiveBot?.busy) || !msg.text.trim());
   const isEmptyPendingBotBubble =
@@ -3438,34 +3585,6 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
           >
             {name}
           </span>
-          {activeBotPhaseLabel ? (
-            <span
-              className="inline-flex min-w-0 max-w-[320px] items-center gap-1.5 rounded-full px-2 py-0.5 text-[10.5px] leading-none"
-              style={{
-                background: "color-mix(in srgb, var(--bg-subtle) 82%, transparent)",
-                border: "0.5px solid var(--edge-hairline)",
-              }}
-              title={
-                activeBotPhaseActivity && activeBotPhaseActivity !== activeBotPhaseLabel
-                  ? `${activeBotPhaseLabel} · ${activeBotPhaseActivity}`
-                  : activeBotPhaseLabel
-              }
-            >
-              <span
-                aria-hidden="true"
-                className="inline-block h-1.5 w-1.5 shrink-0 rounded-full animate-pulse"
-                style={{ background: activeBotPhaseDotColor }}
-              />
-              <span className="shrink-0 font-medium text-[var(--ink-primary)]">
-                {activeBotPhaseLabel}
-              </span>
-              {activeBotPhaseActivity && activeBotPhaseActivity !== activeBotPhaseLabel ? (
-                <span className="truncate text-[var(--ink-tertiary)]">
-                  {activeBotPhaseActivity}
-                </span>
-              ) : null}
-            </span>
-          ) : null}
           {msg.pinned ? <Pin size={11} className="shrink-0" style={{ color: "var(--ink-muted)" }} /> : null}
         </div>
         {quoted ? (
@@ -3612,10 +3731,23 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
                 {/* State 1 — Live Draft Bubble */}
                 {isLiveDraft ? (
                   <div className="flex flex-col gap-2">
-                    <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--ink-secondary)]">
-                      <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--ink-primary)]/70 animate-pulse" />
+                    <div className="flex min-w-0 items-center gap-1.5 text-[11.5px] font-medium text-[var(--ink-secondary)]">
+                      <span
+                        aria-hidden="true"
+                        className="h-1.5 w-1.5 shrink-0 rounded-full animate-pulse"
+                        style={{ background: botAccentColor ?? activeBotPhaseDotColor }}
+                      />
                       <span className="truncate">{liveDraftHeaderLabel}</span>
                     </div>
+
+                    {!hasActiveLiveTask &&
+                    activeLiveTaskLine &&
+                    activeLiveTaskLine.steps.length > 0 ? (
+                      <LiveTaskStepsChecklist
+                        steps={activeLiveTaskLine.steps}
+                        accentColor={botAccentColor}
+                      />
+                    ) : null}
 
                     {loopState ? (
                       <LoopStatusBar

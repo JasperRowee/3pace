@@ -1,6 +1,6 @@
 {
   "name": "@3pace/cloud-sync",
-  "version": "0.4.5",
+  "version": "0.4.6",
   "private": true,
   "type": "module",
   "description": "Standalone optional zero-dependency self-hosted cloud sync relay for 3pace (E2EE opaque envelopes & content-addressed blobs with hard cost guardrails)",

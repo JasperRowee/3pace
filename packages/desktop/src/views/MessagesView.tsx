@@ -155,6 +155,41 @@ export function MessagesView() {
     }
   }, [activeScreenKind, screenDisplayMode]);
 
+  // Auto-open right dock (屏幕 → browser/miniapp) when AI updates sharedScreen to browser or miniapp
+  const prevThreadKeyForScreenRef = useRef<string>(activeThreadKey);
+  const lastSeenScreenEventRef = useRef<string | null>(
+    group?.sharedScreen
+      ? `${activeThreadKey}:${group.sharedScreen.activeKind ?? ""}:${group.sharedScreen.updatedAt ?? 0}`
+      : null,
+  );
+
+  useEffect(() => {
+    const shared = group?.sharedScreen;
+    const key = shared
+      ? `${activeThreadKey}:${shared.activeKind ?? ""}:${shared.updatedAt ?? 0}`
+      : null;
+
+    if (prevThreadKeyForScreenRef.current !== activeThreadKey) {
+      prevThreadKeyForScreenRef.current = activeThreadKey;
+      lastSeenScreenEventRef.current = key;
+      return;
+    }
+
+    if (!shared || key === lastSeenScreenEventRef.current) return;
+    lastSeenScreenEventRef.current = key;
+
+    if (shared.activeKind === "browser" || shared.activeKind === "miniapp") {
+      setExpandedFile(null);
+      setFloatingDockVisible(true);
+      setActiveDockSection("screen");
+      setActiveScreenSubTab(shared.activeKind === "miniapp" ? "miniapp" : "browser");
+    }
+  }, [
+    activeThreadKey,
+    group?.sharedScreen?.activeKind,
+    group?.sharedScreen?.updatedAt,
+  ]);
+
   const standaloneSidebarKind: "screen" | "file" | null =
     activeScreenKind && screenDisplayMode === "sidebar"
       ? "screen"

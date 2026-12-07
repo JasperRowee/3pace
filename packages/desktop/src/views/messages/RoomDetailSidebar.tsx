@@ -33,6 +33,7 @@ import {
   Pencil,
   Plus,
   Save,
+  Sparkles,
   Trash2,
   UserMinus,
   UserPlus,
@@ -40,6 +41,7 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ThreadFace } from "../../components/ThreadFace.tsx";
+import { BotAppearanceModal } from "../contacts/BotAppearanceModal.tsx";
 import { desktopApi } from "../../lib/api.ts";
 import { Markdown } from "../../lib/markdown.tsx";
 import { useAppState } from "../../state/AppStateContext.tsx";
@@ -143,6 +145,7 @@ export function RoomDetailSidebar({
 
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
+  const [appearanceModalOpen, setAppearanceModalOpen] = useState(false);
   const [savingTitle, setSavingTitle] = useState(false);
 
   // Overview Tier 1: Ordered Norm / Memory Rows
@@ -1454,7 +1457,19 @@ export function RoomDetailSidebar({
                 >
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex min-w-0 items-center gap-2.5">
-                      <BotAvatar bot={dmBot} size={38} />
+                      {!dmBot.isRemoteFriendBot ? (
+                        <button
+                          type="button"
+                          title="点击更换机器人形象"
+                          aria-label={`更换 ${dmBot.name} 形象`}
+                          onClick={() => setAppearanceModalOpen(true)}
+                          className="tp-press shrink-0 cursor-pointer rounded-full border-0 bg-transparent p-0 transition-transform hover:scale-105"
+                        >
+                          <BotAvatar bot={dmBot} size={38} />
+                        </button>
+                      ) : (
+                        <BotAvatar bot={dmBot} size={38} />
+                      )}
                       <div className="min-w-0">
                         <div style={{ fontSize: 14, fontWeight: 600 }}>{dmBot.name}</div>
                         <div style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
@@ -1462,9 +1477,21 @@ export function RoomDetailSidebar({
                         </div>
                       </div>
                     </div>
-                    <Badge tone={dmBot.busy ? "online" : "neutral"}>
-                      {dmBot.busy ? "思考中" : "在线"}
-                    </Badge>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {!dmBot.isRemoteFriendBot ? (
+                        <Button
+                          size="xs"
+                          variant="secondary"
+                          onClick={() => setAppearanceModalOpen(true)}
+                        >
+                          <Sparkles size={11} />
+                          <span>更换形象</span>
+                        </Button>
+                      ) : null}
+                      <Badge tone={dmBot.busy ? "online" : "neutral"}>
+                        {dmBot.busy ? "思考中" : "在线"}
+                      </Badge>
+                    </div>
                   </div>
                   <div style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
                     宿主设备：{dmBot.ownerDeviceName} ({dmBot.ownerName})
@@ -1511,108 +1538,10 @@ export function RoomDetailSidebar({
           ) : null}
 
           {/* ================================================================ */}
-          {/* SECTION 3: 技能 (Thinking Module Preset + Equipped Bot Skills)     */}
+          {/* SECTION 3: 技能 (Equipped Bot Skills)                             */}
           {/* ================================================================ */}
           {section === "skills" ? (
             <div className="flex flex-col gap-4">
-              {/* Thinking Module Preset Selector */}
-              <div className="flex flex-col gap-2">
-                <div>
-                  <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--ink-secondary)" }}>
-                    {group ? "本群思维模块预设 (Thinking Module)" : "全局思维模块预设"}
-                  </div>
-                  <div style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
-                    控制需求澄清、方案规划、测试与代码审查等方法论护栏
-                  </div>
-                </div>
-
-                <div
-                  className="flex flex-col divide-y overflow-hidden rounded-[13px]"
-                  style={{
-                    background: "var(--bg-elevated)",
-                    border: "0.5px solid var(--edge-hairline)",
-                    borderColor: "var(--edge-hairline)",
-                  }}
-                >
-                  {[
-                    ...(group
-                      ? [
-                          {
-                            id: "follow_global",
-                            title: "跟随全局",
-                            desc: `继承全局默认设定（当前：${globalPresetName}）`,
-                          },
-                        ]
-                      : []),
-                    {
-                      id: "none",
-                      title: "无",
-                      desc: "不自动注入思维模块，仅在手动输入 /skill 时触发",
-                    },
-                    ...(superpowerPreset
-                      ? [
-                          {
-                            id: superpowerPreset.id,
-                            title: "Superpowers 严谨工程",
-                            desc:
-                              superpowerPreset.description ||
-                              "完整启用澄清、规划、TDD、排错与审查六大工程护栏",
-                          },
-                        ]
-                      : []),
-                    ...(lightweightPreset
-                      ? [
-                          {
-                            id: lightweightPreset.id,
-                            title: "轻量快反",
-                            desc:
-                              lightweightPreset.description ||
-                              "保留核心排错与实证验收护栏，兼顾日常快速响应",
-                          },
-                        ]
-                      : []),
-                    ...extraPresets.map((ep) => ({
-                      id: ep.id,
-                      title: ep.name,
-                      desc: ep.description || "自定义思维模块组合",
-                    })),
-                  ].map((opt) => {
-                    const active = currentPresetSelection === opt.id;
-                    return (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() => void handleSelectGroupThinking(opt.id)}
-                        className="flex w-full items-start justify-between gap-2.5 px-3 py-2.5 text-left transition-colors hover:bg-[var(--bg-hover)]"
-                        style={{ borderColor: "var(--edge-hairline)" }}
-                      >
-                        <div className="min-w-0">
-                          <div
-                            style={{
-                              fontSize: 12.5,
-                              fontWeight: active ? 600 : 500,
-                              color: "var(--ink-primary)",
-                            }}
-                          >
-                            {opt.title}
-                          </div>
-                          <div style={{ fontSize: 11, color: "var(--ink-tertiary)", lineHeight: 1.45 }}>
-                            {opt.desc}
-                          </div>
-                        </div>
-                        {active ? (
-                          <Check
-                            size={14}
-                            className="mt-0.5 shrink-0"
-                            style={{ color: "var(--ink-primary)" }}
-                          />
-                        ) : null}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
               {/* Equipped Skills on Member Bots */}
               <div className="flex flex-col gap-2">
                 <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--ink-secondary)" }}>
@@ -1953,6 +1882,17 @@ export function RoomDetailSidebar({
           ) : null}
         </div>
       </div>
+
+      {dmBot && !dmBot.isRemoteFriendBot ? (
+        <BotAppearanceModal
+          open={appearanceModalOpen}
+          bot={dmBot}
+          onClose={() => setAppearanceModalOpen(false)}
+          onSave={async (patch) => {
+            await updateBot(dmBot.id, patch);
+          }}
+        />
+      ) : null}
     </div>
   );
 }

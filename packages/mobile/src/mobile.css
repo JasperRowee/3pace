@@ -664,18 +664,30 @@ html[data-keyboard-open="1"] .tp-floating-tabbar {
   }
 }
 
+@keyframes tpCursorRipple {
+  0% {
+    transform: scale(0.45);
+    opacity: 0.92;
+  }
+  100% {
+    transform: scale(1.65);
+    opacity: 0;
+  }
+}
+
 .tp-msg-bubble-bot-live-wrap {
   width: 100%;
   padding: 1px;
   border-radius: 7px 19px 19px 19px;
   background: linear-gradient(
     115deg,
-    rgba(22, 163, 74, 0.24),
-    rgba(99, 102, 241, 0.28),
-    rgba(14, 165, 233, 0.24),
-    rgba(22, 163, 74, 0.24)
+    color-mix(in srgb, var(--m-bot-ink, #16a34a) 38%, transparent),
+    color-mix(in srgb, var(--m-bot-ink, #16a34a) 16%, transparent),
+    color-mix(in srgb, var(--m-bot-ink, #16a34a) 44%, transparent),
+    color-mix(in srgb, var(--m-bot-ink, #16a34a) 18%, transparent)
   );
   background-size: 240% 240%;
+  box-shadow: 0 2px 12px color-mix(in srgb, var(--m-bot-ink, #16a34a) 14%, transparent);
   animation: tp-m-draft-shimmer 3.2s ease-in-out infinite;
 }
 

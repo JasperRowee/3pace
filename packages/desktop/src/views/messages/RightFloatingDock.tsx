@@ -75,6 +75,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { QuickCreateBotModal } from "../../components/QuickCreateBotModal.tsx";
 import { ThreadFace } from "../../components/ThreadFace.tsx";
+import { BotAppearanceModal } from "../contacts/BotAppearanceModal.tsx";
 import { desktopApi, normalizeNodeId } from "../../lib/api.ts";
 import { Markdown } from "../../lib/markdown.tsx";
 import { useAppState } from "../../state/AppStateContext.tsx";
@@ -3821,12 +3822,16 @@ function DockSettingsTab({
   );
   const [savingHeartbeat, setSavingHeartbeat] = useState(false);
   const [runningHeartbeat, setRunningHeartbeat] = useState(false);
+  const [heartbeatExpanded, setHeartbeatExpanded] = useState(false);
+  const [appearanceModalOpen, setAppearanceModalOpen] = useState(false);
 
   useEffect(() => {
     setEditingTitle(false);
     setConfirmClear(false);
     setConfirmDeleteGroup(false);
     setGroupActionError(null);
+    setHeartbeatExpanded(false);
+    setAppearanceModalOpen(false);
   }, [threadId]);
 
   const thread = useMemo(
@@ -3969,39 +3974,6 @@ function DockSettingsTab({
     void updateGroup(group.id, { defaultResponder: next });
   };
 
-  const thinkingPresets = snapshot.thinkingPresets ?? [];
-  const globalPresetName = snapshot.activeThinkingPresetId
-    ? thinkingPresets.find((p) => p.id === snapshot.activeThinkingPresetId)?.name ?? "默认"
-    : "无";
-
-  const currentPresetSelection = (() => {
-    if (!group) return snapshot.activeThinkingPresetId ?? "none";
-    if (group.thinkingPresetId === "none") return "none";
-    if (!group.thinkingPresetId) return "follow_global";
-    return group.thinkingPresetId;
-  })();
-
-  const handleSelectThinkingPreset = async (choice: string) => {
-    if (group) {
-      if (choice === "follow_global") {
-        await updateGroup(group.id, {
-          thinkingPresetId: snapshot.activeThinkingPresetId ?? null,
-        });
-      } else if (choice === "none") {
-        await updateGroup(group.id, { thinkingPresetId: "none" });
-      } else {
-        await updateGroup(group.id, { thinkingPresetId: choice });
-      }
-    } else {
-      const nextGlobal = choice === "none" || choice === "follow_global" ? null : choice;
-      await desktopApi.saveThinkingPresets({
-        presets: snapshot.thinkingPresets,
-        activeThinkingPresetId: nextGlobal,
-      });
-      await refreshSnapshot();
-    }
-  };
-
   return (
     <div className="flex flex-col gap-3">
       {/* Identity & Name Editor */}
@@ -4011,6 +3983,16 @@ function DockSettingsTab({
       >
         {group ? (
           <GroupAvatar members={memberBots} size={40} label={group.name} />
+        ) : dmBot && !dmBot.isRemoteFriendBot ? (
+          <button
+            type="button"
+            title="点击更换机器人形象"
+            aria-label={`更换 ${dmBot.name} 形象`}
+            onClick={() => setAppearanceModalOpen(true)}
+            className="tp-press shrink-0 cursor-pointer rounded-full border-0 bg-transparent p-0 transition-transform hover:scale-105"
+          >
+            <BotAvatar bot={dmBot} size={40} />
+          </button>
         ) : (
           <ThreadFace thread={thread} snapshot={snapshot} size={40} showOnline />
         )}
@@ -4073,6 +4055,16 @@ function DockSettingsTab({
                 : "协作会话"}
           </span>
         </div>
+        {!group && dmBot && !dmBot.isRemoteFriendBot ? (
+          <Button
+            size="xs"
+            variant="secondary"
+            onClick={() => setAppearanceModalOpen(true)}
+          >
+            <Sparkles size={11} />
+            <span>更换形象</span>
+          </Button>
+        ) : null}
       </div>
 
       {/* Pin Chat & Visibility (Available for BOTH DMs including Personal Assistant AND Groups) */}
@@ -4119,119 +4111,144 @@ function DockSettingsTab({
         </div>
       </div>
 
-      {/* Personal Assistant Proactive Heartbeat Controls */}
+      {/* Personal Assistant Proactive Heartbeat Controls (Collapsed by Default) */}
       {isPersonalAssistantDm ? (
         <div
-          className="flex flex-col gap-2.5 rounded-[13px] p-3"
+          className="flex flex-col overflow-hidden rounded-[13px]"
           style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
         >
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5">
-              <Activity size={12.5} strokeWidth={1.8} className="text-[var(--ink-secondary)]" />
+          <button
+            type="button"
+            aria-expanded={heartbeatExpanded}
+            onClick={() => setHeartbeatExpanded((v) => !v)}
+            className="flex w-full cursor-pointer items-center justify-between gap-2 border-0 bg-transparent px-3 py-2.5 text-left transition-colors hover:bg-[var(--bg-hover)]"
+          >
+            <div className="flex min-w-0 items-center gap-1.5">
+              <Activity size={12.5} strokeWidth={1.8} className="shrink-0 text-[var(--ink-secondary)]" />
               <span className="text-[12px] font-medium text-[var(--ink-primary)]">主动心跳</span>
+              <span className="text-[11px] text-[var(--ink-muted)]">·</span>
+              <span
+                className="text-[11px]"
+                style={{
+                  color: heartbeat.enabled ? "var(--status-online)" : "var(--ink-tertiary)",
+                }}
+              >
+                {savingHeartbeat ? "保存中…" : heartbeat.enabled ? "运行中" : "已关闭"}
+              </span>
             </div>
-            <span className="text-[10.5px] text-[var(--ink-muted)]">
-              {savingHeartbeat ? "保存中…" : heartbeat.enabled ? "运行中" : "已关闭"}
-            </span>
-          </div>
+            <ChevronDown
+              size={13}
+              className={cn(
+                "shrink-0 text-[var(--ink-tertiary)] transition-transform duration-150",
+                heartbeatExpanded && "rotate-180",
+              )}
+            />
+          </button>
 
-          <div className="flex items-center justify-between gap-2">
-            <div>
-              <div className="text-[12px] font-medium text-[var(--ink-primary)]">开启主动心跳</div>
-              <div className="text-[10.5px] text-[var(--ink-tertiary)]">
-                定时巡检动态并汇总重要事项至收件箱
+          {heartbeatExpanded ? (
+            <div
+              className="flex flex-col gap-2.5 px-3 pt-2.5 pb-3"
+              style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <div className="text-[12px] font-medium text-[var(--ink-primary)]">开启主动心跳</div>
+                  <div className="text-[10.5px] text-[var(--ink-tertiary)]">
+                    定时巡检动态并汇总重要事项至收件箱
+                  </div>
+                </div>
+                <Switch
+                  checked={heartbeat.enabled}
+                  onChange={(next) => void patchHeartbeat({ enabled: next })}
+                />
+              </div>
+
+              {/* Interval Selector */}
+              <div className="flex flex-col gap-1.5 pt-0.5">
+                <span className="text-[11px] font-medium text-[var(--ink-secondary)]">巡检间隔</span>
+                <div
+                  className="grid grid-cols-4 gap-0.5 rounded-[8px] p-0.5"
+                  style={{
+                    background: "var(--bg-subtle)",
+                    border: "0.5px solid var(--edge-hairline)",
+                  }}
+                >
+                  {HEARTBEAT_INTERVALS.map((mins) => {
+                    const active = heartbeat.intervalMinutes === mins;
+                    return (
+                      <button
+                        key={mins}
+                        type="button"
+                        onClick={() => void patchHeartbeat({ intervalMinutes: mins })}
+                        className={cn(
+                          "h-[22px] cursor-pointer rounded-[6px] border-0 px-1 text-[10.5px] outline-none transition-colors",
+                          active
+                            ? "bg-[var(--bg-elevated)] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
+                            : "bg-transparent font-normal text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
+                        )}
+                      >
+                        {mins} 分钟
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Quiet Hours */}
+              <div className="flex items-center justify-between gap-2 pt-0.5">
+                <span className="text-[11px] font-medium text-[var(--ink-secondary)]">免打扰时段</span>
+                <div className="flex items-center gap-1">
+                  <input
+                    type="time"
+                    aria-label="免打扰开始时间"
+                    value={heartbeat.quietHoursStart || "23:00"}
+                    onChange={(e) => void patchHeartbeat({ quietHoursStart: e.target.value })}
+                    className="font-mono-code h-[24px] rounded-[6px] px-1.5 text-[10.5px] text-[var(--ink-primary)] outline-none"
+                    style={{
+                      background: "var(--bg-canvas)",
+                      border: "0.5px solid var(--edge-hairline)",
+                    }}
+                  />
+                  <span className="text-[10.5px] text-[var(--ink-muted)]">-</span>
+                  <input
+                    type="time"
+                    aria-label="免打扰结束时间"
+                    value={heartbeat.quietHoursEnd || "08:00"}
+                    onChange={(e) => void patchHeartbeat({ quietHoursEnd: e.target.value })}
+                    className="font-mono-code h-[24px] rounded-[6px] px-1.5 text-[10.5px] text-[var(--ink-primary)] outline-none"
+                    style={{
+                      background: "var(--bg-canvas)",
+                      border: "0.5px solid var(--edge-hairline)",
+                    }}
+                  />
+                </div>
+              </div>
+
+              {/* 立即巡检 + 1-line 最近巡检时间 + quiet hint */}
+              <div
+                className="flex flex-col gap-1.5 pt-2"
+                style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="tp-tabular truncate text-[10.5px] text-[var(--ink-muted)]">
+                    最近巡检：{heartbeat.lastRunAt ? formatRelativeTime(heartbeat.lastRunAt) : "尚未巡检"}
+                  </span>
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    disabled={runningHeartbeat}
+                    onClick={() => void handleRunHeartbeatNow()}
+                  >
+                    <RefreshCw size={10.5} className={runningHeartbeat ? "animate-spin" : ""} />
+                    <span>{runningHeartbeat ? "巡检中…" : "立即巡检"}</span>
+                  </Button>
+                </div>
+                <p className="m-0 text-[10.5px] leading-[1.45] text-[var(--ink-muted)]">
+                  日常在对话里告诉助理关注什么，它会自动记住
+                </p>
               </div>
             </div>
-            <Switch
-              checked={heartbeat.enabled}
-              onChange={(next) => void patchHeartbeat({ enabled: next })}
-            />
-          </div>
-
-          {/* Interval Selector */}
-          <div className="flex flex-col gap-1.5 pt-0.5">
-            <span className="text-[11px] font-medium text-[var(--ink-secondary)]">巡检间隔</span>
-            <div
-              className="grid grid-cols-4 gap-0.5 rounded-[8px] p-0.5"
-              style={{
-                background: "var(--bg-subtle)",
-                border: "0.5px solid var(--edge-hairline)",
-              }}
-            >
-              {HEARTBEAT_INTERVALS.map((mins) => {
-                const active = heartbeat.intervalMinutes === mins;
-                return (
-                  <button
-                    key={mins}
-                    type="button"
-                    onClick={() => void patchHeartbeat({ intervalMinutes: mins })}
-                    className={cn(
-                      "h-[22px] cursor-pointer rounded-[6px] border-0 px-1 text-[10.5px] outline-none transition-colors",
-                      active
-                        ? "bg-[var(--bg-elevated)] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
-                        : "bg-transparent font-normal text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
-                    )}
-                  >
-                    {mins} 分钟
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Quiet Hours */}
-          <div className="flex items-center justify-between gap-2 pt-0.5">
-            <span className="text-[11px] font-medium text-[var(--ink-secondary)]">免打扰时段</span>
-            <div className="flex items-center gap-1">
-              <input
-                type="time"
-                aria-label="免打扰开始时间"
-                value={heartbeat.quietHoursStart || "23:00"}
-                onChange={(e) => void patchHeartbeat({ quietHoursStart: e.target.value })}
-                className="font-mono-code h-[24px] rounded-[6px] px-1.5 text-[10.5px] text-[var(--ink-primary)] outline-none"
-                style={{
-                  background: "var(--bg-canvas)",
-                  border: "0.5px solid var(--edge-hairline)",
-                }}
-              />
-              <span className="text-[10.5px] text-[var(--ink-muted)]">-</span>
-              <input
-                type="time"
-                aria-label="免打扰结束时间"
-                value={heartbeat.quietHoursEnd || "08:00"}
-                onChange={(e) => void patchHeartbeat({ quietHoursEnd: e.target.value })}
-                className="font-mono-code h-[24px] rounded-[6px] px-1.5 text-[10.5px] text-[var(--ink-primary)] outline-none"
-                style={{
-                  background: "var(--bg-canvas)",
-                  border: "0.5px solid var(--edge-hairline)",
-                }}
-              />
-            </div>
-          </div>
-
-          {/* 立即巡检 + 1-line 最近巡检时间 + quiet hint */}
-          <div
-            className="flex flex-col gap-1.5 pt-2"
-            style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <span className="tp-tabular truncate text-[10.5px] text-[var(--ink-muted)]">
-                最近巡检：{heartbeat.lastRunAt ? formatRelativeTime(heartbeat.lastRunAt) : "尚未巡检"}
-              </span>
-              <Button
-                size="xs"
-                variant="secondary"
-                disabled={runningHeartbeat}
-                onClick={() => void handleRunHeartbeatNow()}
-              >
-                <RefreshCw size={10.5} className={runningHeartbeat ? "animate-spin" : ""} />
-                <span>{runningHeartbeat ? "巡检中…" : "立即巡检"}</span>
-              </Button>
-            </div>
-            <p className="m-0 text-[10.5px] leading-[1.45] text-[var(--ink-muted)]">
-              日常在对话里告诉助理关注什么，它会自动记住
-            </p>
-          </div>
+          ) : null}
         </div>
       ) : null}
 
@@ -4267,34 +4284,6 @@ function DockSettingsTab({
             <span className="text-[12px] text-[var(--ink-secondary)]">群内路由模式</span>
             <GroupRoutingSegmentedControl group={group} compact />
           </div>
-        </div>
-      ) : null}
-
-      {/* Thinking Module Preset */}
-      {thinkingPresets.length > 0 ? (
-        <div
-          className="flex flex-col gap-1.5 rounded-[13px] p-3"
-          style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
-        >
-          <span className="text-[11.5px] font-medium text-[var(--ink-secondary)]">
-            {group ? "本群思维预设" : "全局思维预设"}
-          </span>
-          <SelectMenu
-            value={currentPresetSelection}
-            onChange={(val) => void handleSelectThinkingPreset(val)}
-            options={[
-              ...(group
-                ? [{ value: "follow_global", label: `跟随全局（${globalPresetName}）` }]
-                : []),
-              { value: "none", label: "无（仅手动 /skill 时触发）" },
-              ...thinkingPresets.map((p) => ({
-                value: p.id,
-                label: p.name,
-                description: p.description,
-              })),
-            ]}
-            className="w-full"
-          />
         </div>
       ) : null}
 
@@ -4460,6 +4449,17 @@ function DockSettingsTab({
             </div>
           ) : null}
         </div>
+      ) : null}
+
+      {!group && dmBot && !dmBot.isRemoteFriendBot ? (
+        <BotAppearanceModal
+          open={appearanceModalOpen}
+          bot={dmBot}
+          onClose={() => setAppearanceModalOpen(false)}
+          onSave={async (patch) => {
+            await updateBot(dmBot.id, patch);
+          }}
+        />
       ) : null}
     </div>
   );

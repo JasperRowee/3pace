@@ -1119,10 +1119,31 @@ const KEY_DEFINITIONS: Record<string, { key: string; code: string; keyCode: numb
   Space: { key: " ", code: "Space", keyCode: 32, text: " " },
 };
 
+export interface LiveBrowserConsoleLogEntry {
+  level: string;
+  message: string;
+  line?: number;
+  sourceId?: string;
+  at: number;
+}
+
+export type ExtendedLiveBrowserActionPayload = Omit<LiveBrowserActionPayload, "action"> & {
+  action: LiveBrowserActionPayload["action"] | "eval" | "console";
+  button?: "left" | "right" | "middle";
+  script?: string;
+  expression?: string;
+};
+
+export type LiveBrowserActionResult = LiveBrowserStatus & {
+  focusedEditable?: boolean;
+  evalResult?: unknown;
+  consoleLogs?: LiveBrowserConsoleLogEntry[];
+};
+
 export async function dispatchLiveBrowserAction(
-  payload: LiveBrowserActionPayload & { button?: "left" | "right" | "middle" },
+  payload: ExtendedLiveBrowserActionPayload,
   dataDir?: string,
-): Promise<LiveBrowserStatus & { focusedEditable?: boolean }> {
+): Promise<LiveBrowserActionResult> {
   const normRoom = normalizeRoomId(payload.roomId);
   if (payload.botName?.trim()) {
     roomBotName.set(normRoom, payload.botName.trim());
@@ -1131,7 +1152,7 @@ export async function dispatchLiveBrowserAction(
   // Normalize popout -> detach alias before sending to bridge or handling locally
   const normalizedAction = payload.action === "popout" ? "detach" : payload.action;
 
-  const bridged = await callElectronBrowserBridge<LiveBrowserStatus & { focusedEditable?: boolean }>("POST", "/browser/action", {
+  const bridged = await callElectronBrowserBridge<LiveBrowserActionResult>("POST", "/browser/action", {
     ...payload,
     roomId: normRoom,
     action: normalizedAction,
@@ -1142,6 +1163,8 @@ export async function dispatchLiveBrowserAction(
       roomId: bridged.roomId ?? normRoom,
       backend: "electron",
       ...(typeof bridged.focusedEditable === "boolean" ? { focusedEditable: bridged.focusedEditable } : {}),
+      ...("evalResult" in bridged ? { evalResult: bridged.evalResult } : {}),
+      ...(Array.isArray(bridged.consoleLogs) ? { consoleLogs: bridged.consoleLogs } : {}),
     };
   }
 
@@ -1288,6 +1311,9 @@ export async function dispatchLiveBrowserAction(
     }
 
     let clickFocusedEditable: boolean | undefined;
+    let evalResultValue: unknown;
+    let hasEvalResult = false;
+    let consoleLogsResult: LiveBrowserConsoleLogEntry[] | undefined;
 
     switch (normalizedAction) {
       case "click": {
@@ -1468,6 +1494,30 @@ export async function dispatchLiveBrowserAction(
         break;
       }
 
+      case "eval": {
+        const expr = String(payload.script ?? payload.expression ?? payload.text ?? "").trim();
+        if (!expr) throw new Error("eval 操作需要非空 script/expression/text");
+        const evalRes = await sendCdp("Runtime.evaluate", {
+          expression: expr,
+          returnByValue: true,
+          awaitPromise: true,
+        });
+        const exception = (evalRes as { exceptionDetails?: { text?: string; exception?: { description?: string } } })
+          ?.exceptionDetails;
+        if (exception) {
+          throw new Error(exception.exception?.description || exception.text || "JavaScript evaluation error");
+        }
+        evalResultValue = (evalRes as { result?: { value?: unknown } })?.result?.value ?? null;
+        hasEvalResult = true;
+        consoleLogsResult = [];
+        break;
+      }
+
+      case "console": {
+        consoleLogsResult = [];
+        break;
+      }
+
       default:
         throw new Error(`不支持的浏览器操作: ${String(normalizedAction)}`);
     }
@@ -1476,6 +1526,8 @@ export async function dispatchLiveBrowserAction(
     return {
       ...status,
       ...(typeof clickFocusedEditable === "boolean" ? { focusedEditable: clickFocusedEditable } : {}),
+      ...(hasEvalResult ? { evalResult: evalResultValue } : {}),
+      ...(consoleLogsResult !== undefined ? { consoleLogs: consoleLogsResult } : {}),
     };
   } catch (err) {
     return {

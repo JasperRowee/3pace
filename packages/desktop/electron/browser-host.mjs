@@ -531,7 +531,43 @@ export function createBrowserHost({
       url: url || "about:blank",
       title: "",
       botName: normalizeBotName(botName),
+      consoleLogs: [],
     };
+
+    const CONSOLE_LEVEL_NAMES = ["verbose", "info", "warning", "error"];
+    wc.on("console-message", (eventOrLegacy, legacyLevel, legacyMessage, legacyLine, legacySourceId) => {
+      try {
+        let level;
+        let message;
+        let line;
+        let sourceId;
+        if (eventOrLegacy && typeof eventOrLegacy === "object" && typeof eventOrLegacy.message === "string") {
+          level = typeof eventOrLegacy.level === "string"
+            ? eventOrLegacy.level
+            : (CONSOLE_LEVEL_NAMES[Number(eventOrLegacy.level)] ?? String(eventOrLegacy.level ?? "info"));
+          message = eventOrLegacy.message;
+          line = Number.isFinite(Number(eventOrLegacy.lineNumber)) ? Number(eventOrLegacy.lineNumber) : undefined;
+          sourceId = typeof eventOrLegacy.sourceId === "string" ? eventOrLegacy.sourceId : undefined;
+        } else {
+          level = CONSOLE_LEVEL_NAMES[Number(legacyLevel)] ?? String(legacyLevel ?? "info");
+          message = String(legacyMessage ?? "");
+          line = Number.isFinite(Number(legacyLine)) ? Number(legacyLine) : undefined;
+          sourceId = typeof legacySourceId === "string" ? legacySourceId : undefined;
+        }
+        tab.consoleLogs.push({
+          level,
+          message: String(message).slice(0, 1000),
+          ...(line !== undefined ? { line } : {}),
+          ...(sourceId ? { sourceId: sourceId.slice(0, 200) } : {}),
+          at: Date.now(),
+        });
+        if (tab.consoleLogs.length > 30) {
+          tab.consoleLogs.splice(0, tab.consoleLogs.length - 30);
+        }
+      } catch {
+        // ignore console capture errors
+      }
+    });
 
     const refreshMeta = () => {
       if (wc.isDestroyed()) return;
@@ -1851,6 +1887,57 @@ export function createBrowserHost({
             attachActiveTabView(room);
           }
           break;
+        }
+
+        case "eval": {
+          const expr =
+            typeof payload?.script === "string" && payload.script.trim()
+              ? payload.script
+              : typeof payload?.expression === "string" && payload.expression.trim()
+                ? payload.expression
+                : typeof payload?.text === "string" && payload.text.trim()
+                  ? payload.text
+                  : "";
+          if (!expr || expr.length > 20000) {
+            return {
+              ...buildStatus(roomId),
+              ok: false,
+              status: 400,
+              error: "eval 操作需要 1 到 20000 字符的非空 script/expression/text",
+              consoleLogs: [...(activeTab.consoleLogs ?? [])],
+            };
+          }
+          try {
+            const rawVal = await wc.executeJavaScript(expr, true);
+            let evalResult = rawVal;
+            try {
+              JSON.stringify(rawVal);
+            } catch {
+              evalResult = String(rawVal);
+            }
+            return {
+              ...buildStatus(roomId),
+              ok: true,
+              evalResult: evalResult === undefined ? null : evalResult,
+              consoleLogs: [...(activeTab.consoleLogs ?? [])],
+            };
+          } catch (evalErr) {
+            return {
+              ...buildStatus(roomId),
+              ok: false,
+              status: 200,
+              error: evalErr instanceof Error ? evalErr.message : String(evalErr),
+              consoleLogs: [...(activeTab.consoleLogs ?? [])],
+            };
+          }
+        }
+
+        case "console": {
+          return {
+            ...buildStatus(roomId),
+            ok: true,
+            consoleLogs: [...(activeTab.consoleLogs ?? [])],
+          };
         }
 
         default:

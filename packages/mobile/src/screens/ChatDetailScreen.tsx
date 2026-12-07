@@ -22,7 +22,7 @@ import {
   type WorkflowExecutionMode,
   type WorkflowTopMode,
 } from "@3pace/shared";
-import { BotAvatar, GroupAvatar, PersonAvatar } from "@3pace/ui";
+import { BotAvatar, GroupAvatar, PersonAvatar, botInk } from "@3pace/ui";
 import {
   AlertCircle,
   ArrowLeft,
@@ -761,12 +761,14 @@ export function ChatDetailScreen({
   const streamingBotIds = useMemo(() => new Set(activeStreams.map((s) => s.botId)), [activeStreams]);
 
   const busyBots = useMemo(() => {
-    if (targetBot) return isBotTurnActive(targetBot) ? [targetBot] : [];
+    const matchesThisThread = (b: Bot) =>
+      isBotTurnActive(b) && (!b.activeThreadId || b.activeThreadId === thread.id);
+    if (targetBot) return matchesThisThread(targetBot) ? [targetBot] : [];
     if (targetGroup) {
-      return groupBots.filter((b) => isBotTurnActive(b));
+      return groupBots.filter(matchesThisThread);
     }
     return [];
-  }, [groupBots, targetBot, targetGroup]);
+  }, [groupBots, targetBot, targetGroup, thread.id]);
 
   const liveThinkingBots = useMemo(
     () => busyBots.filter((b) => !streamingBotIds.has(b.id)),
@@ -1473,8 +1475,13 @@ export function ChatDetailScreen({
       const firstName = primaryBot?.name ?? "AI";
       const phaseLabel = getBotTurnPhaseLabel(primaryBot);
       const detail = formatBotPhaseWithActivity(primaryBot);
+      const primaryInk = primaryBot
+        ? primaryBot.turnPhase === "waiting_approval"
+          ? "#D97706"
+          : botInk(primaryBot.avatarColor ?? primaryBot)
+        : getBotTurnPhaseDotColor(primaryBot);
       return {
-        dotColor: getBotTurnPhaseDotColor(primaryBot),
+        dotColor: primaryInk,
         text:
           busyBots.length > 1
             ? `${firstName} 等 ${busyBots.length} 位 · ${phaseLabel}`
@@ -1495,7 +1502,9 @@ export function ChatDetailScreen({
 
   const isSelectedBotBusy = Boolean(
     selectedHeaderBot &&
-      (isBotTurnActive(selectedHeaderBot) || streamingBotIds.has(selectedHeaderBot.id)),
+      ((isBotTurnActive(selectedHeaderBot) &&
+        (!selectedHeaderBot.activeThreadId || selectedHeaderBot.activeThreadId === thread.id)) ||
+        streamingBotIds.has(selectedHeaderBot.id)),
   );
 
   const screenContent = (
@@ -2404,7 +2413,10 @@ export function ChatDetailScreen({
           {liveThinkingBots.length > 0 && (
             <div style={{ display: "flex", flexDirection: "column", gap: 6, paddingTop: 2 }}>
               {liveThinkingBots.map((bot) => {
-                const dotColor = getBotTurnPhaseDotColor(bot);
+                const ink = botInk(bot.avatarColor ?? bot);
+                const isWaitingApproval = bot.turnPhase === "waiting_approval";
+                const dotColor = isWaitingApproval ? "#D97706" : ink;
+                const haloColor = isWaitingApproval ? "#D97706" : ink;
                 const statusText = `${bot.name} · ${formatBotPhaseWithActivity(bot)}`;
                 return (
                   <div
@@ -2415,17 +2427,21 @@ export function ChatDetailScreen({
                       gap: 7,
                       alignSelf: "flex-start",
                       maxWidth: "92%",
-                      padding: "6px 11px 6px 7px",
+                      padding: "6px 12px 6px 7px",
                       borderRadius: 999,
-                      border: "0.5px solid var(--m-border)",
-                      background: "var(--m-surface)",
-                      boxShadow: "0 1px 3px rgba(0, 0, 0, 0.04)",
+                      border: `1px solid color-mix(in srgb, ${haloColor} 34%, var(--m-border))`,
+                      background: `color-mix(in srgb, ${haloColor} 6%, var(--m-surface))`,
+                      boxShadow: `0 2px 10px color-mix(in srgb, ${haloColor} 16%, transparent)`,
                     }}
                   >
                     <BotAvatar bot={bot} size={20} showBusyDot />
                     <span
                       className="tp-m-live-dot"
-                      style={{ background: dotColor, flexShrink: 0 }}
+                      style={{
+                        background: dotColor,
+                        boxShadow: `0 0 6px color-mix(in srgb, ${dotColor} 55%, transparent)`,
+                        flexShrink: 0,
+                      }}
                     />
                     <span
                       style={{

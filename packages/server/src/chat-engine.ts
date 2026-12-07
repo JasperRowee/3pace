@@ -848,6 +848,7 @@ export function recoverInterruptedRunsOnStartup(store: ThreePaceStore): {
       if (bot.busy || (bot.turnPhase && bot.turnPhase !== "idle")) {
         bot.busy = false;
         bot.turnPhase = "idle";
+        bot.activeThreadId = null;
         bot.activeSurface = null;
         bot.currentActivity = null;
         resetBots += 1;
@@ -1786,7 +1787,10 @@ export function dispatchIncomingPeerMessageToLocalBots(
     safePeerRunContext?.discussionState !== undefined
       ? safePeerRunContext.discussionState
       : (group.discussionState ?? null);
-  const discussionDirective = effectiveDiscussion?.enabled
+  const isGreenlightedByPeer = Boolean(effectiveDiscussion?.enabled && effectiveDiscussion.oneShotWriteUnlocked === true);
+  const isReadOnlyDiscussion = Boolean(effectiveDiscussion?.enabled) && !isGreenlightedByPeer;
+  const turnReadOnly = isReadOnlyDiscussion;
+  const discussionDirective = isReadOnlyDiscussion && effectiveDiscussion
     ? buildDiscussionDirective(effectiveDiscussion)
     : "";
   const rhythmDirective = safePeerRunContext?.rhythm
@@ -1794,6 +1798,8 @@ export function dispatchIncomingPeerMessageToLocalBots(
     : "";
   const turnWorkflowSnapshot: TurnWorkflowSnapshot | undefined = safePeerRunContext
     ? resolveTurnWorkflowSnapshot(snap, threadId, {
+        workflowTopMode: isReadOnlyDiscussion ? "discuss" : "execute",
+        discussion: effectiveDiscussion,
         workflowMode: safePeerRunContext.workflowMode,
         rhythm: safePeerRunContext.rhythm,
         specEnabled: safePeerRunContext.specEnabled,
@@ -1859,6 +1865,7 @@ export function dispatchIncomingPeerMessageToLocalBots(
           allowConcurrentInThread: true,
           promptText: effectivePrompt,
           workflowSnapshot: turnWorkflowSnapshot,
+          readOnly: turnReadOnly,
         },
         {
           handoffDepth: 0,
@@ -2943,6 +2950,68 @@ export function detectExplicitWorkflowDirective(rawText: string): ExplicitWorkfl
       edges: [
         { id: "e_1", from: "n_trigger", to: "n_interview" },
         { id: "e_2", from: "n_interview", to: "n_execute" },
+      ],
+    };
+  }
+
+  // 4) Concise explicit parallel directive ("安排并行" / "并行做" / "并行执行" / "并行推进" / "并行开发")
+  const parallelMatch = text.match(
+    /(?:安排并行|并行做|并行执行|并行推进|并行开发|并行派单|拆开并行|分组并行)/,
+  );
+  if (parallelMatch) {
+    const isTdd = /tdd/i.test(text);
+    const requireApproval = /审批|拍板|确认/.test(text);
+    return {
+      name: isTdd ? "TDD 并行执行" : "并行派单执行",
+      description: text.slice(0, 160),
+      nodes: [
+        { id: "n_trigger", type: "trigger", label: "手动启动", x: 60, y: 140, config: { triggerKind: "manual" } },
+        {
+          id: "n_dispatch",
+          type: "parallel",
+          label: isTdd ? "TDD 并行派单" : "并行派单执行",
+          x: 320,
+          y: 140,
+          config: {
+            blockKind: "dispatch",
+            dispatchCategory: "parallel",
+            branchExecuteMode: isTdd ? "tdd" : "direct",
+            ...(isTdd ? { tddMode: true } : {}),
+            branches: [
+              {
+                id: "b_impl_1",
+                label: isTdd ? "分支 A · 核心逻辑 (TDD)" : "分支 A · 核心实现",
+                access: "write",
+                instruction: "按用户需求并行落地核心模块实现",
+              },
+              {
+                id: "b_impl_2",
+                label: isTdd ? "分支 B · 集成与测试 (TDD)" : "分支 B · 集成与验证",
+                access: "write",
+                instruction: "按用户需求并行完成集成与测试验收",
+              },
+            ],
+          },
+        },
+        {
+          id: "n_converge",
+          type: "agent",
+          label: "汇聚收口验收",
+          x: 600,
+          y: 140,
+          config: {
+            blockKind: "converge",
+            convergeMode: "merge",
+            requireApproval,
+            ...(requireApproval ? { approverKind: "requester" as const } : {}),
+            access: "read",
+            instruction: "汇总所有并行分支产出并输出最终验收结论：\n{{n_dispatch.output}}",
+          },
+        },
+      ],
+      edges: [
+        { id: "e_1", from: "n_trigger", to: "n_dispatch" },
+        { id: "e_2", from: "n_dispatch", to: "n_converge" },
       ],
     };
   }
@@ -4253,6 +4322,7 @@ export function resolveActionCard(
 
     if (bot && !isThreadAiRunActive(targetMsg.threadId, bot.id)) {
       bot.busy = false;
+      bot.activeThreadId = null;
       bot.currentActivity = null;
     }
 

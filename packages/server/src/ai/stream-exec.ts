@@ -122,11 +122,97 @@ function extractToolEventFromRecord(
   };
 }
 
-function formatToolStatus(name: unknown, fallback = "正在调用工具…"): string {
+function extractToolTarget(input?: Record<string, unknown>): string | null {
+  if (!input) return null;
+  const pickStr = (...keys: string[]): string | null => {
+    for (const k of keys) {
+      const v = input[k];
+      if (typeof v === "string" && v.trim()) return v.trim();
+    }
+    return null;
+  };
+  const filePath = pickStr("file_path", "filePath", "path", "TargetFile", "AbsolutePath", "DirectoryPath", "SearchPath", "directory", "dir");
+  if (filePath) {
+    const clean = filePath.replace(/\/+$/, "");
+    const seg = clean.split(/[\\/]/).filter(Boolean).pop() ?? clean;
+    return seg.slice(0, 48);
+  }
+  const cmd = pickStr("command", "CommandLine", "cmd");
+  if (cmd) {
+    return cmd.replace(/\s+/g, " ").slice(0, 48);
+  }
+  const url = pickStr("url", "Url");
+  if (url) {
+    try {
+      const parsed = new URL(url);
+      const compact = `${parsed.host}${parsed.pathname === "/" ? "" : parsed.pathname}`;
+      return compact.slice(0, 48);
+    } catch {
+      return url.slice(0, 48);
+    }
+  }
+  const query = pickStr("query", "Query", "pattern", "Pattern", "appId", "miniAppId", "appName", "name", "title", "Role", "role");
+  if (query) {
+    return query.replace(/\s+/g, " ").slice(0, 40);
+  }
+  return null;
+}
+
+function formatToolStatus(name: unknown, input?: Record<string, unknown>, fallback = "正在调用工具…"): string {
   if (typeof name === "string" && name.trim()) {
-    return `正在调用工具: ${name.trim().slice(0, 40)}`;
+    const cleanName = name.trim().slice(0, 40);
+    const target = extractToolTarget(input);
+    return target ? `正在调用工具: ${cleanName} · ${target}` : `正在调用工具: ${cleanName}`;
   }
   return fallback;
+}
+
+export function dedupeRepeatedFinalText(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length < 8) return raw;
+  const mid = Math.floor(trimmed.length / 2);
+  for (let offset = -2; offset <= 2; offset += 1) {
+    const splitIdx = mid + offset;
+    if (splitIdx <= 3 || splitIdx >= trimmed.length - 3) continue;
+    const left = trimmed.slice(0, splitIdx).trim();
+    const right = trimmed.slice(splitIdx).trim();
+    if (!left || left !== right) continue;
+    const boundary = trimmed.slice(Math.max(0, splitIdx - 1), Math.min(trimmed.length, splitIdx + 1));
+    if (left.length >= 10 || (left.length >= 4 && /[\r\n]/.test(boundary))) {
+      return left;
+    }
+  }
+  return raw;
+}
+
+export function mergeStreamTextChunk(
+  accumulated: string,
+  incoming: string,
+  engine?: string,
+): { next: string; delta: string } {
+  if (!incoming) return { next: accumulated, delta: "" };
+  if (!accumulated) return { next: incoming, delta: incoming };
+  if (accumulated.endsWith(incoming)) {
+    return { next: accumulated, delta: "" };
+  }
+  const trimmedAcc = accumulated.trim();
+  const trimmedInc = incoming.trim();
+  if (trimmedAcc && trimmedInc) {
+    if (trimmedAcc === trimmedInc || trimmedAcc.endsWith(trimmedInc)) {
+      return { next: accumulated, delta: "" };
+    }
+    // If final result is a superset of streamed deltas, replace cleanly and emit only the missing tail.
+    if (trimmedInc.startsWith(trimmedAcc) && trimmedInc.length > trimmedAcc.length) {
+      const idx = incoming.indexOf(trimmedAcc);
+      const tail = idx >= 0 ? incoming.slice(idx + trimmedAcc.length) : incoming.slice(trimmedAcc.length);
+      return { next: incoming, delta: tail };
+    }
+  }
+  const chunk =
+    engine === "codex" && accumulated.length > 0 && !accumulated.endsWith("\n") && !incoming.startsWith("\n")
+      ? `\n\n${incoming}`
+      : incoming;
+  return { next: accumulated + chunk, delta: chunk };
 }
 
 function formatCommandStatus(command: unknown): string {
@@ -243,12 +329,21 @@ function extractBlockStatus(block: Record<string, unknown>): string | null {
   const type = typeof block.type === "string" ? block.type : "";
   if (type === "thinking" || type === "reasoning" || type === "thought") return "正在思考…";
   if (type === "tool_use" || type === "tool_call" || type === "function_call") {
+    const fnRec = asRecord(block.function);
+    const input =
+      asRecord(block.input) ??
+      asRecord(block.tool_input) ??
+      asRecord(block.arguments) ??
+      asRecord(block.args) ??
+      asRecord(fnRec?.arguments);
     return formatToolStatus(
-      block.name ?? block.tool_name ?? block.tool ?? asRecord(block.function)?.name,
+      block.name ?? block.tool_name ?? block.tool ?? fnRec?.name,
+      input,
     );
   }
   if (type === "mcp_tool_call") {
-    return formatToolStatus(block.tool ?? block.name ?? block.server);
+    const input = asRecord(block.arguments) ?? asRecord(block.input) ?? asRecord(block.params);
+    return formatToolStatus(block.tool ?? block.name ?? block.server, input);
   }
   if (type === "command_execution") {
     return formatCommandStatus(block.command);
@@ -447,7 +542,14 @@ export function parseCliEvent(engine: AiEngineId, line: string): CliStreamEvent[
         const state = typeof su.state === "string" ? su.state.toUpperCase() : "";
         if (stepType === "tool" || typeof su.tool_name === "string") {
           const toolInfo = asRecord(su.tool_info);
-          pushStatus(formatToolStatus(su.tool_name ?? toolInfo?.name));
+          const input =
+            asRecord(su.input) ??
+            asRecord(su.tool_input) ??
+            asRecord(su.arguments) ??
+            asRecord(toolInfo?.input) ??
+            asRecord(toolInfo?.arguments) ??
+            asRecord(toolInfo?.args);
+          pushStatus(formatToolStatus(su.tool_name ?? toolInfo?.name, input));
           const te = extractToolEventFromRecord(su, state === "DONE" || state === "COMPLETED" ? "done" : "running");
           if (te) events.push({ kind: "tool_event", tool: te });
         } else if (
@@ -939,18 +1041,10 @@ export async function runCliEngine(
         } else if (evt.kind === "usage") {
           options?.onUsage?.(evt.usage);
         } else if (evt.kind === "text") {
-          const trimmedAcc = accumulated.trim();
-          const trimmedEvt = evt.text.trim();
-          const isDuplicateFinal =
-            Boolean(trimmedAcc && trimmedEvt) &&
-            (trimmedAcc === trimmedEvt || trimmedAcc.endsWith(trimmedEvt));
-          if (evt.text && !accumulated.endsWith(evt.text) && !isDuplicateFinal) {
-            const chunk =
-              engine === "codex" && accumulated.length > 0 && !accumulated.endsWith("\n") && !evt.text.startsWith("\n")
-                ? `\n\n${evt.text}`
-                : evt.text;
-            accumulated += chunk;
-            onDelta(chunk);
+          const merged = mergeStreamTextChunk(accumulated, evt.text, engine);
+          accumulated = merged.next;
+          if (merged.delta) {
+            onDelta(merged.delta);
           }
         }
       }
@@ -963,8 +1057,11 @@ export async function runCliEngine(
       options?.onActivity?.();
       const text = buf.toString("utf8");
       if (engine === "gemini") {
-        accumulated += text;
-        onDelta(text);
+        const merged = mergeStreamTextChunk(accumulated, text, engine);
+        accumulated = merged.next;
+        if (merged.delta) {
+          onDelta(merged.delta);
+        }
         return;
       }
       stdoutBuf += text;
@@ -991,7 +1088,7 @@ export async function runCliEngine(
       if (code !== 0 && !accumulated.trim()) {
         return reject(new Error(`${engine} exited with code ${code}: ${stderrText.slice(0, 240)}`));
       }
-      resolve(accumulated.trim());
+      resolve(dedupeRepeatedFinalText(accumulated.trim()));
     });
   });
 }
@@ -1131,7 +1228,7 @@ export async function runOpenCodeHarness(
       if (code !== 0 && !accumulated.trim()) {
         return reject(new Error(`opencode (${engine}) exited with code ${code}: ${stderrText.slice(0, 240)}`));
       }
-      resolve(accumulated.trim());
+      resolve(dedupeRepeatedFinalText(accumulated.trim()));
     });
   });
 }

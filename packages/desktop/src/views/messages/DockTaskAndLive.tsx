@@ -5172,34 +5172,6 @@ export function DockSettingsTab({
         </div>
       ) : null}
 
-      {/* Thinking Module Preset */}
-      {thinkingPresets.length > 0 ? (
-        <div
-          className="flex flex-col gap-1.5 rounded-[13px] p-3"
-          style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
-        >
-          <span className="text-[11.5px] font-medium text-[var(--ink-secondary)]">
-            {group ? "本群思维预设" : "全局思维预设"}
-          </span>
-          <SelectMenu
-            value={currentPresetSelection}
-            onChange={(val) => void handleSelectThinkingPreset(val)}
-            options={[
-              ...(group
-                ? [{ value: "follow_global", label: `跟随全局（${globalPresetName}）` }]
-                : []),
-              { value: "none", label: "无（仅手动 /skill 时触发）" },
-              ...thinkingPresets.map((p) => ({
-                value: p.id,
-                label: p.name,
-                description: p.description,
-              })),
-            ]}
-            className="w-full"
-          />
-        </div>
-      ) : null}
-
       {/* Notifications & Visibility */}
       <div
         className="flex flex-col divide-y overflow-hidden rounded-[13px]"

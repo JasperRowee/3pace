@@ -1096,11 +1096,38 @@ export class ThreePaceStore {
     const msgRows = this.db
       .prepare("SELECT id, thread_id, position, created_at, data_json FROM messages ORDER BY thread_id ASC, position ASC")
       .all() as Array<{ id: string; thread_id: string; position: number; created_at: number; data_json: string }>;
+    const scrubbedBotMessages: Array<{ id: string; data_json: string }> = [];
     for (const row of msgRows) {
-      this.lastMessageJsonById.set(row.id, `${row.thread_id}|${row.position}|${row.created_at}|${row.data_json}`);
       const parsedMsg = safeParseJson<Message>(row.data_json);
       if (parsedMsg && typeof parsedMsg === "object" && typeof parsedMsg.id === "string") {
+        if (parsedMsg.role === "bot" && parsedMsg.isRemoteFriend === true) {
+          parsedMsg.isRemoteFriend = false;
+          const cleanedJson = JSON.stringify(parsedMsg);
+          scrubbedBotMessages.push({ id: row.id, data_json: cleanedJson });
+          this.lastMessageJsonById.set(row.id, `${row.thread_id}|${row.position}|${row.created_at}|${cleanedJson}`);
+        } else {
+          this.lastMessageJsonById.set(row.id, `${row.thread_id}|${row.position}|${row.created_at}|${row.data_json}`);
+        }
         (messagesByThread[row.thread_id] ??= []).push(parsedMsg);
+      } else {
+        this.lastMessageJsonById.set(row.id, `${row.thread_id}|${row.position}|${row.created_at}|${row.data_json}`);
+      }
+    }
+    if (scrubbedBotMessages.length > 0) {
+      const updateMsg = this.db.prepare("UPDATE messages SET data_json = ? WHERE id = ?");
+      this.db.exec("BEGIN");
+      try {
+        for (const item of scrubbedBotMessages) {
+          updateMsg.run(item.data_json, item.id);
+        }
+        this.db.exec("COMMIT");
+      } catch (err) {
+        try {
+          this.db.exec("ROLLBACK");
+        } catch {
+          // ignore rollback error
+        }
+        throw err;
       }
     }
     this.persistCacheValid = true;

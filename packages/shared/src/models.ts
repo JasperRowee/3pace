@@ -348,6 +348,8 @@ export interface Bot {
   busy: boolean;
   /** Fine-grained 8-state turn lifecycle for live thinking feedback (local & P2P remote) */
   turnPhase?: BotTurnPhase;
+  /** Thread ID where this bot is currently active (prevents cross-group thinking bleed) */
+  activeThreadId?: string | null;
   /** Live surface the bot is currently touching (opens its live screen on click) */
   activeSurface?: "file" | "terminal" | "web" | null;
   /** Thinking effort level for CLI / reasoning models */

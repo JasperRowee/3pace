@@ -23,6 +23,7 @@ import fs from "node:fs";
 import http, { type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
 import https from "node:https";
 import path from "node:path";
+import zlib from "node:zlib";
 import QRCode from "qrcode";
 import { saveUploadedAttachment } from "./attachments.ts";
 import { postThreadMessage } from "./chat-engine.ts";
@@ -1079,6 +1080,16 @@ export async function handleMiniAppProxyRequest(
     forwardHeaders["content-length"] = String(bufferedReqBody.byteLength);
   }
 
+  const acceptEncodingHeader = req.headers["accept-encoding"];
+  const clientAcceptsGzip =
+    typeof acceptEncodingHeader === "string" && /\bgzip\b/i.test(acceptEncodingHeader);
+  const shouldCompressResponse = (status: number, contentType: string): boolean =>
+    clientAcceptsGzip &&
+    method !== "HEAD" &&
+    status >= 200 &&
+    status < 300 &&
+    /\b(?:application\/json|application\/javascript|text\/|javascript)\b/i.test(contentType);
+
   const tryServeViaP2pTunnel = async (): Promise<boolean> => {
     if (!options.p2pSync) return false;
     const flatHeaders: Record<string, string> = {};
@@ -1121,17 +1132,36 @@ export async function handleMiniAppProxyRequest(
           options.validAuthToken,
           appId,
         );
-        const outBuf = Buffer.from(rewritten, "utf8");
+        const rawOutBuf = Buffer.from(rewritten, "utf8");
         delete outHeaders["content-encoding"];
         delete outHeaders["etag"];
-        outHeaders["content-length"] = String(outBuf.byteLength);
-        res.writeHead(status, outHeaders);
-        res.end(outBuf);
+        if (shouldCompressResponse(status, rawContentType) && rawOutBuf.byteLength >= 1024) {
+          const gzBuf = zlib.gzipSync(rawOutBuf, { level: 4 });
+          outHeaders["content-encoding"] = "gzip";
+          outHeaders.vary = outHeaders.vary ? `${outHeaders.vary}, Accept-Encoding` : "Accept-Encoding";
+          outHeaders["content-length"] = String(gzBuf.byteLength);
+          res.writeHead(status, outHeaders);
+          res.end(gzBuf);
+        } else {
+          outHeaders["content-length"] = String(rawOutBuf.byteLength);
+          res.writeHead(status, outHeaders);
+          res.end(rawOutBuf);
+        }
       } else {
         delete outHeaders["content-encoding"];
-        outHeaders["content-length"] = String(rawBody.byteLength);
-        res.writeHead(status, outHeaders);
-        res.end(method === "HEAD" ? undefined : rawBody);
+        if (shouldCompressResponse(status, rawContentType) && rawBody.byteLength >= 1024) {
+          const gzBuf = zlib.gzipSync(rawBody, { level: 4 });
+          delete outHeaders["etag"];
+          outHeaders["content-encoding"] = "gzip";
+          outHeaders.vary = outHeaders.vary ? `${outHeaders.vary}, Accept-Encoding` : "Accept-Encoding";
+          outHeaders["content-length"] = String(gzBuf.byteLength);
+          res.writeHead(status, outHeaders);
+          res.end(gzBuf);
+        } else {
+          outHeaders["content-length"] = String(rawBody.byteLength);
+          res.writeHead(status, outHeaders);
+          res.end(method === "HEAD" ? undefined : rawBody);
+        }
       }
       return true;
     } catch {
@@ -1155,7 +1185,8 @@ export async function handleMiniAppProxyRequest(
   const isRemoteOwnedMiniApp = Boolean(
     appMeta.ownerFriendId || (ownerRawNode && myRawNode && ownerRawNode !== myRawNode),
   );
-  if (isLoopbackTarget && isRemoteOwnedMiniApp && options.p2pSync) {
+  const isLargeStaticDataPath = effectivePath.startsWith("/data/") || subPath.startsWith("/data/");
+  if (isLoopbackTarget && isRemoteOwnedMiniApp && options.p2pSync && !isLargeStaticDataPath) {
     const servedViaTunnel = await tryServeViaP2pTunnel();
     if (servedViaTunnel) {
       return;
@@ -1226,7 +1257,29 @@ export async function handleMiniAppProxyRequest(
           return;
         }
 
-        res.writeHead(proxyRes.statusCode ?? 200, outHeaders);
+        const statusCode = proxyRes.statusCode ?? 200;
+        if (shouldCompressResponse(statusCode, rawContentType) && !outHeaders["content-encoding"]) {
+          delete outHeaders["content-length"];
+          delete outHeaders["etag"];
+          outHeaders["content-encoding"] = "gzip";
+          outHeaders.vary = outHeaders.vary ? `${outHeaders.vary}, Accept-Encoding` : "Accept-Encoding";
+          res.writeHead(statusCode, outHeaders);
+          const gzip = zlib.createGzip({ level: 4 });
+          proxyRes.pipe(gzip).pipe(res);
+          res.on("finish", finish);
+          gzip.on("error", () => {
+            if (!res.writableEnded) res.end();
+            finish();
+          });
+          proxyRes.on("error", () => {
+            gzip.destroy();
+            if (!res.writableEnded) res.end();
+            finish();
+          });
+          return;
+        }
+
+        res.writeHead(statusCode, outHeaders);
         proxyRes.pipe(res);
         proxyRes.on("end", finish);
         proxyRes.on("error", () => {
@@ -1267,7 +1320,11 @@ export async function handleMiniAppProxyRequest(
         finish();
       };
 
-      if (err.code === "ECONNREFUSED" && options.p2pSync && !(isLoopbackTarget && isRemoteOwnedMiniApp)) {
+      if (
+        err.code === "ECONNREFUSED" &&
+        options.p2pSync &&
+        (!(isLoopbackTarget && isRemoteOwnedMiniApp) || isLargeStaticDataPath)
+      ) {
         void tryServeViaP2pTunnel()
           .then((served) => {
             if (!served) {

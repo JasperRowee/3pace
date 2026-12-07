@@ -2292,6 +2292,25 @@ export async function handleExtendedMutationRoute(
         ? Math.max(500, Math.min(30000, Math.round(body.timeoutMs)))
         : defaultTimeout;
 
+    if (threadIdArg && roomGroup) {
+      const needsAutoOpen =
+        roomGroup.sharedScreen?.activeKind !== "miniapp" ||
+        roomGroup.sharedScreen?.miniAppId !== targetApp.id;
+      if (needsAutoOpen) {
+        store.mutate("shared_screen_auto_open", (draft) => {
+          const grp = draft.groups.find((g) => g.id === roomGroup.id);
+          if (!grp) return;
+          grp.sharedScreen = {
+            ...(grp.sharedScreen ?? {}),
+            activeKind: "miniapp",
+            miniAppId: targetApp.id,
+            openedBy: typeof body.botName === "string" && body.botName.trim() ? body.botName.trim() : "AI",
+            updatedAt: Date.now(),
+          };
+        });
+      }
+    }
+
     const domRes = await dispatchMiniAppDomCommand(
       store,
       targetApp.id,
@@ -2987,16 +3006,36 @@ export async function handleExtendedMutationRoute(
   }
 
   if (method === "POST" && pathname === "/api/browser/navigate") {
-    const res = await navigateLiveBrowser(String(body.url ?? ""), store.dataDir, {
-      ...(typeof body.roomId === "string" && body.roomId.trim() ? { roomId: body.roomId.trim() } : {}),
+    const roomIdArg = typeof body.roomId === "string" && body.roomId.trim() ? body.roomId.trim() : "";
+    const botNameArg = typeof body.botName === "string" && body.botName.trim() ? body.botName.trim() : "";
+    const navUrl = String(body.url ?? "").trim();
+    const res = await navigateLiveBrowser(navUrl, store.dataDir, {
+      ...(roomIdArg ? { roomId: roomIdArg } : {}),
       ...(typeof body.tabId === "string" && body.tabId.trim() ? { tabId: body.tabId.trim() } : {}),
-      ...(typeof body.botName === "string" && body.botName.trim() ? { botName: body.botName.trim() } : {}),
+      ...(botNameArg ? { botName: botNameArg } : {}),
     });
+    if (res.ok && roomIdArg) {
+      const targetUrl = res.url || navUrl;
+      store.mutate("shared_screen_auto_open", (draft) => {
+        const grp = draft.groups.find((g) => g.threadId === roomIdArg || g.id === roomIdArg);
+        if (!grp) return;
+        grp.sharedScreen = {
+          ...(grp.sharedScreen ?? {}),
+          activeKind: "browser",
+          browserUrl: targetUrl || null,
+          openedBy: botNameArg || "AI",
+          updatedAt: Date.now(),
+        };
+      });
+    }
     return { handled: true, status: res.ok ? 200 : 400, payload: res };
   }
 
   if (method === "POST" && pathname === "/api/browser/action") {
-    const res = await dispatchLiveBrowserAction(body as unknown as LiveBrowserActionPayload, store.dataDir);
+    const res = await dispatchLiveBrowserAction(
+      body as unknown as Parameters<typeof dispatchLiveBrowserAction>[0],
+      store.dataDir,
+    );
     return { handled: true, status: res.ok ? 200 : 400, payload: res };
   }
 

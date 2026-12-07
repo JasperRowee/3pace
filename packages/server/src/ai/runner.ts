@@ -89,6 +89,7 @@ import {
   type OpenAiToolDefinition,
   type OpenAiToolExecutor,
   type StreamRunHandle,
+  dedupeRepeatedFinalText,
   isApiOnlyHarnessEngine,
   isOpenAiCompatibleEngine,
   runCliEngine,
@@ -1092,6 +1093,71 @@ function updateTaskLineOnCompletion(
   tl.updatedAt = now;
 }
 
+function syncAutoPhaseStepsInDraft(
+  snap: AppBootstrapSnapshot,
+  threadId: string,
+  taskLineId: string | null | undefined,
+  botId: string,
+  turnPhase: BotTurnPhase,
+): void {
+  if (turnPhase !== "reading" && turnPhase !== "editing" && turnPhase !== "testing") return;
+  const tl =
+    (taskLineId ? (snap.taskLines ?? []).find((t) => t.id === taskLineId) : undefined) ??
+    (snap.taskLines ?? []).find(
+      (t) => t.threadId === threadId && t.leadBotId === botId && t.status === "running",
+    );
+  if (!tl || tl.status !== "running" || tl.liveTaskCard) return;
+  // Back off if the Bot explicitly synced its own steps or spawned subagents
+  if (tl.steps.some((s) => s.id.startsWith("sync_step_") || s.id.startsWith("subagent_"))) {
+    return;
+  }
+  const botName = snap.bots.find((b) => b.id === botId)?.name;
+  const phaseDefs: Array<{ id: string; title: string; phase: "reading" | "editing" | "testing" }> = [
+    { id: "auto_phase_investigate", title: "排查与定位", phase: "reading" },
+    { id: "auto_phase_implement", title: "修改与实现", phase: "editing" },
+    { id: "auto_phase_verify", title: "验证与收尾", phase: "testing" },
+  ];
+  const targetIdx = phaseDefs.findIndex((p) => p.phase === turnPhase);
+  if (targetIdx < 0) return;
+
+  const hasAutoSteps = tl.steps.some((s) => s.id.startsWith("auto_phase_"));
+  if (!hasAutoSteps) {
+    tl.steps = [];
+  }
+
+  for (let i = 0; i <= targetIdx; i += 1) {
+    const def = phaseDefs[i]!;
+    const existing = tl.steps.find((s) => s.id === def.id);
+    const desiredStatus: "running" | "done" = i < targetIdx ? "done" : "running";
+    if (existing) {
+      if (i < targetIdx && existing.status !== "done") {
+        existing.status = "done";
+      } else if (i === targetIdx && existing.status !== "running") {
+        existing.status = "running";
+      }
+    } else if (i === targetIdx) {
+      tl.steps.push({
+        id: def.id,
+        title: def.title,
+        status: desiredStatus,
+        ...(botName ? { assigneeName: botName } : {}),
+      });
+    }
+  }
+  // Ensure any later auto steps are not left running if phase moved backward
+  for (let i = targetIdx + 1; i < phaseDefs.length; i += 1) {
+    const existing = tl.steps.find((s) => s.id === phaseDefs[i]!.id);
+    if (existing && existing.status === "running") {
+      existing.status = "done";
+    }
+  }
+
+  const total = tl.steps.length;
+  const doneCount = tl.steps.filter((s) => s.status === "done").length;
+  tl.progressPct = total > 0 ? Math.round((doneCount / total) * 100) : 0;
+  tl.updatedAt = Date.now();
+}
+
 function parseToolStatus(statusText: string): { name: string; summary: string } | null {
   const clean = statusText.trim();
   if (!clean) return null;
@@ -1104,12 +1170,15 @@ function parseToolStatus(statusText: string): { name: string; summary: string } 
     return null;
   }
 
-  const explicitTool = clean.match(/^正在调用工具[:：]\s*(.+)$/);
+  const explicitTool = clean.match(/^正在调用工具[:：]\s*([^\s·]+)(?:\s*·\s*(.+))?$/);
   if (explicitTool && explicitTool[1]?.trim()) {
-    return { name: explicitTool[1].trim(), summary: clean };
+    return {
+      name: explicitTool[1].trim(),
+      summary: explicitTool[2]?.trim() || "",
+    };
   }
   if (clean.startsWith("正在调用工具")) {
-    return { name: "tool", summary: clean };
+    return { name: "tool", summary: "" };
   }
 
   const execCmd = clean.match(/^正在执行命令[:：]\s*(.+)$/);
@@ -1771,8 +1840,8 @@ export function buildSplitPromptContext(
     parts.push(
       [
         "[Read-Only Turn Mode · 本轮只读模式说明]",
-        "本轮仅处于「只读模式」：请在本条回复中暂不修改代码文件、不写入文档/表格、不执行具有写副作用的终端或后台变更操作，仅做只读分析与讨论。",
-        "你依然保留你本机/项目的真实读写与执行能力；本轮仅处于「只读模式」暂不动手修改。如果用户询问你「能不能写入/有没有权限做某事」，必须按你的真实底层能力如实回答（例如：可以，切到可写/执行模式即可立即动手），绝不可谎称自己没有权限！",
+        "原则：用户的明确授权（如说「开工/放行/去改吧」、点击「确认开工」或切换到执行模式）高于默认只读限制；在获得明确动手授权前，所有讨论、评审、方案打磨阶段保持只读，不修改代码文件、不写入文档/表格、不执行具有写副作用的终端或后台变更操作。",
+        "你依然保留你本机/项目的真实读写与执行能力；如果用户询问你「能不能写入/有没有权限做某事」，必须按你的真实底层能力如实回答（例如：可以，获准或切到执行模式即可立即动手），绝不可谎称自己没有权限！",
       ].join("\n"),
     );
   }
@@ -1841,7 +1910,7 @@ export function buildSplitPromptContext(
       `- Whenever the user asks you to remember a preference, rule, fact, or personal context (e.g. "记住 xxx"), you MUST call \`save_memory({ scope: "bot_general" | "bot_private" | "user_profile", content, action?: "append" | "replace" })\` (or \`POST ${collabServerUrl}/api/internal/memory/save\`) to persist it — never merely reply "记住了" without calling \`save_memory\`.`,
       `- Whenever the user asks to「列为设计规范 / 记住这个规范 / 写入团队记忆」, ALWAYS create or update a synced 3pace project doc (\`doc_create\` / \`doc_update\`) in addition to any local repo file, so teammates and their AIs across machines immediately share it.`,
       `- To wait passively with zero token cost for another teammate, a background process exit, a file change, or a timer, call \`schedule_wakeup({ triggerKind: "on_bot_complete" | "on_process_exit" | "on_file_change" | "after_delay", instruction, ... })\` (or \`POST ${collabServerUrl}/api/internal/wakeups\`) and finish your turn.`,
-      "【屏幕与小程序操控优先级】操作网页优先使用 browser_*（房间后台浏览器）；操作当前已打开的小程序优先使用 miniapp_read_page / miniapp_action（直接操控小程序 DOM，不抢占用户鼠标）；运行命令优先使用终端/Shell。严禁为了操作网页或小程序去开启 Computer Use（本机屏幕接管），仅当用户明确要求操作外部 macOS 桌面软件时才允许使用 Computer Use。",
+      "【屏幕与小程序操控优先级】预览网页、检查 UI 布局或调试前端代码时，优先调用 3pace 内置的 browser_navigate / browser_screenshot / browser_action（支持 eval / console 读取控制台与执行检查）或 miniapp_read_page / miniapp_action（直接读取或操控当前小程序 DOM，不抢占用户鼠标），让用户在右侧共享屏幕中实时观看，不要擅自打开外部浏览器。运行命令优先使用终端/Shell。严禁为了操作网页或小程序去开启 Computer Use（本机屏幕接管），仅当用户明确要求操作外部 macOS 桌面软件时才允许使用 Computer Use。",
     ].join("\n"),
   );
 
@@ -3899,6 +3968,7 @@ export function stopAiRunByTaskLineId(
         if (bot) {
           bot.busy = false;
           bot.turnPhase = "idle";
+          bot.activeThreadId = null;
           bot.activeSurface = null;
           bot.currentActivity = null;
         }
@@ -3964,6 +4034,7 @@ export function stopThreadAiRun(
       if (bot) {
         bot.busy = false;
         bot.turnPhase = "idle";
+        bot.activeThreadId = null;
         bot.activeSurface = null;
         bot.currentActivity = null;
       }
@@ -4019,6 +4090,7 @@ export function stopThreadAiRun(
       if (bot.busy || (bot.turnPhase && bot.turnPhase !== "idle")) {
         bot.busy = false;
         bot.turnPhase = "idle";
+        bot.activeThreadId = null;
         bot.activeSurface = null;
         bot.currentActivity = null;
         stoppedAny = true;
@@ -4129,6 +4201,7 @@ export function steerThreadAiRun(
     const prevBot = snap.bots.find((b) => b.id === prev.botId);
     if (prevBot) {
       prevBot.busy = false;
+      prevBot.activeThreadId = null;
       prevBot.currentActivity = null;
     }
     const msg = (snap.messagesByThread[threadId] ?? []).find((m) => m.id === prev.messageId);
@@ -4256,17 +4329,55 @@ const DELEGATE_TOOL_NAMES = new Set([
 
 const TEST_CMD_RE = /\b(test|vitest|jest|tsc|typecheck|build|pytest|lint|eslint|cargo\s+test|go\s+test|check)\b/i;
 
+function extractConciseToolTarget(summary: string | null | undefined, toolName: string): string | null {
+  if (!summary) return null;
+  const trimmed = summary.trim();
+  if (!trimmed) return null;
+  if (
+    trimmed === toolName ||
+    /^正在(?:调用工具|执行命令|读取文件|修改文件|搜索网页|思考|处理)[…\.。]?$/.test(trimmed)
+  ) {
+    return null;
+  }
+  const strippedPrefix = trimmed.replace(/^正在(?:调用工具|执行命令|读取文件|修改文件|搜索网页)[:：]\s*/, "").trim();
+  if (!strippedPrefix || strippedPrefix.toLowerCase() === toolName.toLowerCase()) return null;
+  // If it looks like a file path, extract basename
+  if (/[/\\]/.test(strippedPrefix) && !/^https?:\/\//i.test(strippedPrefix) && !/\s/.test(strippedPrefix)) {
+    const base = strippedPrefix.replace(/\/+$/, "").split(/[/\\]/).filter(Boolean).pop();
+    if (base) return base.slice(0, 36);
+  }
+  return strippedPrefix.replace(/\s+/g, " ").slice(0, 36);
+}
+
+function extractConciseCommandTarget(summary: string | null | undefined): string | null {
+  if (!summary) return null;
+  const clean = summary.replace(/^正在执行命令[:：]\s*/, "").trim().replace(/\s+/g, " ");
+  if (!clean || /^正在执行命令/.test(clean)) return null;
+  const specificTestMatch = clean.match(/\b(vitest|jest|pytest|typecheck|tsc|eslint|cargo\s+test|go\s+test)\b/i);
+  if (specificTestMatch?.[1]) {
+    return specificTestMatch[1];
+  }
+  const genericTestMatch = clean.match(/\b(lint|build|test)\b/i);
+  if (genericTestMatch?.[1]) {
+    return genericTestMatch[1];
+  }
+  // Drop leading cd ... && prefix if present
+  const afterCd = clean.replace(/^cd\s+[^&;]+&&\s*/i, "").trim();
+  return (afterCd || clean).slice(0, 28);
+}
+
 export function classifyToolTurnPhase(
   toolName: string,
   summary?: string | null,
-): { turnPhase: BotTurnPhase; currentActivity: string } {
+): { turnPhase: BotTurnPhase; currentActivity: string | null } {
   const normalized = toolName
     .trim()
     .toLowerCase()
     .replace(/^mcp__[^_]+__/, "")
     .replace(/^3pace__/, "");
+  const target = extractConciseToolTarget(summary, normalized);
   if (!normalized) {
-    return { turnPhase: "thinking", currentActivity: "思考中" };
+    return { turnPhase: "thinking", currentActivity: null };
   }
   if (
     DELEGATE_TOOL_NAMES.has(normalized) ||
@@ -4274,7 +4385,7 @@ export function classifyToolTurnPhase(
     normalized.startsWith("delegate_") ||
     normalized.startsWith("handoff_")
   ) {
-    return { turnPhase: "delegating", currentActivity: "派单协作中" };
+    return { turnPhase: "delegating", currentActivity: target ? `派单 ${target}` : null };
   }
   if (
     normalized === "run_command" ||
@@ -4283,13 +4394,23 @@ export function classifyToolTurnPhase(
     normalized === "exec" ||
     normalized === "terminal"
   ) {
+    const cmdTarget = extractConciseCommandTarget(summary);
     if (summary && TEST_CMD_RE.test(summary)) {
-      return { turnPhase: "testing", currentActivity: "正在测试验证" };
+      return { turnPhase: "testing", currentActivity: cmdTarget ? `运行 ${cmdTarget}` : null };
     }
-    return { turnPhase: "editing", currentActivity: "正在动手中" };
+    return { turnPhase: "editing", currentActivity: cmdTarget ? `运行 ${cmdTarget}` : null };
   }
   if (READ_TOOL_NAMES.has(normalized) || normalized.startsWith("read_") || normalized.startsWith("list_")) {
-    return { turnPhase: "reading", currentActivity: "正在查资料 / 读代码" };
+    if (!target) {
+      return { turnPhase: "reading", currentActivity: null };
+    }
+    if (normalized === "miniapp_read_page") {
+      return { turnPhase: "reading", currentActivity: `查看 ${target}` };
+    }
+    if (normalized === "grep" || normalized === "grep_search" || normalized === "ripgrep" || normalized === "search_web" || normalized === "web_search") {
+      return { turnPhase: "reading", currentActivity: `搜索 ${target}` };
+    }
+    return { turnPhase: "reading", currentActivity: `读取 ${target}` };
   }
   if (
     EDIT_TOOL_NAMES.has(normalized) ||
@@ -4297,9 +4418,15 @@ export function classifyToolTurnPhase(
     normalized.startsWith("write_") ||
     normalized.startsWith("edit_")
   ) {
-    return { turnPhase: "editing", currentActivity: "正在动手中" };
+    if (!target) {
+      return { turnPhase: "editing", currentActivity: null };
+    }
+    if (normalized.startsWith("browser_") || normalized === "miniapp_action") {
+      return { turnPhase: "editing", currentActivity: `查看 ${target}` };
+    }
+    return { turnPhase: "editing", currentActivity: `编辑 ${target}` };
   }
-  return { turnPhase: "thinking", currentActivity: "思考中" };
+  return { turnPhase: "thinking", currentActivity: target };
 }
 
 const STREAM_P2P_PUSH_INTERVAL_MS = 1_500;
@@ -4355,13 +4482,14 @@ export function startThreadAiRun(
     if (bot) {
       bot.busy = true;
       bot.turnPhase = "accepted";
+      bot.activeThreadId = params.threadId;
       bot.currentActivity = steer.steered
         ? `正在调整方向：${cleanUserTitle.slice(0, 24)}`
         : blindOrch
           ? `正在筹备盲评候选：${cleanUserTitle.slice(0, 24)}`
           : planOrch
             ? `正在规划拆解任务：${cleanUserTitle.slice(0, 24)}`
-            : "已接单";
+            : null;
     }
     if (params.trackTaskLine !== false) {
       snap.taskLines ??= [];
@@ -4777,28 +4905,37 @@ export function startThreadAiRun(
     pendingStatusText = null;
   };
 
-  const applyStatus = (statusText: string, explicitPhase?: { turnPhase: BotTurnPhase; currentActivity: string }) => {
+  const applyStatus = (statusText: string, explicitPhase?: { turnPhase: BotTurnPhase; currentActivity: string | null }) => {
     if (activeRuns.get(runKey) !== run) return;
     lastStatusText = statusText;
     lastStatusAt = Date.now();
     const parsedTool = explicitPhase ? null : parseToolStatus(statusText);
     const derived = explicitPhase ?? (parsedTool ? classifyToolTurnPhase(parsedTool.name, parsedTool.summary) : null);
     let nextPhase: BotTurnPhase | null = derived?.turnPhase ?? null;
-    let nextActivity = derived?.currentActivity ?? statusText;
+    const isGenericStatusText = /^正在(?:思考|处理|调用工具|执行命令|读取文件|修改文件|搜索网页)[…\.。]?$|^思考中$/.test(statusText.trim());
+    let nextActivity: string | null = derived
+      ? derived.currentActivity
+      : isGenericStatusText
+        ? null
+        : statusText;
     store.mutate("ai_stage", (snap) => {
       const b = snap.bots.find((item) => item.id === params.bot.id);
       if (b) {
+        b.activeThreadId = params.threadId;
         if (derived) {
           b.turnPhase = derived.turnPhase;
           b.currentActivity = derived.currentActivity;
         } else {
-          b.currentActivity = statusText;
+          b.currentActivity = nextActivity;
           if (b.turnPhase === "starting" || b.turnPhase === "accepted") {
             b.turnPhase = "thinking";
             nextPhase = "thinking";
-            nextActivity = "思考中";
+            nextActivity = null;
           }
         }
+      }
+      if (nextPhase) {
+        syncAutoPhaseStepsInDraft(snap, params.threadId, run.taskLineId, params.bot.id, nextPhase);
       }
       if (run.toolCalls.length > 0) {
         if (!suppressVisiblePlaceholder) {
@@ -4820,15 +4957,17 @@ export function startThreadAiRun(
     resetIdleWatchdog();
     if (activeRuns.get(runKey) !== run) return;
     const classified = tool.state === "done"
-      ? { turnPhase: "thinking" as BotTurnPhase, currentActivity: "思考中" }
+      ? { turnPhase: "thinking" as BotTurnPhase, currentActivity: null }
       : classifyToolTurnPhase(tool.name, tool.summary);
     store.mutate("ai_tool_step_sync", (snap) => {
       const b = snap.bots.find((item) => item.id === params.bot.id);
       if (b) {
         b.turnPhase = classified.turnPhase;
+        b.activeThreadId = params.threadId;
         b.currentActivity = classified.currentActivity;
       }
       syncToolEventToTaskLineInDraft(snap, params.threadId, run.taskLineId, params.bot.id, tool);
+      syncAutoPhaseStepsInDraft(snap, params.threadId, run.taskLineId, params.bot.id, classified.turnPhase);
     });
     pushP2pPhase(classified.turnPhase, classified.currentActivity);
   };
@@ -4884,7 +5023,8 @@ export function startThreadAiRun(
         const b = snap.bots.find((item) => item.id === params.bot.id);
         if (b) {
           b.turnPhase = "thinking";
-          b.currentActivity = lastStatusText;
+          b.activeThreadId = params.threadId;
+          b.currentActivity = needsPlanOrchestration ? "正在拆解执行计划…" : null;
         }
         if (run.toolCalls.length > 0) {
           if (!suppressVisiblePlaceholder) {
@@ -5066,11 +5206,13 @@ export function startThreadAiRun(
               if (b && !keepBusy) {
                 b.busy = false;
                 b.turnPhase = "idle";
+                b.activeThreadId = null;
                 b.activeSurface = null;
                 b.currentActivity = null;
               } else if (b && keepBusy) {
                 b.busy = true;
                 b.turnPhase = "thinking";
+                b.activeThreadId = params.threadId;
               }
             });
             emitTurnCompleteOnce(run, {
@@ -5246,6 +5388,7 @@ export function startThreadAiRun(
             if (b) {
               b.busy = false;
               b.turnPhase = "waiting_approval";
+              b.activeThreadId = params.threadId;
               b.activeSurface = null;
               b.currentActivity = "等你拍板";
             }
@@ -5300,11 +5443,13 @@ export function startThreadAiRun(
           if (bot && !keepLeadBusyForWorkers) {
             bot.busy = false;
             bot.turnPhase = ownAwaitingApproval ? "waiting_approval" : "idle";
+            bot.activeThreadId = ownAwaitingApproval ? params.threadId : null;
             bot.activeSurface = null;
             bot.currentActivity = ownAwaitingApproval ? "等你拍板" : null;
           } else if (bot && keepLeadBusyForWorkers) {
             bot.busy = true;
             bot.turnPhase = "delegating";
+            bot.activeThreadId = params.threadId;
             bot.currentActivity = "派单协作中";
           }
 
@@ -5359,20 +5504,7 @@ export function startThreadAiRun(
             }
           }
 
-          const dedupeDoubled = (raw: string): string => {
-            const trimmed = raw.trim();
-            if (trimmed.length < 40) return raw;
-            const mid = Math.floor(trimmed.length / 2);
-            for (let offset = -2; offset <= 2; offset += 1) {
-              const splitIdx = mid + offset;
-              if (splitIdx <= 20 || splitIdx >= trimmed.length - 20) continue;
-              const left = trimmed.slice(0, splitIdx).trim();
-              const right = trimmed.slice(splitIdx).trim();
-              if (left.length >= 20 && left === right) return left;
-            }
-            return raw;
-          };
-          const cleanOutput = dedupeDoubled(output);
+          const cleanOutput = dedupeRepeatedFinalText(output);
           const existingMsg = (snap.messagesByThread[params.threadId] ?? []).find((m) => m.id === placeholder.id);
           if (existingMsg) {
             markRunningToolCallsDone(run.toolCalls);
@@ -5380,7 +5512,7 @@ export function startThreadAiRun(
             if (!existingMsg.text.trim() || finalOutput) {
               existingMsg.text = cleanOutput;
             }
-            resolvedText = dedupeDoubled(existingMsg.text || fallbackText);
+            resolvedText = dedupeRepeatedFinalText(existingMsg.text || fallbackText);
             existingMsg.text = resolvedText;
             autoAttachBotFileLinks(store, existingMsg);
             if (params.blindResult) {

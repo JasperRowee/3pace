@@ -17,6 +17,7 @@ import {
   type ReviewDiffItem,
   type SkillItem,
   type WorkflowExecutionMode,
+  type WorkflowNetDefinition,
   type WorkflowNetEdge,
   type WorkflowNetNode,
   type WorkflowTopMode,
@@ -86,7 +87,12 @@ import {
   resolveEffectiveRhythms,
 } from "./ComposerControls.tsx";
 import { ForwardMessageModal, type ForwardMessageTarget } from "./ForwardMessageModal.tsx";
-import { MessageBubbleRow } from "./MessageBubbleRow.tsx";
+import {
+  LiveTaskStepsChecklist,
+  MessageBubbleRow,
+  filterConcreteBotActivity,
+} from "./MessageBubbleRow.tsx";
+import { WorkflowNetEditorModal } from "./WorkflowNetEditorModal.tsx";
 import {
   buildLiveModelOptions,
   formatModelLabel,
@@ -1004,58 +1010,114 @@ export function ChatStream({
     return () => window.removeEventListener(THREAD_DISCUSSION_SYNC_EVENT, onSync);
   }, [currentThreadId, group]);
 
-  const handleGreenlightAndLaunchFromBotMsg = useCallback(async () => {
-    if (greenlightingLatestBot || !currentThreadId) return;
-    setGreenlightingLatestBot(true);
-    try {
-      const res = await desktopApi.greenlightThread(currentThreadId);
-      if (res.ok) {
-        const nextDisc: DiscussionChannelState = res.discussionState ?? {
-          ...activeDiscussion,
-          enabled: true,
-          style: activeDiscussion.style ?? "free",
-          oneShotWriteUnlocked: true,
-          unlockedAt: Date.now(),
-        };
-        await desktopApi.sendMessage({
-          threadId: currentThreadId,
-          text: "按已确认方案开工执行",
-          discussion: nextDisc,
+  const [workflowEditorModal, setWorkflowEditorModal] = useState<{
+    open: boolean;
+    net: WorkflowNetDefinition | null;
+    ephemeralMode: boolean;
+  }>({ open: false, net: null, ephemeralMode: true });
+
+  const handleOpenWorkflowEditor = useCallback(() => {
+    if (!currentThreadId) return;
+    if (attachedWorkflow) {
+      if (
+        attachedWorkflow.ephemeral &&
+        Array.isArray(attachedWorkflow.nodes) &&
+        Array.isArray(attachedWorkflow.edges)
+      ) {
+        const now = Date.now();
+        setWorkflowEditorModal({
+          open: true,
+          net: {
+            id: "",
+            name: attachedWorkflow.netName,
+            kind: "run",
+            enabled: true,
+            threadId: currentThreadId,
+            projectId: resolvedProjectId ?? null,
+            nodes: attachedWorkflow.nodes,
+            edges: attachedWorkflow.edges,
+            createdAt: now,
+            updatedAt: now,
+          },
+          ephemeralMode: true,
         });
-        if (!group) {
-          const relockedDisc: DiscussionChannelState = {
+        return;
+      }
+      if (attachedWorkflow.netId) {
+        const existingNet =
+          (snapshot.workflowNets ?? []).find((n) => n.id === attachedWorkflow.netId) ?? null;
+        setWorkflowEditorModal({
+          open: true,
+          net: existingNet,
+          ephemeralMode: !existingNet,
+        });
+        return;
+      }
+    }
+    setWorkflowEditorModal({
+      open: true,
+      net: null,
+      ephemeralMode: true,
+    });
+  }, [attachedWorkflow, currentThreadId, resolvedProjectId, snapshot.workflowNets]);
+
+  const handleGreenlightAndLaunchFromBotMsg = useCallback(
+    async (msg?: Message) => {
+      if (greenlightingLatestBot || !currentThreadId) return;
+      setGreenlightingLatestBot(true);
+      try {
+        const res = await desktopApi.greenlightThread(currentThreadId);
+        if (res.ok) {
+          const nextDisc: DiscussionChannelState = res.discussionState ?? {
             ...activeDiscussion,
             enabled: true,
             style: activeDiscussion.style ?? "free",
-            oneShotWriteUnlocked: false,
-            unlockedAt: null,
+            oneShotWriteUnlocked: true,
+            unlockedAt: Date.now(),
           };
-          setDmDiscussionByThread((prev) => ({
-            ...prev,
-            [currentThreadId]: relockedDisc,
-          }));
-          setCachedThreadDiscussion(currentThreadId, relockedDisc);
-          window.dispatchEvent(
-            new CustomEvent(THREAD_DISCUSSION_SYNC_EVENT, {
-              detail: { threadId: currentThreadId, discussion: relockedDisc },
-            }),
-          );
+          const targetBotName = (
+            (msg?.senderBotId ? botMap.get(msg.senderBotId)?.name : undefined) ??
+            msg?.senderName ??
+            ""
+          ).trim();
+          await desktopApi.sendMessage({
+            threadId: currentThreadId,
+            text: targetBotName
+              ? `@${targetBotName} 按已确认方案开工执行`
+              : "按已确认方案开工执行",
+            replyToId: msg?.id,
+            targetBotId: msg?.senderBotId,
+            discussion: nextDisc,
+          });
+          if (!group) {
+            const relockedDisc: DiscussionChannelState = {
+              ...activeDiscussion,
+              enabled: true,
+              style: activeDiscussion.style ?? "free",
+              oneShotWriteUnlocked: false,
+              unlockedAt: null,
+            };
+            setDmDiscussionByThread((prev) => ({
+              ...prev,
+              [currentThreadId]: relockedDisc,
+            }));
+            setCachedThreadDiscussion(currentThreadId, relockedDisc);
+            window.dispatchEvent(
+              new CustomEvent(THREAD_DISCUSSION_SYNC_EVENT, {
+                detail: { threadId: currentThreadId, discussion: relockedDisc },
+              }),
+            );
+          }
+          await refreshSnapshot();
         }
-        await refreshSnapshot();
+      } finally {
+        setGreenlightingLatestBot(false);
       }
-    } finally {
-      setGreenlightingLatestBot(false);
-    }
-  }, [greenlightingLatestBot, currentThreadId, group, activeDiscussion, refreshSnapshot]);
-
-  const latestBotLaunchActions = useMemo(
-    () => ({
-      onStartWork: () => void handleGreenlightAndLaunchFromBotMsg(),
-      onEditWorkflow: () => onOpenWorkflowPanel?.(),
-      launching: greenlightingLatestBot,
-    }),
-    [handleGreenlightAndLaunchFromBotMsg, onOpenWorkflowPanel, greenlightingLatestBot],
+    },
+    [greenlightingLatestBot, currentThreadId, group, activeDiscussion, botMap, refreshSnapshot],
   );
+
+  void onOpenWorkflowPanel;
 
   // Sync per-thread loop override when group/thread snapshot updates externally
   const serverLoopEnabled = Boolean(group ? (group.loopEnabled ?? thread?.loopEnabled) : thread?.loopEnabled);
@@ -1143,12 +1205,18 @@ export function ChatStream({
 
   const isAssistant = Boolean(dmBot && dmBot.id === snapshot.me.assistantBotId);
 
+  const isBotActiveInThread = useCallback((b: Bot | undefined, tid: string | undefined): boolean => {
+    if (!b) return false;
+    if (b.activeThreadId && tid && b.activeThreadId !== tid) return false;
+    return Boolean(b.busy || isActiveBotTurnPhase(b.turnPhase));
+  }, []);
+
   const isThreadBusy = useMemo(() => {
     if (dmBot) {
-      return Boolean(dmBot.busy || isActiveBotTurnPhase(dmBot.turnPhase));
+      return isBotActiveInThread(dmBot, currentThreadId);
     }
-    return memberBots.some((b) => b.busy || isActiveBotTurnPhase(b.turnPhase));
-  }, [dmBot, memberBots]);
+    return memberBots.some((b) => isBotActiveInThread(b, currentThreadId));
+  }, [dmBot, memberBots, currentThreadId, isBotActiveInThread]);
 
   const isSpecificThreadBusy = useCallback(
     (tid: string): boolean => {
@@ -1156,19 +1224,19 @@ export function ChatStream({
       if (!th) return false;
       if (th.kind === "bot_dm") {
         const b = botMap.get(th.targetId);
-        return Boolean(b && (b.busy || isActiveBotTurnPhase(b.turnPhase)));
+        return isBotActiveInThread(b, tid);
       }
       if (th.kind === "group") {
         const g = snapshot.groups.find((gr) => gr.id === th.targetId);
         if (!g) return false;
         return g.memberBotIds.some((id) => {
           const b = botMap.get(id);
-          return Boolean(b && (b.busy || isActiveBotTurnPhase(b.turnPhase)));
+          return isBotActiveInThread(b, tid);
         });
       }
       return false;
     },
-    [snapshot.threads, snapshot.groups, botMap],
+    [snapshot.threads, snapshot.groups, botMap, isBotActiveInThread],
   );
 
   const groupFriends = useMemo(
@@ -2958,19 +3026,26 @@ export function ChatStream({
     }
     if (dmBot) return dmBot;
     return (
-      memberBots.find((b) => b.busy || isActiveBotTurnPhase(b.turnPhase)) ??
+      memberBots.find((b) => isBotActiveInThread(b, currentThreadId)) ??
       memberBots[0]
     );
   })();
 
+  const instantLiveBotActiveHere =
+    !instantLiveDraftBot?.activeThreadId || instantLiveDraftBot.activeThreadId === currentThreadId;
   const instantLivePhase: BotTurnPhase =
-    instantLiveDraftBot && isActiveBotTurnPhase(instantLiveDraftBot.turnPhase)
+    instantLiveDraftBot && instantLiveBotActiveHere && isActiveBotTurnPhase(instantLiveDraftBot.turnPhase)
       ? instantLiveDraftBot.turnPhase!
       : "thinking";
   const instantLivePhaseLabel = BOT_TURN_PHASE_LABELS[instantLivePhase];
+  const instantLiveConcreteActivity = instantLiveBotActiveHere
+    ? filterConcreteBotActivity(instantLiveDraftBot?.currentActivity, instantLivePhaseLabel)
+    : null;
   const instantLiveAvatarState = avatarStateForTurnPhase(instantLivePhase) ?? "thinking";
+  const instantLiveAccentColor = instantLiveDraftBot ? botInk(instantLiveDraftBot) : undefined;
   const instantLivePhaseDotColor =
-    instantLivePhase === "waiting_approval"
+    instantLiveAccentColor ??
+    (instantLivePhase === "waiting_approval"
       ? "#f59e0b"
       : instantLivePhase === "delegating"
         ? "#6366f1"
@@ -2978,7 +3053,24 @@ export function ChatStream({
           ? "#10b981"
           : instantLivePhase === "editing"
             ? "#3b82f6"
-            : "var(--ink-primary)";
+            : "var(--ink-primary)");
+
+  const instantLiveTaskLine = useMemo(() => {
+    if (!currentThreadId) return null;
+    const candidates = snapshot.taskLines.filter(
+      (tl) =>
+        tl.threadId === currentThreadId &&
+        (tl.status === "running" || tl.status === "waiting_user") &&
+        Array.isArray(tl.steps) &&
+        tl.steps.length > 0,
+    );
+    if (candidates.length === 0) return null;
+    if (instantLiveDraftBot?.id) {
+      const byBot = candidates.find((tl) => tl.leadBotId === instantLiveDraftBot.id);
+      if (byBot) return byBot;
+    }
+    return candidates.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))[0] ?? null;
+  }, [currentThreadId, snapshot.taskLines, instantLiveDraftBot?.id]);
 
   return (
     <section
@@ -3290,7 +3382,11 @@ export function ChatStream({
                   onEnterExecuteFromInterview={handleEnterExecuteFromInterview}
                   launchActions={
                     latestBotMsgId === msg.id && !streamingMessageIds.has(msg.id)
-                      ? latestBotLaunchActions
+                      ? {
+                          onStartWork: () => void handleGreenlightAndLaunchFromBotMsg(msg),
+                          onEditWorkflow: handleOpenWorkflowEditor,
+                          launching: greenlightingLatestBot,
+                        }
                       : undefined
                   }
                   onOpenDoc={handleOpenDocCallback}
@@ -3328,49 +3424,58 @@ export function ChatStream({
                   )}
                 </div>
                 <div
-                  className="tp-bot-bubble-live tp-msg-bubble-body inline-flex max-w-[calc(100%-36px)] min-w-0 items-center gap-2.5 rounded-[16px] rounded-bl-[5px] px-3 py-2"
-                  style={{
-                    fontSize: 12.5,
-                    lineHeight: 1.4,
-                    color: "var(--ink-secondary)",
-                    border: "0.5px solid var(--edge-hairline)",
-                  }}
+                  className="tp-bot-bubble-live tp-msg-bubble-body inline-flex max-w-[calc(100%-36px)] min-w-0 flex-col gap-2 rounded-[16px] rounded-bl-[5px] px-3 py-2"
+                  style={
+                    {
+                      fontSize: 12.5,
+                      lineHeight: 1.4,
+                      color: "var(--ink-secondary)",
+                      "--tp-bot-accent": instantLiveAccentColor,
+                    } as CSSProperties
+                  }
                 >
-                  <div className="flex min-w-0 items-center gap-2">
-                    <span
-                      className="inline-flex shrink-0 items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium text-[var(--ink-primary)]"
-                      style={{
-                        background: "color-mix(in srgb, var(--bg-subtle) 85%, transparent)",
-                        border: "0.5px solid var(--edge-hairline)",
-                      }}
-                    >
+                  <div className="flex min-w-0 items-center justify-between gap-2.5">
+                    <div className="flex min-w-0 items-center gap-2">
                       <span
-                        aria-hidden="true"
-                        className="inline-block h-1.5 w-1.5 shrink-0 rounded-full animate-pulse"
-                        style={{ background: instantLivePhaseDotColor }}
-                      />
-                      <span>{instantLivePhaseLabel}</span>
-                    </span>
-                    {instantLiveDraftBot?.currentActivity?.trim() &&
-                    instantLiveDraftBot.currentActivity.trim() !== instantLivePhaseLabel ? (
-                      <span
-                        className="truncate text-[12px] text-[var(--ink-tertiary)]"
-                        title={instantLiveDraftBot.currentActivity.trim()}
+                        className="inline-flex shrink-0 items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium text-[var(--ink-primary)]"
+                        style={{
+                          background: "color-mix(in srgb, var(--bg-subtle) 85%, transparent)",
+                          border: "0.5px solid var(--edge-hairline)",
+                        }}
                       >
-                        {instantLiveDraftBot.currentActivity.trim()}
+                        <span
+                          aria-hidden="true"
+                          className="inline-block h-1.5 w-1.5 shrink-0 rounded-full animate-pulse"
+                          style={{ background: instantLivePhaseDotColor }}
+                        />
+                        <span>{instantLivePhaseLabel}</span>
                       </span>
+                      {instantLiveConcreteActivity ? (
+                        <span
+                          className="truncate text-[12px] text-[var(--ink-tertiary)]"
+                          title={instantLiveConcreteActivity}
+                        >
+                          {instantLiveConcreteActivity}
+                        </span>
+                      ) : null}
+                    </div>
+                    {isThreadBusy ? (
+                      <button
+                        type="button"
+                        disabled={stopping}
+                        onClick={() => void handleStop()}
+                        className="tp-press shrink-0 rounded-full bg-transparent px-2 py-0.5 text-[11px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer disabled:opacity-50"
+                        style={{ border: "0.5px solid var(--edge-hairline)" }}
+                      >
+                        {stopping ? "停止中…" : "停止"}
+                      </button>
                     ) : null}
                   </div>
-                  {isThreadBusy ? (
-                    <button
-                      type="button"
-                      disabled={stopping}
-                      onClick={() => void handleStop()}
-                      className="tp-press shrink-0 rounded-full bg-transparent px-2 py-0.5 text-[11px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer disabled:opacity-50"
-                      style={{ border: "0.5px solid var(--edge-hairline)" }}
-                    >
-                      {stopping ? "停止中…" : "停止"}
-                    </button>
+                  {instantLiveTaskLine && instantLiveTaskLine.steps.length > 0 ? (
+                    <LiveTaskStepsChecklist
+                      steps={instantLiveTaskLine.steps}
+                      accentColor={instantLiveAccentColor}
+                    />
                   ) : null}
                 </div>
               </div>
@@ -3795,37 +3900,45 @@ export function ChatStream({
               </div>
             ) : null}
 
-            {/* Attached Workflow Net Chip (from RoomWorkflowPanel) */}
+            {/* Attached Workflow Net Chip (clickable to re-open & edit before sending) */}
             {attachedWorkflow ? (
               <div className="flex flex-wrap items-center gap-1.5 pb-0.5">
-                <span
-                  className="inline-flex h-[24px] max-w-full items-center gap-1.5 rounded-[7px] px-2 text-[11.5px] font-medium text-[var(--ink-primary)]"
+                <div
+                  className="inline-flex h-[24px] max-w-full items-center gap-1 rounded-[7px] pl-2 pr-1 text-[11.5px] font-medium text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-hover)]"
                   style={{
                     background: "var(--bg-subtle)",
                     border: "0.5px solid var(--edge-hairline)",
                   }}
                 >
-                  <Zap size={11} strokeWidth={2} className="shrink-0 text-[var(--ink-secondary)]" />
-                  <span className="truncate">
-                    {attachedWorkflow.ephemeral
-                      ? `临时工作流：${attachedWorkflow.netName}`
-                      : `工作流：${attachedWorkflow.netName}`}
-                  </span>
+                  <button
+                    type="button"
+                    onClick={handleOpenWorkflowEditor}
+                    title="点击编辑工作流步骤"
+                    className="inline-flex min-w-0 cursor-pointer items-center gap-1.5 border-0 bg-transparent p-0 text-left text-[11.5px] font-medium text-[var(--ink-primary)] outline-none"
+                  >
+                    <Zap size={11} strokeWidth={2} className="shrink-0 text-[var(--ink-secondary)]" />
+                    <span className="truncate">
+                      {attachedWorkflow.ephemeral
+                        ? `临时工作流：${attachedWorkflow.netName}`
+                        : `工作流：${attachedWorkflow.netName}`}
+                    </span>
+                  </button>
                   <button
                     type="button"
                     aria-label="移除挂载的工作流"
                     title="移除工作流"
-                    onClick={() =>
+                    onClick={(e) => {
+                      e.stopPropagation();
                       setAttachedWorkflowByThread((prev) => ({
                         ...prev,
                         [thread.id]: null,
-                      }))
-                    }
+                      }));
+                    }}
                     className="tp-press inline-flex h-[16px] w-[16px] shrink-0 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent text-[var(--ink-tertiary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
                   >
                     <X size={10.5} strokeWidth={2} />
                   </button>
-                </span>
+                </div>
               </div>
             ) : null}
 
@@ -4315,6 +4428,14 @@ export function ChatStream({
         onForwarded={() => {
           handleExitMultiSelect();
         }}
+      />
+      <WorkflowNetEditorModal
+        open={workflowEditorModal.open}
+        net={workflowEditorModal.net}
+        ephemeralMode={workflowEditorModal.ephemeralMode}
+        threadId={thread.id}
+        projectId={resolvedProjectId}
+        onClose={() => setWorkflowEditorModal((prev) => ({ ...prev, open: false }))}
       />
     </section>
   );

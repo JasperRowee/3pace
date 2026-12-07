@@ -1415,7 +1415,35 @@ export function ChatMessageItem({
     return compileMemberMatcher(fallbackMembers);
   }, [conversationMembers, groupBots, fallbackBot, friends, apiBase]);
 
-  const isRemoteHuman = Boolean(
+  // Bot Avatar Defense-in-Depth: whenever msg.role === "bot" and a Bot matches senderBotId or senderName,
+  // ALWAYS treat it as a Bot and render BotAvatar — never grey human initials even if isRemoteFriend was set.
+  const matchedBotIdentity = useMemo<Bot | undefined>(() => {
+    if (msg.role === "user" || msg.role === "system") return undefined;
+    if (msg.senderBotId) {
+      const exact = botMap.get(msg.senderBotId);
+      if (exact) return exact;
+      for (const candidate of botMap.values()) {
+        if (candidate.id.endsWith(`:${msg.senderBotId}`) || msg.senderBotId.endsWith(`:${candidate.id}`)) {
+          return candidate;
+        }
+      }
+    }
+    if (msg.role === "bot" && msg.senderName) {
+      const normalizedName = msg.senderName.trim().toLowerCase();
+      const fromGroup = groupBots.find((b) => b.name.trim().toLowerCase() === normalizedName);
+      if (fromGroup) return fromGroup;
+      for (const candidate of botMap.values()) {
+        if (candidate.name.trim().toLowerCase() === normalizedName) return candidate;
+      }
+    }
+    return undefined;
+  }, [msg.role, msg.senderBotId, msg.senderName, botMap, groupBots]);
+
+  const isDefiniteBotMessage = Boolean(
+    msg.role === "bot" && (matchedBotIdentity || msg.senderBotId || (!msg.senderFriendId && !msg.isRemoteFriend)),
+  );
+
+  const isRemoteHuman = !isDefiniteBotMessage && Boolean(
     msg.isRemoteFriend ||
       msg.senderFriendId ||
       (!msg.senderBotId && msg.role !== "user" && msg.role !== "system"),
@@ -1436,25 +1464,9 @@ export function ChatMessageItem({
 
   const rawSenderBot = useMemo<Bot | undefined>(() => {
     if (msg.role === "user" || msg.role === "system" || isRemoteHuman) return undefined;
-    if (msg.senderBotId) {
-      const exact = botMap.get(msg.senderBotId);
-      if (exact) return exact;
-      for (const candidate of botMap.values()) {
-        if (candidate.id.endsWith(`:${msg.senderBotId}`) || msg.senderBotId.endsWith(`:${candidate.id}`)) {
-          return candidate;
-        }
-      }
-    }
-    if (msg.senderName) {
-      const normalizedName = msg.senderName.trim().toLowerCase();
-      const fromGroup = groupBots.find((b) => b.name.trim().toLowerCase() === normalizedName);
-      if (fromGroup) return fromGroup;
-      for (const candidate of botMap.values()) {
-        if (candidate.name.trim().toLowerCase() === normalizedName) return candidate;
-      }
-    }
+    if (matchedBotIdentity) return matchedBotIdentity;
     return fallbackBot;
-  }, [msg.role, isRemoteHuman, msg.senderBotId, msg.senderName, botMap, groupBots, fallbackBot]);
+  }, [msg.role, isRemoteHuman, matchedBotIdentity, fallbackBot]);
 
   const msgMeta = msg as Message & {
     senderAvatarShape?: string | null;
@@ -2389,7 +2401,11 @@ export function ChatMessageItem({
   const hasActiveTaskCard = Boolean(
     msg.liveTaskCard && !isTerminalTaskCard && !hasPendingTaskApproval && !isStaleZombieTaskCard,
   );
-  const isSenderBotActive = isBotTurnActive(rawSenderBot);
+  const isSenderBotActive = Boolean(
+    rawSenderBot &&
+      isBotTurnActive(rawSenderBot) &&
+      (!rawSenderBot.activeThreadId || rawSenderBot.activeThreadId === msg.threadId),
+  );
   const hasRunningToolLive =
     Boolean(runningTool) && (isStreaming || isSenderBotActive || !msg.text.trim());
   const isEmptyPendingBotBubble =
@@ -2571,7 +2587,7 @@ export function ChatMessageItem({
     );
   };
 
-  const senderHasActivePhase = Boolean(rawSenderBot && isBotTurnActive(rawSenderBot));
+  const senderHasActivePhase = isSenderBotActive;
   const senderPhaseLabel = senderHasActivePhase ? getBotTurnPhaseLabel(rawSenderBot) : null;
   const senderPhaseStatus = senderHasActivePhase ? formatBotPhaseWithActivity(rawSenderBot) : null;
 
@@ -2991,11 +3007,31 @@ export function ChatMessageItem({
     );
   };
 
-  const botAccentColor = senderBot ? botInk(senderBot) : undefined;
+  const botAccentColor = senderBot ? botInk(senderBot.avatarColor ?? senderBot) : undefined;
+  const liveHotColor =
+    rawSenderBot?.turnPhase === "waiting_approval"
+      ? "#D97706"
+      : botAccentColor ?? "#16A34A";
+  const hasVisibleStandaloneBlind = Boolean(
+    (msg.blindResult && !msg.liveTaskCard?.blindResult) ||
+      (msg.liveTaskCard?.blindResult && isTerminalTaskCard),
+  );
+  const hasVisibleSettledTaskCard = Boolean(
+    msg.kind === "task_card" &&
+      msg.liveTaskCard &&
+      isTerminalTaskCard &&
+      !presentation.bodyText.trim(),
+  );
+  const hasVisibleResolvedActionCard = Boolean(
+    resolvedCard &&
+      (msg.kind === "action_card" || !presentation.bodyText.trim()),
+  );
   const botHasRichBlocks = Boolean(
     (msg.attachments && msg.attachments.length > 0) ||
       presentation.isStopped ||
-      msg.blindResult ||
+      hasVisibleStandaloneBlind ||
+      hasVisibleSettledTaskCard ||
+      hasVisibleResolvedActionCard ||
       msg.interviewSession ||
       skill ||
       settledStepCount > 0 ||
@@ -3037,18 +3073,20 @@ export function ChatMessageItem({
         {isApprovalState ? (
           renderApprovalBubble()
         ) : isLiveState ? (
-          /* State 1 — 热聊天气泡 (Live Draft Bubble — 0ms instant wrapper) */
-          <div className="tp-msg-bubble-bot-live-wrap">
+          /* State 1 — 热聊天气泡 (Live Draft Bubble with Bot-Color Halo) */
+          <div
+            className="tp-msg-bubble-bot-live-wrap"
+            style={{ "--m-bot-ink": liveHotColor } as React.CSSProperties}
+          >
             <div className="tp-msg-bubble-bot-live-inner">
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                 <div style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
                   <span
                     className="tp-m-live-dot"
-                    style={
-                      rawSenderBot?.turnPhase === "waiting_approval"
-                        ? { background: getBotTurnPhaseDotColor(rawSenderBot) }
-                        : undefined
-                    }
+                    style={{
+                      background: liveHotColor,
+                      boxShadow: `0 0 6px color-mix(in srgb, ${liveHotColor} 55%, transparent)`,
+                    }}
                   />
                   <span
                     style={{
@@ -3229,10 +3267,63 @@ export function ChatMessageItem({
                   </div>
                 )}
 
-                {/* Standalone BlindResult summary & Adopt card */}
-                {msg.blindResult && !msg.liveTaskCard?.blindResult && (
+                {/* Resolved ActionCard summary (Apple-flat hairline card when synced action_card has no prose) */}
+                {hasVisibleResolvedActionCard && resolvedCard && (
+                  <div
+                    style={{
+                      padding: "8px 10px",
+                      borderRadius: 11,
+                      border: "0.5px solid var(--m-border)",
+                      background: "var(--m-card-soft)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 4,
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                      <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--m-ink)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        {resolvedCard.targetName}
+                      </span>
+                      <span
+                        style={{
+                          fontSize: 10.5,
+                          fontWeight: 550,
+                          padding: "1.5px 7px",
+                          borderRadius: 999,
+                          background: resolvedCard.status === "denied" ? "rgba(220,38,38,0.09)" : "rgba(22,163,74,0.10)",
+                          color: resolvedCard.status === "denied" ? "#DC2626" : "#16A34A",
+                          flexShrink: 0,
+                        }}
+                      >
+                        {ACTION_CARD_RESOLVED_LABEL[resolvedCard.status as Exclude<ActionCardPayload["status"], "pending">]}
+                      </span>
+                    </div>
+                    {resolvedCard.actionSummary && (
+                      <div style={{ fontSize: 12, color: "var(--m-ink-3)", lineHeight: 1.45 }}>
+                        {resolvedCard.actionSummary}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Settled Task Card (parallel branches & workflow progress directly visible when task_card has no prose) */}
+                {hasVisibleSettledTaskCard && msg.liveTaskCard && (
+                  <MobileLiveTaskCard
+                    card={msg.liveTaskCard}
+                    bots={groupBots.length > 0 ? groupBots : fallbackBot ? [fallbackBot] : []}
+                    onApprove={hideRemoteLiveTaskApproval ? undefined : onApproveTaskCard}
+                    onCancel={hideRemoteLiveTaskApproval ? undefined : onCancelTaskCard}
+                    onStop={onStopTaskCard}
+                    onAddTask={onAddTaskCard}
+                    onAdoptBlind={onAdoptBlind}
+                    onSaveBlindReference={onSaveBlindReference}
+                  />
+                )}
+
+                {/* Standalone / Completed BlindResult summary & Adopt card */}
+                {hasVisibleStandaloneBlind && !hasVisibleSettledTaskCard && (msg.liveTaskCard?.blindResult ?? msg.blindResult) && (
                   <MobileBlindResultCard
-                    blindResult={msg.blindResult}
+                    blindResult={(msg.liveTaskCard?.blindResult ?? msg.blindResult)!}
                     taskLineId={msg.liveTaskCard?.taskLineId ?? blindTaskLineId ?? null}
                     onAdoptBlind={onAdoptBlind}
                     onSaveBlindReference={onSaveBlindReference}

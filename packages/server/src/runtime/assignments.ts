@@ -920,6 +920,7 @@ function releaseLeadInDraft(draft: AppBootstrapSnapshot, leadBotId: string): voi
   if (!bot) return;
   bot.busy = false;
   bot.turnPhase = "idle";
+  bot.activeThreadId = null;
   bot.activeSurface = null;
   bot.currentActivity = null;
 }
@@ -1337,6 +1338,7 @@ function silentlyResumeLeadForTaskCard(
       if (bot) {
         bot.busy = true;
         bot.turnPhase = "thinking";
+        bot.activeThreadId = params.parentThreadId;
         bot.currentActivity = targetPhase === "running" ? "正在执行已批准方案…" : "正在汇总交付结果…";
       }
       return updatedMsg;

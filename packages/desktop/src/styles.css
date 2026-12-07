@@ -318,6 +318,27 @@ html[data-chat-width="wide"] .max-w-\[43rem\] {
   }
 }
 
+@keyframes tp-bot-halo-breathe {
+  0%,
+  100% {
+    box-shadow:
+      0 0 0 0.5px color-mix(in srgb, var(--tp-bot-accent, #60a5fa) 22%, transparent),
+      0 2px 12px -4px color-mix(in srgb, var(--tp-bot-accent, #60a5fa) 20%, transparent);
+  }
+  50% {
+    box-shadow:
+      0 0 0 1px color-mix(in srgb, var(--tp-bot-accent, #60a5fa) 34%, transparent),
+      0 3px 16px -3px color-mix(in srgb, var(--tp-bot-accent, #60a5fa) 32%, transparent);
+  }
+}
+
+.tp-bot-bubble {
+  transition:
+    border-color 280ms ease,
+    box-shadow 280ms ease,
+    background-color 280ms ease;
+}
+
 .tp-bot-bubble-live {
   position: relative;
   border: 1px solid transparent;
@@ -325,14 +346,19 @@ html[data-chat-width="wide"] .max-w-\[43rem\] {
     linear-gradient(#ffffff, #ffffff) padding-box,
     linear-gradient(
       118deg,
-      rgba(148, 163, 184, 0.28) 0%,
-      rgba(96, 165, 250, 0.52) 34%,
-      rgba(226, 232, 240, 0.65) 52%,
-      rgba(148, 163, 184, 0.26) 100%
+      color-mix(in srgb, var(--tp-bot-accent, #60a5fa) 28%, var(--edge-hairline)) 0%,
+      color-mix(in srgb, var(--tp-bot-accent, #60a5fa) 62%, transparent) 38%,
+      color-mix(in srgb, var(--tp-bot-accent, #60a5fa) 20%, #ffffff) 58%,
+      color-mix(in srgb, var(--tp-bot-accent, #60a5fa) 32%, var(--edge-hairline)) 100%
     ) border-box;
   background-size: 100% 100%, 240% 240%;
-  animation: tp-draft-shimmer 3.8s ease-in-out infinite;
-  box-shadow: 0 2px 12px -4px rgba(100, 140, 190, 0.14);
+  animation:
+    tp-draft-shimmer 3.6s ease-in-out infinite,
+    tp-bot-halo-breathe 2.8s ease-in-out infinite;
+  transition:
+    border-color 280ms ease,
+    box-shadow 280ms ease,
+    background-color 280ms ease;
 }
 
 [data-theme="dark"] .tp-bot-bubble-live,
@@ -341,13 +367,12 @@ html[data-chat-width="wide"] .max-w-\[43rem\] {
     linear-gradient(#1c1e23, #1c1e23) padding-box,
     linear-gradient(
       118deg,
-      rgba(148, 163, 184, 0.22) 0%,
-      rgba(147, 197, 253, 0.42) 34%,
-      rgba(241, 245, 249, 0.32) 52%,
-      rgba(148, 163, 184, 0.2) 100%
+      color-mix(in srgb, var(--tp-bot-accent, #93c5fd) 24%, var(--edge-hairline)) 0%,
+      color-mix(in srgb, var(--tp-bot-accent, #93c5fd) 54%, transparent) 38%,
+      color-mix(in srgb, var(--tp-bot-accent, #93c5fd) 18%, #1c1e23) 58%,
+      color-mix(in srgb, var(--tp-bot-accent, #93c5fd) 28%, var(--edge-hairline)) 100%
     ) border-box;
   background-size: 100% 100%, 240% 240%;
-  box-shadow: 0 2px 14px -4px rgba(100, 149, 237, 0.18);
 }
 
 .tp-bot-bubble-approval {

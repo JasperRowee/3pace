@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import type { Friend } from "@3pace/shared";
 import {
   AlertCircle,
@@ -10,6 +11,8 @@ import {
   Keyboard,
   Loader2,
   Lock,
+  Maximize2,
+  Minimize2,
   Monitor,
   MousePointer2,
   Power,
@@ -58,6 +61,36 @@ const HOTKEY_SHORTCUTS: ReadonlyArray<{ label: string; keys: string }> = [
   { label: "⌘W", keys: "cmd+w" },
   { label: "⌘Tab", keys: "cmd+tab" },
 ];
+
+const FULLSCREEN_HELPER_KEYS: ReadonlyArray<{ label: string; keys: string }> = [
+  { label: "Esc", keys: "escape" },
+  { label: "⌘C", keys: "cmd+c" },
+  { label: "⌘V", keys: "cmd+v" },
+  { label: "Tab", keys: "tab" },
+  { label: "退格", keys: "backspace" },
+  { label: "回车", keys: "return" },
+];
+
+interface TrackpadTouchState {
+  mode: "one" | "two" | "double_drag";
+  startTime: number;
+  startX: number;
+  startY: number;
+  lastX: number;
+  lastY: number;
+  lastTs: number;
+  totalMove: number;
+  moved: boolean;
+  longPressFired: boolean;
+  longPressTimer: number | null;
+  twoFingerLastMidX: number;
+  twoFingerLastMidY: number;
+  twoFingerMoved: boolean;
+  twoFingerTotalMove: number;
+  accumScrollDx: number;
+  accumScrollDy: number;
+  lastScrollSentAt: number;
+}
 
 function classifyErrorHint(code: string | undefined, fallbackMessage?: string): string {
   switch (code) {
@@ -144,18 +177,36 @@ export function RemoteControlSheet({ apiBase, api, friends = [], onClose }: Remo
   // Exact display/image aspect ratio so tap coordinates map 1:1 with zero letterboxing drift
   const [displayAspect, setDisplayAspect] = useState<number>(16 / 10);
   const screenStageRef = useRef<HTMLDivElement | null>(null);
+  const fullscreenStageRef = useRef<HTMLDivElement | null>(null);
+
+  // True Fullscreen Portal + Landscape Auto-Enter
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const manualExitLandscapeRef = useRef(false);
+  const [viewportBottomInset, setViewportBottomInset] = useState(0);
 
   // Normalized virtual cursor (0..1, 0..1)
   const [cursor, setCursor] = useState<{ x: number; y: number }>({ x: 0.5, y: 0.5 });
   const cursorRef = useRef<{ x: number; y: number }>({ x: 0.5, y: 0.5 });
   const [clickPulse, setClickPulse] = useState(false);
-  const padDragRef = useRef<{ lastX: number; lastY: number; moved: boolean } | null>(null);
+  const [clickRipple, setClickRipple] = useState<{
+    id: number;
+    x: number;
+    y: number;
+    kind: "left" | "double" | "right";
+  } | null>(null);
+  const [isDraggingCursor, setIsDraggingCursor] = useState(false);
+  const trackpadStateRef = useRef<TrackpadTouchState | null>(null);
+  const lastSingleTapAtRef = useRef<number>(0);
   const lastTouchTapAtRef = useRef<number>(0);
+  const clickRippleTimerRef = useRef<number | null>(null);
 
   // Keyboard & hotkeys bar
   const [keyboardOpen, setKeyboardOpen] = useState(false);
   const [textDraft, setTextDraft] = useState("");
+  const [hiddenInputValue, setHiddenInputValue] = useState("");
   const keyboardInputRef = useRef<HTMLInputElement | null>(null);
+  const fullscreenInputRef = useRef<HTMLInputElement | null>(null);
+  const isComposingRef = useRef(false);
   const blobUrlRef = useRef<string | null>(null);
   const screenInFlightRef = useRef(false);
   const toastTimerRef = useRef<number | null>(null);
@@ -200,6 +251,10 @@ export function RemoteControlSheet({ apiBase, api, friends = [], onClose }: Remo
   useEffect(() => {
     return () => {
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+      if (clickRippleTimerRef.current) window.clearTimeout(clickRippleTimerRef.current);
+      if (trackpadStateRef.current?.longPressTimer) {
+        window.clearTimeout(trackpadStateRef.current.longPressTimer);
+      }
       if (blobUrlRef.current) URL.revokeObjectURL(blobUrlRef.current);
       void endActivePeerSession();
     };
@@ -679,13 +734,18 @@ export function RemoteControlSheet({ apiBase, api, friends = [], onClose }: Remo
     (x: number, y: number, modeOverride?: "left" | "double" | "right") => {
       const btn = modeOverride ?? clickMode;
       setClickPulse(true);
-      window.setTimeout(() => setClickPulse(false), 280);
+      window.setTimeout(() => setClickPulse(false), 260);
+      setClickRipple({ id: Date.now() + Math.random(), x, y, kind: btn });
+      if (clickRippleTimerRef.current) window.clearTimeout(clickRippleTimerRef.current);
+      clickRippleTimerRef.current = window.setTimeout(() => setClickRipple(null), 420);
       void runAction({ action: "click", x, y, button: btn }, true);
     },
     [clickMode, runAction],
   );
 
   const handleScreenStageClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    // Prevent double-firing from synthetic click following touchEnd on iOS
+    if (Date.now() - lastTouchTapAtRef.current < 450) return;
     const stageEl = screenStageRef.current;
     if (!stageEl) return;
     const rect = stageEl.getBoundingClientRect();
@@ -696,13 +756,24 @@ export function RemoteControlSheet({ apiBase, api, friends = [], onClose }: Remo
     triggerClickAt(x, y);
   };
 
-  const openKeyboard = () => {
+  const openKeyboard = useCallback(() => {
     setKeyboardOpen((prev) => {
       const next = !prev;
-      if (next) window.setTimeout(() => keyboardInputRef.current?.focus(), 40);
+      if (next) {
+        window.setTimeout(() => {
+          if (isFullscreen) {
+            fullscreenInputRef.current?.focus();
+          } else {
+            keyboardInputRef.current?.focus();
+          }
+        }, 40);
+      } else {
+        fullscreenInputRef.current?.blur();
+        keyboardInputRef.current?.blur();
+      }
       return next;
     });
-  };
+  }, [isFullscreen]);
 
   const sendDraftText = () => {
     const val = textDraft;
@@ -711,12 +782,651 @@ export function RemoteControlSheet({ apiBase, api, friends = [], onClose }: Remo
     void runAction({ action: "type_text", text: val }, true);
   };
 
-  const sendHotkey = (keys: string) => {
-    void runAction({ action: "hotkey", keys }, true);
-  };
+  const sendHotkey = useCallback(
+    (keys: string) => {
+      void runAction({ action: "hotkey", keys }, true);
+    },
+    [runAction],
+  );
+
+  const flushScrollDelta = useCallback(
+    (state: TrackpadTouchState) => {
+      const dx = Math.round(state.accumScrollDx);
+      const dy = Math.round(state.accumScrollDy);
+      if (Math.abs(dx) < 3 && Math.abs(dy) < 3) return;
+      state.accumScrollDx = 0;
+      state.accumScrollDy = 0;
+      state.lastScrollSentAt = Date.now();
+      void runAction({ action: "scroll", dx, dy }, true);
+    },
+    [runAction],
+  );
+
+  const handleTrackpadTouchStart = useCallback(
+    (e: React.TouchEvent<HTMLDivElement>) => {
+      const now = Date.now();
+      const prev = trackpadStateRef.current;
+      if (prev?.longPressTimer) {
+        window.clearTimeout(prev.longPressTimer);
+        prev.longPressTimer = null;
+      }
+
+      if (e.touches.length >= 2) {
+        const t0 = e.touches[0]!;
+        const t1 = e.touches[1]!;
+        const midX = (t0.clientX + t1.clientX) / 2;
+        const midY = (t0.clientY + t1.clientY) / 2;
+        setIsDraggingCursor(false);
+        trackpadStateRef.current = {
+          mode: "two",
+          startTime: now,
+          startX: midX,
+          startY: midY,
+          lastX: midX,
+          lastY: midY,
+          lastTs: now,
+          totalMove: 0,
+          moved: false,
+          longPressFired: false,
+          longPressTimer: null,
+          twoFingerLastMidX: midX,
+          twoFingerLastMidY: midY,
+          twoFingerMoved: false,
+          twoFingerTotalMove: 0,
+          accumScrollDx: 0,
+          accumScrollDy: 0,
+          lastScrollSentAt: now,
+        };
+        return;
+      }
+
+      const t = e.touches[0];
+      if (!t) return;
+
+      const isQuickSecondTap = now - lastSingleTapAtRef.current < 280;
+      const mode: TrackpadTouchState["mode"] = isQuickSecondTap ? "double_drag" : "one";
+      if (mode === "double_drag") {
+        setIsDraggingCursor(true);
+      }
+
+      const nextState: TrackpadTouchState = {
+        mode,
+        startTime: now,
+        startX: t.clientX,
+        startY: t.clientY,
+        lastX: t.clientX,
+        lastY: t.clientY,
+        lastTs: now,
+        totalMove: 0,
+        moved: false,
+        longPressFired: false,
+        longPressTimer: null,
+        twoFingerLastMidX: t.clientX,
+        twoFingerLastMidY: t.clientY,
+        twoFingerMoved: false,
+        twoFingerTotalMove: 0,
+        accumScrollDx: 0,
+        accumScrollDy: 0,
+        lastScrollSentAt: now,
+      };
+
+      if (mode === "one") {
+        nextState.longPressTimer = window.setTimeout(() => {
+          const cur = trackpadStateRef.current;
+          if (!cur || cur !== nextState || cur.moved || cur.totalMove >= 8) return;
+          cur.longPressFired = true;
+          cur.longPressTimer = null;
+          if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
+            try {
+              navigator.vibrate(14);
+            } catch {
+              // ignore unsupported vibrate
+            }
+          }
+          triggerClickAt(cursorRef.current.x, cursorRef.current.y, "right");
+        }, 450);
+      }
+
+      trackpadStateRef.current = nextState;
+    },
+    [triggerClickAt],
+  );
+
+  const handleTrackpadTouchMove = useCallback(
+    (e: React.TouchEvent<HTMLDivElement>) => {
+      const state = trackpadStateRef.current;
+      if (!state) return;
+      const now = Date.now();
+
+      if (state.mode === "two" && e.touches.length >= 2) {
+        const t0 = e.touches[0]!;
+        const t1 = e.touches[1]!;
+        const midX = (t0.clientX + t1.clientX) / 2;
+        const midY = (t0.clientY + t1.clientY) / 2;
+        const dx = midX - state.twoFingerLastMidX;
+        const dy = midY - state.twoFingerLastMidY;
+        state.twoFingerLastMidX = midX;
+        state.twoFingerLastMidY = midY;
+        state.twoFingerTotalMove += Math.hypot(dx, dy);
+        if (state.twoFingerTotalMove >= 8) {
+          state.twoFingerMoved = true;
+        }
+        state.accumScrollDx += dx * 2.4;
+        state.accumScrollDy += dy * 2.4;
+        if (state.twoFingerMoved && now - state.lastScrollSentAt >= 120) {
+          flushScrollDelta(state);
+        }
+        return;
+      }
+
+      if ((state.mode === "one" || state.mode === "double_drag") && e.touches.length === 1) {
+        const t = e.touches[0];
+        if (!t) return;
+        const dx = t.clientX - state.lastX;
+        const dy = t.clientY - state.lastY;
+        const dt = Math.max(4, now - state.lastTs);
+        const stepDist = Math.hypot(dx, dy);
+        state.lastX = t.clientX;
+        state.lastY = t.clientY;
+        state.lastTs = now;
+        state.totalMove += stepDist;
+        if (state.totalMove >= 8) {
+          state.moved = true;
+          if (state.longPressTimer) {
+            window.clearTimeout(state.longPressTimer);
+            state.longPressTimer = null;
+          }
+        }
+        // Smooth MacBook trackpad velocity acceleration curve
+        const speed = stepDist / dt; // px/ms
+        const accel = 0.85 + Math.min(1.85, Math.pow(speed, 1.35) * 0.95);
+        const activeStage = isFullscreen ? fullscreenStageRef.current : screenStageRef.current;
+        const stageW = Math.max(260, activeStage?.clientWidth ?? 340);
+        const stageH = Math.max(170, activeStage?.clientHeight ?? 220);
+        updateCursor({
+          x: cursorRef.current.x + (dx * accel) / stageW,
+          y: cursorRef.current.y + (dy * accel) / stageH,
+        });
+      }
+    },
+    [flushScrollDelta, isFullscreen, updateCursor],
+  );
+
+  const handleTrackpadTouchEnd = useCallback(
+    (e: React.TouchEvent<HTMLDivElement>) => {
+      const state = trackpadStateRef.current;
+      if (!state) return;
+      if (state.longPressTimer) {
+        window.clearTimeout(state.longPressTimer);
+        state.longPressTimer = null;
+      }
+      if (e.touches.length > 0) {
+        if (state.mode === "two" && state.twoFingerMoved) {
+          flushScrollDelta(state);
+        }
+        return;
+      }
+
+      trackpadStateRef.current = null;
+      setIsDraggingCursor(false);
+      const now = Date.now();
+      const elapsed = now - state.startTime;
+      lastTouchTapAtRef.current = now;
+
+      if (state.mode === "two") {
+        if (state.twoFingerMoved) {
+          flushScrollDelta(state);
+        } else if (elapsed < 320 && state.twoFingerTotalMove < 12) {
+          triggerClickAt(cursorRef.current.x, cursorRef.current.y, "right");
+        }
+        return;
+      }
+
+      if (state.mode === "double_drag") {
+        if (state.moved) {
+          // Server has no raw drag action; cleanly land left-click at destination
+          triggerClickAt(cursorRef.current.x, cursorRef.current.y, "left");
+        } else if (elapsed < 280) {
+          triggerClickAt(cursorRef.current.x, cursorRef.current.y, "double");
+        }
+        lastSingleTapAtRef.current = 0;
+        return;
+      }
+
+      if (!state.longPressFired && !state.moved && state.totalMove < 8 && elapsed < 280) {
+        lastSingleTapAtRef.current = now;
+        triggerClickAt(cursorRef.current.x, cursorRef.current.y, isFullscreen ? "left" : undefined);
+      }
+    },
+    [flushScrollDelta, isFullscreen, triggerClickAt],
+  );
 
   const isPeerMode = selectedTarget !== "self";
   const isControlReady = isPeerMode ? peerState === "active" : Boolean(status?.enabled);
+
+  const enterFullscreen = useCallback(() => {
+    manualExitLandscapeRef.current = false;
+    setIsFullscreen(true);
+  }, []);
+
+  const exitFullscreen = useCallback(() => {
+    if (typeof window !== "undefined" && window.innerWidth > window.innerHeight && window.innerWidth >= 520) {
+      manualExitLandscapeRef.current = true;
+    }
+    setIsFullscreen(false);
+  }, []);
+
+  // Auto-enter fullscreen on landscape rotation (with 120ms iOS orientation re-check)
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    let recheckTimer: number | null = null;
+    const syncOrientation = () => {
+      const landscape = window.innerWidth > window.innerHeight && window.innerWidth >= 520;
+      if (landscape) {
+        if (isControlReady && !manualExitLandscapeRef.current) {
+          setIsFullscreen(true);
+        }
+      } else {
+        manualExitLandscapeRef.current = false;
+      }
+    };
+    const onOrientationChange = () => {
+      syncOrientation();
+      if (recheckTimer !== null) window.clearTimeout(recheckTimer);
+      recheckTimer = window.setTimeout(syncOrientation, 120);
+    };
+    syncOrientation();
+    window.addEventListener("resize", syncOrientation);
+    window.addEventListener("orientationchange", onOrientationChange);
+    return () => {
+      window.removeEventListener("resize", syncOrientation);
+      window.removeEventListener("orientationchange", onOrientationChange);
+      if (recheckTimer !== null) window.clearTimeout(recheckTimer);
+    };
+  }, [isControlReady]);
+
+  // Exit fullscreen automatically if remote control becomes unavailable
+  useEffect(() => {
+    if (!isControlReady && isFullscreen) {
+      setIsFullscreen(false);
+    }
+  }, [isControlReady, isFullscreen]);
+
+  // Track iOS visualViewport keyboard height in fullscreen so helper strip sits cleanly above keyboard
+  useEffect(() => {
+    if (!isFullscreen || typeof window === "undefined" || !window.visualViewport) {
+      setViewportBottomInset(0);
+      return;
+    }
+    const vv = window.visualViewport;
+    const syncViewport = () => {
+      const inset = Math.max(0, window.innerHeight - vv.height - vv.offsetTop);
+      setViewportBottomInset(inset);
+    };
+    syncViewport();
+    vv.addEventListener("resize", syncViewport);
+    vv.addEventListener("scroll", syncViewport);
+    return () => {
+      vv.removeEventListener("resize", syncViewport);
+      vv.removeEventListener("scroll", syncViewport);
+    };
+  }, [isFullscreen]);
+
+  const handleRefreshScreen = useCallback(() => {
+    if (isPeerMode && peerSessionId) {
+      void fetchPeerScreen(selectedTarget, peerSessionId);
+    } else {
+      void fetchScreen();
+    }
+  }, [isPeerMode, peerSessionId, selectedTarget, fetchPeerScreen, fetchScreen]);
+
+  const renderVirtualCursorOverlay = (cursorSize = 18) => (
+    <>
+      {clickRipple && (
+        <div
+          key={clickRipple.id}
+          style={{
+            position: "absolute",
+            left: `${clickRipple.x * 100}%`,
+            top: `${clickRipple.y * 100}%`,
+            width: 26,
+            height: 26,
+            marginLeft: -13,
+            marginTop: -13,
+            borderRadius: 999,
+            border: `2px solid ${clickRipple.kind === "right" ? "#F59E0B" : "#FFFFFF"}`,
+            boxShadow: "0 0 8px rgba(0,0,0,0.45)",
+            pointerEvents: "none",
+            animation: "tpCursorRipple 380ms cubic-bezier(0.2, 0.8, 0.2, 1) forwards",
+          }}
+        />
+      )}
+      <div
+        style={{
+          position: "absolute",
+          left: `${cursor.x * 100}%`,
+          top: `${cursor.y * 100}%`,
+          transform: `translate(-2px, -2px) scale(${clickPulse ? 1.24 : isDraggingCursor ? 1.12 : 1})`,
+          transition: "transform 110ms ease",
+          pointerEvents: "none",
+          filter: "drop-shadow(0 1px 3px rgba(0,0,0,0.75))",
+        }}
+      >
+        {isDraggingCursor && (
+          <span
+            style={{
+              position: "absolute",
+              left: -6,
+              top: -6,
+              width: 14,
+              height: 14,
+              borderRadius: 999,
+              border: "1.5px solid rgba(56, 189, 248, 0.9)",
+              background: "rgba(56, 189, 248, 0.22)",
+            }}
+          />
+        )}
+        <MousePointer2 size={cursorSize} fill="#FFFFFF" color="#111315" strokeWidth={1.85} />
+      </div>
+    </>
+  );
+
+  const renderFullscreenPortal = () => {
+    if (!isFullscreen || !isControlReady || typeof document === "undefined" || !document.body) {
+      return null;
+    }
+    return createPortal(
+      <div
+        onTouchStart={handleTrackpadTouchStart}
+        onTouchMove={handleTrackpadTouchMove}
+        onTouchEnd={handleTrackpadTouchEnd}
+        onTouchCancel={handleTrackpadTouchEnd}
+        style={{
+          position: "fixed",
+          inset: 0,
+          width: "100vw",
+          height: "100dvh",
+          zIndex: 9999,
+          background: "#000000",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          overflow: "hidden",
+          touchAction: "none",
+          userSelect: "none",
+          WebkitUserSelect: "none",
+        }}
+      >
+        {/* Edge-to-edge fitted live Mac display with 1:1 virtual cursor */}
+        {screenBlobUrl ? (
+          <div
+            ref={fullscreenStageRef}
+            style={{
+              position: "relative",
+              width: "100%",
+              height: "100%",
+              maxWidth: `min(100vw, calc(100dvh * ${displayAspect}))`,
+              maxHeight: `min(100dvh, calc(100vw / ${displayAspect}))`,
+              aspectRatio: String(displayAspect),
+              overflow: "hidden",
+            }}
+          >
+            <img
+              src={screenBlobUrl}
+              alt="Mac 全屏画面"
+              draggable={false}
+              onLoad={(e) => {
+                const img = e.currentTarget;
+                if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                  const nextAspect = img.naturalWidth / img.naturalHeight;
+                  if (Math.abs(nextAspect - displayAspect) > 0.01) {
+                    setDisplayAspect(nextAspect);
+                  }
+                }
+              }}
+              style={{
+                width: "100%",
+                height: "100%",
+                objectFit: "fill",
+                display: "block",
+                userSelect: "none",
+                pointerEvents: "none",
+              }}
+            />
+            {renderVirtualCursorOverlay(20)}
+          </div>
+        ) : (
+          <div style={{ color: "rgba(255,255,255,0.75)", fontSize: 13 }}>
+            {screenError?.message || "正在加载 Mac 屏幕画面…"}
+          </div>
+        )}
+
+        {/* Compact Translucent Top-Right Floating Pill: ⌨ / ↻ / ✕ */}
+        <div
+          onTouchStart={(e) => e.stopPropagation()}
+          onTouchMove={(e) => e.stopPropagation()}
+          onTouchEnd={(e) => e.stopPropagation()}
+          onClick={(e) => e.stopPropagation()}
+          style={{
+            position: "fixed",
+            top: "max(12px, env(safe-area-inset-top, 0px))",
+            right: "max(12px, env(safe-area-inset-right, 0px))",
+            zIndex: 10001,
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 2,
+            padding: "4px 6px",
+            borderRadius: 999,
+            background: "rgba(20,20,24,0.72)",
+            backdropFilter: "blur(12px)",
+            WebkitBackdropFilter: "blur(12px)",
+            border: "0.5px solid rgba(255,255,255,0.16)",
+            boxShadow: "0 6px 20px rgba(0,0,0,0.42)",
+          }}
+        >
+          <button
+            type="button"
+            aria-label="切换键盘"
+            onClick={openKeyboard}
+            className="tp-tap"
+            style={{
+              width: 34,
+              minWidth: 34,
+              height: 32,
+              minHeight: 32,
+              borderRadius: 999,
+              border: "none",
+              background: keyboardOpen ? "rgba(255,255,255,0.22)" : "transparent",
+              color: "#FFFFFF",
+              fontSize: 15,
+            }}
+          >
+            <Keyboard size={16} strokeWidth={1.9} />
+          </button>
+          <button
+            type="button"
+            aria-label="刷新画面"
+            onClick={handleRefreshScreen}
+            className="tp-tap"
+            style={{
+              width: 34,
+              minWidth: 34,
+              height: 32,
+              minHeight: 32,
+              borderRadius: 999,
+              border: "none",
+              background: "transparent",
+              color: "#FFFFFF",
+            }}
+          >
+            <RefreshCw size={15} strokeWidth={1.9} className={screenLoading ? "animate-spin" : undefined} />
+          </button>
+          <button
+            type="button"
+            aria-label="退出全屏"
+            onClick={exitFullscreen}
+            className="tp-tap"
+            style={{
+              width: 34,
+              minWidth: 34,
+              height: 32,
+              minHeight: 32,
+              borderRadius: 999,
+              border: "none",
+              background: "transparent",
+              color: "#FFFFFF",
+            }}
+          >
+            <X size={16} strokeWidth={2.1} />
+          </button>
+        </div>
+
+        {/* Hidden Native Keyboard Bridge (fontSize: 16 prevents iOS zoom) */}
+        <input
+          ref={fullscreenInputRef}
+          value={hiddenInputValue}
+          autoComplete="off"
+          autoCorrect="off"
+          autoCapitalize="off"
+          spellCheck={false}
+          aria-label="远程键盘输入"
+          onCompositionStart={() => {
+            isComposingRef.current = true;
+          }}
+          onCompositionEnd={(e) => {
+            isComposingRef.current = false;
+            const committed = e.currentTarget.value;
+            setHiddenInputValue("");
+            if (committed) {
+              void runAction({ action: "type_text", text: committed }, true);
+            }
+          }}
+          onChange={(e) => {
+            const val = e.target.value;
+            if (isComposingRef.current) {
+              setHiddenInputValue(val);
+              return;
+            }
+            setHiddenInputValue("");
+            if (val) {
+              void runAction({ action: "type_text", text: val }, true);
+            }
+          }}
+          onKeyDown={(e) => {
+            if (isComposingRef.current) return;
+            if (e.key === "Enter") {
+              e.preventDefault();
+              sendHotkey("return");
+            } else if (e.key === "Backspace" && !hiddenInputValue) {
+              e.preventDefault();
+              sendHotkey("backspace");
+            } else if (e.key === "Escape") {
+              e.preventDefault();
+              sendHotkey("escape");
+            } else if (e.key === "Tab") {
+              e.preventDefault();
+              sendHotkey("tab");
+            }
+          }}
+          onBlur={() => {
+            setHiddenInputValue("");
+          }}
+          style={{
+            position: "fixed",
+            left: -9999,
+            bottom: 0,
+            width: 1,
+            height: 1,
+            opacity: 0,
+            fontSize: 16,
+            border: "none",
+            outline: "none",
+            pointerEvents: "none",
+          }}
+        />
+
+        {/* Compact Translucent Helper Strip Above Keyboard */}
+        {keyboardOpen && (
+          <div
+            onTouchStart={(e) => e.stopPropagation()}
+            onTouchMove={(e) => e.stopPropagation()}
+            onTouchEnd={(e) => e.stopPropagation()}
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              position: "fixed",
+              left: "50%",
+              transform: "translateX(-50%)",
+              bottom: `calc(${viewportBottomInset}px + max(10px, env(safe-area-inset-bottom, 0px)))`,
+              zIndex: 10002,
+              maxWidth: "calc(100vw - 24px)",
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 6,
+              padding: "5px 8px",
+              borderRadius: 999,
+              background: "rgba(20,20,24,0.78)",
+              backdropFilter: "blur(12px)",
+              WebkitBackdropFilter: "blur(12px)",
+              border: "0.5px solid rgba(255,255,255,0.16)",
+              boxShadow: "0 8px 24px rgba(0,0,0,0.45)",
+              overflowX: "auto",
+            }}
+          >
+            {FULLSCREEN_HELPER_KEYS.map((hk) => (
+              <button
+                key={hk.keys}
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
+                  sendHotkey(hk.keys);
+                  fullscreenInputRef.current?.focus();
+                }}
+                className="tp-tap"
+                style={{
+                  height: 28,
+                  minHeight: 28,
+                  padding: "0 10px",
+                  borderRadius: 999,
+                  border: "0.5px solid rgba(255,255,255,0.16)",
+                  background: "rgba(255,255,255,0.10)",
+                  color: "#FFFFFF",
+                  fontSize: 12,
+                  fontWeight: 550,
+                  whiteSpace: "nowrap",
+                  flexShrink: 0,
+                }}
+              >
+                {hk.label}
+              </button>
+            ))}
+            <button
+              type="button"
+              aria-label="收起键盘"
+              onClick={() => {
+                setKeyboardOpen(false);
+                fullscreenInputRef.current?.blur();
+              }}
+              className="tp-tap"
+              style={{
+                width: 28,
+                minWidth: 28,
+                height: 28,
+                minHeight: 28,
+                borderRadius: 999,
+                border: "none",
+                background: "rgba(255,255,255,0.14)",
+                color: "rgba(255,255,255,0.9)",
+                flexShrink: 0,
+              }}
+            >
+              <X size={13} />
+            </button>
+          </div>
+        )}
+      </div>,
+      document.body,
+    );
+  };
 
   return (
     <SwipeBackScreen onBack={handleClose}>
@@ -792,6 +1502,27 @@ export function RemoteControlSheet({ apiBase, api, friends = [], onClose }: Remo
 
             {isControlReady && (
               <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                <button
+                  type="button"
+                  onClick={() => (isFullscreen ? exitFullscreen() : enterFullscreen())}
+                  aria-label={isFullscreen ? "退出全屏" : "全屏"}
+                  className="tp-tap"
+                  style={{
+                    height: 28,
+                    minHeight: 28,
+                    padding: "0 9px",
+                    borderRadius: 999,
+                    border: "none",
+                    background: isFullscreen ? "var(--m-capsule-bg)" : "var(--m-subtle)",
+                    color: isFullscreen ? "var(--m-capsule-ink)" : "var(--m-ink)",
+                    fontSize: 11.5,
+                    fontWeight: 500,
+                    gap: 4,
+                  }}
+                >
+                  {isFullscreen ? <Minimize2 size={12.5} /> : <Maximize2 size={12.5} />}
+                  <span>全屏</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => setAutoRefresh((v) => !v)}
@@ -1275,6 +2006,10 @@ export function RemoteControlSheet({ apiBase, api, friends = [], onClose }: Remo
                   <div
                     ref={screenStageRef}
                     onClick={handleScreenStageClick}
+                    onTouchStart={handleTrackpadTouchStart}
+                    onTouchMove={handleTrackpadTouchMove}
+                    onTouchEnd={handleTrackpadTouchEnd}
+                    onTouchCancel={handleTrackpadTouchEnd}
                     style={{
                       position: "relative",
                       width: "100%",
@@ -1283,6 +2018,7 @@ export function RemoteControlSheet({ apiBase, api, friends = [], onClose }: Remo
                       maxWidth: `calc(34vh * ${displayAspect})`,
                       cursor: "crosshair",
                       overflow: "hidden",
+                      touchAction: "none",
                     }}
                   >
                     <img
@@ -1304,23 +2040,12 @@ export function RemoteControlSheet({ apiBase, api, friends = [], onClose }: Remo
                         objectFit: "fill",
                         display: "block",
                         userSelect: "none",
+                        pointerEvents: "none",
                       }}
                     />
 
                     {/* Virtual Cursor Overlay (aligned 1:1 to screenStageRef) */}
-                    <div
-                      style={{
-                        position: "absolute",
-                        left: `${cursor.x * 100}%`,
-                        top: `${cursor.y * 100}%`,
-                        transform: `translate(-2px, -2px) scale(${clickPulse ? 1.25 : 1})`,
-                        transition: "transform 120ms ease",
-                        pointerEvents: "none",
-                        filter: "drop-shadow(0 1px 3px rgba(0,0,0,0.65))",
-                      }}
-                    >
-                      <MousePointer2 size={18} fill="#FFFFFF" color="#111315" strokeWidth={1.8} />
-                    </div>
+                    {renderVirtualCursorOverlay(18)}
                   </div>
                 ) : (
                   <div
@@ -1367,35 +2092,12 @@ export function RemoteControlSheet({ apiBase, api, friends = [], onClose }: Remo
                 )}
               </div>
 
-              {/* 2. Precision Trackpad (slide to move cursor, tap to click without duplicate synthetic click) */}
+              {/* 2. MacBook-Style Precision Trackpad (1-finger slide/tap/long-press/double-drag, 2-finger tap/scroll) */}
               <div
-                onTouchStart={(e) => {
-                  const t = e.touches[0];
-                  if (!t) return;
-                  padDragRef.current = { lastX: t.clientX, lastY: t.clientY, moved: false };
-                }}
-                onTouchMove={(e) => {
-                  const t = e.touches[0];
-                  const state = padDragRef.current;
-                  if (!t || !state) return;
-                  const dx = t.clientX - state.lastX;
-                  const dy = t.clientY - state.lastY;
-                  if (Math.abs(dx) > 2 || Math.abs(dy) > 2) state.moved = true;
-                  state.lastX = t.clientX;
-                  state.lastY = t.clientY;
-                  updateCursor({
-                    x: cursorRef.current.x + dx / 260,
-                    y: cursorRef.current.y + dy / 170,
-                  });
-                }}
-                onTouchEnd={() => {
-                  const state = padDragRef.current;
-                  padDragRef.current = null;
-                  lastTouchTapAtRef.current = Date.now();
-                  if (state && !state.moved) {
-                    triggerClickAt(cursorRef.current.x, cursorRef.current.y);
-                  }
-                }}
+                onTouchStart={handleTrackpadTouchStart}
+                onTouchMove={handleTrackpadTouchMove}
+                onTouchEnd={handleTrackpadTouchEnd}
+                onTouchCancel={handleTrackpadTouchEnd}
                 onClick={() => {
                   // Prevent double-firing from synthetic click following touchEnd on iOS
                   if (Date.now() - lastTouchTapAtRef.current < 450) return;
@@ -1418,7 +2120,7 @@ export function RemoteControlSheet({ apiBase, api, friends = [], onClose }: Remo
               >
                 <MousePointer2 size={20} style={{ color: "var(--m-ink-3)", opacity: 0.6 }} />
                 <span style={{ fontSize: 12.5, color: "var(--m-ink-3)", fontWeight: 500 }}>
-                  滑动移动光标 · 轻点{clickMode === "left" ? "单击" : clickMode === "double" ? "双击" : "右键"}
+                  单指滑动 / 轻点{clickMode === "left" ? "左键" : clickMode === "double" ? "双击" : "右键"} · 双指滚动 / 轻点右键
                 </span>
               </div>
 
@@ -1567,7 +2269,7 @@ export function RemoteControlSheet({ apiBase, api, friends = [], onClose }: Remo
                       background: "var(--m-surface)",
                       color: "var(--m-ink)",
                       padding: "0 12px",
-                      fontSize: 14,
+                      fontSize: 16,
                       outline: "none",
                     }}
                   />
@@ -1613,6 +2315,7 @@ export function RemoteControlSheet({ apiBase, api, friends = [], onClose }: Remo
           )}
         </div>
       </div>
+      {renderFullscreenPortal()}
     </SwipeBackScreen>
   );
 }

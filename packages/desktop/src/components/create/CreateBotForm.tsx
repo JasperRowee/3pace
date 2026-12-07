@@ -6,7 +6,7 @@ import {
   type EngineAccountStatus,
 } from "@3pace/shared";
 import { BotAvatar, Button, botInk, cn } from "@3pace/ui";
-import { AlertCircle, Check, ChevronDown, ChevronUp, Dices } from "lucide-react";
+import { AlertCircle, Check, Dices } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { desktopApi } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
@@ -29,31 +29,26 @@ function pickRandom<T>(list: readonly T[], exclude?: T): T {
 }
 
 const SHAPE_LABELS: Record<string, string> = {
-  blob: "云滴",
-  pebble: "鹅卵石",
-  bean: "圆豆",
-  egg: "暖蛋",
-  squircle: "超椭圆",
-  tablet: "方牌",
-  capsule: "胶囊",
-  cylinder: "圆柱",
-  hex: "六棱",
-  gem: "宝石",
-  crystal: "晶簇",
-  wedge: "楔形",
+  planet: "行星",
   shield: "护盾",
-  dome: "穹顶",
-  arch: "拱门",
+  cat: "猫咪",
+  bear: "小熊",
+  bunny: "兔耳",
+  ghost: "幽灵",
+  flame: "火焰",
+  sprout: "萌芽",
+  crown: "皇冠",
+  bell: "铃铛",
+  acorn: "橡果",
+  trigon: "三角",
+  drop: "水滴",
   cloud: "轻云",
-  teardrop: "水滴",
-  leaf: "新叶",
-  square: "方糖",
-  sparkle: "星芒",
-  clover: "四叶草",
-  flower: "花朵",
+  pebble: "鹅卵石",
+  starlet: "星辰",
   heart: "心形",
-  house: "小屋",
-  star: "五角星",
+  diamond: "菱钻",
+  flower: "花朵",
+  hexagon: "六边形",
 };
 
 interface DynamicBrandMeta {
@@ -130,7 +125,6 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
   const [shape, setShape] = useState<string>(() => pickRandom(GROK_PICKABLE_SHAPES));
   const [color, setColor] = useState<string>(() => pickRandom(AVATAR_COLORS));
   const [pokeKey, setPokeKey] = useState(0);
-  const [lookExpanded, setLookExpanded] = useState(false);
 
   const [engines, setEngines] = useState<EngineAccountStatus[]>([]);
   const [enginesLoaded, setEnginesLoaded] = useState(false);
@@ -501,7 +495,7 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
         </div>
       ) : null}
 
-      {/* Collapsible Appearance Customizer (collapsed by default) */}
+      {/* Direct Expanded 3D Mascot Appearance Picker (All 20 Shapes with Chinese Labels + Color Swatches) */}
       <div className="flex flex-col rounded-[12px] border border-[#EBECEF] bg-white [.dark_&]:border-[var(--edge-hairline)] [.dark_&]:bg-[var(--bg-elevated)]">
         <div className="flex items-center justify-between gap-2 px-3 py-2">
           <div className="flex min-w-0 items-center gap-2">
@@ -512,83 +506,76 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
             />
             <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ background: botInk(color) }} />
             <span className="truncate" style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
-              形象 · {SHAPE_LABELS[shape] ?? shape}
+              形象 · {SHAPE_LABELS[shape] ?? "萌芽"}
             </span>
           </div>
 
-          <div className="flex shrink-0 items-center gap-1">
-            <Button size="xs" variant="ghost" onClick={randomizeLook}>
-              <Dices size={12.5} /> 随机形象
-            </Button>
-            <Button
-              size="xs"
-              variant="secondary"
-              onClick={() => setLookExpanded((v) => !v)}
-            >
-              <span>自定义形状与颜色</span>
-              {lookExpanded ? <ChevronUp size={12.5} /> : <ChevronDown size={12.5} />}
-            </Button>
-          </div>
+          <Button size="xs" variant="ghost" onClick={randomizeLook}>
+            <Dices size={12.5} /> 随机形象
+          </Button>
         </div>
 
-        {lookExpanded ? (
-          <div className="flex flex-col gap-2.5 border-t border-[#EBECEF] px-3 pt-2.5 pb-3 [.dark_&]:border-[var(--edge-hairline)]">
-            <div className="grid grid-cols-9 gap-1">
-              {GROK_PICKABLE_SHAPES.map((itemShape) => {
-                const picked = shape === itemShape;
-                return (
-                  <button
-                    key={itemShape}
-                    type="button"
-                    aria-label={itemShape}
-                    aria-pressed={picked}
-                    onClick={() => {
-                      setShape(itemShape);
-                      setPokeKey((k) => k + 1);
-                    }}
-                    className={cn(
-                      "tp-press flex h-9 items-center justify-center rounded-[10px] border transition-colors",
-                      picked
-                        ? "border-[#111315] bg-white [.dark_&]:border-[var(--ink-primary)] [.dark_&]:bg-[var(--bg-canvas)]"
-                        : "border-transparent bg-transparent hover:border-[#EBECEF] hover:bg-[#FAFAFB] [.dark_&]:hover:border-[var(--edge-hairline)] [.dark_&]:hover:bg-[var(--bg-hover)]",
-                    )}
-                  >
-                    <BotAvatar
-                      bot={{ id: `pick-${itemShape}-${color}`, avatarShape: itemShape, avatarColor: color }}
-                      size={24}
-                      staticOnly
-                    />
-                  </button>
-                );
-              })}
-            </div>
-
-            <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-              {AVATAR_COLORS.map((itemColor) => {
-                const picked = color === itemColor;
-                return (
-                  <button
-                    key={itemColor}
-                    type="button"
-                    aria-label={itemColor}
-                    aria-pressed={picked}
-                    onClick={() => {
-                      setColor(itemColor);
-                      setPokeKey((k) => k + 1);
-                    }}
-                    className="tp-press h-5 w-5 rounded-full transition-transform hover:scale-110"
-                    style={{
-                      background: botInk(itemColor),
-                      boxShadow: picked
-                        ? "0 0 0 1.5px var(--bg-canvas), 0 0 0 3px var(--ink-primary)"
-                        : "inset 0 0 0 0.5px rgba(0,0,0,0.12)",
-                    }}
+        <div className="flex flex-col gap-2.5 border-t border-[#EBECEF] px-3 pt-2.5 pb-3 [.dark_&]:border-[var(--edge-hairline)]">
+          <div className="grid grid-cols-5 gap-1.5">
+            {GROK_PICKABLE_SHAPES.map((itemShape) => {
+              const picked = shape === itemShape;
+              const shapeLabel = SHAPE_LABELS[itemShape] ?? itemShape;
+              return (
+                <button
+                  key={itemShape}
+                  type="button"
+                  title={shapeLabel}
+                  aria-label={shapeLabel}
+                  aria-pressed={picked}
+                  onClick={() => {
+                    setShape(itemShape);
+                    setPokeKey((k) => k + 1);
+                  }}
+                  className={cn(
+                    "tp-press flex cursor-pointer flex-col items-center justify-center gap-0.5 rounded-[10px] border px-1 py-1.5 transition-colors",
+                    picked
+                      ? "border-[#111315] bg-[#F7F8FA] text-[var(--ink-primary)] [.dark_&]:border-[var(--ink-primary)] [.dark_&]:bg-[var(--bg-canvas)]"
+                      : "border-transparent bg-transparent text-[var(--ink-tertiary)] hover:border-[#EBECEF] hover:bg-[#FAFAFB] hover:text-[var(--ink-primary)] [.dark_&]:hover:border-[var(--edge-hairline)] [.dark_&]:hover:bg-[var(--bg-hover)]",
+                  )}
+                >
+                  <BotAvatar
+                    bot={{ id: `pick-${itemShape}-${color}`, avatarShape: itemShape, avatarColor: color }}
+                    size={24}
+                    staticOnly
                   />
-                );
-              })}
-            </div>
+                  <span className="max-w-full truncate text-[10.5px] leading-tight font-medium">
+                    {shapeLabel}
+                  </span>
+                </button>
+              );
+            })}
           </div>
-        ) : null}
+
+          <div className="flex flex-wrap items-center gap-1.5 pt-1">
+            {AVATAR_COLORS.map((itemColor) => {
+              const picked = color === itemColor;
+              return (
+                <button
+                  key={itemColor}
+                  type="button"
+                  aria-label={itemColor}
+                  aria-pressed={picked}
+                  onClick={() => {
+                    setColor(itemColor);
+                    setPokeKey((k) => k + 1);
+                  }}
+                  className="tp-press h-5 w-5 cursor-pointer rounded-full transition-transform hover:scale-110"
+                  style={{
+                    background: botInk(itemColor),
+                    boxShadow: picked
+                      ? "0 0 0 1.5px var(--bg-canvas), 0 0 0 3px var(--ink-primary)"
+                      : "inset 0 0 0 0.5px rgba(0,0,0,0.12)",
+                  }}
+                />
+              );
+            })}
+          </div>
+        </div>
       </div>
     </form>
   );

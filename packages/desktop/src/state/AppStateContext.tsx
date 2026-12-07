@@ -70,6 +70,34 @@ function buildThreadPreviewFromMessage(msg: Message): string {
   return "";
 }
 
+function mergeStreamDelta(existingText: string, delta: string): string {
+  if (!delta) return existingText;
+  if (!existingText) return delta;
+  if (delta === existingText) return existingText;
+  // Full cumulative replacement from server/reconnect
+  if (delta.length > existingText.length && delta.startsWith(existingText)) {
+    return delta;
+  }
+  // Stale earlier cumulative snapshot arrived after newer deltas
+  if (existingText.length >= delta.length && existingText.startsWith(delta)) {
+    return existingText;
+  }
+  // Exact tail replay for non-trivial chunks
+  if (delta.length >= 6 && existingText.endsWith(delta)) {
+    return existingText;
+  }
+  // Suffix-prefix overlap deduplication (e.g. overlapping SSE / message_updated boundary)
+  if (delta.length >= 6) {
+    const maxOverlap = Math.min(existingText.length, delta.length);
+    for (let k = maxOverlap; k >= 6; k--) {
+      if (existingText.endsWith(delta.slice(0, k))) {
+        return existingText + delta.slice(k);
+      }
+    }
+  }
+  return existingText + delta;
+}
+
 function upsertMessageInThread(existing: Message[], incoming: Message): Message[] {
   const idx = existing.findIndex((m) => m.id === incoming.id);
   if (idx < 0) return [...existing, incoming];
@@ -77,7 +105,12 @@ function upsertMessageInThread(existing: Message[], incoming: Message): Message[
     if (i !== idx) return m;
     const merged = { ...m, ...incoming } as Message & { streaming?: boolean };
     const incomingStreaming = (incoming as Message & { streaming?: boolean }).streaming;
-    if (incomingStreaming !== true) {
+    if (incomingStreaming === true) {
+      // Never let a stale shorter streaming snapshot truncate already-received deltas
+      if (m.text && incoming.text && m.text.length > incoming.text.length && m.text.startsWith(incoming.text)) {
+        merged.text = m.text;
+      }
+    } else {
       merged.streaming = incomingStreaming === false ? false : undefined;
     }
     return merged;
@@ -239,7 +272,15 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
             const idx = existing.findIndex((m) => m.id === ev.messageId);
             const nextMsgs =
               idx >= 0
-                ? existing.map((m, i) => (i === idx ? { ...m, text: m.text + ev.delta } : m))
+                ? existing.map((m, i) =>
+                    i === idx
+                      ? ({
+                          ...m,
+                          text: mergeStreamDelta(m.text ?? "", ev.delta ?? ""),
+                          streaming: true,
+                        } as Message & { streaming?: boolean })
+                      : m,
+                  )
                 : [
                     ...existing,
                     {
@@ -251,9 +292,14 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
                       kind: "text" as const,
                       text: ev.delta,
                       createdAt: ev.at,
-                    },
+                      streaming: true,
+                    } as Message & { streaming?: boolean },
                   ];
-            const nextBots = prev.bots.map((b) => (b.id === ev.botId && !b.busy ? { ...b, busy: true } : b));
+            const nextBots = prev.bots.map((b) =>
+              b.id === ev.botId && (!b.busy || b.activeThreadId !== ev.threadId)
+                ? { ...b, busy: true, activeThreadId: ev.threadId }
+                : b,
+            );
             return {
               ...prev,
               bots: nextBots,
@@ -302,7 +348,11 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
                       : t,
                   )
                 : prev.threads;
-            const nextBots = prev.bots.map((b) => (b.id === ev.botId ? { ...b, busy: false, turnPhase: "idle" as const } : b));
+            const nextBots = prev.bots.map((b) =>
+              b.id === ev.botId
+                ? { ...b, busy: false, turnPhase: "idle" as const, activeThreadId: null }
+                : b,
+            );
             if (!isViewingThreadNow(ev.threadId) && ev.text.trim() && markNotifiedOnce(ev.messageId)) {
               const th = prev.threads.find((t) => t.id === ev.threadId);
               const senderName = bot?.name ?? "3pace AI";

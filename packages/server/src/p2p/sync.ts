@@ -6349,6 +6349,8 @@ export class P2pSyncCoordinator {
       if (matchedBot) {
         matchedBot.busy = busy;
         matchedBot.turnPhase = rawPhase;
+        matchedBot.activeThreadId =
+          rawPhase === "idle" ? null : (resolvedThread?.id ?? incomingThreadId ?? null);
         matchedBot.currentActivity = rawPhase === "idle" ? null : currentActivity;
       }
 
@@ -7882,7 +7884,18 @@ export class P2pSyncCoordinator {
       thinkingPresetId: rawPresetId ?? null,
       thinkingPreset,
       activeSkillIds: Array.isArray(group.activeSkillIds) ? [...group.activeSkillIds] : [],
-      discussionState: group.discussionState ?? null,
+      discussionState: group.discussionState?.enabled
+        ? {
+            enabled: true,
+            style: group.discussionState.style ?? "free",
+            ...(group.discussionState.thinking ? { thinking: group.discussionState.thinking } : {}),
+            ...(group.discussionState.oneShotWriteUnlocked ? { oneShotWriteUnlocked: true } : {}),
+            ...(group.discussionState.unlockedAt !== undefined ? { unlockedAt: group.discussionState.unlockedAt } : {}),
+          }
+        : {
+            enabled: false,
+            style: group.discussionState?.style ?? "free",
+          },
     };
   }
 

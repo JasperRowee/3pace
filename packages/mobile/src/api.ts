@@ -567,6 +567,21 @@ export function getStoredAlternateApiUrls(): StoredAlternateApiUrls {
   }
 }
 
+function isEphemeralLoopbackProxyUrl(raw?: string | null): boolean {
+  const norm = normalizeBaseUrl(raw);
+  if (!norm) return false;
+  try {
+    const parsed = new URL(norm);
+    return (
+      (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost") &&
+      Boolean(parsed.port) &&
+      parsed.port !== "19300"
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function recordAlternateApiUrls(patch: {
   lanUrl?: string | null;
   tailscaleUrl?: string | null;
@@ -583,11 +598,11 @@ export function recordAlternateApiUrls(patch: {
     const tun = normalizeBaseUrl(patch.tunnelUrl);
     const custom = normalizeBaseUrl(patch.customUrl);
     const active = normalizeBaseUrl(patch.activeUrl);
-    if (lan) next.lanUrl = lan;
-    if (ts) next.tailscaleUrl = ts;
-    if (tun) next.tunnelUrl = tun;
-    if (custom) next.customUrl = custom;
-    if (active) next.activeUrl = active;
+    if (lan && !isEphemeralLoopbackProxyUrl(lan)) next.lanUrl = lan;
+    if (ts && !isEphemeralLoopbackProxyUrl(ts)) next.tailscaleUrl = ts;
+    if (tun && !isEphemeralLoopbackProxyUrl(tun)) next.tunnelUrl = tun;
+    if (custom && !isEphemeralLoopbackProxyUrl(custom)) next.customUrl = custom;
+    if (active && !isEphemeralLoopbackProxyUrl(active)) next.activeUrl = active;
     window.localStorage.setItem(ALT_API_URLS_STORAGE_KEY, JSON.stringify(next));
   } catch {
     // Ignore storage errors
@@ -597,17 +612,22 @@ export function recordAlternateApiUrls(patch: {
 export function getCandidateApiBases(currentBase: string): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
-  const push = (raw?: string | null) => {
+  const normCurrent = normalizeBaseUrl(currentBase);
+  const normNativeBase = normalizeBaseUrl(getNativeConfig()?.apiBase);
+  const push = (raw?: string | null, allowEphemeralLoopback = false) => {
     const norm = normalizeBaseUrl(raw);
     if (!norm || seen.has(norm)) return;
+    // Never probe stale ephemeral tsnet loopback ports (127.0.0.1:<old_port>) from localStorage
+    if (!allowEphemeralLoopback && isEphemeralLoopbackProxyUrl(norm) && norm !== normCurrent && norm !== normNativeBase) {
+      return;
+    }
     seen.add(norm);
     out.push(norm);
   };
 
-  push(currentBase);
+  push(normCurrent, true);
+  push(normNativeBase, true);
   const stored = getStoredAlternateApiUrls();
-  const nativeBase = getNativeConfig()?.apiBase;
-  push(nativeBase);
   push(stored.activeUrl);
   push(stored.lanUrl);
   push(stored.tailscaleUrl);

@@ -114,6 +114,20 @@ func pollStatus(ctx context.Context, lc *local.Client, port int) {
 				accessURL = fmt.Sprintf("http://%s:%d", dnsName, port)
 			}
 			if accessURL != "" {
+				if !st.Self.Online {
+					key := "degraded|" + accessURL
+					if key != lastKey {
+						lastKey = key
+						emitEvent(statusEvent{
+							Event:       "starting",
+							TailscaleIP: ipv4,
+							DNSName:     dnsName,
+							URL:         accessURL,
+							Message:     "tailnet reconnecting after network change",
+						})
+					}
+					return
+				}
 				key := fmt.Sprintf("connected|%s|%s|%s", ipv4, dnsName, accessURL)
 				if key != lastKey {
 					lastKey = key
@@ -192,7 +206,17 @@ func remoteAddrIP(remoteAddr string) string {
 
 func buildReverseProxy(targetURL *url.URL, lc *local.Client) *httputil.ReverseProxy {
 	cache := newWhoIsCache(60 * time.Second)
+	transport := &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   5 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		MaxIdleConns:          64,
+		IdleConnTimeout:       30 * time.Second,
+		ExpectContinueTimeout: 2 * time.Second,
+	}
 	return &httputil.ReverseProxy{
+		Transport:     transport,
 		FlushInterval: -1,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(targetURL)
@@ -237,6 +261,7 @@ func buildReverseProxy(targetURL *url.URL, lc *local.Client) *httputil.ReversePr
 			if errors.Is(err, context.Canceled) {
 				return
 			}
+			transport.CloseIdleConnections()
 			http.Error(w, "3pace upstream unavailable", http.StatusBadGateway)
 		},
 	}

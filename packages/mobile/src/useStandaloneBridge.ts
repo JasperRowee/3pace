@@ -578,8 +578,20 @@ export function useStandaloneBridge({
         }
       }
     };
+    const nativeReconnectHook = () => {
+      onNativeReconnectRef.current?.();
+    };
+    (
+      window as unknown as { __THREE_PACE_ON_NATIVE_RECONNECT__?: () => void }
+    ).__THREE_PACE_ON_NATIVE_RECONNECT__ = nativeReconnectHook;
     window.addEventListener("3pace:native-config", handleNativeConfig);
-    return () => window.removeEventListener("3pace:native-config", handleNativeConfig);
+    return () => {
+      window.removeEventListener("3pace:native-config", handleNativeConfig);
+      const win = window as unknown as { __THREE_PACE_ON_NATIVE_RECONNECT__?: () => void };
+      if (win.__THREE_PACE_ON_NATIVE_RECONNECT__ === nativeReconnectHook) {
+        delete win.__THREE_PACE_ON_NATIVE_RECONNECT__;
+      }
+    };
   }, []);
 
   const effectiveApiBase = (failoverApiBase?.trim() || nativeConfig.apiBase?.trim() || apiBase || "").replace(/\/+$/, "");
@@ -726,6 +738,13 @@ export function useStandaloneBridge({
       }
     };
 
+    // Inside the iOS native WKWebView shell, `navigator.onLine` is unreliable across
+    // No Service -> 5G transitions (often stays false or misses the `online` event).
+    // Native NWPathMonitor drives `isConnected` instead; only trust `navigator.onLine` in plain web browsers.
+    const isNativeShell = Boolean(getNativeConfig());
+    const isBrowserDefinitelyOffline = () =>
+      !isNativeShell && typeof navigator !== "undefined" && navigator.onLine === false;
+
     const probeAndRecover = async (forceReconnect: boolean) => {
       if (disposed || probingRef.current) return;
       probingRef.current = true;
@@ -762,7 +781,7 @@ export function useStandaloneBridge({
           return;
         }
         // Still unreachable; keep reconnecting with exponential backoff
-        if (typeof navigator !== "undefined" && navigator.onLine === false) {
+        if (isBrowserDefinitelyOffline()) {
           consecutiveProbeFailures = 0;
           setIsOffline(true);
           setConnectionState("offline");
@@ -793,7 +812,7 @@ export function useStandaloneBridge({
 
     const scheduleReconnect = () => {
       if (disposed || retryTimer !== null) return;
-      if (typeof navigator !== "undefined" && navigator.onLine === false) {
+      if (isBrowserDefinitelyOffline()) {
         setIsOffline(true);
         setConnectionState("offline");
         return;
@@ -955,7 +974,7 @@ export function useStandaloneBridge({
       nextEs.onerror = () => {
         if (disposed) return;
         closeEventSource();
-        if (typeof navigator !== "undefined" && navigator.onLine === false) {
+        if (isBrowserDefinitelyOffline()) {
           setIsOffline(true);
           setConnectionState("offline");
         } else {
@@ -971,7 +990,7 @@ export function useStandaloneBridge({
     const watchdogTimer = window.setInterval(() => {
       if (disposed) return;
       if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
-      if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+      if (isBrowserDefinitelyOffline()) return;
       if (Date.now() - lastSseActivityAt > 35_000) {
         closeEventSource();
         void probeAndRecover(true);
@@ -1035,6 +1054,13 @@ export function useStandaloneBridge({
     };
 
     const onBrowserOffline = () => {
+      if (isNativeShell) {
+        // Inside iOS WKWebView, don't permanently halt timers — let native NWPathMonitor & backoff recover
+        closeEventSource();
+        setConnectionState("reconnecting");
+        scheduleReconnect();
+        return;
+      }
       clearRetryTimer();
       closeEventSource();
       setIsOffline(true);

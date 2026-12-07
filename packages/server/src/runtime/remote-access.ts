@@ -586,6 +586,8 @@ export class RemoteAccessManager {
   private sidecarPort: number | null = null;
   private sidecarStdoutBuf = "";
   private sidecarStderrBuf = "";
+  private sidecarRestartTimer: ReturnType<typeof setTimeout> | null = null;
+  private sidecarRestartAttempt = 0;
   private tailscaleBin: string | null = null;
   private tailscaleInfo: TailscaleStatusInfo = {
     tailscaleInstalled: false,
@@ -652,7 +654,38 @@ export class RemoteAccessManager {
     void execFileSafe(bin, ["serve", "--https=443", "off"], TAILSCALE_SERVE_TIMEOUT_MS);
   }
 
+  private clearSidecarRestartTimer(): void {
+    if (this.sidecarRestartTimer) {
+      clearTimeout(this.sidecarRestartTimer);
+      this.sidecarRestartTimer = null;
+    }
+  }
+
+  private scheduleEmbeddedSidecarRestart(embeddedBin: string): void {
+    this.clearSidecarRestartTimer();
+    if (!this.config.tunnelEnabled || normalizeCustomDomain(this.config.customDomain)) {
+      return;
+    }
+    const BACKOFF_MS = [3000, 6000, 12000, 30000];
+    const delay = BACKOFF_MS[Math.min(this.sidecarRestartAttempt, BACKOFF_MS.length - 1)] ?? 30000;
+    this.sidecarRestartAttempt = Math.min(this.sidecarRestartAttempt + 1, BACKOFF_MS.length - 1);
+    this.sidecarRestartTimer = setTimeout(() => {
+      this.sidecarRestartTimer = null;
+      if (!this.config.tunnelEnabled || normalizeCustomDomain(this.config.customDomain)) {
+        return;
+      }
+      if (!this.sidecarProc) {
+        this.ensureEmbeddedSidecarStarted(embeddedBin);
+      }
+    }, delay);
+    if (typeof this.sidecarRestartTimer.unref === "function") {
+      this.sidecarRestartTimer.unref();
+    }
+  }
+
   private stopEmbeddedSidecar(): void {
+    this.clearSidecarRestartTimer();
+    this.sidecarRestartAttempt = 0;
     const proc = this.sidecarProc;
     this.sidecarProc = null;
     this.sidecarPort = null;
@@ -698,6 +731,7 @@ export class RemoteAccessManager {
     }
 
     if (ev.event === "connected") {
+      this.sidecarRestartAttempt = 0;
       const ip = ev.tailscaleIp || null;
       const dnsName = ev.dnsName || null;
       const resolvedUrl =
@@ -818,6 +852,7 @@ export class RemoteAccessManager {
           stderrMsg ||
           `内置 Tailscale 进程意外退出 (${signal ? `signal ${signal}` : `code ${code ?? "unknown"}`})`;
       }
+      this.scheduleEmbeddedSidecarRestart(embeddedBin);
     });
   }
 

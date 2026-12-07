@@ -1777,6 +1777,7 @@ export class P2pSyncCoordinator {
   private startupSyncTimer: ReturnType<typeof setTimeout> | null = null;
   private backgroundTimer: ReturnType<typeof setInterval> | null = null;
   private remoteBotWatchdogTimer: ReturnType<typeof setInterval> | null = null;
+  private readonly miniAppOwnerPeerCache = new Map<string, string>();
   private readonly lastRemoteStatusAt = new Map<string, number>();
   private readonly startedAt = Date.now();
   private backgroundSyncInFlight = false;
@@ -5828,6 +5829,25 @@ export class P2pSyncCoordinator {
       targets.push({ peerNodeId: nodeId, peerUrl: this.resolvePeerHttpUrl(nodeId, friend.note) });
     };
 
+    // 1. Prioritize last-working peer & explicit MiniApp owner FIRST so we never stall on offline teammates
+    const cachedPeerNode = this.miniAppOwnerPeerCache.get(app.id);
+    if (cachedPeerNode) {
+      const cachedRaw = normalizeRawNodeId(cachedPeerNode);
+      addFriendCandidate(
+        snap.friends.find((f) => normalizeRawNodeId(f.irohNodeId) === cachedRaw || f.irohNodeId === cachedPeerNode),
+      );
+    }
+    const appMeta = app as MiniAppItem & { ownerNodeId?: string | null; ownerFriendId?: string | null };
+    if (appMeta.ownerFriendId) {
+      addFriendCandidate(snap.friends.find((f) => f.id === appMeta.ownerFriendId));
+    }
+    if (appMeta.ownerNodeId) {
+      const appOwnerRaw = normalizeRawNodeId(appMeta.ownerNodeId);
+      if (appOwnerRaw && (!myRawId || appOwnerRaw !== myRawId)) {
+        addFriendCandidate(snap.friends.find((f) => normalizeRawNodeId(f.irohNodeId) === appOwnerRaw));
+      }
+    }
+
     if (app.projectId) {
       const project = snap.projects.find((p) => p.id === app.projectId);
       if (project) {
@@ -5873,6 +5893,7 @@ export class P2pSyncCoordinator {
         { peerUrl: cursor.peerUrl, timeoutMs: 18_000 },
       );
       if (res.ok && res.data && res.data.ok === true && typeof res.data.bodyBase64 === "string") {
+        this.miniAppOwnerPeerCache.set(app.id, target.peerNodeId);
         return {
           ok: true,
           status: typeof res.data.status === "number" ? res.data.status : 200,

@@ -54,6 +54,48 @@ import {
 } from "./runtime/plans.ts";
 import { controlRealProcess, execRealProcessCommand } from "./runtime/process-runner.ts";
 import { MINI_APP_PROXY_COOKIE_NAME } from "./runtime/remote-access.ts";
+
+const MINI_APP_STATIC_ASSET_RE = /\.(?:js|mjs|css|svg|png|jpe?g|gif|webp|ico|woff2?|ttf|otf|webmanifest)$/i;
+const MINI_APP_STATIC_CACHE_TTL_MS = 5 * 60_000;
+const MINI_APP_STATIC_CACHE_MAX_ENTRIES = 256;
+const MINI_APP_STATIC_CACHE_MAX_BYTES = 2 * 1024 * 1024;
+
+interface MiniAppStaticCacheEntry {
+  status: number;
+  headers: Record<string, string | string[]>;
+  body: Buffer;
+  expiresAt: number;
+}
+
+const miniAppP2pStaticCache = new Map<string, MiniAppStaticCacheEntry>();
+
+function isCacheableMiniAppStaticAsset(pathname: string, query: string): boolean {
+  if (!MINI_APP_STATIC_ASSET_RE.test(pathname)) return false;
+  return Boolean(
+    /[?&](?:b|v|ver|hash)=/i.test(`?${query}`) ||
+      pathname.includes("/assets/") ||
+      /\.(?:svg|png|jpe?g|gif|webp|ico|woff2?|ttf|otf)$/i.test(pathname),
+  );
+}
+
+function getCachedMiniAppStaticAsset(key: string): MiniAppStaticCacheEntry | null {
+  const entry = miniAppP2pStaticCache.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    miniAppP2pStaticCache.delete(key);
+    return null;
+  }
+  return entry;
+}
+
+function setCachedMiniAppStaticAsset(key: string, entry: MiniAppStaticCacheEntry): void {
+  if (entry.body.byteLength > MINI_APP_STATIC_CACHE_MAX_BYTES) return;
+  if (miniAppP2pStaticCache.size >= MINI_APP_STATIC_CACHE_MAX_ENTRIES) {
+    const oldestKey = miniAppP2pStaticCache.keys().next().value;
+    if (oldestKey) miniAppP2pStaticCache.delete(oldestKey);
+  }
+  miniAppP2pStaticCache.set(key, entry);
+}
 import {
   type MiniAppDomAction,
   invokeMiniAppDomToolAsync,
@@ -1092,8 +1134,79 @@ export async function handleMiniAppProxyRequest(
     status < 300 &&
     /\b(?:application\/json|application\/javascript|text\/|javascript)\b/i.test(contentType);
 
+  const isCacheableStaticReq =
+    (method === "GET" || method === "HEAD") && isCacheableMiniAppStaticAsset(effectivePath, filteredQuery);
+  const staticCacheKey = `${appId}::${upstreamPathAndQuery}`;
+
+  const sendP2pPayload = (
+    status: number,
+    outHeaders: Record<string, string | string[]>,
+    rawBody: Buffer,
+  ): void => {
+    const rawContentType = String(outHeaders["content-type"] ?? "");
+    const isHtmlResponse =
+      status >= 200 &&
+      status < 300 &&
+      /\btext\/html\b/i.test(rawContentType) &&
+      method !== "HEAD";
+
+    if (isHtmlResponse) {
+      const rewritten = rewriteMiniAppProxyHtml(
+        rawBody.toString("utf8"),
+        proxyBasePath,
+        options.validAuthToken,
+        appId,
+      );
+      const rawOutBuf = Buffer.from(rewritten, "utf8");
+      delete outHeaders["content-encoding"];
+      delete outHeaders["etag"];
+      if (shouldCompressResponse(status, rawContentType) && rawOutBuf.byteLength >= 1024) {
+        const gzBuf = zlib.gzipSync(rawOutBuf, { level: 4 });
+        outHeaders["content-encoding"] = "gzip";
+        outHeaders.vary = outHeaders.vary ? `${outHeaders.vary}, Accept-Encoding` : "Accept-Encoding";
+        outHeaders["content-length"] = String(gzBuf.byteLength);
+        res.writeHead(status, outHeaders);
+        res.end(gzBuf);
+      } else {
+        outHeaders["content-length"] = String(rawOutBuf.byteLength);
+        res.writeHead(status, outHeaders);
+        res.end(rawOutBuf);
+      }
+      return;
+    }
+
+    if (isCacheableStaticReq && status >= 200 && status < 300) {
+      outHeaders["cache-control"] = "public, max-age=300";
+    }
+    delete outHeaders["content-encoding"];
+    if (shouldCompressResponse(status, rawContentType) && rawBody.byteLength >= 1024) {
+      const gzBuf = zlib.gzipSync(rawBody, { level: 4 });
+      delete outHeaders["etag"];
+      outHeaders["content-encoding"] = "gzip";
+      outHeaders.vary = outHeaders.vary ? `${outHeaders.vary}, Accept-Encoding` : "Accept-Encoding";
+      outHeaders["content-length"] = String(gzBuf.byteLength);
+      res.writeHead(status, outHeaders);
+      res.end(gzBuf);
+    } else {
+      outHeaders["content-length"] = String(rawBody.byteLength);
+      res.writeHead(status, outHeaders);
+      res.end(method === "HEAD" ? undefined : rawBody);
+    }
+  };
+
   const tryServeViaP2pTunnel = async (): Promise<boolean> => {
     if (!options.p2pSync) return false;
+    if (isCacheableStaticReq) {
+      const cached = getCachedMiniAppStaticAsset(staticCacheKey);
+      if (cached) {
+        const cachedHeaders: Record<string, string | string[]> = { ...cached.headers };
+        if (setCookieHeader) {
+          cachedHeaders["set-cookie"] = setCookieHeader;
+        }
+        sendP2pPayload(cached.status, cachedHeaders, cached.body);
+        return true;
+      }
+    }
     const flatHeaders: Record<string, string> = {};
     for (const [k, v] of Object.entries(forwardHeaders)) {
       flatHeaders[k] = Array.isArray(v) ? v.join(", ") : v;
@@ -1120,51 +1233,17 @@ export async function handleMiniAppProxyRequest(
         setCookieHeader,
       );
       const rawBody = Buffer.from(tunnelRes.bodyBase64, "base64");
-      const rawContentType = String(outHeaders["content-type"] ?? "");
-      const isHtmlResponse =
-        status >= 200 &&
-        status < 300 &&
-        /\btext\/html\b/i.test(rawContentType) &&
-        method !== "HEAD";
-
-      if (isHtmlResponse) {
-        const rewritten = rewriteMiniAppProxyHtml(
-          rawBody.toString("utf8"),
-          proxyBasePath,
-          options.validAuthToken,
-          appId,
-        );
-        const rawOutBuf = Buffer.from(rewritten, "utf8");
-        delete outHeaders["content-encoding"];
-        delete outHeaders["etag"];
-        if (shouldCompressResponse(status, rawContentType) && rawOutBuf.byteLength >= 1024) {
-          const gzBuf = zlib.gzipSync(rawOutBuf, { level: 4 });
-          outHeaders["content-encoding"] = "gzip";
-          outHeaders.vary = outHeaders.vary ? `${outHeaders.vary}, Accept-Encoding` : "Accept-Encoding";
-          outHeaders["content-length"] = String(gzBuf.byteLength);
-          res.writeHead(status, outHeaders);
-          res.end(gzBuf);
-        } else {
-          outHeaders["content-length"] = String(rawOutBuf.byteLength);
-          res.writeHead(status, outHeaders);
-          res.end(rawOutBuf);
-        }
-      } else {
-        delete outHeaders["content-encoding"];
-        if (shouldCompressResponse(status, rawContentType) && rawBody.byteLength >= 1024) {
-          const gzBuf = zlib.gzipSync(rawBody, { level: 4 });
-          delete outHeaders["etag"];
-          outHeaders["content-encoding"] = "gzip";
-          outHeaders.vary = outHeaders.vary ? `${outHeaders.vary}, Accept-Encoding` : "Accept-Encoding";
-          outHeaders["content-length"] = String(gzBuf.byteLength);
-          res.writeHead(status, outHeaders);
-          res.end(gzBuf);
-        } else {
-          outHeaders["content-length"] = String(rawBody.byteLength);
-          res.writeHead(status, outHeaders);
-          res.end(method === "HEAD" ? undefined : rawBody);
-        }
+      if (isCacheableStaticReq && status >= 200 && status < 300) {
+        const cacheableHeaders: Record<string, string | string[]> = { ...outHeaders };
+        delete cacheableHeaders["set-cookie"];
+        setCachedMiniAppStaticAsset(staticCacheKey, {
+          status,
+          headers: cacheableHeaders,
+          body: rawBody,
+          expiresAt: Date.now() + MINI_APP_STATIC_CACHE_TTL_MS,
+        });
       }
+      sendP2pPayload(status, outHeaders, rawBody);
       return true;
     } catch {
       return false;

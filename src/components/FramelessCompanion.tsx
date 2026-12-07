@@ -1,0 +1,343 @@
+import "../styles/frameless-bands.css";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type MouseEvent,
+  type PointerEvent,
+} from "react";
+import { DEMO_BOTS, RealBotAvatar } from "./RealAvatars.tsx";
+import { useReveal } from "../hooks/useReveal.ts";
+import type { Lang } from "../i18n/useLang.ts";
+
+interface CursorPos {
+  /** Normalized percentage 0..1 */
+  nx: number;
+  ny: number;
+}
+
+const CENTER_POS: CursorPos = { nx: 0.5, ny: 0.5 };
+const SCREEN_W = 1440;
+const SCREEN_H = 900;
+
+function clamp(v: number, min: number, max: number) {
+  return Math.min(max, Math.max(min, v));
+}
+
+export function FramelessCompanion({ lang }: { lang: Lang }) {
+  const zh = lang === "zh";
+  const reveal = useReveal(0.14);
+
+  const [approved, setApproved] = useState(false);
+  const [architectPoke, setArchitectPoke] = useState(0);
+  const [speaking, setSpeaking] = useState(false);
+
+  const padRef = useRef<HTMLDivElement | null>(null);
+  const [pos, setPos] = useState<CursorPos>(CENTER_POS);
+  const [dragging, setDragging] = useState(false);
+  const [recentering, setRecentering] = useState(false);
+  const [ripple, setRipple] = useState<{ id: number; nx: number; ny: number } | null>(null);
+  const [clickEcho, setClickEcho] = useState<string | null>(null);
+
+  const recenterTimerRef = useRef<number | null>(null);
+  const echoTimerRef = useRef<number | null>(null);
+  const speakTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (recenterTimerRef.current) window.clearTimeout(recenterTimerRef.current);
+      if (echoTimerRef.current) window.clearTimeout(echoTimerRef.current);
+      if (speakTimerRef.current) window.clearTimeout(speakTimerRef.current);
+    };
+  }, []);
+
+  const screenX = Math.round(pos.nx * SCREEN_W);
+  const screenY = Math.round(pos.ny * SCREEN_H);
+
+  const handleToggleApprove = () => {
+    setApproved((prev) => {
+      const next = !prev;
+      if (next) {
+        setArchitectPoke((k) => k + 1);
+      }
+      return next;
+    });
+  };
+
+  const handleBotButtonClick = (e: MouseEvent<HTMLButtonElement>) => {
+    if (e.target === e.currentTarget || e.detail === 0) {
+      setArchitectPoke((k) => k + 1);
+    }
+  };
+
+  const handleToggleVoice = () => {
+    setSpeaking((prev) => {
+      const next = !prev;
+      if (speakTimerRef.current) window.clearTimeout(speakTimerRef.current);
+      if (next) {
+        speakTimerRef.current = window.setTimeout(() => {
+          setSpeaking(false);
+        }, 4200);
+      }
+      return next;
+    });
+  };
+
+  const updateFromClientPoint = (clientX: number, clientY: number) => {
+    const el = padRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const nx = clamp((clientX - rect.left) / rect.width, 0.04, 0.96);
+    const ny = clamp((clientY - rect.top) / rect.height, 0.08, 0.92);
+    setPos({ nx, ny });
+  };
+
+  const handlePointerDown = (e: PointerEvent<HTMLDivElement>) => {
+    setRecentering(false);
+    setDragging(true);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore synthetic events without pointer capture
+    }
+    updateFromClientPoint(e.clientX, e.clientY);
+  };
+
+  const handlePointerMove = (e: PointerEvent<HTMLDivElement>) => {
+    if (!dragging) return;
+    updateFromClientPoint(e.clientX, e.clientY);
+  };
+
+  const handlePointerEnd = (e: PointerEvent<HTMLDivElement>) => {
+    if (!dragging) return;
+    setDragging(false);
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // Ignore
+    }
+  };
+
+  const handlePadKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    const step = 0.05;
+    if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      setPos((p) => ({ ...p, nx: clamp(p.nx - step, 0.04, 0.96) }));
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      setPos((p) => ({ ...p, nx: clamp(p.nx + step, 0.04, 0.96) }));
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      setPos((p) => ({ ...p, ny: clamp(p.ny - step, 0.08, 0.92) }));
+    } else if (e.key === "ArrowDown") {
+      e.preventDefault();
+      setPos((p) => ({ ...p, ny: clamp(p.ny + step, 0.08, 0.92) }));
+    } else if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      triggerRemoteClick();
+    }
+  };
+
+  const triggerRemoteClick = () => {
+    const id = Date.now();
+    setRipple({ id, nx: pos.nx, ny: pos.ny });
+    setClickEcho(zh ? `⌘ 已点按 (${screenX}, ${screenY})` : `⌘ Clicked (${screenX}, ${screenY})`);
+    if (echoTimerRef.current) window.clearTimeout(echoTimerRef.current);
+    echoTimerRef.current = window.setTimeout(() => {
+      setClickEcho(null);
+    }, 1800);
+  };
+
+  const handleRecenter = () => {
+    setRecentering(true);
+    setPos(CENTER_POS);
+    setClickEcho(zh ? "已回到屏幕中心" : "Cursor recentered");
+    if (recenterTimerRef.current) window.clearTimeout(recenterTimerRef.current);
+    recenterTimerRef.current = window.setTimeout(() => {
+      setRecentering(false);
+    }, 340);
+    if (echoTimerRef.current) window.clearTimeout(echoTimerRef.current);
+    echoTimerRef.current = window.setTimeout(() => {
+      setClickEcho(null);
+    }, 1500);
+  };
+
+  const specs = [
+    {
+      title: zh ? "零明文 APNs + 14 种神经语音" : "Zero-Plaintext APNs + 14 Neural Voices",
+      desc: zh
+        ? "推送通知仅发密文唤醒信号，打开后直连本机拉取摘要，并支持 14 种拟真音色随行播报关键进展。"
+        : "APNs delivers wake pings only—your phone pulls summaries directly over P2P with 14 natural TTS voices.",
+    },
+    {
+      title: zh ? "Iroh P2P 60fps 远程触控" : "Iroh P2P 60fps Remote Trackpad",
+      desc: zh
+        ? "无需云端中转或远程桌面软件，局域网与公网自动打洞直连，指尖滑动即可精准操控 Mac 光标与点击。"
+        : "No cloud relay or VNC setup—hole-punched Iroh P2P lets your thumb steer and click your Mac at 60fps.",
+    },
+  ];
+
+  return (
+    <section
+      id="mobile"
+      className="fc-section"
+      aria-label={zh ? "随身接管与零明文推送" : "Pocket control and zero-plaintext push"}
+    >
+      <div className="container">
+        <div ref={reveal.ref} className={`fc-grid choreo-group ${reveal.visible ? "is-in" : ""}`}>
+          {/* ── Left Column: Editorial Headline + 2 Hairline Specs ── */}
+          <div className="fc-left">
+            <p className="fb-eyebrow st-1">
+              <span className="fb-eyebrow-num">03</span>
+              <span aria-hidden="true">·</span>
+              <span>{zh ? "随身接管与零明文推送" : "Pocket Control & Zero-Plaintext Push"}</span>
+            </p>
+
+            <h2 className="fb-title st-2">
+              {zh ? (
+                <>
+                  离开工位，
+                  <br />
+                  手机就是本机控制台。
+                </>
+              ) : (
+                <>
+                  Step away from your desk.
+                  <br />
+                  Your phone is the console.
+                </>
+              )}
+            </h2>
+
+            <div className="fc-specs st-3">
+              {specs.map((spec) => (
+                <div key={spec.title} className="fc-spec">
+                  <div className="fc-spec-inner">
+                    <h3 className="fc-spec-title">{spec.title}</h3>
+                    <p className="fc-spec-desc">{spec.desc}</p>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* ── Right Column: Frameless Instant Approve + Dot-Grid Touchpad ── */}
+          <div className="fc-right st-4">
+            <div className="fc-quick-strip">
+              <div className="fc-quick-left">
+                <button
+                  type="button"
+                  className="fb-bot-trigger"
+                  onClick={handleBotButtonClick}
+                  aria-label={zh ? "与 Architect 头像互动" : "Poke Architect avatar"}
+                >
+                  <RealBotAvatar
+                    bot={DEMO_BOTS.architect}
+                    size={40}
+                    state={approved ? "celebrate" : "approval"}
+                    pokeKey={architectPoke}
+                    pokeKind="spin"
+                  />
+                </button>
+
+                <div className="fc-quick-text">
+                  <code className="fc-quick-cmd">pnpm build:dmg --notarize</code>
+                  <div className="fc-voice-row">
+                    <button
+                      type="button"
+                      className={`fc-voice-tag ${speaking ? "is-speaking" : ""}`}
+                      onClick={handleToggleVoice}
+                      aria-pressed={speaking}
+                    >
+                      <span>{zh ? "🔊 Nova 语音播报 · 0:08" : "🔊 Nova Voice · 0:08"}</span>
+                      <span className="fc-voice-bars" aria-hidden="true">
+                        <span />
+                        <span />
+                        <span />
+                      </span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                className={`fl-approve-btn ${approved ? "is-approved" : ""}`}
+                onClick={handleToggleApprove}
+                aria-pressed={approved}
+              >
+                {approved ? (zh ? "✓ 已秒批" : "✓ Approved") : zh ? "秒批" : "Approve"}
+              </button>
+            </div>
+
+            <div className="fc-pad-block">
+              <div
+                ref={padRef}
+                role="application"
+                tabIndex={0}
+                aria-label={zh ? "Iroh P2P 远程触控面，拖动以移动光标" : "Iroh P2P remote touchpad, drag to move cursor"}
+                className={`fc-pad ${dragging ? "is-dragging" : ""} ${recentering ? "is-recentering" : ""}`}
+                onPointerDown={handlePointerDown}
+                onPointerMove={handlePointerMove}
+                onPointerUp={handlePointerEnd}
+                onPointerCancel={handlePointerEnd}
+                onKeyDown={handlePadKeyDown}
+              >
+                <div className="fc-pad-hud">
+                  <span className="fc-pad-label">Iroh P2P · 60fps</span>
+                  <span className="fc-pad-telemetry">
+                    <span className="fc-lan-dot" aria-hidden="true" />
+                    <span>
+                      {screenX} · {screenY} · 12ms LAN
+                    </span>
+                  </span>
+                </div>
+
+                <span className="fc-axis-x" style={{ top: `${pos.ny * 100}%` }} aria-hidden="true" />
+                <span className="fc-axis-y" style={{ left: `${pos.nx * 100}%` }} aria-hidden="true" />
+
+                {ripple && (
+                  <span
+                    key={ripple.id}
+                    className="fc-ripple"
+                    style={{ left: `${ripple.nx * 100}%`, top: `${ripple.ny * 100}%` }}
+                    aria-hidden="true"
+                  />
+                )}
+
+                <span
+                  className="fc-cursor"
+                  style={{ left: `${pos.nx * 100}%`, top: `${pos.ny * 100}%` }}
+                  aria-hidden="true"
+                />
+
+                <span className="fc-pad-hint">
+                  {zh ? "拖动直接控制本机光标" : "Drag to steer Mac cursor"}
+                </span>
+              </div>
+
+              <div className="fc-pad-controls">
+                <div className="fc-pad-btns">
+                  <button type="button" className="fc-ghost-btn" onClick={triggerRemoteClick}>
+                    {zh ? "⌘ 点击" : "⌘ Click"}
+                  </button>
+                  <button type="button" className="fc-ghost-btn" onClick={handleRecenter}>
+                    {zh ? "回中心" : "Recenter"}
+                  </button>
+                </div>
+
+                <span className="fc-pad-status" aria-live="polite">
+                  {clickEcho ?? (zh ? "零中转局域网直连" : "Direct LAN tunnel active")}
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}

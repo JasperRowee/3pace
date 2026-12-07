@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Star } from "lucide-react";
+import { Menu, Star, X } from "lucide-react";
 import { SITE_CONFIG, type LiveSiteData } from "../config/site.ts";
 import type { Lang } from "../i18n/useLang.ts";
 import { GitHubLogo, ThreePaceWordmark } from "./BrandIcons.tsx";
@@ -12,12 +12,13 @@ export interface SiteHeaderProps {
   isDark?: boolean;
 }
 
-const SECTION_IDS = ["collab", "arena", "os-control", "mobile", "workflows", "download"] as const;
+const SECTION_IDS = ["collab", "arena", "workflows", "mobile", "download"] as const;
 
 export function SiteHeader({ activePage, lang, onToggleLang, siteData, isDark = false }: SiteHeaderProps) {
   const zh = lang === "zh";
   const [readPct, setReadPct] = useState(0);
   const [activeSection, setActiveSection] = useState<string>("");
+  const [drawerOpen, setDrawerOpen] = useState(false);
 
   useEffect(() => {
     const onScroll = () => {
@@ -42,13 +43,21 @@ export function SiteHeader({ activePage, lang, onToggleLang, siteData, isDark = 
     return () => window.removeEventListener("scroll", onScroll);
   }, [activePage]);
 
+  useEffect(() => {
+    if (!drawerOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setDrawerOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [drawerOpen]);
+
   const navItems = [
-    { id: "collab", label: zh ? "团队协作" : "Teams" },
-    { id: "arena", label: zh ? "盲测榜单" : "Arena" },
-    { id: "os-control", label: zh ? "权限审批" : "Approvals" },
-    { id: "mobile", label: zh ? "移动端" : "Mobile" },
-    { id: "workflows", label: zh ? "全栈能力" : "Platform" },
-    { id: "download", label: zh ? "下载" : "Download" },
+    { id: "collab", num: "01", label: zh ? "协作护栏" : "Collab" },
+    { id: "arena", num: "02", label: zh ? "盲测榜单" : "Arena" },
+    { id: "workflows", num: "03", label: zh ? "全栈能力" : "Platform" },
+    { id: "mobile", num: "04", label: zh ? "随身接管" : "Mobile" },
+    { id: "download", num: "05", label: zh ? "下载" : "Download" },
   ];
 
   return (
@@ -76,7 +85,7 @@ export function SiteHeader({ activePage, lang, onToggleLang, siteData, isDark = 
             href={SITE_CONFIG.githubUrl}
             target="_blank"
             rel="noopener noreferrer"
-            className="pill-ghost tabular"
+            className="pill-ghost tabular header-gh-pill"
             title={siteData.isMock ? (zh ? "当前为测试星数（Mock）" : "Mock Star Count") : "GitHub Stars"}
           >
             <GitHubLogo size={14} />
@@ -84,13 +93,23 @@ export function SiteHeader({ activePage, lang, onToggleLang, siteData, isDark = 
             <span>{siteData.stars > 0 ? siteData.stars.toLocaleString() : "—"}</span>
           </a>
 
-          <button type="button" onClick={onToggleLang} className="pill-ghost">
+          <button type="button" onClick={onToggleLang} className="pill-ghost header-lang-btn">
             {zh ? "EN" : "中文"}
           </button>
 
-          <a href="./index.html#download" className="btn btn-primary btn-sm">
+          <a href="./index.html#download" className="btn btn-primary btn-sm header-dl-btn">
             {zh ? "下载" : "Get 3pace"}
           </a>
+
+          <button
+            type="button"
+            className="header-menu-btn"
+            aria-label={drawerOpen ? (zh ? "关闭导航菜单" : "Close menu") : (zh ? "打开导航菜单" : "Open menu")}
+            aria-expanded={drawerOpen}
+            onClick={() => setDrawerOpen((v) => !v)}
+          >
+            {drawerOpen ? <X size={18} /> : <Menu size={18} />}
+          </button>
         </div>
 
         {/* Subtle Hairline Scroll Reading Progress */}
@@ -100,6 +119,50 @@ export function SiteHeader({ activePage, lang, onToggleLang, siteData, isDark = 
           </div>
         )}
       </header>
+
+      {/* Mobile Dropdown Drawer — Minimal Swiss Index (Zero Bottom Bar) */}
+      {drawerOpen && (
+        <>
+          <div className="mobile-drawer-backdrop" onClick={() => setDrawerOpen(false)} aria-hidden="true" />
+          <nav className={`mobile-drawer ${isDark ? "is-dark" : ""}`} aria-label={zh ? "移动导航" : "Mobile Navigation"}>
+            <div className="mobile-drawer-links">
+              {navItems.map((item) => (
+                <a
+                  key={item.id}
+                  href={`./index.html#${item.id}`}
+                  onClick={() => setDrawerOpen(false)}
+                  className={activePage === "home" && activeSection === item.id ? "is-active" : undefined}
+                >
+                  <span className="mobile-drawer-num tabular">{item.num}</span>
+                  <span>{item.label}</span>
+                </a>
+              ))}
+            </div>
+
+            <div className="mobile-drawer-divider" />
+
+            <div className="mobile-drawer-foot">
+              <a
+                href={SITE_CONFIG.githubUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="mobile-drawer-gh tabular"
+                onClick={() => setDrawerOpen(false)}
+              >
+                <GitHubLogo size={15} />
+                <Star size={13} fill="currentColor" style={{ color: "#EAB308" }} />
+                <span>GitHub · {siteData.stars > 0 ? siteData.stars.toLocaleString() : "—"}</span>
+              </a>
+
+              <div className="mobile-drawer-subpages">
+                <a href="./support.html" onClick={() => setDrawerOpen(false)}>{zh ? "支持" : "Support"}</a>
+                <a href="./privacy.html" onClick={() => setDrawerOpen(false)}>{zh ? "隐私" : "Privacy"}</a>
+                <a href="./terms.html" onClick={() => setDrawerOpen(false)}>{zh ? "条款" : "Terms"}</a>
+              </div>
+            </div>
+          </nav>
+        </>
+      )}
     </div>
   );
 }

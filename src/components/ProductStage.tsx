@@ -1,470 +1,419 @@
-import { useEffect, useRef, useState } from "react";
-import {
-  Check,
-  Cpu,
-  FileCode2,
-  FileText,
-  Layers,
-  ShieldCheck,
-} from "lucide-react";
+import { useEffect, useState } from "react";
+import { Check, GitBranch, Layers, ShieldCheck, Sparkles, Zap } from "lucide-react";
 import type { Lang } from "../i18n/useLang.ts";
 import { useFlagshipModels } from "../config/models.ts";
-import { ClaudeLogo, GeminiLogo, OpenAiLogo, ThreePaceWordmark } from "./BrandIcons.tsx";
-import { DEMO_BOTS, RealBotAvatar, RealGroupAvatar, RealPersonAvatar } from "./RealAvatars.tsx";
+import { ClaudeLogo, GeminiLogo, OpenAiLogo } from "./BrandIcons.tsx";
+import { BOT_SHAPE_SHOWCASE, DEMO_BOTS, RealBotAvatar, RealPersonAvatar } from "./RealAvatars.tsx";
 
-const HERO_PHASE_COUNT = 4;
+type MomentId = "handoff" | "approval" | "parallel";
 
 /**
- * Act 1 — Scroll-unfolding macOS Desktop Live Theater.
- * Automatically plays an 8-second multi-agent + human collaboration choreography
- * so visitors immediately see 3pace alive without clicking anything.
+ * Focused Editorial Collaboration Showcase (NOT a shrunken desktop frontend).
+ * Highlights 3pace's exclusive 3D quaternion+spring Bot cast and 3 single-focus
+ * product moments that stay crisp and legible on both desktop and mobile.
  */
 export function ProductStage({ lang }: { lang: Lang }) {
   const zh = lang === "zh";
   const models = useFlagshipModels();
-  const stageRef = useRef<HTMLDivElement | null>(null);
-  const [scrollT, setScrollT] = useState(0);
-  const [selectedRoom, setSelectedRoom] = useState<"nova" | "design" | "api">("nova");
-  const [phase, setPhase] = useState(0); // 0: human ask, 1: architect diff, 2: reviewer audit, 3: approved & synced
-  const [manualOverride, setManualOverride] = useState<boolean | null>(null);
+  const [moment, setMoment] = useState<MomentId>("handoff");
+  const [userInteracted, setUserInteracted] = useState(false);
+  const [approved, setApproved] = useState(false);
+  const [pokeTicks, setPokeTicks] = useState<Record<string, number>>({});
+  const [activeCastIdx, setActiveCastIdx] = useState(0);
 
   useEffect(() => {
-    const onScroll = () => {
-      const el = stageRef.current;
-      if (!el) return;
-      const rect = el.getBoundingClientRect();
-      const vh = window.innerHeight || 800;
-      const raw = (vh - rect.top) / (vh * 0.72);
-      setScrollT(Math.max(0, Math.min(1, raw)));
-    };
-    onScroll();
-    window.addEventListener("scroll", onScroll, { passive: true });
-    return () => window.removeEventListener("scroll", onScroll);
-  }, []);
+    if (userInteracted) return;
+    const seq: MomentId[] = ["handoff", "approval", "parallel"];
+    let i = 0;
+    const id = window.setInterval(() => {
+      i = (i + 1) % seq.length;
+      setMoment(seq[i]!);
+    }, 4600);
+    return () => window.clearInterval(id);
+  }, [userInteracted]);
 
-  useEffect(() => {
-    const timer = window.setInterval(() => {
-      setManualOverride(null);
-      setPhase((p) => (p + 1) % HERO_PHASE_COUNT);
-    }, 2400);
-    return () => window.clearInterval(timer);
-  }, []);
+  const selectMoment = (next: MomentId) => {
+    setUserInteracted(true);
+    setMoment(next);
+  };
 
-  const rotateX = (1 - scrollT) * 7;
-  const scale = 0.965 + scrollT * 0.035;
-  const approved = manualOverride !== null ? manualOverride : phase === 3;
-  const showArchitect = phase >= 1 || manualOverride !== null;
-  const showReviewer = phase >= 2 || manualOverride !== null;
+  const triggerPoke = (botId: string) => {
+    setPokeTicks((prev) => ({ ...prev, [botId]: (prev[botId] ?? 0) + 1 }));
+  };
 
-  const rooms = [
+  const handleApproveToggle = () => {
+    setUserInteracted(true);
+    setApproved((prev) => {
+      const next = !prev;
+      if (next) {
+        triggerPoke(DEMO_BOTS.planner.id);
+        triggerPoke(DEMO_BOTS.architect.id);
+      }
+      return next;
+    });
+  };
+
+  const bots = [
     {
-      id: "nova" as const,
-      name: "Nova App",
-      members: [DEMO_BOTS.architect, DEMO_BOTS.reviewer, DEMO_BOTS.researcher, DEMO_BOTS.planner],
-      meta: zh ? "2 真人 · 4 Agent" : "2 Humans · 4 AI",
-      unread: selectedRoom === "nova" ? 0 : 2,
+      bot: DEMO_BOTS.architect,
+      model: models.claude,
+      brand: "claude" as const,
+      state: approved && moment === "approval" ? "celebrate" : moment === "handoff" ? "working" : "thinking",
+      statusZh: moment === "handoff" ? "输出 Diff" : moment === "approval" ? (approved ? "已放行" : "待签批") : "架构拆解",
+      statusEn: moment === "handoff" ? "Writing diff" : moment === "approval" ? (approved ? "Approved" : "Waiting") : "Architecting",
     },
     {
-      id: "design" as const,
-      name: "Design Kit",
-      members: [DEMO_BOTS.planner, DEMO_BOTS.architect, DEMO_BOTS.researcher],
-      meta: zh ? "组件与动效" : "Design System",
-      unread: 1,
+      bot: DEMO_BOTS.reviewer,
+      model: models.openai,
+      brand: "chatgpt" as const,
+      state: moment === "handoff" ? "searching" : moment === "parallel" ? "working" : "idle",
+      statusZh: moment === "handoff" ? "边界复核" : moment === "parallel" ? "并行审计" : "待命",
+      statusEn: moment === "handoff" ? "Auditing" : moment === "parallel" ? "Reviewing" : "Ready",
     },
     {
-      id: "api" as const,
-      name: "API Gateway",
-      members: [DEMO_BOTS.reviewer, DEMO_BOTS.architect],
-      meta: zh ? "安全审计" : "Security",
-      unread: 0,
+      bot: DEMO_BOTS.researcher,
+      model: models.gemini,
+      brand: "gemini" as const,
+      state: moment === "parallel" ? "working" : "listening",
+      statusZh: moment === "parallel" ? "上下文聚合" : "长文检索",
+      statusEn: moment === "parallel" ? "Synthesizing" : "Indexing",
+    },
+    {
+      bot: DEMO_BOTS.planner,
+      model: models.claudeFast,
+      brand: "claude" as const,
+      state: moment === "approval" ? (approved ? "celebrate" : "approval") : "idle",
+      statusZh: moment === "approval" ? (approved ? "护栏放行" : "写前拦截") : "权限护栏",
+      statusEn: moment === "approval" ? (approved ? "Cleared" : "Guarding") : "Guardrail",
     },
   ];
 
+  const moments: { id: MomentId; num: string; labelZh: string; labelEn: string }[] = [
+    { id: "handoff", num: "01", labelZh: "多模型接力", labelEn: "Handoff" },
+    { id: "approval", num: "02", labelZh: "写前审批", labelEn: "Approval" },
+    { id: "parallel", num: "03", labelZh: "并行派单", labelEn: "Parallel" },
+  ];
+
+  const BrandBadge = ({ brand }: { brand: "claude" | "chatgpt" | "gemini" }) =>
+    brand === "claude" ? <ClaudeLogo size={13} /> : brand === "chatgpt" ? <OpenAiLogo size={13} /> : <GeminiLogo size={13} />;
+
   return (
-    <section className="stage-section" aria-label={zh ? "桌面端实景" : "Desktop Showcase"}>
-      <div className="container" ref={stageRef} style={{ perspective: 1400 }}>
-        <div
-          className="stage-canvas"
-          style={{
-            display: "block",
-            padding: 20,
-            transform: `rotateX(${rotateX.toFixed(2)}deg) scale(${scale.toFixed(4)})`,
-            transformOrigin: "center top",
-            transition: "transform 120ms linear",
-            willChange: "transform",
-          }}
-        >
-          <div className="mac-frame" style={{ minHeight: 516, position: "relative" }}>
-            {/* Ambient Live Timeline Bar */}
-            <div className="hero-live-bar" aria-hidden="true">
-              <div
-                className="hero-live-bar-fill"
-                style={{ width: `${((phase + 1) / HERO_PHASE_COUNT) * 100}%` }}
-              />
-            </div>
-
-            {/* Crisp Window Bar */}
-            <div className="mac-titlebar" style={{ height: 52, padding: "0 18px" }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-                <div className="mac-traffic">
-                  <span style={{ background: "#FF5F57" }} />
-                  <span style={{ background: "#FEBC2E" }} />
-                  <span style={{ background: "#28C840" }} />
-                </div>
-                <ThreePaceWordmark height={14} />
-                <span className="status-dot" />
-              </div>
-
-              {/* Floating Room Member Pill */}
-              <div
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: 8,
-                  padding: "4px 14px 4px 8px",
-                  borderRadius: 999,
-                  background: "#ffffff",
-                  border: "0.5px solid var(--border)",
-                  boxShadow: "0 2px 10px rgba(0,0,0,0.045)",
-                }}
-              >
-                <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-                  <RealPersonAvatar initials="AX" bg="#DCFCE7" color="#166534" size={22} online />
-                  <RealPersonAvatar initials="MI" bg="#E0E7FF" color="#3730A3" size={22} online />
-                  <span style={{ width: 1, height: 14, background: "var(--hairline)", margin: "0 2px" }} />
-                  <RealBotAvatar bot={DEMO_BOTS.architect} size={22} state={phase === 1 ? "working" : "happy"} />
-                  <RealBotAvatar bot={DEMO_BOTS.reviewer} size={22} state={phase === 2 ? "thinking" : "idle"} />
-                  <RealBotAvatar bot={DEMO_BOTS.researcher} size={22} state="idle" />
-                </div>
-                <span style={{ fontSize: 12.5, fontWeight: 700 }}>
-                  {rooms.find((r) => r.id === selectedRoom)?.name}
-                </span>
-              </div>
-
-              <div style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
-                <span className="live-pill-chip">
-                  <span className="live-dot-sm" />
-                  {phase === 0 && (zh ? "P2P 派发任务" : "P2P Dispatch")}
-                  {phase === 1 && (zh ? "Architect 编写 Diff" : "Architect Writing")}
-                  {phase === 2 && (zh ? "Reviewer 盲审通过" : "Reviewer Auditing")}
-                  {phase === 3 && (zh ? "已批准并同步双端" : "Approved & Synced")}
-                </span>
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 6, opacity: 0.78 }}>
-                  <ClaudeLogo size={13} />
-                  <OpenAiLogo size={13} />
-                  <GeminiLogo size={13} />
-                </span>
-              </div>
-            </div>
-
-            {/* Clean Airy 3-Pane Body */}
-            <div className="desktop-3pane">
-              {/* Left Sidebar */}
-              <aside
-                style={{
-                  borderRight: "0.5px solid var(--hairline)",
-                  background: "var(--bg-soft)",
-                  padding: "16px 12px",
-                  display: "flex",
-                  flexDirection: "column",
-                  justifyContent: "space-between",
-                  gap: 12,
-                }}
-              >
-                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                  <div
-                    style={{
-                      padding: "0 8px 6px",
-                      fontSize: 10.5,
-                      fontWeight: 700,
-                      letterSpacing: "0.06em",
-                      color: "var(--ink-3)",
-                      textTransform: "uppercase",
-                    }}
-                  >
-                    {zh ? "加密项目群" : "P2P ROOMS"}
-                  </div>
-                  {rooms.map((rm) => {
-                    const active = selectedRoom === rm.id;
-                    return (
-                      <button
-                        key={rm.id}
-                        type="button"
-                        onClick={() => setSelectedRoom(rm.id)}
-                        style={{
-                          width: "100%",
-                          padding: "9px 10px",
-                          borderRadius: 14,
-                          border: "none",
-                          background: active ? "#ffffff" : "transparent",
-                          boxShadow: active ? "0 3px 12px rgba(0,0,0,0.06)" : "none",
-                          display: "flex",
-                          alignItems: "center",
-                          gap: 10,
-                          textAlign: "left",
-                          cursor: "pointer",
-                          transition: "background 180ms ease, box-shadow 180ms ease",
-                        }}
-                      >
-                        <RealGroupAvatar members={rm.members} size={36} />
-                        <div style={{ minWidth: 0, flex: 1 }}>
-                          <div style={{ fontSize: 13, fontWeight: 700, color: "var(--ink)" }}>{rm.name}</div>
-                          <div style={{ fontSize: 11, color: "var(--ink-3)", marginTop: 2 }}>{rm.meta}</div>
-                        </div>
-                        {rm.unread > 0 && (
-                          <span
-                            className="tabular"
-                            style={{
-                              minWidth: 18,
-                              height: 18,
-                              padding: "0 5px",
-                              borderRadius: 999,
-                              background: "var(--ink)",
-                              color: "#ffffff",
-                              fontSize: 10,
-                              fontWeight: 700,
-                              display: "inline-flex",
-                              alignItems: "center",
-                              justifyContent: "center",
-                            }}
-                          >
-                            {rm.unread}
-                          </span>
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                <div
-                  style={{
-                    padding: "10px 12px",
-                    borderRadius: 14,
-                    background: "#ffffff",
-                    border: "0.5px solid var(--hairline)",
-                    fontSize: 11.5,
-                    color: "var(--ink-2)",
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                  }}
+    <section className="stage-section" aria-label={zh ? "核心协作瞬间" : "Core Collaboration Moments"}>
+      <div className="container">
+        <div className="vignette-shell">
+          {/* Top Bar: Focused Moment Switcher + Live E2EE Signal */}
+          <div className="vignette-head">
+            <div className="vignette-tabs" role="tablist" aria-label={zh ? "场景切换" : "Moment Switcher"}>
+              {moments.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={moment === item.id}
+                  onClick={() => selectMoment(item.id)}
+                  className={`vignette-tab ${moment === item.id ? "is-active" : ""}`}
                 >
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontWeight: 600 }}>
-                    <Cpu size={13} />
-                    {zh ? "前缀缓存" : "Cache Hit"}
-                  </span>
-                  <span className="tabular" style={{ fontWeight: 720, color: "#16A34A" }}>
-                    96.4%
-                  </span>
-                </div>
-              </aside>
+                  <span className="vignette-tab-num tabular">{item.num}</span>
+                  <span>{zh ? item.labelZh : item.labelEn}</span>
+                </button>
+              ))}
+            </div>
 
-              {/* Center Live Choreography Feed */}
-              <div
-                style={{
-                  padding: "24px 28px",
-                  display: "flex",
-                  flexDirection: "column",
-                  justifyContent: "center",
-                  gap: 20,
-                  background: "#ffffff",
-                }}
-              >
-                {/* Step 1: Teammate P2P prompt */}
-                <div className="choreo-row is-shown">
-                  <RealPersonAvatar initials="MI" bg="#E0E7FF" color="#3730A3" size={32} online />
-                  <div style={{ flex: 1 }}>
-                    <div style={{ fontSize: 12.5, fontWeight: 700 }}>
-                      Mia <span style={{ fontWeight: 500, color: "var(--ink-3)", marginLeft: 4 }}>P2P · MacBook Pro</span>
-                    </div>
-                    <div style={{ fontSize: 14, color: "var(--ink)", marginTop: 4, lineHeight: 1.6 }}>
-                      <span className="mention-chip">@Architect</span>{" "}
-                      {zh ? "重构重连锁并补单元测试，" : "refactor the reconnect lock with tests, "}
-                      <span className="mention-chip">@Reviewer</span>{" "}
-                      {zh ? "审计边界后直接准备发版。" : "audit edge cases and prepare release."}
+            <div className="vignette-live-badge tabular">
+              <span className="live-dot-sm" />
+              <span>{zh ? "本机直连 · 0 云端中转" : "Local Engine · Zero Relay"}</span>
+            </div>
+          </div>
+
+          {/* Main Editorial Split: Left Focused Product Moment, Right Living 3D Bot Cast */}
+          <div className="vignette-grid">
+            <div className="vignette-canvas">
+              {moment === "handoff" && (
+                <div className="vignette-moment" key="handoff">
+                  <div className="vm-prompt-row">
+                    <RealPersonAvatar initials="AX" bg="#0B0C0F" color="#FFFFFF" size={32} />
+                    <div className="vm-prompt-copy">
+                      <div className="vm-meta-row">
+                        <span className="vm-actor">Alex</span>
+                        <span className="vm-sub">{zh ? "项目群 · Nova App" : "Room · Nova App"}</span>
+                      </div>
+                      <p className="vm-text">
+                        {zh
+                          ? "@Architect 修复登录态刷新竞态；@Reviewer 顺手补齐边界单测。"
+                          : "@Architect fix the auth refresh race; @Reviewer verify edge-case tests."}
+                      </p>
                     </div>
                   </div>
-                </div>
 
-                {/* Step 2: Architect (Claude Opus 4) real-time diff */}
-                <div className={`choreo-row ${showArchitect ? "is-shown" : "is-dim"}`}>
-                  <RealBotAvatar
-                    bot={DEMO_BOTS.architect}
-                    size={34}
-                    state={approved ? "proud" : phase === 1 ? "working" : "happy"}
-                    busy={phase === 1}
-                  />
-                  <div style={{ flex: 1 }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5 }}>
-                      <ClaudeLogo size={13} />
-                      <span style={{ fontWeight: 700 }}>Architect</span>
-                      <span style={{ color: "var(--ink-3)" }}>{models.claude} · Alex</span>
-                    </div>
-                    <div
-                      style={{
-                        marginTop: 8,
-                        padding: "11px 14px",
-                        borderRadius: 14,
-                        border: phase === 1 ? "1px solid rgba(37, 99, 235, 0.28)" : "0.5px solid var(--border)",
-                        background: "var(--bg-soft)",
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 10,
-                        transition: "border-color 280ms ease, box-shadow 280ms ease",
-                        boxShadow: phase === 1 ? "0 6px 20px rgba(37, 99, 235, 0.08)" : "none",
-                      }}
-                    >
-                      <span
-                        style={{
-                          display: "inline-flex",
-                          alignItems: "center",
-                          gap: 8,
-                          fontSize: 12.5,
-                          fontFamily: "var(--font-mono)",
-                          fontWeight: 600,
-                        }}
-                      >
-                        <FileCode2 size={15} style={{ color: "var(--ink-2)" }} />
-                        src/net/reconnect-fsm.ts
-                      </span>
-                      <span className="tabular" style={{ fontSize: 12, fontWeight: 700 }}>
-                        <span style={{ color: "#16A34A" }}>+86</span>{" "}
-                        <span style={{ color: "#DC2626" }}>-19</span>
-                      </span>
-                    </div>
-                  </div>
-                </div>
+                  <div className="vm-divider" />
 
-                {/* Step 3: Reviewer (ChatGPT o3) audit & approval */}
-                <div className={`choreo-row ${showReviewer ? "is-shown" : "is-dim"}`}>
-                  <RealBotAvatar
-                    bot={DEMO_BOTS.reviewer}
-                    size={34}
-                    state={approved ? "celebrate" : phase === 2 ? "thinking" : "idle"}
-                    busy={phase === 2}
-                  />
-                  <div style={{ flex: 1 }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5 }}>
-                      <OpenAiLogo size={13} />
-                      <span style={{ fontWeight: 700 }}>Reviewer</span>
-                      <span style={{ color: "var(--ink-3)" }}>{models.openai} · Mia</span>
+                  <div className="vm-agent-block">
+                    <div className="vm-agent-head">
+                      <RealBotAvatar
+                        bot={DEMO_BOTS.architect}
+                        size={40}
+                        state="working"
+                        busy
+                        pokeKey={pokeTicks[DEMO_BOTS.architect.id]}
+                        pokeKind="nod"
+                      />
+                      <div className="vm-agent-meta">
+                        <div className="vm-agent-title-row">
+                          <span className="vm-actor">Architect</span>
+                          <span className="vm-model-tag">
+                            <ClaudeLogo size={12} />
+                            <span>{models.claude}</span>
+                          </span>
+                        </div>
+                        <span className="vm-sub">{zh ? "已生成幂等刷新补丁 · 1.1s" : "Idempotent refresh patch · 1.1s"}</span>
+                      </div>
+                      <span className="vm-diff-pill tabular">+14 / -3</span>
                     </div>
-                    <div
-                      style={{
-                        marginTop: 8,
-                        padding: "10px 14px",
-                        borderRadius: 14,
-                        border: approved ? "1px solid rgba(22,163,74,0.35)" : "0.5px solid var(--border)",
-                        background: approved ? "#F0FDF4" : "#ffffff",
-                        boxShadow: "var(--shadow-sm)",
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 12,
-                        transition: "background 320ms ease, border-color 320ms ease",
-                      }}
-                    >
-                      <span style={{ fontSize: 12.5, fontWeight: 600, color: approved ? "#166534" : "var(--ink-2)" }}>
-                        {approved
-                          ? zh
-                            ? "已批准 · 42 项测试通过并同步至 iPhone"
-                            : "Approved · 42 tests passed & synced to iPhone"
-                          : zh
-                            ? "边界审计通过 · 等待签发构建命令"
-                            : "Audit passed · Ready to sign release"}
+
+                    <div className="vm-code-slice" aria-label="Code diff preview">
+                      <div className="vm-code-file">
+                        <GitBranch size={12} />
+                        <span>src/auth/token-refresh.ts</span>
+                      </div>
+                      <div className="vm-code-line is-del">- const next = await fetchToken();</div>
+                      <div className="vm-code-line is-add">+ if (inflightRefresh) return inflightRefresh;</div>
+                      <div className="vm-code-line is-add">+ inflightRefresh = fetchToken().finally(() =&gt; clear());</div>
+                    </div>
+
+                    <div className="vm-handoff-foot">
+                      <RealBotAvatar
+                        bot={DEMO_BOTS.reviewer}
+                        size={30}
+                        state="searching"
+                        pokeKey={pokeTicks[DEMO_BOTS.reviewer.id]}
+                      />
+                      <span className="vm-handoff-copy">
+                        <strong>Reviewer</strong> ({models.openai})
+                        {zh ? " 已接力跑通 42/42 并发边界单测" : " verified 42/42 concurrency edge tests"}
                       </span>
-                      <button
-                        type="button"
-                        onClick={() => setManualOverride(!approved)}
-                        style={{
-                          height: 28,
-                          padding: "0 12px",
-                          borderRadius: 999,
-                          border: "none",
-                          background: approved ? "#16A34A" : "var(--ink)",
-                          color: "#ffffff",
-                          fontSize: 11.5,
-                          fontWeight: 640,
-                          cursor: "pointer",
-                          display: "inline-flex",
-                          alignItems: "center",
-                          gap: 4,
-                          transition: "background 220ms ease",
-                        }}
-                      >
+                      <span className="vm-ok-pill">
                         <Check size={12} />
-                        <span>{approved ? (zh ? "已放行" : "Done") : zh ? "批准" : "Approve"}</span>
+                        <span>PASS</span>
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {moment === "approval" && (
+                <div className="vignette-moment" key="approval">
+                  <div className="vm-approval-head">
+                    <RealBotAvatar
+                      bot={DEMO_BOTS.planner}
+                      size={46}
+                      state={approved ? "celebrate" : "approval"}
+                      pokeKey={pokeTicks[DEMO_BOTS.planner.id]}
+                      pokeKind="spin"
+                    />
+                    <div>
+                      <div className="vm-agent-title-row">
+                        <span className="vm-actor">{zh ? "写前物理拦截 · ActionCard" : "Approve-Before-Write · ActionCard"}</span>
+                      </div>
+                      <p className="vm-sub" style={{ margin: "4px 0 0" }}>
+                        {zh
+                          ? "高危写入与远端推送默认挂起，必须经真人审批才放行。"
+                          : "Privileged writes & remote pushes pause automatically until a human signs off."}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className={`vm-sticker ${approved ? "is-approved" : ""}`}>
+                    <div className="vm-sticker-top">
+                      <span className="vm-scope-badge">
+                        <ShieldCheck size={13} />
+                        <span>{approved ? (zh ? "已放行 · 留痕记录" : "Approved · Audited") : (zh ? "等待确认 · 远端推送" : "Awaiting Sign-off · Remote Push")}</span>
+                      </span>
+                      <span className="vm-sub tabular">~/.3pace/audit.db</span>
+                    </div>
+
+                    <code className="vm-cmd-block">
+                      git push origin release/v0.4.4 --follow-tags
+                    </code>
+
+                    <div className="vm-sticker-meta">
+                      <span>{zh ? "发起：Architect · 目标仓：3pace" : "By: Architect · Repo: 3pace"}</span>
+                      <span className="tabular">{zh ? "影响：1 标签 / 0 强制覆盖" : "Impact: 1 tag / 0 force-push"}</span>
+                    </div>
+
+                    <div className="vm-sticker-actions">
+                      <button type="button" onClick={handleApproveToggle} className={`vm-approve-btn ${approved ? "is-done" : ""}`}>
+                        <Check size={15} />
+                        <span>
+                          {approved
+                            ? zh ? "已批准放行（点击重置演示）" : "Approved (Tap to reset)"
+                            : zh ? "单次批准并执行" : "Approve Once & Run"}
+                        </span>
                       </button>
                     </div>
                   </div>
                 </div>
+              )}
+
+              {moment === "parallel" && (
+                <div className="vignette-moment" key="parallel">
+                  <div className="vm-parallel-head">
+                    <div>
+                      <div className="vm-actor">{zh ? "三路并行派单 · 同屏汇合" : "3-Way Parallel Dispatch"}</div>
+                      <p className="vm-sub" style={{ margin: "4px 0 0" }}>
+                        {zh
+                          ? "复杂任务自动拆分给不同模型并发推进，各自走本机 CLI 额度池。"
+                          : "Complex tasks fan out to distinct models concurrently using each member's local quota."}
+                      </p>
+                    </div>
+                    <span className="vm-diff-pill tabular">
+                      <Zap size={12} />
+                      <span>96.4% Cache</span>
+                    </span>
+                  </div>
+
+                  <div className="vm-lanes">
+                    {[
+                      {
+                        bot: DEMO_BOTS.architect,
+                        brand: "claude" as const,
+                        model: models.claude,
+                        taskZh: "重构核心状态机与类型契约",
+                        taskEn: "Refactor core state machine & types",
+                        pct: 100,
+                        time: "18.4s",
+                      },
+                      {
+                        bot: DEMO_BOTS.reviewer,
+                        brand: "chatgpt" as const,
+                        model: models.openai,
+                        taskZh: "并发单测与边界条件压测",
+                        taskEn: "Concurrency tests & edge-case fuzzing",
+                        pct: 86,
+                        time: "14.2s",
+                      },
+                      {
+                        bot: DEMO_BOTS.researcher,
+                        brand: "gemini" as const,
+                        model: models.gemini,
+                        taskZh: "汇总 12 份文档生成发版说明",
+                        taskEn: "Synthesize 12 docs into release notes",
+                        pct: 94,
+                        time: "9.7s",
+                      },
+                    ].map((lane) => (
+                      <div key={lane.bot.id} className="vm-lane-row">
+                        <RealBotAvatar
+                          bot={lane.bot}
+                          size={38}
+                          state={lane.pct === 100 ? "celebrate" : "working"}
+                          busy={lane.pct < 100}
+                          pokeKey={pokeTicks[lane.bot.id]}
+                        />
+                        <div className="vm-lane-body">
+                          <div className="vm-lane-top">
+                            <span className="vm-lane-name">
+                              <strong>{lane.bot.name}</strong>
+                              <span className="vm-lane-model">
+                                <BrandBadge brand={lane.brand} />
+                                <span>{lane.model}</span>
+                              </span>
+                            </span>
+                            <span className="vm-lane-stat tabular">
+                              {lane.pct}% · {lane.time}
+                            </span>
+                          </div>
+                          <div className="vm-lane-desc">{zh ? lane.taskZh : lane.taskEn}</div>
+                          <div className="vm-lane-track">
+                            <div className="vm-lane-fill" style={{ width: `${lane.pct}%` }} />
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Right Column: Live 3pace Exclusive 3D Bot Roster */}
+            <aside className="vignette-roster" aria-label={zh ? "实时 Bot 团队状态" : "Live Bot Team"}>
+              <div className="vr-head">
+                <span className="vr-kicker">
+                  <Sparkles size={13} />
+                  <span>{zh ? "3pace 专属 3D 弹簧形象" : "3pace 3D Spring Bots"}</span>
+                </span>
+                <span className="vr-hint">{zh ? "轻点互动" : "Tap to poke"}</span>
               </div>
 
-              {/* Right Live Workspace Dock */}
-              <aside
-                style={{
-                  borderLeft: "0.5px solid var(--hairline)",
-                  background: "var(--bg-soft)",
-                  padding: "18px 14px",
-                  display: "flex",
-                  flexDirection: "column",
-                  justifyContent: "space-between",
-                }}
-              >
-                <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                  <div style={{ fontSize: 11, fontWeight: 680, color: "var(--ink-3)", letterSpacing: "0.05em" }}>
-                    {zh ? "实时工作台" : "LIVE WORKBENCH"}
-                  </div>
-                  {[
-                    {
-                      Icon: FileCode2,
-                      title: "reconnect-fsm.ts",
-                      sub: zh ? "Diff 已生成" : "Diff ready",
-                      active: phase === 1,
-                    },
-                    {
-                      Icon: FileText,
-                      title: zh ? "发版清单.md" : "Release.md",
-                      sub: zh ? "42/42 通过" : "42/42 passed",
-                      active: phase === 2,
-                    },
-                    {
-                      Icon: Layers,
-                      title: zh ? "发版流水线" : "Release Flow",
-                      sub: approved ? (zh ? "已同步 iOS" : "Synced iOS") : zh ? "待审批" : "Pending",
-                      active: phase === 3,
-                    },
-                  ].map(({ Icon, title, sub, active }) => (
-                    <div
-                      key={title}
-                      style={{
-                        padding: "10px 11px",
-                        borderRadius: 13,
-                        background: "#ffffff",
-                        border: active ? "1px solid rgba(11,12,15,0.22)" : "0.5px solid var(--hairline)",
-                        boxShadow: active ? "0 6px 16px rgba(11,12,15,0.06)" : "none",
-                        display: "flex",
-                        alignItems: "center",
-                        gap: 9,
-                        transition: "border-color 260ms ease, box-shadow 260ms ease, transform 260ms ease",
-                        transform: active ? "translateX(-2px)" : "translateX(0)",
-                      }}
-                    >
-                      <Icon size={14} style={{ color: active ? "var(--ink)" : "var(--ink-3)", flexShrink: 0 }} />
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ fontSize: 12, fontWeight: 660, color: "var(--ink)" }}>{title}</div>
-                        <div style={{ fontSize: 10.5, color: active ? "#16A34A" : "var(--ink-3)", marginTop: 1 }}>{sub}</div>
+              <div className="vr-bot-list">
+                {bots.map((item) => (
+                  <button
+                    key={item.bot.id}
+                    type="button"
+                    className="vr-bot-row"
+                    onClick={() => triggerPoke(item.bot.id)}
+                  >
+                    <RealBotAvatar
+                      bot={item.bot}
+                      size={44}
+                      state={item.state}
+                      followPointer
+                      interactive={false}
+                      pokeKey={pokeTicks[item.bot.id]}
+                      pokeKind="bounce"
+                    />
+                    <div className="vr-bot-info">
+                      <div className="vr-bot-name-row">
+                        <span className="vr-bot-name">{item.bot.name}</span>
+                        <span className="vr-bot-status">{zh ? item.statusZh : item.statusEn}</span>
+                      </div>
+                      <div className="vr-bot-model">
+                        <BrandBadge brand={item.brand} />
+                        <span>{item.model}</span>
                       </div>
                     </div>
-                  ))}
-                </div>
+                  </button>
+                ))}
+              </div>
 
-                <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11.5, color: "var(--ink-3)" }}>
-                  <ShieldCheck size={14} style={{ color: "var(--online)" }} />
-                  <span>~/.3pace · Local</span>
-                </div>
-              </aside>
+              <div className="vr-foot-note">
+                <Layers size={13} />
+                <span>{zh ? "20 种专属几何体 · 12 种物理动作 · 8 态实时工作反馈" : "20 exclusive shapes · 12 spring motions · 8 live states"}</span>
+              </div>
+            </aside>
+          </div>
+
+          {/* Bottom Interactive 3D Shape Gallery Strip */}
+          <div className="bot-cast-strip" aria-label={zh ? "3pace 3D Bot 形态一览" : "3pace 3D Bot Shapes"}>
+            <div className="bot-cast-label">
+              <span>{zh ? "全自研四元数 3D 形象" : "Native 3D Quaternion Cast"}</span>
+              <span className="tabular">20 {zh ? "款形态" : "Shapes"}</span>
+            </div>
+            <div className="bot-cast-scroll">
+              {BOT_SHAPE_SHOWCASE.map((item, i) => {
+                const isSelected = activeCastIdx === i;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className={`bot-cast-chip ${isSelected ? "is-selected" : ""}`}
+                    onClick={() => {
+                      setActiveCastIdx(i);
+                      triggerPoke(item.id);
+                    }}
+                  >
+                    <RealBotAvatar
+                      bot={{ id: item.id, avatarShape: item.shape, avatarColor: item.color }}
+                      size={36}
+                      state={isSelected ? "happy" : "idle"}
+                      followPointer
+                      interactive={false}
+                      pokeKey={pokeTicks[item.id]}
+                      pokeKind="spin"
+                    />
+                    <span>{zh ? item.labelZh : item.labelEn}</span>
+                  </button>
+                );
+              })}
             </div>
           </div>
         </div>

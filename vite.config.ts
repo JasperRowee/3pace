@@ -13,6 +13,7 @@ export default defineConfig({
         privacy: resolve(__dirname, "privacy.html"),
         terms: resolve(__dirname, "terms.html"),
         support: resolve(__dirname, "support.html"),
+        mobilePreview: resolve(__dirname, "mobile-preview.html"),
       },
     },
   },

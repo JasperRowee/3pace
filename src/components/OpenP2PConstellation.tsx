@@ -122,6 +122,24 @@ export function OpenP2PConstellation({ lang }: { lang: Lang }) {
             />
           </svg>
 
+          <svg className="constellation-svg-mobile" viewBox="0 0 320 420" fill="none" aria-hidden="true">
+            <line x1="160" y1="68" x2="160" y2="352" stroke="rgba(11,12,15,0.09)" strokeWidth="1.2" strokeDasharray="3 5" />
+            <path
+              d="M160 68 L160 210"
+              stroke={current.side === "right" ? "rgba(11,12,15,0.2)" : "#6170F0"}
+              strokeWidth="2.2"
+              strokeLinecap="round"
+              className="constellation-beam"
+            />
+            <path
+              d="M160 352 L160 210"
+              stroke={current.side === "left" ? "rgba(11,12,15,0.2)" : "#16A34A"}
+              strokeWidth="2.2"
+              strokeLinecap="round"
+              className="constellation-beam delay-2"
+            />
+          </svg>
+
           {/* Left Free-Floating Orbitals */}
           <div className="constellation-col left">
             <div className="orbital-actor float-a">

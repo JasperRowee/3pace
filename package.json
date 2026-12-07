@@ -10,7 +10,6 @@
     "preview": "vite preview --port 15410 --host 127.0.0.1"
   },
   "dependencies": {
-    "grok-bot-avatar-engine": "file:./vendor/grok-avatar-engine",
     "lucide-react": "^0.511.0",
     "qrcode": "^1.5.4",
     "react": "^19.1.0",

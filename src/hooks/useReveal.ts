@@ -17,6 +17,9 @@ export function useReveal(threshold = 0.16) {
       return;
     }
 
+    const isNarrow = typeof window !== "undefined" && window.innerWidth <= 768;
+    const effectiveThreshold = isNarrow ? Math.min(threshold, 0.04) : threshold;
+
     const observer = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
@@ -28,8 +31,8 @@ export function useReveal(threshold = 0.16) {
         }
       },
       {
-        threshold,
-        rootMargin: "0px 0px -10% 0px",
+        threshold: effectiveThreshold,
+        rootMargin: isNarrow ? "0px 0px -4% 0px" : "0px 0px -10% 0px",
       },
     );
 

@@ -18,6 +18,15 @@ export function TestFlightModal({ open, onClose, lang, siteData }: TestFlightMod
 
   useEffect(() => {
     if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, onClose]);
+
+  useEffect(() => {
+    if (!open) return;
     let active = true;
     void QRCode.toDataURL(siteData.testFlightUrl, {
       width: 240,
@@ -45,39 +54,24 @@ export function TestFlightModal({ open, onClose, lang, siteData }: TestFlightMod
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <span className="bento-icon" style={{ width: 34, height: 34, borderRadius: 10 }}>
+      <div className="modal-panel" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true">
+        <div className="modal-grabber" aria-hidden="true" />
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+            <span className="bento-icon" style={{ width: 36, height: 36, borderRadius: 10 }}>
               <Smartphone size={17} />
             </span>
-            <div>
+            <div style={{ minWidth: 0 }}>
               <div style={{ fontSize: 16, fontWeight: 700 }}>
                 {zh ? "加入 iOS TestFlight 测试" : "Join iOS TestFlight"}
               </div>
-              <div className="tabular" style={{ fontSize: 12, color: "var(--ink-3)" }}>
+              <div className="tabular" style={{ fontSize: 12.5, color: "var(--ink-3)" }}>
                 Build {siteData.testFlightBuild} · {siteData.minIos}
               </div>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close"
-            style={{
-              width: 30,
-              height: 30,
-              borderRadius: 999,
-              border: "none",
-              background: "var(--bg-soft)",
-              color: "var(--ink-2)",
-              display: "inline-flex",
-              alignItems: "center",
-              justifyContent: "center",
-              cursor: "pointer",
-            }}
-          >
-            <X size={16} />
+          <button type="button" onClick={onClose} aria-label="Close" className="modal-close-btn">
+            <X size={17} />
           </button>
         </div>
 
@@ -89,8 +83,8 @@ export function TestFlightModal({ open, onClose, lang, siteData }: TestFlightMod
               background: "#FFFBEB",
               border: "0.5px solid rgba(217, 119, 6, 0.25)",
               color: "#92400E",
-              fontSize: 12.5,
-              lineHeight: 1.5,
+              fontSize: 13,
+              lineHeight: 1.55,
             }}
           >
             {zh
@@ -117,10 +111,10 @@ export function TestFlightModal({ open, onClose, lang, siteData }: TestFlightMod
             {qrDataUrl ? (
               <img src={qrDataUrl} alt="TestFlight QR Code" style={{ width: "100%", height: "100%", borderRadius: 8 }} />
             ) : (
-              <span style={{ fontSize: 12, color: "var(--ink-3)" }}>Generating…</span>
+              <span style={{ fontSize: 12.5, color: "var(--ink-3)" }}>Generating…</span>
             )}
           </div>
-          <div style={{ fontSize: 13, color: "var(--ink-2)", textAlign: "center" }}>
+          <div style={{ fontSize: 13.5, color: "var(--ink-2)", textAlign: "center", lineHeight: 1.5 }}>
             {zh ? "使用 iPhone 相机扫码，打开 Apple TestFlight 安装" : "Scan with iPhone Camera to install via Apple TestFlight"}
           </div>
         </div>
@@ -140,7 +134,7 @@ export function TestFlightModal({ open, onClose, lang, siteData }: TestFlightMod
             style={{
               flex: 1,
               minWidth: 0,
-              fontSize: 12,
+              fontSize: 12.5,
               fontFamily: "var(--font-mono)",
               color: "var(--ink-2)",
               overflow: "hidden",
@@ -150,8 +144,8 @@ export function TestFlightModal({ open, onClose, lang, siteData }: TestFlightMod
           >
             {siteData.testFlightUrl}
           </span>
-          <button type="button" onClick={() => void copyUrl()} className="pill-ghost" style={{ height: 28 }}>
-            {copied ? <Check size={12} /> : <Copy size={12} />}
+          <button type="button" onClick={() => void copyUrl()} className="pill-ghost" style={{ minHeight: 34 }}>
+            {copied ? <Check size={13} /> : <Copy size={13} />}
             <span>{copied ? (zh ? "已复制" : "Copied") : (zh ? "复制" : "Copy")}</span>
           </button>
         </div>
@@ -162,7 +156,7 @@ export function TestFlightModal({ open, onClose, lang, siteData }: TestFlightMod
             target="_blank"
             rel="noopener noreferrer"
             className="btn btn-primary"
-            style={{ flex: 1, height: 42 }}
+            style={{ flex: 1, minHeight: 44 }}
           >
             <ExternalLink size={15} />
             <span>{zh ? "直接打开 TestFlight" : "Open TestFlight"}</span>
@@ -184,6 +178,16 @@ export interface MockDmgModalProps {
 export function MockDmgModal({ open, arch, onClose, lang, siteData }: MockDmgModalProps) {
   const zh = lang === "zh";
   const [downloaded, setDownloaded] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, onClose]);
+
   if (!open) return null;
 
   const fileName = arch === "arm64" ? siteData.release.arm64FileName : siteData.release.x64FileName;
@@ -213,65 +217,39 @@ export function MockDmgModal({ open, arch, onClose, lang, siteData }: MockDmgMod
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <span className="bento-icon" style={{ width: 34, height: 34, borderRadius: 10 }}>
+      <div className="modal-panel" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true">
+        <div className="modal-grabber" aria-hidden="true" />
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+            <span className="bento-icon" style={{ width: 36, height: 36, borderRadius: 10 }}>
               <Download size={17} />
             </span>
-            <div>
+            <div style={{ minWidth: 0 }}>
               <div style={{ fontSize: 16, fontWeight: 700 }}>
                 {zh ? "macOS 测试占位安装包" : "macOS Mock Installer Preview"}
               </div>
-              <div className="tabular" style={{ fontSize: 12, color: "var(--ink-3)" }}>
+              <div className="tabular" style={{ fontSize: 12.5, color: "var(--ink-3)" }}>
                 {siteData.release.version} · {arch === "arm64" ? "Apple Silicon" : "Intel x64"} · {size}
               </div>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close"
-            style={{
-              width: 30,
-              height: 30,
-              borderRadius: 999,
-              border: "none",
-              background: "var(--bg-soft)",
-              color: "var(--ink-2)",
-              display: "inline-flex",
-              alignItems: "center",
-              justifyContent: "center",
-              cursor: "pointer",
-            }}
-          >
-            <X size={16} />
+          <button type="button" onClick={onClose} aria-label="Close" className="modal-close-btn">
+            <X size={17} />
           </button>
         </div>
 
-        <div
-          style={{
-            padding: "12px 14px",
-            borderRadius: 14,
-            background: "var(--bg-soft)",
-            border: "0.5px solid var(--hairline)",
-            display: "flex",
-            flexDirection: "column",
-            gap: 6,
-            fontSize: 12.5,
-          }}
-        >
-          <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
-            <span style={{ color: "var(--ink-3)" }}>{zh ? "文件名" : "Filename"}</span>
-            <span style={{ fontFamily: "var(--font-mono)", fontWeight: 600 }}>{fileName}</span>
+        <div className="dl-pkg-panel">
+          <div className="dl-meta-row">
+            <span style={{ color: "var(--ink-3)", flexShrink: 0 }}>{zh ? "文件名" : "Filename"}</span>
+            <span className="dl-pkg-name">{fileName}</span>
           </div>
-          <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
-            <span style={{ color: "var(--ink-3)" }}>{zh ? "系统要求" : "Requirement"}</span>
+          <div className="dl-meta-row">
+            <span style={{ color: "var(--ink-3)", flexShrink: 0 }}>{zh ? "系统要求" : "Requirement"}</span>
             <span>{siteData.release.minMacOs}</span>
           </div>
           {sha && (
-            <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
-              <span style={{ color: "var(--ink-3)" }}>SHA-256</span>
+            <div className="dl-meta-row">
+              <span style={{ color: "var(--ink-3)", flexShrink: 0 }}>SHA-256</span>
               <span style={{ fontFamily: "var(--font-mono)", color: "var(--ink-2)" }}>
                 {sha.slice(0, 16)}…
               </span>
@@ -279,7 +257,7 @@ export function MockDmgModal({ open, arch, onClose, lang, siteData }: MockDmgMod
           )}
         </div>
 
-        <div style={{ display: "flex", alignItems: "flex-start", gap: 8, fontSize: 12.5, color: "var(--ink-2)", lineHeight: 1.55 }}>
+        <div style={{ display: "flex", alignItems: "flex-start", gap: 8, fontSize: 13, color: "var(--ink-2)", lineHeight: 1.55 }}>
           <ShieldCheck size={16} style={{ color: "var(--online)", flexShrink: 0, marginTop: 2 }} />
           <span>
             {zh
@@ -288,12 +266,12 @@ export function MockDmgModal({ open, arch, onClose, lang, siteData }: MockDmgMod
           </span>
         </div>
 
-        <div style={{ display: "flex", gap: 8 }}>
-          <button type="button" onClick={triggerTestDownload} className="btn btn-primary" style={{ flex: 1, height: 42 }}>
+        <div className="modal-actions-row">
+          <button type="button" onClick={triggerTestDownload} className="btn btn-primary" style={{ flex: 1, minHeight: 44 }}>
             {downloaded ? <Check size={15} /> : <Download size={15} />}
             <span>{downloaded ? (zh ? "已下载测试文件" : "Test File Downloaded") : (zh ? "下载占位测试文件" : "Download Mock File")}</span>
           </button>
-          <button type="button" onClick={onClose} className="btn btn-secondary" style={{ height: 42 }}>
+          <button type="button" onClick={onClose} className="btn btn-secondary" style={{ minHeight: 44 }}>
             {zh ? "关闭" : "Close"}
           </button>
         </div>

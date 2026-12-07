@@ -1328,6 +1328,28 @@ export function ChatDetailScreen({
     await api.resolveActionCard(cardId, decision);
   };
 
+  const handleResolveEmailCard: NonNullable<React.ComponentProps<typeof ChatMessageItem>["onResolveEmailCard"]> = async (
+    cardId,
+    payload,
+  ) => {
+    const res = await api.resolveEmailCard(cardId, payload);
+    if (res.ok) {
+      onResolveCardLocal(cardId, payload.action === "cancel" ? "denied" : "approved_once");
+    }
+    return res;
+  };
+
+  const handleSubmitLoginCard: NonNullable<React.ComponentProps<typeof ChatMessageItem>["onSubmitLoginCard"]> = async (
+    cardId,
+    payload,
+  ) => {
+    const res = await api.submitLoginCard(cardId, payload);
+    if (res.ok && payload.action !== "fetch_email_otp") {
+      onResolveCardLocal(cardId, payload.action === "cancel" ? "denied" : "signed_in");
+    }
+    return res;
+  };
+
   const handleInstallSkill = async (skillId: string) => {
     onInstallSkillLocal(skillId);
     await api.installSkill(skillId);
@@ -2359,6 +2381,8 @@ export function ChatDetailScreen({
                 onTogglePin={() => handleTogglePin(msg)}
                 onToggleReaction={isRemovedByPeer ? undefined : handleToggleReaction}
                 onResolveCard={(id, dec) => void handleResolveCard(id, dec)}
+                onResolveEmailCard={handleResolveEmailCard}
+                onSubmitLoginCard={handleSubmitLoginCard}
                 blindTaskLineId={blindTaskLineIdByMsgId.get(msg.id) ?? null}
                 onApproveTaskCard={handleApproveTaskCard}
                 onCancelTaskCard={handleCancelTaskCard}

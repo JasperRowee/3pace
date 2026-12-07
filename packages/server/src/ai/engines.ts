@@ -17,6 +17,7 @@ import type {
 import type { ThreePaceStore } from "../db.ts";
 import {
   clearLiveQuotaCache,
+  computeClaudeKeychainServiceName,
   ensureMacKeychainSymlinkInProfileDir,
   extractCodexJwtSubscriptionMeta,
   getCachedLiveQuota,
@@ -1275,6 +1276,179 @@ function hasValidLiveQuotaSnapshot(engine: AiEngineId, profileDir: string): bool
   );
 }
 
+function readJsonObjectSafe(filePath: string): Record<string, unknown> | null {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function cleanEmailCandidate(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || !trimmed.includes("@") || trimmed.length > 254) return null;
+  return trimmed;
+}
+
+function extractEmailFromJwtToken(jwtToken: unknown): string | null {
+  if (typeof jwtToken !== "string") return null;
+  const parts = jwtToken.trim().split(".");
+  if (parts.length !== 3 || !parts[1]) return null;
+  try {
+    const payloadRaw = Buffer.from(parts[1], "base64url").toString("utf8");
+    const payload = JSON.parse(payloadRaw) as Record<string, unknown>;
+    const profileClaim =
+      payload["https://api.openai.com/profile"] && typeof payload["https://api.openai.com/profile"] === "object"
+        ? (payload["https://api.openai.com/profile"] as Record<string, unknown>)
+        : null;
+    const authClaim =
+      payload["https://api.openai.com/auth"] && typeof payload["https://api.openai.com/auth"] === "object"
+        ? (payload["https://api.openai.com/auth"] as Record<string, unknown>)
+        : null;
+    return (
+      cleanEmailCandidate(payload.email) ??
+      cleanEmailCandidate(profileClaim?.email) ??
+      cleanEmailCandidate(payload["https://api.openai.com/profile.email"]) ??
+      cleanEmailCandidate(authClaim?.email) ??
+      null
+    );
+  } catch {
+    return null;
+  }
+}
+
+export function extractAccountEmail(
+  engine: AiEngineId,
+  profileDir: string,
+  isDefault: boolean,
+): string | null {
+  if (!profileDir) return null;
+
+  if (engine === "codex") {
+    const candidates = isDefault
+      ? [path.join(profileDir, ".codex", "auth.json"), path.join(profileDir, "auth.json")]
+      : [path.join(profileDir, "auth.json"), path.join(profileDir, ".codex", "auth.json")];
+    for (const fp of candidates) {
+      const data = readJsonObjectSafe(fp);
+      if (!data) continue;
+      const direct = cleanEmailCandidate(data.email);
+      if (direct) return direct;
+      const tokens = data.tokens && typeof data.tokens === "object" ? (data.tokens as Record<string, unknown>) : null;
+      const fromJwt =
+        extractEmailFromJwtToken(tokens?.id_token) ??
+        extractEmailFromJwtToken(tokens?.access_token) ??
+        extractEmailFromJwtToken(data.id_token) ??
+        extractEmailFromJwtToken(data.access_token);
+      if (fromJwt) return fromJwt;
+    }
+    return null;
+  }
+
+  if (engine === "claude") {
+    const candidates = [
+      path.join(profileDir, ".claude.json"),
+      path.join(profileDir, ".claude", ".claude.json"),
+    ];
+    for (const fp of candidates) {
+      const data = readJsonObjectSafe(fp);
+      if (!data) continue;
+      const oauthAccount =
+        data.oauthAccount && typeof data.oauthAccount === "object"
+          ? (data.oauthAccount as Record<string, unknown>)
+          : null;
+      const found =
+        cleanEmailCandidate(oauthAccount?.emailAddress) ??
+        cleanEmailCandidate(oauthAccount?.email) ??
+        cleanEmailCandidate(data.emailAddress) ??
+        cleanEmailCandidate(data.email);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  if (engine === "gemini" || engine === "antigravity" || engine === "antigravity-acp") {
+    const googleAccountCandidates = isDefault
+      ? [
+          path.join(profileDir, ".gemini", "google_accounts.json"),
+          path.join(profileDir, "google_accounts.json"),
+        ]
+      : [
+          path.join(profileDir, "google_accounts.json"),
+          path.join(profileDir, ".gemini", "google_accounts.json"),
+        ];
+    for (const fp of googleAccountCandidates) {
+      const data = readJsonObjectSafe(fp);
+      if (!data) continue;
+      const direct =
+        cleanEmailCandidate(data.active) ??
+        cleanEmailCandidate(data.email) ??
+        cleanEmailCandidate(data.account_email);
+      if (direct) return direct;
+      if (Array.isArray(data.accounts)) {
+        for (const item of data.accounts) {
+          const fromItem =
+            cleanEmailCandidate(item) ??
+            (item && typeof item === "object"
+              ? cleanEmailCandidate((item as Record<string, unknown>).email) ??
+                cleanEmailCandidate((item as Record<string, unknown>).account_email)
+              : null);
+          if (fromItem) return fromItem;
+        }
+      }
+    }
+
+    const oauthCandidates = isDefault
+      ? [
+          path.join(profileDir, ".gemini", "oauth_creds.json"),
+          path.join(profileDir, "oauth_creds.json"),
+          path.join(profileDir, ".gemini", "antigravity", "auth.json"),
+          path.join(profileDir, "antigravity", "auth.json"),
+          path.join(profileDir, ".gemini", "antigravity", "config.json"),
+          path.join(profileDir, "antigravity", "config.json"),
+        ]
+      : [
+          path.join(profileDir, "oauth_creds.json"),
+          path.join(profileDir, ".gemini", "oauth_creds.json"),
+          path.join(profileDir, "antigravity", "auth.json"),
+          path.join(profileDir, ".gemini", "antigravity", "auth.json"),
+          path.join(profileDir, "antigravity", "config.json"),
+          path.join(profileDir, ".gemini", "antigravity", "config.json"),
+        ];
+    for (const fp of oauthCandidates) {
+      const data = readJsonObjectSafe(fp);
+      if (!data) continue;
+      const userObj = data.user && typeof data.user === "object" ? (data.user as Record<string, unknown>) : null;
+      const found =
+        cleanEmailCandidate(data.email) ??
+        cleanEmailCandidate(data.account_email) ??
+        cleanEmailCandidate(userObj?.email) ??
+        extractEmailFromJwtToken(data.id_token) ??
+        extractEmailFromJwtToken(data.access_token);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  if (engine === "grok") {
+    const candidates = isDefault
+      ? [path.join(profileDir, ".grok", "auth.json"), path.join(profileDir, "auth.json")]
+      : [path.join(profileDir, "auth.json"), path.join(profileDir, ".grok", "auth.json")];
+    for (const fp of candidates) {
+      const data = readJsonObjectSafe(fp);
+      if (!data) continue;
+      const direct = cleanEmailCandidate(data.email);
+      if (direct) return direct;
+    }
+  }
+
+  return null;
+}
+
 function toPublicAccountProfile(rec: StoredEngineAccountRecord): EngineAccountProfile {
   const apiKeyConfigured = Boolean(rec.apiKey && rec.apiKey.length > 0);
   const authenticated = Boolean(
@@ -1283,10 +1457,12 @@ function toPublicAccountProfile(rec: StoredEngineAccountRecord): EngineAccountPr
       detectProfileDirAuthenticated(rec.engine, rec.profileDir) ||
       hasValidLiveQuotaSnapshot(rec.engine, rec.profileDir),
   );
+  const detectedEmail = extractAccountEmail(rec.engine, rec.profileDir, Boolean(rec.isDefault));
   return {
     id: rec.id,
     engine: rec.engine,
     label: rec.label,
+    email: detectedEmail ?? rec.email ?? null,
     profileDir: rec.profileDir,
     apiKeyConfigured,
     baseUrl: rec.baseUrl ?? null,
@@ -1474,6 +1650,39 @@ export function deleteEngineAccount(
 
   const safeProfilesRoot = path.resolve(path.join(dataDir, "engine-profiles"));
   const resolvedProfileDir = path.resolve(target.profileDir);
+
+  // Clean up non-default Claude OAuth Keychain entry and CLI session BEFORE removing profileDir
+  // so re-adding an account never reuses stale credentials.
+  if (!target.isDefault && target.engine === "claude" && process.env.THREE_PACE_TEST_MODE !== "1") {
+    if (process.platform === "darwin") {
+      try {
+        const serviceName = computeClaudeKeychainServiceName(resolvedProfileDir, false);
+        execFileSync("/usr/bin/security", ["delete-generic-password", "-s", serviceName], {
+          timeout: 2_000,
+          stdio: "ignore",
+        });
+      } catch {
+        // Keychain entry may already be absent; non-fatal
+      }
+    }
+    const claudeBin = resolveCliBinary("claude");
+    if (claudeBin) {
+      try {
+        execFileSync(claudeBin, ["auth", "logout"], {
+          timeout: 3_000,
+          stdio: "ignore",
+          env: {
+            ...process.env,
+            CLAUDE_CONFIG_DIR: resolvedProfileDir,
+            XDG_CONFIG_HOME: path.join(resolvedProfileDir, ".config"),
+          },
+        });
+      } catch {
+        // Best-effort logout; non-fatal
+      }
+    }
+  }
+
   if (resolvedProfileDir.startsWith(safeProfilesRoot + path.sep)) {
     try {
       fs.rmSync(resolvedProfileDir, { recursive: true, force: true });
@@ -2275,6 +2484,7 @@ export function getEngineStatuses(
       id: defaultId,
       engine: meta.engine,
       label: getDefaultAccountLabel(meta.engine, storedAccounts),
+      email: extractAccountEmail(meta.engine, homeDir, true),
       profileDir: homeDir,
       apiKeyConfigured: sysApiKeyConfigured,
       baseUrl: baseUrl ?? null,

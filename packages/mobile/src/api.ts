@@ -121,6 +121,22 @@ export type MobileBrowserActionResponse = LiveBrowserStatusResponse & {
   focusedEditable?: boolean;
 };
 
+export interface ResolveEmailCardPayload {
+  action: "send" | "cancel";
+  to?: string;
+  cc?: string;
+  subject?: string;
+  body?: string;
+  accountId?: string;
+}
+
+export interface SubmitLoginCardPayload {
+  action?: "submit" | "cancel" | "fetch_email_otp";
+  credentials?: Record<string, string>;
+  values?: Record<string, string>;
+  authorizeEmailOtp?: boolean;
+}
+
 export interface MobileApiClient {
   baseUrl: string;
   buildAuthedUrl: (path: string) => string;
@@ -180,6 +196,14 @@ export interface MobileApiClient {
     cardId: string,
     resolution: Exclude<ActionCardPayload["status"], "pending">,
   ) => Promise<boolean>;
+  resolveEmailCard: (
+    cardId: string,
+    payload: ResolveEmailCardPayload,
+  ) => Promise<{ ok: boolean; error?: string }>;
+  submitLoginCard: (
+    cardId: string,
+    payload: SubmitLoginCardPayload,
+  ) => Promise<{ ok: boolean; otp?: string; message?: string; error?: string }>;
   installSkill: (skillId: string) => Promise<boolean>;
   importSharedSkill: (payload: {
     skillShare: SkillSharePayload;
@@ -1099,6 +1123,38 @@ export function createMobileApi(
       );
       await refresh();
       return res.ok;
+    },
+
+    async resolveEmailCard(cardId, payload) {
+      const res = await requestJson<{ ok?: boolean; error?: string }>(
+        `${base}/api/cards/${encodeURIComponent(cardId)}/resolve-email`,
+        {
+          method: "POST",
+          body: JSON.stringify(payload),
+        },
+      );
+      await refresh();
+      if (res.ok && res.data?.ok !== false) {
+        return { ok: true };
+      }
+      return { ok: false, error: res.data?.error ?? "操作失败" };
+    },
+
+    async submitLoginCard(cardId, payload) {
+      const res = await requestJson<{ ok?: boolean; otp?: string; message?: string; error?: string }>(
+        `${base}/api/cards/${encodeURIComponent(cardId)}/submit-login`,
+        {
+          method: "POST",
+          body: JSON.stringify(payload),
+        },
+      );
+      if (payload.action !== "fetch_email_otp") {
+        await refresh();
+      }
+      if (res.ok && res.data?.ok !== false) {
+        return { ok: true, otp: res.data?.otp, message: res.data?.message };
+      }
+      return { ok: false, error: res.data?.error ?? "提交失败" };
     },
 
     async installSkill(skillId) {

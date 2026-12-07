@@ -1066,29 +1066,17 @@ export function ChatStream({
       if (greenlightingLatestBot || !currentThreadId) return;
       setGreenlightingLatestBot(true);
       try {
-        const res = await desktopApi.greenlightThread(currentThreadId);
+        const targetBotName = (
+          (msg?.senderBotId ? botMap.get(msg.senderBotId)?.name : undefined) ??
+          msg?.senderName ??
+          ""
+        ).trim();
+        const res = await desktopApi.greenlightThread(currentThreadId, {
+          ...(msg?.senderBotId ? { botId: msg.senderBotId } : {}),
+          ...(targetBotName ? { botName: targetBotName } : {}),
+          ...(msg?.id ? { messageId: msg.id } : {}),
+        });
         if (res.ok) {
-          const nextDisc: DiscussionChannelState = res.discussionState ?? {
-            ...activeDiscussion,
-            enabled: true,
-            style: activeDiscussion.style ?? "free",
-            oneShotWriteUnlocked: true,
-            unlockedAt: Date.now(),
-          };
-          const targetBotName = (
-            (msg?.senderBotId ? botMap.get(msg.senderBotId)?.name : undefined) ??
-            msg?.senderName ??
-            ""
-          ).trim();
-          await desktopApi.sendMessage({
-            threadId: currentThreadId,
-            text: targetBotName
-              ? `@${targetBotName} 按已确认方案开工执行`
-              : "按已确认方案开工执行",
-            replyToId: msg?.id,
-            targetBotId: msg?.senderBotId,
-            discussion: nextDisc,
-          });
           if (!group) {
             const relockedDisc: DiscussionChannelState = {
               ...activeDiscussion,

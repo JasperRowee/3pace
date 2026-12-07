@@ -1480,6 +1480,34 @@ export interface P2pBotTurnStatusPayload {
   at: number;
 }
 
+export interface P2pRemoteWakeupPayload {
+  threadId: string;
+  groupId?: string | null;
+  messageId: string;
+  botId: string;
+  botName: string;
+  requestedBy: string;
+  requestedByName?: string;
+  greenlight?: boolean;
+  targetOwnerNodeId?: string | null;
+}
+
+type P2pWakeupPusher = (payload: P2pRemoteWakeupPayload) => Promise<unknown>;
+const p2pWakeupPushers = new WeakMap<ThreePaceStore, P2pWakeupPusher>();
+
+export function registerP2pWakeupPusher(store: ThreePaceStore, pusher: P2pWakeupPusher): void {
+  p2pWakeupPushers.set(store, pusher);
+}
+
+export function pushWakeupToP2pIfRegistered(
+  store: ThreePaceStore,
+  payload: P2pRemoteWakeupPayload,
+): void {
+  const pusher = p2pWakeupPushers.get(store);
+  if (!pusher) return;
+  void pusher(payload).catch(() => {});
+}
+
 type P2pBotStatusPusher = (payload: P2pBotTurnStatusPayload) => Promise<unknown>;
 const p2pBotStatusPushers = new WeakMap<ThreePaceStore, P2pBotStatusPusher>();
 
@@ -4690,24 +4718,10 @@ export function pickMessageForBot(
     }
 
     if (bot.isRemoteFriendBot === true) {
-      const wakeupText = `@${bot.name} 请处理上面这条消息`;
-      const wakeupMsg: Message = {
-        id: makeId("msg"),
-        threadId,
-        role: "user",
-        kind: "text",
-        senderUserId: snap.me.id,
-        senderName: snap.me.name,
-        senderAvatarUrl: snap.me.avatarUrl ?? null,
-        text: wakeupText,
-        replyToId: messageId,
-        createdAt: Date.now(),
-      };
-      (snap.messagesByThread[threadId] ??= []).push(wakeupMsg);
-      thread.hidden = false;
-      thread.lastMessagePreview = wakeupText;
-      thread.lastMessageAt = wakeupMsg.createdAt;
-      helpers.emitMessage(wakeupMsg);
+      const groupForWakeup =
+        thread.kind === "group"
+          ? snap.groups.find((g) => g.id === thread.targetId || g.threadId === threadId)
+          : undefined;
       return {
         response: {
           ok: true,
@@ -4716,10 +4730,19 @@ export function pickMessageForBot(
           replyToId: messageId,
           explicitBotId: bot.id,
           botMessages: [] as Message[],
-          wakeupMessage: wakeupMsg,
+          silentRemoteWakeup: true,
         },
         deferred: null,
-        p2pWakeupMsg: wakeupMsg,
+        p2pSilentWakeup: {
+          threadId,
+          groupId: groupForWakeup?.id ?? null,
+          messageId,
+          botId: bot.id,
+          botName: bot.name,
+          requestedBy: snap.me.id,
+          requestedByName: snap.me.name,
+          targetOwnerNodeId: bot.ownerNodeId ?? null,
+        } as P2pRemoteWakeupPayload,
       };
     }
 
@@ -4773,8 +4796,8 @@ export function pickMessageForBot(
     };
   });
 
-  if ("p2pWakeupMsg" in tx && tx.p2pWakeupMsg) {
-    pushMessageToP2pIfRegistered(store, threadId, tx.p2pWakeupMsg);
+  if ("p2pSilentWakeup" in tx && tx.p2pSilentWakeup) {
+    pushWakeupToP2pIfRegistered(store, tx.p2pSilentWakeup);
   }
 
   if ("botMessages" in tx.response && Array.isArray(tx.response.botMessages) && tx.response.botMessages.length > 0) {

@@ -2,6 +2,12 @@ import fs from "node:fs";
 import path from "node:path";
 import type { AssistantHeartbeatConfig, InboxItem, Message } from "@3pace/shared";
 import type { ThreePaceStore } from "../db.ts";
+import {
+  composioToolkitsApiBase,
+  getComposioStatus,
+  loadComposioConfig,
+  relayComposioMcp,
+} from "./composio.ts";
 import { listImPlugins } from "./im-plugins.ts";
 import { listPlans } from "./plans.ts";
 import { notifyPairedMobiles } from "./push-notify.ts";
@@ -641,6 +647,198 @@ function scanConnectedImHighlights(
   return out;
 }
 
+const COMPOSIO_GMAIL_POLL_TIMEOUT_MS = 8_000;
+
+function extractHeaderValue(headers: unknown, name: string): string {
+  if (!Array.isArray(headers)) return "";
+  const lower = name.toLowerCase();
+  for (const h of headers) {
+    if (!h || typeof h !== "object") continue;
+    const obj = h as Record<string, unknown>;
+    if (typeof obj.name === "string" && obj.name.toLowerCase() === lower && typeof obj.value === "string") {
+      return obj.value.trim();
+    }
+  }
+  return "";
+}
+
+function unwrapComposioGmailMessages(payload: unknown): Array<Record<string, unknown>> {
+  if (!payload) return [];
+  if (Array.isArray(payload)) {
+    return payload.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === "object"));
+  }
+  if (typeof payload === "string") {
+    const trimmed = payload.trim();
+    if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+      try {
+        return unwrapComposioGmailMessages(JSON.parse(trimmed));
+      } catch {
+        return [];
+      }
+    }
+    return [];
+  }
+  if (typeof payload !== "object") return [];
+  const obj = payload as Record<string, unknown>;
+  if (Array.isArray(obj.messages)) return unwrapComposioGmailMessages(obj.messages);
+  if (Array.isArray(obj.emails)) return unwrapComposioGmailMessages(obj.emails);
+  if (Array.isArray(obj.items)) return unwrapComposioGmailMessages(obj.items);
+  if (obj.data !== undefined) {
+    const nested = unwrapComposioGmailMessages(obj.data);
+    if (nested.length > 0) return nested;
+  }
+  if (obj.result !== undefined) {
+    const nested = unwrapComposioGmailMessages(obj.result);
+    if (nested.length > 0) return nested;
+  }
+  if (Array.isArray(obj.content)) {
+    for (const part of obj.content) {
+      if (part && typeof part === "object" && typeof (part as Record<string, unknown>).text === "string") {
+        const nested = unwrapComposioGmailMessages((part as Record<string, unknown>).text);
+        if (nested.length > 0) return nested;
+      }
+    }
+  }
+  return [];
+}
+
+function parseEmailTimestampMs(raw: unknown, fallbackMs: number): number {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+    return raw < 1e12 ? raw * 1000 : raw;
+  }
+  if (typeof raw === "string" && raw.trim()) {
+    const num = Number(raw.trim());
+    if (Number.isFinite(num) && num > 0) {
+      return num < 1e12 ? num * 1000 : num;
+    }
+    const parsed = Date.parse(raw.trim());
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return fallbackMs;
+}
+
+export async function pollComposioGmailUnreadEmails(
+  store: ThreePaceStore,
+  config: AssistantHeartbeatConfig,
+  nowMs: number,
+): Promise<CuratedSignalCandidate[]> {
+  try {
+    const status = await Promise.race([
+      getComposioStatus(store),
+      new Promise<null>((resolve) => {
+        const t = setTimeout(() => resolve(null), COMPOSIO_GMAIL_POLL_TIMEOUT_MS);
+        t.unref?.();
+      }),
+    ]);
+    if (!status || !status.configured) return [];
+    const gmailApp = status.apps.find((a) => a.slug === "gmail");
+    if (!gmailApp || !gmailApp.connected) return [];
+
+    const cfg = loadComposioConfig(store);
+    const apiKey = cfg.apiKey?.trim() || process.env.COMPOSIO_API_KEY?.trim() || "";
+    const activeAcc =
+      gmailApp.accounts.find((a) => a.status === "connected") ?? gmailApp.accounts[0];
+    const userId = activeAcc?.userId || cfg.userId;
+    const connectedAccountId = activeAcc?.connectedAccountId || undefined;
+
+    let rawPayload: unknown = null;
+    const toolArgs = { query: "is:unread", max_results: 10, include_payload: false };
+
+    if (apiKey) {
+      try {
+        const executeUrl = `${composioToolkitsApiBase()}/tools/execute/GMAIL_FETCH_EMAILS`;
+        const res = await fetch(executeUrl, {
+          method: "POST",
+          signal: AbortSignal.timeout(COMPOSIO_GMAIL_POLL_TIMEOUT_MS),
+          headers: {
+            Accept: "application/json",
+            "Content-Type": "application/json",
+            "x-api-key": apiKey,
+          },
+          body: JSON.stringify({
+            user_id: userId,
+            ...(connectedAccountId ? { connected_account_id: connectedAccountId } : {}),
+            arguments: toolArgs,
+          }),
+        });
+        if (res.ok) {
+          rawPayload = await res.json();
+        }
+      } catch {
+        rawPayload = null;
+      }
+    }
+
+    if (!rawPayload) {
+      rawPayload = await Promise.race([
+        relayComposioMcp(store, {
+          jsonrpc: "2.0",
+          id: `hb_gmail_${nowMs}`,
+          method: "tools/call",
+          params: {
+            name: "GMAIL_FETCH_EMAILS",
+            arguments: toolArgs,
+          },
+        }).catch(() => null),
+        new Promise<null>((resolve) => {
+          const t = setTimeout(() => resolve(null), COMPOSIO_GMAIL_POLL_TIMEOUT_MS);
+          t.unref?.();
+        }),
+      ]);
+    }
+
+    const messages = unwrapComposioGmailMessages(rawPayload);
+    const out: CuratedSignalCandidate[] = [];
+    for (let idx = 0; idx < messages.length && out.length < 10; idx += 1) {
+      const msg = messages[idx];
+      if (!msg) continue;
+      const payloadObj = msg.payload && typeof msg.payload === "object" ? (msg.payload as Record<string, unknown>) : null;
+      const headers = payloadObj?.headers ?? msg.headers;
+      const previewObj = msg.preview && typeof msg.preview === "object" ? (msg.preview as Record<string, unknown>) : null;
+
+      const sender = String(
+        msg.sender ?? msg.from ?? msg.fromName ?? extractHeaderValue(headers, "from") ?? "Gmail",
+      ).trim();
+      const subject = String(
+        msg.subject ?? msg.title ?? extractHeaderValue(headers, "subject") ?? "",
+      ).trim();
+      const bodyRaw = String(
+        msg.messageText ?? msg.snippet ?? previewObj?.body ?? msg.body ?? msg.text ?? "",
+      )
+        .replace(/\s+/g, " ")
+        .trim();
+
+      const combined = `${sender} ${subject} ${bodyRaw}`.trim();
+      if (!combined) continue;
+
+      const verdict = evaluateExternalEmailSignal(combined, config);
+      if (!verdict.keep) continue;
+
+      const rawId = String(msg.messageId ?? msg.id ?? msg.threadId ?? `${idx}_${subject.slice(0, 16)}`).replace(
+        /[^a-zA-Z0-9_-]/g,
+        "_",
+      );
+      const createdAt = parseEmailTimestampMs(
+        msg.messageTimestamp ?? msg.internalDate ?? msg.date ?? msg.createdAt ?? extractHeaderValue(headers, "date"),
+        nowMs,
+      );
+      const summary = (bodyRaw || subject).slice(0, 140);
+      out.push({
+        id: `hb_mail_gmail_${rawId}`,
+        sourceChannel: "gmail",
+        fromName: sender,
+        title: subject || `Gmail · ${sender}`,
+        body: (bodyRaw || subject).slice(0, 400),
+        summary,
+        createdAt,
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 export interface AssistantHeartbeatRunResult {
   ok: boolean;
   skipped?: boolean;
@@ -697,8 +895,18 @@ export async function runAssistantHeartbeatOnce(
   }
 
   // Collect real personal signals outside store.mutate lock:
-  // 1) Real external emails, 2) Upcoming/due personal plans, 3) Connected real IM highlights
-  const externalEmailSignals: CuratedSignalCandidate[] = scanLocalEmailCaches(dataDir, config, nowMs);
+  // 1) Real external emails (Composio Gmail live polling + local caches), 2) Upcoming/due personal plans, 3) Connected real IM highlights
+  const localEmailSignals: CuratedSignalCandidate[] = scanLocalEmailCaches(dataDir, config, nowMs);
+  const composioEmailSignals: CuratedSignalCandidate[] = await pollComposioGmailUnreadEmails(store, config, nowMs).catch(
+    () => [],
+  );
+  const seenEmailIds = new Set<string>();
+  const externalEmailSignals: CuratedSignalCandidate[] = [];
+  for (const sig of [...composioEmailSignals, ...localEmailSignals]) {
+    if (seenEmailIds.has(sig.id)) continue;
+    seenEmailIds.add(sig.id);
+    externalEmailSignals.push(sig);
+  }
   const dueHorizonMs = nowMs + 2 * 60 * 60 * 1000;
   const duePlans = listPlans(dataDir).filter(
     (p) => p.status === "todo" && typeof p.dueAt === "number" && Number.isFinite(p.dueAt) && p.dueAt <= dueHorizonMs,

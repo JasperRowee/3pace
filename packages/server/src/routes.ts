@@ -19,10 +19,12 @@ import {
   postThreadMessage,
   registerP2pBotStatusPusher,
   registerP2pMessagePusher,
+  registerP2pWakeupPusher,
   resolveActionCard,
   resolveReviewDiff,
   retryOrEditThreadMessage,
   stopThreadAndClearQueues,
+  unlockThreadOneShotGreenlight,
 } from "./chat-engine.ts";
 import { renderBotAvatarSvg } from "./avatar-svg.ts";
 import { handleEntityMutations } from "./crud-handlers.ts";
@@ -221,6 +223,7 @@ export function createRequestHandler(
   p2pMiniApp.sync.startBackgroundPullSync();
   registerP2pMessagePusher(store, (threadId, message) => p2pMiniApp.sync.pushMessageToPeers(threadId, message));
   registerP2pBotStatusPusher(store, (payload) => p2pMiniApp.sync.pushBotTurnStatus(payload));
+  registerP2pWakeupPusher(store, (payload) => p2pMiniApp.sync.pushSilentWakeup(payload));
 
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const reqAcceptEncoding = req.headers["accept-encoding"];
@@ -718,6 +721,31 @@ export function createRequestHandler(
         return;
       }
 
+      if (
+        method === "GET" &&
+        ((params = matchPath(pathname, "/api/internal/skills/:skillId")) ||
+          (params = matchPath(pathname, "/api/skills/:skillId")))
+      ) {
+        const key = (params.skillId ?? "").trim();
+        const skills = store.getSnapshot().skills ?? [];
+        const skill =
+          skills.find((s) => s.id === key) ??
+          skills.find((s) => s.slug.toLowerCase() === key.toLowerCase());
+        if (!skill) {
+          sendJson(res, 404, { ok: false, error: `Skill not found: ${key}` });
+          return;
+        }
+        sendJson(res, 200, {
+          ok: true,
+          id: skill.id,
+          name: skill.name,
+          slug: skill.slug,
+          description: skill.description ?? "",
+          contentMd: skill.contentMd ?? "",
+        });
+        return;
+      }
+
       const body = await readJsonBody(req);
 
       if (method === "POST" && pathname === "/api/wakeups") {
@@ -766,6 +794,106 @@ export function createRequestHandler(
       if (method === "POST" && (params = matchPath(pathname, "/api/threads/:threadId/stop"))) {
         const botId = typeof body.botId === "string" && body.botId.trim() ? body.botId.trim() : undefined;
         sendJson(res, 200, stopThreadAndClearQueues(store, params.threadId!, botId));
+        return;
+      }
+
+      if (method === "POST" && (params = matchPath(pathname, "/api/threads/:threadId/greenlight"))) {
+        const threadId = params.threadId!;
+        if (isThreadRemovedByPeer(store, threadId)) {
+          sendJson(res, 403, { ok: false, error: "你已被移出该会话，无法执行开工操作" });
+          return;
+        }
+        const unlocked = unlockThreadOneShotGreenlight(store, threadId);
+        if (!unlocked.ok) {
+          sendJson(res, 404, unlocked);
+          return;
+        }
+        const autoTrigger = body.autoTrigger === true;
+        const customPrompt = typeof body.prompt === "string" && body.prompt.trim() ? body.prompt.trim() : null;
+        const promptField = autoTrigger || customPrompt ? { prompt: customPrompt || "按已确认的方案开工执行吧" } : {};
+
+        const snapNow = store.getSnapshot();
+        const thread = snapNow.threads.find((t) => t.id === threadId);
+        const group =
+          thread?.kind === "group"
+            ? snapNow.groups.find((g) => g.id === thread.targetId || g.threadId === threadId)
+            : undefined;
+        const threadMsgs = snapNow.messagesByThread[threadId] ?? [];
+        const requestedBotId = typeof body.botId === "string" ? body.botId.trim() : "";
+        const requestedMsgId = typeof body.messageId === "string" ? body.messageId.trim() : "";
+
+        let targetBot = requestedBotId
+          ? snapNow.bots.find((b) => b.id === requestedBotId)
+          : undefined;
+        if (!targetBot && thread?.kind === "bot_dm") {
+          targetBot = snapNow.bots.find((b) => b.id === thread.targetId);
+        }
+        if (!targetBot && group) {
+          const lastBotSpeaker = [...threadMsgs].reverse().find((m) => m.role === "bot" && m.senderBotId);
+          if (lastBotSpeaker?.senderBotId) {
+            targetBot = snapNow.bots.find((b) => b.id === lastBotSpeaker.senderBotId);
+          }
+          if (!targetBot && group.memberBotIds.length > 0) {
+            targetBot = snapNow.bots.find((b) => b.id === group.memberBotIds[0]);
+          }
+        }
+
+        const targetMsg =
+          (requestedMsgId ? threadMsgs.find((m) => m.id === requestedMsgId) : undefined) ??
+          [...threadMsgs].reverse().find((m) => m.role !== "system") ??
+          threadMsgs[threadMsgs.length - 1];
+
+        if (body.wake !== false && targetBot?.isRemoteFriendBot === true) {
+          void p2pMiniApp.sync
+            .pushSilentWakeup({
+              threadId,
+              groupId: group?.id ?? null,
+              messageId: targetMsg?.id ?? "",
+              botId: targetBot.id,
+              botName: targetBot.name,
+              requestedBy: snapNow.me.id,
+              requestedByName: snapNow.me.name,
+              greenlight: true,
+              targetOwnerNodeId: targetBot.ownerNodeId ?? null,
+            })
+            .catch(() => {});
+          sendJson(res, 200, {
+            ok: true,
+            threadId,
+            botId: targetBot.id,
+            messageId: targetMsg?.id ?? null,
+            discussionState: unlocked.discussionState,
+            ...promptField,
+            silentRemoteWakeup: true,
+            woken: true,
+          });
+          return;
+        }
+
+        if (body.wake !== false && targetBot && targetMsg) {
+          const pickResult = pickMessageForBot(store, threadId, targetMsg.id, targetBot.id);
+          sendJson(res, 200, {
+            ok: true,
+            threadId,
+            botId: targetBot.id,
+            messageId: targetMsg.id,
+            discussionState: unlocked.discussionState,
+            ...promptField,
+            woken: true,
+            pickResult,
+          });
+          return;
+        }
+
+        sendJson(res, 200, {
+          ok: true,
+          threadId,
+          botId: targetBot?.id ?? null,
+          messageId: targetMsg?.id ?? null,
+          discussionState: unlocked.discussionState,
+          ...promptField,
+          woken: false,
+        });
         return;
       }
 
@@ -957,6 +1085,11 @@ export function createRequestHandler(
       }
       if (method === "POST" && pathname === "/api/p2p/sync/read-receipt") {
         const out = p2pMiniApp.sync.handleIncomingReadReceipt(body);
+        sendJson(res, out.ok ? 200 : 400, out);
+        return;
+      }
+      if (method === "POST" && pathname === "/api/p2p/sync/wakeup") {
+        const out = p2pMiniApp.sync.handleIncomingWakeup(body);
         sendJson(res, out.ok ? 200 : 400, out);
         return;
       }

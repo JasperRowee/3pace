@@ -463,6 +463,33 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
                   setActiveThreadId(evThreadId);
                 },
               );
+            } else if (incoming.kind === "task_card" || incoming.liveTaskCard) {
+              const phase = String(incoming.liveTaskCard?.phase ?? "");
+              if (phase === "awaiting_approval" || phase === "failed") {
+                if (markNotifiedOnce(`${incoming.id}:${phase}`)) {
+                  const th = snapshotRef.current.threads.find((t) => t.id === evThreadId);
+                  const leadBot = incoming.liveTaskCard?.leadBotId
+                    ? snapshotRef.current.bots.find((b) => b.id === incoming.liveTaskCard?.leadBotId)
+                    : undefined;
+                  const senderName =
+                    leadBot?.name?.trim() ||
+                    incoming.senderName?.trim() ||
+                    th?.title ||
+                    "3pace";
+                  const title =
+                    phase === "awaiting_approval"
+                      ? `待你审批 · ${senderName}`
+                      : `任务执行失败 · ${senderName}`;
+                  const body =
+                    phase === "awaiting_approval"
+                      ? `${senderName} 提交了执行计划，待你审批`
+                      : incoming.liveTaskCard?.title || "任务执行失败";
+                  fireDesktopNotification(title, body, () => {
+                    setActiveSection("messages");
+                    setActiveThreadId(evThreadId);
+                  });
+                }
+              }
             } else if (
               incoming.role !== "user" &&
               incoming.role !== "system" &&

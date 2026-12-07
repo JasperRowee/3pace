@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -545,7 +546,17 @@ function resolveCodexAccessToken(profileDir: string): string | null {
   return null;
 }
 
-async function resolveClaudeAccessToken(profileDir: string, isDefault: boolean): Promise<string | null> {
+export function computeClaudeKeychainServiceName(profileDir: string, isDefault: boolean): string {
+  if (isDefault) return "Claude Code-credentials";
+  const hash = crypto
+    .createHash("sha256")
+    .update(path.resolve(profileDir))
+    .digest("hex")
+    .slice(0, 8);
+  return `Claude Code-credentials-${hash}`;
+}
+
+export async function resolveClaudeAccessToken(profileDir: string, isDefault: boolean): Promise<string | null> {
   const candidates = isDefault
     ? [
         path.join(profileDir, ".claude", ".credentials.json"),
@@ -574,20 +585,31 @@ async function resolveClaudeAccessToken(profileDir: string, isDefault: boolean):
   }
 
   if (
-    isDefault &&
     process.platform === "darwin" &&
-    process.env.THREE_PACE_TEST_MODE !== "1"
+    (process.env.THREE_PACE_TEST_MODE !== "1" || process.env.THREE_PACE_KEYCHAIN_TEST === "1")
   ) {
+    // On macOS, Claude Code stores non-default CLAUDE_CONFIG_DIR OAuth tokens under
+    // "Claude Code-credentials-<sha256(resolvedProfileDir).slice(0, 8)>".
+    // Never fall back to the default "Claude Code-credentials" for non-default profiles.
+    const serviceName = computeClaudeKeychainServiceName(profileDir, isDefault);
     try {
       const { stdout } = await execFileAsync(
         "/usr/bin/security",
-        ["find-generic-password", "-s", "Claude Code-credentials", "-w"],
+        ["find-generic-password", "-s", serviceName, "-w"],
         { timeout: 2_000, encoding: "utf8" },
       );
       const trimmed = stdout.trim();
       if (trimmed.startsWith("{")) {
-        const parsed = JSON.parse(trimmed) as { claudeAiOauth?: { accessToken?: unknown } };
-        const tok = typeof parsed?.claudeAiOauth?.accessToken === "string" ? parsed.claudeAiOauth.accessToken.trim() : "";
+        const parsed = JSON.parse(trimmed) as {
+          claudeAiOauth?: { accessToken?: unknown };
+          accessToken?: unknown;
+        };
+        const tok =
+          typeof parsed?.claudeAiOauth?.accessToken === "string"
+            ? parsed.claudeAiOauth.accessToken.trim()
+            : typeof parsed?.accessToken === "string"
+              ? parsed.accessToken.trim()
+              : "";
         if (tok) return tok;
       } else if (trimmed.length > 16) {
         return trimmed;
@@ -861,13 +883,93 @@ export function ensureMacKeychainSymlinkInProfileDir(profileDir: string): void {
   }
 }
 
-async function fetchAntigravityGeminiLiveQuota(
+function isOwnNonEmptyFile(filePath: string, profileDir: string, minBytes = 2): boolean {
+  try {
+    const lstat = fs.lstatSync(filePath);
+    if (lstat.isSymbolicLink()) {
+      const realTarget = fs.realpathSync(filePath);
+      const resolvedProfile = path.resolve(profileDir);
+      if (!realTarget.startsWith(resolvedProfile + path.sep)) return false;
+    }
+    const stat = fs.statSync(filePath);
+    return stat.isFile() && stat.size > minBytes;
+  } catch {
+    return false;
+  }
+}
+
+export function hasDistinctAgyAuthState(profileDir: string): boolean {
+  if (!profileDir || !fs.existsSync(profileDir)) return false;
+  const pbCandidates = [
+    path.join(profileDir, ".gemini", "antigravity", "antigravity_state.pbtxt"),
+    path.join(profileDir, "antigravity", "antigravity_state.pbtxt"),
+    path.join(profileDir, ".gemini", "antigravity", "user_settings.pb"),
+    path.join(profileDir, "antigravity", "user_settings.pb"),
+  ];
+  for (const fp of pbCandidates) {
+    if (isOwnNonEmptyFile(fp, profileDir, 16)) return true;
+  }
+  const jsonCandidates = [
+    path.join(profileDir, ".gemini", "antigravity", "auth.json"),
+    path.join(profileDir, "antigravity", "auth.json"),
+    path.join(profileDir, ".gemini", "oauth_creds.json"),
+    path.join(profileDir, "oauth_creds.json"),
+    path.join(profileDir, ".gemini", "gemini-credentials.json"),
+    path.join(profileDir, "gemini-credentials.json"),
+    path.join(profileDir, ".gemini", "google_accounts.json"),
+    path.join(profileDir, "google_accounts.json"),
+  ];
+  for (const fp of jsonCandidates) {
+    if (!isOwnNonEmptyFile(fp, profileDir, 2)) continue;
+    const data = readJsonFileSafe(fp);
+    if (!data) continue;
+    const hasValue = Object.values(data).some((v) => {
+      if (typeof v === "string") return v.trim().length > 0;
+      if (Array.isArray(v)) return v.length > 0;
+      if (v && typeof v === "object") return Object.keys(v as Record<string, unknown>).length > 0;
+      return typeof v === "number" || v === true;
+    });
+    if (hasValue) return true;
+  }
+  return false;
+}
+
+function isLikelyDuplicateDefaultAgySnapshot(
+  candidate: LiveProviderQuotaSnapshot,
+  defaultSnap: LiveProviderQuotaSnapshot | null,
+): boolean {
+  if (!defaultSnap) return false;
+  const both5h = candidate.fiveHourAvailable && defaultSnap.fiveHourAvailable;
+  const both7d = candidate.sevenDayAvailable && defaultSnap.sevenDayAvailable;
+  if (!both5h && !both7d) return false;
+  const same5h =
+    !both5h ||
+    (candidate.fiveHourLeftPct === defaultSnap.fiveHourLeftPct &&
+      Boolean(candidate.fiveHourResetsAt) &&
+      candidate.fiveHourResetsAt === defaultSnap.fiveHourResetsAt);
+  const same7d =
+    !both7d ||
+    (candidate.sevenDayLeftPct === defaultSnap.sevenDayLeftPct &&
+      Boolean(candidate.sevenDayResetsAt) &&
+      candidate.sevenDayResetsAt === defaultSnap.sevenDayResetsAt);
+  return same5h && same7d;
+}
+
+export async function fetchAntigravityGeminiLiveQuota(
   profileDir: string,
   isDefault = path.resolve(profileDir) === path.resolve(os.homedir()),
 ): Promise<LiveProviderQuotaSnapshot | null> {
   const isNonDefault = !isDefault || path.resolve(profileDir) !== path.resolve(os.homedir());
+  const hasOwnAuth = !isNonDefault || hasDistinctAgyAuthState(profileDir);
+
+  // For non-default profiles without any isolated auth state, never invoke `agy --print /usage`
+  // because `agy` would connect to the shared default `agy --hub` daemon and duplicate the default account's quota.
+  if (isNonDefault && !hasOwnAuth && !process.env.THREE_PACE_GEMINI_USAGE_URL) {
+    return null;
+  }
+
   // Primary: Antigravity `agy --print /usage --output-format json` reports exact 5h + weekly Gemini limits.
-  // For non-default profiles, isolate via HOME=profileDir so `agy` reads only that profile's credentials.
+  // For non-default profiles, isolate via HOME + ANTIGRAVITY_APP_DATA_DIR so `agy` reads only that profile's credentials.
   if (process.env.THREE_PACE_TEST_MODE !== "1" && !process.env.THREE_PACE_GEMINI_USAGE_URL) {
     const agyBin = resolveAntigravityAcpBinary();
     if (agyBin) {
@@ -875,10 +977,12 @@ async function fetchAntigravityGeminiLiveQuota(
         if (isNonDefault) {
           ensureMacKeychainSymlinkInProfileDir(profileDir);
         }
+        const agyAppDataDir = path.join(profileDir, ".gemini", "antigravity");
         const agyEnv = isNonDefault
           ? {
               ...process.env,
               HOME: profileDir,
+              ANTIGRAVITY_APP_DATA_DIR: agyAppDataDir,
               XDG_CONFIG_HOME: path.join(profileDir, ".config"),
               GEMINI_CLI_HOME: profileDir,
             }
@@ -889,7 +993,19 @@ async function fetchAntigravityGeminiLiveQuota(
           { timeout: 5_500, encoding: "utf8", env: agyEnv },
         );
         const parsedAgy = parseAgyUsageCommandJson(stdout);
-        if (parsedAgy) return parsedAgy;
+        if (parsedAgy) {
+          if (isNonDefault) {
+            const defaultSnap = getCachedLiveQuota("gemini", os.homedir());
+            if (isLikelyDuplicateDefaultAgySnapshot(parsedAgy, defaultSnap)) {
+              // Isolated profile returned an identical snapshot (same pct + exact reset timestamps)
+              // as the default hub daemon — do not duplicate default account quota.
+            } else {
+              return parsedAgy;
+            }
+          } else {
+            return parsedAgy;
+          }
+        }
       } catch {
         // Fall through to Gemini OAuth bucket check
       }

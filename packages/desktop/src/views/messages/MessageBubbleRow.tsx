@@ -80,6 +80,7 @@ import {
 } from "./ComposerAttachmentBar.tsx";
 import { FilePreviewModal, type FilePreviewTarget } from "./FilePreviewModal.tsx";
 import { ForwardMessageModal, type ForwardMessageTarget } from "./ForwardMessageModal.tsx";
+import { EmailSendConfirmCard, LoginChallengeCard } from "./InteractiveActionCards.tsx";
 import { BlindResultFooter, LiveTaskCard } from "./LiveTaskCard.tsx";
 import type { QuickModelOption } from "./modelHelpers.ts";
 import {
@@ -3931,13 +3932,19 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
                     ) : null}
 
                     {hasPendingActionCard && msg.actionCard ? (
-                      <ApprovalBubbleContent
-                        card={msg.actionCard}
-                        localActorIds={localActorIds}
-                        isRemoteBot={isRemoteBot}
-                        ownerName={resolvedBot?.ownerName}
-                        onResolve={(decision) => onResolveCard(msg.actionCard!.id, decision)}
-                      />
+                      msg.actionCard.kind === "email_send_confirm" ? (
+                        <EmailSendConfirmCard card={msg.actionCard} onResolved={onRefresh} />
+                      ) : msg.actionCard.kind === "login_challenge" ? (
+                        <LoginChallengeCard card={msg.actionCard} onResolved={onRefresh} />
+                      ) : (
+                        <ApprovalBubbleContent
+                          card={msg.actionCard}
+                          localActorIds={localActorIds}
+                          isRemoteBot={isRemoteBot}
+                          ownerName={resolvedBot?.ownerName}
+                          onResolve={(decision) => onResolveCard(msg.actionCard!.id, decision)}
+                        />
+                      )
                     ) : null}
 
                     {msg.liveTaskCard?.phase === "awaiting_approval" ? (

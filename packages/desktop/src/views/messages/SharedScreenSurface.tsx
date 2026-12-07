@@ -32,8 +32,8 @@ import {
 } from "react";
 import type { ElectronWebviewElement } from "../../env.d.ts";
 import { desktopApi } from "../../lib/api.ts";
+import { executeWebviewDomCommand } from "../../lib/webviewDomBridge.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
-import { executeWebviewDomCommand } from "../MiniAppsView.tsx";
 import { extractHostname, MiniAppIcon } from "../miniapps/MiniAppIcon.tsx";
 
 export type ScreenDisplayMode = "dock" | "sidebar";
@@ -866,6 +866,25 @@ function MiniAppPureScreen({
 
   useEffect(() => {
     if (!chosen || chosen.kind !== "url" || !isElectron) return;
+    const el = sharedWebviewRef.current;
+    if (!el) return;
+    const targetZoom = compact ? 0.75 : 1;
+    const applyZoom = () => {
+      try {
+        el.setZoomFactor?.(targetZoom);
+      } catch {
+        // ignore if guest webContents is not ready yet
+      }
+    };
+    applyZoom();
+    el.addEventListener("dom-ready", applyZoom);
+    return () => {
+      el.removeEventListener("dom-ready", applyZoom);
+    };
+  }, [chosen, compact, isElectron]);
+
+  useEffect(() => {
+    if (!chosen || chosen.kind !== "url" || !isElectron) return;
     const appId = chosen.id;
     const unsubscribe = desktopApi.subscribeEvents((ev) => {
       if (ev.type !== "mini_app_dom_cmd" || ev.miniAppId !== appId) return;
@@ -979,6 +998,8 @@ function MiniAppPureScreen({
       ? `persist:3pace-app-${chosen.id}`
       : "persist:3pace-shared");
 
+  const isElectronUrlWebview = Boolean(isElectron && chosen.kind === "url" && chosen.url);
+
   const renderSurfaceContent = (scaled: boolean) => {
     const dimStyle = scaled ? { width: 1280, height: 720 } : undefined;
     if (chosen.kind === "url" && chosen.url) {
@@ -991,8 +1012,8 @@ function MiniAppPureScreen({
           src={chosen.url}
           partition={partition}
           allowpopups={true}
-          style={dimStyle}
-          className={scaled ? "block bg-white" : "h-full w-full flex-1 bg-white"}
+          style={{ width: "100%", height: "100%", display: "flex" }}
+          className="h-full w-full flex-1 bg-white"
         />
       ) : (
         <iframe
@@ -1030,7 +1051,7 @@ function MiniAppPureScreen({
     <div className="group/mini relative flex h-full w-full flex-col overflow-hidden bg-white">
       {/* Pure content mode: NO top switcher pill, NO navigation bar */}
       <div className="relative flex min-h-0 flex-1 flex-col">
-        {compact ? (
+        {compact && !isElectronUrlWebview ? (
           <ScaledViewport logicalWidth={1280} logicalHeight={720}>
             {renderSurfaceContent(true)}
           </ScaledViewport>

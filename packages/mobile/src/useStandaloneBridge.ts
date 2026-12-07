@@ -416,6 +416,41 @@ function applyDeletedMessage(
   };
 }
 
+function mergeBootstrapPreservingStreams(
+  prev: AppBootstrapSnapshot,
+  next: AppBootstrapSnapshot,
+): AppBootstrapSnapshot {
+  const prevByThread = prev.messagesByThread;
+  if (!prevByThread) return next;
+  let anyChanged = false;
+  const mergedByThread: Record<string, Message[]> = { ...next.messagesByThread };
+  for (const [tid, nextList] of Object.entries(next.messagesByThread)) {
+    const prevList = prevByThread[tid];
+    if (!prevList || prevList.length === 0 || !nextList || nextList.length === 0) continue;
+    const streamingPrevById = new Map<string, Message & { streaming?: boolean }>();
+    for (const pm of prevList) {
+      if ((pm as Message & { streaming?: boolean }).streaming === true) {
+        streamingPrevById.set(pm.id, pm as Message & { streaming?: boolean });
+      }
+    }
+    if (streamingPrevById.size === 0) continue;
+    let threadChanged = false;
+    const mergedList = nextList.map((nm) => {
+      const pm = streamingPrevById.get(nm.id);
+      if (pm && (pm.text ?? "").length > (nm.text ?? "").length) {
+        threadChanged = true;
+        return { ...nm, text: pm.text, streaming: true } as Message;
+      }
+      return nm;
+    });
+    if (threadChanged) {
+      mergedByThread[tid] = mergedList;
+      anyChanged = true;
+    }
+  }
+  return anyChanged ? { ...next, messagesByThread: mergedByThread } : next;
+}
+
 function applyStreamDone(
   prev: AppBootstrapSnapshot,
   threadId: string,
@@ -601,7 +636,7 @@ export function useStandaloneBridge({
         }
         if (res.ok) {
           const data = (await res.json()) as AppBootstrapSnapshot;
-          setAutoSnapshot(data);
+          setAutoSnapshot((prev) => mergeBootstrapPreservingStreams(prev, data));
           saveCachedSnapshot(data);
           setIsOffline(false);
           setConnectionState("connected");
@@ -616,7 +651,7 @@ export function useStandaloneBridge({
             const fallback = await fetch("/api/bootstrap?slim=1", { headers, cache: "no-store" });
             if (fallback.ok) {
               const data = (await fallback.json()) as AppBootstrapSnapshot;
-              setAutoSnapshot(data);
+              setAutoSnapshot((prev) => mergeBootstrapPreservingStreams(prev, data));
               saveCachedSnapshot(data);
               setIsOffline(false);
               setConnectionState("connected");

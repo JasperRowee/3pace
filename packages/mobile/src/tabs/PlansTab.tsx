@@ -10,7 +10,7 @@ import { MobilePlanEditorSheet } from "./plans/MobilePlanEditorSheet.tsx";
 import { MobileWeekPlansTab } from "./plans/MobileWeekPlansTab.tsx";
 import {
   buildConnectedQuotaCards,
-  formatUsd,
+  formatMultiCurrencyTotals,
   fromDateKey,
   getEffectiveMonthlyUsd,
   type MobilePlanDraft,
@@ -155,8 +155,8 @@ export function PlansTab({
   }, [subTab, loadPlans]);
 
   const quotaCards = useMemo(() => buildConnectedQuotaCards(engines), [engines]);
-  const totalMonthlyUsd = useMemo(
-    () => quotaCards.reduce((sum, row) => sum + getEffectiveMonthlyUsd(row), 0),
+  const totalMonthlyLabel = useMemo(
+    () => formatMultiCurrencyTotals(quotaCards),
     [quotaCards],
   );
 
@@ -416,7 +416,7 @@ export function PlansTab({
             >
               <CreditCard size={12} strokeWidth={1.85} />
               <span className="tp-tabular">
-                {totalMonthlyUsd > 0 ? `本月订阅 ${formatUsd(totalMonthlyUsd)}` : "订阅管理"}
+                {totalMonthlyLabel !== "$0" ? `本月订阅 ${totalMonthlyLabel}` : "订阅管理"}
               </span>
             </button>
             {subTab === "plans" && (

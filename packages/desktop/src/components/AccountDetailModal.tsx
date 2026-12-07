@@ -18,6 +18,29 @@ import { UsageHeatmapCard } from "./UsageHeatmapCard.tsx";
 const API_ORIGIN =
   typeof window !== "undefined" && window.location.protocol === "file:" ? "http://127.0.0.1:19300" : "";
 
+export const SUPPORTED_BILLING_CURRENCIES = [
+  { code: "USD", symbol: "$", label: "USD $" },
+  { code: "CNY", symbol: "¥", label: "CNY ¥" },
+  { code: "HKD", symbol: "HK$", label: "HKD HK$" },
+  { code: "EUR", symbol: "€", label: "EUR €" },
+  { code: "GBP", symbol: "£", label: "GBP £" },
+  { code: "JPY", symbol: "¥", label: "JPY ¥" },
+  { code: "SGD", symbol: "S$", label: "SGD S$" },
+] as const;
+
+export type BillingCurrencyCode = (typeof SUPPORTED_BILLING_CURRENCIES)[number]["code"];
+
+export function normalizeBillingCurrency(raw?: string | null): BillingCurrencyCode {
+  const upper = (raw ?? "").trim().toUpperCase();
+  const match = SUPPORTED_BILLING_CURRENCIES.find((c) => c.code === upper);
+  return match ? match.code : "USD";
+}
+
+export function getCurrencySymbol(raw?: string | null): string {
+  const code = normalizeBillingCurrency(raw);
+  return SUPPORTED_BILLING_CURRENCIES.find((c) => c.code === code)?.symbol ?? "$";
+}
+
 async function fetchEnginesStatusForce(): Promise<EnginesStatusResponse | null> {
   try {
     const res = await fetch(`${API_ORIGIN}/api/engines/status?force=1`);
@@ -470,7 +493,7 @@ export function AccountDetailModal({
   // Subscription & billing metadata state
   const [draftRenewalDay, setDraftRenewalDay] = useState<string>("");
   const [draftMonthlyCost, setDraftMonthlyCost] = useState<string>("");
-  const [draftCurrency, setDraftCurrency] = useState<"USD" | "CNY">("USD");
+  const [draftCurrency, setDraftCurrency] = useState<BillingCurrencyCode>("USD");
   const [draftBillingCycle, setDraftBillingCycle] = useState<"monthly" | "yearly" | "payg">("monthly");
   const [draftProxyUrl, setDraftProxyUrl] = useState<string>("");
 
@@ -550,7 +573,7 @@ export function AccountDetailModal({
         ? String(resolvedAccount.monthlyCostUsd)
         : "",
     );
-    setDraftCurrency(resolvedAccount.currency?.toUpperCase() === "CNY" ? "CNY" : "USD");
+    setDraftCurrency(normalizeBillingCurrency(resolvedAccount.currency));
     setDraftBillingCycle(
       resolvedAccount.billingCycle === "yearly" || resolvedAccount.billingCycle === "payg"
         ? resolvedAccount.billingCycle
@@ -1172,6 +1195,18 @@ export function AccountDetailModal({
 
               <div className="mt-1 flex flex-wrap items-center gap-1.5">
                 <span style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>{platformName}</span>
+                {resolvedAccount.email?.trim() ? (
+                  <>
+                    <span style={{ color: "var(--ink-muted)", fontSize: 11 }}>·</span>
+                    <span
+                      className="max-w-[240px] truncate"
+                      title={resolvedAccount.email.trim()}
+                      style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}
+                    >
+                      {resolvedAccount.email.trim()}
+                    </span>
+                  </>
+                ) : null}
                 <span style={{ color: "var(--ink-muted)", fontSize: 11 }}>·</span>
                 <span
                   className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-medium"
@@ -1519,35 +1554,27 @@ export function AccountDetailModal({
                     预计月费
                   </span>
                   <div className="flex items-center gap-1.5">
-                    <div
-                      className="inline-flex shrink-0 items-center rounded-[8px] p-0.5"
+                    <select
+                      aria-label="计费货币"
+                      value={draftCurrency}
+                      disabled={isBusy}
+                      onChange={(e) => setDraftCurrency(normalizeBillingCurrency(e.target.value))}
+                      className="tp-input shrink-0 cursor-pointer"
                       style={{
-                        background: "var(--bg-subtle)",
-                        border: "0.5px solid var(--edge-hairline)",
                         height: 32,
+                        width: 96,
+                        padding: "0 8px",
+                        fontSize: 11.5,
+                        background: "var(--bg-elevated)",
+                        color: "var(--ink-primary)",
                       }}
                     >
-                      {(["USD", "CNY"] as const).map((cur) => {
-                        const active = draftCurrency === cur;
-                        return (
-                          <button
-                            key={cur}
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() => setDraftCurrency(cur)}
-                            className="border-0 rounded-[6px] px-2 py-0.5 cursor-pointer outline-none"
-                            style={{
-                              fontSize: 11,
-                              fontWeight: active ? 500 : 400,
-                              background: active ? "var(--bg-elevated)" : "transparent",
-                              color: active ? "var(--ink-primary)" : "var(--ink-tertiary)",
-                            }}
-                          >
-                            {cur}
-                          </button>
-                        );
-                      })}
-                    </div>
+                      {SUPPORTED_BILLING_CURRENCIES.map((cur) => (
+                        <option key={cur.code} value={cur.code}>
+                          {cur.label}
+                        </option>
+                      ))}
+                    </select>
                     <input
                       type="number"
                       min={0}
@@ -1555,7 +1582,13 @@ export function AccountDetailModal({
                       value={draftMonthlyCost}
                       disabled={isBusy}
                       onChange={(e) => setDraftMonthlyCost(e.target.value)}
-                      placeholder={draftCurrency === "CNY" ? "如 100" : "如 20"}
+                      placeholder={
+                        draftCurrency === "CNY" || draftCurrency === "HKD"
+                          ? "如 100"
+                          : draftCurrency === "JPY"
+                            ? "如 3000"
+                            : "如 20"
+                      }
                       className="tp-input tp-tabular min-w-0 flex-1"
                       style={{ height: 32, fontSize: 12.5, background: "var(--bg-elevated)" }}
                     />
@@ -1621,7 +1654,7 @@ export function AccountDetailModal({
                 </div>
 
                 <div className="flex items-center gap-1.5">
-                  {(draftCurrency === "CNY" ? [20, 100, 200] : [20, 100, 200]).map((preset) => (
+                  {(draftCurrency === "JPY" ? [3000, 15000, 30000] : [20, 100, 200]).map((preset) => (
                     <button
                       key={preset}
                       type="button"
@@ -1635,7 +1668,7 @@ export function AccountDetailModal({
                         color: "var(--ink-secondary)",
                       }}
                     >
-                      {draftCurrency === "CNY" ? `¥${preset}` : `$${preset}`}
+                      {`${getCurrencySymbol(draftCurrency)}${preset}`}
                     </button>
                   ))}
                   <Button

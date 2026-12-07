@@ -20,6 +20,7 @@ import {
   systemPreferences,
 } from "electron";
 import { createBrowserHost, isBrowserHostWindow } from "./browser-host.mjs";
+import { createHeadlessMiniAppPool } from "./miniapp-pool.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -164,6 +165,11 @@ function getMainWindow() {
 
 const browserHost = createBrowserHost({
   getMainWindow,
+  isQuitting: () => isQuitting,
+});
+
+const headlessMiniAppPool = createHeadlessMiniAppPool({
+  serverPort: SERVER_PORT,
   isQuitting: () => isQuitting,
 });
 
@@ -1916,6 +1922,7 @@ function isAllowedLocalOrigin(rawUrl) {
 
 async function createMainWindowImpl() {
   await ensureLocalServer();
+  headlessMiniAppPool.start();
   registerIpcHandlers();
 
   const win = new BrowserWindow({
@@ -2115,6 +2122,7 @@ if (!gotSingleInstanceLock) {
   });
 
   app.on("before-quit", (event) => {
+    headlessMiniAppPool.destroyAll();
     browserHost.destroyAll();
     closeElectronBridgeServer();
     if (spawnedServer && !isQuitting) {
@@ -2130,6 +2138,7 @@ if (!gotSingleInstanceLock) {
 
   app.on("will-quit", () => {
     isQuitting = true;
+    headlessMiniAppPool.destroyAll();
     browserHost.destroyAll();
     closeElectronBridgeServer();
     killSpawnedServerSync(true);

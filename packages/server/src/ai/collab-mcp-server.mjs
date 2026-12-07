@@ -1023,6 +1023,22 @@ const TOOLS = [
       },
     },
   },
+  {
+    name: "read_skill",
+    description:
+      "Load the full markdown playbook of an installed thinking module or skill on demand by skillId (or slug). Call this when a task matches a module in the Active Thinking Modules Index.",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        skillId: {
+          type: "string",
+          description: "The skillId (or slug) from the Active Thinking Modules Index.",
+        },
+      },
+      required: ["skillId"],
+    },
+  },
 ];
 
 function sendJson(msg) {
@@ -1392,6 +1408,14 @@ async function handleToolCall(name, args = {}) {
     const miniAppId = typeof safeArgs.miniAppId === "string" && safeArgs.miniAppId.trim() ? safeArgs.miniAppId.trim() : "";
     const qs = miniAppId ? `?miniAppId=${encodeURIComponent(miniAppId)}` : "";
     return await callServer("GET", `/api/script-routines${qs}`);
+  }
+
+  if (name === "read_skill") {
+    const skillId = typeof safeArgs.skillId === "string" ? safeArgs.skillId.trim() : "";
+    if (!skillId) {
+      return { ok: false, error: "skillId is required" };
+    }
+    return await callServer("GET", `/api/internal/skills/${encodeURIComponent(skillId)}`);
   }
 
   throw new Error(`Unknown tool: ${name}`);

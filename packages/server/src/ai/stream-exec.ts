@@ -167,6 +167,35 @@ function formatToolStatus(name: unknown, input?: Record<string, unknown>, fallba
   return fallback;
 }
 
+function normalizeWsForDedupe(s: string): string {
+  return s.replace(/\s+/g, " ").trim();
+}
+
+/**
+ * Finds the index in `raw` right after the prefix whose whitespace-normalized form equals `normPrefix`.
+ * Returns -1 if `raw` does not start with `normPrefix` after whitespace normalization.
+ */
+function findNormalizedPrefixEndIndex(raw: string, normPrefix: string): number {
+  if (!normPrefix) return 0;
+  let normIdx = 0;
+  let i = 0;
+  const n = raw.length;
+  // Skip leading whitespace
+  while (i < n && /\s/.test(raw[i]!)) i += 1;
+  while (i < n && normIdx < normPrefix.length) {
+    if (/\s/.test(raw[i]!)) {
+      if (normPrefix[normIdx] !== " ") return -1;
+      normIdx += 1;
+      while (i < n && /\s/.test(raw[i]!)) i += 1;
+    } else {
+      if (raw[i] !== normPrefix[normIdx]) return -1;
+      normIdx += 1;
+      i += 1;
+    }
+  }
+  return normIdx === normPrefix.length ? i : -1;
+}
+
 export function dedupeRepeatedFinalText(raw: string): string {
   const trimmed = raw.trim();
   if (trimmed.length < 8) return raw;
@@ -180,6 +209,24 @@ export function dedupeRepeatedFinalText(raw: string): string {
     const boundary = trimmed.slice(Math.max(0, splitIdx - 1), Math.min(trimmed.length, splitIdx + 1));
     if (left.length >= 10 || (left.length >= 4 && /[\r\n]/.test(boundary))) {
       return left;
+    }
+  }
+  // Whitespace-normalized half check: catches near-identical double replies that differ only by
+  // blank lines, newlines, or spacing (e.g. text_delta followed by result.response).
+  const norm = normalizeWsForDedupe(trimmed);
+  if (norm.length >= 20) {
+    const normMid = Math.floor(norm.length / 2);
+    for (let offset = -2; offset <= 2; offset += 1) {
+      const splitIdx = normMid + offset;
+      if (splitIdx <= 9 || splitIdx >= norm.length - 9) continue;
+      const normLeft = norm.slice(0, splitIdx).trim();
+      const normRight = norm.slice(splitIdx).trim();
+      if (!normLeft || normLeft.length < 10 || normLeft !== normRight) continue;
+      const cutIdx = findNormalizedPrefixEndIndex(trimmed, normLeft);
+      if (cutIdx > 0 && cutIdx < trimmed.length) {
+        return trimmed.slice(0, cutIdx).trim();
+      }
+      return normLeft;
     }
   }
   return raw;
@@ -207,6 +254,23 @@ export function mergeStreamTextChunk(
       const tail = idx >= 0 ? incoming.slice(idx + trimmedAcc.length) : incoming.slice(trimmedAcc.length);
       return { next: incoming, delta: tail };
     }
+    // Whitespace-normalized dedupe: catches final result.response duplicating streamed text_delta
+    // with minor whitespace / blank-line differences.
+    const normAcc = normalizeWsForDedupe(trimmedAcc);
+    const normInc = normalizeWsForDedupe(trimmedInc);
+    if (normAcc && normInc) {
+      if (normAcc === normInc || normAcc.endsWith(normInc)) {
+        return { next: accumulated, delta: "" };
+      }
+      if (normInc.length >= 40 && normInc.length >= normAcc.length * 0.5 && normAcc.includes(normInc)) {
+        return { next: accumulated, delta: "" };
+      }
+      if (normInc.startsWith(normAcc) && normInc.length > normAcc.length) {
+        const cutIdx = findNormalizedPrefixEndIndex(incoming, normAcc);
+        const tail = cutIdx >= 0 ? incoming.slice(cutIdx) : "";
+        return { next: incoming, delta: tail };
+      }
+    }
   }
   const chunk =
     engine === "codex" && accumulated.length > 0 && !accumulated.endsWith("\n") && !incoming.startsWith("\n")
@@ -229,37 +293,88 @@ function toNonNegInt(val: unknown): number {
 
 export function extractTokenUsageFromRecord(rec: Record<string, unknown>): LlmTokenUsage | null {
   const evtRec = asRecord(rec.event);
+  const msgRec = asRecord(rec.message);
+  const resRec = asRecord(rec.result);
+  const stepRec = asRecord(rec.step_update);
+  const respRec = asRecord(rec.response);
+  const evtMsgRec = asRecord(evtRec?.message);
   const candidates: Array<Record<string, unknown> | undefined> = [
     asRecord(rec.usage),
-    asRecord(asRecord(rec.message)?.usage),
-    asRecord(asRecord(rec.result)?.usage),
-    asRecord(asRecord(rec.step_update)?.usage),
-    asRecord(asRecord(rec.response)?.usage),
+    asRecord(rec.usageMetadata),
+    asRecord(rec.usage_metadata),
+    asRecord(msgRec?.usage),
+    asRecord(msgRec?.usageMetadata),
+    asRecord(msgRec?.usage_metadata),
+    asRecord(resRec?.usage),
+    asRecord(resRec?.usageMetadata),
+    asRecord(resRec?.usage_metadata),
+    asRecord(stepRec?.usage),
+    asRecord(stepRec?.usageMetadata),
+    asRecord(stepRec?.usage_metadata),
+    asRecord(respRec?.usage),
+    asRecord(respRec?.usageMetadata),
+    asRecord(respRec?.usage_metadata),
     asRecord(evtRec?.usage),
-    asRecord(asRecord(evtRec?.message)?.usage),
+    asRecord(evtRec?.usageMetadata),
+    asRecord(evtRec?.usage_metadata),
+    asRecord(evtMsgRec?.usage),
+    asRecord(evtMsgRec?.usageMetadata),
+    asRecord(evtMsgRec?.usage_metadata),
     rec,
   ];
   for (const src of candidates) {
     if (!src) continue;
-    const hasPromptTokens = typeof src.prompt_tokens === "number" || typeof src.promptTokens === "number";
+    const promptDetails =
+      asRecord(src.prompt_tokens_details) ??
+      asRecord(src.input_tokens_details) ??
+      asRecord(src.usageMetadata) ??
+      asRecord(src.usage_metadata);
+    const hasInclusivePromptTokens =
+      typeof src.prompt_tokens === "number" ||
+      typeof src.promptTokens === "number" ||
+      typeof src.promptTokenCount === "number" ||
+      typeof src.prompt_token_count === "number" ||
+      Boolean(asRecord(src.input_tokens_details)) ||
+      typeof src.cached_input_tokens === "number";
     const inputTokens = toNonNegInt(
-      src.input_tokens ?? src.prompt_tokens ?? src.inputTokens ?? src.promptTokens,
+      src.input_tokens ??
+        src.prompt_tokens ??
+        src.inputTokens ??
+        src.promptTokens ??
+        src.promptTokenCount ??
+        src.prompt_token_count,
     );
     const outputTokens = toNonNegInt(
-      src.output_tokens ?? src.completion_tokens ?? src.outputTokens ?? src.completionTokens,
+      src.output_tokens ??
+        src.completion_tokens ??
+        src.outputTokens ??
+        src.completionTokens ??
+        src.candidatesTokenCount ??
+        src.candidates_token_count,
     );
-    const promptDetails = asRecord(src.prompt_tokens_details) ?? asRecord(src.input_tokens_details);
     const cacheReadTokens = toNonNegInt(
       src.cache_read_input_tokens ??
         src.cached_tokens ??
+        src.cached_input_tokens ??
+        src.cachedContentTokenCount ??
+        src.cached_content_token_count ??
+        src.cacheReadTokens ??
+        src.cacheReadInputTokens ??
         promptDetails?.cached_tokens ??
-        src.cacheReadTokens,
+        promptDetails?.cached_input_tokens ??
+        promptDetails?.cache_read_input_tokens ??
+        promptDetails?.cachedContentTokenCount ??
+        promptDetails?.cached_content_token_count ??
+        promptDetails?.cacheReadTokens ??
+        promptDetails?.cacheReadInputTokens,
     );
     const cacheCreationTokens = toNonNegInt(
-      src.cache_creation_input_tokens ?? src.cacheCreationTokens,
+      src.cache_creation_input_tokens ??
+        src.cacheCreationTokens ??
+        src.cacheCreationInputTokens,
     );
     if (inputTokens + outputTokens + cacheReadTokens + cacheCreationTokens === 0) continue;
-    const totalPrompt = hasPromptTokens
+    const totalPrompt = hasInclusivePromptTokens
       ? Math.max(inputTokens, cacheReadTokens + cacheCreationTokens)
       : inputTokens + cacheReadTokens + cacheCreationTokens;
     const cacheHitRatio =

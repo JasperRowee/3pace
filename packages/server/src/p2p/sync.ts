@@ -32,8 +32,11 @@ import { externalizeInlineAvatar } from "../attachments.ts";
 import { renderBotAvatarSvg } from "../avatar-svg.ts";
 import {
   dispatchIncomingPeerMessageToLocalBots,
+  pickMessageForBot,
   type P2pBotTurnStatusPayload,
   type P2pPeerRunContext,
+  type P2pRemoteWakeupPayload,
+  unlockThreadOneShotGreenlight,
 } from "../chat-engine.ts";
 import type { ThreePaceStore } from "../db.ts";
 import {
@@ -62,6 +65,8 @@ import {
 import { type IrohP2pEngine, parsePeerCard } from "./iroh.ts";
 
 const REMOTE_CONTROL_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
+const REMOTE_BOT_BUSY_TTL_MS = 5 * 60 * 1000;
+const REMOTE_BOT_WATCHDOG_INTERVAL_MS = 60_000;
 const ALLOWED_P2P_REMOTE_CONTROL_ACTIONS = new Set([
   "click",
   "double_click",
@@ -1771,6 +1776,9 @@ export class P2pSyncCoordinator {
   private docTombstones: Record<string, number> = {};
   private startupSyncTimer: ReturnType<typeof setTimeout> | null = null;
   private backgroundTimer: ReturnType<typeof setInterval> | null = null;
+  private remoteBotWatchdogTimer: ReturnType<typeof setInterval> | null = null;
+  private readonly lastRemoteStatusAt = new Map<string, number>();
+  private readonly startedAt = Date.now();
   private backgroundSyncInFlight = false;
   private lastPullAt: number | null = null;
   private deliveredCount = 0;
@@ -2371,6 +2379,9 @@ export class P2pSyncCoordinator {
       }
       if (reqPath === "/api/p2p/sync/bot-status") {
         return this.handleIncomingBotTurnStatus(body, remoteNodeId) as unknown as Record<string, unknown>;
+      }
+      if (reqPath === "/api/p2p/sync/wakeup") {
+        return this.handleIncomingWakeup(body, remoteNodeId) as unknown as Record<string, unknown>;
       }
       if (reqPath === "/api/p2p/sync/miniapp") {
         return this.handleIncomingMiniAppSync(body, remoteNodeId) as unknown as Record<string, unknown>;
@@ -6240,6 +6251,211 @@ export class P2pSyncCoordinator {
     return { ok: delivered > 0, attempted: targets.length, delivered };
   }
 
+  public async pushSilentWakeup(
+    payload: P2pRemoteWakeupPayload,
+  ): Promise<{ ok: boolean; attempted: number; delivered: number }> {
+    const snap = this.store.getSnapshot();
+    const thread = snap.threads.find((t) => t.id === payload.threadId);
+    const group =
+      (payload.groupId ? snap.groups.find((g) => g.id === payload.groupId) : undefined) ??
+      snap.groups.find((g) => g.threadId === payload.threadId || g.id === thread?.targetId);
+
+    const allTargets = this.resolveTargetFriendsForThread(payload.threadId);
+    const desiredRawOwner = payload.targetOwnerNodeId ? normalizeRawNodeId(payload.targetOwnerNodeId) : "";
+    let targets = desiredRawOwner
+      ? allTargets.filter((t) => normalizeRawNodeId(t.peerNodeId) === desiredRawOwner)
+      : allTargets;
+
+    if (targets.length === 0 && desiredRawOwner) {
+      const ownerFriend = snap.friends.find(
+        (f) =>
+          normalizeRawNodeId(f.irohNodeId) === desiredRawOwner &&
+          !f.removedByPeer &&
+          f.status !== "pending_in" &&
+          f.status !== "pending_out",
+      );
+      if (ownerFriend?.irohNodeId) {
+        targets = [{ peerNodeId: ownerFriend.irohNodeId, peerUrl: this.peerUrls.get(desiredRawOwner) ?? null }];
+      }
+    }
+    if (targets.length === 0) {
+      targets = allTargets;
+    }
+    if (targets.length === 0) {
+      return { ok: false, attempted: 0, delivered: 0 };
+    }
+
+    const status = this.p2p?.getStatus();
+    const myNodeId = snap.me.irohNodeId || status?.nodeId || "iroh://local";
+    const body: Record<string, unknown> = {
+      fromNodeId: myNodeId,
+      threadId: payload.threadId,
+      ...(group?.id ? { groupId: group.id } : {}),
+      messageId: payload.messageId,
+      botId: payload.botId,
+      botName: payload.botName,
+      requestedBy: payload.requestedBy,
+      ...(payload.requestedByName ? { requestedByName: payload.requestedByName } : {}),
+      ...(payload.greenlight ? { greenlight: true } : {}),
+    };
+
+    const results = await Promise.all(
+      targets.map(async (target) => {
+        const cursor = this.ensureCursor(target.peerNodeId, target.peerUrl);
+        try {
+          const res = await this.sendPeerRequest(
+            target.peerNodeId,
+            "/api/p2p/sync/wakeup",
+            body,
+            { peerUrl: cursor.peerUrl, timeoutMs: 6_000 },
+          );
+          return res.ok;
+        } catch {
+          return false;
+        }
+      }),
+    );
+    const delivered = results.filter(Boolean).length;
+    return { ok: delivered > 0, attempted: targets.length, delivered };
+  }
+
+  public handleIncomingWakeup(
+    body: Record<string, unknown>,
+    remoteNodeId?: string,
+  ): {
+    ok: boolean;
+    threadId?: string;
+    botId?: string;
+    messageId?: string;
+    greenlight?: boolean;
+    error?: string;
+  } {
+    const incomingThreadId = typeof body.threadId === "string" ? body.threadId.trim() : "";
+    const incomingGroupId = typeof body.groupId === "string" && body.groupId.trim() ? body.groupId.trim() : null;
+    const incomingMessageId = typeof body.messageId === "string" ? body.messageId.trim() : "";
+    const incomingBotId = typeof body.botId === "string" ? body.botId.trim() : "";
+    const incomingBotName = typeof body.botName === "string" ? body.botName.trim() : "";
+    const greenlight = body.greenlight === true;
+
+    if (!incomingBotId && !incomingBotName) {
+      return { ok: false, error: "Invalid wakeup payload: missing botId/botName" };
+    }
+
+    const rawFromInput =
+      typeof body.fromNodeId === "string" && body.fromNodeId.trim()
+        ? body.fromNodeId.trim()
+        : (remoteNodeId ?? "");
+    const rawFromId = rawFromInput ? normalizeRawNodeId(rawFromInput) : "";
+
+    const snap = this.store.getSnapshot();
+    const friend = rawFromId
+      ? snap.friends.find(
+          (f) =>
+            normalizeRawNodeId(f.irohNodeId) === rawFromId &&
+            !f.removedByPeer &&
+            f.status !== "pending_in" &&
+            f.status !== "pending_out",
+        )
+      : undefined;
+    if (rawFromId && !friend) {
+      return { ok: false, error: "Rejected wakeup from unknown or unaccepted peer" };
+    }
+
+    let resolvedThread: ThreadSummary | undefined;
+    if (incomingGroupId) {
+      const grp = snap.groups.find((g) => g.id === incomingGroupId && !g.removedByPeer);
+      if (grp) {
+        resolvedThread = snap.threads.find((t) => t.id === grp.threadId || t.targetId === grp.id);
+      }
+    }
+    if (!resolvedThread && incomingThreadId) {
+      resolvedThread = snap.threads.find((t) => t.id === incomingThreadId);
+      if (!resolvedThread) {
+        const grp = snap.groups.find(
+          (g) => !g.removedByPeer && (g.threadId === incomingThreadId || g.id === incomingThreadId),
+        );
+        if (grp) {
+          resolvedThread = snap.threads.find((t) => t.id === grp.threadId || t.targetId === grp.id);
+        }
+      }
+    }
+    if (!resolvedThread && friend) {
+      resolvedThread = snap.threads.find(
+        (t) => t.kind === "friend_dm" && (t.id === friend.dmThreadId || t.targetId === friend.id),
+      );
+    }
+    if (!resolvedThread) {
+      return { ok: false, error: `Thread not found for wakeup: ${incomingThreadId || incomingGroupId || "unknown"}` };
+    }
+
+    const localBots = snap.bots.filter((b) => b.isRemoteFriendBot !== true);
+    const lowerBotName = incomingBotName.toLowerCase();
+    const localBot =
+      (incomingBotId
+        ? localBots.find((b) => b.id === incomingBotId || incomingBotId.endsWith(`:${b.id}`))
+        : undefined) ??
+      (lowerBotName
+        ? localBots.find((b) => b.name.trim().toLowerCase() === lowerBotName)
+        : undefined);
+    if (!localBot) {
+      return { ok: false, error: `Local bot not found for wakeup: ${incomingBotId || incomingBotName}` };
+    }
+
+    if (greenlight) {
+      unlockThreadOneShotGreenlight(this.store, resolvedThread.id);
+    }
+
+    const threadMsgs = snap.messagesByThread[resolvedThread.id] ?? [];
+    const targetMsg =
+      (incomingMessageId ? threadMsgs.find((m) => m.id === incomingMessageId) : undefined) ??
+      [...threadMsgs].reverse().find((m) => m.role !== "system") ??
+      threadMsgs[threadMsgs.length - 1];
+    if (!targetMsg) {
+      return { ok: false, error: `No target message found in thread ${resolvedThread.id}` };
+    }
+
+    pickMessageForBot(this.store, resolvedThread.id, targetMsg.id, localBot.id);
+    return {
+      ok: true,
+      threadId: resolvedThread.id,
+      botId: localBot.id,
+      messageId: targetMsg.id,
+      greenlight,
+    };
+  }
+
+  public sweepStaleRemoteBots(
+    nowMs = Date.now(),
+    ttlMs = REMOTE_BOT_BUSY_TTL_MS,
+  ): string[] {
+    const snap = this.store.getSnapshot();
+    const staleIds: string[] = [];
+    for (const bot of snap.bots) {
+      if (bot.isRemoteFriendBot !== true || bot.busy !== true) continue;
+      let lastAt = this.lastRemoteStatusAt.get(bot.id);
+      if (lastAt === undefined) {
+        lastAt = this.startedAt;
+        this.lastRemoteStatusAt.set(bot.id, lastAt);
+      }
+      if (nowMs - lastAt >= ttlMs) {
+        staleIds.push(bot.id);
+      }
+    }
+    if (staleIds.length === 0) return [];
+    const staleSet = new Set(staleIds);
+    this.store.mutate("p2p_remote_bot_ttl_reset", (s) => {
+      for (const b of s.bots) {
+        if (!staleSet.has(b.id)) continue;
+        b.busy = false;
+        b.turnPhase = "idle";
+        b.activeThreadId = null;
+        b.currentActivity = null;
+        this.lastRemoteStatusAt.delete(b.id);
+      }
+    });
+    return staleIds;
+  }
+
   public handleIncomingBotTurnStatus(
     body: Record<string, unknown>,
     remoteNodeId?: string,
@@ -6358,6 +6574,13 @@ export class P2pSyncCoordinator {
         matchedBot.activeThreadId =
           rawPhase === "idle" ? null : (resolvedThread?.id ?? incomingThreadId ?? null);
         matchedBot.currentActivity = rawPhase === "idle" ? null : currentActivity;
+        if (matchedBot.isRemoteFriendBot === true) {
+          if (busy || rawPhase !== "idle") {
+            this.lastRemoteStatusAt.set(matchedBot.id, Date.now());
+          } else {
+            this.lastRemoteStatusAt.delete(matchedBot.id);
+          }
+        }
       }
 
       let upsertedMessageId: string | null = null;
@@ -9492,12 +9715,27 @@ export class P2pSyncCoordinator {
         });
     }, Math.max(5_000, intervalMs));
     this.backgroundTimer.unref?.();
+
+    if (!this.remoteBotWatchdogTimer) {
+      this.remoteBotWatchdogTimer = setInterval(() => {
+        try {
+          this.sweepStaleRemoteBots();
+        } catch {
+          // Non-fatal watchdog tick
+        }
+      }, REMOTE_BOT_WATCHDOG_INTERVAL_MS);
+      this.remoteBotWatchdogTimer.unref?.();
+    }
   }
 
   public stopBackgroundPullSync(): void {
     if (this.startupSyncTimer) {
       clearTimeout(this.startupSyncTimer);
       this.startupSyncTimer = null;
+    }
+    if (this.remoteBotWatchdogTimer) {
+      clearInterval(this.remoteBotWatchdogTimer);
+      this.remoteBotWatchdogTimer = null;
     }
     if (!this.backgroundTimer) return;
     clearInterval(this.backgroundTimer);

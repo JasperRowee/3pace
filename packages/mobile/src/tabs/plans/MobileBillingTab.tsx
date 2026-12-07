@@ -3,8 +3,9 @@ import { Calendar, Check, ChevronDown, ChevronRight, Pencil, RefreshCw, X } from
 import { BrandLogoIcon, engineToBrand } from "../../lib/brandModels.tsx";
 import {
   daysUntilDate,
+  formatCurrencyAmount,
+  formatMultiCurrencyTotals,
   formatResetDisplay,
-  formatUsd,
   getEffectiveMonthlyUsd,
   getNextRenewalDate,
   type QuotaResetCardRow,
@@ -47,8 +48,8 @@ export function MobileSubscriptionSheet({
   const [saving, setSaving] = useState(false);
   const appliedInitialEditRef = useRef<string | null>(null);
 
-  const totalMonthlyUsd = useMemo(
-    () => quotaCards.reduce((sum, row) => sum + getEffectiveMonthlyUsd(row), 0),
+  const totalMonthlyLabel = useMemo(
+    () => formatMultiCurrencyTotals(quotaCards),
     [quotaCards],
   );
 
@@ -163,7 +164,7 @@ export function MobileSubscriptionSheet({
               订阅与续费设置
             </div>
             <div className="tp-tabular" style={{ fontSize: 12, fontWeight: 400, color: "var(--m-ink-3)", marginTop: 2 }}>
-              本月订阅合计 {formatUsd(totalMonthlyUsd)} · {quotaCards.length} 项订阅
+              本月订阅合计 {totalMonthlyLabel} · {quotaCards.length} 项订阅
             </div>
           </div>
 
@@ -297,6 +298,20 @@ export function MobileSubscriptionSheet({
                           </span>
                         )}
                       </div>
+                      {row.email && (
+                        <div
+                          style={{
+                            marginTop: 2,
+                            fontSize: 11.5,
+                            color: "var(--m-ink-3)",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {row.email}
+                        </div>
+                      )}
                       <div
                         className="tp-tabular"
                         style={{
@@ -360,7 +375,7 @@ export function MobileSubscriptionSheet({
                           color: monthlyUsd > 0 ? "var(--m-ink)" : "var(--m-ink-3)",
                         }}
                       >
-                        {monthlyUsd > 0 ? `${formatUsd(monthlyUsd)}/月` : "未定价"}
+                        {monthlyUsd > 0 ? `${formatCurrencyAmount(monthlyUsd, row.currency)}/月` : "未定价"}
                       </span>
                       <button
                         type="button"
@@ -452,7 +467,9 @@ export function MobileSubscriptionSheet({
                           </label>
                         )}
                         <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                          <span style={{ fontSize: 11.5, color: "var(--m-ink-3)" }}>月费 (USD)</span>
+                          <span style={{ fontSize: 11.5, color: "var(--m-ink-3)" }}>
+                            月费 ({(row.currency || "USD").toUpperCase()})
+                          </span>
                           <input
                             type="number"
                             min={0}

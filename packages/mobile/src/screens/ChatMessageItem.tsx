@@ -28,17 +28,22 @@ import {
   ChevronRight,
   Copy,
   Download,
+  Eye,
+  EyeOff,
   FileCode2,
   FileSpreadsheet,
   FileText,
   Forward,
   ListChecks,
   Loader2,
+  Lock,
+  Mail,
   Pause,
   Pin,
   Play,
   Repeat,
   Reply,
+  Send,
   Shield,
   SmilePlus,
   Sparkles,
@@ -48,7 +53,12 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import { appendAuthTokenToUrl, resolveAuthedMediaUrl } from "../api.ts";
+import {
+  appendAuthTokenToUrl,
+  resolveAuthedMediaUrl,
+  type ResolveEmailCardPayload,
+  type SubmitLoginCardPayload,
+} from "../api.ts";
 import { formatShortTime } from "../format.ts";
 import { resolveMobileFileUrl } from "../lib/nativeShare.ts";
 import { isTtsSupported, speakMessage } from "../lib/tts.ts";
@@ -201,6 +211,648 @@ const ACTION_CARD_RESOLVED_LABEL: Record<Exclude<ActionCardPayload["status"], "p
   signed_in: "已完成登录验证",
   denied: "已拒绝本次操作",
 };
+
+function getActionCardResolvedLabel(card: ActionCardPayload): string {
+  const status = card.status as Exclude<ActionCardPayload["status"], "pending">;
+  if (card.kind === "email_send_confirm") {
+    return status === "denied" ? "已取消发送" : "已发送邮件";
+  }
+  if (card.kind === "login_challenge") {
+    return status === "denied" ? "已取消登录" : "已完成安全登录";
+  }
+  return ACTION_CARD_RESOLVED_LABEL[status] ?? "已处理";
+}
+
+function MobileEmailSendConfirmCard({
+  card,
+  readOnlyNotice,
+  onResolveEmailCard,
+  onFallbackResolve,
+}: {
+  card: ActionCardPayload;
+  readOnlyNotice?: string | null;
+  onResolveEmailCard?: (
+    cardId: string,
+    payload: ResolveEmailCardPayload,
+  ) => Promise<{ ok: boolean; error?: string }>;
+  onFallbackResolve: (cardId: string, decision: Exclude<ActionCardPayload["status"], "pending">) => void;
+}) {
+  const draft = card.emailDraft;
+  const [to, setTo] = useState(draft?.to ?? "");
+  const [cc, setCc] = useState(draft?.cc ?? "");
+  const [subject, setSubject] = useState(draft?.subject ?? "");
+  const [body, setBody] = useState(draft?.body ?? "");
+  const [busy, setBusy] = useState<"send" | "cancel" | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const handleSend = async () => {
+    if (busy || !to.trim()) return;
+    setBusy("send");
+    setErrorMsg(null);
+    try {
+      if (onResolveEmailCard) {
+        const res = await onResolveEmailCard(card.id, {
+          action: "send",
+          to: to.trim(),
+          cc: cc.trim() || undefined,
+          subject: subject.trim(),
+          body,
+          accountId: draft?.accountId,
+        });
+        if (!res.ok) {
+          setErrorMsg(res.error || "发送失败，请重试");
+        }
+      } else {
+        onFallbackResolve(card.id, "approved_once");
+      }
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleCancel = async () => {
+    if (busy) return;
+    setBusy("cancel");
+    setErrorMsg(null);
+    try {
+      if (onResolveEmailCard) {
+        const res = await onResolveEmailCard(card.id, { action: "cancel" });
+        if (!res.ok) {
+          setErrorMsg(res.error || "取消失败，请重试");
+        }
+      } else {
+        onFallbackResolve(card.id, "denied");
+      }
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const fieldInputStyle: React.CSSProperties = {
+    width: "100%",
+    boxSizing: "border-box",
+    borderRadius: 9,
+    border: "0.5px solid var(--m-border)",
+    background: "var(--m-surface)",
+    color: "var(--m-ink)",
+    fontSize: 13,
+    lineHeight: 1.4,
+    padding: "6px 9px",
+    outline: "none",
+    fontFamily: "inherit",
+  };
+
+  return (
+    <div className="tp-msg-bubble-bot-approval" style={{ width: "100%", maxWidth: 332 }}>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+          <Mail size={13} strokeWidth={2} style={{ color: "#B45309", flexShrink: 0 }} />
+          <span style={{ fontSize: 11.5, fontWeight: 600, color: "#B45309" }}>
+            {readOnlyNotice ? "等待确认发送邮件" : "待确认 · 发送邮件"}
+          </span>
+        </div>
+        {card.targetName && (
+          <span
+            style={{
+              fontSize: 11,
+              color: "var(--m-ink-3)",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+              maxWidth: 140,
+            }}
+          >
+            {card.targetName}
+          </span>
+        )}
+      </div>
+
+      <div style={{ display: "flex", flexDirection: "column", gap: 7, marginTop: 2 }}>
+        <label style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+          <span style={{ fontSize: 11, fontWeight: 500, color: "var(--m-ink-3)" }}>收件人</span>
+          <input
+            type="text"
+            value={to}
+            disabled={Boolean(readOnlyNotice) || busy !== null}
+            onChange={(e) => setTo(e.target.value)}
+            placeholder="recipient@example.com"
+            style={fieldInputStyle}
+          />
+        </label>
+
+        {Boolean(draft?.cc || cc) && (
+          <label style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+            <span style={{ fontSize: 11, fontWeight: 500, color: "var(--m-ink-3)" }}>抄送</span>
+            <input
+              type="text"
+              value={cc}
+              disabled={Boolean(readOnlyNotice) || busy !== null}
+              onChange={(e) => setCc(e.target.value)}
+              placeholder="cc@example.com"
+              style={fieldInputStyle}
+            />
+          </label>
+        )}
+
+        <label style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+          <span style={{ fontSize: 11, fontWeight: 500, color: "var(--m-ink-3)" }}>主题</span>
+          <input
+            type="text"
+            value={subject}
+            disabled={Boolean(readOnlyNotice) || busy !== null}
+            onChange={(e) => setSubject(e.target.value)}
+            placeholder="邮件主题"
+            style={fieldInputStyle}
+          />
+        </label>
+
+        <label style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+          <span style={{ fontSize: 11, fontWeight: 500, color: "var(--m-ink-3)" }}>正文</span>
+          <textarea
+            rows={4}
+            value={body}
+            disabled={Boolean(readOnlyNotice) || busy !== null}
+            onChange={(e) => setBody(e.target.value)}
+            placeholder="邮件正文"
+            style={{
+              ...fieldInputStyle,
+              resize: "vertical",
+              minHeight: 74,
+              lineHeight: 1.5,
+            }}
+          />
+        </label>
+
+        {draft?.attachments && draft.attachments.length > 0 && (
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
+            {draft.attachments.map((att, idx) => (
+              <span
+                key={`${att}-${idx}`}
+                style={{
+                  fontSize: 11,
+                  color: "var(--m-ink-2)",
+                  background: "var(--m-subtle)",
+                  border: "0.5px solid var(--m-border)",
+                  borderRadius: 999,
+                  padding: "2px 8px",
+                  maxWidth: "100%",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {att.split("/").pop() || att}
+              </span>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {errorMsg && (
+        <div style={{ fontSize: 11.5, color: "#DC2626", lineHeight: 1.4 }}>{errorMsg}</div>
+      )}
+
+      <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 7, marginTop: 2 }}>
+        {readOnlyNotice ? (
+          <span
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              padding: "4px 10px",
+              borderRadius: 999,
+              background: "var(--m-subtle)",
+              border: "0.5px solid var(--m-border)",
+              color: "var(--m-ink-3)",
+              fontSize: 12,
+              fontWeight: 500,
+            }}
+          >
+            {readOnlyNotice}
+          </span>
+        ) : (
+          <>
+            <button
+              type="button"
+              disabled={busy !== null || !to.trim()}
+              onClick={() => void handleSend()}
+              className="tp-tap"
+              style={{
+                height: 32,
+                minHeight: 32,
+                padding: "0 14px",
+                borderRadius: 999,
+                border: "none",
+                background: "var(--m-capsule-bg)",
+                color: "var(--m-capsule-ink)",
+                fontSize: 12.5,
+                fontWeight: 600,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 5,
+                opacity: busy !== null || !to.trim() ? 0.55 : 1,
+              }}
+            >
+              {busy === "send" ? (
+                <Loader2 size={12.5} className="animate-spin" />
+              ) : (
+                <Send size={12} strokeWidth={2} />
+              )}
+              <span>{busy === "send" ? "发送中…" : "确认发送"}</span>
+            </button>
+            <button
+              type="button"
+              disabled={busy !== null}
+              onClick={() => void handleCancel()}
+              className="tp-tap"
+              style={{
+                height: 32,
+                minHeight: 32,
+                padding: "0 13px",
+                borderRadius: 999,
+                border: "0.5px solid var(--m-border)",
+                background: "var(--m-surface)",
+                color: "var(--m-ink-2)",
+                fontSize: 12.5,
+                fontWeight: 500,
+                opacity: busy !== null ? 0.55 : 1,
+              }}
+            >
+              {busy === "cancel" ? "取消中…" : "取消"}
+            </button>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function MobileLoginChallengeCard({
+  card,
+  readOnlyNotice,
+  onSubmitLoginCard,
+  onFallbackResolve,
+}: {
+  card: ActionCardPayload;
+  readOnlyNotice?: string | null;
+  onSubmitLoginCard?: (
+    cardId: string,
+    payload: SubmitLoginCardPayload,
+  ) => Promise<{ ok: boolean; otp?: string; message?: string; error?: string }>;
+  onFallbackResolve: (cardId: string, decision: Exclude<ActionCardPayload["status"], "pending">) => void;
+}) {
+  const challenge = card.loginChallenge;
+  const fields = challenge?.fields ?? [];
+  const [values, setValues] = useState<Record<string, string>>(() => {
+    const init: Record<string, string> = {};
+    for (const f of fields) init[f.name] = "";
+    return init;
+  });
+  const [revealed, setRevealed] = useState<Record<string, boolean>>({});
+  const [busy, setBusy] = useState<"submit" | "otp" | "cancel" | null>(null);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const missingRequired = fields.some((f) => f.required !== false && !(values[f.name] ?? "").trim());
+
+  const wipeSensitiveValues = () => {
+    setValues({});
+    setRevealed({});
+  };
+
+  const handleSubmit = async () => {
+    if (busy || missingRequired) return;
+    setBusy("submit");
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const credentials: Record<string, string> = {};
+      for (const f of fields) {
+        credentials[f.name] = values[f.name] ?? "";
+      }
+      if (onSubmitLoginCard) {
+        const res = await onSubmitLoginCard(card.id, {
+          action: "submit",
+          credentials,
+          values: credentials,
+        });
+        if (res.ok) {
+          wipeSensitiveValues();
+        } else {
+          setErrorMsg(res.error || "提交失败，请重试");
+        }
+      } else {
+        wipeSensitiveValues();
+        onFallbackResolve(card.id, "signed_in");
+      }
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleFetchEmailOtp = async () => {
+    if (busy || !onSubmitLoginCard) return;
+    setBusy("otp");
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const res = await onSubmitLoginCard(card.id, {
+        action: "fetch_email_otp",
+        authorizeEmailOtp: true,
+        credentials: values,
+      });
+      if (res.ok) {
+        if (res.otp) {
+          const otpField = fields.find((f) => f.kind === "otp");
+          if (otpField) {
+            setValues((prev) => ({ ...prev, [otpField.name]: res.otp! }));
+          }
+          setStatusMsg("已自动填入邮箱验证码");
+        } else {
+          setStatusMsg(res.message || "已授权查询邮箱验证码");
+        }
+      } else {
+        setErrorMsg(res.error || "获取邮箱验证码失败");
+      }
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleCancel = async () => {
+    if (busy) return;
+    setBusy("cancel");
+    setErrorMsg(null);
+    try {
+      wipeSensitiveValues();
+      if (onSubmitLoginCard) {
+        const res = await onSubmitLoginCard(card.id, { action: "cancel" });
+        if (!res.ok) {
+          setErrorMsg(res.error || "取消失败，请重试");
+        }
+      } else {
+        onFallbackResolve(card.id, "denied");
+      }
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <div className="tp-msg-bubble-bot-approval" style={{ width: "100%", maxWidth: 332 }}>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+          <Lock size={13} strokeWidth={2} style={{ color: "#B45309", flexShrink: 0 }} />
+          <span style={{ fontSize: 11.5, fontWeight: 600, color: "#B45309" }}>
+            {readOnlyNotice ? "等待登录验证" : "安全登录验证"}
+          </span>
+        </div>
+        <span
+          style={{
+            fontSize: 10.5,
+            color: "var(--m-ink-3)",
+            background: "var(--m-subtle)",
+            padding: "1px 6px",
+            borderRadius: 999,
+            flexShrink: 0,
+          }}
+        >
+          不落盘
+        </span>
+      </div>
+
+      <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+        <div style={{ fontSize: 14, fontWeight: 600, color: "var(--m-ink)", lineHeight: 1.35 }}>
+          {challenge?.siteName || card.targetName || "登录验证"}
+        </div>
+        {challenge?.url && (
+          <div
+            style={{
+              fontSize: 11.5,
+              color: "var(--m-ink-3)",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+            }}
+          >
+            {challenge.url}
+          </div>
+        )}
+        {card.actionSummary && (
+          <div style={{ fontSize: 12, color: "var(--m-ink-2)", lineHeight: 1.45, marginTop: 1 }}>
+            {card.actionSummary}
+          </div>
+        )}
+      </div>
+
+      {fields.length > 0 && (
+        <div style={{ display: "flex", flexDirection: "column", gap: 7, marginTop: 2 }}>
+          {fields.map((field) => {
+            const isPassword = field.kind === "password";
+            const isRevealed = Boolean(revealed[field.name]);
+            const inputType = isPassword
+              ? isRevealed
+                ? "text"
+                : "password"
+              : field.kind === "email"
+                ? "email"
+                : "text";
+            const placeholder =
+              field.placeholder ||
+              (field.kind === "email" && challenge?.emailHint ? challenge.emailHint : `请输入${field.label}`);
+            return (
+              <label key={field.name} style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                <span style={{ fontSize: 11, fontWeight: 500, color: "var(--m-ink-3)" }}>
+                  {field.label}
+                  {field.required !== false && (
+                    <span style={{ color: "#D97706", marginLeft: 2 }}>*</span>
+                  )}
+                </span>
+                <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
+                  <input
+                    type={inputType}
+                    inputMode={
+                      field.kind === "email"
+                        ? "email"
+                        : field.kind === "otp"
+                          ? "numeric"
+                          : "text"
+                    }
+                    autoComplete={
+                      isPassword
+                        ? "current-password"
+                        : field.kind === "email"
+                          ? "email"
+                          : field.kind === "username"
+                            ? "username"
+                            : field.kind === "otp"
+                              ? "one-time-code"
+                              : "off"
+                    }
+                    value={values[field.name] ?? ""}
+                    disabled={Boolean(readOnlyNotice) || busy !== null}
+                    onChange={(e) =>
+                      setValues((prev) => ({ ...prev, [field.name]: e.target.value }))
+                    }
+                    placeholder={placeholder}
+                    style={{
+                      width: "100%",
+                      boxSizing: "border-box",
+                      borderRadius: 9,
+                      border: "0.5px solid var(--m-border)",
+                      background: "var(--m-surface)",
+                      color: "var(--m-ink)",
+                      fontSize: 13,
+                      lineHeight: 1.4,
+                      padding: isPassword ? "7px 34px 7px 9px" : "7px 9px",
+                      outline: "none",
+                      fontFamily: "inherit",
+                    }}
+                  />
+                  {isPassword && (
+                    <button
+                      type="button"
+                      tabIndex={-1}
+                      aria-label={isRevealed ? "隐藏密码" : "显示密码"}
+                      onClick={() =>
+                        setRevealed((prev) => ({ ...prev, [field.name]: !prev[field.name] }))
+                      }
+                      style={{
+                        position: "absolute",
+                        right: 6,
+                        width: 24,
+                        height: 24,
+                        border: "none",
+                        background: "transparent",
+                        color: "var(--m-ink-3)",
+                        display: "inline-flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        cursor: "pointer",
+                        padding: 0,
+                      }}
+                    >
+                      {isRevealed ? <EyeOff size={14} /> : <Eye size={14} />}
+                    </button>
+                  )}
+                </div>
+              </label>
+            );
+          })}
+        </div>
+      )}
+
+      {!readOnlyNotice && challenge?.canFetchEmailOtp && (
+        <button
+          type="button"
+          disabled={busy !== null}
+          onClick={() => void handleFetchEmailOtp()}
+          className="tp-tap"
+          style={{
+            alignSelf: "flex-start",
+            height: 30,
+            minHeight: 30,
+            padding: "0 11px",
+            borderRadius: 999,
+            border: "0.5px solid var(--m-border)",
+            background: "var(--m-surface)",
+            color: "var(--m-ink-2)",
+            fontSize: 12,
+            fontWeight: 500,
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 5,
+            opacity: busy !== null ? 0.55 : 1,
+          }}
+        >
+          {busy === "otp" ? (
+            <Loader2 size={12} className="animate-spin" />
+          ) : (
+            <Mail size={12} strokeWidth={1.9} />
+          )}
+          <span>{busy === "otp" ? "正在查邮箱取码…" : "授权查邮箱取验证码"}</span>
+        </button>
+      )}
+
+      {statusMsg && (
+        <div style={{ fontSize: 11.5, color: "#16A34A", lineHeight: 1.4 }}>{statusMsg}</div>
+      )}
+      {errorMsg && (
+        <div style={{ fontSize: 11.5, color: "#DC2626", lineHeight: 1.4 }}>{errorMsg}</div>
+      )}
+
+      <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 7, marginTop: 2 }}>
+        {readOnlyNotice ? (
+          <span
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              padding: "4px 10px",
+              borderRadius: 999,
+              background: "var(--m-subtle)",
+              border: "0.5px solid var(--m-border)",
+              color: "var(--m-ink-3)",
+              fontSize: 12,
+              fontWeight: 500,
+            }}
+          >
+            {readOnlyNotice}
+          </span>
+        ) : (
+          <>
+            <button
+              type="button"
+              disabled={busy !== null || missingRequired}
+              onClick={() => void handleSubmit()}
+              className="tp-tap"
+              style={{
+                height: 32,
+                minHeight: 32,
+                padding: "0 14px",
+                borderRadius: 999,
+                border: "none",
+                background: "var(--m-capsule-bg)",
+                color: "var(--m-capsule-ink)",
+                fontSize: 12.5,
+                fontWeight: 600,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 5,
+                opacity: busy !== null || missingRequired ? 0.55 : 1,
+              }}
+            >
+              {busy === "submit" ? (
+                <Loader2 size={12.5} className="animate-spin" />
+              ) : (
+                <Lock size={12} strokeWidth={2} />
+              )}
+              <span>{busy === "submit" ? "提交中…" : "安全提交登录"}</span>
+            </button>
+            <button
+              type="button"
+              disabled={busy !== null}
+              onClick={() => void handleCancel()}
+              className="tp-tap"
+              style={{
+                height: 32,
+                minHeight: 32,
+                padding: "0 13px",
+                borderRadius: 999,
+                border: "0.5px solid var(--m-border)",
+                background: "var(--m-surface)",
+                color: "var(--m-ink-2)",
+                fontSize: 12.5,
+                fontWeight: 500,
+                opacity: busy !== null ? 0.55 : 1,
+              }}
+            >
+              取消
+            </button>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
 
 function MessageReactionPills({
   reactions,
@@ -962,6 +1614,14 @@ export interface ChatMessageItemProps {
   onTogglePin?: (msgId: string) => void;
   onToggleReaction?: (msgId: string, emoji: string) => void;
   onResolveCard: (cardId: string, decision: Exclude<ActionCardPayload["status"], "pending">) => void;
+  onResolveEmailCard?: (
+    cardId: string,
+    payload: ResolveEmailCardPayload,
+  ) => Promise<{ ok: boolean; error?: string }>;
+  onSubmitLoginCard?: (
+    cardId: string,
+    payload: SubmitLoginCardPayload,
+  ) => Promise<{ ok: boolean; otp?: string; message?: string; error?: string }>;
   blindTaskLineId?: string | null;
   onApproveTaskCard?: (taskLineId: string) => Promise<TaskCardActionResult> | TaskCardActionResult;
   onCancelTaskCard?: (taskLineId: string) => Promise<TaskCardActionResult> | TaskCardActionResult;
@@ -1414,6 +2074,8 @@ export function ChatMessageItem({
   onTogglePin,
   onToggleReaction,
   onResolveCard,
+  onResolveEmailCard,
+  onSubmitLoginCard,
   blindTaskLineId,
   onApproveTaskCard,
   onCancelTaskCard,
@@ -2730,7 +3392,7 @@ export function ChatMessageItem({
             {resolvedCard.targetName}
           </span>
           <span style={{ flexShrink: 0, color: "var(--m-ink-2)" }}>
-            {ACTION_CARD_RESOLVED_LABEL[resolvedCard.status as Exclude<ActionCardPayload["status"], "pending">]}
+            {getActionCardResolvedLabel(resolvedCard)}
           </span>
         </div>
       )}
@@ -2766,6 +3428,35 @@ export function ChatMessageItem({
         ((card.requesterUserId && !isLocalRequester) || !isEligibleApprover),
     );
     const waitingForRemoteOwner = Boolean(isRemoteActionCardBot && !isBusinessApproval);
+    const readOnlyNotice = waitingForBusinessRequester
+      ? `等待派单人 ${card?.requesterName} 拍板中…`
+      : waitingForRemoteOwner
+        ? `等待 ${actionCardBot?.ownerName || "主人"} 审批中…`
+        : !isEligibleApprover
+          ? "等待有权限成员审批"
+          : null;
+
+    if (hasPendingActionCard && card?.kind === "email_send_confirm") {
+      return (
+        <MobileEmailSendConfirmCard
+          card={card}
+          readOnlyNotice={readOnlyNotice}
+          onResolveEmailCard={onResolveEmailCard}
+          onFallbackResolve={onResolveCard}
+        />
+      );
+    }
+
+    if (hasPendingActionCard && card?.kind === "login_challenge") {
+      return (
+        <MobileLoginChallengeCard
+          card={card}
+          readOnlyNotice={readOnlyNotice}
+          onSubmitLoginCard={onSubmitLoginCard}
+          onFallbackResolve={onResolveCard}
+        />
+      );
+    }
     const requiredApprovals = card?.requiredApprovals ?? 0;
     const isMultisig = requiredApprovals > 1;
     const currentApprovals = card?.approvals?.length ?? 0;
@@ -3366,7 +4057,7 @@ export function ChatMessageItem({
                           flexShrink: 0,
                         }}
                       >
-                        {ACTION_CARD_RESOLVED_LABEL[resolvedCard.status as Exclude<ActionCardPayload["status"], "pending">]}
+                        {getActionCardResolvedLabel(resolvedCard)}
                       </span>
                     </div>
                     {resolvedCard.actionSummary && (

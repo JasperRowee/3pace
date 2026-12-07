@@ -25,6 +25,7 @@ export interface QuotaResetCardRow {
   accountId: string;
   engine: AiEngineId;
   accountName: string;
+  email?: string | null;
   engineTag: string;
   available: boolean;
   planLabel: string | null;
@@ -334,9 +335,43 @@ export function isSubscriptionEngine(engine: string, billingCycle?: string | nul
   return true;
 }
 
-export function formatUsd(amount: number): string {
-  if (!Number.isFinite(amount) || amount <= 0) return "$0";
-  return amount % 1 === 0 ? `$${amount.toFixed(0)}` : `$${amount.toFixed(2)}`;
+const CURRENCY_SYMBOL_MAP: Record<string, string> = {
+  USD: "$",
+  CNY: "¥",
+  HKD: "HK$",
+  EUR: "€",
+  GBP: "£",
+  JPY: "¥",
+  SGD: "S$",
+};
+
+export function getCurrencySymbol(currency?: string | null): string {
+  const code = (currency || "USD").trim().toUpperCase();
+  return CURRENCY_SYMBOL_MAP[code] ?? "$";
+}
+
+export function formatCurrencyAmount(amount: number, currency?: string | null): string {
+  const sym = getCurrencySymbol(currency);
+  if (!Number.isFinite(amount) || amount <= 0) return `${sym}0`;
+  return amount % 1 === 0 ? `${sym}${amount.toFixed(0)}` : `${sym}${amount.toFixed(2)}`;
+}
+
+export function formatMultiCurrencyTotals(rows: QuotaResetCardRow[]): string {
+  const byCurrency = new Map<string, number>();
+  for (const row of rows) {
+    const cost = getEffectiveMonthlyUsd(row);
+    if (cost <= 0) continue;
+    const code = (row.currency || "USD").trim().toUpperCase();
+    byCurrency.set(code, (byCurrency.get(code) ?? 0) + cost);
+  }
+  if (byCurrency.size === 0) return "$0";
+  return Array.from(byCurrency.entries())
+    .map(([code, sum]) => formatCurrencyAmount(sum, code))
+    .join(" + ");
+}
+
+export function formatUsd(amount: number, currency?: string | null): string {
+  return formatCurrencyAmount(amount, currency ?? "USD");
 }
 
 export function getEffectiveMonthlyUsd(row: QuotaResetCardRow): number {
@@ -658,6 +693,7 @@ export function buildConnectedQuotaCards(engines: EngineAccountStatus[]): QuotaR
         accountId: acc.id,
         engine: eng.engine,
         accountName,
+        email: acc.email ?? null,
         engineTag,
         available: isConnected,
         planLabel:
@@ -809,7 +845,7 @@ export function buildCalendarBillingMarkers(
     // 1. Monthly renewal markers (respecting both auto-extracted and custom renewalDay)
     if (row.renewalDay && row.renewalDay >= 1 && row.renewalDay <= 31) {
       const amount = getEffectiveMonthlyUsd(row);
-      const amountText = amount > 0 ? ` · ${formatUsd(amount)}` : "";
+      const amountText = amount > 0 ? ` · ${formatCurrencyAmount(amount, row.currency)}` : "";
       for (const ym of monthsToProject) {
         const lastDay = new Date(ym.y, ym.m + 1, 0).getDate();
         const d = new Date(ym.y, ym.m, Math.min(row.renewalDay, lastDay));

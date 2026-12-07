@@ -24,6 +24,7 @@ import {
 import { useMobileI18n } from "../lib/i18n.tsx";
 import { MobileRootHeader, type ConnectionState } from "../MobileHeader.tsx";
 import { ProfileHomeScreen } from "../screens/ProfileHomeScreen.tsx";
+import { formatCurrencyAmount } from "./plans/types.ts";
 import { RemoteControlSheet } from "./RemoteControlSheet.tsx";
 
 export interface MeTabProps {
@@ -391,6 +392,8 @@ export function MeTab({
       brand: UnifiedBrandId | null;
       engine: string;
       accountName: string;
+      email: string | null;
+      monthlyCostLabel: string | null;
       planBadge: string | null;
       connBadge: string;
       isGeminiFamily: boolean;
@@ -428,11 +431,22 @@ export function MeTab({
         usageSummary = rawPlan;
       }
 
+      const costAmount =
+        typeof bestAcc?.monthlyCostUsd === "number" &&
+        Number.isFinite(bestAcc.monthlyCostUsd) &&
+        bestAcc.monthlyCostUsd > 0
+          ? bestAcc.monthlyCostUsd
+          : null;
+      const monthlyCostLabel =
+        costAmount !== null ? `${formatCurrencyAmount(costAmount, bestAcc?.currency)}/月` : null;
+
       const candidate: EngineRow = {
         key: brand ?? eng.engine,
         brand,
         engine: eng.engine,
         accountName: brand ? brandDisplayName(brand) : eng.label || eng.engine,
+        email: bestAcc?.email?.trim() || null,
+        monthlyCostLabel,
         planBadge,
         connBadge,
         isGeminiFamily,
@@ -1305,8 +1319,24 @@ export function MeTab({
                         >
                           {row.connBadge}
                         </span>
+                        {row.monthlyCostLabel && (
+                          <span
+                            className="tp-tabular"
+                            style={{
+                              fontSize: 9.5,
+                              fontWeight: 500,
+                              padding: "1px 5px",
+                              borderRadius: 5,
+                              background: "var(--m-subtle)",
+                              color: "var(--m-ink-2)",
+                              flexShrink: 0,
+                            }}
+                          >
+                            {row.monthlyCostLabel}
+                          </span>
+                        )}
                       </div>
-                      {resetText && (
+                      {(row.email || resetText) && (
                         <div
                           className="tp-tabular"
                           style={{
@@ -1318,7 +1348,7 @@ export function MeTab({
                             whiteSpace: "nowrap",
                           }}
                         >
-                          {resetText}
+                          {[row.email, resetText].filter(Boolean).join(" · ")}
                         </div>
                       )}
                     </div>

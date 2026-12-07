@@ -127,6 +127,8 @@ export const TOOL_DESCRIPTORS: ToolDescriptor[] = [
   { name: "start_task_loop", category: "automation", description: "在当前会话启动带验收命令与最大轮次保护的持续迭代攻坚循环（Loop）", surface: "read" },
   { name: "contact_member", category: "automation", description: "向房间/工作区内的指定成员 Bot（按 botName 或 botId）发送定向交接或协作提问并记录派单", surface: "read" },
   { name: "manage_heartbeat", category: "automation", description: "查看或管理个人助理主动巡检配置（频率、免打扰时段、关注/忽略规则、每日简报时间、自定义巡检项）或触发即时状态简报", surface: "read" },
+  { name: "request_email_send_card", category: "im", description: "生成邮件发送确认卡 (email_send_confirm)，展示收件人、抄送、主题与正文草稿，待用户确认或编辑后再通过 Gmail 发送", surface: "read" },
+  { name: "request_login_card", category: "mini_app", description: "生成动态安全登录卡 (login_challenge)，让用户在安全表单中填写账号/密码/邮箱验证码，凭据仅在内存中透传绝不落盘", surface: "read" },
 ];
 
 export interface ToolInvokeInput {
@@ -224,7 +226,335 @@ function toCardResult(
   };
 }
 
+export interface CreateEmailSendCardInput {
+  threadId?: string;
+  botId?: string;
+  to: string;
+  cc?: string;
+  subject?: string;
+  body?: string;
+  attachments?: string[];
+  accountId?: string;
+  targetName?: string;
+  actionSummary?: string;
+}
+
+export function createEmailSendConfirmCard(
+  store: ThreePaceStore,
+  input: CreateEmailSendCardInput,
+): { ok: true; card: ActionCardPayload; message: Message; needsYou: import("@3pace/shared").NeedsYouItem; threadId: string } | { ok: false; error: string } {
+  const to = typeof input.to === "string" ? input.to.trim() : "";
+  if (!to) {
+    return { ok: false, error: "收件人 (to) 不能为空" };
+  }
+  const cc = typeof input.cc === "string" && input.cc.trim() ? input.cc.trim() : undefined;
+  const subject = typeof input.subject === "string" ? input.subject.trim() : "";
+  const body = typeof input.body === "string" ? input.body : "";
+  const attachments = Array.isArray(input.attachments)
+    ? input.attachments.filter((x): x is string => typeof x === "string" && x.trim().length > 0).map((x) => x.trim())
+    : undefined;
+  const accountId = typeof input.accountId === "string" && input.accountId.trim() ? input.accountId.trim() : undefined;
+
+  let createdP2p: { threadId: string; message: Message } | null = null;
+  const created = store.mutate("email_send_card_created", (snap, helpers) => {
+    const bot =
+      (input.botId ? snap.bots.find((b) => b.id === input.botId) : null) ??
+      (snap.me.assistantBotId ? snap.bots.find((b) => b.id === snap.me.assistantBotId) : null) ??
+      snap.bots[0] ??
+      null;
+    const effectiveThreadId = bot
+      ? resolveThread(snap, bot, input.threadId)
+      : (input.threadId?.trim() || snap.threads[0]?.id || "thr_assistant");
+    const thread = snap.threads.find((t) => t.id === effectiveThreadId) ?? snap.threads[0];
+    const finalThreadId = thread?.id ?? effectiveThreadId;
+    const botId = bot?.id ?? (input.botId?.trim() || "bot_assistant");
+    const botName = bot?.name ?? "个人助理";
+    const now = Date.now();
+    const cardId = makeId("card");
+    const targetName =
+      (typeof input.targetName === "string" && input.targetName.trim()) ||
+      `Gmail · ${to}`;
+    const actionSummary =
+      (typeof input.actionSummary === "string" && input.actionSummary.trim()) ||
+      `请求发送邮件至 ${to}${subject ? `：${subject}` : ""}`;
+
+    const card: ActionCardPayload = {
+      id: cardId,
+      kind: "email_send_confirm",
+      status: "pending",
+      botId,
+      botName,
+      surface: "mini_app",
+      targetName,
+      actionSummary,
+      emailDraft: {
+        to,
+        ...(cc ? { cc } : {}),
+        subject,
+        body,
+        ...(attachments && attachments.length > 0 ? { attachments } : {}),
+        ...(accountId ? { accountId } : {}),
+      },
+      approvalScope: "asset_security",
+      requesterUserId: snap.me.id,
+      requesterName: snap.me.name || null,
+    };
+
+    if (thread) {
+      thread.hidden = false;
+      thread.lastMessagePreview = actionSummary.slice(0, 120);
+      thread.lastMessageAt = now;
+    }
+
+    const message: Message = {
+      id: makeId("msg"),
+      threadId: finalThreadId,
+      role: "bot",
+      senderBotId: botId,
+      senderName: botName,
+      kind: "action_card",
+      text: actionSummary,
+      actionCard: card,
+      createdAt: now,
+    };
+    (snap.messagesByThread[finalThreadId] ??= []).push(message);
+    helpers.emitMessage(message);
+
+    const needsYou: import("@3pace/shared").NeedsYouItem = {
+      id: makeId("ny"),
+      threadId: finalThreadId,
+      threadTitle: thread?.title ?? botName,
+      actionCardId: cardId,
+      kind: "permission",
+      botId,
+      botName,
+      summary: actionSummary,
+      createdAt: now,
+    };
+    snap.needsYou.unshift(needsYou);
+    createdP2p = { threadId: finalThreadId, message };
+    return { card, message, needsYou, threadId: finalThreadId };
+  });
+
+  if (!created) {
+    return { ok: false, error: "未找到可用 Bot 或会话" };
+  }
+  if (createdP2p) {
+    pushMessageToP2pIfRegistered(store, (createdP2p as { threadId: string; message: Message }).threadId, (createdP2p as { threadId: string; message: Message }).message);
+  }
+  void notifyPairedMobiles({ kind: "approval", threadId: created.threadId }, { baseDir: store.dataDir }).catch(() => {});
+  return { ok: true, ...created };
+}
+
+export type LoginChallengeField = NonNullable<ActionCardPayload["loginChallenge"]>["fields"][number];
+
+export interface CreateLoginChallengeCardInput {
+  threadId?: string;
+  botId?: string;
+  appId?: string;
+  siteName: string;
+  url: string;
+  fields?: LoginChallengeField[];
+  canFetchEmailOtp?: boolean;
+  emailHint?: string;
+  actionSummary?: string;
+}
+
+const ALLOWED_LOGIN_FIELD_KINDS = new Set<LoginChallengeField["kind"]>(["email", "username", "password", "otp", "text"]);
+
+function sanitizeLoginFields(raw?: LoginChallengeField[]): LoginChallengeField[] {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return [
+      { name: "email", label: "账号 / 邮箱", kind: "email", required: true },
+      { name: "password", label: "密码", kind: "password", required: true },
+    ];
+  }
+  const out: LoginChallengeField[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const name = typeof item.name === "string" ? item.name.trim().slice(0, 64) : "";
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    const kind: LoginChallengeField["kind"] = ALLOWED_LOGIN_FIELD_KINDS.has(item.kind) ? item.kind : "text";
+    const label = typeof item.label === "string" && item.label.trim() ? item.label.trim().slice(0, 64) : name;
+    out.push({
+      name,
+      label,
+      kind,
+      ...(typeof item.required === "boolean" ? { required: item.required } : {}),
+      ...(typeof item.placeholder === "string" && item.placeholder.trim()
+        ? { placeholder: item.placeholder.trim().slice(0, 120) }
+        : {}),
+    });
+  }
+  return out.length > 0
+    ? out
+    : [
+        { name: "email", label: "账号 / 邮箱", kind: "email", required: true },
+        { name: "password", label: "密码", kind: "password", required: true },
+      ];
+}
+
+export function createLoginChallengeCard(
+  store: ThreePaceStore,
+  input: CreateLoginChallengeCardInput,
+): { ok: true; card: ActionCardPayload; message: Message; needsYou: import("@3pace/shared").NeedsYouItem; threadId: string } | { ok: false; error: string } {
+  const siteName = typeof input.siteName === "string" ? input.siteName.trim() : "";
+  const url = typeof input.url === "string" ? input.url.trim() : "";
+  if (!siteName && !url) {
+    return { ok: false, error: "需要提供 siteName 或 url" };
+  }
+  const effectiveSiteName = siteName || url;
+  const fields = sanitizeLoginFields(input.fields);
+  const appId = typeof input.appId === "string" && input.appId.trim() ? input.appId.trim() : undefined;
+  const emailHint = typeof input.emailHint === "string" && input.emailHint.trim() ? input.emailHint.trim() : undefined;
+  const canFetchEmailOtp = Boolean(input.canFetchEmailOtp);
+
+  let createdP2p: { threadId: string; message: Message } | null = null;
+  const created = store.mutate("login_challenge_card_created", (snap, helpers) => {
+    const bot =
+      (input.botId ? snap.bots.find((b) => b.id === input.botId) : null) ??
+      (snap.me.assistantBotId ? snap.bots.find((b) => b.id === snap.me.assistantBotId) : null) ??
+      snap.bots[0] ??
+      null;
+    const effectiveThreadId = bot
+      ? resolveThread(snap, bot, input.threadId)
+      : (input.threadId?.trim() || snap.threads[0]?.id || "thr_assistant");
+    const thread = snap.threads.find((t) => t.id === effectiveThreadId) ?? snap.threads[0];
+    const finalThreadId = thread?.id ?? effectiveThreadId;
+    const botId = bot?.id ?? (input.botId?.trim() || "bot_assistant");
+    const botName = bot?.name ?? "个人助理";
+    const now = Date.now();
+    const cardId = makeId("card");
+    const actionSummary =
+      (typeof input.actionSummary === "string" && input.actionSummary.trim()) ||
+      `需要登录「${effectiveSiteName}」以继续操作（凭据仅在内存中提交，不写入聊天记录或数据库）`;
+
+    const card: ActionCardPayload = {
+      id: cardId,
+      kind: "login_challenge",
+      status: "pending",
+      botId,
+      botName,
+      surface: appId ? "mini_app" : "browser",
+      targetName: effectiveSiteName,
+      actionSummary,
+      loginChallenge: {
+        ...(appId ? { appId } : {}),
+        siteName: effectiveSiteName,
+        url,
+        fields,
+        ...(canFetchEmailOtp ? { canFetchEmailOtp: true } : {}),
+        ...(emailHint ? { emailHint } : {}),
+      },
+      approvalScope: "asset_security",
+      requesterUserId: snap.me.id,
+      requesterName: snap.me.name || null,
+    };
+
+    if (thread) {
+      thread.hidden = false;
+      thread.lastMessagePreview = actionSummary.slice(0, 120);
+      thread.lastMessageAt = now;
+    }
+
+    const message: Message = {
+      id: makeId("msg"),
+      threadId: finalThreadId,
+      role: "bot",
+      senderBotId: botId,
+      senderName: botName,
+      kind: "action_card",
+      text: actionSummary,
+      actionCard: card,
+      createdAt: now,
+    };
+    (snap.messagesByThread[finalThreadId] ??= []).push(message);
+    helpers.emitMessage(message);
+
+    const needsYou: import("@3pace/shared").NeedsYouItem = {
+      id: makeId("ny"),
+      threadId: finalThreadId,
+      threadTitle: thread?.title ?? botName,
+      actionCardId: cardId,
+      kind: "login",
+      botId,
+      botName,
+      summary: actionSummary,
+      createdAt: now,
+    };
+    snap.needsYou.unshift(needsYou);
+    createdP2p = { threadId: finalThreadId, message };
+    return { card, message, needsYou, threadId: finalThreadId };
+  });
+
+  if (!created) {
+    return { ok: false, error: "未找到可用 Bot 或会话" };
+  }
+  if (createdP2p) {
+    pushMessageToP2pIfRegistered(store, (createdP2p as { threadId: string; message: Message }).threadId, (createdP2p as { threadId: string; message: Message }).message);
+  }
+  void notifyPairedMobiles({ kind: "approval", threadId: created.threadId }, { baseDir: store.dataDir }).catch(() => {});
+  return { ok: true, ...created };
+}
+
 export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInput): ToolInvokeResult {
+  if (input.tool === "request_email_send_card") {
+    const args = input.args ?? {};
+    const res = createEmailSendConfirmCard(store, {
+      threadId: typeof args.threadId === "string" && args.threadId.trim() ? args.threadId.trim() : input.threadId,
+      botId: typeof args.botId === "string" && args.botId.trim() ? args.botId.trim() : input.botId,
+      to: typeof args.to === "string" ? args.to : "",
+      cc: typeof args.cc === "string" ? args.cc : undefined,
+      subject: typeof args.subject === "string" ? args.subject : "",
+      body: typeof args.body === "string" ? args.body : "",
+      attachments: Array.isArray(args.attachments) ? (args.attachments as string[]) : undefined,
+      accountId: typeof args.accountId === "string" ? args.accountId : undefined,
+      targetName: typeof args.targetName === "string" ? args.targetName : undefined,
+      actionSummary: typeof args.actionSummary === "string" ? args.actionSummary : undefined,
+    });
+    if (!res.ok) {
+      return { ok: false, status: "confirmation_required", code: "INVALID_ARGS", reason: res.error };
+    }
+    return {
+      ok: true,
+      status: "confirmation_required",
+      code: "EMAIL_CONFIRM_REQUIRED",
+      reason: res.card.actionSummary,
+      actionCard: res.card,
+      needsYou: res.needsYou,
+      data: { cardId: res.card.id, messageId: res.message.id, threadId: res.threadId },
+    };
+  }
+
+  if (input.tool === "request_login_card") {
+    const args = input.args ?? {};
+    const res = createLoginChallengeCard(store, {
+      threadId: typeof args.threadId === "string" && args.threadId.trim() ? args.threadId.trim() : input.threadId,
+      botId: typeof args.botId === "string" && args.botId.trim() ? args.botId.trim() : input.botId,
+      appId: typeof args.appId === "string" ? args.appId : undefined,
+      siteName: typeof args.siteName === "string" ? args.siteName : "",
+      url: typeof args.url === "string" ? args.url : "",
+      fields: Array.isArray(args.fields) ? (args.fields as LoginChallengeField[]) : undefined,
+      canFetchEmailOtp: args.canFetchEmailOtp === true,
+      emailHint: typeof args.emailHint === "string" ? args.emailHint : undefined,
+      actionSummary: typeof args.actionSummary === "string" ? args.actionSummary : undefined,
+    });
+    if (!res.ok) {
+      return { ok: false, status: "login_required", code: "INVALID_ARGS", reason: res.error };
+    }
+    return {
+      ok: true,
+      status: "login_required",
+      code: "LOGIN_CHALLENGE_REQUIRED",
+      reason: res.card.actionSummary,
+      actionCard: res.card,
+      needsYou: res.needsYou,
+      data: { cardId: res.card.id, messageId: res.message.id, threadId: res.threadId },
+    };
+  }
+
   if (input.tool === "schedule_wakeup") {
     const args = input.args ?? {};
     const snapNow = store.getSnapshot();

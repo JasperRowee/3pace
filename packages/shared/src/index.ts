@@ -247,18 +247,28 @@ export function getNativeEffortOptions(
   const e = (engine ?? "").trim().toLowerCase();
   const m = (model ?? "").trim().toLowerCase();
 
-  // Codex / OpenAI reasoning models (gpt-5*, o1/o3/o4-mini, codex)
+  // Codex / OpenAI reasoning models (gpt-5*, gpt-6*, astra, o1/o3/o4-mini, codex)
   if (
     e === "codex" ||
     m.includes("codex") ||
+    m.includes("astra") ||
     m.startsWith("gpt-5") ||
     m.includes("/gpt-5") ||
+    m.startsWith("gpt-6") ||
+    m.includes("/gpt-6") ||
     /^o[134](-|$)/.test(m) ||
     m.includes("/o1") ||
     m.includes("/o3") ||
     m.includes("/o4")
   ) {
-    if (m.includes("gpt-5.4") || m.includes("gpt-5.3") || m.includes("gpt-5.2") || m.includes("codex")) {
+    if (
+      m.includes("gpt-6") ||
+      m.includes("astra") ||
+      m.includes("gpt-5.4") ||
+      m.includes("gpt-5.3") ||
+      m.includes("gpt-5.2") ||
+      m.includes("codex")
+    ) {
       return [
         { value: "low", label: "low" },
         { value: "medium", label: "medium" },
@@ -281,12 +291,20 @@ export function getNativeEffortOptions(
     ];
   }
 
-  // Claude (claude-opus-4-6, claude-sonnet-4-6, claude-opus-4-5, claude-sonnet-4-5, etc.)
-  if (e === "claude" || m.includes("claude")) {
+  // Claude (claude-fable-5-2, claude-opus-5-5, claude-sonnet-5-5, claude-opus-4-6, etc.)
+  if (e === "claude" || m.includes("claude") || m.includes("fable")) {
     if (m.includes("haiku-3") || m.includes("claude-3-haiku") || m.includes("claude-3-5-haiku")) {
       return [];
     }
-    if (m.includes("opus-4-6") || m.includes("opus-4.6") || m.includes("sonnet-4-6") || m.includes("sonnet-4.6")) {
+    if (
+      m.includes("fable") ||
+      m.includes("opus-5") ||
+      m.includes("sonnet-5") ||
+      m.includes("opus-4-6") ||
+      m.includes("opus-4.6") ||
+      m.includes("sonnet-4-6") ||
+      m.includes("sonnet-4.6")
+    ) {
       return [
         { value: "low", label: "low" },
         { value: "medium", label: "medium" },
@@ -301,8 +319,22 @@ export function getNativeEffortOptions(
     ];
   }
 
-  // Gemini / AGY models
-  if (e === "gemini" || e === "agy" || m.includes("gemini")) {
+  // Gemini / AGY / Antigravity models (including gemini-4-neon)
+  if (
+    e === "gemini" ||
+    e === "agy" ||
+    e === "antigravity" ||
+    e === "antigravity-acp" ||
+    m.includes("gemini") ||
+    m.includes("neon")
+  ) {
+    if (m.includes("gemini-4") || m.includes("neon")) {
+      return [
+        { value: "low", label: "low" },
+        { value: "medium", label: "medium" },
+        { value: "high", label: "high" },
+      ];
+    }
     if (m.includes("gemini-3") && m.includes("flash")) {
       return [
         { value: "minimal", label: "minimal" },
@@ -325,14 +357,11 @@ export function getNativeEffortOptions(
         { value: "high", label: "high" },
       ];
     }
-    if (m.includes("gemini-2.5")) {
-      return [
-        { value: "low", label: "low" },
-        { value: "medium", label: "medium" },
-        { value: "high", label: "high" },
-      ];
-    }
-    return [];
+    return [
+      { value: "low", label: "low" },
+      { value: "medium", label: "medium" },
+      { value: "high", label: "high" },
+    ];
   }
 
   // DeepSeek R1 / Qwen3 / Grok thinking models

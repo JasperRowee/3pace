@@ -228,7 +228,7 @@ function buildHeatmapColumns(series: UsageHeatmapDay[], targetDays: number): Mat
 }
 
 export function UsageHeatmapCard({
-  defaultScope = "all",
+  defaultScope = "3pace",
   days = 182,
   title,
   compact = false,
@@ -329,8 +329,8 @@ export function UsageHeatmapCard({
         >
           {(
             [
-              { id: "all", label: "本机全部" },
               { id: "3pace", label: "仅 3pace" },
+              { id: "all", label: "本机全部" },
             ] as const
           ).map((opt) => {
             const active = scope === opt.id;

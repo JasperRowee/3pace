@@ -474,6 +474,20 @@ export function MobileQuotaStrip({ quotaCards, nowMs, loading, onRefresh }: Mobi
                     <span style={{ fontSize: 10.5, color: "var(--m-ink-3)", flexShrink: 0 }}>{row.planLabel}</span>
                   )}
                 </div>
+                {row.email && (
+                  <div
+                    style={{
+                      fontSize: 11,
+                      color: "var(--m-ink-3)",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                      marginTop: -4,
+                    }}
+                  >
+                    {row.email}
+                  </div>
+                )}
 
                 {hasWindows && (
                   <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>

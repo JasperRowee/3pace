@@ -66,7 +66,7 @@ export interface QuotaResetCardRow {
   renewalDay: number | null;
   renewalDaySource?: "auto" | "custom" | null;
   monthlyCostUsd: number | null;
-  currency: "USD" | "CNY";
+  currency: string;
   billingCycle: BillingCycle | null;
   costSource?: "custom" | "plan" | null;
 }
@@ -621,8 +621,31 @@ export function computeNextRenewal(renewalDay: number | null | undefined, nowMs:
   };
 }
 
-export function formatMoneyAmount(amount: number, currency: "USD" | "CNY"): string {
-  const symbol = currency === "CNY" ? "¥" : "$";
+const CURRENCY_SYMBOLS: Record<string, string> = {
+  USD: "$",
+  CNY: "¥",
+  RMB: "¥",
+  HKD: "HK$",
+  EUR: "€",
+  GBP: "£",
+  JPY: "¥",
+  SGD: "S$",
+};
+
+const USD_PER_UNIT: Record<string, number> = {
+  USD: 1,
+  CNY: 1 / CNY_PER_USD,
+  RMB: 1 / CNY_PER_USD,
+  HKD: 1 / 7.8,
+  EUR: 1.08,
+  GBP: 1.27,
+  JPY: 1 / 150,
+  SGD: 1 / 1.34,
+};
+
+export function formatMoneyAmount(amount: number, currency: string): string {
+  const code = (currency || "USD").trim().toUpperCase();
+  const symbol = CURRENCY_SYMBOLS[code] ?? "$";
   const rounded = Math.round(amount * 100) / 100;
   const isInt = Math.abs(rounded - Math.round(rounded)) < 0.005;
   const numStr = isInt
@@ -647,7 +670,9 @@ export function getRowMonthlyUsd(row: QuotaResetCardRow): number {
     return 0;
   }
   if (row.monthlyCostUsd <= 0) return 0;
-  return row.currency === "CNY" ? row.monthlyCostUsd / CNY_PER_USD : row.monthlyCostUsd;
+  const code = (row.currency || "USD").trim().toUpperCase();
+  const rate = USD_PER_UNIT[code] ?? 1;
+  return row.monthlyCostUsd * rate;
 }
 
 export function summarizeBillingTotals(rows: QuotaResetCardRow[]): {
@@ -803,8 +828,8 @@ export function buildConnectedQuotaCards(engines: EngineAccountStatus[]): QuotaR
         q?.status === "warning" ||
         q?.status === "rerouted";
 
-      const rawCurrency = (acc.currency ?? "USD").toUpperCase();
-      const currency: "USD" | "CNY" = rawCurrency === "CNY" || rawCurrency === "RMB" ? "CNY" : "USD";
+      const rawCurrency = (acc.currency ?? "USD").trim().toUpperCase();
+      const currency = rawCurrency === "RMB" ? "CNY" : rawCurrency in CURRENCY_SYMBOLS ? rawCurrency : "USD";
       const billingCycle: BillingCycle | null =
         acc.billingCycle === "monthly" || acc.billingCycle === "yearly" || acc.billingCycle === "payg"
           ? acc.billingCycle

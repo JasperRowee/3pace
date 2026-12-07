@@ -87,6 +87,7 @@ export interface ElectronWebviewElement extends HTMLElement {
   stop: () => void;
   getURL: () => string;
   loadURL: (url: string) => Promise<void> | void;
+  setZoomFactor?: (factor: number) => void;
   executeJavaScript: <T = unknown>(code: string, userGesture?: boolean) => Promise<T>;
 }
 

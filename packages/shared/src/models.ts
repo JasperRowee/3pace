@@ -750,13 +750,37 @@ export interface FileContextCapsule {
 
 export interface ActionCardPayload {
   id: string;
-  kind: "permission_confirm" | "login_required" | "execution_plan";
+  kind: "permission_confirm" | "login_required" | "execution_plan" | "email_send_confirm" | "login_challenge";
   status: "pending" | "approved_once" | "approved_always" | "approved_session" | "denied" | "signed_in";
   botId: string;
   botName: string;
   surface: "mini_app" | "browser" | "shell" | "file_share" | "os_control";
   targetName: string;
   actionSummary: string;
+  /** Structured email draft payload when kind === "email_send_confirm" */
+  emailDraft?: {
+    to: string;
+    cc?: string;
+    subject: string;
+    body: string;
+    attachments?: string[];
+    accountId?: string;
+  };
+  /** Structured dynamic login challenge fields when kind === "login_challenge" (values NEVER persisted in DB) */
+  loginChallenge?: {
+    appId?: string;
+    siteName: string;
+    url: string;
+    fields: Array<{
+      name: string;
+      label: string;
+      kind: "email" | "username" | "password" | "otp" | "text";
+      required?: boolean;
+      placeholder?: string;
+    }>;
+    canFetchEmailOtp?: boolean;
+    emailHint?: string;
+  };
   planSteps?: string[];
   planDispatches?: Array<{ botName: string; model?: string; task: string }>;
   permissionDomain?: TeamPermissionDomain;
@@ -1589,6 +1613,7 @@ export interface EngineAccountProfile {
   id: string;
   engine: AiEngineId;
   label: string;
+  email?: string | null;
   profileDir: string;
   apiKeyConfigured?: boolean;
   baseUrl?: string | null;

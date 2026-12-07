@@ -161,7 +161,18 @@ import {
   startWorkflowNetRun,
   updateWorkflowNet,
 } from "./runtime/workflow-net.ts";
-import { invokeRegisteredTool } from "./tool-registry.ts";
+import {
+  composioToolkitsApiBase,
+  getComposioStatus,
+  loadComposioConfig,
+  relayComposioMcp,
+} from "./runtime/composio.ts";
+import {
+  type LoginChallengeField,
+  createEmailSendConfirmCard,
+  createLoginChallengeCard,
+  invokeRegisteredTool,
+} from "./tool-registry.ts";
 import {
   allocateWorktree,
   getWorktreeDiff,
@@ -194,6 +205,186 @@ import {
   spawnWorkers,
   stopTaskLineById,
 } from "./runtime/assignments.ts";
+
+export interface LoginChallengeSubmission {
+  ok: boolean;
+  values: Record<string, string>;
+  otpFetched: boolean;
+}
+
+const pendingLoginChallengeWaiters = new Map<string, (res: LoginChallengeSubmission) => void>();
+
+/**
+ * Registers an in-memory promise waiting for the user to submit a login_challenge card.
+ * Submitted credentials are delivered strictly in memory and never persisted.
+ */
+export function waitForLoginChallenge(
+  cardId: string,
+  timeoutMs = 120_000,
+): Promise<LoginChallengeSubmission | null> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (val: LoginChallengeSubmission | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      pendingLoginChallengeWaiters.delete(cardId);
+      resolve(val);
+    };
+    const timer = setTimeout(() => finish(null), Math.max(500, timeoutMs));
+    timer.unref?.();
+    pendingLoginChallengeWaiters.set(cardId, (res) => finish(res));
+  });
+}
+
+const CARD_GMAIL_TIMEOUT_MS = 8_000;
+
+async function executeComposioGmailTool(
+  store: ThreePaceStore,
+  toolSlug: string,
+  toolArgs: Record<string, unknown>,
+  preferredAccountId?: string,
+): Promise<{ ok: boolean; connected: boolean; data?: unknown; error?: string }> {
+  const status = await Promise.race([
+    getComposioStatus(store),
+    new Promise<null>((resolve) => {
+      const t = setTimeout(() => resolve(null), CARD_GMAIL_TIMEOUT_MS);
+      t.unref?.();
+    }),
+  ]);
+  if (!status || !status.configured) {
+    return { ok: false, connected: false, error: "Composio 未配置，无法调用 Gmail" };
+  }
+  const gmailApp = status.apps.find((a) => a.slug === "gmail");
+  if (!gmailApp || !gmailApp.connected) {
+    return { ok: false, connected: false, error: "Composio Gmail 未连接，请先在「连接应用」中授权 Gmail" };
+  }
+
+  const cfg = loadComposioConfig(store);
+  const apiKey = cfg.apiKey?.trim() || process.env.COMPOSIO_API_KEY?.trim() || "";
+  const activeAcc =
+    (preferredAccountId
+      ? gmailApp.accounts.find(
+          (a) => a.id === preferredAccountId || a.connectedAccountId === preferredAccountId,
+        )
+      : undefined) ??
+    gmailApp.accounts.find((a) => a.status === "connected") ??
+    gmailApp.accounts[0];
+  const userId = activeAcc?.userId || cfg.userId;
+  const connectedAccountId = activeAcc?.connectedAccountId || undefined;
+
+  let lastError = "";
+  if (apiKey) {
+    try {
+      const executeUrl = `${composioToolkitsApiBase()}/tools/execute/${encodeURIComponent(toolSlug)}`;
+      const res = await fetch(executeUrl, {
+        method: "POST",
+        signal: AbortSignal.timeout(CARD_GMAIL_TIMEOUT_MS),
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+          "x-api-key": apiKey,
+        },
+        body: JSON.stringify({
+          user_id: userId,
+          ...(connectedAccountId ? { connected_account_id: connectedAccountId } : {}),
+          arguments: toolArgs,
+        }),
+      });
+      const text = await res.text();
+      let parsed: unknown = {};
+      if (text.trim()) {
+        try {
+          parsed = JSON.parse(text);
+        } catch {
+          parsed = { raw: text.slice(0, 300) };
+        }
+      }
+      if (res.ok) {
+        const obj = parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
+        if (obj?.successful === false || (typeof obj?.error === "string" && obj.error.trim())) {
+          lastError = String(obj.error ?? "Composio Gmail tool returned unsuccessful");
+        } else {
+          return { ok: true, connected: true, data: parsed };
+        }
+      } else {
+        lastError = `HTTP ${res.status}`;
+      }
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  // Fallback to Composio Tool Router MCP tools/call
+  try {
+    const rpcRes = await Promise.race([
+      relayComposioMcp(store, {
+        jsonrpc: "2.0",
+        id: `card_${toolSlug}_${Date.now()}`,
+        method: "tools/call",
+        params: {
+          name: toolSlug,
+          arguments: toolArgs,
+        },
+      }),
+      new Promise<never>((_, reject) => {
+        const t = setTimeout(() => reject(new Error("Composio MCP timeout")), CARD_GMAIL_TIMEOUT_MS);
+        t.unref?.();
+      }),
+    ]);
+    const rpcObj = rpcRes && typeof rpcRes === "object" ? (rpcRes as Record<string, unknown>) : null;
+    if (rpcObj?.error) {
+      const errDetail =
+        typeof rpcObj.error === "string"
+          ? rpcObj.error
+          : typeof (rpcObj.error as Record<string, unknown>).message === "string"
+            ? String((rpcObj.error as Record<string, unknown>).message)
+            : "MCP tool error";
+      return { ok: false, connected: true, error: errDetail };
+    }
+    return { ok: true, connected: true, data: rpcRes };
+  } catch (err) {
+    const mcpErr = err instanceof Error ? err.message : String(err);
+    return { ok: false, connected: true, error: lastError || mcpErr };
+  }
+}
+
+function extractSixDigitOtpFromComposioPayload(payload: unknown): string | null {
+  const texts: string[] = [];
+  const collect = (node: unknown, depth = 0): void => {
+    if (depth > 6 || node === null || node === undefined) return;
+    if (typeof node === "string") {
+      const trimmed = node.trim();
+      if (!trimmed) return;
+      if ((trimmed.startsWith("{") || trimmed.startsWith("[")) && depth < 4) {
+        try {
+          collect(JSON.parse(trimmed), depth + 1);
+          return;
+        } catch {
+          // treat as plain text
+        }
+      }
+      texts.push(trimmed);
+      return;
+    }
+    if (Array.isArray(node)) {
+      for (const item of node.slice(0, 10)) collect(item, depth + 1);
+      return;
+    }
+    if (typeof node === "object") {
+      const obj = node as Record<string, unknown>;
+      for (const key of ["subject", "snippet", "messageText", "body", "text", "preview", "messages", "emails", "items", "data", "result", "content"]) {
+        if (key in obj) collect(obj[key], depth + 1);
+      }
+    }
+  };
+  collect(payload);
+  for (const t of texts) {
+    const m = t.match(/\b(\d{6})\b/);
+    if (m?.[1]) return m[1];
+  }
+  return null;
+}
 
 export interface ExtRouteResult {
   handled: boolean;
@@ -3268,6 +3459,270 @@ export async function handleExtendedMutationRoute(
   if (wfDeleteParams?.id) {
     const res = deleteWorkflowNet(store, decodeURIComponent(wfDeleteParams.id));
     return { handled: true, status: res.status ?? (res.ok ? 200 : 400), payload: res };
+  }
+
+  if (method === "POST" && pathname === "/api/cards/email-send") {
+    const res = createEmailSendConfirmCard(store, {
+      threadId: typeof body.threadId === "string" ? body.threadId : undefined,
+      botId: typeof body.botId === "string" ? body.botId : undefined,
+      to: typeof body.to === "string" ? body.to : "",
+      cc: typeof body.cc === "string" ? body.cc : undefined,
+      subject: typeof body.subject === "string" ? body.subject : "",
+      body: typeof body.body === "string" ? body.body : "",
+      attachments: Array.isArray(body.attachments) ? (body.attachments as string[]) : undefined,
+      accountId: typeof body.accountId === "string" ? body.accountId : undefined,
+      targetName: typeof body.targetName === "string" ? body.targetName : undefined,
+      actionSummary: typeof body.actionSummary === "string" ? body.actionSummary : undefined,
+    });
+    if (!res.ok) {
+      return { handled: true, status: 400, payload: res };
+    }
+    return { handled: true, status: 200, payload: res };
+  }
+
+  const resolveEmailCardParams =
+    method === "POST" ? matchPath(pathname, "/api/cards/:cardId/resolve-email") : null;
+  if (resolveEmailCardParams?.cardId) {
+    const cardId = decodeURIComponent(resolveEmailCardParams.cardId);
+    const snapNow = store.getSnapshot();
+    let existingCard: import("@3pace/shared").ActionCardPayload | null = null;
+    for (const msgs of Object.values(snapNow.messagesByThread ?? {})) {
+      for (const m of msgs ?? []) {
+        if (m.actionCard?.id === cardId) {
+          existingCard = m.actionCard;
+          break;
+        }
+      }
+      if (existingCard) break;
+    }
+    if (!existingCard || existingCard.kind !== "email_send_confirm") {
+      return { handled: true, status: 404, payload: { ok: false, sent: false, error: `Email confirm card not found: ${cardId}` } };
+    }
+
+    const decisionRaw = String(body.decision ?? "approve").trim().toLowerCase();
+    const isDeny = decisionRaw === "deny" || decisionRaw === "denied" || decisionRaw === "reject" || decisionRaw === "cancel";
+    if (isDeny) {
+      const updated = store.mutate("email_send_card_denied", (snap) => {
+        for (const msgs of Object.values(snap.messagesByThread ?? {})) {
+          for (const m of msgs ?? []) {
+            if (m.actionCard?.id === cardId) {
+              m.actionCard.status = "denied";
+              m.actionCard.resolvedAt = Date.now();
+              snap.needsYou = snap.needsYou.filter((n) => n.actionCardId !== cardId);
+              return m.actionCard;
+            }
+          }
+        }
+        return null;
+      });
+      return {
+        handled: true,
+        status: 200,
+        payload: { ok: true, sent: false, error: null, status: "denied", card: updated },
+      };
+    }
+
+    const baseDraft = existingCard.emailDraft ?? { to: "", subject: "", body: "" };
+    const finalDraft = {
+      to: typeof body.to === "string" && body.to.trim() ? body.to.trim() : baseDraft.to,
+      ...(typeof body.cc === "string"
+        ? (body.cc.trim() ? { cc: body.cc.trim() } : {})
+        : baseDraft.cc
+          ? { cc: baseDraft.cc }
+          : {}),
+      subject: typeof body.subject === "string" ? body.subject.trim() : baseDraft.subject,
+      body: typeof body.body === "string" ? body.body : baseDraft.body,
+      ...(baseDraft.attachments ? { attachments: baseDraft.attachments } : {}),
+      ...(typeof body.accountId === "string" && body.accountId.trim()
+        ? { accountId: body.accountId.trim() }
+        : baseDraft.accountId
+          ? { accountId: baseDraft.accountId }
+          : {}),
+    };
+    if (!finalDraft.to) {
+      return { handled: true, status: 400, payload: { ok: false, sent: false, error: "收件人 (to) 不能为空" } };
+    }
+
+    const sendRes = await executeComposioGmailTool(
+      store,
+      "GMAIL_SEND_EMAIL",
+      {
+        recipient_email: finalDraft.to,
+        subject: finalDraft.subject,
+        body: finalDraft.body,
+        ...(finalDraft.cc ? { cc: finalDraft.cc } : {}),
+      },
+      finalDraft.accountId,
+    );
+
+    if (sendRes.connected && !sendRes.ok) {
+      return {
+        handled: true,
+        status: 200,
+        payload: { ok: false, sent: false, error: sendRes.error ?? "邮件发送失败", status: existingCard.status, card: existingCard },
+      };
+    }
+
+    const updated = store.mutate("email_send_card_approved", (snap) => {
+      for (const msgs of Object.values(snap.messagesByThread ?? {})) {
+        for (const m of msgs ?? []) {
+          if (m.actionCard?.id === cardId) {
+            m.actionCard.emailDraft = finalDraft;
+            m.actionCard.status = "approved_once";
+            m.actionCard.resolvedAt = Date.now();
+            snap.needsYou = snap.needsYou.filter((n) => n.actionCardId !== cardId);
+            return m.actionCard;
+          }
+        }
+      }
+      return null;
+    });
+
+    return {
+      handled: true,
+      status: 200,
+      payload: {
+        ok: true,
+        sent: sendRes.ok && sendRes.connected,
+        error: sendRes.connected ? null : (sendRes.error ?? "Composio Gmail 未连接"),
+        status: "approved_once",
+        card: updated,
+      },
+    };
+  }
+
+  if (method === "POST" && pathname === "/api/cards/login-challenge") {
+    const res = createLoginChallengeCard(store, {
+      threadId: typeof body.threadId === "string" ? body.threadId : undefined,
+      botId: typeof body.botId === "string" ? body.botId : undefined,
+      appId: typeof body.appId === "string" ? body.appId : undefined,
+      siteName: typeof body.siteName === "string" ? body.siteName : "",
+      url: typeof body.url === "string" ? body.url : "",
+      fields: Array.isArray(body.fields) ? (body.fields as LoginChallengeField[]) : undefined,
+      canFetchEmailOtp: body.canFetchEmailOtp === true,
+      emailHint: typeof body.emailHint === "string" ? body.emailHint : undefined,
+      actionSummary: typeof body.actionSummary === "string" ? body.actionSummary : undefined,
+    });
+    if (!res.ok) {
+      return { handled: true, status: 400, payload: res };
+    }
+    return { handled: true, status: 200, payload: res };
+  }
+
+  const submitLoginCardParams =
+    method === "POST" ? matchPath(pathname, "/api/cards/:cardId/submit-login") : null;
+  if (submitLoginCardParams?.cardId) {
+    const cardId = decodeURIComponent(submitLoginCardParams.cardId);
+    const snapNow = store.getSnapshot();
+    let existingCard: import("@3pace/shared").ActionCardPayload | null = null;
+    for (const msgs of Object.values(snapNow.messagesByThread ?? {})) {
+      for (const m of msgs ?? []) {
+        if (m.actionCard?.id === cardId) {
+          existingCard = m.actionCard;
+          break;
+        }
+      }
+      if (existingCard) break;
+    }
+    if (!existingCard || existingCard.kind !== "login_challenge") {
+      return { handled: true, status: 404, payload: { ok: false, error: `Login challenge card not found: ${cardId}` } };
+    }
+
+    // Strictly in-memory credential bag — NEVER persisted to SQLite, snapshot, or message text.
+    const memValues: Record<string, string> = {};
+    if (body.values && typeof body.values === "object" && !Array.isArray(body.values)) {
+      for (const [k, v] of Object.entries(body.values as Record<string, unknown>)) {
+        if (typeof v === "string") {
+          memValues[k] = v;
+        }
+      }
+    }
+
+    let otpFetched = false;
+    const challenge = existingCard.loginChallenge;
+    if (body.fetchEmailOtp === true && challenge) {
+      const hintParts: string[] = [];
+      if (challenge.emailHint?.trim()) hintParts.push(challenge.emailHint.trim());
+      if (challenge.siteName?.trim()) hintParts.push(challenge.siteName.trim());
+      const query = `${hintParts.join(" ")} newer_than:1d`.trim();
+      const otpRes = await executeComposioGmailTool(store, "GMAIL_FETCH_EMAILS", {
+        query,
+        max_results: 5,
+        include_payload: false,
+      });
+      if (otpRes.ok) {
+        const otpCode = extractSixDigitOtpFromComposioPayload(otpRes.data);
+        if (otpCode) {
+          const otpField = challenge.fields.find((f) => f.kind === "otp")?.name ?? "otp";
+          memValues[otpField] = otpCode;
+          otpFetched = true;
+        }
+      }
+    }
+
+    let domDispatched = 0;
+    if (challenge?.appId) {
+      for (const [fieldName, fieldVal] of Object.entries(memValues)) {
+        if (!fieldVal) continue;
+        const fieldDef = challenge.fields.find((f) => f.name === fieldName);
+        const selector =
+          fieldDef?.kind === "password"
+            ? `input[type="password"], input[name="${fieldName}"]`
+            : fieldDef?.kind === "email"
+              ? `input[type="email"], input[name="${fieldName}"]`
+              : `input[name="${fieldName}"], input[id="${fieldName}"]`;
+        try {
+          await dispatchMiniAppDomCommand(
+            store,
+            challenge.appId,
+            {
+              action: "type",
+              selector,
+              text: fieldVal,
+            },
+            process.env.THREE_PACE_TEST_MODE === "1" ? 500 : 2_000,
+          );
+          domDispatched += 1;
+        } catch {
+          // Non-fatal when no live WebView is attached
+        }
+      }
+    }
+
+    const filledFields = Object.keys(memValues);
+    const waiter = pendingLoginChallengeWaiters.get(cardId);
+    if (waiter) {
+      pendingLoginChallengeWaiters.delete(cardId);
+      waiter({ ok: true, values: { ...memValues }, otpFetched });
+    }
+
+    const updated = store.mutate("login_challenge_submitted", (snap) => {
+      for (const msgs of Object.values(snap.messagesByThread ?? {})) {
+        for (const m of msgs ?? []) {
+          if (m.actionCard?.id === cardId) {
+            m.actionCard.status = "signed_in";
+            m.actionCard.resolvedAt = Date.now();
+            snap.needsYou = snap.needsYou.filter((n) => n.actionCardId !== cardId);
+            return m.actionCard;
+          }
+        }
+      }
+      return null;
+    });
+
+    return {
+      handled: true,
+      status: 200,
+      payload: {
+        ok: true,
+        status: "signed_in",
+        cardId,
+        otpFetched,
+        filledFields,
+        domDispatched,
+        card: updated,
+      },
+    };
   }
 
   return { handled: false };

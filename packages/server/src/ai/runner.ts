@@ -298,7 +298,7 @@ export function resolveThreadExecutionWorkspace(
 const READ_ONLY_QUERY_RE =
   /^(?:请|麻烦|帮忙|帮我)?(?:检查一下|看一下|查一下|查看|查询|看看|查查|确认一下|核实一下|问一下|有没有|是不是|为什么|怎么回事|什么情况|状态怎么样|check\b|inspect\b|look at\b|what is\b|why\b)/i;
 const WRITE_OR_ORCHESTRATE_INTENT_RE =
-  /(?:修改|改一下|修复|实现|新建|创建|删除|重构|部署|发布|提交|写入|开发|拆单|并行|审批|计划|执行方案|\bfix\b|\bedit\b|\bwrite\b|\bcreate\b|\bimplement\b|\bdeploy\b|\brefactor\b|\bbuild\b)/i;
+  /(?:修改|改一下|修复|实现|新建|创建|删除|重构|部署|发布|提交|写入|开发|拆单|并行|审批|计划|执行方案|直出|盲选|验收循环|一路|开工|\bfix\b|\bedit\b|\bwrite\b|\bcreate\b|\bimplement\b|\bdeploy\b|\brefactor\b|\bbuild\b)/i;
 
 export function isReadOnlyQueryPrompt(rawText: string): boolean {
   const cleaned = (rawText ?? "")
@@ -312,12 +312,14 @@ export function isReadOnlyQueryPrompt(rawText: string): boolean {
 const PURE_CONCEPT_QUESTION_RE =
   /^(?:什么是|解释一下|介绍一下|科普一下|帮我解释|请解释|what\s+is\b|explain\b)/i;
 const EXPLICIT_WORKFLOW_ENGINE_RE =
-  /(?:走工作流|按工作流|用工作流|启动工作流|通过工作流|跑工作流|工作流引擎|workflow\s*net|ephemeral\s*workflow)/i;
+  /(?:走工作流|按工作流|用工作流|启动工作流|通过工作流|跑工作流|工作流引擎|workflow\s*net|ephemeral\s*workflow|验收循环|盲选(?:设计|方案|开发|对比|评审|直出|执行)?)/i;
 const EXPLICIT_PARALLEL_ORCH_RE =
-  /(?:并行(?:派单|执行|开发|实现|处理|推进|跑|拆单|开工|干|重构|测试)|多路(?:并行|盲选|开发|执行|派单|推进)|两路(?:并行|盲选|开发|执行|派单|开工)?|三路(?:并行|盲选|开发|执行|派单|开工)?|多分支(?:并行|开发|执行)?|parallel\s+(?:dispatch|branches?|execution|workers?))/i;
-const PARALLEL_KEYWORD_RE = /(?:并行|多路)/;
+  /(?:并行(?:派单|执行|开发|实现|处理|推进|跑|拆单|开工|干|重构|测试|直出)|多路(?:并行|盲选|开发|执行|派单|推进|直出)|两路(?:并行|盲选|开发|执行|派单|开工|直出)?|三路(?:并行|盲选|开发|执行|派单|开工|直出)?|一路(?:设计|直出|高强度|方案|开发|实现|执行|开工|推进)|多分支(?:并行|开发|执行)?|设计\s*[+＋→]\s*直出|parallel\s+(?:dispatch|branches?|execution|workers?))/i;
+const DIRECT_SHIP_WORKFLOW_RE = /直出/;
+const CONFIRMED_PLAN_GREENLIGHT_RE = /按已确认方案开工/;
+const PARALLEL_KEYWORD_RE = /(?:并行|多路|一路)/;
 const EXECUTION_VERB_RE =
-  /(?:开工|实现|开发|修改|重构|修复|测试|审核|评审|验收|派单|安排|交给|分给|写|做|跑|拆|推进|处理|delegate|assign|dispatch)/i;
+  /(?:开工|实现|开发|修改|重构|修复|测试|审核|评审|验收|派单|安排|交给|分给|写|做|跑|拆|推进|处理|直出|设计|方案|delegate|assign|dispatch)/i;
 const FULL_TDD_RE = /全程\s*tdd/i;
 const TDD_WITH_ORCH_RE = /\btdd\b/i;
 const TDD_COMPANION_RE = /(?:审核|终审|复核|验收|review|并行|多路|开工|派单|安排|交给|实现|开发|重构)/i;
@@ -325,13 +327,13 @@ const REVIEW_ORCH_RE = /(?:终审|统一审核|独立审核|交叉审核|最后�
 const REVIEW_WORD_RE = /审核/;
 const REVIEW_DELEGATION_COMPANION_RE = /(?:并行|多路|\btdd\b|安排|交给|开工|派单|分支|review)/i;
 const SPECIFIC_WORKER_MODEL_RE =
-  /(?:opus\s*\d(?:\.\d)?|sonnet\s*\d(?:\.\d)?|6\.2\s*astra|gpt-\d(?:\.\d)?|gemini\s*\d(?:\.\d)?|claude\s*(?:opus|sonnet)|\bcodex\b)/i;
+  /(?:opus\s*\d(?:\.\d)?|sonnet\s*\d(?:\.\d)?|6\.2\s*astra|gpt-\d(?:\.\d)?|gemini\s*\d(?:\.\d)?|claude\s*(?:opus|sonnet)|\bcodex\b|\bneon(?:\s*\d(?:\.\d)?)?\b)/i;
 const MODEL_DELEGATION_VERB_RE =
-  /(?:安排|交给|开工|派给|分给|负责|各写|分别|并行|多路|审核|终审|delegate|assign|dispatch)/i;
+  /(?:安排|交给|开工|派给|分给|负责|各写|分别|并行|多路|一路|直出|审核|终审|让.{1,16}(?:写|做|实现|开发|负责|审查|审核|排查)|delegate|assign|dispatch)/i;
 
 /**
  * Returns true when the user prompt explicitly requests parallel execution,
- * multi-model delegation, TDD + review, or WorkflowNet orchestration.
+ * multi-model delegation, TDD + review, curated workflow modes, or WorkflowNet orchestration.
  * Simple single-step Q&A or small edits MUST return false.
  */
 export function shouldEnforceWorkflowEngine(rawText?: string | null): boolean {
@@ -346,6 +348,8 @@ export function shouldEnforceWorkflowEngine(rawText?: string | null): boolean {
 
   if (EXPLICIT_WORKFLOW_ENGINE_RE.test(cleaned)) return true;
   if (EXPLICIT_PARALLEL_ORCH_RE.test(cleaned)) return true;
+  if (DIRECT_SHIP_WORKFLOW_RE.test(cleaned)) return true;
+  if (CONFIRMED_PLAN_GREENLIGHT_RE.test(cleaned)) return true;
   if (PARALLEL_KEYWORD_RE.test(cleaned) && EXECUTION_VERB_RE.test(cleaned)) return true;
   if (FULL_TDD_RE.test(cleaned)) return true;
   if (TDD_WITH_ORCH_RE.test(cleaned) && TDD_COMPANION_RE.test(cleaned)) return true;
@@ -2270,6 +2274,7 @@ export function buildSplitPromptContext(
     if (preset?.slotSkillMap) {
       const seenSkillIds = new Set<string>();
       // Deterministically sort thinking modules alphabetically by skillId (then slotName)
+      // for 100% byte-frozen LLM KV prefix cache stability across turns.
       const sortedEntries = Object.entries(preset.slotSkillMap).sort((a, b) => {
         const idCmp = (a[1] ?? "").localeCompare(b[1] ?? "");
         return idCmp !== 0 ? idCmp : a[0].localeCompare(b[0]);
@@ -2283,7 +2288,7 @@ export function buildSplitPromptContext(
         if (skill) resolvedSlots.push({ slotName, skill });
       }
 
-      // In read-only discussion mode, limit to read-safe analysis/design slots rather than skipping completely
+      // In read-only discussion mode, limit to read-safe analysis/design slots (depends only on static channel mode, never userPrompt)
       const READ_SAFE_SLOT_RE =
         /架构|规划|\bplan\b|\bui\b|设计|design|审查|review|调研|运营|research|\bops\b|文档|写作|\bdocs?\b|排查|调试|debug|分析|analysis/i;
       const candidateSlots = isReadOnlyDiscussion
@@ -2295,116 +2300,31 @@ export function buildSplitPromptContext(
           })()
         : resolvedSlots;
 
-      // Prompt-cache stability: when <= 6 slots, keep ALL slots in deterministic order so the static prefix
-      // stays identical across turns instead of rotating. Only apply intent-aware compacting when > 6 slots.
-      let selectedSlots = candidateSlots;
-      if (candidateSlots.length > 6) {
-        const latestUserText =
-          userPrompt?.trim() ||
-          [...(snap.messagesByThread[threadId] ?? [])]
-            .reverse()
-            .find((m) => m.role === "user" && m.text.trim())?.text ||
-          "";
-        const promptLower = latestUserText.toLowerCase();
-        const isCodingOrModTask =
-          !isReadOnlyDiscussion &&
-          /(代码|实现|开发|修复|重构|改造|新增|优化|修改|接口|函数|组件|页面|bug|fix|implement|refactor|code|build|api|endpoint|test|pr|diff)/i.test(
-            latestUserText,
-          );
-
-        const SLOT_SIGNAL_PATTERNS: Array<{ matchSlot: RegExp; matchPrompt: RegExp; weight: number }> = [
-          {
-            matchSlot: /前端|frontend/i,
-            matchPrompt: /(前端|react|vue|svelte|css|html|dom|tsx|jsx|组件|页面|布局|样式|按钮|表单|动画|渲染|frontend|component|tailwind|vite)/i,
-            weight: 6,
-          },
-          {
-            matchSlot: /后端|backend/i,
-            matchPrompt: /(后端|api|http|rest|graphql|sql|sqlite|postgres|redis|路由|接口|鉴权|事务|并发|缓存|服务端|backend|server|database|endpoint|route|p2p|sync)/i,
-            weight: 6,
-          },
-          {
-            matchSlot: /移动|mobile/i,
-            matchPrompt: /(移动|手机|ios|android|swift|kotlin|capacitor|flutter|react native|手势|键盘|安全区|app|mobile|touch|viewport)/i,
-            weight: 6,
-          },
-          {
-            matchSlot: /ui|设计|design/i,
-            matchPrompt: /(ui|ux|设计|配色|字体|排版|间距|视觉|交互|原型|图标|暗色|亮色|主题|theme|design|typography|layout)/i,
-            weight: 6,
-          },
-          {
-            matchSlot: /排查|调试|debug/i,
-            matchPrompt: /(bug|报错|异常|崩溃|失败|排查|调试|卡顿|泄漏|修复|为什么|fix|debug|error|crash|stack|trace|broken|fail)/i,
-            weight: 6,
-          },
-          {
-            matchSlot: /测试|验收|test|tdd/i,
-            matchPrompt: /(测试|单测|集成|断言|验收|回归|覆盖率|test|vitest|jest|pytest|tdd|verify|typecheck|check)/i,
-            weight: 6,
-          },
-          {
-            matchSlot: /审查|review/i,
-            matchPrompt: /(审查|评审|安全|漏洞|隐患|审计|review|pr|diff|audit|security|lint)/i,
-            weight: 6,
-          },
-          {
-            matchSlot: /文档|写作|doc/i,
-            matchPrompt: /(文档|readme|adr|说明|规格|总结|报告|注释|写作|doc|spec|markdown|write|summary)/i,
-            weight: 6,
-          },
-          {
-            matchSlot: /调研|运营|research|ops/i,
-            matchPrompt: /(调研|对比|选型|分析|基准|数据|成本|运营|竞品|research|compare|benchmark|cost|ops|roi)/i,
-            weight: 6,
-          },
-          {
-            matchSlot: /架构|规划|plan/i,
-            matchPrompt: /(架构|方案|规划|拆分|重构|迁移|模块|需求|边界|plan|architect|refactor|migrate|system)/i,
-            weight: 5,
-          },
-        ];
-
-        const scored = candidateSlots.map((entry, idx) => {
-          let score = 0;
-          const slotKey = `${entry.slotName} ${entry.skill.id} ${entry.skill.slug}`;
-          for (const rule of SLOT_SIGNAL_PATTERNS) {
-            if (rule.matchSlot.test(slotKey) && promptLower && rule.matchPrompt.test(promptLower)) {
-              score += rule.weight;
-            }
-          }
-          // Always give core planning & verification a baseline boost on coding/modifying tasks
-          if (isCodingOrModTask) {
-            if (/架构|规划|plan/i.test(slotKey)) score += 3;
-            if (/测试|验收|tdd|verif/i.test(slotKey)) score += 3;
-          }
-          // Mild tie-breaker for core universal engineering modules when prompt has no strong domain signal
-          if (/架构|规划|plan/i.test(slotKey)) score += 0.4;
-          if (/测试|验收|tdd|verif/i.test(slotKey)) score += 0.3;
-          if (/排查|调试|debug/i.test(slotKey)) score += 0.2;
-          if (/审查|review/i.test(slotKey)) score += 0.1;
-          return { entry, score, idx };
-        });
-
-        scored.sort((a, b) => (b.score !== a.score ? b.score - a.score : a.idx - b.idx));
-        const maxSlots = isCodingOrModTask ? 4 : 3;
-        selectedSlots = scored
-          .slice(0, maxSlots)
-          .sort((a, b) => a.idx - b.idx)
-          .map((s) => s.entry);
+      // Two-tier progressive disclosure: emit ONLY a deterministic, lightweight 1-line index
+      // (~300-500 tokens) in the static system prompt instead of dumping full skill markdown or
+      // dynamically reordering by per-turn userPrompt keywords.
+      const indexLines: string[] = [];
+      for (const { slotName, skill } of candidateSlots) {
+        const loc = localizeSkillMeta(skill);
+        const fallbackLine =
+          (skill.contentMd ?? "")
+            .split(/\r?\n/)
+            .map((l) => l.replace(/^#+\s*/, "").trim())
+            .find((l) => l.length > 0) ?? "";
+        const rawSummary = (loc.description || fallbackLine || loc.name || skill.slug || skill.id)
+          .replace(/\s+/g, " ")
+          .trim();
+        const oneLineDesc = rawSummary.length > 120 ? `${rawSummary.slice(0, 117)}...` : rawSummary;
+        indexLines.push(`- [${slotName}] (${skill.id}): ${oneLineDesc}`);
       }
-
-      const compiledModules: string[] = [];
-      for (const { slotName, skill } of selectedSlots) {
-        const compiled = compileSkillForModel(skill, bot.model, bot.engine);
-        if (compiled.trim()) {
-          const loc = localizeSkillMeta(skill);
-          const descSuffix = activeLocale === "en-US" && loc.description ? ` — ${loc.description}` : "";
-          compiledModules.push(`### [${slotName}] ${loc.name}${descSuffix}\n${compiled}`);
-        }
-      }
-      if (compiledModules.length > 0) {
-        parts.push(`[Active Thinking Modules — Auto-invoke when situation matches]\n${compiledModules.join("\n\n")}`);
+      if (indexLines.length > 0) {
+        parts.push(
+          [
+            "[Active Thinking Modules Index — Progressive Disclosure]",
+            ...indexLines,
+            'When a task matches a thinking module above, proactively call `read_skill({ skillId })` to load its full playbook before acting.',
+          ].join("\n"),
+        );
       }
     }
   }

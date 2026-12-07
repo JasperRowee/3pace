@@ -477,6 +477,7 @@ export const desktopApi = {
 
   async greenlightThread(
     threadId: string,
+    payload?: { botId?: string; botName?: string; messageId?: string },
   ): Promise<{ ok: boolean; discussionState?: DiscussionChannelState | null; error?: string }> {
     const res = await reqJson<{
       ok?: boolean;
@@ -484,7 +485,7 @@ export const desktopApi = {
       error?: string;
     }>(`/api/threads/${encodeURIComponent(threadId)}/greenlight`, {
       method: "POST",
-      body: "{}",
+      body: JSON.stringify(payload ?? {}),
     });
     return {
       ok: Boolean(res.ok && (res.data?.ok ?? true)),
@@ -548,6 +549,53 @@ export const desktopApi = {
       method: "POST",
       body: JSON.stringify({ decision, status: decision }),
     }).then((r) => r.ok),
+
+  async resolveEmailCard(
+    cardId: string,
+    payload: {
+      action: "send" | "cancel";
+      approved: boolean;
+      to?: string;
+      cc?: string;
+      subject?: string;
+      body?: string;
+      attachments?: string[];
+      accountId?: string;
+    },
+  ): Promise<{ ok: boolean; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; error?: string }>(
+      `/api/cards/${encodeURIComponent(cardId)}/resolve-email`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    );
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      error: res.data?.error ?? (!res.ok ? `操作失败 (HTTP ${res.status})` : undefined),
+    };
+  },
+
+  async submitLoginChallengeCard(
+    cardId: string,
+    payload: {
+      action: "submit" | "fetch_email_otp" | "cancel";
+      credentials?: Record<string, string>;
+      authorizeEmailOtp?: boolean;
+    },
+  ): Promise<{ ok: boolean; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; error?: string }>(
+      `/api/cards/${encodeURIComponent(cardId)}/submit-login`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    );
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      error: res.data?.error ?? (!res.ok ? `登录提交失败 (HTTP ${res.status})` : undefined),
+    };
+  },
 
   async patchTaskCard(
     taskLineId: string,
@@ -1506,7 +1554,7 @@ export const desktopApi = {
   },
 
   async fetchUsageHeatmap(opts?: { scope?: "all" | "3pace"; days?: number; provider?: string | null }): Promise<UsageHeatmapResponse | null> {
-    const scope = opts?.scope ?? "all";
+    const scope = opts?.scope ?? "3pace";
     const days = opts?.days ?? 182;
     const providerQuery = opts?.provider ? `&provider=${encodeURIComponent(opts.provider)}` : "";
     const res = await reqJson<UsageHeatmapResponse>(

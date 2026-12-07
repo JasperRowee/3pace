@@ -1,6 +1,11 @@
 import { Button, Modal } from "@3pace/ui";
 import { Check, Pencil, RefreshCw, Settings2, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  normalizeBillingCurrency,
+  SUPPORTED_BILLING_CURRENCIES,
+  type BillingCurrencyCode,
+} from "../../components/AccountDetailModal.tsx";
 import { desktopApi } from "../../lib/api.ts";
 import { BrandLogo } from "../studio/BrandLogo.tsx";
 import {
@@ -25,7 +30,7 @@ interface SubscriptionBillingModalProps {
 interface BillingEditDraft {
   renewalDay: string;
   monthlyCost: string;
-  currency: "USD" | "CNY";
+  currency: BillingCurrencyCode;
 }
 
 export function SubscriptionBillingModal({
@@ -60,7 +65,7 @@ export function SubscriptionBillingModal({
       renewalDay: row.renewalDay ? String(row.renewalDay) : "",
       monthlyCost:
         row.monthlyCostUsd !== null && row.monthlyCostUsd !== undefined ? String(row.monthlyCostUsd) : "",
-      currency: row.currency,
+      currency: normalizeBillingCurrency(row.currency),
     });
   };
 
@@ -348,38 +353,25 @@ export function SubscriptionBillingModal({
 
                         <div className="flex flex-col gap-1">
                           <span style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-muted)" }}>币种</span>
-                          <div
-                            className="inline-flex h-8 items-center rounded-[8px] p-0.5"
+                          <select
+                            aria-label="币种"
+                            value={draft.currency}
+                            onChange={(e) =>
+                              setDraft((d) => ({ ...d, currency: normalizeBillingCurrency(e.target.value) }))
+                            }
+                            className="tp-input h-8 cursor-pointer px-2"
                             style={{
+                              fontSize: 12,
                               background: "var(--bg-elevated)",
-                              border: "0.5px solid var(--edge-hairline)",
+                              color: "var(--ink-primary)",
                             }}
                           >
-                            {(
-                              [
-                                { value: "USD", label: "USD $" },
-                                { value: "CNY", label: "CNY ¥" },
-                              ] as const
-                            ).map((opt) => {
-                              const active = draft.currency === opt.value;
-                              return (
-                                <button
-                                  key={opt.value}
-                                  type="button"
-                                  onClick={() => setDraft((d) => ({ ...d, currency: opt.value }))}
-                                  className="h-full rounded-[6px] border-0 px-2.5 cursor-pointer transition-colors"
-                                  style={{
-                                    fontSize: 11.5,
-                                    fontWeight: active ? 500 : 400,
-                                    background: active ? "var(--ink-primary)" : "transparent",
-                                    color: active ? "var(--bg-canvas)" : "var(--ink-secondary)",
-                                  }}
-                                >
-                                  {opt.label}
-                                </button>
-                              );
-                            })}
-                          </div>
+                            {SUPPORTED_BILLING_CURRENCIES.map((opt) => (
+                              <option key={opt.code} value={opt.code}>
+                                {opt.label}
+                              </option>
+                            ))}
+                          </select>
                         </div>
 
                         <div className="flex flex-col gap-1">

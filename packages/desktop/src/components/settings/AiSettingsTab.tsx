@@ -12,6 +12,7 @@ import { desktopApi, type EnginesStatusResponse, type StorageAndUsageStatsClient
 import { BrandLogo } from "../../views/studio/BrandLogo.tsx";
 import {
   AccountDetailModal,
+  getCurrencySymbol,
   clampQuotaPct,
   formatQuotaResetCountdown,
   formatQuotaUsageSummary,
@@ -192,7 +193,7 @@ const OFFICIAL_API_PLATFORMS: ReadonlyArray<OfficialApiPlatformSpec> = [
 function formatBillingBadge(account: EngineAccountProfile): string | null {
   const parts: string[] = [];
   if (typeof account.monthlyCostUsd === "number" && Number.isFinite(account.monthlyCostUsd) && account.monthlyCostUsd > 0) {
-    const sym = account.currency?.toUpperCase() === "CNY" ? "¥" : "$";
+    const sym = getCurrencySymbol(account.currency);
     const unit = account.billingCycle === "yearly" ? "/年" : account.billingCycle === "payg" ? "/月预估" : "/月";
     const amt = Number.isInteger(account.monthlyCostUsd) ? String(account.monthlyCostUsd) : account.monthlyCostUsd.toFixed(2);
     parts.push(`${sym}${amt}${unit}`);
@@ -1776,6 +1777,15 @@ export function AiSettingsTab({
                           >
                             {item.displayName}
                           </span>
+                          {item.account.email?.trim() ? (
+                            <span
+                              className="max-w-[190px] truncate"
+                              title={item.account.email.trim()}
+                              style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}
+                            >
+                              {item.account.email.trim()}
+                            </span>
+                          ) : null}
                           {item.isActive ? (
                             <span
                               className="shrink-0 rounded-full px-2 py-0.5 font-medium"
@@ -1977,6 +1987,15 @@ export function AiSettingsTab({
                             >
                               {item.spec.name}
                             </span>
+                            {item.account.email?.trim() ? (
+                              <span
+                                className="max-w-[190px] truncate"
+                                title={item.account.email.trim()}
+                                style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}
+                              >
+                                {item.account.email.trim()}
+                              </span>
+                            ) : null}
                             <span
                               className="inline-flex items-center gap-1 rounded-full px-2 py-0.5"
                               style={{

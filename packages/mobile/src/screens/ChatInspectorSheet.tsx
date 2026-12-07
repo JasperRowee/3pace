@@ -26,6 +26,7 @@ import {
   RefreshCw,
   Repeat,
   Shield,
+  Square,
   Trash2,
   UserMinus,
   UserPlus,
@@ -197,9 +198,10 @@ export function ChatInspectorSheet({
     }
   }, [isFriendDm, tab]);
 
-  // Wakeup action state
+  // Wakeup & task action state
   const [wakeupBusyId, setWakeupBusyId] = useState<string | null>(null);
   const [dismissedWakeupIds, setDismissedWakeupIds] = useState<Record<string, boolean>>({});
+  const [stoppingTaskIds, setStoppingTaskIds] = useState<Record<string, boolean>>({});
 
   // Personal Assistant Heartbeat state
   const [heartbeat, setHeartbeat] = useState<AssistantHeartbeatConfig>(
@@ -308,6 +310,20 @@ export function ChatInspectorSheet({
       }
     } finally {
       setWakeupBusyId(null);
+    }
+  };
+
+  const handleStopTaskLine = async (taskLineId: string) => {
+    if (stoppingTaskIds[taskLineId]) return;
+    setStoppingTaskIds((prev) => ({ ...prev, [taskLineId]: true }));
+    try {
+      await api.stopTaskCard(taskLineId);
+    } finally {
+      setStoppingTaskIds((prev) => {
+        const next = { ...prev };
+        delete next[taskLineId];
+        return next;
+      });
     }
   };
 
@@ -1597,10 +1613,40 @@ export function ChatInspectorSheet({
                         }}
                       >
                         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                          <span style={{ fontSize: 13, fontWeight: 600, color: "var(--m-ink)" }}>
+                          <span style={{ fontSize: 13, fontWeight: 600, color: "var(--m-ink)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                             {w.subscriberBotName}
                           </span>
-                          <Badge tone="warning">待唤醒</Badge>
+                          <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                            <Badge tone="warning">待唤醒</Badge>
+                            {w.cardMessageId && onJumpToMessage && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onJumpToMessage(w.cardMessageId!);
+                                }}
+                                title="前往气泡"
+                                aria-label="前往气泡"
+                                className="tp-tap"
+                                style={{
+                                  width: 28,
+                                  height: 28,
+                                  minWidth: 28,
+                                  minHeight: 28,
+                                  padding: 0,
+                                  borderRadius: 7,
+                                  border: "none",
+                                  background: "transparent",
+                                  color: "var(--m-ink-2)",
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  justifyContent: "center",
+                                }}
+                              >
+                                <ArrowUpRight size={14} strokeWidth={1.9} />
+                              </button>
+                            )}
+                          </div>
                         </div>
                         <div style={{ fontSize: 12, color: "var(--m-ink-2)", lineHeight: 1.4 }}>
                           {describeWakeupTrigger(w)}
@@ -1620,29 +1666,6 @@ export function ChatInspectorSheet({
                           </div>
                         )}
                         <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 6, marginTop: 2, flexWrap: "wrap" }}>
-                          {w.cardMessageId && onJumpToMessage && (
-                            <button
-                              type="button"
-                              onClick={() => onJumpToMessage(w.cardMessageId!)}
-                              className="tp-tap"
-                              style={{
-                                height: 28,
-                                minHeight: 28,
-                                minWidth: 0,
-                                padding: "0 10px",
-                                borderRadius: 999,
-                                border: "1px solid var(--m-border)",
-                                background: "var(--m-surface)",
-                                color: "var(--m-ink-2)",
-                                fontSize: 11.5,
-                                fontWeight: 500,
-                                gap: 4,
-                              }}
-                            >
-                              <ArrowUpRight size={12} />
-                              <span>前往气泡</span>
-                            </button>
-                          )}
                           <button
                             type="button"
                             disabled={busy}
@@ -1708,6 +1731,8 @@ export function ChatInspectorSheet({
                       null;
                     const statusInfo = taskStatusLabel(tl.status, tl.liveTaskCard?.phase);
                     const loopState = tl.liveTaskCard?.loopState;
+                    const isActiveTask = tl.status === "running" || tl.status === "waiting_user";
+                    const isStopping = Boolean(stoppingTaskIds[tl.id]);
                     return (
                       <div
                         key={tl.id}
@@ -1730,11 +1755,77 @@ export function ChatInspectorSheet({
                               overflow: "hidden",
                               textOverflow: "ellipsis",
                               whiteSpace: "nowrap",
+                              minWidth: 0,
+                              flex: 1,
                             }}
                           >
                             {tl.title}
                           </span>
-                          <Badge tone={statusInfo.tone}>{statusInfo.label}</Badge>
+                          <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                            <Badge tone={statusInfo.tone}>{statusInfo.label}</Badge>
+                            {onJumpToMessage && targetMessageId && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onJumpToMessage(targetMessageId);
+                                }}
+                                title="前往气泡"
+                                aria-label="前往气泡"
+                                className="tp-tap"
+                                style={{
+                                  width: 28,
+                                  height: 28,
+                                  minWidth: 28,
+                                  minHeight: 28,
+                                  padding: 0,
+                                  borderRadius: 7,
+                                  border: "none",
+                                  background: "transparent",
+                                  color: "var(--m-ink-2)",
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  justifyContent: "center",
+                                }}
+                              >
+                                <ArrowUpRight size={14} strokeWidth={1.9} />
+                              </button>
+                            )}
+                            {isActiveTask && (
+                              <button
+                                type="button"
+                                disabled={isStopping}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleStopTaskLine(tl.id);
+                                }}
+                                title="停止任务"
+                                aria-label="停止任务"
+                                className="tp-tap"
+                                style={{
+                                  width: 28,
+                                  height: 28,
+                                  minWidth: 28,
+                                  minHeight: 28,
+                                  padding: 0,
+                                  borderRadius: 7,
+                                  border: "none",
+                                  background: "transparent",
+                                  color: "#DC2626",
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  justifyContent: "center",
+                                  opacity: isStopping ? 0.45 : 1,
+                                }}
+                              >
+                                {isStopping ? (
+                                  <Loader2 size={12} className="animate-spin" />
+                                ) : (
+                                  <Square size={10} fill="currentColor" strokeWidth={1.6} />
+                                )}
+                              </button>
+                            )}
+                          </div>
                         </div>
 
                         {loopState && (
@@ -1786,36 +1877,6 @@ export function ChatInspectorSheet({
                                 子代理 · {sub.role}
                               </Badge>
                             ))}
-                          </div>
-                        )}
-
-                        {onJumpToMessage && (
-                          <div style={{ display: "flex", justifyContent: "flex-end", paddingTop: 2 }}>
-                            <button
-                              type="button"
-                              disabled={!targetMessageId}
-                              onClick={() => {
-                                if (targetMessageId) onJumpToMessage(targetMessageId);
-                              }}
-                              className="tp-tap"
-                              style={{
-                                height: 28,
-                                minHeight: 28,
-                                minWidth: 0,
-                                padding: "0 11px",
-                                borderRadius: 999,
-                                border: "1px solid var(--m-border)",
-                                background: targetMessageId ? "var(--m-subtle)" : "transparent",
-                                color: targetMessageId ? "var(--m-ink)" : "var(--m-ink-muted)",
-                                fontSize: 11.5,
-                                fontWeight: 550,
-                                gap: 4,
-                                opacity: targetMessageId ? 1 : 0.5,
-                              }}
-                            >
-                              <ArrowUpRight size={12.5} />
-                              <span>前往气泡</span>
-                            </button>
                           </div>
                         )}
                       </div>

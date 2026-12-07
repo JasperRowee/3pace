@@ -526,15 +526,27 @@ function createBuiltInWorkflowNets(): WorkflowNetDefinition[] {
 }
 
 const BUILTIN_TEMPLATE_IDS = new Set(createBuiltInWorkflowNets().map((t) => t.id));
+const WORKFLOW_EPHEMERAL_NETS_KV_KEY = "workflow_ephemeral_nets";
 const EPHEMERAL_WORKFLOW_NETS = new Map<string, WorkflowNetDefinition>();
 const MAX_EPHEMERAL_WORKFLOW_NETS = 100;
+const ACTIVE_WORKFLOW_NET_RUN_IDS = new Set<string>();
+const WORKFLOW_NET_RESUME_TIMERS = new Set<ReturnType<typeof setTimeout>>();
 
-function registerEphemeralWorkflowNet(net: WorkflowNetDefinition): void {
+function loadPersistedEphemeralWorkflowNets(store: ThreePaceStore): WorkflowNetDefinition[] {
+  const raw = store.getKv<WorkflowNetDefinition[]>(WORKFLOW_EPHEMERAL_NETS_KV_KEY);
+  return Array.isArray(raw) ? raw : [];
+}
+
+function registerEphemeralWorkflowNet(store: ThreePaceStore, net: WorkflowNetDefinition): void {
   EPHEMERAL_WORKFLOW_NETS.set(net.id, net);
   if (EPHEMERAL_WORKFLOW_NETS.size > MAX_EPHEMERAL_WORKFLOW_NETS) {
     const oldestKey = EPHEMERAL_WORKFLOW_NETS.keys().next().value;
     if (oldestKey) EPHEMERAL_WORKFLOW_NETS.delete(oldestKey);
   }
+  // Persist in a separate KV bucket (NOT workflow_nets) so server restart can auto-resume
+  // interrupted ephemeral runs without polluting snap.workflowNets.
+  const existing = loadPersistedEphemeralWorkflowNets(store).filter((n) => n.id !== net.id);
+  store.setKv(WORKFLOW_EPHEMERAL_NETS_KV_KEY, [net, ...existing].slice(0, MAX_WORKFLOW_NET_RUNS));
 }
 
 export function truncateCleanMarkdown(raw: string, maxLen: number): string {
@@ -737,11 +749,19 @@ function syncWorkflowNetRunToTaskLine(
           (brBotName ? snapRead.bots.find((b) => b.name.toLowerCase() === brBotName.toLowerCase()) : undefined) ??
           snapRead.bots.find((b) => b.isRemoteFriendBot !== true) ??
           snapRead.bots[0];
+        const brMeta = br as unknown as Record<string, unknown>;
+        const brModel =
+          run.outputs?.[`__branchModel:${n.id}:${br.id}`] ||
+          (typeof brMeta.model === "string"
+            ? brMeta.model.trim()
+            : "") ||
+          matchedBot?.model ||
+          "default";
         workers.push({
           id: stepId,
           role: br.label || `Worker-${bIdx + 1}`,
           engine: matchedBot?.engine ?? "claude",
-          model: matchedBot?.model ?? "default",
+          model: brModel,
           task: truncateCleanMarkdown(br.instruction?.trim() || n.label || br.label, 160),
           status: brStatus === "blocked" ? "failed" : brStatus,
           ...(nodeState?.startedAt ? { startedAt: nodeState.startedAt } : {}),
@@ -934,21 +954,151 @@ function upsertWorkflowNetRun(
   syncWorkflowNetRunToTaskLine(store, run, netOverride, dryRunOverride);
 }
 
+function sanitizeParallelBranch(
+  raw: unknown,
+  nodeId: string,
+  idx: number,
+): (WorkflowNetParallelBranch & { model?: string; role?: string; workMode?: string }) | null {
+  if (!raw || typeof raw !== "object") return null;
+  const item = raw as Record<string, unknown>;
+  const id = typeof item.id === "string" && item.id.trim() ? item.id.trim() : `${nodeId}_b${idx + 1}`;
+  const role = typeof item.role === "string" && item.role.trim() ? item.role.trim() : undefined;
+  const model = typeof item.model === "string" && item.model.trim() ? item.model.trim() : undefined;
+  const workMode = typeof item.workMode === "string" && item.workMode.trim() ? item.workMode.trim().toLowerCase() : undefined;
+  const label =
+    (typeof item.label === "string" && item.label.trim()) ||
+    role ||
+    model ||
+    `分支 ${idx + 1}`;
+  const instruction =
+    (typeof item.instruction === "string" && item.instruction.trim()) ||
+    (typeof item.task === "string" && item.task.trim()) ||
+    undefined;
+  const access: "read" | "write" | undefined =
+    item.access === "read" || item.access === "write"
+      ? item.access
+      : workMode === "readonly"
+        ? "read"
+        : workMode === "tdd" || workMode === "direct"
+          ? "write"
+          : undefined;
+  return {
+    id,
+    label,
+    ...(typeof item.botId === "string" && item.botId.trim() ? { botId: item.botId.trim() } : {}),
+    ...(typeof item.botName === "string" && item.botName.trim() ? { botName: item.botName.trim() } : {}),
+    ...(access ? { access } : {}),
+    ...(instruction ? { instruction } : {}),
+    ...(model ? { model } : {}),
+    ...(role ? { role } : {}),
+    ...(workMode ? { workMode } : {}),
+  };
+}
+
 function sanitizeNodes(rawNodes: unknown): WorkflowNetNode[] {
   if (!Array.isArray(rawNodes)) return [];
   const result: WorkflowNetNode[] = [];
   for (let i = 0; i < rawNodes.length; i++) {
-    const item = rawNodes[i] as Partial<WorkflowNetNode> | null;
-    if (!item || typeof item !== "object") continue;
-    const type: WorkflowNetNodeType = VALID_NODE_TYPES.has(item.type as WorkflowNetNodeType)
-      ? (item.type as WorkflowNetNodeType)
-      : "agent";
-    const id = typeof item.id === "string" && item.id.trim() ? item.id.trim() : `n_${i + 1}`;
-    const label = typeof item.label === "string" && item.label.trim() ? item.label.trim() : type;
-    const x = typeof item.x === "number" && Number.isFinite(item.x) ? item.x : 60 + i * 240;
-    const y = typeof item.y === "number" && Number.isFinite(item.y) ? item.y : 140;
-    const config = item.config && typeof item.config === "object" ? { ...item.config } : {};
-    result.push({ id, type, label, x, y, config });
+    const rawItem = rawNodes[i] as Record<string, unknown> | null;
+    if (!rawItem || typeof rawItem !== "object") continue;
+    const rawType = typeof rawItem.type === "string" ? rawItem.type.trim().toLowerCase() : "";
+    const isForkAlias = rawType === "fork";
+    const isApprovalAlias = rawType === "approval";
+    const isReviewAlias = rawType === "review";
+    const type: WorkflowNetNodeType = isForkAlias
+      ? "parallel"
+      : isApprovalAlias
+        ? "gate"
+        : isReviewAlias
+          ? "agent"
+          : VALID_NODE_TYPES.has(rawType as WorkflowNetNodeType)
+            ? (rawType as WorkflowNetNodeType)
+            : "agent";
+    const id = typeof rawItem.id === "string" && rawItem.id.trim() ? rawItem.id.trim() : `n_${i + 1}`;
+    const roleTop = typeof rawItem.role === "string" && rawItem.role.trim() ? rawItem.role.trim() : undefined;
+    const label =
+      (typeof rawItem.label === "string" && rawItem.label.trim()) ||
+      roleTop ||
+      (isReviewAlias ? "最终审核" : isApprovalAlias ? "人工审批" : isForkAlias ? "并行分支" : type);
+    const x = typeof rawItem.x === "number" && Number.isFinite(rawItem.x) ? rawItem.x : 60 + i * 240;
+    const y = typeof rawItem.y === "number" && Number.isFinite(rawItem.y) ? rawItem.y : 140;
+    const config: Record<string, unknown> =
+      rawItem.config && typeof rawItem.config === "object"
+        ? { ...(rawItem.config as Record<string, unknown>) }
+        : {};
+
+    // Lift shorthand top-level node fields into config when not explicitly set in config
+    const liftKeys = [
+      "instruction",
+      "botId",
+      "botName",
+      "model",
+      "role",
+      "workMode",
+      "access",
+      "requireApproval",
+      "approverKind",
+      "tddMode",
+      "executeMode",
+      "branchExecuteMode",
+      "verifyCommand",
+      "maxRounds",
+      "actionKind",
+      "command",
+      "messageTemplate",
+      "blockKind",
+      "dispatchCategory",
+      "convergeMode",
+      "effort",
+    ];
+    for (const key of liftKeys) {
+      if (config[key] === undefined && rawItem[key] !== undefined) {
+        config[key] = rawItem[key];
+      }
+    }
+    if (config.instruction === undefined && typeof rawItem.task === "string" && rawItem.task.trim()) {
+      config.instruction = rawItem.task.trim();
+    }
+    if (isReviewAlias) {
+      if (!config.access) config.access = "read";
+      if (!config.blockKind) config.blockKind = "converge";
+    }
+    const workMode = typeof config.workMode === "string" ? config.workMode.trim().toLowerCase() : "";
+    if (workMode === "tdd") {
+      config.tddMode = true;
+      if (type === "parallel") {
+        if (!config.branchExecuteMode) config.branchExecuteMode = "tdd";
+      } else {
+        if (!config.executeMode) config.executeMode = "tdd";
+        if (!config.access) config.access = "write";
+      }
+    } else if (workMode === "readonly") {
+      if (type === "parallel") {
+        if (!config.branchExecuteMode) config.branchExecuteMode = "readonly";
+      } else {
+        if (!config.executeMode) config.executeMode = "readonly";
+        config.access = "read";
+      }
+    } else if (workMode === "direct") {
+      if (type === "parallel") {
+        if (!config.branchExecuteMode) config.branchExecuteMode = "direct";
+      } else {
+        if (!config.executeMode) config.executeMode = "direct";
+        if (!config.access) config.access = "write";
+      }
+    }
+    const rawBranches = Array.isArray(config.branches)
+      ? config.branches
+      : Array.isArray(rawItem.branches)
+        ? rawItem.branches
+        : null;
+    if (rawBranches) {
+      const sanitizedBranches = rawBranches
+        .map((br, bIdx) => sanitizeParallelBranch(br, id, bIdx))
+        .filter((b): b is NonNullable<typeof b> => b !== null);
+      config.branches = sanitizedBranches;
+    }
+    result.push({ id, type, label, x, y, config: config as WorkflowNetNode["config"] });
   }
   return result;
 }
@@ -988,7 +1138,12 @@ export function listWorkflowNets(store: ThreePaceStore): WorkflowNetDefinition[]
 }
 
 export function getWorkflowNet(store: ThreePaceStore, id: string): WorkflowNetDefinition | null {
-  return listWorkflowNets(store).find((n) => n.id === id) ?? EPHEMERAL_WORKFLOW_NETS.get(id) ?? null;
+  return (
+    listWorkflowNets(store).find((n) => n.id === id) ??
+    EPHEMERAL_WORKFLOW_NETS.get(id) ??
+    loadPersistedEphemeralWorkflowNets(store).find((n) => n.id === id) ??
+    null
+  );
 }
 
 export function createWorkflowNet(
@@ -1454,6 +1609,8 @@ export interface WorkflowNetAgentExecContext {
   threadId: string;
   botId?: string | null;
   botName?: string | null;
+  model?: string | null;
+  role?: string | null;
   access: "read" | "write";
   prompt: string;
   run: WorkflowNetRun;
@@ -1811,6 +1968,21 @@ async function executeDagFromQueue(
   initialQueue: string[],
   ctx: DagExecContext,
 ): Promise<WorkflowNetRun> {
+  ACTIVE_WORKFLOW_NET_RUN_IDS.add(run.id);
+  try {
+    return await executeDagFromQueueInner(store, net, run, initialQueue, ctx);
+  } finally {
+    ACTIVE_WORKFLOW_NET_RUN_IDS.delete(run.id);
+  }
+}
+
+async function executeDagFromQueueInner(
+  store: ThreePaceStore,
+  net: WorkflowNetDefinition,
+  run: WorkflowNetRun,
+  initialQueue: string[],
+  ctx: DagExecContext,
+): Promise<WorkflowNetRun> {
   const nodeMap = new Map(net.nodes.map((n) => [n.id, n]));
   const queue = [...initialQueue];
   run.outputs = run.outputs ?? {};
@@ -1914,7 +2086,13 @@ async function executeDagFromQueue(
           ctx.prevOutput,
           run.contextSummary,
         );
+        const nodeConfigExtra = node.config as Record<string, unknown>;
+        const nodeModel = typeof nodeConfigExtra.model === "string" && nodeConfigExtra.model.trim() ? nodeConfigExtra.model.trim() : null;
+        const nodeRole = typeof nodeConfigExtra.role === "string" && nodeConfigExtra.role.trim() ? nodeConfigExtra.role.trim() : null;
         const modeHints: string[] = [];
+        if (nodeRole) {
+          modeHints.push(`[角色] ${nodeRole}`);
+        }
         if (node.config.effort) {
           modeHints.push(`[投入强度] ${EFFORT_LABELS[node.config.effort] ?? node.config.effort}`);
         }
@@ -1935,6 +2113,8 @@ async function executeDagFromQueue(
             threadId: run.threadId,
             botId: bot?.id ?? resolvedBotId ?? null,
             botName: bot?.name ?? resolvedBotName ?? null,
+            model: nodeModel,
+            role: nodeRole,
             access,
             prompt: finalPrompt,
             run,
@@ -2044,14 +2224,32 @@ async function executeDagFromQueue(
               ctx.prevOutput,
               run.contextSummary,
             );
+            const brExtra = br as unknown as Record<string, unknown>;
+            const brModel = typeof brExtra.model === "string" && brExtra.model.trim() ? brExtra.model.trim() : null;
+            const brRole = typeof brExtra.role === "string" && brExtra.role.trim() ? brExtra.role.trim() : null;
+            const brWorkMode = typeof brExtra.workMode === "string" ? brExtra.workMode.trim().toLowerCase() : "";
+            if (brModel) {
+              runOutputs[`__branchModel:${node.id}:${br.id}`] = brModel;
+            }
+            // Idempotent restart recovery: skip branches that already finished before restart
+            const existingBranchStatus = runOutputs[`__branchStatus:${node.id}:${br.id}`];
+            const existingBranchOut = runOutputs[`__branchOut:${node.id}:${br.id}`];
+            if (existingBranchStatus === "done" && typeof existingBranchOut === "string" && existingBranchOut.length > 0) {
+              const savedBot = runOutputs[`__branchBot:${node.id}:${br.id}`] || botLabel;
+              return `- [${savedBot} · ${access}] ${br.label}: ${existingBranchOut}`;
+            }
+
             const branchHints: string[] = [];
+            if (brRole) {
+              branchHints.push(`[角色] ${brRole}`);
+            }
             if (node.config.effort) {
               branchHints.push(`[投入强度] ${EFFORT_LABELS[node.config.effort] ?? node.config.effort}`);
             }
             if (node.config.branchDesignFirst) {
               branchHints.push("[先设计再实现] 先输出清晰架构方案再开始编码实现。");
             }
-            if (node.config.tddMode || node.config.branchExecuteMode === "tdd") {
+            if (node.config.tddMode || node.config.branchExecuteMode === "tdd" || brWorkMode === "tdd") {
               branchHints.push("[TDD 模式] Red-Green-Refactor");
             }
             if (node.config.branchTestAfter) {
@@ -2070,6 +2268,8 @@ async function executeDagFromQueue(
                 threadId: run.threadId,
                 botId: bot?.id ?? br.botId ?? null,
                 botName: bot?.name ?? br.botName ?? null,
+                model: brModel,
+                role: brRole,
                 access,
                 prompt: branchPrompt,
                 run,
@@ -3010,8 +3210,8 @@ export async function startEphemeralWorkflowNetRun(
     createdAt: now,
     updatedAt: now,
   };
-  // Keep strictly in-memory so one-off runs NEVER pollute persisted snap.workflowNets
-  registerEphemeralWorkflowNet(ephemeralNet);
+  // Keep out of snap.workflowNets while persisting ephemeral definition for restart recovery
+  registerEphemeralWorkflowNet(store, ephemeralNet);
   const runRes = await startWorkflowNetRun(store, ephemeralNet.id, {
     ...opts,
     threadId: opts?.threadId ?? ephemeralNet.threadId,
@@ -3165,6 +3365,225 @@ export function cancelWorkflowNetRun(
   run.finishedAt = Date.now();
   upsertWorkflowNetRun(store, run);
   return { ok: true, run };
+}
+
+export interface ResumeInterruptedWorkflowNetOptions {
+  delayMs?: number;
+  dryRun?: boolean;
+  async?: boolean;
+  force?: boolean;
+  resolveCwd?: (threadId: string) => string | undefined;
+  resolveExecutor?: (dryRun: boolean) => WorkflowNetAgentExecutor | undefined;
+  executeAgentNode?: WorkflowNetAgentExecutor;
+}
+
+export interface ResumeInterruptedWorkflowNetResult {
+  resumedRunIds: string[];
+  finalizedRunIds: string[];
+  skippedRunIds: string[];
+  promise: Promise<void>;
+}
+
+export function stopWorkflowNetResumeTimers(): void {
+  for (const timer of WORKFLOW_NET_RESUME_TIMERS) {
+    clearTimeout(timer);
+  }
+  WORKFLOW_NET_RESUME_TIMERS.clear();
+}
+
+/**
+ * Boot-time idempotent recovery hook: finds any persisted WorkflowNetRun stuck in
+ * `status === "running"` after a server restart/reboot and cleanly resumes or advances it
+ * through the DAG engine. Never touches completed / cancelled / failed / waiting_gate runs.
+ */
+export function resumeInterruptedWorkflowNetRuns(
+  store: ThreePaceStore,
+  opts?: ResumeInterruptedWorkflowNetOptions,
+): ResumeInterruptedWorkflowNetResult {
+  const resumedRunIds: string[] = [];
+  const finalizedRunIds: string[] = [];
+  const skippedRunIds: string[] = [];
+
+  if (process.env.THREE_PACE_DISABLE_AUTO_RESUME === "1" && opts?.force !== true) {
+    return { resumedRunIds, finalizedRunIds, skippedRunIds, promise: Promise.resolve() };
+  }
+
+  const runs = loadWorkflowNetRuns(store);
+  const workItems: Array<{
+    run: WorkflowNetRun;
+    net: WorkflowNetDefinition;
+    queue: string[];
+    isDryRun: boolean;
+  }> = [];
+
+  const now = Date.now();
+  for (const rawRun of runs) {
+    if (rawRun.status !== "running") {
+      skippedRunIds.push(rawRun.id);
+      continue;
+    }
+    if (ACTIVE_WORKFLOW_NET_RUN_IDS.has(rawRun.id)) {
+      skippedRunIds.push(rawRun.id);
+      continue;
+    }
+    const net = getWorkflowNet(store, rawRun.netId);
+    if (!net) {
+      skippedRunIds.push(rawRun.id);
+      continue;
+    }
+
+    const run: WorkflowNetRun = structuredClone(rawRun);
+    run.outputs = run.outputs ?? {};
+    run.nodeStates = run.nodeStates ?? {};
+    const isDryRun =
+      typeof opts?.dryRun === "boolean"
+        ? opts.dryRun
+        : run.outputs["__dryRun"] === "1" || process.env.THREE_PACE_TEST_MODE === "1";
+
+    const runningNodeIds = net.nodes
+      .filter((n) => run.nodeStates[n.id]?.status === "running")
+      .map((n) => n.id);
+
+    const queue: string[] = [];
+    const seen = new Set<string>();
+    const enqueue = (id: string) => {
+      if (!seen.has(id)) {
+        seen.add(id);
+        queue.push(id);
+      }
+    };
+
+    if (runningNodeIds.length > 0) {
+      for (const nodeId of runningNodeIds) {
+        const node = net.nodes.find((n) => n.id === nodeId);
+        if (!node) continue;
+        // If a parallel node was running when interrupted, check whether all of its branches
+        // had already finished before restart — if so, finalize it and advance downstream!
+        const branches = Array.isArray(node.config.branches) ? node.config.branches : [];
+        const allBranchesDone =
+          node.type === "parallel" &&
+          branches.length > 0 &&
+          branches.every((br) => run.outputs![`__branchStatus:${node.id}:${br.id}`] === "done");
+        if (allBranchesDone) {
+          const existingOut = (run.outputs[node.id] ?? "").trim();
+          const reconstructed =
+            existingOut ||
+            `并行完成 (${branches.length} 分支):\n${branches
+              .map((br) => {
+                const botName = run.outputs![`__branchBot:${node.id}:${br.id}`] || br.botName || br.label;
+                const access = br.access === "read" ? "read" : "write";
+                const brOut = (run.outputs![`__branchOut:${node.id}:${br.id}`] ?? "").trim();
+                return `- [${botName} · ${access}] ${br.label}: ${brOut}`;
+              })
+              .join("\n")}`;
+          run.outputs[node.id] = reconstructed;
+          run.contextSummary = reconstructed;
+          run.nodeStates[node.id] = {
+            ...run.nodeStates[node.id],
+            status: "done",
+            output: reconstructed,
+            finishedAt: now,
+          };
+          upsertWorkflowNetRun(store, run, net, isDryRun);
+          const outgoing = net.edges.filter((e) => e.from === node.id && e.condition !== "on_error");
+          for (const edge of outgoing) {
+            const targetState = run.nodeStates[edge.to]?.status;
+            if (!targetState || targetState === "pending") {
+              enqueue(edge.to);
+            }
+          }
+        } else {
+          enqueue(node.id);
+        }
+      }
+    } else {
+      // No node marked "running": find pending nodes whose incoming predecessors are all done/skipped
+      const incomingByTarget = new Map<string, string[]>();
+      for (const edge of net.edges) {
+        if (edge.condition === "on_error") continue;
+        const list = incomingByTarget.get(edge.to) ?? [];
+        list.push(edge.from);
+        incomingByTarget.set(edge.to, list);
+      }
+      for (const node of net.nodes) {
+        const st = run.nodeStates[node.id]?.status;
+        if (st && st !== "pending") continue;
+        const preds = incomingByTarget.get(node.id) ?? [];
+        const allPredsDone = preds.every((pid) => {
+          const ps = run.nodeStates[pid]?.status;
+          return ps === "done" || ps === "skipped";
+        });
+        if (allPredsDone) {
+          enqueue(node.id);
+        }
+      }
+    }
+
+    if (queue.length === 0) {
+      // Every reachable node is already done/skipped — cleanly finalize the run
+      run.status = "completed";
+      run.currentNodeId = null;
+      run.finishedAt = now;
+      run.updatedAt = now;
+      upsertWorkflowNetRun(store, run, net, isDryRun);
+      finalizedRunIds.push(run.id);
+      continue;
+    }
+
+    resumedRunIds.push(run.id);
+    workItems.push({ run, net, queue, isDryRun });
+  }
+
+  if (workItems.length === 0) {
+    return { resumedRunIds, finalizedRunIds, skippedRunIds, promise: Promise.resolve() };
+  }
+
+  const executeAll = async () => {
+    await Promise.all(
+      workItems.map(async ({ run, net, queue, isDryRun }) => {
+        if (ACTIVE_WORKFLOW_NET_RUN_IDS.has(run.id)) return;
+        const completedSoFar = Object.values(run.nodeStates).filter(
+          (s) => s.status === "done" || s.status === "skipped",
+        ).length;
+        const executor = opts?.executeAgentNode ?? opts?.resolveExecutor?.(isDryRun);
+        const cwd = opts?.resolveCwd?.(run.threadId);
+        try {
+          await executeDagFromQueue(store, net, run, queue, {
+            dryRun: isDryRun,
+            stepCount: completedSoFar,
+            prevOutput: run.contextSummary,
+            cwd,
+            executeAgentNode: executor,
+          });
+        } catch (err) {
+          const failedAt = Date.now();
+          run.status = "failed";
+          run.currentNodeId = null;
+          run.outputs = { ...(run.outputs ?? {}), __error: err instanceof Error ? err.message : String(err) };
+          run.finishedAt = failedAt;
+          run.updatedAt = failedAt;
+          upsertWorkflowNetRun(store, run, net, isDryRun);
+        }
+      }),
+    );
+  };
+
+  if (opts?.async === false) {
+    const promise = executeAll();
+    return { resumedRunIds, finalizedRunIds, skippedRunIds, promise };
+  }
+
+  const delayMs = typeof opts?.delayMs === "number" && opts.delayMs > 0 ? opts.delayMs : 0;
+  const promise = new Promise<void>((resolve) => {
+    const timer = setTimeout(() => {
+      WORKFLOW_NET_RESUME_TIMERS.delete(timer);
+      void executeAll().finally(resolve);
+    }, delayMs);
+    if (typeof timer.unref === "function") timer.unref();
+    WORKFLOW_NET_RESUME_TIMERS.add(timer);
+  });
+
+  return { resumedRunIds, finalizedRunIds, skippedRunIds, promise };
 }
 
 // ── Distill Thread History into Reusable Workflow Net ("沉淀为工作流") ─────────

@@ -4,13 +4,14 @@ import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { SERVER_PORT } from "@3pace/shared";
-import { stopAllAiRuns } from "./ai/runner.ts";
+import { resolveThreadExecutionWorkspace, stopAllAiRuns } from "./ai/runner.ts";
 import { recoverInterruptedRunsOnStartup } from "./chat-engine.ts";
 import { pruneOrphanGroupBotIds } from "./crud-handlers.ts";
 import { ThreePaceStore, resolveDataDir } from "./db.ts";
 import { startCloudSyncLoop, stopCloudSyncLoop } from "./p2p/cloud-sync.ts";
 import { IrohP2pEngine } from "./p2p/iroh.ts";
 import { createRequestHandler } from "./routes.ts";
+import { buildRealWorkflowAgentExecutorForStore } from "./routes-ext.ts";
 import { AssistantHeartbeatScheduler } from "./runtime/assistant-heartbeat.ts";
 import { ensureBundledToolingBackground } from "./runtime/im-plugins.ts";
 import { stopLiveBrowser } from "./runtime/live-browser.ts";
@@ -21,6 +22,10 @@ import { RemoteAccessManager } from "./runtime/remote-access.ts";
 import { RoutineScheduler } from "./runtime/scheduler.ts";
 import { setUpdaterEventBroadcaster } from "./runtime/updater.ts";
 import { hydrateWakeupWatchers, stopAllWakeupWatchers } from "./runtime/wakeups.ts";
+import {
+  resumeInterruptedWorkflowNetRuns,
+  stopWorkflowNetResumeTimers,
+} from "./runtime/workflow-net.ts";
 
 export { ThreePaceStore, resolveDataDir } from "./db.ts";
 export { pruneOrphanGroupBotIds } from "./crud-handlers.ts";
@@ -134,6 +139,11 @@ export async function startThreePaceServer(options: ServerOptions = {}): Promise
   remoteAccess.syncRuntimeState();
   recoverInterruptedRunsOnStartup(store);
   resumeInterruptedLoopsOnStartup(store);
+  resumeInterruptedWorkflowNetRuns(store, {
+    delayMs: process.env.VITEST ? 50 : 400,
+    resolveCwd: (threadId) => resolveThreadExecutionWorkspace(store.getSnapshot(), threadId).cwd,
+    resolveExecutor: (dryRun) => buildRealWorkflowAgentExecutorForStore(store, dryRun),
+  });
   hydrateWakeupWatchers(store);
   startCloudSyncLoop(store);
   void p2p.start();
@@ -158,6 +168,7 @@ export async function startThreePaceServer(options: ServerOptions = {}): Promise
       remoteAccess.stop();
       stopAllAiRuns();
       stopAllLoopTimers();
+      stopWorkflowNetResumeTimers();
       stopAllProcesses();
       closeAllTerminalSessions();
       await stopLiveBrowser();

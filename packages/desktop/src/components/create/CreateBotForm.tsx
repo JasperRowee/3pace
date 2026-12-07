@@ -1,6 +1,7 @@
 import {
   AVATAR_COLORS,
   GROK_PICKABLE_SHAPES,
+  THREE_PACE_SHAPE_LABELS,
   detectModelFamily,
   type AiEngineId,
   type EngineAccountStatus,
@@ -28,28 +29,7 @@ function pickRandom<T>(list: readonly T[], exclude?: T): T {
   return picked;
 }
 
-const SHAPE_LABELS: Record<string, string> = {
-  planet: "行星",
-  shield: "护盾",
-  cat: "猫咪",
-  bear: "小熊",
-  bunny: "兔耳",
-  ghost: "幽灵",
-  flame: "火焰",
-  sprout: "萌芽",
-  crown: "皇冠",
-  bell: "铃铛",
-  acorn: "橡果",
-  trigon: "三角",
-  drop: "水滴",
-  cloud: "轻云",
-  pebble: "鹅卵石",
-  starlet: "星辰",
-  heart: "心形",
-  diamond: "菱钻",
-  flower: "花朵",
-  hexagon: "六边形",
-};
+const SHAPE_LABELS: Record<string, string> = THREE_PACE_SHAPE_LABELS;
 
 interface DynamicBrandMeta {
   id: string;
@@ -495,7 +475,7 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
         </div>
       ) : null}
 
-      {/* Direct Expanded 3D Mascot Appearance Picker (All 20 Shapes with Chinese Labels + Color Swatches) */}
+      {/* Direct Expanded 3D Mascot Appearance Picker (All 24 Shapes with Chinese Labels + Color Swatches) */}
       <div className="flex flex-col rounded-[12px] border border-[#EBECEF] bg-white [.dark_&]:border-[var(--edge-hairline)] [.dark_&]:bg-[var(--bg-elevated)]">
         <div className="flex items-center justify-between gap-2 px-3 py-2">
           <div className="flex min-w-0 items-center gap-2">
@@ -506,7 +486,7 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
             />
             <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ background: botInk(color) }} />
             <span className="truncate" style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
-              形象 · {SHAPE_LABELS[shape] ?? "萌芽"}
+              形象 · {SHAPE_LABELS[shape] ?? "小熊"}
             </span>
           </div>
 
@@ -516,7 +496,7 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
         </div>
 
         <div className="flex flex-col gap-2.5 border-t border-[#EBECEF] px-3 pt-2.5 pb-3 [.dark_&]:border-[var(--edge-hairline)]">
-          <div className="grid grid-cols-5 gap-1.5">
+          <div className="grid grid-cols-6 gap-1.5">
             {GROK_PICKABLE_SHAPES.map((itemShape) => {
               const picked = shape === itemShape;
               const shapeLabel = SHAPE_LABELS[itemShape] ?? itemShape;

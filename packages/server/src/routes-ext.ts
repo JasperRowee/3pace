@@ -3130,9 +3130,11 @@ export async function handleExtendedMutationRoute(
     let triggerInput =
       typeof body.triggerInput === "string"
         ? body.triggerInput
-        : typeof body.inputText === "string"
-          ? body.inputText
-          : undefined;
+        : typeof body.taskPrompt === "string"
+          ? body.taskPrompt
+          : typeof body.inputText === "string"
+            ? body.inputText
+            : undefined;
     const threadIdArg = typeof body.threadId === "string" ? body.threadId : null;
     const snapNow = store.getSnapshot();
 
@@ -3453,13 +3455,39 @@ export function buildRealWorkflowAgentExecutorForStore(
       };
     }
 
-    const targetBot =
+    const requestedModel = typeof ctx.model === "string" && ctx.model.trim() ? ctx.model.trim() : null;
+    const modelMatchedBot =
+      requestedModel && !pinnedBot
+        ? snapNow.bots.find(
+            (b) =>
+              b.isRemoteFriendBot !== true &&
+              (b.model.toLowerCase() === requestedModel.toLowerCase() ||
+                b.name.toLowerCase().includes(requestedModel.toLowerCase())),
+          ) ?? null
+        : null;
+
+    const baseTargetBot =
       (pinnedBot && pinnedBot.isRemoteFriendBot !== true ? pinnedBot : null) ??
+      modelMatchedBot ??
       snapNow.bots.find((b) => b.isRemoteFriendBot !== true) ??
       null;
-    if (!targetBot) {
+    if (!baseTargetBot) {
       throw new Error(`未找到可用的本地 Bot 来执行工作流节点「${ctx.node.label}」`);
     }
+    const targetBot: typeof baseTargetBot = requestedModel
+      ? (() => {
+          const lower = requestedModel.toLowerCase();
+          const inferredEngine =
+            /claude|opus|sonnet|haiku/.test(lower)
+              ? ("claude" as const)
+              : /gpt|codex|^o[134]/.test(lower)
+                ? ("codex" as const)
+                : /gemini|astra/.test(lower)
+                  ? ("gemini" as const)
+                  : baseTargetBot.engine;
+          return { ...baseTargetBot, engine: inferredEngine, model: requestedModel };
+        })()
+      : baseTargetBot;
     const ws = resolveThreadExecutionWorkspace(snapNow, ctx.threadId);
     const systemContext = buildWorkflowNodeSystemContext(
       snapNow,

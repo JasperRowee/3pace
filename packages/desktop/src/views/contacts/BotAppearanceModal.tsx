@@ -1,6 +1,7 @@
 import {
   AVATAR_COLORS,
   GROK_PICKABLE_SHAPES,
+  THREE_PACE_SHAPE_LABELS,
   type Bot,
   type MausState,
 } from "@3pace/shared";
@@ -22,28 +23,7 @@ export const BOT_PREVIEW_EXPRESSIONS: ReadonlyArray<{ id: MausState; label: stri
   { id: "sleeping", label: "安静休眠" },
 ];
 
-const SHAPE_LABELS: Record<string, string> = {
-  planet: "行星",
-  shield: "护盾",
-  cat: "猫咪",
-  bear: "小熊",
-  bunny: "兔耳",
-  ghost: "幽灵",
-  flame: "火焰",
-  sprout: "萌芽",
-  crown: "皇冠",
-  bell: "铃铛",
-  acorn: "橡果",
-  trigon: "三角",
-  drop: "水滴",
-  cloud: "轻云",
-  pebble: "鹅卵石",
-  starlet: "星辰",
-  heart: "心形",
-  diamond: "菱钻",
-  flower: "花朵",
-  hexagon: "六边形",
-};
+const SHAPE_LABELS: Record<string, string> = THREE_PACE_SHAPE_LABELS;
 
 function pickRandomExcept<T>(items: readonly T[], current: T): T {
   if (items.length <= 1) return items[0]!;
@@ -70,7 +50,7 @@ export function BotAppearanceModal({
 
   const [draftName, setDraftName] = useState(bot.name);
   const [draftTitle, setDraftTitle] = useState(bot.title);
-  const [draftShape, setDraftShape] = useState<string>(bot.avatarShape ?? initialLook.shape);
+  const [draftShape, setDraftShape] = useState<string>(initialLook.shape);
   const [draftColor, setDraftColor] = useState<string>(bot.avatarColor ?? initialLook.color);
   const [draftExpression, setDraftExpression] = useState<MausState>(bot.mascotExpression ?? "idle");
   const [motionKey, setMotionKey] = useState(0);
@@ -87,7 +67,7 @@ export function BotAppearanceModal({
     const look = botLook(bot);
     setDraftName(bot.name);
     setDraftTitle(bot.title);
-    setDraftShape(bot.avatarShape ?? look.shape);
+    setDraftShape(look.shape);
     setDraftColor(bot.avatarColor ?? look.color);
     setDraftExpression(bot.mascotExpression ?? "idle");
     setMotionKey((k) => k + 1);
@@ -294,7 +274,7 @@ export function BotAppearanceModal({
         {/* Shape Pills */}
         <div className="flex flex-col gap-2">
           <span style={{ fontSize: 12, fontWeight: 550, color: "var(--ink-secondary)" }}>形态轮廓</span>
-          <div className="flex max-h-[112px] flex-wrap gap-1.5 overflow-y-auto pr-1">
+          <div className="flex max-h-[140px] flex-wrap gap-1.5 overflow-y-auto pr-1">
             {GROK_PICKABLE_SHAPES.map((shape) => {
               const active = draftShape === shape;
               return (

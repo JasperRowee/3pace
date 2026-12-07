@@ -186,7 +186,9 @@ export const THREEPACE_PLATFORM_HANDBOOK = [
   "  - `start_interview_card({ topic, questions, threadId?, botId? })`: pop a structured <=5-question interactive alignment card (with recommended defaults) when critical human decisions are needed before coding.",
   "  - `commit_design_spec({ title, specMarkdown, projectId?, autoWakeExecution?, threadId?, botId? })`: persist a Design Spec document into the workspace, post a concise spec card into the thread, and optionally auto-wake Turn 2 for execution.",
   "  - `create_workflow_net({ prompt, threadId?, projectId? })`: generate and save a visual Workflow Net DAG (standing trigger flow or ephemeral run-time flow) directly from natural conversation.",
+  "  - `list_workflow_nets()`: list available built-in and saved WorkflowNets (`id`, `name`, `description`, `nodes`).",
   "  - `run_workflow_net({ threadId?, netId?, netName?, triggerInput?, dynamicBlocks? })`: execute a saved or ad-hoc Lego Workflow Net through 3pace's real workflow engine (with live Task progress & approval gates).",
+  "  - `run_ephemeral_workflow({ name, taskPrompt, nodes, edges?, threadId? })`: start a real ephemeral WorkflowNetRun in the current thread (supporting sequential steps, parallel `fork` branches with explicit `model` / `botId` / `role` / `workMode`, `approval` gate, and `review` final audit node) without polluting saved workflows.",
   "- Approvals: workflow plan approvals can be approved, cancelled, or stopped by any human group member via P2P relay; OS/terminal/file permission approvals remain strictly on the Bot owner's local machine.",
   "",
   "5. Protected App Bundle (Read-Only Guardrail):",
@@ -305,6 +307,63 @@ export function isReadOnlyQueryPrompt(rawText: string): boolean {
   if (!cleaned) return false;
   if (WRITE_OR_ORCHESTRATE_INTENT_RE.test(cleaned)) return false;
   return READ_ONLY_QUERY_RE.test(cleaned);
+}
+
+const PURE_CONCEPT_QUESTION_RE =
+  /^(?:什么是|解释一下|介绍一下|科普一下|帮我解释|请解释|what\s+is\b|explain\b)/i;
+const EXPLICIT_WORKFLOW_ENGINE_RE =
+  /(?:走工作流|按工作流|用工作流|启动工作流|通过工作流|跑工作流|工作流引擎|workflow\s*net|ephemeral\s*workflow)/i;
+const EXPLICIT_PARALLEL_ORCH_RE =
+  /(?:并行(?:派单|执行|开发|实现|处理|推进|跑|拆单|开工|干|重构|测试)|多路(?:并行|盲选|开发|执行|派单|推进)|两路(?:并行|盲选|开发|执行|派单|开工)?|三路(?:并行|盲选|开发|执行|派单|开工)?|多分支(?:并行|开发|执行)?|parallel\s+(?:dispatch|branches?|execution|workers?))/i;
+const PARALLEL_KEYWORD_RE = /(?:并行|多路)/;
+const EXECUTION_VERB_RE =
+  /(?:开工|实现|开发|修改|重构|修复|测试|审核|评审|验收|派单|安排|交给|分给|写|做|跑|拆|推进|处理|delegate|assign|dispatch)/i;
+const FULL_TDD_RE = /全程\s*tdd/i;
+const TDD_WITH_ORCH_RE = /\btdd\b/i;
+const TDD_COMPANION_RE = /(?:审核|终审|复核|验收|review|并行|多路|开工|派单|安排|交给|实现|开发|重构)/i;
+const REVIEW_ORCH_RE = /(?:终审|统一审核|独立审核|交叉审核|最后审核|代码审核|审核收口|最终审核)/i;
+const REVIEW_WORD_RE = /审核/;
+const REVIEW_DELEGATION_COMPANION_RE = /(?:并行|多路|\btdd\b|安排|交给|开工|派单|分支|review)/i;
+const SPECIFIC_WORKER_MODEL_RE =
+  /(?:opus\s*\d(?:\.\d)?|sonnet\s*\d(?:\.\d)?|6\.2\s*astra|gpt-\d(?:\.\d)?|gemini\s*\d(?:\.\d)?|claude\s*(?:opus|sonnet)|\bcodex\b)/i;
+const MODEL_DELEGATION_VERB_RE =
+  /(?:安排|交给|开工|派给|分给|负责|各写|分别|并行|多路|审核|终审|delegate|assign|dispatch)/i;
+
+/**
+ * Returns true when the user prompt explicitly requests parallel execution,
+ * multi-model delegation, TDD + review, or WorkflowNet orchestration.
+ * Simple single-step Q&A or small edits MUST return false.
+ */
+export function shouldEnforceWorkflowEngine(rawText?: string | null): boolean {
+  const cleaned = (rawText ?? "")
+    .replace(/^(?:@[^\s@]+\s+)+/, "")
+    .trim();
+  if (!cleaned) return false;
+  if (isReadOnlyQueryPrompt(cleaned)) return false;
+  if (PURE_CONCEPT_QUESTION_RE.test(cleaned) && !EXECUTION_VERB_RE.test(cleaned)) {
+    return false;
+  }
+
+  if (EXPLICIT_WORKFLOW_ENGINE_RE.test(cleaned)) return true;
+  if (EXPLICIT_PARALLEL_ORCH_RE.test(cleaned)) return true;
+  if (PARALLEL_KEYWORD_RE.test(cleaned) && EXECUTION_VERB_RE.test(cleaned)) return true;
+  if (FULL_TDD_RE.test(cleaned)) return true;
+  if (TDD_WITH_ORCH_RE.test(cleaned) && TDD_COMPANION_RE.test(cleaned)) return true;
+  if (REVIEW_ORCH_RE.test(cleaned) && EXECUTION_VERB_RE.test(cleaned)) return true;
+  if (REVIEW_WORD_RE.test(cleaned) && REVIEW_DELEGATION_COMPANION_RE.test(cleaned)) return true;
+  if (SPECIFIC_WORKER_MODEL_RE.test(cleaned) && MODEL_DELEGATION_VERB_RE.test(cleaned)) return true;
+  return false;
+}
+
+export function buildMandatoryWorkflowDirective(rawText?: string | null): string | null {
+  if (!shouldEnforceWorkflowEngine(rawText)) return null;
+  return [
+    "[MANDATORY WORKFLOW ENGINE]",
+    "The user explicitly requested parallel / multi-model / TDD + review / WorkflowNet orchestration.",
+    "- Do NOT edit business code yourself directly in this turn.",
+    "- You MUST invoke `run_ephemeral_workflow({ name, taskPrompt, nodes })` (or `spawn_workers` if single-stage fan-out) to dispatch the requested parallel `fork` branches with the exact requested `model` / `role` / `workMode` (e.g. `tdd`), optional `approval` gate, and final `review` audit node through the 3pace WorkflowNet engine.",
+    "- After dispatching the workflow, finish your turn immediately and let the WorkflowNet engine track live progress and resume/summarize upon completion.",
+  ].join("\n");
 }
 
 export function resolveBotAutoApprove(
@@ -1683,7 +1742,7 @@ export function buildDynamicTurnContext(
   bot: Bot,
   isGroup: boolean,
   contextCapsule?: FileContextCapsule | null,
-  options?: { includeHistory?: boolean; now?: Date },
+  options?: { includeHistory?: boolean; now?: Date; userPrompt?: string },
 ): string {
   const includeHistory = options?.includeHistory !== false;
   const parts: string[] = [];
@@ -1782,7 +1841,15 @@ export function buildDynamicTurnContext(
     }
   }
 
-  // 5. Current turn timestamp (strictly in dynamicContext, NEVER in static prefix)
+  // 5. Turn-level Mandatory Workflow Engine enforcement (only for parallel/multi-model/TDD+review/workflow prompts)
+  if (!isReadOnlyDiscussion && options?.userPrompt) {
+    const mandatoryWfDirective = buildMandatoryWorkflowDirective(options.userPrompt);
+    if (mandatoryWfDirective) {
+      parts.push(mandatoryWfDirective);
+    }
+  }
+
+  // 6. Current turn timestamp (strictly in dynamicContext, NEVER in static prefix)
   const nowDate = options?.now ?? new Date();
   parts.push(`[Current Turn Timestamp]\n${nowDate.toISOString()}`);
 
@@ -1896,7 +1963,7 @@ export function buildSplitPromptContext(
         teammateSummary,
         "How to execute and collaborate:",
         "- CRITICAL RULE: Unless the user explicitly names a specific fixed teammate (e.g. `@Taffy` / \"让 Taffy 来\"), you MUST ALWAYS use `spawn_workers` for parallel tasks, multi-page testing, audits, research, or multi-part execution — NEVER write `@Teammate` in your reply text or call `coordinate_bots` as a substitute for ephemeral workers.",
-        "- WORKFLOW ENGINE RULE: When the user explicitly requests a multi-branch blind arena, parallel dispatch pipeline, or named 3pace Lego workflow (e.g. 「两路盲选」「多模型盲选」「并行派单」「先设计再TDD」), call `run_workflow_net({ threadId?, netId?, netName?, triggerInput?, dynamicBlocks? })` to execute via 3pace's real Workflow Net engine (with live Task progress & approval gates) instead of privately spawning opaque CLI subagents.",
+        "- WORKFLOW ENGINE RULE (HIGH PRIORITY): Whenever the user requests parallel execution, multi-model delegation, TDD + review pipelines, or a named/custom workflow (e.g. 「并行」「多路」「全程TDD」「审核」「走工作流」 or naming specific models like Opus 5.5 / 6.2 Astra to take branches), do NOT edit business code yourself directly — call `run_ephemeral_workflow({ name, taskPrompt, nodes })` (or `run_workflow_net` / `list_workflow_nets` for saved workflows) to execute via 3pace's real WorkflowNet engine with live Task progress, explicit branch models, and final review/approval gates.",
         "- For heavy coding, research, audits, multi-page testing, or parallel multi-part execution, call `spawn_workers({ workers: [{ role, engine?, model?, task, resumeSessionId? }] })` (freely choose worker count and models) so you and fixed teammates stay responsive to chat, inspect, and dispatch. Temporary workers inherit Project Memory automatically, run concurrently without polluting the contacts/groups list, and return their outputs to resume you automatically. Pass `resumeSessionId` to continue a worker's exact CLI session for rework.",
         "- Call `list_bots` / `list_rooms` to inspect fixed teammates and rooms.",
         "- ONLY call `coordinate_bots({ botIds, message, groupId? })` when the user explicitly requests a specific fixed teammate by name/role. After calling `spawn_workers` or `coordinate_bots`, finish your turn immediately — do NOT poll or wait; their results will automatically resume you.",
@@ -2471,10 +2538,12 @@ export function buildSplitPromptContext(
   const dynamicContext = buildDynamicTurnContext(snap, threadId, bot, isGroup, contextCapsule, {
     includeHistory: true,
     now,
+    userPrompt,
   });
   const resumeDynamicContext = buildDynamicTurnContext(snap, threadId, bot, isGroup, contextCapsule, {
     includeHistory: false,
     now,
+    userPrompt,
   });
 
   return { systemPrompt, dynamicContext, resumeDynamicContext };
@@ -4344,6 +4413,7 @@ const EDIT_TOOL_NAMES = new Set([
 const DELEGATE_TOOL_NAMES = new Set([
   "invoke_subagent",
   "run_workflow_net",
+  "run_ephemeral_workflow",
   "update_steps",
   "spawn_workers",
   "task",

@@ -8,7 +8,7 @@ import {
 
 export type { ThreePaceShape };
 
-export type ThreePaceFace = "boba" | "chill" | "wide" | "crescent" | "wink" | "oval";
+export type ThreePaceFace = "sweet" | "smile" | "curious" | "wink" | "cool" | "spark";
 
 export type ThreePaceCoreState =
   | "idle"
@@ -28,13 +28,15 @@ export type ThreePaceCoreState =
 export type Quat = readonly [number, number, number, number];
 export type Vec3 = readonly [number, number, number];
 
+type Pt2 = readonly [number, number];
+
 export const THREE_PACE_FACES: readonly ThreePaceFace[] = [
-  "boba",
-  "chill",
-  "wide",
-  "crescent",
+  "sweet",
+  "smile",
+  "curious",
   "wink",
-  "oval",
+  "cool",
+  "spark",
 ] as const;
 
 export const BASE_COLOR_HEX: Record<string, string> = {
@@ -76,6 +78,10 @@ function pickBySeed<T>(items: readonly T[], seed: string, salt = 0): T {
   return items[h % items.length]!;
 }
 
+/**
+ * Resolves any saved or legacy `avatarShape` string to one of the 24 curated
+ * `ThreePaceShape` IDs so zero existing SQLite bots ever break or render blank.
+ */
 export function resolveThreePaceShape(rawShape?: string | null, seed = "bot-default"): ThreePaceShape {
   const s = rawShape?.trim();
   if (s && THREE_PACE_SHAPE_SET.has(s)) {
@@ -83,42 +89,55 @@ export function resolveThreePaceShape(rawShape?: string | null, seed = "bot-defa
   }
   if (s) {
     switch (s) {
-      case "blob":
+      case "sprout":
+        return "penguin";
+      case "leaf":
+        return "clover";
+      case "cat":
+        return "bear";
+      case "frog":
+        return "puffer";
+      case "flower":
+        return "blossom";
+      case "starlet":
+      case "star6":
+      case "sparkle":
+      case "starFlower":
+        return "star";
+      case "diamond":
+      case "crystal":
+      case "hexagon":
+      case "hex":
+        return "gem";
+      case "shield":
+        return "rocket";
+      case "acorn":
+      case "mushroom":
+        return "pumpkin";
+      case "trigon":
+      case "wedge":
+        return "onigiri";
       case "sphere":
+        return "orb";
+      case "pebble":
+      case "blob":
       case "egg":
       case "bean":
-        return "pebble";
+        return "mochi";
       case "squircle":
       case "square":
       case "tablet":
       case "capsule":
       case "cylinder":
-        return pickBySeed(["hexagon", "diamond", "shield"] as const, seed, 17);
+        return pickBySeed(["orb", "mochi", "gem"] as const, seed, 17);
       case "teardrop":
         return "drop";
-      case "leaf":
-        return "sprout";
-      case "star":
-      case "star6":
-      case "sparkle":
-      case "starFlower":
-        return "starlet";
       case "heartChubby":
         return "heart";
-      case "hex":
-        return "hexagon";
-      case "gem":
-      case "crystal":
-        return "diamond";
-      case "clover":
-        return "flower";
       case "house":
       case "dome":
       case "arch":
-      case "wedge":
-        return pickBySeed(["bell", "trigon", "acorn"] as const, seed, 29);
-      case "pumpkin":
-        return "acorn";
+        return pickBySeed(["bell", "onigiri", "snowman"] as const, seed, 29);
       default:
         break;
     }
@@ -215,7 +234,7 @@ export function normalizeBotState(rawState?: string | null): ThreePaceCoreState 
   }
 }
 
-/* ── 2. True Quaternion Math (Anti-Gimbal-Lock) ────────────────────────── */
+/* ── 2. Quaternion & Spring Math Helpers ───────────────────────────────── */
 
 export function quatNormalize(q: Quat): Quat {
   const len = Math.hypot(q[0], q[1], q[2], q[3]);
@@ -282,19 +301,15 @@ export function quatSlerp(a: Quat, b: Quat, t: number): Quat {
 export function rotateVecByQuat(v: Vec3, q: Quat): [number, number, number] {
   const [vx, vy, vz] = v;
   const [qx, qy, qz, qw] = q;
-  // t = 2 * cross(q.xyz, v)
   const tx = 2 * (qy * vz - qz * vy);
   const ty = 2 * (qz * vx - qx * vz);
   const tz = 2 * (qx * vy - qy * vx);
-  // v' = v + qw * t + cross(q.xyz, t)
   return [
     vx + qw * tx + (qy * tz - qz * ty),
     vy + qw * ty + (qz * tx - qx * tz),
     vz + qw * tz + (qx * ty - qy * tx),
   ];
 }
-
-/* ── 3. Second-Order Spring Physics ────────────────────────────────────── */
 
 export function stepSpring(
   val: number,
@@ -309,187 +324,849 @@ export function stepSpring(
   return [val + nextVel * dt, nextVel];
 }
 
-/* ── 4. All 20 Sculpted 3D Meshes (Cached) ─────────────────────────────── */
+/* ── 3. Studio-Refined 96-Point 2D Contours & 24 Shape Specs ───────────── */
 
-const MESH_CACHE = new Map<ThreePaceShape, Vec3[]>();
+type CubicSegment = readonly [Pt2, Pt2, Pt2, Pt2];
 
-export function buildMesh3D(shapeId: ThreePaceShape): Vec3[] {
-  const cached = MESH_CACHE.get(shapeId);
+interface BaseContourSpec {
+  faceX?: number;
+  faceY?: number;
+  faceZ?: number;
+  live?: "flame" | "ghost";
+}
+
+interface LoftSpec extends BaseContourSpec {
+  kind: "loft";
+  depth: number;
+  center: Pt2;
+  pts: Pt2[];
+}
+
+interface ExtrusionSpec extends BaseContourSpec {
+  kind: "extrusion";
+  halfDepth: number;
+  bevel: number;
+  center: Pt2;
+  pts: Pt2[];
+}
+
+interface Gem3DSpec extends BaseContourSpec {
+  kind: "gem3d";
+  depth: number;
+  center: Pt2;
+  pts: Pt2[];
+}
+
+interface Puffer3DSpec extends BaseContourSpec {
+  kind: "puffer3d";
+}
+
+interface RevolveSpec extends BaseContourSpec {
+  kind: "revolve";
+  profile: (t: number) => readonly [number, number];
+}
+
+type ContourSpec = LoftSpec | ExtrusionSpec | Gem3DSpec | Puffer3DSpec | RevolveSpec;
+
+function sampleCubic(p0: Pt2, p1: Pt2, p2: Pt2, p3: Pt2, steps = 22): Pt2[] {
+  const out: Pt2[] = [];
+  for (let i = 0; i < steps; i++) {
+    const t = i / steps;
+    const mt = 1 - t;
+    out.push([
+      mt * mt * mt * p0[0] + 3 * mt * mt * t * p1[0] + 3 * mt * t * t * p2[0] + t * t * t * p3[0],
+      mt * mt * mt * p0[1] + 3 * mt * mt * t * p1[1] + 3 * mt * t * t * p2[1] + t * t * t * p3[1],
+    ]);
+  }
+  return out;
+}
+
+function resampleClosedPolygon(pts: readonly Pt2[], count = 96): Pt2[] {
+  const n = pts.length;
+  const dists: number[] = [0];
+  let total = 0;
+  for (let i = 0; i < n; i++) {
+    const a = pts[i]!;
+    const b = pts[(i + 1) % n]!;
+    total += Math.hypot(b[0] - a[0], b[1] - a[1]);
+    dists.push(total);
+  }
+  const out: Pt2[] = [];
+  let seg = 0;
+  for (let k = 0; k < count; k++) {
+    const target = (k / count) * total;
+    while (seg < n - 1 && dists[seg + 1]! < target) seg++;
+    const len = dists[seg + 1]! - dists[seg]! || 1e-6;
+    const t = (target - dists[seg]!) / len;
+    const a = pts[seg]!;
+    const b = pts[(seg + 1) % n]!;
+    out.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
+  }
+  let shoelace = 0;
+  for (let i = 0; i < count; i++) {
+    const a = out[i]!;
+    const b = out[(i + 1) % count]!;
+    shoelace += a[0] * b[1] - b[0] * a[1];
+  }
+  if (shoelace < 0) out.reverse();
+  return out;
+}
+
+function buildBezierContour(segments: readonly CubicSegment[], count = 96): Pt2[] {
+  const raw: Pt2[] = [];
+  for (const s of segments) raw.push(...sampleCubic(s[0], s[1], s[2], s[3], 24));
+  return resampleClosedPolygon(raw, count);
+}
+
+function buildCircleUnionContour(circles: readonly (readonly [number, number, number])[], count = 96): Pt2[] {
+  const raw: Pt2[] = [];
+  for (let i = 0; i < 200; i++) {
+    const a = (i / 200) * Math.PI * 2 - Math.PI * 0.5;
+    const dx = Math.cos(a);
+    const dy = Math.sin(a);
+    let lo = 0;
+    let hi = 1.2;
+    for (let step = 0; step < 18; step++) {
+      const mid = (lo + hi) * 0.5;
+      const x = mid * dx;
+      const y = mid * dy;
+      if (circles.some((c) => (x - c[0]) ** 2 + (y - c[1]) ** 2 <= c[2] * c[2])) lo = mid;
+      else hi = mid;
+    }
+    raw.push([lo * dx, lo * dy]);
+  }
+  return resampleClosedPolygon(raw, count);
+}
+
+const SPEC_CACHE = new Map<ThreePaceShape, ContourSpec>();
+
+function getContourSpec(shapeId: ThreePaceShape): ContourSpec {
+  const cached = SPEC_CACHE.get(shapeId);
   if (cached) return cached;
 
-  const pts: Vec3[] = [];
-  const uSteps = 18;
-  const vSteps = 26;
+  let spec: ContourSpec;
+  switch (shapeId) {
+    /* ── 1. CRITTERS & NATURE ── */
+    case "bear":
+      spec = {
+        kind: "loft",
+        depth: 0.76,
+        center: [0, 0.14],
+        faceY: 0.12,
+        faceZ: 0.84,
+        pts: buildBezierContour([
+          [[-0.38, -0.54], [-0.54, -1.02], [-1.04, -0.8], [-0.82, -0.24]],
+          [[-0.82, -0.24], [-1.0, 0.24], [-0.76, 0.9], [0, 0.9]],
+          [[0, 0.9], [0.76, 0.9], [1.0, 0.24], [0.82, -0.24]],
+          [[0.82, -0.24], [1.04, -0.8], [0.54, -1.02], [0.38, -0.54]],
+          [[0.38, -0.54], [0.14, -0.66], [-0.14, -0.66], [-0.38, -0.54]],
+        ]),
+      };
+      break;
 
-  for (let i = 0; i <= uSteps; i++) {
-    const theta = (i / uSteps) * Math.PI;
-    const sinT = Math.sin(theta);
-    const cosT = Math.cos(theta);
+    case "bunny":
+      spec = {
+        kind: "loft",
+        depth: 0.74,
+        center: [0, 0.26],
+        faceY: 0.26,
+        faceZ: 0.82,
+        pts: buildBezierContour([
+          [[-0.08, -0.34], [-0.12, -0.82], [-0.26, -1.16], [-0.46, -1.16]],
+          [[-0.46, -1.16], [-0.66, -1.16], [-0.68, -0.68], [-0.56, -0.24]],
+          [[-0.56, -0.24], [-0.94, 0.04], [-0.86, 0.92], [0, 0.92]],
+          [[0, 0.92], [0.86, 0.92], [0.94, 0.04], [0.56, -0.22]],
+          [[0.56, -0.22], [0.82, -0.64], [0.84, -1.06], [0.62, -1.12]],
+          [[0.62, -1.12], [0.4, -1.16], [0.16, -0.78], [0.08, -0.34]],
+          [[0.08, -0.34], [0.02, -0.36], [-0.02, -0.36], [-0.08, -0.34]],
+        ]),
+      };
+      break;
 
-    for (let j = 0; j < vSteps; j++) {
-      const phi = (j / vSteps) * Math.PI * 2;
-      const cosP = Math.cos(phi);
-      const sinP = Math.sin(phi);
+    case "birdie":
+      spec = {
+        kind: "loft",
+        depth: 0.78,
+        center: [0, 0.12],
+        faceY: 0.1,
+        faceZ: 0.86,
+        pts: buildBezierContour([
+          [[-0.14, -0.66], [-0.12, -1.06], [0.16, -1.04], [0.12, -0.7]],
+          [[0.12, -0.7], [0.32, -0.94], [0.46, -0.76], [0.34, -0.58]],
+          [[0.34, -0.58], [0.82, -0.46], [0.96, 0.04], [0.92, 0.44]],
+          [[0.92, 0.44], [0.86, 0.82], [0.46, 0.94], [0, 0.94]],
+          [[0, 0.94], [-0.46, 0.94], [-0.86, 0.82], [-0.92, 0.44]],
+          [[-0.92, 0.44], [-0.98, 0.02], [-0.78, -0.54], [-0.14, -0.66]],
+        ]),
+      };
+      break;
 
-      let x = sinT * cosP;
-      let y = -cosT; // -1 = top, +1 = bottom
-      let z = sinT * sinP;
+    case "puffer":
+      spec = {
+        kind: "puffer3d",
+        faceX: 0,
+        faceY: 0.02,
+        faceZ: 0.86,
+      };
+      break;
 
-      if (shapeId === "planet") {
-        // Plump smooth sphere body (leaves clean breathing room for the 3D orbital Saturn ring)
-        x *= 0.86;
-        y *= 0.86;
-        z *= 0.86;
-      } else if (shapeId === "shield") {
-        // Sculpted soft-beveled 3D emblem shield (flat top arch tapering smoothly into rounded lower point)
-        const t = (y + 1) * 0.5; // 0 top .. 1 bottom
-        const topArch = y < -0.58 ? 1 - 0.14 * Math.pow((-y - 0.58) / 0.42, 2) : 1;
-        const lowerTaper = t > 0.42 ? 1 - 0.78 * Math.pow((t - 0.42) / 0.58, 1.55) : 1;
-        const capBlend = t < 0.08 ? Math.sin((t / 0.08) * Math.PI * 0.5) : 1;
-        const width = 0.98 * topArch * lowerTaper * capBlend;
-        const sq = (v: number) => Math.sign(v) * Math.pow(Math.abs(v), 0.76);
-        x = sq(cosP) * width;
-        z = sq(sinP) * width * 0.64;
-        const crestLift = (1 - Math.min(1, x * x * 1.4)) * (y < -0.5 ? 0.12 : 0);
-        y = -0.92 + t * 1.94 - crestLift;
-      } else if (shapeId === "drop") {
-        const topTaper = y < 0 ? 1 - 0.56 * Math.pow(-y, 1.35) : 1 + 0.1 * Math.sin(y * Math.PI);
-        x *= 0.96 * topTaper;
-        z *= 0.94 * topTaper;
-        y = y < 0 ? y * 1.12 : y * 0.92;
-        if (y < -0.5) x += 0.08 * Math.pow((-y - 0.5) / 0.62, 2);
-      } else if (shapeId === "cat") {
-        x *= 1.0;
-        z *= 0.9;
-        y *= 0.92;
-        const earLeft = Math.exp(-((x + 0.54) ** 2 + (y + 0.66) ** 2 + (z - 0.04) ** 2) / 0.075);
-        const earRight = Math.exp(-((x - 0.54) ** 2 + (y + 0.66) ** 2 + (z - 0.04) ** 2) / 0.075);
-        y -= (earLeft + earRight) * 0.52;
-        x += (earRight - earLeft) * 0.16;
-      } else if (shapeId === "ghost") {
-        if (y > 0.2) {
-          const t = (y - 0.2) / 0.8;
-          const wave = Math.cos(phi * 4) * 0.2 * t;
-          y = 0.2 + t * 0.74 + wave;
-          const skirt = 0.92 + 0.09 * t;
-          x = cosP * skirt;
-          z = sinP * skirt;
-        } else {
-          x *= 0.92;
-          z *= 0.92;
-          y *= 1.02;
-        }
-      } else if (shapeId === "trigon") {
-        const t = (y + 1) * 0.5;
-        const width = 0.24 + 0.9 * Math.pow(t, 0.72) * (1 - 0.18 * Math.pow(t, 4));
-        x = cosP * width;
-        z = sinP * width * 0.88;
-        y = -1.04 + t * 1.96;
-      } else if (shapeId === "sprout") {
-        x *= 0.96;
-        y *= 0.94;
-        z *= 0.94;
-        const sproutBump = Math.exp(-((x - 0.18) ** 2 + (y + 0.86) ** 2 + z ** 2) / 0.08);
-        y -= sproutBump * 0.36;
-        x += sproutBump * 0.22;
-      } else if (shapeId === "cloud") {
-        const peakL = Math.exp(-((x + 0.44) ** 2 + (y + 0.62) ** 2) / 0.16);
-        const peakR = Math.exp(-((x - 0.44) ** 2 + (y + 0.62) ** 2) / 0.16);
-        const dip = Math.exp(-(x ** 2 + (y + 0.85) ** 2) / 0.08);
-        x *= 1.04;
-        z *= 0.9;
-        y = y * 0.92 - (peakL + peakR) * 0.26 + dip * 0.22;
-      } else if (shapeId === "pebble") {
-        const sq = (v: number) => Math.sign(v) * Math.pow(Math.abs(v), 0.84);
-        x = sq(x) * 1.02;
-        y = sq(y) * 0.93 + 0.03;
-        z = sq(z) * 0.92;
-      } else if (shapeId === "starlet") {
-        const lobe = 1 + 0.2 * Math.cos(4 * Math.atan2(y, x)) * Math.pow(Math.max(0, 1 - Math.abs(z)), 0.7);
-        x *= 0.94 * lobe;
-        y *= 0.94 * lobe;
-        z *= 0.86;
-      } else if (shapeId === "bear") {
-        x *= 0.98;
-        y *= 0.94;
-        z *= 0.92;
-        const earL = Math.exp(-((x + 0.62) ** 2 + (y + 0.68) ** 2 + (z - 0.04) ** 2) / 0.095);
-        const earR = Math.exp(-((x - 0.62) ** 2 + (y + 0.68) ** 2 + (z - 0.04) ** 2) / 0.095);
-        x += (earR - earL) * 0.22;
-        y -= (earL + earR) * 0.34;
-      } else if (shapeId === "bunny") {
-        x *= 0.92;
-        y = y * 0.84 + 0.14;
-        z *= 0.88;
-        const bL = Math.exp(-((x + 0.36) ** 2 / 0.055 + (y + 0.62) ** 2 / 0.12 + z ** 2 / 0.09));
-        const bR = Math.exp(-((x - 0.36) ** 2 / 0.055 + (y + 0.62) ** 2 / 0.12 + z ** 2 / 0.09));
-        y -= (bL + bR) * 0.62;
-        x += (bR - bL) * 0.1;
-      } else if (shapeId === "crown") {
-        x *= 1.0;
-        y = y * 0.86 + 0.1;
-        z *= 0.9;
-        const cL = Math.exp(-((x + 0.58) ** 2 + (y + 0.6) ** 2) / 0.065);
-        const cM = Math.exp(-(x ** 2 + (y + 0.72) ** 2) / 0.06);
-        const cR = Math.exp(-((x - 0.58) ** 2 + (y + 0.6) ** 2) / 0.065);
-        y -= cL * 0.52 + cM * 0.62 + cR * 0.52;
-      } else if (shapeId === "acorn") {
-        const cap = y < -0.15 ? 1.12 : 0.92 * (1 - 0.16 * Math.pow(Math.max(0, y), 2));
-        x *= cap;
-        z *= cap * 0.92;
-        y *= 0.96;
-        const stem = Math.exp(-(x ** 2 + (y + 0.92) ** 2 + z ** 2) / 0.035);
-        y -= stem * 0.28;
-      } else if (shapeId === "heart") {
-        const topDip = Math.exp(-(x ** 2 + (y + 0.85) ** 2) / 0.12);
-        const lobeL = Math.exp(-((x + 0.46) ** 2 + (y + 0.55) ** 2) / 0.22);
-        const lobeR = Math.exp(-((x - 0.46) ** 2 + (y + 0.55) ** 2) / 0.22);
-        const bottomTaper = y > 0 ? 1 - 0.46 * Math.pow(y, 1.35) : 1.04;
-        x *= bottomTaper;
-        z *= bottomTaper * 0.88;
-        y = y * 0.94 + topDip * 0.28 - (lobeL + lobeR) * 0.16;
-      } else if (shapeId === "diamond") {
-        const a = Math.pow(Math.abs(x), 1.35) + Math.pow(Math.abs(y), 1.35) + Math.pow(Math.abs(z), 1.5);
-        const norm = a > 0.0001 ? 1 / Math.pow(a, 1 / 1.35) : 1;
-        x *= norm * 1.04;
-        y *= norm * 1.06;
-        z *= norm * 0.88;
-      } else if (shapeId === "flower") {
-        const ang = Math.atan2(y, x);
-        const pet = 1 + 0.16 * Math.cos(5 * ang - Math.PI * 0.5) * Math.pow(Math.max(0, 1 - Math.abs(z)), 0.6);
-        x *= 0.94 * pet;
-        y *= 0.94 * pet;
-        z *= 0.86;
-      } else if (shapeId === "bell") {
-        const flare = y > -0.1 ? 0.86 + 0.26 * Math.pow((y + 0.1) / 1.1, 1.2) : 0.86;
-        x *= flare;
-        z *= flare * 0.9;
-        y = y * 0.92 + 0.04;
-        const finial = Math.exp(-(x ** 2 + (y + 0.86) ** 2 + z ** 2) / 0.05);
-        y -= finial * 0.28;
-      } else if (shapeId === "hexagon") {
-        const ang = Math.atan2(y, x);
-        const hexR = 0.96 + 0.075 * Math.cos(6 * ang) * Math.pow(Math.max(0, 1 - Math.abs(z)), 0.5);
-        x *= hexR;
-        y *= hexR;
-        z *= 0.88;
-      } else if (shapeId === "flame") {
-        const taper = y < 0 ? 1 - 0.52 * Math.pow(-y, 1.2) : 1.02;
-        const flick = y < -0.25 ? Math.sin((-y - 0.25) * 4.2) * 0.18 : 0;
-        x = x * 0.95 * taper + flick;
-        z *= 0.9 * taper;
-        y = y < 0 ? y * 1.15 : y * 0.9;
+    case "penguin":
+      spec = {
+        kind: "loft",
+        depth: 0.76,
+        center: [0, 0.08],
+        faceY: -0.18,
+        faceZ: 0.84,
+        pts: buildBezierContour([
+          [[0, -0.94], [0.56, -0.94], [0.76, -0.52], [0.74, -0.18]],
+          [[0.74, -0.18], [1.06, 0.02], [1.14, 0.42], [0.98, 0.56]],
+          [[0.98, 0.56], [0.88, 0.62], [0.8, 0.46], [0.76, 0.34]],
+          [[0.76, 0.34], [0.82, 0.68], [0.64, 0.88], [0.46, 0.9]],
+          [[0.46, 0.9], [0.44, 1.0], [0.18, 1.0], [0.14, 0.9]],
+          [[0.14, 0.9], [0.04, 0.92], [-0.04, 0.92], [-0.14, 0.9]],
+          [[-0.14, 0.9], [-0.18, 1.0], [-0.44, 1.0], [-0.46, 0.9]],
+          [[-0.46, 0.9], [-0.64, 0.88], [-0.82, 0.68], [-0.76, 0.34]],
+          [[-0.76, 0.34], [-0.8, 0.46], [-0.88, 0.62], [-0.98, 0.56]],
+          [[-0.98, 0.56], [-1.14, 0.42], [-1.06, 0.02], [-0.74, -0.18]],
+          [[-0.74, -0.18], [-0.76, -0.52], [-0.56, -0.94], [0, -0.94]],
+        ]),
+      };
+      break;
+
+    case "clover": {
+      const circles: [number, number, number][] = [[0, 0, 0.46]];
+      for (let k = 0; k < 4; k++) {
+        const a = Math.PI * 0.25 + (k * Math.PI * 2) / 4;
+        circles.push([Math.cos(a) * 0.5, Math.sin(a) * 0.5, 0.48]);
       }
+      spec = {
+        kind: "extrusion",
+        halfDepth: 0.42,
+        bevel: 0.24,
+        center: [0, 0],
+        faceY: 0.02,
+        faceZ: 0.74,
+        pts: buildCircleUnionContour(circles, 96),
+      };
+      break;
+    }
 
-      pts.push([x, y, z]);
+    /* ── 2. ELEMENTS & SEASONS ── */
+    case "flame":
+      spec = {
+        kind: "loft",
+        depth: 0.72,
+        center: [0, 0.24],
+        faceY: 0.26,
+        faceZ: 0.82,
+        live: "flame",
+        pts: buildBezierContour([
+          [[0.02, -1.1], [0.22, -0.82], [0.58, -0.46], [0.76, -0.04]],
+          [[0.76, -0.04], [0.94, 0.36], [0.72, 0.94], [0, 0.94]],
+          [[0, 0.94], [-0.72, 0.94], [-0.94, 0.42], [-0.82, -0.02]],
+          [[-0.82, -0.02], [-0.74, -0.34], [-0.54, -0.48], [-0.44, -0.24]],
+          [[-0.44, -0.24], [-0.36, -0.62], [-0.14, -0.96], [0.02, -1.1]],
+        ]),
+      };
+      break;
+
+    case "drop":
+      spec = {
+        kind: "revolve",
+        faceY: 0.24,
+        faceZ: 0.88,
+        profile: (t) => {
+          if (t <= 0.55) {
+            const u = t / 0.55;
+            const y = -1.04 + u * 1.24;
+            const r = 0.86 * Math.pow(Math.sin(u * Math.PI * 0.5), 1.22);
+            return [y, r];
+          }
+          const u = (t - 0.55) / 0.45;
+          const a = u * Math.PI * 0.5;
+          const y = 0.2 + Math.sin(a) * 0.74;
+          const r = Math.cos(a) * 0.86;
+          return [y, r];
+        },
+      };
+      break;
+
+    case "cloud": {
+      const puffs: readonly (readonly [number, number, number])[] = [
+        [-0.56, 0.16, 0.44],
+        [-0.14, -0.22, 0.52],
+        [0.36, -0.06, 0.44],
+        [0.64, 0.22, 0.38],
+        [0.04, 0.18, 0.44],
+      ];
+      const raw: Pt2[] = [];
+      const N = 220;
+      const cx0 = 0.02;
+      const cy0 = 0.16;
+      for (let i = 0; i < N; i++) {
+        const a = (i / N) * Math.PI * 2 - Math.PI * 0.5;
+        const dx = Math.cos(a);
+        const dy = Math.sin(a);
+        let lo = 0;
+        let hi = 1.3;
+        for (let step = 0; step < 18; step++) {
+          const mid = (lo + hi) * 0.5;
+          const x = cx0 + mid * dx;
+          const y = cy0 + mid * dy;
+          const inPuff = puffs.some((c) => (x - c[0]) ** 2 + (y - c[1]) ** 2 <= c[2] * c[2]);
+          const inBase = x >= -0.56 && x <= 0.64 && y >= 0.05 && y <= 0.6;
+          if (inPuff || inBase) lo = mid;
+          else hi = mid;
+        }
+        raw.push([cx0 + lo * dx, cy0 + lo * dy]);
+      }
+      spec = {
+        kind: "loft",
+        depth: 0.72,
+        center: [0.02, 0.18],
+        faceX: 0,
+        faceY: 0.18,
+        faceZ: 0.8,
+        pts: resampleClosedPolygon(raw, 96),
+      };
+      break;
+    }
+
+    case "blossom": {
+      const circles: [number, number, number][] = [[0, 0, 0.48]];
+      for (let k = 0; k < 6; k++) {
+        const a = -Math.PI * 0.5 + (k * Math.PI * 2) / 6;
+        circles.push([Math.cos(a) * 0.58, Math.sin(a) * 0.58, 0.42]);
+      }
+      spec = {
+        kind: "extrusion",
+        halfDepth: 0.42,
+        bevel: 0.24,
+        center: [0, 0],
+        faceY: 0.02,
+        faceZ: 0.74,
+        pts: buildCircleUnionContour(circles, 96),
+      };
+      break;
+    }
+
+    case "pumpkin":
+      spec = {
+        kind: "loft",
+        depth: 0.76,
+        center: [0, 0.14],
+        faceY: 0.16,
+        faceZ: 0.84,
+        pts: buildBezierContour([
+          [[-0.1, -0.62], [-0.08, -1.0], [0.22, -1.0], [0.14, -0.62]],
+          [[0.14, -0.62], [0.58, -0.78], [1.06, -0.44], [1.04, 0.12]],
+          [[1.04, 0.12], [1.02, 0.66], [0.58, 0.94], [0.24, 0.86]],
+          [[0.24, 0.86], [0.08, 0.94], [-0.08, 0.94], [-0.24, 0.86]],
+          [[-0.24, 0.86], [-0.58, 0.94], [-1.02, 0.66], [-1.04, 0.12]],
+          [[-1.04, 0.12], [-1.06, -0.44], [-0.58, -0.78], [-0.1, -0.62]],
+        ]),
+      };
+      break;
+
+    case "snowman":
+      spec = {
+        kind: "revolve",
+        faceY: -0.22,
+        faceZ: 0.64,
+        profile: (t) => {
+          if (t < 0.12) {
+            const u = t / 0.12;
+            return [-1.06 + u * 0.24, 0.34 * Math.pow(Math.sin(Math.min(1, u * 4) * Math.PI * 0.5), 0.4)];
+          }
+          if (t < 0.17) {
+            const u = (t - 0.12) / 0.05;
+            return [-0.82 + u * 0.07, 0.34 + Math.sin(u * Math.PI) * 0.22];
+          }
+          if (t < 0.54) {
+            const u = (t - 0.17) / 0.37;
+            const a = 0.22 + u * (Math.PI - 0.44);
+            return [-0.22 - Math.cos(a) * 0.54, Math.sin(a) * 0.58];
+          }
+          const u = (t - 0.54) / 0.46;
+          const a = 0.36 + u * (Math.PI - 0.36);
+          return [0.46 - Math.cos(a) * 0.54, Math.sin(a) * 0.74];
+        },
+      };
+      break;
+
+    /* ── 3. COSMOS ── */
+    case "ghost":
+      spec = {
+        kind: "loft",
+        depth: 0.74,
+        center: [0, 0.02],
+        faceY: -0.06,
+        faceZ: 0.82,
+        live: "ghost",
+        pts: buildBezierContour([
+          [[0, -0.98], [0.66, -0.98], [0.88, -0.42], [0.9, 0.44]],
+          [[0.9, 0.44], [0.92, 0.9], [0.64, 1.0], [0.46, 0.78]],
+          [[0.46, 0.78], [0.26, 0.56], [0.18, 1.0], [0, 1.0]],
+          [[0, 1.0], [-0.18, 1.0], [-0.26, 0.56], [-0.46, 0.78]],
+          [[-0.46, 0.78], [-0.64, 1.0], [-0.92, 0.9], [-0.9, 0.44]],
+          [[-0.9, 0.44], [-0.88, -0.42], [-0.66, -0.98], [0, -0.98]],
+        ]),
+      };
+      break;
+
+    case "planet":
+      spec = {
+        kind: "revolve",
+        faceY: 0,
+        faceZ: 0.84,
+        profile: (t) => {
+          const a = t * Math.PI;
+          return [-Math.cos(a) * 0.82, Math.sin(a) * 0.82];
+        },
+      };
+      break;
+
+    case "star": {
+      const raw: Pt2[] = [];
+      for (let i = 0; i < 180; i++) {
+        const a = (i / 180) * Math.PI * 2 - Math.PI * 0.5;
+        const r = 0.8 + 0.19 * Math.cos(5 * (a + Math.PI * 0.5));
+        raw.push([Math.cos(a) * r, Math.sin(a) * r]);
+      }
+      spec = {
+        kind: "extrusion",
+        halfDepth: 0.42,
+        bevel: 0.24,
+        center: [0, 0.04],
+        faceY: 0.06,
+        faceZ: 0.72,
+        pts: resampleClosedPolygon(raw, 96),
+      };
+      break;
+    }
+
+    case "rocket":
+      spec = {
+        kind: "loft",
+        depth: 0.72,
+        center: [0, 0.04],
+        faceY: 0.04,
+        faceZ: 0.82,
+        pts: buildBezierContour([
+          [[0, -1.06], [0.46, -0.82], [0.68, -0.26], [0.68, 0.24]],
+          [[0.68, 0.24], [0.98, 0.42], [1.04, 0.82], [0.84, 0.92]],
+          [[0.84, 0.92], [0.66, 0.94], [0.54, 0.76], [0.44, 0.76]],
+          [[0.44, 0.76], [0.24, 0.92], [-0.24, 0.92], [-0.44, 0.76]],
+          [[-0.44, 0.76], [-0.54, 0.76], [-0.66, 0.94], [-0.84, 0.92]],
+          [[-0.84, 0.92], [-1.04, 0.82], [-0.98, 0.42], [-0.68, 0.24]],
+          [[-0.68, 0.24], [-0.68, -0.26], [-0.46, -0.82], [0, -1.06]],
+        ]),
+      };
+      break;
+
+    case "crown":
+      spec = {
+        kind: "extrusion",
+        halfDepth: 0.42,
+        bevel: 0.22,
+        center: [0, 0.22],
+        faceY: 0.26,
+        faceZ: 0.72,
+        pts: buildBezierContour([
+          [[-1.04, -0.46], [-1.02, -0.72], [-0.74, -0.7], [-0.46, -0.14]],
+          [[-0.46, -0.14], [-0.34, -0.12], [-0.18, -0.88], [0, -0.88]],
+          [[0, -0.88], [0.18, -0.88], [0.34, -0.12], [0.46, -0.14]],
+          [[0.46, -0.14], [0.74, -0.7], [1.02, -0.72], [1.04, -0.46]],
+          [[1.04, -0.46], [0.94, 0.08], [0.84, 0.56], [0.68, 0.72]],
+          [[0.68, 0.72], [0.36, 0.82], [-0.36, 0.82], [-0.68, 0.72]],
+          [[-0.68, 0.72], [-0.84, 0.56], [-0.94, 0.08], [-1.04, -0.46]],
+        ]),
+      };
+      break;
+
+    case "orb":
+      spec = {
+        kind: "revolve",
+        faceY: 0,
+        faceZ: 0.9,
+        profile: (t) => {
+          const a = t * Math.PI;
+          return [-Math.cos(a) * 0.88, Math.sin(a) * 0.88];
+        },
+      };
+      break;
+
+    /* ── 4. TREATS & ICONS ── */
+    case "mochi":
+      spec = {
+        kind: "revolve",
+        faceY: 0.12,
+        faceZ: 0.96,
+        profile: (t) => {
+          const a = t * Math.PI;
+          const y = -Math.cos(a) * 0.8 + 0.12;
+          const r = Math.sin(a) * 0.96 * (0.94 + 0.15 * Math.pow(t, 1.3));
+          return [y, r];
+        },
+      };
+      break;
+
+    case "heart":
+      spec = {
+        kind: "loft",
+        depth: 0.72,
+        center: [0, 0.04],
+        faceY: 0.04,
+        faceZ: 0.8,
+        pts: buildBezierContour([
+          [[0, -0.52], [-0.34, -1.04], [-1.04, -0.84], [-0.98, -0.14]],
+          [[-0.98, -0.14], [-0.94, 0.42], [-0.32, 0.88], [0, 0.96]],
+          [[0, 0.96], [0.32, 0.88], [0.94, 0.42], [0.98, -0.14]],
+          [[0.98, -0.14], [1.04, -0.84], [0.34, -1.04], [0, -0.52]],
+        ]),
+      };
+      break;
+
+    case "onigiri":
+      spec = {
+        kind: "loft",
+        depth: 0.74,
+        center: [0, 0.18],
+        faceY: 0.16,
+        faceZ: 0.82,
+        pts: buildBezierContour([
+          [[0, -0.96], [0.44, -0.96], [0.96, 0.18], [0.94, 0.64]],
+          [[0.94, 0.64], [0.9, 0.96], [-0.9, 0.96], [-0.94, 0.64]],
+          [[-0.94, 0.64], [-0.96, 0.18], [-0.44, -0.96], [0, -0.96]],
+        ]),
+      };
+      break;
+
+    case "candy": {
+      const basePts = buildBezierContour(
+        [
+          [[-0.48, -0.22], [-0.4, -0.68], [0.4, -0.68], [0.48, -0.22]],
+          [[0.48, -0.22], [0.64, -0.34], [0.88, -0.58], [1.02, -0.44]],
+          [[1.02, -0.44], [1.1, -0.34], [0.96, -0.18], [1.04, 0]],
+          [[1.04, 0], [0.96, 0.18], [1.1, 0.34], [1.02, 0.44]],
+          [[1.02, 0.44], [0.88, 0.58], [0.64, 0.34], [0.48, 0.22]],
+          [[0.48, 0.22], [0.4, 0.68], [-0.4, 0.68], [-0.48, 0.22]],
+          [[-0.48, 0.22], [-0.64, 0.34], [-0.88, 0.58], [-1.02, 0.44]],
+          [[-1.02, 0.44], [-1.1, 0.34], [-0.96, 0.18], [-1.04, 0]],
+          [[-1.04, 0], [-0.96, -0.18], [-1.1, -0.34], [-1.02, -0.44]],
+          [[-1.02, -0.44], [-0.88, -0.58], [-0.64, -0.34], [-0.48, -0.22]],
+        ],
+        104,
+      );
+      const ang = -0.42;
+      const ca = Math.cos(ang);
+      const sa = Math.sin(ang);
+      const tilted: Pt2[] = basePts.map(([x, y]) => [x * ca - y * sa, x * sa + y * ca]);
+      spec = {
+        kind: "loft",
+        depth: 0.72,
+        center: [0, 0],
+        faceY: 0.02,
+        faceZ: 0.78,
+        pts: tilted,
+      };
+      break;
+    }
+
+    case "bell":
+      spec = {
+        kind: "revolve",
+        faceY: 0.04,
+        faceZ: 0.8,
+        profile: (t) => {
+          if (t < 0.09) {
+            const u = t / 0.09;
+            return [-1.02 + u * 0.16, 0.16 * Math.sin(u * Math.PI * 0.62)];
+          }
+          if (t < 0.44) {
+            const u = (t - 0.09) / 0.35;
+            const a = u * Math.PI * 0.5;
+            const y = -0.86 + (1 - Math.cos(a)) * 0.68;
+            const r = 0.12 + Math.sin(a) * 0.56;
+            return [y, r];
+          }
+          if (t < 0.76) {
+            const u = (t - 0.44) / 0.32;
+            const y = -0.18 + u * 0.78;
+            const flare = Math.pow(u, 2.2) * 0.28;
+            return [y, 0.68 + flare];
+          }
+          if (t < 0.82) {
+            const u = (t - 0.76) / 0.06;
+            return [0.6 + u * 0.06, 0.96 - u * 0.72];
+          }
+          const u = (t - 0.82) / 0.18;
+          const a = u * Math.PI;
+          return [0.66 + u * 0.32, 0.25 * Math.sin(a * 0.86 + 0.14)];
+        },
+      };
+      break;
+
+    case "gem":
+      spec = {
+        kind: "gem3d",
+        depth: 0.88,
+        center: [0, 0],
+        faceY: 0,
+        faceZ: 0.9,
+        pts: buildBezierContour([
+          [[0, -1.0], [0.22, -1.0], [0.98, -0.22], [0.98, 0]],
+          [[0.98, 0], [0.98, 0.22], [0.22, 1.0], [0, 1.0]],
+          [[0, 1.0], [-0.22, 1.0], [-0.98, 0.22], [-0.98, 0]],
+          [[-0.98, 0], [-0.98, -0.22], [-0.22, -1.0], [0, -1.0]],
+        ]),
+      };
+      break;
+  }
+
+  SPEC_CACHE.set(shapeId, spec);
+  return spec;
+}
+
+/* ── 4. Full-Depth 3D Solid Mesh Builder (Cached) ──────────────────────── */
+
+interface SolidCap {
+  indices: number[];
+  nx: number;
+  ny: number;
+  nz: number;
+}
+
+interface SolidMesh {
+  spec: ContourSpec;
+  verts: Vec3[];
+  quads: readonly [number, number, number, number][];
+  caps: SolidCap[];
+  projX: Float32Array;
+  projY: Float32Array;
+}
+
+const SOLID_MESH_CACHE = new Map<ThreePaceShape, SolidMesh>();
+
+function buildSolidMesh(shapeId: ThreePaceShape): SolidMesh {
+  const cached = SOLID_MESH_CACHE.get(shapeId);
+  if (cached) return cached;
+
+  const spec = getContourSpec(shapeId);
+  const verts: Vec3[] = [];
+  const quads: [number, number, number, number][] = [];
+  const caps: SolidCap[] = [];
+
+  if (spec.kind === "loft" || spec.kind === "extrusion" || spec.kind === "gem3d") {
+    const pts = spec.pts;
+    const M = pts.length;
+    const [cx, cy] = spec.center;
+
+    const ringsSpec: { z: number; s: number }[] = [];
+    if (spec.kind === "loft") {
+      const R = 12;
+      const halfD = spec.depth;
+      for (let k = 0; k <= R; k++) {
+        const ang = (k / R) * Math.PI;
+        const z = Math.cos(ang) * halfD;
+        const s = Math.max(0.06, Math.pow(Math.sin(ang), 0.72));
+        ringsSpec.push({ z, s });
+      }
+    } else if (spec.kind === "gem3d") {
+      const d = spec.depth;
+      ringsSpec.push({ z: d, s: 0.42 });
+      ringsSpec.push({ z: d * 0.72, s: 0.68 });
+      ringsSpec.push({ z: d * 0.32, s: 0.94 });
+      ringsSpec.push({ z: 0, s: 1.0 });
+      ringsSpec.push({ z: -d * 0.32, s: 0.92 });
+      ringsSpec.push({ z: -d * 0.72, s: 0.62 });
+      ringsSpec.push({ z: -d, s: 0.34 });
+    } else {
+      const hd = spec.halfDepth;
+      const b = spec.bevel;
+      ringsSpec.push({ z: hd + b, s: 0.72 });
+      ringsSpec.push({ z: hd + b * 0.78, s: 0.86 });
+      ringsSpec.push({ z: hd + b * 0.42, s: 0.96 });
+      ringsSpec.push({ z: hd, s: 1.0 });
+      ringsSpec.push({ z: -hd, s: 1.0 });
+      ringsSpec.push({ z: -hd - b * 0.42, s: 0.96 });
+      ringsSpec.push({ z: -hd - b * 0.78, s: 0.86 });
+      ringsSpec.push({ z: -hd - b, s: 0.72 });
+    }
+
+    const Rcount = ringsSpec.length;
+    for (let r = 0; r < Rcount; r++) {
+      const { z, s } = ringsSpec[r]!;
+      for (let i = 0; i < M; i++) {
+        const p = pts[i]!;
+        verts.push([cx + (p[0] - cx) * s, cy + (p[1] - cy) * s, z]);
+      }
+    }
+
+    for (let r = 0; r < Rcount - 1; r++) {
+      const r0 = r * M;
+      const r1 = (r + 1) * M;
+      for (let i = 0; i < M; i++) {
+        const j = (i + 1) % M;
+        quads.push([r0 + i, r1 + i, r1 + j, r0 + j]);
+      }
+    }
+
+    const frontCap: number[] = [];
+    const backCap: number[] = [];
+    const lastBase = (Rcount - 1) * M;
+    for (let i = 0; i < M; i++) {
+      frontCap.push(i);
+      backCap.push(lastBase + (M - 1 - i));
+    }
+    caps.push({ indices: frontCap, nx: 0, ny: 0, nz: 1 });
+    caps.push({ indices: backCap, nx: 0, ny: 0, nz: -1 });
+  } else if (spec.kind === "puffer3d") {
+    const LAT = 20;
+    const LON = 32;
+    const rx = 0.85;
+    const ry = 0.78;
+    const rz = 0.82;
+    for (let r = 0; r <= LAT; r++) {
+      const theta = (r / LAT) * Math.PI;
+      const sinT = Math.sin(theta);
+      const cosT = Math.cos(theta);
+      for (let i = 0; i < LON; i++) {
+        const phi = (i / LON) * Math.PI * 2;
+        verts.push([sinT * Math.cos(phi) * rx, -cosT * ry, sinT * Math.sin(phi) * rz]);
+      }
+    }
+    for (let r = 0; r < LAT; r++) {
+      const r0 = r * LON;
+      const r1 = (r + 1) * LON;
+      for (let i = 0; i < LON; i++) {
+        const j = (i + 1) % LON;
+        quads.push([r0 + i, r0 + j, r1 + j, r1 + i]);
+      }
+    }
+
+    const addCuteSpike = (dx: number, dy: number, dz: number, tipScale = 1.15, coneBaseR = 0.145) => {
+      const ref: Vec3 = Math.abs(dy) < 0.9 ? [0, 1, 0] : [1, 0, 0];
+      let ux = dy * ref[2] - dz * ref[1];
+      let uy = dz * ref[0] - dx * ref[2];
+      let uz = dx * ref[1] - dy * ref[0];
+      const uLen = Math.hypot(ux, uy, uz) || 1;
+      ux /= uLen;
+      uy /= uLen;
+      uz /= uLen;
+      const vx = dy * uz - dz * uy;
+      const vy = dz * ux - dx * uz;
+      const vz = dx * uy - dy * ux;
+
+      const baseIdx = verts.length;
+      const SIDES = 6;
+      const bx = dx * rx * 0.9;
+      const by = dy * ry * 0.9;
+      const bz = dz * rz * 0.9;
+      const mx = dx * rx * (tipScale - 0.04);
+      const my = dy * ry * (tipScale - 0.04);
+      const mz = dz * rz * (tipScale - 0.04);
+      for (let s = 0; s < SIDES; s++) {
+        const a = (s / SIDES) * Math.PI * 2;
+        const ca = Math.cos(a);
+        const sa = Math.sin(a);
+        verts.push([
+          bx + (ux * ca + vx * sa) * coneBaseR,
+          by + (uy * ca + vy * sa) * coneBaseR,
+          bz + (uz * ca + vz * sa) * coneBaseR,
+        ]);
+      }
+      const midIdx = verts.length;
+      const capR = coneBaseR * 0.36;
+      for (let s = 0; s < SIDES; s++) {
+        const a = (s / SIDES) * Math.PI * 2;
+        const ca = Math.cos(a);
+        const sa = Math.sin(a);
+        verts.push([
+          mx + (ux * ca + vx * sa) * capR,
+          my + (uy * ca + vy * sa) * capR,
+          mz + (uz * ca + vz * sa) * capR,
+        ]);
+      }
+      const tipIdx = verts.length;
+      verts.push([dx * rx * tipScale, dy * ry * tipScale, dz * rz * tipScale]);
+      for (let s = 0; s < SIDES; s++) {
+        const nxt = (s + 1) % SIDES;
+        quads.push([baseIdx + s, baseIdx + nxt, midIdx + nxt, midIdx + s]);
+        quads.push([midIdx + s, midIdx + nxt, tipIdx, tipIdx]);
+      }
+    };
+
+    // Ring 1 (Z=0 silhouette ring): 10 symmetric spikes
+    for (let k = 0; k < 10; k++) {
+      const a = (k / 10) * Math.PI * 2 + Math.PI / 10;
+      addCuteSpike(Math.cos(a), Math.sin(a), 0, 1.15, 0.11);
+    }
+    // Ring 2 (mid-back z = -0.52): 8 symmetric spikes
+    for (let k = 0; k < 8; k++) {
+      const a = (k / 8) * Math.PI * 2;
+      const r2 = Math.sqrt(1 - 0.52 * 0.52);
+      addCuteSpike(Math.cos(a) * r2, Math.sin(a) * r2, -0.52, 1.15, 0.11);
+    }
+    // Ring 3 (mid-front z = +0.52): 6 symmetric spikes
+    for (let k = 0; k < 6; k++) {
+      const a = (k / 6) * Math.PI * 2 + Math.PI / 6;
+      const r2 = Math.sqrt(1 - 0.52 * 0.52);
+      addCuteSpike(Math.cos(a) * r2, Math.sin(a) * r2, 0.52, 1.13, 0.1);
+    }
+
+    // Rear (-z) tail fin: hidden at yaw=0, pops out when turning or spinning 360°
+    const tBase = verts.length;
+    const finPts: Vec3[] = [
+      [-0.06, -0.14, -0.74], [0.06, -0.14, -0.74],
+      [0.05, -0.44, -1.16], [-0.05, -0.44, -1.16],
+      [-0.05, 0.44, -1.16], [0.05, 0.44, -1.16],
+      [0.06, 0.14, -0.74], [-0.06, 0.14, -0.74],
+    ];
+    for (const p of finPts) verts.push(p);
+    quads.push([tBase + 1, tBase + 2, tBase + 5, tBase + 6]);
+    quads.push([tBase + 0, tBase + 7, tBase + 4, tBase + 3]);
+    quads.push([tBase + 0, tBase + 3, tBase + 2, tBase + 1]);
+    quads.push([tBase + 3, tBase + 4, tBase + 5, tBase + 2]);
+    quads.push([tBase + 7, tBase + 6, tBase + 5, tBase + 4]);
+  } else if (spec.kind === "revolve") {
+    const LAT = 24;
+    const LON = 40;
+    for (let r = 0; r <= LAT; r++) {
+      const t = r / LAT;
+      const [y, rad] = spec.profile(t);
+      for (let i = 0; i < LON; i++) {
+        const phi = (i / LON) * Math.PI * 2;
+        verts.push([Math.cos(phi) * rad, y, Math.sin(phi) * rad]);
+      }
+    }
+    for (let r = 0; r < LAT; r++) {
+      const r0 = r * LON;
+      const r1 = (r + 1) * LON;
+      for (let i = 0; i < LON; i++) {
+        const j = (i + 1) % LON;
+        quads.push([r0 + i, r0 + j, r1 + j, r1 + i]);
+      }
     }
   }
 
-  MESH_CACHE.set(shapeId, pts);
-  return pts;
+  const mesh: SolidMesh = {
+    spec,
+    verts,
+    quads,
+    caps,
+    projX: new Float32Array(verts.length),
+    projY: new Float32Array(verts.length),
+  };
+  SOLID_MESH_CACHE.set(shapeId, mesh);
+  return mesh;
 }
 
-/* ── 5. 3D Projection & Saturn Ring Depth-Sorting ──────────────────────── */
+export function buildMesh3D(shapeId: ThreePaceShape): Vec3[] {
+  return buildSolidMesh(shapeId).verts;
+}
+
+/* ── 5. Zero-Jitter 3D Projection, Planet Ring & Rocket Flame ──────────── */
 
 export interface BotPose {
   yaw: number;
@@ -504,137 +1181,29 @@ export interface BotPose {
   eyeLeadY: number;
 }
 
-const ANCHOR_Y = 0.85;
-const CAM_D = 4.4;
-const RAD_BASE = 34;
+const ANCHOR_Y = 0.88;
+const CAM_D = 4.2;
+const RAD_BASE = 32.5;
 
-export function projectSilhouettePath(shapeId: ThreePaceShape, pose: BotPose): string {
-  const pts = buildMesh3D(shapeId);
-  const SECTORS = 64;
-  const maxR = new Float32Array(SECTORS);
-  const q = quatFromEuler(pose.yaw, pose.pitch, pose.roll);
-
-  for (let i = 0; i < pts.length; i++) {
-    const p = pts[i]!;
-    const qx = p[0] * pose.scaleX;
-    const qy = ANCHOR_Y + (p[1] - ANCHOR_Y) * pose.scaleY;
-    const qz = p[2] * pose.scaleX;
-
-    const [rx, ry, rz] = rotateVecByQuat([qx, qy, qz], q);
-    const persp = CAM_D / (CAM_D - rz);
-    const px = rx * persp;
-    const py = ry * persp;
-
-    const r = Math.hypot(px, py);
-    if (r < 0.001) continue;
-    let a = Math.atan2(py, px);
-    if (a < 0) a += Math.PI * 2;
-    const idx = Math.floor((a / (Math.PI * 2)) * SECTORS) % SECTORS;
-    if (r > maxR[idx]!) maxR[idx] = r;
-    const prev = (idx + SECTORS - 1) % SECTORS;
-    const next = (idx + 1) % SECTORS;
-    if (r * 0.975 > maxR[prev]!) maxR[prev] = r * 0.975;
-    if (r * 0.975 > maxR[next]!) maxR[next] = r * 0.975;
-  }
-
-  const smooth = new Float32Array(SECTORS);
-  for (let k = 0; k < SECTORS; k++) {
-    const km = (k + SECTORS - 1) % SECTORS;
-    const kp = (k + 1) % SECTORS;
-    smooth[k] = maxR[km]! * 0.15 + maxR[k]! * 0.7 + maxR[kp]! * 0.15;
-  }
-
-  const cx = 50 + pose.offsetX;
-  const cy = 53 + pose.offsetY;
-  const radScale = RAD_BASE * pose.scale;
-  const ring: [number, number][] = [];
-  for (let k = 0; k < SECTORS; k++) {
-    const a = ((k + 0.5) / SECTORS) * Math.PI * 2;
-    ring.push([cx + Math.cos(a) * smooth[k]! * radScale, cy + Math.sin(a) * smooth[k]! * radScale]);
-  }
-
-  const n = ring.length;
-  const mid = (a: [number, number], b: [number, number]): [number, number] => [
-    (a[0] + b[0]) * 0.5,
-    (a[1] + b[1]) * 0.5,
-  ];
-  const start = mid(ring[n - 1]!, ring[0]!);
-  let d = `M${start[0].toFixed(2)} ${start[1].toFixed(2)}`;
-  for (let k = 0; k < n; k++) {
-    const curr = ring[k]!;
-    const next = ring[(k + 1) % n]!;
-    const m = mid(curr, next);
-    d += ` Q${curr[0].toFixed(2)} ${curr[1].toFixed(2)} ${m[0].toFixed(2)} ${m[1].toFixed(2)}`;
-  }
-  return `${d} Z`;
-}
-
-/** Projects the 3D orbital Saturn ring for `planet` into back (`rz <= 0`) and front (`rz > 0`) SVG arcs. */
-function renderPlanetRings(
-  pose: BotPose,
-  color: string,
-): { back: string; front: string } {
-  const SEGMENTS = 48;
-  const RING_RADIUS = 1.24;
-  // Tilted ring plane: pitched ~18 deg forward and rolled ~-22 deg for iconic Saturn angle
-  const qTilt = quatFromEuler(0, 0.34, -0.38);
-  const qBody = quatFromEuler(pose.yaw, pose.pitch, pose.roll);
-  const cx = 50 + pose.offsetX;
-  const cy = 53 + pose.offsetY;
-  const radScale = RAD_BASE * pose.scale;
-
-  const projected: { x: number; y: number; z: number }[] = [];
-  for (let i = 0; i <= SEGMENTS; i++) {
-    const a = (i / SEGMENTS) * Math.PI * 2;
-    // Equatorial circle in XZ plane, then tilted into local planet space
-    const local = rotateVecByQuat([Math.cos(a) * RING_RADIUS, 0, Math.sin(a) * RING_RADIUS], qTilt);
-    const qx = local[0] * pose.scaleX;
-    const qy = ANCHOR_Y + (local[1] - ANCHOR_Y) * pose.scaleY;
-    const qz = local[2] * pose.scaleX;
-    const [rx, ry, rz] = rotateVecByQuat([qx, qy, qz], qBody);
-    const persp = CAM_D / (CAM_D - rz);
-    projected.push({
-      x: cx + rx * persp * radScale,
-      y: cy + ry * persp * radScale,
-      z: rz,
-    });
-  }
-
-  let backD = "";
-  let frontD = "";
-  let inBack = false;
-  let inFront = false;
-
-  for (let i = 0; i < SEGMENTS; i++) {
-    const p0 = projected[i]!;
-    const p1 = projected[i + 1]!;
-    const avgZ = (p0.z + p1.z) * 0.5;
-    if (avgZ <= 0) {
-      backD += inBack
-        ? ` L${p1.x.toFixed(2)} ${p1.y.toFixed(2)}`
-        : ` M${p0.x.toFixed(2)} ${p0.y.toFixed(2)} L${p1.x.toFixed(2)} ${p1.y.toFixed(2)}`;
-      inBack = true;
-      inFront = false;
-    } else {
-      frontD += inFront
-        ? ` L${p1.x.toFixed(2)} ${p1.y.toFixed(2)}`
-        : ` M${p0.x.toFixed(2)} ${p0.y.toFixed(2)} L${p1.x.toFixed(2)} ${p1.y.toFixed(2)}`;
-      inFront = true;
-      inBack = false;
-    }
-  }
-
-  const sw = (5.2 * pose.scale).toFixed(2);
-  const hlSw = (2.1 * pose.scale).toFixed(2);
-  const back = backD
-    ? `<path d="${backD.trim()}" fill="none" stroke="${color}" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round" opacity="0.72" />`
-    : "";
-  const front = frontD
-    ? `<path d="${frontD.trim()}" fill="none" stroke="${color}" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round" />` +
-      `<path d="${frontD.trim()}" fill="none" stroke="#FFFFFF" stroke-width="${hlSw}" stroke-linecap="round" stroke-linejoin="round" opacity="0.34" />`
-    : "";
-
-  return { back, front };
+function rotate3D(
+  x: number,
+  y: number,
+  z: number,
+  yaw: number,
+  pitch: number,
+  roll: number,
+): [number, number, number] {
+  const cy = Math.cos(yaw);
+  const sy = Math.sin(yaw);
+  const x1 = x * cy + z * sy;
+  const z1 = -x * sy + z * cy;
+  const cp = Math.cos(pitch);
+  const sp = Math.sin(pitch);
+  const y2 = y * cp - z1 * sp;
+  const z2 = y * sp + z1 * cp;
+  const cr = Math.cos(roll);
+  const sr = Math.sin(roll);
+  return [x1 * cr - y2 * sr, x1 * sr + y2 * cr, z2];
 }
 
 function projectPoint3D(
@@ -642,12 +1211,11 @@ function projectPoint3D(
   y: number,
   z: number,
   pose: BotPose,
-  q: Quat,
 ): { px: number; py: number; nz: number; persp: number } {
   const qx = x * pose.scaleX;
   const qy = ANCHOR_Y + (y - ANCHOR_Y) * pose.scaleY;
   const qz = z * pose.scaleX;
-  const [rx, ry, rz] = rotateVecByQuat([qx, qy, qz], q);
+  const [rx, ry, rz] = rotate3D(qx, qy, qz, pose.yaw, pose.pitch, pose.roll);
   const persp = CAM_D / (CAM_D - rz);
   return {
     px: 50 + pose.offsetX + rx * persp * RAD_BASE * pose.scale,
@@ -657,127 +1225,339 @@ function projectPoint3D(
   };
 }
 
-/* ── 6. 3D Surface-Projected Expressive Faces (ZERO Grok `||`) ─────────── */
+export function projectSolidPath(shapeId: ThreePaceShape, pose: BotPose, liveTime = 0): string {
+  const mesh = buildSolidMesh(shapeId);
+  const { spec, verts, quads, caps, projX, projY } = mesh;
+  const radScale = RAD_BASE * pose.scale;
+  const cx = 50 + pose.offsetX;
+  const cy = 53 + pose.offsetY;
+
+  const cyaw = Math.cos(pose.yaw);
+  const syaw = Math.sin(pose.yaw);
+  const cpitch = Math.cos(pose.pitch);
+  const spitch = Math.sin(pose.pitch);
+  const croll = Math.cos(pose.roll);
+  const sroll = Math.sin(pose.roll);
+  const liveMode = spec.live;
+
+  for (let i = 0; i < verts.length; i++) {
+    const v = verts[i]!;
+    let vx = v[0];
+    let vy = v[1];
+    let vz = v[2];
+
+    if (liveMode === "flame" && vy < 0.25) {
+      const h = Math.max(0, (0.25 - vy) / 1.35);
+      const h2 = h * h;
+      vx += Math.sin(liveTime * 5.2 - vy * 2.6) * 0.16 * h2;
+      vy -= Math.sin(liveTime * 6.8 + vx * 2.0) * 0.08 * h2;
+      vz += Math.cos(liveTime * 4.4 - vy * 2.2) * 0.08 * h2;
+    } else if (liveMode === "ghost" && vy > 0.18) {
+      const w = Math.max(0, (vy - 0.18) / 0.82);
+      const w2 = w * w;
+      vy += Math.sin(liveTime * 4.6 + vx * 4.2) * 0.12 * w2;
+      vx += Math.cos(liveTime * 3.4 + vy * 2.2) * 0.06 * w2;
+    }
+
+    const qx = vx * pose.scaleX;
+    const qy = ANCHOR_Y + (vy - ANCHOR_Y) * pose.scaleY;
+    const qz = vz * pose.scaleX;
+    const x1 = qx * cyaw + qz * syaw;
+    const z1 = -qx * syaw + qz * cyaw;
+    const y2 = qy * cpitch - z1 * spitch;
+    const z2 = qy * spitch + z1 * cpitch;
+    const rx = x1 * croll - y2 * sroll;
+    const ry = x1 * sroll + y2 * croll;
+    const persp = CAM_D / (CAM_D - z2);
+    projX[i] = cx + rx * persp * radScale;
+    projY[i] = cy + ry * persp * radScale;
+  }
+
+  const parts: string[] = [];
+  for (let c = 0; c < caps.length; c++) {
+    const cap = caps[c]!;
+    const [, , nz] = rotate3D(cap.nx, cap.ny, cap.nz, pose.yaw, pose.pitch, pose.roll);
+    if (nz > -0.06) {
+      const idx = cap.indices;
+      let s = `M${projX[idx[0]!]!.toFixed(1)} ${projY[idx[0]!]!.toFixed(1)}`;
+      for (let k = 1; k < idx.length; k++) {
+        s += `L${projX[idx[k]!]!.toFixed(1)} ${projY[idx[k]!]!.toFixed(1)}`;
+      }
+      parts.push(`${s}Z`);
+    }
+  }
+
+  for (let q = 0; q < quads.length; q++) {
+    const [a, b, c, d] = quads[q]!;
+    const ax = projX[a]!;
+    const ay = projY[a]!;
+    const bx = projX[b]!;
+    const by = projY[b]!;
+    const cx2 = projX[c]!;
+    const cy2 = projY[c]!;
+    const dx = projX[d]!;
+    const dy = projY[d]!;
+    const cross =
+      (bx - ax) * (cy2 - ay) - (by - ay) * (cx2 - ax) +
+      (cx2 - ax) * (dy - ay) - (cy2 - ay) * (dx - ax);
+    if (cross > -0.08) {
+      parts.push(
+        `M${ax.toFixed(1)} ${ay.toFixed(1)}L${bx.toFixed(1)} ${by.toFixed(1)}L${cx2.toFixed(1)} ${cy2.toFixed(1)}L${dx.toFixed(1)} ${dy.toFixed(1)}Z`,
+      );
+    }
+  }
+
+  return parts.join("");
+}
+
+export function projectSilhouettePath(shapeId: ThreePaceShape, pose: BotPose): string {
+  return projectSolidPath(shapeId, pose, 0.4);
+}
+
+function projectPlanetRingPaths(pose: BotPose): { back: string; front: string } {
+  const steps = 44;
+  const tiltX = 0.4;
+  const tiltZ = -0.3;
+  const backSegs: string[] = [];
+  const frontSegs: string[] = [];
+  const pts: { px: number; py: number; nz: number; persp: number }[] = [];
+
+  for (let i = 0; i <= steps; i++) {
+    const a = (i / steps) * Math.PI * 2;
+    const rx0 = Math.cos(a) * 1.32;
+    const rz0 = Math.sin(a) * 1.32;
+    const ry1 = -rz0 * Math.sin(tiltX) + 0.14;
+    const rz1 = rz0 * Math.cos(tiltX);
+    const rx2 = rx0 * Math.cos(tiltZ) - ry1 * Math.sin(tiltZ);
+    const ry2 = rx0 * Math.sin(tiltZ) + ry1 * Math.cos(tiltZ);
+    pts.push(projectPoint3D(rx2, ry2, rz1, pose));
+  }
+
+  const buildPath = (arr: { px: number; py: number }[]): string => {
+    if (arr.length < 2) return "";
+    let d = `M${arr[0]!.px.toFixed(1)} ${arr[0]!.py.toFixed(1)}`;
+    for (let i = 1; i < arr.length; i++) {
+      d += `L${arr[i]!.px.toFixed(1)} ${arr[i]!.py.toFixed(1)}`;
+    }
+    return d;
+  };
+
+  let curBack: { px: number; py: number }[] = [];
+  let curFront: { px: number; py: number }[] = [];
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i]!;
+    if (p.nz < 0) {
+      curBack.push(p);
+      if (curFront.length > 0) {
+        curFront.push(p);
+        frontSegs.push(buildPath(curFront));
+        curFront = [];
+      }
+    } else {
+      curFront.push(p);
+      if (curBack.length > 0) {
+        curBack.push(p);
+        backSegs.push(buildPath(curBack));
+        curBack = [];
+      }
+    }
+  }
+  if (curBack.length > 1) backSegs.push(buildPath(curBack));
+  if (curFront.length > 1) frontSegs.push(buildPath(curFront));
+  return { back: backSegs.join(" "), front: frontSegs.join(" ") };
+}
+
+function renderPlanetRings(pose: BotPose, color: string): { back: string; front: string } {
+  const r = projectPlanetRingPaths(pose);
+  const sw = (5.2 * pose.scale).toFixed(2);
+  const back = r.back
+    ? `<path d="${r.back}" fill="none" stroke="${color}" stroke-width="${sw}" stroke-linecap="round" />`
+    : "";
+  const front = r.front
+    ? `<path d="${r.front}" fill="none" stroke="${color}" stroke-width="${sw}" stroke-linecap="round" />`
+    : "";
+  return { back, front };
+}
+
+function projectRocketFlame(
+  pose: BotPose,
+  lt: number,
+  effectiveState: ThreePaceCoreState,
+  pokeTimer: number,
+): { d: string; opacity: number } {
+  const cycle = (lt % 3.4) / 3.4;
+  const burst =
+    effectiveState === "happy" ||
+    effectiveState === "celebrate" ||
+    effectiveState === "working" ||
+    effectiveState === "writing" ||
+    pokeTimer > 0
+      ? 1
+      : cycle < 0.32
+        ? Math.sin((cycle / 0.32) * Math.PI)
+        : 0;
+
+  if (burst <= 0.04) return { d: "", opacity: 0 };
+
+  const flicker = 0.85 + 0.28 * Math.sin(lt * 26);
+  const sway = Math.sin(lt * 18) * 0.08;
+  const len = (0.48 + 0.28 * burst) * flicker;
+  const baseL = projectPoint3D(-0.22, 0.84, 0, pose);
+  const baseR = projectPoint3D(0.22, 0.84, 0, pose);
+  const tip = projectPoint3D(sway, 0.86 + len, 0, pose);
+  const midL = projectPoint3D(-0.26 + sway * 0.4, 0.86 + len * 0.48, 0, pose);
+  const midR = projectPoint3D(0.26 + sway * 0.4, 0.86 + len * 0.48, 0, pose);
+  const d =
+    `M${baseL.px.toFixed(1)} ${baseL.py.toFixed(1)} ` +
+    `Q${midL.px.toFixed(1)} ${midL.py.toFixed(1)} ${tip.px.toFixed(1)} ${tip.py.toFixed(1)} ` +
+    `Q${midR.px.toFixed(1)} ${midR.py.toFixed(1)} ${baseR.px.toFixed(1)} ${baseR.py.toFixed(1)} Z`;
+  return { d, opacity: 0.72 * burst };
+}
+
+/* ── 6. Refined Optical Faces (Clean, Symmetric, Expressive) ───────────── */
+
+function getFaceMarkup(
+  faceType: ThreePaceFace,
+  state: ThreePaceCoreState,
+): { eyeL: string; eyeR: string; mouth: string } {
+  const c = state === "approval" ? "#FDE68A" : "#FFFFFF";
+  let eyeL: string;
+  let eyeR: string;
+  let mouth = "";
+
+  if (state === "happy" || state === "celebrate") {
+    eyeL = `<path d="M-5.2 1.6 C-3 -4.6 3 -4.6 5.2 1.6" fill="none" stroke="${c}" stroke-width="3.6" stroke-linecap="round" />`;
+    eyeR = eyeL;
+    mouth = `<path d="M-4.0 -0.6 C-1.8 3.6 1.8 3.6 4.0 -0.6" fill="none" stroke="${c}" stroke-width="2.6" stroke-linecap="round" />`;
+  } else if (state === "sleeping") {
+    eyeL = `<path d="M-5.0 -0.6 C-2.6 4.4 2.6 4.4 5.0 -0.6" fill="none" stroke="${c}" stroke-width="3.2" stroke-linecap="round" />`;
+    eyeR = eyeL;
+  } else if (state === "working" || state === "writing") {
+    eyeL = `<path d="M-5.2 -1.4 C-2.2 -1.0 2.4 -0.2 5.2 0.8 C5.0 4.0 2.4 5.4 -0.2 5.2 C-3.2 5.0 -5.2 2.4 -5.2 -1.4 Z" fill="${c}" />`;
+    eyeR = `<path d="M5.2 -1.4 C2.2 -1.0 -2.4 -0.2 -5.2 0.8 C-5.0 4.0 -2.4 5.4 0.2 5.2 C3.2 5.0 5.2 2.4 5.2 -1.4 Z" fill="${c}" />`;
+  } else if (state === "thinking") {
+    eyeL = `<ellipse cx="0" cy="-1.2" rx="4.2" ry="4.6" fill="${c}" />`;
+    eyeR = `<ellipse cx="0" cy="-1.4" rx="4.8" ry="5.2" fill="${c}" />`;
+    mouth = `<ellipse cx="0" cy="0.2" rx="2.0" ry="1.7" fill="${c}" />`;
+  } else if (state === "approval") {
+    eyeL = `<ellipse cx="0" cy="0" rx="4.6" ry="5.0" fill="${c}" />`;
+    eyeR = `<ellipse cx="0" cy="0" rx="4.6" ry="5.0" fill="${c}" />`;
+    mouth = `<path d="M-3.2 0.2 C-1.2 1.2 1.2 1.2 3.2 0.2" fill="none" stroke="${c}" stroke-width="2.5" stroke-linecap="round" />`;
+  } else if (state === "listening" || state === "alerting") {
+    const rx = state === "alerting" ? "4.8" : "4.5";
+    const ry = state === "alerting" ? "5.2" : "4.9";
+    eyeL = `<ellipse cx="0" cy="0" rx="${rx}" ry="${ry}" fill="${c}" />`;
+    eyeR = eyeL;
+    mouth =
+      state === "alerting"
+        ? `<circle cx="0" cy="0.4" r="2.1" fill="${c}" />`
+        : `<circle cx="0" cy="0.1" r="1.7" fill="${c}" opacity="0.88" />`;
+  } else if (state === "searching") {
+    eyeL = `<ellipse cx="0" cy="0" rx="5.0" ry="4.2" fill="${c}" />`;
+    eyeR = eyeL;
+  } else if (state === "queued") {
+    eyeL = `<ellipse cx="0" cy="0" rx="4.2" ry="4.6" fill="${c}" />`;
+    eyeR = eyeL;
+    mouth = `<path d="M-3.2 0 L3.2 0" fill="none" stroke="${c}" stroke-width="2.4" stroke-linecap="round" />`;
+  } else {
+    switch (faceType) {
+      case "sweet":
+        eyeL = `<ellipse cx="0" cy="0" rx="4.2" ry="4.7" fill="${c}" />`;
+        eyeR = `<ellipse cx="0" cy="0" rx="4.2" ry="4.7" fill="${c}" />`;
+        mouth = `<path d="M-3.0 -0.6 C-1.2 2.2 1.2 2.2 3.0 -0.6" fill="none" stroke="${c}" stroke-width="2.4" stroke-linecap="round" />`;
+        break;
+      case "smile":
+        eyeL = `<path d="M-5.0 1.5 C-2.8 -4.4 2.8 -4.4 5.0 1.5" fill="none" stroke="${c}" stroke-width="3.5" stroke-linecap="round" />`;
+        eyeR = eyeL;
+        mouth = `<path d="M-2.6 -0.3 C-0.9 2.0 0.9 2.0 2.6 -0.3" fill="none" stroke="${c}" stroke-width="2.3" stroke-linecap="round" opacity="0.92" />`;
+        break;
+      case "cool":
+        eyeL = `<path d="M-5.0 -0.2 C-3.2 -3.2 3.2 -3.2 5.0 -0.2 C3.8 3.6 -3.8 3.6 -5.0 -0.2 Z" fill="${c}" />`;
+        eyeR = eyeL;
+        mouth = `<path d="M-2.8 -0.2 C-1.0 2.0 1.4 2.0 3.0 -0.4" fill="none" stroke="${c}" stroke-width="2.3" stroke-linecap="round" opacity="0.9" />`;
+        break;
+      case "wink":
+        eyeL = `<ellipse cx="0" cy="0" rx="4.2" ry="4.7" fill="${c}" />`;
+        eyeR = `<path d="M-4.8 1.4 C-2.6 -4.0 2.6 -4.0 4.8 1.4" fill="none" stroke="${c}" stroke-width="3.4" stroke-linecap="round" />`;
+        mouth = `<path d="M-3.0 -0.5 C-1.2 2.4 1.2 2.4 3.0 -0.5" fill="none" stroke="${c}" stroke-width="2.4" stroke-linecap="round" />`;
+        break;
+      case "spark":
+        eyeL = `<path d="M0 -4.6 C2.3 -2.1 3.6 -1.1 5.2 0 C3.6 1.1 2.3 2.1 0 4.6 C-2.3 2.1 -3.6 1.1 -5.2 0 C-3.6 -1.1 -2.3 -2.1 0 -4.6 Z" fill="${c}" />`;
+        eyeR = eyeL;
+        mouth = `<path d="M-2.6 -0.2 C-0.8 1.8 0.8 1.8 2.6 -0.2" fill="none" stroke="${c}" stroke-width="2.3" stroke-linecap="round" opacity="0.9" />`;
+        break;
+      case "curious":
+      default:
+        eyeL = `<ellipse cx="0" cy="0" rx="4.3" ry="4.8" fill="${c}" />`;
+        eyeR = `<ellipse cx="0" cy="0" rx="4.3" ry="4.8" fill="${c}" />`;
+        mouth = `<circle cx="0" cy="0.2" r="1.7" fill="${c}" opacity="0.9" />`;
+        break;
+    }
+  }
+  return { eyeL, eyeR, mouth };
+}
 
 export function renderProjectedFace(
   face: ThreePaceFace,
   state: ThreePaceCoreState,
   pose: BotPose,
   blinkScale: number,
+  shape?: ThreePaceShape,
 ): string {
-  const eyeYaw = pose.yaw * 1.04 + pose.eyeLeadX;
-  const eyePitch = pose.pitch * 1.04 + pose.eyeLeadY;
-  const qFace = quatFromEuler(eyeYaw, eyePitch, pose.roll);
+  const spec = shape ? getContourSpec(shape) : null;
+  const faceX = spec?.faceX ?? 0;
+  const faceY = spec?.faceY ?? 0;
+  const faceZ = spec?.faceZ ?? 0.82;
+  const eyeSpread = shape === "snowman" ? 0.2 : 0.24;
 
-  const left = projectPoint3D(-0.25, -0.02, 0.92, pose, qFace);
-  const right = projectPoint3D(0.25, -0.02, 0.92, pose, qFace);
-  const mouth = projectPoint3D(0, 0.21, 0.92, pose, qFace);
+  const eyeYaw = pose.yaw * 1.06 + pose.eyeLeadX;
+  const eyePitch = pose.pitch * 1.06 + pose.eyeLeadY;
+  const fPose: BotPose = { ...pose, yaw: eyeYaw, pitch: eyePitch };
 
-  const c = state === "approval" ? "#FDE68A" : "#FFFFFF";
-  const rotDeg = (pose.roll * 180) / Math.PI;
-  let out = "";
+  const left = projectPoint3D(faceX - eyeSpread, faceY, faceZ, fPose);
+  const right = projectPoint3D(faceX + eyeSpread, faceY, faceZ, fPose);
+  const mouthPt = projectPoint3D(faceX, faceY + 0.2, faceZ, fPose);
+  const rot = (pose.roll * 180) / Math.PI;
+  const m = getFaceMarkup(face, state);
 
-  const drawEye = (pt: { px: number; py: number; nz: number; persp: number }, side: "L" | "R"): string => {
-    if (pt.nz < 0.14) return "";
-    const vis = Math.min(1, (pt.nz - 0.14) / 0.35);
-    const foreshortenX = Math.max(0.42, pt.nz) * pt.persp * pose.scale;
-    const scaleY = pt.persp * pose.scale * (state === "sleeping" ? 1 : blinkScale);
-    const tf = `translate(${pt.px.toFixed(2)} ${pt.py.toFixed(2)}) rotate(${rotDeg.toFixed(1)}) scale(${foreshortenX.toFixed(3)} ${scaleY.toFixed(3)})`;
-
-    if (state === "happy" || state === "celebrate") {
-      return `<g transform="${tf}" opacity="${vis.toFixed(2)}"><path d="M-5.5 1.8 Q0 -5 5.5 1.8" fill="none" stroke="${c}" stroke-width="3.4" stroke-linecap="round" /></g>`;
-    }
-    if (state === "sleeping") {
-      return `<g transform="${tf}" opacity="${vis.toFixed(2)}"><path d="M-5.2 -0.6 Q0 4.6 5.2 -0.6" fill="none" stroke="${c}" stroke-width="3.2" stroke-linecap="round" /></g>`;
-    }
-    if (state === "working" || state === "writing") {
-      const slant =
-        side === "L"
-          ? "M-5.8 -2.2 L5.8 0.2 C5.8 3.6 3.2 5.4 0 5.4 C-3.2 5.4 -5.8 2.8 -5.8 -2.2 Z"
-          : "M5.8 -2.2 L-5.8 0.2 C-5.8 3.6 -3.2 5.4 0 5.4 C3.2 5.4 5.8 2.8 5.8 -2.2 Z";
-      return `<g transform="${tf}" opacity="${vis.toFixed(2)}"><path d="${slant}" fill="${c}" /></g>`;
-    }
-    if (state === "thinking") {
-      const r = side === "L" ? 4.3 : 5.3;
-      return `<g transform="${tf}" opacity="${vis.toFixed(2)}"><circle cx="0" cy="-1.2" r="${r}" fill="${c}" /></g>`;
-    }
-    if (state === "approval") {
-      return `<g transform="${tf}" opacity="${vis.toFixed(2)}"><circle cx="0" cy="0" r="5.2" fill="${c}" /></g>`;
-    }
-    if (state === "listening" || state === "alerting") {
-      const r = state === "alerting" ? 5.4 : 5.1;
-      return `<g transform="${tf}" opacity="${vis.toFixed(2)}"><circle cx="0" cy="0" r="${r}" fill="${c}" /></g>`;
-    }
-    if (state === "searching") {
-      return `<g transform="${tf}" opacity="${vis.toFixed(2)}"><ellipse cx="0" cy="0" rx="5.2" ry="4.4" fill="${c}" /></g>`;
-    }
-
-    switch (face) {
-      case "boba": {
-        const r = side === "L" ? 5.2 : 4.2;
-        return `<g transform="${tf}" opacity="${vis.toFixed(2)}"><circle cx="0" cy="0" r="${r}" fill="${c}" /></g>`;
-      }
-      case "crescent":
-        return `<g transform="${tf}" opacity="${vis.toFixed(2)}"><path d="M-5.2 1.8 Q0 -4.5 5.2 1.8" fill="none" stroke="${c}" stroke-width="3.3" stroke-linecap="round" /></g>`;
-      case "chill":
-        return `<g transform="${tf}" opacity="${vis.toFixed(2)}"><path d="M-5.4 -1.6 L5.4 -1.6 C5.4 2.4 3 4.8 0 4.8 C-3 4.8 -5.4 2.4 -5.4 -1.6 Z" fill="${c}" /></g>`;
-      case "wink":
-        return side === "L"
-          ? `<g transform="${tf}" opacity="${vis.toFixed(2)}"><circle cx="0" cy="0" r="4.8" fill="${c}" /></g>`
-          : `<g transform="${tf}" opacity="${vis.toFixed(2)}"><path d="M-5 1.6 Q0 -4.2 5 1.6" fill="none" stroke="${c}" stroke-width="3.3" stroke-linecap="round" /></g>`;
-      case "oval":
-        return `<g transform="${tf}" opacity="${vis.toFixed(2)}"><rect x="-5.6" y="-2.9" width="11.2" height="5.8" rx="2.9" fill="${c}" /></g>`;
-      case "wide":
-      default:
-        return `<g transform="${tf}" opacity="${vis.toFixed(2)}"><circle cx="0" cy="0" r="4.8" fill="${c}" /></g>`;
-    }
+  const wrap = (
+    markup: string,
+    pt: { px: number; py: number; nz: number; persp: number },
+    useBlink: boolean,
+  ): string => {
+    if (!markup || pt.nz < 0.14) return "";
+    const vis = Math.min(1, (pt.nz - 0.14) / 0.34);
+    const fx = Math.max(0.42, Math.min(1.04, pt.nz / faceZ)) * pt.persp * pose.scale;
+    const fy = pt.persp * pose.scale * (useBlink && state !== "sleeping" ? blinkScale : 1);
+    const tf = `translate(${pt.px.toFixed(2)} ${pt.py.toFixed(2)}) rotate(${rot.toFixed(1)}) scale(${fx.toFixed(3)} ${fy.toFixed(3)})`;
+    return `<g transform="${tf}" opacity="${vis.toFixed(2)}">${markup}</g>`;
   };
 
-  out += drawEye(left, "L") + drawEye(right, "R");
-
-  if (mouth.nz > 0.25) {
-    const mVis = Math.min(1, (mouth.nz - 0.25) / 0.35);
-    const mTf = `translate(${mouth.px.toFixed(2)} ${mouth.py.toFixed(2)}) rotate(${rotDeg.toFixed(1)}) scale(${(Math.max(0.45, mouth.nz) * mouth.persp * pose.scale).toFixed(3)} ${(mouth.persp * pose.scale).toFixed(3)})`;
-    if (state === "happy" || state === "celebrate") {
-      out += `<g transform="${mTf}" opacity="${mVis.toFixed(2)}"><path d="M-4.2 -0.5 Q0 4.2 4.2 -0.5" fill="none" stroke="${c}" stroke-width="2.6" stroke-linecap="round" /></g>`;
-    } else if (state === "thinking" || state === "listening") {
-      out += `<g transform="${mTf}" opacity="${(mVis * 0.85).toFixed(2)}"><circle cx="0" cy="0" r="1.9" fill="${c}" /></g>`;
-    } else if (state === "approval" || state === "queued") {
-      out += `<g transform="${mTf}" opacity="${mVis.toFixed(2)}"><path d="M-3.5 0 L3.5 0" fill="none" stroke="${c}" stroke-width="2.5" stroke-linecap="round" /></g>`;
-    } else if (state === "alerting") {
-      out += `<g transform="${mTf}" opacity="${mVis.toFixed(2)}"><circle cx="0" cy="0.5" r="2.3" fill="${c}" /></g>`;
-    } else if (state === "idle" && (face === "boba" || face === "wink")) {
-      out += `<g transform="${mTf}" opacity="${(mVis * 0.88).toFixed(2)}"><path d="M-3.4 -0.4 Q0 2.8 3.4 -0.4" fill="none" stroke="${c}" stroke-width="2.4" stroke-linecap="round" /></g>`;
-    } else if (state === "idle" && face === "wide") {
-      out += `<g transform="${mTf}" opacity="${(mVis * 0.82).toFixed(2)}"><circle cx="0" cy="0" r="1.7" fill="${c}" /></g>`;
-    }
-  }
-
-  return out;
+  return wrap(m.eyeL, left, true) + wrap(m.eyeR, right, true) + wrap(m.mouth, mouthPt, false);
 }
 
 function renderAccessories(state: ThreePaceCoreState, color: string, t: number): string {
   if (state === "celebrate") {
-    const s1 = 0.65 + 0.45 * Math.sin(t * 7);
-    const s2 = 0.65 + 0.45 * Math.sin(t * 7 + 2);
-    const s3 = 0.65 + 0.45 * Math.sin(t * 7 + 4);
+    const s1 = 0.5 + 0.5 * Math.sin(t * 6.5);
+    const s2 = 0.5 + 0.5 * Math.sin(t * 6.5 + 2);
+    const s3 = 0.5 + 0.5 * Math.sin(t * 6.5 + 4);
     return (
-      `<circle cx="14" cy="20" r="${(2.6 * s1).toFixed(2)}" fill="#F97316" opacity="${s1.toFixed(2)}" />` +
-      `<circle cx="86" cy="18" r="${(2.4 * s2).toFixed(2)}" fill="#10B981" opacity="${s2.toFixed(2)}" />` +
-      `<circle cx="88" cy="46" r="${(2.0 * s3).toFixed(2)}" fill="#3B82F6" opacity="${s3.toFixed(2)}" />`
+      `<circle cx="14" cy="20" r="2.4" fill="#F97316" opacity="${s1.toFixed(2)}" />` +
+      `<circle cx="86" cy="18" r="2.2" fill="#10B981" opacity="${s2.toFixed(2)}" />` +
+      `<circle cx="88" cy="46" r="1.8" fill="#3B82F6" opacity="${s3.toFixed(2)}" />`
     );
   }
   if (state === "thinking") {
-    const p1 = 0.45 + 0.45 * Math.sin(t * 4);
-    const p2 = 0.45 + 0.45 * Math.sin(t * 4 - 1.2);
+    const p1 = 0.45 + 0.45 * Math.sin(t * 3.8);
+    const p2 = 0.45 + 0.45 * Math.sin(t * 3.8 - 1.1);
     return (
-      `<circle cx="83" cy="22" r="2.6" fill="${color}" opacity="${p1.toFixed(2)}" />` +
-      `<circle cx="90" cy="13" r="1.7" fill="${color}" opacity="${p2.toFixed(2)}" />`
+      `<circle cx="84" cy="20" r="2.5" fill="${color}" opacity="${p1.toFixed(2)}" />` +
+      `<circle cx="91" cy="12" r="1.6" fill="${color}" opacity="${p2.toFixed(2)}" />`
     );
   }
   if (state === "working") {
     const deg = (t * 170) % 360;
-    return `<circle cx="50" cy="53" r="44" fill="none" stroke="${color}" stroke-width="2.2" stroke-dasharray="22 254" stroke-linecap="round" opacity="0.6" transform="rotate(${deg.toFixed(1)} 50 53)" />`;
+    return `<circle cx="50" cy="53" r="44" fill="none" stroke="${color}" stroke-width="2.2" stroke-dasharray="22 254" stroke-linecap="round" opacity="0.55" transform="rotate(${deg.toFixed(1)} 50 53)" />`;
   }
   if (state === "searching") {
     const phase = (t * 0.95) % 1;
@@ -828,7 +1608,6 @@ const MAX_STATIC_CACHE = 240;
 
 function computePoseScale(fill?: number): number {
   if (typeof fill !== "number" || !Number.isFinite(fill)) return 1;
-  // Default fill in BotAvatar is 0.6; map 0.6 -> 1.0 nicely while honoring custom fills
   return Math.max(0.55, Math.min(1.25, fill / 0.6));
 }
 
@@ -841,8 +1620,8 @@ export function renderThreePaceBotInnerMarkup(
   blinkScale = 1,
   t = 0,
 ): { backRing: string; bodyPath: string; faceMarkup: string; frontRing: string; accMarkup: string } {
-  const bodyPath = projectSilhouettePath(shape, pose);
-  const faceMarkup = renderProjectedFace(face, state, pose, blinkScale);
+  const bodyPath = projectSolidPath(shape, pose, t);
+  const faceMarkup = renderProjectedFace(face, state, pose, blinkScale, shape);
   const accMarkup = renderAccessories(state, ink, t);
   if (shape === "planet") {
     const rings = renderPlanetRings(pose, ink);
@@ -869,14 +1648,14 @@ export function renderThreePaceBotSvg(opts: StaticBotSvgOptions): string {
   }
 
   const pose: BotPose = { ...REST_POSE_BASE, scale };
-  const parts = renderThreePaceBotInnerMarkup(shape, face, ink, state, pose, 1, 0);
+  const parts = renderThreePaceBotInnerMarkup(shape, face, ink, state, pose, 1, 0.4);
   const svg =
     `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 100 100" shape-rendering="geometricPrecision" style="display:block;overflow:visible;">` +
-    parts.accMarkup +
     parts.backRing +
-    `<path d="${parts.bodyPath}" fill="${ink}" />` +
+    `<path d="${parts.bodyPath}" fill="${ink}" stroke="${ink}" stroke-width="1.0" stroke-linejoin="round" />` +
     parts.faceMarkup +
     parts.frontRing +
+    parts.accMarkup +
     `</svg>`;
 
   if (STATIC_SVG_CACHE.size >= MAX_STATIC_CACHE) {
@@ -894,18 +1673,18 @@ export function renderThreePaceSilhouetteSvg(opts: StaticBotSvgOptions): string 
   const size = opts.size ?? 32;
   const scale = computePoseScale(opts.fill);
   const pose: BotPose = { ...REST_POSE_BASE, scale };
-  const bodyPath = projectSilhouettePath(shape, pose);
+  const bodyPath = projectSolidPath(shape, pose, 0.4);
   const rings = shape === "planet" ? renderPlanetRings(pose, "#000000") : { back: "", front: "" };
   return (
     `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 100 100" shape-rendering="geometricPrecision" style="display:block;overflow:visible;">` +
     rings.back +
-    `<path d="${bodyPath}" fill="#000000" />` +
+    `<path d="${bodyPath}" fill="#000000" stroke="#000000" stroke-width="1.05" stroke-linejoin="round" />` +
     rings.front +
     `</svg>`
   );
 }
 
-/* ── 8. Shared Single-rAF Live Spring Controller ───────────────────────── */
+/* ── 8. Shared Single-rAF Choreographed 3D Live Controller ─────────────── */
 
 export interface ThreePaceBotControllerOptions {
   seed: string;
@@ -957,7 +1736,7 @@ function masterTick(now: number) {
   masterRafId = null;
   if (activeControllers.size === 0) return;
 
-  const dt = Math.min(0.05, Math.max(0.001, (now - masterLastTime) / 1000));
+  const dt = Math.min(0.04, Math.max(0.001, (now - masterLastTime) / 1000));
   masterLastTime = now;
   const t = now / 1000;
 
@@ -972,6 +1751,15 @@ function masterTick(now: number) {
     masterRafId = window.requestAnimationFrame(masterTick);
   }
 }
+
+type IdleClipType = "rest" | "look_l" | "look_r" | "hop" | "tilt_curious" | "bob";
+const IDLE_CLIPS: readonly Exclude<IdleClipType, "rest">[] = [
+  "look_l",
+  "look_r",
+  "hop",
+  "tilt_curious",
+  "bob",
+];
 
 class LiveBotActor implements ThreePaceBotController {
   private container: HTMLElement;
@@ -1010,11 +1798,20 @@ class LiveBotActor implements ThreePaceBotController {
   private blinkTimer: number;
   private blinkScale = 1;
 
-  private accEl: SVGGElement;
-  private backRingEl: SVGGElement;
+  private clipType: IdleClipType = "rest";
+  private clipTimer: number;
+  private clipDuration = 1.8;
+  private clipElapsed = 0;
+  private renderedFaceKey = "";
+
+  private ringBackEl: SVGPathElement;
+  private rocketFlameEl: SVGPathElement;
   private bodyEl: SVGPathElement;
-  private faceEl: SVGGElement;
-  private frontRingEl: SVGGElement;
+  private eyeLEl: SVGGElement;
+  private eyeREl: SVGGElement;
+  private mouthEl: SVGGElement;
+  private ringFrontEl: SVGPathElement;
+  private accEl: SVGGElement;
 
   constructor(container: HTMLElement, opts: ThreePaceBotControllerOptions) {
     this.container = container;
@@ -1026,8 +1823,10 @@ class LiveBotActor implements ThreePaceBotController {
     this.isStatic = Boolean(opts.isStatic);
     this.followPointer = Boolean(opts.followPointer);
     this.interactive = opts.interactive ?? true;
-    this.phase = (hashSeed(opts.seed) % 628) / 100;
-    this.blinkTimer = 1.6 + ((hashSeed(opts.seed + ":b") % 350) / 100);
+    const h = hashSeed(opts.seed);
+    this.phase = (h % 628) / 100;
+    this.blinkTimer = 1.4 + ((hashSeed(opts.seed + ":b") % 340) / 100);
+    this.clipTimer = 0.5 + ((h % 5) * 0.55);
 
     const svgNS = "http://www.w3.org/2000/svg";
     const svg = document.createElementNS(svgNS, "svg");
@@ -1038,18 +1837,43 @@ class LiveBotActor implements ThreePaceBotController {
     svg.style.display = "block";
     svg.style.overflow = "visible";
 
-    this.accEl = document.createElementNS(svgNS, "g");
-    this.backRingEl = document.createElementNS(svgNS, "g");
+    const ringSw = (5.2 * this.poseScale).toFixed(2);
+    this.ringBackEl = document.createElementNS(svgNS, "path");
+    this.ringBackEl.setAttribute("fill", "none");
+    this.ringBackEl.setAttribute("stroke", this.ink);
+    this.ringBackEl.setAttribute("stroke-width", ringSw);
+    this.ringBackEl.setAttribute("stroke-linecap", "round");
+
+    this.rocketFlameEl = document.createElementNS(svgNS, "path");
+    this.rocketFlameEl.setAttribute("fill", this.ink);
+    this.rocketFlameEl.setAttribute("opacity", "0");
+
     this.bodyEl = document.createElementNS(svgNS, "path");
     this.bodyEl.setAttribute("fill", this.ink);
-    this.faceEl = document.createElementNS(svgNS, "g");
-    this.frontRingEl = document.createElementNS(svgNS, "g");
+    this.bodyEl.setAttribute("stroke", this.ink);
+    this.bodyEl.setAttribute("stroke-width", "1.0");
+    this.bodyEl.setAttribute("stroke-linejoin", "round");
 
-    svg.appendChild(this.accEl);
-    svg.appendChild(this.backRingEl);
+    this.eyeLEl = document.createElementNS(svgNS, "g");
+    this.eyeREl = document.createElementNS(svgNS, "g");
+    this.mouthEl = document.createElementNS(svgNS, "g");
+
+    this.ringFrontEl = document.createElementNS(svgNS, "path");
+    this.ringFrontEl.setAttribute("fill", "none");
+    this.ringFrontEl.setAttribute("stroke", this.ink);
+    this.ringFrontEl.setAttribute("stroke-width", ringSw);
+    this.ringFrontEl.setAttribute("stroke-linecap", "round");
+
+    this.accEl = document.createElementNS(svgNS, "g");
+
+    svg.appendChild(this.ringBackEl);
+    svg.appendChild(this.rocketFlameEl);
     svg.appendChild(this.bodyEl);
-    svg.appendChild(this.faceEl);
-    svg.appendChild(this.frontRingEl);
+    svg.appendChild(this.eyeLEl);
+    svg.appendChild(this.eyeREl);
+    svg.appendChild(this.mouthEl);
+    svg.appendChild(this.ringFrontEl);
+    svg.appendChild(this.accEl);
 
     container.replaceChildren(svg);
 
@@ -1057,8 +1881,7 @@ class LiveBotActor implements ThreePaceBotController {
       ensurePointerListener();
     }
 
-    // Immediate zero-timer rest render
-    this.renderFrame(0);
+    this.renderFrame(0.4);
     this.syncActivation();
   }
 
@@ -1103,11 +1926,11 @@ class LiveBotActor implements ThreePaceBotController {
   setState(next: ThreePaceCoreState) {
     if (this.destroyed || this.state === next) return;
     this.state = next;
+    this.yaw = this.yaw % (Math.PI * 2);
     if (this.isStatic) {
-      this.renderFrame(0);
+      this.renderFrame(0.4);
       return;
     }
-    // Kick the loop so even returning to "idle" smoothly spring-settles to rest before sleeping!
     activeControllers.add(this);
     scheduleMasterLoop();
   }
@@ -1126,7 +1949,7 @@ class LiveBotActor implements ThreePaceBotController {
 
   poke(kind: "spin" | "nod" | "bounce" = "bounce") {
     if (this.destroyed || this.isStatic) return;
-    this.pokeTimer = 0.65;
+    this.pokeTimer = 0.58;
     if (kind === "spin") {
       this.vyaw += 11.5;
       this.voy -= 14;
@@ -1136,11 +1959,11 @@ class LiveBotActor implements ThreePaceBotController {
       this.vpitch += 5.4;
       this.voy -= 8;
     } else {
-      this.vsx += 4.6;
-      this.vsy -= 4.8;
-      this.voy -= 16;
-      this.vroll += (Math.random() > 0.5 ? 1 : -1) * 4.2;
-      this.vyaw += (Math.random() > 0.5 ? 1 : -1) * 3.8;
+      this.vsx += 3.2;
+      this.vsy -= 3.4;
+      this.voy -= 26;
+      this.vyaw += (Math.random() > 0.5 ? 1 : -1) * 5.2;
+      this.vroll += (Math.random() > 0.5 ? 1 : -1) * 4.8;
     }
     activeControllers.add(this);
     scheduleMasterLoop();
@@ -1169,27 +1992,106 @@ class LiveBotActor implements ThreePaceBotController {
       if (rect.width > 0 && rect.height > 0) {
         const cx = rect.left + rect.width * 0.5;
         const cy = rect.top + rect.height * 0.5;
-        const dx = (globalPointerX - cx) / 280;
-        const dy = (globalPointerY - cy) / 280;
-        const mag = Math.hypot(dx, dy);
+        const dx = globalPointerX - cx;
+        const dy = globalPointerY - cy;
+        const dist = Math.hypot(dx, dy);
+        const gazeWeight = 0.35 + 0.65 * Math.exp(-dist / 360);
+        const ndx = dx / 260;
+        const ndy = dy / 260;
+        const mag = Math.hypot(ndx, ndy);
         const clamp = mag > 1 ? 1 / mag : 1;
-        gazeYaw = dx * clamp * 0.34;
-        gazePitch = dy * clamp * 0.24;
+        gazeYaw = ndx * clamp * 0.42 * gazeWeight;
+        gazePitch = ndy * clamp * 0.28 * gazeWeight;
       }
     }
 
     let directYaw = false;
     if (this.state === "idle") {
       if (activeLoop) {
+        tYaw = 0;
+        tPitch = 0;
+        tRoll = 0;
+
+        if (this.clipType === "rest") {
+          this.clipTimer -= dt;
+          if (this.clipTimer <= 0) {
+            this.clipType = IDLE_CLIPS[Math.floor(Math.random() * IDLE_CLIPS.length)]!;
+            this.clipElapsed = 0;
+            this.clipDuration =
+              this.clipType === "hop" ? 0.95 : this.clipType === "bob" ? 1.1 : 1.9;
+          }
+        } else {
+          this.clipElapsed += dt;
+          const u = Math.min(1, this.clipElapsed / this.clipDuration);
+          const env =
+            u < 0.22
+              ? Math.sin((u / 0.22) * Math.PI * 0.5)
+              : u > 0.76
+                ? Math.sin(((1 - u) / 0.24) * Math.PI * 0.5)
+                : 1;
+          if (this.clipType === "look_l") {
+            tYaw = -0.44 * env;
+            tPitch = -0.1 * env;
+            tRoll = -0.1 * env;
+            tEyeLeadX = -0.12 * env;
+          } else if (this.clipType === "look_r") {
+            tYaw = 0.44 * env;
+            tPitch = -0.08 * env;
+            tRoll = 0.1 * env;
+            tEyeLeadX = 0.12 * env;
+          } else if (this.clipType === "tilt_curious") {
+            tRoll = 0.22 * env;
+            tPitch = -0.16 * env;
+            tYaw = 0.18 * env;
+            tOy = -2.2 * env;
+          } else if (this.clipType === "hop") {
+            if (u < 0.22) {
+              const k = Math.sin((u / 0.22) * Math.PI);
+              tSx = 1 + k * 0.12;
+              tSy = 1 - k * 0.13;
+              tOy = k * 2.0;
+            } else if (u < 0.76) {
+              const p = (u - 0.22) / 0.54;
+              const arc = Math.sin(p * Math.PI);
+              tSx = 1 - arc * 0.07;
+              tSy = 1 + arc * 0.09;
+              tOy = -arc * 8.5;
+              tYaw = Math.sin(p * Math.PI) * 0.24;
+              tPitch = -0.14 * arc;
+            } else {
+              const p = (u - 0.76) / 0.24;
+              const k = Math.sin(p * Math.PI);
+              tSx = 1 + k * 0.11;
+              tSy = 1 - k * 0.11;
+              tOy = k * 1.6;
+            }
+          } else if (this.clipType === "bob") {
+            const b2 = Math.sin(u * Math.PI * 2);
+            tPitch = Math.max(0, b2) * 0.22;
+            tSx = 1 + Math.max(0, b2) * 0.07;
+            tSy = 1 - Math.max(0, b2) * 0.07;
+            tOy = -Math.max(0, -b2) * 2.5;
+          }
+          if (u >= 1) {
+            this.clipType = "rest";
+            this.clipTimer = 1.0 + Math.random() * 2.2;
+          }
+        }
+
+        tYaw = tYaw * 0.65 + gazeYaw;
+        tPitch = tPitch * 0.7 + gazePitch;
+        tRoll += gazeYaw * 0.18;
+        tEyeLeadX += gazeYaw * 0.14;
+        tEyeLeadY += gazePitch * 0.1;
+
         const breathe = Math.sin(lt * 2.1);
-        tYaw = this.hovered || this.followPointer ? gazeYaw : REST_POSE_BASE.yaw;
-        tPitch = this.hovered || this.followPointer ? gazePitch : REST_POSE_BASE.pitch;
-        tRoll = (this.hovered || this.followPointer ? gazeYaw * 0.16 : REST_POSE_BASE.roll) + Math.sin(lt * 1.4) * 0.025;
-        tSx = 1 + breathe * 0.022;
-        tSy = 1 - breathe * 0.022;
-        tOy = -Math.abs(breathe) * 1.5;
-        tEyeLeadX = gazeYaw * 0.12;
-        tEyeLeadY = gazePitch * 0.1;
+        const squish = this.shape === "mochi" ? 0.042 : 0.026;
+        tSx += breathe * squish;
+        tSy -= breathe * squish;
+        tOy -= Math.max(0, breathe) * 1.4;
+        if (this.shape === "ghost") {
+          tOy += Math.sin(lt * 2.4) * 2.6 - 2.0;
+        }
       }
     } else if (this.state === "listening") {
       const breathe = Math.sin(lt * 2.6);
@@ -1202,39 +2104,38 @@ class LiveBotActor implements ThreePaceBotController {
       tEyeLeadX = gazeYaw * 0.14;
       tEyeLeadY = -0.05;
     } else if (this.state === "thinking") {
-      tYaw = -0.34 + Math.sin(lt * 1.2) * 0.16;
-      tPitch = -0.34 + Math.cos(lt * 1.6) * 0.09;
+      tYaw = -0.38 + Math.sin(lt * 1.2) * 0.14;
+      tPitch = -0.32 + Math.cos(lt * 1.5) * 0.08;
       tRoll = -0.18 + Math.sin(lt * 1.2) * 0.06;
-      tSx = 0.98;
-      tSy = 1.03;
-      tOy = -2.2 + Math.sin(lt * 2) * 1.4;
-      tEyeLeadX = -0.14;
-      tEyeLeadY = -0.18;
+      tSx = 0.97;
+      tSy = 1.04;
+      tOy = -2.4 + Math.sin(lt * 2.1) * 1.4;
+      tEyeLeadX = -0.12;
+      tEyeLeadY = -0.14;
     } else if (this.state === "working") {
-      const beat = Math.sin(lt * 7.5);
-      tYaw = gazeYaw * 0.3 + Math.sin(lt * 3.6) * 0.22;
-      tPitch = 0.12 + beat * 0.12;
-      tRoll = Math.sin(lt * 3.6) * 0.08;
+      const beat = Math.sin(lt * 7.2);
+      tYaw = gazeYaw * 0.35 + Math.sin(lt * 3.2) * 0.24;
+      tPitch = 0.12 + beat * 0.11;
+      tRoll = Math.sin(lt * 3.2) * 0.09;
       tSx = 1 + beat * 0.055;
       tSy = 1 - beat * 0.055;
-      tOy = -Math.max(0, beat) * 2.5;
+      tOy = -Math.max(0, beat) * 2.8;
     } else if (this.state === "approval") {
-      const sway = Math.sin(lt * 2.6);
-      const nod = Math.sin(lt * 5.2) * 0.08;
-      tYaw = gazeYaw * 0.4 + sway * 0.24;
-      tPitch = -0.04 + nod;
-      tRoll = sway * 0.12;
+      const sway = Math.sin(lt * 2.5);
+      tYaw = gazeYaw * 0.45 + sway * 0.28;
+      tPitch = -0.06;
+      tRoll = sway * 0.14;
       tSx = 1.03;
       tSy = 1.03;
-      tOy = -2;
+      tOy = -2.2;
     } else if (this.state === "happy") {
-      const bounce = Math.abs(Math.sin(lt * 4.4));
-      tYaw = Math.sin(lt * 2.2) * 0.3;
-      tPitch = -0.1 * bounce;
-      tRoll = Math.sin(lt * 4.4) * 0.14;
-      tSx = 1.05 - bounce * 0.09;
-      tSy = 0.95 + bounce * 0.1;
-      tOy = -bounce * 5.5;
+      const bounce = Math.abs(Math.sin(lt * 4.5));
+      tYaw = Math.sin(lt * 2.25) * 0.36;
+      tPitch = -0.14 * bounce;
+      tRoll = Math.sin(lt * 4.5) * 0.16;
+      tSx = 1.08 - bounce * 0.12;
+      tSy = 0.92 + bounce * 0.13;
+      tOy = -bounce * 7.5;
     } else if (this.state === "celebrate") {
       const cycle = (lt % 2.1) / 2.1;
       if (cycle < 0.18) {
@@ -1244,15 +2145,16 @@ class LiveBotActor implements ThreePaceBotController {
         tOy = k * 3;
       } else if (cycle < 0.78) {
         const p = (cycle - 0.18) / 0.6;
+        const ease = p < 0.5 ? 2 * p * p : 1 - Math.pow(-2 * p + 2, 2) / 2;
         const arc = Math.sin(p * Math.PI);
-        this.yaw = p * Math.PI * 2;
+        this.yaw = ease * Math.PI * 2;
         this.vyaw = 0;
         directYaw = true;
-        tPitch = -0.18 * arc;
-        tRoll = Math.sin(p * Math.PI * 2) * 0.14;
-        tSx = 0.93;
-        tSy = 1.08;
-        tOy = -arc * 12;
+        tPitch = -0.2 * arc;
+        tRoll = Math.sin(p * Math.PI * 2) * 0.15;
+        tSx = 0.92;
+        tSy = 1.09;
+        tOy = -arc * 14;
       } else {
         const p = (cycle - 0.78) / 0.22;
         const k = Math.sin(p * Math.PI);
@@ -1309,28 +2211,28 @@ class LiveBotActor implements ThreePaceBotController {
     }
 
     if (!directYaw) {
-      [this.yaw, this.vyaw] = stepSpring(this.yaw, this.vyaw, tYaw, 90, 9.5, dt);
+      [this.yaw, this.vyaw] = stepSpring(this.yaw, this.vyaw, tYaw, 92, 10.5, dt);
     }
-    [this.pitch, this.vpitch] = stepSpring(this.pitch, this.vpitch, tPitch, 90, 9.5, dt);
-    [this.roll, this.vroll] = stepSpring(this.roll, this.vroll, tRoll, 85, 8.8, dt);
-    [this.sx, this.vsx] = stepSpring(this.sx, this.vsx, tSx, 180, 10.5, dt);
-    [this.sy, this.vsy] = stepSpring(this.sy, this.vsy, tSy, 180, 10.5, dt);
-    [this.ox, this.vox] = stepSpring(this.ox, this.vox, tOx, 160, 11, dt);
-    [this.oy, this.voy] = stepSpring(this.oy, this.voy, tOy, 160, 11, dt);
+    [this.pitch, this.vpitch] = stepSpring(this.pitch, this.vpitch, tPitch, 92, 10.5, dt);
+    [this.roll, this.vroll] = stepSpring(this.roll, this.vroll, tRoll, 88, 10.0, dt);
+    [this.sx, this.vsx] = stepSpring(this.sx, this.vsx, tSx, 185, 11.2, dt);
+    [this.sy, this.vsy] = stepSpring(this.sy, this.vsy, tSy, 185, 11.2, dt);
+    [this.ox, this.vox] = stepSpring(this.ox, this.vox, tOx, 165, 11.2, dt);
+    [this.oy, this.voy] = stepSpring(this.oy, this.voy, tOy, 175, 11.5, dt);
     [this.eyeLeadX, this.veyeLeadX] = stepSpring(this.eyeLeadX, this.veyeLeadX, tEyeLeadX, 110, 11, dt);
     [this.eyeLeadY, this.veyeLeadY] = stepSpring(this.eyeLeadY, this.veyeLeadY, tEyeLeadY, 110, 11, dt);
 
     if (activeLoop) {
       this.blinkTimer -= dt;
       if (this.blinkTimer <= 0) {
-        this.blinkTimer = 2.4 + Math.random() * 4.2;
+        this.blinkTimer = 2.2 + Math.random() * 4.0;
       }
       const isBlinkWindow =
-        this.blinkTimer < 0.13 &&
+        this.blinkTimer < 0.12 &&
         this.state !== "happy" &&
         this.state !== "celebrate" &&
         this.state !== "sleeping";
-      this.blinkScale += ((isBlinkWindow ? 0.08 : 1) - this.blinkScale) * Math.min(1, dt * 28);
+      this.blinkScale += ((isBlinkWindow ? 0.05 : 1) - this.blinkScale) * Math.min(1, dt * 34);
     } else {
       this.blinkScale += (1 - this.blinkScale) * Math.min(1, dt * 20);
     }
@@ -1342,7 +2244,6 @@ class LiveBotActor implements ThreePaceBotController {
     this.renderFrame(lt);
 
     if (!activeLoop && this.isSettled()) {
-      // Snap cleanly to rest pose and sleep with 0% CPU
       this.yaw = REST_POSE_BASE.yaw;
       this.pitch = REST_POSE_BASE.pitch;
       this.roll = REST_POSE_BASE.roll;
@@ -1353,14 +2254,24 @@ class LiveBotActor implements ThreePaceBotController {
       this.eyeLeadX = 0;
       this.eyeLeadY = 0;
       this.blinkScale = 1;
-      this.renderFrame(0);
+      this.renderFrame(0.4);
       return false;
     }
 
     return true;
   }
 
-  private renderFrame(t: number) {
+  private syncFaceDomIfNeeded(effectiveState: ThreePaceCoreState) {
+    const key = `${this.face}:${effectiveState}`;
+    if (this.renderedFaceKey === key) return;
+    this.renderedFaceKey = key;
+    const m = getFaceMarkup(this.face, effectiveState);
+    this.eyeLEl.innerHTML = m.eyeL;
+    this.eyeREl.innerHTML = m.eyeR;
+    this.mouthEl.innerHTML = m.mouth;
+  }
+
+  private renderFrame(lt: number) {
     const pose: BotPose = {
       yaw: this.yaw,
       pitch: this.pitch,
@@ -1373,13 +2284,72 @@ class LiveBotActor implements ThreePaceBotController {
       eyeLeadX: this.eyeLeadX,
       eyeLeadY: this.eyeLeadY,
     };
-    const visualState: ThreePaceCoreState = this.pokeTimer > 0.15 ? "happy" : this.state;
-    const parts = renderThreePaceBotInnerMarkup(this.shape, this.face, this.ink, visualState, pose, this.blinkScale, t);
-    this.accEl.innerHTML = parts.accMarkup;
-    this.backRingEl.innerHTML = parts.backRing;
-    this.bodyEl.setAttribute("d", parts.bodyPath);
-    this.faceEl.innerHTML = parts.faceMarkup;
-    this.frontRingEl.innerHTML = parts.frontRing;
+
+    const effectiveState: ThreePaceCoreState = this.pokeTimer > 0.12 ? "happy" : this.state;
+    this.syncFaceDomIfNeeded(effectiveState);
+
+    this.bodyEl.setAttribute("d", projectSolidPath(this.shape, pose, lt));
+
+    // Update face element transforms directly (zero DOM re-parse per frame)
+    const spec = getContourSpec(this.shape);
+    const faceX = spec.faceX ?? 0;
+    const faceY = spec.faceY ?? 0;
+    const faceZ = spec.faceZ ?? 0.82;
+    const eyeSpread = this.shape === "snowman" ? 0.2 : 0.24;
+
+    const eyeYaw = pose.yaw * 1.06 + pose.eyeLeadX;
+    const eyePitch = pose.pitch * 1.06 + pose.eyeLeadY;
+    const fPose: BotPose = { ...pose, yaw: eyeYaw, pitch: eyePitch };
+
+    const left = projectPoint3D(faceX - eyeSpread, faceY, faceZ, fPose);
+    const right = projectPoint3D(faceX + eyeSpread, faceY, faceZ, fPose);
+    const mouthPt = projectPoint3D(faceX, faceY + 0.2, faceZ, fPose);
+    const rot = (pose.roll * 180) / Math.PI;
+
+    const applyTransform = (
+      el: SVGGElement,
+      pt: { px: number; py: number; nz: number; persp: number },
+      useBlink: boolean,
+    ) => {
+      if (pt.nz < 0.14) {
+        el.setAttribute("opacity", "0");
+        return;
+      }
+      const vis = Math.min(1, (pt.nz - 0.14) / 0.34);
+      const fx = Math.max(0.42, Math.min(1.04, pt.nz / faceZ)) * pt.persp * pose.scale;
+      const fy =
+        pt.persp * pose.scale * (useBlink && effectiveState !== "sleeping" ? this.blinkScale : 1);
+      el.setAttribute("opacity", vis.toFixed(2));
+      el.setAttribute(
+        "transform",
+        `translate(${pt.px.toFixed(2)} ${pt.py.toFixed(2)}) rotate(${rot.toFixed(1)}) scale(${fx.toFixed(3)} ${fy.toFixed(3)})`,
+      );
+    };
+
+    applyTransform(this.eyeLEl, left, true);
+    applyTransform(this.eyeREl, right, true);
+    applyTransform(this.mouthEl, mouthPt, false);
+
+    if (this.shape === "planet") {
+      const r = projectPlanetRingPaths(pose);
+      this.ringBackEl.setAttribute("d", r.back);
+      this.ringFrontEl.setAttribute("d", r.front);
+    } else {
+      if (this.ringBackEl.hasAttribute("d")) this.ringBackEl.removeAttribute("d");
+      if (this.ringFrontEl.hasAttribute("d")) this.ringFrontEl.removeAttribute("d");
+    }
+
+    if (this.shape === "rocket") {
+      const flame = projectRocketFlame(pose, lt, effectiveState, this.pokeTimer);
+      if (flame.opacity > 0) {
+        this.rocketFlameEl.setAttribute("d", flame.d);
+        this.rocketFlameEl.setAttribute("opacity", flame.opacity.toFixed(2));
+      } else {
+        this.rocketFlameEl.setAttribute("opacity", "0");
+      }
+    }
+
+    this.accEl.innerHTML = renderAccessories(effectiveState, this.ink, lt);
   }
 
   destroy() {

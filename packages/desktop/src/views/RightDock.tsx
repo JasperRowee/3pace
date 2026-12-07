@@ -986,146 +986,133 @@ function RightMenuBody({
     const isStopping = Boolean(stoppingTaskIds[task.id]);
     const jumpMessageId = thread ? resolveTaskMessageId(task, threadMessages) : null;
 
-    const showActionRow = Boolean(
-      (thread && jumpMessageId) || (variant === "active" && isActiveTask),
-    );
+    const toggleExpanded = () => {
+      if (!hasDetails) return;
+      setExpandedTaskIds((prev) => ({ ...prev, [task.id]: !isExpanded }));
+    };
 
     return (
       <div key={task.id} className="flex flex-col">
         <div
+          role={hasDetails ? "button" : undefined}
+          tabIndex={hasDetails ? 0 : undefined}
+          onClick={toggleExpanded}
+          onKeyDown={
+            hasDetails
+              ? (e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    toggleExpanded();
+                  }
+                }
+              : undefined
+          }
           className={cn(
-            "flex w-full flex-col gap-1.5 rounded-[11px] px-2 py-2 transition-colors",
-            hasDetails && "hover:bg-[var(--bg-subtle)]",
+            "flex w-full min-w-0 items-start gap-2.5 rounded-[11px] px-2 py-2 text-left transition-colors outline-none focus:outline-none",
+            hasDetails ? "cursor-pointer hover:bg-[var(--bg-subtle)]" : "cursor-default",
           )}
         >
-          {/* Row 1: Bot avatar + full-width title + compact progress badge */}
-          <button
-            type="button"
-            onClick={() => {
-              if (!hasDetails) return;
-              setExpandedTaskIds((prev) => ({ ...prev, [task.id]: !isExpanded }));
-            }}
-            className={cn(
-              "flex w-full min-w-0 items-start gap-2.5 border-0 bg-transparent p-0 text-left outline-none focus:outline-none",
-              hasDetails ? "cursor-pointer" : "cursor-default",
-            )}
-          >
-            <div className="mt-0.5 shrink-0">
-              <TaskBotBadge bot={bot} status={task.status} />
+          <div className="mt-0.5 shrink-0">
+            <TaskBotBadge bot={bot} status={task.status} />
+          </div>
+
+          <div className="flex min-w-0 flex-1 flex-col gap-1">
+            <div className="flex items-start justify-between gap-1.5">
+              <span
+                className={cn(
+                  "min-w-0 flex-1 break-words text-[12.5px] leading-[1.4] text-[var(--ink-primary)]",
+                  variant === "done" ? "line-clamp-2" : "line-clamp-2 font-medium",
+                )}
+              >
+                {task.title}
+              </span>
+              <span className="-mt-[3px] flex shrink-0 items-center gap-1">
+                <span className="tp-tabular text-[10.5px] text-[var(--ink-muted)]">
+                  {ratioLabel}
+                </span>
+                {thread && jumpMessageId ? (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      dispatchJumpToMessage(thread.id, jumpMessageId);
+                      onClosePopover?.();
+                    }}
+                    title="前往气泡"
+                    aria-label="前往气泡"
+                    className="tp-press inline-flex h-[26px] w-[26px] shrink-0 cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent p-0 text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+                  >
+                    <ArrowUpRight size={14} strokeWidth={1.9} />
+                  </button>
+                ) : null}
+                {variant === "active" && isActiveTask ? (
+                  <button
+                    type="button"
+                    disabled={isStopping}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void handleStopTaskLine(task.id);
+                    }}
+                    title="停止任务"
+                    aria-label="停止任务"
+                    className="tp-press inline-flex h-[26px] w-[26px] shrink-0 cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent p-0 transition-colors hover:bg-[color-mix(in_srgb,var(--status-danger)_12%,transparent)] disabled:opacity-45"
+                    style={{ color: "var(--status-danger)" }}
+                  >
+                    {isStopping ? (
+                      <Loader2 size={12} className="animate-spin" />
+                    ) : (
+                      <Square size={10} fill="currentColor" strokeWidth={1.6} />
+                    )}
+                  </button>
+                ) : null}
+                {hasDetails ? (
+                  isExpanded ? (
+                    <ChevronDown size={11.5} className="text-[var(--ink-muted)]" />
+                  ) : (
+                    <ChevronRight size={11.5} className="text-[var(--ink-muted)]" />
+                  )
+                ) : null}
+              </span>
             </div>
 
-            <div className="flex min-w-0 flex-1 flex-col gap-1">
-              <div className="flex items-start justify-between gap-2">
-                <span
-                  className={cn(
-                    "min-w-0 flex-1 break-words text-[12.5px] leading-[1.4] text-[var(--ink-primary)]",
-                    variant === "done" ? "line-clamp-2" : "line-clamp-2 font-medium",
-                  )}
-                >
-                  {task.title}
-                </span>
-                <span className="mt-[2px] flex shrink-0 items-center gap-0.5">
-                  <span className="tp-tabular text-[10.5px] text-[var(--ink-muted)]">
-                    {ratioLabel}
-                  </span>
-                  {hasDetails ? (
-                    isExpanded ? (
-                      <ChevronDown size={11.5} className="text-[var(--ink-muted)]" />
-                    ) : (
-                      <ChevronRight size={11.5} className="text-[var(--ink-muted)]" />
-                    )
-                  ) : null}
-                </span>
+            {variant === "done" ? (
+              <div className="flex items-center gap-1.5 text-[10.5px] leading-none text-[var(--ink-muted)]">
+                {bot?.name ? <span className="truncate">{bot.name}</span> : null}
+                {bot?.name && hasSubagents ? <span aria-hidden="true">·</span> : null}
+                {hasSubagents ? <span className="tp-tabular shrink-0">{subagentProgressText}</span> : null}
+                {(bot?.name || hasSubagents) && timeLabel ? <span aria-hidden="true">·</span> : null}
+                {timeLabel ? <span className="tp-tabular shrink-0">{timeLabel}</span> : null}
               </div>
-
-              {variant === "done" ? (
+            ) : (
+              <div className="flex flex-col gap-1">
                 <div className="flex items-center gap-1.5 text-[10.5px] leading-none text-[var(--ink-muted)]">
                   {bot?.name ? <span className="truncate">{bot.name}</span> : null}
                   {bot?.name && hasSubagents ? <span aria-hidden="true">·</span> : null}
-                  {hasSubagents ? <span className="tp-tabular shrink-0">{subagentProgressText}</span> : null}
-                  {(bot?.name || hasSubagents) && timeLabel ? <span aria-hidden="true">·</span> : null}
-                  {timeLabel ? <span className="tp-tabular shrink-0">{timeLabel}</span> : null}
+                  {hasSubagents ? (
+                    <span className="tp-tabular shrink-0">{subagentProgressText}</span>
+                  ) : null}
                 </div>
-              ) : (
-                <div className="flex flex-col gap-1">
-                  <div className="flex items-center gap-1.5 text-[10.5px] leading-none text-[var(--ink-muted)]">
-                    {bot?.name ? <span className="truncate">{bot.name}</span> : null}
-                    {bot?.name && hasSubagents ? <span aria-hidden="true">·</span> : null}
-                    {hasSubagents ? (
-                      <span className="tp-tabular shrink-0">{subagentProgressText}</span>
-                    ) : null}
-                  </div>
+                <div
+                  className="h-[2.5px] w-full overflow-hidden rounded-full"
+                  style={{ background: "var(--bg-subtle)" }}
+                >
                   <div
-                    className="h-[2.5px] w-full overflow-hidden rounded-full"
-                    style={{ background: "var(--bg-subtle)" }}
-                  >
-                    <div
-                      className={cn(
-                        "h-full rounded-full transition-all duration-300",
-                        task.status === "running" && "animate-pulse",
-                      )}
-                      style={{
-                        width: `${Math.max(pct, task.status === "running" ? 14 : 0)}%`,
-                        background:
-                          task.status === "waiting_user"
-                            ? "var(--status-warning)"
-                            : "var(--ink-primary)",
-                      }}
-                    />
-                  </div>
+                    className={cn(
+                      "h-full rounded-full transition-all duration-300",
+                      task.status === "running" && "animate-pulse",
+                    )}
+                    style={{
+                      width: `${Math.max(pct, task.status === "running" ? 14 : 0)}%`,
+                      background:
+                        task.status === "waiting_user"
+                          ? "var(--status-warning)"
+                          : "var(--ink-primary)",
+                    }}
+                  />
                 </div>
-              )}
-            </div>
-          </button>
-
-          {/* Row 2: Action buttons on subtle hairline sub-row so title is never squeezed */}
-          {showActionRow ? (
-            <div
-              className="flex items-center justify-end gap-1.5 pl-[30px] pt-1"
-              style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
-            >
-              {thread && jumpMessageId ? (
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    dispatchJumpToMessage(thread.id, jumpMessageId);
-                    onClosePopover?.();
-                  }}
-                  title="跳转到对应消息气泡"
-                  className="tp-press inline-flex h-[20px] shrink-0 cursor-pointer items-center gap-0.5 rounded-full border-0 px-2 text-[10px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
-                  style={{
-                    background: "var(--bg-subtle)",
-                    border: "0.5px solid var(--edge-hairline)",
-                  }}
-                >
-                  <span>前往气泡</span>
-                  <ArrowUpRight size={10} strokeWidth={2} className="shrink-0" />
-                </button>
-              ) : null}
-
-              {variant === "active" && isActiveTask ? (
-                <button
-                  type="button"
-                  disabled={isStopping}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    void handleStopTaskLine(task.id);
-                  }}
-                  title="停止此任务"
-                  className="tp-press inline-flex h-[20px] shrink-0 cursor-pointer items-center gap-1 rounded-full px-2 text-[10px] font-medium transition-colors disabled:opacity-50"
-                  style={{
-                    background: "color-mix(in srgb, var(--status-danger) 10%, transparent)",
-                    border: "0.5px solid color-mix(in srgb, var(--status-danger) 28%, transparent)",
-                    color: "var(--status-danger)",
-                  }}
-                >
-                  <Square size={7} fill="currentColor" className="shrink-0" />
-                  <span>{isStopping ? "停止中" : "停止"}</span>
-                </button>
-              ) : null}
-            </div>
-          ) : null}
+              </div>
+            )}
+          </div>
         </div>
 
         {hasDetails && isExpanded ? (
@@ -1478,14 +1465,31 @@ function RightMenuBody({
                           <span className="truncate text-[12px] font-medium text-[var(--ink-primary)]">
                             {subBot?.name || w.subscriberBotName}
                           </span>
-                          <span
-                            className="shrink-0 rounded-full px-1.5 py-[1px] text-[10px] text-[var(--ink-secondary)]"
-                            style={{
-                              background: "var(--bg-subtle)",
-                              border: "0.5px solid var(--edge-hairline)",
-                            }}
-                          >
-                            {formatWakeupTriggerLabel(w)}
+                          <span className="flex shrink-0 items-center gap-1">
+                            <span
+                              className="shrink-0 rounded-full px-1.5 py-[1px] text-[10px] text-[var(--ink-secondary)]"
+                              style={{
+                                background: "var(--bg-subtle)",
+                                border: "0.5px solid var(--edge-hairline)",
+                              }}
+                            >
+                              {formatWakeupTriggerLabel(w)}
+                            </span>
+                            {thread && w.cardMessageId ? (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  dispatchJumpToMessage(thread.id, w.cardMessageId!);
+                                  onClosePopover?.();
+                                }}
+                                title="前往气泡"
+                                aria-label="前往气泡"
+                                className="tp-press inline-flex h-[26px] w-[26px] shrink-0 cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent p-0 text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+                              >
+                                <ArrowUpRight size={14} strokeWidth={1.9} />
+                              </button>
+                            ) : null}
                           </span>
                         </div>
                         {w.instruction ? (
@@ -1519,20 +1523,6 @@ function RightMenuBody({
                         <X size={10} strokeWidth={2} />
                         <span>{isCancelling ? "取消中" : "取消"}</span>
                       </button>
-                      {thread && w.cardMessageId ? (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            dispatchJumpToMessage(thread.id, w.cardMessageId!);
-                            onClosePopover?.();
-                          }}
-                          className="tp-press ml-auto inline-flex h-[22px] cursor-pointer items-center gap-0.5 rounded-[6px] border-0 px-1.5 text-[10px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
-                          style={{ background: "var(--bg-subtle)" }}
-                        >
-                          <span>前往气泡</span>
-                          <ArrowUpRight size={10} strokeWidth={2} />
-                        </button>
-                      ) : null}
                     </div>
                   </div>
                 );

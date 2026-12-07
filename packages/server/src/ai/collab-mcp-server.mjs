@@ -497,6 +497,122 @@ const TOOLS = [
     },
   },
   {
+    name: "list_workflow_nets",
+    description:
+      "List all available 3pace WorkflowNets (id, name, description, nodes) so you can inspect built-in or saved workflows before running or composing an ephemeral workflow.",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "run_ephemeral_workflow",
+    description:
+      "Start a real ephemeral WorkflowNetRun in the current thread via 3pace's WorkflowNet engine (POST /api/workflow-nets/run-ephemeral) without polluting saved workflows. Supports sequential steps, parallel `fork` branches with explicit `model` / `botId` / `role` / `workMode`, `approval` gate, and `review` / final audit node.",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: {
+          type: "string",
+          description: "Concise workflow title displayed in the Live Task Card.",
+        },
+        taskPrompt: {
+          type: "string",
+          description: "Overall task goal / prompt fed into the workflow trigger.",
+        },
+        description: {
+          type: "string",
+          description: "Optional short description of this ephemeral workflow.",
+        },
+        nodes: {
+          type: "array",
+          description:
+            "Ordered workflow nodes: sequential `agent` steps, parallel `fork`/`parallel` branches (with explicit `model`/`botId`/`role`/`workMode`), `approval`/`gate` node if requested, and `review` final audit node.",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string", description: "Optional node ID." },
+              type: {
+                type: "string",
+                enum: ["agent", "parallel", "fork", "gate", "approval", "review", "loop", "action"],
+                description: "Node type ('fork' aliases 'parallel', 'approval' aliases 'gate', 'review' aliases read-only audit 'agent').",
+              },
+              label: { type: "string", description: "Human-readable step label." },
+              instruction: { type: "string", description: "Task instruction for this node (supports {{prev.output}} / {{nodeId.output}})." },
+              role: { type: "string", description: "Optional specialist role label." },
+              model: { type: "string", description: "Optional explicit model name (e.g. 'claude-opus-5-5', '6.2 Astra', 'gpt-5.4')." },
+              botId: { type: "string", description: "Optional target teammate bot ID." },
+              botName: { type: "string", description: "Optional target teammate bot name." },
+              workMode: {
+                type: "string",
+                enum: ["direct", "tdd", "readonly"],
+                description: "Execution mode: 'direct', 'tdd' (Red-Green-Refactor), or 'readonly'.",
+              },
+              access: {
+                type: "string",
+                enum: ["read", "write"],
+                description: "Optional access boundary ('read' or 'write').",
+              },
+              requireApproval: { type: "boolean", description: "Optional approval gate after this node." },
+              approverKind: { type: "string", enum: ["requester", "owner"] },
+              verifyCommand: { type: "string", description: "Optional verification shell command." },
+              maxRounds: { type: "integer", description: "Optional max rounds for loop nodes." },
+              branches: {
+                type: "array",
+                description: "Parallel branches for 'fork' / 'parallel' nodes.",
+                items: {
+                  type: "object",
+                  properties: {
+                    id: { type: "string" },
+                    label: { type: "string" },
+                    role: { type: "string" },
+                    model: { type: "string" },
+                    botId: { type: "string" },
+                    botName: { type: "string" },
+                    workMode: { type: "string", enum: ["direct", "tdd", "readonly"] },
+                    access: { type: "string", enum: ["read", "write"] },
+                    instruction: { type: "string" },
+                    task: { type: "string" },
+                  },
+                },
+              },
+              config: { type: "object", description: "Optional raw WorkflowNetNodeConfig overrides." },
+            },
+          },
+        },
+        edges: {
+          type: "array",
+          description: "Optional explicit DAG edges ({ from, to, condition? }); auto-chained sequentially if omitted.",
+          items: {
+            type: "object",
+            properties: {
+              from: { type: "string" },
+              to: { type: "string" },
+              condition: { type: "string" },
+            },
+            required: ["from", "to"],
+          },
+        },
+        threadId: {
+          type: "string",
+          description: "Optional thread ID (defaults to THREEPACE_THREAD_ID).",
+        },
+        dryRun: {
+          type: "boolean",
+          description: "Optional dry-run mode for testing.",
+        },
+        async: {
+          type: "boolean",
+          description: "Whether to execute asynchronously in the background (default true).",
+        },
+      },
+      required: ["name", "taskPrompt", "nodes"],
+    },
+  },
+  {
     name: "dispatch_parallel_tasks",
     description:
       "Dispatch 2 to 5 parallel subtasks directly to room Bots or subagent workers even without an attached workflow. Returns tracked taskLineId and taskIds immediately.",
@@ -1092,6 +1208,54 @@ async function handleToolCall(name, args = {}) {
       ...(typeof safeArgs.netName === "string" && safeArgs.netName.trim() ? { netName: safeArgs.netName.trim() } : {}),
       ...(typeof safeArgs.triggerInput === "string" ? { triggerInput: safeArgs.triggerInput } : {}),
       ...(Array.isArray(safeArgs.dynamicBlocks) ? { dynamicBlocks: safeArgs.dynamicBlocks } : {}),
+    });
+  }
+
+  if (name === "list_workflow_nets") {
+    const res = await callServer("GET", "/api/workflow-nets");
+    if (res && Array.isArray(res.nets)) {
+      return {
+        ok: true,
+        nets: res.nets.map((net) => ({
+          id: net.id,
+          name: net.name,
+          description: net.description || "",
+          kind: net.kind,
+          enabled: net.enabled,
+          nodes: Array.isArray(net.nodes)
+            ? net.nodes.map((n) => ({
+                id: n.id,
+                type: n.type,
+                label: n.label,
+                ...(n.config?.blockKind ? { blockKind: n.config.blockKind } : {}),
+              }))
+            : [],
+        })),
+      };
+    }
+    return res;
+  }
+
+  if (name === "run_ephemeral_workflow") {
+    const taskPrompt =
+      typeof safeArgs.taskPrompt === "string"
+        ? safeArgs.taskPrompt
+        : typeof safeArgs.triggerInput === "string"
+          ? safeArgs.triggerInput
+          : "";
+    return await callServer("POST", "/api/workflow-nets/run-ephemeral", {
+      name: typeof safeArgs.name === "string" && safeArgs.name.trim() ? safeArgs.name.trim() : "临时工作流",
+      ...(typeof safeArgs.description === "string" && safeArgs.description.trim()
+        ? { description: safeArgs.description.trim() }
+        : {}),
+      taskPrompt,
+      triggerInput: taskPrompt,
+      nodes: Array.isArray(safeArgs.nodes) ? safeArgs.nodes : [],
+      ...(Array.isArray(safeArgs.edges) ? { edges: safeArgs.edges } : {}),
+      threadId: safeArgs.threadId || DEFAULT_THREAD_ID || null,
+      createdBy: "bot",
+      ...(typeof safeArgs.dryRun === "boolean" ? { dryRun: safeArgs.dryRun } : {}),
+      ...(typeof safeArgs.async === "boolean" ? { async: safeArgs.async } : {}),
     });
   }
 

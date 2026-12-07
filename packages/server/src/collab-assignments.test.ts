@@ -338,6 +338,8 @@ describe("3-Primitive Chorus3 Collaboration & Workflow Core", () => {
       "commit_design_spec",
       "create_workflow_net",
       "run_workflow_net",
+      "list_workflow_nets",
+      "run_ephemeral_workflow",
       "dispatch_parallel_tasks",
       "start_blind_review",
       "start_task_loop",

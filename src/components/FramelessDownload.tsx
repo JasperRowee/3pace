@@ -1,8 +1,17 @@
 import "../styles/frameless-dark-dl.css";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import QRCode from "qrcode";
-import { ChevronDown, ChevronUp, Download, ExternalLink, QrCode, Smartphone, Star } from "lucide-react";
+import {
+  ChevronDown,
+  ChevronUp,
+  Download,
+  ExternalLink,
+  QrCode,
+  Smartphone,
+  Star,
+} from "lucide-react";
 import { SITE_CONFIG, type LiveSiteData } from "../config/site.ts";
+import { useIsMobile } from "../hooks/useIsMobile.ts";
 import { useReveal } from "../hooks/useReveal.ts";
 import type { Lang } from "../i18n/useLang.ts";
 import { AppleLogo, GitHubLogo } from "./BrandIcons.tsx";
@@ -25,10 +34,26 @@ export function FramelessDownload({
   onOpenTestFlight,
 }: FramelessDownloadProps) {
   const zh = lang === "zh";
+  const isMobile = useIsMobile(768);
   const reveal = useReveal(0.14);
-  const [platform, setPlatform] = useState<"macos" | "ios">("macos");
+
+  const [platform, setPlatform] = useState<"macos" | "ios">(() => {
+    if (typeof window !== "undefined" && window.matchMedia("(max-width: 768px)").matches) {
+      return "ios";
+    }
+    return "macos";
+  });
   const [showQr, setShowQr] = useState(false);
   const [qrDataUrl, setQrDataUrl] = useState("");
+  const prevMobileRef = useRef(isMobile);
+
+  useEffect(() => {
+    if (prevMobileRef.current !== isMobile) {
+      prevMobileRef.current = isMobile;
+      setPlatform(isMobile ? "ios" : "macos");
+      setShowQr(false);
+    }
+  }, [isMobile]);
 
   useEffect(() => {
     if (!showQr || qrDataUrl) return;
@@ -71,34 +96,36 @@ export function FramelessDownload({
               : "Run every model and store every file locally on Mac, and stay in flow from iPhone over encrypted P2P."}
           </p>
 
-          {/* Dual-platform segmented switcher */}
-          <div
-            className="fd-seg st-3"
-            role="tablist"
-            aria-label={zh ? "选择下载平台" : "Select platform"}
-          >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={platform === "macos"}
-              onClick={() => setPlatform("macos")}
-              className={`fd-seg-btn ${platform === "macos" ? "is-active" : ""}`}
+          {/* Desktop: dual-platform segmented switcher */}
+          {!isMobile && (
+            <div
+              className="fd-seg st-3"
+              role="tablist"
+              aria-label={zh ? "选择下载平台" : "Select platform"}
             >
-              <AppleLogo size={15} />
-              <span>{zh ? "macOS 桌面端" : "macOS Desktop"}</span>
-            </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={platform === "macos"}
+                onClick={() => setPlatform("macos")}
+                className={`fd-seg-btn ${platform === "macos" ? "is-active" : ""}`}
+              >
+                <AppleLogo size={15} />
+                <span>{zh ? "macOS 桌面端" : "macOS Desktop"}</span>
+              </button>
 
-            <button
-              type="button"
-              role="tab"
-              aria-selected={platform === "ios"}
-              onClick={() => setPlatform("ios")}
-              className={`fd-seg-btn ${platform === "ios" ? "is-active" : ""}`}
-            >
-              <Smartphone size={15} />
-              <span>{zh ? "iOS 伴侣端" : "iOS Companion"}</span>
-            </button>
-          </div>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={platform === "ios"}
+                onClick={() => setPlatform("ios")}
+                className={`fd-seg-btn ${platform === "ios" ? "is-active" : ""}`}
+              >
+                <Smartphone size={15} />
+                <span>{zh ? "iOS 伴侣端" : "iOS Companion"}</span>
+              </button>
+            </div>
+          )}
 
           {/* Active platform panel (Zero card box) */}
           <div className="fd-stage st-4" role="tabpanel">
@@ -152,6 +179,22 @@ export function FramelessDownload({
                     </>
                   )}
                 </div>
+
+                {isMobile && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPlatform("ios");
+                      setShowQr(false);
+                    }}
+                    className="fd-mobile-switch"
+                  >
+                    <Smartphone size={15} />
+                    <span>
+                      {zh ? "返回 iOS TestFlight 下载" : "Back to iOS TestFlight"}
+                    </span>
+                  </button>
+                )}
               </>
             ) : (
               <>
@@ -166,28 +209,36 @@ export function FramelessDownload({
                   </span>
                 </button>
 
+                <div className="fd-ios-meta tabular">
+                  TestFlight · Build {siteData.testFlightBuild} · {siteData.minIos}
+                </div>
+
                 <button
                   type="button"
                   onClick={() => setShowQr((prev) => !prev)}
                   aria-expanded={showQr}
-                  className="fd-qr-toggle"
+                  className={isMobile ? "fd-qr-light-link" : "fd-qr-toggle"}
                 >
                   <QrCode size={15} />
                   <span>
-                    {showQr
-                      ? zh
-                        ? "收起扫码二维码"
-                        : "Hide QR Code"
-                      : zh
-                        ? "显示扫码二维码"
-                        : "Show QR Code"}
+                    {isMobile
+                      ? showQr
+                        ? zh
+                          ? "收起二维码"
+                          : "Hide QR code"
+                        : zh
+                          ? "给另一台设备扫码"
+                          : "Scan on another device"
+                      : showQr
+                        ? zh
+                          ? "收起扫码二维码"
+                          : "Hide QR Code"
+                        : zh
+                          ? "显示扫码二维码"
+                          : "Show QR Code"}
                   </span>
                   {showQr ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
                 </button>
-
-                <div className="fd-ios-meta tabular">
-                  TestFlight · Build {siteData.testFlightBuild} · {siteData.minIos}
-                </div>
 
                 {showQr && (
                   <div className="fd-qr-drawer">
@@ -195,7 +246,11 @@ export function FramelessDownload({
                       {qrDataUrl ? (
                         <img
                           src={qrDataUrl}
-                          alt={zh ? "Apple TestFlight 二维码" : "Apple TestFlight QR Code"}
+                          alt={
+                            zh
+                              ? "Apple TestFlight 二维码"
+                              : "Apple TestFlight QR Code"
+                          }
                         />
                       ) : (
                         <span style={{ fontSize: 12.5, color: "var(--ink-3)" }}>
@@ -231,6 +286,24 @@ export function FramelessDownload({
                       </li>
                     </ol>
                   </div>
+                )}
+
+                {isMobile && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPlatform("macos");
+                      setShowQr(false);
+                    }}
+                    className="fd-mobile-switch"
+                  >
+                    <AppleLogo size={14} />
+                    <span>
+                      {zh
+                        ? "查看 macOS 桌面端 (.dmg) 下载"
+                        : "View macOS Desktop (.dmg)"}
+                    </span>
+                  </button>
                 )}
               </>
             )}

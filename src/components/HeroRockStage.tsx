@@ -9,11 +9,27 @@ import {
   type CSSProperties,
   type PointerEvent,
 } from "react";
-import { ClaudeLogo, GeminiLogo, OpenAiLogo } from "./BrandIcons.tsx";
-import { RealBotAvatar, type DemoBot } from "./RealAvatars.tsx";
+import { Smartphone, Star } from "lucide-react";
+import {
+  AppleLogo,
+  ClaudeLogo,
+  GeminiLogo,
+  GitHubLogo,
+  OpenAiLogo,
+} from "./BrandIcons.tsx";
+import { RealBotAvatar, V4_BOT_ROSTER, type DemoBot } from "./RealAvatars.tsx";
 import { useFlagshipModels, type FlagshipLineup } from "../config/models.ts";
+import { SITE_CONFIG, type LiveSiteData } from "../config/site.ts";
+import { useIsMobile } from "../hooks/useIsMobile.ts";
 import type { Lang } from "../i18n/useLang.ts";
 import type { ThreePaceShape } from "../lib/avatarTokens.ts";
+
+export interface HeroRockStageProps {
+  lang: Lang;
+  siteData: LiveSiteData;
+  onDownloadMac: () => void;
+  onOpenTestFlight: () => void;
+}
 
 type StageMode = "rock" | "focus";
 type PokeKind = "spin" | "nod" | "bounce";
@@ -21,19 +37,37 @@ type ModelBrand = "claude" | "openai" | "gemini" | "grok";
 type ModelKey = keyof Pick<FlagshipLineup, "claude" | "claudeFast" | "openai" | "gemini" | "grok">;
 type FocusBotState = "working" | "thinking" | "searching" | "approval" | "writing";
 
-interface RockMember extends Pick<DemoBot, "id" | "avatarShape" | "avatarColor"> {
+interface HeroBotMember extends Pick<DemoBot, "id" | "avatarShape" | "avatarColor"> {
   name: string;
   brand: ModelBrand;
   modelKey: ModelKey;
   focusState: FocusBotState;
   lineZh: string;
   lineEn: string;
-  /** Negative phase offset (ms) within the 1034ms (116 BPM) groove cycle */
+  /** Negative phase offset (ms) within the 1034ms (~116 BPM) groove cycle */
   rockDelayMs: number;
   /** Alternating left/right sway direction */
   rockDir: 1 | -1;
-  /** Subtle vertical studio floor depth offset (px) */
-  restY: number;
+}
+
+interface PlacedDesktopBot {
+  member: HeroBotMember;
+  size: number;
+  xPct: number;
+  yCss: string;
+  tiltDeg: number;
+  zIndex: number;
+  waveOrderX: number;
+}
+
+interface PlacedMobileBot {
+  member: HeroBotMember;
+  size: number;
+  xCss: string;
+  yCss: string;
+  tiltDeg: number;
+  zIndex: number;
+  waveOrderX: number;
 }
 
 interface PokeEntry {
@@ -41,13 +75,73 @@ interface PokeEntry {
   kind: PokeKind;
 }
 
-const ROCK_MEMBERS: readonly RockMember[] = [
-  /* ── Lead 8 (Shown on Mobile <= 768px & Desktop) ── */
-  {
-    id: "rock-architect",
+function fromRoster(
+  shape: ThreePaceShape,
+  override: Omit<HeroBotMember, "id" | "avatarShape" | "avatarColor"> & { color?: string },
+): HeroBotMember {
+  const base = V4_BOT_ROSTER[shape];
+  return {
+    id: `hero-${shape}`,
+    avatarShape: base.avatarShape,
+    avatarColor: override.color ?? base.avatarColor,
+    name: override.name,
+    brand: override.brand,
+    modelKey: override.modelKey,
+    focusState: override.focusState,
+    lineZh: override.lineZh,
+    lineEn: override.lineEn,
+    rockDelayMs: override.rockDelayMs,
+    rockDir: override.rockDir,
+  };
+}
+
+/* ── 14 Authentic V4 3D Members ─────────────────────────────────── */
+const HERO_BOTS = {
+  // 4 Title-flanking peekers (desktop wide margins; top 3 also peek on mobile)
+  star: fromRoster("star", {
+    name: "Arena",
+    brand: "gemini",
+    modelKey: "gemini",
+    focusState: "searching",
+    lineZh: "刚完成 1,240 场盲测对战的匿名胜率统计",
+    lineEn: "Benchmarked 1,240 Blind Arena head-to-head runs",
+    rockDelayMs: -120,
+    rockDir: 1,
+  }),
+  birdie: fromRoster("birdie", {
+    name: "Triage",
+    brand: "claude",
+    modelKey: "claudeFast",
+    focusState: "searching",
+    lineZh: "已过滤 148 条群聊噪音，仅置顶 2 条要事",
+    lineEn: "Filtered 148 noisy pings — surfaced 2 urgent items",
+    rockDelayMs: -410,
+    rockDir: -1,
+  }),
+  clover: fromRoster("clover", {
+    name: "Security",
+    brand: "claude",
+    modelKey: "claude",
+    focusState: "approval",
+    lineZh: "端到端 Iroh 密钥轮换完成，零明文落盘",
+    lineEn: "Rotated E2E Iroh keys with zero plaintext stored",
+    rockDelayMs: -680,
+    rockDir: 1,
+  }),
+  candy: fromRoster("candy", {
+    name: "Release",
+    brand: "openai",
+    modelKey: "openai",
+    focusState: "working",
+    lineZh: "macOS arm64 公证签名已就绪，随时发布",
+    lineEn: "macOS arm64 notarization signed — ready to ship",
+    rockDelayMs: -260,
+    rockDir: -1,
+  }),
+
+  // 4 Foreground Heroes (76–88px desktop)
+  rocket: fromRoster("rocket", {
     name: "Architect",
-    avatarShape: "planet",
-    avatarColor: "#6170F0",
     brand: "claude",
     modelKey: "claude",
     focusState: "working",
@@ -55,201 +149,144 @@ const ROCK_MEMBERS: readonly RockMember[] = [
     lineEn: "Adding an idempotency lock to auth refresh",
     rockDelayMs: -80,
     rockDir: 1,
-    restY: 0,
-  },
-  {
-    id: "rock-reviewer",
+  }),
+  planet: fromRoster("planet", {
+    color: "#1084FE",
+    name: "Sync",
+    brand: "gemini",
+    modelKey: "gemini",
+    focusState: "working",
+    lineZh: "桌面端与 iPhone 伴侣端已完成端到端增量同步",
+    lineEn: "Delta-synced desktop state to iPhone companion",
+    rockDelayMs: -540,
+    rockDir: -1,
+  }),
+  penguin: fromRoster("penguin", {
     name: "Reviewer",
-    avatarShape: "cat",
-    avatarColor: "#00897B",
     brand: "openai",
     modelKey: "openai",
     focusState: "working",
-    lineZh: "42/42 并发边界单测通过，准备合并 PR",
+    lineZh: "42/42 并发边界单测通过，等你点一下合并 PR",
     lineEn: "42/42 concurrency edge tests passed — ready to merge",
-    rockDelayMs: -340,
-    rockDir: -1,
-    restY: -3,
-  },
-  {
-    id: "rock-researcher",
-    name: "Researcher",
-    avatarShape: "starlet",
-    avatarColor: "#FF6700",
-    brand: "gemini",
-    modelKey: "gemini",
-    focusState: "searching",
-    lineZh: "已读完 12 份架构文档，提炼出 3 个关键权衡",
-    lineEn: "Read 12 architecture RFCs, distilled 3 key trade-offs",
-    rockDelayMs: -610,
+    rockDelayMs: -330,
     rockDir: 1,
-    restY: 1,
-  },
-  {
-    id: "rock-sentinel",
+  }),
+  bear: fromRoster("bear", {
     name: "Sentinel",
-    avatarShape: "shield",
-    avatarColor: "#181A22",
     brand: "claude",
     modelKey: "claudeFast",
     focusState: "approval",
-    lineZh: "拦下高危 git push，等待本人确认放行",
+    lineZh: "拦下高危 git push --force，等待本人确认放行",
     lineEn: "Paused git push --force — awaiting your sign-off",
-    rockDelayMs: -210,
-    rockDir: -1,
-    restY: -2,
-  },
-  {
-    id: "rock-designer",
-    name: "Designer",
-    avatarShape: "bunny",
-    avatarColor: "#F06C94",
-    brand: "claude",
-    modelKey: "claude",
-    focusState: "writing",
-    lineZh: "刚调完纯白画布的微距光影与弹簧曲线",
-    lineEn: "Tuned studio shadows and spring motion curves",
-    rockDelayMs: -490,
-    rockDir: 1,
-    restY: 2,
-  },
-  {
-    id: "rock-leadpm",
-    name: "Lead PM",
-    avatarShape: "crown",
-    avatarColor: "#D9A600",
-    brand: "openai",
-    modelKey: "openai",
-    focusState: "thinking",
-    lineZh: "把本周 9 条用户反馈收敛成 2 个里程碑",
-    lineEn: "Distilled 9 user notes into 2 crisp milestones",
     rockDelayMs: -760,
     rockDir: -1,
-    restY: -2,
-  },
-  {
-    id: "rock-triage",
-    name: "Triage",
-    avatarShape: "sprout",
-    avatarColor: "#2F9E44",
+  }),
+
+  // 5 Midground Musicians (56–66px desktop)
+  puffer: fromRoster("puffer", {
+    name: "Researcher",
     brand: "gemini",
     modelKey: "gemini",
     focusState: "searching",
-    lineZh: "已过滤 148 条群聊噪音，仅置顶 2 条要事",
-    lineEn: "Filtered 148 noisy pings — surfaced 2 urgent items",
-    rockDelayMs: -140,
+    lineZh: "读完 12 份架构 RFC，提炼出 3 个关键权衡",
+    lineEn: "Read 12 architecture RFCs, distilled 3 trade-offs",
+    rockDelayMs: -200,
+    rockDir: -1,
+  }),
+  mochi: fromRoster("mochi", {
+    name: "Docs",
+    brand: "openai",
+    modelKey: "openai",
+    focusState: "writing",
+    lineZh: "已按最新 PR 自动同步中英双语 API 手册",
+    lineEn: "Synced bilingual API docs from the latest PR",
+    rockDelayMs: -610,
     rockDir: 1,
-    restY: 1,
-  },
-  {
-    id: "rock-debugger",
+  }),
+  bunny: fromRoster("bunny", {
+    name: "Designer",
+    brand: "claude",
+    modelKey: "claude",
+    focusState: "writing",
+    lineZh: "刚调完纯白画布的微距投影与弹簧曲线",
+    lineEn: "Tuned studio floor shadows and spring motion curves",
+    rockDelayMs: -470,
+    rockDir: -1,
+  }),
+  ghost: fromRoster("ghost", {
     name: "Debugger",
-    avatarShape: "ghost",
-    avatarColor: "#9159FE",
     brand: "grok",
     modelKey: "grok",
     focusState: "thinking",
     lineZh: "定位到 WebSocket 断线重连的内存泄漏点",
     lineEn: "Traced a memory leak in WebSocket reconnects",
-    rockDelayMs: -420,
-    rockDir: -1,
-    restY: 0,
-  },
-
-  /* ── Extended 6 (Full 14-Member Desktop Ensemble) ── */
-  {
-    id: "rock-security",
-    name: "Security",
-    avatarShape: "diamond",
-    avatarColor: "#1084FE",
-    brand: "claude",
-    modelKey: "claude",
-    focusState: "approval",
-    lineZh: "端到端 Iroh 密钥轮换完成，零明文落盘",
-    lineEn: "Rotated E2E Iroh keys with zero plaintext stored",
-    rockDelayMs: -690,
+    rockDelayMs: -840,
     rockDir: 1,
-    restY: -3,
-  },
-  {
-    id: "rock-docs",
-    name: "Docs",
-    avatarShape: "heart",
-    avatarColor: "#FF5E7E",
+  }),
+  crown: fromRoster("crown", {
+    name: "Lead PM",
     brand: "openai",
     modelKey: "openai",
-    focusState: "writing",
-    lineZh: "根据最新 PR 自动同步了双语 API 手册",
-    lineEn: "Auto-updated bilingual API docs from the latest PR",
-    rockDelayMs: -270,
+    focusState: "thinking",
+    lineZh: "把本周 9 条用户反馈收敛成 2 个清晰里程碑",
+    lineEn: "Distilled 9 user notes into 2 crisp milestones",
+    rockDelayMs: -150,
     rockDir: -1,
-    restY: 2,
-  },
-  {
-    id: "rock-sync",
-    name: "Sync",
-    avatarShape: "cloud",
-    avatarColor: "#00BCA6",
-    brand: "gemini",
-    modelKey: "gemini",
-    focusState: "working",
-    lineZh: "桌面端与 iPhone 伴侣端已完成增量同步",
-    lineEn: "Delta-synced desktop state to iPhone companion",
-    rockDelayMs: -540,
-    rockDir: 1,
-    restY: -1,
-  },
-  {
-    id: "rock-perf",
+  }),
+
+  // 1 Background Edge (46–50px desktop)
+  onigiri: fromRoster("onigiri", {
     name: "Perf Ops",
-    avatarShape: "flame",
-    avatarColor: "#FF8466",
     brand: "grok",
     modelKey: "grok",
     focusState: "working",
     lineZh: "把首屏渲染帧耗时从 24ms 压到 6.8ms",
     lineEn: "Cut first-paint frame time from 24ms to 6.8ms",
-    rockDelayMs: -830,
-    rockDir: -1,
-    restY: 1,
-  },
-  {
-    id: "rock-data",
-    name: "Data",
-    avatarShape: "acorn",
-    avatarColor: "#936439",
-    brand: "gemini",
-    modelKey: "gemini",
-    focusState: "searching",
-    lineZh: "正在比对盲测榜单 1,240 场匿名对战胜率",
-    lineEn: "Benchmarking 1,240 Blind Arena head-to-head runs",
-    rockDelayMs: -170,
+    rockDelayMs: -390,
     rockDir: 1,
-    restY: -2,
-  },
-  {
-    id: "rock-release",
-    name: "Release",
-    avatarShape: "flower",
-    avatarColor: "#B04CD6",
-    brand: "claude",
-    modelKey: "claudeFast",
-    focusState: "working",
-    lineZh: "macOS arm64 公证签名就绪，静候发布",
-    lineEn: "macOS arm64 notarization signed — ready to ship",
-    rockDelayMs: -460,
-    rockDir: -1,
-    restY: 0,
-  },
+  }),
+} as const;
+
+/* ── Desktop Freeform Choreography (4 Margin Peekers + 10 Stage) ── */
+const DESKTOP_PEEKERS: readonly PlacedDesktopBot[] = [
+  { member: HERO_BOTS.star, size: 48, xPct: 6.5, yCss: "56px", tiltDeg: -7, zIndex: 2, waveOrderX: 3 },
+  { member: HERO_BOTS.clover, size: 44, xPct: 11.5, yCss: "212px", tiltDeg: 6, zIndex: 2, waveOrderX: 8 },
+  { member: HERO_BOTS.birdie, size: 50, xPct: 93.5, yCss: "66px", tiltDeg: 7, zIndex: 2, waveOrderX: 95 },
+  { member: HERO_BOTS.candy, size: 44, xPct: 88.5, yCss: "218px", tiltDeg: -6, zIndex: 2, waveOrderX: 90 },
 ];
 
-// Verify all 14 shapes are valid ThreePaceShape tokens at compile time
-const _shapeCheck: readonly ThreePaceShape[] = ROCK_MEMBERS.map((m) => m.avatarShape);
-void _shapeCheck;
+const DESKTOP_STAGE_BOTS: readonly PlacedDesktopBot[] = [
+  { member: HERO_BOTS.onigiri, size: 48, xPct: 7, yCss: "36%", tiltDeg: -7, zIndex: 1, waveOrderX: 7 },
+  { member: HERO_BOTS.puffer, size: 64, xPct: 16, yCss: "66%", tiltDeg: 6, zIndex: 2, waveOrderX: 16 },
+  { member: HERO_BOTS.mochi, size: 62, xPct: 24, yCss: "26%", tiltDeg: -5, zIndex: 2, waveOrderX: 24 },
+  { member: HERO_BOTS.rocket, size: 86, xPct: 33, yCss: "64%", tiltDeg: -4, zIndex: 4, waveOrderX: 33 },
+  { member: HERO_BOTS.ghost, size: 58, xPct: 43, yCss: "22%", tiltDeg: 7, zIndex: 2, waveOrderX: 43 },
+  { member: HERO_BOTS.planet, size: 84, xPct: 52, yCss: "72%", tiltDeg: 3, zIndex: 4, waveOrderX: 52 },
+  { member: HERO_BOTS.crown, size: 64, xPct: 62, yCss: "34%", tiltDeg: -6, zIndex: 3, waveOrderX: 62 },
+  { member: HERO_BOTS.penguin, size: 80, xPct: 72, yCss: "68%", tiltDeg: 5, zIndex: 4, waveOrderX: 72 },
+  { member: HERO_BOTS.bunny, size: 60, xPct: 82, yCss: "28%", tiltDeg: -8, zIndex: 2, waveOrderX: 82 },
+  { member: HERO_BOTS.bear, size: 78, xPct: 91, yCss: "60%", tiltDeg: 4, zIndex: 4, waveOrderX: 91 },
+];
+
+/* ── Dedicated Mobile Choreography (3 Top Peekers + 6 Freeform) ─── */
+const MOBILE_TOP_PEEKERS: readonly PlacedMobileBot[] = [
+  { member: HERO_BOTS.star, size: 38, xCss: "22px", yCss: "30px", tiltDeg: -8, zIndex: 2, waveOrderX: 10 },
+  { member: HERO_BOTS.birdie, size: 44, xCss: "92px", yCss: "22px", tiltDeg: 6, zIndex: 3, waveOrderX: 36 },
+  { member: HERO_BOTS.clover, size: 36, xCss: "160px", yCss: "33px", tiltDeg: -5, zIndex: 2, waveOrderX: 62 },
+];
+
+const MOBILE_STAGE_BOTS: readonly PlacedMobileBot[] = [
+  { member: HERO_BOTS.puffer, size: 54, xCss: "15%", yCss: "34%", tiltDeg: -7, zIndex: 2, waveOrderX: 15 },
+  { member: HERO_BOTS.planet, size: 66, xCss: "24%", yCss: "74%", tiltDeg: 5, zIndex: 3, waveOrderX: 24 },
+  { member: HERO_BOTS.bunny, size: 48, xCss: "41%", yCss: "19%", tiltDeg: 8, zIndex: 1, waveOrderX: 41 },
+  { member: HERO_BOTS.rocket, size: 72, xCss: "57%", yCss: "63%", tiltDeg: -4, zIndex: 4, waveOrderX: 57 },
+  { member: HERO_BOTS.mochi, size: 52, xCss: "78%", yCss: "26%", tiltDeg: -6, zIndex: 2, waveOrderX: 78 },
+  { member: HERO_BOTS.penguin, size: 62, xCss: "85%", yCss: "76%", tiltDeg: 6, zIndex: 3, waveOrderX: 85 },
+];
 
 const ROCK_POKE_KINDS: readonly PokeKind[] = ["bounce", "nod", "bounce", "spin", "nod"];
-const ROCK_TWO_BEATS_MS = 1034; // 2 beats at ~116 BPM (517ms / beat)
-const WAVE_STEP_MS = 65;
+const ROCK_TWO_BEATS_MS = 1034; // 2 beats at ~116 BPM
+const WAVE_DURATION_SPREAD_MS = 560;
 
 function GrokGlyph({ size = 14 }: { size?: number }) {
   return (
@@ -286,23 +323,31 @@ function useMediaQuery(query: string): boolean {
     const mql = window.matchMedia(query);
     setMatches(mql.matches);
     const onChange = (event: MediaQueryListEvent) => setMatches(event.matches);
-    mql.addEventListener("change", onChange);
-    return () => mql.removeEventListener("change", onChange);
+    if (typeof mql.addEventListener === "function") {
+      mql.addEventListener("change", onChange);
+      return () => mql.removeEventListener("change", onChange);
+    }
+    mql.addListener(onChange);
+    return () => mql.removeListener(onChange);
   }, [query]);
 
   return matches;
 }
 
-export function HeroRockStage({ lang }: { lang: Lang }) {
+export function HeroRockStage({
+  lang,
+  siteData,
+  onDownloadMac,
+  onOpenTestFlight,
+}: HeroRockStageProps) {
   const zh = lang === "zh";
   const models = useFlagshipModels();
-
-  const isMobile = useMediaQuery("(max-width: 768px)");
-  const isTablet = useMediaQuery("(max-width: 1024px)");
+  const isMobile = useIsMobile(768);
+  const showDesktopPeekers = useMediaQuery("(min-width: 1121px)");
   const prefersReducedMotion = useMediaQuery("(prefers-reduced-motion: reduce)");
 
   const [mode, setMode] = useState<StageMode>(() => (prefersReducedMotion ? "focus" : "rock"));
-  const [activeId, setActiveId] = useState<string>(ROCK_MEMBERS[0]!.id);
+  const [activeId, setActiveId] = useState<string>(HERO_BOTS.rocket.id);
   const [isInView, setIsInView] = useState<boolean>(true);
   const [isPageVisible, setIsPageVisible] = useState<boolean>(true);
   const [isWaving, setIsWaving] = useState<boolean>(false);
@@ -310,21 +355,20 @@ export function HeroRockStage({ lang }: { lang: Lang }) {
   const [celebrateIds, setCelebrateIds] = useState<Record<string, boolean>>({});
   const [pokes, setPokes] = useState<Record<string, PokeEntry>>({});
 
-  const stageRef = useRef<HTMLElement | null>(null);
+  const sectionRef = useRef<HTMLElement | null>(null);
   const lastHoverPokeRef = useRef<Record<string, number>>({});
   const lastRandomIdsRef = useRef<string[]>([]);
   const waveTimersRef = useRef<number[]>([]);
 
-  // Sync default mode when reduced motion preference toggles
   useEffect(() => {
     if (prefersReducedMotion) {
       setMode("focus");
     }
   }, [prefersReducedMotion]);
 
-  // Pause completely when scrolled out of viewport (CPU -> 0%)
+  // Pause CSS groove & periodic pokes when scrolled out of viewport (0% CPU)
   useEffect(() => {
-    const el = stageRef.current;
+    const el = sectionRef.current;
     if (!el || typeof IntersectionObserver === "undefined") return;
     const observer = new IntersectionObserver(
       (entries) => {
@@ -333,13 +377,13 @@ export function HeroRockStage({ lang }: { lang: Lang }) {
           setIsInView(entry.isIntersecting);
         }
       },
-      { threshold: 0.05, rootMargin: "100px 0px" },
+      { threshold: 0.04, rootMargin: "100px 0px" },
     );
     observer.observe(el);
     return () => observer.disconnect();
   }, []);
 
-  // Also pause when browser tab is backgrounded
+  // Also pause when tab is backgrounded
   useEffect(() => {
     if (typeof document === "undefined") return;
     const onVisChange = () => setIsPageVisible(!document.hidden);
@@ -347,18 +391,26 @@ export function HeroRockStage({ lang }: { lang: Lang }) {
     return () => document.removeEventListener("visibilitychange", onVisChange);
   }, []);
 
-  const visibleMembers = useMemo(
-    () => (isMobile ? ROCK_MEMBERS.slice(0, 8) : ROCK_MEMBERS),
-    [isMobile],
-  );
-
-  const avatarSize = isMobile ? 62 : isTablet ? 68 : 76;
   const effectiveMode: StageMode = prefersReducedMotion ? "focus" : mode;
   const isPlaying = isInView && isPageVisible && !prefersReducedMotion;
 
+  const activeEntries = useMemo(() => {
+    if (isMobile) {
+      return [...MOBILE_TOP_PEEKERS, ...MOBILE_STAGE_BOTS];
+    }
+    return showDesktopPeekers
+      ? [...DESKTOP_PEEKERS, ...DESKTOP_STAGE_BOTS]
+      : [...DESKTOP_STAGE_BOTS];
+  }, [isMobile, showDesktopPeekers]);
+
+  const activeMembers = useMemo(
+    () => activeEntries.map((entry) => entry.member),
+    [activeEntries],
+  );
+
   const activeMember = useMemo(
-    () => visibleMembers.find((m) => m.id === activeId) ?? visibleMembers[0]!,
-    [visibleMembers, activeId],
+    () => activeMembers.find((m) => m.id === activeId) ?? HERO_BOTS.rocket,
+    [activeMembers, activeId],
   );
 
   const triggerPoke = useCallback((id: string, kind: PokeKind) => {
@@ -377,16 +429,16 @@ export function HeroRockStage({ lang }: { lang: Lang }) {
 
   useEffect(() => () => clearWaveTimers(), [clearWaveTimers]);
 
-  // Periodic random native 3D quaternion pokes in Rock mode (~116 BPM)
+  // Periodic random 3D quaternion pokes in Rock mode (~116 BPM)
   useEffect(() => {
     if (effectiveMode !== "rock" || !isPlaying || isWaving) return;
 
     const subTimers: number[] = [];
     const intervalId = window.setInterval(() => {
-      const pool = visibleMembers.filter((m) => !lastRandomIdsRef.current.includes(m.id));
-      const candidates = pool.length >= 2 ? pool : visibleMembers;
-      const count = Math.random() < 0.48 ? 2 : 1;
-      const chosen: RockMember[] = [];
+      const pool = activeMembers.filter((m) => !lastRandomIdsRef.current.includes(m.id));
+      const candidates = pool.length >= 2 ? pool : activeMembers;
+      const count = !isMobile && Math.random() < 0.45 ? 2 : 1;
+      const chosen: HeroBotMember[] = [];
       const used = new Set<string>();
 
       for (let i = 0; i < count && used.size < candidates.length; i++) {
@@ -404,7 +456,6 @@ export function HeroRockStage({ lang }: { lang: Lang }) {
         if (idx === 0) {
           triggerPoke(member.id, kind);
         } else {
-          // Slight 16th-note syncopation for the second member
           const tid = window.setTimeout(() => triggerPoke(member.id, kind), 130);
           subTimers.push(tid);
         }
@@ -417,16 +468,15 @@ export function HeroRockStage({ lang }: { lang: Lang }) {
         window.clearTimeout(tid);
       }
     };
-  }, [effectiveMode, isPlaying, isWaving, visibleMembers, triggerPoke]);
+  }, [effectiveMode, isPlaying, isWaving, isMobile, activeMembers, triggerPoke]);
 
   const handleBotPointerEnter = useCallback(
-    (member: RockMember, event: PointerEvent<HTMLButtonElement>) => {
+    (member: HeroBotMember, event: PointerEvent<HTMLButtonElement>) => {
       setActiveId(member.id);
-      // Avoid firing hover-poke on touch pointers (touch uses onClick cleanly)
       if (event.pointerType !== "mouse" || !isPlaying) return;
       const now = Date.now();
       const last = lastHoverPokeRef.current[member.id] ?? 0;
-      if (now - last < 300) return;
+      if (now - last < 280) return;
       lastHoverPokeRef.current[member.id] = now;
       triggerPoke(member.id, "spin");
     },
@@ -434,7 +484,7 @@ export function HeroRockStage({ lang }: { lang: Lang }) {
   );
 
   const handleBotClick = useCallback(
-    (member: RockMember) => {
+    (member: HeroBotMember) => {
       setActiveId(member.id);
       if (!isPlaying) return;
       lastHoverPokeRef.current[member.id] = Date.now();
@@ -451,26 +501,26 @@ export function HeroRockStage({ lang }: { lang: Lang }) {
     setWaveHitIds({});
     setCelebrateIds({});
 
-    const cols = isMobile ? 4 : 7;
+    const sorted = [...activeEntries].sort((a, b) => a.waveOrderX - b.waveOrderX);
+    const minX = sorted[0]?.waveOrderX ?? 0;
+    const maxX = sorted[sorted.length - 1]?.waveOrderX ?? 100;
+    const span = Math.max(1, maxX - minX);
     let maxDelay = 0;
 
-    visibleMembers.forEach((member, index) => {
-      const col = index % cols;
-      const row = Math.floor(index / cols);
-      // 65ms left-to-right column stagger with a subtle 28ms row sweep
-      const delay = col * WAVE_STEP_MS + row * 28;
+    sorted.forEach((entry) => {
+      const delay = Math.round(((entry.waveOrderX - minX) / span) * WAVE_DURATION_SPREAD_MS);
       if (delay > maxDelay) maxDelay = delay;
 
       const startTimer = window.setTimeout(() => {
-        setWaveHitIds((prev) => ({ ...prev, [member.id]: true }));
-        setCelebrateIds((prev) => ({ ...prev, [member.id]: true }));
-        triggerPoke(member.id, "spin");
+        setWaveHitIds((prev) => ({ ...prev, [entry.member.id]: true }));
+        setCelebrateIds((prev) => ({ ...prev, [entry.member.id]: true }));
+        triggerPoke(entry.member.id, "spin");
 
         const jumpEndTimer = window.setTimeout(() => {
           setWaveHitIds((prev) => {
-            if (!prev[member.id]) return prev;
+            if (!prev[entry.member.id]) return prev;
             const next = { ...prev };
-            delete next[member.id];
+            delete next[entry.member.id];
             return next;
           });
         }, 700);
@@ -478,12 +528,12 @@ export function HeroRockStage({ lang }: { lang: Lang }) {
 
         const celebrateEndTimer = window.setTimeout(() => {
           setCelebrateIds((prev) => {
-            if (!prev[member.id]) return prev;
+            if (!prev[entry.member.id]) return prev;
             const next = { ...prev };
-            delete next[member.id];
+            delete next[entry.member.id];
             return next;
           });
-        }, 1260);
+        }, 1240);
         waveTimersRef.current.push(celebrateEndTimer);
       }, delay);
 
@@ -492,153 +542,424 @@ export function HeroRockStage({ lang }: { lang: Lang }) {
 
     const finishTimer = window.setTimeout(() => {
       setIsWaving(false);
-    }, maxDelay + 1320);
+    }, maxDelay + 1300);
     waveTimersRef.current.push(finishTimer);
-  }, [clearWaveTimers, isMobile, isPlaying, visibleMembers, triggerPoke]);
+  }, [clearWaveTimers, isPlaying, activeEntries, triggerPoke]);
+
+  const renderBotButton = (opts: {
+    member: HeroBotMember;
+    size: number;
+    tiltDeg: number;
+    slotClassName: string;
+    slotStyle: CSSProperties;
+    isPeeker?: boolean;
+    hidden?: boolean;
+  }) => {
+    const { member, size, tiltDeg, slotClassName, slotStyle, isPeeker = false, hidden = false } = opts;
+    const isActive = member.id === activeMember.id;
+    const isWaveHit = Boolean(waveHitIds[member.id]);
+    const isCelebrating = Boolean(celebrateIds[member.id]);
+    const poke = pokes[member.id];
+
+    const botState = prefersReducedMotion
+      ? "happy"
+      : isCelebrating
+        ? "celebrate"
+        : effectiveMode === "focus"
+          ? member.focusState
+          : "idle";
+
+    const shadowW = Math.max(22, Math.round(size * 0.58));
+    const shadowH = Math.max(6, Math.round(size * 0.12));
+
+    const btnStyle = {
+      ...slotStyle,
+      "--rock-delay": `${member.rockDelayMs}ms`,
+      "--rock-dir": member.rockDir,
+      "--rest-rot": `${tiltDeg}deg`,
+      "--shadow-w": `${shadowW}px`,
+      "--shadow-h": `${shadowH}px`,
+    } as CSSProperties;
+
+    return (
+      <button
+        key={member.id}
+        type="button"
+        className={`rock-bot-btn ${slotClassName}${isPeeker ? " rock-bot-btn--peeker" : ""}${isActive ? " is-active" : ""}${isWaveHit ? " is-wave-hit" : ""}`}
+        style={btnStyle}
+        tabIndex={hidden ? -1 : 0}
+        aria-hidden={hidden || undefined}
+        aria-pressed={isActive}
+        aria-label={`${member.name} · ${models[member.modelKey]} — ${zh ? member.lineZh : member.lineEn}`}
+        onPointerEnter={(e) => handleBotPointerEnter(member, e)}
+        onClick={() => handleBotClick(member)}
+        onFocus={() => setActiveId(member.id)}
+      >
+        <span className="rock-bot-figure">
+          <span className="rock-bot-tilt">
+            <span className="rock-bot-mover">
+              <RealBotAvatar
+                bot={member}
+                size={size}
+                state={botState}
+                followPointer={isPlaying && !hidden}
+                interactive={false}
+                playing={isPlaying && !hidden}
+                pokeKey={poke?.key}
+                pokeKind={poke?.kind ?? "spin"}
+              />
+            </span>
+          </span>
+          <span className="rock-bot-shadow" aria-hidden="true" />
+        </span>
+      </button>
+    );
+  };
 
   const activeModelLabel = models[activeMember.modelKey];
 
   return (
     <section
-      ref={stageRef}
-      className="rock-stage"
+      ref={sectionRef}
+      className="rh-section"
       data-mode={effectiveMode}
       data-paused={isPlaying ? "false" : "true"}
       data-reduced={prefersReducedMotion ? "true" : "false"}
-      aria-label={zh ? "3pace 3D 成员群像舞台" : "3pace 3D Agent Ensemble Stage"}
+      aria-label={zh ? "3pace 首屏与 3D 成员舞台" : "3pace Hero and 3D Agent Stage"}
     >
-      {/* 3D Sculpture Band Directly on Pure White Canvas */}
-      <div className="rock-ensemble">
-        {visibleMembers.map((member) => {
-          const isActive = member.id === activeMember.id;
-          const isWaveHit = Boolean(waveHitIds[member.id]);
-          const isCelebrating = Boolean(celebrateIds[member.id]);
-          const poke = pokes[member.id];
+      {isMobile ? (
+        /* ═══════════════════════════════════════════════════════════
+           NATIVE MOBILE FIRST-SCREEN (375px – 430px)
+           ═══════════════════════════════════════════════════════════ */
+        <div className="rh-mobile">
+          {/* 3 Playful Staggered V4 Peekers in Top Whitespace */}
+          <div className="rh-m-peekers">
+            {MOBILE_TOP_PEEKERS.map((item) =>
+              renderBotButton({
+                member: item.member,
+                size: item.size,
+                tiltDeg: item.tiltDeg,
+                slotClassName: "rh-m-peeker-slot",
+                slotStyle: {
+                  "--bot-x": item.xCss,
+                  "--bot-y": item.yCss,
+                  "--bot-z": item.zIndex,
+                } as CSSProperties,
+                isPeeker: true,
+              }),
+            )}
+          </div>
 
-          const botState = prefersReducedMotion
-            ? "happy"
-            : isCelebrating
-              ? "celebrate"
-              : effectiveMode === "focus"
-                ? member.focusState
-                : "idle";
+          {/* Left-Aligned Minimalist Editorial Copy */}
+          <div className="rh-m-eyebrow">
+            <span className="rh-version-tag">{siteData.release.version}</span>
+            <span>{zh ? "macOS + iOS · 本地优先" : "macOS + iOS · Local-First"}</span>
+          </div>
 
-          const slotStyle = {
-            "--rock-delay": `${member.rockDelayMs}ms`,
-            "--rock-dir": member.rockDir,
-            "--rest-y": `${member.restY}px`,
-          } as CSSProperties;
+          <h1 className="rh-m-title">
+            {zh
+              ? "让真人团队，与各自的 Agent 在同一张桌面并肩工作。"
+              : "Humans and their AI agents, working side by side locally."}
+          </h1>
 
-          return (
-            <button
-              key={member.id}
-              type="button"
-              className={`rock-bot-slot${isActive ? " is-active" : ""}${isWaveHit ? " is-wave-hit" : ""}`}
-              style={slotStyle}
-              aria-pressed={isActive}
-              aria-label={`${member.name} · ${models[member.modelKey]} — ${zh ? member.lineZh : member.lineEn}`}
-              onPointerEnter={(e) => handleBotPointerEnter(member, e)}
-              onClick={() => handleBotClick(member)}
-              onFocus={() => setActiveId(member.id)}
-            >
-              <span className="rock-bot-figure">
-                <span className="rock-bot-mover">
-                  <RealBotAvatar
-                    bot={member}
-                    size={avatarSize}
-                    state={botState}
-                    followPointer={isPlaying}
-                    interactive={false}
-                    playing={isPlaying}
-                    pokeKey={poke?.key}
-                    pokeKind={poke?.kind ?? "spin"}
-                  />
-                </span>
-                <span className="rock-bot-shadow" aria-hidden="true" />
+          <p className="rh-m-subtitle">
+            {zh
+              ? "把队友与 Claude、GPT、Gemini、Grok 放进同一个加密本地工作台。"
+              : "Teammates and their Claude, GPT, Gemini & Grok agents in one encrypted local workspace."}
+          </p>
+
+          {/* Mobile-First CTA: 1 Full-Width Primary + Ultra-Light Secondary Links */}
+          <div className="rh-m-actions">
+            <button type="button" className="rh-m-primary-cta" onClick={onOpenTestFlight}>
+              <Smartphone size={17} aria-hidden="true" />
+              <span>{zh ? "加入 iOS TestFlight" : "Join iOS TestFlight"}</span>
+            </button>
+
+            <div className="rh-m-sub-links">
+              <button type="button" className="rh-m-text-link" onClick={onDownloadMac}>
+                <AppleLogo size={14} />
+                <span>{zh ? "下载 macOS 版 (.dmg)" : "Download macOS (.dmg)"}</span>
+              </button>
+
+              <span className="rh-m-link-sep" aria-hidden="true">
+                ·
               </span>
 
-              <span className="rock-bot-role">
+              <a
+                href={SITE_CONFIG.githubUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="rh-m-text-link"
+              >
+                <GitHubLogo size={14} />
+                <span>GitHub {siteData.stars.toLocaleString()}</span>
+              </a>
+            </div>
+          </div>
+
+          {/* Open Frameless 6-Bot Freeform Stage (Zero Grid, Zero Fixed Labels) */}
+          <div
+            className="rh-m-stage"
+            role="group"
+            aria-label={zh ? "3pace 3D 成员自由舞台" : "3pace 3D Agent Freeform Stage"}
+          >
+            {MOBILE_STAGE_BOTS.map((item) =>
+              renderBotButton({
+                member: item.member,
+                size: item.size,
+                tiltDeg: item.tiltDeg,
+                slotClassName: "rock-scatter-slot",
+                slotStyle: {
+                  "--bot-x": item.xCss,
+                  "--bot-y": item.yCss,
+                  "--bot-z": item.zIndex,
+                } as CSSProperties,
+              }),
+            )}
+          </div>
+
+          {/* Single-Line Frameless Live Status */}
+          <div className="rh-m-caption-wrap" aria-live="polite">
+            <div key={activeMember.id} className="rh-m-caption">
+              <span
+                className="rock-caption-dot"
+                style={{ background: activeMember.avatarColor }}
+                aria-hidden="true"
+              />
+              <span className="rock-caption-name">{activeMember.name}</span>
+              <span className="rock-caption-model-icon">
+                <ModelBrandIcon brand={activeMember.brand} size={13} />
+              </span>
+              <span className="rh-m-caption-line">
+                {zh ? activeMember.lineZh : activeMember.lineEn}
+              </span>
+            </div>
+          </div>
+
+          {/* Compact Monochrome Rock / Wave Capsule Controls */}
+          <div className="rh-m-controls">
+            <div
+              className="rock-mode-group"
+              role="group"
+              aria-label={zh ? "舞台动态模式" : "Stage motion mode"}
+            >
+              <button
+                type="button"
+                className={`rock-pill${effectiveMode === "rock" ? " is-selected" : ""}`}
+                aria-pressed={effectiveMode === "rock"}
+                disabled={prefersReducedMotion}
+                onClick={() => setMode("rock")}
+              >
+                <span className="rock-control-glyph" aria-hidden="true">
+                  ♫
+                </span>
+                <span>{zh ? "Rock" : "Rock"}</span>
+              </button>
+
+              <button
+                type="button"
+                className={`rock-pill${effectiveMode === "focus" ? " is-selected" : ""}`}
+                aria-pressed={effectiveMode === "focus"}
+                onClick={() => setMode("focus")}
+              >
+                <span className="rock-control-dot" aria-hidden="true" />
+                <span>{zh ? "专注" : "Focus"}</span>
+              </button>
+            </div>
+
+            <button
+              type="button"
+              className={`rock-pill rock-pill--wave${isWaving ? " is-waving" : ""}`}
+              disabled={prefersReducedMotion}
+              onClick={handleWaveTrigger}
+            >
+              <span>{zh ? "全员 Wave" : "Wave"}</span>
+            </button>
+          </div>
+        </div>
+      ) : (
+        /* ═══════════════════════════════════════════════════════════
+           DESKTOP UNIFIED PURE-WHITE HERO + 14-BOT SCATTERED STAGE
+           ═══════════════════════════════════════════════════════════ */
+        <div className="rh-desktop">
+          {/* Headline + CTA Block with 4 Wide-Margin Peeking Bots */}
+          <div className="rh-head-wrap">
+            <div className="rh-peekers" aria-hidden={!showDesktopPeekers || undefined}>
+              {DESKTOP_PEEKERS.map((item) =>
+                renderBotButton({
+                  member: item.member,
+                  size: item.size,
+                  tiltDeg: item.tiltDeg,
+                  slotClassName: "rh-peeker-slot",
+                  slotStyle: {
+                    "--bot-x": `${item.xPct}%`,
+                    "--bot-y": item.yCss,
+                    "--bot-z": item.zIndex,
+                  } as CSSProperties,
+                  isPeeker: true,
+                  hidden: !showDesktopPeekers,
+                }),
+              )}
+            </div>
+
+            <div className="rh-copy">
+              <div className="rh-eyebrow">
+                <span className="rh-version-tag">{siteData.release.version}</span>
+                <span>
+                  {zh
+                    ? "macOS 桌面端 + iOS 伴侣端 · 本地优先"
+                    : "macOS Desktop + iOS Companion · Local-First"}
+                </span>
+              </div>
+
+              <h1 className="rh-title">
+                {zh ? (
+                  <>
+                    让真人团队，与各自的 Agent{" "}
+                    <br />
+                    在同一张桌面并肩工作。
+                  </>
+                ) : (
+                  <>
+                    Humans and their AI agents,{" "}
+                    <br />
+                    working side by side locally.
+                  </>
+                )}
+              </h1>
+
+              <p className="rh-subtitle">
+                {zh
+                  ? "把你、队友以及各自的 Claude、GPT、Gemini、Grok 放进同一个加密本地工作台，没有云端中间商。"
+                  : "Bring teammates and their own Claude, GPT, Gemini, and Grok agents into one encrypted local workspace—zero cloud relays."}
+              </p>
+
+              <div className="rh-cta-row">
+                <button
+                  type="button"
+                  className="rh-cta rh-cta--primary"
+                  onClick={onDownloadMac}
+                >
+                  <AppleLogo size={16} />
+                  <span>{zh ? "下载 macOS 版 (.dmg)" : "Download for macOS (.dmg)"}</span>
+                </button>
+
+                <button
+                  type="button"
+                  className="rh-cta rh-cta--secondary"
+                  onClick={onOpenTestFlight}
+                >
+                  <Smartphone size={16} aria-hidden="true" />
+                  <span>{zh ? "加入 iOS TestFlight" : "Join iOS TestFlight"}</span>
+                </button>
+
+                <a
+                  href={SITE_CONFIG.githubUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="rh-cta rh-cta--secondary rh-cta--github"
+                  aria-label={`GitHub ${siteData.stars.toLocaleString()} Stars`}
+                >
+                  <GitHubLogo size={15} />
+                  <Star size={14} fill="currentColor" className="rh-star-icon" aria-hidden="true" />
+                  <span>{siteData.stars.toLocaleString()}</span>
+                </a>
+              </div>
+            </div>
+          </div>
+
+          {/* 10-Bot Freeform Scattered Stage (3 Depth Tiers, Irregular Heights, Zero Grid) */}
+          <div
+            className="rock-free-stage"
+            role="group"
+            aria-label={zh ? "3pace 3D 成员群像舞台" : "3pace 3D Agent Ensemble Stage"}
+          >
+            {DESKTOP_STAGE_BOTS.map((item) =>
+              renderBotButton({
+                member: item.member,
+                size: item.size,
+                tiltDeg: item.tiltDeg,
+                slotClassName: "rock-scatter-slot",
+                slotStyle: {
+                  "--bot-x": `${item.xPct}%`,
+                  "--bot-y": item.yCss,
+                  "--bot-z": item.zIndex,
+                } as CSSProperties,
+              }),
+            )}
+          </div>
+
+          {/* Single Frameless Status Line (14.5px) */}
+          <div className="rock-caption-wrap" aria-live="polite">
+            <div key={activeMember.id} className="rock-caption">
+              <span className="rock-caption-identity">
                 <span
-                  className="rock-bot-role-dot"
-                  style={{ background: member.avatarColor }}
+                  className="rock-caption-dot"
+                  style={{ background: activeMember.avatarColor }}
                   aria-hidden="true"
                 />
-                <span>{member.name}</span>
+                <span className="rock-caption-name">{activeMember.name}</span>
+                <span className="rock-caption-sep" aria-hidden="true">
+                  ·
+                </span>
+                <span className="rock-caption-model">
+                  <span className="rock-caption-model-icon">
+                    <ModelBrandIcon brand={activeMember.brand} size={14} />
+                  </span>
+                  <span>{activeModelLabel}</span>
+                </span>
               </span>
+              <span className="rock-caption-sep" aria-hidden="true">
+                —
+              </span>
+              <span className="rock-caption-line">
+                {zh ? activeMember.lineZh : activeMember.lineEn}
+              </span>
+            </div>
+          </div>
+
+          {/* Ultra-Light Monochrome Control Bar */}
+          <div className="rock-controls">
+            <div
+              className="rock-mode-group"
+              role="group"
+              aria-label={zh ? "舞台动态模式" : "Stage motion mode"}
+            >
+              <button
+                type="button"
+                className={`rock-pill${effectiveMode === "rock" ? " is-selected" : ""}`}
+                aria-pressed={effectiveMode === "rock"}
+                disabled={prefersReducedMotion}
+                onClick={() => setMode("rock")}
+              >
+                <span className="rock-control-glyph" aria-hidden="true">
+                  ♫
+                </span>
+                <span>{zh ? "Rock 律动" : "Rock Groove"}</span>
+              </button>
+
+              <button
+                type="button"
+                className={`rock-pill${effectiveMode === "focus" ? " is-selected" : ""}`}
+                aria-pressed={effectiveMode === "focus"}
+                onClick={() => setMode("focus")}
+              >
+                <span className="rock-control-dot" aria-hidden="true" />
+                <span>{zh ? "专注协作" : "Focus Mode"}</span>
+              </button>
+            </div>
+
+            <button
+              type="button"
+              className={`rock-pill rock-pill--wave${isWaving ? " is-waving" : ""}`}
+              disabled={prefersReducedMotion}
+              onClick={handleWaveTrigger}
+            >
+              <span>{zh ? "全员起跳 Wave" : "Stadium Wave"}</span>
             </button>
-          );
-        })}
-      </div>
-
-      {/* Frameless Live Caption Line (>= 14px, wraps naturally) */}
-      <div className="rock-caption-wrap" aria-live="polite">
-        <div key={activeMember.id} className="rock-caption">
-          <span className="rock-caption-identity">
-            <span
-              className="rock-caption-dot"
-              style={{ background: activeMember.avatarColor }}
-              aria-hidden="true"
-            />
-            <span className="rock-caption-name">{activeMember.name}</span>
-            <span className="rock-caption-sep" aria-hidden="true">
-              ·
-            </span>
-            <span className="rock-caption-model">
-              <span className="rock-caption-model-icon">
-                <ModelBrandIcon brand={activeMember.brand} size={14} />
-              </span>
-              <span>{activeModelLabel}</span>
-            </span>
-          </span>
-          <span className="rock-caption-sep" aria-hidden="true">
-            —
-          </span>
-          <span className="rock-caption-line">
-            {zh ? activeMember.lineZh : activeMember.lineEn}
-          </span>
+          </div>
         </div>
-      </div>
-
-      {/* Ultra-Light Monochrome Control Pills */}
-      <div className="rock-controls">
-        <div
-          className="rock-mode-group"
-          role="group"
-          aria-label={zh ? "舞台动态模式" : "Stage motion mode"}
-        >
-          <button
-            type="button"
-            className={`rock-pill${effectiveMode === "rock" ? " is-selected" : ""}`}
-            aria-pressed={effectiveMode === "rock"}
-            disabled={prefersReducedMotion}
-            onClick={() => setMode("rock")}
-          >
-            <span className="rock-control-glyph" aria-hidden="true">
-              ♫
-            </span>
-            <span>{zh ? "Rock 律动" : "Rock Groove"}</span>
-          </button>
-
-          <button
-            type="button"
-            className={`rock-pill${effectiveMode === "focus" ? " is-selected" : ""}`}
-            aria-pressed={effectiveMode === "focus"}
-            onClick={() => setMode("focus")}
-          >
-            <span className="rock-control-dot" aria-hidden="true" />
-            <span>{zh ? "专注协作" : "Focus Mode"}</span>
-          </button>
-        </div>
-
-        <button
-          type="button"
-          className={`rock-pill rock-pill--wave${isWaving ? " is-waving" : ""}`}
-          disabled={prefersReducedMotion}
-          onClick={handleWaveTrigger}
-        >
-          <span>{zh ? "全员起跳 Wave" : "Stadium Wave"}</span>
-        </button>
-      </div>
+      )}
     </section>
   );
 }

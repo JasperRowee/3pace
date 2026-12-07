@@ -1,14 +1,11 @@
 import { useEffect, useState } from "react";
-import { Smartphone, Star } from "lucide-react";
 import {
-  SITE_CONFIG,
   fetchLiveGitHubData,
   getInitialSiteData,
   type LiveSiteData,
 } from "../config/site.ts";
 import { useAtmosphere } from "../hooks/useAtmosphere.ts";
 import { useLang } from "../i18n/useLang.ts";
-import { AppleLogo, GitHubLogo } from "../components/BrandIcons.tsx";
 import { MockDmgModal, TestFlightModal } from "../components/DownloadModals.tsx";
 import { FramelessCompanion } from "../components/FramelessCompanion.tsx";
 import { FramelessDownload } from "../components/FramelessDownload.tsx";
@@ -62,76 +59,24 @@ export function HomePage() {
       />
 
       <main>
-        {/* Act 1 · Pure White Opening + Living 3D Member Rock Stage */}
-        <section className="hero hero-light">
-          <div className="hero-aura" aria-hidden="true" />
-          <div className="container">
-            <div className="hero-eyebrow">
-              <span className="hero-badge-tag">{siteData.release.version}</span>
-              <span>
-                {zh ? "macOS 桌面端 + iOS 伴侣端 · 本地优先" : "macOS Desktop + iOS Companion · Local-First"}
-              </span>
-            </div>
+        {/* Act 1 · Unified Hero + Organic Scattered V4 3D Bot Field */}
+        <HeroRockStage
+          lang={lang}
+          siteData={siteData}
+          onDownloadMac={() => handleDownloadMac("arm64")}
+          onOpenTestFlight={() => setTfOpen(true)}
+        />
 
-            <h1 className="hero-title">
-              {zh ? (
-                <>
-                  让真人团队，与各自的 Agent{" "}
-                  <br className="hero-br-desktop" />
-                  在同一张桌面并肩工作。
-                </>
-              ) : (
-                <>
-                  Humans and their AI agents,{" "}
-                  <br className="hero-br-desktop" />
-                  working side by side locally.
-                </>
-              )}
-            </h1>
-
-            <p className="hero-subtitle">
-              {zh
-                ? "把你、队友以及各自的 Claude、GPT、Gemini、Grok 放进同一个加密本地工作台——没有云端中间商，也没有杂乱边界。"
-                : "Bring teammates and their own Claude, GPT, Gemini, and Grok agents into one encrypted local workspace—zero cloud relays, zero clutter."}
-            </p>
-
-            <div className="hero-ctas">
-              <button type="button" onClick={() => handleDownloadMac("arm64")} className="btn btn-primary hero-cta-main">
-                <AppleLogo size={16} />
-                <span>{zh ? "下载 macOS 版 (.dmg)" : "Download for macOS (.dmg)"}</span>
-              </button>
-
-              <button type="button" onClick={() => setTfOpen(true)} className="btn btn-secondary hero-cta-sub">
-                <Smartphone size={16} />
-                <span>{zh ? "加入 iOS TestFlight" : "Join iOS TestFlight"}</span>
-              </button>
-
-              <a
-                href={SITE_CONFIG.githubUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="btn btn-secondary hero-cta-sub tabular"
-              >
-                <GitHubLogo size={15} />
-                <Star size={14} fill="currentColor" style={{ color: "#EAB308" }} />
-                <span>{siteData.stars.toLocaleString()}</span>
-              </a>
-            </div>
-          </div>
-        </section>
-
-        <HeroRockStage lang={lang} />
-
-        {/* Act 2 · Frameless Live Collaboration & Approve-Before-Write Strips */}
+        {/* Act 2 · Frameless Collaboration & Mobile Segmented Showcase */}
         <FramelessFlows lang={lang} />
 
-        {/* Act 3 · Seamless Obsidian Dark Atmosphere: Blind Arena + Swiss Index */}
+        {/* Act 3 · Seamless Obsidian Dark Zone (Mobile Swipe Arena + 3-Col Metrics + Accordion) */}
         <FramelessObsidian lang={lang} atmosphereRef={darkZoneRef} />
 
-        {/* Act 4 · Frameless Mobile Companion & Remote Trackpad */}
+        {/* Act 4 · Frameless Companion & Mobile Thumb Trackpad */}
         <FramelessCompanion lang={lang} />
 
-        {/* Act 5 · Featherlight Segmented Download Band */}
+        {/* Act 5 · Featherlight Download (Mobile Defaults to iOS TestFlight) */}
         <FramelessDownload
           lang={lang}
           siteData={siteData}

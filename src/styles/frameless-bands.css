@@ -1,6 +1,7 @@
 /* ═══════════════════════════════════════════════════════════════
    Frameless Swiss Editorial Bands — ZERO Card Boxes
    Pure white transparent canvas · 0.5px hairlines · 2px left rules
+   V4 24-Shape Bots + Native Mobile Single-Screen Stages
    ═══════════════════════════════════════════════════════════════ */
 
 .fl-section,
@@ -70,7 +71,11 @@
   cursor: pointer;
   flex-shrink: 0;
   border-radius: 999px;
-  transition: transform 160ms ease;
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.fb-bot-trigger:hover {
+  transform: translateY(-2px);
 }
 
 .fb-bot-trigger:active {
@@ -83,7 +88,7 @@
 }
 
 /* ═══════════════════════════════════════════════════════════════
-   ACT 2 — FramelessFlows (id="collab")
+   ACT 2 — FramelessFlows (id="collab") — Desktop
    ═══════════════════════════════════════════════════════════════ */
 .fl-slices {
   margin-top: 52px;
@@ -114,7 +119,7 @@
   color: var(--ink-3);
 }
 
-/* ── Slice A: Multi-Model Relay Diff ─────────────────────────── */
+/* ── Slice A: Multi-Model Relay Diff (Rocket & Birdie Stagger) ── */
 .fl-diff-stage {
   border-left: 2px solid var(--ink);
   padding-left: 24px;
@@ -134,6 +139,22 @@
   align-items: center;
   gap: 10px;
   min-width: 0;
+}
+
+.fl-bot-float-a {
+  transform: translateY(-3px) rotate(-3deg);
+}
+
+.fl-bot-float-a:hover {
+  transform: translateY(-5px) rotate(0deg);
+}
+
+.fl-bot-float-b {
+  transform: translateY(2px) rotate(3deg);
+}
+
+.fl-bot-float-b:hover {
+  transform: translateY(-1px) rotate(0deg);
 }
 
 .fl-actor-meta {
@@ -233,21 +254,25 @@
   flex-shrink: 0;
 }
 
-.fl-diff-line.is-del .fl-diff-sign {
+.fl-diff-line.is-del .fl-diff-sign,
+.fl-m-diff-line.is-del .fl-diff-sign {
   color: #dc2626;
 }
 
-.fl-diff-line.is-del .fl-diff-text {
+.fl-diff-line.is-del .fl-diff-text,
+.fl-m-diff-line.is-del .fl-diff-text {
   color: #991b1b;
   text-decoration: line-through;
   text-decoration-color: rgba(185, 28, 28, 0.35);
 }
 
-.fl-diff-line.is-add .fl-diff-sign {
+.fl-diff-line.is-add .fl-diff-sign,
+.fl-m-diff-line.is-add .fl-diff-sign {
   color: #16a34a;
 }
 
-.fl-diff-line.is-add .fl-diff-text {
+.fl-diff-line.is-add .fl-diff-text,
+.fl-m-diff-line.is-add .fl-diff-text {
   color: var(--ink);
   font-weight: 500;
 }
@@ -258,6 +283,10 @@
   justify-content: space-between;
   gap: 16px;
   flex-wrap: wrap;
+}
+
+.fl-diff-verdict-stagger {
+  padding-left: 28px;
 }
 
 .fl-verdict-copy {
@@ -289,7 +318,7 @@
   flex-shrink: 0;
 }
 
-/* ── Slice B: Single-Row Interactive Write Guardrail Strip ───── */
+/* ── Slice B: Single-Row Write Guardrail (Crown & Gem) ───────── */
 .fl-approval-strip {
   display: flex;
   align-items: center;
@@ -303,6 +332,17 @@
   gap: 16px;
   min-width: 0;
   flex: 1;
+}
+
+.fl-approval-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.fl-gem-sidekick {
+  transform: translateY(-2px);
 }
 
 .fl-approval-rule {
@@ -366,7 +406,7 @@
   border: 1px solid var(--ink);
   background: var(--ink);
   color: #ffffff;
-  font-size: 14.5px;
+  font-size: 15px;
   font-weight: 600;
   letter-spacing: -0.01em;
   cursor: pointer;
@@ -404,7 +444,7 @@
   border-color: #166534;
 }
 
-/* ── Slice C: 3-Way Parallel Hairline Lanes ──────────────────── */
+/* ── Slice C: 3-Way Parallel Hairline Lanes (Flame, Drop, Cloud) ─ */
 .fl-lanes {
   display: flex;
   flex-direction: column;
@@ -416,6 +456,14 @@
   grid-template-columns: minmax(210px, 270px) minmax(0, 1fr) auto;
   align-items: center;
   gap: 20px;
+}
+
+.fl-lane-stagger-1 .fl-lane-who {
+  padding-left: 10px;
+}
+
+.fl-lane-stagger-2 .fl-lane-who {
+  padding-left: 4px;
 }
 
 .fl-lane-who {
@@ -435,7 +483,7 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 14.5px;
+  font-size: 15px;
   font-weight: 650;
   color: var(--ink);
   white-space: nowrap;
@@ -493,6 +541,7 @@
   color: var(--ink);
   min-width: 36px;
   text-align: right;
+  flex-shrink: 0;
 }
 
 .fl-iroh-foot {
@@ -518,7 +567,275 @@
 }
 
 /* ═══════════════════════════════════════════════════════════════
-   ACT 4 — FramelessCompanion (id="mobile")
+   ACT 2 — FramelessFlows — Mobile Native Segmented View (<= 768px)
+   ═══════════════════════════════════════════════════════════════ */
+.fl-m-shell {
+  margin-top: 22px;
+}
+
+.fl-m-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border-bottom: 0.5px solid var(--hairline);
+}
+
+.fl-m-tab {
+  position: relative;
+  appearance: none;
+  background: transparent;
+  border: none;
+  padding: 0 4px;
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--ink-3);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 180ms ease;
+}
+
+.fl-m-tab.is-active {
+  color: var(--ink);
+  font-weight: 650;
+}
+
+.fl-m-tab.is-active::after {
+  content: "";
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: -0.5px;
+  height: 2px;
+  background: var(--ink);
+}
+
+.fl-m-tab:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: -2px;
+}
+
+.fl-m-panel {
+  padding: 22px 0 8px;
+  border-bottom: 0.5px solid var(--hairline);
+  animation: flPanelFade 240ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes flPanelFade {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* Mobile Tab 1: Relay Diff */
+.fl-m-diff-stage {
+  border-left: 2px solid var(--ink);
+  padding-left: 14px;
+  min-width: 0;
+}
+
+.fl-m-file-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  margin-bottom: 10px;
+}
+
+.fl-m-diff-code {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 1.75;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  max-width: 100%;
+}
+
+.fl-m-diff-line {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  white-space: pre;
+}
+
+.fl-m-verdict-row {
+  margin-top: 18px;
+  padding-top: 12px;
+  border-top: 0.5px solid var(--hairline);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.fl-m-bot-pair {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.fl-m-verdict-pass {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #15803d;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* Mobile Tab 2: Write Approval */
+.fl-m-approval-top {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-bottom: 18px;
+  min-width: 0;
+}
+
+.fl-m-crown-trigger {
+  min-width: 54px;
+  min-height: 54px;
+}
+
+.fl-m-approval-rule {
+  border-left: 2px solid var(--ink);
+  padding-left: 14px;
+  min-width: 0;
+  flex: 1;
+  transition: border-color 220ms ease;
+}
+
+.fl-m-approval-rule.is-approved {
+  border-left-color: #16a34a;
+}
+
+.fl-m-approval-state {
+  display: block;
+  font-size: 12.5px;
+  color: var(--ink-3);
+  margin-bottom: 4px;
+}
+
+.fl-m-approval-state.is-approved {
+  color: #15803d;
+  font-weight: 600;
+}
+
+.fl-m-approval-cmd {
+  display: block;
+  font-family: var(--font-mono);
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.45;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.fl-m-approve-btn {
+  width: 100%;
+  min-height: 48px;
+  font-size: 15.5px;
+  margin-bottom: 10px;
+}
+
+/* Mobile Tab 3: Parallel Lanes */
+.fl-m-lanes {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.fl-m-lane {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.fl-m-lane-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+
+.fl-m-lane-who {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.fl-m-lane-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.fl-m-lane-name {
+  font-size: 15px;
+  font-weight: 650;
+  color: var(--ink);
+  flex-shrink: 0;
+}
+
+.fl-m-lane-model {
+  font-size: 12.5px;
+  color: var(--ink-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fl-m-lane-fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  height: 100%;
+  transform-origin: left center;
+  transform: scaleX(0);
+  animation: flLaneGrow 720ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes flLaneGrow {
+  from {
+    transform: scaleX(0);
+  }
+  to {
+    transform: scaleX(1);
+  }
+}
+
+.fl-m-iroh-foot {
+  margin: 16px 0 8px;
+  padding-top: 12px;
+  border-top: 0.5px solid var(--hairline);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  color: var(--ink-3);
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   ACT 4 — FramelessCompanion (id="mobile") — Desktop
    ═══════════════════════════════════════════════════════════════ */
 .fc-grid {
   display: grid;
@@ -594,7 +911,7 @@
 .fc-quick-cmd {
   display: block;
   font-family: var(--font-mono);
-  font-size: 14.5px;
+  font-size: 15px;
   font-weight: 600;
   line-height: 1.45;
   color: var(--ink);
@@ -606,7 +923,7 @@
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  margin-top: 6px;
+  margin-top: 2px;
   flex-wrap: wrap;
 }
 
@@ -697,6 +1014,10 @@
   transition: border-color 180ms ease;
 }
 
+.fc-pad-mobile {
+  height: 185px;
+}
+
 .fc-pad.is-dragging {
   border-color: rgba(11, 12, 15, 0.38);
 }
@@ -708,9 +1029,9 @@
 
 .fc-pad-hud {
   position: absolute;
-  top: 12px;
-  left: 14px;
-  right: 14px;
+  top: 10px;
+  left: 12px;
+  right: 12px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -724,7 +1045,7 @@
   font-family: var(--font-mono);
   font-size: 12.5px;
   color: var(--ink-3);
-  background: rgba(255, 255, 255, 0.82);
+  background: rgba(255, 255, 255, 0.84);
   padding: 1px 4px;
 }
 
@@ -737,7 +1058,7 @@
   font-weight: 550;
   font-variant-numeric: tabular-nums;
   color: var(--ink);
-  background: rgba(255, 255, 255, 0.86);
+  background: rgba(255, 255, 255, 0.88);
   padding: 1px 5px;
 }
 
@@ -751,11 +1072,11 @@
 
 .fc-pad-hint {
   position: absolute;
-  left: 14px;
-  bottom: 11px;
+  left: 12px;
+  bottom: 10px;
   font-size: 12.5px;
   color: var(--ink-3);
-  background: rgba(255, 255, 255, 0.82);
+  background: rgba(255, 255, 255, 0.84);
   padding: 1px 4px;
   pointer-events: none;
   transition: opacity 200ms ease;
@@ -763,7 +1084,28 @@
 }
 
 .fc-pad.is-dragging .fc-pad-hint {
-  opacity: 0.35;
+  opacity: 0.4;
+}
+
+.fc-pad-corner-bot {
+  position: absolute;
+  right: 14px;
+  bottom: 10px;
+  display: inline-flex;
+  align-items: center;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.fc-pad-companions {
+  position: absolute;
+  right: 10px;
+  bottom: 8px;
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 4px;
+  pointer-events: none;
+  z-index: 2;
 }
 
 /* Crosshair hairlines following the pointer */
@@ -866,7 +1208,7 @@
   border: 0.5px solid rgba(11, 12, 15, 0.22);
   background: transparent;
   color: var(--ink);
-  font-size: 14px;
+  font-size: 14.5px;
   font-weight: 550;
   cursor: pointer;
   white-space: nowrap;
@@ -895,8 +1237,81 @@
 }
 
 /* ═══════════════════════════════════════════════════════════════
+   ACT 4 — FramelessCompanion — Mobile 1-Screen Stage (<= 768px)
+   ═══════════════════════════════════════════════════════════════ */
+.fc-mobile-stage {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.fc-m-head .fb-eyebrow {
+  margin-bottom: 10px;
+}
+
+.fc-m-sub {
+  margin: 10px 0 0;
+  font-size: 15px;
+  line-height: 1.6;
+  color: var(--ink-2);
+}
+
+.fc-m-approve-row {
+  padding: 14px 0;
+  border-top: 0.5px solid var(--hairline);
+  border-bottom: 0.5px solid var(--hairline);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+}
+
+.fc-m-approve-info {
+  border-left: 2px solid var(--ink);
+  padding-left: 12px;
+  min-width: 0;
+  flex: 1;
+  transition: border-color 220ms ease;
+}
+
+.fc-m-approve-info.is-approved {
+  border-left-color: #16a34a;
+}
+
+.fc-m-cmd {
+  display: block;
+  font-family: var(--font-mono);
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fc-m-status {
+  display: block;
+  margin-top: 2px;
+  font-size: 12.5px;
+  color: var(--ink-3);
+}
+
+.fc-m-status.is-approved {
+  color: #15803d;
+  font-weight: 600;
+}
+
+.fc-m-approve-btn {
+  min-height: 44px;
+  padding: 0 18px;
+  font-size: 15px;
+}
+
+/* ═══════════════════════════════════════════════════════════════
    Responsive Breakpoints (<= 960px & <= 768px Mobile Redlines)
-   - Body & descriptions >= 15px, line-height 1.65
+   - Body & descriptions >= 15px, line-height >= 1.6
    - Auxiliary labels >= 12.5px
    - All button hit areas >= 44px
    - Zero horizontal overflow at 375px / 393px / 430px
@@ -916,200 +1331,51 @@
     grid-template-columns: minmax(170px, 220px) minmax(0, 1fr) auto;
     gap: 14px;
   }
+
+  .fl-diff-verdict-stagger,
+  .fl-lane-stagger-1 .fl-lane-who,
+  .fl-lane-stagger-2 .fl-lane-who {
+    padding-left: 0;
+  }
 }
 
 @media (max-width: 768px) {
   .fl-section {
-    padding: 72px 0 64px;
+    padding: 56px 0 52px;
   }
 
   .fc-section {
-    padding: 72px 0 68px;
+    padding: 56px 0 56px;
   }
 
   .fb-eyebrow {
     font-size: 13px;
+    margin-bottom: 10px;
   }
 
   .fb-title {
-    font-size: clamp(27px, 7.2vw, 34px);
-    line-height: 1.2;
+    font-size: clamp(25px, 6.8vw, 31px);
+    line-height: 1.22;
   }
 
   .fb-lead {
     font-size: 15.5px;
     line-height: 1.65;
   }
-
-  .fl-slices {
-    margin-top: 36px;
-  }
-
-  .fl-slice {
-    padding: 28px 0;
-  }
-
-  .fl-slice-kicker {
-    font-size: 12.5px;
-    margin-bottom: 16px;
-    flex-wrap: wrap;
-  }
-
-  .fl-diff-stage {
-    padding-left: 14px;
-  }
-
-  .fl-actor-name {
-    font-size: 15.5px;
-  }
-
-  .fl-model-inline {
-    font-size: 13px;
-  }
-
-  .fl-file-meta {
-    font-size: 12.5px;
-  }
-
-  .fl-diff-code {
-    font-size: 13px;
-    line-height: 1.75;
-  }
-
-  .fl-verdict-copy {
-    font-size: 15px;
-    line-height: 1.65;
-  }
-
-  .fl-verdict-pass {
-    font-size: 13.5px;
-  }
-
-  /* Slice B mobile stacking */
-  .fl-approval-strip {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 18px;
-  }
-
-  .fl-approval-rule {
-    padding-left: 14px;
-  }
-
-  .fl-approval-meta {
-    font-size: 13px;
-  }
-
-  .fl-approval-cmd {
-    font-size: 14.5px;
-  }
-
-  .fl-approve-btn {
-    width: 100%;
-    min-height: 46px;
-    font-size: 15px;
-  }
-
-  /* Slice C mobile stacking: actor + time on row 1, hairline bar full width below */
-  .fl-lane {
-    grid-template-columns: minmax(0, 1fr) auto;
-    grid-template-rows: auto auto;
-    gap: 10px 12px;
-  }
-
-  .fl-lane-who {
-    grid-column: 1 / 2;
-    grid-row: 1 / 2;
-  }
-
-  .fl-lane-metrics {
-    grid-column: 2 / 3;
-    grid-row: 1 / 2;
-  }
-
-  .fl-lane-track {
-    grid-column: 1 / -1;
-    grid-row: 2 / 3;
-  }
-
-  .fl-lane-title {
-    font-size: 15px;
-  }
-
-  .fl-lane-model,
-  .fl-lane-task,
-  .fl-iroh-foot {
-    font-size: 12.5px;
-  }
-
-  /* Act 4 Companion mobile */
-  .fc-specs {
-    margin-top: 28px;
-  }
-
-  .fc-spec {
-    padding: 20px 0;
-  }
-
-  .fc-spec-inner {
-    padding-left: 14px;
-  }
-
-  .fc-spec-title {
-    font-size: 16px;
-  }
-
-  .fc-spec-desc {
-    font-size: 15px;
-    line-height: 1.65;
-  }
-
-  .fc-quick-strip {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 16px;
-  }
-
-  .fc-quick-cmd {
-    font-size: 14.5px;
-  }
-
-  .fc-voice-tag {
-    font-size: 13px;
-    min-height: 44px;
-  }
-
-  .fc-pad {
-    height: 212px;
-  }
-
-  .fc-pad-controls {
-    flex-direction: column;
-    align-items: stretch;
-  }
-
-  .fc-pad-btns {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    width: 100%;
-  }
-
-  .fc-ghost-btn {
-    width: 100%;
-    min-height: 44px;
-    font-size: 14.5px;
-  }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .fl-lane-fill,
+  .fl-m-lane-fill,
+  .fl-m-panel,
   .fc-voice-tag.is-speaking .fc-voice-bars span,
   .fc-ripple {
     animation: none !important;
     transition: none !important;
   }
 
-  .fl-lane-fill {
+  .fl-lane-fill,
+  .fl-m-lane-fill {
     transform: scaleX(1);
   }
 }

@@ -7,7 +7,8 @@ import {
   type MouseEvent,
   type PointerEvent,
 } from "react";
-import { DEMO_BOTS, RealBotAvatar } from "./RealAvatars.tsx";
+import { RealBotAvatar, V4_BOT_ROSTER } from "./RealAvatars.tsx";
+import { useIsMobile } from "../hooks/useIsMobile.ts";
 import { useReveal } from "../hooks/useReveal.ts";
 import type { Lang } from "../i18n/useLang.ts";
 
@@ -27,13 +28,16 @@ function clamp(v: number, min: number, max: number) {
 
 export function FramelessCompanion({ lang }: { lang: Lang }) {
   const zh = lang === "zh";
+  const isMobile = useIsMobile(768);
   const reveal = useReveal(0.14);
 
   const [approved, setApproved] = useState(false);
-  const [architectPoke, setArchitectPoke] = useState(0);
+  const [mochiPoke, setMochiPoke] = useState(0);
+  const [penguinPoke, setPenguinPoke] = useState(0);
   const [speaking, setSpeaking] = useState(false);
 
   const padRef = useRef<HTMLDivElement | null>(null);
+  const downPointRef = useRef<{ x: number; y: number } | null>(null);
   const [pos, setPos] = useState<CursorPos>(CENTER_POS);
   const [dragging, setDragging] = useState(false);
   const [recentering, setRecentering] = useState(false);
@@ -59,15 +63,16 @@ export function FramelessCompanion({ lang }: { lang: Lang }) {
     setApproved((prev) => {
       const next = !prev;
       if (next) {
-        setArchitectPoke((k) => k + 1);
+        setMochiPoke((k) => k + 1);
+        setPenguinPoke((k) => k + 1);
       }
       return next;
     });
   };
 
-  const handleBotButtonClick = (e: MouseEvent<HTMLButtonElement>) => {
+  const handleMochiButtonClick = (e: MouseEvent<HTMLButtonElement>) => {
     if (e.target === e.currentTarget || e.detail === 0) {
-      setArchitectPoke((k) => k + 1);
+      setMochiPoke((k) => k + 1);
     }
   };
 
@@ -76,6 +81,8 @@ export function FramelessCompanion({ lang }: { lang: Lang }) {
       const next = !prev;
       if (speakTimerRef.current) window.clearTimeout(speakTimerRef.current);
       if (next) {
+        setMochiPoke((k) => k + 1);
+        setPenguinPoke((k) => k + 1);
         speakTimerRef.current = window.setTimeout(() => {
           setSpeaking(false);
         }, 4200);
@@ -86,17 +93,37 @@ export function FramelessCompanion({ lang }: { lang: Lang }) {
 
   const updateFromClientPoint = (clientX: number, clientY: number) => {
     const el = padRef.current;
-    if (!el) return;
+    if (!el) return pos;
     const rect = el.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
+    if (rect.width <= 0 || rect.height <= 0) return pos;
     const nx = clamp((clientX - rect.left) / rect.width, 0.04, 0.96);
     const ny = clamp((clientY - rect.top) / rect.height, 0.08, 0.92);
-    setPos({ nx, ny });
+    const next = { nx, ny };
+    setPos(next);
+    return next;
+  };
+
+  const triggerRemoteClick = (overridePos?: CursorPos) => {
+    const target = overridePos ?? pos;
+    const tx = Math.round(target.nx * SCREEN_W);
+    const ty = Math.round(target.ny * SCREEN_H);
+    const id = Date.now();
+    setRipple({ id, nx: target.nx, ny: target.ny });
+    setPenguinPoke((k) => k + 1);
+    if (isMobile) {
+      setMochiPoke((k) => k + 1);
+    }
+    setClickEcho(zh ? `⌘ 已点按 (${tx}, ${ty})` : `⌘ Clicked (${tx}, ${ty})`);
+    if (echoTimerRef.current) window.clearTimeout(echoTimerRef.current);
+    echoTimerRef.current = window.setTimeout(() => {
+      setClickEcho(null);
+    }, 1800);
   };
 
   const handlePointerDown = (e: PointerEvent<HTMLDivElement>) => {
     setRecentering(false);
     setDragging(true);
+    downPointRef.current = { x: e.clientX, y: e.clientY };
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
     } catch {
@@ -113,12 +140,23 @@ export function FramelessCompanion({ lang }: { lang: Lang }) {
   const handlePointerEnd = (e: PointerEvent<HTMLDivElement>) => {
     if (!dragging) return;
     setDragging(false);
+    const start = downPointRef.current;
+    downPointRef.current = null;
     try {
       if (e.currentTarget.hasPointerCapture(e.pointerId)) {
         e.currentTarget.releasePointerCapture(e.pointerId);
       }
     } catch {
       // Ignore
+    }
+    if (start) {
+      const dist = Math.hypot(e.clientX - start.x, e.clientY - start.y);
+      if (dist < 6) {
+        const nextPos = updateFromClientPoint(e.clientX, e.clientY);
+        triggerRemoteClick(nextPos);
+      } else {
+        setPenguinPoke((k) => k + 1);
+      }
     }
   };
 
@@ -142,19 +180,10 @@ export function FramelessCompanion({ lang }: { lang: Lang }) {
     }
   };
 
-  const triggerRemoteClick = () => {
-    const id = Date.now();
-    setRipple({ id, nx: pos.nx, ny: pos.ny });
-    setClickEcho(zh ? `⌘ 已点按 (${screenX}, ${screenY})` : `⌘ Clicked (${screenX}, ${screenY})`);
-    if (echoTimerRef.current) window.clearTimeout(echoTimerRef.current);
-    echoTimerRef.current = window.setTimeout(() => {
-      setClickEcho(null);
-    }, 1800);
-  };
-
   const handleRecenter = () => {
     setRecentering(true);
     setPos(CENTER_POS);
+    setPenguinPoke((k) => k + 1);
     setClickEcho(zh ? "已回到屏幕中心" : "Cursor recentered");
     if (recenterTimerRef.current) window.clearTimeout(recenterTimerRef.current);
     recenterTimerRef.current = window.setTimeout(() => {
@@ -181,161 +210,310 @@ export function FramelessCompanion({ lang }: { lang: Lang }) {
     },
   ];
 
+  const mochiState = approved
+    ? "celebrate"
+    : dragging
+      ? "working"
+      : speaking
+        ? "happy"
+        : isMobile
+          ? "idle"
+          : "approval";
+
+  const penguinState = approved
+    ? "celebrate"
+    : dragging
+      ? "working"
+      : speaking
+        ? "listening"
+        : "idle";
+
   return (
     <section
       id="mobile"
-      className="fc-section"
+      className={`fc-section ${isMobile ? "is-mobile-view" : ""}`}
       aria-label={zh ? "随身接管与零明文推送" : "Pocket control and zero-plaintext push"}
     >
       <div className="container">
-        <div ref={reveal.ref} className={`fc-grid choreo-group ${reveal.visible ? "is-in" : ""}`}>
-          {/* ── Left Column: Editorial Headline + 2 Hairline Specs ── */}
-          <div className="fc-left">
-            <p className="fb-eyebrow st-1">
-              <span className="fb-eyebrow-num">03</span>
-              <span aria-hidden="true">·</span>
-              <span>{zh ? "随身接管与零明文推送" : "Pocket Control & Zero-Plaintext Push"}</span>
-            </p>
+        <div ref={reveal.ref} className={`choreo-group ${reveal.visible ? "is-in" : ""}`}>
+          {isMobile ? (
+            /* ── Mobile Native 1-Screen Phone-as-Stage ─────────────── */
+            <div className="fc-mobile-stage">
+              <div className="fc-m-head st-1">
+                <p className="fb-eyebrow">
+                  <span className="fb-eyebrow-num">03</span>
+                  <span aria-hidden="true">·</span>
+                  <span>{zh ? "随身接管" : "Pocket Control"}</span>
+                </p>
 
-            <h2 className="fb-title st-2">
-              {zh ? (
-                <>
-                  离开工位，
-                  <br />
-                  手机就是本机控制台。
-                </>
-              ) : (
-                <>
-                  Step away from your desk.
-                  <br />
-                  Your phone is the console.
-                </>
-              )}
-            </h2>
+                <h2 className="fb-title">
+                  {zh ? "离开工位，手机即控制台。" : "Your phone is the Mac console."}
+                </h2>
 
-            <div className="fc-specs st-3">
-              {specs.map((spec) => (
-                <div key={spec.title} className="fc-spec">
-                  <div className="fc-spec-inner">
-                    <h3 className="fc-spec-title">{spec.title}</h3>
-                    <p className="fc-spec-desc">{spec.desc}</p>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
+                <p className="fc-m-sub">
+                  {zh
+                    ? "指尖直控本机光标，抬手秒批高危命令。"
+                    : "Steer your Mac cursor and approve commands in one tap."}
+                </p>
+              </div>
 
-          {/* ── Right Column: Frameless Instant Approve + Dot-Grid Touchpad ── */}
-          <div className="fc-right st-4">
-            <div className="fc-quick-strip">
-              <div className="fc-quick-left">
-                <button
-                  type="button"
-                  className="fb-bot-trigger"
-                  onClick={handleBotButtonClick}
-                  aria-label={zh ? "与 Architect 头像互动" : "Poke Architect avatar"}
+              <div className="fc-m-pad-wrap st-2">
+                <div
+                  ref={padRef}
+                  role="application"
+                  tabIndex={0}
+                  aria-label={
+                    zh
+                      ? "Iroh P2P 远程触控画板，手指滑动以实时拖动光标"
+                      : "Iroh P2P remote trackpad, swipe to drag Mac cursor"
+                  }
+                  className={`fc-pad fc-pad-mobile ${dragging ? "is-dragging" : ""} ${recentering ? "is-recentering" : ""}`}
+                  onPointerDown={handlePointerDown}
+                  onPointerMove={handlePointerMove}
+                  onPointerUp={handlePointerEnd}
+                  onPointerCancel={handlePointerEnd}
+                  onKeyDown={handlePadKeyDown}
                 >
-                  <RealBotAvatar
-                    bot={DEMO_BOTS.architect}
-                    size={40}
-                    state={approved ? "celebrate" : "approval"}
-                    pokeKey={architectPoke}
-                    pokeKind="spin"
-                  />
-                </button>
+                  <div className="fc-pad-hud">
+                    <span className="fc-pad-label tabular">
+                      {screenX} · {screenY}
+                    </span>
+                    <span className="fc-pad-telemetry">
+                      <span className="fc-lan-dot" aria-hidden="true" />
+                      <span>12ms LAN</span>
+                    </span>
+                  </div>
 
-                <div className="fc-quick-text">
-                  <code className="fc-quick-cmd">pnpm build:dmg --notarize</code>
-                  <div className="fc-voice-row">
-                    <button
-                      type="button"
-                      className={`fc-voice-tag ${speaking ? "is-speaking" : ""}`}
-                      onClick={handleToggleVoice}
-                      aria-pressed={speaking}
-                    >
-                      <span>{zh ? "🔊 Nova 语音播报 · 0:08" : "🔊 Nova Voice · 0:08"}</span>
-                      <span className="fc-voice-bars" aria-hidden="true">
-                        <span />
-                        <span />
-                        <span />
-                      </span>
-                    </button>
+                  <span className="fc-axis-x" style={{ top: `${pos.ny * 100}%` }} aria-hidden="true" />
+                  <span className="fc-axis-y" style={{ left: `${pos.nx * 100}%` }} aria-hidden="true" />
+
+                  {ripple && (
+                    <span
+                      key={ripple.id}
+                      className="fc-ripple"
+                      style={{ left: `${ripple.nx * 100}%`, top: `${ripple.ny * 100}%` }}
+                      aria-hidden="true"
+                    />
+                  )}
+
+                  <span
+                    className="fc-cursor"
+                    style={{ left: `${pos.nx * 100}%`, top: `${pos.ny * 100}%` }}
+                    aria-hidden="true"
+                  />
+
+                  <span className="fc-pad-hint" aria-live="polite">
+                    {clickEcho ?? (zh ? "手指一划拖动光标" : "Swipe to steer cursor")}
+                  </span>
+
+                  <div className="fc-pad-companions" aria-hidden="true">
+                    <RealBotAvatar
+                      bot={V4_BOT_ROSTER.mochi}
+                      size={34}
+                      state={mochiState}
+                      interactive={false}
+                      pokeKey={mochiPoke}
+                      pokeKind={approved ? "spin" : "bounce"}
+                    />
+                    <RealBotAvatar
+                      bot={V4_BOT_ROSTER.penguin}
+                      size={34}
+                      state={penguinState}
+                      interactive={false}
+                      pokeKey={penguinPoke}
+                      pokeKind={approved ? "spin" : "nod"}
+                    />
                   </div>
                 </div>
               </div>
 
-              <button
-                type="button"
-                className={`fl-approve-btn ${approved ? "is-approved" : ""}`}
-                onClick={handleToggleApprove}
-                aria-pressed={approved}
-              >
-                {approved ? (zh ? "✓ 已秒批" : "✓ Approved") : zh ? "秒批" : "Approve"}
-              </button>
-            </div>
-
-            <div className="fc-pad-block">
-              <div
-                ref={padRef}
-                role="application"
-                tabIndex={0}
-                aria-label={zh ? "Iroh P2P 远程触控面，拖动以移动光标" : "Iroh P2P remote touchpad, drag to move cursor"}
-                className={`fc-pad ${dragging ? "is-dragging" : ""} ${recentering ? "is-recentering" : ""}`}
-                onPointerDown={handlePointerDown}
-                onPointerMove={handlePointerMove}
-                onPointerUp={handlePointerEnd}
-                onPointerCancel={handlePointerEnd}
-                onKeyDown={handlePadKeyDown}
-              >
-                <div className="fc-pad-hud">
-                  <span className="fc-pad-label">Iroh P2P · 60fps</span>
-                  <span className="fc-pad-telemetry">
-                    <span className="fc-lan-dot" aria-hidden="true" />
-                    <span>
-                      {screenX} · {screenY} · 12ms LAN
-                    </span>
+              <div className="fc-m-approve-row st-3">
+                <div className={`fc-m-approve-info ${approved ? "is-approved" : ""}`}>
+                  <code className="fc-m-cmd">pnpm build:dmg</code>
+                  <span className={`fc-m-status ${approved ? "is-approved" : ""}`}>
+                    {approved
+                      ? zh
+                        ? "已秒批 · 0600 留痕"
+                        : "Approved · logged"
+                      : zh
+                        ? "手机秒批 · 零明文直连"
+                        : "Pocket sign-off · P2P"}
                   </span>
                 </div>
 
-                <span className="fc-axis-x" style={{ top: `${pos.ny * 100}%` }} aria-hidden="true" />
-                <span className="fc-axis-y" style={{ left: `${pos.nx * 100}%` }} aria-hidden="true" />
+                <button
+                  type="button"
+                  className={`fl-approve-btn fc-m-approve-btn ${approved ? "is-approved" : ""}`}
+                  onClick={handleToggleApprove}
+                  aria-pressed={approved}
+                >
+                  {approved ? (zh ? "✓ 已秒批" : "✓ Approved") : zh ? "秒批" : "Approve"}
+                </button>
+              </div>
+            </div>
+          ) : (
+            /* ── Desktop Frameless Two-Column Hairline Layout ──────── */
+            <div className="fc-grid">
+              {/* ── Left Column: Editorial Headline + 2 Hairline Specs ── */}
+              <div className="fc-left">
+                <p className="fb-eyebrow st-1">
+                  <span className="fb-eyebrow-num">03</span>
+                  <span aria-hidden="true">·</span>
+                  <span>{zh ? "随身接管与零明文推送" : "Pocket Control & Zero-Plaintext Push"}</span>
+                </p>
 
-                {ripple && (
-                  <span
-                    key={ripple.id}
-                    className="fc-ripple"
-                    style={{ left: `${ripple.nx * 100}%`, top: `${ripple.ny * 100}%` }}
-                    aria-hidden="true"
-                  />
-                )}
+                <h2 className="fb-title st-2">
+                  {zh ? (
+                    <>
+                      离开工位，
+                      <br />
+                      手机就是本机控制台。
+                    </>
+                  ) : (
+                    <>
+                      Step away from your desk.
+                      <br />
+                      Your phone is the console.
+                    </>
+                  )}
+                </h2>
 
-                <span
-                  className="fc-cursor"
-                  style={{ left: `${pos.nx * 100}%`, top: `${pos.ny * 100}%` }}
-                  aria-hidden="true"
-                />
-
-                <span className="fc-pad-hint">
-                  {zh ? "拖动直接控制本机光标" : "Drag to steer Mac cursor"}
-                </span>
+                <div className="fc-specs st-3">
+                  {specs.map((spec) => (
+                    <div key={spec.title} className="fc-spec">
+                      <div className="fc-spec-inner">
+                        <h3 className="fc-spec-title">{spec.title}</h3>
+                        <p className="fc-spec-desc">{spec.desc}</p>
+                      </div>
+                    </div>
+                  ))}
+                </div>
               </div>
 
-              <div className="fc-pad-controls">
-                <div className="fc-pad-btns">
-                  <button type="button" className="fc-ghost-btn" onClick={triggerRemoteClick}>
-                    {zh ? "⌘ 点击" : "⌘ Click"}
-                  </button>
-                  <button type="button" className="fc-ghost-btn" onClick={handleRecenter}>
-                    {zh ? "回中心" : "Recenter"}
+              {/* ── Right Column: Mochi Voice/Approve + Penguin Dot-Grid Pad ── */}
+              <div className="fc-right st-4">
+                <div className="fc-quick-strip">
+                  <div className="fc-quick-left">
+                    <button
+                      type="button"
+                      className="fb-bot-trigger"
+                      onClick={handleMochiButtonClick}
+                      aria-label={zh ? "与团子头像互动" : "Poke Mochi avatar"}
+                    >
+                      <RealBotAvatar
+                        bot={V4_BOT_ROSTER.mochi}
+                        size={42}
+                        state={mochiState}
+                        pokeKey={mochiPoke}
+                        pokeKind="spin"
+                      />
+                    </button>
+
+                    <div className="fc-quick-text">
+                      <code className="fc-quick-cmd">pnpm build:dmg --notarize</code>
+                      <div className="fc-voice-row">
+                        <button
+                          type="button"
+                          className={`fc-voice-tag ${speaking ? "is-speaking" : ""}`}
+                          onClick={handleToggleVoice}
+                          aria-pressed={speaking}
+                        >
+                          <span>{zh ? "🔊 Nova 语音播报 · 0:08" : "🔊 Nova Voice · 0:08"}</span>
+                          <span className="fc-voice-bars" aria-hidden="true">
+                            <span />
+                            <span />
+                            <span />
+                          </span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    className={`fl-approve-btn ${approved ? "is-approved" : ""}`}
+                    onClick={handleToggleApprove}
+                    aria-pressed={approved}
+                  >
+                    {approved ? (zh ? "✓ 已秒批" : "✓ Approved") : zh ? "秒批" : "Approve"}
                   </button>
                 </div>
 
-                <span className="fc-pad-status" aria-live="polite">
-                  {clickEcho ?? (zh ? "零中转局域网直连" : "Direct LAN tunnel active")}
-                </span>
+                <div className="fc-pad-block">
+                  <div
+                    ref={padRef}
+                    role="application"
+                    tabIndex={0}
+                    aria-label={zh ? "Iroh P2P 远程触控面，拖动以移动光标" : "Iroh P2P remote touchpad, drag to move cursor"}
+                    className={`fc-pad ${dragging ? "is-dragging" : ""} ${recentering ? "is-recentering" : ""}`}
+                    onPointerDown={handlePointerDown}
+                    onPointerMove={handlePointerMove}
+                    onPointerUp={handlePointerEnd}
+                    onPointerCancel={handlePointerEnd}
+                    onKeyDown={handlePadKeyDown}
+                  >
+                    <div className="fc-pad-hud">
+                      <span className="fc-pad-label">Iroh P2P · 60fps</span>
+                      <span className="fc-pad-telemetry">
+                        <span className="fc-lan-dot" aria-hidden="true" />
+                        <span>
+                          {screenX} · {screenY} · 12ms LAN
+                        </span>
+                      </span>
+                    </div>
+
+                    <span className="fc-axis-x" style={{ top: `${pos.ny * 100}%` }} aria-hidden="true" />
+                    <span className="fc-axis-y" style={{ left: `${pos.nx * 100}%` }} aria-hidden="true" />
+
+                    {ripple && (
+                      <span
+                        key={ripple.id}
+                        className="fc-ripple"
+                        style={{ left: `${ripple.nx * 100}%`, top: `${ripple.ny * 100}%` }}
+                        aria-hidden="true"
+                      />
+                    )}
+
+                    <span
+                      className="fc-cursor"
+                      style={{ left: `${pos.nx * 100}%`, top: `${pos.ny * 100}%` }}
+                      aria-hidden="true"
+                    />
+
+                    <span className="fc-pad-hint">
+                      {zh ? "拖动直接控制本机光标" : "Drag to steer Mac cursor"}
+                    </span>
+
+                    <div className="fc-pad-corner-bot" aria-hidden="true">
+                      <RealBotAvatar
+                        bot={V4_BOT_ROSTER.penguin}
+                        size={40}
+                        state={penguinState}
+                        interactive={false}
+                        pokeKey={penguinPoke}
+                        pokeKind={approved ? "spin" : "bounce"}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="fc-pad-controls">
+                    <div className="fc-pad-btns">
+                      <button type="button" className="fc-ghost-btn" onClick={() => triggerRemoteClick()}>
+                        {zh ? "⌘ 点击" : "⌘ Click"}
+                      </button>
+                      <button type="button" className="fc-ghost-btn" onClick={handleRecenter}>
+                        {zh ? "回中心" : "Recenter"}
+                      </button>
+                    </div>
+
+                    <span className="fc-pad-status" aria-live="polite">
+                      {clickEcho ?? (zh ? "零中转局域网直连" : "Direct LAN tunnel active")}
+                    </span>
+                  </div>
+                </div>
               </div>
             </div>
-          </div>
+          )}
         </div>
       </div>
     </section>

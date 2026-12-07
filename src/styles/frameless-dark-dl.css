@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Frameless Obsidian (Act 3) & Frameless Download (Act 5)
+   Frameless Obsidian (Act 3), Frameless Download (Act 5) & Farewell Footer
    Design invariant: ZERO card boxes, ZERO heavy frames, pure canvas +
    0.5px hairlines + bold editorial typography + minimal interactive pills.
    ========================================================================== */
@@ -131,6 +131,10 @@
   color: rgba(255, 255, 255, 0.62);
 }
 
+.fo-prompt-main {
+  min-width: 0;
+}
+
 .fo-prompt-label {
   font-family: var(--font-mono);
   font-size: 12.5px;
@@ -164,7 +168,7 @@
   background: currentColor;
 }
 
-/* Frameless 3-Column Blind Arena */
+/* Frameless 3-Column Blind Arena (Desktop) */
 .fo-arena-columns {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -194,8 +198,9 @@
   border-left: 0.5px solid rgba(255, 255, 255, 0.14);
 }
 
-/* Razor-thin top accent line on chosen column */
-.fo-arena-col::before {
+/* Razor-thin top accent line on chosen column / slide */
+.fo-arena-col::before,
+.fo-arena-slide::before {
   content: "";
   position: absolute;
   top: -0.5px;
@@ -206,18 +211,35 @@
   transition: background 260ms ease;
 }
 
-.fo-arena-col.is-winner::before {
+.fo-arena-col.is-winner::before,
+.fo-arena-slide.is-winner::before {
   background: #34d399;
+}
+
+/* Shared Candidate Header with Bright V4 Mascot */
+.fo-col-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 56px;
+  min-width: 0;
+}
+
+.fo-slot-avatar {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 
 /* Identity flip header */
 .fo-col-identity {
   position: relative;
-  min-height: 56px;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 46px;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
   perspective: 800px;
 }
 
@@ -226,7 +248,8 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
+  min-width: 0;
   transition:
     opacity 420ms cubic-bezier(0.16, 1, 0.3, 1),
     transform 480ms cubic-bezier(0.16, 1, 0.3, 1);
@@ -262,22 +285,22 @@
 
 .fo-slot-group {
   display: flex;
-  align-items: center;
-  gap: 10px;
+  flex-direction: column;
+  gap: 2px;
   min-width: 0;
 }
 
 .fo-slot-tag {
   font-family: var(--font-mono);
-  font-size: 13px;
-  font-weight: 620;
-  letter-spacing: 0.04em;
+  font-size: 13.5px;
+  font-weight: 640;
+  letter-spacing: 0.03em;
   color: #ffffff;
 }
 
 .fo-slot-mask {
   font-size: 12.5px;
-  color: rgba(255, 255, 255, 0.44);
+  color: rgba(255, 255, 255, 0.46);
 }
 
 .fo-ttft {
@@ -289,15 +312,9 @@
   flex-shrink: 0;
 }
 
-.fo-revealed-left {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  min-width: 0;
-}
-
 .fo-model-meta {
   min-width: 0;
+  width: 100%;
 }
 
 .fo-model-name-row {
@@ -320,6 +337,9 @@
   margin-top: 2px;
   font-size: 12.5px;
   color: rgba(255, 255, 255, 0.48);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* Answer Copy */
@@ -335,7 +355,7 @@
   margin: 10px 0 0;
   font-size: 13.5px;
   line-height: 1.6;
-  color: rgba(255, 255, 255, 0.52);
+  color: rgba(255, 255, 255, 0.54);
 }
 
 /* Win-rate Hairline Bar (smooth reveal) */
@@ -452,10 +472,159 @@
   white-space: nowrap;
 }
 
+/* Mobile Horizontal Snap Rail (Single-Candidate Focus) */
+.fo-arena-mobile {
+  width: 100%;
+  min-width: 0;
+}
+
+.fo-arena-rail {
+  display: flex;
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scroll-snap-type: x mandatory;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  border-top: 0.5px solid rgba(255, 255, 255, 0.16);
+  border-bottom: 0.5px solid rgba(255, 255, 255, 0.16);
+}
+
+.fo-arena-rail::-webkit-scrollbar {
+  display: none;
+}
+
+.fo-arena-slide {
+  position: relative;
+  flex: 0 0 100%;
+  width: 100%;
+  min-width: 100%;
+  max-width: 100%;
+  scroll-snap-align: start;
+  scroll-snap-stop: always;
+  display: flex;
+  flex-direction: column;
+  padding: 24px 2px 22px;
+  box-sizing: border-box;
+  background: transparent;
+}
+
+.fo-rail-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 6px;
+}
+
+.fo-rail-counter {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  color: rgba(255, 255, 255, 0.58);
+}
+
+.fo-rail-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.fo-rail-dot-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+.fo-rail-dot-btn:focus-visible {
+  outline: 2px solid #ffffff;
+  outline-offset: -4px;
+  border-radius: 999px;
+}
+
+.fo-rail-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.28);
+  transition:
+    width 220ms cubic-bezier(0.16, 1, 0.3, 1),
+    background 180ms ease;
+}
+
+.fo-rail-dot-btn.is-active .fo-rail-dot {
+  width: 22px;
+  background: #ffffff;
+}
+
+.fo-reveal-btn-mobile {
+  margin-top: 6px;
+  width: 100%;
+  min-height: 48px;
+  font-size: 15px;
+}
+
 /* ── Sub-section B: Editorial Metrics + 6-Row Swiss Hairline Index ─────── */
 .fo-workflows-block {
   margin-top: 124px;
   scroll-margin-top: 84px;
+}
+
+.fo-metrics-wrap {
+  position: relative;
+}
+
+/* Playful peeking V4 mascots (Star & Orb) */
+.fo-peek-bot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  transition: transform 220ms cubic-bezier(0.16, 1, 0.3, 1);
+  -webkit-tap-highlight-color: transparent;
+}
+
+.fo-peek-bot:focus-visible {
+  outline: 2px solid rgba(255, 255, 255, 0.8);
+  outline-offset: 2px;
+  border-radius: 999px;
+}
+
+.fo-peek-star {
+  position: absolute;
+  top: -26px;
+  right: 16px;
+  z-index: 2;
+  transform: rotate(-9deg);
+}
+
+.fo-peek-star:hover {
+  transform: translateY(-4px) rotate(4deg);
+}
+
+.fo-kicker-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.fo-peek-orb {
+  transform: translateY(-2px) rotate(9deg);
+}
+
+.fo-peek-orb:hover {
+  transform: translateY(-6px) rotate(-4deg);
 }
 
 .fo-metrics-grid {
@@ -506,7 +675,7 @@
   color: rgba(255, 255, 255, 0.56);
 }
 
-/* 6-Row Swiss Capability Index */
+/* 6-Row Swiss Capability Index (Desktop) */
 .fo-index-head {
   margin-top: 96px;
   margin-bottom: 40px;
@@ -516,8 +685,12 @@
   gap: 24px 40px;
 }
 
+.fo-index-title-wrap {
+  min-width: 0;
+}
+
 .fo-index-title {
-  margin: 12px 0 0;
+  margin: 8px 0 0;
   font-size: clamp(26px, 3.6vw, 40px);
   font-weight: 720;
   letter-spacing: -0.032em;
@@ -582,7 +755,7 @@
   margin-top: 5px;
   font-family: var(--font-mono);
   font-size: 12.5px;
-  color: rgba(255, 255, 255, 0.46);
+  color: rgba(255, 255, 255, 0.48);
 }
 
 .fo-index-desc {
@@ -597,6 +770,103 @@
   color: rgba(255, 255, 255, 0.86);
 }
 
+/* Mobile 6-Row Hairline Accordion */
+.fo-accordion-list {
+  border-top: 0.5px solid rgba(255, 255, 255, 0.16);
+}
+
+.fo-acc-item {
+  border-bottom: 0.5px solid rgba(255, 255, 255, 0.13);
+  transition: border-color 200ms ease;
+}
+
+.fo-acc-item.is-open {
+  border-bottom-color: rgba(255, 255, 255, 0.28);
+}
+
+.fo-acc-trigger {
+  width: 100%;
+  min-height: 54px;
+  padding: 14px 0;
+  border: none;
+  background: transparent;
+  color: #ffffff;
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr) 28px;
+  align-items: center;
+  gap: 10px;
+  text-align: left;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.fo-acc-trigger:focus-visible {
+  outline: 2px solid #ffffff;
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+.fo-acc-num {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  color: rgba(255, 255, 255, 0.44);
+  transition: color 180ms ease;
+}
+
+.fo-acc-item.is-open .fo-acc-num {
+  color: #ffffff;
+}
+
+.fo-acc-title {
+  font-size: 15.5px;
+  font-weight: 620;
+  letter-spacing: -0.015em;
+  line-height: 1.4;
+  color: #ffffff;
+  min-width: 0;
+}
+
+.fo-acc-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  color: rgba(255, 255, 255, 0.56);
+  transition: color 180ms ease;
+}
+
+.fo-acc-item.is-open .fo-acc-icon {
+  color: #ffffff;
+}
+
+.fo-acc-panel {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 260ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.fo-acc-item.is-open .fo-acc-panel {
+  grid-template-rows: 1fr;
+}
+
+.fo-acc-panel-inner {
+  overflow: hidden;
+  padding-left: 42px;
+}
+
+.fo-acc-item.is-open .fo-acc-panel-inner {
+  padding-bottom: 18px;
+}
+
+.fo-acc-desc {
+  margin: 6px 0 0;
+  font-size: 15px;
+  line-height: 1.65;
+  color: rgba(255, 255, 255, 0.74);
+}
+
 /* ==========================================================================
    Act 5: Frameless Download Section (Pure White Canvas, Zero Cards)
    ========================================================================== */
@@ -604,7 +874,7 @@
   position: relative;
   background: transparent;
   color: var(--ink, #0b0c0f);
-  padding: 40px 0 116px;
+  padding: 40px 0 92px;
   scroll-margin-top: 72px;
   overflow-x: clip;
 }
@@ -650,7 +920,7 @@
   color: var(--ink-2, #4b505c);
 }
 
-/* Minimal Dual-Platform Segmented Pill */
+/* Minimal Dual-Platform Segmented Pill (Desktop) */
 .fd-seg {
   margin-top: 36px;
   display: inline-flex;
@@ -823,7 +1093,7 @@
 
 /* iOS QR Toggle & Expandable Hairline Strip */
 .fd-qr-toggle {
-  margin-top: 14px;
+  margin-top: 12px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -852,16 +1122,68 @@
   outline-offset: 2px;
 }
 
+/* Mobile lightweight QR & platform switch links */
+.fd-qr-light-link {
+  margin-top: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 44px;
+  padding: 0 14px;
+  border: none;
+  background: transparent;
+  color: var(--ink-2, #4b505c);
+  font-size: 14px;
+  font-weight: 560;
+  cursor: pointer;
+}
+
+.fd-qr-light-link:focus-visible {
+  outline: 2px solid #0b0c0f;
+  outline-offset: 2px;
+  border-radius: 8px;
+}
+
+.fd-mobile-switch {
+  margin-top: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 44px;
+  padding: 0 14px;
+  border: none;
+  background: transparent;
+  color: var(--ink-3, #838996);
+  font-size: 13.5px;
+  font-weight: 560;
+  text-decoration: underline;
+  text-decoration-color: rgba(11, 12, 15, 0.22);
+  text-underline-offset: 4px;
+  cursor: pointer;
+}
+
+.fd-mobile-switch:hover {
+  color: var(--ink, #0b0c0f);
+}
+
+.fd-mobile-switch:focus-visible {
+  outline: 2px solid #0b0c0f;
+  outline-offset: 2px;
+  border-radius: 8px;
+}
+
 .fd-ios-meta {
-  margin-top: 10px;
+  margin-top: 12px;
   font-family: var(--font-mono);
-  font-size: 13px;
+  font-size: 12.5px;
   color: var(--ink-3, #838996);
 }
 
 .fd-qr-drawer {
-  margin-top: 28px;
-  padding-top: 28px;
+  margin-top: 24px;
+  padding-top: 24px;
   border-top: 0.5px solid rgba(11, 12, 15, 0.11);
   width: 100%;
   max-width: 560px;
@@ -932,7 +1254,7 @@
 
 /* Bottom Minimal Open-Source Meta Line */
 .fd-meta-bar {
-  margin-top: 64px;
+  margin-top: 56px;
   padding-top: 22px;
   border-top: 0.5px solid rgba(11, 12, 15, 0.11);
   width: 100%;
@@ -977,6 +1299,97 @@
 }
 
 /* ==========================================================================
+   Site Footer + V4 Farewell Mascot Parade above Top 0.5px Hairline
+   ========================================================================== */
+.site-footer.sf-with-parade {
+  border-top: none;
+  padding: 0;
+  margin-top: 12px;
+  overflow-x: clip;
+}
+
+.sf-parade {
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  gap: clamp(22px, 5vw, 56px);
+  padding: 14px 0 8px;
+  min-height: 64px;
+}
+
+.sf-mascot-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 48px;
+  min-height: 48px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.sf-mascot-btn:focus-visible {
+  outline: 2px solid var(--ink, #0b0c0f);
+  outline-offset: 2px;
+  border-radius: 12px;
+}
+
+.sf-mascot-pose {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transform: translateY(var(--sf-y, 0px)) rotate(var(--sf-tilt, 0deg));
+  transition: transform 220ms cubic-bezier(0.16, 1, 0.3, 1);
+  will-change: transform;
+}
+
+.sf-mascot-btn:hover .sf-mascot-pose {
+  transform: translateY(calc(var(--sf-y, 0px) - 5px))
+    rotate(calc(var(--sf-tilt, 0deg) * -0.5));
+}
+
+.sf-mascot-btn.is-hopping .sf-mascot-pose {
+  animation: sfMascotHop 460ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes sfMascotHop {
+  0% {
+    transform: translateY(var(--sf-y, 0px)) rotate(var(--sf-tilt, 0deg)) scale(1);
+  }
+  30% {
+    transform: translateY(calc(var(--sf-y, 0px) - 16px))
+      rotate(calc(var(--sf-tilt, 0deg) * -1.1)) scale(1.09);
+  }
+  62% {
+    transform: translateY(calc(var(--sf-y, 0px) + 2px))
+      rotate(calc(var(--sf-tilt, 0deg) * 0.6)) scale(0.96);
+  }
+  100% {
+    transform: translateY(var(--sf-y, 0px)) rotate(var(--sf-tilt, 0deg)) scale(1);
+  }
+}
+
+.sf-body {
+  border-top: 0.5px solid var(--hairline, rgba(11, 12, 15, 0.12));
+  padding: 32px 0 48px;
+}
+
+.sf-brand-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.sf-tagline {
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--ink-3, #838996);
+}
+
+/* ==========================================================================
    Responsive & Mobile Typography Hard Redline (<= 768px)
    Body >= 15px (lh 1.65), Aux >= 12.5px, Tap targets >= 44px, 0px overflow
    ========================================================================== */
@@ -989,52 +1402,25 @@
 
 @media (max-width: 768px) {
   .fo-dark-zone {
-    padding: 96px 0 96px;
+    padding: 84px 0 88px;
   }
 
   .fo-head {
     flex-direction: column;
     align-items: flex-start;
-    gap: 20px;
-    margin-bottom: 28px;
-  }
-
-  .fo-head-action {
-    align-items: flex-start;
-    width: 100%;
-  }
-
-  .fo-head-hint {
-    text-align: left;
+    gap: 14px;
+    margin-bottom: 22px;
   }
 
   .fo-prompt-bar {
     flex-direction: column;
     gap: 6px;
-    font-size: 13px;
-  }
-
-  /* Single column + horizontal 0.5px hairlines */
-  .fo-arena-columns {
-    grid-template-columns: 1fr;
-  }
-
-  .fo-arena-col {
-    padding: 28px 0;
-  }
-
-  .fo-arena-col:first-child,
-  .fo-arena-col:last-child {
-    padding-left: 0;
-    padding-right: 0;
-  }
-
-  .fo-arena-col:not(:first-child) {
-    border-left: none;
-    border-top: 0.5px solid rgba(255, 255, 255, 0.14);
+    font-size: 13.5px;
+    padding: 12px 0;
   }
 
   .fo-arena-quote {
+    margin-top: 16px;
     font-size: 15.5px;
     line-height: 1.65;
   }
@@ -1044,40 +1430,61 @@
     line-height: 1.6;
   }
 
-  .fo-workflows-block {
-    margin-top: 84px;
+  .fo-col-foot {
+    padding-top: 18px;
   }
 
+  .fo-workflows-block {
+    margin-top: 72px;
+  }
+
+  .fo-peek-star {
+    top: -24px;
+    right: 2px;
+    transform: rotate(-8deg);
+  }
+
+  /* Mobile: single horizontal 3-column metrics strip separated by 0.5px hairlines */
   .fo-metrics-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 
   .fo-metric-col {
-    padding: 28px 0;
+    padding: 20px 10px 18px;
+    text-align: center;
   }
 
-  .fo-metric-col:first-child,
+  .fo-metric-col:first-child {
+    padding-left: 4px;
+  }
+
   .fo-metric-col:last-child {
-    padding-left: 0;
-    padding-right: 0;
+    padding-right: 4px;
   }
 
   .fo-metric-col:not(:first-child) {
-    border-left: none;
-    border-top: 0.5px solid rgba(255, 255, 255, 0.14);
+    border-left: 0.5px solid rgba(255, 255, 255, 0.14);
   }
 
-  .fo-metric-desc {
-    font-size: 15px;
-    line-height: 1.65;
+  .fo-metric-figure {
+    font-size: clamp(24px, 7.2vw, 32px);
+    letter-spacing: -0.04em;
+  }
+
+  .fo-metric-label {
+    margin-top: 8px;
+    font-size: 12.5px;
+    font-weight: 560;
+    line-height: 1.35;
+    color: rgba(255, 255, 255, 0.78);
   }
 
   .fo-index-head {
-    margin-top: 68px;
-    margin-bottom: 28px;
+    margin-top: 56px;
+    margin-bottom: 22px;
     flex-direction: column;
     align-items: flex-start;
-    gap: 14px;
+    gap: 12px;
   }
 
   .fo-index-lead {
@@ -1085,32 +1492,13 @@
     line-height: 1.65;
   }
 
-  .fo-index-row {
-    grid-template-columns: 1fr;
-    gap: 10px;
-    padding: 24px 0;
-  }
-
-  .fo-index-num {
-    font-size: 12.5px;
-  }
-
-  .fo-index-name {
-    font-size: 17px;
-  }
-
-  .fo-index-desc {
-    font-size: 15px;
-    line-height: 1.65;
-  }
-
-  /* Frameless Download mobile */
+  /* Frameless Download mobile (iOS-first, full-width >= 48px primary CTA) */
   .fd-section {
-    padding: 28px 0 88px;
+    padding: 24px 0 64px;
   }
 
   .fd-top-rule {
-    margin-bottom: 56px;
+    margin-bottom: 48px;
   }
 
   .fd-subtitle {
@@ -1118,18 +1506,14 @@
     line-height: 1.65;
   }
 
-  .fd-seg {
-    margin-top: 28px;
-  }
-
-  .fd-seg-btn {
-    padding: 0 16px;
-    font-size: 14px;
+  .fd-stage {
+    margin-top: 26px;
   }
 
   .fd-primary-cta {
     width: 100%;
-    max-width: 340px;
+    max-width: 100%;
+    min-height: 50px;
     padding: 0 20px;
     font-size: 15.5px;
   }
@@ -1154,21 +1538,46 @@
   }
 
   .fd-meta-bar {
-    margin-top: 48px;
+    margin-top: 40px;
     gap: 4px 12px;
     font-size: 13px;
+  }
+
+  /* Farewell footer mobile */
+  .sf-parade {
+    gap: 28px;
+    padding: 8px 0 4px;
+    min-height: 58px;
+  }
+
+  .sf-body {
+    padding: 24px 0 8px;
+  }
+
+  .sf-footer-links {
+    gap: 2px 16px;
+  }
+
+  .sf-footer-links a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+    font-size: 13.5px;
   }
 }
 
 @media (max-width: 390px) {
-  .fd-seg-btn {
-    padding: 0 13px;
-    gap: 6px;
-    font-size: 13.5px;
+  .fo-metric-col {
+    padding: 18px 6px 16px;
   }
 
-  .fo-reveal-btn {
-    width: 100%;
+  .fo-acc-trigger {
+    grid-template-columns: 28px minmax(0, 1fr) 26px;
+    gap: 8px;
+  }
+
+  .fo-acc-panel-inner {
+    padding-left: 36px;
   }
 }
 
@@ -1177,8 +1586,13 @@
   .fo-winrate-wrap,
   .fo-winrate-fill,
   .fo-reveal-btn,
+  .fo-acc-panel,
+  .fo-rail-dot,
+  .fo-peek-bot,
   .fd-primary-cta,
-  .fd-qr-drawer {
+  .fd-qr-drawer,
+  .sf-mascot-pose,
+  .sf-mascot-btn.is-hopping .sf-mascot-pose {
     transition: none;
     animation: none;
   }

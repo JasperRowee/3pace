@@ -15,19 +15,26 @@ import type {
 } from "@3pace/shared";
 import { Switch, cn } from "@3pace/ui";
 import {
-  ArrowDown,
-  ArrowUp,
+  ArrowRight,
   Check,
   ChevronDown,
   ChevronRight,
+  Compass,
+  FileText,
+  FlaskConical,
+  GitFork,
+  GitMerge,
   Loader2,
+  MessageSquare,
   Play,
   Plus,
+  RotateCcw,
   Save,
   Trash2,
   X,
+  Zap,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { type DragEvent, useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import { desktopApi } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
@@ -41,6 +48,10 @@ interface TriggerDraftState {
   matchFilter: string;
   schedule: string;
 }
+
+type DragPayload =
+  | { kind: "palette"; blockKind: WorkflowBlockKind }
+  | { kind: "node"; stepId: string; fromIndex: number };
 
 export interface LegoBlockMeta {
   kind: WorkflowBlockKind;
@@ -103,7 +114,7 @@ export const LEGO_BLOCK_LIST: readonly LegoBlockMeta[] = [
   {
     kind: "archive",
     icon: "📄",
-    title: "归档与通知",
+    title: "归档通知",
     shortDesc: "群里发总结、写文档或跑脚本",
     defaultNodeType: "action",
   },
@@ -119,6 +130,36 @@ export const LEGO_BLOCK_META: Record<WorkflowBlockKind, LegoBlockMeta> = {
   return: LEGO_BLOCK_LIST[6]!,
   archive: LEGO_BLOCK_LIST[7]!,
 };
+
+function BlockIcon({
+  kind,
+  size = 13,
+  className,
+}: {
+  kind: WorkflowBlockKind;
+  size?: number;
+  className?: string;
+}) {
+  const props = { size, strokeWidth: 1.75, className: cn("shrink-0", className) };
+  switch (kind) {
+    case "interview":
+      return <MessageSquare {...props} />;
+    case "design":
+      return <Compass {...props} />;
+    case "execute":
+      return <Zap {...props} />;
+    case "test":
+      return <FlaskConical {...props} />;
+    case "dispatch":
+      return <GitFork {...props} />;
+    case "converge":
+      return <GitMerge {...props} />;
+    case "return":
+      return <RotateCcw {...props} />;
+    case "archive":
+      return <FileText {...props} />;
+  }
+}
 
 const TRIGGER_KIND_OPTIONS: ReadonlyArray<{ value: TriggerKind; label: string }> = [
   { value: "manual", label: "手动" },
@@ -136,13 +177,13 @@ const EFFORT_OPTIONS: ReadonlyArray<{ value: WorkflowEffortLevel; label: string 
 
 const EXECUTE_MODE_OPTIONS: ReadonlyArray<{ value: WorkflowExecuteMode; label: string }> = [
   { value: "direct", label: "直出编辑" },
-  { value: "tdd", label: "TDD 测试先行" },
-  { value: "readonly", label: "只读调研" },
+  { value: "tdd", label: "TDD" },
+  { value: "readonly", label: "只读" },
 ];
 
 const TEST_METHOD_OPTIONS: ReadonlyArray<{ value: WorkflowTestMethod; label: string }> = [
-  { value: "unit_build", label: "单测与构建" },
-  { value: "browser_check", label: "浏览器真机自检" },
+  { value: "unit_build", label: "单测构建" },
+  { value: "browser_check", label: "浏览器自检" },
   { value: "script", label: "自定义脚本" },
 ];
 
@@ -152,19 +193,19 @@ const DISPATCH_CATEGORY_OPTIONS: ReadonlyArray<{
 }> = [
   { value: "blind", label: "多路盲选" },
   { value: "parallel", label: "并行拆单" },
-  { value: "pool", label: "自领任务池" },
+  { value: "pool", label: "自领" },
 ];
 
 const CONVERGE_MODE_OPTIONS: ReadonlyArray<{ value: WorkflowConvergeMode; label: string }> = [
   { value: "blind_judge", label: "盲审选优" },
   { value: "merge", label: "多路合并" },
-  { value: "present_all", label: "分别展示交付" },
+  { value: "present_all", label: "分别展示" },
 ];
 
 const ARCHIVE_ACTION_OPTIONS: ReadonlyArray<{ value: ActionKind; label: string }> = [
   { value: "post_message", label: "群里发总结" },
-  { value: "append_doc", label: "写入项目文档" },
-  { value: "script", label: "执行脚本" },
+  { value: "append_doc", label: "写文档" },
+  { value: "script", label: "跑脚本" },
 ];
 
 const RETURN_COUNT_OPTIONS = [1, 2, 3, 4, 5] as const;
@@ -192,7 +233,6 @@ export function inferWorkflowBlockKind(node: WorkflowNetNode): WorkflowBlockKind
     }
     return "archive";
   }
-  // agent (or fallback)
   if (c.interviewFirst || /采访|对齐|澄清|访谈|interview/i.test(label)) {
     return "interview";
   }
@@ -208,7 +248,7 @@ export function inferWorkflowBlockKind(node: WorkflowNetNode): WorkflowBlockKind
   return "execute";
 }
 
-/** Build a compact one-line Lego step preview for RoomWorkflowPanel */
+/** Build a compact one-line step preview */
 export function formatWorkflowStepsPreview(net: WorkflowNetDefinition): string {
   const ordered = orderNonTriggerNodes(net.nodes, net.edges);
   const labels: string[] = [];
@@ -216,11 +256,74 @@ export function formatWorkflowStepsPreview(net: WorkflowNetDefinition): string {
     if (node.type === "gate") continue;
     const kind = inferWorkflowBlockKind(node);
     const meta = LEGO_BLOCK_META[kind];
-    const approvalMark = node.config?.requireApproval ? "✋" : "";
-    labels.push(`${meta.icon} ${meta.title}${approvalMark}`);
+    labels.push(meta.title);
   }
   if (labels.length === 0) return net.description?.trim() || "空工作流";
   return labels.join(" → ");
+}
+
+function formatNodeSubtitle(
+  step: WorkflowNetNode,
+  allSteps: readonly WorkflowNetNode[],
+): string {
+  const kind = inferWorkflowBlockKind(step);
+  const cfg = step.config ?? {};
+  const effortLabel = cfg.effort === "low" ? "低" : cfg.effort === "high" ? "高" : "中";
+
+  switch (kind) {
+    case "interview":
+      return cfg.botName || "自动 Bot";
+    case "design":
+      return cfg.botName ? `${cfg.botName} · ${effortLabel}` : `思考 · ${effortLabel}`;
+    case "execute": {
+      const modeLabel =
+        cfg.executeMode === "tdd"
+          ? "TDD"
+          : cfg.executeMode === "readonly"
+            ? "只读"
+            : "直出编辑";
+      return `${modeLabel} · ${effortLabel}`;
+    }
+    case "test":
+      return cfg.testMethod === "browser_check"
+        ? "浏览器自检"
+        : cfg.testMethod === "script"
+          ? "自定义脚本"
+          : "单测构建";
+    case "dispatch": {
+      const catLabel =
+        cfg.dispatchCategory === "blind"
+          ? "多路盲选"
+          : cfg.dispatchCategory === "pool"
+            ? "自领"
+            : "并行拆单";
+      const count = cfg.branches?.length ?? 2;
+      return `${catLabel} · ${count}路`;
+    }
+    case "converge": {
+      const modeLabel =
+        cfg.convergeMode === "blind_judge"
+          ? "盲审选优"
+          : cfg.convergeMode === "present_all"
+            ? "分别展示"
+            : "多路合并";
+      return cfg.independentReview ? `${modeLabel} · 验收` : modeLabel;
+    }
+    case "return": {
+      const targetIdx = allSteps.findIndex((s) => s.id === cfg.returnTargetNodeId);
+      const count = cfg.returnMaxCount ?? cfg.maxRounds ?? 3;
+      if (targetIdx >= 0) {
+        return `返回第${targetIdx + 1}步 · ${count}次`;
+      }
+      return `最多 ${count}次`;
+    }
+    case "archive":
+      return cfg.actionKind === "append_doc"
+        ? "写入文档"
+        : cfg.actionKind === "script"
+          ? "执行脚本"
+          : "群里发总结";
+  }
 }
 
 function createLegoStepNode(
@@ -389,7 +492,6 @@ function createLegoStepNode(
 interface QuickStartTemplate {
   key: string;
   name: string;
-  summary: string;
   buildSteps: () => WorkflowNetNode[];
 }
 
@@ -397,7 +499,6 @@ const QUICK_START_TEMPLATES: readonly QuickStartTemplate[] = [
   {
     key: "blind-2way-design-direct",
     name: "两路盲选设计直出",
-    summary: "🔀 派单分叉(多路盲选 · 2路 · 中强度 · 设计→直出) → 🧲 收拢(分别展示交付 · ✋拍板)",
     buildSteps: () => {
       const dispatch = createLegoStepNode("dispatch");
       dispatch.config = {
@@ -426,8 +527,6 @@ const QUICK_START_TEMPLATES: readonly QuickStartTemplate[] = [
   {
     key: "design-tdd-parallel-review",
     name: "先设计 → TDD 并行 → 验收",
-    summary:
-      "📐 方案设计(✋拍板) → 🔀 派单分叉(并行拆单 · TDD · 后置测试) → 🧲 收拢(多路合并 · 独立验收) → ↩ 返回(第2步 · 最多2次)",
     buildSteps: () => {
       const design = createLegoStepNode("design");
       design.config = {
@@ -470,7 +569,6 @@ const QUICK_START_TEMPLATES: readonly QuickStartTemplate[] = [
   {
     key: "interview-direct-test",
     name: "采访对齐 → 直出 → 自测",
-    summary: "💬 采访对齐(✋拍板) → ⚡ 执行实现(直出编辑) → 🧪 测试验证",
     buildSteps: () => {
       const interview = createLegoStepNode("interview");
       interview.config = {
@@ -680,7 +778,6 @@ function parseNetToEditorState(
   const steps: WorkflowNetNode[] = [];
   for (const node of ordered) {
     if (node.type === "gate") {
-      // Convert legacy gate node into universal requireApproval sticker on preceding step
       if (steps.length > 0) {
         const prev = steps[steps.length - 1]!;
         steps[steps.length - 1] = {
@@ -824,7 +921,10 @@ export function WorkflowNetEditorModal({
   const [editor, setEditor] = useState(() =>
     parseNetToEditorState(net, defaultKind, threadId, projectId),
   );
-  const [addMenuOpen, setAddMenuOpen] = useState(false);
+  const [selectedStepId, setSelectedStepId] = useState<string | null>(null);
+  const [slotMenuIndex, setSlotMenuIndex] = useState<number | null>(null);
+  const [dragPayload, setDragPayload] = useState<DragPayload | null>(null);
+  const [activeDropSlot, setActiveDropSlot] = useState<number | null>(null);
   const [appliedQuickTemplateKey, setAppliedQuickTemplateKey] = useState<string | null>(null);
   const [expandedInstructionIds, setExpandedInstructionIds] = useState<Record<string, boolean>>({});
   const [saving, setSaving] = useState(false);
@@ -837,7 +937,10 @@ export function WorkflowNetEditorModal({
   useEffect(() => {
     if (!open) return;
     setEditor(parseNetToEditorState(net, defaultKind, threadId, projectId));
-    setAddMenuOpen(false);
+    setSelectedStepId(null);
+    setSlotMenuIndex(null);
+    setDragPayload(null);
+    setActiveDropSlot(null);
     setAppliedQuickTemplateKey(null);
     setExpandedInstructionIds({});
     setFeedback(null);
@@ -857,18 +960,30 @@ export function WorkflowNetEditorModal({
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
-        onClose();
+        if (slotMenuIndex !== null) {
+          setSlotMenuIndex(null);
+        } else if (selectedStepId !== null) {
+          setSelectedStepId(null);
+        } else {
+          onClose();
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [open, onClose]);
+  }, [open, onClose, slotMenuIndex, selectedStepId]);
 
   const botNameById = useMemo(() => {
     const m = new Map<string, string>();
     for (const b of snapshot.bots) m.set(b.id, b.name);
     return m;
   }, [snapshot.bots]);
+
+  const selectedIndex = useMemo(
+    () => (selectedStepId ? editor.steps.findIndex((s) => s.id === selectedStepId) : -1),
+    [editor.steps, selectedStepId],
+  );
+  const selectedStep = selectedIndex >= 0 ? editor.steps[selectedIndex]! : null;
 
   const updateStep = (stepId: string, updater: (step: WorkflowNetNode) => WorkflowNetNode) => {
     setEditor((prev) => ({
@@ -893,30 +1008,38 @@ export function WorkflowNetEditorModal({
       };
     });
     setAppliedQuickTemplateKey(tpl.key);
+    setSelectedStepId(null);
+    setSlotMenuIndex(null);
     setExpandedInstructionIds({});
-    setAddMenuOpen(false);
     setFeedback(null);
   };
 
-  const handleAddBlock = (kind: WorkflowBlockKind) => {
+  const handleInsertBlockAt = (kind: WorkflowBlockKind, slotIndex: number) => {
+    let createdId: string | null = null;
     setEditor((prev) => {
-      const nextStep = createLegoStepNode(kind, prev.steps);
-      return {
-        ...prev,
-        steps: [...prev.steps, nextStep],
-      };
+      const clamped = Math.max(0, Math.min(slotIndex, prev.steps.length));
+      const nextStep = createLegoStepNode(kind, prev.steps.slice(0, clamped));
+      createdId = nextStep.id;
+      const nextSteps = [...prev.steps];
+      nextSteps.splice(clamped, 0, nextStep);
+      return { ...prev, steps: nextSteps };
     });
-    setAddMenuOpen(false);
+    setSlotMenuIndex(null);
+    if (createdId) {
+      setSelectedStepId(createdId);
+    }
   };
 
-  const handleMoveStep = (index: number, delta: -1 | 1) => {
+  const handleReorderToSlot = (fromIndex: number, slotIndex: number) => {
     setEditor((prev) => {
-      const target = index + delta;
-      if (target < 0 || target >= prev.steps.length) return prev;
-      const next = [...prev.steps];
-      const [item] = next.splice(index, 1);
-      next.splice(target, 0, item!);
-      return { ...prev, steps: next };
+      if (fromIndex < 0 || fromIndex >= prev.steps.length) return prev;
+      const targetIndex = fromIndex < slotIndex ? slotIndex - 1 : slotIndex;
+      const clamped = Math.max(0, Math.min(targetIndex, prev.steps.length - 1));
+      if (clamped === fromIndex) return prev;
+      const nextSteps = [...prev.steps];
+      const [moved] = nextSteps.splice(fromIndex, 1);
+      nextSteps.splice(clamped, 0, moved!);
+      return { ...prev, steps: nextSteps };
     });
   };
 
@@ -925,6 +1048,39 @@ export function WorkflowNetEditorModal({
       ...prev,
       steps: prev.steps.filter((s) => s.id !== stepId),
     }));
+    if (selectedStepId === stepId) {
+      setSelectedStepId(null);
+    }
+  };
+
+  const handleDropOnSlot = (e: DragEvent, slotIndex: number) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const payload = dragPayload;
+    setDragPayload(null);
+    setActiveDropSlot(null);
+
+    if (payload) {
+      if (payload.kind === "palette") {
+        handleInsertBlockAt(payload.blockKind, slotIndex);
+      } else {
+        handleReorderToSlot(payload.fromIndex, slotIndex);
+      }
+      return;
+    }
+
+    const blockKind = e.dataTransfer.getData("application/x-3pace-block") as WorkflowBlockKind;
+    if (blockKind && LEGO_BLOCK_META[blockKind]) {
+      handleInsertBlockAt(blockKind, slotIndex);
+      return;
+    }
+    const draggedStepId = e.dataTransfer.getData("application/x-3pace-node");
+    if (draggedStepId) {
+      const fromIdx = editor.steps.findIndex((s) => s.id === draggedStepId);
+      if (fromIdx >= 0) {
+        handleReorderToSlot(fromIdx, slotIndex);
+      }
+    }
   };
 
   const persistDraft = async (): Promise<WorkflowNetDefinition | null> => {
@@ -1031,8 +1187,121 @@ export function WorkflowNetEditorModal({
 
   if (!open) return null;
 
+  const isDragging = dragPayload !== null;
   const selectClass =
-    "h-[26px] max-w-[160px] cursor-pointer rounded-[6px] bg-transparent px-2 text-[11.5px] text-[var(--ink-primary)] outline-none transition-colors hover:bg-[var(--bg-subtle)]";
+    "h-[28px] w-full cursor-pointer rounded-[7px] bg-transparent px-2 text-[11.5px] text-[var(--ink-primary)] outline-none transition-colors hover:bg-[var(--bg-subtle)]";
+
+  const renderSlotConnector = (slotIndex: number, isTrailing: boolean, isLeading = false) => {
+    const isDropOver = activeDropSlot === slotIndex;
+    const isMenuOpen = slotMenuIndex === slotIndex;
+
+    if (isLeading && !isDragging && !isMenuOpen) {
+      return null;
+    }
+
+    return (
+      <div
+        key={`slot-${slotIndex}`}
+        onDragOver={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          if (activeDropSlot !== slotIndex) setActiveDropSlot(slotIndex);
+        }}
+        onDragLeave={() => {
+          if (activeDropSlot === slotIndex) setActiveDropSlot(null);
+        }}
+        onDrop={(e) => handleDropOnSlot(e, slotIndex)}
+        onClick={(e) => e.stopPropagation()}
+        className={cn(
+          "group/slot relative flex shrink-0 items-center justify-center transition-all duration-150",
+          isDropOver
+            ? "mx-1 h-[64px] w-[58px]"
+            : isDragging
+              ? "mx-0.5 h-[64px] w-[36px]"
+              : isTrailing
+                ? "h-[64px] w-[40px]"
+                : "h-[64px] w-[34px]",
+        )}
+      >
+        {isDropOver ? (
+          <div
+            className="flex h-full w-full items-center justify-center rounded-[10px] transition-all"
+            style={{
+              border: "1px dashed var(--ink-primary)",
+              background: "color-mix(in srgb, var(--ink-primary) 6%, transparent)",
+            }}
+          >
+            <Plus size={14} className="text-[var(--ink-primary)]" />
+          </div>
+        ) : isDragging ? (
+          <div
+            className="flex h-[48px] w-[26px] items-center justify-center rounded-[8px] transition-all"
+            style={{
+              border: "0.5px dashed var(--edge-hairline)",
+              background: "color-mix(in srgb, var(--bg-subtle) 60%, transparent)",
+            }}
+          >
+            <Plus size={11} className="text-[var(--ink-muted)]" />
+          </div>
+        ) : (
+          <>
+            {/* Hairline arrow connector */}
+            <div className="pointer-events-none flex items-center text-[var(--ink-muted)] opacity-60">
+              <ArrowRight size={13} strokeWidth={1.6} />
+            </div>
+            {/* Hover / trailing + button */}
+            <button
+              type="button"
+              onClick={() => setSlotMenuIndex((prev) => (prev === slotIndex ? null : slotIndex))}
+              title="在此插入积木"
+              aria-label="在此插入积木"
+              className={cn(
+                "tp-press absolute flex h-[20px] w-[20px] cursor-pointer items-center justify-center rounded-full transition-all",
+                isMenuOpen
+                  ? "scale-100 bg-[var(--ink-primary)] text-[var(--bg-canvas)] opacity-100"
+                  : isTrailing
+                    ? "bg-[var(--bg-surface)] text-[var(--ink-tertiary)] opacity-85 hover:scale-105 hover:text-[var(--ink-primary)]"
+                    : "bg-[var(--bg-surface)] text-[var(--ink-secondary)] opacity-0 hover:scale-105 hover:text-[var(--ink-primary)] group-hover/slot:opacity-100",
+              )}
+              style={
+                isMenuOpen
+                  ? undefined
+                  : {
+                      border: "0.5px solid var(--edge-hairline)",
+                    }
+              }
+            >
+              <Plus size={11} strokeWidth={2.2} />
+            </button>
+          </>
+        )}
+
+        {/* Compact insert popover */}
+        {isMenuOpen ? (
+          <div
+            className="absolute left-1/2 top-[calc(50%+16px)] z-30 w-[176px] -translate-x-1/2 rounded-[10px] p-1"
+            style={{
+              background: "var(--bg-surface)",
+              border: "0.5px solid var(--edge-hairline)",
+              boxShadow: "0 12px 32px rgba(0, 0, 0, 0.16)",
+            }}
+          >
+            {LEGO_BLOCK_LIST.map((block) => (
+              <button
+                key={block.kind}
+                type="button"
+                onClick={() => handleInsertBlockAt(block.kind, slotIndex)}
+                className="flex h-[28px] w-full cursor-pointer items-center gap-2 rounded-[6px] border-0 bg-transparent px-2 text-left text-[11.5px] text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-subtle)]"
+              >
+                <BlockIcon kind={block.kind} size={12.5} className="text-[var(--ink-secondary)]" />
+                <span className="truncate font-medium">{block.title}</span>
+              </button>
+            ))}
+          </div>
+        ) : null}
+      </div>
+    );
+  };
 
   return createPortal(
     <div
@@ -1044,7 +1313,7 @@ export function WorkflowNetEditorModal({
       onClick={onClose}
     >
       <div
-        className="flex h-[min(86vh,780px)] w-[min(92vw,760px)] flex-col overflow-hidden rounded-[14px]"
+        className="flex h-[min(86vh,720px)] w-[min(94vw,1060px)] flex-col overflow-hidden rounded-[14px]"
         style={{
           background: "var(--bg-canvas)",
           border: "0.5px solid var(--edge-hairline)",
@@ -1065,19 +1334,19 @@ export function WorkflowNetEditorModal({
               value={editor.name}
               onChange={(e) => setEditor((prev) => ({ ...prev, name: e.target.value }))}
               placeholder="输入工作流名称…"
-              className="h-[30px] w-[200px] min-w-[120px] flex-1 max-w-[260px] rounded-[7px] bg-transparent px-2 text-[13.5px] font-medium text-[var(--ink-primary)] outline-none transition-colors hover:bg-[var(--bg-subtle)] focus:bg-[var(--bg-canvas)]"
+              className="h-[30px] w-[200px] min-w-[120px] max-w-[260px] flex-1 rounded-[7px] bg-transparent px-2 text-[13.5px] font-medium text-[var(--ink-primary)] outline-none transition-colors hover:bg-[var(--bg-subtle)] focus:bg-[var(--bg-canvas)]"
               style={{ border: "0.5px solid var(--edge-hairline)" }}
             />
 
-            {/* Kind pill: 单次运行 / 常驻触发 */}
+            {/* Segmented Toggle: 单次 / 常驻 */}
             <div
               className="flex shrink-0 items-center gap-0.5 rounded-[8px] p-0.5"
               style={{ border: "0.5px solid var(--edge-hairline)" }}
             >
               {(
                 [
-                  { value: "run" as const, label: "单次运行" },
-                  { value: "standing" as const, label: "常驻触发" },
+                  { value: "run" as const, label: "单次" },
+                  { value: "standing" as const, label: "常驻" },
                 ] as const
               ).map((opt) => {
                 const active = editor.kind === opt.value;
@@ -1110,6 +1379,20 @@ export function WorkflowNetEditorModal({
                   {editor.enabled ? "监听中" : "已暂停"}
                 </span>
               </div>
+            ) : null}
+
+            {feedback ? (
+              <span
+                className="truncate text-[11px]"
+                style={{
+                  color:
+                    feedback.kind === "ok"
+                      ? "var(--status-online, #10b981)"
+                      : "var(--status-danger, #ef4444)",
+                }}
+              >
+                {feedback.text}
+              </span>
             ) : null}
           </div>
 
@@ -1158,7 +1441,7 @@ export function WorkflowNetEditorModal({
           </div>
         </div>
 
-        {/* Standing Trigger Selector Row */}
+        {/* Standing Trigger Selector Row (only when 常驻) */}
         {editor.kind === "standing" ? (
           <div
             className="flex shrink-0 flex-wrap items-center gap-2 px-4 py-2"
@@ -1168,34 +1451,16 @@ export function WorkflowNetEditorModal({
             }}
           >
             <span className="text-[11px] font-medium text-[var(--ink-tertiary)]">触发方式</span>
-            <div
-              className="flex items-center gap-0.5 rounded-[7px] p-0.5"
-              style={{ border: "0.5px solid var(--edge-hairline)" }}
-            >
-              {TRIGGER_KIND_OPTIONS.map((opt) => {
-                const active = editor.trigger.triggerKind === opt.value;
-                return (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    onClick={() =>
-                      setEditor((prev) => ({
-                        ...prev,
-                        trigger: { ...prev.trigger, triggerKind: opt.value },
-                      }))
-                    }
-                    className={cn(
-                      "tp-press h-[22px] cursor-pointer rounded-[5px] border-0 px-2 text-[11px] transition-colors",
-                      active
-                        ? "bg-[var(--ink-primary)] font-medium text-[var(--bg-canvas)]"
-                        : "bg-transparent text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
-                    )}
-                  >
-                    {opt.label}
-                  </button>
-                );
-              })}
-            </div>
+            <SegmentedPills
+              options={TRIGGER_KIND_OPTIONS}
+              value={editor.trigger.triggerKind}
+              onChange={(triggerKind) =>
+                setEditor((prev) => ({
+                  ...prev,
+                  trigger: { ...prev.trigger, triggerKind },
+                }))
+              }
+            />
 
             {editor.trigger.triggerKind === "cron" ? (
               <input
@@ -1302,36 +1567,20 @@ export function WorkflowNetEditorModal({
           </div>
         ) : null}
 
-        {/* Vertical Lego Step Builder */}
-        <div className="flex-1 overflow-y-auto px-6 py-5">
-          <div className="mx-auto flex w-full max-w-[640px] flex-col">
-            {feedback ? (
-              <div
-                className="mb-3 rounded-[8px] px-3 py-1.5 text-[11.5px]"
-                style={{
-                  border: "0.5px solid var(--edge-hairline)",
-                  color:
-                    feedback.kind === "ok"
-                      ? "var(--status-online, #10b981)"
-                      : "var(--status-danger, #ef4444)",
-                }}
-              >
-                {feedback.text}
-              </div>
-            ) : null}
-
-            {/* 1-row Quick Start Templates strip for fresh/new workflows */}
+        {/* Workspace Body: Flow Canvas + Slide-Over Inspector */}
+        <div className="flex min-h-0 flex-1 overflow-hidden">
+          {/* Left/Center Column: Quick-start strip + Airy Flow Canvas + Bottom Palette */}
+          <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+            {/* 1-line Quick-Start Chip Bar for fresh/new workflows */}
             {!editor.id ? (
               <div
-                className="mb-4 flex items-center gap-2 rounded-[10px] px-3 py-2"
+                className="flex shrink-0 items-center gap-2 px-4 py-2"
                 style={{
                   background: "var(--bg-surface)",
-                  border: "0.5px solid var(--edge-hairline)",
+                  borderBottom: "0.5px solid var(--edge-hairline)",
                 }}
               >
-                <span className="shrink-0 text-[11px] font-medium text-[var(--ink-tertiary)]">
-                  快捷起步模板
-                </span>
+                <span className="shrink-0 text-[11px] text-[var(--ink-muted)]">快捷起步</span>
                 <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
                   {QUICK_START_TEMPLATES.map((tpl) => {
                     const active = appliedQuickTemplateKey === tpl.key;
@@ -1339,7 +1588,6 @@ export function WorkflowNetEditorModal({
                       <button
                         key={tpl.key}
                         type="button"
-                        title={tpl.summary}
                         onClick={() => handleApplyQuickTemplate(tpl)}
                         className={cn(
                           "tp-press inline-flex h-[24px] shrink-0 cursor-pointer items-center gap-1 rounded-full px-2.5 text-[11px] transition-colors",
@@ -1347,11 +1595,7 @@ export function WorkflowNetEditorModal({
                             ? "bg-[var(--ink-primary)] font-medium text-[var(--bg-canvas)]"
                             : "bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]",
                         )}
-                        style={
-                          active
-                            ? undefined
-                            : { border: "0.5px solid var(--edge-hairline)" }
-                        }
+                        style={active ? undefined : { border: "0.5px solid var(--edge-hairline)" }}
                       >
                         {active ? <Check size={10} strokeWidth={2.4} /> : null}
                         <span>{tpl.name}</span>
@@ -1362,156 +1606,310 @@ export function WorkflowNetEditorModal({
               </div>
             ) : null}
 
-            {editor.steps.length === 0 ? (
-              <div
-                className="flex flex-col items-center justify-center gap-1.5 rounded-[12px] px-6 py-10 text-center"
-                style={{ border: "0.5px dashed var(--edge-hairline)" }}
-              >
-                <span className="text-[12.5px] font-medium text-[var(--ink-secondary)]">
-                  还没有步骤
+            {/* Main Airy Flowchart Canvas */}
+            <div
+              className="relative flex flex-1 flex-col items-center justify-center overflow-y-auto px-8 py-10"
+              style={{ background: "var(--bg-canvas)" }}
+              onClick={() => {
+                setSelectedStepId(null);
+                setSlotMenuIndex(null);
+              }}
+              onDragOver={(e) => {
+                e.preventDefault();
+              }}
+              onDrop={(e) => handleDropOnSlot(e, editor.steps.length)}
+            >
+              {editor.steps.length === 0 ? (
+                <div
+                  className="flex w-full max-w-[380px] flex-col items-center justify-center gap-2 rounded-[12px] px-6 py-12 text-center transition-colors"
+                  style={{
+                    border: isDragging
+                      ? "1px dashed var(--ink-primary)"
+                      : "0.5px dashed var(--edge-hairline)",
+                    background: isDragging
+                      ? "color-mix(in srgb, var(--ink-primary) 4%, transparent)"
+                      : "transparent",
+                  }}
+                >
+                  <span className="text-[12.5px] font-medium text-[var(--ink-secondary)]">
+                    画布为空
+                  </span>
+                  <span className="text-[11.5px] text-[var(--ink-muted)]">
+                    从下方拖拽或点击积木添加到流程
+                  </span>
+                </div>
+              ) : (
+                <div className="flex max-w-full flex-wrap items-center justify-center gap-y-5">
+                  {renderSlotConnector(0, false, true)}
+
+                  {editor.steps.map((step, idx) => {
+                    const kind = inferWorkflowBlockKind(step);
+                    const meta = LEGO_BLOCK_META[kind];
+                    const cfg = step.config ?? {};
+                    const requireApproval = Boolean(cfg.requireApproval);
+                    const isSelected = selectedStepId === step.id;
+                    const isBeingDragged =
+                      dragPayload?.kind === "node" && dragPayload.stepId === step.id;
+                    const subtitle = formatNodeSubtitle(step, editor.steps);
+                    const nodeRun = effectiveRun?.nodeStates?.[step.id];
+                    const nodeRunMeta = runStateLabel(nodeRun?.status);
+
+                    return (
+                      <div key={step.id} className="flex items-center">
+                        {/* Minimal Hairline Node Card (Zero form controls on card!) */}
+                        <div
+                          role="button"
+                          tabIndex={0}
+                          draggable
+                          onDragStart={(e) => {
+                            e.dataTransfer.effectAllowed = "move";
+                            e.dataTransfer.setData("application/x-3pace-node", step.id);
+                            setDragPayload({ kind: "node", stepId: step.id, fromIndex: idx });
+                            setSlotMenuIndex(null);
+                          }}
+                          onDragEnd={() => {
+                            setDragPayload(null);
+                            setActiveDropSlot(null);
+                          }}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSelectedStepId(step.id);
+                            setSlotMenuIndex(null);
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              setSelectedStepId(step.id);
+                              setSlotMenuIndex(null);
+                            }
+                          }}
+                          className={cn(
+                            "relative flex min-h-[64px] w-[168px] cursor-grab flex-col justify-center gap-1.5 rounded-[10px] px-3 py-2.5 text-left transition-all active:cursor-grabbing",
+                            isBeingDragged && "opacity-40",
+                          )}
+                          style={{
+                            background: "var(--bg-surface)",
+                            border: isSelected
+                              ? "1.5px solid var(--ink-primary)"
+                              : "0.5px solid var(--edge-hairline)",
+                            boxShadow: isSelected
+                              ? "0 4px 14px rgba(0, 0, 0, 0.08)"
+                              : "0 1px 2px rgba(0, 0, 0, 0.02)",
+                          }}
+                        >
+                          {/* Top-right ✋ approval badge & run-state dot */}
+                          {requireApproval || nodeRunMeta ? (
+                            <div className="absolute right-2 top-1.5 flex items-center gap-1">
+                              {nodeRunMeta ? (
+                                <span
+                                  title={nodeRunMeta.label}
+                                  className="h-1.5 w-1.5 rounded-full"
+                                  style={{ background: nodeRunMeta.color }}
+                                />
+                              ) : null}
+                              {requireApproval ? (
+                                <span
+                                  title="需我拍板"
+                                  className="text-[11px] leading-none"
+                                  aria-label="需我拍板"
+                                >
+                                  ✋
+                                </span>
+                              ) : null}
+                            </div>
+                          ) : null}
+
+                          {/* Icon + Step Title */}
+                          <div className="flex items-center gap-1.5 pr-4">
+                            <BlockIcon
+                              kind={kind}
+                              size={13}
+                              className="text-[var(--ink-secondary)]"
+                            />
+                            <span className="truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
+                              {meta.title}
+                            </span>
+                          </div>
+
+                          {/* Single short muted subtitle pill */}
+                          <div className="flex items-center">
+                            <span
+                              className="inline-flex max-w-full truncate rounded-[5px] px-1.5 py-[1px] text-[10.5px] leading-[1.35] text-[var(--ink-muted)]"
+                              style={{ background: "var(--bg-subtle)" }}
+                            >
+                              {subtitle}
+                            </span>
+                          </div>
+                        </div>
+
+                        {/* Drop-Target Connector after each node */}
+                        {renderSlotConnector(idx + 1, idx === editor.steps.length - 1)}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Subtle bottom canvas hint */}
+              {editor.steps.length > 0 && !selectedStep ? (
+                <span className="pointer-events-none mt-8 text-[11px] text-[var(--ink-muted)] opacity-75">
+                  点击节点编辑属性 · 拖拽节点或下方积木调整流程
                 </span>
-                <span className="text-[11.5px] text-[var(--ink-muted)]">
-                  点击下方「+ 添加步骤」像搭积木一样组合工作流
-                </span>
+              ) : null}
+            </div>
+
+            {/* Bottom Block Palette Dock (single-row draggable Lego blocks) */}
+            <div
+              className="flex shrink-0 items-center gap-2 px-4 py-2.5"
+              style={{
+                background: "var(--bg-surface)",
+                borderTop: "0.5px solid var(--edge-hairline)",
+              }}
+            >
+              <span className="shrink-0 text-[10.5px] font-medium text-[var(--ink-muted)]">
+                积木
+              </span>
+              <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                {LEGO_BLOCK_LIST.map((block) => (
+                  <button
+                    key={block.kind}
+                    type="button"
+                    draggable
+                    onDragStart={(e) => {
+                      e.dataTransfer.effectAllowed = "copy";
+                      e.dataTransfer.setData("application/x-3pace-block", block.kind);
+                      setDragPayload({ kind: "palette", blockKind: block.kind });
+                      setSlotMenuIndex(null);
+                    }}
+                    onDragEnd={() => {
+                      setDragPayload(null);
+                      setActiveDropSlot(null);
+                    }}
+                    onClick={() => handleInsertBlockAt(block.kind, editor.steps.length)}
+                    title={`${block.title} — ${block.shortDesc}（拖拽到画布或点击追加）`}
+                    className="tp-press inline-flex h-[28px] shrink-0 cursor-grab items-center gap-1.5 rounded-[7px] bg-transparent px-2.5 text-[11.5px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)] active:cursor-grabbing"
+                    style={{ border: "0.5px solid var(--edge-hairline)" }}
+                  >
+                    <BlockIcon kind={block.kind} size={12} />
+                    <span>{block.title}</span>
+                  </button>
+                ))}
               </div>
-            ) : (
-              editor.steps.map((step, idx) => {
-                const kind = inferWorkflowBlockKind(step);
+            </div>
+          </div>
+
+          {/* Click-to-Edit Right Inspector Drawer (ONLY visible when a node is selected) */}
+          {selectedStep ? (
+            <aside
+              onClick={(e) => e.stopPropagation()}
+              className="flex w-[300px] shrink-0 flex-col overflow-hidden"
+              style={{
+                background: "var(--bg-surface)",
+                borderLeft: "0.5px solid var(--edge-hairline)",
+              }}
+            >
+              {(() => {
+                const kind = inferWorkflowBlockKind(selectedStep);
                 const meta = LEGO_BLOCK_META[kind];
-                const cfg = step.config ?? {};
+                const cfg = selectedStep.config ?? {};
                 const requireApproval = Boolean(cfg.requireApproval);
-                const instructionOpen = Boolean(expandedInstructionIds[step.id]);
+                const earlierSteps = editor.steps.slice(0, selectedIndex);
+                const instructionOpen = Boolean(expandedInstructionIds[selectedStep.id]);
                 const hasInstruction = Boolean(cfg.instruction?.trim());
-                const earlierSteps = editor.steps.slice(0, idx);
-                const nodeRun = effectiveRun?.nodeStates?.[step.id];
-                const nodeRunMeta = runStateLabel(nodeRun?.status);
 
                 return (
-                  <div key={step.id} className="flex flex-col">
-                    {/* Hairline vertical connector between steps */}
-                    {idx > 0 ? (
-                      <div className="flex justify-center py-0.5" aria-hidden="true">
-                        <div
-                          className="h-4 w-px"
-                          style={{ background: "var(--edge-hairline)" }}
-                        />
-                      </div>
-                    ) : null}
-
-                    {/* Lego Step Card */}
+                  <>
+                    {/* Inspector Header */}
                     <div
-                      className="flex flex-col gap-2.5 rounded-[12px] px-4 py-3 transition-colors"
-                      style={{
-                        background: "var(--bg-surface)",
-                        border: "0.5px solid var(--edge-hairline)",
-                      }}
+                      className="flex h-[46px] shrink-0 items-center justify-between gap-2 px-3.5"
+                      style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
                     >
-                      {/* Card Header Row */}
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <BlockIcon
+                          kind={kind}
+                          size={13.5}
+                          className="text-[var(--ink-secondary)]"
+                        />
+                        <span className="truncate text-[13px] font-medium text-[var(--ink-primary)]">
+                          {meta.title}
+                        </span>
+                        <span className="shrink-0 text-[10.5px] text-[var(--ink-muted)]">
+                          {`#${selectedIndex + 1}`}
+                        </span>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-0.5">
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteStep(selectedStep.id)}
+                          title="删除此步骤"
+                          aria-label="删除此步骤"
+                          className="tp-press inline-flex h-[26px] w-[26px] cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-tertiary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--status-danger)]"
+                        >
+                          <Trash2 size={12.5} />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSelectedStepId(null)}
+                          title="收起属性面板"
+                          aria-label="收起属性面板"
+                          className="tp-press inline-flex h-[26px] w-[26px] cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-tertiary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+                        >
+                          <X size={13.5} />
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Inspector Body */}
+                    <div className="flex flex-1 flex-col gap-4 overflow-y-auto px-3.5 py-3.5">
+                      {/* Universal ✋ 需我拍板 toggle pill */}
                       <div className="flex items-center justify-between gap-2">
-                        <div className="flex min-w-0 items-center gap-2">
-                          <span
-                            className="tp-tabular inline-flex h-[20px] min-w-[20px] shrink-0 items-center justify-center rounded-full px-1 text-[10.5px] font-medium text-[var(--ink-secondary)]"
-                            style={{
-                              border: "0.5px solid var(--edge-hairline)",
-                              background: "var(--bg-canvas)",
-                            }}
-                          >
-                            {idx + 1}
-                          </span>
-                          <span className="shrink-0 text-[14px] leading-none" aria-hidden="true">
-                            {meta.icon}
-                          </span>
-                          <span className="truncate text-[13px] font-medium text-[var(--ink-primary)]">
-                            {meta.title}
-                          </span>
-                          {nodeRunMeta ? (
-                            <span
-                              className="shrink-0 rounded-full px-1.5 py-[1px] text-[10px] font-medium"
-                              style={{
-                                color: nodeRunMeta.color,
-                                border: `0.5px solid ${nodeRunMeta.color}`,
-                              }}
-                            >
-                              {nodeRunMeta.label}
-                            </span>
-                          ) : null}
-                        </div>
-
-                        {/* Universal ✋ 需我拍板 sticker + reorder + delete */}
-                        <div className="flex shrink-0 items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              updateStep(step.id, (s) => ({
-                                ...s,
-                                config: { ...s.config, requireApproval: !s.config.requireApproval },
-                              }))
-                            }
-                            aria-pressed={requireApproval}
-                            className="tp-press inline-flex h-[24px] cursor-pointer items-center gap-1 rounded-full px-2.5 text-[11px] font-medium transition-colors"
-                            style={
-                              requireApproval
-                                ? {
-                                    background:
-                                      "color-mix(in srgb, var(--status-warning, #f59e0b) 14%, transparent)",
-                                    border:
-                                      "0.5px solid color-mix(in srgb, var(--status-warning, #f59e0b) 45%, transparent)",
-                                    color: "var(--status-warning, #d97706)",
-                                  }
-                                : {
-                                    background: "transparent",
-                                    border: "0.5px solid var(--edge-hairline)",
-                                    color: "var(--ink-tertiary)",
-                                  }
-                            }
-                          >
-                            <span>✋</span>
-                            <span>需我拍板</span>
-                          </button>
-
-                          <button
-                            type="button"
-                            disabled={idx === 0}
-                            onClick={() => handleMoveStep(idx, -1)}
-                            title="上移"
-                            aria-label="上移步骤"
-                            className="tp-press inline-flex h-[24px] w-[24px] cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-tertiary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)] disabled:opacity-30"
-                          >
-                            <ArrowUp size={12} />
-                          </button>
-                          <button
-                            type="button"
-                            disabled={idx === editor.steps.length - 1}
-                            onClick={() => handleMoveStep(idx, 1)}
-                            title="下移"
-                            aria-label="下移步骤"
-                            className="tp-press inline-flex h-[24px] w-[24px] cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-tertiary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)] disabled:opacity-30"
-                          >
-                            <ArrowDown size={12} />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteStep(step.id)}
-                            title="删除步骤"
-                            aria-label="删除步骤"
-                            className="tp-press inline-flex h-[24px] w-[24px] cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-tertiary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--status-danger)]"
-                          >
-                            <X size={12.5} />
-                          </button>
-                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateStep(selectedStep.id, (s) => ({
+                              ...s,
+                              config: { ...s.config, requireApproval: !s.config.requireApproval },
+                            }))
+                          }
+                          aria-pressed={requireApproval}
+                          className="tp-press inline-flex h-[26px] cursor-pointer items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium transition-colors"
+                          style={
+                            requireApproval
+                              ? {
+                                  background:
+                                    "color-mix(in srgb, var(--status-warning, #f59e0b) 14%, transparent)",
+                                  border:
+                                    "0.5px solid color-mix(in srgb, var(--status-warning, #f59e0b) 45%, transparent)",
+                                  color: "var(--status-warning, #d97706)",
+                                }
+                              : {
+                                  background: "transparent",
+                                  border: "0.5px solid var(--edge-hairline)",
+                                  color: "var(--ink-secondary)",
+                                }
+                          }
+                        >
+                          <span>✋</span>
+                          <span>需我拍板</span>
+                        </button>
+                        <span className="text-[10.5px] text-[var(--ink-muted)]">
+                          {requireApproval ? "完成后暂停审批" : "自动继续下一步"}
+                        </span>
                       </div>
 
-                      {/* Block-Specific Inline Controls */}
-                      <div className="flex flex-wrap items-center gap-x-3 gap-y-2 pl-[28px]">
-                        {/* 1. 💬 采访对齐 */}
+                      <div
+                        className="flex flex-col gap-3.5 pt-3"
+                        style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+                      >
+                        {/* 1. 采访对齐 */}
                         {kind === "interview" ? (
-                          <label className="flex items-center gap-1.5 text-[11.5px] text-[var(--ink-secondary)]">
-                            <span>执行角色</span>
+                          <InspectorField label="执行角色">
                             <select
                               value={cfg.botId ?? ""}
                               onChange={(e) => {
                                 const botId = e.target.value || null;
-                                updateStep(step.id, (s) => ({
+                                updateStep(selectedStep.id, (s) => ({
                                   ...s,
                                   config: {
                                     ...s.config,
@@ -1530,19 +1928,18 @@ export function WorkflowNetEditorModal({
                                 </option>
                               ))}
                             </select>
-                          </label>
+                          </InspectorField>
                         ) : null}
 
-                        {/* 2. 📐 方案设计 */}
+                        {/* 2. 方案设计 */}
                         {kind === "design" ? (
                           <>
-                            <label className="flex items-center gap-1.5 text-[11.5px] text-[var(--ink-secondary)]">
-                              <span>模型 / Bot</span>
+                            <InspectorField label="模型 / Bot">
                               <select
                                 value={cfg.botId ?? ""}
                                 onChange={(e) => {
                                   const botId = e.target.value || null;
-                                  updateStep(step.id, (s) => ({
+                                  updateStep(selectedStep.id, (s) => ({
                                     ...s,
                                     config: {
                                       ...s.config,
@@ -1561,126 +1958,131 @@ export function WorkflowNetEditorModal({
                                   </option>
                                 ))}
                               </select>
-                            </label>
-                            <div className="flex items-center gap-1.5 text-[11.5px] text-[var(--ink-secondary)]">
-                              <span>思考深度</span>
+                            </InspectorField>
+                            <InspectorField label="思考深度">
                               <SegmentedPills
                                 options={EFFORT_OPTIONS}
                                 value={cfg.effort ?? "high"}
                                 onChange={(effort) =>
-                                  updateStep(step.id, (s) => ({
+                                  updateStep(selectedStep.id, (s) => ({
                                     ...s,
                                     config: { ...s.config, effort },
                                   }))
                                 }
                               />
-                            </div>
+                            </InspectorField>
                           </>
                         ) : null}
 
-                        {/* 3. ⚡ 执行实现 */}
+                        {/* 3. 执行实现 */}
                         {kind === "execute" ? (
                           <>
-                            <SegmentedPills
-                              options={EXECUTE_MODE_OPTIONS}
-                              value={cfg.executeMode ?? "direct"}
-                              onChange={(executeMode) =>
-                                updateStep(step.id, (s) => ({
-                                  ...s,
-                                  config: {
-                                    ...s.config,
-                                    executeMode,
-                                    tddMode: executeMode === "tdd",
-                                    access: executeMode === "readonly" ? "read" : "write",
-                                  },
-                                }))
-                              }
-                            />
-                            <select
-                              value={cfg.botId ?? ""}
-                              onChange={(e) => {
-                                const botId = e.target.value || null;
-                                updateStep(step.id, (s) => ({
-                                  ...s,
-                                  config: {
-                                    ...s.config,
-                                    botId,
-                                    botName: botId ? (botNameById.get(botId) ?? null) : null,
-                                  },
-                                }));
-                              }}
-                              className={selectClass}
-                              style={{ border: "0.5px solid var(--edge-hairline)" }}
-                            >
-                              <option value="">自动选择 Bot</option>
-                              {snapshot.bots.map((b) => (
-                                <option key={b.id} value={b.id}>
-                                  {b.name}
-                                </option>
-                              ))}
-                            </select>
-                            <div className="flex items-center gap-1.5 text-[11.5px] text-[var(--ink-secondary)]">
-                              <span>深度</span>
+                            <InspectorField label="执行模式">
+                              <SegmentedPills
+                                options={EXECUTE_MODE_OPTIONS}
+                                value={cfg.executeMode ?? "direct"}
+                                onChange={(executeMode) =>
+                                  updateStep(selectedStep.id, (s) => ({
+                                    ...s,
+                                    config: {
+                                      ...s.config,
+                                      executeMode,
+                                      tddMode: executeMode === "tdd",
+                                      access: executeMode === "readonly" ? "read" : "write",
+                                    },
+                                  }))
+                                }
+                              />
+                            </InspectorField>
+                            <InspectorField label="模型 / Bot">
+                              <select
+                                value={cfg.botId ?? ""}
+                                onChange={(e) => {
+                                  const botId = e.target.value || null;
+                                  updateStep(selectedStep.id, (s) => ({
+                                    ...s,
+                                    config: {
+                                      ...s.config,
+                                      botId,
+                                      botName: botId ? (botNameById.get(botId) ?? null) : null,
+                                    },
+                                  }));
+                                }}
+                                className={selectClass}
+                                style={{ border: "0.5px solid var(--edge-hairline)" }}
+                              >
+                                <option value="">自动选择 Bot</option>
+                                {snapshot.bots.map((b) => (
+                                  <option key={b.id} value={b.id}>
+                                    {b.name}
+                                  </option>
+                                ))}
+                              </select>
+                            </InspectorField>
+                            <InspectorField label="思考深度">
                               <SegmentedPills
                                 options={EFFORT_OPTIONS}
                                 value={cfg.effort ?? "medium"}
                                 onChange={(effort) =>
-                                  updateStep(step.id, (s) => ({
+                                  updateStep(selectedStep.id, (s) => ({
                                     ...s,
                                     config: { ...s.config, effort },
                                   }))
                                 }
                               />
-                            </div>
+                            </InspectorField>
                           </>
                         ) : null}
 
-                        {/* 4. 🧪 测试验证 */}
+                        {/* 4. 测试验证 */}
                         {kind === "test" ? (
-                          <div className="flex w-full flex-col gap-2">
-                            <div className="flex flex-wrap items-center gap-2">
+                          <>
+                            <InspectorField label="验证方式">
                               <SegmentedPills
                                 options={TEST_METHOD_OPTIONS}
                                 value={cfg.testMethod ?? "unit_build"}
                                 onChange={(testMethod) =>
-                                  updateStep(step.id, (s) => ({
+                                  updateStep(selectedStep.id, (s) => ({
                                     ...s,
                                     type: testMethod === "script" ? "action" : "agent",
                                     config: {
                                       ...s.config,
                                       testMethod,
-                                      actionKind: testMethod === "script" ? "script" : s.config.actionKind,
+                                      actionKind:
+                                        testMethod === "script" ? "script" : s.config.actionKind,
                                     },
                                   }))
                                 }
                               />
-                            </div>
+                            </InspectorField>
                             {(cfg.testMethod ?? "unit_build") === "script" ? (
-                              <input
-                                value={cfg.command ?? ""}
-                                onChange={(e) =>
-                                  updateStep(step.id, (s) => ({
-                                    ...s,
-                                    config: { ...s.config, command: e.target.value },
-                                  }))
-                                }
-                                placeholder="输入校验命令，例如 pnpm test && pnpm build"
-                                className="font-mono-code h-[28px] w-full rounded-[6px] bg-transparent px-2.5 text-[11.5px] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
-                                style={{ border: "0.5px solid var(--edge-hairline)" }}
-                              />
+                              <InspectorField label="校验命令">
+                                <input
+                                  value={cfg.command ?? ""}
+                                  onChange={(e) =>
+                                    updateStep(selectedStep.id, (s) => ({
+                                      ...s,
+                                      config: { ...s.config, command: e.target.value },
+                                    }))
+                                  }
+                                  placeholder="例如 pnpm test && pnpm build"
+                                  className="font-mono-code h-[28px] w-full rounded-[7px] bg-transparent px-2 text-[11.5px] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
+                                  style={{ border: "0.5px solid var(--edge-hairline)" }}
+                                />
+                              </InspectorField>
                             ) : null}
-                          </div>
+                          </>
                         ) : null}
 
-                        {/* 5. 🔀 派单分叉 */}
+                        {/* 5. 派单分叉 */}
                         {kind === "dispatch" ? (
-                          <div className="flex w-full flex-col gap-2.5">
-                            <div className="flex flex-wrap items-center gap-2.5">
+                          <>
+                            <InspectorField label="派单方式">
                               <SegmentedPills
                                 options={DISPATCH_CATEGORY_OPTIONS}
                                 value={cfg.dispatchCategory ?? "parallel"}
                                 onChange={(dispatchCategory) =>
-                                  updateStep(step.id, (s) => ({
+                                  updateStep(selectedStep.id, (s) => ({
                                     ...s,
                                     config: {
                                       ...s.config,
@@ -1690,223 +2092,208 @@ export function WorkflowNetEditorModal({
                                   }))
                                 }
                               />
-                              <SegmentedPills
-                                options={[
-                                  { value: "2" as const, label: "2路" },
-                                  { value: "3" as const, label: "3路" },
-                                ]}
-                                value={(cfg.branches?.length ?? 2) >= 3 ? "3" : "2"}
-                                onChange={(countStr) => {
-                                  const targetCount = countStr === "3" ? 3 : 2;
-                                  updateStep(step.id, (s) => {
-                                    const current = s.config.branches ?? [];
-                                    const nextBranches = [...current];
-                                    while (nextBranches.length < targetCount) {
-                                      nextBranches.push({
-                                        id: uid("br"),
-                                        label: `分支 ${nextBranches.length + 1}`,
-                                        botId: null,
-                                        botName: null,
-                                        access: "write",
-                                      });
-                                    }
-                                    return {
-                                      ...s,
-                                      config: {
-                                        ...s.config,
-                                        branches: nextBranches.slice(0, targetCount),
-                                      },
-                                    };
-                                  });
-                                }}
-                              />
-                              <div className="flex items-center gap-1.5 text-[11.5px] text-[var(--ink-secondary)]">
-                                <span>深度</span>
+                            </InspectorField>
+
+                            <div className="flex items-center justify-between gap-2">
+                              <InspectorField label="分支数">
+                                <SegmentedPills
+                                  options={[
+                                    { value: "2" as const, label: "2路" },
+                                    { value: "3" as const, label: "3路" },
+                                  ]}
+                                  value={(cfg.branches?.length ?? 2) >= 3 ? "3" : "2"}
+                                  onChange={(countStr) => {
+                                    const targetCount = countStr === "3" ? 3 : 2;
+                                    updateStep(selectedStep.id, (s) => {
+                                      const current = s.config.branches ?? [];
+                                      const nextBranches = [...current];
+                                      while (nextBranches.length < targetCount) {
+                                        nextBranches.push({
+                                          id: uid("br"),
+                                          label: `分支 ${nextBranches.length + 1}`,
+                                          botId: null,
+                                          botName: null,
+                                          access: "write",
+                                        });
+                                      }
+                                      return {
+                                        ...s,
+                                        config: {
+                                          ...s.config,
+                                          branches: nextBranches.slice(0, targetCount),
+                                        },
+                                      };
+                                    });
+                                  }}
+                                />
+                              </InspectorField>
+
+                              <InspectorField label="深度">
                                 <SegmentedPills
                                   options={EFFORT_OPTIONS}
                                   value={cfg.effort ?? "medium"}
                                   onChange={(effort) =>
-                                    updateStep(step.id, (s) => ({
+                                    updateStep(selectedStep.id, (s) => ({
                                       ...s,
                                       config: { ...s.config, effort },
                                     }))
                                   }
                                 />
-                              </div>
+                              </InspectorField>
                             </div>
 
-                            {/* Per-branch Bot selectors */}
-                            <div className="flex flex-wrap items-center gap-2">
-                              {(cfg.branches ?? []).map((br, bIdx) => (
-                                <label
-                                  key={br.id}
-                                  className="flex items-center gap-1 text-[11px] text-[var(--ink-tertiary)]"
-                                >
-                                  <span>{`路${bIdx + 1}`}</span>
-                                  <select
-                                    value={br.botId ?? ""}
-                                    onChange={(e) => {
-                                      const botId = e.target.value || null;
-                                      updateStep(step.id, (s) => ({
+                            <InspectorField label="分支 Bot">
+                              <div className="flex flex-col gap-1.5">
+                                {(cfg.branches ?? []).map((br, bIdx) => (
+                                  <div key={br.id} className="flex items-center gap-2">
+                                    <span className="w-[26px] shrink-0 text-[11px] text-[var(--ink-muted)]">
+                                      {`路${bIdx + 1}`}
+                                    </span>
+                                    <select
+                                      value={br.botId ?? ""}
+                                      onChange={(e) => {
+                                        const botId = e.target.value || null;
+                                        updateStep(selectedStep.id, (s) => ({
+                                          ...s,
+                                          config: {
+                                            ...s.config,
+                                            branches: (s.config.branches ?? []).map((item) =>
+                                              item.id === br.id
+                                                ? {
+                                                    ...item,
+                                                    botId,
+                                                    botName: botId
+                                                      ? (botNameById.get(botId) ?? null)
+                                                      : null,
+                                                  }
+                                                : item,
+                                            ),
+                                          },
+                                        }));
+                                      }}
+                                      className={selectClass}
+                                      style={{ border: "0.5px solid var(--edge-hairline)" }}
+                                    >
+                                      <option value="">自动选择 Bot</option>
+                                      {snapshot.bots.map((b) => (
+                                        <option key={b.id} value={b.id}>
+                                          {b.name}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </div>
+                                ))}
+                              </div>
+                            </InspectorField>
+
+                            <InspectorField label="路内流程">
+                              <div className="flex flex-col gap-1.5">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      updateStep(selectedStep.id, (s) => ({
                                         ...s,
                                         config: {
                                           ...s.config,
-                                          branches: (s.config.branches ?? []).map((item) =>
-                                            item.id === br.id
-                                              ? {
-                                                  ...item,
-                                                  botId,
-                                                  botName: botId
-                                                    ? (botNameById.get(botId) ?? null)
-                                                    : null,
-                                                }
-                                              : item,
-                                          ),
+                                          branchDesignFirst: !s.config.branchDesignFirst,
                                         },
-                                      }));
-                                    }}
-                                    className={selectClass}
-                                    style={{ border: "0.5px solid var(--edge-hairline)" }}
+                                      }))
+                                    }
+                                    className={cn(
+                                      "tp-press inline-flex h-[24px] cursor-pointer items-center gap-1 rounded-[6px] px-2 text-[11px] transition-colors",
+                                      cfg.branchDesignFirst
+                                        ? "bg-[var(--ink-primary)] font-medium text-[var(--bg-canvas)]"
+                                        : "bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)]",
+                                    )}
+                                    style={
+                                      cfg.branchDesignFirst
+                                        ? undefined
+                                        : { border: "0.5px solid var(--edge-hairline)" }
+                                    }
                                   >
-                                    <option value="">自动选择 Bot</option>
-                                    {snapshot.bots.map((b) => (
-                                      <option key={b.id} value={b.id}>
-                                        {b.name}
-                                      </option>
-                                    ))}
-                                  </select>
-                                </label>
-                              ))}
-                            </div>
-
-                            {/* Inner-branch pipeline toggles */}
-                            <div
-                              className="flex flex-wrap items-center gap-1.5 rounded-[8px] px-2.5 py-1.5 text-[11px]"
-                              style={{
-                                border: "0.5px solid var(--edge-hairline)",
-                                background: "var(--bg-canvas)",
-                              }}
-                            >
-                              <span className="mr-0.5 text-[10.5px] text-[var(--ink-muted)]">
-                                路内流程
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  updateStep(step.id, (s) => ({
-                                    ...s,
-                                    config: {
-                                      ...s.config,
-                                      branchDesignFirst: !s.config.branchDesignFirst,
-                                    },
-                                  }))
-                                }
-                                className={cn(
-                                  "tp-press inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-[5px] px-2 text-[11px] transition-colors",
-                                  cfg.branchDesignFirst
-                                    ? "bg-[var(--ink-primary)] font-medium text-[var(--bg-canvas)]"
-                                    : "bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)]",
-                                )}
-                                style={
-                                  cfg.branchDesignFirst
-                                    ? undefined
-                                    : { border: "0.5px solid var(--edge-hairline)" }
-                                }
-                              >
-                                {cfg.branchDesignFirst ? <Check size={10} /> : null}
-                                <span>前置方案设计</span>
-                              </button>
-                              <span className="text-[var(--ink-muted)]">→</span>
-                              <SegmentedPills
-                                options={EXECUTE_MODE_OPTIONS}
-                                value={cfg.branchExecuteMode ?? "direct"}
-                                onChange={(branchExecuteMode) =>
-                                  updateStep(step.id, (s) => ({
-                                    ...s,
-                                    config: { ...s.config, branchExecuteMode },
-                                  }))
-                                }
-                              />
-                              <span className="text-[var(--ink-muted)]">→</span>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  updateStep(step.id, (s) => ({
-                                    ...s,
-                                    config: {
-                                      ...s.config,
-                                      branchTestAfter: !s.config.branchTestAfter,
-                                    },
-                                  }))
-                                }
-                                className={cn(
-                                  "tp-press inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-[5px] px-2 text-[11px] transition-colors",
-                                  cfg.branchTestAfter
-                                    ? "bg-[var(--ink-primary)] font-medium text-[var(--bg-canvas)]"
-                                    : "bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)]",
-                                )}
-                                style={
-                                  cfg.branchTestAfter
-                                    ? undefined
-                                    : { border: "0.5px solid var(--edge-hairline)" }
-                                }
-                              >
-                                {cfg.branchTestAfter ? <Check size={10} /> : null}
-                                <span>后置测试验证</span>
-                              </button>
-                            </div>
-                          </div>
+                                    {cfg.branchDesignFirst ? <Check size={10} /> : null}
+                                    <span>设计</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      updateStep(selectedStep.id, (s) => ({
+                                        ...s,
+                                        config: {
+                                          ...s.config,
+                                          branchTestAfter: !s.config.branchTestAfter,
+                                        },
+                                      }))
+                                    }
+                                    className={cn(
+                                      "tp-press inline-flex h-[24px] cursor-pointer items-center gap-1 rounded-[6px] px-2 text-[11px] transition-colors",
+                                      cfg.branchTestAfter
+                                        ? "bg-[var(--ink-primary)] font-medium text-[var(--bg-canvas)]"
+                                        : "bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)]",
+                                    )}
+                                    style={
+                                      cfg.branchTestAfter
+                                        ? undefined
+                                        : { border: "0.5px solid var(--edge-hairline)" }
+                                    }
+                                  >
+                                    {cfg.branchTestAfter ? <Check size={10} /> : null}
+                                    <span>测试</span>
+                                  </button>
+                                </div>
+                                <SegmentedPills
+                                  options={EXECUTE_MODE_OPTIONS}
+                                  value={cfg.branchExecuteMode ?? "direct"}
+                                  onChange={(branchExecuteMode) =>
+                                    updateStep(selectedStep.id, (s) => ({
+                                      ...s,
+                                      config: { ...s.config, branchExecuteMode },
+                                    }))
+                                  }
+                                />
+                              </div>
+                            </InspectorField>
+                          </>
                         ) : null}
 
-                        {/* 6. 🧲 收拢 */}
+                        {/* 6. 收拢 */}
                         {kind === "converge" ? (
-                          <div className="flex w-full flex-col gap-2">
-                            <div className="flex flex-wrap items-center gap-2.5">
+                          <>
+                            <InspectorField label="收拢方式">
                               <SegmentedPills
                                 options={CONVERGE_MODE_OPTIONS}
                                 value={cfg.convergeMode ?? "merge"}
                                 onChange={(convergeMode) =>
-                                  updateStep(step.id, (s) => ({
+                                  updateStep(selectedStep.id, (s) => ({
                                     ...s,
                                     config: { ...s.config, convergeMode },
                                   }))
                                 }
                               />
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  updateStep(step.id, (s) => ({
+                            </InspectorField>
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[11.5px] text-[var(--ink-secondary)]">
+                                独立验收
+                              </span>
+                              <Switch
+                                checked={Boolean(cfg.independentReview)}
+                                onChange={(checked) =>
+                                  updateStep(selectedStep.id, (s) => ({
                                     ...s,
-                                    config: {
-                                      ...s.config,
-                                      independentReview: !s.config.independentReview,
-                                    },
+                                    config: { ...s.config, independentReview: checked },
                                   }))
                                 }
-                                className={cn(
-                                  "tp-press inline-flex h-[24px] cursor-pointer items-center gap-1 rounded-[6px] px-2 text-[11px] transition-colors",
-                                  cfg.independentReview
-                                    ? "bg-[var(--ink-primary)] font-medium text-[var(--bg-canvas)]"
-                                    : "bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)]",
-                                )}
-                                style={
-                                  cfg.independentReview
-                                    ? undefined
-                                    : { border: "0.5px solid var(--edge-hairline)" }
-                                }
-                              >
-                                {cfg.independentReview ? <Check size={10.5} /> : null}
-                                <span>收拢后独立验收</span>
-                              </button>
+                                ariaLabel="开关收拢后独立验收"
+                              />
                             </div>
                             {cfg.independentReview ? (
-                              <label className="flex items-center gap-1.5 text-[11.5px] text-[var(--ink-secondary)]">
-                                <span>验收 Bot</span>
+                              <InspectorField label="验收 Bot">
                                 <select
                                   value={cfg.reviewerBotId ?? ""}
                                   onChange={(e) => {
                                     const reviewerBotId = e.target.value || null;
-                                    updateStep(step.id, (s) => ({
+                                    updateStep(selectedStep.id, (s) => ({
                                       ...s,
                                       config: {
                                         ...s.config,
@@ -1927,20 +2314,19 @@ export function WorkflowNetEditorModal({
                                     </option>
                                   ))}
                                 </select>
-                              </label>
+                              </InspectorField>
                             ) : null}
-                          </div>
+                          </>
                         ) : null}
 
-                        {/* 7. ↩ 返回 */}
+                        {/* 7. 返回 */}
                         {kind === "return" ? (
-                          <div className="flex flex-wrap items-center gap-2.5 text-[11.5px] text-[var(--ink-secondary)]">
-                            <label className="flex items-center gap-1.5">
-                              <span>目标</span>
+                          <>
+                            <InspectorField label="返回目标">
                               <select
                                 value={cfg.returnTargetNodeId ?? ""}
                                 onChange={(e) =>
-                                  updateStep(step.id, (s) => ({
+                                  updateStep(selectedStep.id, (s) => ({
                                     ...s,
                                     config: {
                                       ...s.config,
@@ -1958,16 +2344,14 @@ export function WorkflowNetEditorModal({
                                     const prevMeta = LEGO_BLOCK_META[inferWorkflowBlockKind(prevStep)];
                                     return (
                                       <option key={prevStep.id} value={prevStep.id}>
-                                        {`返回到第 ${pIdx + 1} 步（${prevMeta.title}）`}
+                                        {`第 ${pIdx + 1} 步 · ${prevMeta.title}`}
                                       </option>
                                     );
                                   })
                                 )}
                               </select>
-                            </label>
-
-                            <div className="flex items-center gap-1.5">
-                              <span>最多次数</span>
+                            </InspectorField>
+                            <InspectorField label="最多次数">
                               <SegmentedPills
                                 options={RETURN_COUNT_OPTIONS.map((n) => ({
                                   value: String(n),
@@ -1976,7 +2360,7 @@ export function WorkflowNetEditorModal({
                                 value={String(cfg.returnMaxCount ?? cfg.maxRounds ?? 3)}
                                 onChange={(val) => {
                                   const num = Number(val) || 3;
-                                  updateStep(step.id, (s) => ({
+                                  updateStep(selectedStep.id, (s) => ({
                                     ...s,
                                     config: {
                                       ...s.config,
@@ -1986,56 +2370,59 @@ export function WorkflowNetEditorModal({
                                   }));
                                 }}
                               />
-                            </div>
-
-                            <span
-                              className="rounded-full px-2 py-0.5 text-[10.5px] text-[var(--ink-muted)]"
-                              style={{ border: "0.5px solid var(--edge-hairline)" }}
-                            >
-                              触发：测试/验收未通过时
+                            </InspectorField>
+                            <span className="text-[11px] text-[var(--ink-muted)]">
+                              触发条件：测试或验收未通过时自动返回重试
                             </span>
-                          </div>
+                          </>
                         ) : null}
 
-                        {/* 8. 📄 归档与通知 */}
+                        {/* 8. 归档通知 */}
                         {kind === "archive" ? (
-                          <div className="flex w-full flex-col gap-2">
-                            <SegmentedPills
-                              options={ARCHIVE_ACTION_OPTIONS}
-                              value={cfg.actionKind ?? "post_message"}
-                              onChange={(actionKind) =>
-                                updateStep(step.id, (s) => ({
-                                  ...s,
-                                  config: { ...s.config, actionKind },
-                                }))
-                              }
-                            />
-                            {cfg.actionKind === "script" ? (
-                              <input
-                                value={cfg.command ?? ""}
-                                onChange={(e) =>
-                                  updateStep(step.id, (s) => ({
+                          <>
+                            <InspectorField label="执行动作">
+                              <SegmentedPills
+                                options={ARCHIVE_ACTION_OPTIONS}
+                                value={cfg.actionKind ?? "post_message"}
+                                onChange={(actionKind) =>
+                                  updateStep(selectedStep.id, (s) => ({
                                     ...s,
-                                    config: { ...s.config, command: e.target.value },
+                                    config: { ...s.config, actionKind },
                                   }))
                                 }
-                                placeholder="输入要执行的归档脚本命令…"
-                                className="font-mono-code h-[28px] w-full rounded-[6px] bg-transparent px-2.5 text-[11.5px] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
-                                style={{ border: "0.5px solid var(--edge-hairline)" }}
                               />
+                            </InspectorField>
+                            {cfg.actionKind === "script" ? (
+                              <InspectorField label="脚本命令">
+                                <input
+                                  value={cfg.command ?? ""}
+                                  onChange={(e) =>
+                                    updateStep(selectedStep.id, (s) => ({
+                                      ...s,
+                                      config: { ...s.config, command: e.target.value },
+                                    }))
+                                  }
+                                  placeholder="输入归档脚本命令…"
+                                  className="font-mono-code h-[28px] w-full rounded-[7px] bg-transparent px-2 text-[11.5px] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
+                                  style={{ border: "0.5px solid var(--edge-hairline)" }}
+                                />
+                              </InspectorField>
                             ) : null}
-                          </div>
+                          </>
                         ) : null}
                       </div>
 
                       {/* Collapsed-by-default 补充要求（可选） */}
-                      <div className="pl-[28px]">
+                      <div
+                        className="pt-3"
+                        style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+                      >
                         <button
                           type="button"
                           onClick={() =>
                             setExpandedInstructionIds((prev) => ({
                               ...prev,
-                              [step.id]: !prev[step.id],
+                              [selectedStep.id]: !prev[selectedStep.id],
                             }))
                           }
                           className="inline-flex cursor-pointer items-center gap-1 border-0 bg-transparent p-0 text-[11px] text-[var(--ink-muted)] transition-colors hover:text-[var(--ink-secondary)]"
@@ -2051,81 +2438,45 @@ export function WorkflowNetEditorModal({
                         </button>
                         {instructionOpen ? (
                           <textarea
-                            rows={2}
+                            rows={3}
                             value={cfg.instruction ?? ""}
                             onChange={(e) =>
-                              updateStep(step.id, (s) => ({
+                              updateStep(selectedStep.id, (s) => ({
                                 ...s,
                                 config: { ...s.config, instruction: e.target.value },
                               }))
                             }
                             placeholder="填写这一步的额外约束、验收标准或上下文说明…"
-                            className="mt-1.5 block w-full resize-y rounded-[7px] bg-transparent px-2.5 py-1.5 text-[11.5px] leading-[1.45] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
+                            className="mt-2 block w-full resize-y rounded-[7px] bg-transparent px-2.5 py-1.5 text-[11.5px] leading-[1.45] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
                             style={{ border: "0.5px solid var(--edge-hairline)" }}
                           />
                         ) : null}
                       </div>
                     </div>
-                  </div>
+                  </>
                 );
-              })
-            )}
-
-            {/* Connector + Add Step Button & Picker Strip */}
-            <div className="flex flex-col items-center pt-1">
-              {editor.steps.length > 0 ? (
-                <div
-                  className="h-4 w-px"
-                  style={{ background: "var(--edge-hairline)" }}
-                  aria-hidden="true"
-                />
-              ) : null}
-
-              <button
-                type="button"
-                onClick={() => setAddMenuOpen((v) => !v)}
-                className="tp-press inline-flex h-[32px] cursor-pointer items-center gap-1.5 rounded-full bg-transparent px-4 text-[12px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
-                style={{ border: "0.5px solid var(--edge-hairline)" }}
-              >
-                <Plus size={13} />
-                <span>添加步骤</span>
-              </button>
-
-              {addMenuOpen ? (
-                <div
-                  className="mt-2.5 grid w-full grid-cols-2 gap-1.5 rounded-[12px] p-2.5 sm:grid-cols-4"
-                  style={{
-                    background: "var(--bg-surface)",
-                    border: "0.5px solid var(--edge-hairline)",
-                  }}
-                >
-                  {LEGO_BLOCK_LIST.map((block) => (
-                    <button
-                      key={block.kind}
-                      type="button"
-                      onClick={() => handleAddBlock(block.kind)}
-                      className="tp-press flex cursor-pointer flex-col items-start gap-0.5 rounded-[8px] bg-transparent px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-subtle)]"
-                      style={{ border: "0.5px solid var(--edge-hairline)" }}
-                    >
-                      <div className="flex items-center gap-1.5">
-                        <span className="text-[13px] leading-none">{block.icon}</span>
-                        <span className="text-[12px] font-medium text-[var(--ink-primary)]">
-                          {block.title}
-                        </span>
-                      </div>
-                      <span className="line-clamp-1 text-[10.5px] text-[var(--ink-muted)]">
-                        {block.shortDesc}
-                      </span>
-                    </button>
-                  ))}
-                </div>
-              ) : null}
-            </div>
-          </div>
+              })()}
+            </aside>
+          ) : null}
         </div>
       </div>
     </div>,
     document.body,
+  );
+}
+
+function InspectorField({
+  label,
+  children,
+}: {
+  label: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className="flex flex-col gap-1.5">
+      <span className="text-[11px] font-medium text-[var(--ink-tertiary)]">{label}</span>
+      {children}
+    </div>
   );
 }
 
@@ -2140,7 +2491,7 @@ function SegmentedPills<T extends string>({
 }) {
   return (
     <div
-      className="inline-flex items-center gap-0.5 rounded-[7px] p-0.5"
+      className="inline-flex flex-wrap items-center gap-0.5 rounded-[7px] p-0.5"
       style={{ border: "0.5px solid var(--edge-hairline)" }}
     >
       {options.map((opt) => {

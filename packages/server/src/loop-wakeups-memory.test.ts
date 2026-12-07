@@ -418,7 +418,7 @@ describe("Loop Engine, Event-Driven Wakeups, Persistent save_memory, and P2P Pre
     });
 
     expect(res.ok).toBe(true);
-    expect(res.deduplicated).toBe(true);
+    expect(res.deduplicated).toBe(false);
 
     const snapAfter = srv.store.getSnapshot();
     const updatedMsg = (snapAfter.messagesByThread[dmThreadId] ?? []).find((m) => m.id === msgId);

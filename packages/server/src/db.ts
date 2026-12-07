@@ -10,6 +10,7 @@ import {
   type Friend,
   type Message,
   type MiniAppAutomation,
+  type MiniAppItem,
   type ModelDomainPreferences,
   type ModuleRoutingRule,
   type Project,
@@ -522,6 +523,15 @@ export class ThreePaceStore {
   private lastEntityJsonByKey = new Map<string, string>();
   private lastMessageJsonById = new Map<string, string>();
   private lastKvJsonByKey = new Map<string, string>();
+  private lastMiniAppStateCache = new Map<
+    string,
+    {
+      stateDataRef: unknown;
+      stateUpdatedAt: number | undefined;
+      metaSig: string;
+      fullSig: string;
+    }
+  >();
   private persistCacheValid = false;
   private closed = false;
   private persistenceStats: StorePersistenceStats = {
@@ -615,8 +625,40 @@ export class ThreePaceStore {
     }
   }
 
+  private cloneSnapshot(snap: AppBootstrapSnapshot, deepCloneStateData = false): AppBootstrapSnapshot {
+    if (deepCloneStateData || !Array.isArray(snap.miniApps) || snap.miniApps.length === 0) {
+      return structuredClone(snap);
+    }
+    const detached: Array<{ idx: number; stateData: Record<string, unknown> }> = [];
+    for (let i = 0; i < snap.miniApps.length; i += 1) {
+      const app = snap.miniApps[i];
+      if (app && typeof app === "object" && app.stateData !== undefined) {
+        detached.push({ idx: i, stateData: app.stateData });
+        app.stateData = undefined;
+      }
+    }
+    if (detached.length === 0) {
+      return structuredClone(snap);
+    }
+    let cloned: AppBootstrapSnapshot;
+    try {
+      cloned = structuredClone(snap);
+    } finally {
+      for (const entry of detached) {
+        snap.miniApps[entry.idx]!.stateData = entry.stateData;
+      }
+    }
+    for (const entry of detached) {
+      const clonedApp = cloned.miniApps[entry.idx];
+      if (clonedApp) {
+        clonedApp.stateData = entry.stateData;
+      }
+    }
+    return cloned;
+  }
+
   public getSnapshot(): AppBootstrapSnapshot {
-    return structuredClone(this.snapshot);
+    return this.cloneSnapshot(this.snapshot, false);
   }
 
   public subscribe(listener: (event: ServerEvent) => void): () => void {
@@ -631,7 +673,13 @@ export class ThreePaceStore {
   }
 
   public mutate<T>(reason: string, fn: (snap: AppBootstrapSnapshot, helpers: StoreHelpers) => T): T {
-    const draft = structuredClone(this.snapshot);
+    const lowerReason = reason.toLowerCase();
+    const shouldDeepCloneStateData =
+      lowerReason.includes("miniapp") ||
+      lowerReason.includes("mini_app") ||
+      lowerReason.includes("state") ||
+      lowerReason.includes("seed");
+    const draft = this.cloneSnapshot(this.snapshot, shouldDeepCloneStateData);
     const createdMessages: Message[] = [];
     const stagedReviewSheets = new Map<string, SheetTab[]>();
     const stagedCardOps = new Map<string, PendingCardOp>();
@@ -714,13 +762,63 @@ export class ThreePaceStore {
     }
 
     const nextEntityMap = new Map<string, string>();
+    const nextMiniAppStateCache = new Map<
+      string,
+      {
+        stateDataRef: unknown;
+        stateUpdatedAt: number | undefined;
+        metaSig: string;
+        fullSig: string;
+      }
+    >();
     const entitiesToUpsert: Array<{ col: string; id: string; idx: number; json: string }> = [];
     for (const col of ENTITY_COLLECTIONS) {
       const items = (snap[col] ?? []) as Array<{ id: string }>;
       for (let idx = 0; idx < items.length; idx += 1) {
         const item = items[idx]!;
-        const json = JSON.stringify(item);
         const key = `${col}::${item.id}`;
+        if (col === "miniApps") {
+          const app = item as unknown as MiniAppItem;
+          const savedStateData = app.stateData;
+          let metaJson: string;
+          if (savedStateData !== undefined) {
+            app.stateData = undefined;
+            try {
+              metaJson = JSON.stringify(app);
+            } finally {
+              app.stateData = savedStateData;
+            }
+          } else {
+            metaJson = JSON.stringify(app);
+          }
+          const metaSig = `${idx}|${metaJson}`;
+          const cached = useDifferential ? this.lastMiniAppStateCache.get(item.id) : undefined;
+          if (
+            cached &&
+            cached.stateDataRef === savedStateData &&
+            cached.stateUpdatedAt === app.stateUpdatedAt &&
+            cached.metaSig === metaSig &&
+            this.lastEntityJsonByKey.get(key) === cached.fullSig
+          ) {
+            nextEntityMap.set(key, cached.fullSig);
+            nextMiniAppStateCache.set(item.id, cached);
+            continue;
+          }
+          const json = savedStateData !== undefined ? JSON.stringify(app) : metaJson;
+          const sig = `${idx}|${json}`;
+          nextEntityMap.set(key, sig);
+          nextMiniAppStateCache.set(item.id, {
+            stateDataRef: savedStateData,
+            stateUpdatedAt: app.stateUpdatedAt,
+            metaSig,
+            fullSig: sig,
+          });
+          if (!useDifferential || this.lastEntityJsonByKey.get(key) !== sig) {
+            entitiesToUpsert.push({ col, id: item.id, idx, json });
+          }
+          continue;
+        }
+        const json = JSON.stringify(item);
         const sig = `${idx}|${json}`;
         nextEntityMap.set(key, sig);
         if (!useDifferential || this.lastEntityJsonByKey.get(key) !== sig) {
@@ -813,6 +911,7 @@ export class ThreePaceStore {
       this.lastKvJsonByKey = nextKvMap;
       this.lastEntityJsonByKey = nextEntityMap;
       this.lastMessageJsonById = nextMessageMap;
+      this.lastMiniAppStateCache = nextMiniAppStateCache;
       this.persistCacheValid = true;
       this.persistenceStats = {
         lastEntitiesWritten: entitiesToUpsert.length,
@@ -836,6 +935,7 @@ export class ThreePaceStore {
       this.lastKvJsonByKey.clear();
       this.lastEntityJsonByKey.clear();
       this.lastMessageJsonById.clear();
+      this.lastMiniAppStateCache.clear();
       this.persistCacheValid = false;
       throw err;
     }
@@ -874,6 +974,7 @@ export class ThreePaceStore {
     this.lastKvJsonByKey.clear();
     this.lastEntityJsonByKey.clear();
     this.lastMessageJsonById.clear();
+    this.lastMiniAppStateCache.clear();
     this.lastKvJsonByKey.set("me", meRow.value_json);
     if (activePresetRow) this.lastKvJsonByKey.set("activeThinkingPresetId", activePresetRow.value_json);
     if (customCatsRow) this.lastKvJsonByKey.set("customThinkingCategories", customCatsRow.value_json);
@@ -958,9 +1059,31 @@ export class ThreePaceStore {
     for (const col of ENTITY_COLLECTIONS) {
       const parsedItems: unknown[] = [];
       for (const row of selectCol.all(col) as Array<{ id: string; position: number; data_json: string }>) {
-        this.lastEntityJsonByKey.set(`${col}::${row.id}`, `${row.position}|${row.data_json}`);
+        const fullSig = `${row.position}|${row.data_json}`;
+        this.lastEntityJsonByKey.set(`${col}::${row.id}`, fullSig);
         const item = safeParseJson<unknown>(row.data_json);
         if (item && typeof item === "object") {
+          if (col === "miniApps") {
+            const app = item as MiniAppItem;
+            const savedStateData = app.stateData;
+            let metaJson: string;
+            if (savedStateData !== undefined) {
+              app.stateData = undefined;
+              try {
+                metaJson = JSON.stringify(app);
+              } finally {
+                app.stateData = savedStateData;
+              }
+            } else {
+              metaJson = row.data_json;
+            }
+            this.lastMiniAppStateCache.set(row.id, {
+              stateDataRef: savedStateData,
+              stateUpdatedAt: app.stateUpdatedAt,
+              metaSig: `${row.position}|${metaJson}`,
+              fullSig,
+            });
+          }
           parsedItems.push(item);
         }
       }

@@ -10,6 +10,8 @@ import type {
 import { Switch, cn } from "@3pace/ui";
 import {
   Check,
+  ChevronDown,
+  ChevronRight,
   GitBranch,
   Layers,
   Loader2,
@@ -22,10 +24,7 @@ import {
 import { useEffect, useMemo, useState } from "react";
 import { desktopApi } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
-import {
-  WorkflowNetEditorModal,
-  formatWorkflowStepsPreview,
-} from "./WorkflowNetEditorModal.tsx";
+import { WorkflowNetEditorModal } from "./WorkflowNetEditorModal.tsx";
 
 export const THREAD_DISCUSSION_SYNC_EVENT = "3pace:thread-discussion-sync";
 export const ATTACH_WORKFLOW_EVENT = "3pace:attach-workflow";
@@ -115,6 +114,7 @@ export function RoomWorkflowPanel({
   );
   const [busyNetId, setBusyNetId] = useState<string | null>(null);
   const [busyRunId, setBusyRunId] = useState<string | null>(null);
+  const [standingOpen, setStandingOpen] = useState(false);
   const [editorState, setEditorState] = useState<{
     open: boolean;
     net: WorkflowNetDefinition | null;
@@ -174,6 +174,16 @@ export function RoomWorkflowPanel({
           Number(Boolean(b.builtIn)) - Number(Boolean(a.builtIn)) || b.updatedAt - a.updatedAt,
       ),
     [allNets],
+  );
+
+  const runPresets = useMemo(
+    () => workflowPresets.filter((n) => n.kind !== "standing"),
+    [workflowPresets],
+  );
+
+  const standingPresets = useMemo(
+    () => workflowPresets.filter((n) => n.kind === "standing"),
+    [workflowPresets],
   );
 
   const netById = useMemo(() => {
@@ -526,16 +536,15 @@ export function RoomWorkflowPanel({
           </div>
         ) : null}
 
-        {/* Clean flat preset rows: title + 1-line description + subtle inline ▶ & 编辑 icon buttons */}
+        {/* Clean flat single-line preset rows: title + subtle inline ▶ & ✎ icon buttons */}
         <div className="flex flex-col">
-          {workflowPresets.length > 0
-            ? workflowPresets.map((tpl, idx) => {
+          {runPresets.length > 0
+            ? runPresets.map((tpl, idx) => {
                 const busy = busyNetId === tpl.id;
-                const stepsPreview = formatWorkflowStepsPreview(tpl);
                 return (
                   <div
                     key={tpl.id}
-                    className="group flex items-center justify-between gap-2 py-2"
+                    className="group flex h-[34px] items-center justify-between gap-2"
                     style={{
                       borderTop: idx > 0 ? "0.5px solid var(--edge-hairline)" : undefined,
                     }}
@@ -543,17 +552,11 @@ export function RoomWorkflowPanel({
                     <button
                       type="button"
                       onClick={() => handleAttachNetToComposer(tpl)}
-                      className="flex min-w-0 flex-1 cursor-pointer flex-col gap-0.5 border-0 bg-transparent p-0 text-left"
-                      title={`点击将「${tpl.name}」挂载到输入框\n${stepsPreview}`}
+                      className="flex min-w-0 flex-1 cursor-pointer items-center border-0 bg-transparent p-0 text-left"
+                      title={`点击将「${tpl.name}」挂载到输入框`}
                     >
-                      <span className="w-full truncate text-[12px] font-medium leading-[1.35] text-[var(--ink-primary)]">
+                      <span className="w-full truncate text-[12px] font-medium text-[var(--ink-primary)]">
                         {tpl.name}
-                      </span>
-                      <span
-                        className="w-full truncate text-[10.5px] leading-[1.35] text-[var(--ink-muted)]"
-                        title={stepsPreview}
-                      >
-                        {stepsPreview}
                       </span>
                     </button>
                     <div className="flex shrink-0 items-center gap-0.5">
@@ -591,54 +594,151 @@ export function RoomWorkflowPanel({
                   </div>
                 );
               })
-            : FALLBACK_RUN_PRESETS.map((preset, idx) => {
-                const busy = busyNetId === preset.key;
-                return (
-                  <div
-                    key={preset.key}
-                    className="group flex items-center justify-between gap-2 py-2"
-                    style={{
-                      borderTop: idx > 0 ? "0.5px solid var(--edge-hairline)" : undefined,
-                    }}
-                  >
-                    <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                      <span className="truncate text-[12px] font-medium text-[var(--ink-primary)]">
-                        {preset.name}
-                      </span>
-                      <span className="truncate text-[10.5px] text-[var(--ink-muted)]">
-                        {preset.description}
-                      </span>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-0.5">
+            : standingPresets.length === 0
+              ? FALLBACK_RUN_PRESETS.map((preset, idx) => {
+                  const busy = busyNetId === preset.key;
+                  return (
+                    <div
+                      key={preset.key}
+                      className="group flex h-[34px] items-center justify-between gap-2"
+                      style={{
+                        borderTop: idx > 0 ? "0.5px solid var(--edge-hairline)" : undefined,
+                      }}
+                    >
                       <button
                         type="button"
                         disabled={busy}
                         onClick={() => void handleLaunchFallbackPreset(preset, false)}
-                        title="运行工作流"
-                        aria-label={`运行 ${preset.name}`}
-                        className="tp-press inline-flex h-[24px] w-[24px] cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)] disabled:opacity-45"
+                        className="flex min-w-0 flex-1 cursor-pointer items-center border-0 bg-transparent p-0 text-left disabled:opacity-45"
+                        title={preset.name}
                       >
-                        {busy ? (
-                          <Loader2 size={11.5} className="animate-spin" />
-                        ) : (
-                          <Play size={11.5} strokeWidth={1.9} />
-                        )}
+                        <span className="w-full truncate text-[12px] font-medium text-[var(--ink-primary)]">
+                          {preset.name}
+                        </span>
                       </button>
+                      <div className="flex shrink-0 items-center gap-0.5">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleLaunchFallbackPreset(preset, false)}
+                          title="运行工作流"
+                          aria-label={`运行 ${preset.name}`}
+                          className="tp-press inline-flex h-[24px] w-[24px] cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)] disabled:opacity-45"
+                        >
+                          {busy ? (
+                            <Loader2 size={11.5} className="animate-spin" />
+                          ) : (
+                            <Play size={11.5} strokeWidth={1.9} />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleLaunchFallbackPreset(preset, true)}
+                          title="编辑工作流"
+                          aria-label={`编辑 ${preset.name}`}
+                          className="tp-press inline-flex h-[24px] w-[24px] cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-tertiary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)] disabled:opacity-45"
+                        >
+                          <Pencil size={11.5} strokeWidth={1.8} />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })
+              : null}
+        </div>
+
+        {/* Collapsed disclosure for background/standing automations */}
+        {standingPresets.length > 0 ? (
+          <div
+            className="pt-1.5"
+            style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+          >
+            <button
+              type="button"
+              onClick={() => setStandingOpen((v) => !v)}
+              aria-expanded={standingOpen}
+              className="flex h-[26px] w-full cursor-pointer items-center gap-1 border-0 bg-transparent p-0 text-[11px] font-medium text-[var(--ink-tertiary)] transition-colors hover:text-[var(--ink-secondary)]"
+            >
+              {standingOpen ? <ChevronDown size={11.5} /> : <ChevronRight size={11.5} />}
+              <span>{`常驻自动化 (${standingPresets.length})`}</span>
+            </button>
+            {standingOpen ? (
+              <div className="flex flex-col pt-0.5">
+                {standingPresets.map((tpl, idx) => {
+                  const busy = busyNetId === tpl.id;
+                  return (
+                    <div
+                      key={tpl.id}
+                      className="group flex h-[32px] items-center justify-between gap-2 pl-2"
+                      style={{
+                        borderTop: idx > 0 ? "0.5px solid var(--edge-hairline)" : undefined,
+                      }}
+                    >
                       <button
                         type="button"
-                        disabled={busy}
-                        onClick={() => void handleLaunchFallbackPreset(preset, true)}
-                        title="编辑工作流"
-                        aria-label={`编辑 ${preset.name}`}
-                        className="tp-press inline-flex h-[24px] w-[24px] cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-tertiary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)] disabled:opacity-45"
+                        onClick={() =>
+                          setEditorState({
+                            open: true,
+                            net: tpl,
+                            defaultKind: tpl.kind,
+                            activeRun: null,
+                          })
+                        }
+                        className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 border-0 bg-transparent p-0 text-left"
+                        title={tpl.name}
                       >
-                        <Pencil size={11.5} strokeWidth={1.8} />
+                        <span
+                          className="h-1.5 w-1.5 shrink-0 rounded-full"
+                          style={{
+                            background: tpl.enabled
+                              ? "var(--status-online, #10b981)"
+                              : "var(--ink-muted)",
+                          }}
+                        />
+                        <span className="w-full truncate text-[12px] text-[var(--ink-secondary)] group-hover:text-[var(--ink-primary)]">
+                          {tpl.name}
+                        </span>
                       </button>
+                      <div className="flex shrink-0 items-center gap-0.5">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => handleAttachNetToComposer(tpl)}
+                          title="挂载到输入框执行"
+                          aria-label={`挂载 ${tpl.name} 到输入框`}
+                          className="tp-press inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)] disabled:opacity-45"
+                        >
+                          {busy ? (
+                            <Loader2 size={11} className="animate-spin" />
+                          ) : (
+                            <Play size={11} strokeWidth={1.9} />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setEditorState({
+                              open: true,
+                              net: tpl,
+                              defaultKind: tpl.kind,
+                              activeRun: null,
+                            })
+                          }
+                          title="编辑工作流"
+                          aria-label={`编辑 ${tpl.name}`}
+                          className="tp-press inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-tertiary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+                        >
+                          <Pencil size={11} strokeWidth={1.8} />
+                        </button>
+                      </div>
                     </div>
-                  </div>
-                );
-              })}
-        </div>
+                  );
+                })}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
       </section>
 
       {/* Section 3: 总工作流网络图入口 */}

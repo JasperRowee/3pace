@@ -553,7 +553,7 @@ describe("QA Root-Fix Regression Suite (Privacy, P2P Roster/Roles, Remote Bot Ov
       signature: "sig",
     });
     expect(blindUpdate.ok).toBe(true);
-    expect(blindUpdate.deduplicated).toBe(true);
+    expect(blindUpdate.deduplicated).toBe(false);
     const mergedMsg = srvA.store.getSnapshot().messagesByThread.thr_grp_bob_only?.find((m) => m.id === "msg_blind_bob_group");
     expect(mergedMsg?.blindResult?.winnerWorkerId).toBe("wk_1");
     expect(mergedMsg?.blindResult?.savedAsReference).toBe(true);

@@ -8145,9 +8145,110 @@ export class P2pSyncCoordinator {
       }
 
       this.seenMessageIds.add(msg.id);
-      this.deduplicatedCount += 1;
       cursor.lastSyncAt = Math.max(cursor.lastSyncAt, msg.createdAt || Date.now());
       this.markPeerOnline(fromNodeId);
+
+      // Check if an existing authorized message is receiving richer/updated content
+      // (e.g. an empty in-flight bot placeholder being updated with the completed reply)
+      if (existingAuthorizedThreadId && existingAuthorizedMsg) {
+        const incomingExt = msg as Message & { streaming?: boolean; toolCalls?: unknown[] };
+        const existingExt = existingAuthorizedMsg as Message & { streaming?: boolean; toolCalls?: unknown[] };
+        const incomingToolCalls = incomingExt.toolCalls;
+        const existingToolCalls = existingExt.toolCalls;
+        const isRicherOrUpdated =
+          (msg.text || "").trim().length > (existingAuthorizedMsg.text || "").trim().length ||
+          (existingExt.streaming === true && incomingExt.streaming !== true) ||
+          (msg.attachments?.length ?? 0) > (existingAuthorizedMsg.attachments?.length ?? 0) ||
+          (incomingToolCalls?.length ?? 0) > (existingToolCalls?.length ?? 0) ||
+          (Boolean(msg.actionCard) && !existingAuthorizedMsg.actionCard) ||
+          (Boolean(msg.liveTaskCard) && !existingAuthorizedMsg.liveTaskCard) ||
+          (Boolean(msg.blindResult) && !existingAuthorizedMsg.blindResult);
+
+        if (isRicherOrUpdated) {
+          const targetThreadId = existingAuthorizedThreadId;
+          const hydratedAttachments = this.hydrateIncomingAttachments(msg.attachments);
+          const updatedMsg = this.store.mutate("p2p_message_updated", (snap, helpers) => {
+            const liveFriend = snap.friends.find(
+              (f) =>
+                normalizeRawNodeId(f.irohNodeId) === fromRawId &&
+                !f.removedByPeer &&
+                f.status !== "pending_in" &&
+                f.status !== "pending_out",
+            );
+            if (!liveFriend || !isThreadAuthorizedForFriend(snap, targetThreadId, liveFriend)) {
+              return null;
+            }
+            const targetList = snap.messagesByThread[targetThreadId];
+            const target = targetList?.find((m) => m.id === msg.id);
+            if (!target) return null;
+
+            const targetExt = target as Message & { streaming?: boolean; toolCalls?: unknown[] };
+            if ((msg.text || "").trim().length > (target.text || "").trim().length || (msg.text?.trim() && msg.text !== target.text)) {
+              target.text = msg.text;
+            }
+            if (incomingExt.streaming !== undefined) {
+              targetExt.streaming = incomingExt.streaming;
+            } else if (targetExt.streaming === true) {
+              delete targetExt.streaming;
+            }
+            if (hydratedAttachments && hydratedAttachments.length > (target.attachments?.length ?? 0)) {
+              target.attachments = hydratedAttachments;
+            }
+            if (Array.isArray(incomingToolCalls) && incomingToolCalls.length >= (targetExt.toolCalls?.length ?? 0)) {
+              targetExt.toolCalls = incomingToolCalls;
+            }
+            if (msg.actionCard) target.actionCard = msg.actionCard;
+            if (msg.liveTaskCard) target.liveTaskCard = msg.liveTaskCard;
+            if (msg.blindResult !== undefined) target.blindResult = msg.blindResult;
+            if (Array.isArray(msg.reactions)) {
+              target.reactions = msg.reactions
+                .filter(
+                  (r) =>
+                    r &&
+                    typeof r.emoji === "string" &&
+                    r.emoji.trim().length > 0 &&
+                    Array.from(r.emoji.trim()).length <= 16 &&
+                    typeof r.userId === "string" &&
+                    r.userId.trim().length > 0,
+                )
+                .map((r) => ({
+                  emoji: r.emoji.trim(),
+                  userId: r.userId.trim(),
+                  userName: typeof r.userName === "string" && r.userName.trim() ? r.userName.trim() : r.userId.trim(),
+                  avatar: r.avatar ?? null,
+                  createdAt: typeof r.createdAt === "number" && Number.isFinite(r.createdAt) ? r.createdAt : Date.now(),
+                }));
+            }
+
+            const resolvedThread = snap.threads.find((t) => t.id === targetThreadId);
+            if (resolvedThread && targetList && targetList[targetList.length - 1]?.id === target.id) {
+              resolvedThread.lastMessagePreview =
+                target.text?.trim()
+                  ? target.text.slice(0, 120)
+                  : target.attachments?.length
+                    ? `[附件] ${target.attachments[0]!.name}`
+                    : resolvedThread.lastMessagePreview;
+              resolvedThread.lastMessageAt = Math.max(resolvedThread.lastMessageAt, target.createdAt);
+            }
+
+            helpers.emitMessage(target);
+            return structuredClone(target);
+          });
+
+          if (updatedMsg) {
+            this.receivedCount += 1;
+            cursor.receivedCount += 1;
+            cursor.lastError = null;
+            this.persistCursors();
+            if (updatedMsg.attachments?.length) {
+              this.enqueueMissingAttachmentsForMessage(fromNodeId, targetThreadId, updatedMsg);
+            }
+            return { ok: true, deduplicated: false, threadId: targetThreadId, message: updatedMsg };
+          }
+        }
+      }
+
+      this.deduplicatedCount += 1;
 
       // Merge state updates for existing messages ONLY on verified authorized threads
       // (including liveTaskCard, actionCard, blindResult, and missing attachments)
@@ -8656,6 +8757,16 @@ export class P2pSyncCoordinator {
       const group = sharedGroups.find((g) => g.threadId === threadId);
       for (const msg of msgs) {
         if (msg.createdAt > sinceTs) {
+          if (
+            msg.role === "bot" &&
+            !(msg.text || "").trim() &&
+            !msg.attachments?.length &&
+            !msg.actionCard &&
+            !msg.liveTaskCard &&
+            !msg.blindResult
+          ) {
+            continue;
+          }
           collected.push({ threadId, groupId: group?.id ?? null, msg });
         }
       }

@@ -9,7 +9,7 @@ import {
   Plus,
   X,
 } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState, type ChangeEvent } from "react";
 import { ProjectLogo } from "../../components/ProjectLogo.tsx";
 import { desktopApi, normalizeNodeId } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
@@ -17,6 +17,7 @@ import {
   getDefaultDocCreatePayload,
   isDocVisibleInCategory,
   isRemoteSharedDoc,
+  readFileAsBase64,
 } from "./docTemplates.ts";
 
 export type DocsNavFilter =
@@ -123,6 +124,7 @@ export function DocsLeftTree({
   const [mounting, setMounting] = useState(false);
   const [folderActionError, setFolderActionError] = useState<string | null>(null);
   const [confirmUnmountId, setConfirmUnmountId] = useState<string | null>(null);
+  const pdfInputRef = useRef<HTMLInputElement | null>(null);
 
   const activeProjectId = navFilter.kind === "project" ? navFilter.projectId : null;
 
@@ -178,6 +180,32 @@ export function DocsLeftTree({
       } else {
         openDocInWorkspace(created.id);
       }
+    }
+  };
+
+  const handleUploadPdfFile = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    try {
+      const dataBase64 = await readFileAsBase64(file);
+      const created = await desktopApi.createDoc({
+        title: file.name.replace(/\.pdf$/i, "") || "未命名 PDF",
+        kind: "pdf",
+        projectId: activeProjectId,
+        dataBase64,
+        fileName: file.name,
+      });
+      await refreshSnapshot();
+      if (created?.id) {
+        if (onDocCreated) {
+          onDocCreated(created.id);
+        } else {
+          openDocInWorkspace(created.id);
+        }
+      }
+    } catch {
+      setFolderActionError("上传 PDF 失败，请重试");
     }
   };
 
@@ -422,6 +450,14 @@ export function DocsLeftTree({
         )}
       </div>
 
+      <input
+        ref={pdfInputRef}
+        type="file"
+        accept="application/pdf,.pdf"
+        className="hidden"
+        onChange={(e) => void handleUploadPdfFile(e)}
+      />
+
       <ContextMenu
         open={Boolean(newDocMenu)}
         x={newDocMenu?.x ?? 0}
@@ -430,6 +466,7 @@ export function DocsLeftTree({
         items={[
           { id: "doc", label: "文档", onSelect: () => void handleCreateDoc("doc", "未命名文档") },
           { id: "sheet", label: "表格", onSelect: () => void handleCreateDoc("sheet", "未命名表格") },
+          { id: "upload_pdf", label: "上传 PDF 文件…", onSelect: () => pdfInputRef.current?.click() },
           { id: "pdf_template", label: "PDF 模板（发票 / 报价单）", onSelect: () => void handleCreateDoc("pdf_template", "商业发票 / 报价单") },
           { id: "slide", label: "演示文稿（幻灯片）", onSelect: () => void handleCreateDoc("slide", "未命名演示文稿") },
           { id: "code", label: "代码片段", onSelect: () => void handleCreateDoc("code", "未命名代码片段") },

@@ -35,6 +35,7 @@ import { DocsAiSidePanel } from "./docs/DocsAiSidePanel.tsx";
 import { DocsCardWall } from "./docs/DocsCardWall.tsx";
 import { DocsLeftTree, isDocReadOnlyForLocalUser, isDocSharedWithMe, type DocsNavFilter } from "./docs/DocsLeftTree.tsx";
 import { MediaDirectorStudio } from "./docs/MediaDirectorStudio.tsx";
+import { PdfFileViewer } from "./docs/PdfFileViewer.tsx";
 import { PdfTemplateEditor } from "./docs/PdfTemplateEditor.tsx";
 import { SheetEditor } from "./docs/SheetEditor.tsx";
 import { UiDesignCanvas } from "./docs/UiDesignCanvas.tsx";
@@ -848,6 +849,12 @@ export function DocsWorkspaceView() {
         ) : activeDoc ? (
           activeDoc.kind === "sheet" ? (
             <SheetEditor doc={activeDoc} readOnly={activeDocReadOnly} />
+          ) : activeDoc.kind === "pdf" ? (
+            <PdfFileViewer
+              doc={activeDoc}
+              readOnly={activeDocReadOnly}
+              onOpenShare={!activeDocReadOnly ? () => setShareOpen(true) : undefined}
+            />
           ) : activeDoc.kind === "pdf_template" ? (
             <PdfTemplateEditor doc={activeDoc} readOnly={activeDocReadOnly} />
           ) : activeDoc.kind === "board" ? (

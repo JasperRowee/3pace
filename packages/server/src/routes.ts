@@ -1408,7 +1408,36 @@ export function createRequestHandler(
       }
 
       if (method === "POST" && pathname === "/api/docs") {
-        const created = crud.createDoc(body);
+        let createPayload: Record<string, unknown> = { ...body };
+        if (body.kind === "pdf") {
+          const dataBase64 = typeof body.dataBase64 === "string" ? body.dataBase64.trim() : "";
+          const rawTitle = typeof body.title === "string" && body.title.trim() ? body.title.trim() : "未命名PDF";
+          const rawFileName =
+            typeof body.fileName === "string" && body.fileName.trim()
+              ? body.fileName.trim()
+              : typeof body.pdfFileName === "string" && body.pdfFileName.trim()
+                ? body.pdfFileName.trim()
+                : `${rawTitle.replace(/\.pdf$/i, "")}.pdf`;
+          if (dataBase64) {
+            const uploaded = saveUploadedAttachment(store, {
+              name: rawFileName.toLowerCase().endsWith(".pdf") ? rawFileName : `${rawFileName}.pdf`,
+              mimeType: "application/pdf",
+              dataBase64,
+            });
+            createPayload = {
+              ...body,
+              title: typeof body.title === "string" && body.title.trim() ? body.title.trim() : rawFileName.replace(/\.pdf$/i, ""),
+              kind: "pdf",
+              pdfUrl: uploaded.attachment.url,
+              pdfAttachmentId: uploaded.attachment.id,
+              pdfFileName: uploaded.attachment.name,
+              pdfSizeBytes: uploaded.attachment.sizeBytes,
+            };
+          }
+          delete createPayload.dataBase64;
+          delete createPayload.fileName;
+        }
+        const created = crud.createDoc(createPayload);
         if (created.ok && created.doc) {
           void p2pMiniApp.sync.pushDocUpdate(created.doc).catch(() => {});
         }

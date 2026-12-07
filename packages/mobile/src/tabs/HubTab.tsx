@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useMemo, useRef, useState } from "react";
 import type {
   ActionCardPayload,
   AppBootstrapSnapshot,
@@ -21,10 +21,12 @@ import {
   FileCode2,
   FileSpreadsheet,
   FileText,
+  FileUp,
   FolderGit2,
   GitBranch,
   Globe,
   Layers,
+  Loader2,
   Play,
   Plug,
   Share2,
@@ -161,6 +163,9 @@ export function HubTab({
   const [mcpEnabledOverrides, setMcpEnabledOverrides] = useState<Record<string, boolean>>({});
   const [expandedFolderId, setExpandedFolderId] = useState<string | null>(null);
   const [treesByFolder, setTreesByFolder] = useState<Record<string, LocalFileNode[]>>({});
+  const [uploadingPdf, setUploadingPdf] = useState(false);
+  const [pdfUploadFeedback, setPdfUploadFeedback] = useState<string | null>(null);
+  const pdfInputRef = useRef<HTMLInputElement | null>(null);
   const [shareTarget, setShareTarget] = useState<{
     kind: "doc" | "mini_app";
     id: string;
@@ -355,9 +360,49 @@ export function HubTab({
     }
   };
 
+  const handleUploadPdfFile = async (file: File) => {
+    if (uploadingPdf) return;
+    setUploadingPdf(true);
+    setPdfUploadFeedback(null);
+    try {
+      const dataBase64 = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : "");
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(file);
+      }).catch(() => "");
+      if (!dataBase64) {
+        setPdfUploadFeedback("读取失败");
+        window.setTimeout(() => setPdfUploadFeedback(null), 2000);
+        return;
+      }
+      const cleanTitle = file.name.replace(/\.pdf$/i, "").trim() || "PDF 文档";
+      const res = await api.savePdfToDocs({
+        title: cleanTitle,
+        projectId: projectFilter !== "all" ? projectFilter : null,
+        dataBase64,
+        fileName: file.name,
+        pdfFileName: file.name,
+        pdfSizeBytes: file.size,
+      });
+      setPdfUploadFeedback(res.ok ? "已上传" : (res.error || "上传失败"));
+      window.setTimeout(() => setPdfUploadFeedback(null), 2200);
+    } finally {
+      setUploadingPdf(false);
+    }
+  };
+
+  const formatPdfSize = (bytes?: number | null): string => {
+    if (!bytes || !Number.isFinite(bytes) || bytes <= 0) return "";
+    if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+    if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${bytes} B`;
+  };
+
   const renderDocIcon = (doc: DocItem) => {
     if (doc.kind === "sheet") return <FileSpreadsheet size={16} strokeWidth={1.75} />;
     if (doc.kind === "code") return <FileCode2 size={16} strokeWidth={1.75} />;
+    if (doc.kind === "pdf") return <FileText size={16} strokeWidth={1.9} />;
     if (doc.kind === "board" || doc.kind === "slide") return <Layers size={16} strokeWidth={1.75} />;
     return <FileText size={16} strokeWidth={1.75} />;
   };
@@ -739,12 +784,47 @@ export function HubTab({
               display: "flex",
               alignItems: "center",
               justifyContent: "space-between",
-              gap: 10,
+              gap: 8,
             }}
           >
-            <span style={{ fontSize: 13, fontWeight: 650, color: "var(--m-ink)", flexShrink: 0 }}>
-              文档
-            </span>
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+              <span style={{ fontSize: 13, fontWeight: 650, color: "var(--m-ink)" }}>
+                文档
+              </span>
+              <input
+                ref={pdfInputRef}
+                type="file"
+                accept="application/pdf,.pdf"
+                style={{ display: "none" }}
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = "";
+                  if (file) void handleUploadPdfFile(file);
+                }}
+              />
+              <button
+                type="button"
+                disabled={uploadingPdf}
+                onClick={() => pdfInputRef.current?.click()}
+                className="tp-tap"
+                style={{
+                  height: 24,
+                  minHeight: 24,
+                  padding: "0 8px",
+                  borderRadius: 999,
+                  border: "0.5px solid var(--m-border)",
+                  background: "var(--m-surface)",
+                  color: "var(--m-ink-2)",
+                  fontSize: 11,
+                  fontWeight: 600,
+                  gap: 4,
+                  opacity: uploadingPdf ? 0.65 : 1,
+                }}
+              >
+                {uploadingPdf ? <Loader2 size={11} className="animate-spin" /> : <FileUp size={11} />}
+                <span>{pdfUploadFeedback ?? (uploadingPdf ? "上传中" : "上传 PDF")}</span>
+              </button>
+            </div>
             <div className="tp-capsule-strip">
               {filterPills.map((p) => (
                 <button
@@ -805,8 +885,8 @@ export function HubTab({
                         width: 34,
                         height: 34,
                         borderRadius: 10,
-                        background: "var(--m-subtle)",
-                        color: "var(--m-ink)",
+                        background: doc.kind === "pdf" ? "rgba(239, 68, 68, 0.12)" : "var(--m-subtle)",
+                        color: doc.kind === "pdf" ? "#DC2626" : "var(--m-ink)",
                         display: "inline-flex",
                         alignItems: "center",
                         justifyContent: "center",
@@ -828,6 +908,22 @@ export function HubTab({
                         >
                           {doc.title}
                         </span>
+                        {doc.kind === "pdf" && (
+                          <span
+                            style={{
+                              fontSize: 10,
+                              fontWeight: 700,
+                              letterSpacing: "0.04em",
+                              padding: "1px 6px",
+                              borderRadius: 999,
+                              background: "rgba(239, 68, 68, 0.12)",
+                              color: "#DC2626",
+                              flexShrink: 0,
+                            }}
+                          >
+                            PDF
+                          </span>
+                        )}
                         {projName && (
                           <span
                             style={{
@@ -844,13 +940,18 @@ export function HubTab({
                         )}
                       </div>
                       <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 2 }}>
-                        {doc.kind.toUpperCase()} ·{" "}
-                        {doc.isRemoteShared
-                          ? `来自 ${doc.sharedByName || doc.ownerName || "好友"}`
-                          : doc.visibility === "shared"
-                            ? `我的 · 已共享 ${doc.grants?.length ?? 0}`
-                            : "我的"}{" "}
-                        · {formatShortTime(doc.updatedAt)}
+                        {[
+                          doc.kind === "pdf" ? "PDF" : doc.kind.toUpperCase(),
+                          doc.kind === "pdf" ? formatPdfSize(doc.pdfSizeBytes) : "",
+                          doc.isRemoteShared
+                            ? `来自 ${doc.sharedByName || doc.ownerName || "好友"}`
+                            : doc.visibility === "shared"
+                              ? `我的 · 已共享 ${doc.grants?.length ?? 0}`
+                              : "我的",
+                          formatShortTime(doc.updatedAt),
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")}
                       </div>
                     </div>
                     {!doc.isRemoteShared && (

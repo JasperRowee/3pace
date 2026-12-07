@@ -13,32 +13,52 @@ import { createActionCardAndNeedsYou, makeId } from "../permissions.ts";
 export const SCRIPT_ROUTINES_KV_KEY = "script_routines";
 export const EVENT_TRIGGERS_KV_KEY = "event_triggers";
 
-export function listScriptRoutines(store: ThreePaceStore): ScriptRoutineConfig[] {
-  const raw = store.getKv<ScriptRoutineConfig[]>(SCRIPT_ROUTINES_KV_KEY);
-  return Array.isArray(raw) ? raw : [];
+export type ExtendedScriptRoutineConfig = ScriptRoutineConfig & {
+  miniAppId?: string | null;
+  description?: string | null;
+};
+
+export function listScriptRoutines(
+  store: ThreePaceStore,
+  opts?: { miniAppId?: string | null },
+): ExtendedScriptRoutineConfig[] {
+  const raw = store.getKv<ExtendedScriptRoutineConfig[]>(SCRIPT_ROUTINES_KV_KEY);
+  const items = Array.isArray(raw) ? raw : [];
+  const filterMiniAppId = typeof opts?.miniAppId === "string" ? opts.miniAppId.trim() : "";
+  if (filterMiniAppId) {
+    return items.filter((item) => item.miniAppId === filterMiniAppId);
+  }
+  return items;
 }
 
-function saveScriptRoutines(store: ThreePaceStore, items: ScriptRoutineConfig[]): void {
+function saveScriptRoutines(store: ThreePaceStore, items: ExtendedScriptRoutineConfig[]): void {
   store.setKv(SCRIPT_ROUTINES_KV_KEY, items);
   store.broadcast({ type: "snapshot_updated", reason: "script_routines_updated", at: Date.now() });
 }
 
 export function createScriptRoutine(
   store: ThreePaceStore,
-  body: Partial<ScriptRoutineConfig>,
-): { ok: boolean; status?: number; error?: string; routine?: ScriptRoutineConfig } {
+  body: Partial<ExtendedScriptRoutineConfig>,
+): { ok: boolean; status?: number; error?: string; routine?: ExtendedScriptRoutineConfig } {
   const name = typeof body.name === "string" ? body.name.trim() : "";
   const command = typeof body.command === "string" ? body.command.trim() : "";
   if (!name) return { ok: false, status: 400, error: "Script routine name is required" };
   if (!command) return { ok: false, status: 400, error: "Script routine command is required" };
 
-  const routine: ScriptRoutineConfig = {
+  const miniAppId =
+    typeof body.miniAppId === "string" && body.miniAppId.trim() ? body.miniAppId.trim() : null;
+  const description =
+    typeof body.description === "string" && body.description.trim() ? body.description.trim() : null;
+
+  const routine: ExtendedScriptRoutineConfig = {
     id: typeof body.id === "string" && body.id.trim() ? body.id.trim() : makeId("srtn"),
     name,
     enabled: typeof body.enabled === "boolean" ? body.enabled : true,
     schedule: typeof body.schedule === "string" && body.schedule.trim() ? body.schedule.trim() : "*/15 * * * *",
     command,
     cwd: typeof body.cwd === "string" && body.cwd.trim() ? body.cwd.trim() : null,
+    ...(miniAppId !== null ? { miniAppId } : {}),
+    ...(description !== null ? { description } : {}),
     onFailureWakeBotId:
       typeof body.onFailureWakeBotId === "string" && body.onFailureWakeBotId.trim()
         ? body.onFailureWakeBotId.trim()
@@ -62,19 +82,25 @@ export function createScriptRoutine(
 export function patchScriptRoutine(
   store: ThreePaceStore,
   id: string,
-  body: Partial<ScriptRoutineConfig>,
-): { ok: boolean; status?: number; error?: string; routine?: ScriptRoutineConfig } {
+  body: Partial<ExtendedScriptRoutineConfig>,
+): { ok: boolean; status?: number; error?: string; routine?: ExtendedScriptRoutineConfig } {
   const items = listScriptRoutines(store);
   const idx = items.findIndex((r) => r.id === id);
   if (idx === -1) return { ok: false, status: 404, error: `Script routine not found: ${id}` };
   const current = items[idx]!;
-  const updated: ScriptRoutineConfig = {
+  const updated: ExtendedScriptRoutineConfig = {
     ...current,
     ...(typeof body.name === "string" && body.name.trim() ? { name: body.name.trim() } : {}),
     ...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
     ...(typeof body.schedule === "string" && body.schedule.trim() ? { schedule: body.schedule.trim() } : {}),
     ...(typeof body.command === "string" && body.command.trim() ? { command: body.command.trim() } : {}),
     ...("cwd" in body ? { cwd: typeof body.cwd === "string" && body.cwd.trim() ? body.cwd.trim() : null } : {}),
+    ...("miniAppId" in body
+      ? { miniAppId: typeof body.miniAppId === "string" && body.miniAppId.trim() ? body.miniAppId.trim() : null }
+      : {}),
+    ...("description" in body
+      ? { description: typeof body.description === "string" && body.description.trim() ? body.description.trim() : null }
+      : {}),
     ...("onFailureWakeBotId" in body
       ? {
           onFailureWakeBotId:

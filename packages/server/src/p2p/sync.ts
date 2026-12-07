@@ -48,7 +48,12 @@ import {
   patchLiveTaskCard,
   stopTaskLineById,
 } from "../runtime/assignments.ts";
-import { classifyMessagePushKind, notifyPairedMobiles } from "../runtime/push-notify.ts";
+import {
+  classifyMessagePushKind,
+  formatTaskCardPreview,
+  formatTaskCardPushNotification,
+  notifyPairedMobiles,
+} from "../runtime/push-notify.ts";
 import {
   RemoteControlManager,
   type RemoteControlActionResult,
@@ -1766,6 +1771,7 @@ export class P2pSyncCoordinator {
   private docTombstones: Record<string, number> = {};
   private startupSyncTimer: ReturnType<typeof setTimeout> | null = null;
   private backgroundTimer: ReturnType<typeof setInterval> | null = null;
+  private backgroundSyncInFlight = false;
   private lastPullAt: number | null = null;
   private deliveredCount = 0;
   private receivedCount = 0;
@@ -3492,13 +3498,13 @@ export class P2pSyncCoordinator {
     if (!rawId) {
       return { ok: false, error: "Invalid group-invite: missing inviter nodeId" };
     }
-    const myRawNodeId = normalizeRawNodeId(this.store.getSnapshot().me.irohNodeId);
+    const preAuthSnap = this.store.getSnapshotReadOnly();
+    const myRawNodeId = normalizeRawNodeId(preAuthSnap.me.irohNodeId);
     if (myRawNodeId && rawId === myRawNodeId) {
       return { ok: false, error: "Ignored self-loopback group-invite" };
     }
 
     // Strict peer auth BEFORE registering peer or mutating state: reject strangers, pending, or removed peers
-    const preAuthSnap = this.store.getSnapshot();
     const preAuthFriend = preAuthSnap.friends.find((f) => normalizeRawNodeId(f.irohNodeId) === rawId);
     if (
       !preAuthFriend ||
@@ -4365,13 +4371,13 @@ export class P2pSyncCoordinator {
     if (!rawId) {
       return { ok: false, error: "Invalid project-invite: missing inviter nodeId" };
     }
-    const myRawNodeId = normalizeRawNodeId(this.store.getSnapshot().me.irohNodeId);
+    const preAuthSnap = this.store.getSnapshotReadOnly();
+    const myRawNodeId = normalizeRawNodeId(preAuthSnap.me.irohNodeId);
     if (myRawNodeId && rawId === myRawNodeId) {
       return { ok: false, error: "Ignored self-loopback project-invite" };
     }
 
     // Strict peer auth BEFORE registering peer or mutating state: reject strangers, pending, or removed peers
-    const preAuthSnap = this.store.getSnapshot();
     const preAuthFriend = preAuthSnap.friends.find((f) => normalizeRawNodeId(f.irohNodeId) === rawId);
     if (
       !preAuthFriend ||
@@ -8253,7 +8259,12 @@ export class P2pSyncCoordinator {
               targetExt.toolCalls = incomingToolCalls;
             }
             if (msg.actionCard) target.actionCard = msg.actionCard;
-            if (msg.liveTaskCard) target.liveTaskCard = msg.liveTaskCard;
+            if (msg.liveTaskCard) {
+              target.liveTaskCard = msg.liveTaskCard;
+              target.kind = "task_card";
+            } else if (msg.kind === "task_card") {
+              target.kind = "task_card";
+            }
             if (msg.blindResult !== undefined) target.blindResult = msg.blindResult;
             if (Array.isArray(msg.reactions)) {
               target.reactions = msg.reactions
@@ -8342,7 +8353,12 @@ export class P2pSyncCoordinator {
             const targetList = snap.messagesByThread[existingAuthorizedThreadId!];
             const target = targetList?.find((m) => m.id === msg.id);
             if (!target) return;
-            if (msg.liveTaskCard) target.liveTaskCard = msg.liveTaskCard;
+            if (msg.liveTaskCard) {
+              target.liveTaskCard = msg.liveTaskCard;
+              target.kind = "task_card";
+            } else if (msg.kind === "task_card") {
+              target.kind = "task_card";
+            }
             if (msg.actionCard) target.actionCard = msg.actionCard;
             if (msg.blindResult !== undefined) target.blindResult = msg.blindResult;
             if (Array.isArray(incomingToolCalls)) {
@@ -8499,6 +8515,7 @@ export class P2pSyncCoordinator {
         typeof rawExtraAvatar === "string" ? externalizeInlineAvatar(this.store.dataDir, rawExtraAvatar) : undefined;
       const normalized: Message = {
         ...msg,
+        ...(msg.liveTaskCard ? { kind: "task_card" as const } : {}),
         ...(externalizedMsgSenderAvatar !== undefined ? { senderAvatarUrl: externalizedMsgSenderAvatar } : {}),
         ...(externalizedExtraAvatar !== undefined ? ({ avatarUrl: externalizedExtraAvatar } as Record<string, unknown>) : {}),
         ...(hydratedAttachments ? { attachments: hydratedAttachments } : {}),
@@ -8547,7 +8564,9 @@ export class P2pSyncCoordinator {
       if (!isOriginatedByMe) {
         resolvedThread.unreadCount += 1;
       }
+      const taskCardPreview = formatTaskCardPreview(normalized);
       resolvedThread.lastMessagePreview =
+        taskCardPreview ||
         normalized.text ||
         (normalized.attachments?.length ? `[附件] ${normalized.attachments[0]!.name}` : resolvedThread.lastMessagePreview);
       resolvedThread.lastMessageAt = Math.max(resolvedThread.lastMessageAt, normalized.createdAt);
@@ -8595,28 +8614,46 @@ export class P2pSyncCoordinator {
       const snapForPush = this.store.getSnapshot();
       const myName = snapForPush.me.name;
       const pushThread = snapForPush.threads.find((t) => t.id === result.threadId);
-      const rawSender = result.message?.senderName?.trim() || pushThread?.title || "3pace";
-      const rawText = (result.message?.text ?? "").replace(/\s+/g, " ").trim();
-      const attFallback =
-        result.message?.attachments && result.message.attachments.length > 0
-          ? `[文件] ${result.message.attachments[0]!.name}`
-          : "收到一条新消息";
-      const previewBody = (rawText || attFallback).slice(0, 90);
-      const pushTitle =
-        pushThread?.kind === "group" && pushThread.title
-          ? pushThread.title
-          : rawSender;
-      const pushBody =
-        pushThread?.kind === "group" ? `${rawSender}：${previewBody}` : previewBody;
-      void notifyPairedMobiles(
-        {
-          kind: classifyMessagePushKind(result.message?.text, myName),
-          threadId: result.threadId,
-          title: pushTitle,
-          body: pushBody,
-        },
-        { baseDir: this.store.dataDir },
-      ).catch(() => {});
+      if (result.message?.kind === "task_card" || result.message?.liveTaskCard) {
+        const cardPush = formatTaskCardPushNotification(result.message, {
+          isGroup: pushThread?.kind === "group",
+          threadTitle: pushThread?.title,
+        });
+        if (cardPush) {
+          void notifyPairedMobiles(
+            {
+              kind: cardPush.kind,
+              threadId: result.threadId,
+              title: cardPush.title,
+              body: cardPush.body,
+            },
+            { baseDir: this.store.dataDir },
+          ).catch(() => {});
+        }
+      } else {
+        const rawSender = result.message?.senderName?.trim() || pushThread?.title || "3pace";
+        const rawText = (result.message?.text ?? "").replace(/\s+/g, " ").trim();
+        const attFallback =
+          result.message?.attachments && result.message.attachments.length > 0
+            ? `[文件] ${result.message.attachments[0]!.name}`
+            : "收到一条新消息";
+        const previewBody = (rawText || attFallback).slice(0, 90);
+        const pushTitle =
+          pushThread?.kind === "group" && pushThread.title
+            ? pushThread.title
+            : rawSender;
+        const pushBody =
+          pushThread?.kind === "group" ? `${rawSender}：${previewBody}` : previewBody;
+        void notifyPairedMobiles(
+          {
+            kind: classifyMessagePushKind(result.message?.text, myName),
+            threadId: result.threadId,
+            title: pushTitle,
+            body: pushBody,
+          },
+          { baseDir: this.store.dataDir },
+        ).catch(() => {});
+      }
     }
     return result;
   }
@@ -9149,9 +9186,13 @@ export class P2pSyncCoordinator {
     // 2. Idempotently upsert shared projects (without auto-creating groups or re-notifying existing projects)
     const rawProjects = Array.isArray(res.data.projects) ? (res.data.projects as Array<Record<string, unknown>>) : [];
     let syncedProjects = 0;
+    let syncedMiniAppsFromProjects = 0;
     for (const projPayload of rawProjects) {
       const r = this.handleIncomingProjectInvite(projPayload, peerNodeId, { fromReconcile: true });
-      if (r.ok) syncedProjects += 1;
+      if (r.ok) {
+        syncedProjects += 1;
+        syncedMiniAppsFromProjects += r.syncedMiniAppsCount ?? 0;
+      }
     }
 
     // 3. Idempotently upsert shared groups (without re-notifying existing groups)
@@ -9162,41 +9203,81 @@ export class P2pSyncCoordinator {
       if (r.ok) syncedGroups += 1;
     }
 
-    // 3b. Idempotently upsert updated MiniApps (LWW by updatedAt)
+    // 3b. Idempotently upsert updated MiniApps (LWW by updatedAt) — skip mutate if nothing changed
     const rawMiniApps = Array.isArray(res.data.miniApps) ? (res.data.miniApps as Array<Record<string, unknown>>) : [];
-    let syncedMiniApps = 0;
+    let syncedMiniApps = syncedMiniAppsFromProjects;
     if (rawMiniApps.length > 0) {
-      const peerRawForApps = normalizeRawNodeId(peerNodeId) || peerNodeId;
-      syncedMiniApps = this.store.mutate("p2p_reconcile_miniapps", (draft) => {
-        const recFriend = draft.friends.find((f) => normalizeRawNodeId(f.irohNodeId) === peerRawForApps);
-        let count = 0;
-        const ts = Date.now();
-        for (const rawApp of rawMiniApps) {
-          const fallbackProj =
-            rawApp && typeof rawApp === "object" && typeof rawApp.projectId === "string"
-              ? rawApp.projectId
-              : null;
-          if (upsertIncomingMiniAppIntoSnapshot(draft, rawApp, fallbackProj, ts, recFriend, peerRawForApps)) {
-            count += 1;
-          }
+      const roSnapForApps = this.store.getSnapshotReadOnly();
+      const hasMiniAppDelta = rawMiniApps.some((rawApp) => {
+        if (!rawApp || typeof rawApp !== "object" || typeof rawApp.id !== "string") return false;
+        const existing = roSnapForApps.miniApps.find((m) => m.id === rawApp.id);
+        if (!existing) return true;
+        const incomingUpdatedAt = typeof rawApp.updatedAt === "number" ? rawApp.updatedAt : 0;
+        const incomingStateUpdatedAt = typeof rawApp.stateUpdatedAt === "number" ? rawApp.stateUpdatedAt : 0;
+        const existingUpdatedAt = existing.updatedAt ?? 0;
+        const existingStateUpdatedAt = existing.stateUpdatedAt ?? 0;
+        if (incomingUpdatedAt > existingUpdatedAt || incomingStateUpdatedAt > existingStateUpdatedAt) {
+          return true;
         }
-        return count;
+        if (incomingUpdatedAt === existingUpdatedAt) {
+          if (typeof rawApp.name === "string" && rawApp.name !== existing.name) return true;
+          if (typeof rawApp.url === "string" && rawApp.url !== (existing.url ?? "")) return true;
+          if (typeof rawApp.htmlContent === "string" && rawApp.htmlContent !== (existing.htmlContent ?? "")) return true;
+          if (typeof rawApp.description === "string" && rawApp.description !== (existing.description ?? "")) return true;
+        }
+        return false;
       });
+      if (hasMiniAppDelta) {
+        const peerRawForApps = normalizeRawNodeId(peerNodeId) || peerNodeId;
+        syncedMiniApps += this.store.mutate("p2p_reconcile_miniapps", (draft) => {
+          const recFriend = draft.friends.find((f) => normalizeRawNodeId(f.irohNodeId) === peerRawForApps);
+          let count = 0;
+          const ts = Date.now();
+          for (const rawApp of rawMiniApps) {
+            const fallbackProj =
+              rawApp && typeof rawApp === "object" && typeof rawApp.projectId === "string"
+                ? rawApp.projectId
+                : null;
+            if (upsertIncomingMiniAppIntoSnapshot(draft, rawApp, fallbackProj, ts, recFriend, peerRawForApps)) {
+              count += 1;
+            }
+          }
+          return count;
+        });
+      }
     }
 
-    // 4. Merge botProfiles
+    // 4. Merge botProfiles — skip mutate if all profiles already match locally
     const botProfiles = Array.isArray(res.data.botProfiles) ? (res.data.botProfiles as P2pBotProfile[]) : [];
     let syncedBots = 0;
     if (botProfiles.length > 0) {
-      const peerRawForRec = normalizeRawNodeId(peerNodeId) || peerNodeId;
-      syncedBots = this.store.mutate("p2p_reconcile_bot_profiles", (draft) => {
-        const recFriend = draft.friends.find((f) => normalizeRawNodeId(f.irohNodeId) === peerRawForRec);
-        let count = 0;
-        for (const bp of botProfiles) {
-          if (this.mergeRemoteBotProfileIntoSnapshot(draft, bp, peerRawForRec, recFriend?.name)) count += 1;
-        }
-        return count;
+      const roSnapForBots = this.store.getSnapshotReadOnly();
+      const hasBotDelta = botProfiles.some((bp) => {
+        if (!bp || typeof bp.id !== "string" || !bp.id.trim()) return false;
+        const existing = roSnapForBots.bots.find((b) => b.id === bp.id.trim());
+        if (!existing) return true;
+        if (existing.isRemoteFriendBot !== true) return false;
+        return (
+          (bp.name && bp.name !== existing.name) ||
+          (bp.title && bp.title !== existing.title) ||
+          (bp.engine && bp.engine !== existing.engine) ||
+          (bp.model && bp.model !== existing.model) ||
+          (bp.avatarColor && bp.avatarColor !== existing.avatarColor) ||
+          (bp.avatarShape && bp.avatarShape !== existing.avatarShape) ||
+          (bp.avatarUrl !== undefined && bp.avatarUrl !== existing.avatarUrl)
+        );
       });
+      if (hasBotDelta) {
+        const peerRawForRec = normalizeRawNodeId(peerNodeId) || peerNodeId;
+        syncedBots = this.store.mutate("p2p_reconcile_bot_profiles", (draft) => {
+          const recFriend = draft.friends.find((f) => normalizeRawNodeId(f.irohNodeId) === peerRawForRec);
+          let count = 0;
+          for (const bp of botProfiles) {
+            if (this.mergeRemoteBotProfileIntoSnapshot(draft, bp, peerRawForRec, recFriend?.name)) count += 1;
+          }
+          return count;
+        });
+      }
     }
 
     // 5. Ingest missed messages
@@ -9218,24 +9299,26 @@ export class P2pSyncCoordinator {
       }
     }
 
-    // 5b. Catch up any missing attachment binaries from shared threads with this peer
-    const peerRawId = normalizeRawNodeId(peerNodeId);
-    const postSnap = this.store.getSnapshot();
-    const peerFriend = peerRawId
-      ? postSnap.friends.find((f) => normalizeRawNodeId(f.irohNodeId) === peerRawId && !f.removedByPeer)
-      : undefined;
-    if (peerFriend) {
-      const sharedTids = new Set<string>();
-      if (peerFriend.dmThreadId) sharedTids.add(peerFriend.dmThreadId);
-      for (const g of postSnap.groups) {
-        if (!g.removedByPeer && g.memberFriendIds.includes(peerFriend.id) && g.threadId) {
-          sharedTids.add(g.threadId);
+    // 5b. Catch up any missing attachment binaries from shared threads with this peer (only on startup or when messages pulled)
+    if (pulledMessages > 0 || opts?.isStartup) {
+      const peerRawId = normalizeRawNodeId(peerNodeId);
+      const postSnap = this.store.getSnapshotReadOnly();
+      const peerFriend = peerRawId
+        ? postSnap.friends.find((f) => normalizeRawNodeId(f.irohNodeId) === peerRawId && !f.removedByPeer)
+        : undefined;
+      if (peerFriend) {
+        const sharedTids = new Set<string>();
+        if (peerFriend.dmThreadId) sharedTids.add(peerFriend.dmThreadId);
+        for (const g of postSnap.groups) {
+          if (!g.removedByPeer && g.memberFriendIds.includes(peerFriend.id) && g.threadId) {
+            sharedTids.add(g.threadId);
+          }
         }
-      }
-      for (const tid of sharedTids) {
-        for (const m of postSnap.messagesByThread[tid] ?? []) {
-          if (m.attachments?.length) {
-            this.enqueueMissingAttachmentsForMessage(peerNodeId, tid, m);
+        for (const tid of sharedTids) {
+          for (const m of postSnap.messagesByThread[tid] ?? []) {
+            if (m.attachments?.length) {
+              this.enqueueMissingAttachmentsForMessage(peerNodeId, tid, m);
+            }
           }
         }
       }
@@ -9266,7 +9349,7 @@ export class P2pSyncCoordinator {
 
   public async reconcileAllPeers(opts?: { isStartup?: boolean }): Promise<ReconcileResult[]> {
     await this.flushOutbox();
-    const snap = this.store.getSnapshot();
+    const snap = this.store.getSnapshotReadOnly();
     const myRawId = normalizeRawNodeId(snap.me.irohNodeId);
     const peerByRaw = new Map<string, string>();
     const skippedRaw = new Set<string>();
@@ -9381,22 +9464,32 @@ export class P2pSyncCoordinator {
     };
   }
 
-  public startBackgroundPullSync(intervalMs = 30_000): void {
+  public startBackgroundPullSync(intervalMs = 60_000): void {
     if (process.env.THREE_PACE_TEST_MODE === "1") return;
     if (this.backgroundTimer) return;
     if (!this.startupSyncTimer) {
       this.startupSyncTimer = setTimeout(() => {
         this.startupSyncTimer = null;
+        if (this.backgroundSyncInFlight) return;
+        this.backgroundSyncInFlight = true;
         void this.flushOutbox()
           .then(() => this.reconcileAllPeers({ isStartup: true }))
-          .catch(() => {});
+          .catch(() => {})
+          .finally(() => {
+            this.backgroundSyncInFlight = false;
+          });
       }, 2_000);
       this.startupSyncTimer.unref?.();
     }
     this.backgroundTimer = setInterval(() => {
+      if (this.backgroundSyncInFlight) return;
+      this.backgroundSyncInFlight = true;
       void this.flushOutbox()
         .then(() => this.reconcileAllPeers())
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => {
+          this.backgroundSyncInFlight = false;
+        });
     }, Math.max(5_000, intervalMs));
     this.backgroundTimer.unref?.();
   }

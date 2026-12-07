@@ -419,6 +419,17 @@ export interface MobileApiClient {
     docId: string,
     patch: { content?: string; sheets?: SheetTab[]; title?: string },
   ) => Promise<boolean>;
+  savePdfToDocs: (payload: {
+    title: string;
+    projectId?: string | null;
+    groupId?: string | null;
+    pdfUrl?: string | null;
+    pdfAttachmentId?: string | null;
+    pdfFileName?: string | null;
+    pdfSizeBytes?: number | null;
+    dataBase64?: string;
+    fileName?: string;
+  }) => Promise<{ ok: boolean; doc?: DocItem; error?: string }>;
   exportDocPdf: (
     docId: string,
     payload?: { html?: string; landscape?: boolean; filename?: string },
@@ -844,13 +855,25 @@ export function normalizeSnapshotMediaUrls(
     }
   }
 
+  let docsChanged = false;
+  const nextDocs = Array.isArray(snap.docs)
+    ? snap.docs.map((doc) => {
+        if (!doc.pdfUrl) return doc;
+        const resolved = resolveAuthedMediaUrl(doc.pdfUrl, cleanBase);
+        if (resolved === (doc.pdfUrl ?? null)) return doc;
+        docsChanged = true;
+        return { ...doc, pdfUrl: resolved };
+      })
+    : snap.docs;
+
   if (
     nextMe === snap.me &&
     !friendsChanged &&
     !botsChanged &&
     !threadsChanged &&
     !inboxChanged &&
-    !messagesChanged
+    !messagesChanged &&
+    !docsChanged
   ) {
     return snap;
   }
@@ -863,6 +886,7 @@ export function normalizeSnapshotMediaUrls(
     threads: threadsChanged ? nextThreads : snap.threads,
     ...(snap.inbox !== undefined ? { inbox: inboxChanged ? nextInbox : snap.inbox } : {}),
     messagesByThread: messagesChanged ? nextMessagesByThread : snap.messagesByThread,
+    docs: docsChanged ? nextDocs : snap.docs,
   };
 }
 
@@ -1895,6 +1919,32 @@ export function createMobileApi(
       });
       await refresh();
       return res.ok;
+    },
+
+    async savePdfToDocs(payload) {
+      const res = await requestJson<{ ok?: boolean; doc?: DocItem; error?: string }>(`${base}/api/docs`, {
+        method: "POST",
+        body: JSON.stringify({
+          ...payload,
+          kind: "pdf",
+        }),
+      });
+      if (!res.ok || res.data?.ok === false) {
+        return {
+          ok: false,
+          error: res.data?.error ?? "保存 PDF 到文件失败",
+        };
+      }
+      const rawDoc = res.data?.doc;
+      const normalizedDoc =
+        rawDoc && rawDoc.pdfUrl
+          ? { ...rawDoc, pdfUrl: resolveAuthedMediaUrl(rawDoc.pdfUrl, base) }
+          : rawDoc;
+      await refresh();
+      return {
+        ok: true,
+        doc: normalizedDoc,
+      };
     },
 
     async exportDocPdf(docId, payload = {}) {

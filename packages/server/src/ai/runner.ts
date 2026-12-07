@@ -293,6 +293,20 @@ export function resolveThreadExecutionWorkspace(
   return { cwd, addDirs };
 }
 
+const READ_ONLY_QUERY_RE =
+  /^(?:请|麻烦|帮忙|帮我)?(?:检查一下|看一下|查一下|查看|查询|看看|查查|确认一下|核实一下|问一下|有没有|是不是|为什么|怎么回事|什么情况|状态怎么样|check\b|inspect\b|look at\b|what is\b|why\b)/i;
+const WRITE_OR_ORCHESTRATE_INTENT_RE =
+  /(?:修改|改一下|修复|实现|新建|创建|删除|重构|部署|发布|提交|写入|开发|拆单|并行|审批|计划|执行方案|\bfix\b|\bedit\b|\bwrite\b|\bcreate\b|\bimplement\b|\bdeploy\b|\brefactor\b|\bbuild\b)/i;
+
+export function isReadOnlyQueryPrompt(rawText: string): boolean {
+  const cleaned = (rawText ?? "")
+    .replace(/^(?:@[^\s@]+\s+)+/, "")
+    .trim();
+  if (!cleaned) return false;
+  if (WRITE_OR_ORCHESTRATE_INTENT_RE.test(cleaned)) return false;
+  return READ_ONLY_QUERY_RE.test(cleaned);
+}
+
 export function resolveBotAutoApprove(
   bot: Bot,
   _snap?: AppBootstrapSnapshot,
@@ -468,12 +482,16 @@ export function resolveTurnWorkflowSnapshot(
     : overrides?.requirePlanApproval !== undefined
       ? overrides.requirePlanApproval
       : Boolean(group?.requirePlanApproval);
-  let approvalMode: RhythmApprovalMode = isExplicitChatMode
-    ? effectiveRequireApproval
-      ? "on"
-      : "auto"
-    : activeRhythm?.approvalMode ?? "auto";
+  let approvalMode: RhythmApprovalMode =
+    overrides?.requirePlanApproval === false
+      ? "off"
+      : isExplicitChatMode
+        ? effectiveRequireApproval
+          ? "on"
+          : "auto"
+        : activeRhythm?.approvalMode ?? "auto";
   if (
+    overrides?.requirePlanApproval !== false &&
     !isExplicitChatMode &&
     approvalMode === "auto" &&
     (effectiveRequireApproval ||
@@ -484,6 +502,7 @@ export function resolveTurnWorkflowSnapshot(
   ) {
     approvalMode = "on";
   } else if (
+    overrides?.requirePlanApproval !== false &&
     !isExplicitChatMode &&
     (effectiveRequireApproval || group?.approvalPolicy === "strict") &&
     activeRhythm?.approvalMode !== "off"
@@ -1882,6 +1901,7 @@ export function buildSplitPromptContext(
         "- Call `list_bots` / `list_rooms` to inspect fixed teammates and rooms.",
         "- ONLY call `coordinate_bots({ botIds, message, groupId? })` when the user explicitly requests a specific fixed teammate by name/role. After calling `spawn_workers` or `coordinate_bots`, finish your turn immediately — do NOT poll or wait; their results will automatically resume you.",
         "- Call `assignment_status` to check delegated work or worker status, or `post_to_room` to post into another room.",
+        "- When the user asks you to build a scheduled automation script or backend program (for a MiniApp or workspace), register it via `register_script_routine({ name, command, cwd?, schedule?, miniAppId?, description?, enabled? })` so it appears directly in「专属自动化」; use `list_script_routines({ miniAppId? })` to inspect existing routines.",
         `- If MCP tools are unavailable in your runtime, you may call the local bridge at ${collabServerUrl}/api/internal/collab/* (env THREEPACE_SERVER_URL, THREEPACE_THREAD_ID, THREEPACE_BOT_ID) or output a fallback line: [[dispatch: <群名或groupId> | <指令>]].`,
       ].join("\n"),
     );
@@ -4270,6 +4290,8 @@ function deriveCleanTaskTitle(rawText: string, fallback: string): string {
     .replace(/^\[[^\]]+\][^\n]*\n*/gm, "")
     .replace(/\s+/g, " ")
     .trim()
+    .replace(/^(?:@[^\s@]+\s+)+/, "")
+    .trim()
     .slice(0, 48);
   return cleaned || fallback;
 }
@@ -4456,9 +4478,17 @@ export function startThreadAiRun(
   };
 
   const startState = store.mutate("ai_run_started", (snap, helpers) => {
-    const wfSnap =
+    const rawWfSnap =
       params.workflowSnapshot ?? resolveTurnWorkflowSnapshot(snap, params.threadId);
     const isDeliveryTurn = Boolean(params.isWorkflowDeliveryTurn);
+    const isPlainReadOnlyTurn =
+      !isDeliveryTurn &&
+      isReadOnlyQueryPrompt(rawUserRequest) &&
+      (rawWfSnap.mode === "solo" || rawWfSnap.mode === "auto");
+    const wfSnap: TurnWorkflowSnapshot =
+      isPlainReadOnlyTurn && rawWfSnap.approvalMode === "on"
+        ? { ...rawWfSnap, approvalMode: "off" }
+        : rawWfSnap;
     const wfMode = wfSnap.mode;
     const isApprovalOn = wfSnap.approvalMode === "on";
     const wfTurn = !isDeliveryTurn && isWorkflowOrchestratedTurn(wfSnap);

@@ -2357,7 +2357,20 @@ export function getEngineStatuses(
   return statuses;
 }
 
-// ─── Anti-Risk-Control: Same-Engine Same-IP Serial Concurrency Guard ─────────
+// ─── Anti-Risk-Control: Same-Engine Same-IP Concurrency & Fairness Guard ─────
+
+export const DEFAULT_ENGINE_MAX_CONCURRENCY = 16;
+
+export function getEngineMaxConcurrency(): number {
+  const raw = process.env.THREEPACE_ENGINE_MAX_CONCURRENCY;
+  if (typeof raw === "string" && raw.trim()) {
+    const parsed = Number.parseInt(raw.trim(), 10);
+    if (Number.isFinite(parsed) && parsed >= 1) {
+      return Math.min(128, parsed);
+    }
+  }
+  return DEFAULT_ENGINE_MAX_CONCURRENCY;
+}
 
 interface EngineIpSlotState {
   activeAccountId: string | null;
@@ -2374,8 +2387,10 @@ function buildEngineIpKey(engine: AiEngineId, proxyUrl?: string | null): string 
 
 /**
  * Serializes concurrent executions from DIFFERENT accounts of the same engine
- * that share the same effective exit IP (both direct or identical proxyUrl).
- * Accounts with distinct proxyUrls (or the same account) execute concurrently.
+ * that share the same effective exit IP (both direct or identical proxyUrl),
+ * while allowing generous concurrency (default 16, configurable via
+ * THREEPACE_ENGINE_MAX_CONCURRENCY) for the active account and fair handoff
+ * without starving other queued accounts.
  */
 export async function acquireEngineIpSlot(
   engine: AiEngineId,
@@ -2384,13 +2399,19 @@ export async function acquireEngineIpSlot(
 ): Promise<() => void> {
   const key = buildEngineIpKey(engine, proxyUrl);
   const acct = accountId.trim() || `default_${engine}`;
+  const maxConcurrency = getEngineMaxConcurrency();
   let state = engineIpSlots.get(key);
   if (!state) {
     state = { activeAccountId: null, activeCount: 0, waiters: [] };
     engineIpSlots.set(key, state);
   }
 
-  if (state.activeAccountId === null || state.activeAccountId === acct) {
+  const canEnterNow =
+    (state.activeAccountId === null ||
+      (state.activeAccountId === acct && state.waiters.length === 0)) &&
+    state.activeCount < maxConcurrency;
+
+  if (canEnterNow) {
     state.activeAccountId = acct;
     state.activeCount += 1;
   } else {
@@ -2406,7 +2427,23 @@ export async function acquireEngineIpSlot(
     const current = engineIpSlots.get(key);
     if (!current) return;
     current.activeCount = Math.max(0, current.activeCount - 1);
-    if (current.activeCount > 0) return;
+    const limit = getEngineMaxConcurrency();
+
+    if (current.activeCount > 0) {
+      // If the head waiter belongs to the same active account and a slot freed up, wake it
+      const toWakeSame: Array<() => void> = [];
+      while (
+        current.activeCount < limit &&
+        current.waiters.length > 0 &&
+        current.waiters[0]!.accountId === current.activeAccountId
+      ) {
+        const next = current.waiters.shift()!;
+        current.activeCount += 1;
+        toWakeSame.push(next.resolve);
+      }
+      for (const wake of toWakeSame) wake();
+      return;
+    }
 
     if (current.waiters.length > 0) {
       const nextAcct = current.waiters[0]!.accountId;
@@ -2414,7 +2451,7 @@ export async function acquireEngineIpSlot(
       const toWake: Array<() => void> = [];
       const remaining: Array<{ accountId: string; resolve: () => void }> = [];
       for (const w of current.waiters) {
-        if (w.accountId === nextAcct) {
+        if (w.accountId === nextAcct && current.activeCount < limit) {
           current.activeCount += 1;
           toWake.push(w.resolve);
         } else {

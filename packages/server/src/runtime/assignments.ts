@@ -1890,7 +1890,7 @@ export function spawnWorkers(
           : turnWf?.approvalMode === "off"
             ? false
             : Boolean(
-                parentGroup?.requirePlanApproval ??
+                (parentGroup?.workflowTopMode !== "none" ? parentGroup?.requirePlanApproval : false) ??
                   activeRhythm?.requirePlanApproval ??
                   activeWorkflow?.requirePlanApproval,
               );

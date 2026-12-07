@@ -571,6 +571,26 @@ export class ThreePaceStore {
       this.persistFullSnapshot(initial.snapshot, initial.reviewSheetSnapshots);
     } else {
       this.snapshot = this.loadFromSqlite();
+      // Boot migration: clear stale legacy solo+requirePlanApproval on groups with no workflow/rhythm configured
+      let clearedStaleGroupApproval = false;
+      for (const grp of this.snapshot.groups ?? []) {
+        const grpAny = grp as unknown as { activeWorkflowNetId?: string | null };
+        if (
+          !grp.workflowTopMode &&
+          !grp.activeRhythmId &&
+          !grp.activeWorkflowId &&
+          !grpAny.activeWorkflowNetId &&
+          grp.workflowMode === "solo" &&
+          grp.requirePlanApproval === true
+        ) {
+          grp.requirePlanApproval = false;
+          grp.workflowTopMode = "none";
+          clearedStaleGroupApproval = true;
+        }
+      }
+      if (clearedStaleGroupApproval) {
+        this.persistFullSnapshot(this.snapshot);
+      }
     }
 
     // Boot maintenance: truncate WAL and asynchronously VACUUM if DB file is bloated (> 16 MB)
@@ -661,6 +681,14 @@ export class ThreePaceStore {
     return this.cloneSnapshot(this.snapshot, false);
   }
 
+  /**
+   * Zero-copy read-only view of the current snapshot for background timers and pre-checks.
+   * Callers MUST NOT mutate the returned object or any of its nested fields.
+   */
+  public getSnapshotReadOnly(): Readonly<AppBootstrapSnapshot> {
+    return this.snapshot;
+  }
+
   public subscribe(listener: (event: ServerEvent) => void): () => void {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
@@ -714,14 +742,21 @@ export class ThreePaceStore {
 
     const result = fn(draft, helpers);
     normalizeSnapshotEntities(draft, this.dataDir);
-    this.persistFullSnapshot(draft, Object.fromEntries(stagedReviewSheets), stagedCardOps, poppedCardIds);
+    const didPersistChanges = this.persistFullSnapshot(
+      draft,
+      Object.fromEntries(stagedReviewSheets),
+      stagedCardOps,
+      poppedCardIds,
+    );
     this.snapshot = draft;
 
     const now = Date.now();
     for (const message of createdMessages) {
       this.broadcast({ type: "message_created", threadId: message.threadId, message, at: now });
     }
-    this.broadcast({ type: "snapshot_updated", reason, at: now });
+    if (didPersistChanges || createdMessages.length > 0 || !reason.startsWith("p2p_reconcile")) {
+      this.broadcast({ type: "snapshot_updated", reason, at: now });
+    }
     return result;
   }
 
@@ -730,7 +765,7 @@ export class ThreePaceStore {
     reviewSheets: Record<string, SheetTab[]> = {},
     cardOps: Map<string, PendingCardOp> = new Map(),
     poppedCardIds: Set<string> = new Set(),
-  ): void {
+  ): boolean {
     const now = Date.now();
     const useDifferential = this.persistCacheValid;
 
@@ -859,6 +894,30 @@ export class ThreePaceStore {
       }
     }
 
+    const hasAnyDbChange =
+      !useDifferential ||
+      kvToUpsert.length > 0 ||
+      entitiesToUpsert.length > 0 ||
+      entitiesToDelete.length > 0 ||
+      messagesToUpsert.length > 0 ||
+      messagesToDelete.length > 0 ||
+      Object.keys(reviewSheets).length > 0 ||
+      cardOps.size > 0 ||
+      poppedCardIds.size > 0;
+
+    if (!hasAnyDbChange) {
+      this.persistenceStats = {
+        lastEntitiesWritten: 0,
+        lastEntitiesDeleted: 0,
+        lastMessagesWritten: 0,
+        lastMessagesDeleted: 0,
+        lastKvWritten: 0,
+        totalDifferentialCommits: this.persistenceStats.totalDifferentialCommits,
+        totalFullCommits: this.persistenceStats.totalFullCommits,
+      };
+      return false;
+    }
+
     const upsertKv = this.db.prepare("INSERT OR REPLACE INTO kv_state (key, value_json, updated_at) VALUES (?, ?, ?)");
     const deleteCol = this.db.prepare("DELETE FROM entities WHERE collection = ?");
     const deleteEntity = this.db.prepare("DELETE FROM entities WHERE collection = ? AND id = ?");
@@ -922,6 +981,7 @@ export class ThreePaceStore {
         totalDifferentialCommits: this.persistenceStats.totalDifferentialCommits + (useDifferential ? 1 : 0),
         totalFullCommits: this.persistenceStats.totalFullCommits + (useDifferential ? 0 : 1),
       };
+      return true;
     } catch (err) {
       try {
         const dbWithTx = this.db as unknown as { isTransaction?: boolean };

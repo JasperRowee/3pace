@@ -255,7 +255,7 @@ export class RoutineScheduler {
     } catch {
       // Isolate plan reminder/reset errors from routine scheduling
     }
-    const snap = this.store.getSnapshot();
+    const snap = this.store.getSnapshotReadOnly();
     for (const routine of snap.routines) {
       if (!routine.enabled || this.runningIds.has(routine.id)) continue;
       const { matched, minuteKey } = matchesCronInTimezone(routine.cronExpr, routine.timezone, now);

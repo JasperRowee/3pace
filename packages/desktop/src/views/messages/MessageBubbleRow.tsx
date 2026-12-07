@@ -42,6 +42,7 @@ import {
   Download,
   ExternalLink,
   FileCode2,
+  FilePlus2,
   FileText,
   FolderOpen,
   Forward,
@@ -1339,6 +1340,7 @@ function MessageAttachmentsList({
   attachments,
   align,
   isRemoteMessage = false,
+  projectId,
   onOpenPreview,
   onForwardAttachment,
   onRefresh,
@@ -1346,6 +1348,7 @@ function MessageAttachmentsList({
   attachments: ChatAttachment[];
   align: "start" | "end";
   isRemoteMessage?: boolean;
+  projectId?: string | null;
   onOpenPreview: (att: ChatAttachment) => void;
   onForwardAttachment: (att: ChatAttachment) => void;
   onRefresh: () => Promise<void>;
@@ -1353,6 +1356,52 @@ function MessageAttachmentsList({
   const [failedImgIds, setFailedImgIds] = useState<Record<string, boolean>>({});
   const [syncingIds, setSyncingIds] = useState<Record<string, boolean>>({});
   const [copiedAttId, setCopiedAttId] = useState<string | null>(null);
+  const [savingPdfStatus, setSavingPdfStatus] = useState<Record<string, "saving" | "saved" | "error">>({});
+
+  const handleSavePdfToDocs = async (att: ChatAttachment) => {
+    if (savingPdfStatus[att.id] === "saving") return;
+    setSavingPdfStatus((prev) => ({ ...prev, [att.id]: "saving" }));
+    try {
+      const created = await desktopApi.createDoc({
+        title: att.name.replace(/\.pdf$/i, "") || att.name,
+        kind: "pdf",
+        projectId: projectId ?? null,
+        pdfUrl: att.url,
+        pdfAttachmentId: att.id,
+        pdfFileName: att.name,
+        pdfSizeBytes: att.sizeBytes,
+      });
+      if (!created) {
+        setSavingPdfStatus((prev) => ({ ...prev, [att.id]: "error" }));
+        window.setTimeout(() => {
+          setSavingPdfStatus((prev) => {
+            const next = { ...prev };
+            if (next[att.id] === "error") delete next[att.id];
+            return next;
+          });
+        }, 2400);
+        return;
+      }
+      await onRefresh();
+      setSavingPdfStatus((prev) => ({ ...prev, [att.id]: "saved" }));
+      window.setTimeout(() => {
+        setSavingPdfStatus((prev) => {
+          const next = { ...prev };
+          if (next[att.id] === "saved") delete next[att.id];
+          return next;
+        });
+      }, 2800);
+    } catch {
+      setSavingPdfStatus((prev) => ({ ...prev, [att.id]: "error" }));
+      window.setTimeout(() => {
+        setSavingPdfStatus((prev) => {
+          const next = { ...prev };
+          if (next[att.id] === "error") delete next[att.id];
+          return next;
+        });
+      }, 2400);
+    }
+  };
 
   if (attachments.length === 0) return null;
   const images = attachments.filter((a) => a.kind === "image");
@@ -1546,10 +1595,12 @@ function MessageAttachmentsList({
             const canReveal = Boolean(file.localPath && window.threePace?.revealInFinder);
             const pendingSync = isAttachmentPendingP2pSync(file, isRemoteMessage);
             const isSyncing = Boolean(syncingIds[file.id]);
+            const isPdf = file.mimeType === "application/pdf" || /\.pdf$/i.test(file.name);
+            const pdfSaveState = savingPdfStatus[file.id];
             return (
               <div
                 key={file.id}
-                className="group/file inline-flex max-w-[330px] items-center gap-2 rounded-[12px] px-3 py-2 transition-colors"
+                className="group/file inline-flex max-w-[390px] items-center gap-2 rounded-[12px] px-3 py-2 transition-colors"
                 style={{
                   background: "var(--bg-elevated)",
                   border: "0.5px solid var(--edge-hairline)",
@@ -1573,6 +1624,50 @@ function MessageAttachmentsList({
                 </button>
 
                 <div className="flex shrink-0 items-center gap-0.5">
+                  {isPdf && !pendingSync ? (
+                    <button
+                      type="button"
+                      disabled={pdfSaveState === "saving"}
+                      title="将此 PDF 存入文件工作区"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleSavePdfToDocs(file);
+                      }}
+                      className="inline-flex h-[24px] shrink-0 cursor-pointer items-center gap-1 rounded-full px-2 text-[11px] font-medium transition-colors hover:bg-[var(--bg-subtle)] disabled:opacity-60"
+                      style={{
+                        background:
+                          pdfSaveState === "saved" ? "rgba(22, 163, 74, 0.08)" : "transparent",
+                        border:
+                          pdfSaveState === "saved"
+                            ? "0.5px solid rgba(22, 163, 74, 0.35)"
+                            : "0.5px solid var(--edge-hairline)",
+                        color:
+                          pdfSaveState === "saved"
+                            ? "var(--status-online)"
+                            : pdfSaveState === "error"
+                              ? "var(--status-danger)"
+                              : "var(--ink-secondary)",
+                      }}
+                    >
+                      {pdfSaveState === "saving" ? (
+                        <Loader2 size={10.5} className="animate-spin" />
+                      ) : pdfSaveState === "saved" ? (
+                        <Check size={10.5} strokeWidth={2.2} />
+                      ) : (
+                        <FilePlus2 size={10.5} strokeWidth={1.75} />
+                      )}
+                      <span>
+                        {pdfSaveState === "saving"
+                          ? "存入中"
+                          : pdfSaveState === "saved"
+                            ? "已存入文件"
+                            : pdfSaveState === "error"
+                              ? "存入失败"
+                              : "存入文件"}
+                      </span>
+                    </button>
+                  ) : null}
+
                   {pendingSync ? (
                     <button
                       type="button"
@@ -3097,6 +3192,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
                 attachments={attachments}
                 align="end"
                 isRemoteMessage={false}
+                projectId={effectiveProjectId}
                 onOpenPreview={setPreviewAttachment}
                 onForwardAttachment={handleOpenForwardAttachment}
                 onRefresh={onRefresh}
@@ -3640,6 +3736,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
                   attachments={attachments}
                   align="start"
                   isRemoteMessage={isRemoteHuman}
+                  projectId={effectiveProjectId}
                   onOpenPreview={setPreviewAttachment}
                   onForwardAttachment={handleOpenForwardAttachment}
                   onRefresh={onRefresh}

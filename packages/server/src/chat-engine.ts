@@ -67,7 +67,11 @@ import {
   registerLoopRoundDispatcher,
   startThreadLoop,
 } from "./runtime/loop-engine.ts";
-import { classifyMessagePushKind, notifyPairedMobiles } from "./runtime/push-notify.ts";
+import {
+  classifyMessagePushKind,
+  formatTaskCardPushNotification,
+  notifyPairedMobiles,
+} from "./runtime/push-notify.ts";
 import { loadUserSettings } from "./runtime/settings-store.ts";
 import { listWorkflowNetRuns, startEphemeralWorkflowNetRun } from "./runtime/workflow-net.ts";
 import { buildRealWorkflowAgentExecutorForStore } from "./routes-ext.ts";
@@ -3820,17 +3824,30 @@ export function postThreadMessage(
   } else if ("botMessages" in tx.response && Array.isArray(tx.response.botMessages) && tx.response.botMessages.length > 0) {
     const snapNow = store.getSnapshot();
     const lastBotMsg = tx.response.botMessages[tx.response.botMessages.length - 1];
-    const lastText = lastBotMsg?.text;
-    const pushKind = classifyMessagePushKind(lastText, snapNow.me.name);
     const pushThread = snapNow.threads.find((t) => t.id === threadId);
-    const senderLabel = lastBotMsg?.senderName?.trim() || pushThread?.title || "3pace";
-    const cleanPreview = (lastText ?? "").replace(/\s+/g, " ").trim().slice(0, 90) || "收到一条新消息";
-    const pushTitle = pushThread?.kind === "group" && pushThread.title ? pushThread.title : senderLabel;
-    const pushBody = pushThread?.kind === "group" ? `${senderLabel}：${cleanPreview}` : cleanPreview;
-    void notifyPairedMobiles(
-      { kind: pushKind, threadId, title: pushTitle, body: pushBody },
-      { baseDir: store.dataDir },
-    ).catch(() => {});
+    if (lastBotMsg?.kind === "task_card" || lastBotMsg?.liveTaskCard) {
+      const cardPush = formatTaskCardPushNotification(lastBotMsg, {
+        isGroup: pushThread?.kind === "group",
+        threadTitle: pushThread?.title,
+      });
+      if (cardPush) {
+        void notifyPairedMobiles(
+          { kind: cardPush.kind, threadId, title: cardPush.title, body: cardPush.body },
+          { baseDir: store.dataDir },
+        ).catch(() => {});
+      }
+    } else {
+      const lastText = lastBotMsg?.text;
+      const pushKind = classifyMessagePushKind(lastText, snapNow.me.name);
+      const senderLabel = lastBotMsg?.senderName?.trim() || pushThread?.title || "3pace";
+      const cleanPreview = (lastText ?? "").replace(/\s+/g, " ").trim().slice(0, 90) || "收到一条新消息";
+      const pushTitle = pushThread?.kind === "group" && pushThread.title ? pushThread.title : senderLabel;
+      const pushBody = pushThread?.kind === "group" ? `${senderLabel}：${cleanPreview}` : cleanPreview;
+      void notifyPairedMobiles(
+        { kind: pushKind, threadId, title: pushTitle, body: pushBody },
+        { baseDir: store.dataDir },
+      ).catch(() => {});
+    }
   }
 
   if ("deferredEphemeralWorkflow" in tx && tx.deferredEphemeralWorkflow) {
@@ -4774,17 +4791,30 @@ export function pickMessageForBot(
   } else if ("botMessages" in tx.response && Array.isArray(tx.response.botMessages) && tx.response.botMessages.length > 0) {
     const snapNow = store.getSnapshot();
     const lastBotMsg = tx.response.botMessages[tx.response.botMessages.length - 1];
-    const lastText = lastBotMsg?.text;
-    const pushKind = classifyMessagePushKind(lastText, snapNow.me.name);
     const pushThread = snapNow.threads.find((t) => t.id === threadId);
-    const senderLabel = lastBotMsg?.senderName?.trim() || pushThread?.title || "3pace";
-    const cleanPreview = (lastText ?? "").replace(/\s+/g, " ").trim().slice(0, 90) || "收到一条新消息";
-    const pushTitle = pushThread?.kind === "group" && pushThread.title ? pushThread.title : senderLabel;
-    const pushBody = pushThread?.kind === "group" ? `${senderLabel}：${cleanPreview}` : cleanPreview;
-    void notifyPairedMobiles(
-      { kind: pushKind, threadId, title: pushTitle, body: pushBody },
-      { baseDir: store.dataDir },
-    ).catch(() => {});
+    if (lastBotMsg?.kind === "task_card" || lastBotMsg?.liveTaskCard) {
+      const cardPush = formatTaskCardPushNotification(lastBotMsg, {
+        isGroup: pushThread?.kind === "group",
+        threadTitle: pushThread?.title,
+      });
+      if (cardPush) {
+        void notifyPairedMobiles(
+          { kind: cardPush.kind, threadId, title: cardPush.title, body: cardPush.body },
+          { baseDir: store.dataDir },
+        ).catch(() => {});
+      }
+    } else {
+      const lastText = lastBotMsg?.text;
+      const pushKind = classifyMessagePushKind(lastText, snapNow.me.name);
+      const senderLabel = lastBotMsg?.senderName?.trim() || pushThread?.title || "3pace";
+      const cleanPreview = (lastText ?? "").replace(/\s+/g, " ").trim().slice(0, 90) || "收到一条新消息";
+      const pushTitle = pushThread?.kind === "group" && pushThread.title ? pushThread.title : senderLabel;
+      const pushBody = pushThread?.kind === "group" ? `${senderLabel}：${cleanPreview}` : cleanPreview;
+      void notifyPairedMobiles(
+        { kind: pushKind, threadId, title: pushTitle, body: pushBody },
+        { baseDir: store.dataDir },
+      ).catch(() => {});
+    }
   }
 
   if (tx.deferred) {

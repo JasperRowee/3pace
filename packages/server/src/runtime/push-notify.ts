@@ -3,6 +3,7 @@ import fs from "node:fs";
 import http2 from "node:http2";
 import os from "node:os";
 import path from "node:path";
+import type { LiveTaskCardPayload } from "@3pace/shared";
 import {
   ASSISTANT_HEARTBEAT_FILENAME,
   isWithinQuietHours,
@@ -73,6 +74,70 @@ export function classifyMessagePushKind(
   myName: string | undefined,
 ): "mention" | "message" {
   return mentionsLocalUser(text, myName) ? "mention" : "message";
+}
+
+export function stripLeadingBotMentions(text: string | undefined): string {
+  return (text ?? "").replace(/^(?:@[^\s@]+\s+)+/, "").trim();
+}
+
+export function formatTaskCardPreview(msg: {
+  kind?: string;
+  text?: string;
+  liveTaskCard?: LiveTaskCardPayload | null;
+}): string | null {
+  if (msg.kind !== "task_card" && !msg.liveTaskCard) return null;
+  const phase = msg.liveTaskCard?.phase as string | undefined;
+  const cleanTitle = stripLeadingBotMentions(msg.liveTaskCard?.title || msg.text).slice(0, 60);
+  switch (phase) {
+    case "awaiting_approval":
+      return cleanTitle ? `提交了执行计划，待你审批：${cleanTitle}` : "提交了执行计划，待你审批";
+    case "completed":
+    case "done":
+      return cleanTitle ? `已完成任务：${cleanTitle}` : "已完成任务";
+    case "failed":
+      return cleanTitle ? `任务执行失败：${cleanTitle}` : "任务执行失败";
+    case "cancelled":
+      return "任务已取消";
+    case "running":
+    case "planning":
+    case "dispatching":
+    case "summarizing":
+      return cleanTitle ? `正在推进任务：${cleanTitle}` : "正在推进任务";
+    default:
+      return cleanTitle || "任务卡片更新";
+  }
+}
+
+export function formatTaskCardPushNotification(
+  msg: {
+    kind?: string;
+    senderName?: string;
+    text?: string;
+    liveTaskCard?: LiveTaskCardPayload | null;
+  },
+  opts?: { isGroup?: boolean; threadTitle?: string | null },
+): { kind: "approval" | "message"; title: string; body: string } | null {
+  if (msg.kind !== "task_card" && !msg.liveTaskCard) return null;
+  const phase = msg.liveTaskCard?.phase as string | undefined;
+  let kind: "approval" | "message";
+  let statusText: string;
+  if (phase === "awaiting_approval") {
+    kind = "approval";
+    statusText = "提交了执行计划，待你审批";
+  } else if (phase === "completed" || phase === "done") {
+    kind = "message";
+    statusText = "已完成任务";
+  } else if (phase === "failed") {
+    kind = "message";
+    statusText = "任务执行失败";
+  } else {
+    // Skip noisy push for transient running/planning/dispatching/summarizing/cancelled phases
+    return null;
+  }
+  const sender = msg.senderName?.trim() || opts?.threadTitle || "3pace";
+  const title = opts?.isGroup && opts?.threadTitle ? opts.threadTitle : sender;
+  const body = opts?.isGroup ? `${sender}：${statusText}` : statusText;
+  return { kind, title, body };
 }
 
 export interface NotifyPairedMobilesResult {

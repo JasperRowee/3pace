@@ -8,9 +8,11 @@ import {
   Clapperboard,
   Code2,
   Download,
+  ExternalLink,
   Eye,
   FileCheck2,
   FileDown,
+  FileText,
   Loader2,
   Lock,
   RotateCcw,
@@ -22,11 +24,13 @@ import { appendAuthTokenToUrl, type MobileApiClient } from "../api.ts";
 import { SwipeBackScreen } from "../components/SwipeBackScreen.tsx";
 import { computeSimpleDiff } from "../format.ts";
 import { isDocReadOnly } from "../lib/docPermissions.ts";
+import { buildMobileDownloadUrl, resolveMobileFileUrl, shareExternally } from "../lib/nativeShare.ts";
 import { MobileShareSheet } from "./MobileShareSheet.tsx";
 
 const KIND_BADGE_LABELS: Record<DocKind, string> = {
   doc: "文档",
   sheet: "表格",
+  pdf: "PDF",
   pdf_template: "PDF 模板",
   board: "UI 画布",
   slide: "幻灯片",
@@ -168,6 +172,7 @@ export function DocAndCodeViewer({
   const [saved, setSaved] = useState(false);
   const [shareSheetOpen, setShareSheetOpen] = useState(false);
   const [exportingPdf, setExportingPdf] = useState(false);
+  const [sharingPdf, setSharingPdf] = useState(false);
   const [pdfFeedback, setPdfFeedback] = useState<string | null>(null);
   const [slideIdx, setSlideIdx] = useState(0);
   const [designSubView, setDesignSubView] = useState<"preview" | "source">("preview");
@@ -272,6 +277,37 @@ export function DocAndCodeViewer({
   };
 
   const canExportPdf = Boolean(doc && (doc.kind === "pdf_template" || doc.kind === "doc" || doc.kind === "slide"));
+  const isPdfDoc = doc?.kind === "pdf";
+  const rawPdfCandidate = isPdfDoc
+    ? doc.pdfUrl || (doc.pdfAttachmentId ? `/api/files/raw?attachmentId=${encodeURIComponent(doc.pdfAttachmentId)}` : "")
+    : "";
+  const resolvedPdfUrl = rawPdfCandidate ? resolveMobileFileUrl(rawPdfCandidate, api.baseUrl) : "";
+  const downloadPdfUrl = rawPdfCandidate ? buildMobileDownloadUrl(rawPdfCandidate, api.baseUrl) : "";
+  const pdfFileName = isPdfDoc ? doc.pdfFileName || `${(doc.title || "document").trim()}.pdf` : "";
+  const pdfSizeLabel = isPdfDoc ? fmtMobileBytes(doc.pdfSizeBytes ?? undefined) : "";
+
+  const handleOpenOrSharePdf = async () => {
+    if (!isPdfDoc || !resolvedPdfUrl || sharingPdf) return;
+    setSharingPdf(true);
+    setPdfFeedback(null);
+    try {
+      const res = await shareExternally({
+        title: doc?.title || pdfFileName,
+        fileName: pdfFileName,
+        mimeType: "application/pdf",
+        fileUrl: rawPdfCandidate,
+        apiBase: api.baseUrl,
+      });
+      if (!res.ok && !res.cancelled && (downloadPdfUrl || resolvedPdfUrl)) {
+        window.open(downloadPdfUrl || resolvedPdfUrl, "_blank", "noopener,noreferrer");
+      } else if (!res.cancelled && res.message) {
+        setPdfFeedback(res.message);
+        window.setTimeout(() => setPdfFeedback(null), 2200);
+      }
+    } finally {
+      setSharingPdf(false);
+    }
+  };
 
   const title = doc?.title ?? localFile?.title ?? "文件预览";
   const effectiveCodeText =
@@ -415,68 +451,224 @@ export function DocAndCodeViewer({
         </div>
       </div>
 
-      <div
-        className="tp-hairline-b"
-        style={{
-          padding: "8px 16px",
-          background: "var(--m-canvas)",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 8,
-        }}
-      >
-        <div className="tp-capsule-strip">
-          <button
-            type="button"
-            onClick={() => setMode("read")}
-            className={`tp-capsule-pill ${mode === "read" ? "is-active" : ""}`}
-          >
-            {localFile ? "代码阅读" : "阅读"}
-          </button>
-          {doc && !readOnly && (
+      {(!isPdfDoc || Boolean(matchingDiff)) && (
+        <div
+          className="tp-hairline-b"
+          style={{
+            padding: "8px 16px",
+            background: "var(--m-canvas)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+          }}
+        >
+          <div className="tp-capsule-strip">
             <button
               type="button"
-              onClick={() => setMode("edit")}
-              className={`tp-capsule-pill ${mode === "edit" ? "is-active" : ""}`}
+              onClick={() => setMode("read")}
+              className={`tp-capsule-pill ${mode === "read" ? "is-active" : ""}`}
             >
-              编辑
+              {localFile ? "代码阅读" : "阅读"}
             </button>
-          )}
-          {matchingDiff && (
+            {doc && !readOnly && !isPdfDoc && (
+              <button
+                type="button"
+                onClick={() => setMode("edit")}
+                className={`tp-capsule-pill ${mode === "edit" ? "is-active" : ""}`}
+              >
+                编辑
+              </button>
+            )}
+            {matchingDiff && (
+              <button
+                type="button"
+                onClick={() => setMode("diff")}
+                className={`tp-capsule-pill ${mode === "diff" ? "is-active" : ""}`}
+              >
+                变更 (+{matchingDiff.additions}/-{matchingDiff.deletions})
+              </button>
+            )}
+          </div>
+
+          {matchingDiff && matchingDiff.status === "pending" && (
             <button
               type="button"
-              onClick={() => setMode("diff")}
-              className={`tp-capsule-pill ${mode === "diff" ? "is-active" : ""}`}
+              onClick={() => void handleDiffDecision("reverted")}
+              className="tp-tap"
+              style={{
+                height: 28,
+                minHeight: 28,
+                padding: "0 10px",
+                borderRadius: 999,
+                border: "1px solid var(--m-border)",
+                background: "var(--m-surface)",
+                color: "var(--m-ink)",
+                fontSize: 11.5,
+                fontWeight: 600,
+                gap: 4,
+              }}
             >
-              变更 (+{matchingDiff.additions}/-{matchingDiff.deletions})
+              <RotateCcw size={11.5} /> 撤回
             </button>
           )}
         </div>
+      )}
 
-        {matchingDiff && matchingDiff.status === "pending" && (
-          <button
-            type="button"
-            onClick={() => void handleDiffDecision("reverted")}
-            className="tp-tap"
+      {isPdfDoc && mode !== "diff" ? (
+        <div
+          className="tp-safe-bottom"
+          style={{
+            flex: 1,
+            minHeight: 0,
+            display: "flex",
+            flexDirection: "column",
+            background: "var(--m-canvas)",
+          }}
+        >
+          {/* PDF Top Action Strip */}
+          <div
+            className="tp-hairline-b"
             style={{
-              height: 28,
-              minHeight: 28,
-              padding: "0 10px",
-              borderRadius: 999,
-              border: "1px solid var(--m-border)",
+              padding: "10px 14px",
               background: "var(--m-surface)",
-              color: "var(--m-ink)",
-              fontSize: 11.5,
-              fontWeight: 600,
-              gap: 4,
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+              flexShrink: 0,
             }}
           >
-            <RotateCcw size={11.5} /> 撤回
-          </button>
-        )}
-      </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
+              <span
+                style={{
+                  width: 30,
+                  height: 30,
+                  borderRadius: 8,
+                  background: "rgba(239, 68, 68, 0.12)",
+                  color: "#DC2626",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  flexShrink: 0,
+                }}
+              >
+                <FileText size={15} strokeWidth={1.9} />
+              </span>
+              <div style={{ minWidth: 0, flex: 1 }}>
+                <div
+                  style={{
+                    fontSize: 13,
+                    fontWeight: 600,
+                    color: "var(--m-ink)",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                  }}
+                >
+                  {pdfFileName}
+                </div>
+                <div
+                  className="tp-tabular"
+                  style={{
+                    fontSize: 11,
+                    color: "var(--m-ink-3)",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                  }}
+                >
+                  {pdfFeedback || ["PDF 文档", pdfSizeLabel].filter(Boolean).join(" · ")}
+                </div>
+              </div>
+            </div>
 
+            {resolvedPdfUrl && (
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                <button
+                  type="button"
+                  disabled={sharingPdf}
+                  onClick={() => void handleOpenOrSharePdf()}
+                  className="tp-tap"
+                  style={{
+                    height: 30,
+                    minHeight: 30,
+                    padding: "0 11px",
+                    borderRadius: 999,
+                    border: "none",
+                    background: "var(--m-capsule-bg)",
+                    color: "var(--m-capsule-ink)",
+                    fontSize: 12,
+                    fontWeight: 600,
+                    gap: 4,
+                    opacity: sharingPdf ? 0.65 : 1,
+                  }}
+                >
+                  {sharingPdf ? <Loader2 size={12} className="animate-spin" /> : <ExternalLink size={12} />}
+                  <span>打开 / 分享 PDF</span>
+                </button>
+                <a
+                  href={downloadPdfUrl || resolvedPdfUrl}
+                  download={pdfFileName}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  aria-label="下载 PDF"
+                  style={{
+                    width: 30,
+                    height: 30,
+                    borderRadius: 999,
+                    border: "0.5px solid var(--m-border)",
+                    background: "var(--m-canvas)",
+                    color: "var(--m-ink)",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    textDecoration: "none",
+                    flexShrink: 0,
+                  }}
+                >
+                  <Download size={13} />
+                </a>
+              </div>
+            )}
+          </div>
+
+          {/* Inline Full-Height PDF Preview */}
+          {resolvedPdfUrl ? (
+            <iframe
+              src={resolvedPdfUrl}
+              title={pdfFileName}
+              style={{
+                flex: 1,
+                width: "100%",
+                height: "100%",
+                minHeight: "72vh",
+                border: "none",
+                background: "#FFFFFF",
+                overscrollBehavior: "none",
+                display: "block",
+              }}
+            />
+          ) : (
+            <div
+              style={{
+                flex: 1,
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: 8,
+                padding: 24,
+                color: "var(--m-ink-3)",
+                fontSize: 13,
+              }}
+            >
+              <FileText size={28} strokeWidth={1.5} />
+              <span>暂无可预览的 PDF 文件地址</span>
+            </div>
+          )}
+        </div>
+      ) : (
       <div className="tp-scroll-y tp-safe-bottom" style={{ padding: 16 }}>
         {mode === "diff" && matchingDiff ? (
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
@@ -1193,6 +1385,7 @@ export function DocAndCodeViewer({
           </div>
         )}
       </div>
+      )}
 
       {doc && (
         <MobileShareSheet

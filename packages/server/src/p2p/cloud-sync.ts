@@ -1251,7 +1251,9 @@ export async function runCloudSyncNow(store: ThreePaceStore): Promise<CloudSyncS
     config.lastSyncedAt = now;
     config.lastError = null;
     store.setKv(CLOUD_SYNC_CONFIG_KV_KEY, config);
-    store.broadcast({ type: "snapshot_updated", reason: "cloud_sync_completed", at: now });
+    if (mergedCount > 0 || pushedCount > 0 || pulledCount > 0) {
+      store.broadcast({ type: "snapshot_updated", reason: "cloud_sync_completed", at: now });
+    }
 
     return {
       ok: true,

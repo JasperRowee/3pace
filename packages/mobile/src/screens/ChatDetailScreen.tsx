@@ -1419,6 +1419,21 @@ export function ChatDetailScreen({
     return true;
   };
 
+  const handleSavePdfToDocs = async (att: ChatAttachment): Promise<boolean> => {
+    const cleanTitle = (att.name || "PDF 文档").replace(/\.pdf$/i, "").trim() || "PDF 文档";
+    const res = await api.savePdfToDocs({
+      title: cleanTitle,
+      projectId: targetGroup?.projectId ?? null,
+      groupId: targetGroup?.id ?? null,
+      pdfUrl: att.url ?? null,
+      pdfAttachmentId: att.id ?? null,
+      pdfFileName: att.name ?? `${cleanTitle}.pdf`,
+      pdfSizeBytes: att.sizeBytes ?? null,
+    });
+    showBatchToast(res.ok ? "已存入文件" : (res.error || "存入文件失败"));
+    return res.ok;
+  };
+
   const handleOpenLocalFileLink = (filePath: string, label: string) => {
     setPreviewTarget({ localFilePath: filePath, title: label });
   };
@@ -2358,6 +2373,7 @@ export function ChatDetailScreen({
                 onImportSharedSkill={handleImportSharedSkill}
                 onOpenCapsule={openCapsule}
                 onOpenAttachment={handleOpenAttachment}
+                onSavePdfToDocs={handleSavePdfToDocs}
                 onOpenLocalFileLink={handleOpenLocalFileLink}
                 projectId={targetGroup?.projectId ?? null}
                 onCreateGuardrail={

@@ -141,6 +141,7 @@ export interface MediaStoryboardData {
 export const DOC_KIND_LABEL: Record<DocKind, string> = {
   doc: "文档",
   sheet: "表格",
+  pdf: "PDF 文件",
   pdf_template: "PDF 模板",
   board: "白板",
   slide: "演示文稿",
@@ -148,6 +149,26 @@ export const DOC_KIND_LABEL: Record<DocKind, string> = {
   code: "代码",
   media: "媒体导演",
 };
+
+export function readFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === "string" ? reader.result : "";
+      const commaIdx = result.indexOf(",");
+      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+    };
+    reader.onerror = () => reject(reader.error ?? new Error("读取文件失败"));
+    reader.readAsDataURL(file);
+  });
+}
+
+export function formatPdfBytes(bytes?: number | null): string {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes <= 0) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
 
 export const PDF_PRESET_META: ReadonlyArray<{
   id: PdfTemplatePresetId;
@@ -515,6 +536,15 @@ export function getDefaultDocCreatePayload(
         ? "未命名媒体分镜"
         : `未命名${DOC_KIND_LABEL[kind] ?? "文档"}`);
 
+  if (kind === "pdf") {
+    return {
+      title: defaultTitle,
+      kind: "pdf",
+      projectId: projectId ?? null,
+      visibility: "private",
+      content: "",
+    };
+  }
   if (kind === "pdf_template") {
     return {
       title: defaultTitle,

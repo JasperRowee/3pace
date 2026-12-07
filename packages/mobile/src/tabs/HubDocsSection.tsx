@@ -26,6 +26,7 @@ import { MobileShareSheet } from "../screens/MobileShareSheet.tsx";
 const MOBILE_DOC_KIND_LABEL: Record<DocKind, string> = {
   doc: "文档",
   sheet: "表格 Sheet",
+  pdf: "PDF",
   pdf_template: "PDF 模板",
   board: "UI 画布",
   slide: "幻灯片",
@@ -35,6 +36,18 @@ const MOBILE_DOC_KIND_LABEL: Record<DocKind, string> = {
 };
 
 function getDocPreviewSummary(doc: DocItem): string | null {
+  if (doc.kind === "pdf") {
+    const bytes = doc.pdfSizeBytes ?? 0;
+    const sizeLabel =
+      bytes >= 1024 * 1024
+        ? `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+        : bytes >= 1024
+          ? `${(bytes / 1024).toFixed(1)} KB`
+          : bytes > 0
+            ? `${bytes} B`
+            : "";
+    return [doc.pdfFileName, sizeLabel].filter(Boolean).join(" · ") || "PDF 文件";
+  }
   if (!doc.content) return null;
   if (doc.kind === "pdf_template") {
     try {
@@ -130,6 +143,7 @@ export function HubDocsSection({
 
   const renderDocIcon = (doc: DocItem) => {
     if (doc.kind === "sheet") return <FileSpreadsheet size={18} strokeWidth={1.75} />;
+    if (doc.kind === "pdf") return <FileText size={18} strokeWidth={1.9} style={{ color: "#DC2626" }} />;
     if (doc.kind === "pdf_template") return <FileCheck2 size={18} strokeWidth={1.75} />;
     if (doc.kind === "media") return <Clapperboard size={18} strokeWidth={1.75} />;
     if (doc.kind === "design" || doc.kind === "board") return <PenTool size={18} strokeWidth={1.75} />;

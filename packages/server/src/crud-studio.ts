@@ -204,6 +204,16 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
           sheets: body.sheets ?? (body.kind === "sheet" ? [{ id: makeId("tab"), title: "Sheet1", frozenRows: 1, frozenCols: 0, colWidths: {}, rows: [[{ raw: "A1" }, { raw: "B1" }], [{ raw: "" }, { raw: "" }]] }] : undefined),
           boardNodes: body.boardNodes ?? (body.kind === "board" ? [] : undefined),
           slides: body.slides ?? (body.kind === "slide" ? [{ id: makeId("sl"), title: body.title ?? "封面", bullets: ["核心议题"] }] : undefined),
+          ...(body.pdfUrl !== undefined ? { pdfUrl: typeof body.pdfUrl === "string" && body.pdfUrl.trim() ? body.pdfUrl.trim() : null } : {}),
+          ...(body.pdfAttachmentId !== undefined
+            ? { pdfAttachmentId: typeof body.pdfAttachmentId === "string" && body.pdfAttachmentId.trim() ? body.pdfAttachmentId.trim() : null }
+            : {}),
+          ...(body.pdfFileName !== undefined
+            ? { pdfFileName: typeof body.pdfFileName === "string" && body.pdfFileName.trim() ? body.pdfFileName.trim() : null }
+            : {}),
+          ...(body.pdfSizeBytes !== undefined
+            ? { pdfSizeBytes: typeof body.pdfSizeBytes === "number" && Number.isFinite(body.pdfSizeBytes) ? body.pdfSizeBytes : null }
+            : {}),
           createdBy: body.createdBy ?? "person",
           createdByBotId: body.createdByBotId ?? null,
           createdAt: now,

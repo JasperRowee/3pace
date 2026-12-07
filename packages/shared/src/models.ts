@@ -934,7 +934,7 @@ export interface BackgroundProcessItem {
 }
 
 /** 4. Unified Docs + Sheet + PDF Template + Board + Slide + UI Design + Code + Media Director */
-export type DocKind = "doc" | "sheet" | "pdf_template" | "board" | "slide" | "design" | "code" | "media";
+export type DocKind = "doc" | "sheet" | "pdf" | "pdf_template" | "board" | "slide" | "design" | "code" | "media";
 
 export interface EventTriggerRule {
   id: string;
@@ -1291,6 +1291,11 @@ export interface DocItem {
   sheets?: SheetTab[];
   boardNodes?: BoardNode[];
   slides?: SlidePage[];
+  /** Native uploaded / archived PDF file metadata when kind === "pdf" */
+  pdfUrl?: string | null;
+  pdfAttachmentId?: string | null;
+  pdfFileName?: string | null;
+  pdfSizeBytes?: number | null;
   createdBy: "person" | "bot";
   createdByBotId?: string | null;
   updatedAt: number;

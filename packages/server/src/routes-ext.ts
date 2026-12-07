@@ -915,7 +915,12 @@ export async function handleExtendedGetRoute(
 
   // v0.3.0 Zero-AI Script Routines & Event Triggers GET routes
   if (cleanPath === "/api/script-routines") {
-    return { handled: true, status: 200, payload: { ok: true, scriptRoutines: listScriptRoutines(store) } };
+    const miniAppId = query?.get("miniAppId") || undefined;
+    return {
+      handled: true,
+      status: 200,
+      payload: { ok: true, scriptRoutines: listScriptRoutines(store, { miniAppId }) },
+    };
   }
   if (cleanPath === "/api/event-triggers") {
     return { handled: true, status: 200, payload: { ok: true, eventTriggers: listEventTriggers(store) } };

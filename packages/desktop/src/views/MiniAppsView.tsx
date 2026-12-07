@@ -18,8 +18,6 @@ import {
   BotAvatar,
   Button,
   IconButton,
-  Modal,
-  SegmentedControl,
   SelectMenu,
   SplitPane,
   Switch,
@@ -57,6 +55,7 @@ import {
   Zap,
 } from "lucide-react";
 import { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { EmptyState } from "../components/Page.tsx";
 import { ShareAccessModal } from "../components/ShareAccessModal.tsx";
 import type { ElectronWebviewElement } from "../env.d.ts";
@@ -1551,6 +1550,56 @@ function MiniAppWallCard({
   );
 }
 
+function HairlineSegment<T extends string>({
+  value,
+  onChange,
+  options,
+}: {
+  value: T;
+  onChange: (value: T) => void;
+  options: ReadonlyArray<{ value: T; label: string }>;
+}) {
+  return (
+    <div
+      role="tablist"
+      className="inline-flex shrink-0 items-center"
+      style={{
+        padding: 2,
+        gap: 2,
+        borderRadius: 8,
+        border: "0.5px solid var(--edge-hairline)",
+        background: "transparent",
+      }}
+    >
+      {options.map((opt) => {
+        const active = opt.value === value;
+        return (
+          <button
+            key={opt.value}
+            type="button"
+            role="tab"
+            aria-selected={active}
+            onClick={() => onChange(opt.value)}
+            className="tp-focus-ring cursor-pointer border-0 transition-colors"
+            style={{
+              height: 24,
+              padding: "0 10px",
+              borderRadius: 6,
+              background: active ? "var(--bg-subtle)" : "transparent",
+              color: active ? "var(--ink-primary)" : "var(--ink-tertiary)",
+              fontSize: 12,
+              fontWeight: active ? 500 : 450,
+              whiteSpace: "nowrap",
+            }}
+          >
+            {opt.label}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
 interface MiniAppEditorModalProps {
   open: boolean;
   editingApp: MiniAppItem | null;
@@ -1881,19 +1930,800 @@ function MiniAppEditorModal({
     [editingApp?.id, sourceKind, name, url, appKind, iconMode, iconPreset, cachedIconDataUrl],
   );
 
-  return (
-    <Modal
-      open={open}
-      onClose={onClose}
-      title={editingApp ? `设置 · ${editingApp.name}` : "新建小程序"}
-      subtitle="统一管理网页应用、本地 IDE 程序与专属自动化。"
-      footer={
-        <div className="flex w-full items-center justify-between gap-2">
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose]);
+
+  const modalSubtitle = useMemo(() => {
+    if (!editingApp) {
+      return "配置小程序的启动方式、AI 访问权限与专属脚本";
+    }
+    if (sourceKind === "html") {
+      return "内置代码小程序 · 独立沙箱运行";
+    }
+    const modeLabel =
+      appKind === "ide" ? "本地 IDE 程序" : appKind === "automation" ? "自动化程序" : "网页应用";
+    const trimmedUrl = url.trim();
+    if (trimmedUrl) {
+      try {
+        const parsed = new URL(trimmedUrl.includes("://") ? trimmedUrl : `https://${trimmedUrl}`);
+        return `${modeLabel} · ${parsed.host}${parsed.pathname && parsed.pathname !== "/" ? parsed.pathname : ""}`;
+      } catch {
+        return `${modeLabel} · ${trimmedUrl}`;
+      }
+    }
+    return "管理当前小程序的启动方式、AI 访问权限与专属脚本";
+  }, [editingApp, sourceKind, appKind, url]);
+
+  if (!open || typeof document === "undefined") return null;
+
+  const modalTitle = editingApp ? `设置 · ${editingApp.name}` : "新建小程序";
+
+  return createPortal(
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={modalTitle}
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      className="tp-modal-backdrop"
+    >
+      <div
+        className="tp-modal-panel"
+        style={{
+          width: "100%",
+          maxWidth: 540,
+          background: "var(--bg-elevated)",
+        }}
+      >
+        {/* Clean macOS Header */}
+        <div
+          style={{
+            display: "flex",
+            alignItems: "flex-start",
+            justifyContent: "space-between",
+            gap: 12,
+            padding: "20px 24px 12px",
+          }}
+        >
+          <div style={{ minWidth: 0 }}>
+            <div
+              className="truncate"
+              style={{
+                fontSize: 16,
+                fontWeight: 600,
+                letterSpacing: "-0.015em",
+                color: "var(--ink-primary)",
+                lineHeight: 1.3,
+              }}
+            >
+              {modalTitle}
+            </div>
+            <div
+              className="truncate"
+              style={{
+                marginTop: 3,
+                fontSize: 12,
+                fontWeight: 400,
+                color: "var(--ink-tertiary)",
+                lineHeight: 1.45,
+              }}
+            >
+              {modalSubtitle}
+            </div>
+          </div>
+          <IconButton label="关闭" size="sm" onClick={onClose}>
+            <X size={14} />
+          </IconButton>
+        </div>
+
+        {/* Minimal Apple Underline Tab Bar */}
+        <div
+          role="tablist"
+          className="flex shrink-0 items-center gap-6 px-6"
+          style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+        >
+          {(
+            [
+              { value: "basic" as const, label: "基础与启动" },
+              { value: "permissions" as const, label: "权限设置" },
+              {
+                value: "automations" as const,
+                label: automations.length > 0 ? `专属自动化 (${automations.length})` : "专属自动化",
+              },
+            ] as const
+          ).map((tab) => {
+            const active = activeTab === tab.value;
+            return (
+              <button
+                key={tab.value}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => setActiveTab(tab.value)}
+                className="relative cursor-pointer border-0 bg-transparent px-0 py-2.5 transition-colors"
+                style={{
+                  fontSize: 13,
+                  fontWeight: active ? 500 : 450,
+                  color: active ? "var(--ink-primary)" : "var(--ink-tertiary)",
+                }}
+              >
+                <span>{tab.label}</span>
+                {active ? (
+                  <span
+                    className="pointer-events-none absolute right-0 left-0"
+                    style={{
+                      bottom: -0.5,
+                      height: 1.5,
+                      background: "var(--ink-primary)",
+                      borderRadius: 1,
+                    }}
+                  />
+                ) : null}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Scrollable Flat Content */}
+        <div style={{ padding: "14px 24px 20px", overflowY: "auto", flex: "1 1 auto" }}>
+          <div className="flex flex-col gap-4">
+            {saveError ? (
+              <div
+                className="rounded-[8px] px-3 py-2"
+                style={{
+                  background: "transparent",
+                  border: "0.5px solid var(--status-danger)",
+                  fontSize: 12,
+                  color: "var(--status-danger)",
+                }}
+              >
+                {saveError}
+              </div>
+            ) : null}
+
+            {/* TAB 1: 基础与启动 */}
+            {activeTab === "basic" ? (
+              <div className="flex flex-col">
+                {/* Mode & Kind Rows */}
+                <div className="flex items-center justify-between gap-4 py-2.5">
+                  <div>
+                    <div style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>运行模式</div>
+                    <div style={{ fontSize: 12, color: "var(--ink-tertiary)", marginTop: 1 }}>
+                      选择加载外部网页地址或运行内置沙箱源码
+                    </div>
+                  </div>
+                  <HairlineSegment
+                    value={sourceKind}
+                    onChange={handleSourceKindChange}
+                    options={[
+                      { value: "url", label: "网页 URL" },
+                      { value: "html", label: "内置代码" },
+                    ]}
+                  />
+                </div>
+
+                {sourceKind === "url" ? (
+                  <div
+                    className="flex items-center justify-between gap-4 py-2.5"
+                    style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+                  >
+                    <div>
+                      <div style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>应用分类</div>
+                      <div style={{ fontSize: 12, color: "var(--ink-tertiary)", marginTop: 1 }}>
+                        决定列表分组与默认启动配置项
+                      </div>
+                    </div>
+                    <HairlineSegment
+                      value={appKind}
+                      onChange={handleKindChange}
+                      options={[
+                        { value: "web", label: "网页" },
+                        { value: "ide", label: "本地 IDE" },
+                        { value: "automation", label: "自动化" },
+                      ]}
+                    />
+                  </div>
+                ) : null}
+
+                <div
+                  className="flex flex-col gap-3 py-3.5"
+                  style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+                >
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <label className="flex flex-col gap-1">
+                      <span style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-secondary)" }}>名称</span>
+                      <input
+                        type="text"
+                        value={name}
+                        onChange={(e) => setName(e.target.value)}
+                        placeholder={
+                          sourceKind === "html"
+                            ? "如：团队看板 / 计算器"
+                            : appKind === "ide"
+                              ? "如：Mask Lab"
+                              : appKind === "automation"
+                                ? "如：日报巡检"
+                                : "如：管理后台"
+                        }
+                        className="tp-input w-full"
+                      />
+                    </label>
+
+                    <div className="flex flex-col gap-1">
+                      <span style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                        归属项目（选填）
+                      </span>
+                      <SelectMenu
+                        value={projectId}
+                        onChange={setProjectId}
+                        options={projectOptions}
+                        placeholder="不绑定项目"
+                        className="w-full"
+                      />
+                    </div>
+                  </div>
+
+                  <label className="flex flex-col gap-1">
+                    <span style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                      一句话说明（选填）
+                    </span>
+                    <input
+                      type="text"
+                      value={description}
+                      onChange={(e) => setDescription(e.target.value)}
+                      placeholder="简要描述这个程序的用途…"
+                      className="tp-input w-full"
+                    />
+                  </label>
+
+                  {/* Dynamic target fields by sourceKind & appKind */}
+                  {sourceKind === "html" ? (
+                    <div className="flex flex-col gap-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                          内置 HTML / CSS / JS 源码
+                        </span>
+                        <div className="flex items-center gap-3">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void copyTextToClipboard(buildMiniAppSdkPrompt(name)).then((ok) => {
+                                if (!ok) return;
+                                setModalSdkCopied(true);
+                                window.setTimeout(() => setModalSdkCopied(false), 1800);
+                              });
+                            }}
+                            className="inline-flex cursor-pointer items-center gap-1 border-0 bg-transparent p-0 text-[11.5px] hover:underline"
+                            style={{ color: modalSdkCopied ? "var(--status-online)" : "var(--ink-secondary)" }}
+                          >
+                            {modalSdkCopied ? <Check size={11.5} /> : <Copy size={11.5} />}
+                            <span>{modalSdkCopied ? "已复制" : "复制 SDK 提示词"}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setHtmlContent(DEFAULT_HTML_MINIAPP_TEMPLATE)}
+                            className="cursor-pointer border-0 bg-transparent p-0 text-[11.5px] hover:underline"
+                            style={{ color: "var(--ink-tertiary)" }}
+                          >
+                            填入示例模板
+                          </button>
+                        </div>
+                      </div>
+                      <textarea
+                        rows={8}
+                        value={htmlContent}
+                        onChange={(e) => setHtmlContent(e.target.value)}
+                        placeholder="<!doctype html><html>...</html>"
+                        className="tp-textarea font-mono-code w-full"
+                        style={{ fontSize: 11.5, lineHeight: 1.5 }}
+                      />
+                      <span style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
+                        保存后将在独立沙箱中即时渲染，支持通过右侧 AI 直接迭代界面与 P2P 共享。
+                      </span>
+                    </div>
+                  ) : appKind === "web" ? (
+                    <label className="flex flex-col gap-1">
+                      <span style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                        网页地址 (URL)
+                      </span>
+                      <input
+                        type="text"
+                        value={url}
+                        onChange={(e) => setUrl(e.target.value)}
+                        placeholder="https://example.com"
+                        className="tp-input font-mono-code w-full"
+                      />
+                    </label>
+                  ) : appKind === "ide" ? (
+                    <div className="flex flex-col gap-2.5">
+                      <label className="flex flex-col gap-1">
+                        <span style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                          本地访问地址（如 http://127.0.0.1:18766）
+                        </span>
+                        <input
+                          type="text"
+                          value={url}
+                          onChange={(e) => setUrl(e.target.value)}
+                          placeholder="http://127.0.0.1:18766"
+                          className="tp-input font-mono-code w-full"
+                        />
+                      </label>
+                      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                        <label className="flex flex-col gap-1">
+                          <span style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                            项目目录（选填）
+                          </span>
+                          <input
+                            type="text"
+                            value={localPath}
+                            onChange={(e) => setLocalPath(e.target.value)}
+                            placeholder="/Users/you/Code/app"
+                            className="tp-input font-mono-code w-full"
+                          />
+                        </label>
+                        <label className="flex flex-col gap-1">
+                          <span style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                            启动命令（选填）
+                          </span>
+                          <input
+                            type="text"
+                            value={startCommand}
+                            onChange={(e) => setStartCommand(e.target.value)}
+                            placeholder="npm run dev"
+                            className="tp-input font-mono-code w-full"
+                          />
+                        </label>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="flex flex-col gap-2.5">
+                      <label className="flex flex-col gap-1">
+                        <span style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                          关联目标地址或程序（选填）
+                        </span>
+                        <input
+                          type="text"
+                          value={url}
+                          onChange={(e) => setUrl(e.target.value)}
+                          placeholder="https://... 或本地服务地址"
+                          className="tp-input font-mono-code w-full"
+                        />
+                      </label>
+                      <label className="flex flex-col gap-1">
+                        <span style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                          默认执行说明
+                        </span>
+                        <input
+                          type="text"
+                          value={startCommand}
+                          onChange={(e) => setStartCommand(e.target.value)}
+                          placeholder="例如：每日抓取报表并汇总异常指标"
+                          className="tp-input w-full"
+                        />
+                      </label>
+                    </div>
+                  )}
+                </div>
+
+                {/* Icon Settings — Flat macOS Settings Row */}
+                <div
+                  className="flex flex-col gap-3 pt-3.5"
+                  style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+                >
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5">
+                      <MiniAppIcon app={previewApp} size={34} />
+                      <div>
+                        <div style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>图标设置</div>
+                        <div style={{ fontSize: 12, color: "var(--ink-tertiary)", marginTop: 1 }}>
+                          {iconMode === "auto" ? "自动使用真实站点图标或默认图标" : "使用系统矢量图标"}
+                        </div>
+                      </div>
+                    </div>
+
+                    <HairlineSegment
+                      value={iconMode}
+                      onChange={setIconMode}
+                      options={[
+                        { value: "auto", label: "自动图标" },
+                        { value: "preset", label: "系统图标" },
+                      ]}
+                    />
+                  </div>
+
+                  {iconMode === "auto" && sourceKind === "url" && appKind === "web" ? (
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        disabled={fetchingFavicon}
+                        onClick={() => void handleFetchFavicon()}
+                        className="inline-flex h-[26px] cursor-pointer items-center gap-1.5 rounded-[7px] bg-transparent px-2.5 transition-colors hover:bg-[var(--bg-subtle)]"
+                        style={{
+                          border: "0.5px solid var(--edge-hairline)",
+                          fontSize: 11.5,
+                          fontWeight: 450,
+                          color: "var(--ink-secondary)",
+                        }}
+                      >
+                        {fetchingFavicon ? (
+                          <Loader2 size={11.5} className="animate-spin" />
+                        ) : (
+                          <RefreshCw size={11.5} />
+                        )}
+                        <span>重新获取站点图标</span>
+                      </button>
+                      {faviconHint ? (
+                        <span style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>{faviconHint}</span>
+                      ) : null}
+                    </div>
+                  ) : null}
+
+                  {iconMode === "preset" ? (
+                    <div className="grid grid-cols-4 gap-1.5 sm:grid-cols-8">
+                      {MINI_APP_ICON_PRESETS.map((preset) => {
+                        const active = iconPreset === preset.id;
+                        const IconComp = preset.Icon;
+                        return (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            onClick={() => setIconPreset(preset.id)}
+                            title={preset.label}
+                            className="flex cursor-pointer flex-col items-center justify-center gap-1 rounded-[8px] py-2 transition-colors"
+                            style={{
+                              background: active ? "var(--bg-subtle)" : "transparent",
+                              border: active
+                                ? "1px solid var(--ink-primary)"
+                                : "0.5px solid var(--edge-hairline)",
+                              color: active ? "var(--ink-primary)" : "var(--ink-tertiary)",
+                            }}
+                          >
+                            <IconComp size={15} strokeWidth={1.65} />
+                            <span style={{ fontSize: 10, fontWeight: active ? 500 : 400 }}>{preset.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+            ) : null}
+
+            {/* TAB 2: 权限设置 — Crisp Apple Hairline Rows */}
+            {activeTab === "permissions" ? (
+              <div className="flex flex-col">
+                <div className="flex items-center justify-between gap-4 py-3">
+                  <div>
+                    <div style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+                      允许 AI 只读查看页面
+                    </div>
+                    <div style={{ fontSize: 12, color: "var(--ink-tertiary)", marginTop: 2, lineHeight: 1.45 }}>
+                      Bot 可读取当前页面文本与表格信息，无需每次确认
+                    </div>
+                  </div>
+                  <Switch checked={readDefaultAllow} onChange={setReadDefaultAllow} />
+                </div>
+
+                <div
+                  className="flex items-center justify-between gap-4 py-3"
+                  style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+                >
+                  <div>
+                    <div style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+                      写操作前需审批确认
+                    </div>
+                    <div style={{ fontSize: 12, color: "var(--ink-tertiary)", marginTop: 2, lineHeight: 1.45 }}>
+                      Bot 执行点击、填表或提交动作前，先弹出确认卡等待你批准
+                    </div>
+                  </div>
+                  <Switch checked={writeRequiresConfirm} onChange={setWriteRequiresConfirm} />
+                </div>
+
+                <div
+                  className="flex items-center justify-between gap-4 py-3"
+                  style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+                >
+                  <div>
+                    <div style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+                      独立 Cookie 与登录态
+                    </div>
+                    <div style={{ fontSize: 12, color: "var(--ink-tertiary)", marginTop: 2, lineHeight: 1.45 }}>
+                      为当前小程序分配独立会话分区，与其他站点登录态互不干扰
+                    </div>
+                  </div>
+                  <Switch checked={isolateSession} onChange={setIsolateSession} />
+                </div>
+
+                {/* Authorized Bots Selector — Flat Hairline Row */}
+                <div
+                  className="flex flex-col gap-2.5 pt-3.5"
+                  style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+                >
+                  <div className="flex items-center justify-between gap-3">
+                    <div>
+                      <div style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+                        可用机器人范围
+                      </div>
+                      <div style={{ fontSize: 12, color: "var(--ink-tertiary)", marginTop: 2, lineHeight: 1.45 }}>
+                        控制哪些 AI 成员可以访问与操作此小程序
+                      </div>
+                    </div>
+                    <HairlineSegment
+                      value={botAccessScope}
+                      onChange={(v) => {
+                        setBotAccessScope(v);
+                        if (v === "all") setAllowedBotIds([]);
+                      }}
+                      options={[
+                        { value: "all", label: "全部机器人" },
+                        { value: "selected", label: "指定机器人" },
+                      ]}
+                    />
+                  </div>
+
+                  {botAccessScope === "selected" ? (
+                    <div className="flex flex-wrap gap-1.5 pt-1">
+                      {bots.map((bot) => {
+                        const selected = allowedBotIds.includes(bot.id);
+                        return (
+                          <button
+                            key={bot.id}
+                            type="button"
+                            onClick={() => toggleAllowedBot(bot.id)}
+                            className="inline-flex cursor-pointer items-center gap-1.5 rounded-full px-2.5 py-1 transition-colors"
+                            style={{
+                              background: selected ? "var(--bg-subtle)" : "transparent",
+                              border: selected
+                                ? "1px solid var(--ink-primary)"
+                                : "0.5px solid var(--edge-hairline)",
+                              fontSize: 12,
+                              fontWeight: selected ? 500 : 400,
+                              color: selected ? "var(--ink-primary)" : "var(--ink-secondary)",
+                            }}
+                          >
+                            <BotAvatar bot={bot} size={18} />
+                            <span>{bot.name}</span>
+                            {selected ? <Check size={11.5} strokeWidth={2.2} /> : null}
+                          </button>
+                        );
+                      })}
+                      {bots.length === 0 ? (
+                        <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>暂无可用机器人</span>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+            ) : null}
+
+            {/* TAB 3: 专属自动化 — Flat Hairline List */}
+            {activeTab === "automations" ? (
+              <div className="flex flex-col gap-2">
+                {automations.length === 0 && !addingAuto ? (
+                  <div className="flex flex-col items-center justify-center gap-1.5 py-7 text-center">
+                    <Zap size={18} strokeWidth={1.5} style={{ color: "var(--ink-tertiary)" }} />
+                    <div style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                      还没有专属自动化
+                    </div>
+                    <div style={{ fontSize: 12, color: "var(--ink-tertiary)", maxWidth: 320, lineHeight: 1.45 }}>
+                      为当前小程序绑定常用一键任务或定时巡检，随时快速触发。
+                    </div>
+                  </div>
+                ) : null}
+
+                {automations.length > 0 ? (
+                  <div className="flex flex-col">
+                    {automations.map((auto, idx) => {
+                      const isRunning = runningAutoId === auto.id;
+                      const feedback = autoFeedback[auto.id] || auto.lastSummary;
+                      return (
+                        <div
+                          key={auto.id}
+                          className="flex flex-col gap-1.5 py-3"
+                          style={idx > 0 ? { borderTop: "0.5px solid var(--edge-hairline)" } : undefined}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex min-w-0 items-center gap-2">
+                              <span
+                                className="truncate"
+                                style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}
+                              >
+                                {auto.name}
+                              </span>
+                              <span
+                                className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5"
+                                style={{
+                                  background: "transparent",
+                                  border: "0.5px solid var(--edge-hairline)",
+                                  fontSize: 10.5,
+                                  fontWeight: 450,
+                                  color: "var(--ink-tertiary)",
+                                }}
+                              >
+                                {auto.trigger === "schedule" ? (
+                                  <>
+                                    <Clock size={10} />
+                                    <span>{auto.schedule || "定时执行"}</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Zap size={10} />
+                                    <span>手动一键</span>
+                                  </>
+                                )}
+                              </span>
+                            </div>
+
+                            <div className="flex shrink-0 items-center gap-2">
+                              <Switch
+                                checked={auto.enabled}
+                                onChange={(v) => handleToggleAutomation(auto.id, v)}
+                              />
+                              <button
+                                type="button"
+                                disabled={isRunning}
+                                onClick={() => void handleRunAutomationNow(auto)}
+                                className="inline-flex h-[26px] cursor-pointer items-center gap-1 rounded-[7px] bg-transparent px-2.5 transition-colors hover:bg-[var(--bg-subtle)]"
+                                style={{
+                                  border: "0.5px solid var(--edge-hairline)",
+                                  fontSize: 11.5,
+                                  fontWeight: 450,
+                                  color: "var(--ink-secondary)",
+                                }}
+                              >
+                                {isRunning ? (
+                                  <Loader2 size={11} className="animate-spin" />
+                                ) : (
+                                  <Play size={10.5} />
+                                )}
+                                <span>立即运行</span>
+                              </button>
+                              <button
+                                type="button"
+                                aria-label={`删除自动化 ${auto.name}`}
+                                onClick={() => handleDeleteAutomation(auto.id)}
+                                className="tp-icon-btn tp-icon-btn-sm"
+                                style={{ color: "var(--ink-muted)" }}
+                              >
+                                <Trash2 size={12.5} />
+                              </button>
+                            </div>
+                          </div>
+
+                          {auto.prompt ? (
+                            <div
+                              className="line-clamp-2"
+                              style={{ fontSize: 12, color: "var(--ink-tertiary)", lineHeight: 1.45 }}
+                            >
+                              {auto.prompt}
+                            </div>
+                          ) : null}
+
+                          {feedback ? (
+                            <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                              最近运行：{feedback}
+                            </div>
+                          ) : null}
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : null}
+
+                {/* Inline Compact Add Automation Form */}
+                {addingAuto ? (
+                  <div
+                    className="flex flex-col gap-2.5 pt-3.5"
+                    style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+                  >
+                    <div className="flex items-center justify-between">
+                      <span style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}>
+                        添加专属自动化
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setAddingAuto(false)}
+                        className="tp-icon-btn tp-icon-btn-sm"
+                        style={{ color: "var(--ink-muted)" }}
+                      >
+                        <X size={13} />
+                      </button>
+                    </div>
+
+                    <input
+                      type="text"
+                      value={draftAutoName}
+                      onChange={(e) => setDraftAutoName(e.target.value)}
+                      placeholder="自动化名称，如：每日数据巡检"
+                      className="tp-input w-full"
+                    />
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <HairlineSegment
+                        value={draftAutoTrigger}
+                        onChange={setDraftAutoTrigger}
+                        options={[
+                          { value: "manual", label: "手动一键" },
+                          { value: "schedule", label: "定时执行" },
+                        ]}
+                      />
+                      {draftAutoTrigger === "schedule" ? (
+                        <input
+                          type="text"
+                          value={draftAutoSchedule}
+                          onChange={(e) => setDraftAutoSchedule(e.target.value)}
+                          placeholder="频率，如：每天 09:00"
+                          className="tp-input min-w-[140px] flex-1"
+                        />
+                      ) : null}
+                    </div>
+
+                    <textarea
+                      rows={2}
+                      value={draftAutoPrompt}
+                      onChange={(e) => setDraftAutoPrompt(e.target.value)}
+                      placeholder="执行指令：告诉 Bot 每次触发时要检查或执行什么…"
+                      className="tp-textarea w-full"
+                    />
+
+                    <div className="flex justify-end gap-2">
+                      <Button size="xs" variant="ghost" onClick={() => setAddingAuto(false)}>
+                        取消
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="primary"
+                        disabled={!draftAutoName.trim() || !draftAutoPrompt.trim()}
+                        onClick={handleAddAutomation}
+                      >
+                        添加到列表
+                      </Button>
+                    </div>
+                  </div>
+                ) : (
+                  <div
+                    className="pt-2"
+                    style={automations.length > 0 ? { borderTop: "0.5px solid var(--edge-hairline)" } : undefined}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setAddingAuto(true)}
+                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-[7px] border-0 bg-transparent px-2.5 py-1.5 transition-colors hover:bg-[var(--bg-subtle)]"
+                      style={{
+                        fontSize: 12.5,
+                        fontWeight: 500,
+                        color: "var(--ink-secondary)",
+                      }}
+                    >
+                      <Plus size={13.5} />
+                      <span>添加专属自动化</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : null}
+          </div>
+        </div>
+
+        {/* Crisp Hairline Footer */}
+        <div
+          className="flex shrink-0 items-center justify-between gap-2 px-6 py-3.5"
+          style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+        >
           <div>
             {editingApp && onDelete ? (
-              <Button
-                variant="danger"
-                size="sm"
+              <button
+                type="button"
                 disabled={saving || deleting}
                 onClick={async () => {
                   setDeleting(true);
@@ -1903,627 +2733,35 @@ function MiniAppEditorModal({
                     setDeleting(false);
                   }
                 }}
+                className="inline-flex h-[30px] cursor-pointer items-center gap-1.5 rounded-[7px] border-0 bg-transparent px-2.5 transition-colors hover:bg-[rgba(239,68,68,0.07)] disabled:opacity-50"
+                style={{
+                  fontSize: 12.5,
+                  fontWeight: 500,
+                  color: "var(--status-danger)",
+                }}
               >
-                <Trash2 size={13} />
-                {deleting ? "删除中…" : "删除小程序"}
-              </Button>
+                <Trash2 size={13} strokeWidth={1.65} />
+                <span>{deleting ? "删除中…" : "删除小程序"}</span>
+              </button>
             ) : null}
           </div>
           <div className="flex items-center gap-2">
-            <Button variant="ghost" onClick={onClose} disabled={saving || deleting}>
+            <Button variant="ghost" size="sm" onClick={onClose} disabled={saving || deleting}>
               取消
             </Button>
-            <Button variant="primary" disabled={!name.trim() || saving || deleting} onClick={() => void handleSave()}>
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={!name.trim() || saving || deleting}
+              onClick={() => void handleSave()}
+            >
               {saving ? "保存中…" : editingApp ? "保存设置" : "新建小程序"}
             </Button>
           </div>
         </div>
-      }
-    >
-      <div className="flex flex-col gap-4">
-        {saveError ? (
-          <div
-            className="rounded-[10px] px-3 py-2"
-            style={{
-              background: "var(--bg-subtle)",
-              border: "0.5px solid var(--edge-hairline)",
-              fontSize: 12,
-              color: "var(--status-danger)",
-            }}
-          >
-            {saveError}
-          </div>
-        ) : null}
-        {/* Top 3-Tab Segmented Bar */}
-        <SegmentedControl
-          value={activeTab}
-          onChange={setActiveTab}
-          options={[
-            { value: "basic", label: "基础与启动" },
-            { value: "permissions", label: "权限设置" },
-            {
-              value: "automations",
-              label: automations.length > 0 ? `专属自动化 (${automations.length})` : "专属自动化",
-            },
-          ]}
-        />
-
-        {/* TAB 1: 基础与启动 */}
-        {activeTab === "basic" ? (
-          <div className="flex flex-col gap-4">
-            {/* URL ↔ Built-in Code Mode Switcher */}
-            <div className="flex flex-col gap-1.5">
-              <span style={{ fontSize: 12, fontWeight: 550, color: "var(--ink-secondary)" }}>运行模式</span>
-              <SegmentedControl
-                value={sourceKind}
-                onChange={handleSourceKindChange}
-                options={[
-                  { value: "url", label: "网页 URL" },
-                  { value: "html", label: "内置代码程序" },
-                ]}
-              />
-            </div>
-
-            {sourceKind === "url" ? (
-              <div className="flex flex-col gap-1.5">
-                <span style={{ fontSize: 12, fontWeight: 550, color: "var(--ink-secondary)" }}>应用分类</span>
-                <SegmentedControl
-                  value={appKind}
-                  onChange={handleKindChange}
-                  options={[
-                    { value: "web", label: "网页应用" },
-                    { value: "ide", label: "本地 IDE 程序" },
-                    { value: "automation", label: "自动化程序" },
-                  ]}
-                />
-              </div>
-            ) : null}
-
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <label className="flex flex-col gap-1">
-                <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>名称</span>
-                <input
-                  type="text"
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  placeholder={
-                    sourceKind === "html"
-                      ? "如：团队看板 / 计算器"
-                      : appKind === "ide"
-                        ? "如：Mask Lab"
-                        : appKind === "automation"
-                          ? "如：日报巡检"
-                          : "如：管理后台"
-                  }
-                  className="tp-input w-full"
-                />
-              </label>
-
-              <div className="flex flex-col gap-1">
-                <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>归属项目（选填）</span>
-                <SelectMenu
-                  value={projectId}
-                  onChange={setProjectId}
-                  options={projectOptions}
-                  placeholder="不绑定项目"
-                  className="w-full"
-                />
-              </div>
-            </div>
-
-            <label className="flex flex-col gap-1">
-              <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>一句话说明（选填）</span>
-              <input
-                type="text"
-                value={description}
-                onChange={(e) => setDescription(e.target.value)}
-                placeholder="简要描述这个程序的用途…"
-                className="tp-input w-full"
-              />
-            </label>
-
-            {/* Dynamic target fields by sourceKind & appKind */}
-            {sourceKind === "html" ? (
-              <div className="flex flex-col gap-1.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
-                    内置 HTML / CSS / JS 源码
-                  </span>
-                  <div className="flex items-center gap-3">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        void copyTextToClipboard(buildMiniAppSdkPrompt(name)).then((ok) => {
-                          if (!ok) return;
-                          setModalSdkCopied(true);
-                          window.setTimeout(() => setModalSdkCopied(false), 1800);
-                        });
-                      }}
-                      className="inline-flex items-center gap-1 border-0 bg-transparent p-0 text-[11.5px] cursor-pointer hover:underline"
-                      style={{ color: modalSdkCopied ? "var(--status-online)" : "var(--ink-secondary)" }}
-                    >
-                      {modalSdkCopied ? <Check size={11.5} /> : <Copy size={11.5} />}
-                      <span>{modalSdkCopied ? "已复制" : "复制 SDK 提示词"}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setHtmlContent(DEFAULT_HTML_MINIAPP_TEMPLATE)}
-                      className="border-0 bg-transparent p-0 text-[11.5px] cursor-pointer hover:underline"
-                      style={{ color: "var(--ink-tertiary)" }}
-                    >
-                      填入示例模板
-                    </button>
-                  </div>
-                </div>
-                <textarea
-                  rows={8}
-                  value={htmlContent}
-                  onChange={(e) => setHtmlContent(e.target.value)}
-                  placeholder="<!doctype html><html>...</html>"
-                  className="tp-textarea font-mono-code w-full"
-                  style={{ fontSize: 11.5, lineHeight: 1.5 }}
-                />
-                <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
-                  保存后将在独立沙箱中即时渲染，支持通过右侧 AI 直接迭代界面与 P2P 共享。
-                </span>
-              </div>
-            ) : appKind === "web" ? (
-              <label className="flex flex-col gap-1">
-                <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>网页地址 (URL)</span>
-                <input
-                  type="text"
-                  value={url}
-                  onChange={(e) => setUrl(e.target.value)}
-                  placeholder="https://example.com"
-                  className="tp-input font-mono-code w-full"
-                />
-              </label>
-            ) : appKind === "ide" ? (
-              <div className="flex flex-col gap-2.5">
-                <label className="flex flex-col gap-1">
-                  <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
-                    本地访问地址（如 http://127.0.0.1:18766）
-                  </span>
-                  <input
-                    type="text"
-                    value={url}
-                    onChange={(e) => setUrl(e.target.value)}
-                    placeholder="http://127.0.0.1:18766"
-                    className="tp-input font-mono-code w-full"
-                  />
-                </label>
-                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                  <label className="flex flex-col gap-1">
-                    <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>项目目录（选填）</span>
-                    <input
-                      type="text"
-                      value={localPath}
-                      onChange={(e) => setLocalPath(e.target.value)}
-                      placeholder="/Users/you/Code/app"
-                      className="tp-input font-mono-code w-full"
-                    />
-                  </label>
-                  <label className="flex flex-col gap-1">
-                    <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>启动命令（选填）</span>
-                    <input
-                      type="text"
-                      value={startCommand}
-                      onChange={(e) => setStartCommand(e.target.value)}
-                      placeholder="npm run dev"
-                      className="tp-input font-mono-code w-full"
-                    />
-                  </label>
-                </div>
-              </div>
-            ) : (
-              <div className="flex flex-col gap-2.5">
-                <label className="flex flex-col gap-1">
-                  <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>关联目标地址或程序（选填）</span>
-                  <input
-                    type="text"
-                    value={url}
-                    onChange={(e) => setUrl(e.target.value)}
-                    placeholder="https://... 或本地服务地址"
-                    className="tp-input font-mono-code w-full"
-                  />
-                </label>
-                <label className="flex flex-col gap-1">
-                  <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>默认执行说明</span>
-                  <input
-                    type="text"
-                    value={startCommand}
-                    onChange={(e) => setStartCommand(e.target.value)}
-                    placeholder="例如：每日抓取报表并汇总异常指标"
-                    className="tp-input w-full"
-                  />
-                </label>
-              </div>
-            )}
-
-            {/* Icon Settings — Flat macOS Settings Row */}
-            <div
-              className="flex flex-col gap-3 pt-3.5"
-              style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
-            >
-              <div className="flex items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5">
-                  <MiniAppIcon app={previewApp} size={36} />
-                  <div>
-                    <div style={{ fontSize: 12.5, fontWeight: 550, color: "var(--ink-primary)" }}>图标设置</div>
-                    <div style={{ fontSize: 11, color: "var(--ink-muted)" }}>
-                      {iconMode === "auto" ? "自动使用真实站点图标或清晰默认图标" : "使用固定系统矢量图标"}
-                    </div>
-                  </div>
-                </div>
-
-                <SegmentedControl
-                  value={iconMode}
-                  onChange={setIconMode}
-                  options={[
-                    { value: "auto", label: "自动图标" },
-                    { value: "preset", label: "系统图标" },
-                  ]}
-                />
-              </div>
-
-              {iconMode === "auto" && sourceKind === "url" && appKind === "web" ? (
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <button
-                    type="button"
-                    disabled={fetchingFavicon}
-                    onClick={() => void handleFetchFavicon()}
-                    className="tp-chip"
-                    style={{ height: 27, fontSize: 11.5 }}
-                  >
-                    {fetchingFavicon ? (
-                      <Loader2 size={11.5} className="animate-spin" />
-                    ) : (
-                      <RefreshCw size={11.5} />
-                    )}
-                    <span>重新获取站点图标</span>
-                  </button>
-                  {faviconHint ? (
-                    <span style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>{faviconHint}</span>
-                  ) : null}
-                </div>
-              ) : null}
-
-              {iconMode === "preset" ? (
-                <div className="grid grid-cols-4 gap-1.5 sm:grid-cols-8">
-                  {MINI_APP_ICON_PRESETS.map((preset) => {
-                    const active = iconPreset === preset.id;
-                    const IconComp = preset.Icon;
-                    return (
-                      <button
-                        key={preset.id}
-                        type="button"
-                        onClick={() => setIconPreset(preset.id)}
-                        title={preset.label}
-                        className="flex flex-col items-center justify-center gap-1 rounded-[9px] py-2 transition-colors"
-                        style={{
-                          background: active ? "var(--bg-subtle)" : "transparent",
-                          border: active
-                            ? "1px solid var(--ink-primary)"
-                            : "0.5px solid var(--edge-hairline)",
-                          color: active ? "var(--ink-primary)" : "var(--ink-tertiary)",
-                        }}
-                      >
-                        <IconComp size={15} strokeWidth={1.75} />
-                        <span style={{ fontSize: 10 }}>{preset.label}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              ) : null}
-            </div>
-          </div>
-        ) : null}
-
-        {/* TAB 2: 权限设置 — De-Gray-Card Flat Hairline Rows */}
-        {activeTab === "permissions" ? (
-          <div className="flex flex-col">
-            <div className="flex items-center justify-between gap-4 py-3">
-              <div>
-                <div style={{ fontSize: 13, fontWeight: 550, color: "var(--ink-primary)" }}>
-                  AI 读屏与只读查询默认放行
-                </div>
-                <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                  允许 Bot 读取当前页面文本与表格信息，无需每次手动确认。
-                </div>
-              </div>
-              <Switch checked={readDefaultAllow} onChange={setReadDefaultAllow} />
-            </div>
-
-            <div
-              className="flex items-center justify-between gap-4 py-3"
-              style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
-            >
-              <div>
-                <div style={{ fontSize: 13, fontWeight: 550, color: "var(--ink-primary)" }}>
-                  点击、填表、提交等写操作需「拍板确认卡」
-                </div>
-                <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                  Bot 执行修改或提交动作前，先弹出可交互确认卡等待你批准。
-                </div>
-              </div>
-              <Switch checked={writeRequiresConfirm} onChange={setWriteRequiresConfirm} />
-            </div>
-
-            <div
-              className="flex items-center justify-between gap-4 py-3"
-              style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
-            >
-              <div>
-                <div style={{ fontSize: 13, fontWeight: 550, color: "var(--ink-primary)" }}>
-                  独立登录态与 Cookie 隔离
-                </div>
-                <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                  为当前小程序分配独立会话分区，与其他站点登录态互不干扰。
-                </div>
-              </div>
-              <Switch checked={isolateSession} onChange={setIsolateSession} />
-            </div>
-
-            {/* Authorized Bots Selector — Flat Grouped Section */}
-            <div
-              className="flex flex-col gap-2.5 pt-3.5"
-              style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
-            >
-              <div className="flex items-center justify-between gap-3">
-                <div>
-                  <div style={{ fontSize: 13, fontWeight: 550, color: "var(--ink-primary)" }}>授权可用机器人</div>
-                  <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                    控制哪些 AI 成员可以访问和操作这个小程序。
-                  </div>
-                </div>
-                <SegmentedControl
-                  value={botAccessScope}
-                  onChange={(v) => {
-                    setBotAccessScope(v);
-                    if (v === "all") setAllowedBotIds([]);
-                  }}
-                  options={[
-                    { value: "all", label: "全部机器人" },
-                    { value: "selected", label: "指定机器人" },
-                  ]}
-                />
-              </div>
-
-              {botAccessScope === "selected" ? (
-                <div className="flex flex-wrap gap-1.5 pt-1">
-                  {bots.map((bot) => {
-                    const selected = allowedBotIds.includes(bot.id);
-                    return (
-                      <button
-                        key={bot.id}
-                        type="button"
-                        onClick={() => toggleAllowedBot(bot.id)}
-                        className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 transition-colors"
-                        style={{
-                          background: selected ? "var(--bg-subtle)" : "transparent",
-                          border: selected
-                            ? "1px solid var(--ink-primary)"
-                            : "0.5px solid var(--edge-hairline)",
-                          fontSize: 12,
-                          color: selected ? "var(--ink-primary)" : "var(--ink-secondary)",
-                        }}
-                      >
-                        <BotAvatar bot={bot} size={18} />
-                        <span>{bot.name}</span>
-                        {selected ? <Check size={11.5} strokeWidth={2.4} /> : null}
-                      </button>
-                    );
-                  })}
-                  {bots.length === 0 ? (
-                    <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>暂无可用机器人</span>
-                  ) : null}
-                </div>
-              ) : null}
-            </div>
-          </div>
-        ) : null}
-
-        {/* TAB 3: 专属自动化 — De-Gray-Card Flat Hairline List */}
-        {activeTab === "automations" ? (
-          <div className="flex flex-col gap-3">
-            {automations.length === 0 && !addingAuto ? (
-              <div className="flex flex-col items-center justify-center gap-1.5 py-7 text-center">
-                <Zap size={18} strokeWidth={1.6} style={{ color: "var(--ink-tertiary)" }} />
-                <div style={{ fontSize: 13, fontWeight: 550, color: "var(--ink-secondary)" }}>
-                  还没有专属自动化
-                </div>
-                <div style={{ fontSize: 11.5, color: "var(--ink-muted)", maxWidth: 320 }}>
-                  为这个小程序绑定常用一键任务或定时巡检，随时快速触发。
-                </div>
-              </div>
-            ) : null}
-
-            {automations.length > 0 ? (
-              <div className="flex flex-col">
-                {automations.map((auto, idx) => {
-                  const isRunning = runningAutoId === auto.id;
-                  const feedback = autoFeedback[auto.id] || auto.lastSummary;
-                  return (
-                    <div
-                      key={auto.id}
-                      className="flex flex-col gap-1.5 py-3"
-                      style={idx > 0 ? { borderTop: "0.5px solid var(--edge-hairline)" } : undefined}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex min-w-0 items-center gap-2">
-                          <span
-                            className="truncate"
-                            style={{ fontSize: 13, fontWeight: 550, color: "var(--ink-primary)" }}
-                          >
-                            {auto.name}
-                          </span>
-                          <span
-                            className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5"
-                            style={{
-                              background: "var(--bg-subtle)",
-                              fontSize: 10.5,
-                              color: "var(--ink-tertiary)",
-                            }}
-                          >
-                            {auto.trigger === "schedule" ? (
-                              <>
-                                <Clock size={10} />
-                                <span>{auto.schedule || "定时执行"}</span>
-                              </>
-                            ) : (
-                              <>
-                                <Zap size={10} />
-                                <span>手动一键</span>
-                              </>
-                            )}
-                          </span>
-                        </div>
-
-                        <div className="flex shrink-0 items-center gap-2">
-                          <Switch
-                            checked={auto.enabled}
-                            onChange={(v) => handleToggleAutomation(auto.id, v)}
-                          />
-                          <button
-                            type="button"
-                            disabled={isRunning}
-                            onClick={() => void handleRunAutomationNow(auto)}
-                            className="tp-chip"
-                            style={{ height: 26, fontSize: 11.5, padding: "0 9px" }}
-                          >
-                            {isRunning ? (
-                              <Loader2 size={11} className="animate-spin" />
-                            ) : (
-                              <Play size={10.5} />
-                            )}
-                            <span>立即运行</span>
-                          </button>
-                          <button
-                            type="button"
-                            aria-label={`删除自动化 ${auto.name}`}
-                            onClick={() => handleDeleteAutomation(auto.id)}
-                            className="tp-icon-btn tp-icon-btn-sm"
-                            style={{ color: "var(--ink-muted)" }}
-                          >
-                            <Trash2 size={12.5} />
-                          </button>
-                        </div>
-                      </div>
-
-                      {auto.prompt ? (
-                        <div
-                          className="line-clamp-2"
-                          style={{ fontSize: 12, color: "var(--ink-secondary)", lineHeight: 1.45 }}
-                        >
-                          {auto.prompt}
-                        </div>
-                      ) : null}
-
-                      {feedback ? (
-                        <div style={{ fontSize: 11, color: "var(--ink-muted)" }}>
-                          最近运行：{feedback}
-                        </div>
-                      ) : null}
-                    </div>
-                  );
-                })}
-              </div>
-            ) : null}
-
-            {/* Inline Compact Add Automation Form */}
-            {addingAuto ? (
-              <div
-                className="flex flex-col gap-2.5 pt-3.5"
-                style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
-              >
-                <div className="flex items-center justify-between">
-                  <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ink-primary)" }}>
-                    添加专属自动化
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setAddingAuto(false)}
-                    className="tp-icon-btn tp-icon-btn-sm"
-                    style={{ color: "var(--ink-muted)" }}
-                  >
-                    <X size={13} />
-                  </button>
-                </div>
-
-                <input
-                  type="text"
-                  value={draftAutoName}
-                  onChange={(e) => setDraftAutoName(e.target.value)}
-                  placeholder="自动化名称，如：每日数据巡检"
-                  className="tp-input w-full"
-                />
-
-                <div className="flex flex-wrap items-center gap-2">
-                  <SegmentedControl
-                    value={draftAutoTrigger}
-                    onChange={setDraftAutoTrigger}
-                    options={[
-                      { value: "manual", label: "手动一键" },
-                      { value: "schedule", label: "定时执行" },
-                    ]}
-                  />
-                  {draftAutoTrigger === "schedule" ? (
-                    <input
-                      type="text"
-                      value={draftAutoSchedule}
-                      onChange={(e) => setDraftAutoSchedule(e.target.value)}
-                      placeholder="频率，如：每天 09:00"
-                      className="tp-input min-w-[140px] flex-1"
-                    />
-                  ) : null}
-                </div>
-
-                <textarea
-                  rows={2}
-                  value={draftAutoPrompt}
-                  onChange={(e) => setDraftAutoPrompt(e.target.value)}
-                  placeholder="执行指令：告诉 Bot 每次触发时要检查或执行什么…"
-                  className="tp-textarea w-full"
-                />
-
-                <div className="flex justify-end gap-2">
-                  <Button size="xs" variant="ghost" onClick={() => setAddingAuto(false)}>
-                    取消
-                  </Button>
-                  <Button
-                    size="xs"
-                    variant="primary"
-                    disabled={!draftAutoName.trim() || !draftAutoPrompt.trim()}
-                    onClick={handleAddAutomation}
-                  >
-                    添加到列表
-                  </Button>
-                </div>
-              </div>
-            ) : (
-              <div
-                className="pt-2"
-                style={automations.length > 0 ? { borderTop: "0.5px solid var(--edge-hairline)" } : undefined}
-              >
-                <button
-                  type="button"
-                  onClick={() => setAddingAuto(true)}
-                  className="inline-flex items-center gap-1.5 rounded-[8px] px-2.5 py-1.5 transition-colors hover:bg-[var(--bg-hover)] cursor-pointer border-0 bg-transparent"
-                  style={{
-                    fontSize: 12.5,
-                    fontWeight: 550,
-                    color: "var(--ink-secondary)",
-                  }}
-                >
-                  <Plus size={13.5} />
-                  <span>添加专属自动化</span>
-                </button>
-              </div>
-            )}
-          </div>
-        ) : null}
       </div>
-    </Modal>
+    </div>,
+    document.body,
   );
 }
 

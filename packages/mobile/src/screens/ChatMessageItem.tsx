@@ -666,13 +666,43 @@ function MobileAttachmentsStrip({
   apiBase = "",
   onPreview,
   onOpenAttachment,
+  onSavePdfToDocs,
 }: {
   attachments: ChatAttachment[];
   apiBase?: string;
   onPreview: (url: string) => void;
   onOpenAttachment?: (att: ChatAttachment, resolvedUrl: string) => boolean;
+  onSavePdfToDocs?: (att: ChatAttachment) => Promise<boolean>;
 }) {
   const [copiedAttId, setCopiedAttId] = useState<string | null>(null);
+  const [savingPdfIds, setSavingPdfIds] = useState<Record<string, boolean>>({});
+  const [savedPdfIds, setSavedPdfIds] = useState<Record<string, boolean>>({});
+
+  const handleSavePdf = async (att: ChatAttachment) => {
+    if (!onSavePdfToDocs || savingPdfIds[att.id]) return;
+    setSavingPdfIds((prev) => ({ ...prev, [att.id]: true }));
+    try {
+      const ok = await onSavePdfToDocs(att);
+      if (ok) {
+        setSavedPdfIds((prev) => ({ ...prev, [att.id]: true }));
+        window.setTimeout(() => {
+          setSavedPdfIds((prev) => {
+            if (!prev[att.id]) return prev;
+            const next = { ...prev };
+            delete next[att.id];
+            return next;
+          });
+        }, 2600);
+      }
+    } finally {
+      setSavingPdfIds((prev) => {
+        if (!prev[att.id]) return prev;
+        const next = { ...prev };
+        delete next[att.id];
+        return next;
+      });
+    }
+  };
 
   const resolveUrl = (att: ChatAttachment) => {
     const raw = att.url || (att.id ? `/api/files/raw?attachmentId=${encodeURIComponent(att.id)}` : "");
@@ -739,6 +769,11 @@ function MobileAttachmentsStrip({
             </button>
           );
         }
+        const isPdf =
+          att.mimeType?.toLowerCase() === "application/pdf" ||
+          /\.pdf$/i.test(att.name || "");
+        const isSavingPdf = Boolean(savingPdfIds[att.id]);
+        const isSavedPdf = Boolean(savedPdfIds[att.id]);
         return (
           <div
             key={att.id}
@@ -750,7 +785,7 @@ function MobileAttachmentsStrip({
               borderRadius: 11,
               border: "1px solid var(--m-border)",
               background: "var(--m-card-soft)",
-              maxWidth: 260,
+              maxWidth: isPdf ? 320 : 260,
             }}
           >
             <a
@@ -776,9 +811,39 @@ function MobileAttachmentsStrip({
                 textDecoration: "none",
               }}
             >
-              <FileText size={13} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />
+              <FileText size={13} style={{ color: isPdf ? "#DC2626" : "var(--m-ink-3)", flexShrink: 0 }} />
               <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{att.name}</span>
             </a>
+            {isPdf && onSavePdfToDocs && (
+              <button
+                type="button"
+                disabled={isSavingPdf}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void handleSavePdf(att);
+                }}
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 3,
+                  height: 22,
+                  padding: "0 7px",
+                  borderRadius: 999,
+                  border: "0.5px solid var(--m-border)",
+                  background: isSavedPdf ? "rgba(16, 185, 129, 0.14)" : "var(--m-surface)",
+                  color: isSavedPdf ? "#059669" : "var(--m-ink)",
+                  fontSize: 11,
+                  fontWeight: 600,
+                  cursor: isSavingPdf ? "default" : "pointer",
+                  opacity: isSavingPdf ? 0.6 : 1,
+                  flexShrink: 0,
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {isSavedPdf ? <Check size={10.5} /> : null}
+                <span>{isSavedPdf ? "已存入" : isSavingPdf ? "存入中" : "存入文件"}</span>
+              </button>
+            )}
             <button
               type="button"
               aria-label="复制文件"
@@ -919,6 +984,7 @@ export interface ChatMessageItemProps {
   onImportSharedSkill?: (skillShare: SkillSharePayload, msg: Message) => Promise<boolean> | void;
   onOpenCapsule: (capsule: FileContextCapsule) => void;
   onOpenAttachment?: (att: ChatAttachment, resolvedUrl: string) => boolean;
+  onSavePdfToDocs?: (att: ChatAttachment) => Promise<boolean>;
   onOpenLocalFileLink?: (filePath: string, label: string) => void;
   projectId?: string | null;
   onCreateGuardrail?: (payload: {
@@ -1362,6 +1428,7 @@ export function ChatMessageItem({
   onImportSharedSkill,
   onOpenCapsule,
   onOpenAttachment,
+  onSavePdfToDocs,
   onOpenLocalFileLink,
   projectId,
   onCreateGuardrail,
@@ -2076,6 +2143,7 @@ export function ChatMessageItem({
               apiBase={apiBase}
               onPreview={setLightboxUrl}
               onOpenAttachment={onOpenAttachment}
+              onSavePdfToDocs={onSavePdfToDocs}
             />
           </div>
         )}
@@ -2218,6 +2286,7 @@ export function ChatMessageItem({
               apiBase={apiBase}
               onPreview={setLightboxUrl}
               onOpenAttachment={onOpenAttachment}
+              onSavePdfToDocs={onSavePdfToDocs}
             />
           )}
 
@@ -3183,6 +3252,7 @@ export function ChatMessageItem({
                   apiBase={apiBase}
                   onPreview={setLightboxUrl}
                   onOpenAttachment={onOpenAttachment}
+                  onSavePdfToDocs={onSavePdfToDocs}
                 />
               )}
 
@@ -3238,6 +3308,7 @@ export function ChatMessageItem({
                     apiBase={apiBase}
                     onPreview={setLightboxUrl}
                     onOpenAttachment={onOpenAttachment}
+                    onSavePdfToDocs={onSavePdfToDocs}
                   />
                 )}
 

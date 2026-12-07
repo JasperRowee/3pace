@@ -795,7 +795,14 @@ export const desktopApi = {
   deleteBot: (botId: string) =>
     reqJson(`/api/bots/${encodeURIComponent(botId)}`, { method: "DELETE" }).then((r) => r.ok),
 
-  async createDoc(payload: Partial<DocItem> & { title: string; kind: DocItem["kind"] }): Promise<DocItem | null> {
+  async createDoc(
+    payload: Partial<DocItem> & {
+      title: string;
+      kind: DocItem["kind"];
+      dataBase64?: string;
+      fileName?: string;
+    },
+  ): Promise<DocItem | null> {
     const res = await reqJson<{ doc?: DocItem } & DocItem>("/api/docs", { method: "POST", body: JSON.stringify(payload) });
     return res.ok && res.data ? (res.data.doc ?? res.data) : null;
   },

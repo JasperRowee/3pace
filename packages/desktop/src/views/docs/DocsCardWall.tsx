@@ -17,6 +17,7 @@ import {
   FileText,
   FolderGit2,
   Globe,
+  Loader2,
   Lock,
   PenTool,
   Plus,
@@ -24,10 +25,11 @@ import {
   Search,
   Table2,
   Trash2,
+  Upload,
   Workflow,
   X,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ChangeEvent, type DragEvent } from "react";
 import { EmptyState } from "../../components/Page.tsx";
 import { ProjectLogo } from "../../components/ProjectLogo.tsx";
 import { desktopApi, normalizeNodeId } from "../../lib/api.ts";
@@ -37,16 +39,18 @@ import {
   DOC_KIND_LABEL,
   computePdfTotals,
   formatMoney,
+  formatPdfBytes,
   getDefaultDocCreatePayload,
   isDocVisibleInCategory,
   parseMediaStoryboard,
   parsePdfTemplateData,
+  readFileAsBase64,
 } from "./docTemplates.ts";
 
 const API_ORIGIN =
   typeof window !== "undefined" && window.location.protocol === "file:" ? "http://127.0.0.1:19300" : "";
 
-type OfficePillarFilter = "all" | "doc" | "sheet" | "pdf_template" | "code_slide" | "board" | "design" | "media";
+type OfficePillarFilter = "all" | "doc" | "sheet" | "pdf" | "pdf_template" | "code_slide" | "board" | "design" | "media";
 
 const PILLAR_TABS: ReadonlyArray<{
   id: OfficePillarFilter;
@@ -56,6 +60,7 @@ const PILLAR_TABS: ReadonlyArray<{
   { id: "all", label: "全部", Icon: FileText },
   { id: "doc", label: "文档", Icon: FileText },
   { id: "sheet", label: "表格", Icon: Table2 },
+  { id: "pdf", label: "PDF 文件", Icon: FileText },
   { id: "pdf_template", label: "PDF 模板", Icon: FileCheck2 },
   { id: "code_slide", label: "代码与演示", Icon: FileCode2 },
   { id: "board", label: "白板", Icon: Workflow },
@@ -82,6 +87,7 @@ const CREATE_DROPDOWN_ITEMS: ReadonlyArray<{
 const KIND_ICON: Record<DocKind, typeof FileText> = {
   doc: FileText,
   sheet: Table2,
+  pdf: FileText,
   pdf_template: FileCheck2,
   board: Workflow,
   slide: Presentation,
@@ -458,6 +464,54 @@ function DocThumbnail({ doc }: { doc: DocItem }) {
     );
   }
 
+  if (doc.kind === "pdf") {
+    const fileName = doc.pdfFileName?.trim() || `${doc.title || "未命名"}.pdf`;
+    const sizeText = formatPdfBytes(doc.pdfSizeBytes);
+    return (
+      <div className="flex h-full w-full items-center justify-center px-6 pt-3 pb-2">
+        <div
+          className="flex h-full w-full max-w-[110px] flex-col justify-between rounded-[6px] bg-white px-2.5 py-2.5 text-[#111827]"
+          style={{
+            border: "0.5px solid rgba(15,23,42,0.12)",
+            boxShadow: "0 4px 12px rgba(15,23,42,0.08)",
+          }}
+        >
+          <div>
+            <div className="flex items-center justify-between gap-1">
+              <span
+                className="inline-flex items-center rounded-[4px] px-1.5 py-[1px]"
+                style={{
+                  background: "rgba(220, 38, 38, 0.1)",
+                  color: "#C82333",
+                  fontSize: 8,
+                  fontWeight: 700,
+                  letterSpacing: "0.03em",
+                }}
+              >
+                PDF
+              </span>
+              {sizeText ? (
+                <span className="tp-tabular truncate" style={{ fontSize: 6.5, color: "#6B7280" }}>
+                  {sizeText}
+                </span>
+              ) : null}
+            </div>
+            <div
+              className="mt-2 line-clamp-2 break-all"
+              style={{ fontSize: 8, fontWeight: 500, color: "#1F2937", lineHeight: 1.35 }}
+            >
+              {fileName}
+            </div>
+          </div>
+          <div className="flex flex-col gap-1 opacity-45">
+            <div className="h-[2px] w-full rounded-full bg-[#CBD5E1]" />
+            <div className="h-[2px] w-3/4 rounded-full bg-[#CBD5E1]" />
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   if (doc.kind === "pdf_template") {
     const tpl = parsePdfTemplateData(doc.content, doc.title);
     const { grandTotal } = computePdfTotals(tpl);
@@ -700,6 +754,10 @@ export function DocsCardWall({
   const [mounting, setMounting] = useState(false);
   const [wallError, setWallError] = useState<string | null>(null);
   const [confirmTarget, setConfirmTarget] = useState<{ kind: "doc" | "folder"; id: string } | null>(null);
+  const [uploadingPdf, setUploadingPdf] = useState(false);
+  const [draggingPdf, setDraggingPdf] = useState(false);
+  const pdfInputRef = useRef<HTMLInputElement | null>(null);
+  const dragDepthRef = useRef(0);
   const localNodeId =
     snapshot.me.irohNodeId ?? (snapshot.me as typeof snapshot.me & { nodeId?: string | null }).nodeId ?? null;
 
@@ -821,6 +879,73 @@ export function DocsCardWall({
     }
   };
 
+  const uploadPdfFile = async (file: File) => {
+    setWallError(null);
+    setUploadingPdf(true);
+    try {
+      const dataBase64 = await readFileAsBase64(file);
+      const created = await desktopApi.createDoc({
+        title: file.name.replace(/\.pdf$/i, "") || "未命名 PDF",
+        kind: "pdf",
+        projectId: navFilter.kind === "project" ? navFilter.projectId : null,
+        dataBase64,
+        fileName: file.name,
+      });
+      if (!created) {
+        setWallError("上传 PDF 失败，请检查本机服务连接后重试");
+        return;
+      }
+      await refreshSnapshot();
+      onOpenDoc(created);
+    } catch {
+      setWallError("读取或上传 PDF 文件失败");
+    } finally {
+      setUploadingPdf(false);
+    }
+  };
+
+  const handlePdfFileInputChange = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    void uploadPdfFile(file);
+  };
+
+  const handleDragEnter = (e: DragEvent<HTMLDivElement>) => {
+    if (!e.dataTransfer.types.includes("Files")) return;
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setDraggingPdf(true);
+  };
+
+  const handleDragOver = (e: DragEvent<HTMLDivElement>) => {
+    if (!e.dataTransfer.types.includes("Files")) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+  };
+
+  const handleDragLeave = (e: DragEvent<HTMLDivElement>) => {
+    if (!e.dataTransfer.types.includes("Files")) return;
+    e.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setDraggingPdf(false);
+  };
+
+  const handleDrop = (e: DragEvent<HTMLDivElement>) => {
+    if (!e.dataTransfer.types.includes("Files")) return;
+    e.preventDefault();
+    dragDepthRef.current = 0;
+    setDraggingPdf(false);
+    const pdfFile = Array.from(e.dataTransfer.files).find(
+      (f) => f.type === "application/pdf" || /\.pdf$/i.test(f.name),
+    );
+    if (!pdfFile) {
+      setWallError("仅支持拖入 .pdf 格式文件");
+      return;
+    }
+    void uploadPdfFile(pdfFile);
+  };
+
   const headerTitle =
     navFilter.kind === "private"
       ? "我的文档"
@@ -840,7 +965,39 @@ export function DocsCardWall({
           : "所有文档、表格、白板、幻灯片和挂载的本地代码目录都在这里，点开即可编辑或召唤 AI 协同。";
 
   return (
-    <div className="flex h-full min-w-0 flex-1 flex-col overflow-hidden" style={{ background: "var(--bg-canvas)" }}>
+    <div
+      className="relative flex h-full min-w-0 flex-1 flex-col overflow-hidden"
+      style={{ background: "var(--bg-canvas)" }}
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
+      <input
+        ref={pdfInputRef}
+        type="file"
+        accept="application/pdf,.pdf"
+        className="hidden"
+        onChange={handlePdfFileInputChange}
+      />
+      {draggingPdf ? (
+        <div
+          className="pointer-events-none absolute inset-3 z-40 flex flex-col items-center justify-center gap-2 rounded-[18px]"
+          style={{
+            background: "color-mix(in srgb, var(--bg-elevated) 92%, transparent)",
+            border: "1.5px dashed var(--ink-primary)",
+            backdropFilter: "blur(6px)",
+          }}
+        >
+          <Upload size={22} strokeWidth={1.6} style={{ color: "var(--ink-primary)" }} />
+          <div style={{ fontSize: 14, fontWeight: 500, color: "var(--ink-primary)" }}>
+            松开即可上传 PDF 文件
+          </div>
+          <div style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>
+            将保存到当前工作区并立即打开在线预览
+          </div>
+        </div>
+      ) : null}
       <header className="app-drag-region shrink-0 px-8 pt-6 pb-4" style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}>
         <div className="mx-auto flex w-full max-w-[1040px] flex-col gap-4">
           <div className="flex flex-wrap items-center justify-between gap-4">
@@ -875,6 +1032,15 @@ export function DocsCardWall({
                   style={{ fontSize: 12.5, color: "var(--ink-primary)" }}
                 />
               </div>
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={uploadingPdf}
+                onClick={() => pdfInputRef.current?.click()}
+              >
+                {uploadingPdf ? <Loader2 size={14} className="animate-spin" /> : <Upload size={14} />}
+                {uploadingPdf ? "上传中…" : "上传 PDF"}
+              </Button>
               <Button size="sm" variant="secondary" onClick={() => void handleMountFolder()}>
                 <FolderGit2 size={14} /> 挂载代码
               </Button>
@@ -911,6 +1077,30 @@ export function DocsCardWall({
                         </span>
                       </button>
                     ))}
+                    <div className="my-1" style={{ borderTop: "0.5px solid var(--edge-hairline)" }} />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCreateMenuOpen(false);
+                        pdfInputRef.current?.click();
+                      }}
+                      className="flex w-full items-center gap-2.5 rounded-[9px] px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-hover)] cursor-pointer border-0 bg-transparent"
+                    >
+                      <span
+                        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px]"
+                        style={{ background: "var(--bg-subtle)", color: "var(--ink-primary)" }}
+                      >
+                        <Upload size={14} strokeWidth={1.7} />
+                      </span>
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-[12.5px] font-medium" style={{ color: "var(--ink-primary)" }}>
+                          上传 PDF
+                        </span>
+                        <span className="block truncate text-[10.5px]" style={{ color: "var(--ink-tertiary)" }}>
+                          导入本地 .pdf 文件在线预览与共享
+                        </span>
+                      </span>
+                    </button>
                   </div>
                 ) : null}
               </div>

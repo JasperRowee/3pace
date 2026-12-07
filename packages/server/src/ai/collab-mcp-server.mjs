@@ -854,6 +854,59 @@ const TOOLS = [
       required: ["action"],
     },
   },
+  {
+    name: "register_script_routine",
+    description:
+      "Register a Zero-AI deterministic automation script/program into 3pace's「专属自动化」(scriptRoutines) so the user can view, run, toggle, and schedule it directly in the UI (optionally scoped to a MiniApp via miniAppId).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: {
+          type: "string",
+          description: "Human-readable name for the automation script.",
+        },
+        command: {
+          type: "string",
+          description: "Shell command to execute (e.g. 'python3 sync.py' or 'node scripts/fetch.mjs').",
+        },
+        cwd: {
+          type: "string",
+          description: "Optional working directory path where the command should run.",
+        },
+        schedule: {
+          type: "string",
+          description: "Cron expression or interval (default '*/15 * * * *').",
+        },
+        miniAppId: {
+          type: "string",
+          description: "Optional MiniApp ID to associate this automation with a specific MiniApp's「专属自动化」.",
+        },
+        description: {
+          type: "string",
+          description: "Optional short description of what this automation does.",
+        },
+        enabled: {
+          type: "boolean",
+          description: "Whether the scheduled routine is enabled (default true).",
+        },
+      },
+      required: ["name", "command"],
+    },
+  },
+  {
+    name: "list_script_routines",
+    description:
+      "List registered Zero-AI automation scripts in 3pace's「专属自动化」(scriptRoutines), optionally filtered by miniAppId.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        miniAppId: {
+          type: "string",
+          description: "Optional MiniApp ID to filter routines scoped to that MiniApp.",
+        },
+      },
+    },
+  },
 ];
 
 function sendJson(msg) {
@@ -1151,6 +1204,30 @@ async function handleToolCall(name, args = {}) {
       ...(typeof safeArgs.appId === "string" && safeArgs.appId.trim() ? { appId: safeArgs.appId.trim() } : {}),
       ...(threadId ? { threadId } : {}),
     });
+  }
+
+  if (name === "register_script_routine") {
+    return await callServer("POST", "/api/script-routines", {
+      name: typeof safeArgs.name === "string" ? safeArgs.name.trim() : "",
+      command: typeof safeArgs.command === "string" ? safeArgs.command.trim() : "",
+      ...(typeof safeArgs.cwd === "string" && safeArgs.cwd.trim() ? { cwd: safeArgs.cwd.trim() } : {}),
+      ...(typeof safeArgs.schedule === "string" && safeArgs.schedule.trim()
+        ? { schedule: safeArgs.schedule.trim() }
+        : {}),
+      ...(typeof safeArgs.miniAppId === "string" && safeArgs.miniAppId.trim()
+        ? { miniAppId: safeArgs.miniAppId.trim() }
+        : {}),
+      ...(typeof safeArgs.description === "string" && safeArgs.description.trim()
+        ? { description: safeArgs.description.trim() }
+        : {}),
+      ...(typeof safeArgs.enabled === "boolean" ? { enabled: safeArgs.enabled } : {}),
+    });
+  }
+
+  if (name === "list_script_routines") {
+    const miniAppId = typeof safeArgs.miniAppId === "string" && safeArgs.miniAppId.trim() ? safeArgs.miniAppId.trim() : "";
+    const qs = miniAppId ? `?miniAppId=${encodeURIComponent(miniAppId)}` : "";
+    return await callServer("GET", `/api/script-routines${qs}`);
   }
 
   throw new Error(`Unknown tool: ${name}`);

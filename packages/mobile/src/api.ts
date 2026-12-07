@@ -875,6 +875,7 @@ async function requestJson<T = unknown>(
   const timeoutId = ownController ? setTimeout(() => ownController.abort(), 15_000) : null;
   try {
     const res = await fetch(url, {
+      cache: "no-store",
       ...init,
       ...(ownController ? { signal: ownController.signal } : {}),
       headers: {

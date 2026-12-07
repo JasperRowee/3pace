@@ -594,10 +594,10 @@ export function useStandaloneBridge({
       bootstrapInFlightRef.current = true;
       try {
         let res = targetBase
-          ? await fetch(`${targetBase}/api/bootstrap?slim=1`, { headers })
-          : await fetch("/api/bootstrap?slim=1", { headers });
+          ? await fetch(`${targetBase}/api/bootstrap?slim=1`, { headers, cache: "no-store" })
+          : await fetch("/api/bootstrap?slim=1", { headers, cache: "no-store" });
         if (!res.ok && targetBase && canUseRelativeOrigin) {
-          res = await fetch("/api/bootstrap?slim=1", { headers });
+          res = await fetch("/api/bootstrap?slim=1", { headers, cache: "no-store" });
         }
         if (res.ok) {
           const data = (await res.json()) as AppBootstrapSnapshot;
@@ -613,7 +613,7 @@ export function useStandaloneBridge({
       } catch {
         if (targetBase && canUseRelativeOrigin) {
           try {
-            const fallback = await fetch("/api/bootstrap?slim=1", { headers });
+            const fallback = await fetch("/api/bootstrap?slim=1", { headers, cache: "no-store" });
             if (fallback.ok) {
               const data = (await fallback.json()) as AppBootstrapSnapshot;
               setAutoSnapshot(data);

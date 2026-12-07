@@ -615,7 +615,8 @@ export function renderMiniAppHtml(
     ? `window.__THREEPACE_TOKEN__=${JSON.stringify(token).replace(/<\//g, "<\\/")};`
     : "";
   const sdkSrc = token ? `/api/mini-apps/sdk.js?token=${encodeURIComponent(token)}` : "/api/mini-apps/sdk.js";
-  const sdkSnippet = `<script>window.__THREEPACE_APP_ID__=${safeAppIdJson};${tokenScript}</script><script src="${sdkSrc}"></script>`;
+  const scrollLockStyle = `<style data-3pace-scroll-lock>html,body{overscroll-behavior:none!important;}</style>`;
+  const sdkSnippet = `${scrollLockStyle}<script>window.__THREEPACE_APP_ID__=${safeAppIdJson};${tokenScript}</script><script src="${sdkSrc}"></script>`;
   const rawHtml = app.htmlContent;
   const html = /<\/head>/i.test(rawHtml)
     ? rawHtml.replace(/<\/head>/i, `${sdkSnippet}</head>`)
@@ -943,6 +944,7 @@ export function rewriteMiniAppProxyHtml(
     `};`;
   const runtimeShim =
     `<base href="${normalizedBase}/">` +
+    `<style data-3pace-scroll-lock>html,body{overscroll-behavior:none!important;}</style>` +
     `<script>(function(){var P=${safeBaseJson};var T=${safeTokenJson};if(typeof navigator!=="undefined"&&navigator.serviceWorker){try{if(typeof navigator.serviceWorker.getRegistrations==="function"){navigator.serviceWorker.getRegistrations().then(function(rs){rs.forEach(function(r){if(r&&r.scope&&r.scope.indexOf(P)!==-1){r.unregister();}});}).catch(function(){});}navigator.serviceWorker.register=function(){return Promise.resolve({scope:P+"/",active:null,installing:null,waiting:null,unregister:function(){return Promise.resolve(true);},update:function(){return Promise.resolve();},addEventListener:function(){},removeEventListener:function(){}});};}catch(_){}}function addTok(u){if(!T||typeof u!=="string")return u;var hi=u.indexOf("#");var b=hi>=0?u.slice(0,hi):u;var h=hi>=0?u.slice(hi):"";if(/[?&]token=/.test(b))return u;return b+(b.indexOf("?")>=0?"&":"?")+"token="+encodeURIComponent(T)+h;}function rw(u){if(typeof u!=="string")return u;if(/^(?:https?:|data:|blob:|mailto:|javascript:|\\/\\/|#)/i.test(u))return u;if(u.indexOf("/")===0){if(u===P||u.indexOf(P+"/")===0||u.indexOf(P+"?")===0)return addTok(u);return addTok(P+u);}if(u.indexOf("./")===0){return addTok(P+u.slice(1));}return u;}var origFetch=window.fetch;if(origFetch){window.fetch=function(input,init){if(typeof input==="string"){return origFetch.call(this,rw(input),init);}if(input&&typeof input==="object"&&typeof input.url==="string"){try{var parsed=new URL(input.url,window.location.origin);if(parsed.origin===window.location.origin&&parsed.pathname.indexOf("/")===0){var pPath=parsed.pathname;var nextPath=(pPath===P||pPath.indexOf(P+"/")===0)?pPath:(P+pPath);var nextUrl=addTok(nextPath+parsed.search+parsed.hash);if(nextUrl!==parsed.pathname+parsed.search+parsed.hash){return origFetch.call(this,new Request(nextUrl,input),init);}}}catch(_){}}return origFetch.call(this,input,init);};}var origOpen=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){var args=Array.prototype.slice.call(arguments);if(typeof u==="string")args[1]=rw(u);return origOpen.apply(this,args);};if(window.EventSource){var OrigES=window.EventSource;window.EventSource=function(u,cfg){return new OrigES(rw(u),cfg);};window.EventSource.prototype=OrigES.prototype;}${sdkShim}})();</script>`;
   if (/<head(\s[^>]*)?>/i.test(rewritten)) {
     rewritten = rewritten.replace(/<head(\s[^>]*)?>/i, (m) => `${m}${runtimeShim}`);

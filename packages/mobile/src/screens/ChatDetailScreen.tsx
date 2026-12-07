@@ -777,6 +777,13 @@ export function ChatDetailScreen({
 
   const isBotBusy = busyBots.length > 0 || activeStreams.length > 0;
 
+  // Reset hydration marker when offline so reconnecting re-fetches latest messages for the open thread
+  useEffect(() => {
+    if (isOffline) {
+      hydratedThreadIdRef.current = null;
+    }
+  }, [isOffline]);
+
   // On-demand thread message hydration when slim bootstrap has < 15 messages for this thread
   useEffect(() => {
     if (!thread.id || isOffline) return;

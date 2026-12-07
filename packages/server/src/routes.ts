@@ -158,6 +158,9 @@ function appendVaryHeader(res: ServerResponse, token: string): void {
 function sendJson(res: ServerResponse, status: number, payload: unknown, req?: IncomingMessage): void {
   res.statusCode = status;
   res.setHeader("Content-Type", "application/json; charset=utf-8");
+  if (!res.getHeader("Cache-Control")) {
+    res.setHeader("Cache-Control", "no-store");
+  }
   const json = JSON.stringify(payload);
   const acceptEncoding = req?.headers["accept-encoding"];
   const acceptsGzip =
@@ -324,12 +327,23 @@ export function createRequestHandler(
           const slimTaskLines = [...(rawSnap.taskLines ?? [])]
             .sort((a, b) => (b.updatedAt ?? b.createdAt ?? 0) - (a.updatedAt ?? a.createdAt ?? 0))
             .slice(0, 20);
+          const slimMiniApps = (rawSnap.miniApps ?? []).map((app) => ({
+            ...app,
+            stateData: undefined,
+            htmlContent: app.htmlContent ? "<!--slim-->" : undefined,
+          }));
+          const slimProjects = (rawSnap.projects ?? []).map((proj) => ({
+            ...proj,
+            sharedMarkdown: "",
+          }));
           snapPayload = {
             ...rawSnap,
             messagesByThread: slimMessagesByThread,
             skills: slimSkills,
             bots: slimBots,
             taskLines: slimTaskLines,
+            miniApps: slimMiniApps,
+            projects: slimProjects,
           };
         }
 

@@ -118,11 +118,16 @@
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  overscroll-behavior: none;
   background: var(--m-canvas);
   color: var(--m-ink);
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Geist Variable", "PingFang SC", "Inter", sans-serif;
   -webkit-font-smoothing: antialiased;
   user-select: none;
+}
+
+.tp-mobile-root iframe {
+  overscroll-behavior: none;
 }
 
 .tp-mobile-root:not(.tp-embedded) {

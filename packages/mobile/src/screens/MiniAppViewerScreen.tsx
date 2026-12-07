@@ -274,6 +274,7 @@ export function MiniAppViewerScreen({
           display: "flex",
           flexDirection: "column",
           overflow: "hidden",
+          overscrollBehavior: "none",
         }}
       >
         <iframe
@@ -285,8 +286,11 @@ export function MiniAppViewerScreen({
             flex: 1,
             width: "100%",
             height: "100%",
+            minHeight: 0,
+            display: "block",
             border: "none",
             background: "var(--m-canvas)",
+            overscrollBehavior: "none",
           }}
         />
 
@@ -656,6 +660,8 @@ export function MiniAppViewerScreen({
           minHeight: 0,
           display: "flex",
           flexDirection: "column",
+          overflow: "hidden",
+          overscrollBehavior: "none",
           background: "var(--m-canvas)",
         }}
       >
@@ -668,9 +674,12 @@ export function MiniAppViewerScreen({
             style={{
               flex: 1,
               width: "100%",
-              minHeight: 420,
+              height: "100%",
+              minHeight: 0,
+              display: "block",
               border: "none",
               background: "var(--m-canvas)",
+              overscrollBehavior: "none",
             }}
           />
         ) : isLocalApp ? (
@@ -682,9 +691,12 @@ export function MiniAppViewerScreen({
             style={{
               flex: 1,
               width: "100%",
-              minHeight: 420,
+              height: "100%",
+              minHeight: 0,
+              display: "block",
               border: "none",
               background: "var(--m-canvas)",
+              overscrollBehavior: "none",
             }}
           />
         ) : isExternalWebApp && app.url ? (
@@ -696,9 +708,12 @@ export function MiniAppViewerScreen({
             style={{
               flex: 1,
               width: "100%",
-              minHeight: 420,
+              height: "100%",
+              minHeight: 0,
+              display: "block",
               border: "none",
               background: "var(--m-canvas)",
+              overscrollBehavior: "none",
             }}
           />
         ) : (

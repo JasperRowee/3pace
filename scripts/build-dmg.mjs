@@ -25,6 +25,15 @@ if (!fs.existsSync(electronAppSrc)) {
   throw new Error(`Electron.app not found at ${electronAppSrc}. Run pnpm install first.`);
 }
 
+// Always build fresh @3pace/desktop Vite bundle before packaging so stale dist/ is never shipped
+if (process.env.SKIP_DESKTOP_BUILD !== "1") {
+  console.log("[build-dmg] Building fresh @3pace/desktop bundle...");
+  execFileSync("pnpm", ["--filter", "@3pace/desktop", "build"], {
+    cwd: REPO_ROOT,
+    stdio: "inherit",
+  });
+}
+
 const desktopDistSrc = path.join(REPO_ROOT, "packages/desktop/dist");
 if (!fs.existsSync(path.join(desktopDistSrc, "index.html"))) {
   throw new Error(`Desktop build not found at ${desktopDistSrc}. Run pnpm build first.`);

@@ -20,6 +20,7 @@ import {
   type LiveTaskWorkerSlot,
   type Message,
   type MessageDocRef,
+  type RemoteBotRuntimeSnapshot,
   type ReviewDiffItem,
   type RhythmApprovalMode,
   type RhythmDesignFirst,
@@ -172,6 +173,188 @@ const MAX_RECORDED_TOOL_CALLS = 50;
 const MAX_TASK_LINES = 60;
 const MAX_MESSAGE_DOC_REFS = 20;
 const P2P_TASK_CARD_THROTTLE_MS = 900;
+const MAX_BOT_DEBUG_LINES = 120;
+const P2P_KEEPALIVE_INTERVAL_MS = 30_000;
+
+interface ActiveBotTurnMeta {
+  startedAt: number;
+  activeThreadId: string;
+  activeToolCalls: Array<{ id: string; name: string; summary?: string; status: string }>;
+}
+
+const botDebugLogBuffers = new Map<string, string[]>();
+const activeBotTurnMeta = new Map<string, ActiveBotTurnMeta>();
+
+// eslint-disable-next-line no-control-regex
+const ANSI_ESCAPE_RE = /\x1B(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1B]*(?:\x07|\x1B\\)|[()][AB012]|[@-Z\\-_])/g;
+
+export function sanitizeDebugLine(raw: string): string {
+  if (typeof raw !== "string") return "";
+  let clean = raw.replace(ANSI_ESCAPE_RE, "").replace(/[\r\n]+/g, " ").trim();
+  if (!clean) return "";
+  // Redact obvious secret patterns
+  clean = clean
+    .replace(/\b(Bearer)\s+[A-Za-z0-9._~+/=-]{6,}/gi, "$1 [REDACTED]")
+    .replace(/\b(sk-(?:ant-|proj-)?)[A-Za-z0-9_-]{8,}/g, "$1[REDACTED]")
+    .replace(/\b(AIza)[A-Za-z0-9_-]{10,}/g, "$1[REDACTED]")
+    .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{10,}/g, "[REDACTED]")
+    .replace(/\bgithub_pat_[A-Za-z0-9_]{10,}/g, "[REDACTED]")
+    .replace(
+      /\b((?:access_|auth_|refresh_|api_)?(?:token|password|passwd|api_?key|secret))\s*([=:])\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gi,
+      "$1$2[REDACTED]",
+    );
+  if (clean.length > 400) {
+    clean = `${clean.slice(0, 397)}...`;
+  }
+  return clean;
+}
+
+export function appendBotDebugLog(botId: string, line: string): void {
+  if (!botId) return;
+  const sanitized = sanitizeDebugLine(line);
+  if (!sanitized) return;
+  const now = new Date();
+  const hh = String(now.getHours()).padStart(2, "0");
+  const mm = String(now.getMinutes()).padStart(2, "0");
+  const ss = String(now.getSeconds()).padStart(2, "0");
+  const entry = `[${hh}:${mm}:${ss}] ${sanitized}`;
+  let buf = botDebugLogBuffers.get(botId);
+  if (!buf) {
+    buf = [];
+    botDebugLogBuffers.set(botId, buf);
+  }
+  buf.push(entry);
+  if (buf.length > MAX_BOT_DEBUG_LINES) {
+    buf.splice(0, buf.length - MAX_BOT_DEBUG_LINES);
+  }
+}
+
+function syncActiveBotTurnMetaTools(botId: string, toolCalls: RecordedToolCall[]): void {
+  const meta = activeBotTurnMeta.get(botId);
+  if (!meta) return;
+  meta.activeToolCalls = toolCalls.map((t) => ({
+    id: t.id,
+    name: t.name,
+    ...(t.summary ? { summary: t.summary } : {}),
+    status: t.status,
+  }));
+}
+
+export function getLocalBotRuntimeDebug(
+  store: ThreePaceStore,
+  botId: string,
+): RemoteBotRuntimeSnapshot | null {
+  const snap = store.getSnapshot();
+  const bot = snap.bots.find((b) => b.id === botId);
+  if (!bot) return null;
+
+  const matchingRuns: Array<[string, ActiveRun]> = [];
+  for (const [key, run] of activeRuns.entries()) {
+    if (run.botId === botId) {
+      matchingRuns.push([key, run]);
+    }
+  }
+
+  const meta = activeBotTurnMeta.get(botId);
+  const busy = Boolean(bot.busy || matchingRuns.length > 0);
+  const startedAt = meta?.startedAt ?? null;
+  const now = Date.now();
+  const elapsedMs = busy && startedAt ? Math.max(0, now - startedAt) : 0;
+
+  let activeThreadId: string | null = meta?.activeThreadId ?? bot.activeThreadId ?? null;
+  if (!activeThreadId && matchingRuns.length > 0) {
+    const firstKey = matchingRuns[0]![0];
+    const sepIdx = firstKey.indexOf("::");
+    activeThreadId = sepIdx >= 0 ? firstKey.slice(0, sepIdx) : firstKey;
+  }
+
+  const latestRun = matchingRuns[matchingRuns.length - 1]?.[1];
+  const activeToolCalls =
+    meta?.activeToolCalls && meta.activeToolCalls.length > 0
+      ? meta.activeToolCalls.map((t) => ({ ...t }))
+      : latestRun
+        ? latestRun.toolCalls.map((t) => ({
+            id: t.id,
+            name: t.name,
+            ...(t.summary ? { summary: t.summary } : {}),
+            status: t.status,
+          }))
+        : [];
+
+  let activeProcessCount = 0;
+  for (const [, run] of matchingRuns) {
+    if (run.child && !run.child.killed && run.child.exitCode === null) {
+      activeProcessCount += 1;
+    }
+  }
+
+  const lines = botDebugLogBuffers.get(botId) ?? [];
+
+  return {
+    botId: bot.id,
+    botName: bot.name,
+    engine: bot.engine,
+    model: bot.model,
+    busy,
+    turnPhase: bot.turnPhase ?? (matchingRuns.length > 0 ? "thinking" : "idle"),
+    currentActivity: bot.currentActivity ?? null,
+    activeThreadId,
+    startedAt,
+    elapsedMs,
+    activeToolCalls,
+    recentTerminalLines: lines.slice(-MAX_BOT_DEBUG_LINES),
+    activeProcessCount,
+    fetchedAt: now,
+  };
+}
+
+export function stopLocalBotTurn(store: ThreePaceStore, botId: string): boolean {
+  appendBotDebugLog(botId, "[remote-debug] 收到授权好友远程停止指令");
+  const threadIds = new Set<string>();
+  for (const [key, run] of activeRuns.entries()) {
+    if (run.botId === botId) {
+      const sepIdx = key.indexOf("::");
+      const tid = sepIdx >= 0 ? key.slice(0, sepIdx) : key;
+      if (tid) threadIds.add(tid);
+    }
+  }
+  const meta = activeBotTurnMeta.get(botId);
+  if (meta?.activeThreadId) {
+    threadIds.add(meta.activeThreadId);
+  }
+  const botSnap = store.getSnapshot().bots.find((b) => b.id === botId);
+  if (botSnap?.activeThreadId) {
+    threadIds.add(botSnap.activeThreadId);
+  }
+
+  let stopped = false;
+  for (const tid of threadIds) {
+    const res = stopThreadAiRun(store, tid, botId);
+    if (res.stopped) stopped = true;
+  }
+
+  activeBotTurnMeta.delete(botId);
+
+  if (!stopped && botSnap && (botSnap.busy || (botSnap.turnPhase && botSnap.turnPhase !== "idle"))) {
+    store.mutate("ai_run_remote_stop_reconcile", (snap) => {
+      const b = snap.bots.find((item) => item.id === botId);
+      if (b) {
+        b.busy = false;
+        b.turnPhase = "idle";
+        b.activeThreadId = null;
+        b.activeSurface = null;
+        b.currentActivity = null;
+      }
+    });
+    stopped = true;
+  }
+
+  appendBotDebugLog(
+    botId,
+    stopped ? "[turn:aborted] stopped via remote-debug" : "[remote-debug] bot already idle",
+  );
+  return stopped;
+}
 
 const VALID_DOC_REF_KINDS = new Set<DocKind>([
   "doc",
@@ -3712,6 +3895,9 @@ export function createBuiltinAgenticToolExecutor(
           encoding: "utf8",
           ...(opts?.signal ? { signal: opts.signal } : {}),
         });
+        if (opts?.bot?.id && stderr && stderr.trim()) {
+          appendBotDebugLog(opts.bot.id, `[stderr] ${stderr.trim()}`);
+        }
         return JSON.stringify({
           ok: true,
           exitCode: 0,
@@ -3720,11 +3906,15 @@ export function createBuiltinAgenticToolExecutor(
         });
       } catch (err) {
         const execErr = err as { code?: number | string; stdout?: string; stderr?: string; message?: string };
+        const stderrText = String(execErr.stderr ?? execErr.message ?? "").trim();
+        if (opts?.bot?.id && stderrText) {
+          appendBotDebugLog(opts.bot.id, `[stderr] ${stderrText}`);
+        }
         return JSON.stringify({
           ok: false,
           exitCode: typeof execErr.code === "number" ? execErr.code : 1,
           stdout: String(execErr.stdout ?? "").slice(0, 8_000),
-          stderr: String(execErr.stderr ?? execErr.message ?? "").slice(0, 4_000),
+          stderr: stderrText.slice(0, 4_000),
         });
       }
     }
@@ -4637,6 +4827,8 @@ export function stopAiRunByTaskLineId(
   const now = Date.now();
   for (const [key, existing] of matchingEntries) {
     activeRuns.delete(key);
+    activeBotTurnMeta.delete(existing.botId);
+    appendBotDebugLog(existing.botId, `[turn:aborted] stopped by taskLine=${taskLineId}`);
     terminateRunGracefully(existing);
 
     const threadId = key.includes("::") ? key.slice(0, key.indexOf("::")) : key;
@@ -4705,6 +4897,8 @@ export function stopThreadAiRun(
   for (const [key, existing] of matchingEntries) {
     stoppedAny = true;
     activeRuns.delete(key);
+    activeBotTurnMeta.delete(existing.botId);
+    appendBotDebugLog(existing.botId, `[turn:aborted] stopped in thread=${threadId}`);
     terminateRunGracefully(existing);
 
     let finalText = "";
@@ -5487,6 +5681,15 @@ export function startThreadAiRun(
     onTurnComplete: params.onTurnComplete,
   };
   activeRuns.set(runKey, run);
+  activeBotTurnMeta.set(params.bot.id, {
+    startedAt,
+    activeThreadId: params.threadId,
+    activeToolCalls: [],
+  });
+  appendBotDebugLog(
+    params.bot.id,
+    `[turn:start] engine=${params.bot.engine} model=${params.bot.model} thread=${params.threadId}`,
+  );
   const snapForCtx = store.getSnapshot();
   const splitCtx = buildSplitPromptContext(
     snapForCtx,
@@ -5534,6 +5737,7 @@ export function startThreadAiRun(
   const triggerTimeout = (reason: string) => {
     if (timedOut) return;
     timedOut = true;
+    appendBotDebugLog(params.bot.id, `[timeout] ${reason}`);
     clearWatchdogs();
     run.controller.abort();
     terminateRunGracefully(run);
@@ -5593,6 +5797,59 @@ export function startThreadAiRun(
 
   // Push immediate "accepted" (已接单) state to remote peers
   pushP2pPhase("accepted", "已接单", { busy: true, force: true });
+
+  // 30-second P2P keepalive heartbeat for P2P-shared threads (group with friends or friend_dm)
+  // so remote peers' sweepStaleRemoteBots never falsely resets an actively running bot to idle.
+  const isP2pSharedThread = (() => {
+    const t = snapForCtx.threads.find((item) => item.id === params.threadId);
+    if (!t) return false;
+    if (t.kind === "friend_dm") return true;
+    if (t.kind === "group" && t.targetId) {
+      const g = snapForCtx.groups.find((grp) => grp.id === t.targetId);
+      return Boolean(g && g.memberFriendIds.length > 0);
+    }
+    return false;
+  })();
+
+  let p2pKeepaliveTimer: ReturnType<typeof setInterval> | null = null;
+  if (isP2pSharedThread) {
+    p2pKeepaliveTimer = setInterval(() => {
+      if (activeRuns.get(runKey) !== run || run.controller.signal.aborted) {
+        if (p2pKeepaliveTimer) {
+          clearInterval(p2pKeepaliveTimer);
+          p2pKeepaliveTimer = null;
+        }
+        return;
+      }
+      const curBot = store.getSnapshot().bots.find((b) => b.id === params.bot.id);
+      const curPhase: BotTurnPhase =
+        curBot?.turnPhase && curBot.turnPhase !== "idle" ? curBot.turnPhase : lastPushedPhase || "thinking";
+      const elapsedMin = Math.floor((Date.now() - startedAt) / 60_000);
+      const baseActivity = curBot?.currentActivity?.trim() || "处理中";
+      const activityWithElapsed =
+        elapsedMin >= 1 && !baseActivity.includes("已运行")
+          ? `${baseActivity}（已运行 ${elapsedMin} 分钟）`
+          : baseActivity;
+      pushBotTurnStatusToP2pIfRegistered(store, {
+        threadId: params.threadId,
+        botId: params.bot.id,
+        botName: params.bot.name,
+        turnPhase: curPhase,
+        currentActivity: activityWithElapsed,
+        busy: true,
+        messageId: suppressVisiblePlaceholder ? null : placeholder.id,
+        at: Date.now(),
+      });
+    }, P2P_KEEPALIVE_INTERVAL_MS);
+    p2pKeepaliveTimer.unref?.();
+  }
+
+  const clearP2pKeepalive = () => {
+    if (p2pKeepaliveTimer) {
+      clearInterval(p2pKeepaliveTimer);
+      p2pKeepaliveTimer = null;
+    }
+  };
 
   const clearPendingStatus = () => {
     if (pendingStatusTimer) {
@@ -5654,6 +5911,10 @@ export function startThreadAiRun(
       return cardMsgToPush;
     });
     if (nextPhase) {
+      appendBotDebugLog(
+        params.bot.id,
+        `[stage] ${nextPhase}${nextActivity ? `: ${nextActivity}` : ""}`,
+      );
       pushP2pPhase(nextPhase, nextActivity);
     }
     if (statusCardToPush) {
@@ -5686,6 +5947,11 @@ export function startThreadAiRun(
   const onToolEvent = (tool: CliToolEvent) => {
     resetIdleWatchdog();
     if (activeRuns.get(runKey) !== run) return;
+    appendBotDebugLog(
+      params.bot.id,
+      `[tool:${tool.state ?? "running"}] ${tool.name}${tool.summary ? ` — ${tool.summary}` : ""}`,
+    );
+    syncActiveBotTurnMetaTools(params.bot.id, run.toolCalls);
     if (tool.state === "running") {
       stashPreToolNarrationIfAny();
     }
@@ -5753,7 +6019,11 @@ export function startThreadAiRun(
     if (!clean) return;
     const toolChanged = recordToolStatusOnRun(run, clean);
     if (toolChanged) {
+      syncActiveBotTurnMetaTools(params.bot.id, run.toolCalls);
       stashPreToolNarrationIfAny();
+    }
+    if (clean !== lastStatusText) {
+      appendBotDebugLog(params.bot.id, `[status] ${clean}`);
     }
     const parsedTool = parseToolStatus(clean);
     if (parsedTool && normalizeSyncedToolName(parsedTool.name) === "invoke_subagent") {
@@ -5992,9 +6262,15 @@ export function startThreadAiRun(
       finalOutput = (finalText || streamed).trim();
     } catch (err) {
       runErr = err;
+      appendBotDebugLog(
+        params.bot.id,
+        `[error] ${err instanceof Error ? err.message : String(err)}`,
+      );
     } finally {
+      clearP2pKeepalive();
       clearWatchdogs();
       clearPendingStatus();
+      activeBotTurnMeta.delete(params.bot.id);
       if (activeRuns.get(runKey) === run) {
         activeRuns.delete(runKey);
         const partial = streamed.trim();
@@ -6431,6 +6707,14 @@ export function startThreadAiRun(
           ...(terminalError ? { errorText: terminalError } : {}),
           force: true,
         });
+        appendBotDebugLog(
+          params.bot.id,
+          run.controller.signal.aborted
+            ? `[turn:aborted] elapsed=${elapsedSec.toFixed(1)}s`
+            : isFailure
+              ? `[turn:error] elapsed=${elapsedSec.toFixed(1)}s ${terminalError ?? "failed"}`
+              : `[turn:done] elapsed=${elapsedSec.toFixed(1)}s phase=${terminalPhase}`,
+        );
 
         if (emittedDeliveryMessage) {
           store.broadcast({
@@ -6561,4 +6845,5 @@ export function stopAllAiRuns(): void {
     terminateRunGracefully(run);
   }
   activeRuns.clear();
+  activeBotTurnMeta.clear();
 }

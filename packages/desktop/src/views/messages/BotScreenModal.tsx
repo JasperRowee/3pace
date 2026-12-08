@@ -32,6 +32,7 @@ import type { ElectronWebviewElement } from "../../env.d.ts";
 import { desktopApi } from "../../lib/api.ts";
 import { Markdown } from "../../lib/markdown.tsx";
 import { SimpleModelMenu, ModelFamilyIcon } from "./ComposerControls.tsx";
+import { RemoteBotDebugModal } from "./RemoteBotDebugModal.tsx";
 import { formatEffortLabel, formatModelLabel, type QuickModelOption } from "./modelHelpers.ts";
 import { deriveBotTurnPhase } from "./TopRoomPill.tsx";
 
@@ -181,6 +182,7 @@ export function BotScreenModal({
   onRefreshSnapshot,
 }: BotScreenModalProps) {
   const [activeTab, setActiveTab] = useState<BotScreenSurfaceTab>("terminal");
+  const [remoteDebugOpen, setRemoteDebugOpen] = useState(false);
   const [modelAnchor, setModelAnchor] = useState<{ x: number; y: number } | null>(null);
   const [envAnchor, setEnvAnchor] = useState<{ x: number; y: number } | null>(null);
   const [runtimeEnvs, setRuntimeEnvs] = useState<RuntimeEnvironmentStatus[]>([]);
@@ -287,6 +289,7 @@ export function BotScreenModal({
     if (!open || !liveBot) return;
     setModelAnchor(null);
     setEnvAnchor(null);
+    setRemoteDebugOpen(false);
     if (liveBot.activeSurface === "terminal" || liveBot.activeSurface === "file" || liveBot.activeSurface === "web") {
       setActiveTab(liveBot.activeSurface);
     } else if (
@@ -670,8 +673,20 @@ export function BotScreenModal({
             })}
           </div>
 
-          {/* Right: @Ta 说话 + 固定到右侧栏 + Close */}
+          {/* Right: 远程终端 (for remote bot) + @Ta 说话 + 固定到右侧栏 + Close */}
           <div className="flex items-center gap-1.5">
+            {liveBot.isRemoteFriendBot ? (
+              <Button
+                size="xs"
+                variant="secondary"
+                onClick={() => setRemoteDebugOpen(true)}
+                title={`查看 ${liveBot.name} 的远程终端日志或远程停止任务`}
+              >
+                <Terminal size={11.5} />
+                <span>远程终端</span>
+              </Button>
+            ) : null}
+
             <Button
               size="xs"
               variant="secondary"
@@ -1590,6 +1605,11 @@ export function BotScreenModal({
           </div>
         ) : null}
       </div>
+      <RemoteBotDebugModal
+        bot={liveBot}
+        open={remoteDebugOpen}
+        onClose={() => setRemoteDebugOpen(false)}
+      />
     </div>,
     document.body,
   );

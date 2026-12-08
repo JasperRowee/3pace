@@ -19,6 +19,7 @@ import {
   type NeedsYouItem,
   type Project,
   type ProjectNormDoc,
+  type RemoteBotRuntimeSnapshot,
   type TeamCustomPermission,
   type ThreadReadReceipt,
   type ThreadSummary,
@@ -28,6 +29,7 @@ import {
   normalizeFileAccessLevel,
 } from "@3pace/shared";
 import { getEngineStatuses } from "../ai/engines.ts";
+import { getLocalBotRuntimeDebug, stopLocalBotTurn } from "../ai/runner.ts";
 import { externalizeInlineAvatar } from "../attachments.ts";
 import { renderBotAvatarSvg } from "../avatar-svg.ts";
 import {
@@ -2536,6 +2538,12 @@ export class P2pSyncCoordinator {
       }
       if (reqPath === "/api/p2p/task-card-action") {
         return this.handleIncomingTaskCardAction(body, remoteNodeId) as unknown as Record<string, unknown>;
+      }
+      if (reqPath === "/api/p2p/debug/bot-runtime") {
+        return this.handleIncomingRemoteDebugRuntime(body, remoteNodeId) as unknown as Record<string, unknown>;
+      }
+      if (reqPath === "/api/p2p/debug/bot-stop") {
+        return this.handleIncomingRemoteDebugStop(body, remoteNodeId) as unknown as Record<string, unknown>;
       }
       const avatarPrefix = "/api/p2p/avatar/";
       if (reqPath.startsWith(avatarPrefix)) {
@@ -10536,6 +10544,274 @@ export class P2pSyncCoordinator {
     );
     if (res.data) return res.data;
     return { ok: false, status: "ended", error: res.error ?? "断开远程控制失败" };
+  }
+  // ==================== Friend P2P Remote Bot Debug ====================
+
+  private checkRemoteDebugAuthorization(
+    body: Record<string, unknown>,
+    remoteNodeId?: string,
+  ):
+    | { ok: true; friend: Friend }
+    | { ok: false; status: 403; code: "REMOTE_DEBUG_NOT_ALLOWED"; error: string } {
+    const effectiveNodeId = (
+      remoteNodeId || (typeof body.fromNodeId === "string" ? body.fromNodeId : "")
+    ).trim();
+    const friend = this.findAcceptedFriendByNodeId(effectiveNodeId);
+    const snap = this.store.getSnapshot();
+    const allowedIds = Array.isArray(snap.me.remoteDebugAllowedFriendIds)
+      ? snap.me.remoteDebugAllowedFriendIds
+      : [];
+    if (!friend || !allowedIds.includes(friend.id)) {
+      return {
+        ok: false,
+        status: 403,
+        code: "REMOTE_DEBUG_NOT_ALLOWED",
+        error: "对方尚未对你开启远程调试权限（需在对方 3pace「好友/设置 → 远程调试」中勾选允许）",
+      };
+    }
+    return { ok: true, friend };
+  }
+
+  private resolveLocalBotForRemoteDebug(body: Record<string, unknown>): Bot | null {
+    const incomingBotId = typeof body.botId === "string" ? body.botId.trim() : "";
+    const incomingBotName = typeof body.botName === "string" ? body.botName.trim() : "";
+    const localBots = this.store.getSnapshot().bots.filter((b) => !b.isRemoteFriendBot);
+    if (incomingBotId) {
+      const exact = localBots.find((b) => b.id === incomingBotId);
+      if (exact) return exact;
+      const suffixMatch = localBots.find(
+        (b) => incomingBotId.endsWith(`_${b.id}`) || incomingBotId.endsWith(`:${b.id}`),
+      );
+      if (suffixMatch) return suffixMatch;
+    }
+    if (incomingBotName) {
+      const lower = incomingBotName.toLowerCase();
+      const byName = localBots.find((b) => b.name.trim().toLowerCase() === lower);
+      if (byName) return byName;
+    }
+    return null;
+  }
+
+  public handleIncomingRemoteDebugRuntime(
+    body: Record<string, unknown>,
+    remoteNodeId?: string,
+  ): {
+    ok: boolean;
+    status?: number;
+    code?: string;
+    error?: string;
+    runtime?: RemoteBotRuntimeSnapshot;
+  } {
+    const auth = this.checkRemoteDebugAuthorization(body, remoteNodeId);
+    if (!auth.ok) return auth;
+
+    const bot = this.resolveLocalBotForRemoteDebug(body);
+    if (!bot) {
+      return { ok: false, status: 404, error: "Local bot not found" };
+    }
+    const runtime = getLocalBotRuntimeDebug(this.store, bot.id);
+    if (!runtime) {
+      return { ok: false, status: 404, error: "Local bot runtime unavailable" };
+    }
+    return { ok: true, status: 200, runtime };
+  }
+
+  public handleIncomingRemoteDebugStop(
+    body: Record<string, unknown>,
+    remoteNodeId?: string,
+  ): {
+    ok: boolean;
+    status?: number;
+    code?: string;
+    error?: string;
+    stopped?: boolean;
+    botId?: string;
+    botName?: string;
+  } {
+    const auth = this.checkRemoteDebugAuthorization(body, remoteNodeId);
+    if (!auth.ok) return auth;
+
+    const bot = this.resolveLocalBotForRemoteDebug(body);
+    if (!bot) {
+      return { ok: false, status: 404, error: "Local bot not found" };
+    }
+    const runtimeBefore = getLocalBotRuntimeDebug(this.store, bot.id);
+    const activeThreadId = runtimeBefore?.activeThreadId ?? bot.activeThreadId ?? null;
+    const stopped = stopLocalBotTurn(this.store, bot.id);
+
+    if (activeThreadId) {
+      void this.pushBotTurnStatus({
+        threadId: activeThreadId,
+        botId: bot.id,
+        botName: bot.name,
+        turnPhase: "idle",
+        currentActivity: null,
+        busy: false,
+        at: Date.now(),
+      }).catch(() => {});
+    } else if (auth.friend.irohNodeId) {
+      const myNodeId = this.p2p?.getStatus()?.nodeId || this.store.getSnapshot().me.irohNodeId;
+      void this.sendPeerRequest(
+        auth.friend.irohNodeId,
+        "/api/p2p/sync/bot-status",
+        {
+          fromNodeId: myNodeId,
+          botId: bot.id,
+          botName: bot.name,
+          turnPhase: "idle",
+          currentActivity: null,
+          busy: false,
+          at: Date.now(),
+        },
+        { timeoutMs: 5_000 },
+      ).catch(() => {});
+    }
+
+    return {
+      ok: true,
+      status: 200,
+      stopped,
+      botId: bot.id,
+      botName: bot.name,
+    };
+  }
+
+  private resolveRemoteBotTargetPeer(botId: string): {
+    bot: Bot;
+    peerNodeId: string;
+    peerUrl?: string | null;
+  } | { error: string; status: number } {
+    const snap = this.store.getSnapshot();
+    const bot = snap.bots.find((b) => b.id === botId);
+    if (!bot) return { error: `Bot not found: ${botId}`, status: 404 };
+    if (!bot.isRemoteFriendBot) {
+      return { error: `Bot ${botId} is not a remote friend bot`, status: 400 };
+    }
+    const rawOwner = bot.ownerNodeId ? normalizeRawNodeId(bot.ownerNodeId) : "";
+    const friend = snap.friends.find(
+      (f) =>
+        f.id === bot.ownerId ||
+        (bot.ownerNodeId && f.irohNodeId === bot.ownerNodeId) ||
+        (rawOwner && normalizeRawNodeId(f.irohNodeId) === rawOwner),
+    );
+    const peerNodeId = friend?.irohNodeId || bot.ownerNodeId || "";
+    if (!peerNodeId) {
+      return { error: `Remote peer not found for bot ${bot.name}`, status: 502 };
+    }
+    return {
+      bot,
+      peerNodeId,
+      peerUrl: extractHttpUrl(friend?.note),
+    };
+  }
+
+  public async fetchRemoteBotRuntime(botId: string): Promise<{
+    ok: boolean;
+    status: number;
+    code?: string;
+    error?: string;
+    runtime?: RemoteBotRuntimeSnapshot;
+  }> {
+    const target = this.resolveRemoteBotTargetPeer(botId);
+    if ("error" in target) {
+      return { ok: false, status: target.status, error: target.error };
+    }
+    const myNodeId = this.p2p?.getStatus()?.nodeId || this.store.getSnapshot().me.irohNodeId;
+    const res = await this.sendPeerRequest(
+      target.peerNodeId,
+      "/api/p2p/debug/bot-runtime",
+      {
+        fromNodeId: myNodeId,
+        botId: target.bot.id,
+        botName: target.bot.name,
+      },
+      { peerUrl: target.peerUrl, timeoutMs: 8_000 },
+    );
+    const data = res.data;
+    if (data && data.code === "REMOTE_DEBUG_NOT_ALLOWED") {
+      return {
+        ok: false,
+        status: 403,
+        code: "REMOTE_DEBUG_NOT_ALLOWED",
+        error: String(data.error ?? "对方尚未对你开启远程调试权限"),
+      };
+    }
+    if (!res.ok || !data || data.ok === false) {
+      const explicitStatus = typeof data?.status === "number" ? data.status : undefined;
+      return {
+        ok: false,
+        status: explicitStatus ?? (res.transport === "none" ? 502 : 502),
+        ...(typeof data?.code === "string" ? { code: data.code } : {}),
+        error: String(data?.error ?? res.error ?? "对方节点离线或无法连接"),
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      runtime: data.runtime as RemoteBotRuntimeSnapshot,
+    };
+  }
+
+  public async stopRemoteBotTurn(botId: string): Promise<{
+    ok: boolean;
+    status: number;
+    code?: string;
+    error?: string;
+    stopped?: boolean;
+    botId?: string;
+    botName?: string;
+  }> {
+    const target = this.resolveRemoteBotTargetPeer(botId);
+    if ("error" in target) {
+      return { ok: false, status: target.status, error: target.error };
+    }
+    const myNodeId = this.p2p?.getStatus()?.nodeId || this.store.getSnapshot().me.irohNodeId;
+    const res = await this.sendPeerRequest(
+      target.peerNodeId,
+      "/api/p2p/debug/bot-stop",
+      {
+        fromNodeId: myNodeId,
+        botId: target.bot.id,
+        botName: target.bot.name,
+      },
+      { peerUrl: target.peerUrl, timeoutMs: 8_000 },
+    );
+    const data = res.data;
+    if (data && data.code === "REMOTE_DEBUG_NOT_ALLOWED") {
+      return {
+        ok: false,
+        status: 403,
+        code: "REMOTE_DEBUG_NOT_ALLOWED",
+        error: String(data.error ?? "对方尚未对你开启远程调试权限"),
+      };
+    }
+    if (!res.ok || !data || data.ok === false) {
+      const explicitStatus = typeof data?.status === "number" ? data.status : undefined;
+      return {
+        ok: false,
+        status: explicitStatus ?? 502,
+        ...(typeof data?.code === "string" ? { code: data.code } : {}),
+        error: String(data?.error ?? res.error ?? "对方节点离线或无法连接"),
+      };
+    }
+    // Optimistically reset local mirror of remote bot to idle
+    this.store.mutate("p2p_remote_debug_stop_local_sync", (s) => {
+      const b = s.bots.find((item) => item.id === target.bot.id);
+      if (b) {
+        b.busy = false;
+        b.turnPhase = "idle";
+        b.activeThreadId = null;
+        b.currentActivity = null;
+      }
+    });
+    this.lastRemoteStatusAt.delete(target.bot.id);
+    return {
+      ok: true,
+      status: 200,
+      stopped: Boolean(data.stopped),
+      botId: typeof data.botId === "string" ? data.botId : target.bot.id,
+      botName: typeof data.botName === "string" ? data.botName : target.bot.name,
+    };
   }
 }
 

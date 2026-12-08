@@ -1753,6 +1753,16 @@ export function registerP2pAndMiniAppRoutes(
     return { handled: true, status: result.ok ? 200 : 400, payload: result };
   };
 
+  const onP2pDebugBotRuntime = async (body: Record<string, unknown>): Promise<ExtRouteResult> => {
+    const result = sync.handleIncomingRemoteDebugRuntime(body);
+    return { handled: true, status: result.status ?? (result.ok ? 200 : 400), payload: result };
+  };
+
+  const onP2pDebugBotStop = async (body: Record<string, unknown>): Promise<ExtRouteResult> => {
+    const result = sync.handleIncomingRemoteDebugStop(body);
+    return { handled: true, status: result.status ?? (result.ok ? 200 : 400), payload: result };
+  };
+
   const onSyncReconcile = async (body: Record<string, unknown>): Promise<ExtRouteResult> => {
     // Inbound reconcile request from a remote peer
     if (body.mode === "serve" || (typeof body.fromNodeId === "string" && !body.peerNodeId)) {
@@ -3991,6 +4001,8 @@ export function registerP2pAndMiniAppRoutes(
     app.post("/api/p2p/remote-control/screen", (req) => onP2pRemoteControlScreen(req.body ?? {}));
     app.post("/api/p2p/remote-control/action", (req) => onP2pRemoteControlAction(req.body ?? {}));
     app.post("/api/p2p/remote-control/end", (req) => onP2pRemoteControlEnd(req.body ?? {}));
+    app.post("/api/p2p/debug/bot-runtime", (req) => onP2pDebugBotRuntime(req.body ?? {}));
+    app.post("/api/p2p/debug/bot-stop", (req) => onP2pDebugBotStop(req.body ?? {}));
     app.post("/api/remote-control/incoming/:sessionId/respond", (req) =>
       onRemoteControlIncomingRespond(req.params?.sessionId ?? "", req.body ?? {}),
     );
@@ -4159,6 +4171,8 @@ export function registerP2pAndMiniAppRoutes(
     if (pathname === "/api/p2p/remote-control/screen") return onP2pRemoteControlScreen(body);
     if (pathname === "/api/p2p/remote-control/action") return onP2pRemoteControlAction(body);
     if (pathname === "/api/p2p/remote-control/end") return onP2pRemoteControlEnd(body);
+    if (pathname === "/api/p2p/debug/bot-runtime") return onP2pDebugBotRuntime(body);
+    if (pathname === "/api/p2p/debug/bot-stop") return onP2pDebugBotStop(body);
     if (pathname === "/api/skills/import-shared") return onImportSharedSkill(body);
     if (pathname === "/api/messages/forward") return onForwardMessage(body);
     if (pathname === "/api/mini-apps") return onCreateMiniApp(body);

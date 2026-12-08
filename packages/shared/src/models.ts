@@ -16,6 +16,25 @@ export interface UserProfile {
   assistantBotId?: string | null;
   /** Set once the first-run setup is done; until then the app shows the setup flow. */
   onboardedAt?: number | null;
+  /** Friend IDs explicitly authorized to inspect local bot runtime logs and stop stuck turns over P2P. */
+  remoteDebugAllowedFriendIds?: string[];
+}
+
+export interface RemoteBotRuntimeSnapshot {
+  botId: string;
+  botName: string;
+  engine: string;
+  model: string;
+  busy: boolean;
+  turnPhase: string;
+  currentActivity: string | null;
+  activeThreadId: string | null;
+  startedAt: number | null;
+  elapsedMs: number;
+  activeToolCalls: Array<{ id: string; name: string; summary?: string; status: string }>;
+  recentTerminalLines: string[];
+  activeProcessCount: number;
+  fetchedAt: number;
 }
 
 export type FriendRemoteControlPolicy = "off" | "ask" | "direct";

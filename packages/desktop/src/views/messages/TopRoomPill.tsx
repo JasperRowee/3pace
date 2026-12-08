@@ -36,6 +36,7 @@ import {
   RemoteScreenControlModal,
   type RemoteScreenControlTarget,
 } from "../RemoteScreenControlModal.tsx";
+import { RemoteBotDebugModal } from "./RemoteBotDebugModal.tsx";
 import { BrandLogo } from "../studio/BrandLogo.tsx";
 import { ModelBrandIcon, SimpleModelMenu } from "./ComposerControls.tsx";
 import {
@@ -212,6 +213,7 @@ export function TopRoomPill({
   } | null>(null);
   const [routingTick, setRoutingTick] = useState(0);
   const [rcTarget, setRcTarget] = useState<RemoteScreenControlTarget | null>(null);
+  const [remoteDebugBot, setRemoteDebugBot] = useState<Bot | null>(null);
   const hoverOpenTimerRef = useRef<number | null>(null);
   const hoverCloseTimerRef = useRef<number | null>(null);
   const hoverCardRef = useRef<HTMLDivElement | null>(null);
@@ -333,6 +335,7 @@ export function TopRoomPill({
     setRoutingPopover(null);
     setOptimisticHoverEffort(null);
     setRcTarget(null);
+    setRemoteDebugBot(null);
   }, [thread.id]);
 
   const currentGroupRouting: GroupRecipientRouting = useMemo(() => {
@@ -945,15 +948,34 @@ export function TopRoomPill({
                 {dmBot.name}
               </button>
               {dmBot.isRemoteFriendBot ? (
-                <span
-                  className="shrink-0 rounded-full px-2 py-0.5 text-[11px] font-normal text-[var(--ink-secondary)]"
-                  style={{
-                    background: "var(--bg-subtle)",
-                    border: "0.5px solid var(--edge-hairline)",
-                  }}
-                >
-                  来自 {dmBot.ownerName || "好友"}
-                </span>
+                <>
+                  <span
+                    className="shrink-0 rounded-full px-2 py-0.5 text-[11px] font-normal text-[var(--ink-secondary)]"
+                    style={{
+                      background: "var(--bg-subtle)",
+                      border: "0.5px solid var(--edge-hairline)",
+                    }}
+                  >
+                    来自 {dmBot.ownerName || "好友"}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      closeHoverCardImmediately();
+                      setRemoteDebugBot(dmBot);
+                    }}
+                    title={`查看 ${dmBot.name} 的远程运行终端与停止任务`}
+                    className="tp-press inline-flex h-[24px] shrink-0 cursor-pointer items-center gap-1 rounded-full px-2 text-[11px] font-medium text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                    style={{
+                      background: "var(--bg-subtle)",
+                      border: "0.5px solid var(--edge-hairline)",
+                    }}
+                  >
+                    <Terminal size={11} strokeWidth={1.9} />
+                    <span>远程终端</span>
+                  </button>
+                </>
               ) : !hasConnectedEngine ? (
                 <button
                   type="button"
@@ -1100,6 +1122,29 @@ export function TopRoomPill({
                     <span>{phaseStatusLabel(hoveredPhase)}</span>
                   </span>
                 </div>
+                {hoveredBot.isRemoteFriendBot ? (
+                  <button
+                    type="button"
+                    onMouseDown={(e) => {
+                      if (composerActive) e.preventDefault();
+                    }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      const target = hoveredBot;
+                      closeHoverCardImmediately();
+                      setRemoteDebugBot(target);
+                    }}
+                    title={`查看 ${hoveredBot.name} 的远程终端日志或远程停止任务`}
+                    className="tp-press inline-flex h-[23px] shrink-0 cursor-pointer items-center gap-1 rounded-full px-2 text-[11px] font-medium text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                    style={{
+                      background: "var(--bg-subtle)",
+                      border: "0.5px solid var(--edge-hairline)",
+                    }}
+                  >
+                    <Terminal size={11} strokeWidth={1.9} />
+                    <span>远程终端</span>
+                  </button>
+                ) : null}
               </div>
 
               <div
@@ -1438,6 +1483,13 @@ export function TopRoomPill({
 
       {/* Friend DM 1-Click Remote Screen Control Modal */}
       <RemoteScreenControlModal target={rcTarget} onClose={() => setRcTarget(null)} />
+
+      {/* Remote Friend Bot P2P Terminal & Stop Modal */}
+      <RemoteBotDebugModal
+        bot={remoteDebugBot}
+        open={Boolean(remoteDebugBot)}
+        onClose={() => setRemoteDebugBot(null)}
+      />
     </>
   );
 }

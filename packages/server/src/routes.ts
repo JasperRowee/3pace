@@ -9,7 +9,12 @@ import { gzipSync } from "node:zlib";
 import type { ActionCardPayload, ModuleRoutingRule } from "@3pace/shared";
 import { saveModelDomainPrefs, syncArtificialAnalysisScoreboard } from "./ai/aa-sync.ts";
 import { detectLocalModels, ensureOpenCodeHarnessOnDemand, saveAaApiKey } from "./ai/engines.ts";
-import { type ModelLabArenaInput, runModelLabArena } from "./ai/runner.ts";
+import {
+  type ModelLabArenaInput,
+  getLocalBotRuntimeDebug,
+  runModelLabArena,
+  stopLocalBotTurn,
+} from "./ai/runner.ts";
 import { saveUploadedAttachment, serveAttachmentFile, serveDirectAttachmentFile } from "./attachments.ts";
 import {
   clearOrCompactThread,
@@ -607,6 +612,27 @@ export function createRequestHandler(
       }
 
       let params: Record<string, string> | null = null;
+
+      if (method === "GET" && (params = matchPath(pathname, "/api/bots/:botId/remote-debug"))) {
+        const botId = params.botId!;
+        const bot = store.getSnapshot().bots.find((b) => b.id === botId);
+        if (!bot) {
+          sendJson(res, 404, { ok: false, error: `Bot not found: ${botId}` });
+          return;
+        }
+        if (bot.isRemoteFriendBot) {
+          const remoteRes = await p2pMiniApp.sync.fetchRemoteBotRuntime(botId);
+          sendJson(res, remoteRes.status, remoteRes);
+          return;
+        }
+        const runtime = getLocalBotRuntimeDebug(store, botId);
+        if (!runtime) {
+          sendJson(res, 404, { ok: false, error: `Bot runtime unavailable: ${botId}` });
+          return;
+        }
+        sendJson(res, 200, { ok: true, runtime });
+        return;
+      }
 
       if ((method === "GET" || method === "HEAD") && (params = matchPath(pathname, "/api/attachments/:attId/:filename"))) {
         const served = serveAttachmentFile(store, params.attId!, params.filename!, req, res);
@@ -1257,6 +1283,42 @@ export function createRequestHandler(
         sendJson(res, status, out);
         return;
       }
+      if (method === "PATCH" && pathname === "/api/p2p/remote-debug-grants") {
+        const allowedFriendIds = store.mutate("p2p_remote_debug_grants_update", (snap) => {
+          const current = new Set(
+            Array.isArray(snap.me.remoteDebugAllowedFriendIds)
+              ? snap.me.remoteDebugAllowedFriendIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+              : [],
+          );
+          if (Array.isArray(body.allowedFriendIds)) {
+            const next = Array.from(
+              new Set(
+                body.allowedFriendIds
+                  .filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+                  .map((id) => id.trim()),
+              ),
+            );
+            snap.me.remoteDebugAllowedFriendIds = next;
+            return next;
+          }
+          if (typeof body.friendId === "string" && body.friendId.trim()) {
+            const fid = body.friendId.trim();
+            if (body.allowed === true) {
+              current.add(fid);
+            } else {
+              current.delete(fid);
+            }
+            const next = Array.from(current);
+            snap.me.remoteDebugAllowedFriendIds = next;
+            return next;
+          }
+          const next = Array.from(current);
+          snap.me.remoteDebugAllowedFriendIds = next;
+          return next;
+        });
+        sendJson(res, 200, { ok: true, allowedFriendIds });
+        return;
+      }
 
       if (method === "POST" && pathname === "/api/inbox/mark-all-read") {
         sendJson(res, 200, p2pMiniApp.sync.markAllInboxRead());
@@ -1658,6 +1720,22 @@ export function createRequestHandler(
               ? 404
               : 400;
         sendJson(res, status, out);
+        return;
+      }
+      if (method === "POST" && (params = matchPath(pathname, "/api/bots/:botId/remote-stop"))) {
+        const botId = params.botId!;
+        const bot = store.getSnapshot().bots.find((b) => b.id === botId);
+        if (!bot) {
+          sendJson(res, 404, { ok: false, error: `Bot not found: ${botId}` });
+          return;
+        }
+        if (bot.isRemoteFriendBot) {
+          const remoteRes = await p2pMiniApp.sync.stopRemoteBotTurn(botId);
+          sendJson(res, remoteRes.status, remoteRes);
+          return;
+        }
+        const stopped = stopLocalBotTurn(store, botId);
+        sendJson(res, 200, { ok: true, stopped, botId: bot.id, botName: bot.name });
         return;
       }
       if (method === "PATCH" && (params = matchPath(pathname, "/api/bots/:botId"))) return sendJson(res, 200, crud.patchBot(params.botId!, body));

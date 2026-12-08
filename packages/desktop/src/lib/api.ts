@@ -59,6 +59,7 @@ import type {
   ModelTierSlot,
   ModuleRoutingRule,
   Project,
+  RemoteBotRuntimeSnapshot,
   RhythmDesignFirst,
   RoutineItem,
   RuntimeEnvironmentStatus,
@@ -1797,6 +1798,76 @@ export const desktopApi = {
       { method: "PATCH", body: JSON.stringify({ policy }) },
     );
     return { ok: res.ok && res.data?.ok !== false, error: res.data?.error };
+  },
+
+  async updateRemoteDebugGrants(
+    payload: { friendId: string; allowed: boolean } | { allowedFriendIds: string[] },
+  ): Promise<{ ok: boolean; allowedFriendIds: string[] }> {
+    const res = await reqJson<{ ok?: boolean; allowedFriendIds?: string[] }>(
+      "/api/p2p/remote-debug-grants",
+      { method: "PATCH", body: JSON.stringify(payload) },
+    );
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      allowedFriendIds: Array.isArray(res.data?.allowedFriendIds) ? res.data.allowedFriendIds : [],
+    };
+  },
+
+  async fetchBotRemoteDebug(
+    botId: string,
+  ): Promise<{ ok: boolean; runtime?: RemoteBotRuntimeSnapshot; error?: string; code?: string }> {
+    const res = await reqJson<{
+      ok?: boolean;
+      runtime?: RemoteBotRuntimeSnapshot;
+      error?: string;
+      code?: string;
+    }>(`/api/bots/${encodeURIComponent(botId)}/remote-debug`);
+    if (res.ok && res.data?.ok !== false && res.data?.runtime) {
+      return { ok: true, runtime: res.data.runtime };
+    }
+    const inferredCode =
+      res.data?.code ??
+      (res.status === 403 ? "REMOTE_DEBUG_NOT_ALLOWED" : res.status === 503 ? "PEER_OFFLINE" : undefined);
+    return {
+      ok: false,
+      error:
+        res.data?.error ??
+        (res.status === 403
+          ? "对方尚未为你开启远程调试权限"
+          : res.status === 0
+            ? "无法连接本机服务"
+            : `获取远程终端失败 (HTTP ${res.status})`),
+      code: inferredCode,
+    };
+  },
+
+  async stopBotRemoteTurn(
+    botId: string,
+  ): Promise<{ ok: boolean; stopped?: boolean; error?: string; code?: string }> {
+    const res = await reqJson<{
+      ok?: boolean;
+      stopped?: boolean;
+      error?: string;
+      code?: string;
+    }>(`/api/bots/${encodeURIComponent(botId)}/remote-stop`, {
+      method: "POST",
+      body: "{}",
+    });
+    if (res.ok && res.data?.ok !== false) {
+      return { ok: true, stopped: res.data?.stopped ?? true };
+    }
+    return {
+      ok: false,
+      stopped: false,
+      error:
+        res.data?.error ??
+        (res.status === 403
+          ? "对方尚未为你开启远程调试权限"
+          : res.status === 0
+            ? "无法连接本机服务"
+            : `远程停止任务失败 (HTTP ${res.status})`),
+      code: res.data?.code ?? (res.status === 403 ? "REMOTE_DEBUG_NOT_ALLOWED" : undefined),
+    };
   },
 
   async fetchIncomingRemoteSessions(): Promise<Array<{

@@ -100,6 +100,7 @@ import {
   RemoteScreenControlModal,
   type RemoteScreenControlTarget,
 } from "../RemoteScreenControlModal.tsx";
+import { RemoteBotDebugModal } from "./RemoteBotDebugModal.tsx";
 
 const API_ORIGIN =
   typeof window !== "undefined" && window.location.protocol === "file:"
@@ -2958,6 +2959,7 @@ function DockMembersTab({
   const { snapshot, updateGroup, updateProject, refreshSnapshot, openThread } = useAppState();
   const [showAddExisting, setShowAddExisting] = useState(false);
   const [quickCreateBotOpen, setQuickCreateBotOpen] = useState(false);
+  const [remoteDebugBot, setRemoteDebugBot] = useState<Bot | null>(null);
 
   // DM -> Auto-Create Group picker state
   const [dmPickerOpen, setDmPickerOpen] = useState(false);
@@ -2972,6 +2974,7 @@ function DockMembersTab({
     setDmSelectedFriendIds([]);
     setDmSelectedBotIds([]);
     setDmGroupNameDraft("");
+    setRemoteDebugBot(null);
   }, [threadId]);
 
   const thread = useMemo(
@@ -3200,9 +3203,26 @@ function DockMembersTab({
                 {dmBot.busy ? "思考中" : "在线"}
               </Badge>
             </div>
-            <div className="text-[11px] text-[var(--ink-tertiary)]">
-              宿主设备：{dmBot.ownerDeviceName} ({dmBot.ownerName})
+            <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--ink-tertiary)]">
+              <span className="truncate">
+                宿主设备：{dmBot.ownerDeviceName} ({dmBot.ownerName})
+              </span>
+              {dmBot.isRemoteFriendBot ? (
+                <Button
+                  size="xs"
+                  variant="secondary"
+                  onClick={() => setRemoteDebugBot(dmBot)}
+                  title={`查看 ${dmBot.name} 的远程终端日志或远程停止任务`}
+                >
+                  <Terminal size={11} /> 远程终端
+                </Button>
+              ) : null}
             </div>
+            <RemoteBotDebugModal
+              bot={remoteDebugBot}
+              open={Boolean(remoteDebugBot)}
+              onClose={() => setRemoteDebugBot(null)}
+            />
           </div>
         ) : dmFriend ? (
           <div
@@ -3735,6 +3755,14 @@ function DockMembersTab({
                 </div>
 
                 <div className="flex shrink-0 items-center gap-1">
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    onClick={() => setRemoteDebugBot(bot)}
+                    title={`查看 ${bot.name} 的远程终端日志或远程停止任务`}
+                  >
+                    <Terminal size={11} /> 远程终端
+                  </Button>
                   {onMentionBot ? (
                     <Button size="xs" variant="ghost" onClick={() => onMentionBot(bot.name)}>
                       <AtSign size={11} /> TA
@@ -3773,6 +3801,12 @@ function DockMembersTab({
             });
           }
         }}
+      />
+
+      <RemoteBotDebugModal
+        bot={remoteDebugBot}
+        open={Boolean(remoteDebugBot)}
+        onClose={() => setRemoteDebugBot(null)}
       />
     </div>
   );

@@ -14,6 +14,7 @@ import {
   Mail,
   Monitor,
   RefreshCw,
+  Reply,
   ShieldCheck,
   UserPlus,
   Users,
@@ -151,6 +152,10 @@ export function InboxView() {
   const [feedbackBusyId, setFeedbackBusyId] = useState<string | null>(null);
   const [optimisticFeedback, setOptimisticFeedback] = useState<Record<string, "always" | "less">>({});
   const [showMutedDrawer, setShowMutedDrawer] = useState(false);
+  const [replyOpenId, setReplyOpenId] = useState<string | null>(null);
+  const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
+  const [replyBusyId, setReplyBusyId] = useState<string | null>(null);
+  const [replyResultNotice, setReplyResultNotice] = useState<{ itemId: string; threadId?: string } | null>(null);
   const didInitialAutoMarkRef = useRef(false);
   const autoMarkedIdsRef = useRef<Set<string>>(new Set());
   const autoMarkingRef = useRef(false);
@@ -339,14 +344,29 @@ export function InboxView() {
 
     const affectedIds: string[] = [item.id];
     if (feedback === "less") {
-      const normFrom = (item.fromName ?? "").trim().toLowerCase();
-      const normTitle = (item.title ?? "").trim().toLowerCase();
-      for (const other of mailboxItems) {
-        if (other.id === item.id) continue;
-        const otherFrom = (other.fromName ?? "").trim().toLowerCase();
-        const otherTitle = (other.title ?? "").trim().toLowerCase();
-        if ((normFrom && otherFrom === normFrom) || (normTitle && otherTitle === normTitle)) {
-          affectedIds.push(other.id);
+      if (item.kind === "script_routine_alert") {
+        const meta = item.metadata ?? {};
+        const routineId = typeof meta.routineId === "string" ? meta.routineId.trim() : "";
+        const routineName = typeof meta.routineName === "string" ? meta.routineName.trim().toLowerCase() : "";
+        for (const other of reminderItems) {
+          if (other.id === item.id || other.kind !== "script_routine_alert") continue;
+          const oMeta = other.metadata ?? {};
+          const oId = typeof oMeta.routineId === "string" ? oMeta.routineId.trim() : "";
+          const oName = typeof oMeta.routineName === "string" ? oMeta.routineName.trim().toLowerCase() : "";
+          if ((routineId && oId === routineId) || (routineName && oName === routineName)) {
+            affectedIds.push(other.id);
+          }
+        }
+      } else {
+        const normFrom = (item.fromName ?? "").trim().toLowerCase();
+        const normTitle = (item.title ?? "").trim().toLowerCase();
+        for (const other of mailboxItems) {
+          if (other.id === item.id) continue;
+          const otherFrom = (other.fromName ?? "").trim().toLowerCase();
+          const otherTitle = (other.title ?? "").trim().toLowerCase();
+          if ((normFrom && otherFrom === normFrom) || (normTitle && otherTitle === normTitle)) {
+            affectedIds.push(other.id);
+          }
         }
       }
     }
@@ -398,6 +418,41 @@ export function InboxView() {
       );
     } finally {
       setFeedbackBusyId(null);
+    }
+  };
+
+  const handleSubmitEmailReply = async (item: ExtendedInboxItem) => {
+    const instruction = (replyDrafts[item.id] ?? "").trim();
+    if (!instruction || replyBusyId === item.id) return;
+    setReplyBusyId(item.id);
+    setActionError(null);
+    autoMarkItemRead(item);
+    try {
+      const res = await desktopApi.replyToInboxEmail(item.id, instruction);
+      if (res.ok) {
+        setReplyDrafts((prev) => {
+          const next = { ...prev };
+          delete next[item.id];
+          return next;
+        });
+        setReplyOpenId(null);
+        setReplyResultNotice({ itemId: item.id, threadId: res.threadId });
+        setScanNotice("已让 Celine 开始起草回复，请在会话中查看并确认发送。");
+        await refreshSnapshot();
+        if (res.threadId) {
+          openThread(res.threadId);
+        }
+      } else {
+        setActionError(res.error || "发起起草回复失败，请稍后重试");
+      }
+    } catch (err) {
+      setActionError(
+        err instanceof Error && err.message
+          ? `发起起草回复失败：${err.message}`
+          : "发起起草回复失败，请检查网络连接",
+      );
+    } finally {
+      setReplyBusyId(null);
     }
   };
 
@@ -1353,6 +1408,9 @@ export function InboxView() {
 
                     if (item.kind === "script_routine_alert") {
                       const isExpanded = Boolean(expandedIds[item.id]);
+                      const activeFeedback = optimisticFeedback[item.id] ?? item.feedback ?? null;
+                      const isMuted = activeFeedback === "less";
+                      const isFeedbackBusy = feedbackBusyId === item.id;
                       const meta = item.metadata ?? {};
                       const routineName =
                         typeof meta.routineName === "string" && meta.routineName.trim()
@@ -1390,6 +1448,43 @@ export function InboxView() {
                         item.summary || item.message || (exitCode !== null ? `脚本退出码 ${exitCode}` : "脚本巡检检测到异常");
                       const detailOutput = outputSnippet || item.body || "";
                       const hasExpandableDetail = Boolean(command || detailOutput);
+
+                      if (isMuted) {
+                        return (
+                          <div
+                            key={item.id}
+                            className="flex items-center justify-between gap-3 rounded-[12px] px-3.5 py-2.5"
+                            style={{
+                              background: "var(--bg-panel)",
+                              border: "0.5px solid var(--edge-hairline)",
+                              opacity: 0.62,
+                            }}
+                          >
+                            <div className="flex min-w-0 items-center gap-2">
+                              <BellOff size={13} className="shrink-0" style={{ color: "var(--ink-muted)" }} />
+                              <span
+                                className="truncate"
+                                style={{ fontSize: 12.5, fontWeight: 450, color: "var(--ink-secondary)" }}
+                              >
+                                {headline}
+                              </span>
+                              <span
+                                className="shrink-0 rounded-full px-2 py-0.5"
+                                style={{
+                                  fontSize: 10.5,
+                                  background: "var(--bg-subtle)",
+                                  color: "var(--ink-muted)",
+                                }}
+                              >
+                                已不再推送
+                              </span>
+                            </div>
+                            <span className="tp-tabular shrink-0" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                              {formatRelativeTime(item.createdAt)}
+                            </span>
+                          </div>
+                        );
+                      }
 
                       return (
                         <div
@@ -1472,20 +1567,41 @@ export function InboxView() {
                                   </span>
                                 ) : null}
                               </div>
-                              {targetThreadId ? (
+                              <div className="flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
                                 <button
                                   type="button"
+                                  disabled={isFeedbackBusy}
                                   onClick={(e) => {
                                     e.stopPropagation();
-                                    autoMarkItemRead(item);
-                                    openThread(targetThreadId);
+                                    void handleSubmitFeedback(item, "less");
                                   }}
-                                  className="tp-btn tp-btn-secondary tp-btn-xs"
+                                  className="tp-press inline-flex h-[26px] items-center gap-1 rounded-full px-2.5 transition-colors hover:bg-[var(--bg-hover)] cursor-pointer disabled:opacity-50"
+                                  style={{
+                                    fontSize: 11.5,
+                                    fontWeight: 400,
+                                    background: "transparent",
+                                    color: "var(--ink-secondary)",
+                                    border: "0.5px solid var(--edge-hairline)",
+                                  }}
                                 >
-                                  <span>{resolvedGroupId ? "进入群聊" : "查看会话"}</span>
-                                  <ArrowRight size={12} />
+                                  <BellOff size={11} />
+                                  <span>{isZh ? "不再推送" : t("inbox.feedback_less", "Mute")}</span>
                                 </button>
-                              ) : null}
+                                {targetThreadId ? (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      autoMarkItemRead(item);
+                                      openThread(targetThreadId);
+                                    }}
+                                    className="tp-btn tp-btn-secondary tp-btn-xs"
+                                  >
+                                    <span>{resolvedGroupId ? "进入群聊" : "查看会话"}</span>
+                                    <ArrowRight size={12} />
+                                  </button>
+                                ) : null}
+                              </div>
                             </div>
                           </div>
 
@@ -1672,13 +1788,13 @@ export function InboxView() {
                             </div>
                           </div>
 
-                          {/* Assistant Feedback Pills: 以后必推 / 不再推送 */}
+                          {/* Assistant Feedback Pills & Quick Reply: 以后必推 / 不再推送 / 回复 */}
                           <div
                             className="flex flex-wrap items-center justify-between gap-2 pt-2"
                             style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
                             onClick={(e) => e.stopPropagation()}
                           >
-                            <div className="flex items-center gap-1.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
                               <button
                                 type="button"
                                 disabled={isFeedbackBusy}
@@ -1723,6 +1839,28 @@ export function InboxView() {
                                 <BellOff size={11.5} />
                                 <span>{isZh ? "不再推送" : t("inbox.feedback_less", "Mute")}</span>
                               </button>
+
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setReplyOpenId((prev) => (prev === item.id ? null : item.id));
+                                }}
+                                className="tp-press inline-flex h-[26px] items-center gap-1.5 rounded-full px-2.5 transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
+                                style={{
+                                  fontSize: 11.5,
+                                  fontWeight: replyOpenId === item.id ? 500 : 400,
+                                  background: replyOpenId === item.id ? "var(--bg-subtle)" : "transparent",
+                                  color: replyOpenId === item.id ? "var(--ink-primary)" : "var(--ink-secondary)",
+                                  border:
+                                    replyOpenId === item.id
+                                      ? "0.5px solid var(--edge-strong)"
+                                      : "0.5px solid var(--edge-hairline)",
+                                }}
+                              >
+                                <Reply size={11.5} />
+                                <span>{isZh ? "回复" : "Reply"}</span>
+                              </button>
                             </div>
 
                             {activeFeedback === "always" ? (
@@ -1743,6 +1881,83 @@ export function InboxView() {
                               </button>
                             ) : null}
                           </div>
+
+                          {/* Inline Email Reply Bar */}
+                          {replyOpenId === item.id ? (
+                            <div
+                              className="flex flex-wrap items-center gap-2 rounded-[10px] px-3 py-2"
+                              style={{
+                                background: "var(--bg-subtle)",
+                                border: "0.5px solid var(--edge-hairline)",
+                              }}
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <input
+                                autoFocus
+                                value={replyDrafts[item.id] ?? ""}
+                                onChange={(e) =>
+                                  setReplyDrafts((prev) => ({ ...prev, [item.id]: e.target.value }))
+                                }
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                                    e.preventDefault();
+                                    void handleSubmitEmailReply(item);
+                                  } else if (e.key === "Escape") {
+                                    setReplyOpenId(null);
+                                  }
+                                }}
+                                disabled={replyBusyId === item.id}
+                                placeholder="输入回复要求，例如：用英语问他卡号后四位…"
+                                className="min-w-[180px] flex-1 border-0 bg-transparent outline-none"
+                                style={{ fontSize: 12.5, color: "var(--ink-primary)" }}
+                              />
+                              <div className="flex shrink-0 items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  disabled={
+                                    replyBusyId === item.id || !(replyDrafts[item.id] ?? "").trim()
+                                  }
+                                  onClick={() => void handleSubmitEmailReply(item)}
+                                  className="tp-btn tp-btn-primary tp-btn-xs"
+                                >
+                                  {replyBusyId === item.id ? "起草中…" : "让 Celine 起草回复"}
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label="取消回复"
+                                  onClick={() => setReplyOpenId(null)}
+                                  className="inline-flex h-6 w-6 items-center justify-center rounded-full border-0 bg-transparent text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                                >
+                                  <X size={12} />
+                                </button>
+                              </div>
+                            </div>
+                          ) : null}
+
+                          {replyResultNotice?.itemId === item.id ? (
+                            <div
+                              className="flex items-center justify-between gap-2 rounded-[10px] px-3 py-1.5"
+                              style={{
+                                background: "var(--bg-subtle)",
+                                border: "0.5px solid var(--edge-hairline)",
+                                fontSize: 12,
+                                color: "var(--ink-secondary)",
+                              }}
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <span>已交给 Celine 起草回复</span>
+                              {replyResultNotice.threadId ? (
+                                <button
+                                  type="button"
+                                  onClick={() => openThread(replyResultNotice.threadId!)}
+                                  className="tp-btn tp-btn-secondary tp-btn-xs"
+                                >
+                                  <span>前往会话确认</span>
+                                  <ArrowRight size={11.5} />
+                                </button>
+                              ) : null}
+                            </div>
+                          ) : null}
                         </article>
                       );
                     })

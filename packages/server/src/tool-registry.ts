@@ -1,4 +1,7 @@
 import { createHash } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {
   type ActionCardPayload,
   type AppBootstrapSnapshot,
@@ -10,8 +13,10 @@ import {
   type LiveBrowserActionPayload,
   type LiveBrowserActionType,
   type Message,
+  type MountedFolder,
   canFileAccessManage,
 } from "@3pace/shared";
+import { saveUploadedAttachment } from "./attachments.ts";
 import {
   generateImage,
   generateVideo,
@@ -149,6 +154,7 @@ export const TOOL_DESCRIPTORS: ToolDescriptor[] = [
   { name: "celine_watchlist_upsert", category: "automation", description: "新增或更新 Celine 持久化待办与去重账本条目 (celine-watchlist.json)", surface: "read" },
   { name: "request_login_card", category: "mini_app", description: "生成动态安全登录卡 (login_challenge)，让用户在安全表单中填写账号/密码/邮箱验证码，凭据仅在内存中透传绝不落盘", surface: "read" },
   { name: "render_pdf_template", category: "docs", description: "从 PDF 模板文档（支持多页按 pageName/pageIndex/allPages 选择与 overrides 覆盖字段）渲染矢量 A4 PDF 并可选直接发送到当前会话", surface: "read" },
+  { name: "import_local_files_to_docs", category: "docs", description: "批量导入本地文件或文件夹（支持 .pdf/.md/.txt/.csv/.json，目录最多递归 3 层）到 3pace 文档库（支持自定义分类、自动去重）或挂载目录到工作区", surface: "read" },
 ];
 
 export interface ToolInvokeInput {
@@ -666,6 +672,37 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
       expiresAt: typeof args.expiresAt === "number" ? args.expiresAt : undefined,
     });
     return { ok: true, status: "executed", code: "OK", data: res as unknown as Record<string, unknown> };
+  }
+
+  if (input.tool === "import_local_files_to_docs") {
+    const args = input.args ?? {};
+    const rawPaths = Array.isArray(args.paths)
+      ? args.paths.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+      : typeof args.path === "string" && args.path.trim()
+        ? [args.path.trim()]
+        : [];
+    if (rawPaths.length === 0) {
+      return {
+        ok: false,
+        status: "confirmation_required",
+        code: "INVALID_ARGS",
+        reason: "paths (non-empty array of local file or directory paths) is required",
+      };
+    }
+    const res = importLocalFilesToDocs(store, {
+      paths: rawPaths,
+      projectId: typeof args.projectId === "string" && args.projectId.trim() ? args.projectId.trim() : undefined,
+      category: typeof args.category === "string" && args.category.trim() ? args.category.trim() : undefined,
+      visibility: args.visibility === "shared" ? "shared" : "private",
+      mode: args.mode === "mount_folder" ? "mount_folder" : "import_docs",
+      createdByBotId: input.botId ?? null,
+    });
+    return {
+      ok: true,
+      status: "executed",
+      code: "OK",
+      data: res as unknown as Record<string, unknown>,
+    };
   }
 
   if (input.tool === "request_login_card") {
@@ -2378,5 +2415,261 @@ export async function invokeRenderPdfTemplateAsync(
     status: "executed",
     code: "OK",
     data: { ...res },
+  };
+}
+
+const SUPPORTED_IMPORT_EXTENSIONS = new Set([".pdf", ".md", ".txt", ".csv", ".json"]);
+const SKIPPED_IMPORT_DIRS = new Set([".git", "node_modules", ".next", "dist", "build", "__pycache__"]);
+const MAX_IMPORT_DIR_DEPTH = 3;
+const MAX_IMPORT_TEXT_BYTES = 2 * 1024 * 1024;
+
+function resolveUserLocalPath(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed === "~") return os.homedir();
+  if (trimmed.startsWith("~/")) return path.join(os.homedir(), trimmed.slice(2));
+  return path.resolve(trimmed);
+}
+
+function collectSupportedLocalFiles(inputPaths: string[]): string[] {
+  const collected: string[] = [];
+  const seen = new Set<string>();
+
+  const walk = (targetPath: string, depth: number) => {
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(targetPath);
+    } catch {
+      return;
+    }
+    if (stat.isFile()) {
+      const ext = path.extname(targetPath).toLowerCase();
+      if (SUPPORTED_IMPORT_EXTENSIONS.has(ext) && !seen.has(targetPath)) {
+        seen.add(targetPath);
+        collected.push(targetPath);
+      }
+      return;
+    }
+    if (stat.isDirectory() && depth < MAX_IMPORT_DIR_DEPTH) {
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(targetPath, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (entry.name.startsWith(".") || SKIPPED_IMPORT_DIRS.has(entry.name)) continue;
+        walk(path.join(targetPath, entry.name), depth + 1);
+      }
+    }
+  };
+
+  for (const rawPath of inputPaths) {
+    walk(resolveUserLocalPath(rawPath), 0);
+  }
+  return collected;
+}
+
+export interface ImportLocalFilesToDocsInput {
+  paths: string[];
+  projectId?: string;
+  category?: string;
+  visibility?: "private" | "shared";
+  mode?: "import_docs" | "mount_folder";
+  createdByBotId?: string | null;
+}
+
+export interface ImportLocalFilesToDocsResult {
+  ok: true;
+  importedCount: number;
+  skippedCount: number;
+  docs: Array<{ id: string; title: string; kind: DocItem["kind"]; category?: string }>;
+  mountedFolders?: MountedFolder[];
+}
+
+export function importLocalFilesToDocs(
+  store: ThreePaceStore,
+  input: ImportLocalFilesToDocsInput,
+): ImportLocalFilesToDocsResult {
+  const projectId = input.projectId?.trim() || null;
+  const category = input.category?.trim() || undefined;
+  const visibility: "private" | "shared" = input.visibility === "shared" ? "shared" : "private";
+  const mode = input.mode === "mount_folder" ? "mount_folder" : "import_docs";
+
+  if (mode === "mount_folder") {
+    let importedCount = 0;
+    let skippedCount = 0;
+    const mounted: MountedFolder[] = [];
+    store.mutate("local_folders_mounted", (snap) => {
+      const now = Date.now();
+      for (const rawPath of input.paths) {
+        const resolved = resolveUserLocalPath(rawPath);
+        let targetDir = resolved;
+        try {
+          const st = fs.statSync(resolved);
+          if (st.isFile()) targetDir = path.dirname(resolved);
+          else if (!st.isDirectory()) {
+            skippedCount += 1;
+            continue;
+          }
+        } catch {
+          skippedCount += 1;
+          continue;
+        }
+        const alreadyMounted = (snap.mountedFolders ?? []).some(
+          (f) => path.resolve(f.rootPath) === targetDir && (f.projectId ?? null) === projectId,
+        );
+        if (alreadyMounted) {
+          skippedCount += 1;
+          continue;
+        }
+        const folder: MountedFolder = {
+          id: makeId("fld"),
+          name: path.basename(targetDir) || targetDir,
+          rootPath: targetDir,
+          projectId,
+          addedAt: now,
+        };
+        snap.mountedFolders.push(folder);
+        mounted.push(folder);
+        importedCount += 1;
+      }
+    });
+    return {
+      ok: true,
+      importedCount,
+      skippedCount,
+      docs: [],
+      mountedFolders: mounted,
+    };
+  }
+
+  const files = collectSupportedLocalFiles(input.paths);
+  let importedCount = 0;
+  let skippedCount = 0;
+  const createdSummaries: Array<{ id: string; title: string; kind: DocItem["kind"]; category?: string }> = [];
+
+  // Pre-check existing docs for deduplication before copying files into dataDir/attachments
+  const existingDocs = store.getSnapshotReadOnly().docs ?? [];
+  const existingPdfKeys = new Set(
+    existingDocs
+      .filter((d) => d.kind === "pdf" && typeof d.pdfFileName === "string" && d.pdfFileName.trim().length > 0)
+      .map((d) => `${(d.projectId ?? "")}::${d.pdfFileName!.trim().toLowerCase()}`),
+  );
+  const existingTextDocKeys = new Set(
+    existingDocs
+      .filter((d) => d.kind === "doc")
+      .map((d) => `${(d.projectId ?? "")}::${(d.title ?? "").trim().toLowerCase()}`),
+  );
+
+  const stagedDocs: Array<Omit<DocItem, "ownerId" | "ownerName" | "ownerNodeId">> = [];
+  const now = Date.now();
+
+  for (const filePath of files) {
+    const ext = path.extname(filePath).toLowerCase();
+    const baseName = path.basename(filePath);
+    const stemTitle = baseName.slice(0, baseName.length - ext.length).trim() || baseName;
+
+    if (ext === ".pdf") {
+      const dedupeKey = `${projectId ?? ""}::${baseName.toLowerCase()}`;
+      if (existingPdfKeys.has(dedupeKey)) {
+        skippedCount += 1;
+        continue;
+      }
+      try {
+        const uploaded = saveUploadedAttachment(store, {
+          name: baseName,
+          mimeType: "application/pdf",
+          sourcePath: filePath,
+        });
+        existingPdfKeys.add(dedupeKey);
+        stagedDocs.push({
+          id: makeId("doc"),
+          title: stemTitle,
+          kind: "pdf",
+          projectId,
+          groupId: null,
+          ...(category ? { category } : {}),
+          visibility,
+          grants: [],
+          content: "",
+          pdfUrl: uploaded.attachment.url,
+          pdfAttachmentId: uploaded.attachment.id,
+          pdfFileName: uploaded.attachment.name,
+          pdfSizeBytes: uploaded.attachment.sizeBytes,
+          createdBy: input.createdByBotId ? "bot" : "person",
+          createdByBotId: input.createdByBotId ?? null,
+          createdAt: now,
+          updatedAt: now,
+        });
+      } catch {
+        skippedCount += 1;
+      }
+    } else {
+      const dedupeKey = `${projectId ?? ""}::${stemTitle.toLowerCase()}`;
+      if (existingTextDocKeys.has(dedupeKey)) {
+        skippedCount += 1;
+        continue;
+      }
+      try {
+        const st = fs.statSync(filePath);
+        if (st.size > MAX_IMPORT_TEXT_BYTES) {
+          skippedCount += 1;
+          continue;
+        }
+        const content = fs.readFileSync(filePath, "utf8");
+        existingTextDocKeys.add(dedupeKey);
+        stagedDocs.push({
+          id: makeId("doc"),
+          title: stemTitle,
+          kind: "doc",
+          projectId,
+          groupId: null,
+          ...(category ? { category } : {}),
+          visibility,
+          grants: [],
+          content,
+          createdBy: input.createdByBotId ? "bot" : "person",
+          createdByBotId: input.createdByBotId ?? null,
+          createdAt: now,
+          updatedAt: now,
+        });
+      } catch {
+        skippedCount += 1;
+      }
+    }
+  }
+
+  if (stagedDocs.length > 0 || category) {
+    store.mutate("local_files_imported_to_docs", (snap) => {
+      if (category) {
+        const cats = (snap.docCategories ??= []);
+        if (!cats.includes(category)) {
+          cats.push(category);
+        }
+      }
+      for (const staged of stagedDocs) {
+        const doc: DocItem = {
+          ...staged,
+          ownerId: snap.me.id,
+          ownerName: snap.me.name,
+          ...(snap.me.irohNodeId ? { ownerNodeId: snap.me.irohNodeId } : {}),
+        };
+        snap.docs.unshift(doc);
+        importedCount += 1;
+        createdSummaries.push({
+          id: doc.id,
+          title: doc.title,
+          kind: doc.kind,
+          ...(doc.category ? { category: doc.category } : {}),
+        });
+      }
+    });
+  }
+
+  return {
+    ok: true,
+    importedCount,
+    skippedCount,
+    docs: createdSummaries,
   };
 }

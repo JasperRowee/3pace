@@ -1008,6 +1008,8 @@ export interface ScriptRoutineConfig {
   onFailureThreadId?: string | null;
   /** Notification mode on non-zero exit. Defaults to "inbox_only" to avoid spamming group chats. */
   notifyMode?: "inbox_only" | "chat_and_wake";
+  /** When true, failures do not create new script_routine_alert inbox items or push notifications */
+  muted?: boolean;
   lastRunAt?: number | null;
   lastExitCode?: number | null;
   lastOutputSnippet?: string | null;
@@ -1331,6 +1333,8 @@ export interface DocItem {
   isRemoteShared?: boolean;
   projectId?: string | null;
   groupId?: string | null;
+  /** Optional user-defined document category (e.g. "产品宣传图", "合同发票") */
+  category?: string;
   /** Google Workspace model: default private, explicit grants for friends or projects */
   visibility: "private" | "shared";
   grants: FileAccessGrant[];
@@ -1592,6 +1596,7 @@ export interface AppBootstrapSnapshot {
   artifacts: ArtifactItem[];
   processes: BackgroundProcessItem[];
   docs: DocItem[];
+  docCategories?: string[];
   mountedFolders: MountedFolder[];
   miniApps: MiniAppItem[];
   routines: RoutineItem[];

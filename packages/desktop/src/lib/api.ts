@@ -855,8 +855,36 @@ export const desktopApi = {
     return res.ok && res.data ? (res.data.doc ?? res.data) : null;
   },
 
-  patchDoc: (docId: string, patch: Partial<DocItem>) =>
+  patchDoc: (docId: string, patch: Omit<Partial<DocItem>, "category"> & { category?: string | null }) =>
     reqJson(`/api/docs/${encodeURIComponent(docId)}`, { method: "PATCH", body: JSON.stringify(patch) }).then((r) => r.ok),
+
+  updateDoc: (docId: string, patch: Omit<Partial<DocItem>, "category"> & { category?: string | null }) =>
+    reqJson(`/api/docs/${encodeURIComponent(docId)}`, { method: "PATCH", body: JSON.stringify(patch) }).then((r) => r.ok),
+
+  async addDocCategory(name: string): Promise<string[] | null> {
+    const res = await reqJson<{ ok?: boolean; categories?: string[]; docCategories?: string[] } | string[]>(
+      "/api/doc-categories",
+      {
+        method: "POST",
+        body: JSON.stringify({ name }),
+      },
+    );
+    if (!res.ok || !res.data) return null;
+    if (Array.isArray(res.data)) return res.data;
+    return res.data.categories ?? res.data.docCategories ?? null;
+  },
+
+  async deleteDocCategory(name: string): Promise<string[] | null> {
+    const res = await reqJson<{ ok?: boolean; categories?: string[]; docCategories?: string[] } | string[]>(
+      `/api/doc-categories/${encodeURIComponent(name)}`,
+      {
+        method: "DELETE",
+      },
+    );
+    if (!res.ok || !res.data) return null;
+    if (Array.isArray(res.data)) return res.data;
+    return res.data.categories ?? res.data.docCategories ?? null;
+  },
 
   deleteDoc: (docId: string) =>
     reqJson(`/api/docs/${encodeURIComponent(docId)}`, { method: "DELETE" }).then((r) => r.ok),
@@ -1884,6 +1912,24 @@ export const desktopApi = {
       { method: "POST", body: JSON.stringify({ feedback }) },
     );
     return { ok: res.ok && res.data?.ok !== false, config: res.data?.config };
+  },
+
+  async replyToInboxEmail(
+    itemId: string,
+    instruction: string,
+  ): Promise<{ ok: boolean; threadId?: string; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; threadId?: string; error?: string }>(
+      `/api/inbox/${encodeURIComponent(itemId)}/reply`,
+      {
+        method: "POST",
+        body: JSON.stringify({ instruction }),
+      },
+    );
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      threadId: res.data?.threadId,
+      error: res.data?.error ?? (!res.ok ? `发起回复失败 (HTTP ${res.status})` : undefined),
+    };
   },
 
   async markInboxRead(payload: { ids?: string[]; bucket?: "reminders" | "mailbox" | "all" }): Promise<boolean> {

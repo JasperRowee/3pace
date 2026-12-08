@@ -985,6 +985,11 @@ export async function handleExtendedGetRoute(
     return { handled: true, status: 200, payload: { ok: true, config } };
   }
 
+  if (cleanPath === "/api/doc-categories") {
+    const categories = store.getSnapshot().docCategories ?? [];
+    return { handled: true, status: 200, payload: { ok: true, categories } };
+  }
+
   if (cleanPath === "/api/inbox") {
     const rawInbox = store.getSnapshot().inbox ?? [];
     const normalized = rawInbox.map((item) => normalizeInboxItemBucket(item));
@@ -2802,6 +2807,17 @@ export async function handleExtendedMutationRoute(
     const targetTitleKey = normalizeMatchKey(existing.title);
 
     const config = addHeartbeatFeedbackRule(store.dataDir, feedback, derivedRule);
+    let mutedRoutineId: string | null = null;
+    if (existing.kind === "script_routine_alert" && feedback === "less") {
+      const routineId =
+        typeof existing.metadata?.routineId === "string" ? existing.metadata.routineId.trim() : "";
+      if (routineId) {
+        const patched = patchScriptRoutine(store, routineId, { muted: true });
+        if (patched.ok) {
+          mutedRoutineId = routineId;
+        }
+      }
+    }
     const mutateResult = store.mutate<{ item: InboxItem; affectedCount: number } | null>(
       "inbox_item_feedback",
       (snap) => {
@@ -2847,8 +2863,147 @@ export async function handleExtendedMutationRoute(
         affectedCount: mutateResult.affectedCount,
         config,
         ruleText: derivedRule,
+        ...(mutedRoutineId ? { mutedRoutineId } : {}),
       },
     };
+  }
+
+  const inboxReplyParams = method === "POST" ? matchPath(pathname, "/api/inbox/:id/reply") : null;
+  if (inboxReplyParams?.id) {
+    const instruction = typeof body.instruction === "string" ? body.instruction.trim() : "";
+    if (!instruction) {
+      return {
+        handled: true,
+        status: 400,
+        payload: { ok: false, error: "instruction is required" },
+      };
+    }
+    const itemId = inboxReplyParams.id;
+    const snap = store.getSnapshot();
+    const existing = (snap.inbox ?? []).find((item) => item.id === itemId);
+    if (!existing) {
+      return {
+        handled: true,
+        status: 404,
+        payload: { ok: false, error: `Inbox item not found: ${itemId}` },
+      };
+    }
+
+    const assistantBot =
+      (snap.me.assistantBotId ? snap.bots.find((b) => b.id === snap.me.assistantBotId) : null) ??
+      snap.bots.find((b) => !b.isRemoteFriendBot && b.name.trim().toLowerCase() === "celine") ??
+      snap.bots.find((b) => !b.isRemoteFriendBot) ??
+      snap.bots[0] ??
+      null;
+    if (!assistantBot) {
+      return {
+        handled: true,
+        status: 400,
+        payload: { ok: false, error: "No assistant bot available" },
+      };
+    }
+
+    const threadId = assistantBot.dmThreadId || `thr_bot_${assistantBot.id}`;
+    if (!snap.threads.some((t) => t.id === threadId)) {
+      const now = Date.now();
+      store.mutate("ensure_assistant_dm_thread", (draft) => {
+        if (!draft.threads.some((t) => t.id === threadId)) {
+          draft.threads.unshift({
+            id: threadId,
+            kind: "bot_dm",
+            targetId: assistantBot.id,
+            title: assistantBot.name,
+            pinned: false,
+            hidden: false,
+            unreadCount: 0,
+            lastMessagePreview: "",
+            lastMessageAt: now,
+          });
+        }
+        draft.messagesByThread[threadId] ??= [];
+      });
+    }
+
+    const meta = (existing.metadata && typeof existing.metadata === "object" ? existing.metadata : {}) as Record<
+      string,
+      unknown
+    >;
+    const fromName = (existing.fromName ?? "").trim() || "未知发件人";
+    const subject = (existing.title ?? "").trim() || "（无主题）";
+    const excerpt = ((existing.body || existing.summary || "") as string).replace(/\s+/g, " ").trim().slice(0, 600);
+    const sourceChannel = existing.sourceChannel ?? "gmail";
+    const emailThreadId =
+      typeof meta.emailThreadId === "string" && meta.emailThreadId.trim() ? meta.emailThreadId.trim() : "";
+    const angleEmailMatch = fromName.match(/<([a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})>/i);
+    const bareEmailMatch = fromName.match(/\b([a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})\b/i);
+    const senderEmail =
+      (typeof meta.senderEmail === "string" && meta.senderEmail.trim() ? meta.senderEmail.trim() : "") ||
+      angleEmailMatch?.[1] ||
+      bareEmailMatch?.[1] ||
+      "";
+
+    const replyPrompt = [
+      `请帮我回复以下邮件（来源：${sourceChannel}）：`,
+      `- 发件人：${fromName}${senderEmail && !fromName.toLowerCase().includes(senderEmail.toLowerCase()) ? ` <${senderEmail}>` : ""}`,
+      `- 主题：${subject}`,
+      ...(emailThreadId ? [`- 原邮件 Thread ID：${emailThreadId}`] : []),
+      ...(excerpt ? [`- 邮件摘要：${excerpt}`] : []),
+      "",
+      `我的回复指示：${instruction}`,
+      "",
+      "请在原邮件线程内（带 replyToThreadId，如有）按对应品牌署名起草正式回复，并调用 request_email_send_card 生成邮件发送确认卡（email_send_confirm）供我确认后再发送，严禁未经确认直接外发。",
+    ].join("\n");
+
+    postThreadMessage(store, threadId, {
+      text: replyPrompt,
+      targetBotId: assistantBot.id,
+    });
+
+    return {
+      handled: true,
+      status: 200,
+      payload: {
+        ok: true,
+        threadId,
+        botId: assistantBot.id,
+      },
+    };
+  }
+
+  if (method === "POST" && pathname === "/api/doc-categories") {
+    const rawName = typeof body.name === "string" ? body.name.trim() : "";
+    if (!rawName) {
+      return { handled: true, status: 400, payload: { ok: false, error: "Category name is required" } };
+    }
+    const categories = store.mutate("doc_category_added", (snap) => {
+      const list = (snap.docCategories ??= []);
+      if (!list.includes(rawName)) {
+        list.push(rawName);
+      }
+      return [...list];
+    });
+    return { handled: true, status: 200, payload: { ok: true, categories } };
+  }
+
+  const delDocCatParams = method === "DELETE" ? matchPath(pathname, "/api/doc-categories/:name") : null;
+  if (delDocCatParams?.name) {
+    let targetName = delDocCatParams.name;
+    try {
+      targetName = decodeURIComponent(targetName);
+    } catch {
+      // keep raw
+    }
+    targetName = targetName.trim();
+    const categories = store.mutate("doc_category_deleted", (snap) => {
+      snap.docCategories = (snap.docCategories ?? []).filter((c) => c !== targetName);
+      for (const doc of snap.docs ?? []) {
+        if (doc.category === targetName) {
+          delete doc.category;
+        }
+      }
+      return [...snap.docCategories];
+    });
+    return { handled: true, status: 200, payload: { ok: true, categories } };
   }
 
   if (method === "POST" && pathname === "/api/inbox/mark-read") {

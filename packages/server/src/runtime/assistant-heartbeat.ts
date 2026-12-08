@@ -493,27 +493,96 @@ function isLegacyPollutedHeartbeatItem(item: InboxItem): boolean {
   return false;
 }
 
-function extractRuleTokens(rule: string): string[] {
-  const trimmed = rule.trim().toLowerCase();
-  if (!trimmed) return [];
-  const parts = trimmed
-    .split(/[\s,，、/|+:：;；\-—()（）【】[\]]+/)
-    .map((p) => p.trim())
-    .filter((p) => p.length >= 2);
-  return Array.from(new Set([trimmed, ...parts]));
+export interface ParsedStructuredRule {
+  raw: string;
+  emailAddress?: string;
+  senderName?: string;
+  subject?: string;
 }
 
-function matchesRuleList(haystackLower: string, rules: string[]): string | null {
+const ANGLE_EMAIL_RE = /<([a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})>/i;
+const BARE_EMAIL_RE = /\b([a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})\b/i;
+
+export function parseStructuredRule(rule: string): ParsedStructuredRule {
+  const raw = rule.trim().toLowerCase();
+  if (!raw) return { raw: "" };
+
+  const dotIdx = raw.indexOf("·");
+  const left = (dotIdx >= 0 ? raw.slice(0, dotIdx) : raw).trim();
+  const right = dotIdx >= 0 ? raw.slice(dotIdx + 1).trim() : "";
+
+  const angleMatch = left.match(ANGLE_EMAIL_RE) ?? raw.match(ANGLE_EMAIL_RE);
+  const bareMatch = left.match(BARE_EMAIL_RE) ?? raw.match(BARE_EMAIL_RE);
+  const emailAddress = (angleMatch?.[1] ?? bareMatch?.[1] ?? "").trim().toLowerCase() || undefined;
+
+  let senderName: string | undefined;
+  if (emailAddress) {
+    const stripped = left
+      .replace(ANGLE_EMAIL_RE, "")
+      .replace(BARE_EMAIL_RE, "")
+      .replace(/["'<>]/g, "")
+      .trim();
+    if (stripped) senderName = stripped;
+  } else if (dotIdx >= 0 && left) {
+    senderName = left;
+  }
+
+  const subject = right || undefined;
+  return {
+    raw,
+    ...(emailAddress ? { emailAddress } : {}),
+    ...(senderName ? { senderName } : {}),
+    ...(subject ? { subject } : {}),
+  };
+}
+
+function matchesExactEmailAddress(haystackLower: string, emailLower: string): boolean {
+  if (!emailLower) return false;
+  let fromIndex = 0;
+  while (fromIndex < haystackLower.length) {
+    const idx = haystackLower.indexOf(emailLower, fromIndex);
+    if (idx === -1) return false;
+    const prevChar = idx > 0 ? haystackLower[idx - 1]! : "";
+    const nextChar = idx + emailLower.length < haystackLower.length ? haystackLower[idx + emailLower.length]! : "";
+    const validPrev = !prevChar || !/[a-z0-9._%+-]/i.test(prevChar);
+    const validNext = !nextChar || !/[a-z0-9.-]/i.test(nextChar);
+    if (validPrev && validNext) return true;
+    fromIndex = idx + emailLower.length;
+  }
+  return false;
+}
+
+function matchesStructuredRule(haystackLower: string, rule: string): boolean {
+  const parsed = parseStructuredRule(rule);
+  if (!parsed.raw) return false;
+
+  // Structured email rule (e.g. "Bit2Go <noreply@bit2go.io> · 异常交易提醒" or "noreply@bit2go.io"):
+  // Match exact email address OR (when a subject part after "·" is present) the exact subject phrase.
+  // Never split display names like "Bit2Go" into bare catch-all tokens.
+  if (parsed.emailAddress) {
+    if (matchesExactEmailAddress(haystackLower, parsed.emailAddress)) return true;
+    if (parsed.subject && parsed.subject.length >= 3 && haystackLower.includes(parsed.subject)) return true;
+    return false;
+  }
+
+  // Structured "Sender · Subject" rule without an email address: require full phrase OR both sender & subject.
+  if (parsed.senderName && parsed.subject) {
+    if (haystackLower.includes(parsed.raw)) return true;
+    return haystackLower.includes(parsed.senderName) && haystackLower.includes(parsed.subject);
+  }
+
+  // Plain keyword/phrase rule (e.g. "广告促销"): match the full trimmed phrase, never 2-char fragments.
+  return haystackLower.includes(parsed.raw);
+}
+
+export function matchesRuleList(haystackLower: string, rules: string[]): string | null {
   for (const rule of rules) {
-    const tokens = extractRuleTokens(rule);
-    for (const token of tokens) {
-      if (haystackLower.includes(token)) return rule;
-    }
+    if (matchesStructuredRule(haystackLower, rule)) return rule;
   }
   return null;
 }
 
-function evaluateExternalEmailSignal(
+export function evaluateExternalEmailSignal(
   text: string,
   config: ExtendedAssistantHeartbeatConfig,
 ): { keep: boolean; matchedRule?: string } {
@@ -653,6 +722,10 @@ interface CuratedSignalCandidate {
   fullBody?: string;
   /** Optional mailbox/account identifier for multi-mailbox polling */
   accountId?: string;
+  /** Optional Gmail/mail thread ID for direct in-thread reply */
+  emailThreadId?: string;
+  /** Optional extracted sender email address */
+  senderEmail?: string;
   /** Optional local paths of downloaded image attachments */
   attachmentPaths?: string[];
 }
@@ -1105,6 +1178,9 @@ export async function pollComposioGmailUnreadEmails(
         );
         const attachmentPaths = persistInlineEmailImageAttachments(store.dataDir, rawId, msg);
         const summary = (bodyRaw || subject).slice(0, 140);
+        const senderEmailMatch = sender.match(ANGLE_EMAIL_RE) ?? sender.match(BARE_EMAIL_RE);
+        const senderEmail = senderEmailMatch?.[1]?.trim().toLowerCase() || undefined;
+        const emailThreadId = typeof msg.threadId === "string" && msg.threadId.trim() ? msg.threadId.trim() : undefined;
         out.push({
           id: dedupeId,
           sourceChannel: "gmail",
@@ -1116,6 +1192,8 @@ export async function pollComposioGmailUnreadEmails(
           createdAt,
           matchText: combined,
           accountId: accountLabel,
+          ...(emailThreadId ? { emailThreadId } : {}),
+          ...(senderEmail ? { senderEmail } : {}),
           ...(attachmentPaths.length > 0 ? { attachmentPaths } : {}),
         });
       }
@@ -1277,8 +1355,15 @@ export async function runAssistantHeartbeatOnce(
 
     const pushUnique = (item: InboxItem) => {
       if (existingIds.has(item.id)) return false;
-      existingIds.add(item.id);
       const normalized = normalizeInboxItemBucket(item);
+      // Enforce excludeRules BEFORE creating inbox items, BEFORE Celine briefing, and BEFORE APNs pushes.
+      if (config.excludeRules.length > 0 && normalized.status !== "pending") {
+        const checkHaystack = `${normalized.fromName ?? ""} ${normalized.title ?? ""} ${normalized.summary ?? ""} ${normalized.body ?? ""}`.toLowerCase();
+        if (matchesRuleList(checkHaystack, config.excludeRules)) {
+          return false;
+        }
+      }
+      existingIds.add(item.id);
       inbox.unshift(normalized);
       if (normalized.bucket === "mailbox") createdMailbox += 1;
       else createdReminders += 1;
@@ -1410,6 +1495,10 @@ export async function runAssistantHeartbeatOnce(
     const newlyAddedEmails: CuratedSignalCandidate[] = [];
     for (const sig of externalEmailSignals) {
       if (!EMAIL_MAILBOX_CHANNELS.has(sig.sourceChannel)) continue;
+      const emailMeta: Record<string, unknown> = {};
+      if (sig.emailThreadId) emailMeta.emailThreadId = sig.emailThreadId;
+      if (sig.senderEmail) emailMeta.senderEmail = sig.senderEmail;
+      if (sig.accountId) emailMeta.accountId = sig.accountId;
       const inserted = pushUnique({
         id: sig.id,
         kind: "resource_shared",
@@ -1423,6 +1512,7 @@ export async function runAssistantHeartbeatOnce(
         createdAt: sig.createdAt,
         bucket: "mailbox",
         sourceChannel: sig.sourceChannel,
+        ...(Object.keys(emailMeta).length > 0 ? { metadata: emailMeta } : {}),
       });
       if (inserted) {
         newlyAddedEmails.push(sig);

@@ -77,6 +77,7 @@ export function createScriptRoutine(
         ? body.onFailureThreadId.trim()
         : null,
     notifyMode: body.notifyMode === "chat_and_wake" ? "chat_and_wake" : "inbox_only",
+    ...(typeof body.muted === "boolean" ? { muted: body.muted } : {}),
     lastRunAt: null,
     lastExitCode: null,
     lastOutputSnippet: null,
@@ -140,6 +141,7 @@ export function patchScriptRoutine(
           notifyMode: body.notifyMode === "chat_and_wake" ? "chat_and_wake" : "inbox_only",
         }
       : {}),
+    ...("muted" in body ? { muted: Boolean(body.muted) } : {}),
   };
   items[idx] = updated;
   saveScriptRoutines(store, items);
@@ -252,7 +254,9 @@ export async function runScriptRoutine(
   const effectiveNotifyMode: "inbox_only" | "chat_and_wake" =
     routine.notifyMode === "chat_and_wake" ? "chat_and_wake" : "inbox_only";
 
-  if (exitCode !== 0 && effectiveNotifyMode === "inbox_only") {
+  if (routine.muted === true) {
+    // Muted script routines still execute and record exitCode/output, but suppress inbox alerts and pushes.
+  } else if (exitCode !== 0 && effectiveNotifyMode === "inbox_only") {
     const summaryText = outputSnippet
       ? outputSnippet.slice(0, 300)
       : `脚本退出码 ${exitCode}`;

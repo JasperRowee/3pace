@@ -324,6 +324,15 @@ function normalizeSnapshotEntities(snap: AppBootstrapSnapshot, dataDir: string):
   snap.taskLines ??= [];
   snap.inbox ??= [];
   snap.wakeups ??= [];
+  snap.docCategories = Array.isArray(snap.docCategories)
+    ? Array.from(
+        new Set(
+          snap.docCategories
+            .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+            .map((x) => x.trim()),
+        ),
+      )
+    : [];
   return migratedPresetsOrSkills || cleanedDocs;
 }
 
@@ -795,6 +804,7 @@ export class ThreePaceStore {
       ["me", JSON.stringify(snap.me)],
       ["activeThinkingPresetId", JSON.stringify(snap.activeThinkingPresetId ?? null)],
       ["customThinkingCategories", JSON.stringify(snap.customThinkingCategories ?? [])],
+      ["docCategories", JSON.stringify(snap.docCategories ?? [])],
       ["coreWorkflows", JSON.stringify(snap.coreWorkflows ?? createDefaultCoreWorkflows(now))],
       ["moduleRouting", JSON.stringify(snap.moduleRouting ?? createDefaultModuleRouting())],
       [
@@ -1037,6 +1047,9 @@ export class ThreePaceStore {
     const customCatsRow = this.db
       .prepare("SELECT value_json FROM kv_state WHERE key = 'customThinkingCategories'")
       .get() as { value_json: string } | undefined;
+    const docCatsRow = this.db
+      .prepare("SELECT value_json FROM kv_state WHERE key = 'docCategories'")
+      .get() as { value_json: string } | undefined;
     const coreWorkflowsRow = this.db
       .prepare("SELECT value_json FROM kv_state WHERE key = 'coreWorkflows'")
       .get() as { value_json: string } | undefined;
@@ -1060,6 +1073,7 @@ export class ThreePaceStore {
     this.lastKvJsonByKey.set("me", meRow.value_json);
     if (activePresetRow) this.lastKvJsonByKey.set("activeThinkingPresetId", activePresetRow.value_json);
     if (customCatsRow) this.lastKvJsonByKey.set("customThinkingCategories", customCatsRow.value_json);
+    if (docCatsRow) this.lastKvJsonByKey.set("docCategories", docCatsRow.value_json);
     if (coreWorkflowsRow) this.lastKvJsonByKey.set("coreWorkflows", coreWorkflowsRow.value_json);
     if (moduleRoutingRow) this.lastKvJsonByKey.set("moduleRouting", moduleRoutingRow.value_json);
     if (modelDomainPrefsRow) this.lastKvJsonByKey.set("modelDomainPrefs", modelDomainPrefsRow.value_json);
@@ -1087,6 +1101,24 @@ export class ThreePaceStore {
         }
       } catch {
         customThinkingCategories = [];
+      }
+    }
+
+    let docCategories: string[] = [];
+    if (docCatsRow) {
+      try {
+        const parsed = JSON.parse(docCatsRow.value_json) as unknown;
+        if (Array.isArray(parsed)) {
+          docCategories = Array.from(
+            new Set(
+              parsed
+                .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+                .map((x) => x.trim()),
+            ),
+          );
+        }
+      } catch {
+        docCategories = [];
       }
     }
 
@@ -1132,6 +1164,7 @@ export class ThreePaceStore {
       me: safeMe,
       activeThinkingPresetId,
       customThinkingCategories,
+      docCategories,
       ...(coreWorkflows ? { coreWorkflows } : {}),
       moduleRouting: moduleRouting ?? createDefaultModuleRouting(),
       ...(modelDomainPrefs ? { modelDomainPrefs } : {}),

@@ -29,6 +29,7 @@ import {
   Loader2,
   Play,
   Plug,
+  Plus,
   Share2,
   Shield,
   Terminal,
@@ -148,6 +149,11 @@ export function HubTab({
 }: HubTabProps) {
   const { t } = useMobileI18n();
   const [docFilter, setDocFilter] = useState<DocFilter>("all");
+  const [categoryFilter, setCategoryFilter] = useState<string>("all");
+  const [localAddedCategories, setLocalAddedCategories] = useState<string[]>([]);
+  const [addingCategory, setAddingCategory] = useState(false);
+  const [newCategoryName, setNewCategoryName] = useState("");
+  const [savingCategory, setSavingCategory] = useState(false);
   const [projectFilter, setProjectFilter] = useState<string>("all");
   const [runningRoutineId, setRunningRoutineId] = useState<string | null>(null);
   const [needsYouOpen, setNeedsYouOpen] = useState(false);
@@ -210,11 +216,32 @@ export function HubTab({
     return snapshot.miniApps.filter((a) => !a.projectId || a.projectId === projectFilter);
   }, [snapshot.miniApps, projectFilter]);
 
+  const getDocCategory = (doc: DocItem): string | null => {
+    const raw = (doc as DocItem & { category?: string | null }).category;
+    return typeof raw === "string" && raw.trim() ? raw.trim() : null;
+  };
+
+  const docCategories = useMemo(() => {
+    const snapshotCats =
+      (snapshot as AppBootstrapSnapshot & { docCategories?: string[] }).docCategories ?? [];
+    const merged: string[] = [];
+    const seen = new Set<string>();
+    for (const c of [...snapshotCats, ...localAddedCategories]) {
+      const trimmed = String(c ?? "").trim();
+      if (!trimmed || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      merged.push(trimmed);
+    }
+    return merged;
+  }, [snapshot, localAddedCategories]);
+
   const scopedDocs = useMemo(() => {
-    return snapshot.docs.filter((d) =>
-      projectFilter === "all" ? true : d.projectId === projectFilter,
-    );
-  }, [snapshot.docs, projectFilter]);
+    return snapshot.docs.filter((d) => {
+      if (projectFilter !== "all" && d.projectId !== projectFilter) return false;
+      if (categoryFilter !== "all" && getDocCategory(d) !== categoryFilter) return false;
+      return true;
+    });
+  }, [snapshot.docs, projectFilter, categoryFilter]);
 
   const scopedFolders = useMemo(() => {
     return snapshot.mountedFolders.filter((f) =>
@@ -360,6 +387,24 @@ export function HubTab({
     }
   };
 
+  const handleAddDocCategory = async () => {
+    const trimmed = newCategoryName.trim();
+    if (!trimmed || savingCategory) return;
+    setSavingCategory(true);
+    try {
+      const res = await api.addDocCategory(trimmed);
+      if (res.ok) {
+        setLocalAddedCategories((prev) =>
+          prev.includes(trimmed) ? prev : [...prev, trimmed],
+        );
+        setNewCategoryName("");
+        setAddingCategory(false);
+      }
+    } finally {
+      setSavingCategory(false);
+    }
+  };
+
   const handleUploadPdfFile = async (file: File) => {
     if (uploadingPdf) return;
     setUploadingPdf(true);
@@ -417,11 +462,13 @@ export function HubTab({
   const showDocs = docFilter === "all" || docFilter === "doc";
   const showSheets = docFilter === "all" || docFilter === "sheet";
   const showCode = docFilter === "all" || docFilter === "code";
+  const showRepoFiles = showCode && categoryFilter === "all";
 
   const visibleDocItemCount =
     (showDocs ? docsList.length : 0) +
     (showSheets ? sheetsList.length : 0) +
-    (showCode ? codeDocsList.length + scopedFolders.length + repoQuickFiles.length : 0);
+    (showCode ? codeDocsList.length : 0) +
+    (showRepoFiles ? scopedFolders.length + repoQuickFiles.length : 0);
 
   return (
     <div
@@ -840,6 +887,162 @@ export function HubTab({
             </div>
           </div>
 
+          {/* Horizontal scrollable custom category filter pills */}
+          <div
+            className="tp-hide-scrollbar"
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 6,
+              padding: "0 16px 10px",
+              overflowX: "auto",
+              WebkitOverflowScrolling: "touch",
+            }}
+          >
+            <button
+              type="button"
+              onClick={() => setCategoryFilter("all")}
+              className={`tp-capsule-pill ${categoryFilter === "all" ? "is-active" : ""}`}
+              style={{
+                height: 25,
+                padding: "0 10px",
+                fontSize: 11.5,
+                flexShrink: 0,
+                whiteSpace: "nowrap",
+              }}
+            >
+              全部
+            </button>
+            {docCategories.map((cat) => (
+              <button
+                key={cat}
+                type="button"
+                onClick={() => setCategoryFilter((cur) => (cur === cat ? "all" : cat))}
+                className={`tp-capsule-pill ${categoryFilter === cat ? "is-active" : ""}`}
+                style={{
+                  height: 25,
+                  padding: "0 10px",
+                  fontSize: 11.5,
+                  flexShrink: 0,
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {cat}
+              </button>
+            ))}
+            {addingCategory ? (
+              <div
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 4,
+                  flexShrink: 0,
+                }}
+              >
+                <input
+                  type="text"
+                  autoFocus
+                  value={newCategoryName}
+                  disabled={savingCategory}
+                  placeholder="类别名称"
+                  onChange={(e) => setNewCategoryName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      void handleAddDocCategory();
+                    } else if (e.key === "Escape") {
+                      setAddingCategory(false);
+                      setNewCategoryName("");
+                    }
+                  }}
+                  style={{
+                    width: 96,
+                    height: 25,
+                    padding: "0 8px",
+                    borderRadius: 999,
+                    border: "1px solid var(--m-border)",
+                    background: "var(--m-surface)",
+                    color: "var(--m-ink)",
+                    fontSize: 11.5,
+                    outline: "none",
+                  }}
+                />
+                <button
+                  type="button"
+                  disabled={savingCategory || !newCategoryName.trim()}
+                  aria-label="确认新建类别"
+                  onClick={() => void handleAddDocCategory()}
+                  className="tp-tap"
+                  style={{
+                    width: 25,
+                    minWidth: 25,
+                    height: 25,
+                    minHeight: 25,
+                    borderRadius: 999,
+                    border: "none",
+                    background: "var(--m-capsule-bg)",
+                    color: "var(--m-capsule-ink)",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    opacity: savingCategory || !newCategoryName.trim() ? 0.5 : 1,
+                  }}
+                >
+                  {savingCategory ? <Loader2 size={11} className="animate-spin" /> : <Check size={11.5} />}
+                </button>
+                <button
+                  type="button"
+                  aria-label="取消新建类别"
+                  onClick={() => {
+                    setAddingCategory(false);
+                    setNewCategoryName("");
+                  }}
+                  className="tp-tap"
+                  style={{
+                    width: 25,
+                    minWidth: 25,
+                    height: 25,
+                    minHeight: 25,
+                    borderRadius: 999,
+                    border: "0.5px solid var(--m-border)",
+                    background: "var(--m-surface)",
+                    color: "var(--m-ink-3)",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                  }}
+                >
+                  <X size={11.5} />
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setAddingCategory(true)}
+                className="tp-tap"
+                style={{
+                  height: 25,
+                  minHeight: 25,
+                  padding: "0 9px",
+                  borderRadius: 999,
+                  border: "1px dashed var(--m-border)",
+                  background: "transparent",
+                  color: "var(--m-ink-2)",
+                  fontSize: 11.5,
+                  fontWeight: 500,
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 3,
+                  flexShrink: 0,
+                  whiteSpace: "nowrap",
+                }}
+              >
+                <Plus size={11} strokeWidth={2} />
+                <span>新建类别</span>
+              </button>
+            )}
+          </div>
+
           <div className="tp-hairline-t">
             {visibleDocItemCount === 0 && (
               <div
@@ -858,6 +1061,7 @@ export function HubTab({
             {showDocs &&
               docsList.map((doc) => {
                 const projName = doc.projectId ? projectMap.get(doc.projectId) : null;
+                const docCategory = getDocCategory(doc);
                 return (
                   <button
                     key={doc.id}
@@ -922,6 +1126,21 @@ export function HubTab({
                             }}
                           >
                             PDF
+                          </span>
+                        )}
+                        {docCategory && (
+                          <span
+                            style={{
+                              fontSize: 10.5,
+                              fontWeight: 500,
+                              padding: "1px 6px",
+                              borderRadius: 999,
+                              background: "rgba(37, 99, 235, 0.10)",
+                              color: "#2563EB",
+                              flexShrink: 0,
+                            }}
+                          >
+                            {docCategory}
                           </span>
                         )}
                         {projName && (
@@ -1012,6 +1231,7 @@ export function HubTab({
             {showSheets &&
               sheetsList.map((sheet) => {
                 const projName = sheet.projectId ? projectMap.get(sheet.projectId) : null;
+                const sheetCategory = getDocCategory(sheet);
                 return (
                   <button
                     key={sheet.id}
@@ -1074,6 +1294,21 @@ export function HubTab({
                         >
                           表格
                         </span>
+                        {sheetCategory && (
+                          <span
+                            style={{
+                              fontSize: 10.5,
+                              fontWeight: 500,
+                              padding: "1px 6px",
+                              borderRadius: 999,
+                              background: "rgba(37, 99, 235, 0.10)",
+                              color: "#2563EB",
+                              flexShrink: 0,
+                            }}
+                          >
+                            {sheetCategory}
+                          </span>
+                        )}
                         {projName && (
                           <span
                             style={{
@@ -1156,7 +1391,9 @@ export function HubTab({
             {/* Code Docs, Mounted Local Folders & Repo Quick Files */}
             {showCode && (
               <>
-                {codeDocsList.map((cd) => (
+                {codeDocsList.map((cd) => {
+                  const cdCategory = getDocCategory(cd);
+                  return (
                   <button
                     key={cd.id}
                     type="button"
@@ -1194,16 +1431,33 @@ export function HubTab({
                       <FileCode2 size={16} strokeWidth={1.75} />
                     </span>
                     <div style={{ flex: 1, minWidth: 0 }}>
-                      <div
-                        style={{
-                          fontSize: 14,
-                          fontWeight: 600,
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
-                        }}
-                      >
-                        {cd.title}
+                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                        <span
+                          style={{
+                            fontSize: 14,
+                            fontWeight: 600,
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {cd.title}
+                        </span>
+                        {cdCategory && (
+                          <span
+                            style={{
+                              fontSize: 10.5,
+                              fontWeight: 500,
+                              padding: "1px 6px",
+                              borderRadius: 999,
+                              background: "rgba(37, 99, 235, 0.10)",
+                              color: "#2563EB",
+                              flexShrink: 0,
+                            }}
+                          >
+                            {cdCategory}
+                          </span>
+                        )}
                       </div>
                       <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 2 }}>
                         代码片段 · {formatShortTime(cd.updatedAt)}
@@ -1211,9 +1465,10 @@ export function HubTab({
                     </div>
                     <ChevronRight size={15} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />
                   </button>
-                ))}
+                  );
+                })}
 
-                {scopedFolders.map((folder) => {
+                {showRepoFiles && scopedFolders.map((folder) => {
                   const expanded = expandedFolderId === folder.id;
                   const flatNodes = flattenLocalTree(treesByFolder[folder.id] ?? []).slice(0, 28);
                   const fileNodes = flatNodes.filter((item) => item.node.kind === "file");
@@ -1353,7 +1608,7 @@ export function HubTab({
                   );
                 })}
 
-                {repoQuickFiles.map((rf, idx) => (
+                {showRepoFiles && repoQuickFiles.map((rf, idx) => (
                   <button
                     key={`${rf.path}-${idx}`}
                     type="button"

@@ -109,6 +109,147 @@ function isScheduledScriptRoutine(sr: ScriptRoutineConfig): boolean {
   return true;
 }
 
+const CRON_DOW_ZH: Record<number, string> = {
+  0: "日",
+  1: "一",
+  2: "二",
+  3: "三",
+  4: "四",
+  5: "五",
+  6: "六",
+  7: "日",
+};
+
+const CRON_DOW_NAME_MAP: Record<string, number> = {
+  sun: 0,
+  mon: 1,
+  tue: 2,
+  wed: 3,
+  thu: 4,
+  fri: 5,
+  sat: 6,
+};
+
+function parseCronDowToken(token: string): number | null {
+  const clean = token.trim().toLowerCase();
+  if (clean in CRON_DOW_NAME_MAP) return CRON_DOW_NAME_MAP[clean]!;
+  if (/^\d+$/.test(clean)) {
+    const n = Number(clean);
+    if (n >= 0 && n <= 7) return n === 7 ? 0 : n;
+  }
+  return null;
+}
+
+function formatCronDowZh(dowExpr: string): string | null {
+  const norm = dowExpr.trim().toLowerCase();
+  if (norm === "*" || norm === "?") return null;
+  if (norm === "1-5" || norm === "mon-fri") return "工作日";
+  if (norm === "0,6" || norm === "6,0" || norm === "6,7" || norm === "6-7" || norm === "sat,sun" || norm === "sun,sat") {
+    return "周末";
+  }
+  const parts = norm.split(",").map((p) => p.trim()).filter(Boolean);
+  const labels: string[] = [];
+  for (const part of parts) {
+    if (part.includes("-")) {
+      const [s, e] = part.split("-");
+      const sn = parseCronDowToken(s ?? "");
+      const en = parseCronDowToken(e ?? "");
+      if (sn !== null && en !== null) {
+        labels.push(`${CRON_DOW_ZH[sn]}至${CRON_DOW_ZH[en]}`);
+        continue;
+      }
+      return null;
+    }
+    const n = parseCronDowToken(part);
+    if (n === null) return null;
+    labels.push(CRON_DOW_ZH[n]!);
+  }
+  return labels.length > 0 ? `每周${labels.join("、")}` : null;
+}
+
+function formatCronHumanZh(raw?: string | null): string {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return "";
+
+  const lower = trimmed.toLowerCase();
+  if (lower === "@hourly") return "每小时";
+  if (lower === "@daily" || lower === "@midnight") return "每天 00:00";
+  if (lower === "@weekly") return "每周日 00:00";
+  if (lower === "@monthly") return "每月 1 日 00:00";
+  if (lower === "@yearly" || lower === "@annually") return "每年 1 月 1 日 00:00";
+
+  const rawFields = trimmed.split(/\s+/);
+  // Support standard 5-field cron (and 6-field with leading seconds)
+  const fields = rawFields.length === 6 ? rawFields.slice(1) : rawFields;
+  if (fields.length !== 5) return trimmed;
+
+  const [minExpr, hourExpr, domExpr, monthExpr, dowExpr] = fields as [string, string, string, string, string];
+  const isCronLike = fields.every((f) => /^[\d*,/?a-zA-Z-]+$/.test(f));
+  if (!isCronLike) return trimmed;
+
+  const domWild = domExpr === "*" || domExpr === "?";
+  const monthWild = monthExpr === "*" || monthExpr === "?";
+  const dowWild = dowExpr === "*" || dowExpr === "?";
+
+  // Every minute / every N minutes
+  if (minExpr === "*" && hourExpr === "*" && domWild && monthWild && dowWild) {
+    return "每分钟";
+  }
+  if (/^\*\/(\d+)$/.test(minExpr) && hourExpr === "*" && domWild && monthWild && dowWild) {
+    const n = Number(minExpr.slice(2));
+    return n <= 1 ? "每分钟" : `每 ${n} 分钟`;
+  }
+  if (/^\*\/(\d+)$/.test(minExpr) && /^(\d+)-(\d+)$/.test(hourExpr) && domWild && monthWild) {
+    const n = Number(minExpr.slice(2));
+    const [, h1, h2] = /^(\d+)-(\d+)$/.exec(hourExpr)!;
+    const prefix = dowWild ? "每天" : (formatCronDowZh(dowExpr) ?? "每天");
+    return `${prefix} ${String(Number(h1)).padStart(2, "0")}:00-${String(Number(h2)).padStart(2, "0")}:00 每 ${n} 分钟`;
+  }
+
+  // Every N hours / every hour
+  if (/^\d+$/.test(minExpr) && hourExpr === "*" && domWild && monthWild && dowWild) {
+    const m = Number(minExpr);
+    return m === 0 ? "每小时整点" : `每小时第 ${m} 分`;
+  }
+  if (/^\d+$/.test(minExpr) && /^\*\/(\d+)$/.test(hourExpr) && domWild && monthWild && dowWild) {
+    const m = Number(minExpr);
+    const h = Number(hourExpr.slice(2));
+    if (h <= 1) return m === 0 ? "每小时整点" : `每小时第 ${m} 分`;
+    return m === 0 ? `每 ${h} 小时` : `每 ${h} 小时第 ${m} 分`;
+  }
+
+  // Specific minute + specific hour(s)
+  if (/^\d+$/.test(minExpr) && /^(\d+(,\d+)*)$/.test(hourExpr)) {
+    const mm = String(Number(minExpr)).padStart(2, "0");
+    const times = hourExpr
+      .split(",")
+      .map((h) => `${String(Number(h)).padStart(2, "0")}:${mm}`)
+      .join("、");
+
+    if (domWild && monthWild && dowWild) {
+      return `每天 ${times}`;
+    }
+    if (domWild && monthWild && !dowWild) {
+      const dowLabel = formatCronDowZh(dowExpr);
+      if (dowLabel) return `${dowLabel} ${times}`;
+    }
+    if (!domWild && monthWild && dowWild) {
+      if (/^\d+$/.test(domExpr)) {
+        return `每月 ${Number(domExpr)} 日 ${times}`;
+      }
+      if (/^\*\/(\d+)$/.test(domExpr)) {
+        const d = Number(domExpr.slice(2));
+        return d <= 1 ? `每天 ${times}` : `每 ${d} 天 ${times}`;
+      }
+    }
+    if (!domWild && !monthWild && dowWild && /^\d+$/.test(domExpr) && /^\d+$/.test(monthExpr)) {
+      return `每年 ${Number(monthExpr)} 月 ${Number(domExpr)} 日 ${times}`;
+    }
+  }
+
+  return trimmed;
+}
+
 function formatScriptLastRun(lastRunAt?: number | null): string {
   if (!lastRunAt) return "尚未运行";
   const d = new Date(lastRunAt);
@@ -192,18 +333,44 @@ export function MobileMonthRoutinesTab({
   );
 
   const routinesByDate = useMemo(() => {
-    const map = new Map<string, typeof resolvedRoutines>();
+    const map = new Map<string, typeof scheduledAiRoutines>();
     for (const week of weeks) {
       for (const day of week.days) {
         const key = toDateKey(day);
-        const matching = resolvedRoutines.filter((rt) => doesRoutineRunOnDate(rt, day));
+        const matching = scheduledAiRoutines.filter((rt) => doesRoutineRunOnDate(rt, day));
         if (matching.length > 0) {
           map.set(key, matching);
         }
       }
     }
     return map;
-  }, [weeks, resolvedRoutines]);
+  }, [weeks, scheduledAiRoutines]);
+
+  const enabledScriptCountByDate = useMemo(() => {
+    const map = new Map<string, number>();
+    const enabledScripts = scheduledScriptRoutines.filter(
+      (sr) => scriptEnabledOverrides[sr.id] ?? sr.enabled,
+    );
+    if (enabledScripts.length === 0) return map;
+    for (const week of weeks) {
+      for (const day of week.days) {
+        let count = 0;
+        for (const sr of enabledScripts) {
+          const pseudo = {
+            cronExpr: sr.schedule,
+            scheduleLabel: sr.schedule,
+          } as RoutineItem;
+          if (doesRoutineRunOnDate(pseudo, day)) {
+            count += 1;
+          }
+        }
+        if (count > 0) {
+          map.set(toDateKey(day), count);
+        }
+      }
+    }
+    return map;
+  }, [weeks, scheduledScriptRoutines, scriptEnabledOverrides]);
 
   const shiftMonth = (delta: number) => {
     setMonthCursor((prev) => {
@@ -375,7 +542,9 @@ export function MobileMonthRoutinesTab({
                 const isToday = key === todayKey;
                 const isSelected = key === selectedDateKey;
                 const dayRts = inMonth ? (routinesByDate.get(key) ?? []) : [];
-                const activeRoutineCount = dayRts.filter((r) => r.enabled).length;
+                const activeRoutineCount =
+                  dayRts.filter((r) => r.enabled).length +
+                  (inMonth ? (enabledScriptCountByDate.get(key) ?? 0) : 0);
                 const billingMarkers = inMonth ? (billingMarkersByDate.get(key) ?? []) : [];
                 const hasRenewal = billingMarkers.some((m) => m.kind === "renewal");
                 const hasReset = billingMarkers.some((m) => m.kind === "reset");
@@ -766,7 +935,9 @@ export function MobileMonthRoutinesTab({
           }}
         >
           {scheduledAiRoutines.map((rt, idx) => {
+            const humanSchedule = formatCronHumanZh(rt.scheduleLabel || rt.cronExpr);
             const timeLabel = getRoutineTimeLabel(rt) || extractTimeHHMM(rt.scheduleLabel || rt.cronExpr);
+            const showSeparateTime = Boolean(timeLabel && !humanSchedule.includes(timeLabel));
             const isRunning = runningRoutineId === rt.id;
 
             return (
@@ -831,11 +1002,27 @@ export function MobileMonthRoutinesTab({
                         gap: 6,
                       }}
                     >
-                      <span style={{ fontWeight: 500, color: "var(--m-ink-2)" }}>{timeLabel}</span>
-                      <span>·</span>
-                      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                        {rt.scheduleLabel}
-                      </span>
+                      {showSeparateTime ? (
+                        <>
+                          <span style={{ fontWeight: 500, color: "var(--m-ink-2)" }}>{timeLabel}</span>
+                          <span>·</span>
+                          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {humanSchedule}
+                          </span>
+                        </>
+                      ) : (
+                        <span
+                          style={{
+                            fontWeight: 500,
+                            color: "var(--m-ink-2)",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {humanSchedule || timeLabel}
+                        </span>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -940,8 +1127,8 @@ export function MobileMonthRoutinesTab({
                         gap: 6,
                       }}
                     >
-                      <span style={{ fontFamily: "ui-monospace, monospace", color: "var(--m-ink-2)" }}>
-                        {sr.schedule}
+                      <span title={sr.schedule} style={{ fontWeight: 500, color: "var(--m-ink-2)" }}>
+                        {formatCronHumanZh(sr.schedule)}
                       </span>
                       <span>·</span>
                       <span>上次：{formatScriptLastRun(lastRunAt)}</span>
@@ -1167,7 +1354,7 @@ export function MobileMonthRoutinesTab({
                       whiteSpace: "nowrap",
                     }}
                   >
-                    {rt.scheduleLabel || "事件 / 手动触发"}
+                    {formatCronHumanZh(rt.scheduleLabel) || "事件 / 手动触发"}
                   </div>
                 </div>
                 <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexShrink: 0 }}>

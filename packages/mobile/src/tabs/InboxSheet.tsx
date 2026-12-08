@@ -18,6 +18,7 @@ import {
   Loader2,
   Mail,
   RefreshCw,
+  Reply,
   ThumbsDown,
   ThumbsUp,
   Users,
@@ -147,6 +148,10 @@ export function InboxSheet({
   const [localFeedback, setLocalFeedback] = useState<Record<string, "always" | "less">>({});
   const [localResolvedNeedsYou, setLocalResolvedNeedsYou] = useState<Record<string, boolean>>({});
   const [showMutedMailbox, setShowMutedMailbox] = useState(false);
+  const [replyOpenId, setReplyOpenId] = useState<string | null>(null);
+  const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
+  const [replySubmittingId, setReplySubmittingId] = useState<string | null>(null);
+  const [replyErrors, setReplyErrors] = useState<Record<string, string>>({});
   const autoReadFiredRef = useRef(false);
 
   const triggerRefresh = async () => {
@@ -458,6 +463,125 @@ export function InboxSheet({
     }
     onClose();
     onOpenThread(threadId);
+  };
+
+  const handleSubmitEmailReply = async (item: InboxItemExt) => {
+    const text = (replyDrafts[item.id] ?? "").trim();
+    if (!text || replySubmittingId === item.id) return;
+    setReplySubmittingId(item.id);
+    setReplyErrors((prev) => {
+      if (!prev[item.id]) return prev;
+      const next = { ...prev };
+      delete next[item.id];
+      return next;
+    });
+    try {
+      const res = await api.replyToInboxEmail(item.id, text);
+      if (res.ok) {
+        setReplyDrafts((prev) => ({ ...prev, [item.id]: "" }));
+        setReplyOpenId((cur) => (cur === item.id ? null : cur));
+        if (!isRead(item)) {
+          void markSingleRead(item);
+        }
+        if (res.threadId) {
+          onClose();
+          onOpenThread(res.threadId);
+        } else {
+          await triggerRefresh();
+        }
+      } else {
+        setReplyErrors((prev) => ({
+          ...prev,
+          [item.id]: res.error || (isZhCn ? "起草回复失败" : "Failed to draft reply"),
+        }));
+      }
+    } catch {
+      setReplyErrors((prev) => ({
+        ...prev,
+        [item.id]: isZhCn ? "网络错误，请重试" : "Network error",
+      }));
+    } finally {
+      setReplySubmittingId((cur) => (cur === item.id ? null : cur));
+    }
+  };
+
+  const renderEmailReplyComposer = (item: InboxItemExt) => {
+    if (replyOpenId !== item.id) return null;
+    const draft = replyDrafts[item.id] ?? "";
+    const isSubmitting = replySubmittingId === item.id;
+    const errMsg = replyErrors[item.id];
+    return (
+      <div
+        onClick={(e) => e.stopPropagation()}
+        style={{
+          marginTop: 6,
+          display: "flex",
+          flexDirection: "column",
+          gap: 6,
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <input
+            type="text"
+            value={draft}
+            disabled={isSubmitting}
+            placeholder={isZhCn ? "输入回复要点…" : "Enter reply points…"}
+            onChange={(e) => {
+              const val = e.target.value;
+              setReplyDrafts((prev) => ({ ...prev, [item.id]: val }));
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                void handleSubmitEmailReply(item);
+              }
+            }}
+            style={{
+              flex: 1,
+              minWidth: 0,
+              height: 32,
+              padding: "0 10px",
+              borderRadius: 10,
+              border: "1px solid var(--m-border)",
+              background: "var(--m-card-soft)",
+              color: "var(--m-ink)",
+              fontSize: 12.5,
+              outline: "none",
+            }}
+          />
+          <button
+            type="button"
+            disabled={isSubmitting || !draft.trim()}
+            onClick={() => void handleSubmitEmailReply(item)}
+            className="tp-tap"
+            style={{
+              height: 32,
+              minHeight: 32,
+              padding: "0 11px",
+              borderRadius: 10,
+              border: "none",
+              background: "var(--m-capsule-bg)",
+              color: "var(--m-capsule-ink)",
+              fontSize: 12,
+              fontWeight: 500,
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 4,
+              flexShrink: 0,
+              opacity: isSubmitting || !draft.trim() ? 0.5 : 1,
+            }}
+          >
+            {isSubmitting && <Loader2 size={11.5} className="animate-spin" />}
+            <span>{isZhCn ? "发给 Celine 起草" : "Draft with Celine"}</span>
+          </button>
+        </div>
+        {errMsg && (
+          <div style={{ fontSize: 11.5, color: "#DC2626" }}>
+            {errMsg}
+          </div>
+        )}
+      </div>
+    );
   };
 
   const remindersTabLabel = isZhCn ? "提醒" : t("inbox.reminders", "Reminders");
@@ -1007,6 +1131,8 @@ export function InboxSheet({
                         ? item.metadata.threadId.trim()
                         : null);
                     const detailText = item.summary || item.syncedSummary || item.body;
+                    const isAlertLessBusy = feedbackBusyKey === `${item.id}:less`;
+                    const isAlertMuted = getFeedback(item) === "less";
                     return (
                       <div
                         key={item.id}
@@ -1112,8 +1238,8 @@ export function InboxSheet({
                             </div>
                           )}
 
-                          {alertThreadId && (
-                            <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 10 }}>
+                          <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8, marginTop: 10 }}>
+                            {alertThreadId && (
                               <button
                                 type="button"
                                 onClick={(e) => {
@@ -1139,8 +1265,35 @@ export function InboxSheet({
                                 <span>{isZhCn ? "查看会话" : "View Thread"}</span>
                                 <ArrowRight size={12} />
                               </button>
-                            </div>
-                          )}
+                            )}
+                            <button
+                              type="button"
+                              disabled={isAlertLessBusy || isAlertMuted}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleFeedback(item, "less");
+                              }}
+                              className="tp-tap"
+                              style={{
+                                height: 29,
+                                minHeight: 29,
+                                padding: "0 11px",
+                                borderRadius: 999,
+                                border: "1px solid var(--m-border)",
+                                background: isAlertMuted ? "var(--m-subtle)" : "var(--m-surface)",
+                                color: isAlertMuted ? "var(--m-ink-3)" : "var(--m-ink-2)",
+                                fontSize: 12,
+                                fontWeight: 400,
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 4,
+                                opacity: isAlertLessBusy || isAlertMuted ? 0.6 : 1,
+                              }}
+                            >
+                              <ThumbsDown size={11.5} strokeWidth={1.8} />
+                              <span>{isAlertMuted ? (isZhCn ? "已设不再推送" : "Muted") : feedbackLessLabel}</span>
+                            </button>
+                          </div>
                         </div>
                       </div>
                     );
@@ -1619,6 +1772,37 @@ export function InboxSheet({
                               <span>{feedbackLessLabel}</span>
                             </button>
 
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setReplyOpenId((cur) => (cur === item.id ? null : item.id));
+                              }}
+                              className="tp-tap"
+                              style={{
+                                height: 27,
+                                minHeight: 27,
+                                padding: "0 10px",
+                                borderRadius: 999,
+                                border:
+                                  replyOpenId === item.id
+                                    ? "1px solid var(--m-ink)"
+                                    : "1px solid var(--m-border)",
+                                background:
+                                  replyOpenId === item.id ? "var(--m-capsule-bg)" : "var(--m-surface)",
+                                color:
+                                  replyOpenId === item.id ? "var(--m-capsule-ink)" : "var(--m-ink)",
+                                fontSize: 11.5,
+                                fontWeight: 500,
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 4,
+                              }}
+                            >
+                              <Reply size={11} strokeWidth={1.8} />
+                              <span>{isZhCn ? "回复" : "Reply"}</span>
+                            </button>
+
                             {matchedThreadId && (
                               <button
                                 type="button"
@@ -1646,6 +1830,7 @@ export function InboxSheet({
                               </button>
                             )}
                           </div>
+                          {renderEmailReplyComposer(item)}
                         </div>
                       );
                     })
@@ -1804,6 +1989,37 @@ export function InboxSheet({
                                   <span>{feedbackAlwaysLabel}</span>
                                 </button>
 
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setReplyOpenId((cur) => (cur === item.id ? null : item.id));
+                                  }}
+                                  className="tp-tap"
+                                  style={{
+                                    height: 27,
+                                    minHeight: 27,
+                                    padding: "0 10px",
+                                    borderRadius: 999,
+                                    border:
+                                      replyOpenId === item.id
+                                        ? "1px solid var(--m-ink)"
+                                        : "1px solid var(--m-border)",
+                                    background:
+                                      replyOpenId === item.id ? "var(--m-capsule-bg)" : "var(--m-surface)",
+                                    color:
+                                      replyOpenId === item.id ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
+                                    fontSize: 11.5,
+                                    fontWeight: 500,
+                                    display: "inline-flex",
+                                    alignItems: "center",
+                                    gap: 4,
+                                  }}
+                                >
+                                  <Reply size={11} strokeWidth={1.8} />
+                                  <span>{isZhCn ? "回复" : "Reply"}</span>
+                                </button>
+
                                 {matchedThreadId && (
                                   <button
                                     type="button"
@@ -1831,6 +2047,7 @@ export function InboxSheet({
                                   </button>
                                 )}
                               </div>
+                              {renderEmailReplyComposer(item)}
                             </div>
                           );
                         })}

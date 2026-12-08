@@ -1996,6 +1996,21 @@ export function createRequestHandler(
           sendJson(res, 200, out);
           return;
         }
+        if (toolInput?.tool === "import_local_files_to_docs") {
+          const out = invokeRegisteredTool(store, toolInput);
+          if (out.ok && out.data && Array.isArray((out.data as { docs?: unknown }).docs)) {
+            const importedDocs = (out.data as { docs: Array<{ id: string }> }).docs;
+            const snap = store.getSnapshotReadOnly();
+            for (const item of importedDocs) {
+              const fullDoc = snap.docs.find((d) => d.id === item.id);
+              if (fullDoc) {
+                void p2pMiniApp.sync.pushDocUpdate(fullDoc).catch(() => {});
+              }
+            }
+          }
+          sendJson(res, 200, { ...out, ...(out.data ?? {}) });
+          return;
+        }
         sendJson(res, 200, invokeRegisteredTool(store, toolInput));
         return;
       }

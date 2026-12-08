@@ -4,9 +4,17 @@ import path from "node:path";
 import type { DocItem, Friend, InboxItem } from "@3pace/shared";
 import { afterEach, describe, expect, it } from "vitest";
 import { ThreePaceStore } from "../db.ts";
+import { handleAssetAndStudioMutations } from "../crud-studio.ts";
 import { upsertIncomingDocIntoSnapshot } from "../p2p/sync.ts";
-import { handleExtendedMutationRoute } from "../routes-ext.ts";
-import { TOOL_DESCRIPTORS, invokeRenderPdfTemplateAsync } from "../tool-registry.ts";
+import { handleExtendedGetRoute, handleExtendedMutationRoute } from "../routes-ext.ts";
+import {
+  DEFAULT_ASSISTANT_HEARTBEAT_CONFIG,
+  evaluateExternalEmailSignal,
+  runAssistantHeartbeatOnce,
+  saveAssistantHeartbeatConfig,
+} from "../runtime/assistant-heartbeat.ts";
+import { createScriptRoutine, listScriptRoutines, runScriptRoutine } from "../runtime/script-routines.ts";
+import { TOOL_DESCRIPTORS, invokeRegisteredTool, invokeRenderPdfTemplateAsync } from "../tool-registry.ts";
 
 function simpleMatchPath(pathname: string, pattern: string): Record<string, string> | null {
   const pathParts = pathname.split("/").filter(Boolean);
@@ -492,5 +500,320 @@ describe("Track 1 wave: P2P sharedByName fix, mailbox batch suppression, render_
     expect(posted?.attachments?.[0]?.id).toBe(data.attachmentId);
     expect(posted?.attachments?.[0]?.url).toBe(data.url);
     expect(posted?.attachments?.[0]?.kind).toBe("file");
+  }, 20_000);
+});
+
+describe("Track 1 wave 2: docCategories, import_local_files_to_docs, inbox reply, structured excludeRules & script routine mute", () => {
+  it("4a. docCategories CRUD + PATCH /api/docs/:id category update & persistence", async () => {
+    const { store, dataDir } = createTempStore();
+    const crud = handleAssetAndStudioMutations(store);
+
+    // Initially empty
+    const initGet = await handleExtendedGetRoute(store, undefined, "/api/doc-categories");
+    expect(initGet.handled).toBe(true);
+    expect(initGet.status).toBe(200);
+    expect((initGet.payload as { categories: string[] }).categories).toEqual([]);
+
+    // POST /api/doc-categories adds trimmed unique categories
+    const add1 = await handleExtendedMutationRoute(
+      store,
+      undefined,
+      "POST",
+      "/api/doc-categories",
+      { name: "  产品宣传图  " },
+      simpleMatchPath,
+    );
+    expect(add1.status).toBe(200);
+    expect((add1.payload as { categories: string[] }).categories).toEqual(["产品宣传图"]);
+
+    const addDup = await handleExtendedMutationRoute(
+      store,
+      undefined,
+      "POST",
+      "/api/doc-categories",
+      { name: "产品宣传图" },
+      simpleMatchPath,
+    );
+    expect((addDup.payload as { categories: string[] }).categories).toEqual(["产品宣传图"]);
+
+    // Create doc and PATCH category to a brand-new category -> auto-added to docCategories
+    const created = crud.createDoc({ title: "品牌手册", kind: "doc", content: "v1" });
+    expect(created.ok).toBe(true);
+    const patched = crud.patchDoc(created.doc.id, { category: "品牌资料" });
+    expect(patched.ok).toBe(true);
+    expect("doc" in patched && patched.doc?.category).toBe("品牌资料");
+    expect(store.getSnapshot().docCategories).toEqual(["产品宣传图", "品牌资料"]);
+
+    // Persistence across store restart
+    store.close();
+    const reopened = new ThreePaceStore(dataDir);
+    stores.push(reopened);
+    expect(reopened.getSnapshot().docCategories).toEqual(["产品宣传图", "品牌资料"]);
+    expect(reopened.getSnapshot().docs.find((d) => d.id === created.doc.id)?.category).toBe("品牌资料");
+
+    // DELETE /api/doc-categories/:name removes category and clears doc.category on docs using it
+    const delRes = await handleExtendedMutationRoute(
+      reopened,
+      undefined,
+      "DELETE",
+      `/api/doc-categories/${encodeURIComponent("品牌资料")}`,
+      {},
+      simpleMatchPath,
+    );
+    expect(delRes.status).toBe(200);
+    expect((delRes.payload as { categories: string[] }).categories).toEqual(["产品宣传图"]);
+    expect(reopened.getSnapshot().docs.find((d) => d.id === created.doc.id)?.category).toBeUndefined();
+  });
+
+  it("4b. import_local_files_to_docs imports a local .pdf into snap.docs with category and deduplicates on re-run", () => {
+    expect(TOOL_DESCRIPTORS.some((t) => t.name === "import_local_files_to_docs")).toBe(true);
+    const { store } = createTempStore();
+
+    const srcDir = fs.mkdtempSync(path.join(os.tmpdir(), "3pace-import-src-"));
+    tempDirs.push(srcDir);
+    const pdfPath = path.join(srcDir, "Bit2Go-Deck-2026.pdf");
+    const mdPath = path.join(srcDir, "notes.md");
+    fs.writeFileSync(pdfPath, Buffer.from("%PDF-1.4\n% mock pdf bytes\n%%EOF\n", "utf8"));
+    fs.writeFileSync(mdPath, "# Product Notes\nHello 3pace", "utf8");
+
+    const first = invokeRegisteredTool(store, {
+      tool: "import_local_files_to_docs",
+      botId: "bot_assistant",
+      args: {
+        paths: [srcDir],
+        projectId: "proj_bit2go",
+        category: "产品宣传图",
+        visibility: "private",
+      },
+    });
+    expect(first.ok).toBe(true);
+    const data1 = first.data as {
+      ok: boolean;
+      importedCount: number;
+      skippedCount: number;
+      docs: Array<{ id: string; title: string; kind: string; category?: string }>;
+    };
+    expect(data1.ok).toBe(true);
+    expect(data1.importedCount).toBe(2);
+    expect(data1.skippedCount).toBe(0);
+    expect(data1.docs.some((d) => d.kind === "pdf" && d.title === "Bit2Go-Deck-2026" && d.category === "产品宣传图")).toBe(true);
+    expect(data1.docs.some((d) => d.kind === "doc" && d.title === "notes" && d.category === "产品宣传图")).toBe(true);
+
+    const snap = store.getSnapshot();
+    const importedPdf = snap.docs.find((d) => d.pdfFileName === "Bit2Go-Deck-2026.pdf");
+    expect(importedPdf).toBeDefined();
+    expect(importedPdf?.kind).toBe("pdf");
+    expect(importedPdf?.category).toBe("产品宣传图");
+    expect(importedPdf?.projectId).toBe("proj_bit2go");
+    expect(importedPdf?.pdfUrl).toContain("/api/attachments/");
+    expect(importedPdf?.pdfAttachmentId).toMatch(/^att_/);
+    expect(importedPdf?.pdfSizeBytes).toBeGreaterThan(0);
+    expect(snap.docCategories).toContain("产品宣传图");
+
+    // Re-running must deduplicate by pdfFileName+projectId (and doc title+projectId)
+    const second = invokeRegisteredTool(store, {
+      tool: "import_local_files_to_docs",
+      botId: "bot_assistant",
+      args: {
+        paths: [srcDir],
+        projectId: "proj_bit2go",
+        category: "产品宣传图",
+      },
+    });
+    expect(second.ok).toBe(true);
+    const data2 = second.data as { importedCount: number; skippedCount: number; docs: unknown[] };
+    expect(data2.importedCount).toBe(0);
+    expect(data2.skippedCount).toBe(2);
+    expect(data2.docs).toEqual([]);
+  });
+
+  it("4c. Structured excludeRules blocks exact sender+subject (noreply@bit2go.io) WITHOUT false-blocking unrelated Bit2Go customer email", async () => {
+    const { store, dataDir } = createTempStore();
+    const config = {
+      ...DEFAULT_ASSISTANT_HEARTBEAT_CONFIG,
+      enabled: true,
+      excludeRules: [
+        "Bit2Go <noreply@bit2go.io> · 异常交易提醒",
+        "市场周报",
+      ],
+    };
+
+    // Exact muted sender + subject -> BLOCKED
+    const blockedExact = evaluateExternalEmailSignal(
+      "Bit2Go <noreply@bit2go.io> 异常交易提醒 检测到您的账户发生异常交易",
+      config,
+    );
+    expect(blockedExact.keep).toBe(false);
+
+    // Exact muted sender email with different subject -> BLOCKED
+    const blockedSender = evaluateExternalEmailSignal(
+      "Bit2Go <noreply@bit2go.io> 系统自动通知 本周账户汇总",
+      config,
+    );
+    expect(blockedSender.keep).toBe(false);
+
+    // Unrelated Bit2Go customer email -> MUST NOT be false-blocked!
+    const allowedCustomer = evaluateExternalEmailSignal(
+      "Alice Chen <alice@enterprise-client.com> Bit2Go 白标合作报价咨询 想了解 Bit2Go 企业方案",
+      config,
+    );
+    expect(allowedCustomer.keep).toBe(true);
+
+    // Plain keyword rule matches full phrase, not 2-char fragment
+    expect(evaluateExternalEmailSignal("分析团队 本周市场周报摘要", config).keep).toBe(false);
+    expect(evaluateExternalEmailSignal("客户 <vip@client.com> 讨论市场合作预算", config).keep).toBe(true);
+
+    // End-to-end heartbeat run: blocked email never enters inbox or Celine briefing; customer email does
+    saveAssistantHeartbeatConfig(dataDir, {
+      enabled: true,
+      excludeRules: config.excludeRules,
+    });
+    fs.writeFileSync(
+      path.join(dataDir, "gmail-cache.json"),
+      JSON.stringify([
+        {
+          id: "m_muted_1",
+          fromName: "Bit2Go <noreply@bit2go.io>",
+          subject: "异常交易提醒",
+          body: "账户异常提醒测试",
+          unread: true,
+        },
+        {
+          id: "m_customer_1",
+          fromName: "Alice Chen <alice@enterprise-client.com>",
+          subject: "Bit2Go 白标合作咨询",
+          body: "您好，我们想咨询 Bit2Go 白标合作报价",
+          unread: true,
+        },
+      ]),
+      "utf8",
+    );
+
+    const runRes = await runAssistantHeartbeatOnce(store, dataDir, { force: true });
+    expect(runRes.ok).toBe(true);
+    const inbox = store.getSnapshot().inbox ?? [];
+    expect(inbox.some((i) => i.id === "hb_mail_gmail_m_muted_1")).toBe(false);
+    expect(inbox.some((i) => i.id === "hb_mail_gmail_m_customer_1")).toBe(true);
+  });
+
+  it("4d. Feedback 'less' on script_routine_alert mutes that scriptRoutine and silences future failure alerts", async () => {
+    const { store } = createTempStore();
+    const created = createScriptRoutine(store, {
+      name: "每30分钟健康检查",
+      schedule: "*/30 * * * *",
+      command: "exit 1",
+      notifyMode: "inbox_only",
+    });
+    expect(created.ok).toBe(true);
+    const routineId = created.routine!.id;
+
+    // First failure run creates a script_routine_alert inbox item
+    const run1 = await runScriptRoutine(store, routineId);
+    expect(run1.ok).toBe(true);
+    expect(run1.exitCode).toBe(1);
+    expect(run1.inboxItem).toBeTruthy();
+    expect(run1.inboxItem?.kind).toBe("script_routine_alert");
+    const alertId = run1.inboxItem!.id;
+
+    // Clicking 「不再推送」 (feedback: "less") mutes the scriptRoutine
+    const fbRes = await handleExtendedMutationRoute(
+      store,
+      undefined,
+      "POST",
+      `/api/inbox/${alertId}/feedback`,
+      { feedback: "less" },
+      simpleMatchPath,
+    );
+    expect(fbRes.status).toBe(200);
+    expect((fbRes.payload as { mutedRoutineId?: string }).mutedRoutineId).toBe(routineId);
+
+    const updatedRoutine = listScriptRoutines(store).find((r) => r.id === routineId);
+    expect(updatedRoutine?.muted).toBe(true);
+
+    // Subsequent failure run on the muted routine creates NO new script_routine_alert inbox item
+    const inboxCountBefore = (store.getSnapshot().inbox ?? []).length;
+    const run2 = await runScriptRoutine(store, routineId);
+    expect(run2.ok).toBe(true);
+    expect(run2.exitCode).toBe(1);
+    expect(run2.inboxItem).toBeNull();
+    expect((store.getSnapshot().inbox ?? []).length).toBe(inboxCountBefore);
+  });
+
+  it("4e. POST /api/inbox/:id/reply posts email context + instruction to assistant DM thread", async () => {
+    const { store } = createTempStore();
+    const now = Date.now();
+    store.mutate("seed_email_for_reply", (snap) => {
+      if (!snap.bots.some((b) => b.id === "bot_celine")) {
+        snap.bots.push({
+          id: "bot_celine",
+          name: "Celine",
+          title: "Personal Assistant",
+          ownerId: snap.me.id,
+          ownerName: snap.me.name,
+          ownerDeviceName: snap.me.deviceName,
+          engine: "claude",
+          model: "claude-sonnet-4-6",
+          memoryGeneral: "",
+          memoryOwnerPrivate: "",
+          systemPrompt: "",
+          callPolicy: {
+            allowedCallers: ["*"],
+            allowChatAndRead: true,
+            allowDocAndSheetWrite: true,
+            allowShellExecution: false,
+            allowMiniAppWrite: false,
+            allowBrowserControl: false,
+            exposeOwnerPrivateMemoryInGroups: false,
+          },
+          skillIds: [],
+          busy: false,
+          dmThreadId: "thr_bot_bot_celine",
+          createdAt: now,
+        });
+      }
+      snap.me.assistantBotId = "bot_celine";
+      snap.inbox = [
+        {
+          id: "hb_mail_reply_test",
+          kind: "resource_shared",
+          bucket: "mailbox",
+          sourceChannel: "gmail",
+          title: "Bit2Go 白标方案报价咨询",
+          body: "您好，请问贵司白标方案的年费是多少？",
+          summary: "询问白标方案年费",
+          fromNodeId: "ext_gmail",
+          fromName: "Alice <alice@client.io>",
+          status: "info",
+          read: false,
+          createdAt: now,
+          metadata: {
+            emailThreadId: "gmail_thr_9988",
+            senderEmail: "alice@client.io",
+          },
+        },
+      ];
+    });
+
+    const res = await handleExtendedMutationRoute(
+      store,
+      undefined,
+      "POST",
+      "/api/inbox/hb_mail_reply_test/reply",
+      { instruction: "回复说设置费 5000 USD，年费 3600 USD，邀请下周二视频详聊。" },
+      simpleMatchPath,
+    );
+    expect(res.handled).toBe(true);
+    expect(res.status).toBe(200);
+    const payload = res.payload as { ok: boolean; threadId: string; botId: string };
+    expect(payload.ok).toBe(true);
+    expect(payload.threadId).toBeTruthy();
+    expect(payload.botId).toBeTruthy();
+
+    const msgs = store.getSnapshot().messagesByThread[payload.threadId] ?? [];
+    const lastUserMsg = [...msgs].reverse().find((m) => m.role === "user");
+    expect(lastUserMsg?.text).toContain("Bit2Go 白标方案报价咨询");
+    expect(lastUserMsg?.text).toContain("gmail_thr_9988");
+    expect(lastUserMsg?.text).toContain("5000 USD");
+    expect(lastUserMsg?.text).toContain("request_email_send_card");
   });
 });

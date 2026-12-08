@@ -1262,6 +1262,41 @@ const TOOLS = [
       },
     },
   },
+  {
+    name: "import_local_files_to_docs",
+    description:
+      "Import local files or folders (.pdf, .md, .txt, .csv, .json; folders scanned recursively up to depth 3) into 3pace Docs with optional category and deduplication, or mount folders into workspace mountedFolders.",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        paths: {
+          type: "array",
+          items: { type: "string" },
+          description: "Array of absolute or ~/ local file or directory paths.",
+        },
+        projectId: {
+          type: "string",
+          description: "Optional project ID to attach imported docs or mounted folders to.",
+        },
+        category: {
+          type: "string",
+          description: "Optional document category label (e.g. '产品宣传图', '合同发票'); automatically added to docCategories.",
+        },
+        visibility: {
+          type: "string",
+          enum: ["private", "shared"],
+          description: "Document visibility (default 'private').",
+        },
+        mode: {
+          type: "string",
+          enum: ["import_docs", "mount_folder"],
+          description: "Operation mode: 'import_docs' (default) copies PDFs/reads text docs into 3pace Docs; 'mount_folder' mounts folder into mountedFolders.",
+        },
+      },
+      required: ["paths"],
+    },
+  },
 ];
 
 function sendJson(msg) {
@@ -1666,6 +1701,16 @@ async function handleToolCall(name, args = {}) {
     const threadId = (typeof safeArgs.threadId === "string" && safeArgs.threadId.trim()) || DEFAULT_THREAD_ID;
     return await callServer("POST", "/api/tools/invoke", {
       tool: "render_pdf_template",
+      botId: DEFAULT_BOT_ID || "bot_assistant",
+      ...(threadId ? { threadId } : {}),
+      args: safeArgs,
+    });
+  }
+
+  if (name === "import_local_files_to_docs") {
+    const threadId = (typeof safeArgs.threadId === "string" && safeArgs.threadId.trim()) || DEFAULT_THREAD_ID;
+    return await callServer("POST", "/api/tools/invoke", {
+      tool: "import_local_files_to_docs",
       botId: DEFAULT_BOT_ID || "bot_assistant",
       ...(threadId ? { threadId } : {}),
       args: safeArgs,

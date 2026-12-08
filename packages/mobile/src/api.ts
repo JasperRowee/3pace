@@ -399,6 +399,10 @@ export interface MobileApiClient {
     feedback: "always" | "less",
     ruleText?: string,
   ) => Promise<{ ok: boolean; config?: AssistantHeartbeatConfig }>;
+  replyToInboxEmail: (
+    itemId: string,
+    instruction: string,
+  ) => Promise<{ ok: boolean; threadId?: string; error?: string }>;
   fetchAssistantHeartbeat: () => Promise<AssistantHeartbeatConfig | null>;
   updateAssistantHeartbeat: (
     patch: Partial<AssistantHeartbeatConfig>,
@@ -446,6 +450,12 @@ export interface MobileApiClient {
     docId: string,
     patch: { content?: string; sheets?: SheetTab[]; title?: string },
   ) => Promise<boolean>;
+  addDocCategory: (
+    name: string,
+  ) => Promise<{ ok: boolean; categories?: string[]; error?: string }>;
+  deleteDocCategory: (
+    name: string,
+  ) => Promise<{ ok: boolean; categories?: string[]; error?: string }>;
   savePdfToDocs: (payload: {
     title: string;
     projectId?: string | null;
@@ -1840,6 +1850,26 @@ export function createMobileApi(
       };
     },
 
+    async replyToInboxEmail(itemId, instruction) {
+      const res = await requestJson<{ ok?: boolean; threadId?: string; error?: string }>(
+        `${base}/api/inbox/${encodeURIComponent(itemId)}/reply`,
+        {
+          method: "POST",
+          body: JSON.stringify({ instruction }),
+        },
+      );
+      if (res.ok) await refresh();
+      return {
+        ok: Boolean(res.ok && res.data?.ok !== false),
+        ...(res.data?.threadId ? { threadId: res.data.threadId } : {}),
+        ...(res.data?.error
+          ? { error: res.data.error }
+          : !res.ok
+            ? { error: "起草回复失败" }
+            : {}),
+      };
+    },
+
     async fetchAssistantHeartbeat() {
       const res = await requestJson<{ ok?: boolean; config?: AssistantHeartbeatConfig }>(
         `${base}/api/assistant/heartbeat`,
@@ -2008,6 +2038,43 @@ export function createMobileApi(
       });
       await refresh();
       return res.ok;
+    },
+
+    async addDocCategory(name) {
+      const res = await requestJson<
+        { ok?: boolean; categories?: string[]; docCategories?: string[]; error?: string } | string[]
+      >(`${base}/api/doc-categories`, {
+        method: "POST",
+        body: JSON.stringify({ name }),
+      });
+      if (res.ok) await refresh();
+      const cats = Array.isArray(res.data)
+        ? res.data
+        : (res.data?.categories ?? res.data?.docCategories);
+      const errMsg = !Array.isArray(res.data) ? res.data?.error : undefined;
+      return {
+        ok: Boolean(res.ok && (Array.isArray(res.data) || res.data?.ok !== false)),
+        ...(Array.isArray(cats) ? { categories: cats } : {}),
+        ...(errMsg ? { error: errMsg } : !res.ok ? { error: "新建类别失败" } : {}),
+      };
+    },
+
+    async deleteDocCategory(name) {
+      const res = await requestJson<
+        { ok?: boolean; categories?: string[]; docCategories?: string[]; error?: string } | string[]
+      >(`${base}/api/doc-categories/${encodeURIComponent(name)}`, {
+        method: "DELETE",
+      });
+      if (res.ok) await refresh();
+      const cats = Array.isArray(res.data)
+        ? res.data
+        : (res.data?.categories ?? res.data?.docCategories);
+      const errMsg = !Array.isArray(res.data) ? res.data?.error : undefined;
+      return {
+        ok: Boolean(res.ok && (Array.isArray(res.data) || res.data?.ok !== false)),
+        ...(Array.isArray(cats) ? { categories: cats } : {}),
+        ...(errMsg ? { error: errMsg } : !res.ok ? { error: "删除类别失败" } : {}),
+      };
     },
 
     async savePdfToDocs(payload) {

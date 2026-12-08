@@ -164,9 +164,10 @@ function sanitizeFileAccessGrants(raw: unknown): FileAccessGrant[] {
 
 export function handleAssetAndStudioMutations(store: ThreePaceStore) {
   return {
-    createDoc(body: Partial<DocItem> & { accessGrants?: FileAccessGrant[] }) {
+    createDoc(body: Partial<DocItem> & { category?: string | null; accessGrants?: FileAccessGrant[] }) {
       return store.mutate("doc_created", (snap) => {
         const now = Date.now();
+        const rawCategory = typeof body.category === "string" ? body.category.trim() : "";
         const rawGrants = body.accessGrants !== undefined ? body.accessGrants : body.grants;
         const grants = sanitizeFileAccessGrants(rawGrants);
         const hasAccessGrants = Array.isArray(body.accessGrants) && grants.length > 0;
@@ -198,6 +199,7 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
           ...(body.isRemoteShared !== undefined ? { isRemoteShared: body.isRemoteShared } : {}),
           projectId: body.projectId ?? null,
           groupId: body.groupId ?? null,
+          ...(rawCategory ? { category: rawCategory } : {}),
           visibility,
           grants,
           content: body.content ?? "",
@@ -220,6 +222,12 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
           updatedAt: now,
         };
         snap.docs.unshift(doc);
+        if (rawCategory) {
+          const cats = (snap.docCategories ??= []);
+          if (!cats.includes(rawCategory)) {
+            cats.push(rawCategory);
+          }
+        }
         return { ok: true, doc };
       });
     },
@@ -402,7 +410,15 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
       });
     },
 
-    patchDoc(docId: string, body: Partial<DocItem> & { actorUserId?: string; botId?: string; threadId?: string }) {
+    patchDoc(
+      docId: string,
+      body: Partial<Omit<DocItem, "category">> & {
+        category?: string | null;
+        actorUserId?: string;
+        botId?: string;
+        threadId?: string;
+      },
+    ) {
       const result = store.mutate("doc_patched", (snap, helpers) => {
         const doc = snap.docs.find((d) => d.id === docId);
         if (!doc) throw new Error(`Doc not found: ${docId}`);
@@ -511,8 +527,21 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
           }
         }
 
-        const { actorUserId: _a, botId: _b, threadId: _t, ...patch } = body;
+        const { actorUserId: _a, botId: _b, threadId: _t, category: rawPatchCategory, ...patch } = body;
+        const hasCategoryField = Object.prototype.hasOwnProperty.call(body, "category");
         Object.assign(doc, patch, { id: doc.id, updatedAt: Date.now() });
+        if (hasCategoryField) {
+          const trimmedCat = typeof rawPatchCategory === "string" ? rawPatchCategory.trim() : "";
+          if (trimmedCat) {
+            doc.category = trimmedCat;
+            const cats = (snap.docCategories ??= []);
+            if (!cats.includes(trimmedCat)) {
+              cats.push(trimmedCat);
+            }
+          } else {
+            delete doc.category;
+          }
+        }
         if (patch.grants && !patch.visibility) {
           const hasWorkspaceGrant = patch.grants.some(
             (g) => g.targetKind === "project" || (g.targetKind as string) === "group",

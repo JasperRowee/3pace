@@ -550,8 +550,28 @@ export function RoutinesView() {
   };
 
   const handleDeleteScript = async (id: string) => {
-    await desktopApi.deleteScriptRoutine(id);
+    setDeletingRoutineId(id);
+    try {
+      await desktopApi.deleteScriptRoutine(id);
+      await refreshSnapshot();
+    } finally {
+      setDeletingRoutineId(null);
+    }
+  };
+
+  const handleToggleTrigger = async (id: string, enabled: boolean) => {
+    await desktopApi.updateEventTrigger(id, { enabled });
     await refreshSnapshot();
+  };
+
+  const handleDeleteTrigger = async (id: string) => {
+    setDeletingRoutineId(id);
+    try {
+      await desktopApi.deleteEventTrigger(id);
+      await refreshSnapshot();
+    } finally {
+      setDeletingRoutineId(null);
+    }
   };
 
   const billingChipLabel =
@@ -797,6 +817,8 @@ export function RoutinesView() {
               onToggleScript={handleToggleScript}
               onUpdateScriptNotifyMode={handleUpdateScriptNotifyMode}
               onDeleteScript={handleDeleteScript}
+              onToggleTrigger={handleToggleTrigger}
+              onDeleteTrigger={handleDeleteTrigger}
               onGoToMessages={() => setActiveSection("messages")}
               onEditSubscription={openBillingModal}
             />

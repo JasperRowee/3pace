@@ -11,6 +11,7 @@ import {
   MessageSquare,
   Monitor,
   QrCode,
+  Terminal,
   Trash2,
   Users,
 } from "lucide-react";
@@ -115,10 +116,21 @@ export function ProfileHomeScreen({
   const [removing, setRemoving] = useState(false);
   const [remotePolicyOverride, setRemotePolicyOverride] = useState<FriendRemoteControlPolicy | null>(null);
   const [savingRemotePolicy, setSavingRemotePolicy] = useState(false);
+  const [remoteDebugOverride, setRemoteDebugOverride] = useState<boolean | null>(null);
+  const [savingRemoteDebug, setSavingRemoteDebug] = useState(false);
+
+  useEffect(() => {
+    setRemotePolicyOverride(null);
+    setRemoteDebugOverride(null);
+  }, [friend?.id]);
 
   const effectiveRemotePolicy: FriendRemoteControlPolicy =
     remotePolicyOverride ?? friend?.remoteControlPolicy ?? "off";
   const remoteControlAllowed = effectiveRemotePolicy !== "off";
+  const serverRemoteDebugAllowed = Boolean(
+    friend && snapshot.me.remoteDebugAllowedFriendIds?.includes(friend.id),
+  );
+  const remoteDebugAllowed = remoteDebugOverride ?? serverRemoteDebugAllowed;
 
   const handleUpdateRemotePolicy = async (next: FriendRemoteControlPolicy) => {
     if (!friend || !api || savingRemotePolicy) return;
@@ -129,6 +141,24 @@ export function ProfileHomeScreen({
       await onRefresh?.();
     } finally {
       setSavingRemotePolicy(false);
+    }
+  };
+
+  const handleToggleRemoteDebug = async (allowed: boolean) => {
+    if (!friend || !api || savingRemoteDebug) return;
+    setRemoteDebugOverride(allowed);
+    setSavingRemoteDebug(true);
+    try {
+      const res = await api.updateRemoteDebugGrants({ friendId: friend.id, allowed });
+      if (!res.ok) {
+        setRemoteDebugOverride(serverRemoteDebugAllowed);
+      } else {
+        await onRefresh?.();
+      }
+    } catch {
+      setRemoteDebugOverride(serverRemoteDebugAllowed);
+    } finally {
+      setSavingRemoteDebug(false);
     }
   };
 
@@ -830,15 +860,15 @@ export function ProfileHomeScreen({
                 </div>
               </div>
 
-              {/* Friend Screen Control Toggle */}
-              {api && !friend.removedByPeer && (
-                <div style={{ ...CARD_STYLE, padding: 16, display: "flex", flexDirection: "column", gap: 10 }}>
+              {/* Friend Remote Permissions: Screen Control & Bot Remote Debug */}
+              {api && !friend.removedByPeer && friend.status !== "pending_in" && friend.status !== "pending_out" && (
+                <div style={{ ...CARD_STYLE, padding: 16, display: "flex", flexDirection: "column", gap: 12 }}>
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
                     <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
                       <Monitor size={15} style={{ color: "var(--m-ink-2)", flexShrink: 0 }} />
                       <div style={{ minWidth: 0 }}>
                         <div style={{ fontSize: 13.5, fontWeight: 620, color: "var(--m-ink)" }}>
-                          允许控制我的 Mac 屏幕
+                          远程控制我的电脑
                         </div>
                         <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 1 }}>
                           {remoteControlAllowed
@@ -911,6 +941,37 @@ export function ProfileHomeScreen({
                       </div>
                     </div>
                   )}
+
+                  <div
+                    className="tp-hairline-t"
+                    style={{
+                      paddingTop: 12,
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 10,
+                      opacity: savingRemoteDebug ? 0.65 : 1,
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                      <Terminal size={15} style={{ color: "var(--m-ink-2)", flexShrink: 0 }} />
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 13.5, fontWeight: 620, color: "var(--m-ink)" }}>
+                          远程调试我的 Bot
+                        </div>
+                        <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 1 }}>
+                          {remoteDebugAllowed
+                            ? "已允许该好友查看本机 Bot 运行日志并远程停止卡死任务"
+                            : "允许该好友查看你本机 Bot 的运行日志并远程停止卡死任务"}
+                        </div>
+                      </div>
+                    </div>
+                    <Switch
+                      checked={remoteDebugAllowed}
+                      disabled={savingRemoteDebug}
+                      onChange={(enabled) => void handleToggleRemoteDebug(enabled)}
+                    />
+                  </div>
                 </div>
               )}
 

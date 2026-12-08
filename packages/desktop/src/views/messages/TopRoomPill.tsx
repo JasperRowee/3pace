@@ -21,6 +21,7 @@ import {
   AtSign,
   Bot as BotIcon,
   Check,
+  ChevronDown,
   FileText,
   Globe,
   Monitor,
@@ -145,8 +146,13 @@ function resolveQuickPlatformId(
 
 const HOVER_CARD_WIDTH = 348;
 const ROUTING_POPOVER_WIDTH = 280;
+const REMOTE_COLLAB_POPOVER_WIDTH = 280;
 const HOVER_OPEN_DELAY_MS = 100;
 const HOVER_CLOSE_DELAY_MS = 220;
+
+function normalizePeerNodeId(raw?: string | null): string {
+  return (raw ?? "").trim().replace(/^iroh:\/\//i, "").toLowerCase();
+}
 
 const TOP_ROUTING_MENU_OPTIONS: ReadonlyArray<{
   id: "mention_only" | "auto" | "by_member";
@@ -214,11 +220,14 @@ export function TopRoomPill({
   const [routingTick, setRoutingTick] = useState(0);
   const [rcTarget, setRcTarget] = useState<RemoteScreenControlTarget | null>(null);
   const [remoteDebugBot, setRemoteDebugBot] = useState<Bot | null>(null);
+  const [remoteCollabPopover, setRemoteCollabPopover] = useState<{ left: number; top: number } | null>(null);
   const hoverOpenTimerRef = useRef<number | null>(null);
   const hoverCloseTimerRef = useRef<number | null>(null);
   const hoverCardRef = useRef<HTMLDivElement | null>(null);
   const routingPopoverRef = useRef<HTMLDivElement | null>(null);
   const routingTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const remoteCollabPopoverRef = useRef<HTMLDivElement | null>(null);
+  const remoteCollabTriggerRef = useRef<HTMLButtonElement | null>(null);
   const pillContainerRef = useRef<HTMLDivElement | null>(null);
 
   const clearHoverOpenTimer = () => {
@@ -326,6 +335,33 @@ export function TopRoomPill({
     };
   }, [routingPopover]);
 
+  // Dismiss remote collab popover cleanly on outside click or Escape
+  useEffect(() => {
+    if (!remoteCollabPopover) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (
+        remoteCollabPopoverRef.current?.contains(target) ||
+        remoteCollabTriggerRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setRemoteCollabPopover(null);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setRemoteCollabPopover(null);
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [remoteCollabPopover]);
+
   // Reset transient hover/menu when switching rooms
   useEffect(() => {
     clearHoverOpenTimer();
@@ -333,6 +369,7 @@ export function TopRoomPill({
     setHoverCard(null);
     setContextModelBot(null);
     setRoutingPopover(null);
+    setRemoteCollabPopover(null);
     setOptimisticHoverEffort(null);
     setRcTarget(null);
     setRemoteDebugBot(null);
@@ -807,6 +844,44 @@ export function TopRoomPill({
     () => (thread.kind === "friend_dm" ? snapshot.friends.find((f) => f.id === thread.targetId) : undefined),
     [thread.kind, thread.targetId, snapshot.friends],
   );
+  const dmFriendBots = useMemo(() => {
+    if (!dmFriend) return [];
+    const targetNode = normalizePeerNodeId(dmFriend.irohNodeId);
+    return snapshot.bots.filter((bot) => {
+      if (!bot.isRemoteFriendBot) return false;
+      if (bot.ownerId === dmFriend.id) return true;
+      const botOwnerNode = normalizePeerNodeId(bot.ownerNodeId);
+      if (targetNode && botOwnerNode && botOwnerNode === targetNode) return true;
+      if (!botOwnerNode && bot.ownerName && dmFriend.name && bot.ownerName === dmFriend.name) {
+        return true;
+      }
+      return false;
+    });
+  }, [dmFriend, snapshot.bots]);
+
+  const handleToggleRemoteCollabPopover = (e: ReactMouseEvent<HTMLButtonElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    closeHoverCardImmediately();
+    if (remoteCollabPopover) {
+      setRemoteCollabPopover(null);
+      return;
+    }
+    const r = e.currentTarget.getBoundingClientRect();
+    const pad = 10;
+    const rawLeft = r.left + r.width / 2 - REMOTE_COLLAB_POPOVER_WIDTH / 2;
+    const clampedLeft =
+      typeof window !== "undefined"
+        ? Math.min(
+            Math.max(pad, rawLeft),
+            Math.max(pad, window.innerWidth - REMOTE_COLLAB_POPOVER_WIDTH - pad),
+          )
+        : rawLeft;
+    setRemoteCollabPopover({
+      left: clampedLeft,
+      top: r.bottom + 8,
+    });
+  };
   // Keep `project` and `onOpenBotScreen` referenced cleanly for prop compatibility
   void project;
   void onOpenBotScreen;
@@ -1014,34 +1089,34 @@ export function TopRoomPill({
               <>
                 <span className="h-3.5 w-px shrink-0 bg-[var(--edge-hairline)]" aria-hidden="true" />
                 <button
+                  ref={remoteCollabTriggerRef}
                   type="button"
-                  disabled={dmFriend.status !== "online"}
-                  title={
-                    dmFriend.status === "online"
-                      ? `远程控制 ${dmFriend.name} 的电脑`
-                      : "好友当前离线，上线后可发起远程控制"
-                  }
-                  onClick={() => {
-                    if (dmFriend.status !== "online") return;
-                    setRcTarget({
-                      mode: "peer",
-                      friendId: dmFriend.id,
-                      friendName: dmFriend.name || thread.title,
-                    });
+                  aria-expanded={Boolean(remoteCollabPopover)}
+                  title={`与 ${dmFriend.name} 发起远程控制或远程调试 Bot`}
+                  onMouseDown={(e) => {
+                    if (composerActive) e.preventDefault();
                   }}
+                  onClick={handleToggleRemoteCollabPopover}
                   className={cn(
-                    "tp-press inline-flex h-[25px] shrink-0 items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium whitespace-nowrap transition-colors outline-none",
-                    dmFriend.status === "online"
-                      ? "cursor-pointer text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
-                      : "cursor-not-allowed text-[var(--ink-muted)] opacity-55",
+                    "tp-press inline-flex h-[25px] shrink-0 cursor-pointer items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium whitespace-nowrap text-[var(--ink-primary)] transition-colors outline-none hover:bg-[var(--bg-hover)]",
+                    Boolean(remoteCollabPopover) && "bg-[var(--bg-active)]",
                   )}
                   style={{
-                    background: "var(--bg-subtle)",
+                    background: remoteCollabPopover ? "var(--bg-active)" : "var(--bg-subtle)",
                     border: "0.5px solid var(--edge-hairline)",
                   }}
                 >
                   <Monitor size={12} strokeWidth={1.8} />
-                  <span>远程控制</span>
+                  <span>远程协作</span>
+                  <ChevronDown
+                    size={11}
+                    strokeWidth={2}
+                    className={cn(
+                      "transition-transform",
+                      Boolean(remoteCollabPopover) && "rotate-180",
+                    )}
+                    style={{ color: "var(--ink-tertiary)" }}
+                  />
                 </button>
               </>
             ) : null}
@@ -1464,6 +1539,148 @@ export function TopRoomPill({
                   </div>
                 </>
               ) : null}
+            </div>,
+            document.body,
+          )
+        : null}
+
+      {/* Portal Friend DM Unified Remote Collaboration Popover */}
+      {thread.kind === "friend_dm" && dmFriend && remoteCollabPopover && typeof document !== "undefined"
+        ? createPortal(
+            <div
+              ref={remoteCollabPopoverRef}
+              role="dialog"
+              aria-label="远程协作"
+              className="flex w-[280px] flex-col gap-0.5 rounded-[14px] p-1.5 select-none"
+              style={{
+                position: "fixed",
+                left: remoteCollabPopover.left,
+                top: remoteCollabPopover.top,
+                zIndex: 9560,
+                background: "var(--bg-elevated)",
+                border: "0.5px solid var(--edge-strong)",
+                boxShadow: "var(--shadow-popover)",
+              }}
+            >
+              <div className="px-2 pt-1 pb-1 text-[10.5px] font-medium text-[var(--ink-muted)]">
+                远程协作 · {dmFriend.name}
+              </div>
+
+              <button
+                type="button"
+                disabled={dmFriend.status !== "online"}
+                onMouseDown={(e) => {
+                  if (composerActive) e.preventDefault();
+                }}
+                onClick={() => {
+                  if (dmFriend.status !== "online") return;
+                  setRemoteCollabPopover(null);
+                  setRcTarget({
+                    mode: "peer",
+                    friendId: dmFriend.id,
+                    friendName: dmFriend.name || thread.title,
+                  });
+                }}
+                className={cn(
+                  "tp-press flex w-full items-start gap-2.5 rounded-[9px] border-0 px-2 py-2 text-left outline-none transition-colors",
+                  dmFriend.status === "online"
+                    ? "cursor-pointer bg-transparent hover:bg-[var(--bg-hover)]"
+                    : "cursor-not-allowed bg-transparent opacity-55",
+                )}
+              >
+                <span
+                  className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-[7px]"
+                  style={{
+                    background: "var(--bg-subtle)",
+                    border: "0.5px solid var(--edge-hairline)",
+                    color: "var(--ink-primary)",
+                  }}
+                >
+                  <Monitor size={13} strokeWidth={1.9} />
+                </span>
+                <span className="flex min-w-0 flex-1 flex-col">
+                  <span className="text-[12px] font-medium text-[var(--ink-primary)]">
+                    远程控制 TA 的电脑
+                  </span>
+                  <span className="text-[10.5px] leading-[1.35] text-[var(--ink-tertiary)]">
+                    {dmFriend.status === "online"
+                      ? "查看并操控对方桌面屏幕（需对方授权）"
+                      : "好友当前离线，上线后可发起"}
+                  </span>
+                </span>
+              </button>
+
+              <div
+                className="my-1 h-[0.5px] w-full shrink-0"
+                style={{ background: "var(--edge-hairline)" }}
+              />
+
+              <div className="flex items-center justify-between px-2 py-0.5">
+                <span className="text-[10.5px] font-medium text-[var(--ink-muted)]">
+                  远程调试 TA 的 Bot
+                </span>
+                {dmFriendBots.length > 0 ? (
+                  <span className="tp-tabular text-[10.5px] text-[var(--ink-muted)]">
+                    {dmFriendBots.length} 个
+                  </span>
+                ) : null}
+              </div>
+
+              {dmFriendBots.length === 0 ? (
+                <div className="px-2 py-2 text-[11px] text-[var(--ink-muted)]">
+                  暂未发现 {dmFriend.name} 共享的 Bot
+                </div>
+              ) : (
+                <div className="flex max-h-[210px] flex-col gap-0.5 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                  {dmFriendBots.map((bot) => {
+                    const isBusy = Boolean(bot.busy || isActiveBotTurnPhase(bot.turnPhase));
+                    return (
+                      <button
+                        key={bot.id}
+                        type="button"
+                        onMouseDown={(e) => {
+                          if (composerActive) e.preventDefault();
+                        }}
+                        onClick={() => {
+                          setRemoteCollabPopover(null);
+                          setRemoteDebugBot(bot);
+                        }}
+                        className="tp-press flex w-full cursor-pointer items-center justify-between gap-2 rounded-[9px] border-0 bg-transparent px-2 py-1.5 text-left outline-none transition-colors hover:bg-[var(--bg-hover)]"
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <BotAvatar bot={bot} size={22} title={null} />
+                          <span className="flex min-w-0 flex-col">
+                            <span className="truncate text-[12px] font-medium text-[var(--ink-primary)]">
+                              {bot.name}
+                            </span>
+                            <span className="flex items-center gap-1 truncate text-[10.5px] text-[var(--ink-tertiary)]">
+                              <span
+                                className="h-1.5 w-1.5 shrink-0 rounded-full"
+                                style={{
+                                  background: isBusy ? "var(--status-online)" : "var(--ink-muted)",
+                                }}
+                              />
+                              <span className="truncate">
+                                {isBusy ? "运行中" : "待命"} · {formatModelLabel(bot.model)}
+                              </span>
+                            </span>
+                          </span>
+                        </span>
+                        <span
+                          className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium text-[var(--ink-secondary)]"
+                          style={{
+                            background: "var(--bg-subtle)",
+                            border: "0.5px solid var(--edge-hairline)",
+                          }}
+                        >
+                          <Terminal size={10.5} strokeWidth={2} />
+                          <span>调试</span>
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>,
             document.body,
           )

@@ -36,6 +36,8 @@ import {
   dispatchIncomingPeerMessageToLocalBots,
   pickMessageForBot,
   type P2pBotTurnStatusPayload,
+  type P2pBotTurnStatusStep,
+  type P2pBotTurnStatusToolCall,
   type P2pPeerRunContext,
   type P2pRemoteWakeupPayload,
   unlockThreadOneShotGreenlight,
@@ -6347,6 +6349,15 @@ export class P2pSyncCoordinator {
       ...(payload.messageId ? { messageId: payload.messageId } : {}),
       ...(typeof payload.partialText === "string" ? { partialText: payload.partialText.slice(0, 6000) } : {}),
       ...(typeof payload.errorText === "string" ? { errorText: payload.errorText.slice(0, 400) } : {}),
+      ...(Array.isArray(payload.steps) && payload.steps.length > 0
+        ? { steps: payload.steps.slice(0, 12) }
+        : {}),
+      ...(Array.isArray(payload.toolCalls) && payload.toolCalls.length > 0
+        ? { toolCalls: payload.toolCalls.slice(-12) }
+        : {}),
+      ...(typeof payload.startedAt === "number" && Number.isFinite(payload.startedAt) && payload.startedAt > 0
+        ? { startedAt: payload.startedAt }
+        : {}),
       at: payload.at || Date.now(),
     };
 
@@ -6626,6 +6637,65 @@ export class P2pSyncCoordinator {
       typeof body.errorText === "string" && body.errorText.trim().length > 0 ? body.errorText.trim() : null;
     const at =
       typeof body.at === "number" && Number.isFinite(body.at) && body.at > 0 ? body.at : Date.now();
+    const startedAt =
+      typeof body.startedAt === "number" && Number.isFinite(body.startedAt) && body.startedAt > 0
+        ? body.startedAt
+        : undefined;
+
+    const validStepStatuses = new Set<P2pBotTurnStatusStep["status"]>([
+      "pending",
+      "running",
+      "done",
+      "blocked",
+    ]);
+    const sanitizedSteps: P2pBotTurnStatusStep[] = Array.isArray(body.steps)
+      ? body.steps
+          .slice(0, 12)
+          .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+          .map((item) => {
+            const id = typeof item.id === "string" ? item.id.trim().slice(0, 80) : "";
+            const title = typeof item.title === "string" ? item.title.trim().slice(0, 160) : "";
+            const rawStatus = typeof item.status === "string" ? (item.status.trim() as P2pBotTurnStatusStep["status"]) : "pending";
+            const status: P2pBotTurnStatusStep["status"] = validStepStatuses.has(rawStatus) ? rawStatus : "pending";
+            const assigneeName =
+              typeof item.assigneeName === "string" && item.assigneeName.trim()
+                ? item.assigneeName.trim().slice(0, 60)
+                : undefined;
+            if (!id || !title) return null;
+            return {
+              id,
+              title,
+              status,
+              ...(assigneeName ? { assigneeName } : {}),
+            };
+          })
+          .filter((item): item is P2pBotTurnStatusStep => item !== null)
+      : [];
+
+    const validToolStatuses = new Set<P2pBotTurnStatusToolCall["status"]>(["running", "done", "error"]);
+    const sanitizedToolCalls: P2pBotTurnStatusToolCall[] = Array.isArray(body.toolCalls)
+      ? body.toolCalls
+          .slice(-12)
+          .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+          .map((item) => {
+            const id = typeof item.id === "string" ? item.id.trim().slice(0, 80) : "";
+            const name = typeof item.name === "string" ? item.name.trim().slice(0, 80) : "";
+            const rawStatus = typeof item.status === "string" ? (item.status.trim() as P2pBotTurnStatusToolCall["status"]) : "done";
+            const status: P2pBotTurnStatusToolCall["status"] = validToolStatuses.has(rawStatus) ? rawStatus : "done";
+            const summary =
+              typeof item.summary === "string" && item.summary.trim()
+                ? item.summary.trim().slice(0, 240)
+                : undefined;
+            if (!id || !name) return null;
+            return {
+              id,
+              name,
+              ...(summary ? { summary } : {}),
+              status,
+            };
+          })
+          .filter((item): item is P2pBotTurnStatusToolCall => item !== null)
+      : [];
 
     return this.store.mutate("p2p_remote_bot_status", (snap, helpers) => {
       const friend = rawFromId
@@ -6704,44 +6774,8 @@ export class P2pSyncCoordinator {
       }
 
       let upsertedMessageId: string | null = null;
-      if (resolvedThread && partialText && messageId) {
-        const list = (snap.messagesByThread[resolvedThread.id] ??= []);
-        const existing = list.find((m) => m.id === messageId) as (Message & { streaming?: boolean }) | undefined;
-        if (existing) {
-          const isLocalOwnedBotMsg =
-            existing.role === "bot" &&
-            Boolean(existing.senderBotId) &&
-            snap.bots.some((b) => b.id === existing.senderBotId && b.isRemoteFriendBot !== true);
-          const existingLen = (existing.text || "").trim().length;
-          const incomingLen = partialText.trim().length;
-          if (!isLocalOwnedBotMsg && incomingLen >= existingLen && incomingLen > 0) {
-            existing.text = partialText;
-            existing.isRemoteFriend = false;
-            if (!existing.senderBotId) {
-              existing.senderBotId = matchedBot?.id || incomingBotId || undefined;
-            }
-            existing.streaming = rawPhase !== "idle";
-            helpers.emitMessage(existing);
-          }
-        } else {
-          const streamMsg: Message & { streaming?: boolean } = {
-            id: messageId,
-            threadId: resolvedThread.id,
-            role: "bot",
-            kind: "text",
-            senderName: matchedBot?.name || incomingBotName || "Remote Bot",
-            senderBotId: matchedBot?.id || incomingBotId || undefined,
-            senderAvatarUrl: matchedBot?.avatarUrl ?? null,
-            isRemoteFriend: false,
-            streaming: rawPhase !== "idle",
-            text: partialText,
-            createdAt: at,
-          };
-          list.push(streamMsg);
-          helpers.emitMessage(streamMsg);
-        }
-        upsertedMessageId = messageId;
-      } else if (resolvedThread && errorText) {
+      const botIdToMatch = matchedBot?.id || incomingBotId || "";
+      if (resolvedThread && errorText) {
         const list = (snap.messagesByThread[resolvedThread.id] ??= []);
         const errMsgId = messageId || makeId("p2p_bot_err");
         const errDisplay = `⚠️ ${matchedBot?.name || incomingBotName || "远程 Bot"} 执行遇到问题：${errorText}`;
@@ -6769,16 +6803,145 @@ export class P2pSyncCoordinator {
           helpers.emitMessage(errMsg);
         }
         upsertedMessageId = errMsgId;
-      } else if (resolvedThread && rawPhase === "idle" && messageId) {
+      } else if (
+        resolvedThread &&
+        busy &&
+        rawPhase !== "idle" &&
+        (sanitizedSteps.length > 0 || sanitizedToolCalls.length > 0 || Boolean(partialText) || Boolean(currentActivity))
+      ) {
+        const list = (snap.messagesByThread[resolvedThread.id] ??= []);
+        type RemoteLiveMessage = Message & {
+          streaming?: boolean;
+          toolCalls?: P2pBotTurnStatusToolCall[];
+        };
+        let target = (messageId ? list.find((m) => m.id === messageId) : undefined) as RemoteLiveMessage | undefined;
+        if (!target && botIdToMatch) {
+          for (let i = list.length - 1; i >= 0; i -= 1) {
+            const candidate = list[i] as RemoteLiveMessage;
+            if (candidate.role === "bot" && candidate.streaming === true && candidate.senderBotId === botIdToMatch) {
+              target = candidate;
+              break;
+            }
+          }
+        }
+        const isLocalOwnedBotMsg =
+          Boolean(target) &&
+          target!.role === "bot" &&
+          Boolean(target!.senderBotId) &&
+          snap.bots.some((b) => b.id === target!.senderBotId && b.isRemoteFriendBot !== true);
+
+        if (!target) {
+          const liveId = messageId || makeId("p2p_live");
+          target = {
+            id: liveId,
+            threadId: resolvedThread.id,
+            role: "bot",
+            kind: "text",
+            senderName: matchedBot?.name || incomingBotName || "Remote Bot",
+            senderBotId: matchedBot?.id || incomingBotId || undefined,
+            senderAvatarUrl: matchedBot?.avatarUrl ?? null,
+            isRemoteFriend: false,
+            streaming: true,
+            text: partialText ?? "",
+            createdAt: startedAt ?? at,
+          };
+          list.push(target);
+        } else if (!isLocalOwnedBotMsg) {
+          if (partialText) {
+            const existingLen = (target.text || "").trim().length;
+            const incomingLen = partialText.trim().length;
+            if (incomingLen >= existingLen && incomingLen > 0) {
+              target.text = partialText;
+            }
+          }
+          target.isRemoteFriend = false;
+          if (!target.senderBotId) {
+            target.senderBotId = matchedBot?.id || incomingBotId || undefined;
+          }
+          target.streaming = true;
+        }
+
+        if (target && !isLocalOwnedBotMsg) {
+          if (sanitizedToolCalls.length > 0) {
+            target.toolCalls = sanitizedToolCalls;
+          }
+          if (sanitizedSteps.length > 0 || sanitizedToolCalls.length > 0) {
+            const existingCard = target.liveTaskCard;
+            const nowMs = Date.now();
+            target.liveTaskCard = {
+              taskLineId: existingCard?.taskLineId || `remote_tl_${target.id}`,
+              mode: "solo",
+              specEnabled: existingCard?.specEnabled ?? false,
+              approvalRequired: existingCard?.approvalRequired ?? false,
+              phase: "running",
+              leadBotId: matchedBot?.id || incomingBotId || existingCard?.leadBotId || "",
+              title:
+                currentActivity ||
+                matchedBot?.currentActivity ||
+                existingCard?.title ||
+                `${matchedBot?.name || incomingBotName || "Remote Bot"} 执行中`,
+              startedAt: startedAt ?? existingCard?.startedAt ?? target.createdAt ?? nowMs,
+              updatedAt: nowMs,
+              toolCallCount:
+                sanitizedToolCalls.length > 0
+                  ? sanitizedToolCalls.length
+                  : (existingCard?.toolCallCount ?? target.toolCalls?.length ?? 0),
+              steps:
+                sanitizedSteps.length > 0
+                  ? sanitizedSteps.map((s) => ({
+                      id: s.id,
+                      title: s.title,
+                      status: s.status,
+                    }))
+                  : (existingCard?.steps ?? []),
+            };
+          }
+          helpers.emitMessage(target);
+          upsertedMessageId = target.id;
+        }
+      } else if (resolvedThread && (rawPhase === "idle" || !busy)) {
         const list = snap.messagesByThread[resolvedThread.id] ?? [];
-        const existing = list.find((m) => m.id === messageId) as (Message & { streaming?: boolean }) | undefined;
-        if (existing) {
+        const matches: Array<Message & { streaming?: boolean }> = [];
+        if (messageId) {
+          const byId = list.find((m) => m.id === messageId) as (Message & { streaming?: boolean }) | undefined;
+          if (byId) matches.push(byId);
+        }
+        if (botIdToMatch) {
+          for (const m of list) {
+            const msgWithStream = m as Message & { streaming?: boolean };
+            if (
+              msgWithStream.role === "bot" &&
+              msgWithStream.streaming === true &&
+              msgWithStream.senderBotId === botIdToMatch &&
+              !matches.includes(msgWithStream)
+            ) {
+              matches.push(msgWithStream);
+            }
+          }
+        }
+        for (const existing of matches) {
+          const isLocalOwnedBotMsg =
+            existing.role === "bot" &&
+            Boolean(existing.senderBotId) &&
+            snap.bots.some((b) => b.id === existing.senderBotId && b.isRemoteFriendBot !== true);
+          if (isLocalOwnedBotMsg) continue;
           existing.streaming = false;
           if (existing.role === "bot") {
             existing.isRemoteFriend = false;
           }
+          if (existing.liveTaskCard) {
+            if ((existing.text || "").trim().length > 0) {
+              existing.liveTaskCard = {
+                ...existing.liveTaskCard,
+                phase: "completed",
+                updatedAt: Date.now(),
+              };
+            } else {
+              existing.liveTaskCard = null;
+            }
+          }
           helpers.emitMessage(existing);
-          upsertedMessageId = messageId;
+          upsertedMessageId = existing.id;
         }
       }
 

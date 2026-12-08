@@ -2097,6 +2097,106 @@ export interface InlineMentionMember {
   avatarUrl?: string | null;
 }
 
+export interface LiveStepItem {
+  id: string;
+  title: string;
+  status: "pending" | "running" | "done" | "blocked";
+  assigneeName?: string;
+}
+
+export function formatLiveElapsedZh(elapsedMs: number): string {
+  const sec = Math.max(1, Math.floor(elapsedMs / 1000));
+  if (sec < 60) return `已运行 ${sec} 秒`;
+  const min = Math.floor(sec / 60);
+  return `已运行 ${min} 分钟`;
+}
+
+export function MobileLiveStepsChecklist({
+  steps,
+  accentColor,
+}: {
+  steps: LiveStepItem[];
+  accentColor?: string;
+}) {
+  if (!steps || steps.length === 0) return null;
+  return (
+    <div
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        gap: 4,
+        borderRadius: 10,
+        padding: "6px 9px",
+        background: "var(--m-card-soft)",
+        border: "0.5px solid var(--m-hairline)",
+        width: "100%",
+      }}
+    >
+      {steps.map((step) => {
+        const isDone = step.status === "done";
+        const isRunning = step.status === "running";
+        const isBlocked = step.status === "blocked";
+        const glyph = isDone ? "✓" : isRunning ? "◔" : isBlocked ? "!" : "○";
+        const glyphColor = isDone
+          ? "var(--status-online, #16A34A)"
+          : isRunning
+            ? (accentColor ?? "var(--m-ink)")
+            : isBlocked
+              ? "var(--status-warning, #D97706)"
+              : "var(--m-ink-3)";
+        return (
+          <div
+            key={step.id}
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              fontSize: 11.5,
+              lineHeight: 1.35,
+            }}
+          >
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+              <span
+                aria-hidden="true"
+                className={isRunning ? "tp-m-live-dot-glyph" : undefined}
+                style={{
+                  width: 12,
+                  flexShrink: 0,
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  fontSize: 11,
+                  fontWeight: 650,
+                  color: glyphColor,
+                }}
+              >
+                {glyph}
+              </span>
+              <span
+                style={{
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                  fontWeight: isRunning ? 560 : 450,
+                  color: isRunning ? "var(--m-ink)" : "var(--m-ink-2)",
+                }}
+              >
+                {step.title}
+              </span>
+            </span>
+            {step.assigneeName && (
+              <span style={{ flexShrink: 0, fontSize: 10.5, color: "var(--m-ink-3)" }}>
+                {step.assigneeName}
+              </span>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 export interface ChatMessageItemProps {
   msg: Message;
   coalescedPriorMessages?: Message[];
@@ -2170,6 +2270,10 @@ export interface ChatMessageItemProps {
     sourceMessageId: string;
   }) => Promise<{ ok: boolean; error?: string }>;
   precedingUserMsgIsMe?: boolean;
+  activeTaskLineSteps?: LiveStepItem[];
+  onStopGeneration?: () => void;
+  stopping?: boolean;
+  liveNow?: number;
 }
 
 const LOCAL_FILE_HREF_RE = /^(?:file:\/\/|\/(?:Users|home|tmp|var|opt|etc|Volumes)\/|~\/)/i;
@@ -2614,6 +2718,10 @@ export function ChatMessageItem({
   projectId,
   onCreateGuardrail,
   precedingUserMsgIsMe = false,
+  activeTaskLineSteps,
+  onStopGeneration,
+  stopping = false,
+  liveNow,
 }: ChatMessageItemProps) {
   const [copied, setCopied] = useState(false);
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
@@ -3609,6 +3717,34 @@ export function ChatMessageItem({
     return p === "cancelled" || p === "stopped" || p === "completed" || p === "done" || p === "failed";
   };
 
+  const isLightweightStepCard = (cm: Message): boolean => {
+    const tc = cm.liveTaskCard;
+    if (!tc) return false;
+    if (cm.kind === "task_card") return false;
+    if (tc.phase === "awaiting_approval") return false;
+    if ((tc.workers?.length ?? 0) > 0) return false;
+    if ((tc.claimPool?.tasks?.length ?? 0) > 0) return false;
+    if (tc.blindResult) return false;
+    return Boolean(tc.steps && tc.steps.length > 0);
+  };
+
+  // Lightweight liveTaskCard.steps attached to a streaming text message (e.g. pushed by /api/p2p/sync/bot-status)
+  const chainInlineLiveSteps = useMemo<LiveStepItem[]>(() => {
+    for (let i = chainMessages.length - 1; i >= 0; i--) {
+      const cm = chainMessages[i];
+      if (!cm || !isLightweightStepCard(cm)) continue;
+      const steps = cm.liveTaskCard?.steps;
+      if (steps && steps.length > 0) {
+        return steps.map((s) => ({
+          id: s.id,
+          title: s.title,
+          status: s.status,
+        }));
+      }
+    }
+    return [];
+  }, [chainMessages]);
+
   // Aggregate ALL workflow liveTaskCards across the consecutive same-Bot chain (deduped by taskLineId keeping latest)
   const chainTaskCards = useMemo(() => {
     const order: string[] = [];
@@ -3628,7 +3764,7 @@ export function ChatMessageItem({
     >();
     const now = Date.now();
     for (const cm of chainMessages) {
-      if (!cm.liveTaskCard) continue;
+      if (!cm.liveTaskCard || isLightweightStepCard(cm)) continue;
       const tc = cm.liveTaskCard;
       const key = tc.taskLineId || cm.id;
       if (!byKey.has(key)) order.push(key);
@@ -3734,6 +3870,7 @@ export function ChatMessageItem({
     isStreaming &&
     !currentBodyText.trim() &&
     presentation.toolCalls.length === 0 &&
+    chainInlineLiveSteps.length === 0 &&
     chainPendingActionCards.length === 0 &&
     chainTaskCards.length === 0 &&
     chainWorkflowSteps.length === 0 &&
@@ -3756,7 +3893,9 @@ export function ChatMessageItem({
   const isSenderBotActive = Boolean(
     rawSenderBot &&
       isBotTurnActive(rawSenderBot) &&
-      (!rawSenderBot.activeThreadId || rawSenderBot.activeThreadId === msg.threadId),
+      (!rawSenderBot.activeThreadId ||
+        rawSenderBot.activeThreadId === msg.threadId ||
+        isChainBotActive),
   );
   const anyChainStreaming =
     isStreaming ||
@@ -4706,18 +4845,37 @@ export function ChatMessageItem({
 
         {isUnifiedHot ? (
           /* Unified Hot Bubble (热聊天气泡 — wraps all consecutive same-Bot content, workflows, subtasks & approvals with Bot-Color Halo) */
+          (() => {
+            const effectiveInlineSteps =
+              chainInlineLiveSteps.length > 0
+                ? chainInlineLiveSteps
+                : activeTaskLineSteps && activeTaskLineSteps.length > 0
+                  ? activeTaskLineSteps
+                  : [];
+            const chainStartedAt =
+              chainMessages[0]?.liveTaskCard?.startedAt ??
+              chainMessages[0]?.createdAt ??
+              msg.createdAt;
+            const liveElapsedMs =
+              !isApprovalState && typeof liveNow === "number" && chainStartedAt > 0
+                ? Math.max(0, liveNow - chainStartedAt)
+                : 0;
+            const liveElapsedText =
+              liveElapsedMs >= 1000 ? formatLiveElapsedZh(liveElapsedMs) : null;
+            return (
           <div
             className="tp-msg-bubble-bot-live-wrap"
             style={{ "--m-bot-ink": liveHotColor } as React.CSSProperties}
           >
             <div className="tp-msg-bubble-bot-live-inner">
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                <div style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
                   <span
                     className="tp-m-live-dot"
                     style={{
                       background: isApprovalState ? "#D97706" : liveHotColor,
                       boxShadow: `0 0 6px color-mix(in srgb, ${isApprovalState ? "#D97706" : liveHotColor} 55%, transparent)`,
+                      flexShrink: 0,
                     }}
                   />
                   <span
@@ -4731,35 +4889,70 @@ export function ChatMessageItem({
                     }}
                   >
                     {liveStatusHeader}
+                    {liveElapsedText ? `（${liveElapsedText}）` : ""}
                   </span>
                 </div>
-                {!isConfirmBeforeRender && settledStepCount > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => setProcessExpanded((v) => !v)}
-                    style={{
-                      border: "none",
-                      background: "transparent",
-                      padding: 0,
-                      color: "var(--m-ink-3)",
-                      fontSize: 11,
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 2,
-                      flexShrink: 0,
-                      cursor: "pointer",
-                    }}
-                  >
-                    <span>{processExpanded ? "收起" : "详情"}</span>
-                    {processExpanded ? <ChevronDown size={11.5} /> : <ChevronRight size={11.5} />}
-                  </button>
-                )}
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                  {!isApprovalState && onStopGeneration && (
+                    <button
+                      type="button"
+                      disabled={stopping}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onStopGeneration();
+                      }}
+                      className="tp-tap"
+                      style={{
+                        height: 22,
+                        minHeight: 22,
+                        minWidth: 0,
+                        padding: "0 8px",
+                        borderRadius: 999,
+                        border: "0.5px solid var(--m-border)",
+                        background: "transparent",
+                        color: "var(--m-ink-2)",
+                        fontSize: 11,
+                        fontWeight: 550,
+                        opacity: stopping ? 0.55 : 1,
+                        cursor: "pointer",
+                      }}
+                    >
+                      {stopping ? "停止中…" : "停止"}
+                    </button>
+                  )}
+                  {!isConfirmBeforeRender && settledStepCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setProcessExpanded((v) => !v)}
+                      style={{
+                        border: "none",
+                        background: "transparent",
+                        padding: 0,
+                        color: "var(--m-ink-3)",
+                        fontSize: 11,
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 2,
+                        flexShrink: 0,
+                        cursor: "pointer",
+                      }}
+                    >
+                      <span>{processExpanded ? "收起" : "详情"}</span>
+                      {processExpanded ? <ChevronDown size={11.5} /> : <ChevronRight size={11.5} />}
+                    </button>
+                  )}
+                </div>
               </div>
+
+              {/* Inline live task steps checklist (e.g. ✓ 修改与实现 / ◔ 排查与定位) */}
+              {effectiveInlineSteps.length > 0 && (
+                <MobileLiveStepsChecklist steps={effectiveInlineSteps} accentColor={liveHotColor} />
+              )}
 
               {/* Loop Round Progress & Controls inside Unified Hot Bubble */}
               {loopState && renderLoopControlsStrip()}
 
-              {/* Compact folded bar for pre-tool narrations / drafts / tool calls / trace steps */}
+              {/* Compact folded bar / active live tool ticker (⟳ 正在调用 read_file) */}
               {!isConfirmBeforeRender && settledStepCount > 0 && !processExpanded && (
                 <button
                   type="button"
@@ -4774,17 +4967,25 @@ export function ChatMessageItem({
                     alignItems: "center",
                     justifyContent: "space-between",
                     gap: 6,
-                    color: "var(--m-ink-3)",
+                    color: runningTool ? "var(--m-ink-2)" : "var(--m-ink-3)",
                     fontSize: 11.5,
                     textAlign: "left",
                     cursor: "pointer",
                   }}
                 >
                   <span style={{ display: "inline-flex", alignItems: "center", gap: 5, minWidth: 0 }}>
-                    <Wrench size={11} style={{ flexShrink: 0, opacity: 0.7 }} />
+                    {runningTool ? (
+                      <Loader2
+                        size={11.5}
+                        className="animate-spin"
+                        style={{ flexShrink: 0, color: liveHotColor }}
+                      />
+                    ) : (
+                      <Wrench size={11} style={{ flexShrink: 0, opacity: 0.7 }} />
+                    )}
                     <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                       {runningTool
-                        ? runningTool.summary || `正在调用 ${runningTool.name}`
+                        ? runningTool.summary?.trim() || `正在调用 ${runningTool.name}`
                         : `已完成 · 查阅 ${settledStepCount} 项`}
                     </span>
                   </span>
@@ -4856,6 +5057,8 @@ export function ChatMessageItem({
               </div>
             </div>
           </div>
+            );
+          })()
         ) : (
           /* Cooled-down Unified Bot Bubble (Crisp Airy White Bubble + Character Accent — completed workflows & subtasks stay expanded!) */
           <div

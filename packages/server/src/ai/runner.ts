@@ -45,7 +45,12 @@ import {
   mapWorkflowEffortToNative,
 } from "@3pace/shared";
 import { saveUploadedAttachment } from "../attachments.ts";
-import { pushBotTurnStatusToP2pIfRegistered, pushMessageToP2pIfRegistered } from "../chat-engine.ts";
+import {
+  pushBotTurnStatusToP2pIfRegistered,
+  pushMessageToP2pIfRegistered,
+  type P2pBotTurnStatusStep,
+  type P2pBotTurnStatusToolCall,
+} from "../chat-engine.ts";
 import type { ThreePaceStore } from "../db.ts";
 import { makeId } from "../permissions.ts";
 import { isPathInsideAnyRoot, resolveCanonicalPathForBoundary } from "../tool-doc-ops.ts";
@@ -239,6 +244,39 @@ function syncActiveBotTurnMetaTools(botId: string, toolCalls: RecordedToolCall[]
     ...(t.summary ? { summary: t.summary } : {}),
     status: t.status,
   }));
+}
+
+export function collectBotStatusTelemetry(
+  store: ThreePaceStore,
+  threadId: string,
+  botId: string,
+): {
+  steps?: P2pBotTurnStatusStep[];
+  toolCalls?: P2pBotTurnStatusToolCall[];
+  startedAt?: number;
+} {
+  const snap = store.getSnapshot();
+  const activeTaskLine = (snap.taskLines ?? []).find(
+    (t) => t.threadId === threadId && t.leadBotId === botId && t.status === "running",
+  );
+  const steps: P2pBotTurnStatusStep[] = (activeTaskLine?.steps ?? []).slice(0, 12).map((s) => ({
+    id: s.id,
+    title: s.title,
+    status: s.status,
+    ...(s.assigneeName ? { assigneeName: s.assigneeName } : {}),
+  }));
+  const meta = activeBotTurnMeta.get(botId);
+  const toolCalls: P2pBotTurnStatusToolCall[] = (meta?.activeToolCalls ?? []).slice(-12).map((t) => ({
+    id: t.id,
+    name: t.name,
+    ...(t.summary ? { summary: t.summary } : {}),
+    status: t.status === "running" || t.status === "error" ? t.status : "done",
+  }));
+  return {
+    ...(steps.length > 0 ? { steps } : {}),
+    ...(toolCalls.length > 0 ? { toolCalls } : {}),
+    ...(typeof meta?.startedAt === "number" && meta.startedAt > 0 ? { startedAt: meta.startedAt } : {}),
+  };
 }
 
 export function getLocalBotRuntimeDebug(
@@ -5770,6 +5808,7 @@ export function startThreadAiRun(
   let pendingStatusText: string | null = null;
   let pendingStatusTimer: ReturnType<typeof setTimeout> | null = null;
   let lastPushedPhase: BotTurnPhase = "accepted";
+  let lastPushedTelemetrySig = "";
   let lastPartialPushAt = 0;
   let lastPushedPartialLen = 0;
 
@@ -5780,8 +5819,14 @@ export function startThreadAiRun(
   ) => {
     const busy = opts?.busy ?? (turnPhase !== "idle" && turnPhase !== "waiting_approval");
     const hasExtra = Boolean(opts?.partialText || opts?.errorText);
-    if (!opts?.force && !hasExtra && turnPhase === lastPushedPhase) return;
+    const telemetry = busy ? collectBotStatusTelemetry(store, params.threadId, params.bot.id) : undefined;
+    const telemetrySig = telemetry
+      ? `${currentActivity ?? ""}|${(telemetry.steps ?? []).map((s) => `${s.id}:${s.status}`).join(",")}|${(telemetry.toolCalls ?? []).map((t) => `${t.id}:${t.status}`).join(",")}`
+      : "";
+    const telemetryChanged = Boolean(telemetry && telemetrySig !== lastPushedTelemetrySig);
+    if (!opts?.force && !hasExtra && !telemetryChanged && turnPhase === lastPushedPhase) return;
     lastPushedPhase = turnPhase;
+    if (telemetry) lastPushedTelemetrySig = telemetrySig;
     pushBotTurnStatusToP2pIfRegistered(store, {
       threadId: params.threadId,
       botId: params.bot.id,
@@ -5792,6 +5837,9 @@ export function startThreadAiRun(
       messageId: suppressVisiblePlaceholder ? null : placeholder.id,
       ...(typeof opts?.partialText === "string" ? { partialText: opts.partialText } : {}),
       ...(typeof opts?.errorText === "string" ? { errorText: opts.errorText } : {}),
+      ...(telemetry?.steps ? { steps: telemetry.steps } : {}),
+      ...(telemetry?.toolCalls ? { toolCalls: telemetry.toolCalls } : {}),
+      ...(telemetry?.startedAt ? { startedAt: telemetry.startedAt } : { startedAt }),
       at: Date.now(),
     });
   };
@@ -5831,6 +5879,7 @@ export function startThreadAiRun(
         elapsedMin >= 1 && !baseActivity.includes("已运行")
           ? `${baseActivity}（已运行 ${elapsedMin} 分钟）`
           : baseActivity;
+      const telemetry = collectBotStatusTelemetry(store, params.threadId, params.bot.id);
       pushBotTurnStatusToP2pIfRegistered(store, {
         threadId: params.threadId,
         botId: params.bot.id,
@@ -5839,6 +5888,9 @@ export function startThreadAiRun(
         currentActivity: activityWithElapsed,
         busy: true,
         messageId: suppressVisiblePlaceholder ? null : placeholder.id,
+        ...(telemetry.steps ? { steps: telemetry.steps } : {}),
+        ...(telemetry.toolCalls ? { toolCalls: telemetry.toolCalls } : {}),
+        startedAt: telemetry.startedAt ?? startedAt,
         at: Date.now(),
       });
     }, P2P_KEEPALIVE_INTERVAL_MS);
@@ -6089,6 +6141,9 @@ export function startThreadAiRun(
     resetIdleWatchdog();
     if (activeRuns.get(runKey) !== run) return;
     const finishedRunningTools = markRunningToolCallsDone(run.toolCalls);
+    if (finishedRunningTools) {
+      syncActiveBotTurnMetaTools(params.bot.id, run.toolCalls);
+    }
     if (!markedThinking || finishedRunningTools) {
       markedThinking = true;
       clearPendingStatus();

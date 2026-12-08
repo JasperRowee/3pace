@@ -1,6 +1,21 @@
-import type { Friend, UserProfile } from "@3pace/shared";
-import { BotAvatar, Button, Modal, cn } from "@3pace/ui";
-import { Camera, Check, Copy, FolderKanban, Link2, MessageSquare, QrCode, Trash2, Users } from "lucide-react";
+import type { Friend, FriendRemoteControlPolicy, UserProfile } from "@3pace/shared";
+import { BotAvatar, Button, Modal, PersonAvatar, SegmentedControl, Switch, cn } from "@3pace/ui";
+import {
+  Camera,
+  Check,
+  Copy,
+  FolderKanban,
+  Laptop,
+  Link2,
+  MessageSquare,
+  Monitor,
+  QrCode,
+  ShieldCheck,
+  Smartphone,
+  Terminal,
+  Trash2,
+  Users,
+} from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { desktopApi, type UserPresence } from "../lib/api.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
@@ -32,6 +47,21 @@ const PRESENCE_OPTIONS: Array<{ value: UserPresence; label: string; dot: string 
   { value: "focus", label: "专注中", dot: "var(--status-warning)" },
   { value: "busy", label: "忙碌", dot: "var(--status-danger)" },
 ];
+
+const FRIEND_RC_POLICY_OPTIONS: Array<{ value: FriendRemoteControlPolicy; label: string }> = [
+  { value: "off", label: "关闭" },
+  { value: "ask", label: "每次询问" },
+  { value: "direct", label: "直接允许" },
+];
+
+function formatDeviceLastSeen(ts?: number | null): string {
+  if (!ts) return "离线";
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return "刚刚活跃";
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
+  return `${Math.floor(diffSec / 86400)} 天前`;
+}
 
 function truncateNodeId(id: string): string {
   if (id.length <= 32) return id;
@@ -169,6 +199,12 @@ export function ProfileModal({ open, mode, friendId, onClose }: ProfileModalProp
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [removing, setRemoving] = useState(false);
 
+  // Remote collaboration permission state (independent for Remote Control vs Remote Bot Debug)
+  const [optimisticRcPolicies, setOptimisticRcPolicies] = useState<Record<string, FriendRemoteControlPolicy>>({});
+  const [savingRcFriendId, setSavingRcFriendId] = useState<string | null>(null);
+  const [optimisticDebugGrants, setOptimisticDebugGrants] = useState<Record<string, boolean>>({});
+  const [savingDebugFriendId, setSavingDebugFriendId] = useState<string | null>(null);
+
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -177,6 +213,8 @@ export function ProfileModal({ open, mode, friendId, onClose }: ProfileModalProp
     setConfirmRemove(false);
     setCopiedCard(false);
     setCopiedQrLink(false);
+    setOptimisticRcPolicies({});
+    setOptimisticDebugGrants({});
 
     if (mode === "me") {
       setName(me.name || "");
@@ -301,8 +339,110 @@ export function ProfileModal({ open, mode, friendId, onClose }: ProfileModalProp
     }
   };
 
+  const handleSetFriendRemoteControlPolicy = async (
+    targetFriendId: string,
+    nextPolicy: FriendRemoteControlPolicy,
+  ) => {
+    setOptimisticRcPolicies((prev) => ({ ...prev, [targetFriendId]: nextPolicy }));
+    setSavingRcFriendId(targetFriendId);
+    try {
+      const res = await desktopApi.setFriendRemoteControlPolicy(targetFriendId, nextPolicy);
+      if (res.ok) {
+        await refreshSnapshot();
+      } else {
+        setOptimisticRcPolicies((prev) => {
+          const copy = { ...prev };
+          delete copy[targetFriendId];
+          return copy;
+        });
+      }
+    } finally {
+      setSavingRcFriendId((curr) => (curr === targetFriendId ? null : curr));
+    }
+  };
+
+  const handleToggleFriendRemoteDebug = async (targetFriendId: string, allowed: boolean) => {
+    setOptimisticDebugGrants((prev) => ({ ...prev, [targetFriendId]: allowed }));
+    setSavingDebugFriendId(targetFriendId);
+    try {
+      const res = await desktopApi.updateRemoteDebugGrants({ friendId: targetFriendId, allowed });
+      if (res.ok) {
+        await refreshSnapshot();
+      } else {
+        setOptimisticDebugGrants((prev) => {
+          const copy = { ...prev };
+          delete copy[targetFriendId];
+          return copy;
+        });
+      }
+    } finally {
+      setSavingDebugFriendId((curr) => (curr === targetFriendId ? null : curr));
+    }
+  };
+
+  const handleRevokeAllRemoteAccess = async (
+    targetFriendId: string,
+    hasRc: boolean,
+    hasDebug: boolean,
+  ) => {
+    if (hasRc) {
+      setOptimisticRcPolicies((prev) => ({ ...prev, [targetFriendId]: "off" }));
+      setSavingRcFriendId(targetFriendId);
+    }
+    if (hasDebug) {
+      setOptimisticDebugGrants((prev) => ({ ...prev, [targetFriendId]: false }));
+      setSavingDebugFriendId(targetFriendId);
+    }
+    try {
+      const tasks: Array<Promise<unknown>> = [];
+      if (hasRc) {
+        tasks.push(desktopApi.setFriendRemoteControlPolicy(targetFriendId, "off"));
+      }
+      if (hasDebug) {
+        tasks.push(desktopApi.updateRemoteDebugGrants({ friendId: targetFriendId, allowed: false }));
+      }
+      await Promise.all(tasks);
+      await refreshSnapshot();
+    } finally {
+      setSavingRcFriendId((curr) => (curr === targetFriendId ? null : curr));
+      setSavingDebugFriendId((curr) => (curr === targetFriendId ? null : curr));
+    }
+  };
+
+  const remoteDebugAllowedSet = useMemo(
+    () => new Set(snapshot.me.remoteDebugAllowedFriendIds ?? []),
+    [snapshot.me.remoteDebugAllowedFriendIds],
+  );
+
+  const friendsWithRemoteGrants = useMemo(() => {
+    return (snapshot.friends as FriendExt[])
+      .filter((f) => {
+        const removed = Boolean(f.removedByPeer || (f.status as string) === "removed");
+        if (removed || f.status === "pending_in" || f.status === "pending_out") return false;
+        const rcPolicy: FriendRemoteControlPolicy =
+          optimisticRcPolicies[f.id] ?? f.remoteControlPolicy ?? "off";
+        const debugAllowed =
+          optimisticDebugGrants[f.id] ?? remoteDebugAllowedSet.has(f.id);
+        return rcPolicy !== "off" || debugAllowed;
+      })
+      .map((f) => ({
+        friend: f,
+        rcPolicy: (optimisticRcPolicies[f.id] ?? f.remoteControlPolicy ?? "off") as FriendRemoteControlPolicy,
+        debugAllowed: optimisticDebugGrants[f.id] ?? remoteDebugAllowedSet.has(f.id),
+      }));
+  }, [snapshot.friends, optimisticRcPolicies, optimisticDebugGrants, remoteDebugAllowedSet]);
+
   if (mode === "friend") {
     const isRemoved = Boolean(friend?.removedByPeer || (friend?.status as string) === "removed");
+    const isAcceptedFriend = Boolean(
+      friend && !isRemoved && friend.status !== "pending_in" && friend.status !== "pending_out",
+    );
+    const friendRcPolicy: FriendRemoteControlPolicy = friend
+      ? (optimisticRcPolicies[friend.id] ?? friend.remoteControlPolicy ?? "off")
+      : "off";
+    const friendDebugAllowed = friend
+      ? (optimisticDebugGrants[friend.id] ?? remoteDebugAllowedSet.has(friend.id))
+      : false;
     const statusBadge = !friend
       ? null
       : isRemoved
@@ -517,6 +657,74 @@ export function ProfileModal({ open, mode, friendId, onClose }: ProfileModalProp
                 )}
               </div>
             </div>
+
+            {/* Remote Collaboration Permissions (for accepted, non-removed friends) */}
+            {isAcceptedFriend ? (
+              <div
+                className="flex flex-col gap-3 rounded-[14px] p-3.5"
+                style={{ background: "var(--bg-panel)", border: "0.5px solid var(--edge-hairline)" }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5" style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+                    <ShieldCheck size={13.5} style={{ color: "var(--ink-secondary)" }} />
+                    <span>远程协作权限</span>
+                  </div>
+                  <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                    两项独立生效
+                  </span>
+                </div>
+
+                {/* Permission 1: Remote Control My Computer */}
+                <div
+                  className="flex flex-col gap-2 pt-2.5"
+                  style={{
+                    borderTop: "0.5px solid var(--edge-hairline)",
+                    opacity: savingRcFriendId === friend.id ? 0.72 : 1,
+                  }}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5" style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+                        <Monitor size={13} style={{ color: "var(--ink-secondary)" }} />
+                        <span>远程控制我的电脑</span>
+                      </div>
+                      <div className="mt-0.5" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
+                        允许对方发起屏幕查看与远程操控
+                      </div>
+                    </div>
+                    <SegmentedControl
+                      value={friendRcPolicy}
+                      onChange={(next) => void handleSetFriendRemoteControlPolicy(friend.id, next)}
+                      options={FRIEND_RC_POLICY_OPTIONS}
+                    />
+                  </div>
+                </div>
+
+                {/* Permission 2: Remote Debug My Bot */}
+                <div
+                  className="flex items-center justify-between gap-3 pt-2.5"
+                  style={{
+                    borderTop: "0.5px solid var(--edge-hairline)",
+                    opacity: savingDebugFriendId === friend.id ? 0.72 : 1,
+                  }}
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5" style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+                      <Terminal size={13} style={{ color: "var(--ink-secondary)" }} />
+                      <span>远程调试我的 Bot</span>
+                    </div>
+                    <div className="mt-0.5" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
+                      允许查看终端日志并远程停止卡死任务
+                    </div>
+                  </div>
+                  <Switch
+                    checked={friendDebugAllowed}
+                    disabled={savingDebugFriendId === friend.id}
+                    onChange={(allowed) => void handleToggleFriendRemoteDebug(friend.id, allowed)}
+                  />
+                </div>
+              </div>
+            ) : null}
           </div>
         )}
       </Modal>
@@ -525,6 +733,9 @@ export function ProfileModal({ open, mode, friendId, onClose }: ProfileModalProp
 
   // My Profile ("me") mode
   const effectiveNodeCard = myShareCard || me.irohNodeId || "iroh://local";
+  const activePresenceOpt =
+    PRESENCE_OPTIONS.find((opt) => opt.value === presence) ?? PRESENCE_OPTIONS[0]!;
+  const pairedDevices = me.pairedDevices ?? [];
 
   return (
     <Modal
@@ -545,128 +756,162 @@ export function ProfileModal({ open, mode, friendId, onClose }: ProfileModalProp
       }
     >
       <div className="flex flex-col gap-4">
-        {/* Clickable avatar + upload picker */}
-        <div className="flex items-center gap-4">
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            className="group relative rounded-full border-0 bg-transparent p-0 cursor-pointer outline-none"
-            title="点击更换头像"
-          >
-            <AvatarCircle name={name || me.name || "我"} avatarUrl={avatarUrl} size={72} presence={presence} />
-            <span
-              className="absolute inset-0 flex items-center justify-center rounded-full opacity-0 transition-opacity group-hover:opacity-100"
-              style={{ background: "rgba(0, 0, 0, 0.45)", color: "#ffffff" }}
+        {/* Crisp Header Card: Avatar, Display Name, Online Badge & Inline Presence */}
+        <div
+          className="flex flex-col gap-3.5 rounded-[14px] p-4"
+          style={{ background: "var(--bg-panel)", border: "0.5px solid var(--edge-hairline)" }}
+        >
+          <div className="flex items-center gap-4">
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="group relative shrink-0 rounded-full border-0 bg-transparent p-0 cursor-pointer outline-none"
+              title="点击更换头像"
             >
-              <Camera size={18} />
-            </span>
-          </button>
-
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept="image/png,image/jpeg,image/webp,image/gif"
-            className="hidden"
-            onChange={(e) => void handleAvatarPicked(e)}
-          />
-
-          <div className="flex flex-col items-start gap-1.5">
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                className="tp-btn tp-btn-secondary tp-btn-xs"
+              <AvatarCircle name={name || me.name || "我"} avatarUrl={avatarUrl} size={68} presence={presence} />
+              <span
+                className="absolute inset-0 flex items-center justify-center rounded-full opacity-0 transition-opacity group-hover:opacity-100"
+                style={{ background: "rgba(0, 0, 0, 0.45)", color: "#ffffff" }}
               >
-                <Camera size={12} />
-                更换头像
-              </button>
-              {avatarUrl ? (
-                <button
-                  type="button"
-                  onClick={() => setAvatarUrl(null)}
-                  className="border-0 bg-transparent px-1.5 py-1 cursor-pointer hover:underline"
-                  style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}
+                <Camera size={18} />
+              </span>
+            </button>
+
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp,image/gif"
+              className="hidden"
+              onChange={(e) => void handleAvatarPicked(e)}
+            />
+
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span
+                  className="truncate"
+                  style={{ fontSize: 16.5, fontWeight: 600, color: "var(--ink-primary)" }}
                 >
-                  恢复默认
-                </button>
-              ) : null}
-            </div>
-            <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-              自动压缩为 256×256 轻量化头像，秒级同步给所有好友。
-            </div>
-          </div>
-        </div>
-
-        {/* Name */}
-        <div>
-          <label className="mb-1.5 block" style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
-            昵称
-          </label>
-          <input
-            type="text"
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            placeholder="你的名字"
-            className="tp-input w-full"
-          />
-        </div>
-
-        {/* Bio */}
-        <div>
-          <label className="mb-1.5 block font-medium" style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
-            个人简介 / 签名
-          </label>
-          <textarea
-            rows={3}
-            value={bio}
-            onChange={(e) => setBio(e.target.value)}
-            placeholder="一句话介绍你正在做的事，好友查看名片时可见"
-            className="tp-textarea w-full resize-none rounded-[12px] px-3.5 py-2.5 leading-relaxed"
-            style={{
-              height: "auto",
-              minHeight: 76,
-              borderRadius: 12,
-              padding: "10px 14px",
-              lineHeight: 1.625,
-              resize: "none",
-            }}
-          />
-        </div>
-
-        {/* Presence */}
-        <div>
-          <label className="mb-1.5 block" style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
-            在线状态
-          </label>
-          <div className="flex items-center gap-2">
-            {PRESENCE_OPTIONS.map((opt) => {
-              const selected = presence === opt.value;
-              return (
-                <button
-                  key={opt.value}
-                  type="button"
-                  onClick={() => setPresence(opt.value)}
-                  className={cn(
-                    "tp-press inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 cursor-pointer transition-colors",
-                  )}
+                  {name.trim() || me.name || "未命名"}
+                </span>
+                <span
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-full px-2 py-0.5"
                   style={{
-                    fontSize: 12.5,
-                    fontWeight: selected ? 500 : 400,
-                    background: selected ? "var(--ink-primary)" : "var(--bg-panel)",
-                    color: selected ? "var(--bg-canvas)" : "var(--ink-secondary)",
-                    border: selected ? "0.5px solid var(--ink-primary)" : "0.5px solid var(--edge-hairline)",
+                    fontSize: 11,
+                    fontWeight: 500,
+                    background: "var(--bg-elevated)",
+                    border: "0.5px solid var(--edge-hairline)",
+                    color: "var(--ink-secondary)",
                   }}
                 >
-                  <span className="h-2 w-2 rounded-full" style={{ background: opt.dot }} />
-                  {opt.label}
+                  <span className="h-1.5 w-1.5 rounded-full" style={{ background: activePresenceOpt.dot }} />
+                  {activePresenceOpt.label}
+                </span>
+              </div>
+              <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="tp-btn tp-btn-secondary tp-btn-xs"
+                >
+                  <Camera size={12} />
+                  更换头像
                 </button>
-              );
-            })}
+                {avatarUrl ? (
+                  <button
+                    type="button"
+                    onClick={() => setAvatarUrl(null)}
+                    className="border-0 bg-transparent px-1.5 py-1 cursor-pointer hover:underline"
+                    style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}
+                  >
+                    恢复默认
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  onClick={() => void handleCopyNodeCard(effectiveNodeCard)}
+                  className="tp-btn tp-btn-secondary tp-btn-xs"
+                >
+                  {copiedCard ? <Check size={12} /> : <Copy size={12} />}
+                  {copiedCard ? "已复制名片" : "复制节点名片"}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Presence Selector + Editable Name & Bio */}
+          <div
+            className="flex flex-col gap-3 pt-3"
+            style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                在线状态
+              </span>
+              <div className="flex items-center gap-1.5">
+                {PRESENCE_OPTIONS.map((opt) => {
+                  const selected = presence === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() => setPresence(opt.value)}
+                      className={cn(
+                        "tp-press inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 cursor-pointer transition-colors",
+                      )}
+                      style={{
+                        fontSize: 11.5,
+                        fontWeight: selected ? 500 : 400,
+                        background: selected ? "var(--ink-primary)" : "var(--bg-elevated)",
+                        color: selected ? "var(--bg-canvas)" : "var(--ink-secondary)",
+                        border: selected ? "0.5px solid var(--ink-primary)" : "0.5px solid var(--edge-hairline)",
+                      }}
+                    >
+                      <span className="h-1.5 w-1.5 rounded-full" style={{ background: opt.dot }} />
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-2.5">
+              <div>
+                <label className="mb-1 block" style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                  昵称
+                </label>
+                <input
+                  type="text"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="你的名字"
+                  className="tp-input w-full"
+                  style={{ background: "var(--bg-elevated)" }}
+                />
+              </div>
+              <div>
+                <label className="mb-1 block" style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                  个人简介 / 签名
+                </label>
+                <textarea
+                  rows={2}
+                  value={bio}
+                  onChange={(e) => setBio(e.target.value)}
+                  placeholder="一句话介绍你正在做的事，好友查看名片时可见"
+                  className="tp-textarea w-full resize-none rounded-[10px] px-3 py-2 leading-relaxed"
+                  style={{
+                    height: "auto",
+                    minHeight: 62,
+                    borderRadius: 10,
+                    padding: "8px 12px",
+                    lineHeight: 1.55,
+                    resize: "none",
+                    background: "var(--bg-elevated)",
+                  }}
+                />
+              </div>
+            </div>
           </div>
         </div>
-
-        {/* Codex-style Global AI Activity Heatmap */}
-        <UsageHeatmapCard title="AI 协作活跃热力图" />
 
         {/* Scan-to-Add-Friend QR & Node Card */}
         <div
@@ -676,7 +921,7 @@ export function ProfileModal({ open, mode, friendId, onClose }: ProfileModalProp
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5" style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
               <QrCode size={13.5} style={{ color: "var(--ink-secondary)" }} />
-              <span>扫码加好友</span>
+              <span>扫码加好友 · 节点名片</span>
             </div>
             <div className="flex items-center gap-1.5">
               {friendQrUri ? (
@@ -702,7 +947,7 @@ export function ProfileModal({ open, mode, friendId, onClose }: ProfileModalProp
 
           <div className="flex items-center gap-4">
             <div
-              className="flex h-[132px] w-[132px] shrink-0 items-center justify-center overflow-hidden rounded-[12px] p-2"
+              className="flex h-[116px] w-[116px] shrink-0 items-center justify-center overflow-hidden rounded-[12px] p-2"
               style={{
                 background: "#ffffff",
                 border: "0.5px solid var(--edge-hairline)",
@@ -738,6 +983,166 @@ export function ProfileModal({ open, mode, friendId, onClose }: ProfileModalProp
             </div>
           </div>
         </div>
+
+        {/* Paired Devices List */}
+        <div
+          className="flex flex-col gap-2.5 rounded-[14px] p-3.5"
+          style={{ background: "var(--bg-panel)", border: "0.5px solid var(--edge-hairline)" }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5" style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+              <Laptop size={13.5} style={{ color: "var(--ink-secondary)" }} />
+              <span>已配对设备</span>
+            </div>
+            <span className="tp-tabular" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+              {pairedDevices.length > 0 ? `${pairedDevices.length} 台` : "当前本机"}
+            </span>
+          </div>
+
+          {pairedDevices.length === 0 ? (
+            <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>
+              暂未配对其他设备，可在「设置 → 设备连接」中扫码配对手机或副机。
+            </div>
+          ) : (
+            <div className="flex flex-col divide-y" style={{ borderColor: "var(--edge-hairline)" }}>
+              {pairedDevices.map((dev) => (
+                <div
+                  key={dev.id}
+                  className="flex items-center justify-between gap-3 py-2 first:pt-1 last:pb-0"
+                  style={{ borderColor: "var(--edge-hairline)" }}
+                >
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <span
+                      className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px]"
+                      style={{
+                        background: "var(--bg-elevated)",
+                        border: "0.5px solid var(--edge-hairline)",
+                        color: "var(--ink-secondary)",
+                      }}
+                    >
+                      {dev.platform === "ios" ? <Smartphone size={13.5} /> : <Laptop size={13.5} />}
+                    </span>
+                    <div className="min-w-0">
+                      <div className="truncate" style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+                        {dev.name}
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                        {dev.platform === "ios" ? "iOS" : "macOS"}
+                      </div>
+                    </div>
+                  </div>
+                  <span
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-full px-2 py-0.5"
+                    style={{
+                      fontSize: 11,
+                      background: "var(--bg-elevated)",
+                      border: "0.5px solid var(--edge-hairline)",
+                      color: dev.online ? "var(--ink-primary)" : "var(--ink-muted)",
+                    }}
+                  >
+                    <span
+                      className="h-1.5 w-1.5 rounded-full"
+                      style={{ background: dev.online ? "var(--status-online)" : "var(--edge-strong)" }}
+                    />
+                    {dev.online ? "在线" : formatDeviceLastSeen(dev.lastSeenAt)}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* Outbound Remote Permissions Overview */}
+        <div
+          className="flex flex-col gap-2.5 rounded-[14px] p-3.5"
+          style={{ background: "var(--bg-panel)", border: "0.5px solid var(--edge-hairline)" }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5" style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+              <ShieldCheck size={13.5} style={{ color: "var(--ink-secondary)" }} />
+              <span>对外远程权限一览</span>
+            </div>
+            <span className="tp-tabular" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+              {friendsWithRemoteGrants.length > 0
+                ? `已授权 ${friendsWithRemoteGrants.length} 位好友`
+                : "暂无对外授权"}
+            </span>
+          </div>
+
+          {friendsWithRemoteGrants.length === 0 ? (
+            <div style={{ fontSize: 12, lineHeight: 1.5, color: "var(--ink-muted)" }}>
+              目前未向任何好友开放「远程控制电脑」或「远程调试 Bot」权限；可在任意好友名片中单独开启。
+            </div>
+          ) : (
+            <div className="flex flex-col divide-y" style={{ borderColor: "var(--edge-hairline)" }}>
+              {friendsWithRemoteGrants.map(({ friend: f, rcPolicy, debugAllowed }) => {
+                const isBusy = savingRcFriendId === f.id || savingDebugFriendId === f.id;
+                return (
+                  <div
+                    key={f.id}
+                    className="flex flex-col gap-2.5 py-2.5 first:pt-1 last:pb-0"
+                    style={{ borderColor: "var(--edge-hairline)", opacity: isBusy ? 0.72 : 1 }}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <PersonAvatar
+                          name={f.name}
+                          avatarUrl={f.avatarUrl}
+                          size={26}
+                          online={f.status === "online"}
+                        />
+                        <span className="truncate" style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+                          {f.name}
+                        </span>
+                        <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                          {f.status === "online" ? "在线" : "离线"}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() =>
+                          void handleRevokeAllRemoteAccess(f.id, rcPolicy !== "off", debugAllowed)
+                        }
+                        className="tp-btn tp-btn-secondary tp-btn-xs shrink-0"
+                      >
+                        一键撤销
+                      </button>
+                    </div>
+
+                    <div className="flex flex-col gap-1.5 pl-8">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5" style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                          <Monitor size={12} style={{ color: "var(--ink-tertiary)" }} />
+                          远程控制电脑
+                        </span>
+                        <SegmentedControl
+                          value={rcPolicy}
+                          onChange={(next) => void handleSetFriendRemoteControlPolicy(f.id, next)}
+                          options={FRIEND_RC_POLICY_OPTIONS}
+                        />
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5" style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                          <Terminal size={12} style={{ color: "var(--ink-tertiary)" }} />
+                          远程调试 Bot
+                        </span>
+                        <Switch
+                          checked={debugAllowed}
+                          disabled={savingDebugFriendId === f.id}
+                          onChange={(allowed) => void handleToggleFriendRemoteDebug(f.id, allowed)}
+                        />
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Codex-style Global AI Activity Heatmap */}
+        <UsageHeatmapCard title="AI 协作活跃热力图" />
 
         {/* Public Resident Bots */}
         {residentBots.length > 0 ? (

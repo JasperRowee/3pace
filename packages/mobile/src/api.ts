@@ -279,6 +279,9 @@ export interface MobileApiClient {
   endPeerRemoteControl: (friendId: string, sessionId: string) => Promise<boolean>;
   toggleRemoteControl: (enabled: boolean) => Promise<boolean>;
   updateFriendRemoteControlPolicy: (friendId: string, policy: FriendRemoteControlPolicy) => Promise<boolean>;
+  updateRemoteDebugGrants: (
+    payload: { friendId: string; allowed: boolean } | { allowedFriendIds: string[] },
+  ) => Promise<{ ok: boolean; allowedFriendIds: string[] }>;
   getFriendRemoteControlPermission: (friendId: string) => Promise<{
     ok: boolean;
     allowIncomingControl: boolean;
@@ -1651,6 +1654,21 @@ export function createMobileApi(
       );
       await refresh();
       return res.ok;
+    },
+
+    async updateRemoteDebugGrants(payload) {
+      const res = await requestJson<{ ok?: boolean; allowedFriendIds?: string[] }>(
+        `${base}/api/p2p/remote-debug-grants`,
+        {
+          method: "PATCH",
+          body: JSON.stringify(payload),
+        },
+      );
+      if (res.ok) await refresh();
+      return {
+        ok: Boolean(res.ok && res.data?.ok !== false),
+        allowedFriendIds: Array.isArray(res.data?.allowedFriendIds) ? res.data.allowedFriendIds : [],
+      };
     },
 
     async getFriendRemoteControlPermission(friendId) {

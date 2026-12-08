@@ -1467,6 +1467,20 @@ interface HandoffChainContext {
   customRunner?: PostThreadExecOptions["customRunner"];
 }
 
+export interface P2pBotTurnStatusStep {
+  id: string;
+  title: string;
+  status: "pending" | "running" | "done" | "blocked";
+  assigneeName?: string;
+}
+
+export interface P2pBotTurnStatusToolCall {
+  id: string;
+  name: string;
+  summary?: string;
+  status: "running" | "done" | "error";
+}
+
 export interface P2pBotTurnStatusPayload {
   threadId: string;
   groupId?: string | null;
@@ -1478,6 +1492,9 @@ export interface P2pBotTurnStatusPayload {
   messageId?: string | null;
   partialText?: string | null;
   errorText?: string | null;
+  steps?: P2pBotTurnStatusStep[];
+  toolCalls?: P2pBotTurnStatusToolCall[];
+  startedAt?: number;
   at: number;
 }
 

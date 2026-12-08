@@ -220,6 +220,67 @@ function localizeCoreWorkflowDescriptions(workflows: CoreWorkflowRhythm[]): bool
   return changed;
 }
 
+function cleanLegacyChorusLines(text: string): string {
+  if (!text.includes(".harness3/workbench") && !text.includes(".chorus-file.json")) {
+    return text;
+  }
+  const filtered = text
+    .split(/\r?\n/)
+    .filter((line) => !line.includes(".harness3/workbench") && !line.includes(".chorus-file.json"))
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return filtered;
+}
+
+export function stripLegacyChorusWorkspaceRefs(snap: AppBootstrapSnapshot): boolean {
+  let changed = false;
+
+  if (Array.isArray(snap.bots)) {
+    for (const bot of snap.bots) {
+      if (!bot || typeof bot !== "object") continue;
+      if (typeof bot.memoryGeneral === "string") {
+        const cleaned = cleanLegacyChorusLines(bot.memoryGeneral);
+        if (cleaned !== bot.memoryGeneral) {
+          bot.memoryGeneral = cleaned;
+          changed = true;
+        }
+      }
+      const botWithRules = bot as unknown as { memoryRules?: unknown };
+      if (typeof botWithRules.memoryRules === "string") {
+        const cleaned = cleanLegacyChorusLines(botWithRules.memoryRules);
+        if (cleaned !== botWithRules.memoryRules) {
+          botWithRules.memoryRules = cleaned;
+          changed = true;
+        }
+      }
+      if (typeof bot.memoryOwnerPrivate === "string") {
+        const cleaned = cleanLegacyChorusLines(bot.memoryOwnerPrivate);
+        if (cleaned !== bot.memoryOwnerPrivate) {
+          bot.memoryOwnerPrivate = cleaned;
+          changed = true;
+        }
+      }
+    }
+  }
+
+  if (Array.isArray(snap.projects)) {
+    for (const project of snap.projects) {
+      if (!project || typeof project !== "object" || !Array.isArray(project.normDocs)) continue;
+      for (const doc of project.normDocs) {
+        if (!doc || typeof doc !== "object" || typeof doc.content !== "string") continue;
+        const cleaned = cleanLegacyChorusLines(doc.content);
+        if (cleaned !== doc.content) {
+          doc.content = cleaned;
+          changed = true;
+        }
+      }
+    }
+  }
+
+  return changed;
+}
+
 function normalizeSnapshotEntities(snap: AppBootstrapSnapshot, dataDir: string): boolean {
   const now = Date.now();
   if (Array.isArray(snap.friends)) {
@@ -1280,6 +1341,7 @@ export class ThreePaceStore {
     const migratedPresetsOrSkills = normalizeSnapshotEntities(loaded, this.dataDir);
     const prunedNeedsYou = pruneOrphanedNeedsYou(loaded);
     const externalizedAvatars = externalizeSnapshotAvatars(loaded, this.dataDir);
+    const strippedLegacyChorusRefs = stripLegacyChorusWorkspaceRefs(loaded);
     const importedHistoryNow =
       hadNoHistoryTasks && (loaded.taskLines ?? []).some((t) => t.source === "history");
     if (
@@ -1291,7 +1353,8 @@ export class ThreePaceStore {
       importedHistoryNow ||
       migratedPresetsOrSkills ||
       prunedNeedsYou ||
-      externalizedAvatars
+      externalizedAvatars ||
+      strippedLegacyChorusRefs
     ) {
       this.persistFullSnapshot(loaded);
     }

@@ -1744,7 +1744,9 @@ export function AiSettingsTab({
               >
                 {section.accounts.map((item) => {
                   const summary = buildCompactQuotaSummary(item.engine.engine, item.quota, item.isConnected);
+                  const planTag = resolveAccountPlanTag(item.engine, item.account, item.quota);
                   const billingBadge = formatBillingBadge(item.account);
+                  const hasSecondRow = Boolean(planTag || billingBadge || summary.modelPills.length > 0);
 
                   return (
                     <button
@@ -1756,13 +1758,14 @@ export function AiSettingsTab({
                           accountId: item.account.id,
                         })
                       }
-                      className="flex w-full flex-col gap-2 border-0 bg-transparent px-3.5 py-2.5 text-left transition-colors hover:bg-[var(--bg-hover)] cursor-pointer outline-none focus:outline-none"
+                      className="flex w-full flex-col border-0 bg-transparent px-3.5 py-3 text-left transition-colors hover:bg-[var(--bg-hover)] cursor-pointer outline-none focus:outline-none"
                       style={{ borderColor: "var(--edge-hairline)" }}
                     >
+                      {/* Row 1: Identity + Primary Quota */}
                       <div className="flex w-full items-center justify-between gap-3">
-                        <div className="flex min-w-0 flex-1 items-center gap-2">
+                        <div className="min-w-0 flex-1 flex items-center gap-2">
                           <span
-                            className="h-1.5 w-1.5 shrink-0 rounded-full"
+                            className="h-2 w-2 shrink-0 rounded-full"
                             style={{
                               background: !item.isConnected
                                 ? "var(--edge-strong)"
@@ -1772,16 +1775,14 @@ export function AiSettingsTab({
                             }}
                           />
                           <span
-                            className="truncate font-medium"
-                            style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}
+                            className="font-semibold text-[13.5px] text-[var(--ink-primary)] shrink-0 whitespace-nowrap"
                           >
                             {item.displayName}
                           </span>
                           {item.account.email?.trim() ? (
                             <span
-                              className="max-w-[190px] truncate"
+                              className="text-[12px] text-[var(--ink-tertiary)] truncate min-w-0"
                               title={item.account.email.trim()}
-                              style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}
                             >
                               {item.account.email.trim()}
                             </span>
@@ -1800,27 +1801,79 @@ export function AiSettingsTab({
                               当前默认
                             </span>
                           ) : null}
-                          {(() => {
-                            const planTag = resolveAccountPlanTag(item.engine, item.account, item.quota);
-                            return planTag ? (
-                              <span
-                                className="shrink-0 rounded-full px-1.5 py-0.5 font-medium"
-                                style={{
-                                  background: "var(--bg-subtle)",
-                                  color: "var(--ink-tertiary)",
-                                  fontSize: 10.5,
-                                  fontWeight: 500,
-                                }}
-                              >
-                                {planTag}
-                              </span>
-                            ) : null;
-                          })()}
-                          {billingBadge ? (
+                        </div>
+
+                        <div className="shrink-0 flex items-center gap-2.5">
+                          <span
+                            className="tp-tabular whitespace-nowrap"
+                            style={{
+                              fontSize: 11.5,
+                              fontWeight: summary.isLow ? 500 : 400,
+                              color: !item.isConnected
+                                ? "var(--ink-muted)"
+                                : summary.isLow
+                                  ? "var(--status-warning)"
+                                  : "var(--ink-tertiary)",
+                            }}
+                          >
+                            {summary.text}
+                          </span>
+                          {summary.bars.length > 0 ? (
+                            <div
+                              className={cn(
+                                "grid w-[64px] shrink-0 gap-1",
+                                summary.bars.length > 1 ? "grid-cols-2" : "grid-cols-1",
+                              )}
+                            >
+                              {summary.bars.map((bar, idx) => (
+                                <div
+                                  key={idx}
+                                  className="h-[3.5px] w-full overflow-hidden rounded-full"
+                                  style={{ background: "var(--bg-subtle)" }}
+                                >
+                                  <div
+                                    className="h-full rounded-full transition-all duration-300"
+                                    style={{
+                                      width: `${bar.pct}%`,
+                                      background:
+                                        bar.pct <= 20
+                                          ? "var(--status-warning)"
+                                          : bar.secondary
+                                            ? "var(--ink-secondary)"
+                                            : "var(--ink-primary)",
+                                    }}
+                                  />
+                                </div>
+                              ))}
+                            </div>
+                          ) : null}
+                          <ChevronRight size={14} style={{ color: "var(--ink-muted)" }} className="shrink-0" />
+                        </div>
+                      </div>
+
+                      {/* Row 2: Tier, Billing & Detailed Quota Pills */}
+                      {hasSecondRow ? (
+                        <div className="mt-2 pl-4 flex flex-wrap items-center gap-1.5">
+                          {planTag ? (
                             <span
-                              className="tp-tabular shrink-0 rounded-full px-2 py-0.5"
+                              className="inline-flex shrink-0 items-center rounded-full px-2 py-0.5 font-medium"
                               style={{
                                 background: "var(--bg-subtle)",
+                                border: "0.5px solid var(--edge-hairline)",
+                                color: "var(--ink-secondary)",
+                                fontSize: 10.5,
+                                fontWeight: 500,
+                              }}
+                            >
+                              {planTag}
+                            </span>
+                          ) : null}
+                          {billingBadge ? (
+                            <span
+                              className="tp-tabular inline-flex shrink-0 items-center rounded-full px-2 py-0.5"
+                              style={{
+                                background: "var(--bg-subtle)",
+                                border: "0.5px solid var(--edge-hairline)",
                                 color: "var(--ink-tertiary)",
                                 fontSize: 10.5,
                                 fontWeight: 400,
@@ -1829,61 +1882,6 @@ export function AiSettingsTab({
                               {billingBadge}
                             </span>
                           ) : null}
-                        </div>
-
-                        <div className="flex shrink-0 items-center gap-3">
-                          <div className="flex items-center gap-2.5">
-                            <span
-                              className="tp-tabular whitespace-nowrap"
-                              style={{
-                                fontSize: 11.5,
-                                fontWeight: summary.isLow ? 500 : 400,
-                                color: !item.isConnected
-                                  ? "var(--ink-muted)"
-                                  : summary.isLow
-                                    ? "var(--status-warning)"
-                                    : "var(--ink-tertiary)",
-                              }}
-                            >
-                              {summary.text}
-                            </span>
-                            {summary.bars.length > 0 ? (
-                              <div
-                                className={cn(
-                                  "grid w-[64px] shrink-0 gap-1",
-                                  summary.bars.length > 1 ? "grid-cols-2" : "grid-cols-1",
-                                )}
-                              >
-                                {summary.bars.map((bar, idx) => (
-                                  <div
-                                    key={idx}
-                                    className="h-[3.5px] w-full overflow-hidden rounded-full"
-                                    style={{ background: "var(--bg-subtle)" }}
-                                  >
-                                    <div
-                                      className="h-full rounded-full transition-all duration-300"
-                                      style={{
-                                        width: `${bar.pct}%`,
-                                        background:
-                                          bar.pct <= 20
-                                            ? "var(--status-warning)"
-                                            : bar.secondary
-                                              ? "var(--ink-secondary)"
-                                              : "var(--ink-primary)",
-                                      }}
-                                    />
-                                  </div>
-                                ))}
-                              </div>
-                            ) : null}
-                          </div>
-
-                          <ChevronRight size={14} style={{ color: "var(--ink-muted)" }} className="shrink-0" />
-                        </div>
-                      </div>
-
-                      {summary.modelPills.length > 0 ? (
-                        <div className="flex flex-wrap items-center gap-1.5 pl-3.5">
                           {summary.modelPills.map((mp) => {
                             const tier = getQuotaTierColor(mp.leftPct);
                             const tooltip = `${mp.name}: 剩余 ${mp.leftPct}%${mp.resetLabel ? ` · 重置: ${mp.resetLabel}` : ""}`;

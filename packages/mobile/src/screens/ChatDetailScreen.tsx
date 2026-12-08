@@ -65,7 +65,13 @@ import {
   type MobileComposerWorkMode,
 } from "./ChatComposerBar.tsx";
 import { ChatInspectorSheet } from "./ChatInspectorSheet.tsx";
-import { ChatMessageItem, type InlineMentionMember } from "./ChatMessageItem.tsx";
+import {
+  ChatMessageItem,
+  MobileLiveStepsChecklist,
+  formatLiveElapsedZh,
+  type InlineMentionMember,
+  type LiveStepItem,
+} from "./ChatMessageItem.tsx";
 import { MobileFilePreviewSheet, type MobileFilePreviewTarget } from "./MobileFilePreviewSheet.tsx";
 import {
   buildMessageForwardSource,
@@ -768,20 +774,29 @@ export function ChatDetailScreen({
   const activeStreams = useMemo(() => Object.values(streamsByMsgId), [streamsByMsgId]);
   const streamingBotIds = useMemo(() => new Set(activeStreams.map((s) => s.botId)), [activeStreams]);
 
+  const localThreadIds = useMemo(
+    () => new Set(snapshot.threads.map((t) => t.id)),
+    [snapshot.threads],
+  );
+
   const busyBots = useMemo(() => {
-    const matchesThisThread = (b: Bot) =>
-      isBotTurnActive(b) && (!b.activeThreadId || b.activeThreadId === thread.id);
+    const matchesThisThread = (b: Bot) => {
+      if (!isBotTurnActive(b)) return false;
+      if (!b.activeThreadId || b.activeThreadId === thread.id) return true;
+      if (targetGroup && (b.activeThreadId === targetGroup.id || b.activeThreadId === targetGroup.threadId)) {
+        return true;
+      }
+      if (b.isRemoteFriendBot === true && !localThreadIds.has(b.activeThreadId)) {
+        return true;
+      }
+      return false;
+    };
     if (targetBot) return matchesThisThread(targetBot) ? [targetBot] : [];
     if (targetGroup) {
       return groupBots.filter(matchesThisThread);
     }
     return [];
-  }, [groupBots, targetBot, targetGroup, thread.id]);
-
-  const liveThinkingBots = useMemo(
-    () => busyBots.filter((b) => !streamingBotIds.has(b.id)),
-    [busyBots, streamingBotIds],
-  );
+  }, [groupBots, localThreadIds, targetBot, targetGroup, thread.id]);
 
   // Reset hydration marker when offline so reconnecting re-fetches latest messages for the open thread
   useEffect(() => {
@@ -900,6 +915,72 @@ export function ChatDetailScreen({
   }, [messages]);
 
   const isBotBusy = busyBots.length > 0 || activeStreams.length > 0 || hasActiveThreadMessage;
+
+  const liveThinkingBots = useMemo(() => {
+    const streamingMsgBotIds = new Set<string>();
+    for (const m of messages) {
+      if (m.role === "bot" && m.senderBotId && (m as Message & { streaming?: boolean }).streaming === true) {
+        streamingMsgBotIds.add(m.senderBotId);
+      }
+    }
+    return busyBots.filter((b) => !streamingBotIds.has(b.id) && !streamingMsgBotIds.has(b.id));
+  }, [busyBots, streamingBotIds, messages]);
+
+  const botBusySinceRef = useRef<Map<string, number>>(new Map());
+  const [liveNow, setLiveNow] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    const now = Date.now();
+    const activeIds = new Set(busyBots.map((b) => b.id));
+    for (const id of activeIds) {
+      if (!botBusySinceRef.current.has(id)) {
+        botBusySinceRef.current.set(id, now);
+      }
+    }
+    for (const id of Array.from(botBusySinceRef.current.keys())) {
+      if (!activeIds.has(id)) {
+        botBusySinceRef.current.delete(id);
+      }
+    }
+  }, [busyBots]);
+
+  useEffect(() => {
+    if (!isBotBusy) return;
+    setLiveNow(Date.now());
+    const timer = window.setInterval(() => {
+      setLiveNow(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [isBotBusy]);
+
+  const activeTaskLineByBotId = useMemo(() => {
+    const map = new Map<string, { startedAt: number; steps: LiveStepItem[] }>();
+    const candidates = snapshot.taskLines
+      .filter(
+        (tl) =>
+          tl.threadId === thread.id &&
+          (tl.status === "running" || tl.status === "waiting_user") &&
+          Array.isArray(tl.steps) &&
+          tl.steps.length > 0,
+      )
+      .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+    for (const tl of candidates) {
+      const steps: LiveStepItem[] = tl.steps.map((s) => ({
+        id: s.id,
+        title: s.title,
+        status: s.status,
+        assigneeName: s.assigneeName,
+      }));
+      const entry = { startedAt: tl.createdAt || tl.updatedAt || Date.now(), steps };
+      if (tl.leadBotId && !map.has(tl.leadBotId)) {
+        map.set(tl.leadBotId, entry);
+      }
+      if (!map.has("*")) {
+        map.set("*", entry);
+      }
+    }
+    return map;
+  }, [snapshot.taskLines, thread.id]);
 
   const messageById = useMemo(() => new Map<string, Message>(messages.map((m) => [m.id, m])), [messages]);
 
@@ -1146,12 +1227,12 @@ export function ChatDetailScreen({
     };
   }, [thread.id]);
 
-  const handleStopGeneration = async () => {
+  const handleStopGeneration = async (botId?: string) => {
     if (stopping) return;
     setStopping(true);
     const hasBusyRemoteBot = busyBots.some((b) => b.isRemoteFriendBot);
     try {
-      await api.stopThread(thread.id);
+      await api.stopThread(thread.id, botId);
       setStreamsByMsgId({});
       if (hasBusyRemoteBot) {
         void api
@@ -2594,6 +2675,18 @@ export function ChatDetailScreen({
                         })
                 }
                 precedingUserMsgIsMe={precedingUserMsgIsMeByMsgId.get(msg.id) ?? false}
+                activeTaskLineSteps={
+                  isChainBotActive || isChainStreaming || (msg as Message & { streaming?: boolean }).streaming
+                    ? (msg.senderBotId ? activeTaskLineByBotId.get(msg.senderBotId)?.steps : undefined)
+                    : undefined
+                }
+                onStopGeneration={
+                  isChainBotActive || isChainStreaming || (msg as Message & { streaming?: boolean }).streaming
+                    ? () => void handleStopGeneration(msg.senderBotId ?? undefined)
+                    : undefined
+                }
+                stopping={stopping}
+                liveNow={isBotBusy ? liveNow : undefined}
               />
               {showStartButton && (
                   <div
@@ -2635,50 +2728,119 @@ export function ChatDetailScreen({
           })}
 
           {standaloneThinkingBots.length > 0 && (
-            <div style={{ display: "flex", flexDirection: "column", gap: 6, paddingTop: 2 }}>
+            <div style={{ display: "flex", flexDirection: "column", gap: 12, paddingTop: 2 }}>
               {standaloneThinkingBots.map((bot) => {
                 const ink = botInk(bot.avatarColor ?? bot);
                 const isWaitingApproval = bot.turnPhase === "waiting_approval";
-                const dotColor = isWaitingApproval ? "#D97706" : ink;
                 const haloColor = isWaitingApproval ? "#D97706" : ink;
-                const statusText = `${bot.name} · ${formatBotPhaseWithActivity(bot)}`;
+                const statusText = formatBotPhaseWithActivity(bot);
+                const taskLineInfo = activeTaskLineByBotId.get(bot.id) ?? (standaloneThinkingBots.length === 1 ? activeTaskLineByBotId.get("*") : undefined);
+                const startedAt = taskLineInfo?.startedAt ?? botBusySinceRef.current.get(bot.id) ?? liveNow;
+                const elapsedMs = Math.max(0, liveNow - startedAt);
+                const elapsedText = !isWaitingApproval && elapsedMs >= 1000 ? formatLiveElapsedZh(elapsedMs) : null;
                 return (
-                  <div
-                    key={bot.id}
-                    style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 7,
-                      alignSelf: "flex-start",
-                      maxWidth: "92%",
-                      padding: "6px 12px 6px 7px",
-                      borderRadius: 999,
-                      border: `1px solid color-mix(in srgb, ${haloColor} 34%, var(--m-border))`,
-                      background: `color-mix(in srgb, ${haloColor} 6%, var(--m-surface))`,
-                      boxShadow: `0 2px 10px color-mix(in srgb, ${haloColor} 16%, transparent)`,
-                    }}
-                  >
-                    <BotAvatar bot={bot} size={20} showBusyDot />
-                    <span
-                      className="tp-m-live-dot"
+                  <div key={bot.id} className="tp-msg-row-bot">
+                    <div style={{ paddingTop: 2, flexShrink: 0 }}>
+                      <BotAvatar bot={bot} size={28} showBusyDot />
+                    </div>
+                    <div
                       style={{
-                        background: dotColor,
-                        boxShadow: `0 0 6px color-mix(in srgb, ${dotColor} 55%, transparent)`,
-                        flexShrink: 0,
-                      }}
-                    />
-                    <span
-                      style={{
-                        fontSize: 12,
-                        fontWeight: 550,
-                        color: "var(--m-ink-2)",
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
+                        flex: 1,
+                        minWidth: 0,
+                        display: "flex",
+                        flexDirection: "column",
+                        alignItems: "flex-start",
+                        gap: 4,
                       }}
                     >
-                      {statusText}
-                    </span>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, paddingLeft: 2 }}>
+                        <span
+                          style={{
+                            fontSize: 12.5,
+                            fontWeight: 600,
+                            color: "var(--m-ink-2)",
+                            letterSpacing: "-0.01em",
+                          }}
+                        >
+                          {bot.name}
+                        </span>
+                      </div>
+                      <div
+                        className="tp-msg-bubble-bot-live-wrap"
+                        style={{ "--m-bot-ink": haloColor } as React.CSSProperties}
+                      >
+                        <div className="tp-msg-bubble-bot-live-inner">
+                          <div
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 8,
+                            }}
+                          >
+                            <div
+                              style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 6,
+                                minWidth: 0,
+                                flex: 1,
+                              }}
+                            >
+                              <span
+                                className="tp-m-live-dot"
+                                style={{
+                                  background: haloColor,
+                                  boxShadow: `0 0 6px color-mix(in srgb, ${haloColor} 55%, transparent)`,
+                                  flexShrink: 0,
+                                }}
+                              />
+                              <span
+                                style={{
+                                  fontSize: 11.5,
+                                  fontWeight: 550,
+                                  color: isWaitingApproval ? "#B45309" : "var(--m-ink-2)",
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
+                                {statusText}
+                                {elapsedText ? `（${elapsedText}）` : ""}
+                              </span>
+                            </div>
+                            {!isWaitingApproval && (
+                              <button
+                                type="button"
+                                disabled={stopping}
+                                onClick={() => void handleStopGeneration(bot.id)}
+                                className="tp-tap"
+                                style={{
+                                  height: 22,
+                                  minHeight: 22,
+                                  minWidth: 0,
+                                  padding: "0 8px",
+                                  borderRadius: 999,
+                                  border: "0.5px solid var(--m-border)",
+                                  background: "transparent",
+                                  color: "var(--m-ink-2)",
+                                  fontSize: 11,
+                                  fontWeight: 550,
+                                  flexShrink: 0,
+                                  opacity: stopping ? 0.55 : 1,
+                                  cursor: "pointer",
+                                }}
+                              >
+                                {stopping ? "停止中…" : "停止"}
+                              </button>
+                            )}
+                          </div>
+                          {taskLineInfo && taskLineInfo.steps.length > 0 && (
+                            <MobileLiveStepsChecklist steps={taskLineInfo.steps} accentColor={haloColor} />
+                          )}
+                        </div>
+                      </div>
+                    </div>
                   </div>
                 );
               })}

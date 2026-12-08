@@ -1220,7 +1220,7 @@ interface UpsertIncomingDocOptions {
   docTombstones?: Record<string, number>;
 }
 
-function upsertIncomingDocIntoSnapshot(
+export function upsertIncomingDocIntoSnapshot(
   snap: ReturnType<ThreePaceStore["getSnapshot"]>,
   raw: unknown,
   fallbackProjectId: string | null,
@@ -1337,8 +1337,19 @@ function upsertIncomingDocIntoSnapshot(
           }
         }
       }
-      if (!existing.sharedByName) existing.sharedByName = opts.senderFriend.name;
-      if (!existing.sharedByFriendId) existing.sharedByFriendId = opts.senderFriend.id;
+      const existingOwnedByMe =
+        existing.ownerId === "me" ||
+        existing.ownerId === snap.me.id ||
+        existing.ownerId === "u_me" ||
+        (Boolean(myRawId) && normalizeRawNodeId(existing.ownerNodeId ?? "") === myRawId) ||
+        !existing.isRemoteShared;
+      if (existingOwnedByMe) {
+        delete existing.sharedByName;
+        delete existing.sharedByFriendId;
+      } else {
+        if (!existing.sharedByName) existing.sharedByName = opts.senderFriend.name;
+        if (!existing.sharedByFriendId) existing.sharedByFriendId = opts.senderFriend.id;
+      }
     }
     if (typeof item.content === "string") existing.content = item.content;
     if (Array.isArray(item.sheets)) existing.sheets = item.sheets;
@@ -1398,10 +1409,14 @@ function upsertIncomingDocIntoSnapshot(
       typeof item.ownerName === "string" && item.ownerName.trim()
         ? item.ownerName.trim()
         : (opts?.senderFriend?.name || "P2P 好友"),
-    sharedByName:
-      opts?.senderFriend?.name ??
-      (typeof item.sharedByName === "string" && item.sharedByName.trim() ? item.sharedByName.trim() : null),
-    sharedByFriendId: opts?.senderFriend?.id ?? null,
+    ...(isActuallyMyDoc
+      ? {}
+      : {
+          sharedByName:
+            opts?.senderFriend?.name ??
+            (typeof item.sharedByName === "string" && item.sharedByName.trim() ? item.sharedByName.trim() : null),
+          sharedByFriendId: opts?.senderFriend?.id ?? null,
+        }),
     projectId,
     groupId,
     visibility: item.visibility === "private" ? "private" : "shared",
@@ -1572,7 +1587,10 @@ function upsertIncomingMiniAppIntoSnapshot(
       }
     }
 
-    if (senderFriend && !transferredToMe && !existingIsLocalOwner) {
+    if (transferredToMe || existingIsLocalOwner) {
+      delete existing.sharedByName;
+      delete existing.sharedByFriendId;
+    } else if (senderFriend) {
       if (!existing.sharedByName) existing.sharedByName = senderFriend.name;
       if (!existing.sharedByFriendId) existing.sharedByFriendId = senderFriend.id;
     }

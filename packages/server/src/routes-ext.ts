@@ -2796,24 +2796,58 @@ export async function handleExtendedMutationRoute(
         return (title || sender || existing.body || itemId).slice(0, 60);
       })();
 
-    const config = addHeartbeatFeedbackRule(store.dataDir, feedback, derivedRule);
-    const updatedItem = store.mutate<InboxItem | null>("inbox_item_feedback", (snap) => {
-      const inbox = (snap.inbox ??= []);
-      const target = inbox.find((item) => item.id === itemId);
-      if (!target) return null;
-      const normalized = normalizeInboxItemBucket(target);
-      Object.assign(target, normalized, { feedback });
-      snap.assistantHeartbeat = config;
-      return { ...target };
-    });
+    const normalizeMatchKey = (v: unknown): string =>
+      typeof v === "string" ? v.trim().replace(/\s+/g, " ").toLowerCase() : "";
+    const targetFromKey = normalizeMatchKey(existing.fromName);
+    const targetTitleKey = normalizeMatchKey(existing.title);
 
-    if (!updatedItem) {
+    const config = addHeartbeatFeedbackRule(store.dataDir, feedback, derivedRule);
+    const mutateResult = store.mutate<{ item: InboxItem; affectedCount: number } | null>(
+      "inbox_item_feedback",
+      (snap) => {
+        const inbox = (snap.inbox ??= []);
+        const target = inbox.find((item) => item.id === itemId);
+        if (!target) return null;
+        const normalizedTarget = normalizeInboxItemBucket(target);
+        Object.assign(target, normalizedTarget, {
+          feedback,
+          ...(feedback === "less" ? { read: true } : {}),
+        });
+        let affectedCount = 1;
+        if (feedback === "less" && (targetFromKey || targetTitleKey)) {
+          for (const item of inbox) {
+            if (!item || item.id === itemId) continue;
+            const normalizedItem = normalizeInboxItemBucket(item);
+            if (normalizedItem.bucket !== normalizedTarget.bucket) continue;
+            if (normalizedItem.status === "pending") continue;
+            const itemFromKey = normalizeMatchKey(normalizedItem.fromName);
+            const itemTitleKey = normalizeMatchKey(normalizedItem.title);
+            const matchesFrom = Boolean(targetFromKey && itemFromKey && itemFromKey === targetFromKey);
+            const matchesTitle = Boolean(targetTitleKey && itemTitleKey && itemTitleKey === targetTitleKey);
+            if (matchesFrom || matchesTitle) {
+              Object.assign(item, normalizedItem, { feedback: "less" as const, read: true });
+              affectedCount += 1;
+            }
+          }
+        }
+        snap.assistantHeartbeat = config;
+        return { item: { ...target }, affectedCount };
+      },
+    );
+
+    if (!mutateResult) {
       return { handled: true, status: 404, payload: { ok: false, error: `Inbox item not found: ${itemId}` } };
     }
     return {
       handled: true,
       status: 200,
-      payload: { ok: true, item: updatedItem, config, ruleText: derivedRule },
+      payload: {
+        ok: true,
+        item: mutateResult.item,
+        affectedCount: mutateResult.affectedCount,
+        config,
+        ruleText: derivedRule,
+      },
     };
   }
 

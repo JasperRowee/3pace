@@ -1,6 +1,7 @@
 import type { AppBootstrapSnapshot, NeedsYouItem } from "@3pace/shared";
 import { Button, PersonAvatar, cn } from "@3pace/ui";
 import {
+  AlertTriangle,
   ArrowRight,
   Bell,
   BellOff,
@@ -26,15 +27,21 @@ import { useI18n } from "../state/I18nContext.tsx";
 
 type InboxBucketTab = "reminders" | "mailbox";
 
-type ExtendedInboxKind = InboxItemClient["kind"] | "project_invite" | "email";
+type ExtendedInboxKind =
+  | InboxItemClient["kind"]
+  | "project_invite"
+  | "email"
+  | "script_routine_alert";
 
-type ExtendedInboxItem = Omit<InboxItemClient, "kind" | "sourceChannel"> & {
+type ExtendedInboxItem = Omit<InboxItemClient, "kind" | "sourceChannel" | "status"> & {
   kind: ExtendedInboxKind;
+  status?: InboxItemClient["status"] | "info";
   sourceChannel?: InboxItemClient["sourceChannel"] | "email" | "mail" | "outlook" | "imap";
   projectId?: string;
   title?: string;
   body?: string;
   syncedSummary?: string;
+  metadata?: Record<string, unknown>;
 };
 
 type ExtendedNeedsYouItem = NeedsYouItem & {
@@ -82,7 +89,8 @@ function isReminderCoreItem(item: ExtendedInboxItem): boolean {
   if (
     item.kind === "friend_request" ||
     item.kind === "group_invite" ||
-    item.kind === "project_invite"
+    item.kind === "project_invite" ||
+    item.kind === "script_routine_alert"
   ) {
     return true;
   }
@@ -142,6 +150,7 @@ export function InboxView() {
   const [optimisticReadIds, setOptimisticReadIds] = useState<Record<string, boolean>>({});
   const [feedbackBusyId, setFeedbackBusyId] = useState<string | null>(null);
   const [optimisticFeedback, setOptimisticFeedback] = useState<Record<string, "always" | "less">>({});
+  const [showMutedDrawer, setShowMutedDrawer] = useState(false);
   const didInitialAutoMarkRef = useRef(false);
   const autoMarkedIdsRef = useRef<Set<string>>(new Set());
   const autoMarkingRef = useRef(false);
@@ -195,6 +204,24 @@ export function InboxView() {
     [rawInbox],
   );
 
+  const activeMailboxItems = useMemo(
+    () =>
+      mailboxItems.filter((item) => {
+        const fb = optimisticFeedback[item.id] ?? item.feedback ?? null;
+        return fb !== "less";
+      }),
+    [mailboxItems, optimisticFeedback],
+  );
+
+  const mutedMailboxItems = useMemo(
+    () =>
+      mailboxItems.filter((item) => {
+        const fb = optimisticFeedback[item.id] ?? item.feedback ?? null;
+        return fb === "less";
+      }),
+    [mailboxItems, optimisticFeedback],
+  );
+
   const allNeedsYou = useMemo<ExtendedNeedsYouItem[]>(() => {
     return ([...(snapshot.needsYou ?? [])] as ExtendedNeedsYouItem[])
       .filter((item) => !dismissedNeedsYouIds[item.id])
@@ -228,8 +255,8 @@ export function InboxView() {
   );
 
   const mailboxUnreadCount = useMemo(
-    () => mailboxItems.filter((item) => isItemUnread(item)).length,
-    [mailboxItems, optimisticReadIds],
+    () => activeMailboxItems.filter((item) => isItemUnread(item)).length,
+    [activeMailboxItems, optimisticReadIds],
   );
 
   const reminderMarkableUnreadCount = useMemo(
@@ -238,8 +265,8 @@ export function InboxView() {
   );
 
   const mailboxMarkableUnreadCount = useMemo(
-    () => mailboxItems.filter((item) => !item.read && !optimisticReadIds[item.id]).length,
-    [mailboxItems, optimisticReadIds],
+    () => activeMailboxItems.filter((item) => !item.read && !optimisticReadIds[item.id]).length,
+    [activeMailboxItems, optimisticReadIds],
   );
 
   const activeTabMarkableUnreadCount =
@@ -308,13 +335,67 @@ export function InboxView() {
   const handleSubmitFeedback = async (item: ExtendedInboxItem, feedback: "always" | "less") => {
     if (feedbackBusyId === item.id) return;
     setFeedbackBusyId(item.id);
-    setOptimisticFeedback((prev) => ({ ...prev, [item.id]: feedback }));
+    setActionError(null);
+
+    const affectedIds: string[] = [item.id];
+    if (feedback === "less") {
+      const normFrom = (item.fromName ?? "").trim().toLowerCase();
+      const normTitle = (item.title ?? "").trim().toLowerCase();
+      for (const other of mailboxItems) {
+        if (other.id === item.id) continue;
+        const otherFrom = (other.fromName ?? "").trim().toLowerCase();
+        const otherTitle = (other.title ?? "").trim().toLowerCase();
+        if ((normFrom && otherFrom === normFrom) || (normTitle && otherTitle === normTitle)) {
+          affectedIds.push(other.id);
+        }
+      }
+    }
+
+    const prevSnapshot: Record<string, "always" | "less" | undefined> = {};
+    setOptimisticFeedback((prev) => {
+      const next = { ...prev };
+      for (const id of affectedIds) {
+        prevSnapshot[id] = prev[id];
+        next[id] = feedback;
+      }
+      return next;
+    });
     autoMarkItemRead(item);
+
+    const rollbackOptimistic = () => {
+      setOptimisticFeedback((prev) => {
+        const next = { ...prev };
+        for (const id of affectedIds) {
+          const prior = prevSnapshot[id];
+          if (prior === undefined) {
+            delete next[id];
+          } else {
+            next[id] = prior;
+          }
+        }
+        return next;
+      });
+    };
+
     try {
       const res = await desktopApi.submitInboxFeedback(item.id, feedback);
       if (res.ok) {
         await refreshSnapshot();
+      } else {
+        rollbackOptimistic();
+        setActionError(
+          feedback === "less"
+            ? "设置「不再推送」失败，请稍后重试"
+            : "设置「以后必推」失败，请稍后重试",
+        );
       }
+    } catch (err) {
+      rollbackOptimistic();
+      setActionError(
+        err instanceof Error && err.message
+          ? `更新推送偏好失败：${err.message}`
+          : "更新推送偏好失败，请检查网络连接",
+      );
     } finally {
       setFeedbackBusyId(null);
     }
@@ -1270,6 +1351,180 @@ export function InboxView() {
                       );
                     }
 
+                    if (item.kind === "script_routine_alert") {
+                      const isExpanded = Boolean(expandedIds[item.id]);
+                      const meta = item.metadata ?? {};
+                      const routineName =
+                        typeof meta.routineName === "string" && meta.routineName.trim()
+                          ? meta.routineName.trim()
+                          : null;
+                      const exitCode = typeof meta.exitCode === "number" ? meta.exitCode : null;
+                      const command =
+                        typeof meta.command === "string" && meta.command.trim() ? meta.command.trim() : null;
+                      const outputSnippet =
+                        typeof meta.outputSnippet === "string" && meta.outputSnippet.trim()
+                          ? meta.outputSnippet.trim()
+                          : null;
+                      const metaThreadId =
+                        typeof meta.onFailureThreadId === "string" && meta.onFailureThreadId.trim()
+                          ? meta.onFailureThreadId.trim()
+                          : undefined;
+                      const metaGroupId =
+                        typeof meta.groupId === "string" && meta.groupId.trim()
+                          ? meta.groupId.trim()
+                          : undefined;
+                      const resolvedGroupId = item.groupId || metaGroupId;
+                      const targetThreadId =
+                        item.threadId ||
+                        metaThreadId ||
+                        (resolvedGroupId
+                          ? snapshot.groups.find((g) => g.id === resolvedGroupId)?.threadId
+                          : undefined);
+
+                      const headline =
+                        item.title ||
+                        (routineName
+                          ? `脚本巡检异常：${routineName}${exitCode !== null ? `（exit ${exitCode}）` : ""}`
+                          : "脚本巡检异常");
+                      const summaryText =
+                        item.summary || item.message || (exitCode !== null ? `脚本退出码 ${exitCode}` : "脚本巡检检测到异常");
+                      const detailOutput = outputSnippet || item.body || "";
+                      const hasExpandableDetail = Boolean(command || detailOutput);
+
+                      return (
+                        <div
+                          key={item.id}
+                          onClick={() => toggleExpandAndRead(item)}
+                          className="flex cursor-pointer flex-col gap-2.5 rounded-[14px] px-4 py-3.5 transition-colors hover:bg-[var(--bg-hover)]"
+                          style={{
+                            background: "var(--bg-elevated)",
+                            border: unread
+                              ? "0.5px solid var(--status-warning)"
+                              : "0.5px solid var(--edge-hairline)",
+                          }}
+                        >
+                          <div className="flex items-start justify-between gap-4">
+                            <div className="flex min-w-0 items-start gap-3">
+                              <div
+                                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full"
+                                style={{
+                                  background: "color-mix(in srgb, var(--status-warning) 14%, transparent)",
+                                  border: "0.5px solid color-mix(in srgb, var(--status-warning) 35%, transparent)",
+                                  color: "var(--status-warning)",
+                                }}
+                              >
+                                <AlertTriangle size={16} strokeWidth={1.8} />
+                              </div>
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+                                    {headline}
+                                  </span>
+                                  <span
+                                    className="inline-flex items-center rounded-full px-2 py-0.5"
+                                    style={{
+                                      fontSize: 11,
+                                      fontWeight: 500,
+                                      background: "color-mix(in srgb, var(--status-warning) 14%, transparent)",
+                                      color: "var(--status-warning)",
+                                    }}
+                                  >
+                                    脚本巡检异常
+                                  </span>
+                                  {exitCode !== null ? (
+                                    <span
+                                      className="tp-tabular inline-flex items-center rounded-full px-2 py-0.5"
+                                      style={{
+                                        fontSize: 11,
+                                        fontWeight: 500,
+                                        background: "var(--bg-subtle)",
+                                        border: "0.5px solid var(--edge-hairline)",
+                                        color: "var(--ink-secondary)",
+                                      }}
+                                    >
+                                      exit {exitCode}
+                                    </span>
+                                  ) : null}
+                                  {unread ? (
+                                    <span
+                                      className="h-1.5 w-1.5 rounded-full"
+                                      style={{ background: "var(--status-warning)" }}
+                                    />
+                                  ) : null}
+                                </div>
+                                <div
+                                  className={cn("mt-1 whitespace-pre-wrap break-words", !isExpanded && "line-clamp-2")}
+                                  style={{ fontSize: 12.5, fontWeight: 400, color: "var(--ink-tertiary)", lineHeight: 1.5 }}
+                                >
+                                  {summaryText}
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="flex shrink-0 flex-col items-end gap-2">
+                              <div className="flex items-center gap-1.5">
+                                <span className="tp-tabular" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                                  {formatRelativeTime(item.createdAt)}
+                                </span>
+                                {hasExpandableDetail ? (
+                                  <span style={{ color: "var(--ink-muted)" }}>
+                                    {isExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                                  </span>
+                                ) : null}
+                              </div>
+                              {targetThreadId ? (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    autoMarkItemRead(item);
+                                    openThread(targetThreadId);
+                                  }}
+                                  className="tp-btn tp-btn-secondary tp-btn-xs"
+                                >
+                                  <span>{resolvedGroupId ? "进入群聊" : "查看会话"}</span>
+                                  <ArrowRight size={12} />
+                                </button>
+                              ) : null}
+                            </div>
+                          </div>
+
+                          {isExpanded && hasExpandableDetail ? (
+                            <div
+                              className="flex flex-col gap-2 pt-2.5"
+                              style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              {command ? (
+                                <div
+                                  className="font-mono-code rounded-[8px] px-2.5 py-1.5 text-[11.5px] break-all"
+                                  style={{
+                                    background: "var(--bg-subtle)",
+                                    border: "0.5px solid var(--edge-hairline)",
+                                    color: "var(--ink-secondary)",
+                                  }}
+                                >
+                                  $ {command}
+                                </div>
+                              ) : null}
+                              {detailOutput ? (
+                                <pre
+                                  className="font-mono-code m-0 max-h-[220px] overflow-auto whitespace-pre-wrap break-words rounded-[8px] p-2.5 text-[11.5px] leading-[1.55]"
+                                  style={{
+                                    background: "var(--bg-subtle)",
+                                    border: "0.5px solid var(--edge-hairline)",
+                                    color: "var(--ink-primary)",
+                                  }}
+                                >
+                                  {detailOutput}
+                                </pre>
+                              ) : null}
+                            </div>
+                          ) : null}
+                        </div>
+                      );
+                    }
+
                     return null;
                   })}
                 </>
@@ -1296,181 +1551,350 @@ export function InboxView() {
                   }
                 />
               ) : (
-                mailboxItems.map((item) => {
-                  const unread = isItemUnread(item);
-                  const isExpanded = Boolean(expandedIds[item.id]);
-                  const activeFeedback = optimisticFeedback[item.id] ?? item.feedback ?? null;
-                  const isFeedbackBusy = feedbackBusyId === item.id;
-                  const channelLabel = formatSourceChannel(item.sourceChannel);
-                  const headline = item.title || item.fromName || `${channelLabel} 摘要`;
-                  const summaryText = item.summary || item.body || item.message || "点击展开查看完整内容";
-                  const fullBody = item.body || item.message || item.summary || "";
-                  const hasExtraBody = Boolean(fullBody && fullBody !== summaryText);
-
-                  return (
-                    <article
-                      key={item.id}
-                      onClick={() => toggleExpandAndRead(item)}
-                      className="flex cursor-pointer flex-col gap-2.5 rounded-[14px] px-4 py-3.5 transition-colors hover:bg-[var(--bg-hover)]"
+                <>
+                  {activeMailboxItems.length === 0 ? (
+                    <div
+                      className="flex flex-col items-center justify-center gap-1.5 rounded-[14px] px-5 py-8 text-center"
                       style={{
                         background: "var(--bg-elevated)",
-                        border: unread
-                          ? "0.5px solid var(--edge-strong)"
-                          : "0.5px solid var(--edge-hairline)",
+                        border: "0.5px solid var(--edge-hairline)",
                       }}
                     >
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span
-                              className="inline-flex items-center rounded-full px-2 py-0.5"
-                              style={{
-                                fontSize: 11,
-                                fontWeight: 500,
-                                border: "0.5px solid var(--edge-hairline)",
-                                color: "var(--ink-secondary)",
-                              }}
-                            >
-                              {channelLabel}
-                            </span>
-                            {item.fromName && item.title && item.fromName !== item.title ? (
-                              <span style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-tertiary)" }}>
-                                {item.fromName}
-                              </span>
-                            ) : null}
-                            {unread ? (
-                              <span
-                                className="h-1.5 w-1.5 rounded-full"
-                                style={{ background: "var(--ink-primary)" }}
-                              />
-                            ) : null}
-                          </div>
+                      <Mail size={20} strokeWidth={1.6} style={{ color: "var(--ink-muted)" }} />
+                      <div style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+                        当前暂无活跃邮件摘要
+                      </div>
+                      <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>
+                        已设为不再推送的邮件已收纳至下方折叠抽屉，可随时展开恢复
+                      </div>
+                    </div>
+                  ) : (
+                    activeMailboxItems.map((item) => {
+                      const unread = isItemUnread(item);
+                      const isExpanded = Boolean(expandedIds[item.id]);
+                      const activeFeedback = optimisticFeedback[item.id] ?? item.feedback ?? null;
+                      const isFeedbackBusy = feedbackBusyId === item.id;
+                      const channelLabel = formatSourceChannel(item.sourceChannel);
+                      const headline = item.title || item.fromName || `${channelLabel} 摘要`;
+                      const summaryText = item.summary || item.body || item.message || "点击展开查看完整内容";
+                      const fullBody = item.body || item.message || item.summary || "";
+                      const hasExtraBody = Boolean(fullBody && fullBody !== summaryText);
 
-                          <div
-                            className="mt-1.5"
-                            style={{
-                              fontSize: 14,
-                              fontWeight: unread ? 500 : 400,
-                              color: "var(--ink-primary)",
-                              lineHeight: 1.4,
-                            }}
-                          >
-                            {headline}
-                          </div>
+                      return (
+                        <article
+                          key={item.id}
+                          onClick={() => toggleExpandAndRead(item)}
+                          className="flex cursor-pointer flex-col gap-2.5 rounded-[14px] px-4 py-3.5 transition-colors hover:bg-[var(--bg-hover)]"
+                          style={{
+                            background: "var(--bg-elevated)",
+                            border: unread
+                              ? "0.5px solid var(--edge-strong)"
+                              : "0.5px solid var(--edge-hairline)",
+                          }}
+                        >
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span
+                                  className="inline-flex items-center rounded-full px-2 py-0.5"
+                                  style={{
+                                    fontSize: 11,
+                                    fontWeight: 500,
+                                    border: "0.5px solid var(--edge-hairline)",
+                                    color: "var(--ink-secondary)",
+                                  }}
+                                >
+                                  {channelLabel}
+                                </span>
+                                {item.fromName && item.title && item.fromName !== item.title ? (
+                                  <span style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-tertiary)" }}>
+                                    {item.fromName}
+                                  </span>
+                                ) : null}
+                                {unread ? (
+                                  <span
+                                    className="h-1.5 w-1.5 rounded-full"
+                                    style={{ background: "var(--ink-primary)" }}
+                                  />
+                                ) : null}
+                              </div>
 
-                          <div
-                            className={cn("mt-1", !isExpanded && "line-clamp-2")}
-                            style={{
-                              fontSize: 12.5,
-                              fontWeight: 400,
-                              lineHeight: 1.55,
-                              color: "var(--ink-secondary)",
-                            }}
-                          >
-                            {summaryText}
-                          </div>
+                              <div
+                                className="mt-1.5"
+                                style={{
+                                  fontSize: 14,
+                                  fontWeight: unread ? 500 : 400,
+                                  color: "var(--ink-primary)",
+                                  lineHeight: 1.4,
+                                }}
+                              >
+                                {headline}
+                              </div>
 
-                          {isExpanded && hasExtraBody ? (
-                            <div
-                              className="mt-2.5 whitespace-pre-wrap pt-2.5"
-                              style={{
-                                borderTop: "0.5px solid var(--edge-hairline)",
-                                fontSize: 12.5,
-                                fontWeight: 400,
-                                lineHeight: 1.55,
-                                color: "var(--ink-secondary)",
-                              }}
-                            >
-                              {fullBody}
+                              <div
+                                className={cn("mt-1", !isExpanded && "line-clamp-2")}
+                                style={{
+                                  fontSize: 12.5,
+                                  fontWeight: 400,
+                                  lineHeight: 1.55,
+                                  color: "var(--ink-secondary)",
+                                }}
+                              >
+                                {summaryText}
+                              </div>
+
+                              {isExpanded && hasExtraBody ? (
+                                <div
+                                  className="mt-2.5 whitespace-pre-wrap pt-2.5"
+                                  style={{
+                                    borderTop: "0.5px solid var(--edge-hairline)",
+                                    fontSize: 12.5,
+                                    fontWeight: 400,
+                                    lineHeight: 1.55,
+                                    color: "var(--ink-secondary)",
+                                  }}
+                                >
+                                  {fullBody}
+                                </div>
+                              ) : null}
                             </div>
-                          ) : null}
-                        </div>
 
-                        <div className="flex shrink-0 flex-col items-end gap-1.5">
-                          <span className="tp-tabular" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                            {formatRelativeTime(item.createdAt)}
-                          </span>
-                          <span
-                            className="inline-flex items-center gap-0.5"
-                            style={{ fontSize: 11, color: "var(--ink-muted)" }}
+                            <div className="flex shrink-0 flex-col items-end gap-1.5">
+                              <span className="tp-tabular" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                                {formatRelativeTime(item.createdAt)}
+                              </span>
+                              <span
+                                className="inline-flex items-center gap-0.5"
+                                style={{ fontSize: 11, color: "var(--ink-muted)" }}
+                              >
+                                {isExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                              </span>
+                            </div>
+                          </div>
+
+                          {/* Assistant Feedback Pills: 以后必推 / 不再推送 */}
+                          <div
+                            className="flex flex-wrap items-center justify-between gap-2 pt-2"
+                            style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+                            onClick={(e) => e.stopPropagation()}
                           >
-                            {isExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-                          </span>
-                        </div>
-                      </div>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={isFeedbackBusy}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleSubmitFeedback(item, "always");
+                                }}
+                                className="tp-press inline-flex h-[26px] items-center gap-1.5 rounded-full px-2.5 transition-colors cursor-pointer disabled:opacity-50"
+                                style={{
+                                  fontSize: 11.5,
+                                  fontWeight: activeFeedback === "always" ? 500 : 400,
+                                  background:
+                                    activeFeedback === "always" ? "var(--ink-primary)" : "transparent",
+                                  color:
+                                    activeFeedback === "always" ? "var(--bg-canvas)" : "var(--ink-secondary)",
+                                  border:
+                                    activeFeedback === "always"
+                                      ? "0.5px solid var(--ink-primary)"
+                                      : "0.5px solid var(--edge-hairline)",
+                                }}
+                              >
+                                <BellRing size={11.5} />
+                                <span>{isZh ? "以后必推" : t("inbox.feedback_always", "Always Notify")}</span>
+                              </button>
 
-                      {/* Assistant Feedback Pills: 以后必推 / 少推此类 */}
-                      <div
-                        className="flex flex-wrap items-center justify-between gap-2 pt-2"
-                        style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
-                        onClick={(e) => e.stopPropagation()}
+                              <button
+                                type="button"
+                                disabled={isFeedbackBusy}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleSubmitFeedback(item, "less");
+                                }}
+                                className="tp-press inline-flex h-[26px] items-center gap-1.5 rounded-full px-2.5 transition-colors cursor-pointer disabled:opacity-50"
+                                style={{
+                                  fontSize: 11.5,
+                                  fontWeight: 400,
+                                  background: "transparent",
+                                  color: "var(--ink-secondary)",
+                                  border: "0.5px solid var(--edge-hairline)",
+                                }}
+                              >
+                                <BellOff size={11.5} />
+                                <span>{isZh ? "不再推送" : t("inbox.feedback_less", "Mute")}</span>
+                              </button>
+                            </div>
+
+                            {activeFeedback === "always" ? (
+                              <span style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-muted)" }}>
+                                已记入个人助理优先关注规则
+                              </span>
+                            ) : item.threadId ? (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  openThread(item.threadId!);
+                                }}
+                                className="tp-btn tp-btn-ghost tp-btn-xs"
+                              >
+                                <span>查看会话</span>
+                                <ArrowRight size={11.5} />
+                              </button>
+                            ) : null}
+                          </div>
+                        </article>
+                      );
+                    })
+                  )}
+
+                  {mutedMailboxItems.length > 0 ? (
+                    <section
+                      className="mt-2 flex flex-col rounded-[14px] overflow-hidden"
+                      style={{
+                        background: "var(--bg-panel)",
+                        border: "0.5px solid var(--edge-hairline)",
+                      }}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setShowMutedDrawer((v) => !v)}
+                        className="flex w-full items-center justify-between gap-2 px-4 py-2.5 text-left transition-colors hover:bg-[var(--bg-hover)] cursor-pointer border-0 bg-transparent"
+                        style={{ color: "var(--ink-secondary)", fontSize: 12.5, fontWeight: 500 }}
                       >
-                        <div className="flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            disabled={isFeedbackBusy}
-                            onClick={() => void handleSubmitFeedback(item, "always")}
-                            className="tp-press inline-flex h-[26px] items-center gap-1.5 rounded-full px-2.5 transition-colors cursor-pointer disabled:opacity-50"
-                            style={{
-                              fontSize: 11.5,
-                              fontWeight: activeFeedback === "always" ? 500 : 400,
-                              background:
-                                activeFeedback === "always" ? "var(--ink-primary)" : "transparent",
-                              color:
-                                activeFeedback === "always" ? "var(--bg-canvas)" : "var(--ink-secondary)",
-                              border:
-                                activeFeedback === "always"
-                                  ? "0.5px solid var(--ink-primary)"
-                                  : "0.5px solid var(--edge-hairline)",
-                            }}
-                          >
-                            <BellRing size={11.5} />
-                            <span>{isZh ? "以后必推" : t("inbox.feedback_always", "Always Notify")}</span>
-                          </button>
-
-                          <button
-                            type="button"
-                            disabled={isFeedbackBusy}
-                            onClick={() => void handleSubmitFeedback(item, "less")}
-                            className="tp-press inline-flex h-[26px] items-center gap-1.5 rounded-full px-2.5 transition-colors cursor-pointer disabled:opacity-50"
-                            style={{
-                              fontSize: 11.5,
-                              fontWeight: activeFeedback === "less" ? 500 : 400,
-                              background:
-                                activeFeedback === "less" ? "var(--ink-primary)" : "transparent",
-                              color:
-                                activeFeedback === "less" ? "var(--bg-canvas)" : "var(--ink-secondary)",
-                              border:
-                                activeFeedback === "less"
-                                  ? "0.5px solid var(--ink-primary)"
-                                  : "0.5px solid var(--edge-hairline)",
-                            }}
-                          >
-                            <BellOff size={11.5} />
-                            <span>{isZh ? "少推此类" : t("inbox.feedback_less", "Show Less")}</span>
-                          </button>
-                        </div>
-
-                        {activeFeedback ? (
-                          <span style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-muted)" }}>
-                            {activeFeedback === "always"
-                              ? "已记入个人助理优先关注规则"
-                              : "已记入降噪过滤规则"}
+                        <span className="inline-flex items-center gap-2">
+                          <BellOff size={13} style={{ color: "var(--ink-muted)" }} />
+                          <span className="tp-tabular">
+                            已设为不再推送（{mutedMailboxItems.length}）
                           </span>
-                        ) : item.threadId ? (
-                          <button
-                            type="button"
-                            onClick={() => openThread(item.threadId!)}
-                            className="tp-btn tp-btn-ghost tp-btn-xs"
-                          >
-                            <span>查看会话</span>
-                            <ArrowRight size={11.5} />
-                          </button>
-                        ) : null}
-                      </div>
-                    </article>
-                  );
-                })
+                        </span>
+                        <span className="inline-flex items-center gap-1 text-[11.5px]" style={{ color: "var(--ink-muted)" }}>
+                          <span>{showMutedDrawer ? "收起" : "展开"}</span>
+                          {showMutedDrawer ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                        </span>
+                      </button>
+
+                      {showMutedDrawer ? (
+                        <div
+                          className="flex flex-col gap-2.5 p-3"
+                          style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+                        >
+                          {mutedMailboxItems.map((item) => {
+                            const isExpanded = Boolean(expandedIds[item.id]);
+                            const isFeedbackBusy = feedbackBusyId === item.id;
+                            const channelLabel = formatSourceChannel(item.sourceChannel);
+                            const headline = item.title || item.fromName || `${channelLabel} 摘要`;
+                            const summaryText = item.summary || item.body || item.message || "点击展开查看完整内容";
+                            const fullBody = item.body || item.message || item.summary || "";
+                            const hasExtraBody = Boolean(fullBody && fullBody !== summaryText);
+
+                            return (
+                              <article
+                                key={item.id}
+                                onClick={() => toggleExpandAndRead(item)}
+                                className="flex cursor-pointer flex-col gap-2 rounded-[12px] px-3.5 py-3 transition-colors hover:bg-[var(--bg-hover)]"
+                                style={{
+                                  background: "var(--bg-elevated)",
+                                  border: "0.5px solid var(--edge-hairline)",
+                                  opacity: 0.82,
+                                }}
+                              >
+                                <div className="flex items-start justify-between gap-3">
+                                  <div className="min-w-0 flex-1">
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <span
+                                        className="inline-flex items-center rounded-full px-2 py-0.5"
+                                        style={{
+                                          fontSize: 10.5,
+                                          fontWeight: 500,
+                                          border: "0.5px solid var(--edge-hairline)",
+                                          color: "var(--ink-muted)",
+                                        }}
+                                      >
+                                        {channelLabel}
+                                      </span>
+                                      {item.fromName && item.title && item.fromName !== item.title ? (
+                                        <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                                          {item.fromName}
+                                        </span>
+                                      ) : null}
+                                    </div>
+                                    <div
+                                      className="mt-1"
+                                      style={{
+                                        fontSize: 13,
+                                        fontWeight: 450,
+                                        color: "var(--ink-secondary)",
+                                        lineHeight: 1.4,
+                                      }}
+                                    >
+                                      {headline}
+                                    </div>
+                                    <div
+                                      className={cn("mt-1", !isExpanded && "line-clamp-1")}
+                                      style={{
+                                        fontSize: 12,
+                                        lineHeight: 1.5,
+                                        color: "var(--ink-muted)",
+                                      }}
+                                    >
+                                      {summaryText}
+                                    </div>
+                                    {isExpanded && hasExtraBody ? (
+                                      <div
+                                        className="mt-2 whitespace-pre-wrap pt-2"
+                                        style={{
+                                          borderTop: "0.5px solid var(--edge-hairline)",
+                                          fontSize: 12,
+                                          lineHeight: 1.55,
+                                          color: "var(--ink-secondary)",
+                                        }}
+                                      >
+                                        {fullBody}
+                                      </div>
+                                    ) : null}
+                                  </div>
+                                  <span className="tp-tabular shrink-0" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                                    {formatRelativeTime(item.createdAt)}
+                                  </span>
+                                </div>
+
+                                <div
+                                  className="flex flex-wrap items-center justify-between gap-2 pt-2"
+                                  style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  <button
+                                    type="button"
+                                    disabled={isFeedbackBusy}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void handleSubmitFeedback(item, "always");
+                                    }}
+                                    className="tp-press inline-flex h-[24px] items-center gap-1.5 rounded-full px-2.5 transition-colors cursor-pointer disabled:opacity-50"
+                                    style={{
+                                      fontSize: 11,
+                                      fontWeight: 500,
+                                      background: "var(--bg-subtle)",
+                                      color: "var(--ink-primary)",
+                                      border: "0.5px solid var(--edge-hairline)",
+                                    }}
+                                  >
+                                    <BellRing size={11} />
+                                    <span>{isZh ? "以后必推" : t("inbox.feedback_always", "Always Notify")}</span>
+                                  </button>
+                                  <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                                    已不再推送 · 点击「以后必推」恢复
+                                  </span>
+                                </div>
+                              </article>
+                            );
+                          })}
+                        </div>
+                      ) : null}
+                    </section>
+                  ) : null}
+                </>
               )}
             </>
           )}

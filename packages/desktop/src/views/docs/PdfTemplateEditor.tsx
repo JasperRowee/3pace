@@ -3,8 +3,10 @@ import { Button, cn } from "@3pace/ui";
 import {
   Check,
   Code2,
+  Copy,
   Download,
   FileText,
+  Files,
   FolderOpen,
   Loader2,
   PenLine,
@@ -21,17 +23,20 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } f
 import { useAppState } from "../../state/AppStateContext.tsx";
 import {
   PDF_PRESET_META,
+  buildMultiPagePdfTemplateHtml,
   buildPdfTemplateHtml,
   computePdfTotals,
   createPdfTemplatePreset,
   exportHtmlAsVectorPdf,
   formatMoney,
+  getPdfTemplatePages,
   parsePdfTemplateData,
   sanitizeCustomPdfHtml,
   type PdfCurrency,
   type PdfLineItem,
   type PdfTemplateData,
   type PdfTemplateMode,
+  type PdfTemplatePage,
   type PdfTemplatePresetId,
 } from "./docTemplates.ts";
 import { useDocEditorHistory } from "./useDocEditorHistory.ts";
@@ -140,7 +145,8 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
   const { theme, updateDocOptimistic, setDocsSelectionLabel } = useAppState();
   const isDark = theme === "dark";
 
-  const [exporting, setExporting] = useState(false);
+  const [exportingScope, setExportingScope] = useState<"current" | "all" | null>(null);
+  const exporting = exportingScope !== null;
   const [exportNotice, setExportNotice] = useState<{ tone: "ok" | "err"; text: string; savedPath?: string } | null>(null);
   const [pendingPreset, setPendingPreset] = useState<PdfTemplatePresetId | null>(null);
   const [hasModifiedFields, setHasModifiedFields] = useState(false);
@@ -149,6 +155,8 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
   const [showSourceDrawer, setShowSourceDrawer] = useState(false);
   const [customPreviewWidth, setCustomPreviewWidth] = useState(860);
   const [customIframeHeight, setCustomIframeHeight] = useState(A4_PORTRAIT_H);
+  const [renamingPageId, setRenamingPageId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
 
   const docIdRef = useRef(doc.id);
   const lastCommittedRef = useRef(doc.content);
@@ -156,19 +164,39 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
   const customPreviewWrapRef = useRef<HTMLDivElement | null>(null);
   const customIframeRef = useRef<HTMLIFrameElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const renameInputRef = useRef<HTMLInputElement | null>(null);
   const lastInlineSyncedHtmlRef = useRef<string | null>(null);
   const inlineSyncTimerRef = useRef<number | null>(null);
 
   const handlePersist = useCallback(
     (nextData: PdfTemplateData) => {
-      const payload: PdfTemplateData =
-        nextData.mode === "custom_html"
+      const sanitizeSingle = (d: Omit<PdfTemplateData, "pages" | "activePageId">) =>
+        d.mode === "custom_html"
           ? {
-              ...nextData,
-              mode: "custom_html",
-              customHtml: sanitizeCustomPdfHtml(nextData.customHtml ?? ""),
+              ...d,
+              mode: "custom_html" as const,
+              customHtml: sanitizeCustomPdfHtml(d.customHtml ?? ""),
             }
-          : nextData;
+          : d;
+
+      let payload: PdfTemplateData;
+      if (Array.isArray(nextData.pages) && nextData.pages.length > 0) {
+        const sanitizedPages: PdfTemplatePage[] = nextData.pages.map((p) => ({
+          ...p,
+          data: sanitizeSingle(p.data),
+        }));
+        const active =
+          (nextData.activePageId ? sanitizedPages.find((p) => p.id === nextData.activePageId) : undefined) ??
+          sanitizedPages[0]!;
+        payload = {
+          ...active.data,
+          pages: sanitizedPages,
+          activePageId: active.id,
+        };
+      } else {
+        payload = sanitizeSingle(nextData);
+      }
+
       const serialized = JSON.stringify(payload, null, 2);
       lastCommittedRef.current = serialized;
       return updateDocOptimistic(docIdRef.current, { content: serialized });
@@ -198,12 +226,25 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
   const dataRef = useRef(data);
   dataRef.current = data;
 
-  const isCustomHtmlMode = data.mode === "custom_html";
+  const { pages, activePageId, activePage } = useMemo(() => getPdfTemplatePages(data), [data]);
+  const pageData = activePage.data;
+
+  const isCustomHtmlMode = pageData.mode === "custom_html";
   const resolvedCustomHtml = useMemo(
-    () => (typeof data.customHtml === "string" && data.customHtml.trim() ? data.customHtml : buildPdfTemplateHtml({ ...data, mode: "form" })),
-    [data],
+    () =>
+      typeof pageData.customHtml === "string" && pageData.customHtml.trim()
+        ? pageData.customHtml
+        : buildPdfTemplateHtml({ ...pageData, mode: "form" }),
+    [pageData],
   );
   const [iframeSrcDoc, setIframeSrcDoc] = useState<string>(() => sanitizeCustomPdfHtml(resolvedCustomHtml));
+
+  useEffect(() => {
+    if (renamingPageId && renameInputRef.current) {
+      renameInputRef.current.focus();
+      renameInputRef.current.select();
+    }
+  }, [renamingPageId]);
 
   // Sync iframeSrcDoc when customHtml changes from outside the iframe (import, source editor, undo/redo, doc switch)
   useEffect(() => {
@@ -234,6 +275,7 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
       setHasModifiedFields(false);
       setInlineEditMode(false);
       setShowSourceDrawer(false);
+      setRenamingPageId(null);
       return;
     }
     if (doc.content !== lastCommittedRef.current && saveStatus !== "saving") {
@@ -275,13 +317,173 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
   }, [isCustomHtmlMode, showSourceDrawer]);
 
   const commitData = useCallback(
-    (updater: (prev: PdfTemplateData) => PdfTemplateData) => {
+    (
+      updater: (
+        prev: Omit<PdfTemplateData, "pages" | "activePageId">,
+      ) => Omit<PdfTemplateData, "pages" | "activePageId">,
+    ) => {
       if (readOnly) return;
       setHasModifiedFields(true);
-      setHistoryData(updater);
+      setHistoryData((prev) => {
+        const { pages: prevPages, activePageId: prevActiveId, activePage: prevActive } = getPdfTemplatePages(prev);
+        const nextPageData = updater(prevActive.data);
+        if (nextPageData === prevActive.data) return prev;
+        if (Array.isArray(prev.pages) && prev.pages.length > 0) {
+          const nextPages = prevPages.map((p) =>
+            p.id === prevActiveId ? { ...p, data: nextPageData } : p,
+          );
+          return {
+            ...nextPageData,
+            pages: nextPages,
+            activePageId: prevActiveId,
+          };
+        }
+        return nextPageData;
+      });
     },
     [readOnly, setHistoryData],
   );
+
+  const captureLiveInlineHtml = useCallback((): string | null => {
+    if (
+      dataRef.current.mode === "custom_html" &&
+      inlineEditMode &&
+      customIframeRef.current?.contentDocument
+    ) {
+      const latestClean = serializeIframeDocumentClean(customIframeRef.current.contentDocument);
+      if (latestClean) return latestClean;
+    }
+    return null;
+  }, [inlineEditMode]);
+
+  const handleSelectPage = useCallback(
+    (pageId: string) => {
+      if (pageId === activePageId) return;
+      const latestClean = captureLiveInlineHtml();
+      setRenamingPageId(null);
+      setPendingPreset(null);
+      setHasModifiedFields(false);
+      lastInlineSyncedHtmlRef.current = null;
+      setHistoryData((prev) => {
+        const { pages: prevPages, activePageId: prevActiveId } = getPdfTemplatePages(prev);
+        const syncedPages =
+          latestClean && prevActiveId
+            ? prevPages.map((p) =>
+                p.id === prevActiveId ? { ...p, data: { ...p.data, mode: "custom_html" as const, customHtml: latestClean } } : p,
+              )
+            : prevPages;
+        const target = syncedPages.find((p) => p.id === pageId);
+        if (!target) return prev;
+        return {
+          ...target.data,
+          pages: syncedPages,
+          activePageId: target.id,
+        };
+      });
+    },
+    [activePageId, captureLiveInlineHtml, setHistoryData],
+  );
+
+  const handleAddPage = useCallback(
+    (duplicateCurrent = false) => {
+      if (readOnly) return;
+      const latestClean = captureLiveInlineHtml();
+      setRenamingPageId(null);
+      setPendingPreset(null);
+      setHasModifiedFields(false);
+      lastInlineSyncedHtmlRef.current = null;
+      setHistoryData((prev) => {
+        const { pages: prevPages, activePageId: prevActiveId, activePage: curr } = getPdfTemplatePages(prev);
+        const syncedPages =
+          latestClean
+            ? prevPages.map((p) =>
+                p.id === prevActiveId ? { ...p, data: { ...p.data, mode: "custom_html" as const, customHtml: latestClean } } : p,
+              )
+            : prevPages;
+        const syncedCurr = syncedPages.find((p) => p.id === prevActiveId) ?? curr;
+        const nextIndex = syncedPages.length + 1;
+        const newId = `page-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const newName = duplicateCurrent ? `${syncedCurr.name} 副本` : `第 ${nextIndex} 页`;
+        const newPageData: Omit<PdfTemplateData, "pages" | "activePageId"> = duplicateCurrent
+          ? {
+              ...syncedCurr.data,
+              items: syncedCurr.data.items.map((it, idx) => ({
+                ...it,
+                id: `it-${Date.now()}-${idx + 1}`,
+              })),
+            }
+          : {
+              ...createPdfTemplatePreset(syncedCurr.data.preset),
+              landscape: syncedCurr.data.landscape,
+              docTitle: newName,
+            };
+        const nextPages: PdfTemplatePage[] = [
+          ...syncedPages,
+          { id: newId, name: newName, data: newPageData },
+        ];
+        return {
+          ...newPageData,
+          pages: nextPages,
+          activePageId: newId,
+        };
+      });
+    },
+    [readOnly, captureLiveInlineHtml, setHistoryData],
+  );
+
+  const handleDeletePage = useCallback(
+    (pageId: string) => {
+      if (readOnly) return;
+      setRenamingPageId((curr) => (curr === pageId ? null : curr));
+      setPendingPreset(null);
+      lastInlineSyncedHtmlRef.current = null;
+      setHistoryData((prev) => {
+        const { pages: prevPages, activePageId: currActiveId } = getPdfTemplatePages(prev);
+        if (prevPages.length <= 1) return prev;
+        const idx = prevPages.findIndex((p) => p.id === pageId);
+        if (idx < 0) return prev;
+        const nextPages = prevPages.filter((p) => p.id !== pageId);
+        const nextActive =
+          currActiveId === pageId
+            ? (nextPages[Math.min(idx, nextPages.length - 1)] ?? nextPages[0]!)
+            : (nextPages.find((p) => p.id === currActiveId) ?? nextPages[0]!);
+        return {
+          ...nextActive.data,
+          pages: nextPages,
+          activePageId: nextActive.id,
+        };
+      });
+    },
+    [readOnly, setHistoryData],
+  );
+
+  const handleStartRenamePage = useCallback(
+    (page: PdfTemplatePage) => {
+      if (readOnly) return;
+      setRenamingPageId(page.id);
+      setRenameDraft(page.name);
+    },
+    [readOnly],
+  );
+
+  const handleCommitRenamePage = useCallback(() => {
+    if (!renamingPageId) return;
+    const targetId = renamingPageId;
+    const trimmed = renameDraft.trim();
+    setRenamingPageId(null);
+    if (!trimmed) return;
+    setHistoryData((prev) => {
+      const { pages: prevPages, activePageId: currActiveId, activePage: curr } = getPdfTemplatePages(prev);
+      const existing = prevPages.find((p) => p.id === targetId);
+      if (!existing || existing.name === trimmed) return prev;
+      const nextPages = prevPages.map((p) => (p.id === targetId ? { ...p, name: trimmed } : p));
+      return {
+        ...curr.data,
+        pages: nextPages,
+        activePageId: currActiveId,
+      };
+    });
+  }, [renamingPageId, renameDraft, setHistoryData]);
 
   // Wire up iframe height measurement & toggleable contentEditable direct editing
   const syncIframeHeight = useCallback(() => {
@@ -437,14 +639,14 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
     const fresh = createPdfTemplatePreset(preset);
     setPendingPreset(null);
     setHasModifiedFields(false);
-    setHistoryData((prev) => ({
+    commitData((prev) => ({
       ...fresh,
       landscape: prev.landscape,
     }));
   };
 
   const handleSwitchPreset = (preset: PdfTemplatePresetId) => {
-    if (readOnly || preset === data.preset) return;
+    if (readOnly || preset === pageData.preset) return;
     if (hasModifiedFields) {
       setPendingPreset(preset);
       return;
@@ -477,38 +679,55 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
     }));
   };
 
-  const handleExportPdf = async () => {
-    if (exporting) return;
-    setExporting(true);
+  const handleExportPdf = async (scope: "current" | "all" = "current") => {
+    if (exportingScope !== null) return;
+    setExportingScope(scope);
     setExportNotice(null);
     try {
-      let current = dataRef.current;
-      if (current.mode === "custom_html" && inlineEditMode && customIframeRef.current?.contentDocument) {
-        const latestClean = serializeIframeDocumentClean(customIframeRef.current.contentDocument);
-        if (latestClean) {
-          current = { ...current, customHtml: latestClean };
-          if (latestClean !== dataRef.current.customHtml) {
-            lastInlineSyncedHtmlRef.current = latestClean;
-            commitData((prev) => ({ ...prev, mode: "custom_html", customHtml: latestClean }));
-          }
+      const { pages: currPages, activePageId: currActiveId, activePage: currActive } = getPdfTemplatePages(dataRef.current);
+      let currentPageData = currActive.data;
+      let latestPages = currPages;
+
+      const latestClean = captureLiveInlineHtml();
+      if (latestClean) {
+        currentPageData = { ...currentPageData, mode: "custom_html", customHtml: latestClean };
+        latestPages = currPages.map((p) =>
+          p.id === currActiveId ? { ...p, data: currentPageData } : p,
+        );
+        if (latestClean !== currActive.data.customHtml) {
+          lastInlineSyncedHtmlRef.current = latestClean;
+          commitData((prev) => ({ ...prev, mode: "custom_html", customHtml: latestClean }));
         }
       }
-      const html = buildPdfTemplateHtml(current);
-      const baseName =
-        current.mode === "custom_html"
-          ? (doc.title || current.docNo || "3pace-custom-a4").trim()
-          : (current.docNo || doc.title || "3pace-template").trim();
+
+      const isMultiExport = scope === "all" && latestPages.length > 1;
+      const html = isMultiExport
+        ? buildMultiPagePdfTemplateHtml(latestPages)
+        : buildPdfTemplateHtml(currentPageData);
+      const baseName = isMultiExport
+        ? `${(doc.title || currentPageData.docTitle || "3pace-template").trim()}-全部${latestPages.length}页`
+        : currentPageData.mode === "custom_html"
+          ? (latestPages.length > 1 ? currActive.name : doc.title || currentPageData.docNo || "3pace-custom-a4").trim()
+          : (latestPages.length > 1 ? currActive.name : currentPageData.docNo || doc.title || "3pace-template").trim();
       const filename = `${baseName}.pdf`;
       const result = await exportHtmlAsVectorPdf({
         docId: doc.id,
         html,
-        landscape: current.landscape,
+        landscape: isMultiExport
+          ? Boolean(latestPages[0]?.data.landscape)
+          : currentPageData.landscape,
         filename,
       });
       if (result.ok) {
         setExportNotice({
           tone: "ok",
-          text: result.savedPath ? "已导出矢量 PDF" : "矢量 PDF 已生成并开始下载",
+          text: result.savedPath
+            ? isMultiExport
+              ? `已导出全部 ${latestPages.length} 页矢量 PDF`
+              : "已导出当前页矢量 PDF"
+            : isMultiExport
+              ? `全部 ${latestPages.length} 页 PDF 已生成并开始下载`
+              : "矢量 PDF 已生成并开始下载",
           savedPath: result.savedPath,
         });
       } else if (!result.canceled) {
@@ -518,7 +737,7 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
         });
       }
     } finally {
-      setExporting(false);
+      setExportingScope(null);
     }
   };
 
@@ -796,11 +1015,164 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
             </span>
           )}
 
-          <Button size="sm" variant="primary" disabled={exporting} onClick={() => void handleExportPdf()}>
-            {exporting ? <Loader2 size={13.5} className="animate-spin" /> : <Download size={13.5} />}
-            <span>{exporting ? "导出中…" : "导出 A4 矢量 PDF"}</span>
+          <Button
+            size="sm"
+            variant={pages.length > 1 ? "secondary" : "primary"}
+            disabled={exporting}
+            onClick={() => void handleExportPdf("current")}
+          >
+            {exportingScope === "current" ? <Loader2 size={13.5} className="animate-spin" /> : <Download size={13.5} />}
+            <span>{exportingScope === "current" ? "导出中…" : "导出当前页 PDF"}</span>
           </Button>
+          {pages.length > 1 ? (
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={exporting}
+              onClick={() => void handleExportPdf("all")}
+            >
+              {exportingScope === "all" ? <Loader2 size={13.5} className="animate-spin" /> : <Files size={13.5} />}
+              <span>{exportingScope === "all" ? "导出中…" : "导出全部页 PDF"}</span>
+            </Button>
+          ) : null}
         </div>
+      </div>
+
+      {/* Multi-Page Sheet-Style Tab Bar */}
+      <div
+        className="flex shrink-0 items-center justify-between gap-2 px-3.5 py-1.5"
+        style={{
+          background: "var(--bg-panel)",
+          borderBottom: "0.5px solid var(--edge-hairline)",
+        }}
+      >
+        <div
+          role="tablist"
+          aria-label="PDF 页面标签"
+          className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto"
+        >
+          {pages.map((page, idx) => {
+            const isActive = page.id === activePageId;
+            const isRenaming = renamingPageId === page.id;
+            return (
+              <div
+                key={page.id}
+                role="tab"
+                aria-selected={isActive}
+                onClick={() => {
+                  if (!isRenaming) handleSelectPage(page.id);
+                }}
+                onDoubleClick={(e) => {
+                  e.stopPropagation();
+                  handleStartRenamePage(page);
+                }}
+                title={readOnly ? page.name : "单击切换页面，双击重命名"}
+                className={cn(
+                  "group inline-flex h-[28px] shrink-0 items-center gap-1.5 rounded-[8px] px-2.5 text-[12px] transition-all select-none",
+                  !isRenaming && "cursor-pointer",
+                )}
+                style={{
+                  background: isActive ? "var(--bg-elevated)" : "transparent",
+                  color: isActive ? "var(--ink-primary)" : "var(--ink-secondary)",
+                  fontWeight: isActive ? 550 : 450,
+                  border: isActive
+                    ? "0.5px solid var(--edge-strong)"
+                    : "0.5px solid transparent",
+                  boxShadow: isActive ? "var(--shadow-xs)" : "none",
+                }}
+              >
+                <span
+                  className="tp-tabular inline-flex h-4 min-w-4 items-center justify-center rounded px-1 text-[10px]"
+                  style={{
+                    background: isActive ? "var(--bg-subtle)" : "transparent",
+                    color: "var(--ink-muted)",
+                  }}
+                >
+                  {idx + 1}
+                </span>
+
+                {isRenaming ? (
+                  <input
+                    ref={renameInputRef}
+                    type="text"
+                    value={renameDraft}
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={(e) => setRenameDraft(e.target.value)}
+                    onBlur={handleCommitRenamePage}
+                    onKeyDown={(e) => {
+                      e.stopPropagation();
+                      if (e.key === "Enter") {
+                        handleCommitRenamePage();
+                      } else if (e.key === "Escape") {
+                        setRenamingPageId(null);
+                      }
+                    }}
+                    className="w-[104px] rounded px-1 py-0 text-[12px] outline-none"
+                    style={{
+                      background: "var(--bg-canvas)",
+                      border: "1px solid var(--ink-primary)",
+                      color: "var(--ink-primary)",
+                    }}
+                  />
+                ) : (
+                  <span className="max-w-[140px] truncate">{page.name}</span>
+                )}
+
+                {!readOnly && pages.length > 1 && !isRenaming ? (
+                  <button
+                    type="button"
+                    aria-label={`删除页面 ${page.name}`}
+                    title="删除此页"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleDeletePage(page.id);
+                    }}
+                    className="ml-0.5 inline-flex h-4 w-4 items-center justify-center rounded-full border-0 bg-transparent p-0 opacity-60 transition-opacity hover:bg-[var(--bg-subtle)] hover:opacity-100 cursor-pointer"
+                    style={{ color: "var(--ink-muted)" }}
+                  >
+                    <X size={11} />
+                  </button>
+                ) : null}
+              </div>
+            );
+          })}
+
+          {!readOnly ? (
+            <div className="ml-1 flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                title="新增空白页"
+                onClick={() => handleAddPage(false)}
+                className="tp-press inline-flex h-[26px] items-center gap-1 rounded-[7px] px-2 text-[11.5px] font-medium cursor-pointer transition-colors hover:bg-[var(--bg-subtle)]"
+                style={{
+                  background: "transparent",
+                  border: "0.5px solid var(--edge-hairline)",
+                  color: "var(--ink-secondary)",
+                }}
+              >
+                <Plus size={12} />
+                <span>新增页</span>
+              </button>
+              <button
+                type="button"
+                title="复制当前页"
+                onClick={() => handleAddPage(true)}
+                className="tp-press inline-flex h-[26px] w-[26px] items-center justify-center rounded-[7px] cursor-pointer transition-colors hover:bg-[var(--bg-subtle)]"
+                style={{
+                  background: "transparent",
+                  border: "0.5px solid var(--edge-hairline)",
+                  color: "var(--ink-secondary)",
+                }}
+              >
+                <Copy size={11.5} />
+              </button>
+            </div>
+          ) : null}
+        </div>
+
+        <span className="tp-tabular shrink-0 text-[11px]" style={{ color: "var(--ink-muted)" }}>
+          共 {pages.length} 页{!readOnly ? " · 双击标签可重命名" : ""}
+        </span>
       </div>
 
       {/* Inline Preset Switch Confirmation Bar */}

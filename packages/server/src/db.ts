@@ -299,10 +299,32 @@ function normalizeSnapshotEntities(snap: AppBootstrapSnapshot, dataDir: string):
     }
   }
 
+  let cleanedDocs = false;
+  if (Array.isArray(snap.docs)) {
+    const myId = snap.me?.id;
+    for (const doc of snap.docs) {
+      if (!doc || typeof doc !== "object") continue;
+      const isOwnedByMe = doc.ownerId === "me" || (Boolean(myId) && doc.ownerId === myId);
+      if (isOwnedByMe && (doc.sharedByName || doc.sharedByFriendId)) {
+        delete doc.sharedByName;
+        delete doc.sharedByFriendId;
+        cleanedDocs = true;
+      }
+      if (
+        doc.kind === "doc" &&
+        Boolean((doc as { pdfUrl?: unknown }).pdfUrl) &&
+        (!doc.content || !doc.content.trim())
+      ) {
+        doc.kind = "pdf";
+        cleanedDocs = true;
+      }
+    }
+  }
+
   snap.taskLines ??= [];
   snap.inbox ??= [];
   snap.wakeups ??= [];
-  return migratedPresetsOrSkills;
+  return migratedPresetsOrSkills || cleanedDocs;
 }
 
 function externalizeSnapshotAvatars(snap: AppBootstrapSnapshot, dataDir: string): boolean {

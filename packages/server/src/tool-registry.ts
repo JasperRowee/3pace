@@ -77,6 +77,7 @@ import {
   execMacosUiAction,
   execMacosUiTree,
 } from "./runtime/macos-hands.ts";
+import { renderPdfTemplateAndSend } from "./runtime/pdf-template-render.ts";
 
 export { applySheetCenterAndOps } from "./tool-doc-ops.ts";
 export {
@@ -147,6 +148,7 @@ export const TOOL_DESCRIPTORS: ToolDescriptor[] = [
   { name: "celine_watchlist_read", category: "automation", description: "读取 Celine 持久化待办与新闻/告警去重账本 (celine-watchlist.json)", surface: "read" },
   { name: "celine_watchlist_upsert", category: "automation", description: "新增或更新 Celine 持久化待办与去重账本条目 (celine-watchlist.json)", surface: "read" },
   { name: "request_login_card", category: "mini_app", description: "生成动态安全登录卡 (login_challenge)，让用户在安全表单中填写账号/密码/邮箱验证码，凭据仅在内存中透传绝不落盘", surface: "read" },
+  { name: "render_pdf_template", category: "docs", description: "从 PDF 模板文档（支持多页按 pageName/pageIndex/allPages 选择与 overrides 覆盖字段）渲染矢量 A4 PDF 并可选直接发送到当前会话", surface: "read" },
 ];
 
 export interface ToolInvokeInput {
@@ -2132,6 +2134,15 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
         };
       }
 
+      case "render_pdf_template": {
+        return {
+          ok: true,
+          status: "executed",
+          code: "OK",
+          data: { ready: true },
+        };
+      }
+
       default:
         return { ok: false, status: "confirmation_required", code: "UNSUPPORTED", reason: `暂不支持工具 ${input.tool}` };
     }
@@ -2324,4 +2335,48 @@ export async function invokeBrowserToolAsync(
     default:
       return gate;
   }
+}
+
+export async function invokeRenderPdfTemplateAsync(
+  store: ThreePaceStore,
+  input: ToolInvokeInput,
+): Promise<ToolInvokeResult> {
+  const gate = invokeRegisteredTool(store, { ...input, _skipAsyncDispatch: true });
+  if (!gate.ok) {
+    return gate;
+  }
+  const args = input.args ?? {};
+  const res = await renderPdfTemplateAndSend(store, {
+    docId: typeof args.docId === "string" ? args.docId : undefined,
+    docTitle: typeof args.docTitle === "string" ? args.docTitle : undefined,
+    pageName: typeof args.pageName === "string" ? args.pageName : undefined,
+    pageIndex: typeof args.pageIndex === "number" ? args.pageIndex : undefined,
+    allPages: typeof args.allPages === "boolean" ? args.allPages : undefined,
+    overrides:
+      args.overrides && typeof args.overrides === "object" && !Array.isArray(args.overrides)
+        ? (args.overrides as Record<string, unknown>)
+        : undefined,
+    customHtml: typeof args.customHtml === "string" ? args.customHtml : undefined,
+    filename: typeof args.filename === "string" ? args.filename : undefined,
+    sendToThread: typeof args.sendToThread === "boolean" ? args.sendToThread : undefined,
+    messageText: typeof args.messageText === "string" ? args.messageText : undefined,
+    botId: input.botId,
+    threadId: typeof args.threadId === "string" && args.threadId.trim() ? args.threadId.trim() : input.threadId,
+    projectId: input.projectId,
+  });
+  if (!res.ok) {
+    return {
+      ok: false,
+      status: "executed",
+      code: "PDF_RENDER_FAILED",
+      reason: res.error ?? "PDF 模板渲染失败",
+      data: { ...res },
+    };
+  }
+  return {
+    ok: true,
+    status: "executed",
+    code: "OK",
+    data: { ...res },
+  };
 }

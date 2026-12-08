@@ -1206,6 +1206,62 @@ const TOOLS = [
       required: ["script"],
     },
   },
+  {
+    name: "render_pdf_template",
+    description:
+      "Render a workspace PDF template document (supports multi-page templates via pageName / pageIndex / allPages, field overrides, or customHtml) into a vector A4 PDF file and optionally send the PDF attachment directly into the current chat thread.",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        docId: {
+          type: "string",
+          description: "Exact document ID of the target pdf_template or doc.",
+        },
+        docTitle: {
+          type: "string",
+          description: "Fuzzy title match against workspace pdf_template or JSON template docs.",
+        },
+        pageName: {
+          type: "string",
+          description: "Match a page by name in multi-page templates (e.g. '白标续费', 'API设置').",
+        },
+        pageIndex: {
+          type: "number",
+          description: "0-based page index in pages[], or -1 to render all pages.",
+        },
+        allPages: {
+          type: "boolean",
+          description: "If true, render all pages joined with CSS page breaks.",
+        },
+        overrides: {
+          type: "object",
+          description:
+            "Field overrides merged onto the selected page's PdfTemplateData (e.g. docNo, title/docTitle, issueDate, dueDate, fromName/issuerName, toName/recipientName, toEmail, toAddress, currency, notes, items).",
+        },
+        customHtml: {
+          type: "string",
+          description: "Optional raw HTML override to render directly to PDF.",
+        },
+        filename: {
+          type: "string",
+          description: "Optional output .pdf filename.",
+        },
+        sendToThread: {
+          type: "boolean",
+          description: "Whether to post the generated PDF attachment into the current chat thread (default true).",
+        },
+        messageText: {
+          type: "string",
+          description: "Optional short caption when posting the PDF attachment into the thread.",
+        },
+        threadId: {
+          type: "string",
+          description: "Optional target thread ID (defaults to THREEPACE_THREAD_ID).",
+        },
+      },
+    },
+  },
 ];
 
 function sendJson(msg) {
@@ -1602,6 +1658,16 @@ async function handleToolCall(name, args = {}) {
       tool: name,
       botId: DEFAULT_BOT_ID || "bot_assistant",
       ...(DEFAULT_THREAD_ID ? { threadId: DEFAULT_THREAD_ID } : {}),
+      args: safeArgs,
+    });
+  }
+
+  if (name === "render_pdf_template") {
+    const threadId = (typeof safeArgs.threadId === "string" && safeArgs.threadId.trim()) || DEFAULT_THREAD_ID;
+    return await callServer("POST", "/api/tools/invoke", {
+      tool: "render_pdf_template",
+      botId: DEFAULT_BOT_ID || "bot_assistant",
+      ...(threadId ? { threadId } : {}),
       args: safeArgs,
     });
   }

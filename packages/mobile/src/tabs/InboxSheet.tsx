@@ -7,10 +7,13 @@ import type {
 } from "@3pace/shared";
 import { PersonAvatar } from "@3pace/ui";
 import {
+  AlertTriangle,
   ArrowRight,
   Bell,
   Check,
   CheckCheck,
+  ChevronDown,
+  ChevronRight,
   Inbox,
   Loader2,
   Mail,
@@ -55,6 +58,7 @@ const ACTIONABLE_REMINDER_KINDS = new Set<string>([
   "friend_request",
   "group_invite",
   "project_invite",
+  "script_routine_alert",
 ]);
 
 const EMAIL_MAILBOX_CHANNELS = new Set<string>([
@@ -142,6 +146,7 @@ export function InboxSheet({
   const [localRead, setLocalRead] = useState<Record<string, boolean>>({});
   const [localFeedback, setLocalFeedback] = useState<Record<string, "always" | "less">>({});
   const [localResolvedNeedsYou, setLocalResolvedNeedsYou] = useState<Record<string, boolean>>({});
+  const [showMutedMailbox, setShowMutedMailbox] = useState(false);
   const autoReadFiredRef = useRef(false);
 
   const triggerRefresh = async () => {
@@ -234,6 +239,18 @@ export function InboxSheet({
     [allItems],
   );
 
+  const activeMailboxItems = useMemo(
+    () => mailboxItems.filter((item) => getFeedback(item) !== "less"),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [mailboxItems, localFeedback],
+  );
+
+  const mutedMailboxItems = useMemo(
+    () => mailboxItems.filter((item) => getFeedback(item) === "less"),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [mailboxItems, localFeedback],
+  );
+
   const unreadRemindersCount = useMemo(() => {
     const inboxPendingOrUnread = reminderItems.filter((i) => !isRead(i) || getStatus(i) === "pending").length;
     return pendingApprovals.length + inboxPendingOrUnread;
@@ -241,9 +258,9 @@ export function InboxSheet({
   }, [reminderItems, pendingApprovals.length, localStatus, localRead]);
 
   const unreadMailboxCount = useMemo(
-    () => mailboxItems.filter((i) => !isRead(i)).length,
+    () => activeMailboxItems.filter((i) => !isRead(i)).length,
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [mailboxItems, localRead],
+    [activeMailboxItems, localRead],
   );
 
   const totalBadgeCount = unreadRemindersCount + unreadMailboxCount;
@@ -340,14 +357,58 @@ export function InboxSheet({
     const key = `${item.id}:${feedback}`;
     if (feedbackBusyKey === key) return;
     setFeedbackBusyKey(key);
-    setLocalFeedback((prev) => ({ ...prev, [item.id]: feedback }));
-    if (!isRead(item)) {
-      setLocalRead((prev) => ({ ...prev, [item.id]: true }));
-      void api.markInboxReadBatch({ ids: [item.id] });
+
+    const normalizeMatchKey = (value?: string | null): string =>
+      String(value ?? "").trim().toLowerCase();
+
+    if (feedback === "less") {
+      const targetFrom = normalizeMatchKey(item.fromName);
+      const targetTitle = normalizeMatchKey(item.title);
+      const matchedIds = new Set<string>([item.id]);
+      for (const candidate of mailboxItems) {
+        const candidateFrom = normalizeMatchKey(candidate.fromName);
+        const candidateTitle = normalizeMatchKey(candidate.title);
+        if (
+          (targetFrom && candidateFrom === targetFrom) ||
+          (targetTitle && candidateTitle === targetTitle)
+        ) {
+          matchedIds.add(candidate.id);
+        }
+      }
+      setLocalFeedback((prev) => {
+        const next = { ...prev };
+        for (const id of matchedIds) {
+          next[id] = "less";
+        }
+        return next;
+      });
+      const unreadMatchedIds = Array.from(matchedIds).filter((id) => {
+        const target = mailboxItems.find((m) => m.id === id) ?? (id === item.id ? item : undefined);
+        return target ? !isRead(target) : false;
+      });
+      if (unreadMatchedIds.length > 0) {
+        setLocalRead((prev) => {
+          const next = { ...prev };
+          for (const id of unreadMatchedIds) {
+            next[id] = true;
+          }
+          return next;
+        });
+        void api.markInboxReadBatch({ ids: unreadMatchedIds });
+      }
+    } else {
+      setLocalFeedback((prev) => ({ ...prev, [item.id]: feedback }));
+      if (!isRead(item)) {
+        setLocalRead((prev) => ({ ...prev, [item.id]: true }));
+        void api.markInboxReadBatch({ ids: [item.id] });
+      }
     }
+
     try {
       await api.submitInboxFeedback(item.id, feedback);
       await triggerRefresh();
+    } catch {
+      // Keep optimistic state; SSE/refresh will reconcile
     } finally {
       setFeedbackBusyKey(null);
     }
@@ -402,7 +463,7 @@ export function InboxSheet({
   const remindersTabLabel = isZhCn ? "提醒" : t("inbox.reminders", "Reminders");
   const mailboxTabLabel = isZhCn ? "邮箱" : t("inbox.mailbox", "Mailbox");
   const feedbackAlwaysLabel = isZhCn ? "以后必推" : t("inbox.feedback_always", "Always Notify");
-  const feedbackLessLabel = isZhCn ? "少推此类" : t("inbox.feedback_less", "Show Less");
+  const feedbackLessLabel = isZhCn ? "不再推送" : t("inbox.feedback_less", "Stop Pushing");
   const runScanLabel = isZhCn ? "立即巡检" : t("inbox.run_scan", "Scan Now");
   const heartbeatSummary = scanBanner ?? snapshot.assistantHeartbeat?.lastSummary ?? null;
 
@@ -939,6 +1000,152 @@ export function InboxSheet({
                     );
                   }
 
+                  if (item.kind === "script_routine_alert") {
+                    const alertThreadId =
+                      item.threadId ||
+                      (typeof item.metadata?.threadId === "string" && item.metadata.threadId.trim()
+                        ? item.metadata.threadId.trim()
+                        : null);
+                    const detailText = item.summary || item.syncedSummary || item.body;
+                    return (
+                      <div
+                        key={item.id}
+                        className="tp-hairline-b"
+                        onClick={() => {
+                          if (!isRead(item)) void markSingleRead(item);
+                        }}
+                        style={{
+                          padding: "14px 16px",
+                          display: "flex",
+                          alignItems: "flex-start",
+                          gap: 11,
+                          background: "var(--m-surface)",
+                          cursor: !isRead(item) ? "pointer" : "default",
+                        }}
+                      >
+                        <div
+                          style={{
+                            width: 36,
+                            height: 36,
+                            borderRadius: 999,
+                            border: "1px solid var(--m-border)",
+                            background: "var(--m-subtle)",
+                            color: "var(--m-ink)",
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            flexShrink: 0,
+                          }}
+                        >
+                          <AlertTriangle size={16} strokeWidth={1.8} />
+                        </div>
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                            {unread && (
+                              <span
+                                style={{
+                                  width: 6,
+                                  height: 6,
+                                  borderRadius: 999,
+                                  background: "var(--m-ink)",
+                                  flexShrink: 0,
+                                }}
+                              />
+                            )}
+                            <span
+                              style={{
+                                fontSize: 13.5,
+                                fontWeight: 500,
+                                color: "var(--m-ink)",
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              {item.fromName || (isZhCn ? "脚本例程" : "Script Routine")}
+                            </span>
+                            <span
+                              style={{
+                                fontSize: 11,
+                                fontWeight: 400,
+                                color: "var(--m-ink-3)",
+                                border: "1px solid var(--m-border)",
+                                borderRadius: 999,
+                                padding: "1px 7px",
+                                flexShrink: 0,
+                              }}
+                            >
+                              {isZhCn ? "脚本告警" : "Routine Alert"}
+                            </span>
+                            <span
+                              className="tp-tabular"
+                              style={{ marginLeft: "auto", fontSize: 11, color: "var(--m-ink-3)", flexShrink: 0 }}
+                            >
+                              {formatShortTime(item.createdAt)}
+                            </span>
+                          </div>
+
+                          <div
+                            style={{
+                              fontSize: 13.5,
+                              fontWeight: 500,
+                              color: "var(--m-ink)",
+                              marginTop: 4,
+                              lineHeight: 1.4,
+                            }}
+                          >
+                            {item.title}
+                          </div>
+
+                          {detailText && (
+                            <div
+                              style={{
+                                fontSize: 12.5,
+                                fontWeight: 400,
+                                color: "var(--m-ink-2)",
+                                marginTop: 3,
+                                lineHeight: 1.48,
+                                whiteSpace: "pre-wrap",
+                              }}
+                            >
+                              {detailText}
+                            </div>
+                          )}
+
+                          {alertThreadId && (
+                            <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 10 }}>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleEnterThread(item, alertThreadId);
+                                }}
+                                className="tp-tap"
+                                style={{
+                                  height: 29,
+                                  minHeight: 29,
+                                  padding: "0 12px",
+                                  borderRadius: 999,
+                                  border: "1px solid var(--m-border)",
+                                  background: "var(--m-surface)",
+                                  color: "var(--m-ink)",
+                                  fontSize: 12,
+                                  fontWeight: 500,
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: 5,
+                                }}
+                              >
+                                <span>{isZhCn ? "查看会话" : "View Thread"}</span>
+                                <ArrowRight size={12} />
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  }
+
                   // project_invite / group_invite / actionable approvals
                   const kindStr = String(item.kind ?? "").toLowerCase();
                   const isProjectInvite = kindStr === "project_invite";
@@ -1228,199 +1435,408 @@ export function InboxSheet({
                   </button>
                 </div>
               ) : (
-                mailboxItems.map((item) => {
-                  const unread = !isRead(item);
-                  const currentFeedback = getFeedback(item);
-                  const matchedThreadId = resolveGroupThreadId(item);
-                  const channelLabel = formatSourceChannelLabel(item.sourceChannel);
-
-                  return (
+                <>
+                  {activeMailboxItems.length === 0 ? (
                     <div
-                      key={item.id}
                       className="tp-hairline-b"
-                      onClick={() => {
-                        if (unread) void markSingleRead(item);
-                      }}
                       style={{
-                        padding: "14px 16px",
+                        padding: "32px 24px",
                         display: "flex",
                         flexDirection: "column",
-                        gap: 6,
-                        background: "var(--m-surface)",
-                        cursor: unread ? "pointer" : "default",
+                        alignItems: "center",
+                        gap: 8,
+                        color: "var(--m-ink-3)",
+                        textAlign: "center",
                       }}
                     >
-                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                        {unread && (
-                          <span
-                            style={{
-                              width: 6,
-                              height: 6,
-                              borderRadius: 999,
-                              background: "var(--m-ink)",
-                              flexShrink: 0,
-                            }}
-                          />
-                        )}
-                        <span
-                          style={{
-                            fontSize: 11,
-                            fontWeight: 500,
-                            color: "var(--m-ink-2)",
-                            border: "1px solid var(--m-border)",
-                            background: "var(--m-subtle)",
-                            borderRadius: 999,
-                            padding: "1px 7px",
-                            flexShrink: 0,
-                          }}
-                        >
-                          {channelLabel}
-                        </span>
-                        <span
-                          style={{
-                            fontSize: 12.5,
-                            fontWeight: 400,
-                            color: "var(--m-ink-2)",
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
-                          }}
-                        >
-                          {item.fromName}
-                        </span>
-                        <span
-                          className="tp-tabular"
-                          style={{ marginLeft: "auto", fontSize: 11, color: "var(--m-ink-3)", flexShrink: 0 }}
-                        >
-                          {formatShortTime(item.createdAt)}
-                        </span>
-                      </div>
-
-                      <div
-                        style={{
-                          fontSize: 13.5,
-                          fontWeight: unread ? 500 : 400,
-                          color: "var(--m-ink)",
-                          lineHeight: 1.4,
-                        }}
-                      >
-                        {item.title}
-                      </div>
-
-                      {(item.summary || item.body) && (
-                        <div
-                          style={{
-                            fontSize: 12.5,
-                            fontWeight: 400,
-                            color: "var(--m-ink-2)",
-                            lineHeight: 1.48,
-                          }}
-                        >
-                          {item.summary || item.body}
-                        </div>
-                      )}
-
-                      <div
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          flexWrap: "wrap",
-                          gap: 6,
-                          marginTop: 4,
-                        }}
-                      >
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void handleFeedback(item, "always");
-                          }}
-                          className="tp-tap"
-                          style={{
-                            height: 27,
-                            minHeight: 27,
-                            padding: "0 10px",
-                            borderRadius: 999,
-                            border:
-                              currentFeedback === "always"
-                                ? "1px solid var(--m-ink)"
-                                : "1px solid var(--m-border)",
-                            background:
-                              currentFeedback === "always" ? "var(--m-capsule-bg)" : "var(--m-surface)",
-                            color:
-                              currentFeedback === "always" ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
-                            fontSize: 11.5,
-                            fontWeight: currentFeedback === "always" ? 500 : 400,
-                            display: "inline-flex",
-                            alignItems: "center",
-                            gap: 4,
-                          }}
-                        >
-                          <ThumbsUp size={11} strokeWidth={1.8} />
-                          <span>{feedbackAlwaysLabel}</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void handleFeedback(item, "less");
-                          }}
-                          className="tp-tap"
-                          style={{
-                            height: 27,
-                            minHeight: 27,
-                            padding: "0 10px",
-                            borderRadius: 999,
-                            border:
-                              currentFeedback === "less"
-                                ? "1px solid var(--m-ink)"
-                                : "1px solid var(--m-border)",
-                            background:
-                              currentFeedback === "less" ? "var(--m-capsule-bg)" : "var(--m-surface)",
-                            color:
-                              currentFeedback === "less" ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
-                            fontSize: 11.5,
-                            fontWeight: currentFeedback === "less" ? 500 : 400,
-                            display: "inline-flex",
-                            alignItems: "center",
-                            gap: 4,
-                          }}
-                        >
-                          <ThumbsDown size={11} strokeWidth={1.8} />
-                          <span>{feedbackLessLabel}</span>
-                        </button>
-
-                        {matchedThreadId && (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleEnterThread(item, matchedThreadId);
-                            }}
-                            className="tp-tap"
-                            style={{
-                              marginLeft: "auto",
-                              height: 27,
-                              minHeight: 27,
-                              padding: "0 10px",
-                              borderRadius: 999,
-                              border: "1px solid var(--m-border)",
-                              background: "var(--m-surface)",
-                              color: "var(--m-ink)",
-                              fontSize: 11.5,
-                              fontWeight: 500,
-                              gap: 4,
-                            }}
-                          >
-                            <span>会话</span>
-                            <ArrowRight size={11} />
-                          </button>
-                        )}
+                      <Mail size={20} strokeWidth={1.6} />
+                      <div style={{ fontSize: 13, fontWeight: 400 }}>
+                        {isZhCn ? "暂无待看邮件" : "No active emails"}
                       </div>
                     </div>
-                  );
-                })
+                  ) : (
+                    activeMailboxItems.map((item) => {
+                      const unread = !isRead(item);
+                      const currentFeedback = getFeedback(item);
+                      const matchedThreadId = resolveGroupThreadId(item);
+                      const channelLabel = formatSourceChannelLabel(item.sourceChannel);
+                      const isAlwaysBusy = feedbackBusyKey === `${item.id}:always`;
+                      const isLessBusy = feedbackBusyKey === `${item.id}:less`;
+
+                      return (
+                        <div
+                          key={item.id}
+                          className="tp-hairline-b"
+                          onClick={() => {
+                            if (unread) void markSingleRead(item);
+                          }}
+                          style={{
+                            padding: "14px 16px",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 6,
+                            background: "var(--m-surface)",
+                            cursor: unread ? "pointer" : "default",
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                            {unread && (
+                              <span
+                                style={{
+                                  width: 6,
+                                  height: 6,
+                                  borderRadius: 999,
+                                  background: "var(--m-ink)",
+                                  flexShrink: 0,
+                                }}
+                              />
+                            )}
+                            <span
+                              style={{
+                                fontSize: 11,
+                                fontWeight: 500,
+                                color: "var(--m-ink-2)",
+                                border: "1px solid var(--m-border)",
+                                background: "var(--m-subtle)",
+                                borderRadius: 999,
+                                padding: "1px 7px",
+                                flexShrink: 0,
+                              }}
+                            >
+                              {channelLabel}
+                            </span>
+                            <span
+                              style={{
+                                fontSize: 12.5,
+                                fontWeight: 400,
+                                color: "var(--m-ink-2)",
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              {item.fromName}
+                            </span>
+                            <span
+                              className="tp-tabular"
+                              style={{ marginLeft: "auto", fontSize: 11, color: "var(--m-ink-3)", flexShrink: 0 }}
+                            >
+                              {formatShortTime(item.createdAt)}
+                            </span>
+                          </div>
+
+                          <div
+                            style={{
+                              fontSize: 13.5,
+                              fontWeight: unread ? 500 : 400,
+                              color: "var(--m-ink)",
+                              lineHeight: 1.4,
+                            }}
+                          >
+                            {item.title}
+                          </div>
+
+                          {(item.summary || item.body) && (
+                            <div
+                              style={{
+                                fontSize: 12.5,
+                                fontWeight: 400,
+                                color: "var(--m-ink-2)",
+                                lineHeight: 1.48,
+                              }}
+                            >
+                              {item.summary || item.body}
+                            </div>
+                          )}
+
+                          <div
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              flexWrap: "wrap",
+                              gap: 6,
+                              marginTop: 4,
+                            }}
+                          >
+                            <button
+                              type="button"
+                              disabled={isAlwaysBusy}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleFeedback(item, "always");
+                              }}
+                              className="tp-tap"
+                              style={{
+                                height: 27,
+                                minHeight: 27,
+                                padding: "0 10px",
+                                borderRadius: 999,
+                                border:
+                                  currentFeedback === "always"
+                                    ? "1px solid var(--m-ink)"
+                                    : "1px solid var(--m-border)",
+                                background:
+                                  currentFeedback === "always" ? "var(--m-capsule-bg)" : "var(--m-surface)",
+                                color:
+                                  currentFeedback === "always" ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
+                                fontSize: 11.5,
+                                fontWeight: currentFeedback === "always" ? 500 : 400,
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 4,
+                                opacity: isAlwaysBusy ? 0.6 : 1,
+                              }}
+                            >
+                              <ThumbsUp size={11} strokeWidth={1.8} />
+                              <span>{feedbackAlwaysLabel}</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              disabled={isLessBusy}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleFeedback(item, "less");
+                              }}
+                              className="tp-tap"
+                              style={{
+                                height: 27,
+                                minHeight: 27,
+                                padding: "0 10px",
+                                borderRadius: 999,
+                                border: "1px solid var(--m-border)",
+                                background: "var(--m-surface)",
+                                color: "var(--m-ink-2)",
+                                fontSize: 11.5,
+                                fontWeight: 400,
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 4,
+                                opacity: isLessBusy ? 0.6 : 1,
+                              }}
+                            >
+                              <ThumbsDown size={11} strokeWidth={1.8} />
+                              <span>{feedbackLessLabel}</span>
+                            </button>
+
+                            {matchedThreadId && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleEnterThread(item, matchedThreadId);
+                                }}
+                                className="tp-tap"
+                                style={{
+                                  marginLeft: "auto",
+                                  height: 27,
+                                  minHeight: 27,
+                                  padding: "0 10px",
+                                  borderRadius: 999,
+                                  border: "1px solid var(--m-border)",
+                                  background: "var(--m-surface)",
+                                  color: "var(--m-ink)",
+                                  fontSize: 11.5,
+                                  fontWeight: 500,
+                                  gap: 4,
+                                }}
+                              >
+                                <span>会话</span>
+                                <ArrowRight size={11} />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+
+                  {mutedMailboxItems.length > 0 && (
+                    <div style={{ marginTop: 4 }}>
+                      <button
+                        type="button"
+                        onClick={() => setShowMutedMailbox((prev) => !prev)}
+                        className="tp-hairline-b"
+                        style={{
+                          width: "100%",
+                          padding: "11px 16px",
+                          borderTop: "none",
+                          borderLeft: "none",
+                          borderRight: "none",
+                          background: "var(--m-card-soft)",
+                          color: "var(--m-ink-3)",
+                          fontSize: 12,
+                          fontWeight: 500,
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                          cursor: "pointer",
+                          textAlign: "left",
+                        }}
+                      >
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                          {showMutedMailbox ? (
+                            <ChevronDown size={14} strokeWidth={1.8} />
+                          ) : (
+                            <ChevronRight size={14} strokeWidth={1.8} />
+                          )}
+                          <span>
+                            {isZhCn
+                              ? `已设为不再推送（${mutedMailboxItems.length}）`
+                              : `Muted (${mutedMailboxItems.length})`}
+                          </span>
+                        </span>
+                      </button>
+
+                      {showMutedMailbox &&
+                        mutedMailboxItems.map((item) => {
+                          const matchedThreadId = resolveGroupThreadId(item);
+                          const channelLabel = formatSourceChannelLabel(item.sourceChannel);
+                          const isAlwaysBusy = feedbackBusyKey === `${item.id}:always`;
+
+                          return (
+                            <div
+                              key={item.id}
+                              className="tp-hairline-b"
+                              style={{
+                                padding: "12px 16px",
+                                display: "flex",
+                                flexDirection: "column",
+                                gap: 5,
+                                background: "var(--m-card-soft)",
+                                opacity: 0.85,
+                              }}
+                            >
+                              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                                <span
+                                  style={{
+                                    fontSize: 11,
+                                    fontWeight: 500,
+                                    color: "var(--m-ink-3)",
+                                    border: "1px solid var(--m-border)",
+                                    background: "var(--m-surface)",
+                                    borderRadius: 999,
+                                    padding: "1px 7px",
+                                    flexShrink: 0,
+                                  }}
+                                >
+                                  {channelLabel}
+                                </span>
+                                <span
+                                  style={{
+                                    fontSize: 12,
+                                    fontWeight: 400,
+                                    color: "var(--m-ink-3)",
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                    whiteSpace: "nowrap",
+                                  }}
+                                >
+                                  {item.fromName}
+                                </span>
+                                <span
+                                  className="tp-tabular"
+                                  style={{ marginLeft: "auto", fontSize: 11, color: "var(--m-ink-3)", flexShrink: 0 }}
+                                >
+                                  {formatShortTime(item.createdAt)}
+                                </span>
+                              </div>
+
+                              <div
+                                style={{
+                                  fontSize: 13,
+                                  fontWeight: 400,
+                                  color: "var(--m-ink-2)",
+                                  lineHeight: 1.4,
+                                }}
+                              >
+                                {item.title}
+                              </div>
+
+                              {(item.summary || item.body) && (
+                                <div
+                                  style={{
+                                    fontSize: 12,
+                                    fontWeight: 400,
+                                    color: "var(--m-ink-3)",
+                                    lineHeight: 1.45,
+                                  }}
+                                >
+                                  {item.summary || item.body}
+                                </div>
+                              )}
+
+                              <div
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  flexWrap: "wrap",
+                                  gap: 6,
+                                  marginTop: 4,
+                                }}
+                              >
+                                <button
+                                  type="button"
+                                  disabled={isAlwaysBusy}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void handleFeedback(item, "always");
+                                  }}
+                                  className="tp-tap"
+                                  style={{
+                                    height: 27,
+                                    minHeight: 27,
+                                    padding: "0 10px",
+                                    borderRadius: 999,
+                                    border: "1px solid var(--m-border)",
+                                    background: "var(--m-surface)",
+                                    color: "var(--m-ink)",
+                                    fontSize: 11.5,
+                                    fontWeight: 500,
+                                    display: "inline-flex",
+                                    alignItems: "center",
+                                    gap: 4,
+                                    opacity: isAlwaysBusy ? 0.6 : 1,
+                                  }}
+                                >
+                                  <ThumbsUp size={11} strokeWidth={1.8} />
+                                  <span>{feedbackAlwaysLabel}</span>
+                                </button>
+
+                                {matchedThreadId && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleEnterThread(item, matchedThreadId);
+                                    }}
+                                    className="tp-tap"
+                                    style={{
+                                      marginLeft: "auto",
+                                      height: 27,
+                                      minHeight: 27,
+                                      padding: "0 10px",
+                                      borderRadius: 999,
+                                      border: "1px solid var(--m-border)",
+                                      background: "var(--m-surface)",
+                                      color: "var(--m-ink-2)",
+                                      fontSize: 11.5,
+                                      fontWeight: 500,
+                                      gap: 4,
+                                    }}
+                                  >
+                                    <span>会话</span>
+                                    <ArrowRight size={11} />
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                    </div>
+                  )}
+                </>
               )}
             </>
           )}

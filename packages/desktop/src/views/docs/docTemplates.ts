@@ -75,6 +75,12 @@ export interface PdfLineItem {
   unitPrice: number;
 }
 
+export interface PdfTemplatePage {
+  id: string;
+  name: string;
+  data: Omit<PdfTemplateData, "pages" | "activePageId">;
+}
+
 export interface PdfTemplateData {
   version: 1;
   mode?: PdfTemplateMode;
@@ -97,6 +103,8 @@ export interface PdfTemplateData {
   notes: string;
   signatureLeftLabel: string;
   signatureRightLabel: string;
+  pages?: PdfTemplatePage[];
+  activePageId?: string;
 }
 
 export interface MediaCharacter {
@@ -327,6 +335,95 @@ export function sanitizeCustomPdfHtml(html: string): string {
     .replace(/\s+data-tp-inline-edit(?:=(?:"[^"]*"|'[^']*'|[^\s>]+))?/gi, "");
 }
 
+export function extractSinglePagePdfData(data: PdfTemplateData): Omit<PdfTemplateData, "pages" | "activePageId"> {
+  const { pages: _pages, activePageId: _activePageId, ...single } = data;
+  return single;
+}
+
+export function getPdfTemplatePages(data: PdfTemplateData): {
+  pages: PdfTemplatePage[];
+  activePageId: string;
+  activePage: PdfTemplatePage;
+} {
+  if (Array.isArray(data.pages) && data.pages.length > 0) {
+    const activePage =
+      (data.activePageId ? data.pages.find((p) => p.id === data.activePageId) : undefined) ?? data.pages[0]!;
+    return {
+      pages: data.pages,
+      activePageId: activePage.id,
+      activePage,
+    };
+  }
+  const fallbackPage: PdfTemplatePage = {
+    id: "page-1",
+    name: "第 1 页",
+    data: extractSinglePagePdfData(data),
+  };
+  return {
+    pages: [fallbackPage],
+    activePageId: fallbackPage.id,
+    activePage: fallbackPage,
+  };
+}
+
+function normalizeSinglePdfPageData(
+  parsed: Partial<PdfTemplateData> | undefined | null,
+  fallbackTitle?: string,
+): Omit<PdfTemplateData, "pages" | "activePageId"> {
+  const base = createPdfTemplatePreset("invoice");
+  if (!parsed || typeof parsed !== "object") {
+    return fallbackTitle ? { ...base, docTitle: fallbackTitle } : base;
+  }
+  const mode: PdfTemplateMode = parsed.mode === "custom_html" ? "custom_html" : "form";
+  const customHtml = typeof parsed.customHtml === "string" ? parsed.customHtml : undefined;
+  const preset: PdfTemplatePresetId =
+    parsed.preset === "invoice" ||
+    parsed.preset === "quotation" ||
+    parsed.preset === "contract" ||
+    parsed.preset === "weekly_report"
+      ? parsed.preset
+      : "invoice";
+  const presetDefaults = createPdfTemplatePreset(preset);
+  const items: PdfLineItem[] = Array.isArray(parsed.items)
+    ? parsed.items.map((item, idx) => ({
+        id: typeof item?.id === "string" && item.id ? item.id : `it-${idx + 1}`,
+        name: typeof item?.name === "string" ? item.name : "",
+        spec: typeof item?.spec === "string" ? item.spec : "",
+        qty: typeof item?.qty === "number" && Number.isFinite(item.qty) ? item.qty : Number(item?.qty) || 0,
+        unitPrice:
+          typeof item?.unitPrice === "number" && Number.isFinite(item.unitPrice)
+            ? item.unitPrice
+            : Number(item?.unitPrice) || 0,
+      }))
+    : presetDefaults.items;
+
+  return {
+    version: 1,
+    mode,
+    ...(customHtml !== undefined ? { customHtml } : {}),
+    preset,
+    landscape: Boolean(parsed.landscape),
+    currency: parsed.currency === "USD" || parsed.currency === "EUR" ? parsed.currency : "CNY",
+    taxRate: typeof parsed.taxRate === "number" && Number.isFinite(parsed.taxRate) ? parsed.taxRate : presetDefaults.taxRate,
+    docTitle: typeof parsed.docTitle === "string" ? parsed.docTitle : fallbackTitle || presetDefaults.docTitle,
+    docSubtitle: typeof parsed.docSubtitle === "string" ? parsed.docSubtitle : presetDefaults.docSubtitle,
+    docNo: typeof parsed.docNo === "string" ? parsed.docNo : presetDefaults.docNo,
+    issueDate: typeof parsed.issueDate === "string" ? parsed.issueDate : presetDefaults.issueDate,
+    dueDate: typeof parsed.dueDate === "string" ? parsed.dueDate : presetDefaults.dueDate,
+    issuerName: typeof parsed.issuerName === "string" ? parsed.issuerName : presetDefaults.issuerName,
+    issuerMeta: typeof parsed.issuerMeta === "string" ? parsed.issuerMeta : presetDefaults.issuerMeta,
+    recipientName: typeof parsed.recipientName === "string" ? parsed.recipientName : presetDefaults.recipientName,
+    recipientMeta: typeof parsed.recipientMeta === "string" ? parsed.recipientMeta : presetDefaults.recipientMeta,
+    items,
+    summaryText: typeof parsed.summaryText === "string" ? parsed.summaryText : presetDefaults.summaryText,
+    notes: typeof parsed.notes === "string" ? parsed.notes : presetDefaults.notes,
+    signatureLeftLabel:
+      typeof parsed.signatureLeftLabel === "string" ? parsed.signatureLeftLabel : presetDefaults.signatureLeftLabel,
+    signatureRightLabel:
+      typeof parsed.signatureRightLabel === "string" ? parsed.signatureRightLabel : presetDefaults.signatureRightLabel,
+  };
+}
+
 export function parsePdfTemplateData(rawContent: string, fallbackTitle?: string): PdfTemplateData {
   const base = createPdfTemplatePreset("invoice");
   if (!rawContent || !rawContent.trim()) {
@@ -345,54 +442,34 @@ export function parsePdfTemplateData(rawContent: string, fallbackTitle?: string)
     if (!parsed || typeof parsed !== "object") {
       return fallbackTitle ? { ...base, docTitle: fallbackTitle } : base;
     }
-    const mode: PdfTemplateMode = parsed.mode === "custom_html" ? "custom_html" : "form";
-    const customHtml = typeof parsed.customHtml === "string" ? parsed.customHtml : undefined;
-    const preset: PdfTemplatePresetId =
-      parsed.preset === "invoice" ||
-      parsed.preset === "quotation" ||
-      parsed.preset === "contract" ||
-      parsed.preset === "weekly_report"
-        ? parsed.preset
-        : "invoice";
-    const presetDefaults = createPdfTemplatePreset(preset);
-    const items: PdfLineItem[] = Array.isArray(parsed.items)
-      ? parsed.items.map((item, idx) => ({
-          id: typeof item?.id === "string" && item.id ? item.id : `it-${idx + 1}`,
-          name: typeof item?.name === "string" ? item.name : "",
-          spec: typeof item?.spec === "string" ? item.spec : "",
-          qty: typeof item?.qty === "number" && Number.isFinite(item.qty) ? item.qty : Number(item?.qty) || 0,
-          unitPrice:
-            typeof item?.unitPrice === "number" && Number.isFinite(item.unitPrice)
-              ? item.unitPrice
-              : Number(item?.unitPrice) || 0,
-        }))
-      : presetDefaults.items;
 
-    return {
-      version: 1,
-      mode,
-      ...(customHtml !== undefined ? { customHtml } : {}),
-      preset,
-      landscape: Boolean(parsed.landscape),
-      currency: parsed.currency === "USD" || parsed.currency === "EUR" ? parsed.currency : "CNY",
-      taxRate: typeof parsed.taxRate === "number" && Number.isFinite(parsed.taxRate) ? parsed.taxRate : presetDefaults.taxRate,
-      docTitle: typeof parsed.docTitle === "string" ? parsed.docTitle : fallbackTitle || presetDefaults.docTitle,
-      docSubtitle: typeof parsed.docSubtitle === "string" ? parsed.docSubtitle : presetDefaults.docSubtitle,
-      docNo: typeof parsed.docNo === "string" ? parsed.docNo : presetDefaults.docNo,
-      issueDate: typeof parsed.issueDate === "string" ? parsed.issueDate : presetDefaults.issueDate,
-      dueDate: typeof parsed.dueDate === "string" ? parsed.dueDate : presetDefaults.dueDate,
-      issuerName: typeof parsed.issuerName === "string" ? parsed.issuerName : presetDefaults.issuerName,
-      issuerMeta: typeof parsed.issuerMeta === "string" ? parsed.issuerMeta : presetDefaults.issuerMeta,
-      recipientName: typeof parsed.recipientName === "string" ? parsed.recipientName : presetDefaults.recipientName,
-      recipientMeta: typeof parsed.recipientMeta === "string" ? parsed.recipientMeta : presetDefaults.recipientMeta,
-      items,
-      summaryText: typeof parsed.summaryText === "string" ? parsed.summaryText : presetDefaults.summaryText,
-      notes: typeof parsed.notes === "string" ? parsed.notes : presetDefaults.notes,
-      signatureLeftLabel:
-        typeof parsed.signatureLeftLabel === "string" ? parsed.signatureLeftLabel : presetDefaults.signatureLeftLabel,
-      signatureRightLabel:
-        typeof parsed.signatureRightLabel === "string" ? parsed.signatureRightLabel : presetDefaults.signatureRightLabel,
-    };
+    if (Array.isArray(parsed.pages) && parsed.pages.length > 0) {
+      const normalizedPages: PdfTemplatePage[] = (parsed.pages as unknown[])
+        .filter((p): p is Partial<PdfTemplatePage> => Boolean(p && typeof p === "object"))
+        .map((p, idx) => {
+          const pageName =
+            typeof p.name === "string" && p.name.trim() ? p.name.trim() : `第 ${idx + 1} 页`;
+          return {
+            id: typeof p.id === "string" && p.id.trim() ? p.id.trim() : `page-${idx + 1}`,
+            name: pageName,
+            data: normalizeSinglePdfPageData(p.data, pageName || fallbackTitle),
+          };
+        });
+
+      if (normalizedPages.length > 0) {
+        const activePage =
+          (typeof parsed.activePageId === "string"
+            ? normalizedPages.find((p) => p.id === parsed.activePageId)
+            : undefined) ?? normalizedPages[0]!;
+        return {
+          ...activePage.data,
+          pages: normalizedPages,
+          activePageId: activePage.id,
+        };
+      }
+    }
+
+    return normalizeSinglePdfPageData(parsed, fallbackTitle);
   } catch {
     return fallbackTitle ? { ...base, docTitle: fallbackTitle } : base;
   }
@@ -1010,6 +1087,83 @@ export function buildPdfTemplateHtml(data: PdfTemplateData): string {
       </div>
     </div>
   </div>
+</body>
+</html>`;
+}
+
+function extractHtmlHeadStylesAndBody(html: string): { styles: string[]; bodyHtml: string } {
+  const styles: string[] = [];
+  const styleRe = /<style\b[^>]*>([\s\S]*?)<\/style>/gi;
+  let match: RegExpExecArray | null = null;
+  while ((match = styleRe.exec(html)) !== null) {
+    const css = (match[1] ?? "").trim();
+    if (css) styles.push(css);
+  }
+  const bodyMatch = /<body\b[^>]*>([\s\S]*?)<\/body>/i.exec(html);
+  const bodyHtml = bodyMatch ? (bodyMatch[1] ?? "").trim() : html.replace(styleRe, "").trim();
+  return { styles, bodyHtml };
+}
+
+export function buildMultiPagePdfTemplateHtml(pages: PdfTemplatePage[]): string {
+  if (!Array.isArray(pages) || pages.length === 0) {
+    return buildPdfTemplateHtml(createPdfTemplatePreset("invoice"));
+  }
+  if (pages.length === 1) {
+    return buildPdfTemplateHtml(pages[0]!.data);
+  }
+
+  const firstPage = pages[0]!;
+  const pageOrient = firstPage.data.landscape ? "landscape" : "portrait";
+  const seenStyles = new Set<string>();
+  const collectedStyles: string[] = [];
+  const pageSections: string[] = [];
+
+  for (const page of pages) {
+    const singleHtml = buildPdfTemplateHtml(page.data);
+    const { styles, bodyHtml } = extractHtmlHeadStylesAndBody(singleHtml);
+    for (const css of styles) {
+      if (!seenStyles.has(css)) {
+        seenStyles.add(css);
+        collectedStyles.push(css);
+      }
+    }
+    pageSections.push(
+      `<section class="tp-multi-pdf-page" data-page-id="${escapeHtml(page.id)}" data-page-name="${escapeHtml(page.name)}">\n${bodyHtml}\n</section>`,
+    );
+  }
+
+  const docTitle = firstPage.data.docTitle || firstPage.name || "3pace Multi-Page PDF";
+
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<title>${escapeHtml(docTitle)}</title>
+${collectedStyles.map((css) => `<style>\n${css}\n</style>`).join("\n")}
+<style>
+  @page {
+    size: A4 ${pageOrient};
+    margin: 0;
+  }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: #ffffff;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+  .tp-multi-pdf-page {
+    page-break-after: always;
+    break-after: page;
+  }
+  .tp-multi-pdf-page:last-child {
+    page-break-after: auto;
+    break-after: auto;
+  }
+</style>
+</head>
+<body>
+${pageSections.join("\n")}
 </body>
 </html>`;
 }

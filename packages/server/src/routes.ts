@@ -90,7 +90,13 @@ import {
 import { cancelWakeup, createWakeup, fireWakeupNow, listWakeups } from "./runtime/wakeups.ts";
 import { listWorkflowNetRuns, listWorkflowNets, resolveWorkflowNetGate } from "./runtime/workflow-net.ts";
 import { getSystemPermissionsStatusAsync, requestMacPermission } from "./system-permissions.ts";
-import { TOOL_DESCRIPTORS, type ToolInvokeInput, invokeBrowserToolAsync, invokeRegisteredTool } from "./tool-registry.ts";
+import {
+  TOOL_DESCRIPTORS,
+  type ToolInvokeInput,
+  invokeBrowserToolAsync,
+  invokeRegisteredTool,
+  invokeRenderPdfTemplateAsync,
+} from "./tool-registry.ts";
 
 const ALLOWED_ORIGINS = new Set([
   "http://127.0.0.1:15300",
@@ -1982,6 +1988,11 @@ export function createRequestHandler(
         const toolInput = callerRes.input;
         if (typeof toolInput?.tool === "string" && toolInput.tool.startsWith("browser_")) {
           const out = await invokeBrowserToolAsync(store, toolInput);
+          sendJson(res, 200, out);
+          return;
+        }
+        if (toolInput?.tool === "render_pdf_template") {
+          const out = await invokeRenderPdfTemplateAsync(store, toolInput);
           sendJson(res, 200, out);
           return;
         }

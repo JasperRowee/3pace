@@ -606,6 +606,74 @@ export interface StorePersistenceStats {
   totalFullCommits: number;
 }
 
+function isSameBotMessage(a: Message, b: Message): boolean {
+  if (a.senderBotId && b.senderBotId) {
+    return (
+      a.senderBotId === b.senderBotId ||
+      a.senderBotId.endsWith(`:${b.senderBotId}`) ||
+      b.senderBotId.endsWith(`:${a.senderBotId}`)
+    );
+  }
+  const nameA = (a.senderName || "").trim().toLowerCase();
+  const nameB = (b.senderName || "").trim().toLowerCase();
+  return Boolean(nameA && nameB && nameA === nameB);
+}
+
+/**
+ * Boot cleanup for stale empty `p2p_live_*` streaming placeholders and duplicate `p2p_live_*`
+ * messages sitting right before a real bot reply from the same bot within 60 seconds.
+ */
+export function cleanupStaleP2pLiveMessages(snap: AppBootstrapSnapshot): boolean {
+  let changed = false;
+  const byThread = snap.messagesByThread;
+  if (!byThread || typeof byThread !== "object") return false;
+
+  for (const threadId of Object.keys(byThread)) {
+    const list = byThread[threadId];
+    if (!Array.isArray(list) || list.length === 0) continue;
+
+    const toRemove = new Set<string>();
+    for (let i = 0; i < list.length; i += 1) {
+      const m = list[i] as Message & { streaming?: boolean };
+      if (!m || typeof m.id !== "string" || !m.id.startsWith("p2p_live_")) continue;
+
+      const isEmpty = !(m.text || "").trim();
+      const isStreaming = m.streaming === true;
+
+      if (isEmpty && (isStreaming || (!m.attachments?.length && !m.actionCard))) {
+        toRemove.add(m.id);
+        continue;
+      }
+
+      // Check if a real bot reply from the same bot follows within 60 seconds
+      const hasFollowingRealReply = list.some((other, j) => {
+        if (j <= i || !other || typeof other.id !== "string") return false;
+        if (other.id.startsWith("p2p_live_")) return false;
+        if (other.role !== "bot" || other.isRemoteFriend === true) return false;
+        if (!isSameBotMessage(m, other)) return false;
+        const deltaMs = Math.abs((other.createdAt ?? 0) - (m.createdAt ?? 0));
+        return deltaMs <= 60_000;
+      });
+      if (hasFollowingRealReply) {
+        toRemove.add(m.id);
+        continue;
+      }
+
+      if (isStreaming) {
+        m.streaming = false;
+        changed = true;
+      }
+    }
+
+    if (toRemove.size > 0) {
+      byThread[threadId] = list.filter((m) => !toRemove.has(m.id));
+      changed = true;
+    }
+  }
+
+  return changed;
+}
+
 export class ThreePaceStore {
   public readonly dataDir: string;
   public readonly dbPath: string;
@@ -680,7 +748,8 @@ export class ThreePaceStore {
           clearedStaleGroupApproval = true;
         }
       }
-      if (clearedStaleGroupApproval) {
+      const cleanedP2pLive = cleanupStaleP2pLiveMessages(this.snapshot);
+      if (clearedStaleGroupApproval || cleanedP2pLive) {
         this.persistFullSnapshot(this.snapshot);
       }
     }
@@ -786,9 +855,11 @@ export class ThreePaceStore {
     return () => { this.listeners.delete(listener); };
   }
 
-  public broadcast(event: ServerEvent): void {
+  public broadcast(
+    event: ServerEvent | { type: "message_deleted"; threadId: string; messageId: string; at: number },
+  ): void {
     for (const listener of this.listeners) {
-      try { listener(event); } catch { /* ignore broken SSE listener */ }
+      try { listener(event as ServerEvent); } catch { /* ignore broken SSE listener */ }
     }
   }
 

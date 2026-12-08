@@ -134,6 +134,13 @@ export function MobileApp({
   const [engines, setEngines] = useState<EngineAccountStatus[]>(loadCachedEngines);
   const [enginesLoading, setEnginesLoading] = useState(false);
   const [incomingShare, setIncomingShare] = useState<IncomingSharePayload | null>(null);
+  const [pendingComposerShare, setPendingComposerShare] = useState<{
+    threadId: string;
+    text: string;
+    attachments: ChatAttachment[];
+    seq: number;
+  } | null>(null);
+  const composerShareSeqRef = useRef(0);
   const [pendingOfflineShares, setPendingOfflineShares] = useState<PendingOfflineShare[]>([]);
   const [flushingOfflineShares, setFlushingOfflineShares] = useState(false);
   const [offlineShareToast, setOfflineShareToast] = useState<string | null>(null);
@@ -801,6 +808,10 @@ export function MobileApp({
                       onUpdateDiffLocal={(id, st) => setDiffStatusOverrides((p) => ({ ...p, [id]: st }))}
                       onOpenDoc={(docId) => pushScreen({ kind: "doc", docId })}
                       onOpenLocalFile={(filePath, title) => pushScreen({ kind: "local_file", filePath, title })}
+                      pendingComposerShare={pendingComposerShare}
+                      onConsumeComposerShare={(seq) =>
+                        setPendingComposerShare((prev) => (prev && prev.seq === seq ? null : prev))
+                      }
                       onBack={() => setSelectedSplitThreadId(null)}
                     />
                   ) : (
@@ -971,6 +982,10 @@ export function MobileApp({
           onUpdateDiffLocal={(id, st) => setDiffStatusOverrides((p) => ({ ...p, [id]: st }))}
           onOpenDoc={(docId) => pushScreen({ kind: "doc", docId })}
           onOpenLocalFile={(filePath, title) => pushScreen({ kind: "local_file", filePath, title })}
+          pendingComposerShare={pendingComposerShare}
+          onConsumeComposerShare={(seq) =>
+            setPendingComposerShare((prev) => (prev && prev.seq === seq ? null : prev))
+          }
           onBack={popScreen}
         />
       )}
@@ -1060,8 +1075,15 @@ export function MobileApp({
                 ? effectiveSplitThreadId
                 : null
           }
-          onSent={(targetThreadId) => {
+          onStageToComposer={(targetThreadId, staged) => {
             setIncomingShare(null);
+            composerShareSeqRef.current += 1;
+            setPendingComposerShare({
+              threadId: targetThreadId,
+              text: staged.text,
+              attachments: staged.attachments,
+              seq: composerShareSeqRef.current,
+            });
             setActiveTab("chats");
             if (isSplitWide) {
               setSelectedSplitThreadId(targetThreadId);

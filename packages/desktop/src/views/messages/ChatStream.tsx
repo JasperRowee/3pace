@@ -72,6 +72,10 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
+import {
+  COMPOSER_SHARE_STAGE_EVENT,
+  drainStagedComposerShares,
+} from "../../components/IncomingShareModal.tsx";
 import { ThreadFace } from "../../components/ThreadFace.tsx";
 import { desktopApi } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
@@ -110,7 +114,7 @@ import {
   THREAD_DISCUSSION_SYNC_EVENT,
 } from "./RoomWorkflowPanel.tsx";
 import type { InlineMemberEntity } from "./StreamingMarkdown.tsx";
-import { TopRoomPill } from "./TopRoomPill.tsx";
+import { isBotBusyElsewhere, TopRoomPill } from "./TopRoomPill.tsx";
 
 export interface ChatStreamProps {
   dockOpen: boolean;
@@ -159,6 +163,8 @@ interface MentionCandidateItem {
   subtitle: string;
   bot?: Bot;
   friend?: Friend;
+  busyElsewhere?: boolean;
+  busyElsewhereTitle?: string;
 }
 
 interface ComposerMentionAtom {
@@ -642,6 +648,59 @@ export function ChatStream({
     },
     [setDraft],
   );
+
+  // Consume staged external shares (macOS Share Extension / Finder) into composer draft & attachments
+  const applyStagedComposerShares = useCallback(
+    (targetId: string) => {
+      if (!targetId) return;
+      const items = drainStagedComposerShares(targetId);
+      if (items.length === 0) return;
+      const allAttachments: ChatAttachment[] = [];
+      const textParts: string[] = [];
+      for (const item of items) {
+        if (item.attachments && item.attachments.length > 0) {
+          allAttachments.push(...item.attachments);
+        }
+        if (item.text?.trim()) {
+          textParts.push(item.text.trim());
+        }
+      }
+      if (allAttachments.length > 0) {
+        setPendingAttachments((prev) => [...prev, ...allAttachments]);
+      }
+      if (textParts.length > 0) {
+        const added = textParts.join("\n\n");
+        setDraft((prev) => {
+          const base = prev.trimEnd();
+          const next = base ? `${base}\n\n${added}` : added;
+          draftRef.current = next;
+          setCaretIndex(next.length);
+          return next;
+        });
+      }
+      window.requestAnimationFrame(() => {
+        const el = inputRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(el.value.length, el.value.length);
+        }
+      });
+    },
+    [setDraft],
+  );
+
+  useEffect(() => {
+    if (!currentThreadId) return;
+    applyStagedComposerShares(currentThreadId);
+    const onStageShare = (e: Event) => {
+      const detail = (e as CustomEvent<{ threadId?: string }>).detail;
+      if (!detail?.threadId || detail.threadId === currentThreadId) {
+        applyStagedComposerShares(currentThreadId);
+      }
+    };
+    window.addEventListener(COMPOSER_SHARE_STAGE_EVENT, onStageShare);
+    return () => window.removeEventListener(COMPOSER_SHARE_STAGE_EVENT, onStageShare);
+  }, [currentThreadId, applyStagedComposerShares]);
 
   // Consume external text insertions (e.g. from RoomDetailSidebar @mention or RightDock)
   useEffect(() => {
@@ -1606,6 +1665,21 @@ export function ChatStream({
 
   // Mention candidates for @ autocomplete & + menu (Humans ALWAYS first)
   const mentionCandidates = useMemo<MentionCandidateItem[]>(() => {
+    const mapBotCandidate = (b: Bot): MentionCandidateItem => {
+      const busyElsewhere = isBotBusyElsewhere(b, currentThreadId);
+      const otherTitle =
+        busyElsewhere && b.activeThreadId
+          ? (snapshot.threads.find((t) => t.id === b.activeThreadId)?.title?.trim() || "其他对话")
+          : undefined;
+      return {
+        id: b.id,
+        name: b.name,
+        subtitle: `${b.title || "AI"} · ${formatModelLabel(b.model)}`,
+        bot: b,
+        busyElsewhere,
+        busyElsewhereTitle: otherTitle ? `正在「${otherTitle}」忙碌中` : undefined,
+      };
+    };
     if (group) {
       const friends = snapshot.friends.filter((f) => group.memberFriendIds.includes(f.id));
       return [
@@ -1615,12 +1689,7 @@ export function ChatStream({
           subtitle: f.note || "好友",
           friend: f,
         })),
-        ...memberBots.map((b) => ({
-          id: b.id,
-          name: b.name,
-          subtitle: `${b.title || "AI"} · ${formatModelLabel(b.model)}`,
-          bot: b,
-        })),
+        ...memberBots.map(mapBotCandidate),
       ];
     }
     return [
@@ -1630,14 +1699,9 @@ export function ChatStream({
         subtitle: f.note || "好友",
         friend: f,
       })),
-      ...snapshot.bots.map((b) => ({
-        id: b.id,
-        name: b.name,
-        subtitle: `${b.title || "AI"} · ${formatModelLabel(b.model)}`,
-        bot: b,
-      })),
+      ...snapshot.bots.map(mapBotCandidate),
     ];
-  }, [group, memberBots, snapshot.bots, snapshot.friends]);
+  }, [group, memberBots, snapshot.bots, snapshot.friends, snapshot.threads, currentThreadId]);
 
   // Current room member entities for inline [Avatar] Name chips in message bubbles
   const roomInlineMembers = useMemo<InlineMemberEntity[]>(() => {
@@ -1854,10 +1918,13 @@ export function ChatStream({
   }, [draft, caretIndex, mentionDismissedDraft, slashSuggestions.length, mentionCandidates]);
 
   const activeSlashIndex = slashSuggestions.length > 0 ? Math.min(slashIndex, slashSuggestions.length - 1) : 0;
-  const activeMentionIndex =
-    mentionQueryState && mentionQueryState.items.length > 0
-      ? Math.min(mentionIndex, mentionQueryState.items.length - 1)
-      : 0;
+  const activeMentionIndex = useMemo(() => {
+    const items = mentionQueryState?.items ?? [];
+    if (items.length === 0) return -1;
+    const clamped = Math.min(Math.max(0, mentionIndex), items.length - 1);
+    if (!items[clamped]?.busyElsewhere) return clamped;
+    return items.findIndex((item) => !item.busyElsewhere);
+  }, [mentionQueryState, mentionIndex]);
 
   useEffect(() => {
     setSlashIndex(0);
@@ -2376,7 +2443,7 @@ export function ChatStream({
   };
 
   const applyMentionCandidate = (candidate: MentionCandidateItem) => {
-    if (!mentionQueryState) return;
+    if (!mentionQueryState || candidate.busyElsewhere) return;
     insertMentionAtCaret(candidate.name);
   };
 
@@ -3944,18 +4011,29 @@ export function ChatStream({
                   <span>↑↓ 选择 · Enter / Tab 完成 · Esc 关闭</span>
                 </div>
                 {mentionQueryState.items.map((cand, idx) => {
-                  const active = idx === activeMentionIndex;
+                  const isDisabled = Boolean(cand.busyElsewhere);
+                  const active = !isDisabled && idx === activeMentionIndex;
                   return (
                     <button
                       key={cand.id}
                       type="button"
                       role="option"
                       aria-selected={active}
+                      aria-disabled={isDisabled || undefined}
+                      title={cand.busyElsewhereTitle}
                       onMouseDown={(e) => e.preventDefault()}
-                      onMouseEnter={() => setMentionIndex(idx)}
-                      onClick={() => applyMentionCandidate(cand)}
-                      className="flex w-full items-center gap-2.5 rounded-[10px] border-0 px-2.5 py-1.5 text-left cursor-pointer transition-colors"
+                      onMouseEnter={() => {
+                        if (!isDisabled) setMentionIndex(idx);
+                      }}
+                      onClick={() => {
+                        if (!isDisabled) applyMentionCandidate(cand);
+                      }}
+                      className={cn(
+                        "flex w-full items-center gap-2.5 rounded-[10px] border-0 px-2.5 py-1.5 text-left transition-colors",
+                        isDisabled ? "cursor-not-allowed" : "cursor-pointer",
+                      )}
                       style={{
+                        opacity: isDisabled ? 0.45 : undefined,
                         background: active ? "var(--bg-raised)" : "transparent",
                       }}
                     >
@@ -3980,6 +4058,17 @@ export function ChatStream({
                       >
                         {cand.subtitle}
                       </span>
+                      {isDisabled ? (
+                        <span
+                          className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium text-[var(--ink-tertiary)]"
+                          style={{
+                            background: "var(--bg-subtle)",
+                            border: "0.5px solid var(--edge-hairline)",
+                          }}
+                        >
+                          在别处忙碌
+                        </span>
+                      ) : null}
                     </button>
                   );
                 })}
@@ -4213,16 +4302,28 @@ export function ChatStream({
                   ) {
                     if (e.key === "ArrowDown") {
                       e.preventDefault();
-                      setMentionIndex((i) => (i + 1) % mentionQueryState.items.length);
+                      const items = mentionQueryState.items;
+                      setMentionIndex((curr) => {
+                        const base = activeMentionIndex >= 0 ? activeMentionIndex : curr;
+                        for (let step = 1; step <= items.length; step += 1) {
+                          const next = (base + step) % items.length;
+                          if (!items[next]?.busyElsewhere) return next;
+                        }
+                        return curr;
+                      });
                       return;
                     }
                     if (e.key === "ArrowUp") {
                       e.preventDefault();
-                      setMentionIndex(
-                        (i) =>
-                          (i - 1 + mentionQueryState.items.length) %
-                          mentionQueryState.items.length,
-                      );
+                      const items = mentionQueryState.items;
+                      setMentionIndex((curr) => {
+                        const base = activeMentionIndex >= 0 ? activeMentionIndex : curr;
+                        for (let step = 1; step <= items.length; step += 1) {
+                          const next = (base - step + items.length) % items.length;
+                          if (!items[next]?.busyElsewhere) return next;
+                        }
+                        return curr;
+                      });
                       return;
                     }
                     if (
@@ -4230,8 +4331,13 @@ export function ChatStream({
                       (e.key === "Enter" && !e.shiftKey && !e.metaKey && !e.ctrlKey)
                     ) {
                       e.preventDefault();
-                      const picked = mentionQueryState.items[activeMentionIndex];
-                      if (picked) applyMentionCandidate(picked);
+                      const picked =
+                        activeMentionIndex >= 0
+                          ? mentionQueryState.items[activeMentionIndex]
+                          : undefined;
+                      if (picked && !picked.busyElsewhere) {
+                        applyMentionCandidate(picked);
+                      }
                       return;
                     }
                     if (e.key === "Escape") {

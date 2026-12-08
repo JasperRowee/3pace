@@ -1,3 +1,4 @@
+import type { ChatAttachment } from "@3pace/shared";
 import { cn } from "@3pace/ui";
 import {
   Check,
@@ -9,7 +10,6 @@ import {
   Loader2,
   MessageSquareText,
   Search,
-  Send,
   Share2,
   X,
 } from "lucide-react";
@@ -18,6 +18,34 @@ import type { IncomingSharePayload } from "../env.d.ts";
 import { desktopApi } from "../lib/api.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
 import { ThreadFace } from "./ThreadFace.tsx";
+
+export interface StagedComposerShareItem {
+  threadId: string;
+  text?: string;
+  attachments?: ChatAttachment[];
+}
+
+export const COMPOSER_SHARE_STAGE_EVENT = "3pace:stage-composer-share";
+
+const pendingStagedByThread = new Map<string, StagedComposerShareItem[]>();
+
+export function enqueueStagedComposerShare(item: StagedComposerShareItem): void {
+  const list = pendingStagedByThread.get(item.threadId) ?? [];
+  list.push(item);
+  pendingStagedByThread.set(item.threadId, list);
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(
+      new CustomEvent(COMPOSER_SHARE_STAGE_EVENT, { detail: { threadId: item.threadId } }),
+    );
+  }
+}
+
+export function drainStagedComposerShares(threadId: string): StagedComposerShareItem[] {
+  const list = pendingStagedByThread.get(threadId);
+  if (!list || list.length === 0) return [];
+  pendingStagedByThread.delete(threadId);
+  return list;
+}
 
 function basenameOf(filePath: string): string {
   const parts = filePath.split(/[\\/]/).filter(Boolean);
@@ -56,7 +84,7 @@ function hasShareContent(payload: IncomingSharePayload | null | undefined): bool
 }
 
 export function IncomingShareModal() {
-  const { snapshot, activeThreadId, openThread, refreshSnapshot } = useAppState();
+  const { snapshot, activeThreadId, openThread } = useAppState();
   const [queue, setQueue] = useState<IncomingSharePayload[]>([]);
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedThreadId, setSelectedThreadId] = useState<string>("");
@@ -166,24 +194,41 @@ export function IncomingShareModal() {
     setSending(true);
     setError(null);
     try {
-      const combinedText = [comment.trim(), currentShare.text?.trim()]
-        .filter(Boolean)
-        .join("\n\n");
       const incomingFiles = extractIncomingFiles(currentShare);
-      const res = await desktopApi.ingestSharedFiles({
-        threadId: selectedThreadId,
-        filePaths: incomingFiles.length ? incomingFiles : undefined,
-        url: currentShare.url?.trim() || undefined,
-        text: combinedText || undefined,
-      });
-      if (!res.ok) {
-        setError(res.error ?? "发送失败，请重试");
+      const uploadedAttachments: ChatAttachment[] = [];
+      for (const fp of incomingFiles) {
+        const uploaded = await desktopApi.uploadAttachment({
+          name: basenameOf(fp),
+          mimeType: "",
+          sourcePath: fp,
+        });
+        if (uploaded) {
+          uploadedAttachments.push(uploaded);
+        }
+      }
+
+      const textParts: string[] = [];
+      if (comment.trim()) textParts.push(comment.trim());
+      if (currentShare.text?.trim()) textParts.push(currentShare.text.trim());
+      const sharedUrlStr = currentShare.url?.trim() ?? "";
+      if (sharedUrlStr && !textParts.some((p) => p.includes(sharedUrlStr))) {
+        textParts.push(sharedUrlStr);
+      }
+      const stagedText = textParts.join("\n\n");
+
+      if (incomingFiles.length > 0 && uploadedAttachments.length === 0 && !stagedText) {
+        setError("无法读取分享的文件，请检查文件权限后重试");
         return;
       }
+
       const targetId = selectedThreadId;
+      enqueueStagedComposerShare({
+        threadId: targetId,
+        text: stagedText || undefined,
+        attachments: uploadedAttachments.length > 0 ? uploadedAttachments : undefined,
+      });
       setQueue((prev) => prev.slice(1));
       setComment("");
-      void refreshSnapshot();
       openThread(targetId);
     } finally {
       setSending(false);
@@ -223,7 +268,7 @@ export function IncomingShareModal() {
           <div className="flex items-center gap-2 min-w-0">
             <Share2 size={15} strokeWidth={1.85} className="shrink-0 text-[var(--ink-secondary)]" />
             <span className="truncate text-[13.5px] font-semibold text-[var(--ink-primary)]">
-              发送到聊天
+              分享到聊天
             </span>
             {queue.length > 1 ? (
               <span
@@ -393,8 +438,8 @@ export function IncomingShareModal() {
               onClick={() => void handleSend()}
               className="tp-press inline-flex h-[30px] cursor-pointer items-center gap-1.5 rounded-[8px] border-0 bg-[var(--ink-primary)] px-3.5 text-[12px] font-medium text-[var(--bg-canvas)] transition-opacity hover:opacity-90 disabled:opacity-45"
             >
-              {sending ? <Loader2 size={12.5} className="animate-spin" /> : <Send size={12} />}
-              <span>{sending ? "发送中…" : "发送到聊天"}</span>
+              {sending ? <Loader2 size={12.5} className="animate-spin" /> : <Share2 size={12} />}
+              <span>{sending ? "准备中…" : "添加到输入框"}</span>
             </button>
           </div>
         </div>

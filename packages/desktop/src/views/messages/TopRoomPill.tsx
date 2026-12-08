@@ -50,6 +50,15 @@ import {
 
 export type BotTurnLifecyclePhase = BotTurnPhase;
 
+export function isBotBusyElsewhere(bot: Bot, currentThreadId?: string | null): boolean {
+  return Boolean(
+    (bot.busy || isActiveBotTurnPhase(bot.turnPhase)) &&
+      bot.activeThreadId &&
+      currentThreadId &&
+      bot.activeThreadId !== currentThreadId,
+  );
+}
+
 export function deriveBotTurnPhase(
   bot: Bot,
   hasQueuedMessage: boolean,
@@ -566,14 +575,26 @@ export function TopRoomPill({
     window.dispatchEvent(new CustomEvent("3pace:open-settings", { detail: { tab: "ai" } }));
   };
 
+  const resolveOtherThreadTitle = (activeThreadId?: string | null): string => {
+    if (!activeThreadId) return "其他对话";
+    const other = snapshot.threads.find((t) => t.id === activeThreadId);
+    return other?.title?.trim() || "其他对话";
+  };
+
   const renderBotAvatarUnit = (bot: Bot) => {
+    const busyElsewhere = isBotBusyElsewhere(bot, thread.id);
+    const busyElsewhereTitle = busyElsewhere
+      ? `正在「${resolveOtherThreadTitle(bot.activeThreadId)}」忙碌中`
+      : null;
     const isBotActiveHere = !bot.activeThreadId || bot.activeThreadId === thread.id;
     const phase = deriveBotTurnPhase(bot, queuedBotIds.has(bot.id), thread.id);
     const isAwaitingUser = threadLiveStatus.awaitingApprovalBotIds.has(bot.id);
     const isRunningTask =
-      threadLiveStatus.runningTaskBotIds.has(bot.id) ||
-      (isBotActiveHere && (phase === "thinking" || phase === "starting" || bot.busy));
+      !busyElsewhere &&
+      (threadLiveStatus.runningTaskBotIds.has(bot.id) ||
+        (isBotActiveHere && (phase === "thinking" || phase === "starting" || bot.busy)));
     const highlightAsActiveRecipient =
+      !busyElsewhere &&
       Boolean(group) &&
       (currentGroupRouting === "by_member" || currentGroupRouting.startsWith("model:")) &&
       recipientBotIds.has(bot.id) &&
@@ -608,10 +629,25 @@ export function TopRoomPill({
           onMouseDown={(e) => {
             if (composerActive) e.preventDefault();
           }}
-          onClick={(e) => handleBotAvatarClick(e, bot)}
-          aria-label={`${bot.name} (${phaseStatusLabel(phase)}) — 点击提及 @${bot.name}`}
+          onClick={(e) => {
+            if (busyElsewhere) {
+              e.preventDefault();
+              e.stopPropagation();
+              return;
+            }
+            handleBotAvatarClick(e, bot);
+          }}
+          title={busyElsewhereTitle ?? undefined}
+          aria-disabled={busyElsewhere || undefined}
+          aria-label={
+            busyElsewhereTitle
+              ? `${bot.name} (${busyElsewhereTitle})`
+              : `${bot.name} (${phaseStatusLabel(phase)}) — 点击提及 @${bot.name}`
+          }
+          style={busyElsewhere ? { opacity: 0.42 } : undefined}
           className={cn(
-            "tp-press relative flex h-[30px] w-[30px] items-center justify-center rounded-full border-0 bg-transparent p-0 cursor-pointer transition-transform hover:scale-105",
+            "tp-press relative flex h-[30px] w-[30px] items-center justify-center rounded-full border-0 bg-transparent p-0 transition-transform",
+            busyElsewhere ? "cursor-not-allowed" : "cursor-pointer hover:scale-105",
             isAwaitingUser &&
               "ring-2 ring-amber-500/75 ring-offset-1 ring-offset-[var(--bg-elevated)] animate-pulse",
             !isAwaitingUser &&
@@ -1182,19 +1218,24 @@ export function TopRoomPill({
                   <span className="truncate text-[13px] font-medium text-[var(--ink-primary)]">
                     {hoveredBot.name}
                   </span>
-                  <span className="inline-flex shrink-0 items-center gap-1 text-[10.5px] text-[var(--ink-tertiary)]">
+                  <span className="inline-flex min-w-0 items-center gap-1 text-[10.5px] text-[var(--ink-tertiary)]">
                     <span
-                      className="h-1.5 w-1.5 rounded-full"
+                      className="h-1.5 w-1.5 shrink-0 rounded-full"
                       style={{
-                        background:
-                          hoveredPhase === "thinking" || hoveredPhase === "starting"
+                        background: isBotBusyElsewhere(hoveredBot, thread.id)
+                          ? "var(--status-warning)"
+                          : hoveredPhase === "thinking" || hoveredPhase === "starting"
                             ? "var(--status-online)"
                             : hoveredPhase === "queued"
                               ? "var(--status-warning)"
                               : "var(--ink-muted)",
                       }}
                     />
-                    <span>{phaseStatusLabel(hoveredPhase)}</span>
+                    <span className="truncate">
+                      {isBotBusyElsewhere(hoveredBot, thread.id)
+                        ? `正在「${resolveOtherThreadTitle(hoveredBot.activeThreadId)}」忙碌中`
+                        : phaseStatusLabel(hoveredPhase)}
+                    </span>
                   </span>
                 </div>
                 {hoveredBot.isRemoteFriendBot ? (

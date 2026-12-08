@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { AppBootstrapSnapshot, Bot, ChatAttachment, Friend } from "@3pace/shared";
 import { BotAvatar, GroupAvatar, PersonAvatar } from "@3pace/ui";
-import { Check, Clock, Link2, Loader2, Paperclip, Search, Send, Share2, X } from "lucide-react";
+import { ArrowRight, Check, Clock, Link2, Loader2, Paperclip, Search, Share2, X } from "lucide-react";
 import type { MobileApiClient } from "../api.ts";
 import { enqueuePendingOfflineShare, type PendingOfflineShare } from "../lib/offlineShareOutbox.ts";
 
@@ -66,7 +66,7 @@ export interface MobileIncomingShareSheetProps {
   api: MobileApiClient;
   defaultThreadId?: string | null;
   isOnline?: boolean;
-  onSent: (threadId: string) => void;
+  onStageToComposer: (threadId: string, staged: { text: string; attachments: ChatAttachment[] }) => void;
   onQueuedOffline?: (item: PendingOfflineShare) => void;
   onClose: () => void;
 }
@@ -106,7 +106,7 @@ export function MobileIncomingShareSheet({
   api,
   defaultThreadId,
   isOnline = true,
-  onSent,
+  onStageToComposer,
   onQueuedOffline,
   onClose,
 }: MobileIncomingShareSheetProps) {
@@ -259,7 +259,7 @@ export function MobileIncomingShareSheet({
     }
   };
 
-  const handleSend = async () => {
+  const handleStage = async () => {
     if (!selectedThreadId || sending || uploading) return;
     if (effectivelyOffline) {
       await handleQueueOffline();
@@ -267,7 +267,7 @@ export function MobileIncomingShareSheet({
     }
     const composedText = buildComposedShareText(payload, note);
     if (!composedText && attachments.length === 0 && pendingIncomingFiles.length === 0) {
-      setErrorMsg("暂无可发送的分享内容");
+      setErrorMsg("暂无可带入的分享内容");
       return;
     }
     setSending(true);
@@ -303,18 +303,10 @@ export function MobileIncomingShareSheet({
         setPendingIncomingFiles([]);
       }
 
-      const ok = await api.sendMessage(
-        selectedThreadId,
-        composedText,
-        null,
-        finalAttachments.length > 0 ? finalAttachments : undefined,
-      );
-      if (ok) {
-        onSent(selectedThreadId);
-      } else {
-        setDetectedOffline(true);
-        setErrorMsg(null);
-      }
+      onStageToComposer(selectedThreadId, {
+        text: composedText,
+        attachments: finalAttachments,
+      });
     } catch {
       setDetectedOffline(true);
       setErrorMsg(null);
@@ -360,7 +352,7 @@ export function MobileIncomingShareSheet({
               <Share2 size={13.5} strokeWidth={2} />
             </span>
             <span style={{ fontSize: 16, fontWeight: 650, letterSpacing: "-0.015em", color: "var(--m-ink)" }}>
-              转发到指定聊天
+              带入到指定聊天
             </span>
           </div>
           <button
@@ -797,7 +789,7 @@ export function MobileIncomingShareSheet({
           )}
         </div>
 
-        {/* Sticky Footer with 发送 Button */}
+        {/* Sticky Footer with 放入编辑框 Button */}
         <div
           className="tp-hairline-t"
           style={{
@@ -820,12 +812,12 @@ export function MobileIncomingShareSheet({
               whiteSpace: "nowrap",
             }}
           >
-            {selectedThread ? `发送至：${selectedThread.title}` : "请选择一个聊天室"}
+            {selectedThread ? `带入至：${selectedThread.title}` : "请选择一个聊天室"}
           </div>
           <button
             type="button"
             disabled={!selectedThreadId || sending || uploading}
-            onClick={() => void handleSend()}
+            onClick={() => void handleStage()}
             className="tp-tap"
             style={{
               height: 38,
@@ -847,16 +839,16 @@ export function MobileIncomingShareSheet({
             ) : effectivelyOffline ? (
               <Clock size={13.5} />
             ) : (
-              <Send size={13.5} />
+              <ArrowRight size={13.5} />
             )}
             <span>
               {sending
                 ? effectivelyOffline
                   ? "暂存中…"
-                  : "发送中…"
+                  : "准备中…"
                 : effectivelyOffline
                   ? "离线暂存 · 上线自动发"
-                  : "发送"}
+                  : "放入编辑框"}
             </span>
           </button>
         </div>

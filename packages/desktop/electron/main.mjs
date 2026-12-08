@@ -778,24 +778,55 @@ async function executeRemoteActionInElectron(body) {
       }
       const clampedDy = Math.max(-5000, Math.min(5000, Math.round(dy)));
       const clampedDx = Math.max(-5000, Math.min(5000, Math.round(dx)));
+      const hasCoords =
+        typeof body.x === "number" &&
+        Number.isFinite(body.x) &&
+        body.x >= 0 &&
+        body.x <= 1 &&
+        typeof body.y === "number" &&
+        Number.isFinite(body.y) &&
+        body.y >= 0 &&
+        body.y <= 1;
+      let absX = null;
+      let absY = null;
+      if (hasCoords) {
+        const { display: targetDisplay } = resolveTargetDisplay(
+          typeof body.display === "number" ? body.display : undefined,
+        );
+        absX = Math.round(targetDisplay.bounds.x + body.x * targetDisplay.bounds.width);
+        absY = Math.round(targetDisplay.bounds.y + body.y * targetDisplay.bounds.height);
+      }
       const helperBin = resolveNativeInputHelper();
       if (helperBin) {
-        await execFileAsync(helperBin, ["scroll", String(clampedDx), String(clampedDy)], { timeout: 5000 });
+        const helperArgs = hasCoords
+          ? ["scroll", String(clampedDx), String(clampedDy), String(absX), String(absY)]
+          : ["scroll", String(clampedDx), String(clampedDy)];
+        await execFileAsync(helperBin, helperArgs, { timeout: 5000 });
       } else {
         const jxa = [
           'ObjC.import("CoreGraphics");',
+          'ObjC.import("unistd");',
           "function run(argv) {",
           "  const dY = parseInt(argv[0], 10);",
           "  const dX = parseInt(argv[1], 10);",
+          "  if (argv.length >= 4 && argv[2] !== '' && argv[3] !== '') {",
+          "    const px = parseFloat(argv[2]);",
+          "    const py = parseFloat(argv[3]);",
+          "    const pt = $.CGPointMake(px, py);",
+          "    $.CGWarpMouseCursorPosition(pt);",
+          "    const moveEv = $.CGEventCreateMouseEvent(null, 5, pt, 0);",
+          "    $.CGEventPost(0, moveEv);",
+          "    $.usleep(12000);",
+          "  }",
           "  const ev = $.CGEventCreateScrollWheelEvent(null, 0, 2, dY, dX);",
+          "  $.CGEventSetIntegerValueField(ev, 88, 1);",
           "  $.CGEventPost(0, ev);",
           "}",
         ].join("\n");
-        await execFileAsync(
-          "/usr/bin/osascript",
-          ["-l", "JavaScript", "-e", jxa, String(clampedDy), String(clampedDx)],
-          { timeout: 5000 },
-        );
+        const jxaArgs = hasCoords
+          ? ["-l", "JavaScript", "-e", jxa, String(clampedDy), String(clampedDx), String(absX), String(absY)]
+          : ["-l", "JavaScript", "-e", jxa, String(clampedDy), String(clampedDx)];
+        await execFileAsync("/usr/bin/osascript", jxaArgs, { timeout: 5000 });
       }
       return { ok: true, action: rawAction, detail: `已滚动 dy=${clampedDy}, dx=${clampedDx}` };
     }

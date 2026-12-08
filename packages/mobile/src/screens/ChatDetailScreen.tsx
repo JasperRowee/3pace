@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   getNativeEffortOptions,
   normalizeDesignFirstMode,
@@ -62,7 +62,9 @@ import {
 import {
   ChatComposerBar,
   type ExternalMentionInsert,
+  type MentionCandidate,
   type MobileComposerWorkMode,
+  type StagedComposerShare,
 } from "./ChatComposerBar.tsx";
 import { ChatInspectorSheet } from "./ChatInspectorSheet.tsx";
 import {
@@ -162,6 +164,8 @@ export interface ChatDetailScreenProps {
   onUpdateDiffLocal: (diffId: string, status: ReviewDiffItem["status"]) => void;
   onOpenDoc: (docId: string) => void;
   onOpenLocalFile: (filePath: string, title: string) => void;
+  pendingComposerShare?: StagedComposerShare | null;
+  onConsumeComposerShare?: (seq: number) => void;
   onBack: () => void;
   inline?: boolean;
 }
@@ -187,6 +191,8 @@ export function ChatDetailScreen({
   onUpdateDiffLocal,
   onOpenDoc,
   onOpenLocalFile: _onOpenLocalFile,
+  pendingComposerShare = null,
+  onConsumeComposerShare,
   onBack,
   inline = false,
 }: ChatDetailScreenProps) {
@@ -777,6 +783,22 @@ export function ChatDetailScreen({
   const localThreadIds = useMemo(
     () => new Set(snapshot.threads.map((t) => t.id)),
     [snapshot.threads],
+  );
+
+  const isBusyElsewhere = useCallback(
+    (b: Bot): boolean => {
+      if (!isBotTurnActive(b)) return false;
+      if (!b.activeThreadId) return false;
+      if (b.activeThreadId === thread.id) return false;
+      if (targetGroup && (b.activeThreadId === targetGroup.id || b.activeThreadId === targetGroup.threadId)) {
+        return false;
+      }
+      if (b.isRemoteFriendBot === true && !localThreadIds.has(b.activeThreadId)) {
+        return false;
+      }
+      return true;
+    },
+    [thread.id, targetGroup, localThreadIds],
   );
 
   const busyBots = useMemo(() => {
@@ -1378,11 +1400,12 @@ export function ChatDetailScreen({
     });
   };
 
-  const mentionCandidates = useMemo(() => {
+  const mentionCandidates = useMemo<MentionCandidate[]>(() => {
     const toBotCandidate = (b: Bot) => ({
       id: `bot-${b.id}`,
       name: b.name,
       subtitle: b.model || "AI",
+      busyElsewhere: isBusyElsewhere(b),
     });
     const toFriendCandidate = (f: { id: string; name: string }) => ({
       id: `friend-${f.id}`,
@@ -1412,7 +1435,7 @@ export function ChatDetailScreen({
     }
 
     return [];
-  }, [targetGroup, groupBots, thread.kind, targetBot, snapshot.bots, snapshot.friends, targetFriend]);
+  }, [targetGroup, groupBots, thread.kind, targetBot, snapshot.bots, snapshot.friends, targetFriend, isBusyElsewhere]);
 
   const conversationMembers = useMemo<InlineMentionMember[]>(() => {
     const resolveAvatar = (raw?: string | null) => resolveAuthedAvatarUrl(raw, normalizedApiBase);
@@ -1788,7 +1811,8 @@ export function ChatDetailScreen({
                   }}
                 >
                   {headerBots.map((bot) => {
-                    const botBusy = Boolean(isBotTurnActive(bot) || streamingBotIds.has(bot.id));
+                    const busyElsewhere = isBusyElsewhere(bot);
+                    const botBusyHere = Boolean((isBotTurnActive(bot) && !busyElsewhere) || streamingBotIds.has(bot.id));
                     const botPhaseLabel = getBotTurnPhaseLabel(bot);
                     const botDotColor = getBotTurnPhaseDotColor(bot);
                     const isSelected = selectedHeaderBotId === bot.id;
@@ -1796,7 +1820,8 @@ export function ChatDetailScreen({
                       <button
                         key={bot.id}
                         type="button"
-                        aria-label={`${bot.name}${botBusy ? `（${botPhaseLabel}）` : ""}`}
+                        aria-label={`${bot.name}${busyElsewhere ? "（在别处忙碌）" : botBusyHere ? `（${botPhaseLabel}）` : ""}`}
+                        title={busyElsewhere ? `${bot.name} · 在别处忙碌` : undefined}
                         onClick={() => setSelectedHeaderBotId((prev) => (prev === bot.id ? null : bot.id))}
                         style={{
                           position: "relative",
@@ -1806,7 +1831,7 @@ export function ChatDetailScreen({
                           padding: 0,
                           border: isSelected
                             ? "1.5px solid var(--m-ink)"
-                            : botBusy
+                            : botBusyHere
                               ? `1.5px solid ${botDotColor}`
                               : "1px solid transparent",
                           background: "transparent",
@@ -1814,10 +1839,11 @@ export function ChatDetailScreen({
                           alignItems: "center",
                           justifyContent: "center",
                           flexShrink: 0,
+                          opacity: busyElsewhere ? 0.42 : 1,
                           cursor: "pointer",
                         }}
                       >
-                        <BotAvatar bot={bot} size={28} showBusyDot />
+                        <BotAvatar bot={bot} size={28} showBusyDot={!busyElsewhere} />
                       </button>
                     );
                   })}
@@ -1907,7 +1933,8 @@ export function ChatDetailScreen({
                 {headerBots.length > 0 ? (
                   <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
                     {headerBots.map((bot) => {
-                      const botBusy = Boolean(isBotTurnActive(bot) || streamingBotIds.has(bot.id));
+                      const busyElsewhere = isBusyElsewhere(bot);
+                      const botBusyHere = Boolean((isBotTurnActive(bot) && !busyElsewhere) || streamingBotIds.has(bot.id));
                       const botPhaseLabel = getBotTurnPhaseLabel(bot);
                       const botDotColor = getBotTurnPhaseDotColor(bot);
                       const isSelected = selectedHeaderBotId === bot.id;
@@ -1915,7 +1942,8 @@ export function ChatDetailScreen({
                         <button
                           key={bot.id}
                           type="button"
-                          aria-label={`${bot.name}${botBusy ? `（${botPhaseLabel}）` : ""}`}
+                          aria-label={`${bot.name}${busyElsewhere ? "（在别处忙碌）" : botBusyHere ? `（${botPhaseLabel}）` : ""}`}
+                          title={busyElsewhere ? `${bot.name} · 在别处忙碌` : undefined}
                           onClick={() => setSelectedHeaderBotId((prev) => (prev === bot.id ? null : bot.id))}
                           style={{
                             position: "relative",
@@ -1925,7 +1953,7 @@ export function ChatDetailScreen({
                             padding: 0,
                             border: isSelected
                               ? "1.5px solid var(--m-ink)"
-                              : botBusy
+                              : botBusyHere
                                 ? `1.5px solid ${botDotColor}`
                                 : "1px solid transparent",
                             background: "transparent",
@@ -1933,10 +1961,11 @@ export function ChatDetailScreen({
                             alignItems: "center",
                             justifyContent: "center",
                             flexShrink: 0,
+                            opacity: busyElsewhere ? 0.42 : 1,
                             cursor: "pointer",
                           }}
                         >
-                          <BotAvatar bot={bot} size={30} showBusyDot />
+                          <BotAvatar bot={bot} size={30} showBusyDot={!busyElsewhere} />
                         </button>
                       );
                     })}
@@ -2217,7 +2246,7 @@ export function ChatDetailScreen({
                           >
                             {selectedHeaderBot.name}
                           </span>
-                          {isSelectedBotBusy && (
+                          {isSelectedBotBusy ? (
                             <span
                               style={{
                                 fontSize: 10,
@@ -2234,7 +2263,21 @@ export function ChatDetailScreen({
                             >
                               {getBotTurnPhaseLabel(selectedHeaderBot)}
                             </span>
-                          )}
+                          ) : isBusyElsewhere(selectedHeaderBot) ? (
+                            <span
+                              style={{
+                                fontSize: 10,
+                                fontWeight: 600,
+                                padding: "1.5px 6px",
+                                borderRadius: 999,
+                                background: "var(--m-subtle)",
+                                color: "var(--m-ink-3)",
+                                flexShrink: 0,
+                              }}
+                            >
+                              在别处忙碌
+                            </span>
+                          ) : null}
                         </div>
                         <div
                           style={{
@@ -2284,32 +2327,40 @@ export function ChatDetailScreen({
                           <span>远程终端</span>
                         </button>
                       )}
-                      {!isRemovedByPeer && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setExternalMentionInsert({ id: Date.now(), name: selectedHeaderBot.name });
-                            setSelectedHeaderBotId(null);
-                          }}
-                          className="tp-tap"
-                          style={{
-                            height: 28,
-                            minHeight: 28,
-                            padding: "0 11px",
-                            borderRadius: 999,
-                            border: "none",
-                            background: "var(--m-capsule-bg)",
-                            color: "var(--m-capsule-ink)",
-                            fontSize: 11.5,
-                            fontWeight: 620,
-                            gap: 3.5,
-                            flexShrink: 0,
-                          }}
-                        >
-                          <AtSign size={11.5} />
-                          <span>提及</span>
-                        </button>
-                      )}
+                      {!isRemovedByPeer && (() => {
+                        const selectedBusyElsewhere = isBusyElsewhere(selectedHeaderBot);
+                        return (
+                          <button
+                            type="button"
+                            disabled={selectedBusyElsewhere}
+                            aria-disabled={selectedBusyElsewhere}
+                            onClick={() => {
+                              if (selectedBusyElsewhere) return;
+                              setExternalMentionInsert({ id: Date.now(), name: selectedHeaderBot.name });
+                              setSelectedHeaderBotId(null);
+                            }}
+                            className="tp-tap"
+                            style={{
+                              height: 28,
+                              minHeight: 28,
+                              padding: "0 11px",
+                              borderRadius: 999,
+                              border: "none",
+                              background: "var(--m-capsule-bg)",
+                              color: "var(--m-capsule-ink)",
+                              fontSize: 11.5,
+                              fontWeight: 620,
+                              gap: 3.5,
+                              flexShrink: 0,
+                              opacity: selectedBusyElsewhere ? 0.42 : 1,
+                              cursor: selectedBusyElsewhere ? "not-allowed" : "pointer",
+                            }}
+                          >
+                            <AtSign size={11.5} />
+                            <span>{selectedBusyElsewhere ? "在别处忙碌" : "提及"}</span>
+                          </button>
+                        );
+                      })()}
                     </div>
                   </div>
 
@@ -3001,11 +3052,15 @@ export function ChatDetailScreen({
                   const matchedFriend = c.id.startsWith("friend-")
                     ? snapshot.friends.find((f) => f.id === c.id.slice(7))
                     : undefined;
+                  const busyElsewhere = Boolean(c.busyElsewhere);
                   return (
                     <button
                       key={c.id}
                       type="button"
+                      disabled={busyElsewhere}
+                      aria-disabled={busyElsewhere}
                       onClick={() => {
+                        if (busyElsewhere) return;
                         setExternalMentionInsert({ id: Date.now(), name: c.name });
                         setModeSheet(null);
                       }}
@@ -3021,11 +3076,13 @@ export function ChatDetailScreen({
                         alignItems: "center",
                         justifyContent: "space-between",
                         gap: 8,
+                        opacity: busyElsewhere ? 0.45 : 1,
+                        cursor: busyElsewhere ? "not-allowed" : "pointer",
                       }}
                     >
                       <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
                         {matchedBot ? (
-                          <BotAvatar bot={matchedBot} size={24} showBusyDot />
+                          <BotAvatar bot={matchedBot} size={24} showBusyDot={!busyElsewhere} />
                         ) : (
                           <PersonAvatar
                             name={matchedFriend?.name ?? c.name}
@@ -3046,9 +3103,25 @@ export function ChatDetailScreen({
                           {c.name}
                         </span>
                       </div>
-                      <span style={{ fontSize: 11, color: "var(--m-ink-3)", flexShrink: 0 }}>
-                        {c.subtitle}
-                      </span>
+                      {busyElsewhere ? (
+                        <span
+                          style={{
+                            fontSize: 10.5,
+                            fontWeight: 550,
+                            color: "var(--m-ink-3)",
+                            padding: "2px 7px",
+                            borderRadius: 999,
+                            background: "var(--m-subtle)",
+                            flexShrink: 0,
+                          }}
+                        >
+                          在别处忙碌
+                        </span>
+                      ) : (
+                        <span style={{ fontSize: 11, color: "var(--m-ink-3)", flexShrink: 0 }}>
+                          {c.subtitle}
+                        </span>
+                      )}
                     </button>
                   );
                 })}
@@ -4165,6 +4238,12 @@ export function ChatDetailScreen({
           onPickerOpenChange={setComposerPickerOpen}
           externalMentionInsert={externalMentionInsert}
           onConsumeExternalMention={() => setExternalMentionInsert(null)}
+          stagedShare={
+            pendingComposerShare && pendingComposerShare.threadId === thread.id
+              ? pendingComposerShare
+              : null
+          }
+          onConsumeStagedShare={onConsumeComposerShare}
           replyingTo={replyingTo}
           onCancelReply={() => setReplyingTo(null)}
           workMode={workMode}

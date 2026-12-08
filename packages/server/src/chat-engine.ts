@@ -1830,6 +1830,34 @@ export function dispatchIncomingPeerMessageToLocalBots(
     return { dispatchedBotIds: [], dispatchedBotNames: [], botMessages: [] };
   }
 
+  const busyElsewhereBots = allowedBots.filter(
+    (b) => Boolean(b.busy && b.activeThreadId && b.activeThreadId !== threadId),
+  );
+  const availableBots = allowedBots.filter(
+    (b) => !(b.busy && b.activeThreadId && b.activeThreadId !== threadId),
+  );
+  if (busyElsewhereBots.length > 0) {
+    store.mutate("bot_busy_elsewhere_notice", (s, helpers) => {
+      const list = (s.messagesByThread[threadId] ??= []);
+      const noticeAt = Date.now();
+      for (const busyBot of busyElsewhereBots) {
+        const noticeMsg: Message = {
+          id: makeId("msg"),
+          threadId,
+          role: "system",
+          kind: "text",
+          text: `「${busyBot.name}」当前正在其他会话忙碌中，请稍后再试`,
+          createdAt: noticeAt,
+        };
+        list.push(noticeMsg);
+        helpers.emitMessage(noticeMsg);
+      }
+    });
+  }
+  if (availableBots.length === 0) {
+    return { dispatchedBotIds: [], dispatchedBotNames: [], botMessages: [] };
+  }
+
   const safePeerRunContext = sanitizePeerRunContext(peerRunContext);
   const slashInv = parseSlashCommandInvocation(snap, threadId, rawText);
   const invokedSkills = extractInvokedSkills(snap, rawText);
@@ -1861,13 +1889,13 @@ export function dispatchIncomingPeerMessageToLocalBots(
     : undefined;
   const useRealAsyncRun = Boolean(execOpts?.customRunner) || process.env.THREE_PACE_TEST_MODE !== "1";
 
-  const dispatchedBotIds = allowedBots.map((b) => b.id);
-  const dispatchedBotNames = allowedBots.map((b) => b.name);
+  const dispatchedBotIds = availableBots.map((b) => b.id);
+  const dispatchedBotNames = availableBots.map((b) => b.name);
   const botMessages: Message[] = [];
 
   // Immediately push lightweight "accepted" (已接单) feedback back to remote peer(s)
   const acceptedAt = Date.now();
-  for (const bot of allowedBots) {
+  for (const bot of availableBots) {
     const isQueued = activeBotTurns.has(bot.id) || isThreadAiRunActive(undefined, bot.id);
     pushBotTurnStatusToP2pIfRegistered(store, {
       threadId,
@@ -1883,8 +1911,8 @@ export function dispatchIncomingPeerMessageToLocalBots(
 
   if (useRealAsyncRun) {
     const initialVisited = new Set(dispatchedBotIds);
-    const leadBotId = allowedBots[0]!.id;
-    for (const bot of allowedBots) {
+    const leadBotId = availableBots[0]!.id;
+    for (const bot of availableBots) {
       const matchedSlash = slashInv && slashInv.bot?.id === bot.id ? slashInv.matchedCommand : null;
       let effectivePrompt = matchedSlash && slashInv ? slashInv.expandedPrompt : rawText;
       const skillPrefix = invokedSkills.skills.length > 0 ? buildInvokedSkillsPromptPrefix(invokedSkills.skills, bot) : "";
@@ -1942,7 +1970,7 @@ export function dispatchIncomingPeerMessageToLocalBots(
     const targetThread = draft.threads.find((t) => t.id === threadId);
     if (!targetThread) return [] as Message[];
     const replies: Message[] = [];
-    for (const bot of allowedBots) {
+    for (const bot of availableBots) {
       const replyText = `${bot.name} 收到来自 ${incomingMsg.senderName || "好友"} 的消息（${rawText.slice(0, 60)}），已完成回复。`;
       const replyMsg: Message = {
         id: makeId("msg"),
@@ -3494,6 +3522,24 @@ export function postThreadMessage(
     let createdReview: ReviewDiffItem | null = null;
     if (!bot) return { response: { ok: true, message: userMsg, botMessages, thread, reviewDiff: null }, deferredAiList: [] };
 
+    const busyElsewhere = Boolean(bot.busy && bot.activeThreadId && bot.activeThreadId !== threadId);
+    if (busyElsewhere) {
+      const noticeMsg: Message = {
+        id: makeId("msg"),
+        threadId,
+        role: "system",
+        kind: "text",
+        text: `「${bot.name}」当前正在其他会话忙碌中，请稍后再试`,
+        createdAt: Date.now(),
+      };
+      (snap.messagesByThread[threadId] ??= []).push(noticeMsg);
+      helpers.emitMessage(noticeMsg);
+      return {
+        response: { ok: true, message: userMsg, botMessages, thread, reviewDiff: null },
+        deferredAiList: [],
+      };
+    }
+
     // Never execute remote friend bots locally — let the P2P push deliver the @mention
     // to the bot's owner Mac, which executes the bot and syncs the reply back.
     if (bot.isRemoteFriendBot === true) {
@@ -3764,7 +3810,11 @@ export function postThreadMessage(
       !repliedToBot
     ) {
       const candidateGroupBots = snap.bots.filter(
-        (b) => group.memberBotIds.includes(b.id) && b.id !== bot.id && b.isRemoteFriendBot !== true,
+        (b) =>
+          group.memberBotIds.includes(b.id) &&
+          b.id !== bot.id &&
+          b.isRemoteFriendBot !== true &&
+          !(b.busy && b.activeThreadId && b.activeThreadId !== threadId),
       );
       const sortedPeers = [
         ...candidateGroupBots.filter((b) => !b.busy),

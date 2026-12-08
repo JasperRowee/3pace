@@ -818,7 +818,9 @@ export function RemoteControlSheet({ apiBase, api, friends = [], onClose }: Remo
       state.accumScrollDx = 0;
       state.accumScrollDy = 0;
       state.lastScrollSentAt = Date.now();
-      void runAction({ action: "scroll", dx, dy }, true);
+      const x = Math.max(0, Math.min(1, cursorRef.current.x));
+      const y = Math.max(0, Math.min(1, cursorRef.current.y));
+      void runAction({ action: "scroll", dx, dy, x, y }, true);
     },
     [runAction],
   );
@@ -2192,6 +2194,7 @@ export function RemoteControlSheet({ apiBase, api, friends = [], onClose }: Remo
                   alignItems: "center",
                   justifyContent: "center",
                   maxHeight: "34vh",
+                  touchAction: "none",
                 }}
               >
                 {screenBlobUrl ? (
@@ -2211,6 +2214,8 @@ export function RemoteControlSheet({ apiBase, api, friends = [], onClose }: Remo
                       cursor: "crosshair",
                       overflow: "hidden",
                       touchAction: "none",
+                      userSelect: "none",
+                      WebkitUserSelect: "none",
                     }}
                   >
                     <img
@@ -2381,7 +2386,17 @@ export function RemoteControlSheet({ apiBase, api, friends = [], onClose }: Remo
                   <button
                     type="button"
                     aria-label="上滚"
-                    onClick={() => void runAction({ action: "scroll", dy: 300 }, true)}
+                    onClick={() =>
+                      void runAction(
+                        {
+                          action: "scroll",
+                          dy: 300,
+                          x: Math.max(0, Math.min(1, cursorRef.current.x)),
+                          y: Math.max(0, Math.min(1, cursorRef.current.y)),
+                        },
+                        true,
+                      )
+                    }
                     className="tp-tap"
                     style={{
                       width: 34,
@@ -2399,7 +2414,17 @@ export function RemoteControlSheet({ apiBase, api, friends = [], onClose }: Remo
                   <button
                     type="button"
                     aria-label="下滚"
-                    onClick={() => void runAction({ action: "scroll", dy: -300 }, true)}
+                    onClick={() =>
+                      void runAction(
+                        {
+                          action: "scroll",
+                          dy: -300,
+                          x: Math.max(0, Math.min(1, cursorRef.current.x)),
+                          y: Math.max(0, Math.min(1, cursorRef.current.y)),
+                        },
+                        true,
+                      )
+                    }
                     className="tp-tap"
                     style={{
                       width: 34,

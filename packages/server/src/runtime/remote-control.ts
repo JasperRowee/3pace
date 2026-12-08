@@ -973,11 +973,25 @@ export class RemoteControlManager {
 
     const clampedDy = Math.max(-5000, Math.min(5000, Math.round(dy)));
     const clampedDx = Math.max(-5000, Math.min(5000, Math.round(dx)));
+    const rawX = body.x;
+    const rawY = body.y;
+    const hasCoords =
+      typeof rawX === "number" &&
+      Number.isFinite(rawX) &&
+      rawX >= 0 &&
+      rawX <= 1 &&
+      typeof rawY === "number" &&
+      Number.isFinite(rawY) &&
+      rawY >= 0 &&
+      rawY <= 1;
+    const display = typeof body.display === "number" ? body.display : undefined;
 
     const bridged = await callElectronBridgeAction({
       action: "scroll",
       dy: clampedDy,
       dx: clampedDx,
+      ...(hasCoords ? { x: rawX, y: rawY } : {}),
+      ...(display !== undefined ? { display } : {}),
     });
     if (bridged) {
       this.recordAction(
@@ -988,26 +1002,69 @@ export class RemoteControlManager {
       return bridged;
     }
 
+    const displayIndex =
+      typeof body.display === "number" && Number.isInteger(body.display) && body.display >= 1
+        ? body.display
+        : 0;
+
     const jxa = [
+      'ObjC.import("AppKit");',
       'ObjC.import("CoreGraphics");',
       'ObjC.import("ApplicationServices");',
+      'ObjC.import("unistd");',
       "function run(argv) {",
       "  if (!$.AXIsProcessTrusted()) {",
       '    throw new Error("ACCESSIBILITY_DENIED");',
       "  }",
       "  const dy = parseInt(argv[0], 10);",
       "  const dx = parseInt(argv[1], 10);",
+      "  if (argv.length >= 4 && argv[2] !== '' && argv[3] !== '') {",
+      "    const nx = parseFloat(argv[2]);",
+      "    const ny = parseFloat(argv[3]);",
+      "    const displayArg = parseInt(argv[4] || '0', 10);",
+      "    let targetDisplayId = $.CGMainDisplayID();",
+      "    try {",
+      "      const screens = $.NSScreen.screens;",
+      "      const count = Number(screens.count);",
+      "      if (displayArg >= 1 && displayArg <= count) {",
+      "        const scr = screens.objectAtIndex(displayArg - 1);",
+      '        const numObj = scr.deviceDescription.objectForKey($("NSScreenNumber"));',
+      "        if (numObj) targetDisplayId = Number(numObj.unsignedIntValue);",
+      "      }",
+      "    } catch (_e) {}",
+      "    const bounds = $.CGDisplayBounds(targetDisplayId);",
+      "    const originX = Number(bounds.origin.x);",
+      "    const originY = Number(bounds.origin.y);",
+      "    const width = Number(bounds.size.width);",
+      "    const height = Number(bounds.size.height);",
+      "    const pt = $.CGPointMake(Math.round(originX + nx * width), Math.round(originY + ny * height));",
+      "    $.CGWarpMouseCursorPosition(pt);",
+      "    const moveEv = $.CGEventCreateMouseEvent($(), 5, pt, 0);",
+      "    $.CGEventPost($.kCGHIDEventTap, moveEv);",
+      "    $.usleep(12000);",
+      "  }",
       "  const ev = $.CGEventCreateScrollWheelEvent($(), 0, 2, dy, dx);",
+      "  $.CGEventSetIntegerValueField(ev, 88, 1);",
       "  $.CGEventPost($.kCGHIDEventTap, ev);",
       "}",
     ].join("\n");
 
+    const jxaArgs = hasCoords
+      ? [
+          "-l",
+          "JavaScript",
+          "-e",
+          jxa,
+          String(clampedDy),
+          String(clampedDx),
+          String(rawX),
+          String(rawY),
+          String(displayIndex),
+        ]
+      : ["-l", "JavaScript", "-e", jxa, String(clampedDy), String(clampedDx)];
+
     try {
-      await execFileAsync(
-        BIN_OSASCRIPT(),
-        ["-l", "JavaScript", "-e", jxa, String(clampedDy), String(clampedDx)],
-        { timeout: ACTION_CMD_TIMEOUT_MS },
-      );
+      await execFileAsync(BIN_OSASCRIPT(), jxaArgs, { timeout: ACTION_CMD_TIMEOUT_MS });
       this.recordAction("scroll", `滚动 dy=${clampedDy} dx=${clampedDx}`, true);
       return { ok: true, action: "scroll", detail: `已滚动 dy=${clampedDy}, dx=${clampedDx}` };
     } catch (err) {

@@ -6697,7 +6697,8 @@ export class P2pSyncCoordinator {
           .filter((item): item is P2pBotTurnStatusToolCall => item !== null)
       : [];
 
-    return this.store.mutate("p2p_remote_bot_status", (snap, helpers) => {
+    const removedGhostIds: Array<{ threadId: string; messageId: string }> = [];
+    const statusResult = this.store.mutate("p2p_remote_bot_status", (snap, helpers) => {
       const friend = rawFromId
         ? snap.friends.find(
             (f) =>
@@ -6902,29 +6903,50 @@ export class P2pSyncCoordinator {
       } else if (resolvedThread && (rawPhase === "idle" || !busy)) {
         const list = snap.messagesByThread[resolvedThread.id] ?? [];
         const matches: Array<Message & { streaming?: boolean }> = [];
+        const matchSameBot = (m: Message): boolean => {
+          if (m.role !== "bot" || m.isRemoteFriend === true) return false;
+          if (botIdToMatch && m.senderBotId) {
+            return (
+              m.senderBotId === botIdToMatch ||
+              m.senderBotId.endsWith(`:${botIdToMatch}`) ||
+              botIdToMatch.endsWith(`:${m.senderBotId}`)
+            );
+          }
+          const targetBotName = (matchedBot?.name || incomingBotName || "").trim().toLowerCase();
+          return Boolean(targetBotName && (m.senderName || "").trim().toLowerCase() === targetBotName);
+        };
         if (messageId) {
           const byId = list.find((m) => m.id === messageId) as (Message & { streaming?: boolean }) | undefined;
           if (byId) matches.push(byId);
         }
-        if (botIdToMatch) {
-          for (const m of list) {
-            const msgWithStream = m as Message & { streaming?: boolean };
-            if (
-              msgWithStream.role === "bot" &&
-              msgWithStream.streaming === true &&
-              msgWithStream.senderBotId === botIdToMatch &&
-              !matches.includes(msgWithStream)
-            ) {
-              matches.push(msgWithStream);
-            }
+        for (const m of list) {
+          const msgWithStream = m as Message & { streaming?: boolean };
+          if (matches.includes(msgWithStream)) continue;
+          const isStreamingMatch =
+            Boolean(botIdToMatch) &&
+            msgWithStream.role === "bot" &&
+            msgWithStream.streaming === true &&
+            msgWithStream.senderBotId === botIdToMatch;
+          const isEmptyLivePlaceholderMatch =
+            msgWithStream.id.startsWith("p2p_live_") &&
+            !(msgWithStream.text || "").trim() &&
+            matchSameBot(msgWithStream);
+          if (isStreamingMatch || isEmptyLivePlaceholderMatch) {
+            matches.push(msgWithStream);
           }
         }
+        const ghostIdsToRemove = new Set<string>();
         for (const existing of matches) {
           const isLocalOwnedBotMsg =
             existing.role === "bot" &&
             Boolean(existing.senderBotId) &&
             snap.bots.some((b) => b.id === existing.senderBotId && b.isRemoteFriendBot !== true);
           if (isLocalOwnedBotMsg) continue;
+          if (existing.id.startsWith("p2p_live_") && !(existing.text || "").trim()) {
+            ghostIdsToRemove.add(existing.id);
+            removedGhostIds.push({ threadId: resolvedThread.id, messageId: existing.id });
+            continue;
+          }
           existing.streaming = false;
           if (existing.role === "bot") {
             existing.isRemoteFriend = false;
@@ -6943,6 +6965,9 @@ export class P2pSyncCoordinator {
           helpers.emitMessage(existing);
           upsertedMessageId = existing.id;
         }
+        if (ghostIdsToRemove.size > 0) {
+          snap.messagesByThread[resolvedThread.id] = list.filter((m) => !ghostIdsToRemove.has(m.id));
+        }
       }
 
       return {
@@ -6953,6 +6978,20 @@ export class P2pSyncCoordinator {
         upsertedMessageId,
       };
     });
+
+    if (removedGhostIds.length > 0) {
+      const deleteAt = Date.now();
+      for (const removed of removedGhostIds) {
+        this.store.broadcast({
+          type: "message_deleted",
+          threadId: removed.threadId,
+          messageId: removed.messageId,
+          at: deleteAt,
+        });
+      }
+    }
+
+    return statusResult;
   }
 
   public handleIncomingReadReceipt(
@@ -8956,6 +8995,7 @@ export class P2pSyncCoordinator {
       return { ok: true, deduplicated: true, threadId: targetCheck.threadId, message: msg };
     }
 
+    const removedLiveIds: string[] = [];
     const result = this.store.mutate("p2p_sync_envelope", (snap, helpers) => {
       const friend = snap.friends.find(
         (f) =>
@@ -9102,6 +9142,28 @@ export class P2pSyncCoordinator {
         return { ok: true, deduplicated: true, threadId: resolvedThread.id, message: normalized };
       }
 
+      // Remove matching synthetic p2p_live_* streaming placeholder(s) for the same bot before inserting final reply
+      if (normalized.role === "bot" && !normalized.isRemoteFriend && !normalized.id.startsWith("p2p_live_")) {
+        const normBotId = normalized.senderBotId?.trim() || "";
+        const normBotName = (normalized.senderName || "").trim().toLowerCase();
+        for (let i = threadMsgs.length - 1; i >= 0; i -= 1) {
+          const candidate = threadMsgs[i]!;
+          if (!candidate.id.startsWith("p2p_live_")) continue;
+          if (candidate.role !== "bot" || candidate.isRemoteFriend === true) continue;
+          const candBotId = candidate.senderBotId?.trim() || "";
+          const sameBot =
+            normBotId && candBotId
+              ? candBotId === normBotId ||
+                candBotId.endsWith(`:${normBotId}`) ||
+                normBotId.endsWith(`:${candBotId}`)
+              : Boolean(normBotName && (candidate.senderName || "").trim().toLowerCase() === normBotName);
+          if (sameBot) {
+            removedLiveIds.push(candidate.id);
+            threadMsgs.splice(i, 1);
+          }
+        }
+      }
+
       threadMsgs.push(normalized);
       threadMsgs.sort((a, b) => a.createdAt - b.createdAt);
 
@@ -9128,6 +9190,18 @@ export class P2pSyncCoordinator {
 
     if (!result.ok) {
       return result;
+    }
+
+    if (result.threadId && removedLiveIds.length > 0) {
+      const deleteAt = Date.now();
+      for (const removedId of removedLiveIds) {
+        this.store.broadcast({
+          type: "message_deleted",
+          threadId: result.threadId,
+          messageId: removedId,
+          at: deleteAt,
+        });
+      }
     }
 
     this.seenMessageIds.add(msg.id);

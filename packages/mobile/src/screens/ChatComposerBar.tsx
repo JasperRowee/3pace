@@ -6,6 +6,14 @@ export interface MentionCandidate {
   id: string;
   name: string;
   subtitle: string;
+  busyElsewhere?: boolean;
+}
+
+export interface StagedComposerShare {
+  threadId: string;
+  text: string;
+  attachments: ChatAttachment[];
+  seq: number;
 }
 
 export type MobileComposerWorkMode = "chat" | "dispatch";
@@ -31,6 +39,8 @@ export interface ChatComposerBarProps {
   onPickerOpenChange?: (open: boolean) => void;
   externalMentionInsert?: ExternalMentionInsert | null;
   onConsumeExternalMention?: () => void;
+  stagedShare?: StagedComposerShare | null;
+  onConsumeStagedShare?: (seq: number) => void;
   replyingTo?: Message | null;
   onCancelReply?: () => void;
   workMode?: MobileComposerWorkMode;
@@ -81,6 +91,8 @@ export function ChatComposerBar({
   onPickerOpenChange,
   externalMentionInsert,
   onConsumeExternalMention,
+  stagedShare = null,
+  onConsumeStagedShare,
   replyingTo = null,
   onCancelReply,
   workMode: controlledWorkMode,
@@ -106,6 +118,7 @@ export function ChatComposerBar({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const lastConsumedMentionIdRef = useRef<number | null>(null);
+  const lastConsumedShareSeqRef = useRef<number | null>(null);
   const lastSubmitAtRef = useRef(0);
 
   const pickerOpen = pickerOpenExternal ?? internalPickerOpen;
@@ -152,6 +165,36 @@ export function ChatComposerBar({
     }
     onConsumeExternalMention?.();
   }, [externalMentionInsert, disabled, onConsumeExternalMention]);
+
+  useEffect(() => {
+    if (!stagedShare) return;
+    if (lastConsumedShareSeqRef.current === stagedShare.seq) return;
+    lastConsumedShareSeqRef.current = stagedShare.seq;
+    if (stagedShare.attachments.length > 0) {
+      setPendingAttachments((prev) => {
+        const seen = new Set(prev.map((a) => a.id));
+        const next = [...prev];
+        for (const att of stagedShare.attachments) {
+          if (!seen.has(att.id)) {
+            seen.add(att.id);
+            next.push(att);
+          }
+        }
+        return next;
+      });
+    }
+    if (stagedShare.text.trim()) {
+      setDraft((prev) => {
+        const existing = prev.trimEnd();
+        if (!existing) return stagedShare.text;
+        return `${existing}\n\n${stagedShare.text}`;
+      });
+    }
+    if (!disabled) {
+      window.setTimeout(() => textareaRef.current?.focus(), 40);
+    }
+    onConsumeStagedShare?.(stagedShare.seq);
+  }, [stagedShare, disabled, onConsumeStagedShare]);
 
   useEffect(() => {
     if (replyingTo && !disabled) {
@@ -359,32 +402,56 @@ export function ChatComposerBar({
             padding: "2px 2px 4px",
           }}
         >
-          {mentionMatch.list.slice(0, 8).map((c) => (
-            <button
-              key={c.id}
-              type="button"
-              onClick={() => insertCanonicalMention(c.name)}
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 5,
-                height: 30,
-                padding: "0 11px",
-                borderRadius: 999,
-                border: "1px solid var(--m-border)",
-                background: "var(--m-surface)",
-                color: "var(--m-ink)",
-                fontSize: 12.5,
-                fontWeight: 600,
-                whiteSpace: "nowrap",
-                flexShrink: 0,
-                cursor: "pointer",
-              }}
-            >
-              <span>@{c.name}</span>
-              <span style={{ fontSize: 10.5, color: "var(--m-ink-3)", fontWeight: 500 }}>{c.subtitle}</span>
-            </button>
-          ))}
+          {mentionMatch.list.slice(0, 8).map((c) => {
+            const busyElsewhere = Boolean(c.busyElsewhere);
+            return (
+              <button
+                key={c.id}
+                type="button"
+                disabled={busyElsewhere}
+                aria-disabled={busyElsewhere}
+                onClick={() => {
+                  if (busyElsewhere) return;
+                  insertCanonicalMention(c.name);
+                }}
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 5,
+                  height: 30,
+                  padding: "0 11px",
+                  borderRadius: 999,
+                  border: "1px solid var(--m-border)",
+                  background: "var(--m-surface)",
+                  color: "var(--m-ink)",
+                  fontSize: 12.5,
+                  fontWeight: 600,
+                  whiteSpace: "nowrap",
+                  flexShrink: 0,
+                  opacity: busyElsewhere ? 0.45 : 1,
+                  cursor: busyElsewhere ? "not-allowed" : "pointer",
+                }}
+              >
+                <span>@{c.name}</span>
+                {busyElsewhere ? (
+                  <span
+                    style={{
+                      fontSize: 10,
+                      color: "var(--m-ink-3)",
+                      fontWeight: 550,
+                      padding: "1px 5px",
+                      borderRadius: 999,
+                      background: "var(--m-subtle)",
+                    }}
+                  >
+                    在别处忙碌
+                  </span>
+                ) : (
+                  <span style={{ fontSize: 10.5, color: "var(--m-ink-3)", fontWeight: 500 }}>{c.subtitle}</span>
+                )}
+              </button>
+            );
+          })}
         </div>
       )}
 

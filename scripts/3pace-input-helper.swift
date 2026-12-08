@@ -4,11 +4,11 @@ import ApplicationServices
 
 // Usage:
 //   3pace-input-helper click <x> <y> <left|right|double>
-//   3pace-input-helper scroll <dx> <dy>
+//   3pace-input-helper scroll <dx> <dy> [x y]
 //   3pace-input-helper key <virtualKeyCode> <modifierFlagsRaw>
 
 func usage() -> Never {
-    fputs("Usage: 3pace-input-helper <click x y button | scroll dx dy | key keycode flags>\n", stderr)
+    fputs("Usage: 3pace-input-helper <click x y button | scroll dx dy [x y] | key keycode flags>\n", stderr)
     exit(2)
 }
 
@@ -66,7 +66,16 @@ case "scroll":
     guard args.count >= 4,
           let dx = Int32(args[2]),
           let dy = Int32(args[3]) else { usage() }
+    if args.count >= 6,
+       let x = Double(args[4]),
+       let y = Double(args[5]) {
+        let pt = CGPoint(x: x, y: y)
+        CGWarpMouseCursorPosition(pt)
+        postMouse(.mouseMoved, at: pt, button: .left)
+        usleep(12_000)
+    }
     if let ev = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) {
+        ev.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
         ev.post(tap: .cghidEventTap)
     }
 

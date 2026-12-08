@@ -312,13 +312,16 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
 
   const handleScreenWheel = (e: ReactWheelEvent<HTMLImageElement>) => {
     const now = Date.now();
-    if (now - wheelThrottleRef.current < 220) return;
+    if (now - wheelThrottleRef.current < 140) return;
     wheelThrottleRef.current = now;
     const coords = computeNormalizedCoords(e);
     if (!coords) return;
-    const deltaY = Math.max(-10, Math.min(10, Math.round(-e.deltaY / 25)));
-    if (deltaY === 0) return;
-    void sendAction({ action: "scroll", x: coords.x, y: coords.y, deltaY });
+    const x = Math.max(0, Math.min(1, coords.x));
+    const y = Math.max(0, Math.min(1, coords.y));
+    const dx = Math.max(-12, Math.min(12, Math.round(-e.deltaX / 20)));
+    const dy = Math.max(-12, Math.min(12, Math.round(-e.deltaY / 20)));
+    if (dx === 0 && dy === 0) return;
+    void sendAction({ action: "scroll", dx, dy, x, y });
   };
 
   const handleSendText = () => {

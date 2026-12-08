@@ -78,6 +78,7 @@ import {
   Wrench,
 } from "lucide-react";
 import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { desktopApi } from "../../lib/api.ts";
 import { InterviewCard } from "../../components/InterviewCard.tsx";
 import { getSpeakingMessageId, isTtsSupported, subscribeTts, toggleSpeakMessage } from "../../lib/tts.ts";
@@ -486,6 +487,199 @@ function formatBubbleTime(ts?: number): string {
   const hh = String(d.getHours()).padStart(2, "0");
   const mm = String(d.getMinutes()).padStart(2, "0");
   return `${hh}:${mm}`;
+}
+
+function formatReadReceiptTime(ts?: number): string {
+  if (!ts || !Number.isFinite(ts)) return "";
+  const d = new Date(ts);
+  const now = new Date();
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  const isToday =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  if (isToday) return `${hh}:${mm}`;
+  const mo = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  return `${mo}-${dd} ${hh}:${mm}`;
+}
+
+function ReadReceiptPopoverTrigger({
+  readers,
+  isGroup,
+  ariaLabel,
+  children,
+}: {
+  readers: ThreadReadReceipt[];
+  isGroup: boolean;
+  ariaLabel: string;
+  children: ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  const [pinned, setPinned] = useState(false);
+  const [pos, setPos] = useState<{ left: number; top: number; placement: "above" | "below" } | null>(
+    null,
+  );
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+  const closeTimerRef = useRef<number | null>(null);
+
+  const clearCloseTimer = () => {
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+  };
+
+  const computePos = () => {
+    const el = triggerRef.current;
+    if (!el || typeof window === "undefined") return;
+    const r = el.getBoundingClientRect();
+    const cardWidth = 228;
+    const estimatedHeight = Math.min(240, 44 + readers.length * 34);
+    const pad = 10;
+    const rawLeft = r.right - cardWidth;
+    const left = Math.min(
+      Math.max(pad, rawLeft),
+      Math.max(pad, window.innerWidth - cardWidth - pad),
+    );
+    const spaceAbove = r.top - pad;
+    const placement: "above" | "below" =
+      spaceAbove >= estimatedHeight || r.top > window.innerHeight - r.bottom ? "above" : "below";
+    const top = placement === "above" ? r.top - 6 : r.bottom + 6;
+    setPos({ left, top, placement });
+  };
+
+  const openPopover = () => {
+    clearCloseTimer();
+    computePos();
+    setOpen(true);
+  };
+
+  const scheduleClose = () => {
+    clearCloseTimer();
+    if (pinned) return;
+    closeTimerRef.current = window.setTimeout(() => {
+      closeTimerRef.current = null;
+      setOpen(false);
+    }, 160);
+  };
+
+  useEffect(() => {
+    return () => {
+      clearCloseTimer();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (triggerRef.current?.contains(target) || popoverRef.current?.contains(target)) {
+        return;
+      }
+      setPinned(false);
+      setOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setPinned(false);
+        setOpen(false);
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open]);
+
+  return (
+    <>
+      <button
+        ref={triggerRef}
+        type="button"
+        aria-label={ariaLabel}
+        aria-expanded={open}
+        onMouseEnter={openPopover}
+        onMouseLeave={scheduleClose}
+        onClick={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          if (open && pinned) {
+            setPinned(false);
+            setOpen(false);
+          } else {
+            computePos();
+            setPinned(true);
+            setOpen(true);
+          }
+        }}
+        className="inline-flex cursor-pointer items-center gap-0.5 border-0 bg-transparent p-0 align-middle outline-none transition-opacity hover:opacity-100"
+      >
+        {children}
+      </button>
+      {open && pos && typeof document !== "undefined"
+        ? createPortal(
+            <div
+              ref={popoverRef}
+              role="dialog"
+              aria-label={ariaLabel}
+              onMouseEnter={clearCloseTimer}
+              onMouseLeave={scheduleClose}
+              onClick={(e) => e.stopPropagation()}
+              className="flex w-[228px] flex-col overflow-hidden rounded-[12px] py-1.5 select-none"
+              style={{
+                position: "fixed",
+                left: pos.left,
+                top: pos.top,
+                transform: pos.placement === "above" ? "translateY(-100%)" : undefined,
+                zIndex: 9600,
+                background: "var(--bg-elevated)",
+                border: "0.5px solid var(--edge-strong)",
+                boxShadow: "var(--shadow-popover)",
+              }}
+            >
+              <div
+                className="flex items-center justify-between px-3 py-1 text-[11px] font-medium text-[var(--ink-tertiary)]"
+                style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+              >
+                <span>{isGroup ? `已读 (${readers.length})` : "已读回执"}</span>
+              </div>
+              <div className="flex max-h-[200px] flex-col overflow-y-auto px-1.5 py-1">
+                {readers.map((reader) => {
+                  const displayName = reader.userName?.trim() || "成员";
+                  const readTime = formatReadReceiptTime(reader.lastReadAt);
+                  return (
+                    <div
+                      key={reader.userId}
+                      className="flex items-center gap-2 rounded-[8px] px-1.5 py-1 text-left"
+                    >
+                      <PersonAvatar
+                        name={displayName}
+                        avatarUrl={reader.avatar ?? undefined}
+                        size={20}
+                      />
+                      <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-[var(--ink-primary)]">
+                        {displayName}
+                      </span>
+                      {readTime ? (
+                        <span className="tp-tabular shrink-0 text-[10.5px] text-[var(--ink-muted)]">
+                          {readTime}
+                        </span>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>,
+            document.body,
+          )
+        : null}
+    </>
+  );
 }
 
 function canUseInlineTrailingTimestamp(text: string): boolean {
@@ -2457,7 +2651,7 @@ export function UnifiedBotChainBubble({
     : null;
 
   return (
-    <div className="flex w-full min-w-0 flex-col gap-1.5">
+    <div className="group/chain relative flex w-full min-w-0 flex-col gap-1.5 hover:z-30 focus-within:z-30">
       <div className="flex min-w-0 items-center gap-2" style={{ paddingLeft: rowGutter }}>
         <span className="shrink-0 text-[var(--ink-tertiary)]" style={{ fontSize: 12.5 }}>
           {name}
@@ -2495,7 +2689,7 @@ export function UnifiedBotChainBubble({
         >
           <div
             className={cn(
-              "tp-msg-bubble-body flex max-w-full flex-col rounded-[16px] rounded-bl-[5px] px-3.5 py-2.5 break-words transition-all",
+              "tp-msg-bubble-body relative flex max-w-full flex-col rounded-[16px] rounded-bl-[5px] px-3.5 py-2.5 break-words transition-all",
               isHot ? "tp-bot-bubble-live" : "tp-bot-bubble",
             )}
             style={
@@ -3139,13 +3333,16 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
         peerReceipt &&
           (peerReceipt.lastReadAt >= msg.createdAt || peerReceipt.lastReadMessageId === msg.id),
       );
-      return isRead ? (
-        <span
-          title="对方已读"
-          className="inline-flex items-center text-emerald-600 dark:text-emerald-400"
+      return isRead && peerReceipt ? (
+        <ReadReceiptPopoverTrigger
+          readers={[peerReceipt]}
+          isGroup={false}
+          ariaLabel="查看已读回执"
         >
-          <CheckCheck size={12.5} strokeWidth={2.2} />
-        </span>
+          <span className="inline-flex items-center text-emerald-600 dark:text-emerald-400">
+            <CheckCheck size={12.5} strokeWidth={2.2} />
+          </span>
+        </ReadReceiptPopoverTrigger>
       ) : (
         <span title="已发送" className="inline-flex items-center opacity-50">
           <Check size={11.5} strokeWidth={2} />
@@ -3153,20 +3350,24 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
       );
     }
     if (threadKind === "group") {
-      const readers = Object.values(readReceipts ?? {}).filter(
-        (r) =>
-          !localActorIds.has(r.userId) &&
-          (r.lastReadAt >= msg.createdAt || r.lastReadMessageId === msg.id),
-      );
+      const readers = Object.values(readReceipts ?? {})
+        .filter(
+          (r) =>
+            !localActorIds.has(r.userId) &&
+            (r.lastReadAt >= msg.createdAt || r.lastReadMessageId === msg.id),
+        )
+        .sort((a, b) => (b.lastReadAt || 0) - (a.lastReadAt || 0));
       if (readers.length === 0) return null;
-      const names = readers.map((r) => r.userName || "成员").join("、");
       return (
-        <span
-          title={`已读：${names}`}
-          className="text-[10px] font-medium text-emerald-700/80 dark:text-emerald-300/85"
+        <ReadReceiptPopoverTrigger
+          readers={readers}
+          isGroup={true}
+          ariaLabel={`查看已读成员 (${readers.length}人)`}
         >
-          {readers.length}人已读
-        </span>
+          <span className="text-[10px] font-medium text-emerald-700/80 hover:underline dark:text-emerald-300/85">
+            {readers.length}人已读
+          </span>
+        </ReadReceiptPopoverTrigger>
       );
     }
     return null;
@@ -3199,7 +3400,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
 
   const canWakeMember = Boolean(showWakeMember && groupBots && groupBots.length > 0 && onPickBot);
   const isBotMsg = msg.role === "bot" && !isRemoteHuman;
-  const menuAlignClass = msg.role === "user" ? "right-0" : "left-0";
+  const menuAlignClass = msg.role === "user" || unifiedChainMode ? "right-0" : "left-0";
 
   const tools = (
     <>
@@ -4400,11 +4601,10 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
           setNearBottomEdge(e.currentTarget.getBoundingClientRect().bottom > window.innerHeight - 130);
         }}
         className={cn(
-          "group relative flex w-full min-w-0 items-start gap-2 overflow-visible transition-colors hover:z-20 focus-within:z-20",
+          "flex w-full min-w-0 items-start gap-2 overflow-visible transition-colors",
           !unifiedChainIsFirst && "mt-2.5 border-t border-[var(--edge-hairline)]/65 pt-2.5",
           searchRingClass && "rounded-[10px] px-1.5 py-1 -mx-1.5",
           searchRingClass,
-          keepToolsVisible && "z-20",
           multiSelectMode && "cursor-pointer rounded-[10px] px-1.5 py-1 -mx-1.5 hover:bg-[var(--bg-hover)]/60",
           multiSelectMode && isSelected && "bg-[var(--bg-active)]/55",
         )}
@@ -4415,7 +4615,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
           </div>
         ) : null}
 
-        <div className={cn("relative flex min-w-0 flex-1 flex-col gap-2", multiSelectMode && "pointer-events-none")}>
+        <div className={cn("flex min-w-0 flex-1 flex-col gap-2", multiSelectMode && "pointer-events-none")}>
           {attachments.length > 0 ? (
             <div className="flex max-w-full items-start gap-2">
               <MessageAttachmentsList
@@ -4499,13 +4699,13 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
             </div>
           ) : null}
 
-          {!multiSelectMode ? (
+          {!multiSelectMode && unifiedChainIsLast ? (
             <div
               className={cn(
-                "pointer-events-none absolute right-0 -top-2 z-20 transition-opacity",
+                "pointer-events-none absolute -top-3 right-2 z-30 transition-opacity",
                 keepToolsVisible
                   ? "pointer-events-auto opacity-100"
-                  : "opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100",
+                  : "opacity-0 group-hover/chain:pointer-events-auto group-hover/chain:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100",
               )}
             >
               <div

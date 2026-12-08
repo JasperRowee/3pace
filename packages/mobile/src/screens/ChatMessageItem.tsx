@@ -2726,6 +2726,7 @@ export function ChatMessageItem({
   const [copied, setCopied] = useState(false);
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
   const [pickOpen, setPickOpen] = useState(false);
+  const [readReceiptOpen, setReadReceiptOpen] = useState(false);
   const [actionSheetOpen, setActionSheetOpen] = useState(false);
   const [guardrailSheetOpen, setGuardrailSheetOpen] = useState(false);
   const [guardrailDraft, setGuardrailDraft] = useState("");
@@ -3337,41 +3338,235 @@ export function ChatMessageItem({
 
   const hasReactions = Boolean(msg.reactions && msg.reactions.length > 0);
 
-  const renderUserReadReceipt = () => {
-    if (msg.role !== "user") return null;
-    const isLocal = msg.id.startsWith("local-");
+  const readByReaders = useMemo<ThreadReadReceipt[]>(() => {
+    if (msg.role !== "user" || msg.id.startsWith("local-") || !readReceipts) return [];
     if (threadKind === "friend_dm") {
       let peerReceipt: ThreadReadReceipt | undefined;
-      if (readReceipts) {
-        if (threadTargetId && readReceipts[threadTargetId]) {
-          peerReceipt = readReceipts[threadTargetId];
-        } else {
-          for (const [uid, rec] of Object.entries(readReceipts)) {
-            if (!localActorIds?.has(uid) && rec) {
-              peerReceipt = rec;
-              break;
-            }
+      if (threadTargetId && readReceipts[threadTargetId]) {
+        peerReceipt = readReceipts[threadTargetId];
+      } else {
+        for (const [uid, rec] of Object.entries(readReceipts)) {
+          if (!localActorIds?.has(uid) && rec) {
+            peerReceipt = rec;
+            break;
           }
         }
       }
-      const isRead = Boolean(!isLocal && peerReceipt && peerReceipt.lastReadAt >= msg.createdAt);
-      if (isRead) {
-        return <CheckCheck size={12.5} strokeWidth={2.2} style={{ color: "#16A34A", flexShrink: 0 }} />;
+      if (peerReceipt && peerReceipt.lastReadAt >= msg.createdAt) {
+        return [peerReceipt];
+      }
+      return [];
+    }
+    if (threadKind === "group") {
+      const list: ThreadReadReceipt[] = [];
+      for (const [uid, rec] of Object.entries(readReceipts)) {
+        if (!localActorIds?.has(uid) && rec && rec.lastReadAt >= msg.createdAt) {
+          list.push(rec);
+        }
+      }
+      list.sort((a, b) => b.lastReadAt - a.lastReadAt);
+      return list;
+    }
+    return [];
+  }, [msg.role, msg.id, msg.createdAt, readReceipts, threadKind, threadTargetId, localActorIds]);
+
+  const formatReadReceiptTime = (ts: number): string => {
+    const d = new Date(ts);
+    const now = new Date();
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    if (
+      d.getFullYear() === now.getFullYear() &&
+      d.getMonth() === now.getMonth() &&
+      d.getDate() === now.getDate()
+    ) {
+      return `${hh}:${mm}`;
+    }
+    const mo = String(d.getMonth() + 1).padStart(2, "0");
+    const da = String(d.getDate()).padStart(2, "0");
+    return `${mo}-${da} ${hh}:${mm}`;
+  };
+
+  const renderUserReadReceipt = () => {
+    if (msg.role !== "user") return null;
+    if (threadKind === "friend_dm") {
+      if (readByReaders.length > 0) {
+        return (
+          <button
+            type="button"
+            aria-label="查看已读时间"
+            aria-expanded={readReceiptOpen}
+            onTouchStart={(e) => e.stopPropagation()}
+            onTouchEnd={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation();
+              setReadReceiptOpen((prev) => !prev);
+            }}
+            style={{
+              border: "none",
+              background: "transparent",
+              padding: "0 2px",
+              margin: 0,
+              color: "inherit",
+              fontSize: 10,
+              fontWeight: 500,
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 2.5,
+              cursor: "pointer",
+              lineHeight: 1.2,
+              flexShrink: 0,
+            }}
+          >
+            <CheckCheck size={12.5} strokeWidth={2.2} style={{ color: "#16A34A", flexShrink: 0 }} />
+            <span>已读</span>
+          </button>
+        );
       }
       return <Check size={11.5} strokeWidth={2} style={{ opacity: 0.78, flexShrink: 0 }} />;
     }
-    if (threadKind === "group" && !isLocal && readReceipts) {
-      let readCount = 0;
-      for (const [uid, rec] of Object.entries(readReceipts)) {
-        if (!localActorIds?.has(uid) && rec && rec.lastReadAt >= msg.createdAt) {
-          readCount += 1;
-        }
-      }
-      if (readCount >= 1) {
-        return <span style={{ fontSize: 10, fontWeight: 500 }}>{readCount}人已读</span>;
-      }
+    if (threadKind === "group" && readByReaders.length >= 1) {
+      return (
+        <button
+          type="button"
+          aria-label={`查看 ${readByReaders.length} 人已读详情`}
+          aria-expanded={readReceiptOpen}
+          onTouchStart={(e) => e.stopPropagation()}
+          onTouchEnd={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.stopPropagation();
+            setReadReceiptOpen((prev) => !prev);
+          }}
+          style={{
+            border: "none",
+            background: "transparent",
+            padding: "0 2px",
+            margin: 0,
+            color: "inherit",
+            fontSize: 10,
+            fontWeight: 550,
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 2,
+            cursor: "pointer",
+            textDecoration: readReceiptOpen ? "underline" : "none",
+            lineHeight: 1.2,
+            flexShrink: 0,
+          }}
+        >
+          <span>{readByReaders.length}人已读</span>
+        </button>
+      );
     }
     return null;
+  };
+
+  const renderReadReceiptPopover = () => {
+    if (!readReceiptOpen || readByReaders.length === 0) return null;
+    return (
+      <div
+        onClick={(e) => e.stopPropagation()}
+        style={{
+          alignSelf: "flex-end",
+          marginTop: 5,
+          minWidth: 184,
+          maxWidth: 264,
+          borderRadius: 12,
+          border: "0.5px solid var(--m-border)",
+          background: "var(--m-surface)",
+          boxShadow: "0 6px 20px rgba(0, 0, 0, 0.08)",
+          padding: "7px 10px",
+          display: "flex",
+          flexDirection: "column",
+          gap: 6,
+        }}
+      >
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            fontSize: 11,
+            fontWeight: 600,
+            color: "var(--m-ink-3)",
+          }}
+        >
+          <span>{readByReaders.length > 1 ? `已读 · ${readByReaders.length}人` : "已读详情"}</span>
+          <button
+            type="button"
+            aria-label="收起已读详情"
+            onClick={(e) => {
+              e.stopPropagation();
+              setReadReceiptOpen(false);
+            }}
+            style={{
+              border: "none",
+              background: "transparent",
+              color: "var(--m-ink-3)",
+              padding: 0,
+              display: "inline-flex",
+              alignItems: "center",
+              cursor: "pointer",
+            }}
+          >
+            <X size={12} />
+          </button>
+        </div>
+        <div
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            gap: 5,
+            maxHeight: 152,
+            overflowY: "auto",
+          }}
+        >
+          {readByReaders.map((reader) => {
+            const matchedFriend = friends?.find((f) => f.id === reader.userId);
+            const displayName = reader.userName?.trim() || matchedFriend?.name || "成员";
+            const avatarUrl = resolveAuthedMediaUrl(reader.avatar ?? matchedFriend?.avatarUrl, apiBase);
+            return (
+              <div
+                key={reader.userId}
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
+                  <PersonAvatar name={displayName} avatarUrl={avatarUrl} size={20} />
+                  <span
+                    style={{
+                      fontSize: 12,
+                      fontWeight: 550,
+                      color: "var(--m-ink)",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {displayName}
+                  </span>
+                </div>
+                <span
+                  className="tp-tabular"
+                  style={{
+                    fontSize: 11,
+                    color: "var(--m-ink-3)",
+                    flexShrink: 0,
+                  }}
+                >
+                  {formatReadReceiptTime(reader.lastReadAt)}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    );
   };
 
   const renderUserMeta = (inline: boolean) => (
@@ -3516,6 +3711,8 @@ export function ChatMessageItem({
         {pickOpen && canPickBot && (
           <InlineBotPickerStrip bots={groupBots} align="right" onSelect={handleSelectPickBot} />
         )}
+
+        {renderReadReceiptPopover()}
 
         {renderActionPopover()}
         {renderLightbox()}

@@ -146,7 +146,7 @@ export interface MediaStoryboardData {
   scenes: MediaStoryboardScene[];
 }
 
-export const DOC_KIND_LABEL: Record<DocKind, string> = {
+export const DOC_KIND_LABEL: Record<string, string> = {
   doc: "文档",
   sheet: "表格",
   pdf: "PDF 文件",
@@ -156,7 +156,56 @@ export const DOC_KIND_LABEL: Record<DocKind, string> = {
   design: "UI 画布",
   code: "代码",
   media: "媒体导演",
+  file: "文件",
 };
+
+export interface FileDocFields {
+  fileUrl?: string | null;
+  fileAttachmentId?: string | null;
+  fileName?: string | null;
+  fileSizeBytes?: number | null;
+  fileMime?: string | null;
+  category?: string | null;
+}
+
+export type DocItemWithFile = DocItem & FileDocFields;
+
+export function isFileDoc(doc: DocItem | null | undefined): boolean {
+  return Boolean(doc && (doc.kind as string) === "file");
+}
+
+export function getDocFileExtension(fileName?: string | null): string {
+  const name = (fileName ?? "").trim();
+  const dot = name.lastIndexOf(".");
+  if (dot <= 0 || dot === name.length - 1) return "";
+  return name.slice(dot + 1).toLowerCase();
+}
+
+export function isZipFileDoc(doc: DocItem | null | undefined): boolean {
+  if (!isFileDoc(doc) || !doc) return false;
+  const f = doc as DocItemWithFile;
+  const ext = getDocFileExtension(f.fileName || f.title);
+  const mime = (f.fileMime ?? "").toLowerCase();
+  return ext === "zip" || mime === "application/zip" || mime === "application/x-zip-compressed";
+}
+
+export function resolveDocAssetUrl(raw?: string | null): string {
+  if (!raw) return "";
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (
+    trimmed.startsWith("http://") ||
+    trimmed.startsWith("https://") ||
+    trimmed.startsWith("blob:") ||
+    trimmed.startsWith("data:")
+  ) {
+    return trimmed;
+  }
+  if (trimmed.startsWith("/")) {
+    return `${API_ORIGIN}${trimmed}`;
+  }
+  return `${API_ORIGIN}/${trimmed}`;
+}
 
 export function readFileAsBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {

@@ -11,16 +11,21 @@ import {
 import { Button, Modal, cn } from "@3pace/ui";
 import {
   Check,
+  CheckSquare,
   ChevronDown,
   Clapperboard,
+  File,
+  FileArchive,
   FileCheck2,
   FileCode2,
   FileText,
   FolderGit2,
+  FolderInput,
   Globe,
   Loader2,
   Lock,
   PenTool,
+  Pencil,
   Plus,
   Presentation,
   Search,
@@ -31,7 +36,15 @@ import {
   Workflow,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type DragEvent,
+  type MouseEvent,
+} from "react";
 import { EmptyState } from "../../components/Page.tsx";
 import { ProjectLogo } from "../../components/ProjectLogo.tsx";
 import { desktopApi, normalizeNodeId } from "../../lib/api.ts";
@@ -43,11 +56,68 @@ import {
   formatMoney,
   formatPdfBytes,
   getDefaultDocCreatePayload,
+  getDocFileExtension,
   isDocVisibleInCategory,
+  isFileDoc,
+  isZipFileDoc,
   parseMediaStoryboard,
   parsePdfTemplateData,
   readFileAsBase64,
+  type DocItemWithFile,
 } from "./docTemplates.ts";
+
+const DOC_DRAG_MIME = "application/x-3pace-doc-ids";
+const ACCEPTED_UPLOAD_ATTR = ".pdf,.zip,.docx,.xlsx,.pptx,.csv,.md,.txt,.png,.jpg,.jpeg";
+const SUPPORTED_UPLOAD_EXTS = new Set([
+  "pdf",
+  "zip",
+  "docx",
+  "xlsx",
+  "pptx",
+  "csv",
+  "md",
+  "txt",
+  "png",
+  "jpg",
+  "jpeg",
+]);
+
+function inferUploadMime(file: File): string {
+  if (file.type && file.type.trim()) return file.type;
+  const ext = getDocFileExtension(file.name);
+  switch (ext) {
+    case "pdf":
+      return "application/pdf";
+    case "zip":
+      return "application/zip";
+    case "docx":
+      return "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+    case "xlsx":
+      return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+    case "pptx":
+      return "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+    case "csv":
+      return "text/csv";
+    case "md":
+      return "text/markdown";
+    case "txt":
+      return "text/plain";
+    case "png":
+      return "image/png";
+    case "jpg":
+    case "jpeg":
+      return "image/jpeg";
+    default:
+      return "application/octet-stream";
+  }
+}
+
+function stripFileExtension(fileName: string): string {
+  const trimmed = fileName.trim();
+  const dot = trimmed.lastIndexOf(".");
+  if (dot <= 0) return trimmed || "未命名文件";
+  return trimmed.slice(0, dot) || trimmed;
+}
 
 const API_ORIGIN =
   typeof window !== "undefined" && window.location.protocol === "file:" ? "http://127.0.0.1:19300" : "";
@@ -68,7 +138,7 @@ const CREATE_DROPDOWN_ITEMS: ReadonlyArray<{
   { kind: "media", label: "媒体导演", desc: "多镜头分镜脚本与视频导演台", Icon: Clapperboard },
 ];
 
-const KIND_ICON: Record<DocKind, typeof FileText> = {
+const KIND_ICON: Record<string, typeof FileText> = {
   doc: FileText,
   sheet: Table2,
   pdf: FileText,
@@ -78,9 +148,10 @@ const KIND_ICON: Record<DocKind, typeof FileText> = {
   design: PenTool,
   code: FileCode2,
   media: Clapperboard,
+  file: FileArchive,
 };
 
-const KIND_LABEL: Record<DocKind, string> = DOC_KIND_LABEL;
+const KIND_LABEL: Record<string, string> = DOC_KIND_LABEL;
 
 function fmtTime(ts: number): string {
   const m = Math.round((Date.now() - ts) / 60000);
@@ -528,6 +599,71 @@ function DocThumbnail({ doc }: { doc: DocItem }) {
     return <PdfCoverThumbnail doc={doc} />;
   }
 
+  if (isFileDoc(doc)) {
+    const fileDoc = doc as DocItemWithFile;
+    const isZip = isZipFileDoc(doc);
+    const fileName = (fileDoc.fileName ?? "").trim() || doc.title || "未命名文件";
+    const ext = getDocFileExtension(fileName);
+    const pillText = isZip ? ".ZIP" : ext ? `.${ext.toUpperCase()}` : "FILE";
+    const sizeText = formatPdfBytes(fileDoc.fileSizeBytes);
+    const ThumbIcon = isZip ? FileArchive : File;
+
+    return (
+      <div className="flex h-full w-full items-center justify-center px-3 pt-2.5 pb-0">
+        <div
+          className="relative flex h-full w-full flex-col justify-between overflow-hidden rounded-t-[10px] px-3.5 py-3"
+          style={{
+            background: "var(--bg-elevated)",
+            border: "0.5px solid var(--edge-hairline)",
+            borderBottom: 0,
+            boxShadow: "var(--shadow-xs)",
+          }}
+        >
+          <div className="flex items-center justify-between gap-1.5">
+            <span
+              className="inline-flex items-center rounded-[4px] px-1.5 py-[1px]"
+              style={{
+                background: isZip ? "rgba(79, 70, 229, 0.09)" : "var(--bg-subtle)",
+                color: isZip ? "#4338CA" : "var(--ink-secondary)",
+                fontSize: 8.5,
+                fontWeight: 700,
+                letterSpacing: "0.04em",
+              }}
+            >
+              {pillText}
+            </span>
+            {sizeText ? (
+              <span className="tp-tabular truncate" style={{ fontSize: 9, color: "var(--ink-muted)" }}>
+                {sizeText}
+              </span>
+            ) : null}
+          </div>
+
+          <div className="my-1 flex items-center justify-center">
+            <div
+              className="flex h-11 w-11 items-center justify-center rounded-[12px]"
+              style={{
+                background: isZip ? "rgba(79, 70, 229, 0.06)" : "var(--bg-subtle)",
+                border: isZip ? "0.5px solid rgba(79, 70, 229, 0.16)" : "0.5px solid var(--edge-hairline)",
+                color: isZip ? "#4338CA" : "var(--ink-secondary)",
+              }}
+            >
+              <ThumbIcon size={20} strokeWidth={1.6} />
+            </div>
+          </div>
+
+          <div
+            className="truncate text-center"
+            style={{ fontSize: 10, fontWeight: 500, color: "var(--ink-secondary)" }}
+            title={fileName}
+          >
+            {fileName}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   if (doc.kind === "pdf_template") {
     const tpl = parsePdfTemplateData(doc.content, doc.title);
     const { grandTotal } = computePdfTotals(tpl);
@@ -769,8 +905,8 @@ export function DocsCardWall({
   const [mounting, setMounting] = useState(false);
   const [wallError, setWallError] = useState<string | null>(null);
   const [confirmTarget, setConfirmTarget] = useState<{ kind: "doc" | "folder"; id: string } | null>(null);
-  const [uploadingPdf, setUploadingPdf] = useState(false);
-  const [draggingPdf, setDraggingPdf] = useState(false);
+  const [uploadingFile, setUploadingFile] = useState(false);
+  const [draggingExternalFile, setDraggingExternalFile] = useState(false);
   const [selectedCategory, setSelectedCategory] = useState<string | null>(null);
   const [addingCategory, setAddingCategory] = useState(false);
   const [newCategoryName, setNewCategoryName] = useState("");
@@ -778,8 +914,40 @@ export function DocsCardWall({
   const [categoryMenuDocId, setCategoryMenuDocId] = useState<string | null>(null);
   const [popoverNewCategory, setPopoverNewCategory] = useState("");
   const [assigningDocId, setAssigningDocId] = useState<string | null>(null);
-  const pdfInputRef = useRef<HTMLInputElement | null>(null);
+  // Inline rename state
+  const [renamingDocId, setRenamingDocId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [savingRename, setSavingRename] = useState(false);
+  // Multi-select & batch operations state
+  const [multiSelectMode, setMultiSelectMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [lastSelectedDocId, setLastSelectedDocId] = useState<string | null>(null);
+  const [batchCategoryMenuOpen, setBatchCategoryMenuOpen] = useState(false);
+  const [batchConfirmDelete, setBatchConfirmDelete] = useState(false);
+  const [batchBusy, setBatchBusy] = useState(false);
+  // Drag-to-category state
+  const [draggingDocIds, setDraggingDocIds] = useState<string[] | null>(null);
+  const [dragOverCategory, setDragOverCategory] = useState<string | null>(null);
+  // Brief toast feedback
+  const [wallToast, setWallToast] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const dragDepthRef = useRef(0);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const showToast = (msg: string) => {
+    setWallToast(msg);
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = null;
+      setWallToast((curr) => (curr === msg ? null : curr));
+    }, 2600);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    };
+  }, []);
   const localNodeId =
     snapshot.me.irohNodeId ?? (snapshot.me as typeof snapshot.me & { nodeId?: string | null }).nodeId ?? null;
 
@@ -1035,71 +1203,319 @@ export function DocsCardWall({
     }
   };
 
-  const uploadPdfFile = async (file: File) => {
+  const uploadFiles = async (files: File[]) => {
+    if (files.length === 0) return;
     setWallError(null);
-    setUploadingPdf(true);
+    setUploadingFile(true);
+    let lastCreated: DocItem | null = null;
+    let uploadedCount = 0;
     try {
-      const dataBase64 = await readFileAsBase64(file);
-      const created = await desktopApi.createDoc({
-        title: file.name.replace(/\.pdf$/i, "") || "未命名 PDF",
-        kind: "pdf",
-        projectId: navFilter.kind === "project" ? navFilter.projectId : null,
-        dataBase64,
-        fileName: file.name,
-      });
-      if (!created) {
-        setWallError("上传 PDF 失败，请检查本机服务连接后重试");
-        return;
+      for (const file of files) {
+        const isPdf = file.type === "application/pdf" || /\.pdf$/i.test(file.name);
+        const dataBase64 = await readFileAsBase64(file);
+        const projectId = navFilter.kind === "project" ? navFilter.projectId : null;
+        if (isPdf) {
+          const created = await desktopApi.createDoc({
+            title: file.name.replace(/\.pdf$/i, "") || "未命名 PDF",
+            kind: "pdf",
+            projectId,
+            ...(selectedCategory ? { category: selectedCategory } : {}),
+            dataBase64,
+            fileName: file.name,
+          });
+          if (!created) {
+            setWallError(`上传「${file.name}」失败，请检查本机服务连接后重试`);
+            continue;
+          }
+          lastCreated = created;
+          uploadedCount += 1;
+        } else {
+          const mimeType = inferUploadMime(file);
+          const att = await desktopApi.uploadAttachment({
+            name: file.name,
+            mimeType,
+            sizeBytes: file.size,
+            dataBase64,
+          });
+          if (!att || !att.url) {
+            setWallError(`上传附件「${file.name}」失败，请检查本机服务连接后重试`);
+            continue;
+          }
+          const created = await desktopApi.createDoc({
+            title: stripFileExtension(file.name),
+            kind: "file",
+            projectId,
+            ...(selectedCategory ? { category: selectedCategory } : {}),
+            fileUrl: att.url,
+            fileAttachmentId: att.id,
+            fileName: file.name,
+            fileSizeBytes: att.sizeBytes ?? file.size,
+            fileMime: att.mimeType || mimeType,
+          });
+          if (!created) {
+            setWallError(`创建文件记录「${file.name}」失败，请稍后重试`);
+            continue;
+          }
+          lastCreated = created;
+          uploadedCount += 1;
+        }
       }
-      await refreshSnapshot();
-      onOpenDoc(created);
+      if (uploadedCount > 0) {
+        await refreshSnapshot();
+        if (uploadedCount === 1 && lastCreated) {
+          onOpenDoc(lastCreated);
+        } else {
+          showToast(`已上传 ${uploadedCount} 个文件${selectedCategory ? `到「${selectedCategory}」` : ""}`);
+        }
+      }
     } catch {
-      setWallError("读取或上传 PDF 文件失败");
+      setWallError("读取或上传文件失败");
     } finally {
-      setUploadingPdf(false);
+      setUploadingFile(false);
     }
   };
 
-  const handlePdfFileInputChange = (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+  const handleFileInputChange = (e: ChangeEvent<HTMLInputElement>) => {
+    const picked = Array.from(e.target.files ?? []);
     e.target.value = "";
-    if (!file) return;
-    void uploadPdfFile(file);
+    if (picked.length === 0) return;
+    void uploadFiles(picked);
   };
 
+  const isExternalFileDrag = (e: DragEvent) =>
+    e.dataTransfer.types.includes("Files") && !e.dataTransfer.types.includes(DOC_DRAG_MIME);
+
   const handleDragEnter = (e: DragEvent<HTMLDivElement>) => {
-    if (!e.dataTransfer.types.includes("Files")) return;
+    if (!isExternalFileDrag(e)) return;
     e.preventDefault();
     dragDepthRef.current += 1;
-    setDraggingPdf(true);
+    setDraggingExternalFile(true);
   };
 
   const handleDragOver = (e: DragEvent<HTMLDivElement>) => {
-    if (!e.dataTransfer.types.includes("Files")) return;
+    if (!isExternalFileDrag(e)) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = "copy";
   };
 
   const handleDragLeave = (e: DragEvent<HTMLDivElement>) => {
-    if (!e.dataTransfer.types.includes("Files")) return;
+    if (!isExternalFileDrag(e)) return;
     e.preventDefault();
     dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
-    if (dragDepthRef.current === 0) setDraggingPdf(false);
+    if (dragDepthRef.current === 0) setDraggingExternalFile(false);
   };
 
   const handleDrop = (e: DragEvent<HTMLDivElement>) => {
-    if (!e.dataTransfer.types.includes("Files")) return;
+    if (!isExternalFileDrag(e)) return;
     e.preventDefault();
     dragDepthRef.current = 0;
-    setDraggingPdf(false);
-    const pdfFile = Array.from(e.dataTransfer.files).find(
-      (f) => f.type === "application/pdf" || /\.pdf$/i.test(f.name),
-    );
-    if (!pdfFile) {
-      setWallError("仅支持拖入 .pdf 格式文件");
+    setDraggingExternalFile(false);
+    const dropped = Array.from(e.dataTransfer.files);
+    const valid = dropped.filter((f) => {
+      if (f.type === "application/pdf") return true;
+      const ext = getDocFileExtension(f.name);
+      return SUPPORTED_UPLOAD_EXTS.has(ext);
+    });
+    if (valid.length === 0) {
+      setWallError("支持拖入 .pdf、.zip、.docx、.xlsx、.pptx、.csv、.md、.txt、.png、.jpg 文件");
       return;
     }
-    void uploadPdfFile(pdfFile);
+    void uploadFiles(valid);
+  };
+
+  // Prune selection when visible docs list changes
+  useEffect(() => {
+    if (selectedIds.size === 0) return;
+    const visibleSet = new Set(docs.map((d) => d.id));
+    let changed = false;
+    const next = new Set<string>();
+    for (const id of selectedIds) {
+      if (visibleSet.has(id)) next.add(id);
+      else changed = true;
+    }
+    if (changed) {
+      setSelectedIds(next);
+      if (next.size === 0) {
+        setBatchCategoryMenuOpen(false);
+        setBatchConfirmDelete(false);
+      }
+    }
+  }, [docs, selectedIds]);
+
+  // Close batch category menu on outside click / Escape
+  useEffect(() => {
+    if (!batchCategoryMenuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest("[data-batch-category-popover]")) return;
+      setBatchCategoryMenuOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setBatchCategoryMenuOpen(false);
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [batchCategoryMenuOpen]);
+
+  const clearSelection = () => {
+    setSelectedIds(new Set());
+    setLastSelectedDocId(null);
+    setBatchCategoryMenuOpen(false);
+    setBatchConfirmDelete(false);
+  };
+
+  const toggleDocSelection = (docId: string, shiftKey = false) => {
+    setBatchConfirmDelete(false);
+    if (shiftKey && lastSelectedDocId) {
+      const idxA = docs.findIndex((d) => d.id === lastSelectedDocId);
+      const idxB = docs.findIndex((d) => d.id === docId);
+      if (idxA >= 0 && idxB >= 0) {
+        const [start, end] = idxA < idxB ? [idxA, idxB] : [idxB, idxA];
+        setSelectedIds((prev) => {
+          const next = new Set(prev);
+          for (let i = start; i <= end; i += 1) {
+            next.add(docs[i]!.id);
+          }
+          return next;
+        });
+        setLastSelectedDocId(docId);
+        return;
+      }
+    }
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(docId)) next.delete(docId);
+      else next.add(docId);
+      return next;
+    });
+    setLastSelectedDocId(docId);
+  };
+
+  const handleCardClick = (e: MouseEvent<HTMLDivElement>, doc: DocItem) => {
+    if (renamingDocId === doc.id) return;
+    if (e.metaKey || e.ctrlKey) {
+      e.preventDefault();
+      toggleDocSelection(doc.id, false);
+      return;
+    }
+    if (e.shiftKey) {
+      e.preventDefault();
+      toggleDocSelection(doc.id, true);
+      return;
+    }
+    if (multiSelectMode) {
+      e.preventDefault();
+      toggleDocSelection(doc.id, false);
+      return;
+    }
+    onOpenDoc(doc);
+  };
+
+  const startInlineRename = (doc: DocItem) => {
+    setConfirmTarget(null);
+    setCategoryMenuDocId(null);
+    setRenamingDocId(doc.id);
+    setRenameDraft(doc.title);
+  };
+
+  const commitInlineRename = async (doc: DocItem) => {
+    const trimmed = renameDraft.trim();
+    setRenamingDocId(null);
+    if (!trimmed || trimmed === doc.title || savingRename) return;
+    setSavingRename(true);
+    setWallError(null);
+    try {
+      const ok = await desktopApi.patchDoc(doc.id, { title: trimmed });
+      if (!ok) {
+        setWallError("重命名失败，请稍后重试");
+        return;
+      }
+      await refreshSnapshot();
+    } finally {
+      setSavingRename(false);
+    }
+  };
+
+  const handleBatchMoveCategory = async (ids: string[], category: string | null) => {
+    if (ids.length === 0 || batchBusy) return;
+    setBatchBusy(true);
+    setWallError(null);
+    try {
+      const res = await desktopApi.batchDocs({ ids, action: "move_category", category });
+      if (!res.ok) {
+        setWallError(res.error ?? "批量移动分类失败，请稍后重试");
+        return;
+      }
+      clearSelection();
+      await refreshSnapshot();
+      showToast(
+        category
+          ? `已将 ${ids.length} 项移动到「${category}」`
+          : `已取消 ${ids.length} 项的分类`,
+      );
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
+  const handleBatchDelete = async () => {
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0 || batchBusy) return;
+    setBatchBusy(true);
+    setWallError(null);
+    try {
+      const res = await desktopApi.batchDocs({ ids, action: "delete" });
+      if (!res.ok) {
+        setWallError(res.error ?? "批量删除失败，请稍后重试");
+        return;
+      }
+      clearSelection();
+      setMultiSelectMode(false);
+      await refreshSnapshot();
+      showToast(`已删除 ${ids.length} 项文档`);
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
+  const handleCategoryPillDragOver = (e: DragEvent<HTMLElement>, targetKey: string) => {
+    if (!e.dataTransfer.types.includes(DOC_DRAG_MIME)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "move";
+    if (dragOverCategory !== targetKey) setDragOverCategory(targetKey);
+  };
+
+  const handleCategoryPillDragLeave = (e: DragEvent<HTMLElement>, targetKey: string) => {
+    if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+    if (dragOverCategory === targetKey) setDragOverCategory(null);
+  };
+
+  const handleCategoryPillDrop = (e: DragEvent<HTMLElement>, category: string | null) => {
+    if (!e.dataTransfer.types.includes(DOC_DRAG_MIME)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    setDragOverCategory(null);
+    let ids: string[] = [];
+    try {
+      const raw = e.dataTransfer.getData(DOC_DRAG_MIME);
+      const parsed = raw ? (JSON.parse(raw) as unknown) : null;
+      if (Array.isArray(parsed)) {
+        ids = parsed.filter((x): x is string => typeof x === "string" && x.length > 0);
+      }
+    } catch {
+      // fallback below
+    }
+    if (ids.length === 0 && draggingDocIds && draggingDocIds.length > 0) {
+      ids = draggingDocIds;
+    }
+    setDraggingDocIds(null);
+    if (ids.length > 0) {
+      void handleBatchMoveCategory(ids, category);
+    }
   };
 
   const headerTitle =
@@ -1130,13 +1546,14 @@ export function DocsCardWall({
       onDrop={handleDrop}
     >
       <input
-        ref={pdfInputRef}
+        ref={fileInputRef}
         type="file"
-        accept="application/pdf,.pdf"
+        accept={ACCEPTED_UPLOAD_ATTR}
+        multiple
         className="hidden"
-        onChange={handlePdfFileInputChange}
+        onChange={handleFileInputChange}
       />
-      {draggingPdf ? (
+      {draggingExternalFile ? (
         <div
           className="pointer-events-none absolute inset-3 z-40 flex flex-col items-center justify-center gap-2 rounded-[18px]"
           style={{
@@ -1147,10 +1564,10 @@ export function DocsCardWall({
         >
           <Upload size={22} strokeWidth={1.6} style={{ color: "var(--ink-primary)" }} />
           <div style={{ fontSize: 14, fontWeight: 500, color: "var(--ink-primary)" }}>
-            松开即可上传 PDF 文件
+            松开即可上传文件{selectedCategory ? `到「${selectedCategory}」` : ""}
           </div>
           <div style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>
-            将保存到当前工作区并立即打开在线预览
+            支持 .pdf、.zip、.docx、.xlsx、.pptx、.csv、.md、.txt 与图片
           </div>
         </div>
       ) : null}
@@ -1190,12 +1607,27 @@ export function DocsCardWall({
               </div>
               <Button
                 size="sm"
-                variant="secondary"
-                disabled={uploadingPdf}
-                onClick={() => pdfInputRef.current?.click()}
+                variant={multiSelectMode || selectedIds.size > 0 ? "primary" : "secondary"}
+                onClick={() => {
+                  if (multiSelectMode || selectedIds.size > 0) {
+                    setMultiSelectMode(false);
+                    clearSelection();
+                  } else {
+                    setMultiSelectMode(true);
+                  }
+                }}
               >
-                {uploadingPdf ? <Loader2 size={14} className="animate-spin" /> : <Upload size={14} />}
-                {uploadingPdf ? "上传中…" : "上传 PDF"}
+                <CheckSquare size={14} />
+                {selectedIds.size > 0 ? `多选 (${selectedIds.size})` : "多选"}
+              </Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={uploadingFile}
+                onClick={() => fileInputRef.current?.click()}
+              >
+                {uploadingFile ? <Loader2 size={14} className="animate-spin" /> : <Upload size={14} />}
+                {uploadingFile ? "上传中…" : "上传文件"}
               </Button>
               <Button size="sm" variant="secondary" onClick={() => void handleMountFolder()}>
                 <FolderGit2 size={14} /> 挂载代码
@@ -1238,7 +1670,7 @@ export function DocsCardWall({
                       type="button"
                       onClick={() => {
                         setCreateMenuOpen(false);
-                        pdfInputRef.current?.click();
+                        fileInputRef.current?.click();
                       }}
                       className="flex w-full items-center gap-2.5 rounded-[9px] px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-hover)] cursor-pointer border-0 bg-transparent"
                     >
@@ -1250,10 +1682,10 @@ export function DocsCardWall({
                       </span>
                       <span className="min-w-0 flex-1">
                         <span className="block truncate text-[12.5px] font-medium" style={{ color: "var(--ink-primary)" }}>
-                          上传 PDF
+                          上传文件
                         </span>
                         <span className="block truncate text-[10.5px]" style={{ color: "var(--ink-tertiary)" }}>
-                          导入本地 .pdf 文件在线预览与共享
+                          导入 PDF、ZIP 压缩包或办公文件预览与共享
                         </span>
                       </span>
                     </button>
@@ -1268,15 +1700,27 @@ export function DocsCardWall({
             <button
               type="button"
               onClick={() => setSelectedCategory(null)}
+              onDragOver={(e) => handleCategoryPillDragOver(e, "__all__")}
+              onDragLeave={(e) => handleCategoryPillDragLeave(e, "__all__")}
+              onDrop={(e) => handleCategoryPillDrop(e, null)}
+              title={draggingDocIds ? "松开以取消所选文档的分类" : undefined}
               className="tp-press inline-flex h-[32px] shrink-0 items-center gap-1.5 rounded-full px-3.5 text-[12.5px] font-medium transition-all duration-150 cursor-pointer"
               style={{
                 background: selectedCategory === null ? "var(--ink-primary)" : "var(--bg-subtle)",
                 color: selectedCategory === null ? "var(--bg-canvas)" : "var(--ink-secondary)",
                 border:
-                  selectedCategory === null
-                    ? "0.5px solid var(--ink-primary)"
-                    : "0.5px solid var(--edge-hairline)",
-                boxShadow: selectedCategory === null ? "var(--shadow-xs)" : "none",
+                  dragOverCategory === "__all__"
+                    ? "1px solid #0071E3"
+                    : selectedCategory === null
+                      ? "0.5px solid var(--ink-primary)"
+                      : "0.5px solid var(--edge-hairline)",
+                boxShadow:
+                  dragOverCategory === "__all__"
+                    ? "0 0 0 2px rgba(0, 113, 227, 0.35), 0 4px 12px rgba(0, 113, 227, 0.16)"
+                    : selectedCategory === null
+                      ? "var(--shadow-xs)"
+                      : "none",
+                transform: dragOverCategory === "__all__" ? "scale(1.04)" : undefined,
               }}
             >
               <span>全部</span>
@@ -1284,16 +1728,37 @@ export function DocsCardWall({
             </button>
             {customCategories.map((cat) => {
               const active = selectedCategory === cat;
+              const isDropTarget = dragOverCategory === cat;
               const count = categoryCounts.get(cat) ?? 0;
               return (
                 <div
                   key={cat}
+                  onDragOver={(e) => handleCategoryPillDragOver(e, cat)}
+                  onDragLeave={(e) => handleCategoryPillDragLeave(e, cat)}
+                  onDrop={(e) => handleCategoryPillDrop(e, cat)}
                   className="group/cat inline-flex h-[32px] shrink-0 items-center rounded-full transition-all duration-150"
                   style={{
-                    background: active ? "var(--ink-primary)" : "var(--bg-subtle)",
-                    color: active ? "var(--bg-canvas)" : "var(--ink-secondary)",
-                    border: active ? "0.5px solid var(--ink-primary)" : "0.5px solid var(--edge-hairline)",
-                    boxShadow: active ? "var(--shadow-xs)" : "none",
+                    background: isDropTarget
+                      ? "rgba(0, 113, 227, 0.12)"
+                      : active
+                        ? "var(--ink-primary)"
+                        : "var(--bg-subtle)",
+                    color: isDropTarget
+                      ? "#0071E3"
+                      : active
+                        ? "var(--bg-canvas)"
+                        : "var(--ink-secondary)",
+                    border: isDropTarget
+                      ? "1px solid #0071E3"
+                      : active
+                        ? "0.5px solid var(--ink-primary)"
+                        : "0.5px solid var(--edge-hairline)",
+                    boxShadow: isDropTarget
+                      ? "0 0 0 2px rgba(0, 113, 227, 0.35), 0 4px 12px rgba(0, 113, 227, 0.18)"
+                      : active
+                        ? "var(--shadow-xs)"
+                        : "none",
+                    transform: isDropTarget ? "scale(1.05)" : undefined,
                   }}
                 >
                   <button
@@ -1428,24 +1893,74 @@ export function DocsCardWall({
               const isRemoteDoc = ownership.isRemote;
               const docCategory = ((doc as DocWithCategory).category ?? "").trim() || null;
               const isCategoryMenuOpen = categoryMenuDocId === doc.id;
+              const isSelected = selectedIds.has(doc.id);
+              const isRenaming = renamingDocId === doc.id;
+              const isDraggingThis = draggingDocIds?.includes(doc.id) ?? false;
+              const showCheckbox = multiSelectMode || selectedIds.size > 0;
               return (
                 <div
                   key={doc.id}
-                  onClick={() => onOpenDoc(doc)}
+                  draggable={!isRenaming}
+                  onDragStart={(e) => {
+                    if (isRenaming) {
+                      e.preventDefault();
+                      return;
+                    }
+                    const idsToDrag = selectedIds.has(doc.id) ? Array.from(selectedIds) : [doc.id];
+                    e.dataTransfer.setData(DOC_DRAG_MIME, JSON.stringify(idsToDrag));
+                    e.dataTransfer.effectAllowed = "move";
+                    setDraggingDocIds(idsToDrag);
+                  }}
+                  onDragEnd={() => {
+                    setDraggingDocIds(null);
+                    setDragOverCategory(null);
+                  }}
+                  onClick={(e) => handleCardClick(e, doc)}
                   role="button"
                   tabIndex={0}
                   onKeyDown={(e) => {
+                    if (isRenaming) return;
                     if (e.key === "Enter" || e.key === " ") {
                       e.preventDefault();
-                      onOpenDoc(doc);
+                      if (multiSelectMode) toggleDocSelection(doc.id, false);
+                      else onOpenDoc(doc);
                     }
                   }}
                   className={cn(
-                    "group tp-press relative flex flex-col rounded-[18px] text-left transition-shadow hover:shadow-[var(--shadow-float)] cursor-pointer",
+                    "group tp-press relative flex flex-col rounded-[18px] text-left transition-all hover:shadow-[var(--shadow-float)] cursor-pointer",
                     isCategoryMenuOpen && "z-30",
+                    isDraggingThis && "opacity-55",
                   )}
-                  style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+                  style={{
+                    background: "var(--bg-elevated)",
+                    border: isSelected ? "1.5px solid #0071E3" : "0.5px solid var(--edge-hairline)",
+                    boxShadow: isSelected ? "0 0 0 2px rgba(0, 113, 227, 0.16)" : undefined,
+                  }}
                 >
+                  {/* Top-left multi-select checkbox */}
+                  <button
+                    type="button"
+                    aria-label={isSelected ? `取消选择 ${doc.title}` : `选择 ${doc.title}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      toggleDocSelection(doc.id, e.shiftKey);
+                    }}
+                    className={cn(
+                      "absolute top-2.5 left-2.5 z-20 flex h-5 w-5 items-center justify-center rounded-[6px] transition-all cursor-pointer",
+                      showCheckbox || isSelected
+                        ? "opacity-100"
+                        : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100",
+                    )}
+                    style={{
+                      background: isSelected ? "#0071E3" : "var(--bg-elevated)",
+                      border: isSelected ? "1px solid #0071E3" : "1px solid var(--edge-strong)",
+                      color: "#FFFFFF",
+                      boxShadow: "var(--shadow-xs)",
+                    }}
+                  >
+                    {isSelected ? <Check size={12} strokeWidth={2.6} /> : null}
+                  </button>
+
                   {!isRemoteDoc ? (
                     confirmTarget?.kind === "doc" && confirmTarget.id === doc.id ? (
                       <div
@@ -1500,7 +2015,7 @@ export function DocsCardWall({
                     style={{ background: "var(--bg-subtle)", borderBottom: "0.5px solid var(--edge-hairline)" }}
                   >
                     <DocThumbnail doc={doc} />
-                    {doc.kind !== "pdf" ? (
+                    {doc.kind !== "pdf" && !isFileDoc(doc) ? (
                       <span
                         className="pointer-events-none absolute right-2.5 bottom-2 inline-flex items-center gap-1 rounded-full px-2 py-0.5"
                         style={{
@@ -1513,15 +2028,70 @@ export function DocsCardWall({
                         }}
                       >
                         <Icon size={10.5} strokeWidth={1.7} />
-                        {KIND_LABEL[doc.kind]}
+                        {KIND_LABEL[doc.kind] ?? doc.kind}
                       </span>
                     ) : null}
                   </div>
                   <div className="flex flex-col gap-1.5 px-4 py-3">
                     <div className="flex items-center justify-between gap-1.5">
-                      <div className="min-w-0 flex-1 truncate" style={{ fontSize: 13.5, fontWeight: 600, color: "var(--ink-primary)" }}>
-                        {doc.title}
-                      </div>
+                      {isRenaming ? (
+                        <input
+                          autoFocus
+                          value={renameDraft}
+                          onChange={(e) => setRenameDraft(e.target.value)}
+                          onClick={(e) => e.stopPropagation()}
+                          onBlur={() => void commitInlineRename(doc)}
+                          onKeyDown={(e) => {
+                            e.stopPropagation();
+                            if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                              e.preventDefault();
+                              void commitInlineRename(doc);
+                            } else if (e.key === "Escape") {
+                              e.preventDefault();
+                              setRenamingDocId(null);
+                              setRenameDraft(doc.title);
+                            }
+                          }}
+                          className="min-w-0 flex-1 rounded-[6px] px-1.5 py-0.5 outline-none"
+                          style={{
+                            fontSize: 13,
+                            fontWeight: 600,
+                            color: "var(--ink-primary)",
+                            background: "var(--bg-subtle)",
+                            border: "0.5px solid #0071E3",
+                          }}
+                        />
+                      ) : (
+                        <div className="flex min-w-0 flex-1 items-center gap-1">
+                          <div
+                            className="min-w-0 truncate"
+                            style={{ fontSize: 13.5, fontWeight: 600, color: "var(--ink-primary)" }}
+                            title={!isRemoteDoc ? `${doc.title}（双击重命名）` : doc.title}
+                            onDoubleClick={(e) => {
+                              if (isRemoteDoc) return;
+                              e.stopPropagation();
+                              startInlineRename(doc);
+                            }}
+                          >
+                            {doc.title}
+                          </div>
+                          {!isRemoteDoc ? (
+                            <button
+                              type="button"
+                              aria-label={`重命名 ${doc.title}`}
+                              title="重命名"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                startInlineRename(doc);
+                              }}
+                              className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] border-0 bg-transparent opacity-0 transition-opacity group-hover:opacity-100 hover:bg-[var(--bg-subtle)] cursor-pointer"
+                              style={{ color: "var(--ink-muted)" }}
+                            >
+                              <Pencil size={10.5} strokeWidth={1.7} />
+                            </button>
+                          ) : null}
+                        </div>
+                      )}
                       <div
                         data-doc-category-popover
                         className="relative shrink-0"
@@ -1784,6 +2354,177 @@ export function DocsCardWall({
           )}
         </div>
       </div>
+
+      {/* Floating Bottom Multi-Select Action Bar */}
+      {selectedIds.size > 0 ? (
+        <div
+          className="absolute bottom-5 left-1/2 z-40 flex -translate-x-1/2 items-center gap-2 rounded-full px-3.5 py-2"
+          style={{
+            background: "color-mix(in srgb, var(--bg-elevated) 95%, transparent)",
+            border: "0.5px solid var(--edge-strong)",
+            boxShadow: "var(--shadow-float)",
+            backdropFilter: "blur(12px)",
+          }}
+        >
+          <span
+            className="tp-tabular shrink-0 pl-1"
+            style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ink-primary)" }}
+          >
+            已选 {selectedIds.size} 项
+          </span>
+
+          <span className="h-3.5 w-[0.5px] shrink-0" style={{ background: "var(--edge-hairline)" }} />
+
+          <button
+            type="button"
+            disabled={batchBusy}
+            onClick={() => {
+              if (selectedIds.size >= docs.length) {
+                clearSelection();
+              } else {
+                setSelectedIds(new Set(docs.map((d) => d.id)));
+              }
+            }}
+            className="tp-press inline-flex h-7 shrink-0 cursor-pointer items-center rounded-full border-0 bg-transparent px-2.5 transition-colors hover:bg-[var(--bg-subtle)]"
+            style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-secondary)" }}
+          >
+            {selectedIds.size >= docs.length ? "取消全选" : "全选"}
+          </button>
+
+          <button
+            type="button"
+            disabled={batchBusy}
+            onClick={() => {
+              clearSelection();
+              setMultiSelectMode(false);
+            }}
+            className="tp-press inline-flex h-7 shrink-0 cursor-pointer items-center rounded-full border-0 bg-transparent px-2.5 transition-colors hover:bg-[var(--bg-subtle)]"
+            style={{ fontSize: 12, fontWeight: 450, color: "var(--ink-tertiary)" }}
+          >
+            取消选择
+          </button>
+
+          <div data-batch-category-popover className="relative">
+            <button
+              type="button"
+              disabled={batchBusy}
+              onClick={() => {
+                setBatchConfirmDelete(false);
+                setBatchCategoryMenuOpen((v) => !v);
+              }}
+              className="tp-press inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-full px-3 transition-colors hover:bg-[var(--bg-hover)]"
+              style={{
+                background: "var(--bg-subtle)",
+                border: "0.5px solid var(--edge-hairline)",
+                fontSize: 12,
+                fontWeight: 500,
+                color: "var(--ink-primary)",
+              }}
+            >
+              <FolderInput size={13} strokeWidth={1.7} />
+              <span>移动到类别</span>
+              <ChevronDown size={12} className="opacity-70" />
+            </button>
+
+            {batchCategoryMenuOpen ? (
+              <div
+                className="tp-popover absolute right-0 bottom-full z-50 mb-2 w-[184px] p-1.5"
+                style={{ borderRadius: 12 }}
+              >
+                <div className="px-2 py-1" style={{ fontSize: 10.5, fontWeight: 500, color: "var(--ink-muted)" }}>
+                  移动 {selectedIds.size} 项到类别
+                </div>
+                <div className="flex max-h-[180px] flex-col gap-0.5 overflow-y-auto">
+                  {customCategories.map((cat) => (
+                    <button
+                      key={cat}
+                      type="button"
+                      disabled={batchBusy}
+                      onClick={() => void handleBatchMoveCategory(Array.from(selectedIds), cat)}
+                      className="flex w-full items-center gap-2 rounded-[7px] border-0 bg-transparent px-2 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
+                      style={{ fontSize: 12, color: "var(--ink-primary)" }}
+                    >
+                      <Tag size={11} className="shrink-0 opacity-65" />
+                      <span className="truncate">{cat}</span>
+                    </button>
+                  ))}
+                  {customCategories.length === 0 ? (
+                    <div className="px-2 py-1.5" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                      暂无自定义类别
+                    </div>
+                  ) : null}
+                </div>
+                <div className="my-1" style={{ borderTop: "0.5px solid var(--edge-hairline)" }} />
+                <button
+                  type="button"
+                  disabled={batchBusy}
+                  onClick={() => void handleBatchMoveCategory(Array.from(selectedIds), null)}
+                  className="flex w-full items-center gap-1.5 rounded-[7px] border-0 bg-transparent px-2 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
+                  style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}
+                >
+                  <X size={11} />
+                  <span>取消分类</span>
+                </button>
+              </div>
+            ) : null}
+          </div>
+
+          {batchConfirmDelete ? (
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                disabled={batchBusy}
+                onClick={() => void handleBatchDelete()}
+                className="tp-press inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-full border-0 px-3 text-[12px] font-medium text-white"
+                style={{ background: "var(--status-danger)" }}
+              >
+                {batchBusy ? <Loader2 size={12} className="animate-spin" /> : null}
+                <span>确认删除 {selectedIds.size} 项</span>
+              </button>
+              <button
+                type="button"
+                disabled={batchBusy}
+                onClick={() => setBatchConfirmDelete(false)}
+                className="inline-flex h-7 shrink-0 cursor-pointer items-center rounded-full border-0 bg-transparent px-2 text-[12px] hover:bg-[var(--bg-subtle)]"
+                style={{ color: "var(--ink-secondary)" }}
+              >
+                取消
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              disabled={batchBusy}
+              onClick={() => {
+                setBatchCategoryMenuOpen(false);
+                setBatchConfirmDelete(true);
+              }}
+              className="tp-press inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-full border-0 bg-transparent px-2.5 transition-colors hover:bg-red-500/10"
+              style={{ fontSize: 12, fontWeight: 500, color: "var(--status-danger)" }}
+            >
+              <Trash2 size={12.5} strokeWidth={1.75} />
+              <span>批量删除</span>
+            </button>
+          )}
+        </div>
+      ) : null}
+
+      {/* Brief Toast Feedback */}
+      {wallToast ? (
+        <div
+          className="pointer-events-none absolute top-4 left-1/2 z-50 flex -translate-x-1/2 items-center gap-1.5 rounded-full px-3.5 py-1.5"
+          style={{
+            background: "var(--ink-primary)",
+            color: "var(--bg-canvas)",
+            boxShadow: "var(--shadow-float)",
+            fontSize: 12,
+            fontWeight: 500,
+          }}
+        >
+          <Check size={13} strokeWidth={2.2} />
+          <span>{wallToast}</span>
+        </div>
+      ) : null}
 
       <Modal
         open={mountModal}

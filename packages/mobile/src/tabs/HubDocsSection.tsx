@@ -33,6 +33,7 @@ const MOBILE_DOC_KIND_LABEL: Record<DocKind, string> = {
   design: "UI 画布",
   code: "代码",
   media: "媒体导演",
+  file: "文件",
 };
 
 function getDocPreviewSummary(doc: DocItem): string | null {

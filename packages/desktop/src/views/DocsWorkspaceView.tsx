@@ -27,6 +27,7 @@ import { EmptyState } from "../components/Page.tsx";
 import { ShareAccessModal } from "../components/ShareAccessModal.tsx";
 import { desktopApi, normalizeNodeId } from "../lib/api.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
+import { ArchiveFileViewer } from "./docs/ArchiveFileViewer.tsx";
 import { SlideEditor } from "./docs/BoardAndSlideEditors.tsx";
 import { BoardEditor } from "./docs/BoardEditor.tsx";
 import { CodeIdeEditor } from "./docs/CodeIdeEditor.tsx";
@@ -40,7 +41,7 @@ import { PdfFileViewer } from "./docs/PdfFileViewer.tsx";
 import { PdfTemplateEditor } from "./docs/PdfTemplateEditor.tsx";
 import { SheetEditor } from "./docs/SheetEditor.tsx";
 import { UiDesignCanvas } from "./docs/UiDesignCanvas.tsx";
-import { DOC_KIND_LABEL, getDefaultDocCreatePayload } from "./docs/docTemplates.ts";
+import { DOC_KIND_LABEL, getDefaultDocCreatePayload, isFileDoc } from "./docs/docTemplates.ts";
 
 const API_ORIGIN =
   typeof window !== "undefined" && window.location.protocol === "file:" ? "http://127.0.0.1:19300" : "";
@@ -857,6 +858,17 @@ export function DocsWorkspaceView() {
               doc={activeDoc}
               readOnly={activeDocReadOnly}
               onOpenShare={!activeDocReadOnly ? () => setShareOpen(true) : undefined}
+            />
+          ) : isFileDoc(activeDoc) ? (
+            <ArchiveFileViewer
+              key={activeDoc.id}
+              doc={activeDoc}
+              readOnly={activeDocReadOnly}
+              onOpenShare={!activeDocReadOnly ? () => setShareOpen(true) : undefined}
+              onRenameTitle={async (nextTitle) => {
+                setTitleDraft(nextTitle);
+                await updateDocOptimistic(activeDoc.id, { title: nextTitle });
+              }}
             />
           ) : activeDoc.kind === "pdf_template" ? (
             <PdfTemplateEditor doc={activeDoc} readOnly={activeDocReadOnly} />

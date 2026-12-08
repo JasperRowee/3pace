@@ -53,6 +53,13 @@ import { handlePluginsI18nGetRoute, handlePluginsI18nMutationRoute } from "./rou
 import { handleSettingsGetRoute, handleSettingsMutationRoute } from "./routes-settings.ts";
 import { handleVoiceAndUpdaterGetRoute, handleVoiceAndUpdaterMutationRoute } from "./routes-voice-updater.ts";
 import { loadAssistantHeartbeatConfig } from "./runtime/assistant-heartbeat.ts";
+import {
+  ArchiveViewerError,
+  inferMimeTypeFromPath,
+  listZipEntries,
+  readZipEntryBuffer,
+  resolveDocAttachmentFilePath,
+} from "./runtime/archive-viewer.ts";
 import { getI18nState } from "./runtime/i18n-packs.ts";
 import { listImPlugins } from "./runtime/im-plugins.ts";
 import { exportDocToPdf } from "./runtime/pdf-export.ts";
@@ -651,6 +658,83 @@ export function createRequestHandler(
             }
           });
           stream.pipe(res);
+        }
+        return;
+      }
+      if (method === "GET" && (params = matchPath(pathname, "/api/docs/:id/archive"))) {
+        const docId = params.id!;
+        const doc = store.getSnapshotReadOnly().docs.find((d) => d.id === docId);
+        if (!doc) {
+          sendJson(res, 404, { ok: false, error: `Doc not found: ${docId}` });
+          return;
+        }
+        const zipPath = resolveDocAttachmentFilePath(store.dataDir, doc);
+        if (!zipPath) {
+          sendJson(res, 404, { ok: false, error: "Archive file not found" });
+          return;
+        }
+        try {
+          const entries = await listZipEntries(zipPath);
+          let totalFiles = 0;
+          let totalBytes = 0;
+          for (const entry of entries) {
+            if (!entry.isDir) {
+              totalFiles += 1;
+              totalBytes += entry.size;
+            }
+          }
+          const fileName = doc.fileName || doc.pdfFileName || path.basename(zipPath);
+          sendJson(res, 200, {
+            ok: true,
+            fileName,
+            totalFiles,
+            totalBytes,
+            entries,
+          });
+        } catch (err) {
+          const status = err instanceof ArchiveViewerError ? err.status : 400;
+          sendJson(res, status, {
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+        return;
+      }
+      if (method === "GET" && (params = matchPath(pathname, "/api/docs/:id/archive/entry"))) {
+        const docId = params.id!;
+        const entryPath = url.searchParams.get("path") ?? "";
+        const isDownload = url.searchParams.get("download") === "1" || url.searchParams.get("download") === "true";
+        const doc = store.getSnapshotReadOnly().docs.find((d) => d.id === docId);
+        if (!doc) {
+          sendJson(res, 404, { ok: false, error: `Doc not found: ${docId}` });
+          return;
+        }
+        const zipPath = resolveDocAttachmentFilePath(store.dataDir, doc);
+        if (!zipPath) {
+          sendJson(res, 404, { ok: false, error: "Archive file not found" });
+          return;
+        }
+        try {
+          const result = await readZipEntryBuffer(zipPath, entryPath);
+          const asciiFallback = result.fileName.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_") || "entry";
+          const disposition = isDownload ? "attachment" : "inline";
+          const contentType =
+            result.mime.startsWith("text/") || result.mime === "application/json"
+              ? `${result.mime}; charset=utf-8`
+              : result.mime;
+          res.writeHead(200, {
+            "Content-Type": contentType,
+            "Content-Length": String(result.buffer.length),
+            "Content-Disposition": `${disposition}; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(result.fileName)}`,
+            "X-Content-Type-Options": "nosniff",
+          });
+          res.end(result.buffer);
+        } catch (err) {
+          const status = err instanceof ArchiveViewerError ? err.status : 400;
+          sendJson(res, status, {
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          });
         }
         return;
       }
@@ -1620,12 +1704,81 @@ export function createRequestHandler(
           }
           delete createPayload.dataBase64;
           delete createPayload.fileName;
+        } else if (body.kind === "file") {
+          const dataBase64 = typeof body.dataBase64 === "string" ? body.dataBase64.trim() : "";
+          const rawTitle = typeof body.title === "string" && body.title.trim() ? body.title.trim() : "未命名文件";
+          const rawFileName =
+            typeof body.fileName === "string" && body.fileName.trim() ? body.fileName.trim() : rawTitle;
+          if (dataBase64) {
+            const inferredMime =
+              typeof body.fileMime === "string" && body.fileMime.trim()
+                ? body.fileMime.trim()
+                : inferMimeTypeFromPath(rawFileName);
+            const uploaded = saveUploadedAttachment(store, {
+              name: rawFileName,
+              mimeType: inferredMime,
+              dataBase64,
+            });
+            const ext = path.extname(rawFileName);
+            const stemTitle = ext ? rawFileName.slice(0, rawFileName.length - ext.length).trim() || rawFileName : rawFileName;
+            createPayload = {
+              ...body,
+              title: typeof body.title === "string" && body.title.trim() ? body.title.trim() : stemTitle,
+              kind: "file",
+              fileUrl: uploaded.attachment.url,
+              fileAttachmentId: uploaded.attachment.id,
+              fileName: uploaded.attachment.name,
+              fileSizeBytes: uploaded.attachment.sizeBytes,
+              fileMime: uploaded.attachment.mimeType,
+            };
+          }
+          delete createPayload.dataBase64;
         }
         const created = crud.createDoc(createPayload);
         if (created.ok && created.doc) {
           void p2pMiniApp.sync.pushDocUpdate(created.doc).catch(() => {});
         }
         return sendJson(res, 200, created);
+      }
+      if (method === "POST" && pathname === "/api/docs/batch") {
+        const action = body.action === "move_category" || body.action === "delete" ? body.action : null;
+        if (!action) {
+          return sendJson(res, 400, { ok: false, error: 'action must be "move_category" or "delete"' });
+        }
+        const ids = Array.isArray(body.ids)
+          ? body.ids.filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+          : [];
+        if (ids.length === 0) {
+          return sendJson(res, 400, { ok: false, error: "ids (non-empty array) is required" });
+        }
+        const result = crud.batchDocs({
+          ids,
+          action,
+          category: typeof body.category === "string" ? body.category : body.category === null ? null : undefined,
+          actorUserId: typeof body.actorUserId === "string" ? body.actorUserId : undefined,
+        });
+        if (action === "move_category" && "updatedDocs" in result) {
+          for (const doc of result.updatedDocs) {
+            void p2pMiniApp.sync.pushDocUpdate(doc).catch(() => {});
+          }
+          return sendJson(res, 200, {
+            ok: true,
+            updatedIds: result.updatedIds,
+            categories: result.categories,
+          });
+        }
+        if (action === "delete" && "deletedDocs" in result) {
+          const deletedAt = Date.now();
+          for (const doc of result.deletedDocs) {
+            p2pMiniApp.sync.recordDocTombstone(doc.id, deletedAt);
+            void p2pMiniApp.sync.pushDocDelete(doc.id, doc.projectId ?? null, deletedAt, doc).catch(() => {});
+          }
+          return sendJson(res, 200, {
+            ok: true,
+            deletedIds: result.deletedIds,
+          });
+        }
+        return sendJson(res, 200, result);
       }
       if (method === "POST" && pathname === "/api/docs/import-xlsx") {
         const base64 = typeof body.base64 === "string" ? body.base64 : "";

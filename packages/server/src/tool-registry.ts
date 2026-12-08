@@ -21,6 +21,16 @@ import {
 } from "@3pace/shared";
 import { saveUploadedAttachment } from "./attachments.ts";
 import {
+  ArchiveViewerError,
+  type ZipArchiveEntry,
+  inferMimeTypeFromPath,
+  isTextLikeArchiveEntry,
+  isZipArchiveDoc,
+  listZipEntriesSync,
+  readZipEntryBufferSync,
+  resolveDocAttachmentFilePath,
+} from "./runtime/archive-viewer.ts";
+import {
   generateImage,
   generateVideo,
   listAvailableMediaCapabilities,
@@ -157,9 +167,9 @@ export const TOOL_DESCRIPTORS: ToolDescriptor[] = [
   { name: "celine_watchlist_upsert", category: "automation", description: "新增或更新 Celine 持久化待办与去重账本条目 (celine-watchlist.json)", surface: "read" },
   { name: "request_login_card", category: "mini_app", description: "生成动态安全登录卡 (login_challenge)，让用户在安全表单中填写账号/密码/邮箱验证码，凭据仅在内存中透传绝不落盘", surface: "read" },
   { name: "render_pdf_template", category: "docs", description: "从 PDF 模板文档（支持多页按 pageName/pageIndex/allPages 选择与 overrides 覆盖字段）渲染矢量 A4 PDF 并可选直接发送到当前会话", surface: "read" },
-  { name: "import_local_files_to_docs", category: "docs", description: "批量导入本地文件或文件夹（支持 .pdf/.md/.txt/.csv/.json，目录最多递归 3 层）到 3pace 文档库（支持自定义分类、自动去重）或挂载目录到工作区", surface: "read" },
+  { name: "import_local_files_to_docs", category: "docs", description: "批量导入本地文件或文件夹（支持 .pdf/.zip/.docx/.xlsx/.pptx/.md/.txt/.csv/.json，目录最多递归 3 层）到 3pace 文档库（支持自定义分类、自动去重）或挂载目录到工作区", surface: "read" },
   { name: "list_docs", category: "docs", description: "列出或搜索 3pace 工作区文档与表格（支持按 projectId / category / kind / query 过滤）", surface: "read" },
-  { name: "read_doc", category: "docs", description: "读取 3pace 文档或表格完整内容（支持 docId 或 docTitle 模糊匹配，表格支持按 sheetTab 与 maxRows 切片读取）", surface: "read" },
+  { name: "read_doc", category: "docs", description: "读取 3pace 文档、表格或 .zip 压缩包内容（支持 docId 或 docTitle 模糊匹配；表格支持按 sheetTab 与 maxRows 切片读取；.zip 文档支持列出内部文件及通过 archiveEntryPath 预览指定条目）", surface: "read" },
   { name: "create_doc", category: "docs", description: "在 3pace 文档库中创建新文档或表格（自动规范化表格行并注册分类，实时同步桌面端/移动端/P2P）", surface: "doc_write" },
   { name: "update_doc", category: "docs", description: "更新 3pace 文档或表格（支持重命名、修改分类、替换或追加正文、以及表格精细操作 upsertSheetTab / updateSheetCells / deleteSheetTab）", surface: "doc_write" },
 ];
@@ -731,6 +741,7 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
       docTitle: typeof args.docTitle === "string" ? args.docTitle : undefined,
       sheetTab: typeof args.sheetTab === "string" ? args.sheetTab : undefined,
       maxRows: typeof args.maxRows === "number" ? args.maxRows : undefined,
+      archiveEntryPath: typeof args.archiveEntryPath === "string" ? args.archiveEntryPath : undefined,
     });
     if (!res.ok) {
       return { ok: false, status: "confirmation_required", code: res.code, reason: res.error };
@@ -2498,10 +2509,12 @@ export async function invokeRenderPdfTemplateAsync(
   };
 }
 
-const SUPPORTED_IMPORT_EXTENSIONS = new Set([".pdf", ".md", ".txt", ".csv", ".json"]);
+const SUPPORTED_IMPORT_EXTENSIONS = new Set([".pdf", ".md", ".txt", ".csv", ".json", ".zip", ".docx", ".xlsx", ".pptx"]);
+const BINARY_FILE_DOC_EXTENSIONS = new Set([".zip", ".docx", ".xlsx", ".pptx"]);
 const SKIPPED_IMPORT_DIRS = new Set([".git", "node_modules", ".next", "dist", "build", "__pycache__"]);
 const MAX_IMPORT_DIR_DEPTH = 3;
 const MAX_IMPORT_TEXT_BYTES = 2 * 1024 * 1024;
+const MAX_ARCHIVE_TEXT_PREVIEW_BYTES = 64 * 1024;
 
 function resolveUserLocalPath(raw: string): string {
   const trimmed = raw.trim();
@@ -2635,6 +2648,11 @@ export function importLocalFilesToDocs(
       .filter((d) => d.kind === "pdf" && typeof d.pdfFileName === "string" && d.pdfFileName.trim().length > 0)
       .map((d) => `${(d.projectId ?? "")}::${d.pdfFileName!.trim().toLowerCase()}`),
   );
+  const existingFileKeys = new Set(
+    existingDocs
+      .filter((d) => d.kind === "file" && typeof d.fileName === "string" && d.fileName.trim().length > 0)
+      .map((d) => `${(d.projectId ?? "")}::${d.fileName!.trim().toLowerCase()}`),
+  );
   const existingTextDocKeys = new Set(
     existingDocs
       .filter((d) => d.kind === "doc")
@@ -2676,6 +2694,43 @@ export function importLocalFilesToDocs(
           pdfAttachmentId: uploaded.attachment.id,
           pdfFileName: uploaded.attachment.name,
           pdfSizeBytes: uploaded.attachment.sizeBytes,
+          createdBy: input.createdByBotId ? "bot" : "person",
+          createdByBotId: input.createdByBotId ?? null,
+          createdAt: now,
+          updatedAt: now,
+        });
+      } catch {
+        skippedCount += 1;
+      }
+    } else if (BINARY_FILE_DOC_EXTENSIONS.has(ext)) {
+      const dedupeKey = `${projectId ?? ""}::${baseName.toLowerCase()}`;
+      if (existingFileKeys.has(dedupeKey)) {
+        skippedCount += 1;
+        continue;
+      }
+      try {
+        const mimeType = inferMimeTypeFromPath(baseName);
+        const uploaded = saveUploadedAttachment(store, {
+          name: baseName,
+          mimeType,
+          sourcePath: filePath,
+        });
+        existingFileKeys.add(dedupeKey);
+        stagedDocs.push({
+          id: makeId("doc"),
+          title: stemTitle,
+          kind: "file",
+          projectId,
+          groupId: null,
+          ...(category ? { category } : {}),
+          visibility,
+          grants: [],
+          content: "",
+          fileUrl: uploaded.attachment.url,
+          fileAttachmentId: uploaded.attachment.id,
+          fileName: uploaded.attachment.name,
+          fileSizeBytes: uploaded.attachment.sizeBytes,
+          fileMime: uploaded.attachment.mimeType,
           createdBy: input.createdByBotId ? "bot" : "person",
           createdByBotId: input.createdByBotId ?? null,
           createdAt: now,
@@ -2774,7 +2829,7 @@ export interface UpdateSheetCellsInput {
   updates: Array<{ row: number; col: number; value: string }>;
 }
 
-const ALLOWED_CREATE_DOC_KINDS = new Set<DocKind>(["doc", "sheet", "pdf_template", "board", "slide", "pdf"]);
+const ALLOWED_CREATE_DOC_KINDS = new Set<DocKind>(["doc", "sheet", "pdf_template", "board", "slide", "pdf", "file"]);
 
 function normalizeSheetCellInput(cell: unknown): SheetCell {
   if (typeof cell === "string") return { raw: cell };
@@ -2908,6 +2963,7 @@ export function listWorkspaceDocs(
           d.title ?? "",
           d.category ?? "",
           d.pdfFileName ?? "",
+          d.fileName ?? "",
           ...(d.sheets ?? []).map((s) => s.title ?? ""),
         ]
           .join(" ")
@@ -2928,6 +2984,9 @@ export function listWorkspaceDocs(
     updatedAt: d.updatedAt,
     ...(d.sheets && d.sheets.length > 0 ? { sheetTabs: d.sheets.map((s) => s.title) } : {}),
     ...(d.pdfFileName ? { pdfFileName: d.pdfFileName } : {}),
+    ...(d.fileName ? { fileName: d.fileName } : {}),
+    ...(d.fileMime ? { fileMime: d.fileMime } : {}),
+    ...(typeof d.fileSizeBytes === "number" ? { fileSizeBytes: d.fileSizeBytes } : {}),
   }));
 
   return { ok: true as const, total: filtered.length, docs };
@@ -2935,9 +2994,22 @@ export function listWorkspaceDocs(
 
 export function readWorkspaceDoc(
   store: ThreePaceStore,
-  input: { docId?: string; docTitle?: string; sheetTab?: string; maxRows?: number },
+  input: { docId?: string; docTitle?: string; sheetTab?: string; maxRows?: number; archiveEntryPath?: string },
 ):
-  | { ok: true; doc: Record<string, unknown> }
+  | {
+      ok: true;
+      doc: Record<string, unknown>;
+      archiveEntries?: ZipArchiveEntry[];
+      archiveEntry?: {
+        path: string;
+        name: string;
+        mime: string;
+        size: number;
+        binary: boolean;
+        truncated?: boolean;
+        content?: string;
+      };
+    }
   | { ok: false; code: string; error: string } {
   if (!input.docId?.trim() && !input.docTitle?.trim()) {
     return { ok: false, code: "INVALID_ARGS", error: "docId or docTitle is required" };
@@ -3004,20 +3076,87 @@ export function readWorkspaceDoc(
     }
   }
 
+  const docPayload: Record<string, unknown> = {
+    id: doc.id,
+    title: doc.title,
+    kind: doc.kind,
+    ...(doc.category ? { category: doc.category } : {}),
+    projectId: doc.projectId ?? null,
+    content: doc.content ?? "",
+    ...(formattedSheets ? { sheets: formattedSheets } : {}),
+    ...(doc.pdfUrl ? { pdfUrl: doc.pdfUrl } : {}),
+    ...(doc.pdfFileName ? { pdfFileName: doc.pdfFileName } : {}),
+    ...(doc.fileUrl ? { fileUrl: doc.fileUrl } : {}),
+    ...(doc.fileAttachmentId ? { fileAttachmentId: doc.fileAttachmentId } : {}),
+    ...(doc.fileName ? { fileName: doc.fileName } : {}),
+    ...(typeof doc.fileSizeBytes === "number" ? { fileSizeBytes: doc.fileSizeBytes } : {}),
+    ...(doc.fileMime ? { fileMime: doc.fileMime } : {}),
+    updatedAt: doc.updatedAt,
+  };
+
+  if (doc.kind === "file" && isZipArchiveDoc(doc)) {
+    const zipPath = resolveDocAttachmentFilePath(store.dataDir, doc);
+    if (!zipPath) {
+      return {
+        ok: false,
+        code: "ARCHIVE_NOT_FOUND",
+        error: `Zip archive attachment file not found for doc "${doc.title}" (${doc.id})`,
+      };
+    }
+    const requestedEntry = typeof input.archiveEntryPath === "string" ? input.archiveEntryPath.trim() : "";
+    try {
+      if (!requestedEntry) {
+        const archiveEntries = listZipEntriesSync(zipPath);
+        return {
+          ok: true,
+          doc: docPayload,
+          archiveEntries,
+        };
+      }
+      const entryRes = readZipEntryBufferSync(zipPath, requestedEntry);
+      if (isTextLikeArchiveEntry(entryRes.entryPath, entryRes.mime)) {
+        const truncated = entryRes.buffer.length > MAX_ARCHIVE_TEXT_PREVIEW_BYTES;
+        const slice = truncated ? entryRes.buffer.subarray(0, MAX_ARCHIVE_TEXT_PREVIEW_BYTES) : entryRes.buffer;
+        return {
+          ok: true,
+          doc: docPayload,
+          archiveEntry: {
+            path: entryRes.entryPath,
+            name: entryRes.fileName,
+            mime: entryRes.mime,
+            size: entryRes.size,
+            binary: false,
+            truncated,
+            content: slice.toString("utf8"),
+          },
+        };
+      }
+      return {
+        ok: true,
+        doc: docPayload,
+        archiveEntry: {
+          path: entryRes.entryPath,
+          name: entryRes.fileName,
+          mime: entryRes.mime,
+          size: entryRes.size,
+          binary: true,
+        },
+      };
+    } catch (err) {
+      if (err instanceof ArchiveViewerError) {
+        return { ok: false, code: err.code, error: err.message };
+      }
+      return {
+        ok: false,
+        code: "ARCHIVE_READ_FAILED",
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
   return {
     ok: true,
-    doc: {
-      id: doc.id,
-      title: doc.title,
-      kind: doc.kind,
-      ...(doc.category ? { category: doc.category } : {}),
-      projectId: doc.projectId ?? null,
-      content: doc.content ?? "",
-      ...(formattedSheets ? { sheets: formattedSheets } : {}),
-      ...(doc.pdfUrl ? { pdfUrl: doc.pdfUrl } : {}),
-      ...(doc.pdfFileName ? { pdfFileName: doc.pdfFileName } : {}),
-      updatedAt: doc.updatedAt,
-    },
+    doc: docPayload,
   };
 }
 

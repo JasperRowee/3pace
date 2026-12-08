@@ -1271,7 +1271,7 @@ const TOOLS = [
   {
     name: "import_local_files_to_docs",
     description:
-      "Import local files or folders (.pdf, .md, .txt, .csv, .json; folders scanned recursively up to depth 3) into 3pace Docs with optional category and deduplication, or mount folders into workspace mountedFolders.",
+      "Import local files or folders (.pdf, .zip, .docx, .xlsx, .pptx, .md, .txt, .csv, .json; folders scanned recursively up to depth 3) into 3pace Docs with optional category and deduplication, or mount folders into workspace mountedFolders.",
     annotations: SAFE_COLLAB_ANNOTATIONS,
     inputSchema: {
       type: "object",
@@ -1315,10 +1315,10 @@ const TOOLS = [
         category: { type: "string", description: "Optional document category filter (e.g. '产品报价', '合同发票')." },
         kind: {
           type: "string",
-          enum: ["doc", "sheet", "pdf_template", "pdf", "board", "slide"],
+          enum: ["doc", "sheet", "pdf_template", "pdf", "board", "slide", "file"],
           description: "Optional document kind filter.",
         },
-        query: { type: "string", description: "Optional search keyword matching title, category, pdfFileName, or sheet tab titles." },
+        query: { type: "string", description: "Optional search keyword matching title, category, pdfFileName, fileName, or sheet tab titles." },
         limit: { type: "integer", description: "Optional max number of docs to return (1-200, default 50)." },
       },
     },
@@ -1326,7 +1326,7 @@ const TOOLS = [
   {
     name: "read_doc",
     description:
-      "Read a 3pace workspace document or spreadsheet by exact docId or fuzzy docTitle. For sheets, returns all tabs or a specific sheetTab with rows up to maxRows (default 200).",
+      "Read a 3pace workspace document, spreadsheet, or .zip archive by exact docId or fuzzy docTitle. For sheets, returns all tabs or a specific sheetTab with rows up to maxRows (default 200). For .zip file docs, omit archiveEntryPath to list all entries, or pass archiveEntryPath to preview a specific entry (UTF-8 text up to 64 KB or binary metadata).",
     annotations: SAFE_COLLAB_ANNOTATIONS,
     inputSchema: {
       type: "object",
@@ -1335,6 +1335,10 @@ const TOOLS = [
         docTitle: { type: "string", description: "Fuzzy document title match (used when docId is omitted)." },
         sheetTab: { type: "string", description: "Optional specific sheet tab title to read." },
         maxRows: { type: "integer", description: "Optional max rows per sheet tab (default 200)." },
+        archiveEntryPath: {
+          type: "string",
+          description: "Optional relative path inside a .zip file doc (e.g. 'docs/README.md') to preview its contents.",
+        },
       },
     },
   },

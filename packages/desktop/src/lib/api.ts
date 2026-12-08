@@ -283,6 +283,31 @@ export interface UpdaterApplyResponse {
   error?: string;
 }
 
+export interface DocArchiveEntry {
+  path: string;
+  name: string;
+  isDir: boolean;
+  size: number;
+  compressedSize: number;
+  modifiedAt?: string | number | null;
+}
+
+export interface DocArchiveListResponse {
+  ok: boolean;
+  fileName?: string;
+  totalFiles?: number;
+  totalBytes?: number;
+  entries?: DocArchiveEntry[];
+  error?: string;
+}
+
+export interface BatchDocsResponse {
+  ok: boolean;
+  updated?: number;
+  deleted?: number;
+  error?: string;
+}
+
 const API_ORIGIN =
   typeof window !== "undefined" && window.location.protocol === "file:" ? "http://127.0.0.1:19300" : "";
 
@@ -844,15 +869,55 @@ export const desktopApi = {
     reqJson(`/api/bots/${encodeURIComponent(botId)}`, { method: "DELETE" }).then((r) => r.ok),
 
   async createDoc(
-    payload: Partial<DocItem> & {
+    payload: Omit<Partial<DocItem>, "kind" | "category"> & {
       title: string;
-      kind: DocItem["kind"];
+      kind: DocItem["kind"] | "file";
+      category?: string | null;
       dataBase64?: string;
       fileName?: string;
+      fileUrl?: string | null;
+      fileAttachmentId?: string | null;
+      fileSizeBytes?: number | null;
+      fileMime?: string | null;
     },
   ): Promise<DocItem | null> {
     const res = await reqJson<{ doc?: DocItem } & DocItem>("/api/docs", { method: "POST", body: JSON.stringify(payload) });
     return res.ok && res.data ? (res.data.doc ?? res.data) : null;
+  },
+
+  async listDocArchive(docId: string): Promise<DocArchiveListResponse> {
+    const res = await reqJson<DocArchiveListResponse>(
+      `/api/docs/${encodeURIComponent(docId)}/archive`,
+    );
+    if (!res.ok || !res.data) {
+      return {
+        ok: false,
+        error: res.data?.error ?? (res.status ? `读取压缩包失败 (HTTP ${res.status})` : "无法连接本机服务"),
+      };
+    }
+    return res.data;
+  },
+
+  buildDocArchiveEntryUrl(docId: string, entryPath: string, download?: boolean): string {
+    return `${API_ORIGIN}/api/docs/${encodeURIComponent(docId)}/archive/entry?path=${encodeURIComponent(entryPath)}${download ? "&download=1" : ""}`;
+  },
+
+  async batchDocs(payload: {
+    ids: string[];
+    action: "move_category" | "delete";
+    category?: string | null;
+  }): Promise<BatchDocsResponse> {
+    const res = await reqJson<BatchDocsResponse>("/api/docs/batch", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok || !res.data) {
+      return {
+        ok: false,
+        error: res.data?.error ?? (res.status ? `批量操作失败 (HTTP ${res.status})` : "无法连接本机服务"),
+      };
+    }
+    return res.data;
   },
 
   patchDoc: (docId: string, patch: Omit<Partial<DocItem>, "category"> & { category?: string | null }) =>

@@ -216,6 +216,15 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
           ...(body.pdfSizeBytes !== undefined
             ? { pdfSizeBytes: typeof body.pdfSizeBytes === "number" && Number.isFinite(body.pdfSizeBytes) ? body.pdfSizeBytes : null }
             : {}),
+          ...(typeof body.fileUrl === "string" && body.fileUrl.trim() ? { fileUrl: body.fileUrl.trim() } : {}),
+          ...(typeof body.fileAttachmentId === "string" && body.fileAttachmentId.trim()
+            ? { fileAttachmentId: body.fileAttachmentId.trim() }
+            : {}),
+          ...(typeof body.fileName === "string" && body.fileName.trim() ? { fileName: body.fileName.trim() } : {}),
+          ...(typeof body.fileSizeBytes === "number" && Number.isFinite(body.fileSizeBytes)
+            ? { fileSizeBytes: body.fileSizeBytes }
+            : {}),
+          ...(typeof body.fileMime === "string" && body.fileMime.trim() ? { fileMime: body.fileMime.trim() } : {}),
           createdBy: body.createdBy ?? "person",
           createdByBotId: body.createdByBotId ?? null,
           createdAt: now,
@@ -530,6 +539,23 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
         const { actorUserId: _a, botId: _b, threadId: _t, category: rawPatchCategory, ...patch } = body;
         const hasCategoryField = Object.prototype.hasOwnProperty.call(body, "category");
         Object.assign(doc, patch, { id: doc.id, updatedAt: Date.now() });
+        for (const field of ["fileUrl", "fileAttachmentId", "fileName", "fileMime"] as const) {
+          if (Object.prototype.hasOwnProperty.call(patch, field)) {
+            const rawVal = patch[field];
+            if (typeof rawVal === "string" && rawVal.trim()) {
+              doc[field] = rawVal.trim();
+            } else {
+              delete doc[field];
+            }
+          }
+        }
+        if (Object.prototype.hasOwnProperty.call(patch, "fileSizeBytes")) {
+          if (typeof patch.fileSizeBytes === "number" && Number.isFinite(patch.fileSizeBytes)) {
+            doc.fileSizeBytes = patch.fileSizeBytes;
+          } else {
+            delete doc.fileSizeBytes;
+          }
+        }
         if (hasCategoryField) {
           const trimmedCat = typeof rawPatchCategory === "string" ? rawPatchCategory.trim() : "";
           if (trimmedCat) {
@@ -568,6 +594,135 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
         snap.artifacts = snap.artifacts.filter((a) => a.docId !== docId);
         return { ok: true, deletedId: docId, deletedDoc };
       });
+    },
+
+    batchDocs(body: {
+      ids: string[];
+      action: "move_category" | "delete";
+      category?: string | null;
+      actorUserId?: string;
+    }) {
+      const uniqueIds = Array.from(
+        new Set(
+          (Array.isArray(body.ids) ? body.ids : [])
+            .filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+            .map((id) => id.trim()),
+        ),
+      );
+      if (uniqueIds.length === 0) {
+        const err = new Error("ids (non-empty array) is required") as Error & { status?: number };
+        err.status = 400;
+        throw err;
+      }
+      if (body.action === "move_category") {
+        const trimmedCat = typeof body.category === "string" ? body.category.trim() : "";
+        return store.mutate("docs_batch_moved", (snap) => {
+          const actorId =
+            typeof body.actorUserId === "string" && body.actorUserId.trim()
+              ? body.actorUserId.trim()
+              : snap.me.id || snap.me.irohNodeId || "u_me";
+          const isLocalActor =
+            actorId === snap.me.id ||
+            actorId === "me" ||
+            (Boolean(snap.me.irohNodeId) && normalizeNodeId(actorId) === normalizeNodeId(snap.me.irohNodeId));
+          const normMyNode = normalizeNodeId(snap.me.irohNodeId);
+          const userProjectIds = getUserProjectIds(snap, actorId);
+          const idSet = new Set(uniqueIds);
+          const now = Date.now();
+          const updatedIds: string[] = [];
+          const updatedDocs: DocItem[] = [];
+
+          for (const doc of snap.docs) {
+            if (!idSet.has(doc.id)) continue;
+            const normDocOwner = normalizeNodeId(doc.ownerId);
+            const normDocOwnerNode = normalizeNodeId(doc.ownerNodeId ?? "");
+            const isRemoteOwnedDoc =
+              doc.isRemoteShared === true ||
+              (Boolean(normDocOwnerNode) && (!normMyNode || normDocOwnerNode !== normMyNode));
+            const isOwner = isLocalActor
+              ? !isRemoteOwnedDoc &&
+                (doc.ownerId === actorId ||
+                  doc.ownerId === snap.me.id ||
+                  Boolean(normMyNode && normDocOwner && normMyNode === normDocOwner) ||
+                  Boolean(normMyNode && normDocOwnerNode && normMyNode === normDocOwnerNode))
+              : doc.ownerId === actorId ||
+                (Boolean(normDocOwnerNode) && normalizeNodeId(actorId) === normDocOwnerNode);
+            const explicitSelfGrants = (doc.grants ?? []).filter(
+              (g) =>
+                g.targetKind === "friend" &&
+                (g.targetId === actorId ||
+                  (isLocalActor &&
+                    (g.targetId === snap.me.id ||
+                      g.targetId === "me" ||
+                      (normMyNode && normalizeNodeId(g.targetId) === normMyNode)))),
+            );
+            const hasExplicitReadOnlySelfGrant =
+              explicitSelfGrants.length > 0 && !explicitSelfGrants.some((g) => canFileAccessWrite(g.access));
+            const isSharedWorkspaceDocForLocal =
+              isLocalActor &&
+              doc.visibility === "shared" &&
+              !hasExplicitReadOnlySelfGrant &&
+              (Boolean(doc.projectId && snap.projects.some((p) => p.id === doc.projectId)) ||
+                Boolean(doc.groupId && snap.groups.some((g) => g.id === doc.groupId && !g.removedByPeer)));
+
+            let writable = isOwner || isSharedWorkspaceDocForLocal;
+            if (!writable) {
+              const fa = checkFileAccess({ doc, userId: actorId, userProjectIds, requiredAccess: "write" });
+              if (fa.allowed) {
+                writable = true;
+              } else if (isLocalActor && normMyNode) {
+                writable = (doc.grants ?? []).some(
+                  (g) => g.targetKind === "friend" && canFileAccessWrite(g.access) && normalizeNodeId(g.targetId) === normMyNode,
+                );
+              }
+            }
+            if (!writable) continue;
+
+            if (trimmedCat) {
+              doc.category = trimmedCat;
+            } else {
+              delete doc.category;
+            }
+            doc.updatedAt = now;
+            updatedIds.push(doc.id);
+            updatedDocs.push(structuredClone(doc));
+          }
+
+          if (trimmedCat) {
+            const cats = (snap.docCategories ??= []);
+            if (!cats.includes(trimmedCat)) {
+              cats.push(trimmedCat);
+            }
+          }
+
+          return {
+            ok: true as const,
+            updatedIds,
+            updatedDocs,
+            categories: [...(snap.docCategories ?? [])],
+          };
+        });
+      }
+
+      if (body.action === "delete") {
+        return store.mutate("docs_batch_deleted", (snap) => {
+          const idSet = new Set(uniqueIds);
+          const deletedDocs = snap.docs.filter((d) => idSet.has(d.id));
+          const deletedIds = deletedDocs.map((d) => d.id);
+          const deletedIdSet = new Set(deletedIds);
+          snap.docs = snap.docs.filter((d) => !deletedIdSet.has(d.id));
+          snap.artifacts = snap.artifacts.filter((a) => !a.docId || !deletedIdSet.has(a.docId));
+          return {
+            ok: true as const,
+            deletedIds,
+            deletedDocs: deletedDocs.map((d) => structuredClone(d)),
+          };
+        });
+      }
+
+      const err = new Error(`Unsupported batch action: ${String(body.action)}`) as Error & { status?: number };
+      err.status = 400;
+      throw err;
     },
 
     createFolder(body: Partial<MountedFolder>) {

@@ -1,0 +1,11 @@
+{
+  "slug": "mini-kanban",
+  "name": "轻量化任务看板",
+  "shortDesc": "待办/进行中/已完成三栏看板，任意任务卡可一键呼叫隐身 AI 拆解子步骤",
+  "category": "work",
+  "icon": "kanban",
+  "accent": "#18181B",
+  "version": "1.0.0",
+  "permissions": ["ai.run", "storage", "inbox.push", "docs.write"],
+  "defaultPinToNav": false
+}

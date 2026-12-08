@@ -1,0 +1,11 @@
+{
+  "slug": "light-crm",
+  "name": "轻量 CRM 客户跟进本",
+  "shortDesc": "管理客户档案、阶段漏斗与沟通记录，会前由隐身 AI 生成客户简报与跟进话术",
+  "category": "business",
+  "icon": "users",
+  "accent": "#18181B",
+  "version": "1.0.0",
+  "permissions": ["ai.run", "storage", "inbox.push", "docs.write"],
+  "defaultPinToNav": false
+}

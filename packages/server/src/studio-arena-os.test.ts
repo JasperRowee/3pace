@@ -514,15 +514,17 @@ describe("Studio Skills, Thinking Modules, Workflows, Multi-Account CLI, OS Cont
     expect(boot.thinkingPresets?.map((p) => p.id)).toEqual(["preset_all_in"]);
     expect(boot.thinkingPresets?.map((p) => p.name)).toEqual(["全能默认"]);
     const allInPreset = boot.thinkingPresets!.find((p) => p.id === "preset_all_in")!;
-    expect(Object.keys(allInPreset.slotSkillMap)).toHaveLength(10);
+    expect(Object.keys(allInPreset.slotSkillMap)).toHaveLength(12);
     const expectedSlotSkills = [
       "sk_builtin_frontend",
       "sk_builtin_backend",
       "sk_builtin_mobile",
       "sk_builtin_ui_design",
       "sk_sp_planning",
+      "sk_sp_brainstorming",
       "sk_sp_debugging",
       "sk_sp_tdd",
+      "sk_sp_verification",
       "sk_sp_code_review",
       "sk_builtin_docs",
       "sk_builtin_research_ops",

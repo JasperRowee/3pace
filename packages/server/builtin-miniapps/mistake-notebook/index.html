@@ -1,0 +1,428 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>智能错题本</title>
+<style>
+:root{
+  --bg:#FFFFFF;--surface:#F7F7F8;--raised:#EFEFF1;--ink:#111113;--ink2:#4A4A50;--ink3:#8A8A90;
+  --line:rgba(0,0,0,.08);--line2:rgba(0,0,0,.14);--accent:#111113;--on-accent:#FFFFFF;
+  --ok:#1F9D55;--warn:#C27A12;--danger:#D93A3A;--ease:cubic-bezier(.22,1,.36,1);
+  --shadow:0 12px 40px rgba(0,0,0,.14);
+}
+@media (prefers-color-scheme:dark){html:not([data-theme="light"]){
+  --bg:#121212;--surface:#1A1A1C;--raised:#242426;--ink:#F2F2F2;--ink2:#C4C4C4;--ink3:#8E8E93;
+  --line:rgba(255,255,255,.08);--line2:rgba(255,255,255,.16);--accent:#F2F2F2;--on-accent:#121212;
+  --ok:#3FCF7F;--warn:#E6B85C;--danger:#FF6B6B;--shadow:0 12px 40px rgba(0,0,0,.5);
+}}
+html[data-theme="dark"]{
+  --bg:#121212;--surface:#1A1A1C;--raised:#242426;--ink:#F2F2F2;--ink2:#C4C4C4;--ink3:#8E8E93;
+  --line:rgba(255,255,255,.08);--line2:rgba(255,255,255,.16);--accent:#F2F2F2;--on-accent:#121212;
+  --ok:#3FCF7F;--warn:#E6B85C;--danger:#FF6B6B;--shadow:0 12px 40px rgba(0,0,0,.5);
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{background:var(--bg);color:var(--ink);overflow-x:hidden}
+body{font:14px/1.55 -apple-system,BlinkMacSystemFont,"SF Pro Text","Geist","PingFang SC","Helvetica Neue",sans-serif;-webkit-font-smoothing:antialiased;min-height:100vh;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+button,input,textarea{font:inherit;color:inherit}
+button{cursor:pointer;background:none;border:0;transition:transform .18s var(--ease),background .18s,opacity .18s}
+button:active:not(:disabled){transform:scale(.97)}
+button:disabled{opacity:.45;cursor:default}
+.num{font-variant-numeric:tabular-nums}
+.wrap{max-width:1120px;margin:0 auto;padding:28px 28px 48px}
+header{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;margin-bottom:22px;flex-wrap:wrap}
+h1{font-size:24px;font-weight:650;letter-spacing:-.02em}
+.sub{color:var(--ink3);font-size:13px;margin-top:2px}
+.acts{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.btn{height:34px;padding:0 16px;border-radius:999px;border:.5px solid var(--line2);font-size:13px;font-weight:500;display:inline-flex;align-items:center;justify-content:center;gap:6px;white-space:nowrap}
+.btn:hover:not(:disabled){background:var(--surface)}
+.btn.primary{background:var(--accent);color:var(--on-accent);border-color:transparent}
+.btn.primary:hover:not(:disabled){background:var(--accent);opacity:.86}
+.btn.sm{height:28px;padding:0 12px;font-size:12px}
+.btn.danger{color:var(--danger)}
+.icon-btn{width:32px;height:32px;border-radius:9px;display:grid;place-items:center;color:var(--ink2)}
+.icon-btn:hover{background:var(--surface)}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:20px}
+.stat{background:var(--surface);border-radius:16px;padding:14px 16px}
+.stat b{display:block;font-size:22px;font-weight:650;letter-spacing:-.02em}
+.stat span{font-size:12px;color:var(--ink3)}
+.toolbar{display:flex;gap:10px;align-items:center;justify-content:space-between;margin-bottom:14px;flex-wrap:wrap}
+.pills{display:flex;gap:6px;flex-wrap:wrap}
+.pill{height:28px;padding:0 12px;border-radius:999px;border:.5px solid var(--line2);font-size:12px;color:var(--ink2)}
+.pill.on{background:var(--accent);color:var(--on-accent);border-color:transparent}
+.seg{display:inline-flex;background:var(--surface);border-radius:999px;padding:3px;gap:2px;flex-wrap:wrap}
+.seg button{height:28px;padding:0 13px;border-radius:999px;font-size:12px;color:var(--ink3)}
+.seg button.on{background:var(--bg);color:var(--ink);box-shadow:0 1px 3px rgba(0,0,0,.08)}
+.search{height:32px;border-radius:999px;border:.5px solid var(--line2);background:var(--bg);padding:0 14px;font-size:13px;outline:none;width:200px}
+.search:focus{border-color:var(--ink3)}
+.grid{display:grid;grid-template-columns:minmax(280px,380px) minmax(0,1fr);gap:16px;align-items:start}
+.grid>*,.stat{min-width:0}
+.q,.ans div,.ai-box,.var .vq,.item .t{overflow-wrap:anywhere}
+.panel{border:.5px solid var(--line2);border-radius:18px;background:var(--bg);overflow:hidden}
+.list{max-height:calc(100vh - 290px);min-height:240px;overflow:auto}
+.item{display:block;width:100%;text-align:left;padding:13px 16px;border-bottom:.5px solid var(--line);border-radius:0}
+.item:last-child{border-bottom:0}
+.item:hover{background:var(--surface)}
+.item.on{background:var(--raised)}
+.item:active:not(:disabled){transform:none}
+.item .t{font-size:13.5px;line-height:1.5;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.item .m{display:flex;gap:6px;align-items:center;margin-top:6px;font-size:11.5px;color:var(--ink3);flex-wrap:wrap}
+.tag{display:inline-flex;align-items:center;height:20px;padding:0 8px;border-radius:999px;background:var(--surface);font-size:11px;color:var(--ink2)}
+.dots{display:inline-flex;gap:3px;margin-left:auto}
+.dots i{width:6px;height:6px;border-radius:50%;background:var(--line2)}
+.dots i.f{background:var(--ink)}
+.empty{padding:48px 20px;text-align:center;color:var(--ink3);font-size:13px}
+.detail{padding:22px 24px 24px}
+.d-head{display:flex;justify-content:space-between;gap:10px;align-items:center;margin-bottom:14px}
+.d-head .meta{font-size:12px;color:var(--ink3);display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.q{font-size:16px;line-height:1.75;white-space:pre-wrap;font-weight:500;margin-bottom:16px}
+.ans{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:16px}
+.ans div{background:var(--surface);border-radius:12px;padding:10px 12px;font-size:13px;white-space:pre-wrap}
+.ans small{display:block;font-size:11px;color:var(--ink3);margin-bottom:3px}
+.ans .wrong b{color:var(--danger);font-weight:500}
+.ans .right b{color:var(--ok);font-weight:500}
+.sec{border-top:.5px solid var(--line);padding-top:14px;margin-top:14px}
+.sec-h{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap}
+.sec-h h3{font-size:13px;font-weight:600}
+.note{font-size:13px;color:var(--ink2);white-space:pre-wrap}
+.ai-box{background:var(--surface);border-radius:12px;padding:12px 14px;font-size:13px;line-height:1.75;white-space:pre-wrap;color:var(--ink2)}
+.ai-box.err{color:var(--danger)}
+.var{border:.5px solid var(--line2);border-radius:12px;padding:11px 13px;margin-bottom:8px}
+.var .vq{font-size:13.5px;white-space:pre-wrap}
+.var .va{margin-top:8px;padding-top:8px;border-top:.5px solid var(--line);font-size:12.5px;color:var(--ink2);white-space:pre-wrap}
+.var button{font-size:12px;color:var(--ink3);margin-top:6px}
+.spin{width:13px;height:13px;border-radius:50%;border:1.6px solid currentColor;border-right-color:transparent;animation:sp .7s linear infinite;display:inline-block}
+@keyframes sp{to{transform:rotate(360deg)}}
+.back{display:none}
+/* modal */
+.mask{position:fixed;inset:0;background:rgba(0,0,0,.32);display:none;align-items:center;justify-content:center;padding:20px;z-index:20}
+.mask.show{display:flex;animation:fade .2s var(--ease)}
+@keyframes fade{from{opacity:0}}
+.modal{background:var(--bg);border-radius:20px;box-shadow:var(--shadow);width:100%;max-width:560px;max-height:calc(100vh - 40px);overflow:auto;padding:22px 22px 18px;border:.5px solid var(--line2)}
+.modal h2{font-size:17px;font-weight:650;margin-bottom:14px}
+.field{margin-bottom:12px}
+.field label{display:block;font-size:12px;color:var(--ink3);margin-bottom:6px}
+.inp{width:100%;border:.5px solid var(--line2);border-radius:12px;background:var(--surface);padding:9px 12px;font-size:13.5px;outline:none;resize:vertical}
+.inp:focus{border-color:var(--ink3);background:var(--bg)}
+.row2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.m-acts{display:flex;justify-content:flex-end;gap:8px;margin-top:16px;flex-wrap:wrap}
+.report{white-space:pre-wrap;font-size:13.5px;line-height:1.8;color:var(--ink2);background:var(--surface);border-radius:12px;padding:14px 16px;min-height:120px}
+.toast{position:fixed;left:50%;bottom:calc(24px + env(safe-area-inset-bottom));transform:translateX(-50%) translateY(20px);background:var(--accent);color:var(--on-accent);padding:9px 16px;border-radius:999px;font-size:13px;opacity:0;pointer-events:none;transition:all .25s var(--ease);z-index:40}
+.toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+@media (max-width:820px){
+  .wrap{padding:18px 16px 36px}
+  .stats{grid-template-columns:repeat(2,1fr);gap:8px}
+  .grid{grid-template-columns:minmax(0,1fr)}
+  .stat b{font-size:19px}
+  .list{max-height:none}
+  .grid.open .listp{display:none}
+  .grid:not(.open) .detp{display:none}
+  .back{display:inline-grid}
+  .toolbar>.acts{width:100%}
+  .search{width:auto;flex:1;min-width:160px}
+  .detail{padding:18px 16px}
+  .ans{grid-template-columns:1fr}
+  .row2{grid-template-columns:1fr}
+  .mask{align-items:flex-end;padding:0}
+  .modal{border-radius:20px 20px 0 0;max-height:92vh;padding-bottom:calc(18px + env(safe-area-inset-bottom))}
+}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div><h1>智能错题本</h1><div class="sub">记下错因，标注掌握度，用同类变式题巩固</div></div>
+    <div class="acts">
+      <button class="icon-btn" id="themeBtn" title="切换深浅色">◐</button>
+      <button class="btn" id="reportBtn">AI 错因周报</button>
+      <button class="btn primary" id="addBtn">＋ 记录错题</button>
+    </div>
+  </header>
+  <div class="stats">
+    <div class="stat"><b class="num" id="sTotal">0</b><span>错题总数</span></div>
+    <div class="stat"><b class="num" id="sTodo">0</b><span>待巩固</span></div>
+    <div class="stat"><b class="num" id="sDone">0</b><span>已掌握</span></div>
+    <div class="stat"><b class="num" id="sTop">—</b><span>最高频错因</span></div>
+  </div>
+  <div class="toolbar">
+    <div class="pills" id="subjPills"></div>
+    <div class="acts">
+      <div class="seg" id="mSeg"></div>
+      <input class="search" id="q" placeholder="搜索题干、答案或标签">
+    </div>
+  </div>
+  <div class="grid" id="grid">
+    <div class="panel listp"><div class="list" id="list"></div></div>
+    <div class="panel detp"><div id="detail"></div></div>
+  </div>
+</div>
+
+<div class="mask" id="editMask"><div class="modal">
+  <h2 id="editTitle">记录错题</h2>
+  <div class="field"><label>学科</label><div class="pills" id="fSubj"></div></div>
+  <div class="field"><label>题目</label><textarea class="inp" id="fQ" rows="4" placeholder="粘贴或输入原题"></textarea></div>
+  <div class="row2">
+    <div class="field"><label>我的答案</label><input class="inp" id="fMine" placeholder="当时怎么做的"></div>
+    <div class="field"><label>正确答案</label><input class="inp" id="fRight" placeholder="标准答案"></div>
+  </div>
+  <div class="field"><label>错因标签（可多选）</label><div class="pills" id="fTags"></div></div>
+  <div class="field"><label>笔记</label><textarea class="inp" id="fNote" rows="2" placeholder="哪一步卡住了？下次注意什么？"></textarea></div>
+  <div class="m-acts">
+    <button class="btn" data-close="editMask">取消</button>
+    <button class="btn primary" id="saveBtn">保存</button>
+  </div>
+</div></div>
+
+<div class="mask" id="repMask"><div class="modal">
+  <h2>AI 错因周报</h2>
+  <div class="report" id="repBody"></div>
+  <div class="m-acts">
+    <button class="btn" data-close="repMask">关闭</button>
+    <button class="btn" id="repCopy">复制</button>
+    <button class="btn" id="repInbox">推送到收件箱</button>
+    <button class="btn primary" id="repDoc">保存到 3pace 文档</button>
+  </div>
+</div></div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+(function(){
+'use strict';
+var KEY='mistake-notebook:v1';
+var SDK=window.threePaceApp||null;
+var $=function(id){return document.getElementById(id);};
+var SUBJECTS=['数学','物理','化学','英语','语文'];
+var CAUSES=['概念不清','审题不清','计算失误','公式记错','方法不会','粗心'];
+var LEVELS=['未懂','模糊','基本会','已掌握'];
+var state={items:[],theme:'auto'};
+var ui={subj:'全部',lvl:'all',q:'',sel:null,busy:{},showAns:{}};
+var form={subj:'数学',tags:[],editId:null};
+var reportText='';
+
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+function uid(){return 'm'+Date.now().toString(36)+Math.random().toString(36).slice(2,6);}
+function daysAgo(n){return Date.now()-n*86400000;}
+function fmtDate(t){var d=new Date(t);return (d.getMonth()+1)+'月'+d.getDate()+'日';}
+function toast(msg){var t=$('toast');t.textContent=msg;t.classList.add('show');clearTimeout(toast._t);toast._t=setTimeout(function(){t.classList.remove('show');},1800);}
+function find(id){for(var i=0;i<state.items.length;i++)if(state.items[i].id===id)return state.items[i];return null;}
+
+function sample(){
+  return [
+    {id:uid(),subject:'数学',question:'已知函数 f(x)=x²−2ax+3 在区间 [1,+∞) 上单调递增，求实数 a 的取值范围。',mine:'a ≥ 1',right:'a ≤ 1',tags:['概念不清','审题不清'],level:1,note:'对称轴 x=a 应在区间左侧，方向搞反了。',analysis:'',variants:[],created:daysAgo(1),reviews:1},
+    {id:uid(),subject:'物理',question:'质量为 2kg 的物体从 5m 高处自由下落，落地时速度大小为多少？（g 取 10m/s²）',mine:'5 m/s',right:'10 m/s',tags:['公式记错'],level:2,note:'v²=2gh，忘了开方前乘 2。',analysis:'',variants:[],created:daysAgo(3),reviews:2},
+    {id:uid(),subject:'英语',question:'选词填空：Neither the teacher nor the students ___ (be) aware of the change.',mine:'is',right:'were',tags:['概念不清'],level:0,note:'neither…nor 就近原则，谓语与 students 一致。',analysis:'',variants:[],created:daysAgo(2),reviews:0},
+    {id:uid(),subject:'化学',question:'配平：Fe₂O₃ + CO → Fe + CO₂，写出 CO 的化学计量数。',mine:'2',right:'3',tags:['计算失误','粗心'],level:3,note:'用得失电子守恒更快：Fe 得 6e⁻，C 失 2e⁻。',analysis:'',variants:[],created:daysAgo(6),reviews:4},
+    {id:uid(),subject:'数学',question:'从 1～10 中任取 2 个不同的数，求两数之和为偶数的概率。',mine:'1/2',right:'4/9',tags:['方法不会'],level:1,note:'和为偶数 = 同奇或同偶：(C(5,2)+C(5,2))/C(10,2)。',analysis:'',variants:[],created:daysAgo(0),reviews:0}
+  ];
+}
+
+/* ---------- 持久化 ---------- */
+function load(){
+  var p=SDK&&SDK.storage&&SDK.storage.get?Promise.resolve().then(function(){return SDK.storage.get(KEY);}).catch(function(){return null;}):Promise.resolve(null);
+  return p.then(function(v){
+    if(!v){try{v=JSON.parse(localStorage.getItem(KEY)||'null');}catch(e){v=null;}}
+    if(typeof v==='string'){try{v=JSON.parse(v);}catch(e){v=null;}}
+    if(v&&Array.isArray(v.items)){state.items=v.items;state.theme=v.theme||'auto';}
+    else{state.items=sample();save();}
+  });
+}
+function save(){
+  try{localStorage.setItem(KEY,JSON.stringify(state));}catch(e){}
+  if(SDK&&SDK.storage&&SDK.storage.set){Promise.resolve().then(function(){return SDK.storage.set(KEY,state);}).catch(function(){});}
+}
+function applyTheme(){
+  if(state.theme==='auto')document.documentElement.removeAttribute('data-theme');
+  else document.documentElement.setAttribute('data-theme',state.theme);
+}
+
+/* ---------- AI ---------- */
+function runAI(prompt,system){
+  if(!SDK||!SDK.ai||!SDK.ai.run)return Promise.reject(new Error('AI 暂不可用：请在 3pace 内打开此小程序'));
+  return Promise.resolve().then(function(){return SDK.ai.run({prompt:prompt,system:system,hidden:true});}).then(function(r){
+    var text=r&&(typeof r==='string'?r:r.text);
+    if(!text||(r&&r.ok===false))throw new Error((r&&r.error)||'AI 未返回内容，请稍后重试');
+    return String(text).trim();
+  });
+}
+function itemText(m){return '学科：'+m.subject+'\n题目：'+m.question+'\n我的答案：'+(m.mine||'（未作答）')+'\n正确答案：'+(m.right||'（未提供）')+'\n错因标签：'+(m.tags.join('、')||'无')+(m.note?'\n我的笔记：'+m.note:'');}
+var SYS='你是一位耐心、严谨的中学学科辅导老师。回答使用简体中文，纯文本，不使用 Markdown 标题和加粗符号，简洁分点。';
+
+function analyze(m){
+  ui.busy[m.id+'a']=true;m.analysisErr='';render();
+  runAI(itemText(m)+'\n\n请给出：1. 正确解题思路（分步，关键步骤说明理由）；2. 我错在哪一步、为什么会错；3. 一句话避坑提醒。控制在 250 字内。',SYS)
+    .then(function(t){m.analysis=t;save();toast('解析已生成');})
+    .catch(function(e){m.analysisErr=e.message||String(e);})
+    .then(function(){delete ui.busy[m.id+'a'];render();});
+}
+function parseVariants(t){
+  var s=t.indexOf('['),e=t.lastIndexOf(']');
+  if(s>=0&&e>s){try{var arr=JSON.parse(t.slice(s,e+1));if(Array.isArray(arr))return arr.filter(function(x){return x&&x.q;}).map(function(x){return{q:String(x.q),a:String(x.a||'')};});}catch(err){}}
+  return t.split(/\n(?=\d+[\.、])/).filter(function(x){return x.trim();}).map(function(x){return{q:x.trim(),a:''};});
+}
+function genVariants(m){
+  ui.busy[m.id+'v']=true;m.variantErr='';render();
+  runAI(itemText(m)+'\n\n请针对同一考点与同一错因，出 3 道难度递进的同类变式题。只输出 JSON 数组，不要其他文字，格式：[{"q":"题目","a":"答案与简要解析"}]',SYS)
+    .then(function(t){var v=parseVariants(t);if(!v.length)throw new Error('未能识别变式题，请重试');m.variants=v;save();toast('已生成 '+v.length+' 道变式题');})
+    .catch(function(e){m.variantErr=e.message||String(e);})
+    .then(function(){delete ui.busy[m.id+'v'];render();});
+}
+function weeklyReport(){
+  if(!state.items.length){toast('还没有错题');return;}
+  reportText='';$('repBody').innerHTML='<span class="spin"></span> 正在分析你的错题…';setRepBtns(false);$('repMask').classList.add('show');
+  var lines=state.items.map(function(m,i){return (i+1)+'. ['+m.subject+'] '+m.question.slice(0,60)+' | 错因：'+(m.tags.join('、')||'无')+' | 掌握度：'+LEVELS[m.level];}).join('\n');
+  runAI('以下是我的错题本：\n'+lines+'\n\n请生成一份错因周报：1. 高频错因与薄弱学科/考点；2. 每个薄弱点的针对性复习建议；3. 本周优先巩固的 3 道题（写序号与理由）。300 字内。',SYS)
+    .then(function(t){reportText=t;$('repBody').textContent=t;setRepBtns(true);})
+    .catch(function(e){$('repBody').innerHTML='<span style="color:var(--danger)">'+esc(e.message||String(e))+'</span>';});
+}
+function setRepBtns(on){['repCopy','repInbox','repDoc'].forEach(function(id){$(id).disabled=!on;});}
+
+/* ---------- 导出 ---------- */
+function itemMarkdown(m){
+  var s='## ['+m.subject+'] 错题\n\n'+m.question+'\n\n- 我的答案：'+(m.mine||'—')+'\n- 正确答案：'+(m.right||'—')+'\n- 错因：'+(m.tags.join('、')||'—')+'\n- 掌握度：'+LEVELS[m.level]+'\n';
+  if(m.note)s+='\n> '+m.note.replace(/\n/g,'\n> ')+'\n';
+  if(m.analysis)s+='\n### AI 解析\n\n'+m.analysis+'\n';
+  if(m.variants&&m.variants.length){s+='\n### 变式巩固题\n\n';m.variants.forEach(function(v,i){s+=(i+1)+'. '+v.q+'\n'+(v.a?'   - 答案：'+v.a.replace(/\n/g,' ')+'\n':'');});}
+  return s;
+}
+function copyText(t){
+  var p=SDK&&SDK.clipboard&&SDK.clipboard.copyText?Promise.resolve().then(function(){return SDK.clipboard.copyText(t);}):(navigator.clipboard?navigator.clipboard.writeText(t):Promise.reject());
+  return p.then(function(){toast('已复制');}).catch(function(){
+    var ta=document.createElement('textarea');ta.value=t;document.body.appendChild(ta);ta.select();
+    try{document.execCommand('copy');toast('已复制');}catch(e){toast('复制失败');}document.body.removeChild(ta);
+  });
+}
+function saveDoc(title,content){
+  if(!SDK||!SDK.docs||!SDK.docs.create){toast('文档功能需在 3pace 内使用');return;}
+  Promise.resolve().then(function(){return SDK.docs.create({title:title,content:content,category:'learning'});})
+    .then(function(){toast('已保存到 3pace 文档');}).catch(function(e){toast('保存失败：'+((e&&e.message)||'未知错误'));});
+}
+
+/* ---------- 渲染 ---------- */
+function filtered(){
+  var q=ui.q.trim().toLowerCase();
+  return state.items.filter(function(m){
+    if(ui.subj!=='全部'&&m.subject!==ui.subj)return false;
+    if(ui.lvl==='todo'&&m.level>=2)return false;
+    if(ui.lvl==='done'&&m.level<3)return false;
+    if(q&&(m.question+m.mine+m.right+m.tags.join(' ')+m.note).toLowerCase().indexOf(q)<0)return false;
+    return true;
+  }).sort(function(a,b){return a.level-b.level||b.created-a.created;});
+}
+function dots(l){var s='<span class="dots" title="'+LEVELS[l]+'">';for(var i=0;i<3;i++)s+='<i class="'+(i<l?'f':'')+'"></i>';return s+'</span>';}
+function renderStats(){
+  var it=state.items,cnt={};
+  it.forEach(function(m){m.tags.forEach(function(t){cnt[t]=(cnt[t]||0)+1;});});
+  var top='—',max=0;Object.keys(cnt).forEach(function(k){if(cnt[k]>max){max=cnt[k];top=k;}});
+  $('sTotal').textContent=it.length;
+  $('sTodo').textContent=it.filter(function(m){return m.level<2;}).length;
+  $('sDone').textContent=it.filter(function(m){return m.level>=3;}).length;
+  $('sTop').textContent=top;
+}
+function renderFilters(){
+  $('subjPills').innerHTML=['全部'].concat(SUBJECTS).map(function(s){return '<button class="pill'+(ui.subj===s?' on':'')+'" data-subj="'+s+'">'+s+'</button>';}).join('');
+  $('mSeg').innerHTML=[['all','全部'],['todo','待巩固'],['done','已掌握']].map(function(x){return '<button class="'+(ui.lvl===x[0]?'on':'')+'" data-lvl="'+x[0]+'">'+x[1]+'</button>';}).join('');
+}
+function renderList(){
+  var list=filtered();
+  if(!list.length){$('list').innerHTML='<div class="empty">'+(state.items.length?'没有符合条件的错题':'错题本还是空的<br>点击「记录错题」开始')+'</div>';return;}
+  $('list').innerHTML=list.map(function(m){
+    return '<button class="item'+(ui.sel===m.id?' on':'')+'" data-id="'+m.id+'"><div class="t">'+esc(m.question)+'</div><div class="m"><span>'+m.subject+'</span><span>·</span><span class="num">'+fmtDate(m.created)+'</span>'+m.tags.slice(0,2).map(function(t){return '<span class="tag">'+esc(t)+'</span>';}).join('')+dots(m.level)+'</div></button>';
+  }).join('');
+}
+function renderDetail(){
+  var m=find(ui.sel);
+  $('grid').classList.toggle('open',!!m);
+  if(!m){$('detail').innerHTML='<div class="empty">选择左侧错题查看详情<br>AI 会帮你拆解思路、出同类题</div>';return;}
+  var ab=ui.busy[m.id+'a'],vb=ui.busy[m.id+'v'];
+  var h='<div class="detail"><div class="d-head"><div class="meta"><button class="icon-btn back" data-act="back" title="返回">‹</button><span>'+m.subject+'</span><span>·</span><span class="num">'+fmtDate(m.created)+'</span><span>·</span><span class="num">复习 '+(m.reviews||0)+' 次</span></div>'+
+    '<div class="acts"><button class="btn sm" data-act="edit">编辑</button><button class="btn sm danger" data-act="del">删除</button></div></div>'+
+    '<div class="q">'+esc(m.question)+'</div>'+
+    '<div class="ans"><div class="wrong"><small>我的答案</small><b>'+esc(m.mine||'—')+'</b></div><div class="right"><small>正确答案</small><b>'+esc(m.right||'—')+'</b></div></div>'+
+    '<div class="pills" style="margin-bottom:12px">'+(m.tags.length?m.tags.map(function(t){return '<span class="tag">'+esc(t)+'</span>';}).join(''):'<span class="tag">未标注错因</span>')+'</div>'+
+    (m.note?'<div class="note">'+esc(m.note)+'</div>':'')+
+    '<div class="sec"><div class="sec-h"><h3>掌握度</h3><div class="seg">'+LEVELS.map(function(l,i){return '<button class="'+(m.level===i?'on':'')+'" data-level="'+i+'">'+l+'</button>';}).join('')+'</div></div></div>'+
+    '<div class="sec"><div class="sec-h"><h3>AI 解析思路</h3><button class="btn sm" data-act="analyze"'+(ab?' disabled':'')+'>'+(ab?'<span class="spin"></span> 解析中':(m.analysis?'重新解析':'生成解析'))+'</button></div>'+
+    (m.analysisErr?'<div class="ai-box err">'+esc(m.analysisErr)+'</div>':m.analysis?'<div class="ai-box">'+esc(m.analysis)+'</div>':'<div class="note" style="color:var(--ink3)">让 AI 拆解正确思路，并指出你错在哪一步。</div>')+'</div>'+
+    '<div class="sec"><div class="sec-h"><h3>同类变式巩固</h3><button class="btn sm" data-act="vary"'+(vb?' disabled':'')+'>'+(vb?'<span class="spin"></span> 出题中':(m.variants&&m.variants.length?'换一组':'生成 3 道变式题'))+'</button></div>'+
+    (m.variantErr?'<div class="ai-box err">'+esc(m.variantErr)+'</div>':'')+
+    (m.variants&&m.variants.length?m.variants.map(function(v,i){var k=m.id+'_'+i,open=ui.showAns[k];return '<div class="var"><div class="vq">'+(i+1)+'. '+esc(v.q)+'</div>'+(v.a?(open?'<div class="va">'+esc(v.a)+'</div>':'')+'<button data-ans="'+k+'">'+(open?'收起答案':'查看答案')+'</button>':'')+'</div>';}).join(''):(m.variantErr?'':'<div class="note" style="color:var(--ink3)">针对同一考点与错因出题，做对一题即可把掌握度往上调。</div>'))+'</div>'+
+    '<div class="sec"><div class="acts"><button class="btn sm" data-act="copy">复制 Markdown</button><button class="btn sm" data-act="doc">保存到 3pace 文档</button></div></div></div>';
+  $('detail').innerHTML=h;
+}
+function render(){renderStats();renderFilters();renderList();renderDetail();}
+
+/* ---------- 编辑 ---------- */
+function renderForm(){
+  $('fSubj').innerHTML=SUBJECTS.map(function(s){return '<button class="pill'+(form.subj===s?' on':'')+'" data-fsubj="'+s+'">'+s+'</button>';}).join('');
+  $('fTags').innerHTML=CAUSES.map(function(t){return '<button class="pill'+(form.tags.indexOf(t)>=0?' on':'')+'" data-ftag="'+t+'">'+t+'</button>';}).join('');
+}
+function openEdit(m){
+  form.editId=m?m.id:null;form.subj=m?m.subject:(ui.subj!=='全部'?ui.subj:'数学');form.tags=m?m.tags.slice():[];
+  $('editTitle').textContent=m?'编辑错题':'记录错题';
+  $('fQ').value=m?m.question:'';$('fMine').value=m?m.mine:'';$('fRight').value=m?m.right:'';$('fNote').value=m?m.note:'';
+  renderForm();$('editMask').classList.add('show');setTimeout(function(){$('fQ').focus();},60);
+}
+function saveEdit(){
+  var q=$('fQ').value.trim();if(!q){toast('请填写题目');$('fQ').focus();return;}
+  var data={subject:form.subj,question:q,mine:$('fMine').value.trim(),right:$('fRight').value.trim(),tags:form.tags.slice(),note:$('fNote').value.trim()};
+  if(form.editId){var m=find(form.editId);if(m){var changed=m.question!==data.question||m.right!==data.right;Object.keys(data).forEach(function(k){m[k]=data[k];});if(changed){m.analysis='';m.variants=[];}}}
+  else{var n=Object.assign({id:uid(),level:0,analysis:'',variants:[],created:Date.now(),reviews:0},data);state.items.unshift(n);ui.sel=n.id;}
+  save();$('editMask').classList.remove('show');render();toast(form.editId?'已更新':'已记录');
+}
+
+/* ---------- 事件 ---------- */
+document.addEventListener('click',function(e){
+  var b=e.target.closest('button');
+  if(!b){if(e.target.classList.contains('mask'))e.target.classList.remove('show');return;}
+  var d=b.dataset,m=find(ui.sel);
+  if(d.subj){ui.subj=d.subj;render();}
+  else if(d.lvl){ui.lvl=d.lvl;render();}
+  else if(d.id){ui.sel=d.id;render();if(window.innerWidth<=820)window.scrollTo(0,0);}
+  else if(d.close){$(d.close).classList.remove('show');}
+  else if(d.fsubj){form.subj=d.fsubj;renderForm();}
+  else if(d.ftag){var i=form.tags.indexOf(d.ftag);if(i>=0)form.tags.splice(i,1);else form.tags.push(d.ftag);renderForm();}
+  else if(d.ans){ui.showAns[d.ans]=!ui.showAns[d.ans];renderDetail();}
+  else if(d.level&&m){var lv=+d.level;if(lv!==m.level){m.reviews=(m.reviews||0)+1;m.level=lv;save();render();if(lv===3)toast('已掌握，继续保持');}}
+  else if(d.act&&m){
+    if(d.act==='back'){ui.sel=null;render();}
+    else if(d.act==='edit')openEdit(m);
+    else if(d.act==='del'){if(confirm('删除这道错题？')){state.items=state.items.filter(function(x){return x.id!==m.id;});ui.sel=null;save();render();toast('已删除');}}
+    else if(d.act==='analyze')analyze(m);
+    else if(d.act==='vary')genVariants(m);
+    else if(d.act==='copy')copyText(itemMarkdown(m));
+    else if(d.act==='doc')saveDoc('错题 · '+m.subject+' · '+m.question.slice(0,16),'# 错题记录\n\n'+itemMarkdown(m));
+  }
+});
+$('addBtn').onclick=function(){openEdit(null);};
+$('saveBtn').onclick=saveEdit;
+$('reportBtn').onclick=weeklyReport;
+$('q').oninput=function(){ui.q=this.value;renderList();};
+$('themeBtn').onclick=function(){
+  var dark=state.theme==='dark'||(state.theme==='auto'&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches);
+  state.theme=dark?'light':'dark';applyTheme();save();
+};
+$('repCopy').onclick=function(){if(reportText)copyText(reportText);};
+$('repDoc').onclick=function(){if(reportText)saveDoc('错因周报 · '+new Date().toLocaleDateString('zh-CN'),'# 错因周报\n\n'+reportText);};
+$('repInbox').onclick=function(){
+  if(!reportText)return;
+  if(!SDK||!SDK.inbox||!SDK.inbox.push){toast('收件箱需在 3pace 内使用');return;}
+  var todo=state.items.filter(function(m){return m.level<2;}).length;
+  Promise.resolve().then(function(){return SDK.inbox.push({title:'错因周报：'+todo+' 道待巩固',summary:reportText.slice(0,140),severity:'info',payload:{app:'mistake-notebook',report:reportText}});})
+    .then(function(){toast('已推送到收件箱');}).catch(function(){toast('推送失败，请稍后重试');});
+};
+document.addEventListener('keydown',function(e){
+  if(e.key==='Escape'){['editMask','repMask'].forEach(function(id){$(id).classList.remove('show');});}
+  if((e.metaKey||e.ctrlKey)&&e.key==='Enter'&&$('editMask').classList.contains('show'))saveEdit();
+});
+
+load().then(function(){
+  applyTheme();
+  if(window.innerWidth>820&&state.items.length)ui.sel=filtered()[0].id;
+  render();
+});
+})();
+</script>
+</body>
+</html>

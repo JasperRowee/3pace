@@ -1,0 +1,467 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>Prompt 提示词仓库</title>
+<style>
+  :root {
+    --bg: #ffffff; --surface: #f7f7f8; --raised: #efeff1; --ink: #111113; --ink2: #4a4a50; --ink3: #8a8a91;
+    --line: rgba(0,0,0,0.08); --line2: rgba(0,0,0,0.14); --accent: #111113; --on-accent: #ffffff;
+    --danger: #d93a3a; --ok: #1f9d55; --ease: cubic-bezier(0.22, 1, 0.36, 1);
+    --mono: "Geist Mono Variable", "SF Mono", ui-monospace, Menlo, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #121212; --surface: #18181a; --raised: #232326; --ink: #f2f2f2; --ink2: #c4c4c4; --ink3: #8d8d93;
+      --line: rgba(255,255,255,0.08); --line2: rgba(255,255,255,0.16); --accent: #f2f2f2; --on-accent: #121212;
+      --danger: #ff6b6b; --ok: #3fcf7f;
+    }
+  }
+  html[data-theme="dark"] {
+    --bg: #121212; --surface: #18181a; --raised: #232326; --ink: #f2f2f2; --ink2: #c4c4c4; --ink3: #8d8d93;
+    --line: rgba(255,255,255,0.08); --line2: rgba(255,255,255,0.16); --accent: #f2f2f2; --on-accent: #121212;
+    --danger: #ff6b6b; --ok: #3fcf7f;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink); }
+  body { font: 14px/1.55 "Geist Variable", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans", sans-serif; -webkit-font-smoothing: antialiased; }
+  button, input, textarea { font: inherit; color: inherit; }
+  button { cursor: pointer; border: 0; background: none; transition: transform .16s var(--ease), background .16s var(--ease), opacity .16s; }
+  button:active:not(:disabled) { transform: scale(0.97); }
+  button:disabled { opacity: .45; cursor: default; }
+  .app { display: grid; grid-template-columns: 280px minmax(0, 1fr) minmax(0, 0.92fr); height: 100vh; }
+  aside { border-right: 0.5px solid var(--line2); background: var(--surface); display: flex; flex-direction: column; min-height: 0; padding-top: env(safe-area-inset-top); }
+  .side-top { padding: 18px 16px 10px; }
+  .brand { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
+  h1 { font-size: 17px; letter-spacing: -0.02em; margin: 0; font-weight: 650; }
+  .search { width: 100%; border: 0.5px solid var(--line2); background: var(--bg); border-radius: 12px; padding: 8px 12px; outline: none; font-size: 13px; }
+  .search:focus { border-color: var(--ink3); }
+  .cats { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 10px; }
+  .pill { padding: 3px 10px; border-radius: 999px; font-size: 12px; color: var(--ink2); border: 0.5px solid var(--line); background: var(--bg); }
+  .pill.on { background: var(--accent); color: var(--on-accent); border-color: transparent; }
+  .pill .n { opacity: .55; margin-left: 4px; font-variant-numeric: tabular-nums; }
+  .list { flex: 1; overflow: auto; padding: 4px 8px 16px; }
+  .item { display: block; width: 100%; text-align: left; padding: 10px 10px; border-radius: 12px; margin-bottom: 2px; }
+  .item:hover { background: var(--raised); }
+  .item.on { background: var(--bg); box-shadow: 0 0 0 0.5px var(--line2), 0 1px 2px rgba(0,0,0,.05); }
+  .item .t { font-weight: 560; font-size: 13.5px; display: flex; gap: 6px; align-items: center; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .item .d { color: var(--ink3); font-size: 12px; margin-top: 2px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .item .m { color: var(--ink3); font-size: 11px; margin-top: 4px; display: flex; gap: 8px; font-variant-numeric: tabular-nums; }
+  .side-foot { padding: 10px 12px calc(12px + env(safe-area-inset-bottom)); border-top: 0.5px solid var(--line); display: flex; gap: 6px; flex-wrap: wrap; }
+  main, section.run { overflow: auto; min-height: 0; padding: 22px 26px 40px; padding-top: max(22px, env(safe-area-inset-top)); }
+  section.run { border-left: 0.5px solid var(--line2); }
+  .sec-h { font-size: 11.5px; font-weight: 600; color: var(--ink3); text-transform: uppercase; letter-spacing: .06em; margin: 0 0 10px; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .title-in { width: 100%; border: 0; outline: none; background: none; font-size: 22px; font-weight: 650; letter-spacing: -0.02em; padding: 0; margin-bottom: 4px; }
+  .desc-in { width: 100%; border: 0; outline: none; background: none; color: var(--ink2); padding: 0; margin-bottom: 14px; }
+  label.f { display: block; font-size: 12px; color: var(--ink2); margin: 16px 0 6px; font-weight: 550; }
+  textarea, input.in { width: 100%; border: 0.5px solid var(--line2); background: var(--surface); border-radius: 12px; padding: 10px 12px; outline: none; resize: vertical; transition: border-color .16s, background .16s; }
+  textarea:focus, input.in:focus { border-color: var(--ink3); background: var(--bg); }
+  textarea.code { font-family: var(--mono); font-size: 12.5px; line-height: 1.65; }
+  ::placeholder { color: var(--ink3); }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .between { justify-content: space-between; }
+  .btn { padding: 7px 14px; border-radius: 999px; border: 0.5px solid var(--line2); background: var(--bg); font-size: 13px; font-weight: 500; display: inline-flex; align-items: center; gap: 6px; }
+  .btn:hover:not(:disabled) { background: var(--surface); }
+  .btn.primary { background: var(--accent); color: var(--on-accent); border-color: transparent; }
+  .btn.primary:hover:not(:disabled) { background: var(--accent); opacity: .88; }
+  .btn.ghost { border-color: transparent; color: var(--ink2); }
+  .btn.sm { padding: 4px 10px; font-size: 12px; }
+  .btn.danger { color: var(--danger); }
+  .icon-btn { width: 28px; height: 28px; border-radius: 8px; display: inline-grid; place-items: center; color: var(--ink3); font-size: 15px; }
+  .icon-btn:hover { background: var(--raised); color: var(--ink); }
+  .star.on { color: var(--ink); }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip { font-family: var(--mono); font-size: 11.5px; padding: 2px 8px; border-radius: 7px; background: var(--raised); color: var(--ink2); }
+  .var-grid { display: grid; gap: 10px; }
+  .var-grid label { font-family: var(--mono); font-size: 12px; color: var(--ink2); display: block; margin-bottom: 4px; }
+  .preview { white-space: pre-wrap; font-family: var(--mono); font-size: 12px; line-height: 1.65; background: var(--surface); border: 0.5px solid var(--line); border-radius: 12px; padding: 12px; max-height: 220px; overflow: auto; color: var(--ink2); }
+  .preview mark { background: var(--raised); color: var(--ink); border-radius: 4px; padding: 0 2px; }
+  .preview mark.miss { background: none; color: var(--danger); text-decoration: underline dotted; }
+  .output { white-space: pre-wrap; border: 0.5px solid var(--line2); border-radius: 14px; padding: 14px; min-height: 120px; font-size: 13.5px; line-height: 1.7; }
+  .empty { color: var(--ink3); text-align: center; padding: 40px 12px; font-size: 13px; border: 0.5px dashed var(--line2); border-radius: 14px; }
+  .err { color: var(--danger); font-size: 12.5px; margin-top: 8px; }
+  .meta { color: var(--ink3); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+  .suggest { border: 0.5px solid var(--line2); border-radius: 14px; padding: 12px; margin-top: 12px; background: var(--surface); }
+  .spin { width: 13px; height: 13px; border: 1.6px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: sp .7s linear infinite; }
+  @keyframes sp { to { transform: rotate(360deg); } }
+  .toast { position: fixed; left: 50%; bottom: calc(24px + env(safe-area-inset-bottom)); transform: translate(-50%, 12px); background: var(--accent); color: var(--on-accent); padding: 8px 16px; border-radius: 999px; font-size: 13px; opacity: 0; pointer-events: none; transition: all .22s var(--ease); z-index: 9; }
+  .toast.show { opacity: 1; transform: translate(-50%, 0); }
+  .back { display: none; }
+  .add-cat { display: none; margin-top: 8px; }
+  .add-cat.show { display: flex; gap: 6px; }
+  .add-cat input { flex: 1; padding: 5px 10px; font-size: 12px; border-radius: 999px; }
+  hr.sep { border: 0; border-top: 0.5px solid var(--line); margin: 22px 0; }
+  @media (max-width: 1100px) {
+    .app { grid-template-columns: 250px minmax(0, 1fr); height: auto; min-height: 100vh; }
+    aside { position: sticky; top: 0; height: 100vh; }
+    main { overflow: visible; }
+    section.run { grid-column: 2; border-left: 0; border-top: 0.5px solid var(--line2); overflow: visible; }
+  }
+  @media (max-width: 760px) {
+    .app { display: block; }
+    aside { position: static; height: auto; min-height: 100vh; border-right: 0; }
+    .app.detail aside { display: none; }
+    .app:not(.detail) main, .app:not(.detail) section.run { display: none; }
+    main, section.run { padding: 16px 18px 28px; }
+    main { padding-top: max(14px, env(safe-area-inset-top)); }
+    .back { display: inline-flex; margin-bottom: 8px; margin-left: -8px; }
+    .title-in { font-size: 20px; }
+  }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation-duration: 0s !important; } }
+</style>
+</head>
+<body>
+<div class="app" id="app">
+  <aside>
+    <div class="side-top">
+      <div class="brand">
+        <h1>提示词仓库</h1>
+        <div class="row" style="gap:2px">
+          <button class="icon-btn" id="themeBtn" title="切换深浅色">◐</button>
+          <button class="btn primary sm" id="newBtn">＋ 新建</button>
+        </div>
+      </div>
+      <input class="search" id="search" placeholder="搜索标题、内容或变量…" />
+      <div class="cats" id="cats"></div>
+      <div class="add-cat" id="addCat"><input class="in" id="catInput" placeholder="新分类名称" maxlength="12" /><button class="btn sm" id="catOk">添加</button></div>
+    </div>
+    <div class="list" id="list"></div>
+    <div class="side-foot">
+      <button class="btn ghost sm" id="exportDocBtn">导出到文档</button>
+      <button class="btn ghost sm" id="exportJsonBtn">复制 JSON</button>
+      <button class="btn ghost sm" id="clearBtn">清空示例</button>
+    </div>
+  </aside>
+  <main id="editor"></main>
+  <section class="run" id="runner"></section>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+(function () {
+  "use strict";
+  const SDK = window.threePaceApp || null;
+  const KEY = "prompt-vault:v1";
+  const VAR_RE = /\{\{\s*([^{}|]+?)\s*(?:\|([^{}]*))?\}\}/g;
+  const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const fmtTime = (t) => { const d = new Date(t); const p = (n) => String(n).padStart(2, "0"); return `${d.getMonth() + 1}/${d.getDate()} ${p(d.getHours())}:${p(d.getMinutes())}`; };
+
+  const mk = (o) => Object.assign({ id: uid(), title: "", desc: "", cat: "写作", system: "", body: "", fav: false, uses: 0, values: {}, runs: [], updatedAt: Date.now() }, o);
+  const SAMPLE = () => {
+    const prompts = [
+      mk({ title: "小红书种草文案", desc: "按产品卖点生成口语化种草笔记", cat: "营销", fav: true, uses: 12,
+        system: "你是资深小红书内容运营，擅长真实、口语化、有画面感的种草笔记，避免夸张广告腔。",
+        body: "请为「{{产品名}}」写一篇小红书种草笔记。\n\n目标人群：{{目标人群|25-35 岁都市白领}}\n核心卖点：{{卖点}}\n语气：{{语气|真诚分享，像朋友安利}}\n\n要求：\n1. 标题 20 字内，带 1 个 emoji\n2. 正文 300 字左右，分 3-4 段\n3. 结尾给 5 个话题标签",
+        values: { "产品名": "冷萃挂耳咖啡", "卖点": "3 分钟冷泡、不苦不酸、独立包装好携带" }, updatedAt: Date.now() - 3600e3 }),
+      mk({ title: "代码审查助手", desc: "找 Bug、可读性与性能问题", cat: "编程", uses: 8,
+        system: "You are a senior {{语言|TypeScript}} engineer doing a strict but kind code review. Reply in Chinese.",
+        body: "请审查下面的 {{语言|TypeScript}} 代码，按「严重 Bug / 潜在风险 / 可读性 / 性能」四类列出问题，每条给出修改建议与示例代码。\n\n```\n{{代码}}\n```",
+        values: { "代码": "function sum(arr) {\n  let s;\n  for (let i = 0; i <= arr.length; i++) s += arr[i];\n  return s;\n}" }, updatedAt: Date.now() - 86400e3 }),
+      mk({ title: "会议纪要整理", desc: "把杂乱记录整理成结构化纪要", cat: "办公", fav: true, uses: 21,
+        system: "你是高效的行政助理，输出简洁结构化的中文会议纪要。",
+        body: "以下是「{{会议主题}}」的原始记录，请整理成纪要：\n- 结论（3 条以内）\n- 待办（负责人 + 截止日期）\n- 遗留问题\n\n原始记录：\n{{原始记录}}",
+        values: { "会议主题": "Q1 产品规划", "原始记录": "小王说登录页转化低 要改版 下周五前出稿；老李觉得推送太频繁 先降到每天一次；定价还没定 下次再讨论" }, updatedAt: Date.now() - 2 * 86400e3 }),
+      mk({ title: "中英地道互译", desc: "意译优先，保留专业术语", cat: "翻译", uses: 5,
+        system: "你是专业译者，译文自然地道，避免翻译腔。",
+        body: "把下面内容翻译成{{目标语言|英文}}，风格：{{风格|商务正式}}。专有名词保留原文并在首次出现时括注。\n\n{{原文}}",
+        values: { "原文": "我们的产品坚持本地优先，所有数据默认只存在你的设备上。" }, updatedAt: Date.now() - 4 * 86400e3 }),
+      mk({ title: "苏格拉底式学习导师", desc: "用提问引导理解一个概念", cat: "学习", uses: 3,
+        system: "你是耐心的苏格拉底式导师，一次只问一个问题，不直接给答案。",
+        body: "我想理解「{{概念}}」。我的基础是：{{我的基础|高中数学}}。请先用一个生活类比引入，然后通过 3 个循序渐进的问题引导我思考。",
+        values: { "概念": "贝叶斯定理" }, updatedAt: Date.now() - 6 * 86400e3 })
+    ];
+    return { cats: ["写作", "营销", "编程", "办公", "翻译", "学习"], prompts, selId: prompts[0].id, filter: "全部", theme: "" };
+  };
+
+  let state = SAMPLE();
+  let query = "", busy = "", lastError = "", suggestion = null, detail = false;
+
+  async function load() {
+    let data = null;
+    try { if (SDK && SDK.storage) data = await SDK.storage.get(KEY); } catch (e) { data = null; }
+    if (!data) { try { data = JSON.parse(localStorage.getItem(KEY) || "null"); } catch (e) { data = null; } }
+    if (data && typeof data === "object" && Array.isArray(data.prompts)) state = Object.assign(SAMPLE(), data, { prompts: data.prompts.map(mk) });
+  }
+  let saveTimer = null;
+  function save() {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(async () => {
+      const snap = JSON.parse(JSON.stringify(state));
+      try { localStorage.setItem(KEY, JSON.stringify(snap)); } catch (e) {}
+      try { if (SDK && SDK.storage) await SDK.storage.set(KEY, snap); } catch (e) {}
+    }, 300);
+  }
+  let toastTimer = null;
+  function toast(msg) { const t = $("toast"); t.textContent = msg; t.classList.add("show"); clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove("show"), 1800); }
+  async function copy(text) {
+    try { if (SDK && SDK.clipboard) await SDK.clipboard.copyText(text); else await navigator.clipboard.writeText(text); toast("已复制"); }
+    catch (e) { const ta = document.createElement("textarea"); ta.value = text; document.body.appendChild(ta); ta.select(); try { document.execCommand("copy"); toast("已复制"); } catch (_) { toast("复制失败"); } ta.remove(); }
+  }
+
+  // ---------- variables ----------
+  function parseVars(p) {
+    const seen = new Map();
+    for (const src of [p.system, p.body]) {
+      for (const m of String(src || "").matchAll(VAR_RE)) {
+        const name = m[1].trim();
+        if (!seen.has(name)) seen.set(name, m[2] != null ? m[2] : "");
+        else if (!seen.get(name) && m[2]) seen.set(name, m[2]);
+      }
+    }
+    return [...seen.entries()].map(([name, def]) => ({ name, def }));
+  }
+  const valOf = (p, v) => { const x = p.values[v.name]; return x != null && x !== "" ? x : v.def; };
+  function fill(p, text) {
+    const vars = parseVars(p);
+    return String(text || "").replace(VAR_RE, (_, n) => { const v = vars.find((x) => x.name === n.trim()); return v ? valOf(p, v) : ""; });
+  }
+  function previewHtml(p) {
+    const vars = parseVars(p);
+    let out = "", last = 0; const src = p.body || "";
+    for (const m of src.matchAll(VAR_RE)) {
+      out += esc(src.slice(last, m.index));
+      const v = vars.find((x) => x.name === m[1].trim()); const val = v ? valOf(p, v) : "";
+      out += val ? `<mark>${esc(val)}</mark>` : `<mark class="miss">{{${esc(m[1].trim())}}}</mark>`;
+      last = m.index + m[0].length;
+    }
+    return out + esc(src.slice(last));
+  }
+  const missing = (p) => parseVars(p).filter((v) => !valOf(p, v));
+
+  // ---------- render ----------
+  const cur = () => state.prompts.find((p) => p.id === state.selId) || null;
+  function visible() {
+    const q = query.trim().toLowerCase();
+    return state.prompts
+      .filter((p) => state.filter === "全部" || (state.filter === "★ 收藏" ? p.fav : p.cat === state.filter))
+      .filter((p) => !q || [p.title, p.desc, p.body, p.system].join("\n").toLowerCase().includes(q))
+      .sort((a, b) => (b.fav - a.fav) || (b.updatedAt - a.updatedAt));
+  }
+  function renderSide() {
+    const count = (c) => c === "全部" ? state.prompts.length : c === "★ 收藏" ? state.prompts.filter((p) => p.fav).length : state.prompts.filter((p) => p.cat === c).length;
+    $("cats").innerHTML = ["全部", "★ 收藏", ...state.cats].map((c) => `<button class="pill ${state.filter === c ? "on" : ""}" data-c="${esc(c)}">${esc(c)}<span class="n">${count(c)}</span></button>`).join("") + `<button class="pill" data-add="1" title="新增分类">＋</button>`;
+    const items = visible();
+    $("list").innerHTML = items.length ? items.map((p) => `
+      <button class="item ${p.id === state.selId ? "on" : ""}" data-id="${p.id}">
+        <div class="t">${p.fav ? "★ " : ""}${esc(p.title || "未命名提示词")}</div>
+        <div class="d">${esc(p.desc || p.body.slice(0, 40) || "空白")}</div>
+        <div class="m"><span>${esc(p.cat)}</span><span>${parseVars(p).length} 变量</span><span>试跑 ${p.uses}</span></div>
+      </button>`).join("") : `<div class="empty" style="margin:8px">没有匹配的提示词</div>`;
+  }
+  function renderEditor() {
+    const p = cur(); const el = $("editor");
+    if (!p) { el.innerHTML = `<div class="empty" style="margin-top:60px">选择左侧提示词，或点击「＋ 新建」</div>`; return; }
+    const vars = parseVars(p);
+    el.innerHTML = `
+      <button class="btn ghost sm back" data-act="back">‹ 全部提示词</button>
+      <div class="row between" style="margin-bottom:6px">
+        <span class="meta">更新于 ${fmtTime(p.updatedAt)}</span>
+        <div class="row" style="gap:2px">
+          <button class="icon-btn star ${p.fav ? "on" : ""}" data-act="fav" title="收藏">${p.fav ? "★" : "☆"}</button>
+          <button class="btn ghost sm" data-act="dup">复制一份</button>
+          <button class="btn ghost sm danger" data-act="del">删除</button>
+        </div>
+      </div>
+      <input class="title-in" data-k="title" value="${esc(p.title)}" placeholder="提示词标题" />
+      <input class="desc-in" data-k="desc" value="${esc(p.desc)}" placeholder="一句话说明用途" />
+      <div class="cats">${state.cats.map((c) => `<button class="pill ${p.cat === c ? "on" : ""}" data-cat="${esc(c)}">${esc(c)}</button>`).join("")}</div>
+      <label class="f">系统设定 System（可选）</label>
+      <textarea class="code" data-k="system" rows="3" placeholder="例如：你是一名资深产品经理…">${esc(p.system)}</textarea>
+      <label class="f">提示词正文 · 用 {{变量}} 或 {{变量|默认值}} 定义占位</label>
+      <textarea class="code" data-k="body" rows="12" placeholder="请为「{{产品名}}」写一段…">${esc(p.body)}</textarea>
+      <div class="row between" style="margin-top:10px">
+        <div class="chips" id="varChips">${vars.map((v) => `<span class="chip">{{${esc(v.name)}}}</span>`).join("") || `<span class="meta">暂无变量</span>`}</div>
+        <button class="btn sm" data-act="optimize" ${busy ? "disabled" : ""}>${busy === "opt" ? '<span class="spin"></span>优化中…' : "✦ AI 优化提示词"}</button>
+      </div>
+      ${suggestion && suggestion.id === p.id ? `
+        <div class="suggest">
+          <div class="sec-h">AI 优化建议 <span class="row" style="gap:4px"><button class="btn sm" data-act="rejectOpt">忽略</button><button class="btn primary sm" data-act="applyOpt">采用</button></span></div>
+          <div class="preview" style="max-height:260px">${esc(suggestion.text)}</div>
+        </div>` : ""}`;
+  }
+  function renderRunner() {
+    const p = cur(); const el = $("runner");
+    if (!p) { el.innerHTML = ""; return; }
+    const vars = parseVars(p); const miss = missing(p); const last = p.runs[0];
+    el.innerHTML = `
+      <div class="sec-h">填入变量 <span class="meta">${vars.length ? `${vars.length - miss.length}/${vars.length} 已填` : ""}</span></div>
+      ${vars.length ? `<div class="var-grid">${vars.map((v) => `
+        <div><label>${esc(v.name)}${v.def ? ` <span class="meta">· 默认 ${esc(v.def)}</span>` : ""}</label>
+        <textarea data-var="${esc(v.name)}" rows="${(p.values[v.name] || "").length > 60 || /\n/.test(p.values[v.name] || "") ? 4 : 1}" placeholder="${esc(v.def || "输入 " + v.name)}">${esc(p.values[v.name] || "")}</textarea></div>`).join("")}</div>` : `<div class="meta">正文中没有变量，可直接试跑。</div>`}
+      <div class="sec-h" style="margin-top:20px">最终提示词预览 <button class="btn ghost sm" data-act="copyFilled">复制</button></div>
+      <div class="preview" id="preview">${previewHtml(p) || '<span class="meta">正文为空</span>'}</div>
+      <div class="row" style="margin-top:14px">
+        <button class="btn primary" data-act="run" ${busy || !p.body.trim() ? "disabled" : ""}>${busy === "run" ? '<span class="spin"></span>隐身 AI 运行中…' : "▶ 隐身试跑"}</button>
+        ${vars.length ? `<button class="btn ghost sm" data-act="resetVars">清空变量</button>` : ""}
+      </div>
+      ${lastError ? `<div class="err">${esc(lastError)}</div>` : ""}
+      <hr class="sep" />
+      <div class="sec-h">运行结果 ${last ? `<span class="meta">${fmtTime(last.at)}${last.model ? " · " + esc(last.model) : ""}</span>` : ""}</div>
+      ${last ? `
+        <div class="output">${esc(last.text)}</div>
+        <div class="row" style="margin-top:10px">
+          <button class="btn sm" data-act="copyOut">复制结果</button>
+          <button class="btn sm" data-act="saveDoc">保存到 3pace 文档</button>
+          <button class="btn sm" data-act="inbox">推送到收件箱</button>
+          ${p.runs.length > 1 ? `<button class="btn ghost sm" data-act="prevRun">上一次结果 (${p.runs.length - 1})</button>` : ""}
+        </div>` : `<div class="empty">填好变量后点击「隐身试跑」，结果不会出现在任何聊天里</div>`}`;
+  }
+  function render() { renderSide(); renderEditor(); renderRunner(); $("app").classList.toggle("detail", detail); }
+  function touch(p) { p.updatedAt = Date.now(); save(); }
+
+  // ---------- AI ----------
+  async function ai(opts) {
+    if (!SDK || !SDK.ai || typeof SDK.ai.run !== "function") throw new Error("当前不在 3pace 环境中，AI 暂不可用（可在 3pace 小程序内打开）。");
+    const res = await SDK.ai.run(Object.assign({ hidden: true, model: "auto" }, opts));
+    if (!res || res.ok === false || !String(res.text || "").trim()) throw new Error((res && res.error) || "AI 没有返回内容，请稍后重试。");
+    return res;
+  }
+  async function runPrompt() {
+    const p = cur(); if (!p || busy) return;
+    const miss = missing(p);
+    if (miss.length) { lastError = `还有变量未填写：${miss.map((v) => v.name).join("、")}`; renderRunner(); return; }
+    busy = "run"; lastError = ""; renderEditor(); renderRunner();
+    try {
+      const sys = fill(p, p.system).trim();
+      const res = await ai({ prompt: fill(p, p.body), system: sys || undefined });
+      p.runs.unshift({ at: Date.now(), text: String(res.text).trim(), model: res.model || "" });
+      p.runs = p.runs.slice(0, 5); p.uses += 1; touch(p);
+    } catch (e) { lastError = "试跑失败：" + (e && e.message ? e.message : String(e)); }
+    busy = ""; render();
+  }
+  async function optimize() {
+    const p = cur(); if (!p || busy || !p.body.trim()) { if (p && !p.body.trim()) toast("正文为空"); return; }
+    busy = "opt"; lastError = ""; renderEditor(); renderRunner();
+    try {
+      const res = await ai({
+        system: "你是提示词工程专家。改写用户的提示词模板，使其目标更明确、结构更清晰、输出格式更可控。必须完整保留所有 {{变量}} / {{变量|默认值}} 占位符的原样写法，可以新增少量有价值的变量。只输出改写后的提示词正文，不要任何解释、前言或代码块围栏。",
+        prompt: `提示词用途：${p.title}${p.desc ? "（" + p.desc + "）" : ""}\n\n原提示词：\n${p.body}`
+      });
+      suggestion = { id: p.id, text: String(res.text).trim().replace(/^```[\w-]*\n?|\n?```$/g, "") };
+    } catch (e) { lastError = "优化失败：" + (e && e.message ? e.message : String(e)); toast("AI 优化失败"); }
+    busy = ""; render();
+  }
+
+  // ---------- integrations ----------
+  function promptMd(p) {
+    const vars = parseVars(p);
+    return `## ${p.title || "未命名提示词"}\n\n> ${p.desc || "—"} · 分类：${p.cat}\n\n` +
+      (p.system ? "**System**\n\n```\n" + p.system + "\n```\n\n" : "") + "**Prompt**\n\n```\n" + p.body + "\n```\n\n" +
+      (vars.length ? "变量：" + vars.map((v) => "`" + v.name + (v.def ? "=" + v.def : "") + "`").join("、") + "\n" : "");
+  }
+  async function saveDoc() {
+    const p = cur(); const last = p && p.runs[0]; if (!last) return;
+    const content = `# ${p.title} · 试跑结果\n\n运行时间：${new Date(last.at).toLocaleString()}${last.model ? "　模型：" + last.model : ""}\n\n## 输入提示词\n\n\`\`\`\n${fill(p, p.body)}\n\`\`\`\n\n## 输出\n\n${last.text}\n`;
+    if (!SDK || !SDK.docs) { copy(content); toast("未连接 3pace，已复制 Markdown"); return; }
+    try { await SDK.docs.create({ title: `${p.title} · 试跑结果`, content, category: "提示词" }); toast("已保存到 3pace 文档"); }
+    catch (e) { toast("保存失败：" + (e.message || e)); }
+  }
+  async function pushInbox() {
+    const p = cur(); const last = p && p.runs[0]; if (!last) return;
+    if (!SDK || !SDK.inbox) { toast("当前环境不支持收件箱"); return; }
+    try { await SDK.inbox.push({ title: `提示词试跑：${p.title}`, summary: last.text.slice(0, 160), severity: "info", payload: { promptId: p.id, output: last.text } }); toast("已推送到收件箱"); }
+    catch (e) { toast("推送失败：" + (e.message || e)); }
+  }
+  async function exportAll() {
+    if (!state.prompts.length) { toast("仓库为空"); return; }
+    const content = `# 提示词仓库导出\n\n共 ${state.prompts.length} 条 · ${new Date().toLocaleString()}\n\n` + state.cats.concat(["其他"]).map((c) => {
+      const ps = state.prompts.filter((p) => (c === "其他" ? !state.cats.includes(p.cat) : p.cat === c));
+      return ps.length ? `# ${c}\n\n` + ps.map(promptMd).join("\n---\n\n") : "";
+    }).filter(Boolean).join("\n");
+    if (!SDK || !SDK.docs) { copy(content); toast("未连接 3pace，已复制 Markdown"); return; }
+    try { await SDK.docs.create({ title: "提示词仓库导出", content, category: "提示词" }); toast("已导出到 3pace 文档"); }
+    catch (e) { toast("导出失败：" + (e.message || e)); }
+  }
+
+  // ---------- events ----------
+  $("list").addEventListener("click", (e) => { const b = e.target.closest(".item"); if (!b) return; state.selId = b.dataset.id; suggestion = null; lastError = ""; detail = true; save(); render(); window.scrollTo(0, 0); });
+  $("cats").addEventListener("click", (e) => {
+    const b = e.target.closest("button"); if (!b) return;
+    if (b.dataset.add) { $("addCat").classList.toggle("show"); $("catInput").focus(); return; }
+    state.filter = b.dataset.c; save(); renderSide();
+  });
+  function addCat() {
+    const v = $("catInput").value.trim(); if (!v) return;
+    if (state.cats.includes(v) || v === "全部" || v === "★ 收藏") { toast("分类已存在"); return; }
+    state.cats.push(v); $("catInput").value = ""; $("addCat").classList.remove("show"); save(); render();
+  }
+  $("catOk").onclick = addCat;
+  $("catInput").addEventListener("keydown", (e) => { if (e.key === "Enter") addCat(); if (e.key === "Escape") $("addCat").classList.remove("show"); });
+  $("search").addEventListener("input", (e) => { query = e.target.value; renderSide(); });
+  $("newBtn").onclick = () => {
+    const cat = state.cats.includes(state.filter) ? state.filter : (state.cats[0] || "写作");
+    if (!state.cats.includes(cat)) state.cats.push(cat);
+    const p = mk({ title: "新提示词", cat, body: "请帮我{{任务}}，要求：{{要求|简洁清晰}}" });
+    state.prompts.unshift(p); state.selId = p.id; detail = true; suggestion = null; lastError = ""; query = ""; $("search").value = "";
+    save(); render(); const t = document.querySelector(".title-in"); if (t) { t.focus(); t.select(); }
+  };
+  $("clearBtn").onclick = () => {
+    if (!confirm("清空全部提示词？此操作不可撤销。")) return;
+    state.prompts = []; state.selId = null; detail = false; suggestion = null; save(); render(); toast("已清空");
+  };
+  $("exportDocBtn").onclick = exportAll;
+  $("exportJsonBtn").onclick = () => copy(JSON.stringify({ cats: state.cats, prompts: state.prompts.map(({ runs, ...rest }) => rest) }, null, 2));
+  $("themeBtn").onclick = () => {
+    const dark = state.theme ? state.theme === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
+    state.theme = dark ? "light" : "dark"; document.documentElement.dataset.theme = state.theme; save();
+  };
+
+  $("editor").addEventListener("input", (e) => {
+    const p = cur(); const k = e.target.dataset.k; if (!p || !k) return;
+    p[k] = e.target.value; touch(p);
+    if (k === "body" || k === "system") {
+      const vars = parseVars(p);
+      $("varChips").innerHTML = vars.map((v) => `<span class="chip">{{${esc(v.name)}}}</span>`).join("") || `<span class="meta">暂无变量</span>`;
+      renderRunner();
+    }
+    renderSide();
+  });
+  $("editor").addEventListener("click", (e) => {
+    const p = cur(); if (!p) return;
+    const cb = e.target.closest("[data-cat]"); if (cb) { p.cat = cb.dataset.cat; touch(p); render(); return; }
+    const b = e.target.closest("[data-act]"); if (!b) return;
+    const act = b.dataset.act;
+    if (act === "back") { detail = false; render(); }
+    else if (act === "fav") { p.fav = !p.fav; save(); render(); }
+    else if (act === "dup") { const c = mk(Object.assign(JSON.parse(JSON.stringify(p)), { id: uid(), title: p.title + " 副本", fav: false, uses: 0, runs: [], updatedAt: Date.now() })); state.prompts.unshift(c); state.selId = c.id; save(); render(); toast("已复制一份"); }
+    else if (act === "del") {
+      if (!confirm(`删除「${p.title || "未命名提示词"}」？`)) return;
+      state.prompts = state.prompts.filter((x) => x.id !== p.id); const nx = visible()[0] || state.prompts[0];
+      state.selId = nx ? nx.id : null; detail = false; suggestion = null; save(); render(); toast("已删除");
+    }
+    else if (act === "optimize") optimize();
+    else if (act === "applyOpt" && suggestion) { p.body = suggestion.text; suggestion = null; touch(p); render(); toast("已采用优化版本"); }
+    else if (act === "rejectOpt") { suggestion = null; renderEditor(); }
+  });
+  $("runner").addEventListener("input", (e) => {
+    const p = cur(); const name = e.target.dataset.var; if (!p || name == null) return;
+    p.values[name] = e.target.value; save();
+    $("preview").innerHTML = previewHtml(p) || '<span class="meta">正文为空</span>';
+    const vars = parseVars(p), miss = missing(p); const m = $("runner").querySelector(".sec-h .meta");
+    if (m) m.textContent = `${vars.length - miss.length}/${vars.length} 已填`;
+  });
+  $("runner").addEventListener("keydown", (e) => { if ((e.metaKey || e.ctrlKey) && e.key === "Enter") { e.preventDefault(); runPrompt(); } });
+  $("runner").addEventListener("click", (e) => {
+    const p = cur(); const b = e.target.closest("[data-act]"); if (!p || !b) return;
+    const act = b.dataset.act;
+    if (act === "run") runPrompt();
+    else if (act === "copyFilled") copy((p.system ? fill(p, p.system) + "\n\n" : "") + fill(p, p.body));
+    else if (act === "resetVars") { p.values = {}; lastError = ""; save(); renderRunner(); }
+    else if (act === "copyOut" && p.runs[0]) copy(p.runs[0].text);
+    else if (act === "saveDoc") saveDoc();
+    else if (act === "inbox") pushInbox();
+    else if (act === "prevRun" && p.runs.length > 1) { p.runs.push(p.runs.shift()); save(); renderRunner(); }
+  });
+
+  load().then(() => {
+    if (state.theme) document.documentElement.dataset.theme = state.theme;
+    if (!cur() && state.prompts[0]) state.selId = state.prompts[0].id;
+    detail = false; render();
+  });
+})();
+</script>
+</body>
+</html>

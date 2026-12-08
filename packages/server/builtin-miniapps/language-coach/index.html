@@ -1,0 +1,521 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>外语精读与口语陪练</title>
+<style>
+:root{
+  --bg:#FFFFFF;--surface:#F7F7F8;--raised:#EFEFF1;--ink:#111113;--ink2:#4A4A50;--ink3:#8A8A90;
+  --line:rgba(0,0,0,.08);--line2:rgba(0,0,0,.14);--accent:#111113;--on-accent:#FFFFFF;
+  --ok:#1F9D55;--danger:#D93A3A;--ease:cubic-bezier(.22,1,.36,1);--shadow:0 12px 40px rgba(0,0,0,.12);
+}
+@media (prefers-color-scheme:dark){html:not([data-theme="light"]){
+  --bg:#121212;--surface:#1A1A1C;--raised:#242426;--ink:#F2F2F2;--ink2:#C4C4C4;--ink3:#8E8E93;
+  --line:rgba(255,255,255,.08);--line2:rgba(255,255,255,.16);--accent:#F2F2F2;--on-accent:#121212;
+  --ok:#3FCF7F;--danger:#FF6B6B;--shadow:0 12px 40px rgba(0,0,0,.5);
+}}
+html[data-theme="dark"]{
+  --bg:#121212;--surface:#1A1A1C;--raised:#242426;--ink:#F2F2F2;--ink2:#C4C4C4;--ink3:#8E8E93;
+  --line:rgba(255,255,255,.08);--line2:rgba(255,255,255,.16);--accent:#F2F2F2;--on-accent:#121212;
+  --ok:#3FCF7F;--danger:#FF6B6B;--shadow:0 12px 40px rgba(0,0,0,.5);
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{background:var(--bg);color:var(--ink)}
+body{font:14px/1.55 -apple-system,BlinkMacSystemFont,"SF Pro Text","Geist","PingFang SC","Helvetica Neue",sans-serif;-webkit-font-smoothing:antialiased;min-height:100vh;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+button,input,textarea{font:inherit;color:inherit}
+button{cursor:pointer;background:none;border:0;transition:transform .18s var(--ease),background .18s,opacity .18s}
+button:active:not(:disabled){transform:scale(.97)}
+button:disabled{opacity:.45;cursor:default}
+.num{font-variant-numeric:tabular-nums}
+.wrap{max-width:1160px;margin:0 auto;padding:28px 28px 48px}
+header{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;margin-bottom:22px;flex-wrap:wrap}
+h1{font-size:24px;font-weight:650;letter-spacing:-.02em}
+.sub{color:var(--ink3);font-size:13px;margin-top:2px}
+.hdr-actions{display:flex;gap:8px;align-items:center}
+.btn{height:34px;padding:0 16px;border-radius:999px;border:.5px solid var(--line2);font-size:13px;font-weight:500;display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+.btn:hover:not(:disabled){background:var(--surface)}
+.btn.primary{background:var(--accent);color:var(--on-accent);border-color:transparent}
+.btn.primary:hover:not(:disabled){background:var(--accent);opacity:.86}
+.btn.sm{height:28px;padding:0 12px;font-size:12px}
+.btn.ghost{border-color:transparent;color:var(--ink2)}
+.icon-btn{width:34px;height:34px;border-radius:9px;display:grid;place-items:center;color:var(--ink2)}
+.icon-btn:hover{background:var(--surface)}
+.icon-btn.sm{width:28px;height:28px;border-radius:7px}
+.seg{display:inline-flex;background:var(--surface);border-radius:999px;padding:3px;gap:2px;flex-wrap:wrap}
+.seg button{height:28px;padding:0 14px;border-radius:999px;font-size:13px;color:var(--ink3)}
+.seg button.on{background:var(--bg);color:var(--ink);box-shadow:0 1px 3px rgba(0,0,0,.08)}
+.seg.sm button{height:24px;padding:0 11px;font-size:12px}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:22px}
+.stat{background:var(--surface);border-radius:16px;padding:14px 16px}
+.stat b{display:block;font-size:22px;font-weight:650;letter-spacing:-.02em}
+.stat span{font-size:12px;color:var(--ink3)}
+.grid{display:grid;grid-template-columns:300px minmax(0,1fr);gap:20px;align-items:start}
+.grid>*{min-width:0}
+.grid.full{grid-template-columns:minmax(0,1fr)}
+.panel{border:.5px solid var(--line2);border-radius:18px;background:var(--bg);overflow:hidden}
+.panel-h{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 16px;border-bottom:.5px solid var(--line);flex-wrap:wrap}
+.panel-h h2{font-size:13px;font-weight:600}
+.list{padding:6px;max-height:560px;overflow:auto}
+.row{display:block;width:100%;text-align:left;padding:10px 12px;border-radius:12px;transition:background .15s}
+.row:hover{background:var(--surface)}
+.row.sel{background:var(--raised)}
+.row-name{font-weight:550;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row-meta{font-size:12px;color:var(--ink3);display:flex;gap:8px;margin-top:2px}
+.pill{display:inline-flex;align-items:center;height:20px;padding:0 8px;border-radius:999px;background:var(--surface);border:.5px solid var(--line);font-size:11px;color:var(--ink2)}
+.empty{padding:32px 16px;text-align:center;color:var(--ink3);font-size:13px}
+.body{padding:18px 20px}
+.d-title{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;margin-bottom:6px}
+.d-title h3{font-size:19px;font-weight:650;letter-spacing:-.01em}
+.d-acts{display:flex;gap:4px;flex:none}
+.hint{font-size:12px;color:var(--ink3);margin-bottom:14px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.sent{border-radius:12px;padding:10px 12px 10px 40px;position:relative;cursor:pointer;transition:background .15s;font-size:15.5px;line-height:1.7;font-family:"Iowan Old Style","New York",Georgia,"PingFang SC",serif}
+.sent:hover{background:var(--surface)}
+.sent.on{background:var(--surface)}
+.sent .idx{position:absolute;left:12px;top:13px;font:600 11px/1 -apple-system,"SF Pro Text",sans-serif;color:var(--ink3);font-variant-numeric:tabular-nums}
+.sent .dot{position:absolute;left:14px;top:30px;width:5px;height:5px;border-radius:50%;background:var(--ink)}
+.note{margin:2px 0 10px 40px;padding:14px 16px;border-radius:14px;border:.5px solid var(--line2);font-size:13.5px;line-height:1.7;color:var(--ink2);cursor:auto}
+.note b{color:var(--ink)}
+.note-acts{display:flex;gap:6px;margin-top:10px;flex-wrap:wrap}
+.box{background:var(--surface);border-radius:14px;padding:14px 16px;font-size:13.5px;line-height:1.7;color:var(--ink2);margin-bottom:14px}
+.box b{color:var(--ink)}
+.sec{margin-top:22px}
+.sec-h{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;flex-wrap:wrap}
+.sec-h h4{font-size:13px;font-weight:600}
+.dlg-line{display:flex;gap:12px;padding:8px 0;border-bottom:.5px solid var(--line);font-size:14px}
+.dlg-line:last-child{border-bottom:0}
+.dlg-line .who{flex:none;width:64px;font-weight:600;font-size:12px;color:var(--ink3);padding-top:2px;overflow:hidden;text-overflow:ellipsis}
+.dlg-line .zh{display:block;font-size:12px;color:var(--ink3);margin-top:2px}
+.q{border:.5px solid var(--line2);border-radius:14px;padding:14px 16px;margin-bottom:10px}
+.q-t{font-weight:550;margin-bottom:10px}
+.opts{display:grid;gap:6px}
+.opt{text-align:left;padding:9px 12px;border-radius:10px;border:.5px solid var(--line2);font-size:13.5px}
+.opt:hover:not(:disabled){background:var(--surface)}
+.opt.right{border-color:var(--ok);color:var(--ok);opacity:1}
+.opt.wrong{border-color:var(--danger);color:var(--danger);opacity:1}
+.explain{font-size:12.5px;color:var(--ink3);margin-top:8px}
+.score{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;background:var(--surface);border-radius:14px;padding:12px 16px}
+.score b{font-size:20px}
+.tools{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.search{height:32px;border-radius:999px;border:.5px solid var(--line2);background:var(--surface);padding:0 14px;font-size:13px;outline:none;width:200px}
+.search:focus{border-color:var(--ink3)}
+.w-row{display:grid;grid-template-columns:28px 160px minmax(0,1fr) auto;gap:14px;align-items:start;padding:12px 16px;border-bottom:.5px solid var(--line)}
+.w-row:last-child{border-bottom:0}
+.w-word{font-weight:600;font-size:15px;word-break:break-word}
+.w-word small{display:block;font-weight:400;font-size:11px;color:var(--ink3);margin-top:2px}
+.w-mean{font-size:13.5px}
+.w-ex{font-size:12.5px;color:var(--ink3);margin-top:3px;font-style:italic}
+.w-acts{display:flex;gap:2px}
+.check{width:24px;height:24px;border-radius:50%;border:1.5px solid var(--line2);display:grid;place-items:center;color:transparent}
+.check.on{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
+.w-row.done .w-word,.w-row.done .w-mean{color:var(--ink3)}
+.spin{width:13px;height:13px;border-radius:50%;border:1.5px solid currentColor;border-right-color:transparent;animation:sp .7s linear infinite;display:inline-block}
+@keyframes sp{to{transform:rotate(360deg)}}
+.err{color:var(--danger);font-size:12.5px;margin-top:8px}
+.mask{position:fixed;inset:0;background:rgba(0,0,0,.32);display:none;align-items:center;justify-content:center;padding:16px;z-index:20}
+.mask.show{display:flex}
+.modal{width:100%;max-width:520px;background:var(--bg);border-radius:20px;box-shadow:var(--shadow);border:.5px solid var(--line2);padding:20px;max-height:92vh;overflow:auto}
+.modal h3{font-size:16px;font-weight:650;margin-bottom:14px}
+.field{margin-bottom:12px}
+.field label{display:block;font-size:12px;color:var(--ink3);margin-bottom:6px}
+.field input,.field textarea{width:100%;border:.5px solid var(--line2);background:var(--surface);border-radius:12px;padding:9px 12px;font-size:14px;outline:none;resize:vertical}
+.field input:focus,.field textarea:focus{border-color:var(--ink3)}
+.m-acts{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
+.toast{position:fixed;left:50%;bottom:calc(24px + env(safe-area-inset-bottom));transform:translate(-50%,20px);background:var(--accent);color:var(--on-accent);padding:9px 16px;border-radius:999px;font-size:13px;opacity:0;pointer-events:none;transition:all .25s var(--ease);z-index:30}
+.toast.show{opacity:1;transform:translate(-50%,0)}
+@media (max-width:860px){
+  .wrap{padding:18px 16px 40px}
+  .grid{grid-template-columns:minmax(0,1fr)}
+  .stats{grid-template-columns:repeat(2,1fr)}
+  .list{max-height:220px}
+  .w-row{grid-template-columns:28px minmax(0,1fr) auto}
+  .w-row .w-mid{grid-column:2/3}
+  .w-row .w-word{grid-column:2/3}
+  .w-row .w-acts{grid-row:1/3;grid-column:3}
+  .search{width:100%}
+  .sent{font-size:15px;padding-left:34px}.note{margin-left:0}
+}
+@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div><h1>外语精读与口语陪练</h1><div class="sub">逐句精讲 · 生词沉淀 · 情景对话与小测验</div></div>
+    <div class="hdr-actions">
+      <div class="seg" id="tabs"><button data-tab="read">精读</button><button data-tab="words">生词本</button><button data-tab="drill">陪练</button></div>
+      <button class="icon-btn" id="themeBtn" title="切换外观" aria-label="切换外观"></button>
+    </div>
+  </header>
+  <div class="stats" id="stats"></div>
+  <div class="grid" id="grid">
+    <aside class="panel" id="side"></aside>
+    <main class="panel" id="main"></main>
+  </div>
+</div>
+<div class="mask" id="mask"><div class="modal" id="modal"></div></div>
+<div class="toast" id="toast"></div>
+<script>
+(function(){
+'use strict';
+var KEY='language-coach:v1';
+var SDK=window.threePaceApp||null;
+var $=function(id){return document.getElementById(id);};
+var state={passages:[],words:[],sel:null,tab:'read',filter:'all',theme:'auto'};
+var busy={},errs={},active=-1,query='',lastSel='',storyText='';
+var LANGS=['英语','日语','法语','德语','西班牙语','韩语'];
+var SCENES=['咖啡馆点单','求职面试','旅行问路','同事闲聊'];
+
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+function uid(p){return (p||'x')+Date.now().toString(36)+Math.random().toString(36).slice(2,6);}
+function md(s){return esc(s).replace(/\*\*(.+?)\*\*/g,'<b>$1</b>').replace(/\n/g,'<br>');}
+function fmtDate(t){var d=new Date(t);return (d.getMonth()+1)+'月'+d.getDate()+'日';}
+function splitSentences(t){
+  var m=String(t||'').replace(/\s+/g,' ').match(/[^.!?。！？]+(?:[.!?。！？]+["'”’)\]]*|$)/g)||[];
+  return m.map(function(s){return s.trim();}).filter(function(s){return s.length>1;});
+}
+var IC={
+  edit:'<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9l-4-4L4 16v4z"/></svg>',
+  del:'<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 7h14M10 7V5h4v2M7 7l1 13h8l1-13"/></svg>',
+  check:'<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>',
+  auto:'<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 1 0 16z" fill="currentColor"/></svg>',
+  light:'<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.4 1.4M17.6 17.6L19 19M5 19l1.4-1.4M17.6 6.4L19 5"/></svg>',
+  dark:'<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M20 14.5A8 8 0 0 1 9.5 4 8 8 0 1 0 20 14.5z"/></svg>'
+};
+
+/* ---------- 示例数据 ---------- */
+function sample(){
+  var now=Date.now();
+  var p1={id:'p1',title:'The Art of Slow Mornings',lang:'英语',createdAt:now-86400000*3,scene:'咖啡馆点单',
+    text:'Most of us rush through our mornings as if they were an obstacle to overcome. Yet the first hour of the day quietly sets the tone for everything that follows. A slow morning is not about waking up late; it is about giving yourself room to think before the world starts asking for your attention. Brew the coffee by hand, notice the light, and let the inbox wait.',
+    notes:{1:'**结构**：Yet（然而）引出转折；主干 the first hour **sets the tone for** everything，that follows 为定语从句修饰 everything。\n**要点**：set the tone for = 为……定下基调；quietly 作状语，暗示影响是“不知不觉”的。\n**译文**：然而，一天中的第一个小时，悄悄为之后的一切定下了基调。'},
+    dialogue:'Barista: Morning! What can I get started for you?\n（早上好！想点些什么？）\nYou: Could I get a pour-over, please? No rush at all.\n（请给我一杯手冲，不着急。）\nBarista: Sure. Any preference on the beans today?\n（好的，今天豆子有偏好吗？）\nYou: Something light and fruity, if you have it.\n（有的话来点浅烘、果香的。）',
+    quiz:[
+      {q:'文中 "sets the tone for" 最接近的意思是？',options:['调高音量','为……定下基调','设定闹钟','改变语气'],answer:1,explain:'set the tone for 表示“为……奠定基调”。',picked:null},
+      {q:'作者认为 slow morning 的本质是？',options:['睡到很晚','不吃早餐','在外界打扰前给自己思考空间','尽快处理邮件'],answer:2,explain:'原文：it is about giving yourself room to think before the world starts asking for your attention.',picked:null},
+      {q:'"let the inbox wait" 中 let 的用法是？',options:['let + 宾语 + 动词原形','let + to do','let + doing','let + 过去分词'],answer:0,explain:'let sb/sth do sth，使役动词后接原形。',picked:null}
+    ]};
+  var p2={id:'p2',title:'Le marché du dimanche',lang:'法语',createdAt:now-86400000,scene:'旅行问路',
+    text:'Chaque dimanche, le petit marché du quartier se remplit de couleurs et d\'odeurs. Les habitants y viennent moins pour acheter que pour se retrouver. On échange des nouvelles, on goûte un fromage, et le temps semble ralentir.',
+    notes:{},dialogue:'',quiz:null};
+  var w=[
+    {word:'set the tone for',meaning:'为……定下基调',example:'The first hour quietly sets the tone for everything that follows.',pid:'p1',mastered:false},
+    {word:'obstacle',meaning:'n. 障碍，阻碍',example:'…as if they were an obstacle to overcome.',pid:'p1',mastered:true},
+    {word:'pour-over',meaning:'n. 手冲咖啡',example:'Could I get a pour-over, please?',pid:'p1',mastered:false},
+    {word:'se retrouver',meaning:'v. 相聚，重逢',example:'Les habitants y viennent moins pour acheter que pour se retrouver.',pid:'p2',mastered:false}
+  ].map(function(x,i){x.id='w'+i;x.createdAt=now-i*3600000;return x;});
+  return{passages:[p1,p2],words:w,sel:'p1'};
+}
+
+/* ---------- 持久化 ---------- */
+function load(){
+  var p=SDK&&SDK.storage&&SDK.storage.get?Promise.resolve().then(function(){return SDK.storage.get(KEY);}).catch(function(){return null;}):Promise.resolve(null);
+  return p.then(function(v){
+    if(!v){try{v=JSON.parse(localStorage.getItem(KEY)||'null');}catch(e){v=null;}}
+    if(typeof v==='string'){try{v=JSON.parse(v);}catch(e){v=null;}}
+    if(v&&Array.isArray(v.passages)&&Array.isArray(v.words))state=Object.assign(state,v);
+    else{state=Object.assign(state,sample());save();}
+  });
+}
+function save(){
+  try{localStorage.setItem(KEY,JSON.stringify(state));}catch(e){}
+  if(SDK&&SDK.storage&&SDK.storage.set)Promise.resolve().then(function(){return SDK.storage.set(KEY,state);}).catch(function(){});
+}
+function cur(){for(var i=0;i<state.passages.length;i++)if(state.passages[i].id===state.sel)return state.passages[i];return state.passages[0]||null;}
+function byId(arr,id){for(var i=0;i<arr.length;i++)if(arr[i].id===id)return arr[i];return null;}
+
+/* ---------- SDK 封装 ---------- */
+function ai(prompt,system){
+  if(!SDK||!SDK.ai||!SDK.ai.run)return Promise.reject(new Error('AI 未连接：请在 3pace 内打开以使用隐身 AI'));
+  return Promise.resolve(SDK.ai.run({prompt:prompt,system:system||'你是耐心专业的外语老师，用简体中文讲解，简洁准确，不寒暄。',hidden:true})).then(function(r){
+    var t=r&&(r.text||r.content);
+    if(!r||r.ok===false||!t)throw new Error((r&&r.error)||'AI 未返回内容，请稍后重试');
+    return String(t).trim();
+  });
+}
+function run(key,fn){
+  if(busy[key])return;busy[key]=true;delete errs[key];render();
+  Promise.resolve().then(fn).catch(function(e){errs[key]=(e&&e.message)||'请求失败';toast('AI 暂不可用');})
+    .then(function(){delete busy[key];render();});
+}
+function copy(text){
+  var p=SDK&&SDK.clipboard&&SDK.clipboard.copyText?Promise.resolve(SDK.clipboard.copyText(text)):
+    (navigator.clipboard?navigator.clipboard.writeText(text):Promise.reject());
+  p.then(function(){toast('已复制');},function(){
+    var ta=document.createElement('textarea');ta.value=text;document.body.appendChild(ta);ta.select();
+    try{document.execCommand('copy');toast('已复制');}catch(e){toast('复制失败');}ta.remove();
+  });
+}
+function saveDoc(title,content){
+  if(!SDK||!SDK.docs||!SDK.docs.create){copy(content);toast('未连接文档，已改为复制 Markdown');return;}
+  Promise.resolve(SDK.docs.create({title:title,content:content,category:'learning'}))
+    .then(function(){toast('已保存到 3pace 文档');},function(){toast('保存失败');});
+}
+var tt;function toast(m){var t=$('toast');t.textContent=m;t.classList.add('show');clearTimeout(tt);tt=setTimeout(function(){t.classList.remove('show');},1800);}
+
+/* ---------- 渲染 ---------- */
+function render(){
+  document.querySelectorAll('#tabs button').forEach(function(b){b.classList.toggle('on',b.dataset.tab===state.tab);});
+  renderStats();
+  $('grid').classList.toggle('full',state.tab==='words');
+  $('side').style.display=state.tab==='words'?'none':'';
+  if(state.tab!=='words')renderSide();
+  $('main').innerHTML=state.tab==='read'?readView():state.tab==='words'?wordsView():drillView();
+}
+function renderStats(){
+  var m=state.words.filter(function(w){return w.mastered;}).length,notes=0,lastQ='—';
+  state.passages.forEach(function(p){notes+=Object.keys(p.notes||{}).length;});
+  var p=cur();if(p&&p.quiz&&p.quiz.length){var a=p.quiz.filter(function(q){return q.picked!=null;});if(a.length)lastQ=a.filter(function(q){return q.picked===q.answer;}).length+'/'+p.quiz.length;}
+  $('stats').innerHTML=[[state.passages.length,'精读篇目'],[notes,'已精讲句子'],[m+'/'+state.words.length,'已掌握生词'],[lastQ,'本篇测验']]
+    .map(function(s){return '<div class="stat"><b class="num">'+s[0]+'</b><span>'+s[1]+'</span></div>';}).join('');
+}
+function renderSide(){
+  var p=cur();
+  $('side').innerHTML='<div class="panel-h"><h2>篇目 <span class="num" style="color:var(--ink3);font-weight:400">'+state.passages.length+'</span></h2><div class="tools"><button class="btn sm ghost" data-act="clear">清空示例</button><button class="btn sm primary" data-act="newP">导入</button></div></div><div class="list">'+
+    (state.passages.length?state.passages.map(function(x){
+      var wc=state.words.filter(function(w){return w.pid===x.id;}).length;
+      return '<button class="row'+(p&&x.id===p.id?' sel':'')+'" data-act="pick" data-id="'+x.id+'"><div class="row-name">'+esc(x.title)+'</div><div class="row-meta"><span>'+esc(x.lang)+'</span><span class="num">'+splitSentences(x.text).length+' 句</span><span class="num">'+wc+' 生词</span><span>'+fmtDate(x.createdAt)+'</span></div></button>';
+    }).join(''):'<div class="empty">还没有篇目<br>点击「导入」粘贴一段外文</div>')+'</div>';
+}
+function errHtml(k){return errs[k]?'<div class="err">'+esc(errs[k])+'</div>':'';}
+function aiBtn(k,label,act,extra){return '<button class="btn sm'+(extra||'')+'" data-act="'+act+'"'+(busy[k]?' disabled':'')+'>'+(busy[k]?'<span class="spin"></span> 生成中…':label)+'</button>';}
+function emptyMain(){return '<div class="empty" style="padding:80px 16px">选择或导入一篇外文开始</div>';}
+
+function readView(){
+  var p=cur();if(!p)return emptyMain();
+  var ss=splitSentences(p.text),notes=p.notes||{};
+  var h='<div class="body"><div class="d-title"><div><h3>'+esc(p.title)+'</h3></div><div class="d-acts"><button class="icon-btn sm" data-act="editP" title="编辑">'+IC.edit+'</button><button class="icon-btn sm" data-act="delP" title="删除">'+IC.del+'</button></div></div>'+
+    '<div class="hint"><span><span class="pill">'+esc(p.lang)+'</span>　点句子看精讲 · 划选单词后点「加入生词」</span><span class="tools"><button class="btn sm" data-act="addSel">加入生词</button>'+aiBtn('sum','AI 全文导读','summary')+'</span></div>';
+  if(p.summary||errs.sum)h+=(p.summary?'<div class="box">'+md(p.summary)+'</div>':'')+errHtml('sum');
+  h+='<div id="reader">'+ss.map(function(s,i){
+    var on=i===active,k='n'+i;
+    var out='<div class="sent'+(on?' on':'')+'" data-act="sent" data-i="'+i+'"><span class="idx">'+(i+1)+'</span>'+(notes[i]&&!on?'<span class="dot"></span>':'')+esc(s)+'</div>';
+    if(on)out+='<div class="note">'+(notes[i]?md(notes[i]):'<span style="color:var(--ink3)">这句还没有精讲。AI 会拆解语法结构、关键词组并给出地道译文。</span>')+
+      '<div class="note-acts">'+aiBtn(k,notes[i]?'重新精讲':'AI 精讲此句','explain',notes[i]?'':' primary')+(notes[i]?'<button class="btn sm ghost" data-act="copyNote">复制</button><button class="btn sm ghost" data-act="delNote">删除精讲</button>':'')+'</div>'+errHtml(k)+'</div>';
+    return out;
+  }).join('')+'</div>';
+  if(Object.keys(notes).length)h+='<div class="sec" style="display:flex;justify-content:flex-end"><button class="btn sm" data-act="docRead">保存精讲笔记到 3pace 文档</button></div>';
+  return h+'</div>';
+}
+
+function wordsView(){
+  var q=query.toLowerCase();
+  var list=state.words.filter(function(w){
+    if(state.filter==='learn'&&w.mastered)return false;
+    if(state.filter==='done'&&!w.mastered)return false;
+    return !q||(w.word+' '+w.meaning+' '+w.example).toLowerCase().indexOf(q)>=0;
+  }).sort(function(a,b){return (a.mastered-b.mastered)||(b.createdAt-a.createdAt);});
+  var f=[['all','全部'],['learn','学习中'],['done','已掌握']];
+  var h='<div class="panel-h"><div class="tools"><input class="search" id="search" placeholder="搜索单词、释义、例句" value="'+esc(query)+'"><div class="seg sm">'+
+    f.map(function(x){return '<button data-act="filter" data-f="'+x[0]+'" class="'+(state.filter===x[0]?'on':'')+'">'+x[1]+'</button>';}).join('')+
+    '</div></div><div class="tools">'+aiBtn('story','AI 串词短文','story')+'<button class="btn sm" data-act="docWords">导出到文档</button><button class="btn sm primary" data-act="newW">新增生词</button></div></div>';
+  if(storyText||errs.story)h+='<div class="body" style="padding-bottom:0">'+(storyText?'<div class="box">'+md(storyText)+'<div class="note-acts"><button class="btn sm" data-act="copyStory">复制短文</button><button class="btn sm ghost" data-act="closeStory">收起</button></div></div>':'')+errHtml('story')+'</div>';
+  h+=list.length?list.map(function(w){
+    var p=byId(state.passages,w.pid);
+    return '<div class="w-row'+(w.mastered?' done':'')+'"><button class="check'+(w.mastered?' on':'')+'" data-act="master" data-id="'+w.id+'" title="标记掌握">'+IC.check+'</button>'+
+      '<div class="w-word">'+esc(w.word)+(p?'<small>'+esc(p.title)+'</small>':'')+'</div><div class="w-mid"><div class="w-mean">'+esc(w.meaning||'—')+'</div>'+(w.example?'<div class="w-ex">'+esc(w.example)+'</div>':'')+'</div>'+
+      '<div class="w-acts"><button class="icon-btn sm" data-act="editW" data-id="'+w.id+'" title="编辑">'+IC.edit+'</button><button class="icon-btn sm" data-act="delW" data-id="'+w.id+'" title="删除">'+IC.del+'</button></div></div>';
+  }).join(''):'<div class="empty">'+(state.words.length?'没有匹配的生词':'生词本还是空的，在精读中划选单词即可加入')+'</div>';
+  return h;
+}
+
+function drillView(){
+  var p=cur();if(!p)return emptyMain();
+  var scene=p.scene||SCENES[0];
+  var h='<div class="body"><div class="d-title"><div><h3>'+esc(p.title)+'</h3><div class="sub">围绕本篇词汇进行情景口语与理解测验</div></div></div>'+
+    '<div class="sec"><div class="sec-h"><h4>情景对话</h4><div class="tools"><div class="seg sm">'+SCENES.map(function(s){return '<button data-act="scene" data-s="'+esc(s)+'" class="'+(s===scene?'on':'')+'">'+esc(s)+'</button>';}).join('')+
+    '<button data-act="sceneCustom" class="'+(SCENES.indexOf(scene)<0?'on':'')+'">'+(SCENES.indexOf(scene)<0?esc(scene):'自定义…')+'</button></div>'+aiBtn('dlg',p.dialogue?'重新生成':'生成对话','dialogue',' primary')+'</div></div>';
+  if(p.dialogue){
+    h+='<div class="box" style="background:none;border:.5px solid var(--line2);padding:6px 16px">'+dlgHtml(p.dialogue)+'</div><div class="tools" style="margin-top:-4px"><button class="btn sm ghost" data-act="copyDlg">复制对话</button><button class="btn sm ghost" data-act="speak">朗读</button></div>';
+  }else h+='<div class="empty" style="padding:20px">选择场景后生成一段 8 轮以内的双语对话，复用本篇生词</div>';
+  h+=errHtml('dlg')+'</div>';
+  h+='<div class="sec"><div class="sec-h"><h4>理解小测验</h4><div class="tools">'+aiBtn('quiz',p.quiz?'换一组题':'生成 5 道题','quiz',p.quiz?'':' primary')+'</div></div>';
+  if(p.quiz&&p.quiz.length){
+    h+=p.quiz.map(function(q,qi){
+      var done=q.picked!=null;
+      return '<div class="q"><div class="q-t">'+(qi+1)+'. '+esc(q.q)+'</div><div class="opts">'+q.options.map(function(o,oi){
+        var c=done?(oi===q.answer?' right':(oi===q.picked?' wrong':'')):'';
+        return '<button class="opt'+c+'" data-act="pickOpt" data-q="'+qi+'" data-o="'+oi+'"'+(done?' disabled':'')+'>'+String.fromCharCode(65+oi)+'. '+esc(o)+'</button>';
+      }).join('')+'</div>'+(done&&q.explain?'<div class="explain">'+esc(q.explain)+'</div>':'')+'</div>';
+    }).join('');
+    var ans=p.quiz.filter(function(q){return q.picked!=null;}),ok=ans.filter(function(q){return q.picked===q.answer;}).length;
+    h+='<div class="score"><div><b class="num">'+ok+' / '+p.quiz.length+'</b> <span style="color:var(--ink3);font-size:12px">'+(ans.length<p.quiz.length?'已答 '+ans.length+' 题':'全部完成')+'</span></div><div class="tools"><button class="btn sm ghost" data-act="resetQuiz">重做</button><button class="btn sm" data-act="pushScore"'+(ans.length<p.quiz.length?' disabled':'')+'>推送成绩到收件箱</button><button class="btn sm" data-act="docDrill">保存到文档</button></div></div>';
+  }else h+='<div class="empty" style="padding:20px">AI 将根据原文与生词出选择题，即点即判并附解析</div>';
+  return h+errHtml('quiz')+'</div></div>';
+}
+function dlgHtml(t){
+  var lines=t.split('\n').map(function(s){return s.trim();}).filter(Boolean),out=[],last=null;
+  lines.forEach(function(l){
+    var zh=l.match(/^[（(](.+)[)）]$/);
+    if(zh&&last){last.zh=zh[1];return;}
+    var m=l.match(/^([^:：]{1,16})[:：]\s*(.+)$/);
+    last=m?{who:m[1],text:m[2]}:{who:'',text:l};out.push(last);
+  });
+  return out.map(function(x){return '<div class="dlg-line"><span class="who">'+esc(x.who)+'</span><div>'+esc(x.text)+(x.zh?'<span class="zh">'+esc(x.zh)+'</span>':'')+'</div></div>';}).join('');
+}
+
+/* ---------- AI 动作 ---------- */
+function wordsOf(p){return state.words.filter(function(w){return w.pid===p.id;}).map(function(w){return w.word;});}
+function doExplain(){
+  var p=cur(),i=active,s=splitSentences(p.text)[i];
+  run('n'+i,function(){
+    return ai('原文语言：'+p.lang+'\n上下文：'+p.text+'\n\n请精讲这一句：「'+s+'」\n按以下三段输出，每段以加粗标题开头：**结构**（主干与从句拆解）、**要点**（2-3 个关键词组/语法点及用法）、**译文**（自然地道的中文）。不超过 180 字。')
+      .then(function(t){p.notes=p.notes||{};p.notes[i]=t;save();});
+  });
+}
+function doSummary(){
+  var p=cur();
+  run('sum',function(){return ai('请为下面这段'+p.lang+'文章写导读：一句话主旨、3 个值得掌握的表达（原文+释义）、一个阅读难点提示。使用加粗小标题，不超过 160 字。\n\n'+p.text).then(function(t){p.summary=t;save();});});
+}
+function doDialogue(){
+  var p=cur(),scene=p.scene||SCENES[0];
+  run('dlg',function(){
+    return ai('场景：'+scene+'\n目标语言：'+p.lang+'\n请尽量自然地复用这些表达：'+(wordsOf(p).join('、')||'（无）')+'\n参考原文：'+p.text.slice(0,600)+
+      '\n\n写一段 6-8 轮的情景对话。严格格式：每轮一行「角色名: '+p.lang+'原句」，下一行用全角括号写中文翻译，例如\nWaiter: Hello!\n（你好！）\n不要输出任何其他内容。','你是外语口语陪练教练，擅长编写真实、口语化的情景对话。')
+      .then(function(t){p.dialogue=t.replace(/```\w*/g,'').trim();save();});
+  });
+}
+function doQuiz(){
+  var p=cur();
+  run('quiz',function(){
+    return ai('根据下面的'+p.lang+'原文和生词，出 5 道单选题（词义、语法、理解各有覆盖），题干与解析用中文。\n只输出 JSON 数组，不要代码块，格式：[{"q":"题干","options":["A","B","C","D"],"answer":0,"explain":"解析"}]，answer 为正确选项下标。\n生词：'+(wordsOf(p).join('、')||'无')+'\n原文：'+p.text,
+      '你是严谨的外语测验出题人，只输出合法 JSON。').then(function(t){
+      var a=t.indexOf('['),b=t.lastIndexOf(']');
+      if(a<0||b<a)throw new Error('AI 返回格式无法解析，请重试');
+      var arr=JSON.parse(t.slice(a,b+1)).filter(function(q){return q&&q.q&&Array.isArray(q.options)&&q.options.length>1;})
+        .map(function(q){var ans=+q.answer;return{q:String(q.q),options:q.options.map(String).slice(0,5),answer:ans>=0&&ans<q.options.length?ans:0,explain:String(q.explain||''),picked:null};});
+      if(!arr.length)throw new Error('没有生成有效题目，请重试');
+      p.quiz=arr;save();
+    });
+  });
+}
+function doStory(){
+  var ws=state.words.filter(function(w){return !w.mastered;}).slice(0,12);
+  if(!ws.length){toast('没有学习中的生词');return;}
+  run('story',function(){
+    return ai('用下面这些生词写一段 120 词以内的小短文（使用生词各自原本的语言，可混合），把生词用 **加粗** 标出，最后附中文大意。\n'+ws.map(function(w){return w.word+'（'+w.meaning+'）';}).join('\n'),'你是擅长用故事帮助记忆单词的外语老师。')
+      .then(function(t){storyText=t;});
+  });
+}
+
+/* ---------- 弹窗 ---------- */
+function openModal(html){$('modal').innerHTML=html;$('mask').classList.add('show');var f=$('modal').querySelector('input,textarea');if(f)setTimeout(function(){f.focus();},30);}
+function closeModal(){$('mask').classList.remove('show');}
+function passageModal(p){
+  openModal('<h3>'+(p?'编辑篇目':'导入外文段落')+'</h3><div class="field"><label>标题</label><input id="fTitle" value="'+esc(p?p.title:'')+'" placeholder="例如：The Economist 摘段"></div>'+
+    '<div class="field"><label>语言</label><div class="seg sm" id="fLang">'+LANGS.map(function(l){return '<button type="button" data-l="'+l+'" class="'+((p?p.lang:'英语')===l?'on':'')+'">'+l+'</button>';}).join('')+'</div></div>'+
+    '<div class="field"><label>正文</label><textarea id="fText" rows="8" placeholder="粘贴一段外文，系统会自动按句切分">'+esc(p?p.text:'')+'</textarea></div>'+
+    '<div class="m-acts"><button class="btn" data-m="cancel">取消</button><button class="btn primary" data-m="saveP" data-id="'+(p?p.id:'')+'">保存</button></div>');
+}
+function wordModal(w,pre){
+  w=w||{};pre=pre||{};
+  openModal('<h3>'+(w.id?'编辑生词':'加入生词本')+'</h3><div class="field"><label>单词 / 短语</label><input id="fWord" value="'+esc(w.word||pre.word||'')+'"></div>'+
+    '<div class="field"><label>释义</label><input id="fMean" value="'+esc(w.meaning||'')+'" placeholder="可手填，或点下方 AI 释义"></div>'+
+    '<div class="field"><label>例句</label><textarea id="fEx" rows="2">'+esc(w.example||pre.example||'')+'</textarea></div><div id="fErr"></div>'+
+    '<div class="m-acts"><button class="btn ghost" data-m="aiMean" style="margin-right:auto">AI 释义</button><button class="btn" data-m="cancel">取消</button><button class="btn primary" data-m="saveW" data-id="'+(w.id||'')+'" data-pid="'+esc(w.pid||pre.pid||'')+'">保存</button></div>');
+}
+$('mask').addEventListener('click',function(e){
+  if(e.target===$('mask'))return closeModal();
+  var lb=e.target.closest('#fLang button');
+  if(lb){$('fLang').querySelectorAll('button').forEach(function(b){b.classList.toggle('on',b===lb);});return;}
+  var b=e.target.closest('[data-m]');if(!b)return;var m=b.dataset.m;
+  if(m==='cancel')return closeModal();
+  if(m==='saveP'){
+    var title=$('fTitle').value.trim(),text=$('fText').value.trim(),lang=($('fLang').querySelector('.on')||{}).dataset;
+    if(!text){toast('请粘贴正文');return;}
+    var p=b.dataset.id?byId(state.passages,b.dataset.id):null;
+    if(p){if(p.text!==text){p.notes={};p.quiz=null;}p.title=title||p.title;p.text=text;p.lang=lang?lang.l:p.lang;}
+    else{p={id:uid('p'),title:title||text.slice(0,32),lang:lang?lang.l:'英语',text:text,notes:{},dialogue:'',quiz:null,scene:SCENES[0],createdAt:Date.now()};state.passages.unshift(p);}
+    state.sel=p.id;active=-1;state.tab=state.tab==='words'?'read':state.tab;save();closeModal();render();toast('已保存');
+  }else if(m==='saveW'){
+    var word=$('fWord').value.trim();if(!word){toast('请输入单词');return;}
+    var w=b.dataset.id?byId(state.words,b.dataset.id):null;
+    if(!w){w={id:uid('w'),pid:b.dataset.pid||null,mastered:false,createdAt:Date.now()};state.words.unshift(w);}
+    w.word=word;w.meaning=$('fMean').value.trim();w.example=$('fEx').value.trim();save();closeModal();render();toast('已加入生词本');
+  }else if(m==='aiMean'){
+    var wd=$('fWord').value.trim();if(!wd){toast('请先输入单词');return;}
+    b.disabled=true;b.innerHTML='<span class="spin"></span> 查询中';$('fErr').innerHTML='';
+    ai('给出「'+wd+'」在此语境下的中文释义（含词性，20 字以内），只输出释义本身。\n语境：'+($('fEx').value||'无'),'你是简洁的双语词典。')
+      .then(function(t){$('fMean').value=t.split('\n')[0].replace(/^释义[:：]\s*/,'');},function(e){$('fErr').innerHTML='<div class="err">'+esc(e.message)+'</div>';})
+      .then(function(){b.disabled=false;b.textContent='AI 释义';});
+  }
+});
+document.addEventListener('keydown',function(e){if(e.key==='Escape')closeModal();});
+
+/* ---------- 主交互 ---------- */
+document.addEventListener('selectionchange',function(){
+  var s=window.getSelection(),r=$('reader');
+  if(s&&r&&s.rangeCount&&r.contains(s.anchorNode)){var t=s.toString().trim();if(t)lastSel=t.slice(0,80);}
+});
+$('tabs').addEventListener('click',function(e){var b=e.target.closest('button');if(!b)return;state.tab=b.dataset.tab;save();render();});
+function onSearch(e){if(e.target.id!=='search'||e.isComposing)return;query=e.target.value;var pos=e.target.selectionStart;render();var s=$('search');s.focus();s.setSelectionRange(pos,pos);}
+document.addEventListener('input',onSearch);document.addEventListener('compositionend',onSearch);
+document.querySelector('.wrap').addEventListener('click',function(e){
+  var b=e.target.closest('[data-act]');if(!b)return;
+  var act=b.dataset.act,p=cur();
+  switch(act){
+    case 'pick':state.sel=b.dataset.id;active=-1;save();render();break;
+    case 'newP':passageModal(null);break;
+    case 'editP':passageModal(p);break;
+    case 'delP':if(confirm('删除「'+p.title+'」？关联生词会保留。')){state.passages=state.passages.filter(function(x){return x!==p;});state.sel=state.passages[0]?state.passages[0].id:null;active=-1;save();render();}break;
+    case 'clear':if(confirm('清空全部篇目与生词？')){state.passages=[];state.words=[];state.sel=null;storyText='';save();render();}break;
+    case 'sent':if(window.getSelection().toString().trim())return;active=active===+b.dataset.i?-1:+b.dataset.i;render();break;
+    case 'explain':doExplain();break;
+    case 'summary':doSummary();break;
+    case 'copyNote':copy(p.notes[active]);break;
+    case 'delNote':delete p.notes[active];save();render();break;
+    case 'addSel':
+      if(!lastSel){toast('先在正文中划选单词或短语');return;}
+      var ctx=splitSentences(p.text).filter(function(s){return s.indexOf(lastSel)>=0;})[0]||'';
+      wordModal(null,{word:lastSel,example:ctx,pid:p.id});lastSel='';break;
+    case 'docRead':
+      var ss=splitSentences(p.text);
+      saveDoc('精读笔记 · '+p.title,'# '+p.title+'\n\n> '+p.text+'\n\n'+(p.summary?'## 导读\n\n'+p.summary+'\n\n':'')+'## 逐句精讲\n\n'+Object.keys(p.notes).sort(function(a,b){return a-b;}).map(function(i){return '### '+(+i+1)+'. '+ss[i]+'\n\n'+p.notes[i];}).join('\n\n'));break;
+    case 'filter':state.filter=b.dataset.f;save();render();break;
+    case 'newW':wordModal(null,{pid:p?p.id:''});break;
+    case 'editW':wordModal(byId(state.words,b.dataset.id));break;
+    case 'delW':state.words=state.words.filter(function(w){return w.id!==b.dataset.id;});save();render();toast('已删除');break;
+    case 'master':var w=byId(state.words,b.dataset.id);w.mastered=!w.mastered;save();render();break;
+    case 'story':doStory();break;
+    case 'copyStory':copy(storyText);break;
+    case 'closeStory':storyText='';delete errs.story;render();break;
+    case 'docWords':
+      if(!state.words.length){toast('生词本为空');return;}
+      saveDoc('生词本 · '+new Date().toLocaleDateString('zh-CN'),'# 生词本\n\n| 单词 | 释义 | 例句 | 状态 |\n|---|---|---|---|\n'+state.words.map(function(w){return '| '+[w.word,w.meaning,w.example,w.mastered?'已掌握':'学习中'].map(function(s){return String(s||'').replace(/\|/g,'\\|');}).join(' | ')+' |';}).join('\n'));break;
+    case 'scene':p.scene=b.dataset.s;save();render();break;
+    case 'sceneCustom':var s=prompt('输入自定义场景（如：酒店入住投诉）',SCENES.indexOf(p.scene)<0?p.scene:'');if(s&&s.trim()){p.scene=s.trim().slice(0,20);save();render();}break;
+    case 'dialogue':doDialogue();break;
+    case 'copyDlg':copy(p.dialogue);break;
+    case 'speak':
+      if(!window.speechSynthesis){toast('当前环境不支持朗读');return;}
+      speechSynthesis.cancel();
+      var lc={'英语':'en-US','日语':'ja-JP','法语':'fr-FR','德语':'de-DE','西班牙语':'es-ES','韩语':'ko-KR'}[p.lang]||'en-US';
+      var u=new SpeechSynthesisUtterance(p.dialogue.split('\n').filter(function(l){return l.trim()&&!/^[（(]/.test(l.trim());}).map(function(l){return l.replace(/^[^:：]{1,16}[:：]\s*/,'');}).join(' '));
+      u.lang=lc;u.rate=.92;speechSynthesis.speak(u);break;
+    case 'quiz':doQuiz();break;
+    case 'pickOpt':var q=p.quiz[+b.dataset.q];if(q.picked==null){q.picked=+b.dataset.o;save();render();}break;
+    case 'resetQuiz':p.quiz.forEach(function(q){q.picked=null;});save();render();break;
+    case 'pushScore':
+      var ok=p.quiz.filter(function(q){return q.picked===q.answer;}).length,wrong=p.quiz.filter(function(q){return q.picked!==q.answer;});
+      if(!SDK||!SDK.inbox||!SDK.inbox.push){toast('未连接 3pace 收件箱');return;}
+      Promise.resolve(SDK.inbox.push({title:'外语陪练 · '+p.title+' 测验 '+ok+'/'+p.quiz.length,summary:wrong.length?'错题：'+wrong.map(function(q){return q.q;}).join('；').slice(0,140):'全部答对，继续保持！',severity:ok===p.quiz.length?'info':'warning',payload:{app:'language-coach',passageId:p.id,score:ok,total:p.quiz.length}}))
+        .then(function(){toast('已推送到收件箱');},function(){toast('推送失败');});break;
+    case 'docDrill':
+      saveDoc('口语陪练 · '+p.title,'# '+p.title+' · 陪练记录\n\n## 情景对话（'+(p.scene||'')+'）\n\n'+(p.dialogue||'（未生成）')+'\n\n## 小测验\n\n'+p.quiz.map(function(q,i){return (i+1)+'. '+q.q+'\n'+q.options.map(function(o,oi){return '   - '+String.fromCharCode(65+oi)+'. '+o+(oi===q.answer?' ✓':'');}).join('\n')+'\n   > '+q.explain;}).join('\n\n'));break;
+  }
+});
+
+/* ---------- 外观 ---------- */
+var THEMES=['auto','light','dark'];
+function applyTheme(){
+  if(state.theme==='auto')document.documentElement.removeAttribute('data-theme');
+  else document.documentElement.setAttribute('data-theme',state.theme);
+  $('themeBtn').innerHTML=IC[state.theme]||IC.auto;
+}
+$('themeBtn').onclick=function(){state.theme=THEMES[(THEMES.indexOf(state.theme)+1)%3];applyTheme();save();toast({auto:'跟随系统',light:'浅色',dark:'深色'}[state.theme]);};
+
+load().then(function(){if(THEMES.indexOf(state.theme)<0)state.theme='auto';applyTheme();render();});
+})();
+</script>
+</body>
+</html>

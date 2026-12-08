@@ -1,0 +1,508 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>轻量 API 调试与拨测台</title>
+<style>
+  :root {
+    --bg: #ffffff; --surface: #f7f7f8; --raised: #efeff1; --ink: #111113; --ink2: #4a4a50; --ink3: #8a8a91;
+    --line: rgba(0,0,0,0.08); --line2: rgba(0,0,0,0.14); --accent: #111113; --on-accent: #ffffff;
+    --danger: #d93a3a; --ok: #1f9d55; --warn: #c27a12; --ease: cubic-bezier(0.22, 1, 0.36, 1);
+    --mono: "Geist Mono Variable", "SF Mono", ui-monospace, Menlo, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #121212; --surface: #18181a; --raised: #232326; --ink: #f2f2f2; --ink2: #c4c4c4; --ink3: #8d8d93;
+      --line: rgba(255,255,255,0.08); --line2: rgba(255,255,255,0.16); --accent: #f2f2f2; --on-accent: #121212;
+      --danger: #ff6b6b; --ok: #3fcf7f; --warn: #e6b85c;
+    }
+  }
+  html[data-theme="dark"] {
+    --bg: #121212; --surface: #18181a; --raised: #232326; --ink: #f2f2f2; --ink2: #c4c4c4; --ink3: #8d8d93;
+    --line: rgba(255,255,255,0.08); --line2: rgba(255,255,255,0.16); --accent: #f2f2f2; --on-accent: #121212;
+    --danger: #ff6b6b; --ok: #3fcf7f; --warn: #e6b85c;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink); }
+  body { font: 14px/1.55 "Geist Variable", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans", sans-serif; -webkit-font-smoothing: antialiased; }
+  button, input, textarea { font: inherit; color: inherit; }
+  button { cursor: pointer; border: 0; background: none; transition: transform .16s var(--ease), background .16s var(--ease), opacity .16s; }
+  button:active:not(:disabled) { transform: scale(0.97); }
+  button:disabled { opacity: .45; cursor: default; }
+  .tab-num, .meta, .num { font-variant-numeric: tabular-nums; }
+  .app { display: grid; grid-template-columns: 260px minmax(0, 1fr) minmax(0, 1fr); height: 100vh; }
+  aside { border-right: 0.5px solid var(--line2); background: var(--surface); display: flex; flex-direction: column; min-height: 0; padding-top: env(safe-area-inset-top); }
+  .side-top { padding: 18px 16px 8px; }
+  .brand { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
+  h1 { font-size: 16px; letter-spacing: -0.02em; margin: 0; font-weight: 650; }
+  .search { width: 100%; border: 0.5px solid var(--line2); background: var(--bg); border-radius: 12px; padding: 7px 12px; outline: none; font-size: 13px; }
+  .list { flex: 1; overflow: auto; padding: 4px 8px 16px; }
+  .col-h { display: flex; align-items: center; justify-content: space-between; padding: 12px 8px 4px; font-size: 11.5px; font-weight: 600; color: var(--ink3); letter-spacing: .04em; }
+  .col-h .acts { display: flex; gap: 2px; }
+  .item { display: flex; gap: 8px; align-items: center; width: 100%; text-align: left; padding: 7px 8px; border-radius: 10px; margin-bottom: 1px; font-size: 13px; }
+  .item:hover { background: var(--raised); }
+  .item.on { background: var(--bg); box-shadow: 0 0 0 0.5px var(--line2), 0 1px 2px rgba(0,0,0,.05); }
+  .item .nm { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .mth { font-family: var(--mono); font-size: 10.5px; font-weight: 600; width: 40px; flex: none; color: var(--ink2); }
+  .dot { width: 6px; height: 6px; border-radius: 50%; flex: none; background: var(--line2); }
+  .dot.ok { background: var(--ok); } .dot.bad { background: var(--danger); }
+  .side-foot { padding: 10px 12px calc(12px + env(safe-area-inset-bottom)); border-top: 0.5px solid var(--line); display: flex; gap: 4px; flex-wrap: wrap; }
+  main, section.res { overflow: auto; min-height: 0; padding: 20px 24px 40px; padding-top: max(20px, env(safe-area-inset-top)); }
+  section.res { border-left: 0.5px solid var(--line2); }
+  .name-in { width: 100%; border: 0; outline: none; background: none; font-size: 20px; font-weight: 650; letter-spacing: -0.02em; padding: 0; }
+  .urlbar { display: flex; gap: 6px; align-items: stretch; margin: 14px 0 4px; position: relative; }
+  .urlbar input { flex: 1; min-width: 0; font-family: var(--mono); font-size: 12.5px; }
+  .mbtn { font-family: var(--mono); font-size: 12px; font-weight: 600; padding: 0 12px; border-radius: 12px; border: 0.5px solid var(--line2); background: var(--surface); min-width: 74px; }
+  .menu { position: absolute; top: 40px; left: 0; z-index: 5; background: var(--bg); border: 0.5px solid var(--line2); border-radius: 12px; padding: 4px; box-shadow: 0 8px 28px rgba(0,0,0,.12); display: none; }
+  .menu.show { display: block; }
+  .menu button { display: block; width: 100%; text-align: left; padding: 6px 12px; border-radius: 8px; font-family: var(--mono); font-size: 12px; }
+  .menu button:hover { background: var(--raised); }
+  input.in, textarea { width: 100%; border: 0.5px solid var(--line2); background: var(--surface); border-radius: 12px; padding: 9px 12px; outline: none; resize: vertical; transition: border-color .16s, background .16s; }
+  input.in:focus, textarea:focus { border-color: var(--ink3); background: var(--bg); }
+  textarea.code, .code { font-family: var(--mono); font-size: 12px; line-height: 1.6; }
+  ::placeholder { color: var(--ink3); }
+  .seg { display: inline-flex; background: var(--surface); border: 0.5px solid var(--line); border-radius: 999px; padding: 2px; gap: 2px; margin: 16px 0 10px; flex-wrap: wrap; }
+  .seg button { padding: 4px 12px; border-radius: 999px; font-size: 12.5px; color: var(--ink2); }
+  .seg button.on { background: var(--bg); color: var(--ink); box-shadow: 0 0 0 0.5px var(--line2), 0 1px 2px rgba(0,0,0,.06); }
+  .kv { display: grid; grid-template-columns: 22px 1fr 1.4fr 28px; gap: 6px; align-items: center; margin-bottom: 6px; }
+  .kv input.in { padding: 6px 10px; font-family: var(--mono); font-size: 12px; border-radius: 9px; }
+  .ck { width: 16px; height: 16px; border-radius: 5px; border: 0.5px solid var(--line2); display: grid; place-items: center; font-size: 10px; background: var(--bg); }
+  .ck.on { background: var(--accent); color: var(--on-accent); border-color: transparent; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .between { justify-content: space-between; }
+  .btn { padding: 7px 14px; border-radius: 999px; border: 0.5px solid var(--line2); background: var(--bg); font-size: 13px; font-weight: 500; display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+  .btn:hover:not(:disabled) { background: var(--surface); }
+  .btn.primary { background: var(--accent); color: var(--on-accent); border-color: transparent; }
+  .btn.primary:hover:not(:disabled) { background: var(--accent); opacity: .88; }
+  .btn.ghost { border-color: transparent; color: var(--ink2); }
+  .btn.sm { padding: 4px 10px; font-size: 12px; }
+  .btn.danger { color: var(--danger); }
+  .icon-btn { width: 26px; height: 26px; border-radius: 8px; display: inline-grid; place-items: center; color: var(--ink3); font-size: 14px; }
+  .icon-btn:hover { background: var(--raised); color: var(--ink); }
+  .hint { color: var(--ink3); font-size: 12px; margin: 6px 0; }
+  label.f { display: block; font-size: 12px; color: var(--ink2); margin: 12px 0 5px; font-weight: 550; }
+  .stats { display: flex; gap: 18px; align-items: baseline; flex-wrap: wrap; margin-bottom: 4px; }
+  .stat b { font-size: 22px; font-weight: 650; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
+  .stat span { display: block; font-size: 11px; color: var(--ink3); }
+  .st-ok { color: var(--ok); } .st-bad { color: var(--danger); } .st-warn { color: var(--warn); }
+  .checks { display: flex; gap: 6px; flex-wrap: wrap; margin: 10px 0 0; }
+  .chk { font-size: 11.5px; padding: 2px 9px; border-radius: 999px; border: 0.5px solid var(--line2); color: var(--ink2); }
+  .chk.pass::before { content: "✓ "; color: var(--ok); } .chk.fail::before { content: "✕ "; color: var(--danger); }
+  pre.out { margin: 0; white-space: pre-wrap; word-break: break-all; background: var(--surface); border: 0.5px solid var(--line); border-radius: 12px; padding: 12px; max-height: 56vh; overflow: auto; font-family: var(--mono); font-size: 12px; line-height: 1.6; color: var(--ink2); }
+  .ai-out { white-space: pre-wrap; border: 0.5px solid var(--line2); border-radius: 14px; padding: 14px; font-size: 13.5px; line-height: 1.7; }
+  .errbox { border: 0.5px solid var(--danger); color: var(--danger); border-radius: 12px; padding: 10px 12px; font-size: 12.5px; margin-top: 10px; }
+  .hist { display: grid; grid-template-columns: 48px 44px 1fr 56px; gap: 8px; font-size: 12px; padding: 7px 4px; border-bottom: 0.5px solid var(--line); align-items: center; }
+  .hist .u { font-family: var(--mono); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--ink2); }
+  .empty { color: var(--ink3); text-align: center; padding: 40px 12px; font-size: 13px; border: 0.5px dashed var(--line2); border-radius: 14px; }
+  .spin { width: 13px; height: 13px; border: 1.6px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: sp .7s linear infinite; }
+  @keyframes sp { to { transform: rotate(360deg); } }
+  .toast { position: fixed; left: 50%; bottom: calc(24px + env(safe-area-inset-bottom)); transform: translate(-50%, 12px); background: var(--accent); color: var(--on-accent); padding: 8px 16px; border-radius: 999px; font-size: 13px; opacity: 0; pointer-events: none; transition: all .22s var(--ease); z-index: 20; }
+  .toast.show { opacity: 1; transform: translate(-50%, 0); }
+  .sheet-bg { position: fixed; inset: 0; background: rgba(0,0,0,.28); display: none; align-items: center; justify-content: center; z-index: 10; padding: 16px; }
+  .sheet-bg.show { display: flex; }
+  .sheet { background: var(--bg); border-radius: 20px; width: min(620px, 100%); max-height: 86vh; overflow: auto; padding: 20px 22px; box-shadow: 0 20px 60px rgba(0,0,0,.25); border: 0.5px solid var(--line2); }
+  .sheet h2 { margin: 0 0 4px; font-size: 17px; font-weight: 650; }
+  .prow { display: grid; grid-template-columns: 10px 1fr 52px 64px; gap: 10px; align-items: center; padding: 8px 0; border-bottom: 0.5px solid var(--line); font-size: 13px; }
+  .back { display: none; }
+  @media (max-width: 1180px) {
+    .app { grid-template-columns: 240px minmax(0, 1fr); height: auto; min-height: 100vh; }
+    aside { position: sticky; top: 0; height: 100vh; }
+    main { overflow: visible; }
+    section.res { grid-column: 2; border-left: 0; border-top: 0.5px solid var(--line2); overflow: visible; }
+  }
+  @media (max-width: 760px) {
+    .app { display: block; }
+    aside { position: static; height: auto; min-height: 100vh; border-right: 0; }
+    .app.detail aside { display: none; }
+    .app:not(.detail) main, .app:not(.detail) section.res { display: none; }
+    main, section.res { padding: 16px 16px 28px; }
+    main { padding-top: max(14px, env(safe-area-inset-top)); }
+    .back { display: inline-flex; margin: 0 0 8px -8px; }
+    .kv { grid-template-columns: 22px 1fr 1fr 26px; }
+    .hist { grid-template-columns: 44px 40px 1fr 50px; }
+  }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation-duration: 0s !important; } }
+</style>
+</head>
+<body>
+<div class="app" id="app">
+  <aside>
+    <div class="side-top">
+      <div class="brand">
+        <h1>API 调试台</h1>
+        <div class="row" style="gap:2px">
+          <button class="icon-btn" id="themeBtn" title="切换深浅色">◐</button>
+          <button class="btn primary sm" id="newColBtn">＋ 集合</button>
+        </div>
+      </div>
+      <input class="search" id="search" placeholder="搜索请求名称或 URL…" />
+    </div>
+    <div class="list" id="list"></div>
+    <div class="side-foot">
+      <button class="btn ghost sm" id="envBtn">环境变量</button>
+      <button class="btn ghost sm" id="exportBtn">复制 JSON</button>
+      <button class="btn ghost sm" id="clearBtn">清空示例</button>
+    </div>
+  </aside>
+  <main id="editor"></main>
+  <section class="res" id="res"></section>
+</div>
+<div class="sheet-bg" id="sheetBg"><div class="sheet" id="sheet"></div></div>
+<div class="toast" id="toast"></div>
+<script>
+(function () {
+  "use strict";
+  const SDK = window.threePaceApp || null;
+  const KEY = "api-workbench:v1";
+  const METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+  const TIMEOUT = 15000;
+  const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const fmtTime = (t) => { const d = new Date(t); const p = (n) => String(n).padStart(2, "0"); return `${d.getMonth() + 1}/${d.getDate()} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`; };
+  const fmtSize = (n) => n < 1024 ? n + " B" : n < 1048576 ? (n / 1024).toFixed(1) + " KB" : (n / 1048576).toFixed(2) + " MB";
+  const SECRET_RE = /^(authorization|cookie|x-api-key|api-key|x-auth-token|proxy-authorization)$/i;
+
+  const mkReq = (o) => Object.assign({ id: uid(), colId: "", name: "新请求", method: "GET", url: "", headers: [], body: "", expect: { status: "2xx", maxMs: "2000", contains: "" }, last: null }, o, { expect: Object.assign({ status: "2xx", maxMs: "2000", contains: "" }, (o && o.expect) || {}) });
+  const SAMPLE = () => {
+    const c1 = { id: uid(), name: "公共示例 API", open: true }, c2 = { id: uid(), name: "3pace 本机服务", open: true };
+    const json = [{ k: "Content-Type", v: "application/json", on: true }];
+    const reqs = [
+      mkReq({ colId: c1.id, name: "获取文章详情", url: "{{jp}}/posts/1", expect: { status: "200", maxMs: "1500", contains: "userId" } }),
+      mkReq({ colId: c1.id, name: "创建文章", method: "POST", url: "{{jp}}/posts", headers: json.map((h) => Object.assign({}, h)), body: '{\n  "title": "3pace 拨测",\n  "body": "hello from api-workbench",\n  "userId": 1\n}', expect: { status: "201", maxMs: "2000", contains: "id" } }),
+      mkReq({ colId: c1.id, name: "带 Token 的请求头回显", url: "https://httpbin.org/headers", headers: [{ k: "Authorization", v: "Bearer {{token}}", on: true }, { k: "X-Trace-Id", v: "aw-demo-001", on: true }], expect: { status: "200", maxMs: "3000", contains: "X-Trace-Id" } }),
+      mkReq({ colId: c1.id, name: "模拟 500 故障", url: "https://httpbin.org/status/500", expect: { status: "2xx", maxMs: "3000", contains: "" } }),
+      mkReq({ colId: c2.id, name: "本机服务健康检查", url: "{{local}}/api/health", expect: { status: "200", maxMs: "500", contains: "" } }),
+      mkReq({ colId: c2.id, name: "小程序商店目录", url: "{{local}}/api/store/catalog", expect: { status: "200", maxMs: "800", contains: "slug" } })
+    ];
+    return {
+      cols: [c1, c2], reqs, selId: reqs[0].id, theme: "",
+      env: [{ k: "jp", v: "https://jsonplaceholder.typicode.com" }, { k: "local", v: "http://127.0.0.1:19300" }, { k: "token", v: "demo-token-123" }],
+      history: []
+    };
+  };
+
+  let state = SAMPLE();
+  let query = "", reqTab = "headers", resTab = "body", sending = "", aiBusy = false, ai = { reqId: "", text: "", err: "" }, probe = null;
+
+  async function load() {
+    let data = null;
+    try { if (SDK && SDK.storage) data = await SDK.storage.get(KEY); } catch (e) { data = null; }
+    if (!data) { try { data = JSON.parse(localStorage.getItem(KEY) || "null"); } catch (e) { data = null; } }
+    if (data && typeof data === "object" && Array.isArray(data.reqs) && Array.isArray(data.cols)) {
+      state = Object.assign(SAMPLE(), data, { reqs: data.reqs.map(mkReq), history: Array.isArray(data.history) ? data.history : [], env: Array.isArray(data.env) ? data.env : [] });
+    }
+  }
+  let saveTimer = null;
+  function save() {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(async () => {
+      const snap = JSON.parse(JSON.stringify(state));
+      try { localStorage.setItem(KEY, JSON.stringify(snap)); } catch (e) {}
+      try { if (SDK && SDK.storage) await SDK.storage.set(KEY, snap); } catch (e) {}
+    }, 300);
+  }
+  let toastTimer = null;
+  function toast(msg) { const t = $("toast"); t.textContent = msg; t.classList.add("show"); clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove("show"), 1900); }
+  async function copy(text) {
+    try { if (SDK && SDK.clipboard) await SDK.clipboard.copyText(text); else await navigator.clipboard.writeText(text); toast("已复制"); }
+    catch (e) { const ta = document.createElement("textarea"); ta.value = text; document.body.appendChild(ta); ta.select(); try { document.execCommand("copy"); toast("已复制"); } catch (_) { toast("复制失败"); } ta.remove(); }
+  }
+  async function saveDoc(title, content) {
+    if (!(SDK && SDK.docs && SDK.docs.create)) { await copy(content); toast("未连接 3pace，已复制 Markdown"); return; }
+    try { await SDK.docs.create({ title, content, category: "dev" }); toast("已保存到 3pace 文档"); } catch (e) { toast("保存失败：" + (e && e.message || e)); }
+  }
+  async function pushInbox(payload) {
+    if (!(SDK && SDK.inbox && SDK.inbox.push)) { toast("未连接 3pace，无法推送收件箱"); return; }
+    try { await SDK.inbox.push(payload); toast("已推送到收件箱"); } catch (e) { toast("推送失败：" + (e && e.message || e)); }
+  }
+
+  // ---------- request engine ----------
+  const envMap = () => Object.fromEntries(state.env.filter((e) => e.k).map((e) => [e.k.trim(), e.v]));
+  const resolve = (s) => { const m = envMap(); return String(s || "").replace(/\{\{\s*([\w.-]+)\s*\}\}/g, (all, k) => (k in m ? m[k] : all)); };
+  const activeHeaders = (r) => r.headers.filter((h) => h.on && h.k.trim()).map((h) => [h.k.trim(), resolve(h.v)]);
+  const hasBody = (r) => !["GET", "HEAD"].includes(r.method) && r.body.trim();
+  function statusOk(expect, status) {
+    const e = String(expect || "").trim().toLowerCase();
+    if (!e) return status >= 200 && status < 400;
+    return e.split(/[,\s]+/).some((x) => /^\dxx$/.test(x) ? Math.floor(status / 100) === +x[0] : +x === status);
+  }
+  function runChecks(r, L) {
+    if (L.error) return [{ label: "请求可达", pass: false }];
+    const out = [{ label: `状态 ${r.expect.status || "2xx/3xx"}`, pass: statusOk(r.expect.status, L.status) }];
+    if (+r.expect.maxMs > 0) out.push({ label: `耗时 ≤ ${r.expect.maxMs}ms`, pass: L.ms <= +r.expect.maxMs });
+    if (r.expect.contains.trim()) out.push({ label: `包含 “${r.expect.contains.trim()}”`, pass: L.body.includes(r.expect.contains.trim()) });
+    return out;
+  }
+  async function execute(r) {
+    const url = resolve(r.url).trim();
+    const t0 = performance.now(); const at = Date.now();
+    let L;
+    if (!/^https?:\/\//i.test(url)) {
+      L = { at, ms: 0, status: 0, statusText: "", headers: [], body: "", size: 0, url, error: "URL 需以 http:// 或 https:// 开头（检查环境变量是否已定义）" };
+    } else {
+      const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), TIMEOUT);
+      try {
+        const init = { method: r.method, headers: activeHeaders(r), signal: ctrl.signal };
+        if (hasBody(r)) init.body = resolve(r.body);
+        const res = await fetch(url, init);
+        const text = r.method === "HEAD" ? "" : await res.text();
+        const headers = []; res.headers.forEach((v, k) => headers.push([k, v]));
+        L = { at, ms: Math.round(performance.now() - t0), status: res.status, statusText: res.statusText, headers, body: text.slice(0, 60000), size: new Blob([text]).size, url, error: "" };
+      } catch (e) {
+        const aborted = e && e.name === "AbortError";
+        L = { at, ms: Math.round(performance.now() - t0), status: 0, statusText: "", headers: [], body: "", size: 0, url,
+          error: aborted ? `请求超时（>${TIMEOUT / 1000}s）` : `网络错误：${(e && e.message) || e}。常见原因：跨域 CORS 拦截、DNS 解析失败、目标服务未启动或证书无效。` };
+      } finally { clearTimeout(timer); }
+    }
+    L.checks = runChecks(r, L);
+    L.pass = L.checks.every((c) => c.pass);
+    r.last = L;
+    state.history.unshift({ id: uid(), reqId: r.id, name: r.name, method: r.method, url, status: L.status, ms: L.ms, pass: L.pass, at });
+    state.history = state.history.slice(0, 80);
+    return L;
+  }
+  async function send() {
+    const r = cur(); if (!r || sending) return;
+    sending = r.id; resTab = "body"; renderRes(); renderSendBtn();
+    await execute(r);
+    sending = ""; save(); renderSide(); renderRes(); renderSendBtn();
+  }
+  function toCurl(r) {
+    const q = (s) => "'" + String(s).replace(/'/g, "'\\''") + "'";
+    let s = `curl -X ${r.method} ${q(resolve(r.url))}`;
+    activeHeaders(r).forEach(([k, v]) => { s += ` \\\n  -H ${q(k + ": " + v)}`; });
+    if (hasBody(r)) s += ` \\\n  --data-raw ${q(resolve(r.body))}`;
+    return s;
+  }
+  const pretty = (t) => { try { return JSON.stringify(JSON.parse(t), null, 2); } catch (e) { return t; } };
+
+  // ---------- AI ----------
+  async function diagnose() {
+    const r = cur(); if (!r || !r.last || aiBusy) return;
+    const L = r.last;
+    aiBusy = true; ai = { reqId: r.id, text: "", err: "" }; resTab = "ai"; renderRes();
+    const hdrs = activeHeaders(r).map(([k, v]) => `${k}: ${SECRET_RE.test(k) ? "***(已脱敏)" : v}`).join("\n") || "（无）";
+    const prompt = [
+      `请排查下面这次 HTTP 请求的问题。`,
+      `## 请求\n${r.method} ${L.url}\n请求头：\n${hdrs}\n请求体：\n${hasBody(r) ? resolve(r.body).slice(0, 1500) : "（无）"}`,
+      `## 结果\n${L.error ? "错误：" + L.error : `状态：${L.status} ${L.statusText}\n耗时：${L.ms}ms，大小：${fmtSize(L.size)}`}`,
+      `断言：${L.checks.map((c) => (c.pass ? "通过 " : "失败 ") + c.label).join("；")}`,
+      L.headers.length ? `响应头：\n${L.headers.slice(0, 25).map(([k, v]) => k + ": " + v).join("\n")}` : "",
+      L.body ? `响应体（截断）：\n${L.body.slice(0, 2500)}` : "",
+      `运行环境：3pace 小程序内的浏览器 fetch（受 CORS 约束）。`,
+      `请输出：1. 最可能的根因（按可能性排序，最多 3 条）2. 逐步验证方法 3. 修复建议（必要时给出修正后的 cURL 或请求头/请求体）。简洁、具体。`
+    ].filter(Boolean).join("\n\n");
+    try {
+      if (!(SDK && SDK.ai && SDK.ai.run)) throw new Error("AI 未连接：请在 3pace 内打开本小程序");
+      const res = await SDK.ai.run({ prompt, system: "你是资深后端与网络排障工程师，熟悉 HTTP、CORS、鉴权、网关与超时问题。用中文回答，结构清晰，不说空话。", hidden: true });
+      if (!res || res.ok === false || !res.text) throw new Error((res && res.error) || "AI 没有返回内容");
+      ai.text = String(res.text).trim();
+    } catch (e) { ai.err = (e && e.message) || String(e); }
+    aiBusy = false; if (cur() && cur().id === ai.reqId) renderRes();
+  }
+
+  // ---------- probe (拨测) ----------
+  async function runProbe(colId) {
+    const col = state.cols.find((c) => c.id === colId); const list = state.reqs.filter((r) => r.colId === colId);
+    if (!col || !list.length || probe) { if (!list.length) toast("集合里还没有请求"); return; }
+    probe = { col, at: Date.now(), rows: [], done: false }; openProbe();
+    for (const r of list) { const L = await execute(r); probe.rows.push({ r, L }); openProbe(); renderSide(); }
+    probe.done = true; save(); openProbe(); renderSide(); renderRes();
+  }
+  function probeMd() {
+    const p = probe; const fails = p.rows.filter((x) => !x.L.pass).length;
+    let md = `# 拨测报告：${p.col.name}\n\n- 时间：${new Date(p.at).toLocaleString()}\n- 结果：${p.rows.length - fails}/${p.rows.length} 通过\n\n| 请求 | 方法 | 状态 | 耗时 | 结论 |\n|---|---|---|---|---|\n`;
+    p.rows.forEach(({ r, L }) => { md += `| ${r.name} | ${r.method} | ${L.error ? "ERR" : L.status} | ${L.ms}ms | ${L.pass ? "通过" : "失败：" + L.checks.filter((c) => !c.pass).map((c) => c.label).join("、")} |\n`; });
+    return md;
+  }
+  function openProbe() {
+    const p = probe; if (!p) return;
+    if (p.hidden) { if (p.done) { const f = p.rows.filter((x) => !x.L.pass).length; toast(`拨测完成：${p.rows.length - f}/${p.rows.length} 通过`); probe = null; } return; }
+    const fails = p.rows.filter((x) => !x.L.pass).length;
+    $("sheet").innerHTML = `
+      <div class="row between"><h2>拨测 · ${esc(p.col.name)}</h2><button class="icon-btn" data-sh="close">✕</button></div>
+      <div class="hint">${p.done ? `完成：<b class="${fails ? "st-bad" : "st-ok"}">${p.rows.length - fails}/${p.rows.length} 通过</b>` : `<span class="row" style="display:inline-flex"><span class="spin"></span> 正在依次请求…</span>`}</div>
+      ${p.rows.map(({ r, L }) => `<div class="prow"><span class="dot ${L.pass ? "ok" : "bad"}"></span><span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><span class="mth">${r.method}</span> ${esc(r.name)}</span><span class="num ${L.error || L.status >= 400 ? "st-bad" : ""}">${L.error ? "ERR" : L.status}</span><span class="num meta" style="text-align:right">${L.ms}ms</span></div>`).join("")}
+      ${p.done ? `<div class="row" style="margin-top:16px">
+        <button class="btn primary sm" data-sh="doc">保存到 3pace 文档</button>
+        <button class="btn sm" data-sh="inbox">推送到收件箱</button>
+        <button class="btn sm" data-sh="copy">复制 Markdown</button></div>` : ""}`;
+    $("sheetBg").classList.add("show");
+  }
+
+  // ---------- render ----------
+  const cur = () => state.reqs.find((r) => r.id === state.selId) || null;
+  function renderSide() {
+    const q = query.trim().toLowerCase();
+    $("list").innerHTML = state.cols.map((c) => {
+      const items = state.reqs.filter((r) => r.colId === c.id && (!q || (r.name + " " + r.url).toLowerCase().includes(q)));
+      if (q && !items.length) return "";
+      return `<div class="col-h"><button style="flex:1;text-align:left;color:inherit;font-weight:inherit" data-toggle="${c.id}">${c.open || q ? "▾" : "▸"} ${esc(c.name)} <span class="num" style="opacity:.6">${items.length}</span></button>
+        <span class="acts"><button class="icon-btn" title="拨测整个集合" data-probe="${c.id}">▷</button><button class="icon-btn" title="新增请求" data-add="${c.id}">＋</button><button class="icon-btn" title="重命名" data-ren="${c.id}">✎</button><button class="icon-btn" title="删除集合" data-delcol="${c.id}">✕</button></span></div>
+        ${c.open || q ? items.map((r) => `<button class="item ${r.id === state.selId ? "on" : ""}" data-id="${r.id}"><span class="mth">${r.method}</span><span class="nm">${esc(r.name || "未命名")}</span>${sending === r.id ? `<span class="spin"></span>` : `<span class="dot ${r.last ? (r.last.pass ? "ok" : "bad") : ""}"></span>`}</button>`).join("") : ""}`;
+    }).join("") || `<div class="empty" style="margin:12px 8px">还没有集合，点击「＋ 集合」开始</div>`;
+  }
+  function renderSendBtn() {
+    const b = $("sendBtn"); if (!b) return; const r = cur();
+    b.disabled = !!sending; b.innerHTML = sending && r && sending === r.id ? `<span class="spin"></span> 发送中` : "发送 ⌘↵";
+  }
+  function renderEditor() {
+    const r = cur(); const el = $("editor");
+    if (!r) { el.innerHTML = `<div class="empty" style="margin-top:60px">选择左侧请求，或在集合上点「＋」新建</div>`; return; }
+    const kvRows = (list, kind) => list.map((h, i) => `<div class="kv"><button class="ck ${h.on ? "on" : ""}" data-kv="${kind}" data-i="${i}" data-f="on">${h.on ? "✓" : ""}</button><input class="in" data-kv="${kind}" data-i="${i}" data-f="k" value="${esc(h.k)}" placeholder="${kind === "env" ? "变量名" : "Header"}" /><input class="in" data-kv="${kind}" data-i="${i}" data-f="v" value="${esc(h.v)}" placeholder="值" /><button class="icon-btn" data-kvdel="${kind}" data-i="${i}">✕</button></div>`).join("");
+    let tab = "";
+    if (reqTab === "headers") tab = kvRows(r.headers, "h") + `<button class="btn ghost sm" data-act="addH">＋ 添加请求头</button><div class="hint">值支持 <span class="code">{{变量}}</span>，Authorization 等敏感头在 AI 排查时会自动脱敏。</div>`;
+    else if (reqTab === "body") tab = `<textarea class="code" id="bodyIn" rows="10" placeholder='{"key": "value"}' ${["GET", "HEAD"].includes(r.method) ? "disabled" : ""}>${esc(r.body)}</textarea><div class="row between" style="margin-top:6px"><span class="hint">${["GET", "HEAD"].includes(r.method) ? "GET / HEAD 请求不发送请求体" : "原样发送，支持 {{变量}}"}</span><button class="btn ghost sm" data-act="fmt">格式化 JSON</button></div>`;
+    else tab = `<label class="f">期望状态码（如 200、2xx、200,204）</label><input class="in" data-exp="status" value="${esc(r.expect.status)}" />
+      <label class="f">最大耗时（ms，0 表示不限）</label><input class="in" data-exp="maxMs" inputmode="numeric" value="${esc(r.expect.maxMs)}" />
+      <label class="f">响应体需包含</label><input class="in" data-exp="contains" value="${esc(r.expect.contains)}" placeholder="可留空" />
+      <div class="hint">断言用于单次请求和集合拨测，任一失败即标记为红点。</div>`;
+    el.innerHTML = `
+      <button class="btn ghost sm back" data-act="back">‹ 请求列表</button>
+      <div class="row between"><input class="name-in" id="nameIn" value="${esc(r.name)}" placeholder="请求名称" style="flex:1;min-width:0" />
+        <div class="row" style="gap:2px"><button class="icon-btn" title="复制为 cURL" data-act="curl">⌘</button><button class="icon-btn" title="复制请求" data-act="dup">⧉</button><button class="icon-btn" title="删除" data-act="del">✕</button></div></div>
+      <div class="urlbar"><button class="mbtn" data-act="method">${r.method} ▾</button>
+        <div class="menu" id="mMenu">${METHODS.map((m) => `<button data-m="${m}">${m}</button>`).join("")}</div>
+        <input class="in" id="urlIn" value="${esc(r.url)}" placeholder="https://api.example.com/v1/users" autocomplete="off" spellcheck="false" />
+        <button class="btn primary" id="sendBtn"></button></div>
+      <div class="hint code" id="resolved" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">→ ${esc(resolve(r.url) || "—")}</div>
+      <div class="seg">${[["headers", `请求头 ${r.headers.filter((h) => h.on).length || ""}`], ["body", "请求体"], ["expect", "断言"]].map(([k, l]) => `<button class="${reqTab === k ? "on" : ""}" data-rt="${k}">${l}</button>`).join("")}</div>
+      <div>${tab}</div>`;
+    renderSendBtn();
+  }
+  function renderRes() {
+    const r = cur(); const el = $("res");
+    if (!r) { el.innerHTML = ""; return; }
+    const L = r.last; const isSending = sending === r.id;
+    let head = "";
+    if (isSending) head = `<div class="empty"><span class="row" style="display:inline-flex"><span class="spin"></span> 正在请求…</span></div>`;
+    else if (!L) head = `<div class="empty">点击「发送」查看响应、耗时与断言结果</div>`;
+    else head = `<div class="stats">
+        <div class="stat"><b class="${L.error || L.status >= 500 ? "st-bad" : L.status >= 400 ? "st-warn" : "st-ok"}">${L.error ? "ERR" : L.status}</b><span>${esc(L.statusText || (L.error ? "请求失败" : "状态"))}</span></div>
+        <div class="stat"><b>${L.ms}<small style="font-size:12px;font-weight:500"> ms</small></b><span>耗时</span></div>
+        <div class="stat"><b style="font-size:16px">${fmtSize(L.size)}</b><span>大小</span></div>
+        <div style="flex:1"></div>
+        <button class="btn ${L.pass ? "" : "primary"} sm" data-act="ai" ${aiBusy ? "disabled" : ""}>${aiBusy ? `<span class="spin"></span> 排查中` : "✦ AI 排查"}</button></div>
+      <div class="meta">${fmtTime(L.at)}</div>
+      <div class="checks">${L.checks.map((c) => `<span class="chk ${c.pass ? "pass" : "fail"}">${esc(c.label)}</span>`).join("")}</div>
+      ${L.error ? `<div class="errbox">${esc(L.error)}</div>` : ""}`;
+    const hist = state.history.filter((h) => h.reqId === r.id);
+    const tabs = [["body", "响应体"], ["headers", `响应头 ${L ? L.headers.length || "" : ""}`], ["history", `历史 ${hist.length || ""}`], ["ai", "AI 排查"]];
+    let body = "";
+    if (resTab === "body") body = L && L.body ? `<div class="row between" style="margin-bottom:6px"><span class="meta">${L.body.length >= 60000 ? "已截断显示前 60000 字符" : ""}</span><button class="btn ghost sm" data-act="copyBody">复制</button></div><pre class="out">${esc(pretty(L.body))}</pre>` : `<div class="hint">暂无响应体</div>`;
+    else if (resTab === "headers") body = L && L.headers.length ? `<pre class="out">${L.headers.map(([k, v]) => `<b style="color:var(--ink)">${esc(k)}</b>: ${esc(v)}`).join("\n")}</pre>` : `<div class="hint">暂无响应头（跨域请求只暴露部分安全头）</div>`;
+    else if (resTab === "history") body = hist.length ? hist.map((h) => `<div class="hist"><span class="num ${h.pass ? "st-ok" : "st-bad"}">${h.status || "ERR"}</span><span class="mth">${h.method}</span><span class="u" title="${esc(h.url)}">${esc(h.url)}</span><span class="num meta" style="text-align:right">${h.ms}ms</span></div>`).join("") + `<div class="row" style="margin-top:10px"><span class="meta">平均 ${Math.round(hist.reduce((s, h) => s + h.ms, 0) / hist.length)}ms · 成功率 ${Math.round(hist.filter((h) => h.pass).length / hist.length * 100)}%</span><div style="flex:1"></div><button class="btn ghost sm" data-act="clearHist">清空历史</button></div>` : `<div class="hint">还没有历史记录</div>`;
+    else {
+      const mine = ai.reqId === r.id;
+      if (aiBusy && mine) body = `<div class="ai-out"><span class="row" style="display:inline-flex;color:var(--ink3)"><span class="spin"></span> 隐身 AI 正在分析请求与响应…</span></div>`;
+      else if (mine && ai.err) body = `<div class="errbox">AI 排查失败：${esc(ai.err)}</div><div class="row" style="margin-top:10px"><button class="btn sm" data-act="ai">重试</button></div>`;
+      else if (mine && ai.text) body = `<div class="ai-out">${esc(ai.text)}</div><div class="row" style="margin-top:10px"><button class="btn sm" data-act="aiCopy">复制</button><button class="btn sm" data-act="aiDoc">保存到 3pace 文档</button><button class="btn sm" data-act="aiInbox">推送到收件箱</button></div>`;
+      else body = `<div class="hint">${L ? "点击「✦ AI 排查」，隐身 AI 将结合请求、响应与断言给出根因与修复建议（敏感头已脱敏）。" : "先发送一次请求。"}</div>${L ? `<button class="btn primary sm" data-act="ai" style="margin-top:8px">✦ AI 排查</button>` : ""}`;
+    }
+    el.innerHTML = head + `<div class="seg">${tabs.map(([k, l]) => `<button class="${resTab === k ? "on" : ""}" data-rs="${k}">${l}</button>`).join("")}</div><div>${body}</div>`;
+  }
+  function renderAll() { renderSide(); renderEditor(); renderRes(); }
+  function select(id) { state.selId = id; reqTab = "headers"; resTab = "body"; $("app").classList.add("detail"); save(); renderAll(); window.scrollTo(0, 0); }
+
+  function openEnv() {
+    $("sheet").innerHTML = `<div class="row between"><h2>环境变量</h2><button class="icon-btn" data-sh="close">✕</button></div>
+      <div class="hint">在 URL、请求头、请求体中用 <span class="code">{{变量名}}</span> 引用，例如 <span class="code">{{local}}/api/health</span>。</div>
+      <div id="envRows" style="margin-top:12px">${state.env.map((e, i) => `<div class="kv" style="grid-template-columns:1fr 1.6fr 28px"><input class="in" data-env="${i}" data-f="k" value="${esc(e.k)}" placeholder="变量名" /><input class="in" data-env="${i}" data-f="v" value="${esc(e.v)}" placeholder="值" /><button class="icon-btn" data-envdel="${i}">✕</button></div>`).join("")}</div>
+      <div class="row between" style="margin-top:8px"><button class="btn ghost sm" data-sh="envAdd">＋ 添加变量</button><button class="btn primary sm" data-sh="close">完成</button></div>`;
+    $("sheetBg").classList.add("show");
+  }
+  function closeSheet() { $("sheetBg").classList.remove("show"); if (probe) { if (probe.done) probe = null; else probe.hidden = true; } renderEditor(); }
+
+  // ---------- events ----------
+  $("list").addEventListener("click", (e) => {
+    const b = e.target.closest("button"); if (!b) return;
+    if (b.dataset.id) return select(b.dataset.id);
+    if (b.dataset.toggle) { const c = state.cols.find((x) => x.id === b.dataset.toggle); c.open = !c.open; save(); return renderSide(); }
+    if (b.dataset.probe) return runProbe(b.dataset.probe);
+    if (b.dataset.add) { const c = state.cols.find((x) => x.id === b.dataset.add); c.open = true; const r = mkReq({ colId: c.id, url: "https://" }); state.reqs.push(r); return select(r.id); }
+    if (b.dataset.ren) { const c = state.cols.find((x) => x.id === b.dataset.ren); const n = prompt("集合名称", c.name); if (n && n.trim()) { c.name = n.trim(); save(); renderSide(); } return; }
+    if (b.dataset.delcol) {
+      const c = state.cols.find((x) => x.id === b.dataset.delcol); const n = state.reqs.filter((r) => r.colId === c.id).length;
+      if (!confirm(`删除集合「${c.name}」及其中 ${n} 个请求？`)) return;
+      state.cols = state.cols.filter((x) => x !== c); state.reqs = state.reqs.filter((r) => r.colId !== c.id);
+      if (!cur()) state.selId = state.reqs[0] ? state.reqs[0].id : ""; save(); renderAll();
+    }
+  });
+  $("search").addEventListener("input", (e) => { query = e.target.value; renderSide(); });
+  $("newColBtn").addEventListener("click", () => { const n = prompt("新集合名称", "我的接口"); if (!n || !n.trim()) return; state.cols.push({ id: uid(), name: n.trim(), open: true }); save(); renderSide(); });
+  $("envBtn").addEventListener("click", () => { if (probe) probe.hidden = true; openEnv(); });
+  $("exportBtn").addEventListener("click", () => copy(JSON.stringify({ cols: state.cols, env: state.env, reqs: state.reqs.map((r) => Object.assign({}, r, { last: null })) }, null, 2)));
+  $("clearBtn").addEventListener("click", () => { if (!confirm("清空全部集合、请求、变量与历史？")) return; state = { cols: [{ id: uid(), name: "我的接口", open: true }], reqs: [], env: [], history: [], selId: "", theme: state.theme }; save(); renderAll(); toast("已清空"); });
+  $("themeBtn").addEventListener("click", () => {
+    const dark = document.documentElement.dataset.theme ? document.documentElement.dataset.theme === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
+    state.theme = dark ? "light" : "dark"; document.documentElement.dataset.theme = state.theme; save();
+  });
+
+  $("editor").addEventListener("input", (e) => {
+    const r = cur(); if (!r) return; const t = e.target;
+    if (t.id === "nameIn") { r.name = t.value; renderSide(); }
+    else if (t.id === "urlIn") { r.url = t.value; $("resolved").textContent = "→ " + (resolve(r.url) || "—"); }
+    else if (t.id === "bodyIn") r.body = t.value;
+    else if (t.dataset.exp) r.expect[t.dataset.exp] = t.value;
+    else if (t.dataset.kv === "h") r.headers[+t.dataset.i][t.dataset.f] = t.value;
+    save();
+  });
+  $("editor").addEventListener("keydown", (e) => { if ((e.metaKey || e.ctrlKey) && e.key === "Enter") { e.preventDefault(); send(); } else if (e.key === "Enter" && e.target.id === "urlIn") send(); });
+  $("editor").addEventListener("click", (e) => {
+    const b = e.target.closest("button"); const r = cur(); if (!b || !r) return;
+    if (b.id === "sendBtn") return send();
+    if (b.dataset.m) { r.method = b.dataset.m; save(); renderSide(); return renderEditor(); }
+    if (b.dataset.rt) { reqTab = b.dataset.rt; return renderEditor(); }
+    if (b.dataset.kv === "h" && b.dataset.f === "on") { const h = r.headers[+b.dataset.i]; h.on = !h.on; save(); return renderEditor(); }
+    if (b.dataset.kvdel === "h") { r.headers.splice(+b.dataset.i, 1); save(); return renderEditor(); }
+    const act = b.dataset.act;
+    if (act === "method") { $("mMenu").classList.toggle("show"); e.stopPropagation(); }
+    else if (act === "addH") { r.headers.push({ k: "", v: "", on: true }); save(); renderEditor(); const ins = $("editor").querySelectorAll('input[data-f="k"]'); if (ins.length) ins[ins.length - 1].focus(); }
+    else if (act === "fmt") { try { r.body = JSON.stringify(JSON.parse(r.body), null, 2); save(); renderEditor(); } catch (err) { toast("不是合法 JSON：" + err.message); } }
+    else if (act === "curl") copy(toCurl(r));
+    else if (act === "dup") { const c = mkReq(JSON.parse(JSON.stringify(Object.assign({}, r, { id: uid(), name: r.name + " 副本", last: null })))); state.reqs.splice(state.reqs.indexOf(r) + 1, 0, c); select(c.id); }
+    else if (act === "del") { if (!confirm(`删除请求「${r.name}」？`)) return; const i = state.reqs.indexOf(r); state.reqs.splice(i, 1); state.history = state.history.filter((h) => h.reqId !== r.id); const n = state.reqs[i] || state.reqs[i - 1]; state.selId = n ? n.id : ""; $("app").classList.remove("detail"); save(); renderAll(); }
+    else if (act === "back") { $("app").classList.remove("detail"); window.scrollTo(0, 0); }
+  });
+  document.addEventListener("click", () => { const m = $("mMenu"); if (m) m.classList.remove("show"); });
+
+  $("res").addEventListener("click", (e) => {
+    const b = e.target.closest("button"); const r = cur(); if (!b || !r) return;
+    if (b.dataset.rs) { resTab = b.dataset.rs; return renderRes(); }
+    const act = b.dataset.act;
+    if (act === "ai") diagnose();
+    else if (act === "copyBody" && r.last) copy(pretty(r.last.body));
+    else if (act === "clearHist") { state.history = state.history.filter((h) => h.reqId !== r.id); save(); renderRes(); }
+    else if (act === "aiCopy") copy(ai.text);
+    else if (act === "aiDoc") saveDoc(`API 排查：${r.name}`, `# API 排查：${r.name}\n\n\`${r.method} ${r.last ? r.last.url : r.url}\` → ${r.last && !r.last.error ? r.last.status : "ERR"}（${r.last ? r.last.ms : 0}ms）\n\n\`\`\`bash\n${toCurl(r).replace(new RegExp("(" + SECRET_RE.source.slice(2, -2) + "): [^']*", "gi"), "$1: ***")}\n\`\`\`\n\n${ai.text}\n`);
+    else if (act === "aiInbox") pushInbox({ title: `API 异常排查：${r.name}`, summary: ai.text.slice(0, 280), severity: r.last && r.last.pass ? "info" : "warning", payload: { app: "api-workbench", reqId: r.id, url: r.last && r.last.url, status: r.last && r.last.status } });
+  });
+
+  $("sheetBg").addEventListener("click", (e) => { if (e.target.id === "sheetBg") closeSheet(); });
+  $("sheet").addEventListener("input", (e) => { const t = e.target; if (t.dataset.env != null) { state.env[+t.dataset.env][t.dataset.f] = t.value; save(); } });
+  $("sheet").addEventListener("click", (e) => {
+    const b = e.target.closest("button"); if (!b) return;
+    if (b.dataset.envdel != null) { state.env.splice(+b.dataset.envdel, 1); save(); return openEnv(); }
+    const sh = b.dataset.sh;
+    if (sh === "close") closeSheet();
+    else if (sh === "envAdd") { state.env.push({ k: "", v: "" }); save(); openEnv(); const ins = $("sheet").querySelectorAll('input[data-f="k"]'); ins[ins.length - 1].focus(); }
+    else if (sh === "copy" && probe) copy(probeMd());
+    else if (sh === "doc" && probe) saveDoc(`拨测报告 · ${probe.col.name} · ${fmtTime(probe.at)}`, probeMd());
+    else if (sh === "inbox" && probe) {
+      const fails = probe.rows.filter((x) => !x.L.pass);
+      pushInbox({ title: `拨测${fails.length ? "异常" : "通过"}：${probe.col.name}`, summary: fails.length ? `${fails.length}/${probe.rows.length} 个接口失败：${fails.map((x) => x.r.name).join("、")}` : `${probe.rows.length} 个接口全部通过`, severity: fails.length ? "warning" : "info", payload: { app: "api-workbench", report: probeMd() } });
+    }
+  });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && $("sheetBg").classList.contains("show")) closeSheet(); });
+
+  load().then(() => {
+    if (state.theme) document.documentElement.dataset.theme = state.theme;
+    if (!cur() && state.reqs[0]) state.selId = state.reqs[0].id;
+    renderAll();
+  });
+})();
+</script>
+</body>
+</html>

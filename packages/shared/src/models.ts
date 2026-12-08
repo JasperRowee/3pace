@@ -676,7 +676,7 @@ export interface LiveTaskCardPayload {
     id: string;
     title: string;
     prompt?: string;
-    status: "pending" | "running" | "done" | "blocked";
+    status: "pending" | "running" | "done" | "blocked" | "failed";
     startedAt?: number;
     completedAt?: number;
     toolCalls?: Array<{ id: string; name: string; summary?: string; status: "running" | "done" }>;
@@ -1451,6 +1451,9 @@ export interface MiniAppItem {
   readDefaultAllow: boolean;
   writeRequiresConfirmCard: boolean;
   sessionSignedIn: boolean;
+  pinnedToNav?: boolean;
+  navIcon?: string | null;
+  storeSlug?: string | null;
   updatedAt: number;
 }
 

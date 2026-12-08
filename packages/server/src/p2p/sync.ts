@@ -200,7 +200,8 @@ function inferPeerFileMime(fileName: string): string {
 }
 const PEER_STALE_MS = 60_000;
 const PEER_OFFLINE_FAILURE_THRESHOLD = 2;
-const OUTBOX_BACKOFF_MS = [5_000, 15_000, 45_000, 120_000, 300_000] as const;
+const OUTBOX_BACKOFF_MS = [5_000, 15_000, 45_000, 120_000, 600_000] as const;
+const OUTBOX_OFFLINE_MIN_BACKOFF_MS = 10 * 60_000;
 const OUTBOX_MAX_ATTEMPTS = 15;
 const OUTBOX_MAX_AGE_MS = 30 * 60 * 1000;
 const MAX_OUTBOX_ENTRIES = 500;
@@ -2206,7 +2207,11 @@ export class P2pSyncCoordinator {
             deadLetterIds.add(entry.id);
           } else {
             const backoffIdx = Math.min(entry.attempts - 1, OUTBOX_BACKOFF_MS.length - 1);
-            entry.nextRetryAt = attemptNow + OUTBOX_BACKOFF_MS[backoffIdx]!;
+            const delayMs =
+              entry.attempts >= 5
+                ? Math.max(OUTBOX_BACKOFF_MS[backoffIdx]!, OUTBOX_OFFLINE_MIN_BACKOFF_MS)
+                : OUTBOX_BACKOFF_MS[backoffIdx]!;
+            entry.nextRetryAt = attemptNow + delayMs;
           }
           dirty = true;
         }
@@ -2218,7 +2223,11 @@ export class P2pSyncCoordinator {
           deadLetterIds.add(entry.id);
         } else {
           const backoffIdx = Math.min(entry.attempts - 1, OUTBOX_BACKOFF_MS.length - 1);
-          entry.nextRetryAt = attemptNow + OUTBOX_BACKOFF_MS[backoffIdx]!;
+          const delayMs =
+            entry.attempts >= 5
+              ? Math.max(OUTBOX_BACKOFF_MS[backoffIdx]!, OUTBOX_OFFLINE_MIN_BACKOFF_MS)
+              : OUTBOX_BACKOFF_MS[backoffIdx]!;
+          entry.nextRetryAt = attemptNow + delayMs;
         }
         dirty = true;
       } finally {
@@ -9181,6 +9190,16 @@ export class P2pSyncCoordinator {
               : {}),
         createdAt: typeof msg.createdAt === "number" && msg.createdAt > 0 ? msg.createdAt : Date.now(),
       };
+
+      if (
+        normalized.role === "bot" &&
+        !(normalized.text || "").trim() &&
+        !normalized.actionCard &&
+        !(normalized.attachments && normalized.attachments.length > 0) &&
+        !normalized.liveTaskCard
+      ) {
+        return { ok: true, deduplicated: true, threadId: resolvedThread.id };
+      }
 
       const threadMsgs = (snap.messagesByThread[resolvedThread.id] ??= []);
       if (threadMsgs.some((m) => m.id === normalized.id)) {

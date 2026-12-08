@@ -453,23 +453,55 @@ if (fs.existsSync(speechHelperSrc)) {
   const speechHelperDest = path.join(APP_DEST, "Contents/Resources/bin/3pace-speech-helper");
   fs.mkdirSync(path.dirname(speechHelperDest), { recursive: true });
   const swiftTarget = TARGET_ARCH === "x64" ? "x86_64-apple-macos13.0" : "arm64-apple-macos13.0";
-  execFileSync(
-    "xcrun",
-    [
-      "swiftc",
-      "-O",
-      "-target",
-      swiftTarget,
-      "-framework",
-      "Speech",
-      "-framework",
-      "Foundation",
-      speechHelperSrc,
-      "-o",
-      speechHelperDest,
-    ],
-    { stdio: "inherit" },
+  const speechHelperPlist = path.join(DIST_DIR, "speech-helper-info.plist");
+  fs.writeFileSync(
+    speechHelperPlist,
+    `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>io.3pace.speech-helper</string>
+  <key>CFBundleName</key>
+  <string>3pace-speech-helper</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>3pace 需要使用 Apple 语音识别将您的语音免费转为文字，无需外部 API。</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>3pace 需要使用麦克风进行语音输入。</string>
+</dict>
+</plist>
+`,
+    "utf8",
   );
+  try {
+    execFileSync(
+      "xcrun",
+      [
+        "swiftc",
+        "-O",
+        "-target",
+        swiftTarget,
+        "-framework",
+        "Speech",
+        "-framework",
+        "Foundation",
+        "-Xlinker",
+        "-sectcreate",
+        "-Xlinker",
+        "__TEXT",
+        "-Xlinker",
+        "__info_plist",
+        "-Xlinker",
+        speechHelperPlist,
+        speechHelperSrc,
+        "-o",
+        speechHelperDest,
+      ],
+      { stdio: "inherit" },
+    );
+  } finally {
+    fs.rmSync(speechHelperPlist, { force: true });
+  }
   fs.chmodSync(speechHelperDest, 0o755);
   execFileSync(
     "codesign",
@@ -477,6 +509,15 @@ if (fs.existsSync(speechHelperSrc)) {
     { stdio: "inherit" },
   );
   console.log(`[build-dmg] Compiled & signed native speech helper at ${speechHelperDest}`);
+}
+
+// 5c-3. Bundle built-in MiniApp Store templates into Contents/Resources/builtin-miniapps
+const builtinMiniAppsSrc = path.join(REPO_ROOT, "packages/server/builtin-miniapps");
+if (fs.existsSync(builtinMiniAppsSrc)) {
+  const builtinMiniAppsDest = path.join(APP_DEST, "Contents/Resources/builtin-miniapps");
+  fs.rmSync(builtinMiniAppsDest, { recursive: true, force: true });
+  fs.cpSync(builtinMiniAppsSrc, builtinMiniAppsDest, { recursive: true, dereference: true });
+  console.log(`[build-dmg] Bundled builtin-miniapps into ${builtinMiniAppsDest}`);
 }
 
 // 5d. Compile & bundle native macOS Share Extension (Contents/PlugIns/ThreePaceShare.appex)

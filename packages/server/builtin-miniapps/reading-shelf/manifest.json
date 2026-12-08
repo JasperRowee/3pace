@@ -1,0 +1,11 @@
+{
+  "slug": "reading-shelf",
+  "name": "个人书架与读书笔记",
+  "shortDesc": "管理在读/已读书架与高亮书摘，隐身 AI 跨书串联观点生成主题书评",
+  "category": "learning",
+  "icon": "library",
+  "accent": "#18181B",
+  "version": "1.0.0",
+  "permissions": ["ai.run", "storage", "inbox.push", "docs.write"],
+  "defaultPinToNav": false
+}

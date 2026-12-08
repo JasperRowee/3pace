@@ -145,16 +145,16 @@ function sanitizeLegacySkillAndPresets(snap: AppBootstrapSnapshot, now: number):
         ...customPresets,
       ];
       migrated = true;
-    } else {
-      const allIn = snap.thinkingPresets.find((p) => p.id === "preset_all_in");
-      if (allIn && allIn.isBuiltIn) {
-        const [defaultAllIn] = createDefaultThinkingPresets(now);
-        allIn.slotSkillMap ??= {};
-        for (const [slot, skId] of Object.entries(defaultAllIn!.slotSkillMap)) {
-          if (!(slot in allIn.slotSkillMap) && skId && snap.skills?.some((s) => s.id === skId)) {
-            allIn.slotSkillMap[slot] = skId;
-            migrated = true;
-          }
+    }
+
+    const allIn = snap.thinkingPresets.find((p) => p.id === "preset_all_in");
+    if (allIn && allIn.isBuiltIn) {
+      const [defaultAllIn] = createDefaultThinkingPresets(now);
+      allIn.slotSkillMap ??= {};
+      for (const [slot, skId] of Object.entries(defaultAllIn!.slotSkillMap)) {
+        if (!(slot in allIn.slotSkillMap) && skId && snap.skills?.some((s) => s.id === skId)) {
+          allIn.slotSkillMap[slot] = skId;
+          migrated = true;
         }
       }
     }
@@ -681,6 +681,59 @@ export function cleanupStaleP2pLiveMessages(snap: AppBootstrapSnapshot): boolean
   return changed;
 }
 
+/**
+ * Boot cleanup for historical stuck `liveTaskCard.phase === "running"` (when not streaming)
+ * and completely empty ghost bot messages.
+ */
+export function cleanupHistoricalMessagesOnBoot(snap: AppBootstrapSnapshot): boolean {
+  let changed = false;
+  const byThread = snap.messagesByThread;
+  if (!byThread || typeof byThread !== "object") return false;
+  const now = Date.now();
+
+  for (const threadId of Object.keys(byThread)) {
+    const list = byThread[threadId];
+    if (!Array.isArray(list) || list.length === 0) continue;
+
+    const toRemove = new Set<string>();
+    for (const raw of list) {
+      const m = raw as Message & { streaming?: boolean };
+      if (!m || typeof m.id !== "string") continue;
+
+      if (m.streaming !== true && m.liveTaskCard?.phase === "running") {
+        m.liveTaskCard = {
+          ...m.liveTaskCard,
+          phase: "completed",
+          updatedAt: now,
+          steps: (m.liveTaskCard.steps ?? []).map((s) =>
+            s.status === "running"
+              ? { ...s, status: "done" as const, completedAt: s.completedAt ?? now }
+              : s,
+          ),
+        };
+        changed = true;
+      }
+
+      if (
+        m.role === "bot" &&
+        !(m.text || "").trim() &&
+        !m.actionCard &&
+        !(m.attachments && m.attachments.length > 0) &&
+        !m.liveTaskCard
+      ) {
+        toRemove.add(m.id);
+      }
+    }
+
+    if (toRemove.size > 0) {
+      byThread[threadId] = list.filter((m) => !toRemove.has(m.id));
+      changed = true;
+    }
+  }
+
+  return changed;
+}
+
 export class ThreePaceStore {
   public readonly dataDir: string;
   public readonly dbPath: string;
@@ -756,7 +809,8 @@ export class ThreePaceStore {
         }
       }
       const cleanedP2pLive = cleanupStaleP2pLiveMessages(this.snapshot);
-      if (clearedStaleGroupApproval || cleanedP2pLive) {
+      const cleanedHistorical = cleanupHistoricalMessagesOnBoot(this.snapshot);
+      if (clearedStaleGroupApproval || cleanedP2pLive || cleanedHistorical) {
         this.persistFullSnapshot(this.snapshot);
       }
     }

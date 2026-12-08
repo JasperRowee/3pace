@@ -1,0 +1,11 @@
+{
+  "slug": "cover-studio",
+  "name": "图文封面排版工坊",
+  "shortDesc": "输入标题与副标题，套用多套极简高审美 Canvas 封面模板（3:4/16:9/1:1）并一键导出 PNG",
+  "category": "creation",
+  "icon": "image",
+  "accent": "#18181B",
+  "version": "1.0.0",
+  "permissions": ["ai.run", "storage", "inbox.push", "docs.write"],
+  "defaultPinToNav": false
+}

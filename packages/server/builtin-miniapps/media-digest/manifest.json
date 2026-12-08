@@ -1,0 +1,11 @@
+{
+  "slug": "media-digest",
+  "name": "播客与视频速读器",
+  "shortDesc": "粘贴字幕或文字稿，隐身 AI 提炼时间轴、核心金句与行动启发并存为 3pace 文档",
+  "category": "learning",
+  "icon": "headphones",
+  "accent": "#18181B",
+  "version": "1.0.0",
+  "permissions": ["ai.run", "storage", "docs.write"],
+  "defaultPinToNav": false
+}

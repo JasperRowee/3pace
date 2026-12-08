@@ -1,0 +1,452 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>合同避坑审阅器</title>
+<style>
+  :root {
+    --bg: #ffffff; --surface: #f7f7f8; --raised: #efeff1; --ink: #111113; --ink2: #4a4a50; --ink3: #8a8a92;
+    --line: rgba(0,0,0,0.08); --line2: rgba(0,0,0,0.14); --accent: #111113; --on-accent: #ffffff;
+    --ok: #1f9d55; --warn: #c27a12; --danger: #d93a3a; --mark: rgba(217,58,58,0.12); --mark2: rgba(194,122,18,0.14);
+    --ease: cubic-bezier(0.22, 1, 0.36, 1); color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #121212; --surface: #1a1a1c; --raised: #242426; --ink: #f2f2f2; --ink2: #c4c4c4; --ink3: #8e8e93;
+      --line: rgba(255,255,255,0.08); --line2: rgba(255,255,255,0.16); --accent: #f2f2f2; --on-accent: #121212;
+      --ok: #3fcf7f; --warn: #e6b85c; --danger: #ff6b6b; --mark: rgba(255,107,107,0.16); --mark2: rgba(230,184,92,0.16); color-scheme: dark;
+    }
+  }
+  html[data-theme="dark"] {
+    --bg: #121212; --surface: #1a1a1c; --raised: #242426; --ink: #f2f2f2; --ink2: #c4c4c4; --ink3: #8e8e93;
+    --line: rgba(255,255,255,0.08); --line2: rgba(255,255,255,0.16); --accent: #f2f2f2; --on-accent: #121212;
+    --ok: #3fcf7f; --warn: #e6b85c; --danger: #ff6b6b; --mark: rgba(255,107,107,0.16); --mark2: rgba(230,184,92,0.16); color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { margin: 0; background: var(--bg); color: var(--ink); height: 100%; }
+  body { font: 14px/1.55 -apple-system, BlinkMacSystemFont, "Geist", "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif; -webkit-font-smoothing: antialiased; }
+  .num { font-variant-numeric: tabular-nums; }
+  button, input, textarea { font: inherit; color: inherit; }
+  button { cursor: pointer; border: 0; background: none; transition: transform .18s var(--ease), background .18s var(--ease), opacity .18s; }
+  button:active { transform: scale(0.97); }
+  button:disabled { opacity: .45; cursor: default; }
+  .app { display: grid; grid-template-columns: 290px 1fr; height: 100vh; height: 100dvh; }
+  aside { border-right: .5px solid var(--line); background: var(--surface); display: flex; flex-direction: column; min-height: 0; padding-top: env(safe-area-inset-top); }
+  .side-head { padding: 18px 16px 10px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  h1 { font-size: 17px; font-weight: 600; letter-spacing: -0.01em; margin: 0; }
+  .sub { color: var(--ink3); font-size: 12px; }
+  .icon-btn { width: 30px; height: 30px; border-radius: 9px; display: grid; place-items: center; color: var(--ink2); flex: none; }
+  .icon-btn:hover { background: var(--raised); }
+  .icon-btn svg { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+  .search { margin: 0 12px 10px; display: flex; align-items: center; gap: 6px; height: 34px; padding: 0 10px; border-radius: 10px; background: var(--bg); border: .5px solid var(--line2); }
+  .search input { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; font-size: 13px; }
+  .search svg { width: 14px; height: 14px; stroke: var(--ink3); fill: none; stroke-width: 1.8; }
+  .seg { display: inline-flex; background: var(--raised); border-radius: 999px; padding: 3px; gap: 2px; flex-wrap: nowrap; }
+  .seg button { padding: 3px 11px; border-radius: 999px; font-size: 12px; color: var(--ink3); white-space: nowrap; }
+  .seg button.on { background: var(--bg); color: var(--ink); box-shadow: 0 0 0 .5px var(--line2); }
+  .list { flex: 1; overflow-y: auto; padding: 0 8px 12px; }
+  .item { display: block; width: 100%; text-align: left; padding: 10px; border-radius: 12px; margin-bottom: 2px; }
+  .item:hover { background: var(--raised); }
+  .item.on { background: var(--bg); box-shadow: 0 0 0 .5px var(--line2); }
+  .item .t { font-weight: 500; font-size: 13.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .item .m { font-size: 11.5px; color: var(--ink3); display: flex; gap: 6px; align-items: center; margin-top: 2px; }
+  .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ink3); flex: none; }
+  .dot.high { background: var(--danger); } .dot.mid { background: var(--warn); } .dot.low { background: var(--ok); }
+  .side-foot { padding: 10px 16px calc(12px + env(safe-area-inset-bottom)); border-top: .5px solid var(--line); display: flex; justify-content: space-between; align-items: center; }
+  .link { color: var(--ink3); font-size: 12px; text-decoration: underline; text-decoration-color: var(--line2); text-underline-offset: 3px; }
+  main { overflow-y: auto; min-width: 0; padding-top: env(safe-area-inset-top); }
+  .doc { max-width: 860px; margin: 0 auto; padding: 22px 28px calc(48px + env(safe-area-inset-bottom)); }
+  .topbar { display: flex; align-items: center; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; }
+  .grow { flex: 1; }
+  .back { display: none; }
+  .title-in { width: 100%; border: 0; outline: 0; background: transparent; font-size: 24px; font-weight: 650; letter-spacing: -0.02em; padding: 0; }
+  .meta-row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin: 10px 0 18px; }
+  .meta-in { border: 0; outline: 0; background: transparent; color: var(--ink2); font-size: 13px; min-width: 0; flex: 1 1 200px; padding: 4px 0; border-bottom: .5px dashed transparent; }
+  .meta-in:focus { border-bottom-color: var(--line2); }
+  .card { background: var(--surface); border: .5px solid var(--line); border-radius: 18px; padding: 16px 18px; margin-bottom: 14px; }
+  .card h2 { font-size: 12.5px; font-weight: 600; margin: 0 0 10px; color: var(--ink2); display: flex; align-items: center; justify-content: space-between; gap: 8px; letter-spacing: .02em; }
+  textarea.src { width: 100%; min-height: 220px; resize: vertical; border: .5px solid var(--line2); border-radius: 12px; background: var(--bg); outline: 0; padding: 12px 14px; font-size: 13.5px; line-height: 1.75; }
+  textarea.src:focus, .edit textarea:focus, .edit input:focus { box-shadow: 0 0 0 3px var(--line); border-color: var(--ink3); }
+  .view { background: var(--bg); border: .5px solid var(--line2); border-radius: 12px; padding: 12px 14px; font-size: 13.5px; line-height: 1.8; white-space: pre-wrap; max-height: 420px; overflow-y: auto; }
+  .view mark { background: var(--mark); color: inherit; border-radius: 3px; padding: 1px 0; cursor: pointer; box-shadow: inset 0 -1.5px 0 var(--danger); }
+  .view mark.mid { background: var(--mark2); box-shadow: inset 0 -1.5px 0 var(--warn); }
+  .view mark.low { background: transparent; box-shadow: inset 0 -1px 0 var(--ok); }
+  .view mark.flash { outline: 2px solid var(--ink3); }
+  .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+  .btn { height: 34px; padding: 0 15px; border-radius: 999px; font-size: 13px; font-weight: 500; border: .5px solid var(--line2); background: var(--bg); display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+  .btn:hover:not(:disabled) { background: var(--raised); }
+  .btn.primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+  .btn.primary:hover:not(:disabled) { opacity: .88; background: var(--accent); }
+  .btn.sm { height: 28px; padding: 0 12px; font-size: 12px; }
+  .btn.danger { color: var(--danger); }
+  .spin { width: 12px; height: 12px; border-radius: 50%; border: 1.5px solid currentColor; border-right-color: transparent; animation: sp .7s linear infinite; display: inline-block; }
+  @keyframes sp { to { transform: rotate(360deg); } }
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 12px; }
+  .stat { background: var(--bg); border: .5px solid var(--line); border-radius: 12px; padding: 10px 12px; }
+  .stat b { font-size: 20px; font-weight: 650; display: block; letter-spacing: -0.02em; }
+  .stat span { font-size: 11.5px; color: var(--ink3); }
+  .stat.high b { color: var(--danger); } .stat.mid b { color: var(--warn); } .stat.low b { color: var(--ok); }
+  .verdict { font-size: 15px; font-weight: 500; letter-spacing: -0.01em; margin: 0 0 12px; white-space: pre-wrap; }
+  .risks { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+  .risk { background: var(--bg); border: .5px solid var(--line); border-radius: 14px; padding: 12px 14px; border-left: 2.5px solid var(--ink3); }
+  .risk.high { border-left-color: var(--danger); } .risk.mid { border-left-color: var(--warn); } .risk.low { border-left-color: var(--ok); }
+  .risk.done { opacity: .55; }
+  .risk .hd { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .lv { font-size: 11px; font-weight: 600; padding: 1px 8px; border-radius: 999px; border: .5px solid currentColor; }
+  .lv.high { color: var(--danger); } .lv.mid { color: var(--warn); } .lv.low { color: var(--ok); }
+  .cat { font-size: 12px; color: var(--ink3); }
+  .risk .q { margin: 8px 0 6px; padding-left: 10px; border-left: 1.5px solid var(--line2); color: var(--ink2); font-size: 13px; white-space: pre-wrap; cursor: pointer; }
+  .risk .k { font-size: 11px; color: var(--ink3); letter-spacing: .06em; margin-top: 6px; }
+  .risk p { margin: 2px 0 0; font-size: 13px; white-space: pre-wrap; }
+  .risk .acts { display: flex; gap: 4px; margin-left: auto; }
+  .chip { font-size: 12px; padding: 2px 10px; border-radius: 999px; color: var(--ink3); border: .5px solid var(--line2); }
+  .chip.on { color: var(--ink); background: var(--raised); }
+  .edit { display: grid; gap: 8px; }
+  .edit textarea, .edit input { width: 100%; border: .5px solid var(--line2); border-radius: 10px; background: var(--bg); outline: 0; padding: 8px 10px; font-size: 13px; line-height: 1.6; resize: vertical; }
+  .letter { background: var(--bg); border: .5px solid var(--line2); border-radius: 12px; padding: 12px 14px; white-space: pre-wrap; font-size: 13.5px; line-height: 1.75; }
+  .empty-note { color: var(--ink3); font-size: 13px; padding: 18px 0 6px; text-align: center; }
+  .err { color: var(--danger); font-size: 12.5px; margin-top: 10px; white-space: pre-wrap; }
+  .hint { color: var(--ink3); font-size: 12px; margin-top: 10px; }
+  .placeholder { height: 100%; display: grid; place-items: center; text-align: center; color: var(--ink3); padding: 40px; }
+  .toast { position: fixed; left: 50%; bottom: calc(24px + env(safe-area-inset-bottom)); transform: translate(-50%, 20px); background: var(--accent); color: var(--on-accent); padding: 8px 16px; border-radius: 999px; font-size: 13px; opacity: 0; pointer-events: none; transition: all .28s var(--ease); z-index: 9; max-width: 88vw; }
+  .toast.show { opacity: 1; transform: translate(-50%, 0); }
+  @media (max-width: 760px) {
+    .app { grid-template-columns: 1fr; }
+    aside { border-right: 0; }
+    .app.detail aside { display: none; }
+    .app:not(.detail) main { display: none; }
+    .back { display: grid; }
+    .doc { padding: 14px 16px calc(40px + env(safe-area-inset-bottom)); }
+    .title-in { font-size: 21px; }
+    .card { padding: 14px; border-radius: 16px; }
+    .stats { grid-template-columns: repeat(2, 1fr); }
+    .seg { overflow-x: auto; max-width: 100%; scrollbar-width: none; }
+  }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation-duration: 0s !important; } }
+</style>
+</head>
+<body>
+<div class="app" id="app">
+  <aside>
+    <div class="side-head">
+      <div><h1>合同避坑</h1><div class="sub num" id="countLabel"></div></div>
+      <div style="display:flex;gap:2px">
+        <button class="icon-btn" id="themeBtn" title="切换深浅色"><svg viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+        <button class="icon-btn" id="newBtn" title="新建合同"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
+      </div>
+    </div>
+    <label class="search"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><input id="q" placeholder="搜索合同名称、对方、正文"></label>
+    <div style="padding:0 12px 10px;overflow-x:auto;scrollbar-width:none"><div class="seg" id="filterSeg"></div></div>
+    <div class="list" id="list"></div>
+    <div class="side-foot"><span class="sub">仅保存在本机</span><button class="link" id="clearBtn"></button></div>
+  </aside>
+  <main id="main"></main>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+(() => {
+  'use strict';
+  const SDK = window.threePaceApp || null;
+  const KEY = 'contract-reviewer:v1';
+  const TYPES = [{ id: 'rent', name: '租房' }, { id: 'labor', name: '劳务/劳动' }, { id: 'coop', name: '合作' }, { id: 'other', name: '其他' }];
+  const LEVELS = { high: '高风险', mid: '中风险', low: '提示' };
+  const STATUS = [{ id: 'open', name: '待处理' }, { id: 'fixed', name: '已协商修改' }, { id: 'accepted', name: '接受风险' }];
+  const $ = id => document.getElementById(id);
+  const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const fmtDate = ts => { const d = new Date(ts); return `${d.getMonth() + 1}月${d.getDate()}日`; };
+  const typeName = id => (TYPES.find(t => t.id === id) || TYPES[3]).name;
+  const normLv = v => { const s = String(v || '').toLowerCase(); return /high|高|严重|霸王/.test(s) ? 'high' : /mid|medium|中/.test(s) ? 'mid' : 'low'; };
+
+  let state = { items: [], sample: true };
+  const ui = { sel: null, filter: 'all', q: '', lvFilter: 'all', view: 'mark', busy: false, letterBusy: false, err: '', editing: null };
+
+  function sampleData() {
+    const now = Date.now(), day = 86400000;
+    const rentText = '房屋租赁合同\n\n第一条 甲方将位于朝阳区某小区 3 号楼 1202 室出租给乙方居住，租期一年，自 2026 年 12 月 15 日起至 2027 年 12 月 14 日止。\n第二条 月租金人民币 6500 元，押二付三，乙方应于每期租金到期前 15 日支付下一期租金。\n第三条 租赁期间，甲方有权根据市场行情调整租金，乙方不得异议。\n第四条 乙方提前退租的，押金不予退还，并需额外支付一个月租金作为违约金。\n第五条 租期内房屋及家具家电的一切维修费用由乙方承担。\n第六条 甲方可随时进入房屋进行检查，乙方应予配合。\n第七条 合同到期后押金在乙方搬离并经甲方验收合格后退还，退还时间由甲方决定。\n第八条 本合同未尽事宜，以甲方解释为准。';
+    return [
+      { id: uid(), type: 'rent', title: '朝阳 1202 室租房合同', party: '房东 王先生 · 中介 某家', text: rentText, verdict: '整体偏向房东，存在 3 处典型霸王条款：单方调租、提前退租押金全扣、解释权归甲方。建议签约前逐条协商修改，至少争取押金退还期限与维修责任划分。', level: 'high',
+        risks: [
+          { id: uid(), level: 'high', category: '单方调价', clause: '租赁期间，甲方有权根据市场行情调整租金，乙方不得异议。', issue: '租期内单方调租等于租金不确定，可能被随时涨价；「不得异议」剥夺了承租人的协商权。', suggestion: '改为：「租赁期内租金固定不变；续租时如需调整，双方应提前 30 日书面协商。」', status: 'open' },
+          { id: uid(), level: 'high', category: '违约金过高', clause: '乙方提前退租的，押金不予退还，并需额外支付一个月租金作为违约金。', issue: '押金全扣叠加一个月违约金，合计约 3 个月租金，明显高于实际损失，属加重承租人责任的格式条款。', suggestion: '改为：「乙方提前退租应提前 30 日通知，支付一个月租金作为违约金，押金在扣除后余款退还；协助转租成功的免除违约金。」', status: 'open' },
+          { id: uid(), level: 'mid', category: '维修责任', clause: '租期内房屋及家具家电的一切维修费用由乙方承担。', issue: '依法出租人负有维修义务，房屋主体、自然老化导致的损坏不应由承租人承担。', suggestion: '改为：「因乙方使用不当造成的损坏由乙方承担；房屋主体及家电自然老化的维修由甲方承担。」', status: 'fixed' },
+          { id: uid(), level: 'mid', category: '居住安宁', clause: '甲方可随时进入房屋进行检查，乙方应予配合。', issue: '侵犯承租人的居住安宁与隐私，存在纠纷时也容易被利用。', suggestion: '改为：「甲方检查房屋应提前 24 小时通知乙方，并在乙方在场时进行，紧急情况除外。」', status: 'open' },
+          { id: uid(), level: 'mid', category: '押金退还', clause: '退还时间由甲方决定', issue: '未约定退还期限和验收标准，押金可能被长期拖延或以各种理由克扣。', suggestion: '改为：「乙方搬离并交还钥匙后 3 个工作日内，甲方无息全额退还押金；扣款需列明项目并提供凭证。」', status: 'open' },
+          { id: uid(), level: 'high', category: '解释权', clause: '本合同未尽事宜，以甲方解释为准。', issue: '单方解释权属于免除自身责任、排除对方主要权利的格式条款，可主张无效，但签约前最好删除。', suggestion: '改为：「本合同未尽事宜，由双方协商补充；协商不成的，依照《民法典》相关规定处理。」', status: 'open' }
+        ], letter: '', created: now - 2 * day, updated: now - day },
+      { id: uid(), type: 'labor', title: '自由设计师外包协议（待审）', party: '某品牌策划公司', text: '设计服务协议\n\n一、乙方为甲方提供品牌视觉设计服务，交付物包括 Logo、VI 手册及物料延展。\n二、服务费总计 30000 元，在甲方对全部交付物最终验收满意后一次性支付。\n三、甲方可提出修改意见，乙方应无条件配合修改直至甲方满意。\n四、乙方交付的所有设计稿（含未采用方案）的著作权归甲方所有。\n五、乙方逾期交付的，每逾期一日按服务费的 5% 支付违约金。\n六、如因任何原因甲方终止合作，已支付款项不予退还，未支付款项不再支付。', verdict: '', level: '', risks: [], letter: '', created: now - 3600000, updated: now - 3600000 }
+    ];
+  }
+
+  async function load() {
+    let data = null;
+    try { if (SDK?.storage?.get) { const v = await SDK.storage.get(KEY); data = v && typeof v === 'object' && 'value' in v && !('items' in v) ? v.value : v; } } catch (e) { console.warn('storage.get failed', e); }
+    if (!data) { try { data = JSON.parse(localStorage.getItem(KEY) || 'null'); } catch { data = null; } }
+    if (typeof data === 'string') { try { data = JSON.parse(data); } catch { data = null; } }
+    if (data && Array.isArray(data.items)) state = { items: data.items.map(normalize), sample: !!data.sample };
+    else { state = { items: sampleData(), sample: true }; persist(); }
+  }
+  function normalize(it) {
+    return { id: it.id || uid(), type: it.type || 'other', title: it.title || '', party: it.party || '', text: it.text || '', verdict: it.verdict || '', level: it.level || '',
+      risks: (Array.isArray(it.risks) ? it.risks : []).map(r => ({ id: r.id || uid(), level: normLv(r.level), category: r.category || '', clause: r.clause || '', issue: r.issue || '', suggestion: r.suggestion || '', status: r.status || 'open' })),
+      letter: it.letter || '', created: it.created || Date.now(), updated: it.updated || Date.now() };
+  }
+  let saveTimer = null;
+  function persist() {
+    try { localStorage.setItem(KEY, JSON.stringify(state)); } catch {}
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => { if (SDK?.storage?.set) Promise.resolve().then(() => SDK.storage.set(KEY, state)).catch(e => console.warn('storage.set failed', e)); }, 300);
+  }
+  const cur = () => state.items.find(i => i.id === ui.sel) || null;
+  const touch = it => { it.updated = Date.now(); persist(); };
+  const counts = it => { const c = { high: 0, mid: 0, low: 0, open: 0 }; it.risks.forEach(r => { c[r.level]++; if (r.status === 'open') c.open++; }); return c; };
+  const topLevel = it => it.level || (it.risks.some(r => r.level === 'high') ? 'high' : it.risks.some(r => r.level === 'mid') ? 'mid' : it.risks.length ? 'low' : '');
+
+  function toast(msg) { const t = $('toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove('show'), 2000); }
+
+  function renderSide() {
+    const q = ui.q.trim().toLowerCase();
+    const list = state.items.filter(i => (ui.filter === 'all' || i.type === ui.filter) && (!q || (i.title + i.party + i.text).toLowerCase().includes(q))).sort((a, b) => b.updated - a.updated);
+    $('countLabel').textContent = `${state.items.length} 份合同 · ${state.items.reduce((n, i) => n + counts(i).open, 0)} 个待处理风险`;
+    $('filterSeg').innerHTML = [{ id: 'all', name: '全部' }, ...TYPES].map(t => `<button data-f="${t.id}" class="${ui.filter === t.id ? 'on' : ''}">${t.name}</button>`).join('');
+    $('list').innerHTML = list.length ? list.map(i => {
+      const c = counts(i), lv = topLevel(i);
+      return `<button class="item ${ui.sel === i.id ? 'on' : ''}" data-id="${i.id}"><div class="t">${esc(i.title || '未命名合同')}</div>
+        <div class="m"><span class="dot ${lv}"></span>${typeName(i.type)} · ${i.risks.length ? `${i.risks.length} 处风险，${c.open} 待处理` : '未审阅'} · ${fmtDate(i.updated)}</div></button>`;
+    }).join('') : `<div class="empty-note">${state.items.length ? '没有匹配的合同' : '点击右上角 + 粘贴第一份合同'}</div>`;
+    $('clearBtn').textContent = state.sample ? '清空示例' : (state.items.length ? '清空全部' : '');
+  }
+
+  function highlight(text, risks) {
+    const ranges = [];
+    risks.forEach(r => {
+      const needle = r.clause.trim().replace(/^[「“"]|[」”"]$/g, ''); if (needle.length < 4) return;
+      let i = text.indexOf(needle);
+      if (i < 0 && needle.length > 16) { i = text.indexOf(needle.slice(0, 16)); if (i >= 0) { ranges.push({ s: i, e: i + 16, r }); return; } }
+      if (i >= 0) ranges.push({ s: i, e: i + needle.length, r });
+    });
+    ranges.sort((a, b) => a.s - b.s);
+    let out = '', pos = 0;
+    ranges.forEach(g => { if (g.s < pos) return; out += esc(text.slice(pos, g.s)) + `<mark class="${g.r.level}" data-rid="${g.r.id}" title="${esc(g.r.category)}">${esc(text.slice(g.s, g.e))}</mark>`; pos = g.e; });
+    return out + esc(text.slice(pos));
+  }
+
+  function riskHtml(r) {
+    if (ui.editing === r.id) return `<div class="risk ${r.level}" data-rid="${r.id}"><div class="edit">
+      <div class="seg" data-lvpick>${Object.keys(LEVELS).map(k => `<button data-lv="${k}" class="${r.level === k ? 'on' : ''}">${LEVELS[k]}</button>`).join('')}</div>
+      <input id="eCat" placeholder="风险类型，如：违约金过高" value="${esc(r.category)}">
+      <textarea id="eClause" rows="2" placeholder="原文条款（会在正文中高亮）">${esc(r.clause)}</textarea>
+      <textarea id="eIssue" rows="2" placeholder="风险说明">${esc(r.issue)}</textarea>
+      <textarea id="eSug" rows="2" placeholder="修改建议">${esc(r.suggestion)}</textarea>
+      <div class="row" style="margin-top:2px"><button class="btn sm primary" data-act="saveRisk">保存</button><button class="btn sm" data-act="cancelEdit">取消</button></div></div></div>`;
+    return `<div class="risk ${r.level} ${r.status !== 'open' ? 'done' : ''}" data-rid="${r.id}">
+      <div class="hd"><span class="lv ${r.level}">${LEVELS[r.level]}</span><span class="cat">${esc(r.category || '未分类')}</span>
+        <div class="acts"><button class="icon-btn" data-act="edit" title="编辑"><svg viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16z"/></svg></button><button class="icon-btn" data-act="del" title="删除"><svg viewBox="0 0 24 24"><path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13"/></svg></button></div></div>
+      ${r.clause ? `<div class="q" data-act="locate" title="在正文中定位">${esc(r.clause)}</div>` : ''}
+      ${r.issue ? `<div class="k">风险</div><p>${esc(r.issue)}</p>` : ''}
+      ${r.suggestion ? `<div class="k">修改建议</div><p>${esc(r.suggestion)}</p>` : ''}
+      <div class="row" style="margin-top:10px;gap:6px">${STATUS.map(s => `<button class="chip ${r.status === s.id ? 'on' : ''}" data-st="${s.id}">${s.name}</button>`).join('')}</div></div>`;
+  }
+
+  function renderMain() {
+    const it = cur(), main = $('main');
+    $('app').classList.toggle('detail', !!it);
+    if (!it) { main.innerHTML = `<div class="placeholder"><div><div style="font-size:15px;color:var(--ink2);margin-bottom:6px">选择或新建一份合同</div><div class="sub">粘贴租房、劳务、合作协议，AI 逐条找出风险与霸王条款</div></div></div>`; return; }
+    const c = counts(it), shown = it.risks.filter(r => ui.lvFilter === 'all' || r.level === ui.lvFilter);
+    const reviewed = it.risks.length || it.verdict;
+    main.innerHTML = `<div class="doc">
+      <div class="topbar"><button class="icon-btn back" id="backBtn" title="返回"><svg viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></svg></button>
+        <div class="seg" id="typeSeg">${TYPES.map(t => `<button data-t="${t.id}" class="${it.type === t.id ? 'on' : ''}">${t.name}</button>`).join('')}</div>
+        <span class="grow"></span><button class="btn sm danger" id="delBtn">删除</button></div>
+      <input class="title-in" id="fTitle" placeholder="合同名称" value="${esc(it.title)}">
+      <div class="meta-row"><input class="meta-in" id="fParty" placeholder="对方当事人 / 中介（可选）" value="${esc(it.party)}"><span class="sub num">更新于 ${fmtDate(it.updated)}</span></div>
+
+      <div class="card"><h2><span>合同正文</span>${reviewed && it.text.trim() ? `<div class="seg" id="viewSeg"><button data-v="mark" class="${ui.view === 'mark' ? 'on' : ''}">风险标注</button><button data-v="edit" class="${ui.view === 'edit' ? 'on' : ''}">编辑原文</button></div>` : ''}</h2>
+        ${reviewed && it.text.trim() && ui.view === 'mark' ? `<div class="view" id="textView">${highlight(it.text, it.risks)}</div>` : `<textarea class="src" id="fText" placeholder="把合同全文粘贴到这里，支持租房、劳动/劳务、合作、服务等各类协议">${esc(it.text)}</textarea>`}
+        <div class="row"><button class="btn primary" id="aiBtn" ${ui.busy ? 'disabled' : ''}>${ui.busy ? '<span class="spin"></span>AI 正在逐条审阅…' : (reviewed ? '重新审阅' : 'AI 逐条审阅')}</button>
+          <span class="sub num">${it.text.length} 字</span></div>
+        ${ui.err ? `<div class="err">${esc(ui.err)}</div>` : ''}
+        <div class="hint">AI 审阅仅供参考，不构成法律意见；涉及大额或复杂纠纷请咨询专业律师。</div></div>
+
+      <div class="card"><h2><span>审阅结果</span><button class="btn sm" id="addRisk">+ 手动添加</button></h2>
+        ${reviewed ? `<div class="stats num">
+          <div class="stat high"><b>${c.high}</b><span>高风险</span></div><div class="stat mid"><b>${c.mid}</b><span>中风险</span></div>
+          <div class="stat low"><b>${c.low}</b><span>提示</span></div><div class="stat"><b>${c.open}</b><span>待处理</span></div></div>
+          ${it.verdict ? `<p class="verdict">${esc(it.verdict)}</p>` : ''}
+          <div class="seg" id="lvSeg">${[['all', '全部'], ['high', '高风险'], ['mid', '中风险'], ['low', '提示']].map(([k, n]) => `<button data-lv="${k}" class="${ui.lvFilter === k ? 'on' : ''}">${n}</button>`).join('')}</div>` : ''}
+        <div class="risks" id="risks">${shown.map(riskHtml).join('') || `<div class="empty-note">${reviewed ? '该等级下没有风险点' : '粘贴合同后点「AI 逐条审阅」，或手动添加风险点'}</div>`}</div></div>
+
+      ${reviewed ? `<div class="card"><h2><span>协商修改函</span><button class="btn sm" id="letterBtn" ${ui.letterBusy ? 'disabled' : ''}>${ui.letterBusy ? '<span class="spin"></span>生成中…' : (it.letter ? '重新生成' : 'AI 生成')}</button></h2>
+        ${it.letter ? `<div class="letter">${esc(it.letter)}</div><div class="row"><button class="btn sm" id="copyLetter">复制修改函</button></div>` : `<div class="sub">基于「待处理」的风险点，生成一封礼貌、有理有据的条款修改协商函，可直接发给对方。</div>`}</div>
+      <div class="row"><button class="btn" id="copyMd">复制审阅报告</button><button class="btn" id="saveDoc">保存到 3pace 文档</button><button class="btn" id="pushInbox">推送到收件箱</button></div>` : ''}
+    </div>`;
+  }
+  function render() { renderSide(); renderMain(); }
+
+  function syncFields() {
+    const it = cur(); if (!it || !$('fTitle')) return;
+    it.title = $('fTitle').value.trim(); it.party = $('fParty').value.trim();
+    if ($('fText')) it.text = $('fText').value;
+  }
+
+  async function callAI(prompt, system) {
+    if (!SDK?.ai?.run) throw new Error('当前为独立预览，AI 仅在 3pace 内可用');
+    const res = await SDK.ai.run({ prompt, system, hidden: true });
+    if (res && res.ok === false) throw new Error(res.error || 'AI 返回失败');
+    const text = String((res && (res.text || res.output)) || '').trim();
+    if (!text) throw new Error('AI 未返回内容');
+    return text;
+  }
+  function parseReview(text) {
+    const body = text.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '');
+    const a = body.indexOf('{'), b = body.lastIndexOf('}');
+    if (a < 0 || b <= a) throw new Error('无法解析 AI 输出');
+    const o = JSON.parse(body.slice(a, b + 1));
+    const risks = (Array.isArray(o.risks) ? o.risks : []).map(r => ({ id: uid(), level: normLv(r.level), category: String(r.category || '').trim(), clause: String(r.clause || '').trim(),
+      issue: String(r.issue || '').trim(), suggestion: String(r.suggestion || '').trim(), status: 'open' })).filter(r => r.clause || r.issue);
+    return { verdict: String(o.verdict || '').trim(), level: o.level ? normLv(o.level) : '', risks };
+  }
+  async function runReview() {
+    const it = cur(); if (!it || ui.busy) return; syncFields();
+    if (it.text.replace(/\s/g, '').length < 30) { toast('合同正文太短，至少粘贴 30 字'); return; }
+    if (it.risks.length && !confirm('重新审阅会替换当前风险列表（含手动修改），继续？')) return;
+    const id = it.id; ui.busy = true; ui.err = ''; ui.editing = null; renderMain();
+    try {
+      const text = await callAI(
+        `请以承租人/劳动者/弱势签约方的立场审阅下面这份「${typeName(it.type)}」类合同，逐条找出风险点、霸王条款与缺失的保护性条款。只输出一个 JSON 对象（不要代码块、不要解释）：\n` +
+        `{"level":"high|mid|low 整体风险","verdict":"整体结论与签约建议，80 字内","risks":[{"level":"high|mid|low","category":"风险类型，8 字内","clause":"原文条款，必须逐字摘录原文中的连续片段；如果是缺失条款写空字符串","issue":"为什么有风险、可能的后果，可引用《民法典》等法律依据，60 字内","suggestion":"可直接替换的修改后条款写法"}]}\n` +
+        `按风险从高到低排序，3-10 条；不要编造原文没有的内容。\n\n合同名称：${it.title || '未命名'}\n对方：${it.party || '未知'}\n正文：\n${it.text.slice(0, 14000)}`,
+        '你是一名经验丰富、立场中立偏保护弱势方的中国执业律师，擅长识别格式条款与霸王条款。用简体中文，不用表情符号，不说套话，严格输出合法 JSON。');
+      const target = state.items.find(i => i.id === id); if (!target) return;
+      try { const r = parseReview(text); target.verdict = r.verdict; target.level = r.level; target.risks = r.risks; }
+      catch { target.verdict = text.slice(0, 800); target.risks = []; ui.err = 'AI 输出不是标准结构，已放入整体结论，可手动添加风险点。'; }
+      target.letter = ''; ui.view = 'mark'; ui.lvFilter = 'all';
+      if (!target.title) target.title = typeName(target.type) + '合同';
+      state.sample = false; touch(target); toast(`审阅完成，发现 ${target.risks.length} 处风险`);
+    } catch (e) { ui.err = 'AI 暂时不可用：' + (e?.message || String(e)) + '\n可稍后重试，或手动添加风险点。'; }
+    finally { ui.busy = false; if (ui.sel === id) render(); else renderSide(); }
+  }
+  async function runLetter() {
+    const it = cur(); if (!it || ui.letterBusy) return; syncFields();
+    const open = it.risks.filter(r => r.status === 'open');
+    if (!open.length) { toast('没有待处理的风险点'); return; }
+    const id = it.id; ui.letterBusy = true; renderMain();
+    try {
+      const text = await callAI(`请根据以下待协商条款，写一封发给合同对方（${it.party || '对方'}）的条款修改协商函。语气礼貌、专业、坚定；逐条列出「原条款 → 建议修改为 → 理由」；结尾表达合作意愿。纯文本，不用 Markdown 符号，400 字内。\n\n合同：${it.title}\n` +
+        open.map((r, i) => `${i + 1}. 原条款：${r.clause || '（缺失条款）'}\n风险：${r.issue}\n建议：${r.suggestion}`).join('\n'),
+        '你是擅长商务沟通的法务顾问。用简体中文，不用表情符号。');
+      const target = state.items.find(i => i.id === id); if (target) { target.letter = text; touch(target); toast('修改函已生成'); }
+    } catch (e) { toast('生成失败：' + (e?.message || e)); }
+    finally { ui.letterBusy = false; if (ui.sel === id) renderMain(); }
+  }
+
+  function toMarkdown(it) {
+    const c = counts(it), L = [`# 合同审阅报告：${it.title || '未命名合同'}`, '', `- 类型：${typeName(it.type)}${it.party ? '　对方：' + it.party : ''}`, `- 风险统计：高 ${c.high} / 中 ${c.mid} / 提示 ${c.low}，待处理 ${c.open}`, ''];
+    if (it.verdict) L.push('## 整体结论', '', it.verdict, '');
+    if (it.risks.length) { L.push('## 逐条风险', ''); it.risks.forEach((r, i) => {
+      L.push(`### ${i + 1}. 【${LEVELS[r.level]}】${r.category || '未分类'}（${STATUS.find(s => s.id === r.status)?.name}）`, '');
+      if (r.clause) L.push(`> ${r.clause}`, ''); if (r.issue) L.push(`- 风险：${r.issue}`); if (r.suggestion) L.push(`- 修改建议：${r.suggestion}`); L.push('');
+    }); }
+    if (it.letter) L.push('## 协商修改函', '', it.letter, '');
+    L.push('---', '', '*AI 审阅仅供参考，不构成法律意见。*');
+    return L.join('\n');
+  }
+  async function copyText(text) {
+    try { if (SDK?.clipboard?.copyText) await SDK.clipboard.copyText(text); else await navigator.clipboard.writeText(text); return true; }
+    catch { const ta = document.createElement('textarea'); ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0'; document.body.appendChild(ta); ta.select(); const ok = document.execCommand('copy'); ta.remove(); return ok; }
+  }
+  async function withBtn(btn, fn) {
+    const label = btn.textContent; btn.disabled = true; btn.innerHTML = '<span class="spin"></span>' + esc(label);
+    try { await fn(); } catch (e) { toast('操作失败：' + (e?.message || e)); } finally { btn.disabled = false; btn.textContent = label; }
+  }
+
+  function create() {
+    syncFields();
+    const it = normalize({ id: uid(), type: ui.filter !== 'all' ? ui.filter : 'rent', title: '', created: Date.now(), updated: Date.now() });
+    state.items.unshift(it); ui.sel = it.id; ui.err = ''; ui.editing = null; ui.view = 'edit'; persist(); render();
+    setTimeout(() => $('fText')?.focus(), 30);
+  }
+  function locate(rid) {
+    if (ui.view !== 'mark') { ui.view = 'mark'; syncFields(); renderMain(); }
+    const m = document.querySelector(`#textView mark[data-rid="${rid}"]`);
+    if (!m) { toast('原文中未找到该条款'); return; }
+    m.scrollIntoView({ behavior: 'smooth', block: 'center' }); m.classList.add('flash'); setTimeout(() => m.classList.remove('flash'), 1400);
+  }
+
+  function bind() {
+    $('newBtn').onclick = create;
+    $('q').oninput = e => { ui.q = e.target.value; renderSide(); };
+    $('filterSeg').onclick = e => { const f = e.target.closest('button')?.dataset.f; if (f) { ui.filter = f; renderSide(); } };
+    $('list').onclick = e => { const id = e.target.closest('.item')?.dataset.id; if (!id) return; syncFields(); persist(); ui.sel = id; ui.err = ''; ui.editing = null; ui.lvFilter = 'all'; ui.view = 'mark'; render(); $('main').scrollTop = 0; };
+    $('clearBtn').onclick = () => {
+      if (!confirm(state.sample ? '清空示例数据？' : '清空全部合同与审阅记录？此操作不可撤销。')) return;
+      state.items = []; state.sample = false; ui.sel = null; persist(); render(); toast('已清空');
+    };
+    $('themeBtn').onclick = () => {
+      const dark = document.documentElement.dataset.theme ? document.documentElement.dataset.theme === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
+      document.documentElement.dataset.theme = dark ? 'light' : 'dark';
+      try { localStorage.setItem(KEY + ':theme', document.documentElement.dataset.theme); } catch {}
+    };
+    const main = $('main');
+    main.addEventListener('input', e => {
+      const it = cur(); if (!it) return;
+      if (e.target.id === 'fTitle' || e.target.id === 'fParty' || e.target.id === 'fText') { syncFields(); touch(it); renderSide(); }
+    });
+    main.addEventListener('click', async e => {
+      const it = cur(); if (!it) return;
+      const t = e.target, btn = t.closest('button'), riskEl = t.closest('.risk'), rid = riskEl?.dataset.rid, r = rid && it.risks.find(x => x.id === rid);
+      const mark = t.closest('mark[data-rid]');
+      if (mark) { const el = document.querySelector(`.risk[data-rid="${mark.dataset.rid}"]`); if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' }); else toast('该风险被当前筛选隐藏'); return; }
+      if (t.closest('[data-act="locate"]') && r) { locate(r.id); return; }
+      if (!btn) return;
+      const id = btn.id;
+      if (id === 'backBtn') { syncFields(); ui.sel = null; render(); return; }
+      if (id === 'delBtn') { if (confirm(`删除「${it.title || '未命名合同'}」？此操作不可撤销。`)) { state.items = state.items.filter(i => i.id !== it.id); ui.sel = null; persist(); render(); toast('已删除'); } return; }
+      if (btn.dataset.t) { it.type = btn.dataset.t; syncFields(); touch(it); render(); return; }
+      if (btn.dataset.v) { syncFields(); ui.view = btn.dataset.v; touch(it); renderMain(); return; }
+      if (btn.closest('#lvSeg')) { ui.lvFilter = btn.dataset.lv; renderMain(); return; }
+      if (id === 'aiBtn') return runReview();
+      if (id === 'letterBtn') return runLetter();
+      if (id === 'addRisk') { syncFields(); const nr = { id: uid(), level: 'mid', category: '', clause: '', issue: '', suggestion: '', status: 'open' }; it.risks.unshift(nr); ui.editing = nr.id; ui.lvFilter = 'all'; touch(it); render(); setTimeout(() => $('eCat')?.focus(), 30); return; }
+      if (id === 'copyLetter') { toast(await copyText(it.letter) ? '修改函已复制' : '复制失败'); return; }
+      if (id === 'copyMd') { syncFields(); toast(await copyText(toMarkdown(it)) ? '审阅报告已复制' : '复制失败'); return; }
+      if (id === 'saveDoc') { syncFields(); return withBtn(btn, async () => {
+        if (!SDK?.docs?.create) { await copyText(toMarkdown(it)); toast('独立预览无法写入文档，已复制 Markdown'); return; }
+        await SDK.docs.create({ title: `合同审阅 · ${it.title || '未命名合同'}`, content: toMarkdown(it), category: 'contract' }); toast('已保存到 3pace 文档');
+      }); }
+      if (id === 'pushInbox') { syncFields(); return withBtn(btn, async () => {
+        if (!SDK?.inbox?.push) { toast('收件箱仅在 3pace 内可用'); return; }
+        const c = counts(it), open = it.risks.filter(x => x.status === 'open');
+        await SDK.inbox.push({ title: `合同待协商：${it.title || '未命名合同'}`, summary: `${c.open} 处风险待处理（高 ${c.high} / 中 ${c.mid}）。` + (open[0] ? `首要：${open[0].category || open[0].issue.slice(0, 30)}` : ''),
+          severity: c.high && open.some(x => x.level === 'high') ? 'warning' : 'info', payload: { slug: 'contract-reviewer', contractId: it.id } });
+        toast('已推送到收件箱');
+      }); }
+      if (!r) return;
+      if (btn.dataset.st) { r.status = btn.dataset.st; touch(it); render(); return; }
+      if (btn.dataset.lv && btn.closest('[data-lvpick]')) { r.level = btn.dataset.lv; btn.parentElement.querySelectorAll('button').forEach(b => b.classList.toggle('on', b === btn)); riskEl.className = `risk ${r.level}`; return; }
+      const act = btn.dataset.act;
+      if (act === 'edit') { syncFields(); ui.editing = r.id; renderMain(); return; }
+      if (act === 'del') { if (confirm('删除这条风险点？')) { it.risks = it.risks.filter(x => x.id !== r.id); touch(it); render(); } return; }
+      if (act === 'saveRisk') {
+        r.category = $('eCat').value.trim(); r.clause = $('eClause').value.trim(); r.issue = $('eIssue').value.trim(); r.suggestion = $('eSug').value.trim();
+        if (!r.clause && !r.issue && !r.suggestion) it.risks = it.risks.filter(x => x.id !== r.id);
+        ui.editing = null; touch(it); render(); toast('已保存'); return;
+      }
+      if (act === 'cancelEdit') { if (!r.clause && !r.issue && !r.suggestion) { it.risks = it.risks.filter(x => x.id !== r.id); touch(it); } ui.editing = null; render(); }
+    });
+    document.addEventListener('keydown', e => { if (e.key === 'Escape' && ui.editing) { const it = cur(); const r = it?.risks.find(x => x.id === ui.editing); if (r && !r.clause && !r.issue && !r.suggestion) it.risks = it.risks.filter(x => x.id !== r.id); ui.editing = null; render(); } });
+  }
+
+  (async () => {
+    try { const th = localStorage.getItem(KEY + ':theme'); if (th) document.documentElement.dataset.theme = th; } catch {}
+    bind(); await load();
+    if (matchMedia('(min-width: 761px)').matches && state.items[0]) ui.sel = state.items[0].id;
+    render();
+  })();
+})();
+</script>
+</body>
+</html>

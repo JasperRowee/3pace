@@ -1,0 +1,11 @@
+{
+  "slug": "smart-support-desk",
+  "name": "万能智能客服台",
+  "shortDesc": "配置 Telegram Bot Token / 知识库文档与客户记忆，隐身 AI 自动拟定回复，支持静默请教群内 Bot 与转收件箱审批",
+  "category": "business",
+  "icon": "headset",
+  "accent": "#18181B",
+  "version": "1.0.0",
+  "permissions": ["ai.run", "storage", "bots.ask", "inbox.push", "docs.write", "clipboard"],
+  "defaultPinToNav": false
+}

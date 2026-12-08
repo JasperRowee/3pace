@@ -1,0 +1,11 @@
+{
+  "slug": "data-query-studio",
+  "name": "自然语言查表器",
+  "shortDesc": "粘贴或导入 CSV/JSON 数据表，支持筛选排序、统计图表及隐身 AI 自然语言数据分析",
+  "category": "dev",
+  "icon": "database",
+  "accent": "#18181B",
+  "version": "1.0.0",
+  "permissions": ["ai.run", "storage"],
+  "defaultPinToNav": false
+}

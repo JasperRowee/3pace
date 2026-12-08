@@ -1,0 +1,474 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>报错日志分析台</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --canvas: #fff; --panel: #f7f7f8; --raised: #efeff1; --ink: #111113;
+      --muted: #66666e; --line: rgba(0,0,0,.08); --edge: #d8d8dd; --accent: #18181b; --on-accent: #fff;
+      --fatal: #b42323; --error: #d93a3a; --warn: #b8700f; --info: #3d3d44; --debug: #9a9aa2;
+      --hl-error: rgba(217,58,58,.07); --hl-warn: rgba(194,122,18,.07); --ok: #1f9d55;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+      --mono: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+    }
+    @media (prefers-color-scheme: dark) {
+      html:not([data-theme="light"]) {
+        color-scheme: dark;
+        --canvas: #121212; --panel: #1a1a1c; --raised: #28282b; --ink: #f2f2f3;
+        --muted: #a2a2aa; --line: rgba(255,255,255,.1); --edge: #44444a; --accent: #f2f2f3; --on-accent: #141415;
+        --fatal: #ff8080; --error: #ff6b6b; --warn: #e6b85c; --info: #c4c4ca; --debug: #7c7c84;
+        --hl-error: rgba(255,107,107,.09); --hl-warn: rgba(230,184,92,.08); --ok: #3fcf7f;
+      }
+    }
+    html[data-theme="dark"] {
+      color-scheme: dark;
+      --canvas: #121212; --panel: #1a1a1c; --raised: #28282b; --ink: #f2f2f3;
+      --muted: #a2a2aa; --line: rgba(255,255,255,.1); --edge: #44444a; --accent: #f2f2f3; --on-accent: #141415;
+      --fatal: #ff8080; --error: #ff6b6b; --warn: #e6b85c; --info: #c4c4ca; --debug: #7c7c84;
+      --hl-error: rgba(255,107,107,.09); --hl-warn: rgba(230,184,92,.08); --ok: #3fcf7f;
+    }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { margin: 0; background: var(--canvas); color: var(--ink); font-size: 14px; line-height: 1.6; -webkit-font-smoothing: antialiased; }
+    button, input, textarea { font: inherit; color: inherit; }
+    button {
+      border: .5px solid transparent; background: transparent; border-radius: 999px; cursor: pointer;
+      min-height: 34px; padding: 5px 13px; font-weight: 550; white-space: nowrap; transition: background .16s, transform .16s;
+    }
+    button:hover:not(:disabled) { background: var(--raised); }
+    button:active:not(:disabled) { transform: scale(.97); }
+    button:disabled { opacity: .45; cursor: default; }
+    :focus-visible { outline: 2px solid var(--muted); outline-offset: 2px; }
+    h1, h2, h3, p { margin: 0; }
+    .outlined { border-color: var(--edge); }
+    .primary { background: var(--accent); color: var(--on-accent); }
+    .primary:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 85%, var(--canvas)); }
+    .danger { color: var(--error); }
+    .shell { display: grid; grid-template-columns: 280px minmax(0, 1fr); min-height: 100vh; }
+    aside { background: var(--panel); border-right: .5px solid var(--line); padding: 26px 14px max(20px, env(safe-area-inset-bottom)); display: flex; flex-direction: column; gap: 14px; }
+    .brand h1 { font-size: 20px; letter-spacing: -.03em; font-weight: 680; }
+    .brand p { color: var(--muted); font-size: 12px; margin-top: 2px; }
+    .search { width: 100%; border: .5px solid var(--line); background: var(--canvas); border-radius: 12px; padding: 8px 11px; outline: none; }
+    .search:focus { border-color: var(--edge); }
+    .list { display: flex; flex-direction: column; gap: 2px; overflow-y: auto; flex: 1; margin: 0 -4px; padding: 0 4px; }
+    .item { text-align: left; border-radius: 12px; padding: 10px 11px; white-space: normal; display: block; width: 100%; font-weight: 400; min-height: 0; }
+    .item[aria-current="true"] { background: var(--raised); }
+    .item .t { font-weight: 600; display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .item .m { color: var(--muted); font-size: 12px; display: flex; gap: 8px; align-items: center; font-variant-numeric: tabular-nums; }
+    .dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; flex: none; }
+    .side-foot { display: flex; gap: 6px; flex-wrap: wrap; }
+    .side-foot button { font-size: 12px; color: var(--muted); padding: 4px 10px; min-height: 30px; }
+    main { padding: 28px 36px max(48px, env(safe-area-inset-bottom)); min-width: 0; }
+    .head { display: flex; gap: 12px; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; padding-bottom: 16px; border-bottom: .5px solid var(--line); }
+    .title-input { font-size: 24px; font-weight: 680; letter-spacing: -.03em; border: 0; background: transparent; outline: none; width: 100%; padding: 0; }
+    .meta-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 6px; color: var(--muted); font-size: 12px; }
+    .src-input { border: .5px solid var(--line); background: transparent; border-radius: 999px; padding: 2px 10px; font-size: 12px; outline: none; width: 170px; }
+    .head-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+    .stats { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 0; margin: 18px 0; border: .5px solid var(--line); border-radius: 18px; overflow: hidden; }
+    .stat { padding: 12px 14px; border-right: .5px solid var(--line); }
+    .stat:last-child { border-right: 0; }
+    .stat b { display: block; font-size: 22px; font-weight: 650; font-variant-numeric: tabular-nums; letter-spacing: -.02em; }
+    .stat span { font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
+    .grid { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 20px; align-items: start; }
+    .card { border: .5px solid var(--line); border-radius: 18px; background: var(--canvas); overflow: hidden; }
+    .card-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 10px 12px 10px 16px; border-bottom: .5px solid var(--line); flex-wrap: wrap; }
+    .card-head h2 { font-size: 14px; font-weight: 620; }
+    .segmented { display: inline-flex; gap: 2px; padding: 3px; background: var(--raised); border-radius: 999px; }
+    .segmented button { min-height: 28px; padding: 2px 11px; font-size: 12px; color: var(--muted); }
+    .segmented button[aria-pressed="true"] { background: var(--canvas); color: var(--ink); border-color: var(--line); }
+    textarea.raw { width: 100%; min-height: 380px; border: 0; outline: none; resize: vertical; background: var(--panel); padding: 14px 16px; font: 12px/1.65 var(--mono); tab-size: 2; }
+    .lines { font: 12px/1.65 var(--mono); max-height: 520px; overflow: auto; padding: 8px 0; }
+    .ln { display: grid; grid-template-columns: 46px 62px minmax(0, 1fr); padding: 0 12px 0 0; }
+    .ln.error, .ln.fatal { background: var(--hl-error); }
+    .ln.warn { background: var(--hl-warn); }
+    .ln .no { color: var(--debug); text-align: right; padding-right: 12px; user-select: none; font-variant-numeric: tabular-nums; }
+    .ln .lv { font-size: 10px; font-weight: 700; letter-spacing: .04em; padding-top: 2px; }
+    .ln .tx { white-space: pre-wrap; overflow-wrap: anywhere; }
+    .ln.frame .tx { color: var(--muted); padding-left: 10px; }
+    .ln.frame.own .tx { color: var(--ink); font-weight: 600; }
+    .lv-fatal { color: var(--fatal); } .lv-error { color: var(--error); } .lv-warn { color: var(--warn); }
+    .lv-info { color: var(--info); } .lv-debug { color: var(--debug); }
+    .empty { color: var(--muted); padding: 40px 16px; text-align: center; font-size: 13px; }
+    .sigs { padding: 6px 16px 12px; border-bottom: .5px solid var(--line); }
+    .sig { display: flex; gap: 10px; align-items: baseline; padding: 6px 0; font-size: 12px; border-bottom: .5px dashed var(--line); }
+    .sig:last-child { border-bottom: 0; }
+    .sig code { font-family: var(--mono); overflow-wrap: anywhere; flex: 1; }
+    .sig b { font-variant-numeric: tabular-nums; color: var(--muted); font-weight: 600; }
+    .ai-body { padding: 14px 16px 18px; font-size: 13.5px; }
+    .ai-body h3 { font-size: 13px; margin: 14px 0 4px; letter-spacing: -.01em; }
+    .ai-body h3:first-child { margin-top: 0; }
+    .ai-body p { margin: 4px 0; }
+    .ai-body ul, .ai-body ol { margin: 4px 0; padding-left: 20px; }
+    .ai-body code { font-family: var(--mono); font-size: 12px; background: var(--raised); padding: 1px 5px; border-radius: 5px; }
+    .ai-body pre { background: var(--panel); border: .5px solid var(--line); border-radius: 12px; padding: 10px 12px; overflow-x: auto; font: 12px/1.55 var(--mono); }
+    .ai-body pre code { background: none; padding: 0; }
+    .ai-meta { color: var(--muted); font-size: 11px; padding: 0 16px 12px; font-variant-numeric: tabular-nums; }
+    .ai-actions { display: flex; gap: 4px; flex-wrap: wrap; padding: 10px 12px; border-top: .5px solid var(--line); }
+    .ai-actions button { font-size: 12px; }
+    .spin { width: 14px; height: 14px; border: 1.6px solid currentColor; border-right-color: transparent; border-radius: 50%; display: inline-block; animation: r .7s linear infinite; vertical-align: -2px; margin-right: 6px; }
+    @keyframes r { to { transform: rotate(360deg); } }
+    .err-box { margin: 14px 16px; padding: 10px 12px; border-radius: 12px; border: .5px solid var(--error); color: var(--error); font-size: 12.5px; }
+    .chip { font-size: 11px; padding: 1px 8px; border-radius: 999px; border: .5px solid var(--edge); color: var(--muted); }
+    .chip.ok { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 50%, transparent); }
+    .toast { position: fixed; left: 50%; bottom: max(24px, env(safe-area-inset-bottom)); transform: translateX(-50%) translateY(10px); background: var(--accent); color: var(--on-accent); padding: 8px 16px; border-radius: 999px; font-size: 13px; opacity: 0; transition: .2s; pointer-events: none; z-index: 9; }
+    .toast.show { opacity: 1; transform: translateX(-50%); }
+    .mobile-bar { display: none; }
+    @media (max-width: 960px) { .grid { grid-template-columns: 1fr; } }
+    @media (max-width: 780px) {
+      .shell { grid-template-columns: 1fr; }
+      aside { border-right: 0; border-bottom: .5px solid var(--line); padding: max(16px, env(safe-area-inset-top)) 16px 12px; }
+      aside.collapsed .list, aside.collapsed .search, aside.collapsed .side-foot { display: none; }
+      .list { max-height: 260px; }
+      .mobile-bar { display: inline-flex; }
+      .brand-row { display: flex; justify-content: space-between; align-items: center; }
+      main { padding: 18px 16px max(40px, env(safe-area-inset-bottom)); }
+      .stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .stat:nth-child(3) { border-right: 0; }
+      .stat:nth-child(n+4) { border-top: .5px solid var(--line); }
+      .title-input { font-size: 20px; }
+      .ln { grid-template-columns: 34px 46px minmax(0, 1fr); }
+    }
+    @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation-duration: 2s !important; } }
+  </style>
+</head>
+<body>
+<div class="shell">
+  <aside id="side">
+    <div class="brand-row">
+      <div class="brand"><h1>报错日志分析台</h1><p>粘贴日志 · 高亮级别 · AI 定位根因</p></div>
+      <button class="mobile-bar outlined" id="toggleSide">列表</button>
+    </div>
+    <button class="primary" id="newBtn">＋ 新建分析</button>
+    <input class="search" id="search" placeholder="搜索标题、来源或内容" autocomplete="off">
+    <div class="list" id="list"></div>
+    <div class="side-foot">
+      <button id="clearSamples">清空示例</button>
+      <button id="themeBtn">切换深浅色</button>
+    </div>
+  </aside>
+  <main id="main"></main>
+</div>
+<div class="toast" id="toast"></div>
+<script>
+(() => {
+  'use strict';
+  const KEY = 'log-analyzer.v1';
+  const sdk = () => window.threePaceApp;
+  const $ = (s) => document.querySelector(s);
+  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+  const fmt = (t) => { const d = new Date(t); const p = (n) => String(n).padStart(2, '0'); return `${d.getMonth() + 1}/${d.getDate()} ${p(d.getHours())}:${p(d.getMinutes())}`; };
+  const LEVELS = ['fatal', 'error', 'warn', 'info', 'debug'];
+  const LABEL = { fatal: 'FATAL', error: 'ERROR', warn: 'WARN', info: 'INFO', debug: 'DEBUG' };
+  const ZH = { fatal: '致命', error: '错误', warn: '警告', info: '信息', debug: '调试' };
+
+  const now = Date.now();
+  const SAMPLES = [
+    { title: '订单服务 500：支付回调空指针', source: 'order-api · Node 20', status: 'open', sample: true, createdAt: now - 3600e3 * 2,
+      raw: `2026-12-09T09:41:02.118Z INFO  [order-api] POST /api/pay/callback 200 34ms
+2026-12-09T09:41:05.502Z WARN  [order-api] payment provider latency 2380ms exceeds 2000ms threshold
+2026-12-09T09:41:07.931Z ERROR [order-api] Unhandled error in POST /api/pay/callback
+TypeError: Cannot read properties of undefined (reading 'amount')
+    at settleOrder (/app/src/services/order.ts:118:32)
+    at PaymentController.callback (/app/src/controllers/payment.ts:57:18)
+    at processTicksAndRejections (node:internal/process/task_queues:95:5)
+    at async Layer.handle (/app/node_modules/express/lib/router/layer.js:95:5)
+2026-12-09T09:41:07.933Z INFO  [order-api] POST /api/pay/callback 500 12ms
+2026-12-09T09:41:12.004Z ERROR [order-api] Unhandled error in POST /api/pay/callback
+TypeError: Cannot read properties of undefined (reading 'amount')
+    at settleOrder (/app/src/services/order.ts:118:32)
+    at PaymentController.callback (/app/src/controllers/payment.ts:57:18)
+2026-12-09T09:41:15.220Z DEBUG [order-api] provider payload keys: id,status,event,data`},
+    { title: 'Spring 启动失败：数据库连接池耗尽', source: 'user-center · Java 17', status: 'open', sample: true, createdAt: now - 86400e3,
+      raw: `2026-12-08 22:10:01.442  INFO 1 --- [main] c.e.usercenter.Application      : Starting Application v2.4.1
+2026-12-08 22:10:03.120  WARN 1 --- [main] com.zaxxer.hikari.HikariConfig   : maximumPoolSize=5 is lower than recommended for 40 worker threads
+2026-12-08 22:10:33.508 ERROR 1 --- [main] com.zaxxer.hikari.pool.HikariPool : HikariPool-1 - Exception during pool initialization.
+java.sql.SQLTransientConnectionException: HikariPool-1 - Connection is not available, request timed out after 30000ms.
+	at com.zaxxer.hikari.pool.HikariPool.createTimeoutException(HikariPool.java:696)
+	at com.zaxxer.hikari.pool.HikariPool.getConnection(HikariPool.java:197)
+	at com.example.usercenter.config.CacheWarmup.run(CacheWarmup.java:42)
+Caused by: org.postgresql.util.PSQLException: FATAL: remaining connection slots are reserved for non-replication superuser connections
+	at org.postgresql.core.v3.ConnectionFactoryImpl.doAuthentication(ConnectionFactoryImpl.java:613)
+	... 24 common frames omitted
+2026-12-08 22:10:33.611 FATAL 1 --- [main] o.s.boot.SpringApplication       : Application run failed`},
+    { title: 'Python 任务队列偶发超时', source: 'report-worker · Celery', status: 'resolved', sample: true, createdAt: now - 86400e3 * 3,
+      analysis: `### 根因\n导出任务在单次查询中拉取全年明细，超出 \`soft_time_limit=60s\`。\n### 修复建议\n- 按月分片查询并流式写入 CSV\n- 将 \`soft_time_limit\` 提升至 180s 作为兜底\n### 预防\n- 为导出接口增加数据量预估与异步通知`, analyzedAt: now - 86400e3 * 3 + 600e3,
+      raw: `[2026-12-06 14:02:11,301: INFO/MainProcess] Task reports.export_csv[8f2c] received
+[2026-12-06 14:03:11,309: WARNING/ForkPoolWorker-2] Soft time limit (60s) exceeded for reports.export_csv[8f2c]
+Traceback (most recent call last):
+  File "/srv/app/reports/tasks.py", line 88, in export_csv
+    rows = list(fetch_rows(year=2026))
+  File "/srv/app/reports/queries.py", line 41, in fetch_rows
+    return session.execute(stmt).all()
+celery.exceptions.SoftTimeLimitExceeded: SoftTimeLimitExceeded()
+[2026-12-06 14:03:11,402: ERROR/ForkPoolWorker-2] Task reports.export_csv[8f2c] raised unexpected: SoftTimeLimitExceeded()`}
+  ].map((s) => ({ id: uid(), analysis: '', analyzedAt: 0, updatedAt: s.createdAt, ...s }));
+
+  let state = { items: [], currentId: null };
+  let ui = { filter: 'all', mode: 'view', query: '', busy: false, aiError: '' };
+
+  async function load() {
+    let data = null;
+    try { data = await sdk()?.storage?.get(KEY); } catch (_) {}
+    if (!data) { try { data = JSON.parse(localStorage.getItem(KEY) || 'null'); } catch (_) {} }
+    state = data && Array.isArray(data.items) ? data : { items: SAMPLES, currentId: SAMPLES[0].id };
+    if (!state.items.find((i) => i.id === state.currentId)) state.currentId = state.items[0]?.id || null;
+    const theme = localStorage.getItem(KEY + '.theme');
+    if (theme) document.documentElement.dataset.theme = theme;
+  }
+  let saveTimer;
+  function save() {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(async () => {
+      try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (_) {}
+      try { await sdk()?.storage?.set(KEY, state); } catch (_) {}
+    }, 250);
+  }
+  const current = () => state.items.find((i) => i.id === state.currentId) || null;
+  function toast(msg) { const t = $('#toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('show'), 1800); }
+
+  // ---------- Parsing ----------
+  const FRAME_RE = /^(\s+at\s|\s+\.\.\.\s\d+\s|\s+File\s"|\s{4,}\S|\t)/;
+  function levelOf(line) {
+    const head = line.slice(0, 160);
+    if (/\b(FATAL|CRITICAL|CRIT|PANIC|EMERG(ENCY)?)\b/i.test(head)) return 'fatal';
+    if (/\b(ERROR|ERR|SEVERE|E\/)\b|Exception\b|Error:|^Traceback|^Caused by:|\bfailed\b|\bpanic:/i.test(head)) return 'error';
+    if (/\b(WARN|WARNING|W\/)\b/i.test(head)) return 'warn';
+    if (/\b(DEBUG|TRACE|VERBOSE)\b/i.test(head)) return 'debug';
+    if (/\b(INFO|NOTICE)\b/i.test(head)) return 'info';
+    return null;
+  }
+  function parse(raw) {
+    const out = []; let last = 'info';
+    String(raw || '').replace(/\r\n?/g, '\n').split('\n').forEach((text, i) => {
+      if (!text.trim()) return;
+      const frame = FRAME_RE.test(text);
+      let lv = frame ? null : levelOf(text);
+      if (!lv) lv = frame || /^\S+(Exception|Error)\b/.test(text) ? last : 'info';
+      if (!frame) last = lv;
+      const own = frame && !/node_modules|node:internal|site-packages|java\.|javax\.|org\.springframework|\.\.\.\s\d+/.test(text);
+      out.push({ no: i + 1, text, lv, frame, own });
+    });
+    return out;
+  }
+  function analyze(lines) {
+    const counts = { fatal: 0, error: 0, warn: 0, info: 0, debug: 0 };
+    const sigs = new Map();
+    lines.forEach((l) => {
+      if (l.frame) return;
+      counts[l.lv]++;
+      if (l.lv === 'error' || l.lv === 'fatal') {
+        const m = l.text.match(/([A-Za-z_][\w.]*(?:Exception|Error|Exceeded)\b[^\n]{0,110})/);
+        if (m) { const k = m[1].replace(/\d{3,}/g, 'N').replace(/\[[0-9a-f]{3,}\]/gi, '[…]').trim(); sigs.set(k, (sigs.get(k) || 0) + 1); }
+      }
+    });
+    return { counts, sigs: [...sigs.entries()].sort((a, b) => b[1] - a[1]).slice(0, 5), frames: lines.filter((l) => l.own).length };
+  }
+
+  // ---------- Markdown (safe subset) ----------
+  function md(src) {
+    const parts = String(src || '').split(/```[\w-]*\n?/);
+    return parts.map((seg, idx) => {
+      if (idx % 2) return `<pre><code>${esc(seg.replace(/\n$/, ''))}</code></pre>`;
+      let html = '', list = null;
+      const close = () => { if (list) { html += `</${list}>`; list = null; } };
+      const inline = (t) => esc(t).replace(/`([^`]+)`/g, '<code>$1</code>').replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>');
+      seg.split('\n').forEach((line) => {
+        const t = line.trim();
+        if (!t) { close(); return; }
+        let m;
+        if ((m = t.match(/^#{1,6}\s+(.*)/))) { close(); html += `<h3>${inline(m[1])}</h3>`; }
+        else if ((m = t.match(/^[-*•]\s+(.*)/))) { if (list !== 'ul') { close(); html += '<ul>'; list = 'ul'; } html += `<li>${inline(m[1])}</li>`; }
+        else if ((m = t.match(/^\d+[.)]\s+(.*)/))) { if (list !== 'ol') { close(); html += '<ol>'; list = 'ol'; } html += `<li>${inline(m[1])}</li>`; }
+        else { close(); html += `<p>${inline(t)}</p>`; }
+      });
+      close();
+      return html;
+    }).join('');
+  }
+
+  // ---------- Render ----------
+  function renderList() {
+    const q = ui.query.toLowerCase();
+    const items = state.items.filter((i) => !q || (i.title + i.source + i.raw).toLowerCase().includes(q)).sort((a, b) => b.updatedAt - a.updatedAt);
+    $('#list').innerHTML = items.length ? items.map((i) => {
+      const { counts } = analyze(parse(i.raw));
+      const bad = counts.fatal + counts.error;
+      const color = i.status === 'resolved' ? 'var(--ok)' : bad ? 'var(--error)' : counts.warn ? 'var(--warn)' : 'var(--debug)';
+      return `<button class="item" data-id="${i.id}" aria-current="${i.id === state.currentId}">
+        <span class="t">${esc(i.title || '未命名日志')}</span>
+        <span class="m"><span class="dot" style="background:${color}"></span>${bad} 错误 · ${counts.warn} 警告<span style="margin-left:auto">${fmt(i.updatedAt)}</span></span></button>`;
+    }).join('') : '<div class="empty">没有匹配的日志</div>';
+    $('#clearSamples').hidden = !state.items.some((i) => i.sample);
+  }
+
+  function renderMain() {
+    const it = current();
+    if (!it) {
+      $('#main').innerHTML = `<div class="empty" style="padding-top:120px"><p style="font-size:16px;color:var(--ink);font-weight:600">还没有日志</p><p>点击「新建分析」，粘贴堆栈或服务日志即可开始。</p></div>`;
+      return;
+    }
+    const lines = parse(it.raw);
+    const { counts, sigs, frames } = analyze(lines);
+    const rank = { fatal: 0, error: 1, warn: 2, info: 3, debug: 4 };
+    const shown = lines.filter((l) => ui.filter === 'all' || rank[l.lv] <= (ui.filter === 'error' ? 1 : 2));
+    const seg = (k, t) => `<button data-filter="${k}" aria-pressed="${ui.filter === k}">${t}</button>`;
+    $('#main').innerHTML = `
+      <div class="head">
+        <div style="flex:1;min-width:240px">
+          <input class="title-input" id="title" value="${esc(it.title)}" placeholder="未命名日志" maxlength="80">
+          <div class="meta-row">
+            <input class="src-input" id="source" value="${esc(it.source)}" placeholder="服务 / 运行环境">
+            <span class="chip ${it.status === 'resolved' ? 'ok' : ''}">${it.status === 'resolved' ? '已解决' : '待排查'}</span>
+            <span>更新于 ${fmt(it.updatedAt)}</span>
+          </div>
+        </div>
+        <div class="head-actions">
+          <button class="outlined" id="toggleStatus">${it.status === 'resolved' ? '重新打开' : '标记已解决'}</button>
+          <button class="outlined" id="dupBtn">复制一份</button>
+          <button class="danger" id="delBtn">删除</button>
+        </div>
+      </div>
+      <div class="stats">${LEVELS.map((l) => `<div class="stat"><span><span class="dot" style="background:var(--${l})"></span>${ZH[l]}</span><b class="lv-${l}">${counts[l]}</b></div>`).join('')}</div>
+      <div class="grid">
+        <section class="card">
+          <div class="card-head">
+            <div class="segmented">${ui.mode === 'view' ? seg('all', '全部') + seg('warn', '警告+') + seg('error', '仅错误') : '<button aria-pressed="true">编辑原文</button>'}</div>
+            <div style="display:flex;gap:4px">
+              <button class="outlined" id="modeBtn">${ui.mode === 'view' ? '编辑原文' : '完成'}</button>
+              ${ui.mode === 'view' ? '<button id="copyRaw">复制原文</button>' : '<button id="pasteBtn">从剪贴板粘贴</button>'}
+            </div>
+          </div>
+          ${ui.mode === 'edit'
+            ? `<textarea class="raw" id="raw" spellcheck="false" placeholder="在此粘贴堆栈、服务日志或控制台输出…">${esc(it.raw)}</textarea>`
+            : shown.length ? `<div class="lines">${shown.map((l) => `<div class="ln ${l.frame ? 'frame' : l.lv}${l.own ? ' own' : ''}"><span class="no">${l.no}</span><span class="lv lv-${l.lv}">${l.frame ? '' : LABEL[l.lv]}</span><span class="tx">${esc(l.text)}</span></div>`).join('')}</div>`
+            : `<div class="empty">${lines.length ? '当前筛选下没有日志行' : '日志为空，点击「编辑原文」粘贴内容'}</div>`}
+        </section>
+        <section class="card">
+          <div class="card-head"><h2>根因分析</h2><span class="chip">${frames} 个业务栈帧</span></div>
+          ${sigs.length ? `<div class="sigs">${sigs.map(([k, n]) => `<div class="sig"><code>${esc(k)}</code><b>×${n}</b></div>`).join('')}</div>` : ''}
+          ${ui.aiError ? `<div class="err-box">${esc(ui.aiError)}</div>` : ''}
+          ${ui.busy ? `<div class="ai-body" style="color:var(--muted)"><span class="spin"></span>隐身 AI 正在阅读日志并定位根因…</div>`
+            : it.analysis ? `<div class="ai-body">${md(it.analysis)}</div><div class="ai-meta">分析于 ${fmt(it.analyzedAt)}</div>`
+            : `<div class="empty">点击下方按钮，由隐身 AI 定位根因并给出修复建议。<br>分析在后台进行，不会出现在聊天列表。</div>`}
+          <div class="ai-actions">
+            <button class="primary" id="aiBtn" ${ui.busy || !it.raw.trim() ? 'disabled' : ''}>${ui.busy ? '<span class="spin"></span>分析中' : it.analysis ? '重新分析' : 'AI 定位根因'}</button>
+            <button id="copyAi" ${it.analysis ? '' : 'disabled'}>复制报告</button>
+            <button id="docBtn" ${it.analysis ? '' : 'disabled'}>保存到文档</button>
+            <button id="inboxBtn" ${it.analysis ? '' : 'disabled'}>推送收件箱</button>
+          </div>
+        </section>
+      </div>`;
+  }
+  function render() { renderList(); renderMain(); }
+
+  // ---------- Actions ----------
+  function update(patch) { const it = current(); if (!it) return; Object.assign(it, patch, { updatedAt: Date.now() }); save(); }
+  function create(raw = '') {
+    const it = { id: uid(), title: '新的报错日志', source: '', raw, status: 'open', analysis: '', analyzedAt: 0, createdAt: Date.now(), updatedAt: Date.now() };
+    state.items.unshift(it); state.currentId = it.id; ui.mode = raw ? 'view' : 'edit'; ui.aiError = ''; save(); render();
+    if (!raw) setTimeout(() => $('#raw')?.focus(), 30);
+  }
+  function report(it) {
+    const { counts } = analyze(parse(it.raw));
+    const excerpt = parse(it.raw).filter((l) => l.lv === 'error' || l.lv === 'fatal').slice(0, 12).map((l) => l.text).join('\n');
+    return `# ${it.title || '未命名日志'}\n\n- 来源：${it.source || '未注明'}\n- 状态：${it.status === 'resolved' ? '已解决' : '待排查'}\n- 级别统计：致命 ${counts.fatal} · 错误 ${counts.error} · 警告 ${counts.warn}\n\n## AI 分析\n\n${it.analysis}\n\n## 关键错误行\n\n\`\`\`\n${excerpt || '（无）'}\n\`\`\`\n`;
+  }
+  async function copy(text) {
+    try { if (sdk()?.clipboard?.copyText) await sdk().clipboard.copyText(text); else await navigator.clipboard.writeText(text); toast('已复制'); }
+    catch (_) { toast('复制失败，请手动选择文本'); }
+  }
+  async function runAI() {
+    const it = current(); if (!it || ui.busy) return;
+    if (!sdk()?.ai?.run) { ui.aiError = '当前为独立预览，未检测到 3pace AI 运行时。请在 3pace 内打开以使用隐身 AI 分析。'; renderMain(); return; }
+    const id = it.id; const lines = parse(it.raw); const { counts, sigs } = analyze(lines);
+    let body = it.raw;
+    if (body.length > 14000) body = body.slice(0, 4000) + '\n…（中间省略）…\n' + body.slice(-9000);
+    ui.busy = true; ui.aiError = ''; renderMain();
+    try {
+      const res = await sdk().ai.run({
+        hidden: true,
+        system: '你是资深的线上故障排查工程师。只依据日志中的证据推理，不编造不存在的文件或配置。用简洁中文 Markdown 输出，严格包含以下小节：### 根因（1-2 句结论 + 置信度高/中/低）、### 关键证据（引用行号或原文片段）、### 修复建议（按优先级编号，可附简短代码）、### 预防措施。不要寒暄。',
+        prompt: `服务/环境：${it.source || '未注明'}\n标题：${it.title}\n自动统计：致命 ${counts.fatal}、错误 ${counts.error}、警告 ${counts.warn}\n高频错误签名：${sigs.map(([k, n]) => `${k} ×${n}`).join('；') || '无'}\n\n日志原文：\n\`\`\`\n${body}\n\`\`\``
+      });
+      if (!res || res.ok === false || !String(res.text || '').trim()) throw new Error(res?.error || 'AI 未返回内容');
+      const target = state.items.find((x) => x.id === id);
+      if (target) { Object.assign(target, { analysis: String(res.text).trim(), analyzedAt: Date.now(), updatedAt: Date.now() }); save(); }
+      toast('分析完成');
+    } catch (e) {
+      ui.aiError = 'AI 分析失败：' + (e?.message || '服务暂不可用') + '。请稍后重试或检查本机引擎额度。';
+    } finally { ui.busy = false; render(); }
+  }
+
+  document.addEventListener('click', async (e) => {
+    const b = e.target.closest('button'); if (!b) return;
+    const it = current();
+    if (b.dataset.id) { state.currentId = b.dataset.id; ui.mode = 'view'; ui.aiError = ''; save(); render(); if (innerWidth <= 780) $('#side').classList.add('collapsed'); return; }
+    if (b.dataset.filter) { ui.filter = b.dataset.filter; renderMain(); return; }
+    switch (b.id) {
+      case 'newBtn': create(); break;
+      case 'toggleSide': $('#side').classList.toggle('collapsed'); break;
+      case 'themeBtn': {
+        const dark = getComputedStyle(document.documentElement).getPropertyValue('--canvas').trim() === '#121212';
+        document.documentElement.dataset.theme = dark ? 'light' : 'dark';
+        localStorage.setItem(KEY + '.theme', document.documentElement.dataset.theme); break;
+      }
+      case 'clearSamples':
+        if (!confirm('清空所有示例日志？你自己创建的日志不受影响。')) return;
+        state.items = state.items.filter((i) => !i.sample); state.currentId = state.items[0]?.id || null; save(); render(); toast('示例已清空'); break;
+      case 'modeBtn': ui.mode = ui.mode === 'view' ? 'edit' : 'view'; render(); if (ui.mode === 'edit') $('#raw')?.focus(); break;
+      case 'pasteBtn':
+        try { const t = await navigator.clipboard.readText(); if (t) { update({ raw: (it.raw ? it.raw + '\n' : '') + t }); ui.mode = 'view'; render(); toast('已粘贴并解析'); } }
+        catch (_) { toast('无法读取剪贴板，请直接 ⌘V 粘贴'); } break;
+      case 'copyRaw': copy(it.raw); break;
+      case 'toggleStatus': update({ status: it.status === 'resolved' ? 'open' : 'resolved' }); render(); break;
+      case 'dupBtn': {
+        const c = { ...it, id: uid(), title: it.title + '（副本）', sample: false, createdAt: Date.now(), updatedAt: Date.now() };
+        state.items.unshift(c); state.currentId = c.id; save(); render(); toast('已创建副本'); break;
+      }
+      case 'delBtn':
+        if (!confirm(`删除「${it.title || '未命名日志'}」？此操作无法撤销。`)) return;
+        state.items = state.items.filter((i) => i.id !== it.id); state.currentId = state.items[0]?.id || null; ui.aiError = ''; save(); render(); break;
+      case 'aiBtn': runAI(); break;
+      case 'copyAi': copy(report(it)); break;
+      case 'docBtn':
+        if (!sdk()?.docs?.create) { copy(report(it)); toast('预览模式：已复制 Markdown 报告'); break; }
+        try { await sdk().docs.create({ title: `故障分析：${it.title}`, content: report(it), category: 'dev' }); toast('已保存到 3pace 文档'); }
+        catch (err) { toast('保存失败：' + (err?.message || '未知错误')); } break;
+      case 'inboxBtn': {
+        if (!sdk()?.inbox?.push) { toast('预览模式下无法推送收件箱'); break; }
+        const { counts } = analyze(parse(it.raw));
+        const root = (it.analysis.split(/###\s*关键证据/)[0].replace(/###\s*根因/, '').replace(/[#*`]/g, '').trim()).slice(0, 160);
+        try {
+          await sdk().inbox.push({ title: `待修复：${it.title}`, summary: root || 'AI 已完成根因分析', severity: counts.fatal ? 'critical' : counts.error ? 'warning' : 'info', payload: { app: 'log-analyzer', logId: it.id, source: it.source } });
+          toast('已推送到收件箱');
+        } catch (err) { toast('推送失败：' + (err?.message || '未知错误')); }
+        break;
+      }
+    }
+  });
+  document.addEventListener('input', (e) => {
+    if (e.target.id === 'search') { ui.query = e.target.value; renderList(); return; }
+    if (e.target.id === 'title') { update({ title: e.target.value }); renderList(); }
+    if (e.target.id === 'source') update({ source: e.target.value });
+    if (e.target.id === 'raw') { update({ raw: e.target.value }); renderList(); }
+  });
+  document.addEventListener('paste', (e) => {
+    if (e.target.closest('input, textarea')) return;
+    const t = e.clipboardData?.getData('text'); if (!t || !t.trim()) return;
+    e.preventDefault(); create(t); toast('已从粘贴内容新建分析');
+  });
+  document.addEventListener('keydown', (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && current()) { e.preventDefault(); runAI(); }
+    if (e.key === 'Escape' && ui.mode === 'edit') { ui.mode = 'view'; render(); }
+  });
+
+  load().then(render);
+})();
+</script>
+</body>
+</html>

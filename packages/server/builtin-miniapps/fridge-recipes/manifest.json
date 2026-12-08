@@ -1,0 +1,11 @@
+{
+  "slug": "fridge-recipes",
+  "name": "冰箱食材与食谱管家",
+  "shortDesc": "管理冰箱食材与过期提醒，隐身 AI 推荐今日菜谱并一键生成买菜清单",
+  "category": "life",
+  "icon": "utensils",
+  "accent": "#18181B",
+  "version": "1.0.0",
+  "permissions": ["ai.run", "storage", "inbox.push", "docs.write", "clipboard"],
+  "defaultPinToNav": false
+}

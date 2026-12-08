@@ -1,0 +1,11 @@
+{
+  "slug": "price-radar",
+  "name": "竞品与价格监控雷达",
+  "shortDesc": "管理竞品清单与历史价格/功能变更记录，隐身 AI 输出差异对比与定价建议",
+  "category": "business",
+  "icon": "radar",
+  "accent": "#18181B",
+  "version": "1.0.0",
+  "permissions": ["ai.run", "storage", "inbox.push", "docs.write"],
+  "defaultPinToNav": false
+}

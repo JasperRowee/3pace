@@ -1,0 +1,11 @@
+{
+  "slug": "mistake-notebook",
+  "name": "智能错题本",
+  "shortDesc": "记录错题、错因标签与掌握度，隐身 AI 解析思路并生成同类变式巩固题",
+  "category": "learning",
+  "icon": "bookmark-check",
+  "accent": "#18181B",
+  "version": "1.0.0",
+  "permissions": ["ai.run", "storage", "inbox.push", "docs.write"],
+  "defaultPinToNav": false
+}

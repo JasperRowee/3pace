@@ -33,6 +33,7 @@ import { RestartProtectionModal } from "./RestartProtectionModal.tsx";
 import { useAppState, type NavSection } from "../state/AppStateContext.tsx";
 import { useI18n } from "../state/I18nContext.tsx";
 import { BrandLogo } from "../views/studio/BrandLogo.tsx";
+import { deriveMiniAppMonogram } from "../views/miniapps/MiniAppIcon.tsx";
 import {
   AccountDetailModal,
   clampQuotaPct,
@@ -281,6 +282,9 @@ export function LeftNavRail() {
     toggleTheme,
     activeSection,
     setActiveSection,
+    activeMiniAppId,
+    openMiniApp,
+    closeMiniAppTab,
     sidebarCollapsed,
     setSidebarCollapsed,
     setSettingsOpen,
@@ -322,6 +326,14 @@ export function LeftNavRail() {
     return (snapshot.needsYou ?? []).length + unreadInbox;
   }, [snapshot]);
   const menuOpen = Boolean(popoverPos);
+  const pinnedMiniApps = useMemo(
+    () => snapshot.miniApps.filter((a) => a.pinnedToNav === true),
+    [snapshot.miniApps],
+  );
+  const activePinnedMiniAppId =
+    activeSection === "apps" && pinnedMiniApps.some((a) => a.id === activeMiniAppId)
+      ? activeMiniAppId
+      : null;
 
   const fetchP2pStatus = useCallback(async () => {
     try {
@@ -669,7 +681,7 @@ export function LeftNavRail() {
       {/* Primary navigation icons */}
       <div className="app-no-drag flex flex-col items-center gap-1.5">
         {RAIL_ITEMS.map(({ id, labelKey, fallbackLabel, shortcut, Icon }) => {
-          const active = activeSection === id;
+          const active = activeSection === id && !(id === "apps" && Boolean(activePinnedMiniAppId));
           const label = t(labelKey, fallbackLabel);
           const dynamicShortcut =
             id === "messages" && activeSection === "messages" && sidebarCollapsed ? "⌘\\" : shortcut;
@@ -688,6 +700,9 @@ export function LeftNavRail() {
                 setHoveredTip(null);
                 if (id === "messages" && activeSection === "messages") {
                   setSidebarCollapsed(false);
+                }
+                if (id === "apps" && activePinnedMiniAppId) {
+                  closeMiniAppTab(activePinnedMiniAppId);
                 }
                 setActiveSection(id);
               }}
@@ -723,6 +738,49 @@ export function LeftNavRail() {
             </button>
           );
         })}
+
+        {pinnedMiniApps.length > 0 ? (
+          <>
+            <div className="w-5 h-px bg-black/10 dark:bg-white/10 my-1.5" />
+            <div className="flex max-h-[240px] flex-col items-center gap-1.5 overflow-y-auto">
+              {pinnedMiniApps.map((app) => {
+                const isPinnedActive = activeSection === "apps" && activeMiniAppId === app.id;
+                const rawIcon = app.icon?.trim() ?? "";
+                const isEmojiGlyph = Boolean(rawIcon) && !/^[a-z0-9-_]+$/i.test(rawIcon);
+                const glyph = isEmojiGlyph ? rawIcon : deriveMiniAppMonogram(app.name);
+                return (
+                  <button
+                    key={app.id}
+                    type="button"
+                    aria-label={app.name}
+                    aria-current={isPinnedActive ? "page" : undefined}
+                    onMouseEnter={(e) => showRailTip(e.currentTarget, app.name)}
+                    onMouseLeave={() => setHoveredTip(null)}
+                    onFocus={(e) => showRailTip(e.currentTarget, app.name)}
+                    onBlur={() => setHoveredTip(null)}
+                    onClick={() => {
+                      setHoveredTip(null);
+                      openMiniApp(app.id);
+                    }}
+                    className={cn(
+                      "tp-press relative flex h-[38px] w-[38px] shrink-0 items-center justify-center rounded-[11px] border-0 cursor-pointer outline-none focus:outline-none focus-visible:ring-1 focus-visible:ring-black/15 dark:focus-visible:ring-white/20 transition-all duration-150",
+                      isPinnedActive
+                        ? "bg-[var(--ink-primary)] text-[var(--bg-canvas)] shadow-[var(--shadow-xs)]"
+                        : "bg-black/[0.04] text-[var(--ink-primary)] hover:bg-black/[0.08] dark:bg-white/[0.06] dark:hover:bg-white/[0.12]",
+                    )}
+                    style={{
+                      fontSize: isEmojiGlyph ? 17 : 13.5,
+                      fontWeight: 600,
+                      lineHeight: 1,
+                    }}
+                  >
+                    <span className="truncate max-w-[30px]">{glyph}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </>
+        ) : null}
       </div>
 
       {/* Bottom utilities: silent update restart pill / downloading indicator + personal avatar */}

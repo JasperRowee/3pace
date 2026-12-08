@@ -1,0 +1,477 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>多语种邮件润色台</title>
+<style>
+  :root {
+    --bg: #ffffff; --surface: #f7f7f8; --raised: #efeff1; --ink: #111113; --ink2: #4a4a50; --ink3: #8a8a91;
+    --line: rgba(0,0,0,0.08); --line2: rgba(0,0,0,0.14); --accent: #111113; --on-accent: #ffffff;
+    --danger: #d93a3a; --ok: #1f9d55; --ease: cubic-bezier(0.22, 1, 0.36, 1);
+    --mono: "Geist Mono Variable", "SF Mono", ui-monospace, Menlo, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #121212; --surface: #18181a; --raised: #232326; --ink: #f2f2f2; --ink2: #c4c4c4; --ink3: #8d8d93;
+      --line: rgba(255,255,255,0.08); --line2: rgba(255,255,255,0.16); --accent: #f2f2f2; --on-accent: #121212;
+      --danger: #ff6b6b; --ok: #3fcf7f;
+    }
+  }
+  html[data-theme="dark"] {
+    --bg: #121212; --surface: #18181a; --raised: #232326; --ink: #f2f2f2; --ink2: #c4c4c4; --ink3: #8d8d93;
+    --line: rgba(255,255,255,0.08); --line2: rgba(255,255,255,0.16); --accent: #f2f2f2; --on-accent: #121212;
+    --danger: #ff6b6b; --ok: #3fcf7f;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--ink); }
+  body { font: 14px/1.55 "Geist Variable", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans", sans-serif; -webkit-font-smoothing: antialiased; }
+  button, input, textarea { font: inherit; color: inherit; }
+  button { cursor: pointer; border: 0; background: none; transition: transform .16s var(--ease), background .16s var(--ease), opacity .16s; }
+  button:active:not(:disabled) { transform: scale(0.97); }
+  button:disabled { opacity: .45; cursor: default; }
+  .app { max-width: 1180px; margin: 0 auto; padding: 28px 28px 48px; padding-top: max(28px, env(safe-area-inset-top)); }
+  header { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; margin-bottom: 22px; }
+  h1 { font-size: 22px; letter-spacing: -0.02em; margin: 0; font-weight: 650; }
+  .sub { color: var(--ink3); font-size: 13px; margin-top: 4px; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; align-items: start; }
+  .panel { border: 0.5px solid var(--line2); border-radius: 18px; background: var(--bg); padding: 18px; }
+  .panel h2 { font-size: 12px; font-weight: 600; color: var(--ink3); text-transform: uppercase; letter-spacing: .06em; margin: 0 0 12px; display: flex; justify-content: space-between; align-items: center; }
+  label.f { display: block; font-size: 12px; color: var(--ink2); margin: 14px 0 6px; font-weight: 550; }
+  textarea, input[type=text] { width: 100%; border: 0.5px solid var(--line2); background: var(--surface); border-radius: 12px; padding: 10px 12px; outline: none; resize: vertical; transition: border-color .16s, background .16s; }
+  textarea:focus, input[type=text]:focus { border-color: var(--ink3); background: var(--bg); }
+  textarea::placeholder, input::placeholder { color: var(--ink3); }
+  .seg { display: inline-flex; background: var(--surface); border: 0.5px solid var(--line); border-radius: 999px; padding: 3px; gap: 2px; flex-wrap: wrap; }
+  .seg button { padding: 5px 13px; border-radius: 999px; font-size: 13px; color: var(--ink2); }
+  .seg button.on { background: var(--bg); color: var(--ink); box-shadow: 0 0 0 0.5px var(--line2), 0 1px 2px rgba(0,0,0,.06); font-weight: 550; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .between { justify-content: space-between; }
+  .btn { padding: 8px 15px; border-radius: 999px; border: 0.5px solid var(--line2); background: var(--bg); font-size: 13px; font-weight: 500; display: inline-flex; align-items: center; gap: 6px; }
+  .btn:hover:not(:disabled) { background: var(--surface); }
+  .btn.primary { background: var(--accent); color: var(--on-accent); border-color: transparent; }
+  .btn.primary:hover:not(:disabled) { background: var(--accent); opacity: .88; }
+  .btn.ghost { border-color: transparent; color: var(--ink2); }
+  .btn.sm { padding: 5px 11px; font-size: 12px; }
+  .icon-btn { width: 28px; height: 28px; border-radius: 8px; display: inline-grid; place-items: center; color: var(--ink3); }
+  .icon-btn:hover { background: var(--raised); color: var(--ink); }
+  .icon-btn.danger:hover { color: var(--danger); }
+  .spin { width: 13px; height: 13px; border: 1.6px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: sp .7s linear infinite; }
+  @keyframes sp { to { transform: rotate(360deg); } }
+  .out-empty { color: var(--ink3); text-align: center; padding: 60px 12px; font-size: 13px; border: 0.5px dashed var(--line2); border-radius: 14px; }
+  .subject { font-weight: 600; font-size: 15px; }
+  .body-edit { min-height: 280px; font-size: 14px; line-height: 1.7; }
+  .notes { margin-top: 12px; font-size: 12.5px; color: var(--ink2); background: var(--surface); border-radius: 12px; padding: 10px 12px; white-space: pre-wrap; }
+  .err { margin-top: 12px; font-size: 13px; color: var(--danger); background: color-mix(in srgb, var(--danger) 8%, transparent); border-radius: 12px; padding: 10px 12px; }
+  .lower { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; margin-top: 20px; }
+  .list { display: flex; flex-direction: column; }
+  .item { display: flex; gap: 10px; align-items: flex-start; padding: 11px 4px; border-top: 0.5px solid var(--line); }
+  .item:first-child { border-top: 0; }
+  .item .main { flex: 1; min-width: 0; cursor: pointer; }
+  .item .t { font-weight: 550; font-size: 13.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .item .d { color: var(--ink3); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }
+  .tag { font-family: var(--mono); font-size: 10.5px; padding: 1px 7px; border-radius: 999px; border: 0.5px solid var(--line2); color: var(--ink2); margin-right: 6px; font-variant-numeric: tabular-nums; }
+  .empty { color: var(--ink3); font-size: 13px; padding: 18px 4px; }
+  .toast { position: fixed; left: 50%; bottom: max(24px, env(safe-area-inset-bottom)); transform: translate(-50%, 20px); background: var(--accent); color: var(--on-accent); padding: 9px 16px; border-radius: 999px; font-size: 13px; opacity: 0; pointer-events: none; transition: all .25s var(--ease); z-index: 30; }
+  .toast.show { opacity: 1; transform: translate(-50%, 0); }
+  .modal-bg { position: fixed; inset: 0; background: rgba(0,0,0,.32); display: none; align-items: center; justify-content: center; padding: 20px; z-index: 20; }
+  .modal-bg.show { display: flex; }
+  .modal { width: 100%; max-width: 460px; background: var(--bg); border-radius: 20px; padding: 20px; border: 0.5px solid var(--line2); box-shadow: 0 20px 60px rgba(0,0,0,.2); }
+  .modal h3 { margin: 0 0 4px; font-size: 16px; }
+  @media (max-width: 860px) {
+    .app { padding: 18px 16px 40px; padding-top: max(18px, env(safe-area-inset-top)); }
+    .grid, .lower { grid-template-columns: 1fr; gap: 14px; }
+    .lower { margin-top: 14px; }
+    header { flex-direction: column; align-items: flex-start; }
+    .panel { padding: 15px; border-radius: 16px; }
+    .body-edit { min-height: 220px; }
+  }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation-duration: 0s !important; } }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div>
+      <h1>多语种邮件润色台</h1>
+      <div class="sub">把大白话意图交给隐身 AI，改写成地道的中文 / English / 日本語商务邮件</div>
+    </div>
+    <div class="row">
+      <button class="btn ghost sm" id="themeBtn">切换深浅色</button>
+    </div>
+  </header>
+
+  <div class="grid">
+    <section class="panel">
+      <h2>意图 <button class="btn ghost sm" id="clearInput">清空</button></h2>
+      <textarea id="intent" rows="6" placeholder="例如：跟客户说交付要推迟一周，原因是第三方接口没好，问问他们能不能接受，顺便约下周二开个会"></textarea>
+      <label class="f">收件人 / 场景（可选）</label>
+      <input type="text" id="recipient" placeholder="如：海外客户采购经理 Ms. Tanaka，合作两年" />
+      <label class="f">目标语言</label>
+      <div class="seg" id="langSeg"></div>
+      <label class="f">语气</label>
+      <div class="seg" id="toneSeg"></div>
+      <label class="f">署名（可选）</label>
+      <input type="text" id="signer" placeholder="如：李明 · 3pace 产品部" />
+      <div class="row between" style="margin-top:18px">
+        <button class="btn sm" id="saveTplBtn">存为模板</button>
+        <button class="btn primary" id="genBtn">一键润色</button>
+      </div>
+    </section>
+
+    <section class="panel" id="outPanel">
+      <h2>成稿 <span class="row" id="outMeta"></span></h2>
+      <div id="outWrap"></div>
+    </section>
+  </div>
+
+  <div class="lower">
+    <section class="panel">
+      <h2>常用模板 <button class="btn ghost sm" id="newTplBtn">＋ 新建</button></h2>
+      <div class="list" id="tplList"></div>
+    </section>
+    <section class="panel">
+      <h2>最近成稿 <button class="btn ghost sm" id="clearHist">清空</button></h2>
+      <div class="list" id="histList"></div>
+    </section>
+  </div>
+</div>
+
+<div class="modal-bg" id="tplModal">
+  <div class="modal">
+    <h3 id="tplModalTitle">模板</h3>
+    <div class="sub">模板保存意图、场景、语言与语气，一键套用。</div>
+    <label class="f">模板名称</label>
+    <input type="text" id="tplName" placeholder="如：交付延期致歉" />
+    <label class="f">意图</label>
+    <textarea id="tplIntent" rows="4"></textarea>
+    <label class="f">收件人 / 场景</label>
+    <input type="text" id="tplRecipient" />
+    <div class="row between" style="margin-top:18px">
+      <span class="sub" id="tplModalHint"></span>
+      <div class="row">
+        <button class="btn" id="tplCancel">取消</button>
+        <button class="btn primary" id="tplSave">保存</button>
+      </div>
+    </div>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+(function () {
+  "use strict";
+  const SDK = window.threePaceApp || null;
+  const KEY = "email-polisher:v1";
+  const LANGS = [
+    { id: "zh", label: "中文", name: "Simplified Chinese (简体中文)" },
+    { id: "en", label: "English", name: "English" },
+    { id: "ja", label: "日本語", name: "Japanese (日本語, proper keigo/敬語)" }
+  ];
+  const TONES = [
+    { id: "formal", label: "正式", desc: "formal, respectful, polished corporate tone" },
+    { id: "friendly", label: "友好", desc: "warm and friendly yet professional" },
+    { id: "concise", label: "简洁", desc: "concise and direct, minimal pleasantries, bullet points where useful" },
+    { id: "tactful", label: "委婉", desc: "tactful and diplomatic, softening bad news or refusals" },
+    { id: "firm", label: "坚定", desc: "polite but firm and assertive, clear about expectations" }
+  ];
+  const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const fmtTime = (t) => { const d = new Date(t); const p = (n) => String(n).padStart(2, "0"); return `${d.getMonth() + 1}/${d.getDate()} ${p(d.getHours())}:${p(d.getMinutes())}`; };
+
+  const SAMPLE = () => ({
+    lang: "en", tone: "formal", signer: "",
+    draft: { intent: "", recipient: "" },
+    current: null,
+    templates: [
+      { id: uid(), name: "交付延期致歉", intent: "跟客户说交付要推迟一周，原因是第三方支付接口还没联调完，表达歉意，问对方能否接受，并约下周二下午开个同步会", recipient: "海外客户项目负责人，合作一年多", lang: "en", tone: "tactful" },
+      { id: uid(), name: "催款提醒", intent: "上个月的发票已经逾期 15 天了，提醒对方尽快付款，附上发票号 INV-2026-118，如果已经付了请忽略", recipient: "合作方财务部", lang: "zh", tone: "firm" },
+      { id: uid(), name: "初次合作问候", intent: "第一次联系，介绍我们是做本地优先协作软件的，想约 20 分钟线上聊聊合作可能", recipient: "日本合作伙伴 田中部長", lang: "ja", tone: "formal" }
+    ],
+    history: [
+      { id: uid(), at: Date.now() - 86400000, lang: "en", tone: "friendly", intent: "谢谢对方昨天的会议，确认下一步行动", subject: "Thank you for yesterday's meeting & next steps",
+        body: "Hi Sarah,\n\nThank you for taking the time to meet with us yesterday — it was great to align on the roadmap.\n\nTo recap our next steps:\n- We will share the revised proposal by Friday.\n- Your team will confirm the pilot scope early next week.\n\nPlease let me know if I missed anything. Looking forward to working together.\n\nBest regards,\nMing", notes: "使用 recap 列表让行动项一目了然。" }
+    ]
+  });
+
+  let state = SAMPLE();
+  let busy = false;
+  let lastError = "";
+  let editingTplId = null;
+
+  async function load() {
+    let data = null;
+    try { if (SDK && SDK.storage) data = await SDK.storage.get(KEY); } catch (e) { data = null; }
+    if (!data) { try { data = JSON.parse(localStorage.getItem(KEY) || "null"); } catch (e) { data = null; } }
+    if (data && typeof data === "object" && Array.isArray(data.templates)) state = Object.assign(SAMPLE(), data);
+  }
+  let saveTimer = null;
+  function save() {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(async () => {
+      const snap = JSON.parse(JSON.stringify(state));
+      try { localStorage.setItem(KEY, JSON.stringify(snap)); } catch (e) {}
+      try { if (SDK && SDK.storage) await SDK.storage.set(KEY, snap); } catch (e) {}
+    }, 250);
+  }
+
+  let toastTimer = null;
+  function toast(msg) { const t = $("toast"); t.textContent = msg; t.classList.add("show"); clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove("show"), 1800); }
+
+  function renderSeg(el, items, val, onPick) {
+    el.innerHTML = items.map((i) => `<button data-id="${i.id}" class="${i.id === val ? "on" : ""}">${esc(i.label)}</button>`).join("");
+    el.onclick = (e) => { const b = e.target.closest("button"); if (b) onPick(b.dataset.id); };
+  }
+  function renderControls() {
+    renderSeg($("langSeg"), LANGS, state.lang, (id) => { state.lang = id; save(); renderControls(); });
+    renderSeg($("toneSeg"), TONES, state.tone, (id) => { state.tone = id; save(); renderControls(); });
+  }
+  const langLabel = (id) => (LANGS.find((l) => l.id === id) || LANGS[0]).label;
+  const toneLabel = (id) => (TONES.find((t) => t.id === id) || TONES[0]).label;
+
+  function renderOutput() {
+    const c = state.current;
+    $("outMeta").innerHTML = c ? `<span class="tag">${esc(langLabel(c.lang))}</span><span class="tag">${esc(toneLabel(c.tone))}</span>` : "";
+    let html = "";
+    if (busy) {
+      html = `<div class="out-empty"><div class="row" style="justify-content:center"><span class="spin"></span>隐身 AI 正在润色…</div></div>`;
+    } else if (!c) {
+      html = `<div class="out-empty">在左侧写下你想表达的意思，选择语言与语气后点击「一键润色」</div>`;
+    } else {
+      html = `
+        <label class="f" style="margin-top:0">主题</label>
+        <input type="text" id="outSubject" class="subject" value="${esc(c.subject)}" />
+        <label class="f">正文</label>
+        <textarea id="outBody" class="body-edit">${esc(c.body)}</textarea>
+        ${c.notes ? `<div class="notes">💡 ${esc(c.notes)}</div>` : ""}
+        <div class="row" style="margin-top:14px">
+          <button class="btn primary sm" id="copyBtn">复制邮件</button>
+          <button class="btn sm" id="regenBtn">换个说法</button>
+          <button class="btn sm" id="docBtn">保存到 3pace 文档</button>
+          <button class="btn sm" id="inboxBtn">推送到收件箱</button>
+          <button class="btn sm" id="mailtoBtn">用邮件客户端打开</button>
+        </div>`;
+    }
+    if (lastError && !busy) html += `<div class="err">${esc(lastError)}</div>`;
+    $("outWrap").innerHTML = html;
+    if (c && !busy) {
+      $("outSubject").oninput = (e) => { c.subject = e.target.value; syncHistory(c); save(); };
+      $("outBody").oninput = (e) => { c.body = e.target.value; syncHistory(c); save(); };
+      $("copyBtn").onclick = copyCurrent;
+      $("regenBtn").onclick = () => generate(true);
+      $("docBtn").onclick = saveToDocs;
+      $("inboxBtn").onclick = pushInbox;
+      $("mailtoBtn").onclick = () => { window.location.href = `mailto:?subject=${encodeURIComponent(c.subject)}&body=${encodeURIComponent(c.body)}`; };
+    }
+    $("genBtn").disabled = busy;
+    $("genBtn").innerHTML = busy ? `<span class="spin"></span>润色中` : "一键润色";
+  }
+  function syncHistory(c) { const h = state.history.find((x) => x.id === c.id); if (h) Object.assign(h, { subject: c.subject, body: c.body }); }
+
+  function renderTemplates() {
+    const el = $("tplList");
+    if (!state.templates.length) { el.innerHTML = `<div class="empty">还没有模板。把常写的邮件意图存下来，下次一键套用。</div>`; return; }
+    el.innerHTML = state.templates.map((t) => `
+      <div class="item" data-id="${t.id}">
+        <div class="main" data-act="use"><div class="t"><span class="tag">${esc(langLabel(t.lang))}</span>${esc(t.name)}</div><div class="d">${esc(t.intent)}</div></div>
+        <button class="icon-btn" data-act="edit" title="编辑">✎</button>
+        <button class="icon-btn danger" data-act="del" title="删除">✕</button>
+      </div>`).join("");
+  }
+  function renderHistory() {
+    const el = $("histList");
+    if (!state.history.length) { el.innerHTML = `<div class="empty">成稿会自动保留在这里（最多 30 条）。</div>`; return; }
+    el.innerHTML = state.history.map((h) => `
+      <div class="item" data-id="${h.id}">
+        <div class="main" data-act="open"><div class="t"><span class="tag">${esc(langLabel(h.lang))}</span>${esc(h.subject || "(无主题)")}</div><div class="d">${esc(fmtTime(h.at))} · ${esc(toneLabel(h.tone))} · ${esc(h.intent)}</div></div>
+        <button class="icon-btn danger" data-act="del" title="删除">✕</button>
+      </div>`).join("");
+  }
+  function renderAll() { renderControls(); renderOutput(); renderTemplates(); renderHistory(); }
+
+  function parseResult(text) {
+    let raw = String(text || "").trim();
+    const fence = raw.match(/```(?:json)?\s*([\s\S]*?)```/);
+    if (fence) raw = fence[1].trim();
+    const s = raw.indexOf("{"), e = raw.lastIndexOf("}");
+    if (s !== -1 && e > s) {
+      try {
+        const j = JSON.parse(raw.slice(s, e + 1));
+        if (j && (j.body || j.subject)) return { subject: String(j.subject || "").trim(), body: String(j.body || "").trim(), notes: String(j.notes || "").trim() };
+      } catch (err) {}
+    }
+    const m = raw.match(/^(?:subject|主题|件名)\s*[:：]\s*(.+)$/im);
+    const subject = m ? m[1].trim() : "";
+    const body = m ? raw.replace(m[0], "").trim() : raw;
+    if (!body) throw new Error("AI 返回内容为空");
+    return { subject, body, notes: "" };
+  }
+
+  async function generate(variant) {
+    if (busy) return;
+    const intent = $("intent").value.trim();
+    const recipient = $("recipient").value.trim();
+    const signer = $("signer").value.trim();
+    if (!intent) { toast("先写下你想表达的意思"); $("intent").focus(); return; }
+    if (!SDK || !SDK.ai || typeof SDK.ai.run !== "function") {
+      lastError = "AI 当前不可用：请在 3pace 中打开本小程序以使用隐身 AI 润色。你仍可管理模板与历史成稿。";
+      renderOutput(); return;
+    }
+    const lang = LANGS.find((l) => l.id === state.lang) || LANGS[0];
+    const tone = TONES.find((t) => t.id === state.tone) || TONES[0];
+    busy = true; lastError = ""; renderOutput();
+    const system = [
+      "You are an expert bilingual business-email writer who produces native-sounding, culturally appropriate emails.",
+      `Write the email in ${lang.name}. Tone: ${tone.desc}.`,
+      "Follow local business etiquette (e.g. Japanese: 宛名・挨拶・結び; English: clear subject and call-to-action; Chinese: 您好/此致 conventions where suitable).",
+      "Never invent facts, numbers, dates or names not implied by the user's intent; use bracketed placeholders like [Name] if needed.",
+      'Reply with ONLY a JSON object: {"subject": string, "body": string, "notes": string}. "notes" is ONE short sentence in Chinese explaining a key wording choice.'
+    ].join("\n");
+    const prompt = [
+      `用户意图（大白话）：${intent}`,
+      recipient ? `收件人/场景：${recipient}` : "",
+      signer ? `署名：${signer}` : "署名：使用 [Your Name] 占位",
+      variant && state.current ? `请换一种与以下版本明显不同的表达方式：\n${state.current.body}` : ""
+    ].filter(Boolean).join("\n\n");
+    try {
+      const res = await SDK.ai.run({ prompt, system, hidden: true });
+      if (!res || res.ok === false) throw new Error((res && (res.error || res.text)) || "AI 未返回结果");
+      const out = parseResult(res.text);
+      const rec = { id: uid(), at: Date.now(), lang: lang.id, tone: tone.id, intent, recipient, subject: out.subject, body: out.body, notes: out.notes, model: res.model || "" };
+      state.current = rec;
+      state.history.unshift(rec);
+      state.history = state.history.slice(0, 30);
+      save(); toast("润色完成");
+    } catch (e) {
+      lastError = "润色失败：" + ((e && e.message) || "未知错误") + "。请稍后重试。";
+    } finally {
+      busy = false; renderAll();
+    }
+  }
+
+  const fullText = (c) => (c.subject ? `Subject: ${c.subject}\n\n` : "") + c.body;
+  async function copyCurrent() {
+    const c = state.current; if (!c) return;
+    const text = fullText(c);
+    try {
+      if (SDK && SDK.clipboard && SDK.clipboard.copyText) await SDK.clipboard.copyText(text);
+      else if (navigator.clipboard) await navigator.clipboard.writeText(text);
+      else throw new Error("no clipboard");
+      toast("已复制到剪贴板");
+    } catch (e) {
+      const ta = document.createElement("textarea"); ta.value = text; document.body.appendChild(ta); ta.select();
+      try { document.execCommand("copy"); toast("已复制到剪贴板"); } catch (err) { toast("复制失败，请手动选择"); }
+      ta.remove();
+    }
+  }
+  async function saveToDocs() {
+    const c = state.current; if (!c) return;
+    if (!SDK || !SDK.docs || !SDK.docs.create) { toast("需在 3pace 中使用文档功能"); return; }
+    const content = `# ${c.subject || "邮件草稿"}\n\n> 语言：${langLabel(c.lang)} · 语气：${toneLabel(c.tone)} · ${fmtTime(c.at)}\n>\n> 原始意图：${c.intent}\n\n---\n\n${c.body}\n`;
+    try { await SDK.docs.create({ title: `邮件 · ${c.subject || fmtTime(c.at)}`, content, category: "work" }); toast("已保存到 3pace 文档"); }
+    catch (e) { toast("保存失败：" + ((e && e.message) || "未知错误")); }
+  }
+  async function pushInbox() {
+    const c = state.current; if (!c) return;
+    if (!SDK || !SDK.inbox || !SDK.inbox.push) { toast("需在 3pace 中使用收件箱"); return; }
+    try {
+      await SDK.inbox.push({ title: `待发送邮件：${c.subject || "未命名"}`, summary: c.body.slice(0, 140), severity: "info", payload: { subject: c.subject, body: c.body, lang: c.lang } });
+      toast("已推送到收件箱");
+    } catch (e) { toast("推送失败：" + ((e && e.message) || "未知错误")); }
+  }
+
+  function openTplModal(tpl) {
+    editingTplId = tpl && tpl.id ? tpl.id : null;
+    $("tplModalTitle").textContent = editingTplId ? "编辑模板" : "新建模板";
+    $("tplName").value = (tpl && tpl.name) || "";
+    $("tplIntent").value = (tpl && tpl.intent) || "";
+    $("tplRecipient").value = (tpl && tpl.recipient) || "";
+    $("tplModalHint").textContent = `${langLabel((tpl && tpl.lang) || state.lang)} · ${toneLabel((tpl && tpl.tone) || state.tone)}`;
+    $("tplModal").classList.add("show");
+    setTimeout(() => $("tplName").focus(), 30);
+  }
+  function closeTplModal() { $("tplModal").classList.remove("show"); editingTplId = null; }
+  function saveTpl() {
+    const name = $("tplName").value.trim(), intent = $("tplIntent").value.trim();
+    if (!name || !intent) { toast("请填写名称与意图"); return; }
+    const recipient = $("tplRecipient").value.trim();
+    if (editingTplId) {
+      const t = state.templates.find((x) => x.id === editingTplId);
+      if (t) Object.assign(t, { name, intent, recipient });
+    } else {
+      state.templates.unshift({ id: uid(), name, intent, recipient, lang: state.lang, tone: state.tone });
+    }
+    save(); closeTplModal(); renderTemplates(); toast("模板已保存");
+  }
+
+  function bind() {
+    $("genBtn").onclick = () => generate(false);
+    $("intent").addEventListener("keydown", (e) => { if ((e.metaKey || e.ctrlKey) && e.key === "Enter") generate(false); });
+    ["intent", "recipient"].forEach((id) => $(id).addEventListener("input", () => { state.draft[id] = $(id).value; save(); }));
+    $("signer").addEventListener("input", () => { state.signer = $("signer").value; save(); });
+    $("clearInput").onclick = () => { $("intent").value = ""; $("recipient").value = ""; state.draft = { intent: "", recipient: "" }; save(); $("intent").focus(); };
+    $("saveTplBtn").onclick = () => {
+      const intent = $("intent").value.trim();
+      if (!intent) { toast("先写下意图再存为模板"); return; }
+      openTplModal({ name: intent.slice(0, 12), intent, recipient: $("recipient").value.trim() });
+    };
+    $("newTplBtn").onclick = () => openTplModal(null);
+    $("tplCancel").onclick = closeTplModal;
+    $("tplSave").onclick = saveTpl;
+    $("tplModal").addEventListener("click", (e) => { if (e.target.id === "tplModal") closeTplModal(); });
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeTplModal(); });
+
+    $("tplList").onclick = (e) => {
+      const item = e.target.closest(".item"); const actEl = e.target.closest("[data-act]");
+      if (!item || !actEl) return;
+      const t = state.templates.find((x) => x.id === item.dataset.id); if (!t) return;
+      const act = actEl.dataset.act;
+      if (act === "use") {
+        $("intent").value = t.intent; $("recipient").value = t.recipient || "";
+        state.draft = { intent: t.intent, recipient: t.recipient || "" };
+        state.lang = t.lang || state.lang; state.tone = t.tone || state.tone;
+        save(); renderControls(); toast(`已套用「${t.name}」`);
+        if (window.innerWidth < 860) $("intent").scrollIntoView({ behavior: "smooth", block: "center" });
+      } else if (act === "edit") openTplModal(t);
+      else if (act === "del" && confirm(`删除模板「${t.name}」？`)) {
+        state.templates = state.templates.filter((x) => x.id !== t.id); save(); renderTemplates();
+      }
+    };
+    $("histList").onclick = (e) => {
+      const item = e.target.closest(".item"); const actEl = e.target.closest("[data-act]");
+      if (!item || !actEl) return;
+      const h = state.history.find((x) => x.id === item.dataset.id); if (!h) return;
+      if (actEl.dataset.act === "open") {
+        state.current = h; lastError = ""; save(); renderOutput();
+        if (window.innerWidth < 860) $("outPanel").scrollIntoView({ behavior: "smooth", block: "start" });
+      } else if (actEl.dataset.act === "del") {
+        state.history = state.history.filter((x) => x.id !== h.id);
+        if (state.current && state.current.id === h.id) state.current = null;
+        save(); renderHistory(); renderOutput();
+      }
+    };
+    $("clearHist").onclick = () => {
+      if (!state.history.length || !confirm("清空全部历史成稿？")) return;
+      state.history = []; state.current = null; save(); renderHistory(); renderOutput();
+    };
+    $("themeBtn").onclick = () => {
+      const root = document.documentElement;
+      const dark = root.dataset.theme ? root.dataset.theme === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
+      root.dataset.theme = dark ? "light" : "dark";
+      try { localStorage.setItem(KEY + ":theme", root.dataset.theme); } catch (e) {}
+    };
+  }
+
+  (async function init() {
+    try { const th = localStorage.getItem(KEY + ":theme"); if (th) document.documentElement.dataset.theme = th; } catch (e) {}
+    await load();
+    $("intent").value = state.draft.intent || "";
+    $("recipient").value = state.draft.recipient || "";
+    $("signer").value = state.signer || "";
+    if (!state.current && state.history.length) state.current = state.history[0];
+    bind(); renderAll();
+  })();
+})();
+</script>
+</body>
+</html>

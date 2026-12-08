@@ -1,0 +1,11 @@
+{
+  "slug": "expense-tracker",
+  "name": "极简记账与消费洞察",
+  "shortDesc": "极速记账与自动分类，支持预算进度条与隐身 AI 月度消费分析报告",
+  "category": "life",
+  "icon": "wallet",
+  "accent": "#18181B",
+  "version": "1.0.0",
+  "permissions": ["ai.run", "storage", "inbox.push", "docs.write", "clipboard"],
+  "defaultPinToNav": false
+}

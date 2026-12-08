@@ -1,0 +1,11 @@
+{
+  "slug": "ai-flashcards",
+  "name": "AI 闪卡记忆本",
+  "shortDesc": "贴入文章或笔记一键由隐身 AI 提取正反面复习卡片，内置间隔重复（SM-2）刷卡模式",
+  "category": "learning",
+  "icon": "layers",
+  "accent": "#18181B",
+  "version": "1.0.0",
+  "permissions": ["ai.run", "storage", "inbox.push", "docs.write"],
+  "defaultPinToNav": false
+}

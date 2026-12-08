@@ -1,0 +1,467 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>简历初筛与面试题助手</title>
+<style>
+  :root {
+    color-scheme: light;
+    --canvas:#f7f7f8; --paper:#fff; --control:#f0f0f2; --hover:#e9e9ed; --ink:#111113;
+    --muted:#66666d; --line:rgba(0,0,0,.08); --strong:rgba(0,0,0,.16);
+    --button:#18181b; --inverse:#fff; --veil:rgba(10,10,13,.44);
+    --good:#1f9d55; --warn:#c27a12; --bad:#d93a3a;
+    font: 14px/1.55 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      color-scheme: dark;
+      --canvas:#121214; --paper:#1b1b1e; --control:#242427; --hover:#2f2f34; --ink:#f3f3f5;
+      --muted:#a6a7ae; --line:rgba(255,255,255,.10); --strong:rgba(255,255,255,.2);
+      --button:#f2f2f4; --inverse:#171719; --veil:rgba(0,0,0,.6);
+      --good:#3fcf7f; --warn:#e6b85c; --bad:#ff6b6b;
+    }
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --canvas:#121214; --paper:#1b1b1e; --control:#242427; --hover:#2f2f34; --ink:#f3f3f5;
+    --muted:#a6a7ae; --line:rgba(255,255,255,.10); --strong:rgba(255,255,255,.2);
+    --button:#f2f2f4; --inverse:#171719; --veil:rgba(0,0,0,.6);
+    --good:#3fcf7f; --warn:#e6b85c; --bad:#ff6b6b;
+  }
+  *,*::before,*::after { box-sizing:border-box; }
+  body { margin:0; background:var(--canvas); color:var(--ink); -webkit-font-smoothing:antialiased; }
+  main { width:min(1160px,100%); margin:auto; padding:40px 28px 64px; }
+  h1,h2,h3,p,ul,ol { margin:0; }
+  h1 { font-size:clamp(24px,3.6vw,34px); letter-spacing:-.045em; line-height:1.2; }
+  h2 { font-size:20px; letter-spacing:-.03em; }
+  h3 { font-size:13px; color:var(--muted); font-weight:600; letter-spacing:.02em; margin-bottom:8px; }
+  .muted { color:var(--muted); }
+  .num { font-variant-numeric:tabular-nums; }
+  button,input,textarea { font:inherit; color:inherit; }
+  button { cursor:pointer; }
+  button:disabled { opacity:.45; cursor:default; }
+  :focus-visible { outline:2px solid var(--muted); outline-offset:2px; }
+  .row { display:flex; align-items:center; gap:8px; }
+  .between { justify-content:space-between; }
+  .wrap { flex-wrap:wrap; }
+  .top { display:flex; justify-content:space-between; align-items:center; gap:16px; margin-bottom:24px; flex-wrap:wrap; }
+  .title { display:flex; gap:13px; align-items:center; }
+  .title svg { width:42px; height:42px; padding:9px; border:1px solid var(--line); border-radius:12px; background:var(--paper); flex-shrink:0; }
+  .btn { min-height:36px; border:1px solid transparent; border-radius:999px; padding:6px 14px; background:var(--control); font-weight:560; white-space:nowrap; transition:transform .12s cubic-bezier(.22,1,.36,1), background .15s; }
+  .btn:hover:not(:disabled) { background:var(--hover); }
+  .btn:active:not(:disabled) { transform:scale(.97); }
+  .primary,.primary:hover:not(:disabled) { background:var(--button); color:var(--inverse); }
+  .ghost { background:transparent; }
+  .line { background:var(--paper); border-color:var(--line); }
+  .danger { color:var(--bad); }
+  .chip { min-height:30px; padding:3px 11px; font-size:12.5px; border-radius:999px; border:1px solid transparent; background:transparent; color:var(--muted); }
+  .chip:hover { background:var(--hover); }
+  .chip[aria-pressed="true"] { background:var(--paper); border-color:var(--line); color:var(--ink); box-shadow:0 1px 2px rgba(0,0,0,.05); }
+  .seg { display:inline-flex; flex-wrap:wrap; gap:2px; padding:3px; border-radius:999px; background:var(--control); }
+  .stats { display:grid; grid-template-columns:repeat(4,1fr); border:1px solid var(--line); border-radius:16px; background:var(--paper); overflow:hidden; margin-bottom:18px; }
+  .stat { padding:13px 18px; display:grid; gap:1px; }
+  .stat + .stat { border-left:1px solid var(--line); }
+  .stat strong { font-size:23px; letter-spacing:-.03em; }
+  .stat span { font-size:12px; color:var(--muted); }
+  .layout { display:grid; grid-template-columns:minmax(260px,.75fr) minmax(0,1.6fr); gap:14px; align-items:start; }
+  .panel { background:var(--paper); border:1px solid var(--line); border-radius:16px; min-width:0; }
+  .side { padding:12px; position:sticky; top:16px; }
+  .list { display:grid; gap:2px; margin-top:10px; max-height:62vh; overflow:auto; }
+  .item { text-align:left; width:100%; border:1px solid transparent; background:none; border-radius:11px; padding:10px 11px; display:grid; grid-template-columns:1fr auto; gap:2px 10px; }
+  .item:hover { background:var(--control); }
+  .item[aria-current="true"] { background:var(--control); border-color:var(--line); }
+  .item b { font-weight:620; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .item small { color:var(--muted); font-size:12px; grid-column:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .score { grid-row:1 / span 2; align-self:center; font-variant-numeric:tabular-nums; font-weight:650; font-size:15px; min-width:34px; text-align:right; }
+  .dot { display:inline-block; width:7px; height:7px; border-radius:50%; margin-right:6px; vertical-align:1px; background:var(--strong); }
+  .s-good { color:var(--good); } .s-warn { color:var(--warn); } .s-bad { color:var(--bad); }
+  .dot.s-good { background:var(--good); } .dot.s-warn { background:var(--warn); } .dot.s-bad { background:var(--bad); }
+  .detail { padding:22px; display:grid; gap:18px; }
+  label.f { display:grid; gap:6px; font-size:12.5px; color:var(--muted); font-weight:560; }
+  input,textarea { width:100%; min-width:0; background:var(--control); border:1px solid var(--line); border-radius:11px; padding:9px 12px; color:var(--ink); }
+  input:focus,textarea:focus { outline:none; border-color:var(--strong); background:var(--paper); }
+  textarea { resize:vertical; min-height:180px; line-height:1.6; }
+  .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+  .result { border-top:1px solid var(--line); padding-top:18px; display:grid; gap:18px; }
+  .hero { display:flex; gap:18px; align-items:center; }
+  .ring { --p:0; width:84px; height:84px; border-radius:50%; flex-shrink:0; display:grid; place-items:center; background:conic-gradient(var(--ink) calc(var(--p)*1%), var(--control) 0); }
+  .ring > div { width:70px; height:70px; border-radius:50%; background:var(--paper); display:grid; place-items:center; font-size:24px; font-weight:700; letter-spacing:-.04em; font-variant-numeric:tabular-nums; }
+  .cols { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
+  .box { border:1px solid var(--line); border-radius:14px; padding:14px 16px; }
+  .box ul, .box ol { padding-left:18px; display:grid; gap:6px; }
+  .q { padding:10px 0; border-top:1px solid var(--line); }
+  .q:first-of-type { border-top:0; padding-top:0; }
+  .q p { font-weight:560; }
+  .q small { color:var(--muted); display:block; margin-top:3px; }
+  .tag { font-size:11.5px; padding:1px 8px; border-radius:999px; border:1px solid var(--line); color:var(--muted); margin-right:6px; }
+  .empty { padding:46px 20px; text-align:center; color:var(--muted); }
+  .spin { width:14px; height:14px; border:2px solid currentColor; border-right-color:transparent; border-radius:50%; display:inline-block; animation:sp .7s linear infinite; vertical-align:-2px; margin-right:6px; }
+  @keyframes sp { to { transform:rotate(360deg); } }
+  .err { border:1px solid var(--line); border-left:3px solid var(--bad); border-radius:10px; padding:10px 12px; font-size:13px; }
+  pre.raw { white-space:pre-wrap; font:13px/1.6 ui-monospace, "SF Mono", monospace; margin:0; }
+  .veil { position:fixed; inset:0; background:var(--veil); display:none; align-items:center; justify-content:center; padding:16px; z-index:20; }
+  .veil.open { display:flex; }
+  .modal { background:var(--paper); border:1px solid var(--line); border-radius:20px; width:min(620px,100%); max-height:90vh; overflow:auto; padding:22px; display:grid; gap:14px; }
+  .jobrow { display:flex; justify-content:space-between; align-items:center; gap:10px; padding:10px 0; border-top:1px solid var(--line); }
+  .toast { position:fixed; left:50%; bottom:28px; transform:translateX(-50%) translateY(20px); opacity:0; background:var(--button); color:var(--inverse); padding:9px 16px; border-radius:999px; font-size:13px; transition:.25s cubic-bezier(.22,1,.36,1); pointer-events:none; z-index:30; }
+  .toast.show { opacity:1; transform:translateX(-50%) translateY(0); }
+  @media (max-width:820px) {
+    main { padding:22px 14px calc(48px + env(safe-area-inset-bottom)); }
+    .layout,.cols,.grid2 { grid-template-columns:1fr; }
+    .side { position:static; }
+    .list { max-height:none; }
+    .stats { grid-template-columns:repeat(2,1fr); }
+    .stat:nth-child(3) { border-left:0; }
+    .stat:nth-child(n+3) { border-top:1px solid var(--line); }
+    .detail { padding:16px; }
+  }
+  @media (prefers-reduced-motion: reduce) { * { transition:none !important; animation-duration:2s !important; } }
+</style>
+</head>
+<body>
+<main>
+  <header class="top">
+    <div class="title">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="m16 11 2 2 4-4"/></svg>
+      <div><h1>简历初筛与面试题助手</h1><p class="muted">岗位 JD × 候选人简历，隐身 AI 给出匹配度、亮点风险与定制面试题</p></div>
+    </div>
+    <div class="row wrap">
+      <button class="btn line" id="jobsBtn">管理岗位 JD</button>
+      <button class="btn primary" id="addBtn">＋ 新候选人</button>
+    </div>
+  </header>
+
+  <section class="stats" id="stats"></section>
+
+  <div class="layout">
+    <aside class="panel side">
+      <div class="seg" id="jobFilter"></div>
+      <div class="list" id="list"></div>
+    </aside>
+    <section class="panel" id="detail"></section>
+  </div>
+</main>
+
+<div class="veil" id="veil">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="mTitle">
+    <div class="row between"><h2 id="mTitle">岗位 JD</h2><button class="btn ghost" id="mClose">关闭</button></div>
+    <div id="jobList"></div>
+    <label class="f">岗位名称<input id="jTitle" placeholder="如：高级前端工程师"></label>
+    <label class="f">JD 内容<textarea id="jText" placeholder="职责、要求、加分项…"></textarea></label>
+    <div class="row between wrap">
+      <button class="btn ghost" id="jReset">新建空白</button>
+      <button class="btn primary" id="jSave">保存岗位</button>
+    </div>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+(() => {
+  'use strict';
+  const KEY = 'resume-screener:v1';
+  const sdk = () => window.threePaceApp;
+  const $ = (id) => document.getElementById(id);
+  const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+  const sample = () => {
+    const fe = uid(), pm = uid();
+    return {
+      jobs: [
+        { id: fe, title: '高级前端工程师', jd: '职责：负责 B 端 SaaS 工作台前端架构与性能优化；主导组件库建设；与设计、后端协作交付复杂交互。\n要求：5 年以上前端经验，精通 React + TypeScript；熟悉 Vite/Webpack 构建与性能调优；有大型项目状态管理经验。\n加分：Electron 桌面应用、可视化/白板编辑器、开源贡献。' },
+        { id: pm, title: 'AI 产品经理', jd: '职责：负责 AI 助手类产品规划，定义 Agent 工作流与评测指标；推动模型能力落地到真实业务场景。\n要求：3 年以上 B 端或工具类产品经验；理解大模型能力边界、Prompt 设计与评测；数据驱动，能独立撰写 PRD。\n加分：有从 0 到 1 的 AI 产品经验，具备技术背景。' }
+      ],
+      candidates: [
+        { id: uid(), jobId: fe, name: '林一舟', resume: '6 年前端经验。现任某协同办公公司前端负责人，主导 React 18 + TS 迁移，首屏耗时下降 42%。搭建内部组件库（60+ 组件，覆盖 12 条业务线）。熟悉 Vite、Module Federation。业余维护一个 2.3k star 的拖拽白板开源库。本科计算机，期间两次跳槽，平均在职 2 年。', result: null, updatedAt: Date.now() - 3600e3 },
+        { id: uid(), jobId: fe, name: '周晓', resume: '3 年前端经验，主要使用 Vue 2 开发电商活动页，负责 H5 营销页面与小程序。了解 React 基础，自学 TypeScript。参与过一次性能优化，Lighthouse 分数从 60 提升至 85。', result: null, updatedAt: Date.now() - 7200e3 },
+        { id: uid(), jobId: pm, name: '陈墨', resume: '4 年产品经验，前 2 年为后端开发。现于某 SaaS 公司负责智能客服产品线，设计意图识别与 RAG 知识库方案，上线后人工转接率下降 31%。主导建立模型评测集（800 条用例）与周度评测流程。能写 SQL 与简单 Python 脚本。', result: null, updatedAt: Date.now() - 86400e3 }
+      ]
+    };
+  };
+
+  let state = { jobs: [], candidates: [] };
+  let filter = 'all';
+  let currentId = null;
+  let editingJobId = null;
+  const busy = new Set();
+  const errors = {};
+
+  async function load() {
+    let data = null;
+    try { data = await sdk()?.storage?.get(KEY); } catch (e) { /* fallback */ }
+    if (!data) { try { data = JSON.parse(localStorage.getItem(KEY) || 'null'); } catch (e) { data = null; } }
+    state = data && Array.isArray(data.jobs) && Array.isArray(data.candidates) ? data : sample();
+    currentId = state.candidates[0]?.id || null;
+    if (!data) save();
+    render();
+  }
+  function save() {
+    try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) { /* quota */ }
+    try { sdk()?.storage?.set(KEY, state)?.catch?.(() => {}); } catch (e) { /* offline */ }
+  }
+  function toast(msg) {
+    const t = $('toast'); t.textContent = msg; t.classList.add('show');
+    clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove('show'), 1800);
+  }
+  const jobOf = (c) => state.jobs.find((j) => j.id === c?.jobId);
+  const level = (s) => s >= 75 ? 's-good' : s >= 55 ? 's-warn' : 's-bad';
+  const cur = () => state.candidates.find((c) => c.id === currentId);
+
+  function render() { renderStats(); renderFilter(); renderList(); renderDetail(); }
+
+  function renderStats() {
+    const scored = state.candidates.filter((c) => c.result && typeof c.result.score === 'number');
+    const avg = scored.length ? Math.round(scored.reduce((a, c) => a + c.result.score, 0) / scored.length) : '—';
+    const pass = scored.filter((c) => c.result.score >= 75).length;
+    $('stats').innerHTML = [['在招岗位', state.jobs.length], ['候选人', state.candidates.length], ['平均匹配', avg], ['推荐面试', pass]]
+      .map(([k, v]) => `<div class="stat"><strong class="num">${v}</strong><span>${k}</span></div>`).join('');
+  }
+
+  function renderFilter() {
+    if (filter !== 'all' && !state.jobs.some((j) => j.id === filter)) filter = 'all';
+    const opts = [['all', '全部']].concat(state.jobs.map((j) => [j.id, j.title]));
+    $('jobFilter').innerHTML = opts.map(([id, t]) => `<button class="chip" data-f="${id}" aria-pressed="${filter === id}">${esc(t)}</button>`).join('');
+  }
+
+  function renderList() {
+    const items = state.candidates
+      .filter((c) => filter === 'all' || c.jobId === filter)
+      .sort((a, b) => (b.result?.score ?? -1) - (a.result?.score ?? -1) || b.updatedAt - a.updatedAt);
+    $('list').innerHTML = items.length ? items.map((c) => {
+      const s = c.result?.score;
+      return `<button class="item" data-id="${c.id}" aria-current="${c.id === currentId}">
+        <b>${esc(c.name || '未命名候选人')}</b>
+        <span class="score ${typeof s === 'number' ? level(s) : 'muted'}">${busy.has(c.id) ? '<span class="spin"></span>' : (typeof s === 'number' ? s : '—')}</span>
+        <small>${esc(jobOf(c)?.title || '未关联岗位')}${c.result?.verdict ? ' · ' + esc(c.result.verdict) : ''}</small>
+      </button>`;
+    }).join('') : '<div class="empty">暂无候选人</div>';
+  }
+
+  function renderDetail() {
+    const c = cur();
+    const el = $('detail');
+    if (!c) {
+      el.innerHTML = `<div class="empty"><p>还没有候选人</p><p style="margin-top:12px"><button class="btn primary" data-act="add">＋ 新候选人</button></p></div>`;
+      return;
+    }
+    const isBusy = busy.has(c.id);
+    el.innerHTML = `<div class="detail">
+      <div class="grid2">
+        <label class="f">候选人姓名<input data-field="name" value="${esc(c.name)}" placeholder="姓名"></label>
+        <div class="f" style="display:grid;gap:6px;font-size:12.5px;color:var(--muted);font-weight:560">应聘岗位
+          <div class="seg">${state.jobs.map((j) => `<button class="chip" data-job="${j.id}" aria-pressed="${c.jobId === j.id}">${esc(j.title)}</button>`).join('') || '<span class="chip">请先添加岗位</span>'}</div>
+        </div>
+      </div>
+      <label class="f">简历文本<textarea data-field="resume" placeholder="粘贴候选人简历全文…">${esc(c.resume)}</textarea></label>
+      <div class="row between wrap">
+        <button class="btn ghost danger" data-act="del">删除候选人</button>
+        <div class="row wrap">
+          ${c.result ? '<button class="btn line" data-act="copy">复制报告</button><button class="btn line" data-act="doc">存为 3pace 文档</button><button class="btn line" data-act="inbox">推送收件箱</button>' : ''}
+          <button class="btn primary" data-act="run" ${isBusy ? 'disabled' : ''}>${isBusy ? '<span class="spin"></span>AI 分析中…' : (c.result ? '重新 AI 初筛' : 'AI 初筛')}</button>
+        </div>
+      </div>
+      ${errors[c.id] ? `<div class="err">${esc(errors[c.id])}</div>` : ''}
+      ${c.result ? renderResult(c.result) : (isBusy ? '' : '<p class="muted" style="font-size:13px">点击「AI 初筛」，隐身 AI 将对照岗位 JD 输出匹配度评分、亮点、风险与定制面试题。</p>')}
+    </div>`;
+  }
+
+  function renderResult(r) {
+    if (r.raw) return `<div class="result"><div class="box"><h3>AI 原始输出</h3><pre class="raw">${esc(r.raw)}</pre></div></div>`;
+    const li = (arr) => (arr || []).map((x) => `<li>${esc(x)}</li>`).join('') || '<li class="muted">无</li>';
+    return `<div class="result">
+      <div class="hero">
+        <div class="ring" style="--p:${r.score}"><div>${r.score}</div></div>
+        <div><p><span class="dot ${level(r.score)}"></span><b>${esc(r.verdict || '')}</b></p><p class="muted" style="margin-top:4px">${esc(r.summary || '')}</p>
+        <p class="muted num" style="font-size:12px;margin-top:6px">${r.at ? new Date(r.at).toLocaleString('zh-CN', { hour12: false }) : ''}${r.model ? ' · ' + esc(r.model) : ''}</p></div>
+      </div>
+      <div class="cols">
+        <div class="box"><h3>亮点</h3><ul>${li(r.highlights)}</ul></div>
+        <div class="box"><h3>风险 / 待核实</h3><ul>${li(r.risks)}</ul></div>
+      </div>
+      <div class="box"><h3>定制面试题</h3>
+        ${(r.questions || []).map((q, i) => `<div class="q"><p><span class="tag">${esc(q.type || 'Q' + (i + 1))}</span>${esc(q.q)}</p>${q.intent ? `<small>考察：${esc(q.intent)}</small>` : ''}</div>`).join('') || '<p class="muted">无</p>'}
+      </div>
+    </div>`;
+  }
+
+  function parseResult(text) {
+    const m = String(text || '').match(/\{[\s\S]*\}/);
+    if (!m) return null;
+    try {
+      const o = JSON.parse(m[0]);
+      const score = Math.max(0, Math.min(100, Math.round(Number(o.score))));
+      if (!Number.isFinite(score)) return null;
+      const arr = (v) => Array.isArray(v) ? v.map(String).filter(Boolean).slice(0, 8) : [];
+      return {
+        score, verdict: String(o.verdict || ''), summary: String(o.summary || ''),
+        highlights: arr(o.highlights), risks: arr(o.risks),
+        questions: Array.isArray(o.questions) ? o.questions.slice(0, 10).map((q) => typeof q === 'string' ? { q } : { q: String(q.q || q.question || ''), intent: String(q.intent || ''), type: String(q.type || '') }).filter((q) => q.q) : []
+      };
+    } catch (e) { return null; }
+  }
+
+  async function runAI(c) {
+    const job = jobOf(c);
+    if (!job) { errors[c.id] = '请先为候选人选择一个岗位 JD。'; return renderDetail(); }
+    if ((c.resume || '').trim().length < 20) { errors[c.id] = '简历文本过短，请粘贴完整简历后再分析。'; return renderDetail(); }
+    const ai = sdk()?.ai;
+    if (!ai?.run) { errors[c.id] = 'AI 当前不可用：请在 3pace 内打开此小程序，或检查本机模型引擎连接。'; return renderDetail(); }
+    busy.add(c.id); delete errors[c.id]; render();
+    try {
+      const res = await ai.run({
+        hidden: true,
+        system: '你是一位严谨、公正的资深招聘官。只依据简历中的事实评估，不臆测，不因性别、年龄、学校出身等无关因素加减分。用中文回答，并且只输出一个 JSON 对象，不要任何额外文字或代码块标记。',
+        prompt: `请对照岗位 JD 初筛候选人简历，输出严格 JSON：
+{"score": 0-100 的整数匹配度, "verdict": "推荐面试 / 待定 / 不推荐 之一", "summary": "一句话结论(40字内)", "highlights": ["3-5 条与 JD 强相关的亮点，尽量引用简历中的具体数据"], "risks": ["2-4 条风险或需在面试中核实的疑点"], "questions": [{"type":"技术深挖/项目追问/动机/情景","q":"针对此人此岗的面试题","intent":"考察点"}]}
+面试题 6 道，必须结合简历具体经历定制，避免通用题。
+
+【岗位】${job.title}
+【JD】
+${job.jd}
+
+【候选人】${c.name}
+【简历】
+${c.resume}`
+      });
+      if (!res || res.ok === false) throw new Error(res?.error || 'AI 未返回结果');
+      const parsed = parseResult(res.text);
+      c.result = Object.assign(parsed || { raw: String(res.text || '').trim() || '（空输出）' }, { at: Date.now(), model: res.model || '' });
+      c.updatedAt = Date.now();
+      save();
+      if (!parsed) toast('AI 输出未能结构化，已保留原文');
+    } catch (e) {
+      errors[c.id] = 'AI 分析失败：' + (e?.message || String(e)) + '。请稍后重试。';
+    } finally {
+      busy.delete(c.id); render();
+    }
+  }
+
+  function report(c) {
+    const r = c.result || {};
+    const job = jobOf(c);
+    if (r.raw) return `# ${c.name} · ${job?.title || ''} 初筛报告\n\n${r.raw}\n`;
+    return [
+      `# ${c.name} · ${job?.title || ''} 初筛报告`, '',
+      `**匹配度**：${r.score}/100 · **结论**：${r.verdict}`, '', `> ${r.summary}`, '',
+      '## 亮点', ...(r.highlights || []).map((x) => `- ${x}`), '',
+      '## 风险 / 待核实', ...(r.risks || []).map((x) => `- ${x}`), '',
+      '## 定制面试题', ...(r.questions || []).map((q, i) => `${i + 1}. ${q.type ? `【${q.type}】` : ''}${q.q}${q.intent ? `\n   - 考察：${q.intent}` : ''}`), '',
+      `_生成于 ${new Date(r.at || Date.now()).toLocaleString('zh-CN', { hour12: false })} · 3pace 简历初筛助手_`
+    ].join('\n');
+  }
+
+  async function copyText(text) {
+    try {
+      if (sdk()?.clipboard?.copyText) await sdk().clipboard.copyText(text);
+      else await navigator.clipboard.writeText(text);
+      toast('已复制到剪贴板');
+    } catch (e) {
+      const ta = document.createElement('textarea'); ta.value = text; document.body.appendChild(ta); ta.select();
+      try { document.execCommand('copy'); toast('已复制到剪贴板'); } catch (_) { toast('复制失败'); }
+      ta.remove();
+    }
+  }
+
+  async function action(act) {
+    const c = cur();
+    if (act === 'add') return addCandidate();
+    if (!c) return;
+    if (act === 'run') return runAI(c);
+    if (act === 'copy') return copyText(report(c));
+    if (act === 'del') {
+      if (!confirm(`删除候选人「${c.name || '未命名'}」？`)) return;
+      state.candidates = state.candidates.filter((x) => x.id !== c.id);
+      currentId = state.candidates[0]?.id || null; save(); return render();
+    }
+    if (act === 'doc') {
+      if (!sdk()?.docs?.create) return toast('需在 3pace 内使用此功能');
+      try { await sdk().docs.create({ title: `初筛报告 · ${c.name} · ${jobOf(c)?.title || ''}`, content: report(c), category: 'business' }); toast('已存为 3pace 文档'); }
+      catch (e) { toast('保存失败：' + (e?.message || e)); }
+    }
+    if (act === 'inbox') {
+      if (!sdk()?.inbox?.push) return toast('需在 3pace 内使用此功能');
+      const r = c.result;
+      try {
+        await sdk().inbox.push({
+          title: `候选人初筛：${c.name}${r.score != null ? ' · ' + r.score + ' 分' : ''}`,
+          summary: r.summary || r.verdict || '查看初筛报告',
+          severity: 'info',
+          payload: { candidateId: c.id, job: jobOf(c)?.title, score: r.score, verdict: r.verdict }
+        });
+        toast('已推送到收件箱');
+      } catch (e) { toast('推送失败：' + (e?.message || e)); }
+    }
+  }
+
+  function addCandidate() {
+    const jobId = filter !== 'all' ? filter : state.jobs[0]?.id || null;
+    const c = { id: uid(), jobId, name: '新候选人', resume: '', result: null, updatedAt: Date.now() };
+    state.candidates.unshift(c); currentId = c.id; save(); render();
+    const inp = document.querySelector('[data-field="name"]'); if (inp) { inp.focus(); inp.select(); }
+  }
+
+  // Job modal
+  function renderJobs() {
+    $('jobList').innerHTML = state.jobs.map((j) => {
+      const n = state.candidates.filter((c) => c.jobId === j.id).length;
+      return `<div class="jobrow"><div style="min-width:0"><b>${esc(j.title)}</b><p class="muted" style="font-size:12px">${n} 位候选人 · ${esc(j.jd.slice(0, 36))}…</p></div>
+        <div class="row"><button class="btn ghost" data-edit="${j.id}">编辑</button><button class="btn ghost danger" data-jdel="${j.id}">删除</button></div></div>`;
+    }).join('') || '<p class="muted">暂无岗位，请在下方新建。</p>';
+  }
+  function fillJob(j) { editingJobId = j?.id || null; $('jTitle').value = j?.title || ''; $('jText').value = j?.jd || ''; $('jSave').textContent = j ? '更新岗位' : '保存岗位'; }
+  function openJobs() { renderJobs(); fillJob(null); $('veil').classList.add('open'); $('jTitle').focus(); }
+  function closeJobs() { $('veil').classList.remove('open'); }
+
+  $('jobsBtn').onclick = openJobs;
+  $('addBtn').onclick = addCandidate;
+  $('mClose').onclick = closeJobs;
+  $('jReset').onclick = () => fillJob(null);
+  $('veil').addEventListener('click', (e) => {
+    if (e.target === $('veil')) return closeJobs();
+    const ed = e.target.closest('[data-edit]'); const dl = e.target.closest('[data-jdel]');
+    if (ed) fillJob(state.jobs.find((j) => j.id === ed.dataset.edit));
+    if (dl) {
+      const j = state.jobs.find((x) => x.id === dl.dataset.jdel);
+      if (!j || !confirm(`删除岗位「${j.title}」？关联候选人将变为未关联。`)) return;
+      state.jobs = state.jobs.filter((x) => x.id !== j.id);
+      state.candidates.forEach((c) => { if (c.jobId === j.id) c.jobId = null; });
+      if (editingJobId === j.id) fillJob(null);
+      save(); renderJobs(); render();
+    }
+  });
+  $('jSave').onclick = () => {
+    const title = $('jTitle').value.trim(), jd = $('jText').value.trim();
+    if (!title || !jd) return toast('请填写岗位名称与 JD');
+    const j = state.jobs.find((x) => x.id === editingJobId);
+    if (j) { j.title = title; j.jd = jd; } else state.jobs.push({ id: uid(), title, jd });
+    save(); renderJobs(); fillJob(null); render(); toast(j ? '岗位已更新' : '岗位已添加');
+  };
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && $('veil').classList.contains('open')) closeJobs(); });
+
+  $('jobFilter').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-f]'); if (!b) return;
+    filter = b.dataset.f; renderFilter(); renderList();
+  });
+  $('list').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-id]'); if (!b) return;
+    currentId = b.dataset.id; renderList(); renderDetail();
+  });
+  $('detail').addEventListener('click', (e) => {
+    const j = e.target.closest('[data-job]');
+    if (j) { const c = cur(); if (c) { c.jobId = j.dataset.job; c.updatedAt = Date.now(); save(); render(); } return; }
+    const a = e.target.closest('[data-act]'); if (a) action(a.dataset.act);
+  });
+  let saveTimer;
+  $('detail').addEventListener('input', (e) => {
+    const f = e.target.dataset.field; const c = cur(); if (!f || !c) return;
+    c[f] = e.target.value; c.updatedAt = Date.now();
+    clearTimeout(saveTimer); saveTimer = setTimeout(() => { save(); renderStats(); renderList(); }, 350);
+  });
+
+  load();
+})();
+</script>
+</body>
+</html>

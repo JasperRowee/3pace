@@ -1,0 +1,11 @@
+{
+  "slug": "page-watcher",
+  "name": "网页变动哨兵",
+  "shortDesc": "管理监控目标与历史文本快照 Diff 对比，变化摘要一键由隐身 AI 解读并推收件箱",
+  "category": "dev",
+  "icon": "eye",
+  "accent": "#18181B",
+  "version": "1.0.0",
+  "permissions": ["ai.run", "storage", "inbox.push", "docs.write"],
+  "defaultPinToNav": false
+}

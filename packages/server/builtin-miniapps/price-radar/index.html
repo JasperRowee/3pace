@@ -1,0 +1,532 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>竞品与价格监控雷达</title>
+<style>
+  :root {
+    --bg: #ffffff; --surface: #f7f7f8; --raised: #efeff1; --ink: #111113; --ink2: #4a4a50; --ink3: #8a8a92;
+    --line: rgba(0,0,0,0.08); --line2: rgba(0,0,0,0.14); --accent: #111113; --on-accent: #ffffff;
+    --ok: #1f9d55; --warn: #c27a12; --danger: #d93a3a;
+    --ease: cubic-bezier(0.22, 1, 0.36, 1);
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #121212; --surface: #1a1a1c; --raised: #242426; --ink: #f2f2f2; --ink2: #c4c4c4; --ink3: #8e8e93;
+      --line: rgba(255,255,255,0.08); --line2: rgba(255,255,255,0.16); --accent: #f2f2f2; --on-accent: #121212;
+      --ok: #3fcf7f; --warn: #e6b85c; --danger: #ff6b6b; color-scheme: dark;
+    }
+  }
+  html[data-theme="dark"] {
+    --bg: #121212; --surface: #1a1a1c; --raised: #242426; --ink: #f2f2f2; --ink2: #c4c4c4; --ink3: #8e8e93;
+    --line: rgba(255,255,255,0.08); --line2: rgba(255,255,255,0.16); --accent: #f2f2f2; --on-accent: #121212;
+    --ok: #3fcf7f; --warn: #e6b85c; --danger: #ff6b6b; color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { margin: 0; background: var(--bg); color: var(--ink); }
+  body { font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Geist", "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif; -webkit-font-smoothing: antialiased; }
+  .num { font-variant-numeric: tabular-nums; font-family: "Geist Mono", "SF Mono", ui-monospace, Menlo, monospace; }
+  button, input, textarea { font: inherit; color: inherit; }
+  button { cursor: pointer; border: 0; background: none; transition: transform .18s var(--ease), background .18s var(--ease), opacity .18s; }
+  button:active { transform: scale(0.97); }
+  button:disabled { opacity: .45; cursor: default; }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: max(20px, env(safe-area-inset-top)) 20px max(32px, env(safe-area-inset-bottom)); }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 18px; flex-wrap: wrap; }
+  h1 { font-size: 20px; font-weight: 600; letter-spacing: -0.01em; margin: 0; }
+  .sub { color: var(--ink3); font-size: 12px; }
+  .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .btn { height: 32px; padding: 0 14px; border-radius: 999px; font-size: 13px; font-weight: 500; background: var(--raised); color: var(--ink); white-space: nowrap; display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+  .btn:hover { background: var(--line2); }
+  .btn.primary { background: var(--accent); color: var(--on-accent); }
+  .btn.primary:hover { opacity: .88; }
+  .btn.ghost { background: transparent; border: .5px solid var(--line2); }
+  .btn.sm { height: 26px; padding: 0 10px; font-size: 12px; }
+  .icon-btn { width: 28px; height: 28px; border-radius: 8px; display: grid; place-items: center; color: var(--ink3); }
+  .icon-btn:hover { background: var(--raised); color: var(--ink); }
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 16px; }
+  .stat { background: var(--surface); border: .5px solid var(--line); border-radius: 14px; padding: 12px 14px; }
+  .stat .label { font-size: 12px; color: var(--ink3); }
+  .stat .val { font-size: 20px; font-weight: 600; letter-spacing: -0.02em; margin-top: 2px; }
+  .grid { display: grid; grid-template-columns: 340px 1fr; gap: 16px; align-items: start; }
+  .grid > div { min-width: 0; }
+  .card { background: var(--surface); border: .5px solid var(--line); border-radius: 18px; padding: 16px; }
+  .card + .card { margin-top: 16px; }
+  .card h2 { font-size: 13px; font-weight: 600; margin: 0 0 12px; color: var(--ink2); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .search { display: flex; align-items: center; gap: 8px; height: 36px; padding: 0 12px; border-radius: 12px; background: var(--bg); border: .5px solid var(--line2); margin-bottom: 10px; color: var(--ink3); }
+  .search input { flex: 1; border: 0; outline: 0; background: transparent; min-width: 0; color: var(--ink); }
+  .seg { display: inline-flex; background: var(--raised); border-radius: 999px; padding: 3px; }
+  .seg button { padding: 3px 12px; border-radius: 999px; font-size: 12px; color: var(--ink3); white-space: nowrap; flex: 1; }
+  .seg button.on { background: var(--bg); color: var(--ink); box-shadow: 0 0 0 .5px var(--line2); }
+  .list { display: flex; flex-direction: column; gap: 2px; margin: 0 -6px; }
+  .item { text-align: left; display: grid; grid-template-columns: 1fr auto; gap: 2px 10px; padding: 10px; border-radius: 12px; width: 100%; }
+  .item:hover { background: var(--raised); }
+  .item.on { background: var(--bg); box-shadow: 0 0 0 .5px var(--line2); }
+  .item .n { font-weight: 600; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .item .m { font-size: 12px; color: var(--ink3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .item .p { text-align: right; font-size: 14px; font-weight: 600; }
+  .delta { font-size: 11px; text-align: right; color: var(--ink3); }
+  .delta.up { color: var(--danger); } .delta.down { color: var(--ok); }
+  .tag { display: inline-flex; align-items: center; height: 20px; padding: 0 8px; border-radius: 999px; font-size: 11px; background: var(--raised); color: var(--ink2); white-space: nowrap; }
+  .tag.price { background: transparent; border: .5px solid var(--line2); }
+  .tag.feature { background: var(--accent); color: var(--on-accent); }
+  .detail-head { display: flex; justify-content: space-between; gap: 12px; align-items: flex-start; flex-wrap: wrap; }
+  .detail-head h3 { margin: 0; font-size: 18px; font-weight: 600; letter-spacing: -0.01em; }
+  .detail-head a { color: var(--ink3); font-size: 12px; text-decoration: none; word-break: break-all; }
+  .bigprice { font-size: 28px; font-weight: 600; letter-spacing: -0.02em; }
+  .chart { margin: 14px 0 6px; width: 100%; height: auto; display: block; }
+  .chart .ln { fill: none; stroke: var(--ink); stroke-width: 1.6; }
+  .chart .area { fill: var(--ink); opacity: .06; }
+  .chart .dot { fill: var(--bg); stroke: var(--ink); stroke-width: 1.4; }
+  .chart .own { stroke: var(--ink3); stroke-dasharray: 3 4; stroke-width: 1; }
+  .chart text { fill: var(--ink3); font-size: 10px; }
+  .notes { font-size: 13px; color: var(--ink2); white-space: pre-wrap; margin-top: 8px; }
+  .timeline { display: flex; flex-direction: column; margin-top: 4px; }
+  .ev { display: grid; grid-template-columns: 78px 1fr auto; gap: 10px; padding: 10px 0; border-top: .5px solid var(--line); align-items: start; }
+  .ev:first-child { border-top: 0; }
+  .ev .d { font-size: 12px; color: var(--ink3); padding-top: 1px; }
+  .ev .t { font-size: 13px; }
+  .ev .t b { font-weight: 600; }
+  .ev .acts { display: flex; opacity: .4; transition: opacity .18s; } .ev:hover .acts { opacity: 1; }
+  .form { display: grid; grid-template-columns: 120px 1fr; gap: 8px 10px; align-items: center; }
+  .form label { font-size: 12px; color: var(--ink3); }
+  .in { width: 100%; min-width: 0; height: 36px; padding: 0 12px; border-radius: 12px; background: var(--bg); border: .5px solid var(--line2); outline: 0; transition: box-shadow .18s; }
+  textarea.in { height: auto; min-height: 64px; padding: 8px 12px; resize: vertical; line-height: 1.5; }
+  .in:focus { box-shadow: 0 0 0 3px var(--line); border-color: var(--ink3); }
+  .addev { display: grid; grid-template-columns: auto 130px 110px 1fr auto; gap: 8px; align-items: center; margin-top: 10px; padding-top: 12px; border-top: .5px solid var(--line); }
+  .empty { padding: 28px 8px; text-align: center; color: var(--ink3); font-size: 13px; }
+  .ai-out { margin-top: 12px; background: var(--bg); border: .5px solid var(--line); border-radius: 14px; padding: 14px 16px; font-size: 13px; line-height: 1.7; white-space: pre-wrap; max-height: 460px; overflow: auto; }
+  .ai-out.err { color: var(--danger); }
+  .spin { width: 14px; height: 14px; border-radius: 50%; border: 1.6px solid currentColor; border-right-color: transparent; animation: sp .7s linear infinite; display: inline-block; }
+  @keyframes sp { to { transform: rotate(360deg); } }
+  .mask { position: fixed; inset: 0; background: rgba(0,0,0,.28); display: grid; place-items: center; padding: 16px; z-index: 20; animation: fade .2s var(--ease); }
+  .modal { width: min(480px, 100%); background: var(--bg); border-radius: 20px; padding: 20px; border: .5px solid var(--line2); box-shadow: 0 20px 60px rgba(0,0,0,.18); animation: pop .24s var(--ease); max-height: 90vh; overflow: auto; }
+  .modal h3 { margin: 0 0 14px; font-size: 16px; }
+  .modal .foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+  @keyframes fade { from { opacity: 0; } } @keyframes pop { from { opacity: 0; transform: translateY(8px) scale(.98); } }
+  .toast { position: fixed; left: 50%; bottom: max(24px, env(safe-area-inset-bottom)); transform: translateX(-50%); background: var(--accent); color: var(--on-accent); padding: 8px 16px; border-radius: 999px; font-size: 13px; z-index: 30; animation: pop .2s var(--ease); }
+  @media (max-width: 860px) {
+    .grid { grid-template-columns: 1fr; }
+    .stats { grid-template-columns: repeat(2, 1fr); }
+    .addev { grid-template-columns: 1fr 1fr; }
+    .addev .note, .addev .go, .addev .seg { grid-column: 1 / -1; }
+    .form { grid-template-columns: 1fr; gap: 4px; }
+    .form label { margin-top: 6px; }
+    .ev { grid-template-columns: 82px 1fr auto; }
+    .ev .acts { opacity: 1; }
+  }
+  @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>竞品与价格监控雷达</h1>
+      <div class="sub">记录竞品价格与功能变化，AI 在后台生成差异对比和定价建议</div>
+    </div>
+    <div class="row">
+      <button class="btn ghost sm" id="ownBtn">我方定价 <span class="num" id="ownLabel"></span></button>
+      <button class="btn ghost sm" id="resetBtn">清空示例</button>
+      <button class="btn primary sm" id="addBtn">+ 新增竞品</button>
+    </div>
+  </header>
+
+  <section class="stats">
+    <div class="stat"><div class="label">监控竞品</div><div class="val num" id="sCount">0</div></div>
+    <div class="stat"><div class="label">竞品均价 / 月</div><div class="val num" id="sAvg">—</div></div>
+    <div class="stat"><div class="label">近 30 天变更</div><div class="val num" id="sRecent">0</div></div>
+    <div class="stat"><div class="label">我方 vs 均价</div><div class="val num" id="sGap">—</div></div>
+  </section>
+
+  <div class="grid">
+    <div>
+      <div class="card">
+        <div class="search">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          <input id="q" placeholder="搜索竞品 / 标签">
+        </div>
+        <div class="row" style="justify-content:space-between;margin-bottom:8px">
+          <div class="seg" id="sortSeg">
+            <button data-v="recent" class="on">最近变动</button><button data-v="price">价格</button><button data-v="name">名称</button>
+          </div>
+        </div>
+        <div class="list" id="list"></div>
+      </div>
+    </div>
+
+    <div>
+      <div class="card" id="detail"></div>
+      <div class="card">
+        <h2>
+          <span>AI 竞品分析</span>
+          <div class="seg" id="modeSeg"><button data-v="diff" class="on">差异对比</button><button data-v="pricing">定价建议</button></div>
+        </h2>
+        <div class="row">
+          <button class="btn primary" id="aiBtn">生成分析</button>
+          <span class="sub" id="aiHint">基于全部竞品及历史变更</span>
+        </div>
+        <div class="ai-out" id="aiOut" hidden></div>
+        <div class="row" id="aiActs" style="margin-top:10px" hidden>
+          <button class="btn sm" id="copyBtn">复制结果</button>
+          <button class="btn sm" id="docBtn">保存到 3pace 文档</button>
+          <button class="btn sm" id="inboxBtn">推送到收件箱</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="mask" id="mask" hidden>
+  <div class="modal" role="dialog" aria-modal="true">
+    <h3 id="mTitle">新增竞品</h3>
+    <div class="form">
+      <label>名称</label><input class="in" id="fName" placeholder="例如 Notion">
+      <label>对标产品 / 套餐</label><input class="in" id="fPlan" placeholder="例如 Plus 个人版">
+      <label>当前月价 (¥)</label><input class="in num" id="fPrice" type="number" min="0" step="0.01" placeholder="0">
+      <label>官网链接</label><input class="in" id="fUrl" placeholder="https://">
+      <label>标签</label><input class="in" id="fTags" placeholder="用逗号分隔，如 协作, 海外">
+      <label>核心功能 / 备注</label><textarea class="in" id="fNotes" placeholder="主要卖点、差异化功能、限制"></textarea>
+    </div>
+    <div class="foot">
+      <button class="btn ghost" id="mDel" style="margin-right:auto;color:var(--danger)" hidden>删除</button>
+      <button class="btn" id="mCancel">取消</button>
+      <button class="btn primary" id="mSave">保存</button>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  'use strict';
+  const SDK = window.threePaceApp || null;
+  const KEY = 'price-radar.v1';
+  const $ = (id) => document.getElementById(id);
+  const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const today = () => { const d = new Date(); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0, 10); };
+  const daysAgo = (n) => { const d = new Date(Date.now() - n * 864e5); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0, 10); };
+  const money = (v) => (v == null || isNaN(v)) ? '—' : '¥' + (Math.round(v * 100) / 100).toLocaleString('zh-CN');
+  const TYPE_LABEL = { price: '调价', feature: '功能', promo: '促销' };
+
+  function sample() {
+    const mk = (name, plan, url, tags, notes, events) => ({ id: uid(), name, plan, url, tags, notes, events: events.map((e) => ({ id: uid(), ...e })) });
+    return {
+      ownPrice: 39,
+      ownName: '我方产品 Pro',
+      selected: null,
+      competitors: [
+        mk('Notion', 'Plus 个人版', 'https://www.notion.so/pricing', ['协作', '海外'], '文档 + 数据库一体，AI 需单独加购；模板生态强。', [
+          { date: daysAgo(330), type: 'price', price: 58, note: '初始记录' },
+          { date: daysAgo(160), type: 'feature', note: '推出 AI 会议纪要，需 AI 附加包' },
+          { date: daysAgo(70), type: 'price', price: 72, note: 'Plus 套餐提价，AI 并入 Business 档' },
+          { date: daysAgo(12), type: 'promo', note: '年付 8 折活动，截至月底' }
+        ]),
+        mk('飞书文档', '商业标准版', 'https://www.feishu.cn/pricing', ['国内', '办公套件'], '与 IM/会议深度打通，按人数计费，中小团队有免费额度。', [
+          { date: daysAgo(300), type: 'price', price: 50, note: '初始记录' },
+          { date: daysAgo(120), type: 'feature', note: '多维表格支持自动化工作流' },
+          { date: daysAgo(20), type: 'price', price: 45, note: '标准版降价，抢占中小团队' }
+        ]),
+        mk('Craft', 'Plus', 'https://www.craft.do/pricing', ['设计感', 'Apple 生态'], '原生 Apple 体验，排版精致；协作与数据库能力较弱。', [
+          { date: daysAgo(280), type: 'price', price: 36, note: '初始记录' },
+          { date: daysAgo(40), type: 'feature', note: '上线 AI 助手，无额外费用' }
+        ]),
+        mk('Obsidian', 'Sync + Publish', 'https://obsidian.md/pricing', ['本地优先', '插件'], '本地 Markdown，核心免费；Sync 与 Publish 单独付费。', [
+          { date: daysAgo(360), type: 'price', price: 58, note: '初始记录（Sync+Publish 合计）' },
+          { date: daysAgo(90), type: 'price', price: 52, note: 'Sync 标准版降价' },
+          { date: daysAgo(6), type: 'feature', note: 'Bases 数据库视图正式发布' }
+        ])
+      ]
+    };
+  }
+
+  let state = { ownPrice: null, ownName: '我方产品', selected: null, competitors: [] };
+  let sortBy = 'recent', mode = 'diff', query = '', editing = null, lastAI = '', busy = false;
+
+  async function load() {
+    let data = null;
+    try { if (SDK?.storage?.get) { const v = await SDK.storage.get(KEY); data = v && typeof v === 'object' && 'value' in v && !('competitors' in v) ? v.value : v; } } catch (e) { console.warn('storage.get failed', e); }
+    if (!data) { try { data = JSON.parse(localStorage.getItem(KEY) || 'null'); } catch (e) { data = null; } }
+    state = data && Array.isArray(data.competitors) ? data : sample();
+    if (!state.selected && state.competitors[0]) state.selected = state.competitors[0].id;
+    render();
+    if (!data) save();
+  }
+  let saveTimer = null;
+  function save() {
+    try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) { /* quota */ }
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => { try { SDK?.storage?.set?.(KEY, state)?.catch?.((e) => console.warn('storage.set failed', e)); } catch (e) { console.warn(e); } }, 250);
+  }
+  function toast(msg) {
+    const t = document.createElement('div'); t.className = 'toast'; t.textContent = msg; document.body.appendChild(t);
+    setTimeout(() => t.remove(), 1800);
+  }
+
+  // ---- derived helpers
+  const sortedEvents = (c) => [...c.events].sort((a, b) => a.date.localeCompare(b.date));
+  const priceSeries = (c) => sortedEvents(c).filter((e) => e.type === 'price' && e.price != null && !isNaN(e.price));
+  const currentPrice = (c) => { const s = priceSeries(c); return s.length ? Number(s[s.length - 1].price) : null; };
+  const firstPrice = (c) => { const s = priceSeries(c); return s.length ? Number(s[0].price) : null; };
+  const lastDate = (c) => c.events.reduce((m, e) => (e.date > m ? e.date : m), '');
+  const selected = () => state.competitors.find((c) => c.id === state.selected) || null;
+  function deltaHtml(c) {
+    const s = priceSeries(c);
+    if (s.length < 2) return '<div class="delta">—</div>';
+    const prev = Number(s[s.length - 2].price), cur = Number(s[s.length - 1].price);
+    if (!prev) return '<div class="delta">—</div>';
+    const pct = ((cur - prev) / prev) * 100;
+    if (Math.abs(pct) < 0.05) return '<div class="delta">持平</div>';
+    return `<div class="delta num ${pct > 0 ? 'up' : 'down'}">${pct > 0 ? '↑' : '↓'}${Math.abs(pct).toFixed(1)}%</div>`;
+  }
+
+  // ---- render
+  function render() { renderStats(); renderList(); renderDetail(); }
+
+  function renderStats() {
+    const cs = state.competitors, prices = cs.map(currentPrice).filter((p) => p != null);
+    const avg = prices.length ? prices.reduce((a, b) => a + b, 0) / prices.length : null;
+    const cutoff = daysAgo(30);
+    $('sCount').textContent = cs.length;
+    $('sAvg').textContent = money(avg);
+    $('sRecent').textContent = cs.reduce((n, c) => n + c.events.filter((e) => e.date >= cutoff).length, 0);
+    $('ownLabel').textContent = state.ownPrice != null ? money(state.ownPrice) : '未设置';
+    if (avg && state.ownPrice != null) {
+      const g = ((state.ownPrice - avg) / avg) * 100;
+      $('sGap').textContent = (g > 0 ? '+' : '') + g.toFixed(1) + '%';
+    } else $('sGap').textContent = '—';
+  }
+
+  function renderList() {
+    const q = query.trim().toLowerCase();
+    let cs = state.competitors.filter((c) => !q || [c.name, c.plan, c.notes, ...(c.tags || [])].join(' ').toLowerCase().includes(q));
+    if (sortBy === 'recent') cs.sort((a, b) => lastDate(b).localeCompare(lastDate(a)));
+    else if (sortBy === 'price') cs.sort((a, b) => (currentPrice(b) ?? -1) - (currentPrice(a) ?? -1));
+    else cs.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
+    $('list').innerHTML = cs.length ? cs.map((c) => `
+      <button class="item ${c.id === state.selected ? 'on' : ''}" data-id="${c.id}">
+        <div class="n">${esc(c.name)}</div><div class="p num">${money(currentPrice(c))}</div>
+        <div class="m">${esc(c.plan || '—')} · ${esc(lastDate(c) || '无记录')}</div>${deltaHtml(c)}
+      </button>`).join('') : `<div class="empty">${state.competitors.length ? '没有匹配的竞品' : '还没有竞品，点击右上角「新增竞品」'}</div>`;
+  }
+
+  function chartSvg(c) {
+    const s = priceSeries(c);
+    if (!s.length) return '<div class="empty" style="padding:18px">暂无价格记录，添加一条「调价」即可生成走势</div>';
+    const W = 600, H = 110, P = 14;
+    const t0 = new Date(s[0].date).getTime(), t1 = Math.max(new Date(today()).getTime(), new Date(s[s.length - 1].date).getTime());
+    const vals = s.map((e) => Number(e.price)); if (state.ownPrice != null) vals.push(Number(state.ownPrice));
+    let lo = Math.min(...vals), hi = Math.max(...vals); if (hi === lo) { hi += 1; lo = Math.max(0, lo - 1); }
+    const x = (d) => t1 === t0 ? W / 2 : P + ((new Date(d).getTime() - t0) / (t1 - t0)) * (W - 2 * P);
+    const y = (v) => H - P - ((v - lo) / (hi - lo)) * (H - 2 * P - 8);
+    // step line: price holds until next change
+    let d = '';
+    s.forEach((e, i) => { const px = x(e.date), py = y(e.price); d += i === 0 ? `M${px},${py}` : `H${px}V${py}`; });
+    d += `H${W - P}`;
+    const area = `${d}V${H - P}H${x(s[0].date)}Z`;
+    const own = state.ownPrice != null ? `<line class="own" x1="${P}" x2="${W - P}" y1="${y(state.ownPrice)}" y2="${y(state.ownPrice)}"/><text x="${W - P}" y="${y(state.ownPrice) - 4}" text-anchor="end">我方 ${money(state.ownPrice)}</text>` : '';
+    const dots = s.map((e) => `<circle class="dot" cx="${x(e.date)}" cy="${y(e.price)}" r="3"><title>${e.date} ${money(e.price)}</title></circle>`).join('');
+    return `<svg class="chart" viewBox="0 0 ${W} ${H}"><path class="area" d="${area}"/><path class="ln" d="${d}"/>${own}${dots}</svg>
+      <div class="row sub" style="justify-content:space-between"><span class="num">${s[0].date}</span><span class="num">${today()}</span></div>`;
+  }
+
+  function renderDetail() {
+    const c = selected(), el = $('detail');
+    if (!c) { el.innerHTML = '<div class="empty">选择左侧竞品查看价格走势与变更时间线</div>'; return; }
+    const cur = currentPrice(c), first = firstPrice(c);
+    const total = cur != null && first ? ((cur - first) / first) * 100 : null;
+    const evs = sortedEvents(c).reverse();
+    el.innerHTML = `
+      <div class="detail-head">
+        <div style="min-width:0">
+          <h3>${esc(c.name)} <span class="sub" style="font-weight:400">${esc(c.plan || '')}</span></h3>
+          ${c.url ? `<a href="${esc(c.url)}" target="_blank" rel="noopener">${esc(c.url)}</a>` : ''}
+          <div class="row" style="margin-top:6px">${(c.tags || []).map((t) => `<span class="tag">${esc(t)}</span>`).join('')}</div>
+        </div>
+        <div style="text-align:right">
+          <div class="bigprice num">${money(cur)}<span class="sub"> / 月</span></div>
+          <div class="sub num">${total == null ? '累计变化 —' : `累计 ${total > 0 ? '+' : ''}${total.toFixed(1)}%`}</div>
+          <div class="row" style="justify-content:flex-end;margin-top:6px"><button class="btn sm ghost" data-act="edit">编辑</button></div>
+        </div>
+      </div>
+      ${chartSvg(c)}
+      ${c.notes ? `<div class="notes">${esc(c.notes)}</div>` : ''}
+      <h2 style="margin-top:18px">变更时间线 <span class="sub num" style="font-weight:400">${evs.length} 条</span></h2>
+      <div class="timeline">${evs.length ? evs.map((e) => `
+        <div class="ev">
+          <div class="d num">${esc(e.date)}</div>
+          <div class="t"><span class="tag ${e.type}">${TYPE_LABEL[e.type] || e.type}</span> ${e.type === 'price' ? `<b class="num">${money(e.price)}</b> ` : ''}${esc(e.note || '')}</div>
+          <div class="acts"><button class="icon-btn" title="删除" data-del-ev="${e.id}">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg></button></div>
+        </div>`).join('') : '<div class="empty">暂无记录</div>'}</div>
+      <div class="addev">
+        <div class="seg" id="evType"><button data-v="price" class="on">调价</button><button data-v="feature">功能</button><button data-v="promo">促销</button></div>
+        <input class="in num" id="evDate" type="date" value="${today()}">
+        <input class="in num" id="evPrice" type="number" min="0" step="0.01" placeholder="新月价 ¥">
+        <input class="in note" id="evNote" placeholder="变更说明，如：Pro 档提价并加入 AI">
+        <button class="btn primary go" id="evAdd">记录</button>
+      </div>`;
+  }
+
+  // ---- events
+  $('list').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-id]'); if (!b) return;
+    state.selected = b.dataset.id; save(); renderList(); renderDetail();
+  });
+  $('q').addEventListener('input', (e) => { query = e.target.value; renderList(); });
+  function bindSeg(id, cb) {
+    $(id).addEventListener('click', (e) => {
+      const b = e.target.closest('button[data-v]'); if (!b) return;
+      $(id).querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === b)); cb(b.dataset.v);
+    });
+  }
+  bindSeg('sortSeg', (v) => { sortBy = v; renderList(); });
+  bindSeg('modeSeg', (v) => { mode = v; $('aiHint').textContent = v === 'diff' ? '基于全部竞品及历史变更' : `结合我方定价 ${state.ownPrice != null ? money(state.ownPrice) : '(未设置)'} 给出建议`; });
+
+  $('detail').addEventListener('click', (e) => {
+    const c = selected(); if (!c) return;
+    const t = e.target;
+    const typeBtn = t.closest('#evType button[data-v]');
+    if (typeBtn) {
+      $('evType').querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === typeBtn));
+      $('evPrice').hidden = typeBtn.dataset.v !== 'price'; return;
+    }
+    if (t.closest('[data-act="edit"]')) return openModal(c);
+    const del = t.closest('[data-del-ev]');
+    if (del) {
+      if (!confirm('删除这条变更记录？')) return;
+      c.events = c.events.filter((x) => x.id !== del.dataset.delEv); save(); render(); return;
+    }
+    if (t.closest('#evAdd')) addEvent(c);
+  });
+  $('detail').addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.target.id === 'evNote') { const c = selected(); if (c) addEvent(c); } });
+
+  function addEvent(c) {
+    const type = $('evType').querySelector('button.on')?.dataset.v || 'price';
+    const date = $('evDate').value || today();
+    const note = $('evNote').value.trim();
+    const ev = { id: uid(), date, type, note };
+    if (type === 'price') {
+      const p = parseFloat($('evPrice').value);
+      if (isNaN(p) || p < 0) { toast('请填写有效的新月价'); $('evPrice').focus(); return; }
+      ev.price = p;
+      if (!note) { const cur = currentPrice(c); ev.note = cur != null ? `${money(cur)} → ${money(p)}` : '记录价格'; }
+    } else if (!note) { toast('请填写变更说明'); $('evNote').focus(); return; }
+    c.events.push(ev); save(); render(); toast('已记录');
+  }
+
+  // ---- modal
+  function openModal(c) {
+    editing = c || null;
+    $('mTitle').textContent = c ? '编辑竞品' : '新增竞品';
+    $('fName').value = c?.name || ''; $('fPlan').value = c?.plan || '';
+    $('fPrice').value = c ? (currentPrice(c) ?? '') : '';
+    $('fUrl').value = c?.url || ''; $('fTags').value = (c?.tags || []).join(', '); $('fNotes').value = c?.notes || '';
+    $('mDel').hidden = !c; $('mask').hidden = false; setTimeout(() => $('fName').focus(), 30);
+  }
+  const closeModal = () => { $('mask').hidden = true; editing = null; };
+  $('addBtn').onclick = () => openModal(null);
+  $('mCancel').onclick = closeModal;
+  $('mask').addEventListener('click', (e) => { if (e.target === $('mask')) closeModal(); });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$('mask').hidden) closeModal(); });
+  $('mSave').onclick = () => {
+    const name = $('fName').value.trim();
+    if (!name) { toast('请填写竞品名称'); $('fName').focus(); return; }
+    const priceRaw = $('fPrice').value.trim(), price = priceRaw === '' ? null : parseFloat(priceRaw);
+    if (price != null && (isNaN(price) || price < 0)) { toast('价格无效'); return; }
+    const fields = { name, plan: $('fPlan').value.trim(), url: $('fUrl').value.trim(), notes: $('fNotes').value.trim(),
+      tags: $('fTags').value.split(/[,，、]/).map((s) => s.trim()).filter(Boolean) };
+    if (editing) {
+      Object.assign(editing, fields);
+      if (price != null && price !== currentPrice(editing)) editing.events.push({ id: uid(), date: today(), type: 'price', price, note: '手动更新价格' });
+    } else {
+      const c = { id: uid(), ...fields, events: price != null ? [{ id: uid(), date: today(), type: 'price', price, note: '初始记录' }] : [] };
+      state.competitors.push(c); state.selected = c.id;
+    }
+    save(); closeModal(); render(); toast('已保存');
+  };
+  $('mDel').onclick = () => {
+    if (!editing || !confirm(`删除「${editing.name}」及其全部历史记录？`)) return;
+    state.competitors = state.competitors.filter((c) => c.id !== editing.id);
+    state.selected = state.competitors[0]?.id || null;
+    save(); closeModal(); render();
+  };
+
+  $('ownBtn').onclick = () => {
+    const v = prompt('我方对标套餐月价（¥），留空表示未设置', state.ownPrice ?? '');
+    if (v === null) return;
+    if (v.trim() === '') state.ownPrice = null;
+    else { const p = parseFloat(v); if (isNaN(p) || p < 0) { toast('价格无效'); return; } state.ownPrice = p; }
+    save(); render();
+  };
+  $('resetBtn').onclick = () => {
+    if (!confirm('清空全部竞品与历史记录？此操作不可撤销。')) return;
+    state = { ownPrice: state.ownPrice, ownName: state.ownName, selected: null, competitors: [] };
+    save(); render(); toast('已清空');
+  };
+
+  // ---- AI
+  function buildContext() {
+    const lines = state.competitors.map((c) => {
+      const evs = sortedEvents(c).map((e) => `  - ${e.date} [${TYPE_LABEL[e.type] || e.type}] ${e.type === 'price' ? money(e.price) + ' ' : ''}${e.note || ''}`).join('\n');
+      return `### ${c.name}（${c.plan || '未注明套餐'}）\n当前月价：${money(currentPrice(c))}\n标签：${(c.tags || []).join('、') || '无'}\n功能/备注：${c.notes || '无'}\n变更历史：\n${evs || '  - 无'}`;
+    }).join('\n\n');
+    return `今天：${today()}\n我方产品对标套餐月价：${state.ownPrice != null ? money(state.ownPrice) : '未设置'}\n\n${lines}`;
+  }
+  $('aiBtn').onclick = async () => {
+    if (busy) return;
+    if (!state.competitors.length) { toast('请先添加竞品'); return; }
+    const out = $('aiOut');
+    const task = mode === 'diff'
+      ? '请输出竞品差异对比：1) 一张 Markdown 表格对比各竞品的当前价格、定位、核心差异功能；2) 近期价格与功能变动趋势（谁在涨价/降价/加功能，可能意图）；3) 值得关注的 3 个市场信号。'
+      : '请基于竞品数据给出我方定价建议：1) 我方价格在市场中的位置判断；2) 推荐定价区间与套餐结构（如基础/专业/团队档）并说明理由；3) 短期可执行的促销或打包策略；4) 需要持续监控的风险。若我方价格未设置，请先给出建议的价格带。';
+    busy = true; $('aiBtn').disabled = true; $('aiBtn').innerHTML = '<span class="spin"></span> 分析中…';
+    out.hidden = false; out.className = 'ai-out'; out.textContent = '正在后台分析竞品数据…'; $('aiActs').hidden = true;
+    try {
+      if (!SDK?.ai?.run) throw new Error('当前不在 3pace 环境中，AI 不可用。请在 3pace 内打开此小程序。');
+      const res = await SDK.ai.run({
+        prompt: `${task}\n\n以下是竞品监控数据：\n\n${buildContext()}`,
+        system: '你是一名资深 SaaS 产品定价与竞品分析顾问。只依据用户提供的数据推理，不编造未给出的事实；必要时标注假设。用简体中文回答，结构清晰、结论先行、简洁可执行。',
+        hidden: true
+      });
+      const text = (res && (res.text || res.content || '')).trim();
+      if (res && res.ok === false) throw new Error(res.error || 'AI 返回失败');
+      if (!text) throw new Error('AI 没有返回内容，请稍后重试');
+      lastAI = text; out.textContent = text; $('aiActs').hidden = false;
+    } catch (err) {
+      out.className = 'ai-out err'; out.textContent = '分析失败：' + (err?.message || String(err));
+    } finally {
+      busy = false; $('aiBtn').disabled = false; $('aiBtn').textContent = '重新生成';
+    }
+  };
+  const reportTitle = () => `${mode === 'diff' ? '竞品差异对比' : '定价建议'} · ${today()}`;
+  $('copyBtn').onclick = async () => {
+    if (!lastAI) return;
+    try {
+      if (SDK?.clipboard?.copyText) await SDK.clipboard.copyText(lastAI);
+      else await navigator.clipboard.writeText(lastAI);
+      toast('已复制');
+    } catch (e) { toast('复制失败'); }
+  };
+  $('docBtn').onclick = async () => {
+    if (!lastAI) return;
+    if (!SDK?.docs?.create) { toast('需在 3pace 内使用'); return; }
+    try { await SDK.docs.create({ title: reportTitle(), content: `# ${reportTitle()}\n\n${lastAI}\n\n---\n\n## 原始监控数据\n\n${buildContext()}`, category: 'business' }); toast('已保存到 3pace 文档'); }
+    catch (e) { toast('保存失败：' + (e?.message || e)); }
+  };
+  $('inboxBtn').onclick = async () => {
+    if (!lastAI) return;
+    if (!SDK?.inbox?.push) { toast('需在 3pace 内使用'); return; }
+    try {
+      await SDK.inbox.push({ title: reportTitle(), summary: lastAI.replace(/[#*|`>-]/g, '').replace(/\s+/g, ' ').slice(0, 160), severity: 'info', payload: { app: 'price-radar', mode, text: lastAI } });
+      toast('已推送到收件箱');
+    } catch (e) { toast('推送失败：' + (e?.message || e)); }
+  };
+
+  load();
+})();
+</script>
+</body>
+</html>

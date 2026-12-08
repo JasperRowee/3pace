@@ -1,0 +1,11 @@
+{
+  "slug": "email-polisher",
+  "name": "多语种邮件润色台",
+  "shortDesc": "输入大白话意图一键改写为地道中/英/日商务邮件，支持语气切换与常用模板保存",
+  "category": "work",
+  "icon": "mail",
+  "accent": "#18181B",
+  "version": "1.0.0",
+  "permissions": ["ai.run", "storage", "inbox.push", "docs.write"],
+  "defaultPinToNav": false
+}

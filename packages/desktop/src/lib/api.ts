@@ -85,6 +85,22 @@ import type {
   WorkflowTopMode,
 } from "@3pace/shared";
 
+export interface StoreCatalogApp {
+  slug: string;
+  name: string;
+  shortDesc: string;
+  description?: string;
+  category: string;
+  icon?: string;
+  iconPreset?: string;
+  tags?: string[];
+  installed?: boolean;
+  installedAppId?: string | null;
+  pinnedToNav?: boolean;
+  version?: string;
+  author?: string;
+}
+
 export interface ModelLabJudgeScoreItem {
   candidateId: string;
   score: number;
@@ -1112,6 +1128,29 @@ export const desktopApi = {
 
   deleteMiniApp: (appId: string) =>
     reqJson(`/api/mini-apps/${encodeURIComponent(appId)}`, { method: "DELETE" }).then((r) => r.ok),
+
+  async listStoreCatalog(): Promise<{ ok: boolean; apps: StoreCatalogApp[] }> {
+    const res = await reqJson<{ ok?: boolean; apps?: StoreCatalogApp[] }>("/api/store/catalog");
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      apps: Array.isArray(res.data?.apps) ? res.data.apps : [],
+    };
+  },
+
+  async installStoreApp(
+    slug: string,
+    pinToNav?: boolean,
+  ): Promise<{ ok: boolean; app?: MiniAppItem; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; app?: MiniAppItem; error?: string }>("/api/store/install", {
+      method: "POST",
+      body: JSON.stringify({ slug, ...(typeof pinToNav === "boolean" ? { pinToNav } : {}) }),
+    });
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      app: res.data?.app,
+      error: res.data?.error ?? (!res.ok ? `安装小程序失败 (HTTP ${res.status})` : undefined),
+    };
+  },
 
   async launchMiniApp(
     appId: string,

@@ -1,0 +1,11 @@
+{
+  "slug": "resume-screener",
+  "name": "简历初筛与面试题助手",
+  "shortDesc": "输入岗位 JD 与候选人简历文本，隐身 AI 输出匹配度评分、亮点风险与定制面试题",
+  "category": "business",
+  "icon": "user-check",
+  "accent": "#18181B",
+  "version": "1.0.0",
+  "permissions": ["ai.run", "storage", "inbox.push", "docs.write"],
+  "defaultPinToNav": false
+}

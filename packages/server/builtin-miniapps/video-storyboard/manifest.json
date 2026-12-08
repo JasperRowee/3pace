@@ -1,0 +1,11 @@
+{
+  "slug": "video-storyboard",
+  "name": "短视频分镜脚本表",
+  "shortDesc": "输入主题与时长，隐身 AI 生成黄金开头、分镜表、台词与拍摄道具清单",
+  "category": "creation",
+  "icon": "clapperboard",
+  "accent": "#18181B",
+  "version": "1.0.0",
+  "permissions": ["ai.run", "storage"],
+  "defaultPinToNav": false
+}

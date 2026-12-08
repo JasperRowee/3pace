@@ -32,10 +32,12 @@ import {
   ListChecks,
   Loader2,
   Play,
+  Pin,
   Plug,
   Plus,
   Share2,
   Shield,
+  Store,
   Terminal,
   X,
   Zap,
@@ -45,6 +47,7 @@ import { flattenLocalTree, formatShortTime } from "../format.ts";
 import { useMobileI18n } from "../lib/i18n.tsx";
 import { buildDocClipboardItem, copyMobileFilesToClipboard } from "../lib/mobileClipboard.ts";
 import { MobileRootHeader, type CapsuleOption, type ConnectionState } from "../MobileHeader.tsx";
+import { MobileMiniAppStoreSheet } from "../screens/MobileMiniAppStoreSheet.tsx";
 import { MobileShareSheet } from "../screens/MobileShareSheet.tsx";
 import { NeedsYouSheet } from "../screens/NeedsYouSheet.tsx";
 
@@ -168,6 +171,7 @@ export function HubTab({
   const [needsYouOpen, setNeedsYouOpen] = useState(false);
   const [routinesSheetOpen, setRoutinesSheetOpen] = useState(false);
   const [pluginsSheetOpen, setPluginsSheetOpen] = useState(false);
+  const [storeSheetOpen, setStoreSheetOpen] = useState(false);
   const [pluginsTab, setPluginsTab] = useState<"skills" | "presets" | "mcp">("skills");
   const [selectedSkillId, setSelectedSkillId] = useState<string | null>(null);
   const [sharingSkillId, setSharingSkillId] = useState<string | null>(null);
@@ -295,6 +299,11 @@ export function HubTab({
     if (projectFilter === "all") return snapshot.miniApps;
     return snapshot.miniApps.filter((a) => !a.projectId || a.projectId === projectFilter);
   }, [snapshot.miniApps, projectFilter]);
+
+  const pinnedMiniApps = useMemo(
+    () => scopedMiniApps.filter((a) => Boolean(a.pinnedToNav)),
+    [scopedMiniApps],
+  );
 
   const getDocCategory = (doc: DocItem): string | null => {
     const raw = (doc as DocItem & { category?: string | null }).category;
@@ -803,13 +812,91 @@ export function HubTab({
               alignItems: "center",
               justifyContent: "space-between",
               marginBottom: 10,
+              gap: 8,
             }}
           >
-            <span style={{ fontSize: 13, fontWeight: 650, color: "var(--m-ink)" }}>小程序</span>
-            <span className="tp-tabular" style={{ fontSize: 11.5, color: "var(--m-ink-3)" }}>
-              {scopedMiniApps.length}
-            </span>
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+              <span style={{ fontSize: 13, fontWeight: 650, color: "var(--m-ink)" }}>小程序</span>
+              <span className="tp-tabular" style={{ fontSize: 11.5, color: "var(--m-ink-3)" }}>
+                {scopedMiniApps.length}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setStoreSheetOpen(true)}
+              className="tp-tap"
+              style={{
+                height: 28,
+                padding: "0 10px",
+                borderRadius: 999,
+                border: "0.5px solid var(--m-border)",
+                background: "var(--m-surface)",
+                color: "var(--m-ink)",
+                fontSize: 11.5,
+                fontWeight: 600,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 5,
+                boxShadow: "var(--m-card-shadow)",
+              }}
+            >
+              <Store size={12.5} strokeWidth={2} />
+              <span>小程序商城</span>
+            </button>
           </div>
+
+          {pinnedMiniApps.length > 0 && (
+            <div
+              className="tp-scroll-x"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 7,
+                marginBottom: 10,
+                paddingBottom: 2,
+              }}
+            >
+              <span
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 3,
+                  fontSize: 11,
+                  fontWeight: 600,
+                  color: "var(--m-ink-3)",
+                  flexShrink: 0,
+                }}
+              >
+                <Pin size={11} />
+                <span>置顶</span>
+              </span>
+              {pinnedMiniApps.map((app) => (
+                <button
+                  key={`pinned-${app.id}`}
+                  type="button"
+                  onClick={() => onOpenMiniApp(app.id)}
+                  className="tp-tap"
+                  style={{
+                    height: 30,
+                    padding: "0 10px",
+                    borderRadius: 999,
+                    border: "0.5px solid var(--m-border)",
+                    background: "var(--m-capsule-bg)",
+                    color: "var(--m-capsule-ink)",
+                    fontSize: 12,
+                    fontWeight: 600,
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 5,
+                    whiteSpace: "nowrap",
+                    flexShrink: 0,
+                  }}
+                >
+                  <span>{app.name}</span>
+                </button>
+              ))}
+            </div>
+          )}
 
           {scopedMiniApps.length === 0 ? (
             <div
@@ -819,11 +906,34 @@ export function HubTab({
                 border: "0.5px solid var(--m-border)",
                 background: "var(--m-surface)",
                 textAlign: "center",
-                fontSize: 12.5,
-                color: "var(--m-ink-3)",
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "center",
+                gap: 10,
               }}
             >
-              暂无已接入的小程序
+              <span style={{ fontSize: 12.5, color: "var(--m-ink-3)" }}>暂无已接入的小程序</span>
+              <button
+                type="button"
+                onClick={() => setStoreSheetOpen(true)}
+                className="tp-tap"
+                style={{
+                  height: 32,
+                  padding: "0 14px",
+                  borderRadius: 999,
+                  border: "none",
+                  background: "var(--m-capsule-bg)",
+                  color: "var(--m-capsule-ink)",
+                  fontSize: 12,
+                  fontWeight: 600,
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 5,
+                }}
+              >
+                <Store size={13} />
+                <span>逛逛小程序商城</span>
+              </button>
             </div>
           ) : (
             <div
@@ -3091,6 +3201,14 @@ export function HubTab({
           {docCopyToast}
         </div>
       )}
+
+      <MobileMiniAppStoreSheet
+        open={storeSheetOpen}
+        api={api}
+        installedApps={snapshot.miniApps}
+        onOpenMiniApp={onOpenMiniApp}
+        onClose={() => setStoreSheetOpen(false)}
+      />
 
       {shareTarget && (
         <MobileShareSheet

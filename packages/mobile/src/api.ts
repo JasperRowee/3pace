@@ -140,6 +140,22 @@ export interface SubmitLoginCardPayload {
   authorizeEmailOtp?: boolean;
 }
 
+export interface MobileStoreCatalogItem {
+  slug: string;
+  id?: string;
+  name: string;
+  shortDesc?: string;
+  description?: string;
+  category?: string;
+  icon?: string;
+  accent?: string;
+  version?: string;
+  permissions?: string[];
+  defaultPinToNav?: boolean;
+  installed?: boolean;
+  installedAppId?: string | null;
+}
+
 export interface MobileApiClient {
   baseUrl: string;
   buildAuthedUrl: (path: string) => string;
@@ -252,6 +268,10 @@ export interface MobileApiClient {
     payload: SubmitLoginCardPayload,
   ) => Promise<{ ok: boolean; otp?: string; message?: string; error?: string }>;
   installSkill: (skillId: string) => Promise<boolean>;
+  fetchStoreCatalog: () => Promise<{ ok: boolean; items: MobileStoreCatalogItem[]; error?: string }>;
+  installStoreApp: (
+    slug: string,
+  ) => Promise<{ ok: boolean; app?: MiniAppItem; appId?: string; alreadyInstalled?: boolean; error?: string }>;
   importSharedSkill: (payload: {
     skillShare: SkillSharePayload;
     messageId?: string;
@@ -3285,6 +3305,79 @@ export function createMobileApi(
         ok: Boolean(res.ok && res.data?.ok !== false),
         discussionState: res.data?.discussionState,
         prompt: res.data?.prompt,
+      };
+    },
+
+    async fetchStoreCatalog() {
+      const res = await requestJson<{
+        ok?: boolean;
+        catalog?: MobileStoreCatalogItem[];
+        items?: MobileStoreCatalogItem[];
+        apps?: MobileStoreCatalogItem[];
+        error?: string;
+      } | MobileStoreCatalogItem[]>(`${base}/api/store/catalog`, { cache: "no-store" });
+      if (!res.ok || !res.data) {
+        return {
+          ok: false,
+          items: [],
+          error:
+            !Array.isArray(res.data) && res.data?.error
+              ? res.data.error
+              : "加载小程序商城失败",
+        };
+      }
+      const rawList = Array.isArray(res.data)
+        ? res.data
+        : Array.isArray(res.data.catalog)
+          ? res.data.catalog
+          : Array.isArray(res.data.items)
+            ? res.data.items
+            : Array.isArray(res.data.apps)
+              ? res.data.apps
+              : [];
+      const items: MobileStoreCatalogItem[] = rawList
+        .filter((item) => item && typeof item === "object")
+        .map((item) => {
+          const slug = String(item.slug || item.id || "").trim();
+          return {
+            ...item,
+            slug,
+            name: String(item.name || slug),
+            shortDesc: item.shortDesc ?? item.description ?? "",
+            description: item.description ?? item.shortDesc ?? "",
+            category: item.category ?? "other",
+          };
+        })
+        .filter((item) => Boolean(item.slug));
+      return { ok: true, items };
+    },
+
+    async installStoreApp(slug) {
+      const res = await requestJson<{
+        ok?: boolean;
+        app?: MiniAppItem;
+        miniApp?: MiniAppItem;
+        appId?: string;
+        id?: string;
+        alreadyInstalled?: boolean;
+        error?: string;
+      }>(`${base}/api/store/install`, {
+        method: "POST",
+        body: JSON.stringify({ slug, id: slug }),
+      });
+      if (!res.ok || !res.data || res.data.ok === false) {
+        return {
+          ok: false,
+          error: res.data?.error ?? "安装小程序失败",
+        };
+      }
+      await refresh();
+      const installedApp = res.data.app ?? res.data.miniApp;
+      return {
+        ok: true,
+        app: installedApp,
+        appId: installedApp?.id ?? res.data.appId ?? res.data.id,
+        alreadyInstalled: Boolean(res.data.alreadyInstalled),
       };
     },
   };

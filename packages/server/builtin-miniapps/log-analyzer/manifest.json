@@ -1,0 +1,11 @@
+{
+  "slug": "log-analyzer",
+  "name": "报错日志分析台",
+  "shortDesc": "粘贴堆栈或服务日志，自动高亮错误级别并由隐身 AI 定位根因与给出修复建议",
+  "category": "dev",
+  "icon": "bug",
+  "accent": "#18181B",
+  "version": "1.0.0",
+  "permissions": ["ai.run", "storage", "inbox.push", "docs.write"],
+  "defaultPinToNav": false
+}

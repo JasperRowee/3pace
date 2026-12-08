@@ -25,18 +25,30 @@ import {
 import {
   ArrowLeft,
   ArrowUpRight,
+  BookOpen,
+  BookmarkCheck,
+  Briefcase,
   Check,
+  CheckCircle2,
   Clock,
   Code2,
   Copy,
+  Download,
   ExternalLink,
   FolderKanban,
+  Gift,
   Globe,
+  HeartPulse,
+  Languages,
+  Layers,
   LayoutGrid,
   Loader2,
   Lock,
+  Map as MapIcon,
   MessageSquareShare,
   MousePointerClick,
+  PenTool,
+  Pin,
   Play,
   Plus,
   RefreshCw,
@@ -46,9 +58,13 @@ import {
   Send,
   Settings2,
   ShieldCheck,
+  Sparkles,
   Square,
+  Store,
   Terminal,
   Trash2,
+  Utensils,
+  Wallet,
   Webhook,
   X,
   Zap,
@@ -58,7 +74,7 @@ import { createPortal } from "react-dom";
 import { EmptyState } from "../components/Page.tsx";
 import { ShareAccessModal } from "../components/ShareAccessModal.tsx";
 import type { ElectronWebviewElement } from "../env.d.ts";
-import { desktopApi, normalizeNodeId } from "../lib/api.ts";
+import { desktopApi, normalizeNodeId, type StoreCatalogApp } from "../lib/api.ts";
 import { Markdown } from "../lib/markdown.tsx";
 import { executeWebviewDomCommand } from "../lib/webviewDomBridge.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
@@ -69,7 +85,80 @@ const API_ORIGIN =
   typeof window !== "undefined" && window.location.protocol === "file:" ? "http://127.0.0.1:19300" : "";
 
 type WallFilter = "all" | MiniAppKind;
+type WallSurfaceMode = "mine" | "store";
 type ModalTab = "basic" | "permissions" | "automations";
+
+const STORE_CATEGORIES = [
+  "全部",
+  "个人生活",
+  "学习知识",
+  "职场办公",
+  "内容创作",
+  "商业协作",
+  "开发极客",
+] as const;
+
+function normalizeStoreCategory(raw?: string): string {
+  const key = (raw || "").trim().toLowerCase();
+  if (!key) return "个人生活";
+  if (key === "life" || key === "health" || key === "finance" || key === "个人生活") return "个人生活";
+  if (key === "learning" || key === "learn" || key === "study" || key === "学习知识") return "学习知识";
+  if (key === "work" || key === "office" || key === "productivity" || key === "职场办公") return "职场办公";
+  if (key === "creative" || key === "content" || key === "creation" || key === "内容创作") return "内容创作";
+  if (key === "business" || key === "team" || key === "collab" || key === "商业协作") return "商业协作";
+  if (key === "dev" || key === "developer" || key === "geek" || key === "code" || key === "开发极客") return "开发极客";
+  return raw!.trim();
+}
+
+function renderStoreAppIcon(icon?: string, name?: string) {
+  const key = (icon || "").trim().toLowerCase();
+  const iconProps = { size: 20, strokeWidth: 1.75 };
+  switch (key) {
+    case "check-circle":
+    case "check-circle-2":
+      return <CheckCircle2 {...iconProps} />;
+    case "book-open":
+      return <BookOpen {...iconProps} />;
+    case "bookmark-check":
+      return <BookmarkCheck {...iconProps} />;
+    case "gift":
+      return <Gift {...iconProps} />;
+    case "heart-pulse":
+      return <HeartPulse {...iconProps} />;
+    case "languages":
+      return <Languages {...iconProps} />;
+    case "layers":
+      return <Layers {...iconProps} />;
+    case "map":
+      return <MapIcon {...iconProps} />;
+    case "utensils":
+      return <Utensils {...iconProps} />;
+    case "wallet":
+      return <Wallet {...iconProps} />;
+    case "briefcase":
+      return <Briefcase {...iconProps} />;
+    case "pen-tool":
+      return <PenTool {...iconProps} />;
+    case "code":
+    case "code-2":
+      return <Code2 {...iconProps} />;
+    case "terminal":
+      return <Terminal {...iconProps} />;
+    case "sparkles":
+      return <Sparkles {...iconProps} />;
+    case "zap":
+      return <Zap {...iconProps} />;
+    case "globe":
+      return <Globe {...iconProps} />;
+    default: {
+      // If icon is a single emoji/char (not an ASCII kebab-case slug), display it; otherwise show monogram
+      if (icon?.trim() && !/^[a-z0-9-]+$/i.test(icon.trim())) {
+        return <span style={{ fontSize: 21, lineHeight: 1 }}>{icon.trim()}</span>;
+      }
+      return <span style={{ fontSize: 16, fontWeight: 600 }}>{(name || "A").trim()[0] || "A"}</span>;
+    }
+  }
+}
 
 export interface CapturedScreenContext {
   title: string;
@@ -1244,6 +1333,7 @@ function MiniAppWallCard({
   ownership,
   isRunning,
   onOpen,
+  onTogglePin,
   onEdit,
   onDelete,
 }: {
@@ -1252,6 +1342,7 @@ function MiniAppWallCard({
   ownership: MiniAppOwnershipInfo;
   isRunning?: boolean;
   onOpen: () => void;
+  onTogglePin: () => void;
   onEdit: () => void;
   onDelete: () => void;
 }) {
@@ -1391,7 +1482,7 @@ function MiniAppWallCard({
         </div>
       </div>
 
-      {/* Right: Clean Hover Actions (打开 / 设置) */}
+      {/* Right: Clean Hover Actions (固定 / 打开 / 设置) */}
       <div className="flex shrink-0 items-center gap-1.5">
         <button
           type="button"
@@ -1405,6 +1496,28 @@ function MiniAppWallCard({
         >
           打开
           <ArrowUpRight size={11.5} strokeWidth={1.8} />
+        </button>
+        <button
+          type="button"
+          aria-label={app.pinnedToNav ? `取消固定 ${app.name}` : `固定到一级导航 ${app.name}`}
+          title={app.pinnedToNav ? "取消固定" : "固定到一级导航"}
+          onClick={(e) => {
+            e.stopPropagation();
+            onTogglePin();
+          }}
+          onKeyDown={(e) => e.stopPropagation()}
+          className={cn(
+            "tp-icon-btn tp-icon-btn-sm transition-opacity",
+            app.pinnedToNav
+              ? "opacity-100"
+              : "opacity-0 group-hover:opacity-100 focus:opacity-100",
+          )}
+          style={{
+            color: app.pinnedToNav ? "var(--ink-primary)" : "var(--ink-muted)",
+            background: app.pinnedToNav ? "var(--bg-subtle)" : undefined,
+          }}
+        >
+          <Pin size={13.5} className={app.pinnedToNav ? "fill-current" : ""} />
         </button>
         <button
           type="button"
@@ -2668,8 +2781,16 @@ export function MiniAppsView() {
   } = useAppState();
 
   const [openedId, setOpenedId] = useState<string>(activeMiniAppId || "");
+  const [surfaceMode, setSurfaceMode] = useState<WallSurfaceMode>("mine");
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<WallFilter>("all");
+  const [storeApps, setStoreApps] = useState<StoreCatalogApp[]>([]);
+  const [storeLoading, setStoreLoading] = useState(false);
+  const [storeQuery, setStoreQuery] = useState("");
+  const [storeCategory, setStoreCategory] = useState<(typeof STORE_CATEGORIES)[number]>("全部");
+  const [installingSlug, setInstallingSlug] = useState<string | null>(null);
+  const [pinningStoreSlug, setPinningStoreSlug] = useState<string | null>(null);
+  const [storeError, setStoreError] = useState<string | null>(null);
   const [automationSubTab, setAutomationSubTab] = useState<"triggers" | "apps">("triggers");
   const [triggerCreateSignal, setTriggerCreateSignal] = useState(0);
   const [aiDrawerOpen, setAiDrawerOpen] = useState(false);
@@ -2721,6 +2842,33 @@ export function MiniAppsView() {
 
   const surfaceRef = useRef<MiniAppSurfaceHandle | null>(null);
   const isElectron = Boolean(typeof window !== "undefined" && window.threePace?.isElectron);
+
+  const fetchStoreCatalog = useCallback(async () => {
+    setStoreLoading(true);
+    setStoreError(null);
+    try {
+      const res = await desktopApi.listStoreCatalog();
+      if (res.ok) {
+        setStoreApps(res.apps);
+      } else {
+        setStoreError("加载小程序商城目录失败，请确认本机服务正常运行。");
+      }
+    } catch {
+      setStoreError("无法连接本机服务，暂时无法加载小程序商城。");
+    } finally {
+      setStoreLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchStoreCatalog();
+  }, [fetchStoreCatalog]);
+
+  useEffect(() => {
+    if (surfaceMode === "store") {
+      void fetchStoreCatalog();
+    }
+  }, [surfaceMode, fetchStoreCatalog]);
 
   useEffect(() => {
     setOpenedId(activeMiniAppId || "");
@@ -2847,6 +2995,71 @@ export function MiniAppsView() {
       }
     } finally {
       setRunningAutoId(null);
+    }
+  };
+
+  const handleTogglePin = useCallback(
+    async (app: MiniAppItem) => {
+      await updateMiniApp(app.id, { pinnedToNav: !app.pinnedToNav });
+    },
+    [updateMiniApp],
+  );
+
+  const findInstalledStoreApp = useCallback(
+    (storeApp: StoreCatalogApp): MiniAppItem | null => {
+      if (storeApp.installedAppId) {
+        const byId = snapshot.miniApps.find((a) => a.id === storeApp.installedAppId);
+        if (byId) return byId;
+      }
+      const bySlug = snapshot.miniApps.find((a) => a.storeSlug === storeApp.slug);
+      if (bySlug) return bySlug;
+      return snapshot.miniApps.find((a) => a.name === storeApp.name) ?? null;
+    },
+    [snapshot.miniApps],
+  );
+
+  const handleInstallAndOpenStoreApp = async (storeApp: StoreCatalogApp) => {
+    const existing = findInstalledStoreApp(storeApp);
+    if (existing) {
+      handleOpenCard(existing.id);
+      return;
+    }
+    if (installingSlug) return;
+    setInstallingSlug(storeApp.slug);
+    setStoreError(null);
+    try {
+      const res = await desktopApi.installStoreApp(storeApp.slug, false);
+      if (!res.ok || !res.app) {
+        setStoreError(res.error || `安装「${storeApp.name}」失败`);
+        return;
+      }
+      await refreshSnapshot();
+      await fetchStoreCatalog();
+      handleOpenCard(res.app.id);
+    } finally {
+      setInstallingSlug(null);
+    }
+  };
+
+  const handlePinStoreApp = async (storeApp: StoreCatalogApp) => {
+    const existing = findInstalledStoreApp(storeApp);
+    if (existing) {
+      await updateMiniApp(existing.id, { pinnedToNav: !existing.pinnedToNav });
+      return;
+    }
+    if (pinningStoreSlug) return;
+    setPinningStoreSlug(storeApp.slug);
+    setStoreError(null);
+    try {
+      const res = await desktopApi.installStoreApp(storeApp.slug, true);
+      if (!res.ok) {
+        setStoreError(res.error || `安装并固定「${storeApp.name}」失败`);
+        return;
+      }
+      await refreshSnapshot();
+      await fetchStoreCatalog();
+    } finally {
+      setPinningStoreSlug(null);
     }
   };
 
@@ -2979,6 +3192,23 @@ export function MiniAppsView() {
     );
   });
 
+  const filteredStoreApps = useMemo(() => {
+    const sq = storeQuery.trim().toLowerCase();
+    return storeApps.filter((app) => {
+      const normCat = normalizeStoreCategory(app.category);
+      if (storeCategory !== "全部" && normCat !== storeCategory) return false;
+      if (!sq) return true;
+      return (
+        app.name.toLowerCase().includes(sq) ||
+        (app.shortDesc ?? "").toLowerCase().includes(sq) ||
+        (app.description ?? "").toLowerCase().includes(sq) ||
+        normCat.toLowerCase().includes(sq) ||
+        (app.category ?? "").toLowerCase().includes(sq) ||
+        (app.tags ?? []).some((tag) => tag.toLowerCase().includes(sq))
+      );
+    });
+  }, [storeApps, storeCategory, storeQuery]);
+
   const modal = (
     <MiniAppEditorModal
       open={editorOpen}
@@ -3009,67 +3239,341 @@ export function MiniAppsView() {
                   统一管理网页应用、本地 IDE 程序与专属自动化，独立保持会话并随时唤起 AI 协同。
                 </p>
               </div>
-              <div className="app-no-drag flex items-center gap-2">
-                {filter === "automation" && automationSubTab === "triggers" ? (
-                  <Button size="sm" variant="primary" onClick={() => setTriggerCreateSignal((n) => n + 1)}>
-                    <Plus size={14} /> 新建触发器
-                  </Button>
-                ) : (
-                  <Button size="sm" variant="primary" onClick={handleOpenCreate}>
-                    <Plus size={14} /> 新建小程序
-                  </Button>
-                )}
+              <div className="app-no-drag flex items-center gap-2.5">
+                <div
+                  role="tablist"
+                  aria-label="小程序视图切换"
+                  className="inline-flex items-center gap-0.5 rounded-[10px] p-0.5"
+                  style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={surfaceMode === "mine"}
+                    onClick={() => setSurfaceMode("mine")}
+                    className={cn(
+                      "flex cursor-pointer items-center gap-1.5 rounded-[8px] border-0 px-3 py-1.5 text-[12.5px] outline-none transition-all",
+                      surfaceMode === "mine"
+                        ? "bg-[var(--bg-elevated)] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
+                        : "bg-transparent font-normal text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
+                    )}
+                  >
+                    <LayoutGrid size={13} strokeWidth={surfaceMode === "mine" ? 1.8 : 1.5} />
+                    <span>我的小程序</span>
+                    <span className="tp-tabular text-[11px] text-[var(--ink-muted)]">
+                      {snapshot.miniApps.length}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={surfaceMode === "store"}
+                    onClick={() => setSurfaceMode("store")}
+                    className={cn(
+                      "flex cursor-pointer items-center gap-1.5 rounded-[8px] border-0 px-3 py-1.5 text-[12.5px] outline-none transition-all",
+                      surfaceMode === "store"
+                        ? "bg-[var(--bg-elevated)] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
+                        : "bg-transparent font-normal text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
+                    )}
+                  >
+                    <Store size={13} strokeWidth={surfaceMode === "store" ? 1.8 : 1.5} />
+                    <span>小程序商城</span>
+                    {storeApps.length > 0 ? (
+                      <span
+                        className="tp-tabular rounded-full px-1.5 py-[1px] text-[10.5px] font-medium"
+                        style={{
+                          background: surfaceMode === "store" ? "var(--ink-primary)" : "var(--bg-hover)",
+                          color: surfaceMode === "store" ? "var(--bg-canvas)" : "var(--ink-secondary)",
+                        }}
+                      >
+                        {storeApps.length}
+                      </span>
+                    ) : null}
+                  </button>
+                </div>
+
+                {surfaceMode === "mine" ? (
+                  filter === "automation" && automationSubTab === "triggers" ? (
+                    <Button size="sm" variant="primary" onClick={() => setTriggerCreateSignal((n) => n + 1)}>
+                      <Plus size={14} /> 新建触发器
+                    </Button>
+                  ) : (
+                    <Button size="sm" variant="primary" onClick={handleOpenCreate}>
+                      <Plus size={14} /> 新建小程序
+                    </Button>
+                  )
+                ) : null}
               </div>
             </div>
 
-            <div
-              className="app-no-drag mt-5 flex flex-wrap items-center justify-between gap-4"
-              style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
-            >
-              <div className="flex items-center gap-5">
-                {(
-                  [
-                    ["all", `全部 (${counts.all})`],
-                    ["web", `网页应用 (${counts.web})`],
-                    ["ide", `本地 IDE 程序 (${counts.ide})`],
+            {surfaceMode === "mine" ? (
+              <div
+                className="app-no-drag mt-5 flex flex-wrap items-center justify-between gap-4"
+                style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+              >
+                <div className="flex items-center gap-5">
+                  {(
                     [
-                      "automation",
-                      `自动化 (${(snapshot.eventTriggers ?? []).length + counts.automation})`,
-                    ],
-                  ] as const
-                ).map(([val, label]) => (
-                  <button
-                    key={val}
-                    type="button"
-                    onClick={() => setFilter(val)}
-                    className={cn("tp-tab", filter === val && "tp-is-active")}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-              {filter !== "automation" ? (
-                <div
-                  className="mb-1.5 flex h-[30px] w-[224px] items-center gap-2 rounded-full px-3"
-                  style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
-                >
-                  <Search size={13} style={{ color: "var(--ink-tertiary)" }} />
-                  <input
-                    value={query}
-                    onChange={(e) => setQuery(e.target.value)}
-                    placeholder="搜索小程序…"
-                    className="min-w-0 flex-1 bg-transparent outline-none"
-                    style={{ fontSize: 12.5, color: "var(--ink-primary)" }}
-                  />
+                      ["all", `全部 (${counts.all})`],
+                      ["web", `网页应用 (${counts.web})`],
+                      ["ide", `本地 IDE 程序 (${counts.ide})`],
+                      [
+                        "automation",
+                        `自动化 (${(snapshot.eventTriggers ?? []).length + counts.automation})`,
+                      ],
+                    ] as const
+                  ).map(([val, label]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      onClick={() => setFilter(val)}
+                      className={cn("tp-tab", filter === val && "tp-is-active")}
+                    >
+                      {label}
+                    </button>
+                  ))}
                 </div>
-              ) : null}
-            </div>
+                {filter !== "automation" ? (
+                  <div
+                    className="mb-1.5 flex h-[30px] w-[224px] items-center gap-2 rounded-full px-3"
+                    style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
+                  >
+                    <Search size={13} style={{ color: "var(--ink-tertiary)" }} />
+                    <input
+                      value={query}
+                      onChange={(e) => setQuery(e.target.value)}
+                      placeholder="搜索小程序…"
+                      className="min-w-0 flex-1 bg-transparent outline-none"
+                      style={{ fontSize: 12.5, color: "var(--ink-primary)" }}
+                    />
+                  </div>
+                ) : null}
+              </div>
+            ) : (
+              <div
+                className="app-no-drag mt-5 flex flex-col gap-3 pb-3"
+                style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {STORE_CATEGORIES.map((cat) => {
+                      const active = storeCategory === cat;
+                      return (
+                        <button
+                          key={cat}
+                          type="button"
+                          onClick={() => setStoreCategory(cat)}
+                          className={cn(
+                            "tp-press cursor-pointer rounded-full px-3 py-1 text-[12px] transition-all",
+                            active ? "font-medium shadow-[var(--shadow-xs)]" : "font-normal hover:bg-[var(--bg-hover)]",
+                          )}
+                          style={{
+                            background: active ? "var(--ink-primary)" : "var(--bg-subtle)",
+                            color: active ? "var(--bg-canvas)" : "var(--ink-secondary)",
+                            border: active ? "0.5px solid var(--ink-primary)" : "0.5px solid var(--edge-hairline)",
+                          }}
+                        >
+                          {cat}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div
+                    className="flex h-[30px] w-[224px] items-center gap-2 rounded-full px-3"
+                    style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
+                  >
+                    <Search size={13} style={{ color: "var(--ink-tertiary)" }} />
+                    <input
+                      value={storeQuery}
+                      onChange={(e) => setStoreQuery(e.target.value)}
+                      placeholder="搜索商城小程序…"
+                      className="min-w-0 flex-1 bg-transparent outline-none"
+                      style={{ fontSize: 12.5, color: "var(--ink-primary)" }}
+                    />
+                    {storeQuery ? (
+                      <button
+                        type="button"
+                        aria-label="清空搜索"
+                        onClick={() => setStoreQuery("")}
+                        className="cursor-pointer border-0 bg-transparent p-0 text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                      >
+                        <X size={12} />
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         </header>
 
         <div className="flex-1 overflow-y-auto px-8 pt-4 pb-12">
           <div className="mx-auto w-full max-w-[900px]">
-            {filter === "automation" ? (
+            {surfaceMode === "store" ? (
+              <div className="flex flex-col gap-3">
+                {storeError ? (
+                  <div
+                    className="flex items-center justify-between gap-3 rounded-[11px] px-3.5 py-2.5 text-[12.5px]"
+                    style={{
+                      background: "rgba(239, 68, 68, 0.08)",
+                      border: "0.5px solid rgba(239, 68, 68, 0.25)",
+                      color: "var(--status-danger)",
+                    }}
+                  >
+                    <span>{storeError}</span>
+                    <button
+                      type="button"
+                      onClick={() => void fetchStoreCatalog()}
+                      className="cursor-pointer rounded-full border-0 bg-transparent px-2 py-0.5 text-[12px] font-medium underline"
+                      style={{ color: "var(--status-danger)" }}
+                    >
+                      重试
+                    </button>
+                  </div>
+                ) : null}
+
+                {storeLoading && storeApps.length === 0 ? (
+                  <div className="flex items-center justify-center gap-2 py-16 text-[13px] text-[var(--ink-tertiary)]">
+                    <Loader2 size={15} className="animate-spin" />
+                    <span>正在加载小程序商城…</span>
+                  </div>
+                ) : filteredStoreApps.length === 0 ? (
+                  <EmptyState
+                    icon={<Store size={22} strokeWidth={1.6} />}
+                    title={storeApps.length === 0 ? "商城目录暂未就绪" : "没有匹配的商城小程序"}
+                    body={
+                      storeApps.length === 0
+                        ? "请稍后刷新重试，或先在「我的小程序」中自行创建。"
+                        : "试试切换分类或更换搜索关键词。"
+                    }
+                    action={
+                      storeApps.length === 0 ? (
+                        <Button size="sm" variant="secondary" onClick={() => void fetchStoreCatalog()}>
+                          <RefreshCw size={13} /> 重新加载
+                        </Button>
+                      ) : undefined
+                    }
+                  />
+                ) : (
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    {filteredStoreApps.map((storeApp) => {
+                      const installedApp = findInstalledStoreApp(storeApp);
+                      const isInstalled = Boolean(installedApp);
+                      const isPinned = Boolean(installedApp?.pinnedToNav);
+                      const isInstalling = installingSlug === storeApp.slug;
+                      const isPinning = pinningStoreSlug === storeApp.slug;
+                      const categoryLabel = normalizeStoreCategory(storeApp.category);
+
+                      return (
+                        <div
+                          key={storeApp.slug}
+                          className="flex flex-col justify-between gap-3 rounded-[14px] px-4 py-3.5 transition-all hover:shadow-[var(--shadow-float)]"
+                          style={{
+                            background: "var(--bg-elevated)",
+                            border: "0.5px solid var(--edge-hairline)",
+                          }}
+                        >
+                          <div className="flex items-start gap-3">
+                            <div
+                              className="flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-[12px] select-none"
+                              style={{
+                                background: "var(--bg-subtle)",
+                                border: "0.5px solid var(--edge-hairline)",
+                                color: "var(--ink-primary)",
+                              }}
+                            >
+                              {renderStoreAppIcon(storeApp.icon, storeApp.name)}
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span
+                                  className="truncate"
+                                  style={{ fontSize: 14, fontWeight: 600, color: "var(--ink-primary)", lineHeight: 1.25 }}
+                                >
+                                  {storeApp.name}
+                                </span>
+                                <span
+                                  className="inline-flex shrink-0 items-center rounded-full px-2 py-0.5"
+                                  style={{
+                                    background: "var(--bg-subtle)",
+                                    border: "0.5px solid var(--edge-hairline)",
+                                    fontSize: 10.5,
+                                    fontWeight: 500,
+                                    color: "var(--ink-tertiary)",
+                                  }}
+                                >
+                                  {categoryLabel}
+                                </span>
+                                {isInstalled ? (
+                                  <span
+                                    className="inline-flex shrink-0 items-center gap-0.5 rounded-full px-1.5 py-0.5"
+                                    style={{
+                                      background: "color-mix(in srgb, var(--status-online) 12%, transparent)",
+                                      fontSize: 10,
+                                      fontWeight: 500,
+                                      color: "var(--status-online)",
+                                    }}
+                                  >
+                                    <Check size={9.5} strokeWidth={2.4} /> 已安装
+                                  </span>
+                                ) : null}
+                              </div>
+                              <p
+                                className="mt-1 line-clamp-2"
+                                style={{ fontSize: 12, color: "var(--ink-secondary)", lineHeight: 1.45 }}
+                              >
+                                {storeApp.shortDesc || storeApp.description || "开箱即用的内置 3pace 小程序"}
+                              </p>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center justify-end gap-2 pt-0.5">
+                            <button
+                              type="button"
+                              disabled={isInstalling || isPinning}
+                              onClick={() => void handlePinStoreApp(storeApp)}
+                              className={cn(
+                                "tp-press inline-flex h-[28px] cursor-pointer items-center gap-1 rounded-full px-2.5 text-[11.5px] transition-all disabled:opacity-55",
+                                isPinned ? "font-medium" : "font-normal hover:bg-[var(--bg-hover)]",
+                              )}
+                              style={{
+                                background: isPinned ? "var(--bg-subtle)" : "transparent",
+                                border: "0.5px solid var(--edge-hairline)",
+                                color: isPinned ? "var(--ink-primary)" : "var(--ink-secondary)",
+                              }}
+                              title={isPinned ? "取消固定到左侧一级导航栏" : "固定到左侧一级导航栏"}
+                            >
+                              {isPinning ? (
+                                <Loader2 size={11.5} className="animate-spin" />
+                              ) : (
+                                <Pin size={11.5} className={isPinned ? "fill-current" : ""} />
+                              )}
+                              <span>{isPinned ? "已固定一级栏" : "固定到一级栏"}</span>
+                            </button>
+
+                            <Button
+                              size="xs"
+                              variant={isInstalled ? "secondary" : "primary"}
+                              disabled={isInstalling || isPinning}
+                              onClick={() => void handleInstallAndOpenStoreApp(storeApp)}
+                            >
+                              {isInstalling ? (
+                                <Loader2 size={11.5} className="animate-spin" />
+                              ) : isInstalled ? (
+                                <ArrowUpRight size={12} />
+                              ) : (
+                                <Download size={11.5} />
+                              )}
+                              <span>{isInstalling ? "安装中…" : isInstalled ? "打开" : "安装并打开"}</span>
+                            </Button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            ) : filter === "automation" ? (
               <div className="flex flex-col gap-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div
@@ -3171,6 +3675,7 @@ export function MiniAppsView() {
                           ownership={resolveMiniAppOwnership(app, snapshot.me)}
                           isRunning={proc?.status === "running"}
                           onOpen={() => handleOpenCard(app.id)}
+                          onTogglePin={() => void handleTogglePin(app)}
                           onEdit={() => handleOpenEdit(app)}
                           onDelete={() => void handleDeleteApp(app)}
                         />
@@ -3208,6 +3713,7 @@ export function MiniAppsView() {
                       ownership={resolveMiniAppOwnership(app, snapshot.me)}
                       isRunning={proc?.status === "running"}
                       onOpen={() => handleOpenCard(app.id)}
+                      onTogglePin={() => void handleTogglePin(app)}
                       onEdit={() => handleOpenEdit(app)}
                       onDelete={() => void handleDeleteApp(app)}
                     />
@@ -3399,6 +3905,16 @@ export function MiniAppsView() {
                 <ExternalLink size={13.5} />
               </IconButton>
             ) : null}
+
+            <button
+              type="button"
+              className={cn("tp-chip", activeApp.pinnedToNav && "tp-is-active")}
+              title={activeApp.pinnedToNav ? "取消固定到左侧一级导航栏" : "固定到左侧一级导航栏"}
+              onClick={() => void handleTogglePin(activeApp)}
+            >
+              <Pin size={13} strokeWidth={1.8} className={activeApp.pinnedToNav ? "fill-current" : ""} />
+              <span>{activeApp.pinnedToNav ? "取消固定" : "固定到一级导航"}</span>
+            </button>
 
             <IconButton label="小程序设置" size="sm" onClick={() => handleOpenEdit(activeApp)}>
               <Settings2 size={13.5} />

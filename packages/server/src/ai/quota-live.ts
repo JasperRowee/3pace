@@ -66,15 +66,43 @@ export function hydrateLiveQuotaCache(dataDir: string): void {
   }
 }
 
+function hasValidQuotaSnapshot(snap: LiveProviderQuotaSnapshot | null | undefined): boolean {
+  if (!snap || typeof snap !== "object") return false;
+  return Boolean(
+    snap.fiveHourAvailable ||
+      snap.sevenDayAvailable ||
+      (Array.isArray(snap.modelQuotas) && snap.modelQuotas.length > 0) ||
+      (typeof snap.recent7dTokens === "number" && snap.recent7dTokens > 0),
+  );
+}
+
 function persistLiveQuotaCache(dataDir: string): void {
   if (!dataDir || shouldSkipDiskQuotaCache()) return;
   try {
+    const cacheFile = path.join(dataDir, "live-quota-cache.json");
     const out: Record<string, LiveProviderQuotaSnapshot> = {};
+    // Preserve previously persisted valid snapshots so a transient 429/failed fetch never wipes good cache data
+    if (fs.existsSync(cacheFile)) {
+      try {
+        const existing = JSON.parse(fs.readFileSync(cacheFile, "utf8")) as Record<string, LiveProviderQuotaSnapshot>;
+        if (existing && typeof existing === "object") {
+          for (const [key, snap] of Object.entries(existing)) {
+            if (snap && typeof snap === "object") out[key] = snap;
+          }
+        }
+      } catch {
+        // ignore corrupt existing cache file
+      }
+    }
     for (const [key, entry] of liveQuotaCache.entries()) {
-      if (entry.snapshot) out[key] = entry.snapshot;
+      if (!entry.snapshot) continue;
+      const existingSnap = out[key];
+      if (existingSnap && hasValidQuotaSnapshot(existingSnap) && !hasValidQuotaSnapshot(entry.snapshot)) {
+        continue;
+      }
+      out[key] = entry.snapshot;
     }
     if (Object.keys(out).length === 0) return;
-    const cacheFile = path.join(dataDir, "live-quota-cache.json");
     const tmp = `${cacheFile}.tmp.${process.pid}.${Date.now()}`;
     fs.mkdirSync(dataDir, { recursive: true });
     fs.writeFileSync(tmp, JSON.stringify(out, null, 2), { mode: 0o600 });
@@ -111,9 +139,15 @@ export function setCachedLiveQuota(
   ttlMs = QUOTA_CACHE_TTL_MS,
 ): void {
   const family = canonicalQuotaFamily(engine);
-  liveQuotaCache.set(makeCacheKey(family, profileDir), {
+  const key = makeCacheKey(family, profileDir);
+  const prev = liveQuotaCache.get(key)?.snapshot ?? null;
+  const effectiveSnapshot =
+    prev && hasValidQuotaSnapshot(prev) && !hasValidQuotaSnapshot(snapshot)
+      ? prev
+      : snapshot;
+  liveQuotaCache.set(key, {
     expiresAt: Date.now() + ttlMs,
-    snapshot,
+    snapshot: effectiveSnapshot,
   });
 }
 
@@ -1494,7 +1528,7 @@ export async function refreshLiveEngineQuotas(
       }
       const prevSnap = liveQuotaCache.get(key)?.snapshot ?? null;
       const mergedSnap =
-        snapshot && prevSnap && !snapshot.fiveHourAvailable && !snapshot.sevenDayAvailable && (prevSnap.fiveHourAvailable || prevSnap.sevenDayAvailable)
+        snapshot && prevSnap && hasValidQuotaSnapshot(prevSnap) && !hasValidQuotaSnapshot(snapshot)
           ? {
               ...prevSnap,
               planLabel: snapshot.planLabel ?? prevSnap.planLabel,

@@ -1,0 +1,11 @@
+{
+  "slug": "habit-coach",
+  "name": "习惯打卡教练",
+  "shortDesc": "每日习惯打卡、连续天数热力图，断签时由隐身 AI 生成温和鼓励并可推送收件箱",
+  "category": "life",
+  "icon": "check-circle",
+  "accent": "#18181B",
+  "version": "1.0.0",
+  "permissions": ["ai.run", "storage", "inbox.push", "docs.write"],
+  "defaultPinToNav": false
+}

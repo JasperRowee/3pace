@@ -1,0 +1,11 @@
+{
+  "slug": "social-repurposer",
+  "name": "社媒多平台改写工坊",
+  "shortDesc": "一篇原始素材一键由隐身 AI 改写为公众号、小红书、X 推文、知乎与短视频口播稿",
+  "category": "creation",
+  "icon": "share-2",
+  "accent": "#18181B",
+  "version": "1.0.0",
+  "permissions": ["ai.run", "storage", "inbox.push", "docs.write"],
+  "defaultPinToNav": false
+}

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { AppBootstrapSnapshot, Message, ThreadReadReceipt } from "@3pace/shared";
+import type { AppBootstrapSnapshot, Bot, Message, NeedsYouItem, ThreadReadReceipt } from "@3pace/shared";
 import {
   appendAuthTokenToUrl,
   getAuthHeaders,
@@ -317,13 +317,65 @@ function loadCachedSnapshot(): AppBootstrapSnapshot | null {
   return null;
 }
 
+function stripSnapshotForCache(data: AppBootstrapSnapshot): AppBootstrapSnapshot {
+  return {
+    ...data,
+    docs: [],
+    skills: [],
+    models: [],
+    workflowNets: [],
+    workflowNetRuns: [],
+  };
+}
+
 function saveCachedSnapshot(data: AppBootstrapSnapshot): void {
   if (typeof window === "undefined") return;
   try {
-    window.localStorage.setItem(CACHED_SNAPSHOT_KEY, JSON.stringify(data));
+    window.localStorage.setItem(CACHED_SNAPSHOT_KEY, JSON.stringify(stripSnapshotForCache(data)));
   } catch {
     // ignore quota errors
   }
+}
+
+function deriveInitialSyncAt(cached: AppBootstrapSnapshot | null): number {
+  if (!cached || !Array.isArray(cached.threads) || cached.threads.length === 0) {
+    return Date.now();
+  }
+  let maxAt = 0;
+  for (const t of cached.threads) {
+    if (typeof t.lastMessageAt === "number" && t.lastMessageAt > maxAt) {
+      maxAt = t.lastMessageAt;
+    }
+  }
+  return maxAt > 0 ? maxAt : Date.now();
+}
+
+interface DeltaSyncBotPatch {
+  id: string;
+  busy?: boolean;
+  turnPhase?: Bot["turnPhase"] | null;
+  activeThreadId?: string | null;
+  currentActivity?: string | null;
+  activeSurface?: Bot["activeSurface"];
+}
+
+interface DeltaSyncThreadPatch {
+  id: string;
+  lastMessageAt?: number;
+  lastMessagePreview?: string;
+  unreadCount?: number;
+  hidden?: boolean;
+  pinned?: boolean;
+  muted?: boolean;
+}
+
+interface DeltaSyncResponse {
+  ok?: boolean;
+  serverAt?: number;
+  messagesByThread?: Record<string, Message[]>;
+  bots?: DeltaSyncBotPatch[];
+  threads?: DeltaSyncThreadPatch[];
+  needsYou?: NeedsYouItem[];
 }
 
 function deriveMessagePreview(msg: Message): string {
@@ -356,9 +408,14 @@ function applyIncrementalMessage(
     type ExtendedMessage = Message & { streaming?: boolean; toolCalls?: unknown[] };
     const prevMsg = existingList[idx] as ExtendedMessage;
     const incoming = message as ExtendedMessage;
+    const keepLongerStreamText =
+      prevMsg.streaming === true &&
+      incoming.streaming !== false &&
+      (prevMsg.text ?? "").length > (incoming.text ?? "").length;
     const mergedMsg: ExtendedMessage = {
       ...prevMsg,
       ...incoming,
+      text: keepLongerStreamText ? prevMsg.text : incoming.text,
       liveTaskCard: incoming.liveTaskCard !== undefined ? incoming.liveTaskCard : prevMsg.liveTaskCard,
       docRefs: incoming.docRefs !== undefined ? incoming.docRefs : prevMsg.docRefs,
       toolCalls: incoming.toolCalls !== undefined ? incoming.toolCalls : prevMsg.toolCalls,
@@ -462,6 +519,183 @@ function mergeBootstrapPreservingStreams(
   return anyChanged ? { ...next, messagesByThread: mergedByThread } : next;
 }
 
+function applyStreamDeltas(
+  prev: AppBootstrapSnapshot,
+  chunks: Array<{ threadId: string; messageId: string; delta: string }>,
+): AppBootstrapSnapshot {
+  if (chunks.length === 0) return prev;
+  let nextMessagesByThread: Record<string, Message[]> | null = null;
+  let nextThreads = prev.threads;
+  let threadsChanged = false;
+
+  for (const { threadId, messageId, delta } of chunks) {
+    if (!threadId || !messageId || !delta) continue;
+    const sourceByThread = nextMessagesByThread ?? prev.messagesByThread;
+    const existingList = sourceByThread[threadId] ?? [];
+    const idx = existingList.findIndex((m) => m.id === messageId);
+    let updatedMsg: Message;
+    let nextList: Message[];
+    if (idx === -1) {
+      updatedMsg = {
+        id: messageId,
+        threadId,
+        role: "bot",
+        senderName: "AI",
+        kind: "text",
+        text: delta,
+        createdAt: Date.now(),
+        streaming: true,
+      } as Message;
+      nextList = [...existingList, updatedMsg];
+    } else {
+      const prevMsg = existingList[idx]!;
+      updatedMsg = {
+        ...prevMsg,
+        text: `${prevMsg.text ?? ""}${delta}`,
+        streaming: true,
+      } as Message;
+      nextList = existingList.slice();
+      nextList[idx] = updatedMsg;
+    }
+    if (!nextMessagesByThread) {
+      nextMessagesByThread = { ...prev.messagesByThread };
+    }
+    nextMessagesByThread[threadId] = nextList;
+
+    const isLast = idx === -1 || idx === nextList.length - 1;
+    if (isLast) {
+      const preview = deriveMessagePreview(updatedMsg);
+      if (preview) {
+        nextThreads = nextThreads.map((t) => {
+          if (t.id !== threadId) return t;
+          threadsChanged = true;
+          return {
+            ...t,
+            lastMessagePreview: preview,
+            lastMessageAt: Math.max(t.lastMessageAt ?? 0, updatedMsg.createdAt ?? Date.now()),
+          };
+        });
+      }
+    }
+  }
+
+  if (!nextMessagesByThread) return prev;
+  return {
+    ...prev,
+    threads: threadsChanged ? nextThreads : prev.threads,
+    messagesByThread: nextMessagesByThread,
+  };
+}
+
+function applyDeltaSync(
+  prev: AppBootstrapSnapshot,
+  delta: DeltaSyncResponse,
+): AppBootstrapSnapshot {
+  let next = prev;
+
+  if (delta.messagesByThread && typeof delta.messagesByThread === "object") {
+    for (const [tid, msgs] of Object.entries(delta.messagesByThread)) {
+      if (!Array.isArray(msgs) || msgs.length === 0) continue;
+      for (const msg of msgs) {
+        if (msg && typeof msg === "object" && msg.id) {
+          next = applyIncrementalMessage(next, tid, msg);
+        }
+      }
+    }
+  }
+
+  if (Array.isArray(delta.bots) && delta.bots.length > 0) {
+    const botPatchById = new Map<string, DeltaSyncBotPatch>();
+    for (const bp of delta.bots) {
+      if (bp && typeof bp.id === "string" && bp.id) {
+        botPatchById.set(bp.id, bp);
+      }
+    }
+    if (botPatchById.size > 0) {
+      let botsChanged = false;
+      const nextBots = next.bots.map((b) => {
+        const patch = botPatchById.get(b.id);
+        if (!patch) return b;
+        botsChanged = true;
+        return {
+          ...b,
+          ...(patch.busy !== undefined ? { busy: patch.busy } : {}),
+          ...(patch.turnPhase !== undefined ? { turnPhase: patch.turnPhase ?? undefined } : {}),
+          ...(patch.activeThreadId !== undefined ? { activeThreadId: patch.activeThreadId } : {}),
+          ...(patch.currentActivity !== undefined ? { currentActivity: patch.currentActivity } : {}),
+          ...(patch.activeSurface !== undefined ? { activeSurface: patch.activeSurface } : {}),
+        };
+      });
+      if (botsChanged) {
+        next = { ...next, bots: nextBots };
+      }
+    }
+  }
+
+  if (Array.isArray(delta.threads) && delta.threads.length > 0) {
+    const threadPatchById = new Map<string, DeltaSyncThreadPatch>();
+    for (const tp of delta.threads) {
+      if (tp && typeof tp.id === "string" && tp.id) {
+        threadPatchById.set(tp.id, tp);
+      }
+    }
+    if (threadPatchById.size > 0) {
+      let threadsChanged = false;
+      const nextThreads = next.threads.map((t) => {
+        const patch = threadPatchById.get(t.id);
+        if (!patch) return t;
+        threadsChanged = true;
+        return {
+          ...t,
+          ...(patch.lastMessageAt !== undefined ? { lastMessageAt: patch.lastMessageAt } : {}),
+          ...(patch.lastMessagePreview !== undefined ? { lastMessagePreview: patch.lastMessagePreview } : {}),
+          ...(patch.unreadCount !== undefined ? { unreadCount: patch.unreadCount } : {}),
+          ...(patch.hidden !== undefined ? { hidden: patch.hidden } : {}),
+          ...(patch.pinned !== undefined ? { pinned: patch.pinned } : {}),
+          ...(patch.muted !== undefined ? { muted: patch.muted } : {}),
+        };
+      });
+      if (threadsChanged) {
+        next = { ...next, threads: nextThreads };
+      }
+    }
+  }
+
+  if (Array.isArray(delta.needsYou)) {
+    next = { ...next, needsYou: delta.needsYou };
+  }
+
+  return next;
+}
+
+function isChatOrAiSnapshotReason(reason: string): boolean {
+  if (!reason) return false;
+  if (
+    reason === "p2p_remote_bot_status" ||
+    reason === "workflow_net_taskline_sync" ||
+    reason === "live_task_card_remote_synced" ||
+    reason === "message_posted" ||
+    reason === "bot_updated"
+  ) {
+    return true;
+  }
+  const lower = reason.toLowerCase();
+  return (
+    lower.includes("chat") ||
+    lower.includes("ai_") ||
+    lower.includes("_ai") ||
+    lower.includes("bot_") ||
+    lower.includes("_bot") ||
+    lower.includes("message") ||
+    lower.includes("turn") ||
+    lower.includes("stream") ||
+    lower.includes("needs_you") ||
+    lower.includes("thread") ||
+    lower.includes("task_card") ||
+    lower.includes("taskline")
+  );
+}
+
 function applyStreamDone(
   prev: AppBootstrapSnapshot,
   threadId: string,
@@ -531,6 +765,7 @@ export function useStandaloneBridge({
   onToggleTheme: propOnToggleTheme,
 }: StandaloneBridgeInput) {
   const demoMode = isDemoModeUrl();
+  const initialCachedSnapshot = useMemo(() => (demoMode ? null : loadCachedSnapshot()), [demoMode]);
   const [nativeConfig, setNativeConfig] = useState<ThreePaceNativeConfig>(() => getNativeConfig() ?? {});
   const [failoverApiBase, setFailoverApiBase] = useState<string | null>(null);
   const probingRef = useRef(false);
@@ -538,14 +773,30 @@ export function useStandaloneBridge({
   const bootstrapInFlightRef = useRef(false);
   const bootstrapPendingRef = useRef(false);
   const bootstrapThrottleTimerRef = useRef<number | null>(null);
+  const lastSyncAtRef = useRef<number>(deriveInitialSyncAt(initialCachedSnapshot));
+  const deltaPromiseRef = useRef<Promise<boolean> | null>(null);
+  const deltaInFlightRef = useRef(false);
+  const deltaPendingRef = useRef(false);
+  const deltaThrottleTimerRef = useRef<number | null>(null);
+  const streamDeltaBufferRef = useRef<
+    Map<string, { threadId: string; messageId: string; delta: string }>
+  >(new Map());
+  const streamFlushTimerRef = useRef<number | null>(null);
   const nativeConnectedRef = useRef<boolean | undefined>(nativeConfig.isConnected);
   const pendingNativeReconnectRef = useRef(false);
   const sseOpenRef = useRef(false);
   nativeConnectedRef.current = nativeConfig.isConnected;
   const onNativeReconnectRef = useRef<(() => void) | null>(null);
   const [autoSnapshot, setAutoSnapshot] = useState<AppBootstrapSnapshot>(() =>
-    demoMode ? buildDemoSnapshot() : (loadCachedSnapshot() ?? EMPTY_SNAPSHOT),
+    demoMode ? buildDemoSnapshot() : (initialCachedSnapshot ?? EMPTY_SNAPSHOT),
   );
+  const threadsCountRef = useRef<number>(autoSnapshot.threads.length);
+  threadsCountRef.current = autoSnapshot.threads.length;
+  const latestSnapshotRef = useRef<AppBootstrapSnapshot>(autoSnapshot);
+  latestSnapshotRef.current = autoSnapshot;
+  const cacheDirtyRef = useRef(false);
+  const cacheSaveTimerRef = useRef<number | null>(null);
+  const hasMountedSnapshotEffectRef = useRef(false);
   const [isOffline, setIsOffline] = useState<boolean>(() => nativeConfig.isConnected === false);
   const [connectionState, setConnectionState] = useState<ConnectionState>(() => {
     if (propSnapshot || demoMode) return "connected";
@@ -664,6 +915,56 @@ export function useStandaloneBridge({
     }
   }, [demoMode]);
 
+  const flushCachedSnapshotNow = useCallback(() => {
+    if (demoMode || propSnapshot || !cacheDirtyRef.current) return;
+    if (typeof window !== "undefined" && cacheSaveTimerRef.current !== null) {
+      window.clearTimeout(cacheSaveTimerRef.current);
+      cacheSaveTimerRef.current = null;
+    }
+    cacheDirtyRef.current = false;
+    saveCachedSnapshot(latestSnapshotRef.current);
+  }, [demoMode, propSnapshot]);
+
+  const scheduleDebouncedCacheSave = useCallback(() => {
+    if (demoMode || propSnapshot || typeof window === "undefined") return;
+    cacheDirtyRef.current = true;
+    if (cacheSaveTimerRef.current !== null) return;
+    cacheSaveTimerRef.current = window.setTimeout(() => {
+      cacheSaveTimerRef.current = null;
+      if (!cacheDirtyRef.current) return;
+      cacheDirtyRef.current = false;
+      saveCachedSnapshot(latestSnapshotRef.current);
+    }, 10_000);
+  }, [demoMode, propSnapshot]);
+
+  // Debounce localStorage cache writes to at most once per 10s, and flush on app backgrounding
+  useEffect(() => {
+    if (demoMode || propSnapshot) return;
+    if (!hasMountedSnapshotEffectRef.current) {
+      hasMountedSnapshotEffectRef.current = true;
+      return;
+    }
+    if (autoSnapshot === EMPTY_SNAPSHOT) return;
+    scheduleDebouncedCacheSave();
+  }, [autoSnapshot, demoMode, propSnapshot, scheduleDebouncedCacheSave]);
+
+  useEffect(() => {
+    if (demoMode || propSnapshot || typeof document === "undefined") return;
+    const onVis = () => {
+      if (document.visibilityState === "hidden") {
+        flushCachedSnapshotNow();
+      }
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      document.removeEventListener("visibilitychange", onVis);
+      if (typeof window !== "undefined" && cacheSaveTimerRef.current !== null) {
+        window.clearTimeout(cacheSaveTimerRef.current);
+        cacheSaveTimerRef.current = null;
+      }
+    };
+  }, [demoMode, propSnapshot, flushCachedSnapshotNow]);
+
   const fetchAutoBootstrap = useCallback(async (explicitBase?: string) => {
     if (demoMode) return false;
     // Single in-flight guard: coalesce concurrent callers onto the active /api/bootstrap download
@@ -688,8 +989,9 @@ export function useStandaloneBridge({
         }
         if (res.ok) {
           const data = (await res.json()) as AppBootstrapSnapshot;
+          lastSyncAtRef.current = Date.now();
           setAutoSnapshot((prev) => mergeBootstrapPreservingStreams(prev, data));
-          saveCachedSnapshot(data);
+          scheduleDebouncedCacheSave();
           setIsOffline(false);
           setConnectionState("connected");
           return true;
@@ -703,8 +1005,9 @@ export function useStandaloneBridge({
             const fallback = await fetch("/api/bootstrap?slim=1", { headers, cache: "no-store" });
             if (fallback.ok) {
               const data = (await fallback.json()) as AppBootstrapSnapshot;
+              lastSyncAtRef.current = Date.now();
               setAutoSnapshot((prev) => mergeBootstrapPreservingStreams(prev, data));
-              saveCachedSnapshot(data);
+              scheduleDebouncedCacheSave();
               setIsOffline(false);
               setConnectionState("connected");
               return true;
@@ -727,7 +1030,97 @@ export function useStandaloneBridge({
       bootstrapPromiseRef.current = run;
     }
     return run;
-  }, [effectiveApiBase, canUseRelativeOrigin, demoMode, activePairToken]);
+  }, [effectiveApiBase, canUseRelativeOrigin, demoMode, activePairToken, scheduleDebouncedCacheSave]);
+
+  const fetchDeltaSync = useCallback(async (explicitBase?: string) => {
+    if (demoMode) return false;
+    // Cold start without any cached threads still needs an initial bootstrap
+    if (threadsCountRef.current === 0) {
+      return fetchAutoBootstrap(explicitBase);
+    }
+    if (!explicitBase && deltaPromiseRef.current) {
+      return deltaPromiseRef.current;
+    }
+    const targetBase = (explicitBase ?? effectiveApiBase).replace(/\/+$/, "");
+    if (!targetBase && !canUseRelativeOrigin) {
+      setIsOffline(true);
+      setConnectionState("offline");
+      return false;
+    }
+    const headers = getAuthHeaders();
+    const sinceParam = encodeURIComponent(String(lastSyncAtRef.current));
+    const deltaPath = `/api/sync/delta?since=${sinceParam}`;
+    const run = (async (): Promise<boolean> => {
+      deltaInFlightRef.current = true;
+      try {
+        let res = targetBase
+          ? await fetch(`${targetBase}${deltaPath}`, { headers, cache: "no-store" })
+          : await fetch(deltaPath, { headers, cache: "no-store" });
+        if (!res.ok && res.status !== 404 && targetBase && canUseRelativeOrigin) {
+          res = await fetch(deltaPath, { headers, cache: "no-store" });
+        }
+        if (res.status === 404) {
+          // Graceful fallback if connected to an older server without /api/sync/delta
+          return fetchAutoBootstrap(explicitBase);
+        }
+        if (res.ok) {
+          const delta = (await res.json()) as DeltaSyncResponse;
+          if (delta && delta.ok) {
+            setAutoSnapshot((prev) => applyDeltaSync(prev, delta));
+            lastSyncAtRef.current =
+              typeof delta.serverAt === "number" && delta.serverAt > 0
+                ? delta.serverAt
+                : Date.now();
+            scheduleDebouncedCacheSave();
+            setIsOffline(false);
+            setConnectionState("connected");
+            return true;
+          }
+          return false;
+        }
+        setIsOffline(true);
+        setConnectionState(typeof navigator !== "undefined" && navigator.onLine === false ? "offline" : "reconnecting");
+        return false;
+      } catch {
+        if (targetBase && canUseRelativeOrigin) {
+          try {
+            const fallback = await fetch(deltaPath, { headers, cache: "no-store" });
+            if (fallback.status === 404) {
+              return fetchAutoBootstrap(explicitBase);
+            }
+            if (fallback.ok) {
+              const delta = (await fallback.json()) as DeltaSyncResponse;
+              if (delta && delta.ok) {
+                setAutoSnapshot((prev) => applyDeltaSync(prev, delta));
+                lastSyncAtRef.current =
+                  typeof delta.serverAt === "number" && delta.serverAt > 0
+                    ? delta.serverAt
+                    : Date.now();
+                scheduleDebouncedCacheSave();
+                setIsOffline(false);
+                setConnectionState("connected");
+                return true;
+              }
+            }
+          } catch {
+            // Keep last cached snapshot when offline
+          }
+        }
+        setIsOffline(true);
+        setConnectionState(typeof navigator !== "undefined" && navigator.onLine === false ? "offline" : "reconnecting");
+        return false;
+      } finally {
+        deltaInFlightRef.current = false;
+        if (!explicitBase) {
+          deltaPromiseRef.current = null;
+        }
+      }
+    })();
+    if (!explicitBase) {
+      deltaPromiseRef.current = run;
+    }
+    return run;
+  }, [effectiveApiBase, canUseRelativeOrigin, demoMode, activePairToken, fetchAutoBootstrap, scheduleDebouncedCacheSave]);
 
   useEffect(() => {
     if (propSnapshot || demoMode) return;
@@ -739,7 +1132,9 @@ export function useStandaloneBridge({
     if (effectiveApiBase) {
       recordAlternateApiUrls({ activeUrl: effectiveApiBase });
     }
-    void fetchAutoBootstrap().then((ok) => {
+    const initialSyncPromise =
+      threadsCountRef.current === 0 ? fetchAutoBootstrap() : fetchDeltaSync();
+    void initialSyncPromise.then((ok) => {
       if (ok) void syncAlternateUrls(effectiveApiBase);
     });
 
@@ -807,14 +1202,16 @@ export function useStandaloneBridge({
           setFailoverApiBase(result.baseUrl);
           setIsOffline(false);
           setConnectionState("connected");
-          void fetchAutoBootstrap(result.baseUrl);
+          void (threadsCountRef.current === 0
+            ? fetchAutoBootstrap(result.baseUrl)
+            : fetchDeltaSync(result.baseUrl));
           return;
         }
         if (result.ok) {
           consecutiveProbeFailures = 0;
           setIsOffline(false);
           setConnectionState("connected");
-          void fetchAutoBootstrap();
+          void (threadsCountRef.current === 0 ? fetchAutoBootstrap() : fetchDeltaSync());
           if (forceReconnect || !es || es.readyState !== EventSource.OPEN) {
             retryAttempt = 0;
             connectSSE();
@@ -872,6 +1269,63 @@ export function useStandaloneBridge({
         window.clearTimeout(bootstrapThrottleTimerRef.current);
         bootstrapThrottleTimerRef.current = null;
       }
+      if (deltaThrottleTimerRef.current !== null) {
+        window.clearTimeout(deltaThrottleTimerRef.current);
+        deltaThrottleTimerRef.current = null;
+      }
+    };
+
+    const clearStreamFlushTimer = () => {
+      if (streamFlushTimerRef.current !== null) {
+        window.clearTimeout(streamFlushTimerRef.current);
+        streamFlushTimerRef.current = null;
+      }
+      streamDeltaBufferRef.current.clear();
+    };
+
+    const flushStreamDeltas = () => {
+      streamFlushTimerRef.current = null;
+      if (disposed || streamDeltaBufferRef.current.size === 0) return;
+      const entries = Array.from(streamDeltaBufferRef.current.values());
+      streamDeltaBufferRef.current.clear();
+      setAutoSnapshot((prev) => applyStreamDeltas(prev, entries));
+    };
+
+    const enqueueStreamDelta = (threadId: string, messageId: string, delta: string) => {
+      if (disposed || !threadId || !messageId || !delta) return;
+      const key = `${threadId}::${messageId}`;
+      const existing = streamDeltaBufferRef.current.get(key);
+      if (existing) {
+        existing.delta += delta;
+      } else {
+        streamDeltaBufferRef.current.set(key, { threadId, messageId, delta });
+      }
+      if (streamFlushTimerRef.current === null) {
+        streamFlushTimerRef.current = window.setTimeout(flushStreamDeltas, 80);
+      }
+    };
+
+    const scheduleThrottledDelta = (delayMs = 250) => {
+      if (disposed) return;
+      if (deltaInFlightRef.current) {
+        deltaPendingRef.current = true;
+        return;
+      }
+      if (deltaThrottleTimerRef.current !== null) {
+        window.clearTimeout(deltaThrottleTimerRef.current);
+        deltaThrottleTimerRef.current = null;
+      }
+      deltaThrottleTimerRef.current = window.setTimeout(() => {
+        deltaThrottleTimerRef.current = null;
+        if (disposed) return;
+        deltaPendingRef.current = false;
+        void fetchDeltaSync().finally(() => {
+          if (!disposed && deltaPendingRef.current) {
+            deltaPendingRef.current = false;
+            scheduleThrottledDelta(250);
+          }
+        });
+      }, delayMs);
     };
 
     const scheduleThrottledBootstrap = (delayMs = 450) => {
@@ -880,8 +1334,11 @@ export function useStandaloneBridge({
         bootstrapPendingRef.current = true;
         return;
       }
-      // Fast trailing debounce (default 450ms, 250ms for bot status/workflow events) so bursts coalesce cleanly
-      clearThrottleTimer();
+      // Fast trailing debounce so structural bursts coalesce cleanly
+      if (bootstrapThrottleTimerRef.current !== null) {
+        window.clearTimeout(bootstrapThrottleTimerRef.current);
+        bootstrapThrottleTimerRef.current = null;
+      }
       bootstrapThrottleTimerRef.current = window.setTimeout(() => {
         bootstrapThrottleTimerRef.current = null;
         if (disposed) return;
@@ -910,7 +1367,7 @@ export function useStandaloneBridge({
         setIsOffline(false);
         setConnectionState("connected");
         if (hasConnectedOnce) {
-          void fetchAutoBootstrap();
+          void (threadsCountRef.current === 0 ? fetchAutoBootstrap() : fetchDeltaSync());
         } else {
           hasConnectedOnce = true;
         }
@@ -930,7 +1387,7 @@ export function useStandaloneBridge({
             payload = parsed as Record<string, unknown>;
           }
         } catch {
-          // Non-JSON heartbeat frame; ignore without triggering bootstrap
+          // Non-JSON heartbeat frame; ignore without triggering sync
           return;
         }
         if (!payload) return;
@@ -939,13 +1396,29 @@ export function useStandaloneBridge({
         if (
           evtType === "ready" ||
           evtType === "ping" ||
-          evtType === "stream_delta" ||
           evtType === "process_log" ||
           evtType === "terminal_activity" ||
           evtType === "mini_app_dom_cmd" ||
           evtType === "plan_reminder" ||
           evtType === "updater_status"
         ) {
+          return;
+        }
+
+        if (evtType === "stream_delta") {
+          const tid = typeof payload.threadId === "string" ? payload.threadId : "";
+          const mid = typeof payload.messageId === "string" ? payload.messageId : "";
+          const delta =
+            typeof payload.delta === "string"
+              ? payload.delta
+              : typeof payload.chunk === "string"
+                ? payload.chunk
+                : typeof payload.text === "string"
+                  ? payload.text
+                  : "";
+          if (tid && mid && delta) {
+            enqueueStreamDelta(tid, mid, delta);
+          }
           return;
         }
 
@@ -980,6 +1453,7 @@ export function useStandaloneBridge({
           const mid = typeof payload.messageId === "string" ? payload.messageId : "";
           const text = typeof payload.text === "string" ? payload.text : null;
           if (tid && mid && text !== null) {
+            streamDeltaBufferRef.current.delete(`${tid}::${mid}`);
             const at = typeof payload.at === "number" ? payload.at : Date.now();
             setAutoSnapshot((prev) => applyStreamDone(prev, tid, mid, text, at));
             return;
@@ -995,24 +1469,30 @@ export function useStandaloneBridge({
           }
         }
 
+        if (
+          evtType === "bot_updated" ||
+          evtType === "p2p_remote_bot_status" ||
+          evtType === "workflow_net_taskline_sync" ||
+          evtType === "live_task_card_remote_synced"
+        ) {
+          scheduleThrottledDelta(250);
+          return;
+        }
+
         if (evtType === "snapshot_updated") {
           const reason = typeof payload.reason === "string" ? payload.reason : "";
           // db.ts broadcasts `message_created` immediately followed by `snapshot_updated(reason: "message_posted")`.
-          // Skip redundant full bootstrap when we just applied the message incrementally.
+          // Skip redundant sync when we just applied the message incrementally.
           if (reason === "message_posted" && Date.now() - lastIncrementalMsgAt < 1000) {
             return;
           }
-          if (
-            reason === "p2p_remote_bot_status" ||
-            reason === "workflow_net_taskline_sync" ||
-            reason === "live_task_card_remote_synced"
-          ) {
-            scheduleThrottledBootstrap(250);
+          if (isChatOrAiSnapshotReason(reason)) {
+            scheduleThrottledDelta(250);
             return;
           }
         }
 
-        // Structural event (group_updated, friend_updated, bot_updated, snapshot_changed, etc.)
+        // Structural event (group_updated, friend_updated, doc_updated, mini_app_updated, etc.)
         scheduleThrottledBootstrap();
       };
       nextEs.addEventListener("ping", () => {
@@ -1103,7 +1583,7 @@ export function useStandaloneBridge({
       } else {
         setIsOffline(false);
         setConnectionState("connected");
-        scheduleThrottledBootstrap();
+        scheduleThrottledDelta(250);
       }
     };
     if (pendingNativeReconnectRef.current) {
@@ -1138,6 +1618,7 @@ export function useStandaloneBridge({
       window.clearInterval(watchdogTimer);
       clearRetryTimer();
       clearThrottleTimer();
+      clearStreamFlushTimer();
       closeEventSource();
       if (typeof document !== "undefined") {
         document.removeEventListener("visibilitychange", onVisibilityChange);
@@ -1155,6 +1636,7 @@ export function useStandaloneBridge({
     activePairToken,
     canUseRelativeOrigin,
     fetchAutoBootstrap,
+    fetchDeltaSync,
     syncAlternateUrls,
   ]);
 

@@ -1,0 +1,11 @@
+{
+  "slug": "health-tracker",
+  "name": "体检报告与健康档案",
+  "shortDesc": "录入历年体检关键指标与趋势对比，隐身 AI 解读异常项并生成复查提醒",
+  "category": "life",
+  "icon": "heart-pulse",
+  "accent": "#18181B",
+  "version": "1.0.0",
+  "permissions": ["ai.run", "storage"],
+  "defaultPinToNav": false
+}

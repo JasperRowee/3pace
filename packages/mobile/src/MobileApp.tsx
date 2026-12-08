@@ -954,6 +954,8 @@ export function MobileApp({
           setDuoRailSelectEvent((prev) => ({ seq: (prev?.seq ?? 0) + 1, itemId }));
         }}
         onExitCustomRail={popScreen}
+        pinnedMiniApps={snapshot.miniApps.filter((a) => Boolean(a.pinnedToNav))}
+        onOpenPinnedMiniApp={(appId) => pushScreen({ kind: "mini_app", appId })}
       />
 
       {topScreen?.kind === "thread" && activeThread && (

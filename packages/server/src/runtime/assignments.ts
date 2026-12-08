@@ -35,6 +35,7 @@ import {
   runSinglePrompt,
   startThreadAiRun,
   stopAiRunByTaskLineId,
+  stopThreadAiRun,
 } from "../ai/runner.ts";
 import { pushMessageToP2pIfRegistered } from "../chat-engine.ts";
 import type { ThreePaceStore } from "../db.ts";
@@ -3080,7 +3081,51 @@ export function stopTaskLineById(
   const preSnap = store.getSnapshot();
   const exists = (preSnap.taskLines ?? []).find((t) => t.id === taskLineId);
   if (!exists) {
-    return { ok: false, error: `TaskLine not found: ${taskLineId}` };
+    let matchedThreadId: string | null = null;
+    let matchedMsgId: string | null = null;
+    let matchedBotId: string | undefined;
+    for (const [tid, msgs] of Object.entries(preSnap.messagesByThread ?? {})) {
+      const found = (msgs ?? []).find(
+        (m) => m.liveTaskCard?.taskLineId === taskLineId || m.id === taskLineId,
+      );
+      if (found) {
+        matchedThreadId = tid;
+        matchedMsgId = found.id;
+        matchedBotId = found.liveTaskCard?.leadBotId || found.senderBotId || undefined;
+        break;
+      }
+    }
+    if (!matchedThreadId || !matchedMsgId) {
+      return { ok: false, error: `TaskLine not found: ${taskLineId}` };
+    }
+    abortTaskLineWorkers(taskLineId);
+    stopThreadAiRun(store, matchedThreadId, matchedBotId);
+    const now = Date.now();
+    let updatedCardMsg: Message | null = null;
+    store.mutate("task_line_message_stopped", (draft, helpers) => {
+      const list = draft.messagesByThread[matchedThreadId!] ?? [];
+      const msg = list.find((m) => m.id === matchedMsgId);
+      if (!msg) return;
+      (msg as Message & { streaming?: boolean }).streaming = false;
+      if (msg.liveTaskCard) {
+        msg.liveTaskCard = {
+          ...msg.liveTaskCard,
+          phase: "cancelled",
+          updatedAt: now,
+          steps: (msg.liveTaskCard.steps ?? []).map((s) =>
+            s.status === "running"
+              ? { ...s, status: "failed" as const, completedAt: s.completedAt ?? now }
+              : s,
+          ),
+        };
+      }
+      helpers.emitMessage(msg);
+      updatedCardMsg = structuredClone(msg);
+    });
+    if (updatedCardMsg) {
+      pushMessageToP2pIfRegistered(store, matchedThreadId, updatedCardMsg);
+    }
+    return { ok: true, taskLineId, stopped: true };
   }
 
   abortTaskLineWorkers(taskLineId);

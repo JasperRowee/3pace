@@ -1,5 +1,5 @@
 import React from "react";
-import type { MiniAppDuoRailItem } from "@3pace/shared";
+import type { MiniAppDuoRailItem, MiniAppItem } from "@3pace/shared";
 import {
   AppWindow,
   ArrowLeft,
@@ -10,6 +10,7 @@ import {
   LayoutGrid,
   List,
   MessageSquare,
+  Pin,
   Plus,
   Search,
   Settings,
@@ -34,6 +35,8 @@ export interface MobileTabBarProps {
   customRailActiveId?: string | null;
   onSelectCustomRailItem?: (itemId: string) => void;
   onExitCustomRail?: () => void;
+  pinnedMiniApps?: MiniAppItem[];
+  onOpenPinnedMiniApp?: (appId: string) => void;
 }
 
 const CUSTOM_RAIL_ICON_MAP = {
@@ -95,6 +98,8 @@ export function MobileTabBar({
   customRailActiveId,
   onSelectCustomRailItem,
   onExitCustomRail,
+  pinnedMiniApps = [],
+  onOpenPinnedMiniApp,
 }: MobileTabBarProps) {
   const { t } = useMobileI18n();
   const items = [
@@ -296,7 +301,8 @@ export function MobileTabBar({
             </button>
           </>
         ) : (
-          items.map(({ id, label, Icon, badge }) => {
+          <>
+          {items.map(({ id, label, Icon, badge }) => {
           const active = activeTab === id;
           return (
             <button
@@ -382,7 +388,89 @@ export function MobileTabBar({
               </span>
             </button>
           );
-        })
+        })}
+          {pinnedMiniApps.length > 0 && onOpenPinnedMiniApp && (
+            <>
+              <div
+                aria-hidden="true"
+                style={{
+                  height: 1,
+                  margin: "2px 10px",
+                  background: "var(--m-hairline)",
+                  flexShrink: 0,
+                }}
+              />
+              {pinnedMiniApps.slice(0, 4).map((app) => (
+                <button
+                  key={`rail-pin-${app.id}`}
+                  type="button"
+                  tabIndex={hidden ? -1 : undefined}
+                  onClick={() => {
+                    triggerLightHaptic();
+                    onOpenPinnedMiniApp(app.id);
+                  }}
+                  title={app.name}
+                  className="tp-tap"
+                  style={{
+                    width: "100%",
+                    minHeight: 48,
+                    height: 48,
+                    minWidth: 0,
+                    display: "inline-flex",
+                    flexDirection: "column",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    gap: 2,
+                    border: "none",
+                    borderRadius: 14,
+                    padding: "4px 3px",
+                    background: "transparent",
+                    color: "var(--m-ink-2)",
+                    cursor: "pointer",
+                  }}
+                >
+                  {app.cachedIconDataUrl ? (
+                    <img
+                      src={app.cachedIconDataUrl}
+                      alt={app.name}
+                      style={{ width: 18, height: 18, borderRadius: 5, objectFit: "cover" }}
+                    />
+                  ) : (
+                    <span
+                      style={{
+                        width: 20,
+                        height: 20,
+                        borderRadius: 6,
+                        background: "var(--m-subtle)",
+                        color: "var(--m-ink)",
+                        fontSize: 10.5,
+                        fontWeight: 700,
+                        display: "inline-flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                      }}
+                    >
+                      {app.name.trim().slice(0, 1).toUpperCase() || "A"}
+                    </span>
+                  )}
+                  <span
+                    style={{
+                      fontSize: 10,
+                      fontWeight: 500,
+                      lineHeight: 1.1,
+                      whiteSpace: "nowrap",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      maxWidth: "100%",
+                    }}
+                  >
+                    {app.name}
+                  </span>
+                </button>
+              ))}
+            </>
+          )}
+          </>
         )}
       </nav>
     );
@@ -407,6 +495,66 @@ export function MobileTabBar({
           transition: "opacity 180ms ease",
         }}
       />
+      {pinnedMiniApps.length > 0 && onOpenPinnedMiniApp && !hidden && (
+        <div
+          aria-label="置顶小程序快捷栏"
+          className="tp-scroll-x"
+          style={{
+            position: "absolute",
+            left: 14,
+            right: 14,
+            maxWidth: 412,
+            margin: "0 auto",
+            bottom: "calc(max(var(--tp-safe-bottom, 0px), env(safe-area-inset-bottom, 0px), 8px) + 74px)",
+            zIndex: 24,
+            display: "flex",
+            alignItems: "center",
+            gap: 6,
+            padding: "2px 0",
+          }}
+        >
+          {pinnedMiniApps.map((app) => (
+            <button
+              key={`bottom-pin-${app.id}`}
+              type="button"
+              onClick={() => {
+                triggerLightHaptic();
+                onOpenPinnedMiniApp(app.id);
+              }}
+              className="tp-tap"
+              style={{
+                height: 30,
+                padding: "0 10px",
+                borderRadius: 999,
+                border: "0.5px solid var(--m-floating-tab-border)",
+                background: "var(--m-floating-tab-bg)",
+                backdropFilter: "blur(24px) saturate(180%)",
+                WebkitBackdropFilter: "blur(24px) saturate(180%)",
+                boxShadow: "0 4px 14px rgba(0, 0, 0, 0.08)",
+                color: "var(--m-ink)",
+                fontSize: 11.5,
+                fontWeight: 600,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 5,
+                whiteSpace: "nowrap",
+                flexShrink: 0,
+              }}
+            >
+              {app.cachedIconDataUrl ? (
+                <img
+                  src={app.cachedIconDataUrl}
+                  alt={app.name}
+                  style={{ width: 14, height: 14, borderRadius: 4, objectFit: "cover" }}
+                />
+              ) : (
+                <Pin size={11} style={{ color: "var(--m-ink-3)" }} />
+              )}
+              <span>{app.name}</span>
+            </button>
+          ))}
+        </div>
+      )}
       <nav
         aria-label="底部导航"
       aria-hidden={hidden || undefined}

@@ -1052,6 +1052,15 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
         if (typeof html === "string" && body.htmlContent === undefined) {
           app.htmlContent = html;
         }
+        if (body.pinnedToNav !== undefined) {
+          app.pinnedToNav = Boolean(body.pinnedToNav);
+        }
+        if (body.navIcon !== undefined) {
+          app.navIcon = body.navIcon === null ? null : String(body.navIcon);
+        }
+        if (body.storeSlug !== undefined) {
+          app.storeSlug = body.storeSlug === null ? null : String(body.storeSlug);
+        }
         if (body.accessGrants !== undefined) {
           app.accessGrants = sanitizeFileAccessGrants(body.accessGrants);
         }

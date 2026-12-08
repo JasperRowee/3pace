@@ -1,0 +1,586 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>网页变动哨兵</title>
+<style>
+  :root {
+    --bg: #ffffff; --surface: #f7f7f8; --raised: #efeff1; --ink: #111113; --ink2: #4a4a50; --ink3: #8a8a92;
+    --line: rgba(0,0,0,0.08); --line2: rgba(0,0,0,0.14); --accent: #111113; --on-accent: #ffffff;
+    --ok: #1f9d55; --warn: #c27a12; --danger: #d93a3a;
+    --add-bg: rgba(31,157,85,0.09); --del-bg: rgba(217,58,58,0.08);
+    --ease: cubic-bezier(0.22, 1, 0.36, 1);
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #121212; --surface: #1a1a1c; --raised: #242426; --ink: #f2f2f2; --ink2: #c4c4c4; --ink3: #8e8e93;
+      --line: rgba(255,255,255,0.08); --line2: rgba(255,255,255,0.16); --accent: #f2f2f2; --on-accent: #121212;
+      --ok: #3fcf7f; --warn: #e6b85c; --danger: #ff6b6b;
+      --add-bg: rgba(63,207,127,0.10); --del-bg: rgba(255,107,107,0.10); color-scheme: dark;
+    }
+  }
+  html[data-theme="dark"] {
+    --bg: #121212; --surface: #1a1a1c; --raised: #242426; --ink: #f2f2f2; --ink2: #c4c4c4; --ink3: #8e8e93;
+    --line: rgba(255,255,255,0.08); --line2: rgba(255,255,255,0.16); --accent: #f2f2f2; --on-accent: #121212;
+    --ok: #3fcf7f; --warn: #e6b85c; --danger: #ff6b6b;
+    --add-bg: rgba(63,207,127,0.10); --del-bg: rgba(255,107,107,0.10); color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { margin: 0; background: var(--bg); color: var(--ink); }
+  body { font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Geist", "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif; -webkit-font-smoothing: antialiased; }
+  .mono { font-family: "Geist Mono", "SF Mono", ui-monospace, Menlo, monospace; font-variant-numeric: tabular-nums; }
+  button, input, textarea { font: inherit; color: inherit; }
+  button { cursor: pointer; border: 0; background: none; transition: transform .18s var(--ease), background .18s var(--ease), opacity .18s; }
+  button:active { transform: scale(0.97); }
+  button:disabled { opacity: .45; cursor: default; }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: max(20px, env(safe-area-inset-top)) 20px max(32px, env(safe-area-inset-bottom)); }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 18px; flex-wrap: wrap; }
+  h1 { font-size: 20px; font-weight: 600; letter-spacing: -0.01em; margin: 0; }
+  .sub { color: var(--ink3); font-size: 12px; }
+  .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .btn { height: 32px; padding: 0 14px; border-radius: 999px; font-size: 13px; font-weight: 500; background: var(--raised); color: var(--ink); white-space: nowrap; display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+  .btn:hover { background: var(--line2); }
+  .btn.primary { background: var(--accent); color: var(--on-accent); }
+  .btn.primary:hover { opacity: .88; }
+  .btn.ghost { background: transparent; border: .5px solid var(--line2); }
+  .btn.sm { height: 26px; padding: 0 10px; font-size: 12px; }
+  .btn.danger { color: var(--danger); }
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 16px; }
+  .stat { background: var(--surface); border: .5px solid var(--line); border-radius: 14px; padding: 12px 14px; }
+  .stat .label { font-size: 12px; color: var(--ink3); }
+  .stat .val { font-size: 20px; font-weight: 600; letter-spacing: -0.02em; margin-top: 2px; }
+  .grid { display: grid; grid-template-columns: 320px 1fr; gap: 16px; align-items: start; }
+  .grid > div { min-width: 0; }
+  .card { background: var(--surface); border: .5px solid var(--line); border-radius: 18px; padding: 16px; }
+  .card + .card { margin-top: 16px; }
+  .card h2 { font-size: 13px; font-weight: 600; margin: 0 0 12px; color: var(--ink2); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .search { display: flex; align-items: center; gap: 8px; height: 36px; padding: 0 12px; border-radius: 12px; background: var(--bg); border: .5px solid var(--line2); margin-bottom: 10px; color: var(--ink3); }
+  .search input { flex: 1; border: 0; outline: 0; background: transparent; min-width: 0; color: var(--ink); }
+  .seg { display: inline-flex; background: var(--raised); border-radius: 999px; padding: 3px; }
+  .seg button { padding: 3px 12px; border-radius: 999px; font-size: 12px; color: var(--ink3); white-space: nowrap; flex: 1; }
+  .seg button.on { background: var(--bg); color: var(--ink); box-shadow: 0 0 0 .5px var(--line2); }
+  .list { display: flex; flex-direction: column; gap: 2px; margin: 10px -6px 0; }
+  .item { text-align: left; display: grid; grid-template-columns: 1fr auto; gap: 2px 10px; padding: 10px; border-radius: 12px; width: 100%; }
+  .item:hover { background: var(--raised); }
+  .item.on { background: var(--bg); box-shadow: 0 0 0 .5px var(--line2); }
+  .item .n { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: flex; align-items: center; gap: 6px; }
+  .item .m { font-size: 12px; color: var(--ink3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .item .r { text-align: right; font-size: 11px; color: var(--ink3); }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ink3); flex: none; opacity: .5; }
+  .dot.changed { background: var(--warn); opacity: 1; }
+  .dot.paused { background: transparent; box-shadow: inset 0 0 0 1px var(--ink3); }
+  .tag { display: inline-flex; align-items: center; height: 20px; padding: 0 8px; border-radius: 999px; font-size: 11px; background: var(--raised); color: var(--ink2); white-space: nowrap; }
+  .tag.inv { background: var(--accent); color: var(--on-accent); }
+  .detail-head { display: flex; justify-content: space-between; gap: 12px; align-items: flex-start; flex-wrap: wrap; }
+  .detail-head h3 { margin: 0; font-size: 18px; font-weight: 600; letter-spacing: -0.01em; }
+  .detail-head a { color: var(--ink3); font-size: 12px; text-decoration: none; word-break: break-all; }
+  .detail-head a:hover { color: var(--ink); }
+  .meta { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+  .timeline { display: flex; gap: 6px; overflow-x: auto; padding: 2px 0 6px; margin: 0 0 6px; scrollbar-width: thin; }
+  .snap { flex: none; text-align: left; padding: 8px 10px; border-radius: 12px; border: .5px solid var(--line2); background: var(--bg); min-width: 116px; position: relative; }
+  .snap .t { font-size: 12px; font-weight: 600; }
+  .snap .s { font-size: 11px; color: var(--ink3); }
+  .snap.a { box-shadow: 0 0 0 1.5px var(--ink3); }
+  .snap.b { box-shadow: 0 0 0 1.5px var(--ink); }
+  .snap .badge { position: absolute; top: 6px; right: 8px; font-size: 10px; font-weight: 700; color: var(--ink3); }
+  .snap.b .badge { color: var(--ink); }
+  .snap .x { position: absolute; bottom: 4px; right: 6px; font-size: 11px; color: var(--ink3); opacity: 0; padding: 2px 4px; border-radius: 6px; }
+  .snap:hover .x { opacity: 1; }
+  .snap .x:hover { color: var(--danger); background: var(--raised); }
+  .diffbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin: 8px 0 10px; }
+  .diffstat { font-size: 12px; color: var(--ink3); }
+  .diffstat .add { color: var(--ok); } .diffstat .del { color: var(--danger); }
+  .diff { background: var(--bg); border: .5px solid var(--line); border-radius: 12px; overflow: auto; max-height: 380px; font-size: 12.5px; line-height: 1.65; }
+  .dl { display: grid; grid-template-columns: 22px 1fr; padding: 0 12px 0 6px; white-space: pre-wrap; word-break: break-word; }
+  .dl .g { color: var(--ink3); user-select: none; text-align: center; }
+  .dl.add { background: var(--add-bg); } .dl.add .g { color: var(--ok); }
+  .dl.del { background: var(--del-bg); color: var(--ink2); } .dl.del .g { color: var(--danger); }
+  .dl.del .c { text-decoration: line-through; text-decoration-color: color-mix(in srgb, var(--danger) 50%, transparent); }
+  .dl.fold { color: var(--ink3); font-size: 11px; padding: 2px 12px; grid-template-columns: 1fr; text-align: center; background: var(--surface); }
+  .empty { color: var(--ink3); font-size: 13px; text-align: center; padding: 28px 12px; }
+  .ai-out { white-space: pre-wrap; font-size: 13.5px; line-height: 1.7; color: var(--ink); background: var(--bg); border: .5px solid var(--line); border-radius: 12px; padding: 14px; margin-top: 10px; min-height: 64px; }
+  .ai-out.muted { color: var(--ink3); }
+  .ai-out.err { color: var(--danger); }
+  .spin { width: 14px; height: 14px; border-radius: 50%; border: 1.6px solid currentColor; border-right-color: transparent; animation: sp .7s linear infinite; display: inline-block; }
+  @keyframes sp { to { transform: rotate(360deg); } }
+  .mask { position: fixed; inset: 0; background: rgba(0,0,0,.32); display: grid; place-items: center; padding: 16px; z-index: 20; animation: fade .2s var(--ease); }
+  @keyframes fade { from { opacity: 0; } }
+  .modal { width: min(560px, 100%); max-height: calc(100vh - 32px); overflow: auto; background: var(--bg); border-radius: 20px; padding: 20px; box-shadow: 0 0 0 .5px var(--line2), 0 24px 60px rgba(0,0,0,.18); animation: pop .24s var(--ease); }
+  @keyframes pop { from { transform: translateY(8px) scale(.98); opacity: 0; } }
+  .modal h3 { margin: 0 0 14px; font-size: 16px; font-weight: 600; }
+  .field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
+  .field label { font-size: 12px; color: var(--ink3); }
+  .field input, .field textarea { border: .5px solid var(--line2); background: var(--surface); border-radius: 12px; padding: 9px 12px; outline: 0; width: 100%; }
+  .field input:focus, .field textarea:focus { border-color: var(--ink3); }
+  .field textarea { min-height: 180px; resize: vertical; font-family: "Geist Mono", "SF Mono", ui-monospace, Menlo, monospace; font-size: 12.5px; line-height: 1.6; }
+  .modal .foot { display: flex; justify-content: space-between; gap: 8px; margin-top: 6px; flex-wrap: wrap; }
+  .toast { position: fixed; left: 50%; bottom: max(24px, env(safe-area-inset-bottom)); transform: translateX(-50%); background: var(--accent); color: var(--on-accent); padding: 9px 16px; border-radius: 999px; font-size: 13px; z-index: 40; animation: pop .24s var(--ease); max-width: calc(100% - 32px); }
+  @media (max-width: 860px) {
+    .grid { grid-template-columns: 1fr; }
+    .stats { grid-template-columns: repeat(2, 1fr); }
+    .list { max-height: 260px; overflow: auto; }
+  }
+  @media (max-width: 420px) { .wrap { padding-left: 14px; padding-right: 14px; } .card { padding: 14px; } }
+  @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>网页变动哨兵</h1>
+      <div class="sub">记录页面文本快照 · 逐行 Diff · 隐身 AI 解读变化</div>
+    </div>
+    <div class="row">
+      <button class="btn ghost" id="btnTheme" title="切换深浅色">◐</button>
+      <button class="btn ghost" id="btnReset">清空示例</button>
+      <button class="btn primary" id="btnAdd">＋ 新增目标</button>
+    </div>
+  </header>
+
+  <section class="stats">
+    <div class="stat"><div class="label">监控目标</div><div class="val mono" id="stTotal">0</div></div>
+    <div class="stat"><div class="label">检测到变化</div><div class="val mono" id="stChanged">0</div></div>
+    <div class="stat"><div class="label">历史快照</div><div class="val mono" id="stSnaps">0</div></div>
+    <div class="stat"><div class="label">最近一次快照</div><div class="val mono" id="stLast">—</div></div>
+  </section>
+
+  <div class="grid">
+    <div class="card">
+      <div class="search"><span>⌕</span><input id="q" placeholder="搜索名称、网址或标签"></div>
+      <div class="seg" id="filterSeg" style="width:100%">
+        <button data-f="all" class="on">全部</button><button data-f="changed">有变化</button><button data-f="paused">已暂停</button>
+      </div>
+      <div class="list" id="list"></div>
+    </div>
+
+    <div>
+      <div class="card" id="detail"></div>
+      <div class="card" id="aiCard" hidden>
+        <h2><span>AI 变化解读</span>
+          <span class="row">
+            <span class="seg" id="aiSeg"><button data-m="brief" class="on">摘要</button><button data-m="impact">影响评估</button><button data-m="action">行动建议</button></span>
+          </span>
+        </h2>
+        <div class="row">
+          <button class="btn primary" id="btnAI">解读当前 Diff</button>
+          <button class="btn sm ghost" id="btnCopy" disabled>复制</button>
+          <button class="btn sm ghost" id="btnInbox" disabled>推送到收件箱</button>
+          <button class="btn sm ghost" id="btnDoc" disabled>保存到 3pace 文档</button>
+        </div>
+        <div class="ai-out muted" id="aiOut">选择两个快照后，AI 会在后台隐身阅读 Diff，提炼变化要点，不会打扰任何群聊。</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="mask" id="mTarget" hidden>
+  <div class="modal">
+    <h3 id="mtTitle">新增监控目标</h3>
+    <div class="field"><label>名称</label><input id="fName" placeholder="例如：OpenAI API 定价页"></div>
+    <div class="field"><label>网址</label><input id="fUrl" placeholder="https://"></div>
+    <div class="field"><label>关注区域 / 关键词（可选，给 AI 的上下文）</label><input id="fFocus" placeholder="例如：价格表、速率限制、弃用公告"></div>
+    <div class="field"><label>标签（逗号分隔）</label><input id="fTags" placeholder="定价, 竞品"></div>
+    <div class="field"><label>检查频率</label>
+      <div class="seg" id="fFreq"><button data-v="1h">每小时</button><button data-v="6h">6 小时</button><button data-v="1d" class="on">每天</button><button data-v="7d">每周</button></div>
+    </div>
+    <div class="foot">
+      <button class="btn danger" id="mtDelete">删除目标</button>
+      <span class="row"><button class="btn" data-close>取消</button><button class="btn primary" id="mtSave">保存</button></span>
+    </div>
+  </div>
+</div>
+
+<div class="mask" id="mSnap" hidden>
+  <div class="modal">
+    <h3>记录新快照</h3>
+    <div class="sub" style="margin:-8px 0 12px">可先尝试自动抓取（受目标站点跨域策略限制），或直接粘贴页面正文。</div>
+    <div class="field"><label>页面文本</label><textarea id="fSnap" placeholder="粘贴页面正文，每行一段……"></textarea></div>
+    <div class="foot">
+      <button class="btn ghost" id="snFetch">尝试抓取网址</button>
+      <span class="row"><button class="btn" data-close>取消</button><button class="btn primary" id="snSave">保存快照</button></span>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  'use strict';
+  const SDK = window.threePaceApp || null;
+  const KEY = 'page-watcher.v1';
+  const $ = (id) => document.getElementById(id);
+  const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const hoursAgo = (h) => new Date(Date.now() - h * 36e5).toISOString();
+  const FREQ = { '1h': '每小时', '6h': '每 6 小时', '1d': '每天', '7d': '每周' };
+  const pad = (n) => String(n).padStart(2, '0');
+  const fmt = (iso) => { const d = new Date(iso); return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+  const rel = (iso) => {
+    const m = Math.round((Date.now() - new Date(iso).getTime()) / 6e4);
+    if (m < 1) return '刚刚'; if (m < 60) return m + ' 分钟前';
+    const h = Math.round(m / 60); if (h < 24) return h + ' 小时前';
+    return Math.round(h / 24) + ' 天前';
+  };
+
+  function sample() {
+    const mk = (name, url, focus, tags, freq, snaps, paused) => ({ id: uid(), name, url, focus, tags, freq, paused: !!paused, snapshots: snaps.map(([h, text]) => ({ id: uid(), at: hoursAgo(h), text })) });
+    return {
+      selected: null,
+      targets: [
+        mk('Claude API 定价页', 'https://www.anthropic.com/pricing', '各模型输入/输出单价、批处理折扣', ['定价', '模型'], '1d', [
+          [96, 'Claude API Pricing\nOpus 输入 $15 / MTok\nOpus 输出 $75 / MTok\nSonnet 输入 $3 / MTok\nSonnet 输出 $15 / MTok\nHaiku 输入 $0.80 / MTok\nHaiku 输出 $4 / MTok\nBatch API 享 50% 折扣\nPrompt caching 读取 0.1x'],
+          [30, 'Claude API Pricing\nOpus 输入 $5 / MTok\nOpus 输出 $25 / MTok\nSonnet 输入 $3 / MTok\nSonnet 输出 $15 / MTok\nHaiku 输入 $1 / MTok\nHaiku 输出 $5 / MTok\nBatch API 享 50% 折扣\nPrompt caching 读取 0.1x\n新增：1M 上下文窗口长文本定价'],
+          [2, 'Claude API Pricing\nOpus 输入 $5 / MTok\nOpus 输出 $25 / MTok\nSonnet 输入 $3 / MTok\nSonnet 输出 $15 / MTok\nHaiku 输入 $1 / MTok\nHaiku 输出 $5 / MTok\nBatch API 享 50% 折扣\nPrompt caching 读取 0.1x\n新增：1M 上下文窗口长文本定价\n企业版支持数据驻留（美国 / 欧盟）']
+        ]),
+        mk('Electron 发布说明', 'https://releases.electronjs.org/', '破坏性变更、安全补丁、Chromium 版本', ['依赖', '桌面端'], '6h', [
+          [50, 'Electron Releases\n稳定版 v38.2.0\nChromium 140.0.7339\nNode 22.18.0\n修复：macOS 窗口阴影闪烁'],
+          [5, 'Electron Releases\n稳定版 v38.3.0\nChromium 140.0.7339.207\nNode 22.20.0\n修复：macOS 窗口阴影闪烁\n安全：修复 webview partition 隔离绕过\n弃用：BrowserView 将在 v40 移除']
+        ]),
+        mk('竞品 Changelog · Linear', 'https://linear.app/changelog', '新功能、AI 能力、定价调整', ['竞品'], '1d', [
+          [72, 'Linear Changelog\nInitiatives 支持多级嵌套\nTriage 智能分派\nSlack 同步改进'],
+          [70, 'Linear Changelog\nInitiatives 支持多级嵌套\nTriage 智能分派\nSlack 同步改进']
+        ]),
+        mk('Apple 开发者新闻', 'https://developer.apple.com/news/', 'App Store 审核规则、SDK 截止日期', ['iOS', '合规'], '7d', [
+          [200, 'Apple Developer News\n2026 年 4 月起须使用 Xcode 26 SDK 提交\n隐私清单要求扩展至更多第三方 SDK']
+        ], true)
+      ]
+    };
+  }
+
+  let state = { selected: null, targets: [] };
+  let filter = 'all', query = '', editingId = null, freqVal = '1d', aiMode = 'brief', lastAI = '', busy = false;
+  let pairA = null, pairB = null;
+
+  async function load() {
+    let data = null;
+    try { if (SDK?.storage?.get) { const v = await SDK.storage.get(KEY); data = v && typeof v === 'object' && 'value' in v && !('targets' in v) ? v.value : v; } } catch (e) { console.warn('storage.get failed', e); }
+    if (!data) { try { data = JSON.parse(localStorage.getItem(KEY) || 'null'); } catch (e) { data = null; } }
+    state = data && Array.isArray(data.targets) ? data : sample();
+    if (!cur() && state.targets[0]) state.selected = state.targets[0].id;
+    resetPair(); render();
+    if (!data) save();
+  }
+  let saveTimer = null;
+  function save() {
+    try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) { /* quota */ }
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => { try { SDK?.storage?.set?.(KEY, state)?.catch?.(() => {}); } catch (e) { /* offline */ } }, 250);
+  }
+
+  const cur = () => state.targets.find((t) => t.id === state.selected) || null;
+  const sorted = (t) => [...t.snapshots].sort((a, b) => a.at.localeCompare(b.at));
+
+  // ---------- Diff (LCS by line) ----------
+  function diffLines(a, b) {
+    const A = a.split('\n'), B = b.split('\n'), n = A.length, m = B.length;
+    if (n * m > 4e6) return [...A.map((c) => ({ t: 'del', c })), ...B.map((c) => ({ t: 'add', c }))];
+    const dp = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
+    for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) dp[i][j] = A[i] === B[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+    const out = []; let i = 0, j = 0;
+    while (i < n && j < m) {
+      if (A[i] === B[j]) { out.push({ t: 'eq', c: A[i] }); i++; j++; }
+      else if (dp[i + 1][j] >= dp[i][j + 1]) out.push({ t: 'del', c: A[i++] });
+      else out.push({ t: 'add', c: B[j++] });
+    }
+    while (i < n) out.push({ t: 'del', c: A[i++] });
+    while (j < m) out.push({ t: 'add', c: B[j++] });
+    return out;
+  }
+  function changeOf(t) {
+    const s = sorted(t); if (s.length < 2) return null;
+    const d = diffLines(s[s.length - 2].text, s[s.length - 1].text);
+    const add = d.filter((x) => x.t === 'add').length, del = d.filter((x) => x.t === 'del').length;
+    return { add, del, changed: add + del > 0 };
+  }
+  function resetPair() {
+    const t = cur(); pairA = pairB = null;
+    if (!t) return; const s = sorted(t);
+    if (s.length) { pairB = s[s.length - 1].id; pairA = s.length > 1 ? s[s.length - 2].id : null; }
+  }
+  function currentDiff() {
+    const t = cur(); if (!t) return null;
+    const a = t.snapshots.find((x) => x.id === pairA), b = t.snapshots.find((x) => x.id === pairB);
+    if (!a || !b) return null;
+    const [o, n] = a.at <= b.at ? [a, b] : [b, a];
+    return { old: o, neu: n, lines: diffLines(o.text, n.text) };
+  }
+
+  // ---------- Render ----------
+  function render() { renderStats(); renderList(); renderDetail(); }
+  function renderStats() {
+    const all = state.targets.flatMap((t) => t.snapshots);
+    $('stTotal').textContent = state.targets.length;
+    $('stChanged').textContent = state.targets.filter((t) => changeOf(t)?.changed).length;
+    $('stSnaps').textContent = all.length;
+    const last = all.map((s) => s.at).sort().pop();
+    $('stLast').textContent = last ? rel(last) : '—';
+  }
+  function renderList() {
+    const q = query.trim().toLowerCase();
+    const items = state.targets.filter((t) => {
+      if (filter === 'changed' && !changeOf(t)?.changed) return false;
+      if (filter === 'paused' && !t.paused) return false;
+      return !q || [t.name, t.url, ...(t.tags || [])].join(' ').toLowerCase().includes(q);
+    });
+    $('list').innerHTML = items.length ? items.map((t) => {
+      const ch = changeOf(t), s = sorted(t), last = s[s.length - 1];
+      const cls = t.paused ? 'paused' : ch?.changed ? 'changed' : '';
+      const r = ch?.changed ? `<span class="mono">+${ch.add} −${ch.del}</span>` : (t.paused ? '已暂停' : '无变化');
+      return `<button class="item ${t.id === state.selected ? 'on' : ''}" data-id="${t.id}">
+        <span class="n"><span class="dot ${cls}"></span>${esc(t.name)}</span><span class="r">${r}</span>
+        <span class="m">${esc(t.url.replace(/^https?:\/\//, ''))}</span><span class="r">${last ? rel(last.at) : '无快照'}</span></button>`;
+    }).join('') : '<div class="empty">没有匹配的监控目标</div>';
+  }
+  function renderDetail() {
+    const t = cur(), el = $('detail');
+    $('aiCard').hidden = !t;
+    if (!t) { el.innerHTML = '<div class="empty">还没有监控目标。点击右上角「新增目标」开始。</div>'; return; }
+    const s = sorted(t);
+    const tl = s.map((x, i) => {
+      const cls = x.id === pairB ? 'b' : x.id === pairA ? 'a' : '';
+      const lines = x.text.split('\n').length;
+      return `<button class="snap ${cls}" data-snap="${x.id}" title="点击设为 B，Shift 点击或长按设为 A">
+        ${cls ? `<span class="badge">${cls.toUpperCase()}</span>` : ''}
+        <div class="t mono">${fmt(x.at)}</div><div class="s">#${i + 1} · ${lines} 行</div>
+        <span class="x" data-delsnap="${x.id}" title="删除快照">✕</span></button>`;
+    }).join('');
+    const d = currentDiff();
+    let diffHtml = '', stat = '';
+    if (!d) diffHtml = `<div class="empty">${s.length < 2 ? '至少需要两个快照才能对比，点击「记录快照」添加。' : '在上方时间线选择 A / B 两个快照。'}</div>`;
+    else {
+      const add = d.lines.filter((x) => x.t === 'add').length, del = d.lines.filter((x) => x.t === 'del').length;
+      stat = `<span class="mono">${fmt(d.old.at)} → ${fmt(d.neu.at)}</span> · <span class="add mono">+${add}</span> <span class="del mono">−${del}</span>`;
+      diffHtml = add + del === 0 ? '<div class="empty">两个快照内容完全一致，页面没有变化。</div>' : `<div class="diff mono">${renderDiff(d.lines)}</div>`;
+    }
+    el.innerHTML = `
+      <div class="detail-head">
+        <div style="min-width:0">
+          <h3>${esc(t.name)}</h3>
+          <a href="${esc(t.url)}" target="_blank" rel="noopener">${esc(t.url)}</a>
+          <div class="meta">
+            <span class="tag inv">${FREQ[t.freq] || '每天'}</span>
+            ${t.paused ? '<span class="tag">已暂停</span>' : ''}
+            ${(t.tags || []).map((g) => `<span class="tag">${esc(g)}</span>`).join('')}
+          </div>
+          ${t.focus ? `<div class="sub" style="margin-top:8px">关注：${esc(t.focus)}</div>` : ''}
+        </div>
+        <div class="row">
+          <button class="btn sm ghost" data-act="pause">${t.paused ? '恢复监控' : '暂停'}</button>
+          <button class="btn sm ghost" data-act="edit">编辑</button>
+          <button class="btn sm primary" data-act="snap">＋ 记录快照</button>
+        </div>
+      </div>
+      <h2 style="margin:18px 0 8px"><span>快照时间线</span><span class="sub" style="font-weight:400">点击设 B · ⇧点击设 A</span></h2>
+      <div class="timeline">${tl || '<div class="sub">暂无快照</div>'}</div>
+      <div class="diffbar"><span class="diffstat">${stat || '&nbsp;'}</span>
+        ${d ? '<button class="btn sm ghost" data-act="copydiff">复制 Diff</button>' : ''}</div>
+      ${diffHtml}`;
+  }
+  function renderDiff(lines) {
+    const ctx = 2, keep = lines.map(() => false);
+    lines.forEach((l, i) => { if (l.t !== 'eq') for (let k = Math.max(0, i - ctx); k <= Math.min(lines.length - 1, i + ctx); k++) keep[k] = true; });
+    let html = '', skipped = 0;
+    lines.forEach((l, i) => {
+      if (!keep[i]) { skipped++; return; }
+      if (skipped) { html += `<div class="dl fold">··· 折叠 ${skipped} 行未变化 ···</div>`; skipped = 0; }
+      const g = l.t === 'add' ? '+' : l.t === 'del' ? '−' : '';
+      html += `<div class="dl ${l.t}"><span class="g">${g}</span><span class="c">${esc(l.c) || ' '}</span></div>`;
+    });
+    if (skipped) html += `<div class="dl fold">··· 折叠 ${skipped} 行未变化 ···</div>`;
+    return html;
+  }
+  const diffText = (d) => d.lines.filter((l) => l.t !== 'eq').map((l) => (l.t === 'add' ? '+ ' : '- ') + l.c).join('\n');
+
+  // ---------- Events ----------
+  $('q').addEventListener('input', (e) => { query = e.target.value; renderList(); });
+  $('filterSeg').addEventListener('click', (e) => {
+    const b = e.target.closest('button'); if (!b) return; filter = b.dataset.f;
+    [...$('filterSeg').children].forEach((x) => x.classList.toggle('on', x === b)); renderList();
+  });
+  $('list').addEventListener('click', (e) => {
+    const b = e.target.closest('.item'); if (!b) return;
+    state.selected = b.dataset.id; resetPair(); clearAI(); save(); render();
+  });
+  $('detail').addEventListener('click', (e) => {
+    const t = cur(); if (!t) return;
+    const del = e.target.closest('[data-delsnap]');
+    if (del) {
+      e.stopPropagation();
+      if (!confirm('删除这个快照？')) return;
+      t.snapshots = t.snapshots.filter((x) => x.id !== del.dataset.delsnap);
+      resetPair(); clearAI(); save(); render(); return;
+    }
+    const sn = e.target.closest('[data-snap]');
+    if (sn) {
+      const id = sn.dataset.snap;
+      if (e.shiftKey || e.altKey) { if (id !== pairB) pairA = id; } else if (id !== pairA) pairB = id; else { pairA = pairB; pairB = id; }
+      clearAI(); renderDetail(); return;
+    }
+    const act = e.target.closest('[data-act]')?.dataset.act;
+    if (act === 'edit') openTarget(t);
+    if (act === 'snap') openSnap();
+    if (act === 'pause') { t.paused = !t.paused; save(); render(); toast(t.paused ? '已暂停监控' : '已恢复监控'); }
+    if (act === 'copydiff') { const d = currentDiff(); if (d) copy(diffText(d) || '（无差异）', '已复制 Diff'); }
+  });
+  // Long-press on timeline (touch) sets A
+  let lpTimer = null;
+  $('detail').addEventListener('touchstart', (e) => {
+    const sn = e.target.closest('[data-snap]'); if (!sn) return;
+    lpTimer = setTimeout(() => { if (sn.dataset.snap !== pairB) { pairA = sn.dataset.snap; clearAI(); renderDetail(); toast('已设为对比基准 A'); } lpTimer = 'fired'; }, 480);
+  }, { passive: true });
+  $('detail').addEventListener('touchend', (e) => { if (lpTimer === 'fired') e.preventDefault(); clearTimeout(lpTimer); lpTimer = null; });
+
+  // Target modal
+  function openTarget(t) {
+    editingId = t ? t.id : null;
+    $('mtTitle').textContent = t ? '编辑监控目标' : '新增监控目标';
+    $('fName').value = t?.name || ''; $('fUrl').value = t?.url || ''; $('fFocus').value = t?.focus || '';
+    $('fTags').value = (t?.tags || []).join(', '); freqVal = t?.freq || '1d';
+    [...$('fFreq').children].forEach((x) => x.classList.toggle('on', x.dataset.v === freqVal));
+    $('mtDelete').hidden = !t; $('mTarget').hidden = false; setTimeout(() => $('fName').focus(), 30);
+  }
+  $('fFreq').addEventListener('click', (e) => {
+    const b = e.target.closest('button'); if (!b) return; freqVal = b.dataset.v;
+    [...$('fFreq').children].forEach((x) => x.classList.toggle('on', x === b));
+  });
+  $('mtSave').addEventListener('click', () => {
+    const name = $('fName').value.trim(); let url = $('fUrl').value.trim();
+    if (!name) return toast('请填写名称');
+    if (!url) return toast('请填写网址');
+    if (!/^https?:\/\//i.test(url)) url = 'https://' + url;
+    const data = { name, url, focus: $('fFocus').value.trim(), tags: $('fTags').value.split(/[,，]/).map((s) => s.trim()).filter(Boolean), freq: freqVal };
+    if (editingId) Object.assign(state.targets.find((t) => t.id === editingId), data);
+    else { const t = { id: uid(), paused: false, snapshots: [], ...data }; state.targets.unshift(t); state.selected = t.id; resetPair(); clearAI(); }
+    $('mTarget').hidden = true; save(); render(); toast(editingId ? '已保存' : '已添加监控目标');
+  });
+  $('mtDelete').addEventListener('click', () => {
+    if (!editingId || !confirm('删除该目标及其全部快照？')) return;
+    state.targets = state.targets.filter((t) => t.id !== editingId);
+    state.selected = state.targets[0]?.id || null; resetPair(); clearAI();
+    $('mTarget').hidden = true; save(); render(); toast('已删除');
+  });
+
+  // Snapshot modal
+  function openSnap() {
+    const t = cur(), s = t ? sorted(t) : [];
+    $('fSnap').value = s.length ? s[s.length - 1].text : '';
+    $('mSnap').hidden = false; setTimeout(() => { $('fSnap').focus(); $('fSnap').select(); }, 30);
+  }
+  $('snSave').addEventListener('click', () => {
+    const t = cur(); const text = $('fSnap').value.replace(/\r\n/g, '\n').replace(/[ \t]+$/gm, '').trim();
+    if (!t || !text) return toast('快照内容不能为空');
+    const s = sorted(t), prev = s[s.length - 1];
+    t.snapshots.push({ id: uid(), at: new Date().toISOString(), text });
+    resetPair(); clearAI(); $('mSnap').hidden = true; save(); render();
+    toast(prev && prev.text === text ? '已记录 · 与上次相同，无变化' : prev ? '已记录 · 检测到变化' : '已记录首个快照');
+  });
+  $('snFetch').addEventListener('click', async () => {
+    const t = cur(); if (!t) return;
+    const btn = $('snFetch'); btn.disabled = true; btn.innerHTML = '<span class="spin"></span> 抓取中';
+    try {
+      const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), 10000);
+      const res = await fetch(t.url, { signal: ctrl.signal }); clearTimeout(timer);
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const html = await res.text();
+      const doc = new DOMParser().parseFromString(html, 'text/html');
+      doc.querySelectorAll('script,style,noscript,svg,iframe').forEach((n) => n.remove());
+      const text = (doc.body?.innerText || doc.body?.textContent || '').split('\n').map((l) => l.replace(/\s+/g, ' ').trim()).filter(Boolean).join('\n');
+      if (!text) throw new Error('页面无可读文本');
+      $('fSnap').value = text.slice(0, 20000); toast('已抓取 ' + text.split('\n').length + ' 行，请确认后保存');
+    } catch (err) {
+      toast('抓取失败（' + (err.name === 'AbortError' ? '超时' : '可能被跨域拦截') + '），请手动粘贴');
+    } finally { btn.disabled = false; btn.textContent = '尝试抓取网址'; }
+  });
+
+  document.querySelectorAll('.mask').forEach((m) => m.addEventListener('click', (e) => { if (e.target === m || e.target.closest('[data-close]')) m.hidden = true; }));
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') document.querySelectorAll('.mask').forEach((m) => { m.hidden = true; }); });
+  $('btnAdd').addEventListener('click', () => openTarget(null));
+  $('btnReset').addEventListener('click', () => {
+    if (!confirm('清空全部监控目标与快照？此操作不可撤销。')) return;
+    state = { selected: null, targets: [] }; resetPair(); clearAI(); save(); render(); toast('已清空');
+  });
+  $('btnTheme').addEventListener('click', () => {
+    const root = document.documentElement;
+    const dark = root.dataset.theme ? root.dataset.theme === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
+    root.dataset.theme = dark ? 'light' : 'dark';
+    try { localStorage.setItem(KEY + '.theme', root.dataset.theme); } catch (e) { /* ignore */ }
+  });
+  try { const th = localStorage.getItem(KEY + '.theme'); if (th) document.documentElement.dataset.theme = th; } catch (e) { /* ignore */ }
+
+  // ---------- AI ----------
+  const PROMPTS = {
+    brief: '用 3-5 条要点概括这次页面变化：新增了什么、删除或修改了什么。每条一句，标注关键数字。',
+    impact: '评估这次变化对我（开发者 / 产品团队）的潜在影响，按「高 / 中 / 低」分级列出，并说明理由。',
+    action: '基于这次变化给出 3 条具体可执行的后续行动（例如需要修改的配置、需要通知的人、需要验证的点）。'
+  };
+  function clearAI() { lastAI = ''; setOut('选择两个快照后，AI 会在后台隐身阅读 Diff，提炼变化要点，不会打扰任何群聊。', 'muted'); toggleAIActions(); }
+  function setOut(text, cls) { const o = $('aiOut'); o.className = 'ai-out' + (cls ? ' ' + cls : ''); o.textContent = text; }
+  function toggleAIActions() { ['btnCopy', 'btnInbox', 'btnDoc'].forEach((id) => { $(id).disabled = !lastAI || busy; }); }
+  $('aiSeg').addEventListener('click', (e) => {
+    const b = e.target.closest('button'); if (!b) return; aiMode = b.dataset.m;
+    [...$('aiSeg').children].forEach((x) => x.classList.toggle('on', x === b));
+  });
+  $('btnAI').addEventListener('click', async () => {
+    const t = cur(), d = currentDiff();
+    if (!t || !d) return toast('请先选择两个快照');
+    const dt = diffText(d);
+    if (!dt) return setOut('两个快照内容一致，没有需要解读的变化。', 'muted');
+    if (!SDK?.ai?.run) return setOut('当前处于独立预览模式，AI 不可用。请在 3pace 中打开此小程序。', 'err');
+    busy = true; toggleAIActions();
+    const btn = $('btnAI'); btn.disabled = true; btn.innerHTML = '<span class="spin"></span> 解读中';
+    setOut('隐身 AI 正在阅读 Diff……', 'muted');
+    try {
+      const prompt = `监控页面：${t.name}\n网址：${t.url}\n关注重点：${t.focus || '无'}\n对比区间：${fmt(d.old.at)} → ${fmt(d.neu.at)}\n\n逐行 Diff（+ 新增 / - 删除）：\n${dt.slice(0, 12000)}\n\n任务：${PROMPTS[aiMode]}`;
+      const res = await SDK.ai.run({ prompt, system: '你是严谨的网页变动分析师。只依据给出的 Diff 推断，不编造未出现的信息。用简洁中文纯文本回答，不使用 Markdown 标题。', hidden: true });
+      const text = (res && (res.text || res.output || '')).trim();
+      if (res?.ok === false || !text) throw new Error(res?.error || 'AI 未返回内容');
+      lastAI = text; setOut(text);
+    } catch (err) {
+      lastAI = ''; setOut('AI 暂时不可用：' + (err?.message || err) + '。可稍后重试，或先复制 Diff 手动查看。', 'err');
+    } finally { busy = false; btn.disabled = false; btn.textContent = '解读当前 Diff'; toggleAIActions(); }
+  });
+  function report() {
+    const t = cur(), d = currentDiff();
+    return `# ${t.name} · 页面变化解读\n\n- 网址：${t.url}\n- 区间：${d ? fmt(d.old.at) + ' → ' + fmt(d.neu.at) : '—'}\n\n## AI 解读\n\n${lastAI}\n\n## 原始 Diff\n\n\`\`\`diff\n${d ? diffText(d) : ''}\n\`\`\`\n`;
+  }
+  async function copy(text, msg) {
+    try {
+      if (SDK?.clipboard?.copyText) await SDK.clipboard.copyText(text); else await navigator.clipboard.writeText(text);
+      toast(msg || '已复制');
+    } catch (e) {
+      const ta = document.createElement('textarea'); ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+      document.body.appendChild(ta); ta.select(); try { document.execCommand('copy'); toast(msg || '已复制'); } catch (_) { toast('复制失败'); } ta.remove();
+    }
+  }
+  $('btnCopy').addEventListener('click', () => lastAI && copy(lastAI));
+  $('btnInbox').addEventListener('click', async () => {
+    const t = cur(); if (!lastAI || !t) return;
+    if (!SDK?.inbox?.push) return toast('独立预览模式下无法推送收件箱');
+    const d = currentDiff(), ch = d ? d.lines.filter((l) => l.t !== 'eq').length : 0;
+    try {
+      await SDK.inbox.push({ title: `网页变动 · ${t.name}`, summary: lastAI.slice(0, 280), severity: aiMode === 'impact' || ch > 5 ? 'warning' : 'info', payload: { url: t.url, targetId: t.id, changedLines: ch, from: d?.old.at, to: d?.neu.at } });
+      toast('已推送到收件箱');
+    } catch (e) { toast('推送失败：' + (e?.message || e)); }
+  });
+  $('btnDoc').addEventListener('click', async () => {
+    const t = cur(); if (!lastAI || !t) return;
+    if (!SDK?.docs?.create) { copy(report(), '独立预览模式：已复制 Markdown 报告'); return; }
+    try { await SDK.docs.create({ title: `${t.name} 变化解读 ${fmt(new Date().toISOString())}`, content: report(), category: 'page-watcher' }); toast('已保存到 3pace 文档'); }
+    catch (e) { toast('保存失败：' + (e?.message || e)); }
+  });
+
+  let toastTimer = null;
+  function toast(msg) {
+    document.querySelector('.toast')?.remove(); clearTimeout(toastTimer);
+    const el = document.createElement('div'); el.className = 'toast'; el.textContent = msg; document.body.appendChild(el);
+    toastTimer = setTimeout(() => el.remove(), 2200);
+  }
+
+  load();
+})();
+</script>
+</body>
+</html>

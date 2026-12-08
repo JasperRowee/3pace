@@ -1,0 +1,11 @@
+{
+  "slug": "paper-reader",
+  "name": "论文与长文精读台",
+  "shortDesc": "贴入论文摘要或长文，隐身 AI 拆解核心论点、方法论与局限并归档为结构化笔记",
+  "category": "learning",
+  "icon": "book-open",
+  "accent": "#18181B",
+  "version": "1.0.0",
+  "permissions": ["ai.run", "storage", "inbox.push", "docs.write"],
+  "defaultPinToNav": false
+}

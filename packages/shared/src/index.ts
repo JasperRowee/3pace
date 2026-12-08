@@ -144,6 +144,12 @@ declare module "./models.ts" {
     ownerName?: string | null;
     sharedByName?: string | null;
     sharedByFriendId?: string | null;
+    /** Pin this MiniApp as a top-level shortcut in the left navigation rail */
+    pinnedToNav?: boolean;
+    /** Built-in MiniApp Store catalog slug if installed from store */
+    storeSlug?: string | null;
+    /** Optional emoji/glyph icon from MiniApp Store */
+    icon?: string;
   }
 }
 

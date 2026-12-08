@@ -1,0 +1,605 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>短视频分镜脚本表</title>
+<style>
+  :root {
+    color-scheme: light;
+    --canvas: #fff; --panel: #f7f7f8; --ink: #111113; --quiet: #606066;
+    --edge: rgba(0,0,0,.11); --hover: #ebebed; --inverse: #fff; --focus: #717178;
+    font: 15px/1.5 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  html[data-theme="dark"] {
+    color-scheme: dark;
+    --canvas: #141414; --panel: #1c1c1d; --ink: #f2f2f3; --quiet: #acacb2;
+    --edge: rgba(255,255,255,.13); --hover: #29292b; --inverse: #141414; --focus: #a4a4ac;
+  }
+  @media (prefers-color-scheme: dark) {
+    html:not([data-theme="light"]) {
+      color-scheme: dark;
+      --canvas: #141414; --panel: #1c1c1d; --ink: #f2f2f3; --quiet: #acacb2;
+      --edge: rgba(255,255,255,.13); --hover: #29292b; --inverse: #141414; --focus: #a4a4ac;
+    }
+  }
+  *, *::before, *::after { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; background: var(--canvas); color: var(--ink); }
+  button, select, input, textarea { font: inherit; color: inherit; }
+  button, select { cursor: pointer; }
+  button { background: var(--canvas); border: 1px solid var(--edge); border-radius: 9px; min-height: 40px; padding: 7px 13px; }
+  button:hover:not(:disabled) { background: var(--hover); }
+  button:disabled { opacity: .42; cursor: default; }
+  :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+  button.primary { background: var(--ink); color: var(--inverse); border-color: transparent; }
+  button.primary:hover:not(:disabled) { background: var(--quiet); }
+  .shell { max-width: 1272px; margin: 0 auto; padding: 36px max(24px, env(safe-area-inset-right)) calc(48px + env(safe-area-inset-bottom)) max(24px, env(safe-area-inset-left)); }
+  .masthead, .section-head, .toolbar, .row-actions, .feedback { display: flex; align-items: center; gap: 9px; }
+  .masthead { justify-content: space-between; align-items: end; padding-bottom: 24px; border-bottom: 1px solid var(--edge); gap: 20px; }
+  h1, h2, p { margin: 0; }
+  h1 { font-size: clamp(25px, 3.1vw, 36px); line-height: 1.18; letter-spacing: -.045em; }
+  h2 { font-size: 16px; letter-spacing: -.016em; }
+  .subtitle, .hint, .feedback, #save-status, .timing { color: var(--quiet); font-size: 13px; }
+  .subtitle { margin-top: 7px; }
+  .toolbar { flex-wrap: wrap; }
+  #projects { appearance: none; max-width: 220px; min-width: 0; overflow: hidden; text-overflow: ellipsis; background: var(--panel); border: 1px solid var(--edge); border-radius: 9px; min-height: 40px; padding: 7px 31px 7px 11px; }
+  .picker { position: relative; display: inline-flex; min-width: 0; }
+  .picker::after { content: ''; position: absolute; width: 7px; height: 7px; border-bottom: 1px solid; border-right: 1px solid; transform: rotate(45deg); top: 15px; right: 13px; pointer-events: none; }
+  .feedback { min-height: 46px; justify-content: space-between; padding-block: 5px; }
+  #status { min-width: 0; overflow-wrap: anywhere; }
+  #save-status { flex-shrink: 0; }
+  #undo { min-height: 32px; padding: 3px 9px; }
+  .workspace { display: grid; grid-template-columns: minmax(230px, .78fr) minmax(0, 2.25fr); gap: 24px; align-items: start; }
+  .sidebar, .content { display: grid; gap: 16px; min-width: 0; }
+  .panel { background: var(--panel); border: 1px solid var(--edge); border-radius: 16px; padding: 16px; min-width: 0; }
+  .panel > h2 { margin-bottom: 12px; }
+  #brief { display: grid; gap: 10px; }
+  label.field { display: grid; gap: 4px; min-width: 0; font-size: 12px; color: var(--quiet); }
+  input, textarea { width: 100%; min-width: 0; border: 1px solid var(--edge); background: var(--canvas); border-radius: 8px; padding: 8px 9px; color: var(--ink); }
+  input { min-height: 40px; }
+  textarea { display: block; resize: vertical; line-height: 1.5; }
+  ::placeholder { color: var(--quiet); opacity: .82; }
+  .section-head { justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .section-head + .timing { margin: 5px 0 12px; }
+  .timing, .shot-time, .shot-index { font-variant-numeric: tabular-nums; }
+  .tool-row { display: flex; flex-wrap: wrap; gap: 8px; }
+  .ghost { background: transparent; }
+  .shots { display: grid; gap: 9px; }
+  .shot { background: var(--canvas); border: 1px solid var(--edge); border-radius: 11px; padding: 11px; }
+  .shot-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+  .shot-index { font-weight: 650; }
+  .shot-time { margin-left: 8px; color: var(--quiet); font-size: 12px; white-space: nowrap; }
+  .shot-fields { display: grid; grid-template-columns: minmax(58px, .5fr) minmax(0, 1fr) minmax(0, 1.65fr) minmax(0, 1.65fr); gap: 8px; }
+  .shot-fields textarea { min-height: 70px; }
+  .row-actions { gap: 4px; }
+  .row-actions button { min-height: 36px; min-width: 36px; padding: 3px; }
+  .props { list-style: none; margin: 0 0 10px; padding: 0; display: grid; gap: 7px; }
+  .prop { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 4px; }
+  .prop input[type="checkbox"] { width: 17px; min-height: 0; height: 17px; accent-color: var(--ink); cursor: pointer; }
+  .prop-check { display: grid; place-items: center; width: 36px; min-height: 40px; cursor: pointer; }
+  .prop:has(input:checked) input[data-field="name"] { color: var(--quiet); }
+  .prop button { padding: 3px 9px; }
+  .empty { border: 1px dashed var(--edge); border-radius: 12px; padding: 24px 16px; text-align: center; color: var(--quiet); }
+  .empty button { margin-top: 12px; }
+  .project-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+  .spinner { width: 13px; height: 13px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; display: inline-block; vertical-align: -2px; margin-right: 6px; animation: spin .8s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }
+  dialog { width: min(92vw, 680px); max-height: 80vh; color: var(--ink); background: var(--canvas); border: 1px solid var(--edge); border-radius: 16px; padding: 16px; }
+  dialog::backdrop { background: rgba(0,0,0,.45); }
+  dialog textarea { margin-top: 10px; }
+  .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  @media (max-width: 850px) {
+    .workspace { grid-template-columns: 1fr; gap: 16px; }
+    .sidebar, .content { display: contents; }
+    .brief-panel { order: 0; } .hook-panel { order: 1; } .shots-panel { order: 2; } .props-panel { order: 3; } .project-actions { order: 4; }
+  }
+  @media (max-width: 560px) {
+    .shell { padding: 23px max(14px, env(safe-area-inset-right)) calc(28px + env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left)); }
+    .masthead { flex-direction: column; align-items: stretch; gap: 15px; padding-bottom: 14px; }
+    .toolbar .picker { flex: 1; } #projects { width: 100%; max-width: none; }
+    button, #projects { min-height: 44px; }
+    .panel { padding: 12px; }
+    .shot-fields { grid-template-columns: minmax(0, .65fr) minmax(0, 1.35fr); }
+    .shot-fields .wide { grid-column: 1 / -1; }
+    .row-actions button { min-height: 44px; min-width: 44px; }
+    input, textarea, #projects { font-size: 16px; }
+  }
+</style>
+</head>
+<body>
+<main class="shell">
+  <header class="masthead">
+    <div><h1>短视频分镜脚本表</h1><p class="subtitle">从黄金开头到道具核对，把拍摄安排在一张表里。</p></div>
+    <div class="toolbar">
+      <label class="picker"><span class="sr-only">切换脚本</span><select id="projects" disabled></select></label>
+      <button type="button" id="new-project" disabled>新建脚本</button>
+    </div>
+  </header>
+  <div class="feedback">
+    <span id="status" role="status" aria-live="polite">正在读取脚本…</span>
+    <button type="button" id="undo" hidden>撤销</button>
+    <span id="save-status" hidden></span>
+  </div>
+  <div class="empty" id="empty" hidden><p>还没有脚本。</p><button type="button" id="empty-new">新建脚本</button></div>
+  <div class="workspace" id="workspace" hidden>
+    <aside class="sidebar" aria-label="拍摄设置">
+      <section class="panel brief-panel" aria-labelledby="brief-heading">
+        <h2 id="brief-heading">拍摄设置</h2>
+        <form id="brief">
+          <label class="field">脚本名称<input id="title" maxlength="100" placeholder="未命名脚本"></label>
+          <label class="field">视频主题<input id="topic" required maxlength="240" placeholder="例如：在家拍出冰美式广告"></label>
+          <label class="field">目标时长（秒）<input id="duration" type="number" inputmode="numeric" min="5" max="600" required></label>
+          <button class="primary" type="submit" id="generate">隐身 AI 生成新脚本</button>
+          <p class="hint">根据主题和时长创建独立脚本。</p>
+        </form>
+      </section>
+      <section class="panel props-panel" aria-labelledby="props-heading">
+        <h2 id="props-heading">拍摄道具</h2>
+        <ul class="props" id="props"></ul>
+        <button type="button" id="add-prop">添加道具</button>
+      </section>
+    </aside>
+    <div class="content">
+      <section class="panel hook-panel" aria-labelledby="hook-heading">
+        <h2 id="hook-heading">黄金开头</h2>
+        <label class="field"><span class="sr-only">黄金开头</span><textarea id="hook" rows="2" maxlength="1000" placeholder="前三秒用什么画面或一句话留住观众？"></textarea></label>
+      </section>
+      <section class="panel shots-panel" aria-labelledby="shots-heading">
+        <div class="section-head"><h2 id="shots-heading">分镜表</h2><button type="button" id="add-shot">添加镜头</button></div>
+        <p class="timing" id="timing"></p>
+        <div class="shots" id="shots"></div>
+      </section>
+      <div class="project-actions" aria-label="脚本操作">
+        <button type="button" id="copy">复制 Markdown</button>
+        <button type="button" id="download">下载 Markdown</button>
+        <button type="button" id="delete-project" class="ghost">删除脚本</button>
+      </div>
+    </div>
+  </div>
+</main>
+<dialog id="copy-dialog" aria-labelledby="copy-heading">
+  <div class="section-head"><h2 id="copy-heading">手动复制脚本</h2><form method="dialog"><button>关闭</button></form></div>
+  <textarea id="copy-text" rows="12" readonly aria-label="Markdown 脚本"></textarea>
+</dialog>
+<script>
+  'use strict';
+  const $ = id => document.getElementById(id);
+  const storageKey = 'storyboards-v1';
+  const mirrorKey = '3pace.video-storyboard.' + storageKey;
+  const text = (value, max) => typeof value === 'string' ? value.trim().slice(0, max) : '';
+  const uid = () => globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const makeShot = (seconds = 3, framing = '', visual = '', dialogue = '') => ({ id: uid(), seconds, framing, visual, dialogue });
+  const makeProp = (name = '', ready = false) => ({ id: uid(), name, ready });
+  const makeProject = () => ({ id: uid(), title: '', topic: '', duration: 30, hook: '', shots: [], props: [] });
+  const displayTitle = project => project.title.trim() || '未命名脚本';
+  const start = () => {
+    const project = {
+      ...makeProject(), title: '厨房冰美式 · 30 秒', topic: '在家拍一支冰美式短片，用冰块声和咖啡分层做开头',
+      hook: '冰块落入玻璃杯，声响先到，咖啡还没露面。字幕：「不用咖啡机，也能拍出这一杯。」',
+      shots: [
+        makeShot(3, '俯拍特写', '冰块依次落入空杯。最后一颗落下时切黑半拍。', '同期声：三声清脆的碰杯声。'),
+        makeShot(7, '侧面近景', '斜侧逆光，沿杯壁倒入冷水，保留冰块反光。', '旁白：三块冰，半杯冷水。'),
+        makeShot(10, '固定特写', '缓慢注入浓缩液，锁定曝光，拍清深浅分层。', '旁白：咖啡慢慢倒，留两秒给分层。'),
+        makeShot(6, '中近景', '手把杯子推到窗边，镜头跟着杯子移动。', '同期声：杯底擦过桌面。'),
+        makeShot(4, '静止收尾', '杯壁挂水珠，右侧留白放配方字幕。', '字幕：浓缩 40 ml / 冷水 120 ml。')
+      ],
+      props: [makeProp('透明直身玻璃杯', true), makeProp('方冰 3–5 块'), makeProp('浓缩咖啡 40 ml'), makeProp('白卡纸（窗边补光）')]
+    };
+    return { updatedAt: 0, activeId: project.id, projects: [project] };
+  };
+  const validState = value => Number.isFinite(value?.updatedAt) && Array.isArray(value.projects);
+  let state;
+  let undoAction;
+  let generating = false;
+  let saveTimer;
+  let pendingSave;
+  let writing = false;
+  let lastLocalSave = false;
+  const active = () => state.projects.find(project => project.id === state.activeId);
+  function note(message, undo) {
+    $('status').textContent = message;
+    undoAction = undo;
+    $('undo').hidden = !undo;
+  }
+  function readMirror() {
+    try { return JSON.parse(localStorage.getItem(mirrorKey)); } catch { return null; }
+  }
+  function writeMirror(value) {
+    try { localStorage.setItem(mirrorKey, JSON.stringify(value)); return true; } catch { return false; }
+  }
+  function save() {
+    state.updatedAt = Math.max(Date.now(), state.updatedAt + 1);
+    lastLocalSave = writeMirror(state);
+    $('save-status').textContent = lastLocalSave ? '已存本机' : '待保存';
+    if (window.threePaceApp?.storage?.set) {
+      pendingSave = JSON.parse(JSON.stringify(state));
+      clearTimeout(saveTimer);
+      saveTimer = setTimeout(flushSave, 240);
+    } else if (!lastLocalSave) {
+      $('save-status').textContent = '保存失败';
+    }
+  }
+  async function flushSave() {
+    if (writing || !pendingSave) return;
+    writing = true;
+    try {
+      while (pendingSave) {
+        const snapshot = pendingSave;
+        pendingSave = undefined;
+        try {
+          await window.threePaceApp.storage.set(storageKey, snapshot);
+          if (!pendingSave) $('save-status').textContent = '已保存';
+        } catch {
+          if (!pendingSave) $('save-status').textContent = lastLocalSave ? '已存本机' : '保存失败';
+        }
+      }
+    } finally { writing = false; }
+  }
+  async function initialize() {
+    const local = readMirror();
+    let remote;
+    let timeout;
+    const timeoutToken = Symbol();
+    let fetched = false;
+    try {
+      if (window.threePaceApp?.storage?.get) {
+        remote = await Promise.race([
+          window.threePaceApp.storage.get(storageKey),
+          new Promise(resolve => { timeout = setTimeout(resolve, 1800, timeoutToken); })
+        ]);
+        fetched = remote !== timeoutToken;
+      }
+    } catch { /* Standalone and offline sessions can recover from the local copy. */ }
+    finally { clearTimeout(timeout); }
+    const useLocal = validState(local) && (!validState(remote) || local.updatedAt > remote.updatedAt);
+    state = useLocal ? local : validState(remote) ? remote : start();
+    if (validState(remote) && !useLocal) writeMirror(state);
+    if (useLocal && fetched && window.threePaceApp?.storage?.set) save();
+    if (!active()) state.activeId = state.projects[0]?.id ?? null;
+    $('new-project').disabled = false;
+    note('');
+    render();
+  }
+  function renderPicker() {
+    const select = $('projects');
+    select.replaceChildren(...state.projects.map(project => new Option(displayTitle(project), project.id)));
+    if (!state.projects.length) select.add(new Option('无脚本', ''));
+    select.value = state.activeId ?? '';
+    select.disabled = !state.projects.length;
+  }
+  function render() {
+    const project = active();
+    renderPicker();
+    $('workspace').hidden = !project;
+    $('empty').hidden = Boolean(project);
+    $('save-status').hidden = !project;
+    if (!project) return;
+    for (const key of ['title', 'topic', 'duration', 'hook']) $(key).value = project[key];
+    renderShots(project);
+    renderProps(project);
+  }
+  function field(caption, control, key, value, options = {}) {
+    const label = document.createElement('label');
+    label.className = options.wide ? 'field wide' : 'field';
+    label.append(caption);
+    const input = document.createElement(control);
+    input.dataset.field = key;
+    Object.assign(input, options.attributes);
+    input.value = value;
+    label.append(input);
+    return label;
+  }
+  function action(label, symbol, name) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'ghost';
+    button.dataset.action = name;
+    button.title = label;
+    button.setAttribute('aria-label', label);
+    button.textContent = symbol;
+    return button;
+  }
+  function renderShots(project) {
+    $('shots').replaceChildren(...project.shots.map((shot, index) => {
+      const card = document.createElement('article');
+      card.className = 'shot';
+      card.dataset.id = shot.id;
+      card.innerHTML = '<div class="shot-head"><div><span class="shot-index"></span><span class="shot-time"></span></div><div class="row-actions"></div></div><div class="shot-fields"></div>';
+      card.querySelector('.shot-index').textContent = `镜头 ${String(index + 1).padStart(2, '0')}`;
+      const up = action(`上移镜头 ${index + 1}`, '↑', 'up');
+      const down = action(`下移镜头 ${index + 1}`, '↓', 'down');
+      up.disabled = index === 0;
+      down.disabled = index === project.shots.length - 1;
+      card.querySelector('.row-actions').append(up, down, action(`删除镜头 ${index + 1}`, '×', 'delete'));
+      card.querySelector('.shot-fields').append(
+        field('时长（秒）', 'input', 'seconds', shot.seconds, { attributes: { type: 'number', inputMode: 'numeric', min: 1, max: 600 } }),
+        field('景别 / 运镜', 'input', 'framing', shot.framing, { attributes: { maxLength: 100, placeholder: '如：固定特写' } }),
+        field('画面', 'textarea', 'visual', shot.visual, { wide: true, attributes: { rows: 2, maxLength: 1200, placeholder: '主体、动作、光线' } }),
+        field('台词 / 声音', 'textarea', 'dialogue', shot.dialogue, { wide: true, attributes: { rows: 2, maxLength: 1200, placeholder: '旁白、字幕或同期声' } })
+      );
+      return card;
+    }));
+    if (!project.shots.length) {
+      const empty = document.createElement('p');
+      empty.className = 'empty';
+      empty.textContent = '还没有镜头。';
+      $('shots').append(empty);
+    }
+    refreshTiming(project);
+  }
+  const timecode = seconds => `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+  function refreshTiming(project) {
+    let elapsed = 0;
+    $('shots').querySelectorAll('.shot-time').forEach((label, index) => {
+      const end = elapsed + project.shots[index].seconds;
+      label.textContent = `${timecode(elapsed)}–${timecode(end)}`;
+      elapsed = end;
+    });
+    const difference = elapsed - project.duration;
+    const gap = difference === 0 ? '符合目标时长' : difference > 0 ? `超出 ${difference} 秒` : `还差 ${-difference} 秒`;
+    $('timing').textContent = `${project.shots.length} 个镜头 · ${elapsed} / ${project.duration} 秒 · ${gap}`;
+  }
+  function renderProps(project) {
+    $('props').replaceChildren(...project.props.map((prop, index) => {
+      const row = document.createElement('li');
+      row.className = 'prop';
+      row.dataset.id = prop.id;
+      const check = document.createElement('label');
+      check.className = 'prop-check';
+      const ready = document.createElement('input');
+      ready.type = 'checkbox';
+      ready.checked = prop.ready;
+      ready.dataset.field = 'ready';
+      ready.setAttribute('aria-label', `道具 ${index + 1} 已备齐`);
+      check.append(ready);
+      const name = document.createElement('input');
+      name.dataset.field = 'name';
+      name.value = prop.name;
+      name.maxLength = 150;
+      name.placeholder = '道具名称';
+      name.setAttribute('aria-label', `道具 ${index + 1} 名称`);
+      row.append(check, name, action(`删除道具 ${index + 1}`, '×', 'delete'));
+      return row;
+    }));
+  }
+  function addProject() {
+    const project = makeProject();
+    state.projects.unshift(project);
+    state.activeId = project.id;
+    save();
+    render();
+    $('title').focus();
+  }
+  $('new-project').onclick = addProject;
+  $('empty-new').onclick = addProject;
+  $('projects').onchange = event => { state.activeId = event.target.value; save(); render(); };
+  $('undo').onclick = () => { const restore = undoAction; note('已撤销删除。'); restore?.(); };
+  $('delete-project').onclick = () => {
+    const project = active();
+    const index = state.projects.indexOf(project);
+    state.projects.splice(index, 1);
+    state.activeId = state.projects[Math.min(index, state.projects.length - 1)]?.id ?? null;
+    save();
+    render();
+    note(`已删除「${displayTitle(project)}」。`, () => {
+      state.projects.splice(index, 0, project);
+      state.activeId = project.id;
+      save();
+      render();
+    });
+  };
+  for (const key of ['title', 'topic', 'duration', 'hook']) {
+    $(key).oninput = event => {
+      const input = event.target;
+      if (key === 'duration' && !input.validity.valid) return;
+      const project = active();
+      project[key] = key === 'duration' ? input.valueAsNumber : input.value;
+      if (key === 'title') $('projects').selectedOptions[0].textContent = displayTitle(project);
+      if (key === 'duration') refreshTiming(project);
+      save();
+    };
+  }
+  $('add-shot').onclick = () => {
+    const project = active();
+    const remaining = project.duration - project.shots.reduce((sum, shot) => sum + shot.seconds, 0);
+    project.shots.push(makeShot(remaining > 0 ? Math.min(5, remaining) : 3));
+    save();
+    renderShots(project);
+    $('shots').lastElementChild.querySelector('[data-field="visual"]').focus();
+  };
+  $('shots').oninput = event => {
+    const input = event.target;
+    const fieldName = input.dataset.field;
+    if (!fieldName) return;
+    const project = active();
+    const shot = project.shots.find(item => item.id === input.closest('.shot').dataset.id);
+    if (fieldName === 'seconds') {
+      if (!input.value || !input.validity.valid) return;
+      shot.seconds = input.valueAsNumber;
+      refreshTiming(project);
+    } else { shot[fieldName] = input.value; }
+    save();
+  };
+  $('shots').addEventListener('focusout', event => {
+    const input = event.target;
+    if (input.dataset.field !== 'seconds' || (input.value && input.validity.valid)) return;
+    const shot = active().shots.find(item => item.id === input.closest('.shot').dataset.id);
+    if (shot) input.value = shot.seconds;
+  });
+  $('shots').onclick = event => {
+    const button = event.target.closest('button[data-action]');
+    if (!button) return;
+    const project = active();
+    const index = project.shots.findIndex(shot => shot.id === button.closest('.shot').dataset.id);
+    const [shot] = project.shots.splice(index, 1);
+    if (button.dataset.action === 'delete') {
+      note(`已删除镜头 ${index + 1}。`, () => {
+        project.shots.splice(index, 0, shot);
+        save();
+        if (active() === project) renderShots(project);
+      });
+    } else {
+      project.shots.splice(index + (button.dataset.action === 'up' ? -1 : 1), 0, shot);
+    }
+    save();
+    renderShots(project);
+    if (button.dataset.action !== 'delete') {
+      const row = [...$('shots').children].find(item => item.dataset.id === shot.id);
+      const sameAction = row.querySelector(`button[data-action="${button.dataset.action}"]:enabled`);
+      (sameAction ?? row.querySelector('button:enabled')).focus();
+    } else { $('add-shot').focus(); }
+  };
+  $('add-prop').onclick = () => {
+    const project = active();
+    project.props.push(makeProp());
+    save();
+    renderProps(project);
+    $('props').lastElementChild.querySelector('[data-field="name"]').focus();
+  };
+  $('props').oninput = event => {
+    const input = event.target;
+    if (!input.dataset.field) return;
+    const prop = active().props.find(item => item.id === input.closest('.prop').dataset.id);
+    if (input.dataset.field === 'ready') prop.ready = input.checked;
+    else prop.name = input.value;
+    save();
+  };
+  $('props').onclick = event => {
+    const button = event.target.closest('button[data-action="delete"]');
+    if (!button) return;
+    const project = active();
+    const index = project.props.findIndex(prop => prop.id === button.closest('.prop').dataset.id);
+    const [prop] = project.props.splice(index, 1);
+    save();
+    renderProps(project);
+    $('add-prop').focus();
+    note('已删除道具。', () => {
+      project.props.splice(index, 0, prop);
+      save();
+      if (active() === project) renderProps(project);
+    });
+  };
+
+  function parseScript(raw, topic, duration) {
+    let draft;
+    try {
+      const reply = String(raw).trim();
+      const fenced = reply.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+      draft = JSON.parse(fenced ? fenced[1] : reply);
+    } catch { throw new Error('AI 返回的格式无法读取，请再试一次。'); }
+    const hook = text(draft?.hook, 1000);
+    const rows = draft?.shots;
+    if (!hook || !Array.isArray(rows) || !rows.length || rows.length > Math.min(duration, 20)) {
+      throw new Error('AI 返回的开头或镜头不完整，请再试一次。');
+    }
+    const shots = rows.map(row => makeShot(Number(row?.seconds), text(row?.framing, 100), text(row?.visual, 1200), text(row?.dialogue, 1200)));
+    if (shots.some(shot => !shot.visual || !Number.isInteger(shot.seconds) || shot.seconds < 1 || shot.seconds > 600)) {
+      throw new Error('AI 返回的画面或镜头时长有误，请再试一次。');
+    }
+    const total = shots.reduce((sum, shot) => sum + shot.seconds, 0);
+    if (duration !== total) {
+      let allocated = 0;
+      let weight = 0;
+      shots.forEach(shot => {
+        weight += shot.seconds;
+        const next = Math.round(weight * (duration - shots.length) / total);
+        shot.seconds = 1 + next - allocated;
+        allocated = next;
+      });
+    }
+    const props = Array.isArray(draft.props) ? [...new Set(draft.props.map(name => text(name, 150)).filter(Boolean))].slice(0, 30) : [];
+    return { id: uid(), title: text(draft.title, 100) || topic.slice(0, 100), topic, duration, hook, shots, props: props.map(name => makeProp(name)) };
+  }
+  $('brief').onsubmit = async event => {
+    event.preventDefault();
+    if (generating) return;
+    const topic = $('topic').value.trim();
+    if (!topic) { note('请先填写视频主题。'); $('topic').focus(); return; }
+    const duration = $('duration').valueAsNumber;
+    if (!window.threePaceApp?.ai?.run || window.threePaceApp.offline) {
+      note('当前无法连接隐身 AI，仍可手动编写和保存脚本。');
+      return;
+    }
+    const sourceId = state.activeId;
+    const button = $('generate');
+    generating = true;
+    button.disabled = true;
+    button.setAttribute('aria-busy', 'true');
+    button.innerHTML = '<span class="spinner" aria-hidden="true"></span>正在生成…';
+    note('隐身 AI 正在生成分镜。');
+    try {
+      const system = '你是短视频编导。只输出合法 JSON，不附解释。用简体中文，台词适合直接拍摄，镜头细节和道具应便于落地。';
+      const prompt = `创作一支 ${duration} 秒的短视频。主题：${JSON.stringify(topic)}。首镜在 3 秒内给出抓人的画面或台词。镜头按播放顺序排列，最多 20 个，每个时长至少 1 秒，整数秒合计 ${duration}。dialogue 写旁白、字幕或同期声。props 只列实际需要的道具。格式：{"title":"脚本标题","hook":"黄金开头","shots":[{"seconds":3,"framing":"景别或运镜","visual":"画面","dialogue":"台词或声音"}],"props":["道具名称"]}`;
+      let response;
+      try { response = await window.threePaceApp?.ai?.run({ prompt, system, hidden: true }); }
+      catch { throw new Error('暂时无法连接隐身 AI，请稍后重试。'); }
+      if (!response?.ok || !response.text) throw new Error('隐身 AI 未返回脚本，请稍后重试。');
+      const project = parseScript(response.text, topic, duration);
+      state.projects.unshift(project);
+      if (state.activeId === sourceId || !active()) state.activeId = project.id;
+      save();
+      render();
+      note(`已生成「${displayTitle(project)}」。`);
+    } catch (error) {
+      note(error instanceof Error ? error.message : '暂时无法生成脚本，请稍后重试。');
+    } finally {
+      generating = false;
+      button.disabled = false;
+      button.removeAttribute('aria-busy');
+      button.textContent = '隐身 AI 生成新脚本';
+    }
+  };
+
+  const markdownText = value => value.trim().replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replace(/[\\`*_\[\]]/g, '\\$&');
+  const cell = value => markdownText(value).replaceAll('|', '&#124;').replace(/\r?\n/g, '<br>') || '—';
+  function exportScript(project) {
+    let elapsed = 0;
+    const rows = project.shots.map((shot, index) => {
+      const timing = `${timecode(elapsed)}–${timecode(elapsed += shot.seconds)}`;
+      return `| ${index + 1} | ${timing} | ${cell(shot.framing)} | ${cell(shot.visual)} | ${cell(shot.dialogue)} |`;
+    });
+    const heading = markdownText(displayTitle(project));
+    const props = project.props.filter(prop => prop.name.trim()).map(prop => `- [${prop.ready ? 'x' : ' '}] ${markdownText(prop.name)}`);
+    return [
+      `# ${heading}`, '', `**主题** ${markdownText(project.topic) || '—'}`, `**时长** ${elapsed} 秒 / 目标 ${project.duration} 秒`,
+      '', '## 黄金开头', '', markdownText(project.hook) || '—', '', '## 分镜表', '',
+      '| 镜头 | 时间 | 景别 / 运镜 | 画面 | 台词 / 声音 |', '| --- | --- | --- | --- | --- |', ...rows,
+      '', '## 拍摄道具', '', ...(props.length ? props : ['—']), ''
+    ].join('\n');
+  }
+  $('copy').onclick = async () => {
+    const content = exportScript(active());
+    try {
+      if (await window.threePaceApp?.clipboard?.copyText(content)) { note('已复制 Markdown。'); return; }
+    } catch { /* Try the browser clipboard. */ }
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(content);
+        note('已复制 Markdown。');
+        return;
+      }
+    } catch { /* Show selectable text when clipboard access is restricted. */ }
+    $('copy-text').value = content;
+    $('copy-dialog').showModal();
+    $('copy-text').focus();
+    $('copy-text').select();
+  };
+  $('download').onclick = () => {
+    const project = active();
+    const url = URL.createObjectURL(new Blob([exportScript(project)], { type: 'text/markdown;charset=utf-8' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `${displayTitle(project).replace(/[\\/:*?"<>|]/g, '_')}.md`;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+  document.addEventListener('visibilitychange', () => { if (document.hidden) flushSave(); });
+  initialize();
+</script>
+</body>
+</html>

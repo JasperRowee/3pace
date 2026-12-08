@@ -1,0 +1,463 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>GitHub 每日技术雷达</title>
+<style>
+  :root {
+    --bg: #ffffff; --surface: #f7f7f8; --raised: #efeff1; --ink: #111113; --ink2: #4a4a50; --ink3: #8a8a92;
+    --line: rgba(0,0,0,0.08); --line2: rgba(0,0,0,0.14); --accent: #111113; --on-accent: #ffffff;
+    --ok: #1f9d55; --warn: #c27a12; --danger: #d93a3a;
+    --ease: cubic-bezier(0.22, 1, 0.36, 1);
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #121212; --surface: #1a1a1c; --raised: #242426; --ink: #f2f2f2; --ink2: #c4c4c4; --ink3: #8e8e93;
+      --line: rgba(255,255,255,0.08); --line2: rgba(255,255,255,0.16); --accent: #f2f2f2; --on-accent: #121212;
+      --ok: #3fcf7f; --warn: #e6b85c; --danger: #ff6b6b; color-scheme: dark;
+    }
+  }
+  html[data-theme="dark"] {
+    --bg: #121212; --surface: #1a1a1c; --raised: #242426; --ink: #f2f2f2; --ink2: #c4c4c4; --ink3: #8e8e93;
+    --line: rgba(255,255,255,0.08); --line2: rgba(255,255,255,0.16); --accent: #f2f2f2; --on-accent: #121212;
+    --ok: #3fcf7f; --warn: #e6b85c; --danger: #ff6b6b; color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { margin: 0; background: var(--bg); color: var(--ink); }
+  body { font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Geist", "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif; -webkit-font-smoothing: antialiased; }
+  .mono { font-variant-numeric: tabular-nums; font-family: "Geist Mono", "SF Mono", ui-monospace, Menlo, monospace; }
+  button, input, textarea { font: inherit; color: inherit; }
+  button { cursor: pointer; border: 0; background: none; transition: transform .18s var(--ease), background .18s var(--ease), opacity .18s; }
+  button:active { transform: scale(0.97); }
+  button:disabled { opacity: .45; cursor: default; }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: max(20px, env(safe-area-inset-top)) 20px max(32px, env(safe-area-inset-bottom)); }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 18px; flex-wrap: wrap; }
+  h1 { font-size: 20px; font-weight: 600; letter-spacing: -0.01em; margin: 0; }
+  .sub { color: var(--ink3); font-size: 12px; }
+  .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .btn { height: 32px; padding: 0 14px; border-radius: 999px; font-size: 13px; font-weight: 500; background: var(--raised); color: var(--ink); white-space: nowrap; display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+  .btn:hover { background: var(--line2); }
+  .btn.primary { background: var(--accent); color: var(--on-accent); }
+  .btn.primary:hover { opacity: .88; }
+  .btn.ghost { background: transparent; border: .5px solid var(--line2); }
+  .btn.sm { height: 26px; padding: 0 10px; font-size: 12px; }
+  .icon-btn { width: 28px; height: 28px; border-radius: 8px; display: grid; place-items: center; color: var(--ink3); }
+  .icon-btn:hover { background: var(--raised); color: var(--ink); }
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 16px; }
+  .stat { background: var(--surface); border: .5px solid var(--line); border-radius: 14px; padding: 12px 14px; }
+  .stat .label { font-size: 12px; color: var(--ink3); }
+  .stat .val { font-size: 20px; font-weight: 600; letter-spacing: -0.02em; margin-top: 2px; }
+  .grid { display: grid; grid-template-columns: 320px 1fr; gap: 16px; align-items: start; }
+  .grid > div { min-width: 0; }
+  .card { background: var(--surface); border: .5px solid var(--line); border-radius: 18px; padding: 16px; }
+  .card + .card { margin-top: 16px; }
+  .card h2 { font-size: 13px; font-weight: 600; margin: 0 0 12px; color: var(--ink2); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .search { display: flex; align-items: center; gap: 8px; height: 36px; padding: 0 12px; border-radius: 12px; background: var(--bg); border: .5px solid var(--line2); margin-bottom: 10px; color: var(--ink3); }
+  .search input { flex: 1; border: 0; outline: 0; background: transparent; min-width: 0; color: var(--ink); }
+  .seg { display: inline-flex; background: var(--raised); border-radius: 999px; padding: 3px; }
+  .seg button { padding: 3px 12px; border-radius: 999px; font-size: 12px; color: var(--ink3); white-space: nowrap; }
+  .seg button.on { background: var(--bg); color: var(--ink); box-shadow: 0 0 0 .5px var(--line2); }
+  .list { display: flex; flex-direction: column; gap: 2px; margin: 0 -6px; }
+  .item { text-align: left; display: grid; grid-template-columns: 1fr auto; gap: 2px 10px; padding: 10px; border-radius: 12px; width: 100%; }
+  .item:hover { background: var(--raised); }
+  .item.on { background: var(--bg); box-shadow: 0 0 0 .5px var(--line2); }
+  .item .n { font-weight: 600; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .item .m { font-size: 12px; color: var(--ink3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .item .v { text-align: right; font-size: 12px; font-weight: 600; }
+  .dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--ink); margin-left: 6px; vertical-align: middle; }
+  .tag { display: inline-flex; align-items: center; height: 20px; padding: 0 8px; border-radius: 999px; font-size: 11px; background: var(--raised); color: var(--ink2); white-space: nowrap; }
+  .tag.major { background: var(--accent); color: var(--on-accent); }
+  .tag.minor { background: transparent; border: .5px solid var(--line2); }
+  .tag.risk-high { color: var(--danger); background: transparent; border: .5px solid var(--danger); }
+  .tag.risk-mid { color: var(--warn); background: transparent; border: .5px solid var(--warn); }
+  .detail-head { display: flex; justify-content: space-between; gap: 12px; align-items: flex-start; flex-wrap: wrap; }
+  .detail-head h3 { margin: 0; font-size: 18px; font-weight: 600; letter-spacing: -0.01em; word-break: break-all; }
+  .detail-head a { color: var(--ink3); font-size: 12px; text-decoration: none; }
+  .notes { color: var(--ink2); font-size: 13px; margin: 10px 0 0; }
+  .rel { border-top: .5px solid var(--line); padding: 14px 0; }
+  .rel:first-child { border-top: 0; padding-top: 4px; }
+  .rel-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .rel-head .ver { font-weight: 600; font-size: 15px; }
+  .rel-head .sp { flex: 1; }
+  .rel.unread .ver::after { content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--ink); margin-left: 8px; vertical-align: middle; }
+  .raw { white-space: pre-wrap; font-size: 12.5px; color: var(--ink2); margin: 8px 0 0; background: var(--bg); border: .5px solid var(--line); border-radius: 12px; padding: 10px 12px; max-height: 180px; overflow: auto; }
+  .digest { white-space: pre-wrap; font-size: 13px; margin-top: 8px; padding: 10px 12px; border-radius: 12px; border-left: 2px solid var(--ink); background: var(--bg); }
+  .ai-out { white-space: pre-wrap; font-size: 13.5px; line-height: 1.65; background: var(--bg); border: .5px solid var(--line); border-radius: 14px; padding: 14px; min-height: 80px; color: var(--ink); }
+  .ai-out.empty { color: var(--ink3); }
+  .spin { width: 14px; height: 14px; border-radius: 50%; border: 1.5px solid currentColor; border-right-color: transparent; animation: sp .7s linear infinite; display: inline-block; }
+  @keyframes sp { to { transform: rotate(360deg); } }
+  .empty-s { color: var(--ink3); text-align: center; padding: 28px 0; font-size: 13px; }
+  .mask { position: fixed; inset: 0; background: rgba(0,0,0,.32); display: grid; place-items: center; padding: 16px; z-index: 20; animation: fade .2s var(--ease); }
+  @keyframes fade { from { opacity: 0; } }
+  .modal { background: var(--bg); border: .5px solid var(--line2); border-radius: 20px; width: min(520px, 100%); max-height: calc(100vh - 32px); overflow: auto; padding: 20px; box-shadow: 0 24px 60px rgba(0,0,0,.18); }
+  .modal h3 { margin: 0 0 14px; font-size: 16px; }
+  .field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
+  .field label { font-size: 12px; color: var(--ink3); }
+  .field input, .field textarea { border: .5px solid var(--line2); background: var(--surface); border-radius: 12px; padding: 9px 12px; outline: 0; resize: vertical; }
+  .field input:focus, .field textarea:focus { border-color: var(--ink3); }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .toast { position: fixed; left: 50%; bottom: max(24px, env(safe-area-inset-bottom)); transform: translateX(-50%); background: var(--accent); color: var(--on-accent); padding: 8px 16px; border-radius: 999px; font-size: 13px; z-index: 30; animation: fade .2s var(--ease); }
+  @media (max-width: 820px) {
+    .grid { grid-template-columns: 1fr; }
+    .stats { grid-template-columns: repeat(2, 1fr); }
+    .two { grid-template-columns: 1fr; }
+  }
+  @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>GitHub 每日技术雷达</h1>
+      <div class="sub">关注仓库 · 记录 Release · 隐身 AI 提炼重点与升级风险</div>
+    </div>
+    <div class="row">
+      <button class="btn ghost" id="themeBtn" title="切换深浅色">◐</button>
+      <button class="btn ghost" id="resetBtn">清空示例</button>
+      <button class="btn primary" id="addRepoBtn">＋ 关注仓库</button>
+    </div>
+  </header>
+
+  <div class="stats">
+    <div class="stat"><div class="label">关注仓库</div><div class="val mono" id="sRepos">0</div></div>
+    <div class="stat"><div class="label">未读版本</div><div class="val mono" id="sUnread">0</div></div>
+    <div class="stat"><div class="label">近 7 天发布</div><div class="val mono" id="sWeek">0</div></div>
+    <div class="stat"><div class="label">高风险升级</div><div class="val mono" id="sRisk">0</div></div>
+  </div>
+
+  <div class="grid">
+    <div>
+      <div class="card">
+        <h2>仓库 <div class="seg" id="filterSeg"><button data-f="all" class="on">全部</button><button data-f="unread">未读</button><button data-f="core">核心</button></div></h2>
+        <div class="search"><span>⌕</span><input id="q" placeholder="搜索 owner/repo 或标签"></div>
+        <div class="list" id="repoList"></div>
+      </div>
+    </div>
+    <div>
+      <div class="card" id="detail"></div>
+      <div class="card">
+        <h2>今日雷达简报
+          <span class="row">
+            <button class="btn sm primary" id="briefBtn">AI 生成简报</button>
+          </span>
+        </h2>
+        <div class="ai-out empty" id="aiOut">汇总全部未读版本，由隐身 AI 输出「必读变化 / 升级风险 / 建议动作」，不会打扰任何群聊。</div>
+        <div class="row" style="margin-top:10px">
+          <button class="btn sm" id="copyBtn" disabled>复制</button>
+          <button class="btn sm" id="docBtn" disabled>保存到 3pace 文档</button>
+          <button class="btn sm" id="inboxBtn" disabled>推送到收件箱</button>
+          <span class="sp" style="flex:1"></span>
+          <button class="btn sm ghost" id="readAllBtn">全部标为已读</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="mask" id="mask" hidden><div class="modal" id="modal"></div></div>
+
+<script>
+(() => {
+  'use strict';
+  const SDK = window.threePaceApp || null;
+  const KEY = 'github-radar.v1';
+  const $ = (id) => document.getElementById(id);
+  const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const daysAgo = (n) => { const d = new Date(Date.now() - n * 864e5); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0, 10); };
+  const today = () => daysAgo(0);
+  const age = (date) => { const n = Math.round((Date.parse(today()) - Date.parse(date)) / 864e5); return n <= 0 ? '今天' : n === 1 ? '昨天' : n + ' 天前'; };
+  const RISK = { high: '高风险', mid: '需关注', low: '低风险' };
+
+  function semverKind(prev, next) {
+    const p = String(prev || '').replace(/^v/, '').split('.').map((x) => parseInt(x, 10) || 0);
+    const n = String(next || '').replace(/^v/, '').split('.').map((x) => parseInt(x, 10) || 0);
+    if (!prev) return 'minor';
+    if ((n[0] || 0) > (p[0] || 0)) return 'major';
+    if ((n[1] || 0) > (p[1] || 0)) return 'minor';
+    return 'patch';
+  }
+
+  function sample() {
+    const mk = (repo, tags, core, notes, current, rels) => ({ id: uid(), repo, tags, core, notes, current, releases: rels.map((r) => ({ id: uid(), read: false, digest: '', risk: '', ...r })) });
+    return {
+      selected: null,
+      repos: [
+        mk('vercel/next.js', ['前端', '框架'], true, '桌面端 Web 层依赖，升级需同步验证 SSR 与图片优化。', '15.3.0', [
+          { version: 'v16.0.0', date: daysAgo(1), kind: 'major', notes: '- Turbopack 成为默认构建器\n- 移除 legacy `next/image` 导入路径\n- Node.js 最低版本提升至 20.9\n- middleware 重命名为 proxy，旧名称弃用警告', read: false },
+          { version: 'v15.5.2', date: daysAgo(9), kind: 'patch', notes: '- 修复 App Router 并行路由下的缓存失效问题\n- 修复 dev 模式内存泄漏', read: true, risk: 'low', digest: '纯修复版本，可直接升级。' }
+        ]),
+        mk('electron/electron', ['桌面', '运行时'], true, '3pace 桌面壳，关注 Chromium 与 Node ABI 变化。', '38.2.0', [
+          { version: 'v39.0.0', date: daysAgo(3), kind: 'major', notes: '- Chromium 142 / Node 22.20 / V8 14.2\n- 移除已弃用的 `webContents.getPrinters()`\n- macOS 最低支持 12 Monterey\n- `<webview>` 新增 partition 隔离增强' }
+        ]),
+        mk('pnpm/pnpm', ['工具链'], false, 'Monorepo 包管理器。', '10.12.1', [
+          { version: 'v10.18.0', date: daysAgo(5), kind: 'minor', notes: '- 新增 `pnpm approve-builds --all`\n- catalogs 支持按 workspace 覆盖\n- 安装性能提升约 12%' }
+        ]),
+        mk('n0-computer/iroh', ['P2P', 'Rust'], true, 'P2P 同步层，协议变更会影响跨设备兼容。', '0.90.0', [
+          { version: 'v0.94.0', date: daysAgo(2), kind: 'minor', notes: '- Endpoint API 重构：`Endpoint::builder()` 参数调整\n- relay 协议版本升级，旧版本 relay 不兼容\n- 新增 QUIC 多路径实验特性' }
+        ]),
+        mk('tailwindlabs/tailwindcss', ['前端', 'CSS'], false, '', '4.1.0', [
+          { version: 'v4.1.14', date: daysAgo(12), kind: 'patch', notes: '- 修复 `@source` 在 Windows 路径下的解析\n- 修复暗色变体顺序', read: true, risk: 'low', digest: '小修复，无破坏性变化。' }
+        ])
+      ]
+    };
+  }
+
+  let state = { selected: null, repos: [] };
+  let filter = 'all', query = '', lastAI = '', busy = false;
+
+  async function load() {
+    let data = null;
+    try { if (SDK?.storage?.get) { const v = await SDK.storage.get(KEY); data = v && typeof v === 'object' && 'value' in v && !('repos' in v) ? v.value : v; } } catch (e) { console.warn('storage.get failed', e); }
+    if (!data) { try { data = JSON.parse(localStorage.getItem(KEY) || 'null'); } catch (e) { data = null; } }
+    state = data && Array.isArray(data.repos) ? data : sample();
+    if (!state.repos.some((r) => r.id === state.selected)) state.selected = state.repos[0]?.id || null;
+    render();
+    if (!data) save();
+  }
+  let saveTimer = null;
+  function save() {
+    try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) { /* quota */ }
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => { if (SDK?.storage?.set) SDK.storage.set(KEY, state).catch?.((e) => console.warn('storage.set failed', e)); }, 250);
+  }
+  function toast(msg) {
+    const t = document.createElement('div'); t.className = 'toast'; t.textContent = msg; document.body.appendChild(t);
+    setTimeout(() => t.remove(), 1800);
+  }
+  const cur = () => state.repos.find((r) => r.id === state.selected) || null;
+  const unreadOf = (r) => r.releases.filter((x) => !x.read).length;
+  const latest = (r) => [...r.releases].sort((a, b) => b.date.localeCompare(a.date))[0];
+
+  function render() { renderStats(); renderList(); renderDetail(); }
+
+  function renderStats() {
+    const all = state.repos.flatMap((r) => r.releases);
+    $('sRepos').textContent = state.repos.length;
+    $('sUnread').textContent = all.filter((x) => !x.read).length;
+    $('sWeek').textContent = all.filter((x) => x.date >= daysAgo(7)).length;
+    $('sRisk').textContent = all.filter((x) => x.risk === 'high' || (!x.risk && x.kind === 'major' && !x.read)).length;
+  }
+
+  function renderList() {
+    const q = query.trim().toLowerCase();
+    const list = state.repos
+      .filter((r) => filter === 'all' || (filter === 'unread' ? unreadOf(r) > 0 : r.core))
+      .filter((r) => !q || r.repo.toLowerCase().includes(q) || r.tags.some((t) => t.toLowerCase().includes(q)))
+      .sort((a, b) => (latest(b)?.date || '').localeCompare(latest(a)?.date || ''));
+    $('repoList').innerHTML = list.length ? list.map((r) => {
+      const l = latest(r); const u = unreadOf(r);
+      return `<button class="item ${r.id === state.selected ? 'on' : ''}" data-id="${r.id}">
+        <span class="n">${esc(r.repo)}${u ? '<span class="dot"></span>' : ''}</span>
+        <span class="v mono">${esc(l?.version || '—')}</span>
+        <span class="m">${r.core ? '核心 · ' : ''}${esc(r.tags.join(' · ') || '未分类')}</span>
+        <span class="m">${l ? age(l.date) : ''}</span>
+      </button>`;
+    }).join('') : '<div class="empty-s">没有匹配的仓库</div>';
+  }
+
+  function renderDetail() {
+    const r = cur();
+    if (!r) { $('detail').innerHTML = '<div class="empty-s">还没有关注任何仓库，点击右上角「关注仓库」开始。</div>'; return; }
+    const rels = [...r.releases].sort((a, b) => b.date.localeCompare(a.date));
+    $('detail').innerHTML = `
+      <div class="detail-head">
+        <div>
+          <h3>${esc(r.repo)}</h3>
+          <a href="https://github.com/${esc(r.repo)}/releases" target="_blank" rel="noopener">github.com/${esc(r.repo)}/releases ↗</a>
+          <div class="row" style="margin-top:8px">${r.core ? '<span class="tag major">核心依赖</span>' : ''}${r.tags.map((t) => `<span class="tag">${esc(t)}</span>`).join('')}<span class="tag minor mono">当前使用 ${esc(r.current || '未填写')}</span></div>
+        </div>
+        <div class="row">
+          <button class="btn sm" data-act="edit-repo">编辑</button>
+          <button class="btn sm" data-act="del-repo">取消关注</button>
+          <button class="btn sm primary" data-act="add-rel">＋ 记录版本</button>
+        </div>
+      </div>
+      ${r.notes ? `<p class="notes">${esc(r.notes)}</p>` : ''}
+      <div style="margin-top:14px">${rels.length ? rels.map((x) => `
+        <div class="rel ${x.read ? '' : 'unread'}" data-rid="${x.id}">
+          <div class="rel-head">
+            <span class="ver mono">${esc(x.version)}</span>
+            <span class="tag ${x.kind}">${x.kind}</span>
+            ${x.risk ? `<span class="tag risk-${x.risk}">${RISK[x.risk]}</span>` : ''}
+            <span class="sub">${esc(x.date)} · ${age(x.date)}</span>
+            <span class="sp"></span>
+            <button class="btn sm" data-act="ai-rel">${x.digest ? '重新提炼' : 'AI 提炼'}</button>
+            <button class="icon-btn" data-act="toggle-read" title="${x.read ? '标为未读' : '标为已读'}">${x.read ? '○' : '●'}</button>
+            <button class="icon-btn" data-act="edit-rel" title="编辑">✎</button>
+            <button class="icon-btn" data-act="del-rel" title="删除">✕</button>
+          </div>
+          ${x.notes ? `<div class="raw">${esc(x.notes)}</div>` : ''}
+          ${x.digest ? `<div class="digest">${esc(x.digest)}</div>` : ''}
+        </div>`).join('') : '<div class="empty-s">暂无版本记录</div>'}</div>`;
+  }
+
+  // ---------- Modals ----------
+  function openModal(html, onSubmit) {
+    $('modal').innerHTML = html; $('mask').hidden = false;
+    const f = $('modal').querySelector('form');
+    f.addEventListener('submit', (e) => { e.preventDefault(); if (onSubmit(new FormData(f)) !== false) closeModal(); });
+    $('modal').querySelector('[data-close]').addEventListener('click', closeModal);
+    setTimeout(() => f.querySelector('input')?.focus(), 30);
+  }
+  function closeModal() { $('mask').hidden = true; $('modal').innerHTML = ''; }
+
+  function repoForm(r) {
+    const isNew = !r; r = r || { repo: '', tags: [], core: false, notes: '', current: '' };
+    openModal(`<form><h3>${isNew ? '关注仓库' : '编辑仓库'}</h3>
+      <div class="field"><label>仓库（owner/repo 或 GitHub 链接）</label><input name="repo" required value="${esc(r.repo)}" placeholder="vercel/next.js"></div>
+      <div class="two">
+        <div class="field"><label>当前使用版本</label><input name="current" class="mono" value="${esc(r.current)}" placeholder="15.3.0"></div>
+        <div class="field"><label>标签（空格或逗号分隔）</label><input name="tags" value="${esc(r.tags.join(' '))}" placeholder="前端 框架"></div>
+      </div>
+      <div class="field"><label>备注 / 关注点</label><textarea name="notes" rows="2">${esc(r.notes)}</textarea></div>
+      <div class="row" style="justify-content:space-between">
+        <div class="seg" id="coreSeg"><button type="button" data-v="0" class="${r.core ? '' : 'on'}">一般关注</button><button type="button" data-v="1" class="${r.core ? 'on' : ''}">核心依赖</button></div>
+        <div class="row"><button type="button" class="btn" data-close>取消</button><button class="btn primary">保存</button></div>
+      </div></form>`, (fd) => {
+      const repo = String(fd.get('repo')).trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\/(releases.*)?$/, '').replace(/\.git$/, '');
+      if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) { toast('请输入 owner/repo 格式'); return false; }
+      const data = { repo, current: String(fd.get('current')).trim(), notes: String(fd.get('notes')).trim(), core: $('coreSeg').querySelector('.on').dataset.v === '1', tags: String(fd.get('tags')).split(/[\s,，]+/).filter(Boolean) };
+      if (isNew) {
+        if (state.repos.some((x) => x.repo.toLowerCase() === repo.toLowerCase())) { toast('该仓库已在关注列表'); return false; }
+        const n = { id: uid(), releases: [], ...data }; state.repos.unshift(n); state.selected = n.id;
+      } else Object.assign(r, data);
+      save(); render(); toast('已保存');
+    });
+    $('coreSeg').addEventListener('click', (e) => { const b = e.target.closest('button'); if (!b) return; $('coreSeg').querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === b)); });
+  }
+
+  function relForm(repo, x) {
+    const isNew = !x; x = x || { version: '', date: today(), notes: '' };
+    openModal(`<form><h3>${isNew ? '记录新版本' : '编辑版本'} · ${esc(repo.repo)}</h3>
+      <div class="two">
+        <div class="field"><label>版本号</label><input name="version" class="mono" required value="${esc(x.version)}" placeholder="v1.2.0"></div>
+        <div class="field"><label>发布日期</label><input name="date" type="date" required value="${esc(x.date)}"></div>
+      </div>
+      <div class="field"><label>Release Notes（可直接粘贴 GitHub 原文）</label><textarea name="notes" rows="8" placeholder="- Breaking: ...">${esc(x.notes)}</textarea></div>
+      <div class="row" style="justify-content:flex-end"><button type="button" class="btn" data-close>取消</button><button class="btn primary">保存</button></div></form>`, (fd) => {
+      const data = { version: String(fd.get('version')).trim(), date: String(fd.get('date')), notes: String(fd.get('notes')).trim() };
+      data.kind = semverKind(repo.current, data.version);
+      if (isNew) repo.releases.push({ id: uid(), read: false, digest: '', risk: '', ...data });
+      else { if (x.notes !== data.notes) { x.digest = ''; x.risk = ''; } Object.assign(x, data); }
+      save(); render(); toast('已保存');
+    });
+  }
+
+  // ---------- AI ----------
+  const SYS = '你是资深开源依赖升级顾问，熟悉语义化版本与常见框架迁移。只依据给定信息作答，不编造未提及的变更。用简体中文，简洁，结论先行。';
+  async function runAI(prompt) {
+    if (!SDK?.ai?.run) throw new Error('当前环境未连接 3pace AI（请在 3pace 内打开此小程序）');
+    const res = await SDK.ai.run({ prompt, system: SYS, hidden: true });
+    if (!res || res.ok === false || !String(res.text || '').trim()) throw new Error(res?.error || 'AI 未返回内容');
+    return String(res.text).trim();
+  }
+
+  async function digestRelease(repo, x, btn) {
+    if (busy) return; busy = true;
+    btn.disabled = true; btn.innerHTML = '<span class="spin"></span>提炼中';
+    try {
+      const text = await runAI(`仓库：${repo.repo}\n我方当前使用版本：${repo.current || '未知'}\n我方关注点：${repo.notes || '无'}\n新版本：${x.version}（${x.kind}，${x.date}）\nRelease Notes：\n${x.notes || '（无原文）'}\n\n请输出：\n第一行严格为「风险：高」「风险：中」或「风险：低」。\n随后用 3–5 条短句列出：重点变化、破坏性变更/升级风险、建议动作。`);
+      const m = text.match(/风险[:：]\s*(高|中|低)/);
+      x.risk = m ? { 高: 'high', 中: 'mid', 低: 'low' }[m[1]] : (x.kind === 'major' ? 'high' : 'mid');
+      x.digest = text.replace(/^.*风险[:：]\s*(高|中|低).*\n?/, '').trim();
+      save(); render(); toast('已提炼');
+    } catch (e) {
+      toast('AI 暂不可用：' + (e.message || e));
+      btn.disabled = false; btn.textContent = 'AI 提炼';
+    } finally { busy = false; }
+  }
+
+  function briefContext() {
+    return state.repos.map((r) => {
+      const un = r.releases.filter((x) => !x.read);
+      if (!un.length) return '';
+      return `## ${r.repo}（当前 ${r.current || '未知'}${r.core ? '，核心依赖' : ''}）${r.notes ? '\n关注点：' + r.notes : ''}\n` +
+        un.map((x) => `### ${x.version}（${x.kind}，${x.date}）\n${x.digest ? 'AI 摘要：' + x.digest : x.notes || '（无原文）'}`).join('\n');
+    }).filter(Boolean).join('\n\n');
+  }
+
+  async function brief() {
+    if (busy) return;
+    const ctx = briefContext();
+    if (!ctx) { toast('没有未读版本，今天很安静'); return; }
+    busy = true;
+    const btn = $('briefBtn'); btn.disabled = true; btn.innerHTML = '<span class="spin"></span>生成中';
+    $('aiOut').className = 'ai-out empty'; $('aiOut').textContent = '隐身 AI 正在阅读 Release Notes…';
+    try {
+      lastAI = await runAI(`今天是 ${today()}。以下是我关注仓库的未读版本：\n\n${ctx}\n\n请输出一份每日技术雷达简报，结构：\n1. 一句话总览\n2. 必读变化（按重要性排序，标注仓库与版本）\n3. 升级风险（破坏性变更、最低环境要求、协议不兼容等）\n4. 建议动作（立即升级 / 观察 / 暂缓，各给理由）\n控制在 300 字内。`);
+      $('aiOut').className = 'ai-out'; $('aiOut').textContent = lastAI;
+    } catch (e) {
+      lastAI = ''; $('aiOut').className = 'ai-out empty'; $('aiOut').textContent = '生成失败：' + (e.message || e) + '。可稍后重试，或先阅读下方原始 Release Notes。';
+    } finally {
+      busy = false; btn.disabled = false; btn.textContent = 'AI 生成简报';
+      ['copyBtn', 'docBtn', 'inboxBtn'].forEach((id) => { $(id).disabled = !lastAI; });
+    }
+  }
+
+  const briefTitle = () => `GitHub 技术雷达 · ${today()}`;
+
+  // ---------- Events ----------
+  $('repoList').addEventListener('click', (e) => { const b = e.target.closest('[data-id]'); if (!b) return; state.selected = b.dataset.id; save(); render(); });
+  $('q').addEventListener('input', (e) => { query = e.target.value; renderList(); });
+  $('filterSeg').addEventListener('click', (e) => { const b = e.target.closest('button'); if (!b) return; filter = b.dataset.f; $('filterSeg').querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === b)); renderList(); });
+  $('addRepoBtn').addEventListener('click', () => repoForm(null));
+  $('detail').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-act]'); if (!b) return;
+    const r = cur(); if (!r) return;
+    const relEl = b.closest('[data-rid]'); const x = relEl ? r.releases.find((y) => y.id === relEl.dataset.rid) : null;
+    switch (b.dataset.act) {
+      case 'edit-repo': return repoForm(r);
+      case 'del-repo':
+        if (!confirm(`取消关注 ${r.repo}？其版本记录也会删除。`)) return;
+        state.repos = state.repos.filter((y) => y.id !== r.id); state.selected = state.repos[0]?.id || null; save(); render(); return;
+      case 'add-rel': return relForm(r, null);
+      case 'edit-rel': return x && relForm(r, x);
+      case 'del-rel': if (x && confirm(`删除 ${x.version}？`)) { r.releases = r.releases.filter((y) => y.id !== x.id); save(); render(); } return;
+      case 'toggle-read': if (x) { x.read = !x.read; save(); render(); } return;
+      case 'ai-rel': if (x) digestRelease(r, x, b); return;
+    }
+  });
+  $('briefBtn').addEventListener('click', brief);
+  $('readAllBtn').addEventListener('click', () => { state.repos.forEach((r) => r.releases.forEach((x) => { x.read = true; })); save(); render(); toast('已全部标为已读'); });
+  $('copyBtn').addEventListener('click', async () => {
+    try { if (SDK?.clipboard?.copyText) await SDK.clipboard.copyText(lastAI); else await navigator.clipboard.writeText(lastAI); toast('已复制'); }
+    catch (e) { toast('复制失败'); }
+  });
+  $('docBtn').addEventListener('click', async () => {
+    if (!SDK?.docs?.create) { toast('需在 3pace 内使用文档功能'); return; }
+    try { await SDK.docs.create({ title: briefTitle(), content: `# ${briefTitle()}\n\n${lastAI}\n\n---\n\n# 原始未读版本\n\n${briefContext()}`, category: 'dev' }); toast('已保存到 3pace 文档'); }
+    catch (e) { toast('保存失败：' + (e.message || e)); }
+  });
+  $('inboxBtn').addEventListener('click', async () => {
+    if (!SDK?.inbox?.push) { toast('需在 3pace 内使用收件箱'); return; }
+    const hasHigh = state.repos.some((r) => r.releases.some((x) => !x.read && (x.risk === 'high' || (!x.risk && x.kind === 'major'))));
+    try {
+      await SDK.inbox.push({ title: briefTitle(), summary: lastAI.replace(/[#*`>]/g, '').replace(/\s+/g, ' ').slice(0, 160), severity: hasHigh ? 'warning' : 'info', payload: { app: 'github-radar', text: lastAI } });
+      toast('已推送到收件箱');
+    } catch (e) { toast('推送失败：' + (e.message || e)); }
+  });
+  $('resetBtn').addEventListener('click', () => {
+    if (!confirm('清空全部仓库与版本记录？')) return;
+    state = { selected: null, repos: [] }; lastAI = ''; save(); render();
+    $('aiOut').className = 'ai-out empty'; $('aiOut').textContent = '已清空。关注仓库并记录版本后即可生成简报。';
+    ['copyBtn', 'docBtn', 'inboxBtn'].forEach((id) => { $(id).disabled = true; });
+  });
+  $('mask').addEventListener('click', (e) => { if (e.target === $('mask')) closeModal(); });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$('mask').hidden) closeModal(); });
+  $('themeBtn').addEventListener('click', () => {
+    const dark = document.documentElement.dataset.theme ? document.documentElement.dataset.theme === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
+    document.documentElement.dataset.theme = dark ? 'light' : 'dark';
+    try { localStorage.setItem(KEY + '.theme', document.documentElement.dataset.theme); } catch (e) { /* ignore */ }
+  });
+  try { const t = localStorage.getItem(KEY + '.theme'); if (t) document.documentElement.dataset.theme = t; } catch (e) { /* ignore */ }
+
+  load();
+})();
+</script>
+</body>
+</html>

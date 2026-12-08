@@ -1,0 +1,11 @@
+{
+  "slug": "contract-reviewer",
+  "name": "合同避坑审阅器",
+  "shortDesc": "粘贴租房/劳务/合作协议，隐身 AI 逐条标出风险点、霸王条款与修改建议",
+  "category": "work",
+  "icon": "shield-alert",
+  "accent": "#18181B",
+  "version": "1.0.0",
+  "permissions": ["ai.run", "storage", "inbox.push", "docs.write", "clipboard"],
+  "defaultPinToNav": false
+}

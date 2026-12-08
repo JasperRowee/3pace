@@ -1,0 +1,11 @@
+{
+  "slug": "prompt-vault",
+  "name": "Prompt 提示词仓库",
+  "shortDesc": "分类管理与变量模板化常用提示词，支持一键填入变量调用隐身 AI 实时试跑",
+  "category": "creation",
+  "icon": "terminal",
+  "accent": "#18181B",
+  "version": "1.0.0",
+  "permissions": ["ai.run", "storage", "inbox.push", "docs.write"],
+  "defaultPinToNav": false
+}

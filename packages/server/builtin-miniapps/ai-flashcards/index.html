@@ -1,0 +1,589 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>AI 闪卡记忆本</title>
+<style>
+:root{
+  --bg:#FFFFFF;--surface:#F7F7F8;--raised:#EFEFF1;--ink:#111113;--ink2:#4A4A50;--ink3:#8A8A90;
+  --line:rgba(0,0,0,.08);--line2:rgba(0,0,0,.14);--accent:#111113;--on-accent:#FFFFFF;
+  --ok:#1F9D55;--warn:#C27A12;--danger:#D93A3A;--ease:cubic-bezier(.22,1,.36,1);
+  --shadow:0 12px 40px rgba(0,0,0,.12);--card-shadow:0 1px 2px rgba(0,0,0,.04),0 8px 28px rgba(0,0,0,.06);
+}
+@media (prefers-color-scheme:dark){html:not([data-theme="light"]){
+  --bg:#121212;--surface:#1A1A1C;--raised:#242426;--ink:#F2F2F2;--ink2:#C4C4C4;--ink3:#8E8E93;
+  --line:rgba(255,255,255,.08);--line2:rgba(255,255,255,.16);--accent:#F2F2F2;--on-accent:#121212;
+  --ok:#3FCF7F;--warn:#E6B85C;--danger:#FF6B6B;--shadow:0 12px 40px rgba(0,0,0,.5);--card-shadow:0 8px 28px rgba(0,0,0,.35);
+}}
+html[data-theme="dark"]{
+  --bg:#121212;--surface:#1A1A1C;--raised:#242426;--ink:#F2F2F2;--ink2:#C4C4C4;--ink3:#8E8E93;
+  --line:rgba(255,255,255,.08);--line2:rgba(255,255,255,.16);--accent:#F2F2F2;--on-accent:#121212;
+  --ok:#3FCF7F;--warn:#E6B85C;--danger:#FF6B6B;--shadow:0 12px 40px rgba(0,0,0,.5);--card-shadow:0 8px 28px rgba(0,0,0,.35);
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{background:var(--bg);color:var(--ink)}
+body{font:14px/1.55 -apple-system,BlinkMacSystemFont,"SF Pro Text","Geist","PingFang SC","Helvetica Neue",sans-serif;-webkit-font-smoothing:antialiased;min-height:100vh;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+button,input,textarea{font:inherit;color:inherit}
+button{cursor:pointer;background:none;border:0;transition:transform .18s var(--ease),background .18s,opacity .18s}
+button:active:not(:disabled){transform:scale(.97)}
+button:disabled{opacity:.45;cursor:default}
+.num{font-variant-numeric:tabular-nums}
+.wrap{max-width:1080px;margin:0 auto;padding:28px 28px 48px}
+header{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;margin-bottom:22px}
+h1{font-size:24px;font-weight:650;letter-spacing:-.02em}
+.sub{color:var(--ink3);font-size:13px;margin-top:2px}
+.hdr-actions{display:flex;gap:8px;align-items:center}
+.btn{height:34px;padding:0 16px;border-radius:999px;border:.5px solid var(--line2);font-size:13px;font-weight:500;display:inline-flex;align-items:center;justify-content:center;gap:6px;white-space:nowrap}
+.btn:hover:not(:disabled){background:var(--surface)}
+.btn.primary{background:var(--accent);color:var(--on-accent);border-color:transparent}
+.btn.primary:hover:not(:disabled){background:var(--accent);opacity:.86}
+.btn.sm{height:28px;padding:0 12px;font-size:12px}
+.icon-btn{width:32px;height:32px;border-radius:9px;display:grid;place-items:center;color:var(--ink2)}
+.icon-btn:hover{background:var(--surface)}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:22px}
+.stat{background:var(--surface);border-radius:16px;padding:14px 16px}
+.stat b{display:block;font-size:22px;font-weight:650;letter-spacing:-.02em}
+.stat span{font-size:12px;color:var(--ink3)}
+.seg{display:inline-flex;background:var(--surface);border-radius:999px;padding:3px;gap:2px;flex-wrap:wrap}
+.seg button{height:28px;padding:0 14px;border-radius:999px;font-size:13px;color:var(--ink3)}
+.seg button.on{background:var(--bg);color:var(--ink);box-shadow:0 1px 3px rgba(0,0,0,.08)}
+.pills{display:flex;gap:6px;flex-wrap:wrap}
+.pill{height:28px;padding:0 12px;border-radius:999px;border:.5px solid var(--line2);font-size:12px;color:var(--ink2)}
+.pill.on{background:var(--accent);color:var(--on-accent);border-color:transparent}
+.view{display:none}.view.show{display:block;animation:fade .25s var(--ease)}
+@keyframes fade{from{opacity:0}}
+.panel{border:.5px solid var(--line2);border-radius:18px;background:var(--bg);overflow:hidden}
+.panel-h{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:14px 16px;border-bottom:.5px solid var(--line)}
+.panel-h h2{font-size:13px;font-weight:600}
+.toolbar{display:flex;justify-content:space-between;align-items:center;gap:12px;margin:18px 0 14px;flex-wrap:wrap}
+/* 刷卡 */
+.stage{max-width:640px;margin:0 auto}
+.progress{height:3px;border-radius:3px;background:var(--surface);overflow:hidden;margin-bottom:14px}
+.progress i{display:block;height:100%;background:var(--accent);transition:width .3s var(--ease)}
+.flash{position:relative;min-height:300px;border-radius:20px;border:.5px solid var(--line2);background:var(--bg);box-shadow:var(--card-shadow);padding:28px 28px 22px;display:flex;flex-direction:column;cursor:pointer;user-select:none}
+.flash .meta{display:flex;justify-content:space-between;font-size:12px;color:var(--ink3)}
+.flash .q{flex:1;display:flex;align-items:center;justify-content:center;text-align:center;font-size:21px;font-weight:600;letter-spacing:-.01em;padding:22px 4px;white-space:pre-wrap}
+.flash .a{border-top:.5px solid var(--line);padding-top:18px;font-size:15px;line-height:1.75;color:var(--ink2);white-space:pre-wrap;text-align:center;animation:fade .3s var(--ease)}
+.flash .hint{text-align:center;font-size:12px;color:var(--ink3)}
+.tip{margin-top:14px;padding:12px 14px;border-radius:12px;background:var(--surface);font-size:13px;color:var(--ink2);text-align:left;white-space:pre-wrap}
+.grades{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:14px}
+.grade{height:58px;border-radius:14px;border:.5px solid var(--line2);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1px;font-size:14px;font-weight:550}
+.grade small{font-size:11px;color:var(--ink3);font-weight:400}
+.grade:hover{background:var(--surface)}
+.grade.again{color:var(--danger)}
+.stage-actions{display:flex;justify-content:center;gap:8px;margin-top:12px;flex-wrap:wrap}
+.done{text-align:center;padding:56px 20px}
+.done .big{font-size:40px;line-height:1;margin-bottom:12px}
+.done h3{font-size:18px;margin-bottom:6px}
+.done p{color:var(--ink3);margin-bottom:18px}
+.kbd{font:11px "SF Mono",ui-monospace,monospace;padding:1px 5px;border-radius:5px;border:.5px solid var(--line2);color:var(--ink3)}
+/* 卡组 */
+.grid{display:grid;grid-template-columns:280px 1fr;gap:20px;align-items:start}
+.list{padding:6px}
+.row{display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:12px;cursor:pointer;transition:background .15s}
+.row:hover{background:var(--surface)}.row.sel{background:var(--raised)}
+.row-main{flex:1;min-width:0}
+.row-name{font-weight:550;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row-meta{font-size:12px;color:var(--ink3)}
+.badge{font-size:11px;min-width:20px;height:20px;padding:0 6px;border-radius:999px;background:var(--accent);color:var(--on-accent);display:grid;place-items:center}
+.search{flex:1;min-width:140px;height:30px;border:.5px solid var(--line2);background:var(--surface);border-radius:999px;padding:0 12px;outline:none;font-size:13px}
+.citem{display:grid;grid-template-columns:1fr 1fr auto;gap:14px;padding:12px 16px;border-bottom:.5px solid var(--line);align-items:start}
+.citem:last-child{border-bottom:0}
+.citem .f{font-weight:550}
+.citem .b{color:var(--ink2);font-size:13px;white-space:pre-wrap}
+.citem .m{font-size:11px;color:var(--ink3);text-align:right;white-space:nowrap}
+.citem .ops{display:flex;gap:2px;justify-content:flex-end;margin-top:4px}
+.empty{padding:32px 16px;text-align:center;color:var(--ink3);font-size:13px}
+/* AI 提取 */
+.ai-grid{display:grid;grid-template-columns:1fr 1fr;gap:20px;align-items:start}
+.pad{padding:16px}
+textarea.src{width:100%;min-height:300px;border:.5px solid var(--line2);background:var(--surface);border-radius:14px;padding:14px;outline:none;resize:vertical;line-height:1.7}
+textarea.src:focus{border-color:var(--ink3)}
+.opt{display:flex;align-items:center;gap:10px;margin-top:12px;flex-wrap:wrap;font-size:12px;color:var(--ink3)}
+.prev{display:flex;gap:10px;padding:12px 16px;border-bottom:.5px solid var(--line);align-items:flex-start}
+.prev:last-child{border-bottom:0}
+.chk{flex:none;width:20px;height:20px;border-radius:6px;border:1.5px solid var(--line2);display:grid;place-items:center;color:transparent;margin-top:2px}
+.chk.on{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
+.prev .f{font-weight:550}.prev .b{font-size:13px;color:var(--ink2);white-space:pre-wrap}
+.prev.off{opacity:.45}
+.err{color:var(--danger);font-size:13px;padding:14px 16px}
+.spin{width:14px;height:14px;border-radius:50%;border:2px solid currentColor;border-right-color:transparent;animation:sp .7s linear infinite;display:inline-block}
+@keyframes sp{to{transform:rotate(360deg)}}
+/* 弹窗 */
+.mask{position:fixed;inset:0;background:rgba(0,0,0,.32);display:none;align-items:center;justify-content:center;padding:20px;z-index:20}
+.mask.show{display:flex;animation:fade .2s var(--ease)}
+.modal{background:var(--bg);border-radius:20px;width:100%;max-width:460px;padding:22px;box-shadow:var(--shadow);border:.5px solid var(--line)}
+.modal h3{font-size:17px;margin-bottom:16px}
+.field{margin-bottom:14px}
+.field label{display:block;font-size:12px;color:var(--ink3);margin-bottom:6px}
+.field input,.field textarea{width:100%;border:.5px solid var(--line2);background:var(--surface);border-radius:12px;padding:10px 12px;outline:none;resize:none}
+.field input:focus,.field textarea:focus{border-color:var(--ink3)}
+.modal-f{display:flex;justify-content:space-between;gap:8px;margin-top:8px}
+.modal-f div{display:flex;gap:8px}
+.danger-t{color:var(--danger)}
+.toast{position:fixed;left:50%;bottom:calc(28px + env(safe-area-inset-bottom));transform:translateX(-50%) translateY(20px);background:var(--accent);color:var(--on-accent);padding:9px 16px;border-radius:999px;font-size:13px;opacity:0;pointer-events:none;transition:all .25s var(--ease);z-index:30}
+.toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+@media (max-width:860px){
+  .wrap{padding:18px 16px 40px}
+  header{flex-direction:column;align-items:stretch}
+  .hdr-actions{justify-content:space-between}
+  .stats{grid-template-columns:repeat(2,1fr);gap:8px;margin-bottom:16px}
+  .grid,.ai-grid{grid-template-columns:1fr}
+  .flash{min-height:260px;padding:22px 18px 18px}
+  .flash .q{font-size:19px}
+  .citem{grid-template-columns:1fr auto}
+  .citem .b{grid-column:1/2}
+  .citem>div:last-child{grid-row:1/3;grid-column:2}
+  textarea.src{min-height:200px}
+  .kb-hint{display:none}
+}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div><h1>AI 闪卡记忆本</h1><div class="sub num" id="today"></div></div>
+    <div class="hdr-actions">
+      <div class="seg" id="tabs">
+        <button data-v="review" class="on">刷卡</button>
+        <button data-v="decks">卡组</button>
+        <button data-v="ai">AI 提取</button>
+      </div>
+      <button class="icon-btn" id="themeBtn" title="切换外观" aria-label="切换外观"></button>
+    </div>
+  </header>
+
+  <section class="stats num" id="stats"></section>
+
+  <!-- 刷卡 -->
+  <section class="view show" id="v-review">
+    <div class="toolbar"><div class="pills" id="revDecks"></div><span class="sub kb-hint"><span class="kbd">空格</span> 翻面 · <span class="kbd">1</span>–<span class="kbd">4</span> 评分</span></div>
+    <div class="stage" id="stage"></div>
+  </section>
+
+  <!-- 卡组 -->
+  <section class="view" id="v-decks">
+    <div class="grid">
+      <section class="panel">
+        <div class="panel-h"><h2>卡组</h2><button class="btn sm" id="addDeck">＋ 新建</button></div>
+        <div class="list" id="deckList"></div>
+      </section>
+      <section class="panel">
+        <div class="panel-h">
+          <h2 id="deckTitle">卡片</h2>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">
+            <button class="btn sm" id="copyMd">复制 Markdown</button>
+            <button class="btn sm" id="saveDoc">保存到 3pace 文档</button>
+            <button class="btn primary sm" id="addCard">＋ 卡片</button>
+          </div>
+        </div>
+        <div style="padding:12px 16px;border-bottom:.5px solid var(--line);display:flex">
+          <input class="search" id="search" placeholder="搜索正面或背面…">
+        </div>
+        <div id="cardList"></div>
+      </section>
+    </div>
+  </section>
+
+  <!-- AI 提取 -->
+  <section class="view" id="v-ai">
+    <div class="ai-grid">
+      <section class="panel">
+        <div class="panel-h"><h2>粘贴文章或笔记</h2><button class="btn sm" id="fillSample">填入示例</button></div>
+        <div class="pad">
+          <textarea class="src" id="src" placeholder="把一段文章、读书笔记或课堂讲义贴进来，AI 会在后台提取成问答式复习卡片。"></textarea>
+          <div class="opt">数量 <div class="seg" id="cntSeg"><button data-n="5">5</button><button data-n="8" class="on">8</button><button data-n="12">12</button></div></div>
+          <div class="opt">存入 <div class="pills" id="aiDecks"></div></div>
+          <div class="opt" style="justify-content:flex-end;margin-top:16px">
+            <span class="num" id="srcLen"></span>
+            <button class="btn primary" id="extractBtn">AI 提取卡片</button>
+          </div>
+        </div>
+      </section>
+      <section class="panel">
+        <div class="panel-h"><h2>预览</h2><button class="btn primary sm" id="importBtn" disabled>加入卡组</button></div>
+        <div id="preview"><div class="empty">提取结果会出现在这里，可逐张勾选后再加入卡组。</div></div>
+      </section>
+    </div>
+  </section>
+</div>
+
+<div class="mask" id="mask">
+  <div class="modal" role="dialog" aria-modal="true">
+    <h3 id="mTitle">卡片</h3>
+    <div id="mBody"></div>
+    <div class="modal-f">
+      <button class="btn danger-t" id="mDel">删除</button>
+      <div><button class="btn" id="mCancel">取消</button><button class="btn primary" id="mSave">保存</button></div>
+    </div>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+(function(){
+'use strict';
+var KEY='ai-flashcards:v1';
+var SDK=window.threePaceApp||null;
+var $=function(id){return document.getElementById(id);};
+var state={decks:[],log:{},theme:'auto'};
+var ui={view:'review',revDeck:'all',deckSel:null,aiDeck:null,count:8,q:''};
+var session=null,previewCards=[],busy=false;
+
+/* ---------- 工具 ---------- */
+function pad(n){return n<10?'0'+n:''+n;}
+function dkey(d){return d.getFullYear()+'-'+pad(d.getMonth()+1)+'-'+pad(d.getDate());}
+function today(){var n=new Date();return new Date(n.getFullYear(),n.getMonth(),n.getDate());}
+function addDays(d,n){var x=new Date(d.getFullYear(),d.getMonth(),d.getDate());x.setDate(x.getDate()+n);return x;}
+function tk(){return dkey(today());}
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+function uid(p){return (p||'c')+Date.now().toString(36)+Math.random().toString(36).slice(2,6);}
+function newCard(front,back,due){return{id:uid('c'),front:front,back:back,ef:2.5,interval:0,reps:0,lapses:0,due:due||tk(),created:tk()};}
+function allCards(){var r=[];state.decks.forEach(function(d){d.cards.forEach(function(c){r.push({deck:d,card:c});});});return r;}
+function findDeck(id){for(var i=0;i<state.decks.length;i++)if(state.decks[i].id===id)return state.decks[i];return null;}
+function isDue(c){return c.due<=tk();}
+function fmtIv(n){return n<1?'今天':n<30?n+' 天':n<365?Math.round(n/30)+' 个月':(n/365).toFixed(1)+' 年';}
+
+/* ---------- 示例数据 ---------- */
+function sample(){
+  var t=today();
+  function mk(f,b,iv,offset,reps,ef){var c=newCard(f,b,dkey(addDays(t,offset)));c.interval=iv;c.reps=reps;c.ef=ef||2.5;return c;}
+  return [
+    {id:'d1',name:'认知心理学 · 记忆',cards:[
+      mk('艾宾浩斯遗忘曲线描述了什么？','新学的信息在最初几小时内遗忘最快，之后遗忘速度逐渐放缓；及时复习可以显著拉平曲线。',0,0,0),
+      mk('什么是「间隔效应」？','同样的学习总时长，分散在多次、间隔逐渐拉长的复习中，比集中一次学习记得更牢。',1,0,1),
+      mk('「提取练习」为什么比重读更有效？','主动回忆会强化记忆的提取路径，而重读只带来熟悉感，容易产生「我已经会了」的错觉。',6,0,2,2.6),
+      mk('工作记忆的容量大约是多少？','通常认为约 4±1 个信息组块（早期米勒提出 7±2）。',3,2,2),
+      mk('什么是「组块化」？','把零散信息组合成有意义的更大单元，例如把 1-9-8-4 记成「1984」，以突破工作记忆容量限制。',15,6,4,2.7)
+    ]},
+    {id:'d2',name:'英语 · 职场短语',cards:[
+      mk('circle back','稍后再回头讨论某事。\n例：Let\'s circle back on this after the launch.',0,0,0),
+      mk('bandwidth（职场语境）','可用的时间或精力。\n例：I don\'t have the bandwidth this week.',1,0,1),
+      mk('touch base','简短地联系、碰一下进展。',6,3,2),
+      mk('low-hanging fruit','最容易实现、投入小见效快的目标。',16,-1,3,2.4),
+      mk('take it offline','会后私下再聊，不占用会议时间。',4,1,2)
+    ]}
+  ];
+}
+var SAMPLE_TEXT='间隔重复（Spaced Repetition）是一种基于遗忘曲线的学习方法。它的核心思想是：在即将遗忘之前复习，效率最高。\n\nSM-2 算法由 Piotr Woźniak 于 1987 年提出，是 SuperMemo 软件的早期核心。它为每张卡片维护一个「难度因子」（Easiness Factor, EF），初始值为 2.5，最低不低于 1.3。每次复习后，用户按 0-5 分评价回忆质量：低于 3 分视为遗忘，重复次数清零、间隔重置为 1 天；3 分及以上则第一次间隔 1 天、第二次 6 天，之后每次间隔等于上次间隔乘以 EF。\n\n与集中突击相比，间隔重复能以更少的总复习时间获得更持久的长期记忆，因此被广泛用于语言学习、医学考试和编程知识积累。';
+
+/* ---------- 持久化 ---------- */
+function load(){
+  var p=SDK&&SDK.storage&&SDK.storage.get?Promise.resolve().then(function(){return SDK.storage.get(KEY);}).catch(function(){return null;}):Promise.resolve(null);
+  return p.then(function(v){
+    if(!v){try{v=JSON.parse(localStorage.getItem(KEY)||'null');}catch(e){v=null;}}
+    if(typeof v==='string'){try{v=JSON.parse(v);}catch(e){v=null;}}
+    if(v&&Array.isArray(v.decks)){state.decks=v.decks;state.log=v.log||{};state.theme=v.theme||'auto';}
+    else{state.decks=sample();var y=dkey(addDays(today(),-1)),y2=dkey(addDays(today(),-2));state.log={};state.log[y]=12;state.log[y2]=8;save();}
+  });
+}
+function save(){
+  try{localStorage.setItem(KEY,JSON.stringify(state));}catch(e){}
+  if(SDK&&SDK.storage&&SDK.storage.set){Promise.resolve().then(function(){return SDK.storage.set(KEY,state);}).catch(function(){});}
+}
+
+/* ---------- SM-2 ---------- */
+var GRADES=[{q:1,label:'重来',cls:'again'},{q:3,label:'困难'},{q:4,label:'良好'},{q:5,label:'简单'}];
+function schedule(c,q){
+  var r={ef:c.ef,reps:c.reps,interval:c.interval,lapses:c.lapses};
+  if(q<3){r.reps=0;r.interval=0;r.lapses++;}
+  else{
+    r.reps++;
+    r.interval=r.reps===1?1:r.reps===2?6:Math.round(c.interval*c.ef);
+    if(q===3)r.interval=Math.max(1,Math.round(r.interval*0.8));
+    if(q===5&&r.reps>1)r.interval=Math.round(r.interval*1.3);
+  }
+  r.ef=Math.max(1.3,+(c.ef+(0.1-(5-q)*(0.08+(5-q)*0.02))).toFixed(2));
+  return r;
+}
+function streak(){var n=0,d=today();if(!state.log[dkey(d)])d=addDays(d,-1);while(state.log[dkey(d)]){n++;d=addDays(d,-1);}return n;}
+
+/* ---------- 渲染：通用 ---------- */
+function renderStats(){
+  var all=allCards(),due=all.filter(function(x){return isDue(x.card);}).length,
+      mastered=all.filter(function(x){return x.card.interval>=21;}).length;
+  $('stats').innerHTML='<div class="stat"><b>'+due+'</b><span>今日待复习</span></div>'+
+    '<div class="stat"><b>'+(state.log[tk()]||0)+'</b><span>今日已复习</span></div>'+
+    '<div class="stat"><b>'+all.length+'<small style="font-size:13px;color:var(--ink3);font-weight:500"> / '+mastered+' 已掌握</small></b><span>卡片总数</span></div>'+
+    '<div class="stat"><b>'+streak()+' 天</b><span>连续学习</span></div>';
+  var d=new Date();$('today').textContent=(d.getMonth()+1)+' 月 '+d.getDate()+' 日 · 周'+'日一二三四五六'[d.getDay()]+' · SM-2 间隔重复';
+}
+function deckPills(el,cur,withAll,onPick){
+  var h=withAll?'<button class="pill'+(cur==='all'?' on':'')+'" data-id="all">全部</button>':'';
+  state.decks.forEach(function(d){h+='<button class="pill'+(cur===d.id?' on':'')+'" data-id="'+d.id+'">'+esc(d.name)+'</button>';});
+  if(!state.decks.length)h='<span class="sub">还没有卡组</span>';
+  el.innerHTML=h;
+  el.querySelectorAll('.pill').forEach(function(b){b.onclick=function(){onPick(b.getAttribute('data-id'));};});
+}
+function render(){
+  renderStats();
+  if(ui.view==='review'){deckPills($('revDecks'),ui.revDeck,true,function(id){ui.revDeck=id;session=null;render();});renderStage();}
+  if(ui.view==='decks')renderDecks();
+  if(ui.view==='ai'){if(!findDeck(ui.aiDeck))ui.aiDeck=state.decks[0]?state.decks[0].id:null;deckPills($('aiDecks'),ui.aiDeck,false,function(id){ui.aiDeck=id;render();});renderPreview();}
+}
+
+/* ---------- 刷卡 ---------- */
+function buildSession(){
+  if(ui.revDeck!=='all'&&!findDeck(ui.revDeck))ui.revDeck='all';
+  var q=allCards().filter(function(x){return (ui.revDeck==='all'||x.deck.id===ui.revDeck)&&isDue(x.card);})
+    .sort(function(a,b){return a.card.due<b.card.due?-1:a.card.due>b.card.due?1:0;})
+    .map(function(x){return{deckId:x.deck.id,cardId:x.card.id};});
+  session={queue:q,total:q.length,done:0,flipped:false,tip:'',tipBusy:false,stats:{again:0,ok:0}};
+}
+function curItem(){
+  while(session&&session.queue.length){
+    var it=session.queue[0],d=findDeck(it.deckId),c=d&&d.cards.filter(function(x){return x.id===it.cardId;})[0];
+    if(c)return{deck:d,card:c};session.queue.shift();
+  }
+  return null;
+}
+function renderStage(){
+  if(!session)buildSession();
+  var cur=curItem(),el=$('stage');
+  if(!cur){
+    var next=allCards().filter(function(x){return !isDue(x.card)&&(ui.revDeck==='all'||x.deck.id===ui.revDeck);}).map(function(x){return x.card.due;}).sort()[0];
+    el.innerHTML='<div class="panel done"><div class="big">✓</div><h3>'+(session.done?'本轮复习完成':'今天没有待复习的卡片')+'</h3>'+
+      '<p class="num">'+(session.done?'共复习 '+session.done+' 次，记住 '+session.stats.ok+' 次，重来 '+session.stats.again+' 次。':'')+(next?' 下一张到期：'+next:'')+'</p>'+
+      '<div class="stage-actions">'+(session.done?'<button class="btn" id="pushSum">推送小结到收件箱</button>':'')+
+      '<button class="btn" id="goAi">用 AI 提取新卡片</button><button class="btn primary" id="cram">再刷一遍全部</button></div></div>';
+    $('goAi').onclick=function(){switchView('ai');};
+    $('cram').onclick=function(){
+      var list=allCards().filter(function(x){return ui.revDeck==='all'||x.deck.id===ui.revDeck;});
+      if(!list.length){toast('还没有卡片');return;}
+      list.sort(function(){return Math.random()-.5;});
+      session={queue:list.map(function(x){return{deckId:x.deck.id,cardId:x.card.id};}),total:list.length,done:0,flipped:false,tip:'',tipBusy:false,stats:{again:0,ok:0},cram:true};
+      renderStage();
+    };
+    if($('pushSum'))$('pushSum').onclick=pushSummary;
+    return;
+  }
+  var c=cur.card,pct=session.total?Math.min(100,session.done/session.total*100):0,h='';
+  h+='<div class="progress"><i style="width:'+pct+'%"></i></div>';
+  h+='<div class="flash" id="flash"><div class="meta num"><span>'+esc(cur.deck.name)+'</span><span>剩余 '+session.queue.length+(session.cram?' · 自由复习':'')+'</span></div>';
+  h+='<div class="q">'+esc(c.front)+'</div>';
+  if(session.flipped){
+    h+='<div class="a">'+esc(c.back)+'</div>';
+    if(session.tip)h+='<div class="tip">'+esc(session.tip)+'</div>';
+  }else h+='<div class="hint">点击卡片或按空格翻面</div>';
+  h+='</div>';
+  if(session.flipped){
+    h+='<div class="grades">'+GRADES.map(function(g,i){var r=schedule(c,g.q);
+      return '<button class="grade '+(g.cls||'')+'" data-q="'+g.q+'">'+g.label+'<small class="num">'+(r.interval?fmtIv(r.interval):'稍后再现')+' · '+(i+1)+'</small></button>';}).join('')+'</div>';
+    h+='<div class="stage-actions"><button class="btn sm" id="tipBtn"'+(session.tipBusy?' disabled':'')+'>'+(session.tipBusy?'<span class="spin"></span> 生成中':'AI 记忆技巧')+'</button><button class="btn sm" id="editCur">编辑此卡</button></div>';
+  }else h+='<div class="stage-actions"><button class="btn primary" id="flipBtn">显示答案</button></div>';
+  el.innerHTML=h;
+  $('flash').onclick=function(){if(!session.flipped)flip();};
+  if($('flipBtn'))$('flipBtn').onclick=flip;
+  el.querySelectorAll('.grade').forEach(function(b){b.onclick=function(){grade(+b.getAttribute('data-q'));};});
+  if($('tipBtn'))$('tipBtn').onclick=function(){aiTip(cur);};
+  if($('editCur'))$('editCur').onclick=function(){openCard(cur.deck.id,c.id);};
+}
+function flip(){if(!session||!curItem())return;session.flipped=!session.flipped;renderStage();}
+function grade(q){
+  var cur=curItem();if(!cur)return;
+  var c=cur.card,r=schedule(c,q);
+  c.ef=r.ef;c.reps=r.reps;c.interval=r.interval;c.lapses=r.lapses;c.due=dkey(addDays(today(),r.interval));c.last=tk();
+  var it=session.queue.shift();
+  if(q<3){session.queue.push(it);session.stats.again++;}else session.stats.ok++;
+  session.done++;session.flipped=false;session.tip='';
+  state.log[tk()]=(state.log[tk()]||0)+1;
+  save();renderStats();renderStage();
+}
+function aiTip(cur){
+  if(session.tipBusy)return;
+  if(!(SDK&&SDK.ai&&SDK.ai.run)){session.tip='当前不在 3pace 内运行，AI 暂不可用。';renderStage();return;}
+  session.tipBusy=true;renderStage();
+  var id=cur.card.id;
+  aiRun('卡片正面：'+cur.card.front+'\n卡片背面：'+cur.card.back+'\n\n请给出一个帮助长期记住这张卡片的技巧（联想、口诀、类比或例子任选其一），不超过 80 字，直接输出正文。',
+    '你是一位擅长记忆法的学习教练。用简体中文回答，简洁具体，不用 Markdown。')
+  .then(function(t){if(curItem()&&curItem().card.id===id)session.tip=t;})
+  .catch(function(e){if(curItem()&&curItem().card.id===id)session.tip='生成失败：'+e.message;})
+  .then(function(){session.tipBusy=false;if(ui.view==='review')renderStage();});
+}
+function pushSummary(){
+  if(!(SDK&&SDK.inbox&&SDK.inbox.push)){toast('需在 3pace 内使用收件箱');return;}
+  var s=session,due=allCards().filter(function(x){return isDue(x.card);}).length;
+  var sum='今日共复习 '+s.done+' 次，记住 '+s.stats.ok+' 次、重来 '+s.stats.again+' 次；已连续学习 '+streak()+' 天，剩余待复习 '+due+' 张。';
+  Promise.resolve().then(function(){return SDK.inbox.push({title:'闪卡复习小结 · '+tk(),summary:sum,severity:'info',payload:{app:'ai-flashcards',date:tk(),reviewed:s.done,again:s.stats.again}});})
+    .then(function(){toast('已推送到收件箱');}).catch(function(e){toast('推送失败：'+((e&&e.message)||'未知错误'));});
+}
+document.addEventListener('keydown',function(e){
+  if(ui.view!=='review'||$('mask').classList.contains('show'))return;
+  var t=e.target&&e.target.tagName;if(t==='INPUT'||t==='TEXTAREA')return;
+  if(e.code==='Space'){e.preventDefault();flip();}
+  else if(session&&session.flipped&&/^[1-4]$/.test(e.key)){grade(GRADES[+e.key-1].q);}
+});
+
+/* ---------- 卡组 CRUD ---------- */
+function renderDecks(){
+  if(!findDeck(ui.deckSel))ui.deckSel=state.decks[0]?state.decks[0].id:null;
+  $('deckList').innerHTML=state.decks.length?state.decks.map(function(d){
+    var due=d.cards.filter(isDue).length;
+    return '<div class="row'+(d.id===ui.deckSel?' sel':'')+'" data-id="'+d.id+'"><div class="row-main"><div class="row-name">'+esc(d.name)+'</div><div class="row-meta num">'+d.cards.length+' 张卡片</div></div>'+
+      (due?'<span class="badge num">'+due+'</span>':'')+'<button class="icon-btn" data-edit="'+d.id+'" title="重命名">'+PEN+'</button></div>';
+  }).join(''):'<div class="empty">还没有卡组</div>';
+  $('deckList').querySelectorAll('.row').forEach(function(r){r.onclick=function(e){
+    var ed=e.target.closest('[data-edit]');if(ed){openDeck(ed.getAttribute('data-edit'));return;}
+    ui.deckSel=r.getAttribute('data-id');renderDecks();};});
+  var d=findDeck(ui.deckSel);
+  $('deckTitle').textContent=d?d.name:'卡片';
+  ['copyMd','saveDoc','addCard'].forEach(function(id){$(id).disabled=!d;});
+  if(!d){$('cardList').innerHTML='<div class="empty">新建一个卡组开始吧</div>';return;}
+  var q=ui.q.trim().toLowerCase(),cards=d.cards.filter(function(c){return !q||(c.front+'\n'+c.back).toLowerCase().indexOf(q)>=0;});
+  $('cardList').innerHTML=cards.length?cards.map(function(c){
+    return '<div class="citem"><div class="f">'+esc(c.front)+'</div><div class="b">'+esc(c.back)+'</div><div><div class="m num">'+(isDue(c)?'今日到期':c.due)+' · EF '+c.ef.toFixed(2)+'</div>'+
+      '<div class="ops"><button class="icon-btn" data-e="'+c.id+'" title="编辑">'+PEN+'</button><button class="icon-btn" data-d="'+c.id+'" title="删除">'+TRASH+'</button></div></div></div>';
+  }).join(''):'<div class="empty">'+(q?'没有匹配的卡片':'这个卡组还是空的，手动添加或用 AI 提取')+'</div>';
+  $('cardList').querySelectorAll('[data-e]').forEach(function(b){b.onclick=function(){openCard(d.id,b.getAttribute('data-e'));};});
+  $('cardList').querySelectorAll('[data-d]').forEach(function(b){b.onclick=function(){
+    var id=b.getAttribute('data-d');d.cards=d.cards.filter(function(c){return c.id!==id;});save();toast('已删除');render();};});
+}
+var PEN='<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9l-4-4L4 16v4zM13.5 6.5l4 4"/></svg>';
+var TRASH='<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>';
+$('search').oninput=function(){ui.q=this.value;renderDecks();};
+
+var modal=null;
+function openModal(cfg){
+  modal=cfg;$('mTitle').textContent=cfg.title;$('mBody').innerHTML=cfg.body;
+  $('mDel').style.visibility=cfg.onDelete?'visible':'hidden';
+  $('mask').classList.add('show');
+  var f=$('mBody').querySelector('input,textarea');if(f)setTimeout(function(){f.focus();},50);
+}
+function closeModal(){$('mask').classList.remove('show');modal=null;}
+$('mCancel').onclick=closeModal;
+$('mask').onclick=function(e){if(e.target===$('mask'))closeModal();};
+$('mSave').onclick=function(){if(modal&&modal.onSave()!==false)closeModal();};
+$('mDel').onclick=function(){if(modal&&modal.onDelete&&confirm(modal.delMsg||'确定删除？')){modal.onDelete();closeModal();}};
+document.addEventListener('keydown',function(e){if(e.key==='Escape'&&modal)closeModal();});
+
+function openDeck(id){
+  var d=id?findDeck(id):null;
+  openModal({title:d?'重命名卡组':'新建卡组',body:'<div class="field"><label for="fDeck">卡组名称</label><input id="fDeck" maxlength="30" placeholder="例如：线性代数 · 第三章" value="'+esc(d?d.name:'')+'"></div>',
+    delMsg:d?'删除卡组「'+d.name+'」及其 '+d.cards.length+' 张卡片？':'',
+    onSave:function(){var n=$('fDeck').value.trim();if(!n){toast('请填写名称');return false;}
+      if(d)d.name=n;else{d={id:uid('d'),name:n,cards:[]};state.decks.push(d);ui.deckSel=d.id;ui.aiDeck=d.id;}
+      save();render();},
+    onDelete:d?function(){state.decks=state.decks.filter(function(x){return x.id!==d.id;});session=null;save();render();}:null});
+}
+function openCard(deckId,cardId){
+  var d=findDeck(deckId);if(!d)return;
+  var c=cardId?d.cards.filter(function(x){return x.id===cardId;})[0]:null;
+  openModal({title:c?'编辑卡片':'新卡片 · '+d.name,
+    body:'<div class="field"><label for="fFront">正面（问题）</label><textarea id="fFront" rows="2" maxlength="300">'+esc(c?c.front:'')+'</textarea></div>'+
+      '<div class="field"><label for="fBack">背面（答案）</label><textarea id="fBack" rows="4" maxlength="800">'+esc(c?c.back:'')+'</textarea></div>',
+    onSave:function(){var f=$('fFront').value.trim(),b=$('fBack').value.trim();
+      if(!f||!b){toast('正反面都需要填写');return false;}
+      if(c){c.front=f;c.back=b;}else d.cards.unshift(newCard(f,b));
+      save();render();toast(c?'已保存':'已添加');},
+    onDelete:c?function(){d.cards=d.cards.filter(function(x){return x.id!==c.id;});save();render();}:null});
+}
+$('addDeck').onclick=function(){openDeck(null);};
+$('addCard').onclick=function(){if(ui.deckSel)openCard(ui.deckSel,null);};
+
+function deckMarkdown(d){
+  return '# '+d.name+'\n\n'+d.cards.map(function(c,i){return '## '+(i+1)+'. '+c.front+'\n\n'+c.back+'\n\n> 下次复习：'+c.due+' · 间隔 '+c.interval+' 天 · EF '+c.ef.toFixed(2);}).join('\n\n')+'\n';
+}
+$('copyMd').onclick=function(){var d=findDeck(ui.deckSel);if(d)copyText(deckMarkdown(d));};
+$('saveDoc').onclick=function(){
+  var d=findDeck(ui.deckSel);if(!d)return;
+  if(!(SDK&&SDK.docs&&SDK.docs.create)){toast('需在 3pace 内保存文档');return;}
+  Promise.resolve().then(function(){return SDK.docs.create({title:'闪卡 · '+d.name,content:deckMarkdown(d),category:'learning'});})
+    .then(function(){toast('已保存到 3pace 文档');}).catch(function(e){toast('保存失败：'+((e&&e.message)||'未知错误'));});
+};
+function copyText(text){
+  var p=SDK&&SDK.clipboard&&SDK.clipboard.copyText?Promise.resolve().then(function(){return SDK.clipboard.copyText(text);})
+    :(navigator.clipboard?navigator.clipboard.writeText(text):Promise.reject(new Error('no clipboard')));
+  p.then(function(){toast('已复制');}).catch(function(){
+    var ta=document.createElement('textarea');ta.value=text;document.body.appendChild(ta);ta.select();
+    try{document.execCommand('copy');toast('已复制');}catch(e){toast('复制失败');}ta.remove();
+  });
+}
+
+/* ---------- AI ---------- */
+function aiRun(prompt,system){
+  return Promise.resolve().then(function(){return SDK.ai.run({prompt:prompt,system:system,hidden:true});}).then(function(res){
+    var text=res&&(res.text||res.content||res.output);
+    if(!res||res.ok===false||!text)throw new Error((res&&res.error)||'AI 没有返回内容');
+    return String(text).trim();
+  }).catch(function(e){throw new Error((e&&e.message)||'AI 暂时离线');});
+}
+function parseCards(text){
+  var s=text.replace(/```(?:json)?/gi,'').trim(),a=s.indexOf('['),b=s.lastIndexOf(']'),arr=null;
+  if(a>=0&&b>a){try{arr=JSON.parse(s.slice(a,b+1));}catch(e){arr=null;}}
+  if(!Array.isArray(arr)){ // 回退：解析「Q: / A:」文本格式
+    arr=[];var m,re=/(?:Q|问)[:：]\s*([\s\S]+?)\n\s*(?:A|答)[:：]\s*([\s\S]+?)(?=\n\s*(?:Q|问)[:：]|$)/g;
+    while((m=re.exec(s)))arr.push({front:m[1],back:m[2]});
+  }
+  return arr.map(function(x){return{front:String((x&&(x.front||x.q||x.question))||'').trim(),back:String((x&&(x.back||x.a||x.answer))||'').trim(),on:true};})
+    .filter(function(x){return x.front&&x.back;});
+}
+function renderPreview(){
+  $('srcLen').textContent=$('src').value.length+' 字';
+  var on=previewCards.filter(function(x){return x.on;}).length;
+  $('importBtn').disabled=!on||!ui.aiDeck;
+  $('importBtn').textContent=on?'加入卡组（'+on+'）':'加入卡组';
+  if(!previewCards.length)return;
+  $('preview').innerHTML=previewCards.map(function(x,i){
+    return '<div class="prev'+(x.on?'':' off')+'" data-i="'+i+'"><span class="chk'+(x.on?' on':'')+'"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></span><div><div class="f">'+esc(x.front)+'</div><div class="b">'+esc(x.back)+'</div></div></div>';
+  }).join('');
+  $('preview').querySelectorAll('.prev').forEach(function(r){r.onclick=function(){var x=previewCards[+r.getAttribute('data-i')];x.on=!x.on;renderPreview();};});
+}
+$('src').oninput=function(){$('srcLen').textContent=this.value.length+' 字';};
+$('fillSample').onclick=function(){$('src').value=SAMPLE_TEXT;$('srcLen').textContent=SAMPLE_TEXT.length+' 字';};
+$('cntSeg').querySelectorAll('button').forEach(function(b){b.onclick=function(){
+  ui.count=+b.getAttribute('data-n');$('cntSeg').querySelectorAll('button').forEach(function(x){x.classList.toggle('on',x===b);});};});
+$('extractBtn').onclick=function(){
+  if(busy)return;
+  var src=$('src').value.trim();
+  if(src.length<30){toast('内容太短，至少贴入 30 字');return;}
+  if(!(SDK&&SDK.ai&&SDK.ai.run)){$('preview').innerHTML='<div class="err">当前不在 3pace 内运行，AI 提取暂不可用。可在「卡组」中手动添加卡片。</div>';return;}
+  busy=true;var btn=$('extractBtn');btn.disabled=true;btn.innerHTML='<span class="spin"></span> 提取中';
+  previewCards=[];renderPreview();
+  $('preview').innerHTML='<div class="empty"><span class="spin"></span>&nbsp; AI 正在后台阅读并提炼要点…</div>';
+  aiRun('请从下面的材料中提取 '+ui.count+' 张最值得记忆的复习卡片。\n要求：\n- 正面是一个具体、可独立回答的问题；背面是简洁准确的答案（不超过 60 字）。\n- 覆盖核心概念、关键数字与因果关系，避免重复和琐碎细节。\n- 只输出 JSON 数组，格式：[{"front":"问题","back":"答案"}]，不要任何其他文字。\n\n材料：\n'+src.slice(0,8000),
+    '你是一位擅长制作 Anki 记忆卡片的学习专家，遵循最小信息原则。卡片语言与材料主语言保持一致。只输出合法 JSON。')
+  .then(function(t){
+    previewCards=parseCards(t);
+    if(!previewCards.length)throw new Error('没能从返回内容中解析出卡片，请重试');
+    renderPreview();
+  }).catch(function(e){previewCards=[];renderPreview();$('preview').innerHTML='<div class="err">提取失败：'+esc(e.message)+'。请稍后重试。</div>';})
+  .then(function(){busy=false;btn.disabled=false;btn.textContent='重新提取';});
+};
+$('importBtn').onclick=function(){
+  var d=findDeck(ui.aiDeck);if(!d){toast('先新建一个卡组');return;}
+  var picked=previewCards.filter(function(x){return x.on;});if(!picked.length)return;
+  picked.forEach(function(x){d.cards.unshift(newCard(x.front,x.back));});
+  previewCards=[];session=null;save();
+  $('preview').innerHTML='<div class="empty">已加入「'+esc(d.name)+'」'+picked.length+' 张卡片，今天就可以开始刷了。</div>';
+  toast('已加入 '+picked.length+' 张卡片');render();
+};
+
+/* ---------- 视图 & 主题 ---------- */
+function switchView(v){
+  ui.view=v;if(v==='review')session=null;
+  $('tabs').querySelectorAll('button').forEach(function(b){b.classList.toggle('on',b.getAttribute('data-v')===v);});
+  ['review','decks','ai'].forEach(function(x){$('v-'+x).classList.toggle('show',x===v);});
+  render();
+}
+$('tabs').querySelectorAll('button').forEach(function(b){b.onclick=function(){switchView(b.getAttribute('data-v'));};});
+var SUN='<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6l1.4 1.4M17 17l1.4 1.4M5.6 18.4L7 17M17 7l1.4-1.4"/></svg>';
+var MOON='<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/></svg>';
+function isDark(){return state.theme==='dark'||(state.theme==='auto'&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches);}
+function applyTheme(){
+  if(state.theme==='auto')document.documentElement.removeAttribute('data-theme');else document.documentElement.setAttribute('data-theme',state.theme);
+  $('themeBtn').innerHTML=isDark()?SUN:MOON;
+}
+$('themeBtn').onclick=function(){state.theme=isDark()?'light':'dark';applyTheme();save();};
+
+var tt;function toast(m){var el=$('toast');el.textContent=m;el.classList.add('show');clearTimeout(tt);tt=setTimeout(function(){el.classList.remove('show');},1800);}
+
+var dayKey=tk();
+setInterval(function(){if(tk()!==dayKey){dayKey=tk();session=null;render();}},60000);
+
+load().then(function(){applyTheme();render();});
+})();
+</script>
+</body>
+</html>

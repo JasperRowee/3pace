@@ -1,0 +1,480 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>万能智能客服台</title>
+<style>
+  :root {
+    --bg: #ffffff; --surface: #f7f7f8; --raised: #efeff1; --ink: #111113; --ink2: #4a4a50; --ink3: #8a8a92;
+    --line: rgba(0,0,0,0.08); --line2: rgba(0,0,0,0.14); --accent: #111113; --on-accent: #ffffff;
+    --ok: #1f9d55; --warn: #c27a12; --danger: #d93a3a;
+    --ease: cubic-bezier(0.22, 1, 0.36, 1); color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #121212; --surface: #1a1a1c; --raised: #242426; --ink: #f2f2f2; --ink2: #c4c4c4; --ink3: #8e8e93;
+      --line: rgba(255,255,255,0.08); --line2: rgba(255,255,255,0.16); --accent: #f2f2f2; --on-accent: #121212;
+      --ok: #3fcf7f; --warn: #e6b85c; --danger: #ff6b6b; color-scheme: dark;
+    }
+  }
+  html[data-theme="dark"] {
+    --bg: #121212; --surface: #1a1a1c; --raised: #242426; --ink: #f2f2f2; --ink2: #c4c4c4; --ink3: #8e8e93;
+    --line: rgba(255,255,255,0.08); --line2: rgba(255,255,255,0.16); --accent: #f2f2f2; --on-accent: #121212;
+    --ok: #3fcf7f; --warn: #e6b85c; --danger: #ff6b6b; color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { margin: 0; background: var(--bg); color: var(--ink); height: 100%; }
+  body { font: 14px/1.55 -apple-system, BlinkMacSystemFont, "Geist", "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif; -webkit-font-smoothing: antialiased; }
+  .num { font-variant-numeric: tabular-nums; }
+  button, input, textarea { font: inherit; color: inherit; }
+  button { cursor: pointer; border: 0; background: none; transition: transform .18s var(--ease), background .18s var(--ease), opacity .18s; }
+  button:active { transform: scale(0.97); }
+  button:disabled { opacity: .45; cursor: default; }
+  .app { display: grid; grid-template-columns: 300px 1fr; height: 100vh; height: 100dvh; }
+  aside { border-right: .5px solid var(--line); background: var(--surface); display: flex; flex-direction: column; min-height: 0; padding-top: env(safe-area-inset-top); }
+  .side-head { padding: 18px 16px 10px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  h1 { font-size: 17px; font-weight: 600; letter-spacing: -0.01em; margin: 0; }
+  .sub { color: var(--ink3); font-size: 12px; }
+  .icon-btn { width: 30px; height: 30px; border-radius: 9px; display: grid; place-items: center; color: var(--ink2); flex: none; }
+  .icon-btn:hover { background: var(--raised); }
+  .icon-btn svg { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+  .tabs { padding: 0 12px 10px; }
+  .seg { display: flex; background: var(--raised); border-radius: 999px; padding: 3px; gap: 2px; }
+  .seg button { flex: 1; padding: 4px 8px; border-radius: 999px; font-size: 12px; color: var(--ink3); white-space: nowrap; }
+  .seg button.on { background: var(--bg); color: var(--ink); box-shadow: 0 0 0 .5px var(--line2); }
+  .seg.inline { display: inline-flex; } .seg.inline button { flex: none; padding: 3px 11px; }
+  .search { margin: 0 12px 10px; display: flex; align-items: center; gap: 6px; height: 34px; padding: 0 10px; border-radius: 10px; background: var(--bg); border: .5px solid var(--line2); }
+  .search input { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; font-size: 13px; }
+  .list { flex: 1; overflow-y: auto; padding: 0 8px 12px; }
+  .item { display: block; width: 100%; text-align: left; padding: 10px; border-radius: 12px; margin-bottom: 2px; }
+  .item:hover { background: var(--raised); }
+  .item.on { background: var(--bg); box-shadow: 0 0 0 .5px var(--line2); }
+  .item .t { font-weight: 500; font-size: 13.5px; display: flex; gap: 6px; align-items: center; }
+  .item .t span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+  .item .m { font-size: 12px; color: var(--ink3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 2px; }
+  .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ink3); flex: none; }
+  .dot.open { background: var(--danger); } .dot.pending { background: var(--warn); } .dot.resolved { background: var(--ok); }
+  .empty-list { padding: 28px 12px; text-align: center; color: var(--ink3); font-size: 12.5px; }
+  .side-foot { padding: 10px 16px calc(12px + env(safe-area-inset-bottom)); border-top: .5px solid var(--line); display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .link { color: var(--ink3); font-size: 12px; text-decoration: underline; text-decoration-color: var(--line2); text-underline-offset: 3px; }
+  main { overflow-y: auto; min-width: 0; padding-top: env(safe-area-inset-top); }
+  .doc { max-width: 860px; margin: 0 auto; padding: 22px 28px calc(48px + env(safe-area-inset-bottom)); }
+  .topbar { display: flex; align-items: center; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; }
+  .grow { flex: 1; }
+  .back { display: none; }
+  .title { font-size: 22px; font-weight: 650; letter-spacing: -0.02em; margin: 0; }
+  .title-in { width: 100%; border: 0; outline: 0; background: transparent; font-size: 22px; font-weight: 650; letter-spacing: -0.02em; padding: 0; }
+  .card { background: var(--surface); border: .5px solid var(--line); border-radius: 18px; padding: 16px 18px; margin-bottom: 14px; }
+  .card h2 { font-size: 12.5px; font-weight: 600; margin: 0 0 10px; color: var(--ink2); display: flex; align-items: center; justify-content: space-between; gap: 8px; letter-spacing: .02em; }
+  .field { display: block; margin-bottom: 12px; }
+  .field > span { display: block; font-size: 12px; color: var(--ink3); margin-bottom: 5px; }
+  .in, textarea.in { width: 100%; border: .5px solid var(--line2); border-radius: 12px; background: var(--bg); outline: 0; padding: 9px 12px; font-size: 13.5px; }
+  textarea.in { resize: vertical; min-height: 90px; line-height: 1.7; }
+  .in:focus { box-shadow: 0 0 0 3px var(--line); border-color: var(--ink3); }
+  .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .row.mt { margin-top: 12px; }
+  .btn { height: 34px; padding: 0 15px; border-radius: 999px; font-size: 13px; font-weight: 500; border: .5px solid var(--line2); background: var(--bg); display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+  .btn:hover:not(:disabled) { background: var(--raised); }
+  .btn.primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+  .btn.primary:hover:not(:disabled) { background: var(--accent); opacity: .88; }
+  .btn.ghost { border-color: transparent; color: var(--ink3); }
+  .btn.danger { color: var(--danger); }
+  .spin { width: 12px; height: 12px; border-radius: 50%; border: 1.5px solid currentColor; border-right-color: transparent; animation: sp .7s linear infinite; display: inline-block; }
+  @keyframes sp { to { transform: rotate(360deg); } }
+  .chip { display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 9px; border-radius: 999px; font-size: 11.5px; border: .5px solid var(--line2); color: var(--ink2); white-space: nowrap; }
+  .chip.open { color: var(--danger); } .chip.pending { color: var(--warn); } .chip.resolved { color: var(--ok); }
+  .thread { display: flex; flex-direction: column; gap: 10px; }
+  .msg { max-width: 82%; padding: 9px 13px; border-radius: 16px; font-size: 13.5px; white-space: pre-wrap; word-break: break-word; position: relative; }
+  .msg.customer { background: var(--bg); border: .5px solid var(--line2); align-self: flex-start; border-bottom-left-radius: 6px; }
+  .msg.agent { background: var(--accent); color: var(--on-accent); align-self: flex-end; border-bottom-right-radius: 6px; }
+  .msg.note { align-self: center; max-width: 92%; background: transparent; border: .5px dashed var(--line2); color: var(--ink2); font-size: 12.5px; border-radius: 12px; }
+  .msg .ts { display: block; font-size: 10.5px; opacity: .55; margin-top: 3px; }
+  .msg .del { position: absolute; top: -8px; right: -8px; width: 20px; height: 20px; border-radius: 50%; background: var(--raised); color: var(--ink3); font-size: 12px; line-height: 20px; opacity: 0; }
+  .msg:hover .del { opacity: 1; }
+  .draft-meta { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 8px; font-size: 12px; color: var(--ink3); }
+  .reason { font-size: 12.5px; color: var(--ink2); background: var(--bg); border-radius: 12px; padding: 9px 12px; border: .5px solid var(--line); margin-top: 8px; white-space: pre-wrap; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  .mem { font-size: 13px; color: var(--ink2); white-space: pre-wrap; }
+  .hint { font-size: 12px; color: var(--ink3); margin: 6px 0 0; }
+  .placeholder { text-align: center; color: var(--ink3); padding: 90px 20px; }
+  .toast { position: fixed; left: 50%; bottom: calc(24px + env(safe-area-inset-bottom)); transform: translate(-50%, 20px); background: var(--accent); color: var(--on-accent); padding: 8px 16px; border-radius: 999px; font-size: 13px; opacity: 0; pointer-events: none; transition: all .28s var(--ease); z-index: 9; max-width: 88vw; }
+  .toast.show { opacity: 1; transform: translate(-50%, 0); }
+  @media (max-width: 760px) {
+    .app { grid-template-columns: 1fr; }
+    .app.detail aside { display: none; } .app:not(.detail) main { display: none; }
+    .back { display: grid; }
+    .doc { padding: 14px 16px calc(40px + env(safe-area-inset-bottom)); }
+    .grid2 { grid-template-columns: 1fr; }
+    .msg { max-width: 90%; }
+    .msg .del { opacity: .8; }
+  }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation-duration: 0s !important; } }
+</style>
+</head>
+<body>
+<div class="app" id="app">
+  <aside>
+    <div class="side-head">
+      <div><h1>智能客服台</h1><div class="sub" id="stat">—</div></div>
+      <div class="row" style="gap:2px">
+        <button class="icon-btn" id="themeBtn" title="切换深浅色"><svg viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+        <button class="icon-btn" id="addBtn" title="新建"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
+      </div>
+    </div>
+    <div class="tabs"><div class="seg" id="tabs">
+      <button data-tab="threads">会话</button><button data-tab="kb">知识库</button><button data-tab="customers">客户</button><button data-tab="settings">设置</button>
+    </div></div>
+    <div class="search"><input id="q" placeholder="搜索…" autocomplete="off"></div>
+    <div class="list" id="list"></div>
+    <div class="side-foot">
+      <button class="link" id="pullBtn">拉取 Telegram 新消息</button>
+      <button class="link" id="clearBtn">清空示例</button>
+    </div>
+  </aside>
+  <main><div class="doc" id="main"></div></main>
+</div>
+<div class="toast" id="toast"></div>
+<script>
+(() => {
+  'use strict';
+  const SDK = window.threePaceApp;
+  const KEY = 'smart-support-desk:v1';
+  const $ = (s, r = document) => r.querySelector(s);
+  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+  const now = () => Date.now();
+  const fmt = ts => { const d = new Date(ts), p = n => String(n).padStart(2, '0'); return `${d.getMonth() + 1}/${d.getDate()} ${p(d.getHours())}:${p(d.getMinutes())}`; };
+  const STATUS = { open: '待回复', pending: '待审批', resolved: '已解决' };
+
+  function sample() {
+    const t = now(), h = 3600e3;
+    const c1 = uid(), c2 = uid(), c3 = uid();
+    return {
+      settings: { token: '', shopName: '栖木家居旗舰店', tone: '亲切、专业、简洁，称呼客户为“您”，不承诺知识库以外的政策', escalate: '退款,投诉,赔偿,律师,差评', offset: 0, helperBot: '' },
+      kb: [
+        { id: uid(), title: '退换货政策', content: '签收后 7 天内无理由退货，15 天内质量问题换货。定制类商品（刻字、定尺寸）不支持无理由退货。退货运费：质量问题由我们承担，非质量问题由客户承担（运费险可抵扣）。退款在仓库签收后 1-3 个工作日原路退回。' },
+        { id: uid(), title: '发货与物流', content: '现货商品 48 小时内从杭州仓发出，默认顺丰/中通。大件家具（沙发、床架）走德邦物流，送货上门不含上楼费，6 层以上无电梯另收 30 元/层。偏远地区（新疆、西藏）+3-5 天。' },
+        { id: uid(), title: '商品保养', content: '实木家具避免阳光直射和空调直吹，每季度可使用木蜡油保养一次。布艺沙发套可拆洗，30℃ 以下手洗，不可烘干。皮质产品用微湿软布擦拭，避免酒精类清洁剂。' }
+      ],
+      customers: [
+        { id: c1, name: '林小姐', handle: '@lin_home', chatId: '', memory: '老客户，已购 3 次（橡木餐桌、书架、床头柜）。偏好原木色，住 5 楼无电梯。沟通直接，讨厌模板化回复。' },
+        { id: c2, name: '周先生', handle: '@zhou_k', chatId: '', memory: '首次下单，买了灰色布艺三人沙发。对配送时间比较焦虑，周末才在家。' },
+        { id: c3, name: 'Mia', handle: '@mia_design', chatId: '', memory: '室内设计师，可能批量采购，曾咨询 B 端报价。' }
+      ],
+      threads: [
+        { id: uid(), customerId: c1, status: 'open', updated: t - 0.4 * h, draft: '', confidence: '', reason: '', messages: [
+          { id: uid(), role: 'customer', text: '你好，上周买的胡桃木边几桌面有一道裂缝，能换吗？', ts: t - 0.5 * h },
+          { id: uid(), role: 'customer', text: '照片我已经拍了，这个我挺失望的', ts: t - 0.4 * h } ] },
+        { id: uid(), customerId: c2, status: 'open', updated: t - 2 * h, draft: '', confidence: '', reason: '', messages: [
+          { id: uid(), role: 'customer', text: '沙发什么时候能到？我只有周六周日在家', ts: t - 2 * h } ] },
+        { id: uid(), customerId: c3, status: 'resolved', updated: t - 26 * h, draft: '', confidence: '', reason: '', messages: [
+          { id: uid(), role: 'customer', text: '请问餐椅买 20 把以上有优惠吗？', ts: t - 27 * h },
+          { id: uid(), role: 'agent', text: 'Mia 您好！20 把以上我们有企业采购价，我已请采购同事稍后单独联系您～', ts: t - 26.5 * h },
+          { id: uid(), role: 'note', text: '已转交采购部 · 王经理跟进', ts: t - 26 * h } ] }
+      ]
+    };
+  }
+
+  let state = null, tab = 'threads', sel = { threads: null, kb: null, customers: null }, saveTimer = null, busy = {};
+
+  async function load() {
+    let data = null;
+    try { if (SDK?.storage?.get) { const v = await SDK.storage.get(KEY); data = v && typeof v === 'object' && 'value' in v && !('threads' in v) ? v.value : v; } } catch (e) { console.warn('storage.get failed', e); }
+    if (!data) { try { data = JSON.parse(localStorage.getItem(KEY) || 'null'); } catch { data = null; } }
+    state = data && Array.isArray(data.threads) ? data : sample();
+    state.settings = Object.assign(sample().settings, state.settings || {});
+    state.kb = state.kb || []; state.customers = state.customers || [];
+  }
+  function save() {
+    try { localStorage.setItem(KEY, JSON.stringify(state)); } catch {}
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => { if (SDK?.storage?.set) Promise.resolve().then(() => SDK.storage.set(KEY, state)).catch(e => console.warn('storage.set failed', e)); }, 300);
+  }
+  let toastTimer;
+  function toast(msg) { const el = $('#toast'); el.textContent = msg; el.classList.add('show'); clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove('show'), 2200); }
+  const cust = id => state.customers.find(c => c.id === id) || { name: '未知客户', handle: '', memory: '', chatId: '' };
+  const lastMsg = t => t.messages[t.messages.length - 1];
+
+  // ---------- Sidebar ----------
+  function renderSide() {
+    document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
+    const open = state.threads.filter(t => t.status === 'open').length, pend = state.threads.filter(t => t.status === 'pending').length;
+    $('#stat').innerHTML = `<span class="num">${open}</span> 待回复 · <span class="num">${pend}</span> 待审批`;
+    $('#addBtn').hidden = tab === 'settings';
+    $('.search').hidden = tab === 'settings';
+    const q = $('#q').value.trim().toLowerCase(), L = $('#list');
+    let html = '';
+    if (tab === 'threads') {
+      const items = state.threads.slice().sort((a, b) => b.updated - a.updated).filter(t => !q || (cust(t.customerId).name + t.messages.map(m => m.text).join(' ')).toLowerCase().includes(q));
+      html = items.map(t => { const lm = lastMsg(t); return `<button class="item ${sel.threads === t.id ? 'on' : ''}" data-id="${t.id}"><div class="t"><span>${esc(cust(t.customerId).name)}</span><i class="dot ${t.status}"></i><span class="sub num" style="flex:none">${fmt(t.updated)}</span></div><div class="m">${esc(lm ? (lm.role === 'agent' ? '你：' : '') + lm.text : '暂无消息')}</div></button>`; }).join('');
+    } else if (tab === 'kb') {
+      html = state.kb.filter(k => !q || (k.title + k.content).toLowerCase().includes(q)).map(k => `<button class="item ${sel.kb === k.id ? 'on' : ''}" data-id="${k.id}"><div class="t"><span>${esc(k.title || '未命名文档')}</span></div><div class="m">${esc(k.content.slice(0, 60))}</div></button>`).join('');
+    } else if (tab === 'customers') {
+      html = state.customers.filter(c => !q || (c.name + c.handle + c.memory).toLowerCase().includes(q)).map(c => `<button class="item ${sel.customers === c.id ? 'on' : ''}" data-id="${c.id}"><div class="t"><span>${esc(c.name || '未命名客户')}</span><span class="sub">${esc(c.handle)}</span></div><div class="m">${esc(c.memory || '暂无记忆')}</div></button>`).join('');
+    } else {
+      html = `<div class="empty-list">在右侧配置 Telegram 机器人、店铺口吻与升级关键词</div>`;
+    }
+    L.innerHTML = html || `<div class="empty-list">${q ? '没有匹配结果' : '空空如也，点击右上角 + 新建'}</div>`;
+  }
+  $('#list').addEventListener('click', e => {
+    const b = e.target.closest('.item'); if (!b) return;
+    sel[tab] = b.dataset.id; $('#app').classList.add('detail'); render();
+  });
+  $('#tabs').addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; tab = b.dataset.tab; $('#q').value = ''; if (tab === 'settings') $('#app').classList.add('detail'); else $('#app').classList.remove('detail'); render(); });
+  $('#q').addEventListener('input', renderSide);
+
+  // ---------- Main ----------
+  const backBtn = `<button class="icon-btn back" data-act="back" title="返回"><svg viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></svg></button>`;
+  function render() { renderSide(); renderMain(); }
+  function renderMain() {
+    const M = $('#main');
+    if (tab === 'settings') return renderSettings(M);
+    const id = sel[tab];
+    if (tab === 'threads') { const t = state.threads.find(x => x.id === id); return t ? renderThread(M, t) : M.innerHTML = `<div class="placeholder">选择一个会话，让隐身 AI 帮你拟定回复</div>`; }
+    if (tab === 'kb') { const k = state.kb.find(x => x.id === id); return k ? renderKb(M, k) : M.innerHTML = `<div class="placeholder">知识库是 AI 拟定回复的唯一政策依据</div>`; }
+    const c = state.customers.find(x => x.id === id); return c ? renderCustomer(M, c) : M.innerHTML = `<div class="placeholder">客户记忆会让每一次回复更像老朋友</div>`;
+  }
+
+  function renderThread(M, t) {
+    const c = cust(t.customerId);
+    const conf = t.confidence ? `<span class="chip ${t.confidence === '高' ? 'resolved' : t.confidence === '中' ? 'pending' : 'open'}">置信度 ${esc(t.confidence)}</span>` : '';
+    M.innerHTML = `
+      <div class="topbar">${backBtn}<div class="grow"><p class="title">${esc(c.name)}</p><div class="sub">${esc(c.handle)}${c.chatId ? ' · chat ' + esc(c.chatId) : ' · 未绑定 Telegram'}</div></div>
+        <div class="seg inline" id="stSeg">${Object.entries(STATUS).map(([k, v]) => `<button data-st="${k}" class="${t.status === k ? 'on' : ''}">${v}</button>`).join('')}</div>
+        <button class="icon-btn" data-act="delThread" title="删除会话"><svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/></svg></button></div>
+      <div class="card"><h2>对话记录<span class="sub num">${t.messages.length} 条</span></h2>
+        <div class="thread">${t.messages.map(m => `<div class="msg ${m.role}">${esc(m.text)}<span class="ts num">${fmt(m.ts)}</span><button class="del" data-del="${m.id}" title="删除">×</button></div>`).join('') || '<div class="sub">暂无消息</div>'}</div>
+        <div class="row mt"><input class="in grow" id="custIn" placeholder="录入客户新消息（模拟来信）"><button class="btn" data-act="addCust">添加来信</button></div>
+      </div>
+      <div class="card"><h2>回复草稿<span>${conf}</span></h2>
+        <textarea class="in" id="draft" placeholder="点击「AI 拟定回复」，结合知识库与客户记忆自动生成…">${esc(t.draft)}</textarea>
+        ${t.reason ? `<div class="reason">${esc(t.reason)}</div>` : ''}
+        <div class="row mt">
+          <button class="btn primary" data-act="ai">${busy.ai ? '<i class="spin"></i>拟定中…' : 'AI 拟定回复'}</button>
+          <button class="btn" data-act="send">${busy.send ? '<i class="spin"></i>发送中…' : '发送'}</button>
+          <button class="btn" data-act="ask">${busy.ask ? '<i class="spin"></i>请教中…' : '静默请教 Bot'}</button>
+          <button class="btn" data-act="inbox">转收件箱审批</button>
+          <span class="grow"></span>
+          <button class="btn ghost" data-act="copy">复制</button>
+          <button class="btn ghost" data-act="doc">存档到文档</button>
+        </div>
+        <p class="hint">发送：已绑定 chat id 且配置 Token 时经 Telegram Bot API 发出，否则仅记录到本地会话。</p>
+      </div>
+      <div class="card"><h2>客户记忆<button class="btn ghost" data-act="mem">${busy.mem ? '<i class="spin"></i>提炼中…' : 'AI 提炼更新'}</button></h2>
+        <div class="mem">${esc(c.memory || '暂无记忆')}</div></div>`;
+    $('#draft').addEventListener('input', e => { t.draft = e.target.value; save(); });
+    $('#custIn').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.isComposing) act('addCust'); });
+    $('#stSeg').addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; t.status = b.dataset.st; save(); render(); });
+  }
+
+  function renderKb(M, k) {
+    M.innerHTML = `<div class="topbar">${backBtn}<div class="grow"><input class="title-in" id="kbTitle" value="${esc(k.title)}" placeholder="文档标题"></div>
+      <button class="btn ghost" data-act="kbDoc">导出到 3pace 文档</button><button class="btn ghost danger" data-act="delKb">删除</button></div>
+      <div class="card"><h2>内容<span class="sub num" id="kbCount">${k.content.length} 字</span></h2>
+      <textarea class="in" id="kbBody" style="min-height:320px" placeholder="粘贴 FAQ、政策、价格表、话术…">${esc(k.content)}</textarea>
+      <p class="hint">AI 回复只会引用知识库中写明的信息；没有依据时会降低置信度并建议转人工审批。</p></div>`;
+    $('#kbTitle').addEventListener('input', e => { k.title = e.target.value; save(); renderSide(); });
+    $('#kbBody').addEventListener('input', e => { k.content = e.target.value; $('#kbCount').textContent = k.content.length + ' 字'; save(); renderSide(); });
+  }
+
+  function renderCustomer(M, c) {
+    const ts = state.threads.filter(t => t.customerId === c.id);
+    M.innerHTML = `<div class="topbar">${backBtn}<div class="grow"><input class="title-in" data-f="name" value="${esc(c.name)}" placeholder="客户名称"></div>
+      <button class="btn" data-act="newThreadFor">新建会话</button><button class="btn ghost danger" data-act="delCust">删除</button></div>
+      <div class="card"><div class="grid2">
+        <label class="field"><span>Telegram 用户名</span><input class="in" data-f="handle" value="${esc(c.handle)}" placeholder="@username"></label>
+        <label class="field"><span>Telegram chat id</span><input class="in num" data-f="chatId" value="${esc(c.chatId)}" placeholder="拉取消息后自动填写"></label></div>
+        <label class="field" style="margin:0"><span>客户记忆（偏好、历史订单、沟通风格）</span><textarea class="in" data-f="memory" style="min-height:140px">${esc(c.memory)}</textarea></label></div>
+      <div class="card"><h2>相关会话<span class="sub num">${ts.length}</span></h2>${ts.map(t => `<button class="item" data-goto="${t.id}"><div class="t"><span>${esc((lastMsg(t) || {}).text || '空会话')}</span><span class="chip ${t.status}">${STATUS[t.status]}</span></div></button>`).join('') || '<div class="sub">暂无会话</div>'}</div>`;
+    M.querySelectorAll('[data-f]').forEach(el => el.addEventListener('input', () => { c[el.dataset.f] = el.value; save(); renderSide(); }));
+  }
+
+  function renderSettings(M) {
+    const s = state.settings;
+    M.innerHTML = `<div class="topbar">${backBtn}<p class="title grow">设置</p></div>
+      <div class="card"><h2>Telegram 机器人</h2>
+        <label class="field"><span>Bot Token（向 @BotFather 获取，仅存于本机 3pace）</span><input class="in" type="password" data-s="token" value="${esc(s.token)}" placeholder="123456:ABC-DEF…" autocomplete="off"></label>
+        <div class="row"><button class="btn" data-act="testTg">${busy.test ? '<i class="spin"></i>测试中…' : '测试连接'}</button><button class="btn" data-act="pull">${busy.pull ? '<i class="spin"></i>拉取中…' : '拉取新消息'}</button><span class="sub" id="tgInfo"></span></div></div>
+      <div class="card"><h2>回复口吻</h2>
+        <label class="field"><span>店铺 / 品牌名</span><input class="in" data-s="shopName" value="${esc(s.shopName)}"></label>
+        <label class="field"><span>语气与边界</span><textarea class="in" data-s="tone">${esc(s.tone)}</textarea></label>
+        <label class="field" style="margin:0"><span>升级关键词（逗号分隔，命中时建议转收件箱审批）</span><input class="in" data-s="escalate" value="${esc(s.escalate)}"></label></div>
+      <div class="card"><h2>请教 Bot</h2><div class="row" id="botPick"><span class="sub">加载中…</span></div>
+        <p class="hint">遇到疑难问题时，静默请教 3pace 中的 Bot，不会在群聊留下任何消息。</p></div>`;
+    M.querySelectorAll('[data-s]').forEach(el => el.addEventListener('input', () => { s[el.dataset.s] = el.value; save(); }));
+    loadBots();
+  }
+  async function loadBots() {
+    const box = $('#botPick'); if (!box) return;
+    let bots = [];
+    try { if (SDK?.bots?.list) { const r = await SDK.bots.list(); bots = Array.isArray(r) ? r : (r?.bots || []); } } catch (e) { console.warn(e); }
+    if (!$('#botPick')) return;
+    if (!bots.length) { box.innerHTML = '<span class="sub">当前环境没有可用 Bot（需在 3pace 内运行）</span>'; return; }
+    const cur = state.settings.helperBot;
+    box.innerHTML = `<div class="seg inline" style="flex-wrap:wrap">${bots.map(b => `<button data-bot="${esc(b.id)}" class="${cur === b.id ? 'on' : ''}">${esc(b.name || b.id)}</button>`).join('')}</div>`;
+    box.onclick = e => { const b = e.target.closest('[data-bot]'); if (!b) return; state.settings.helperBot = b.dataset.bot; save(); loadBots(); };
+  }
+
+  // ---------- AI ----------
+  function kbText() { return state.kb.map(k => `## ${k.title}\n${k.content}`).join('\n\n').slice(0, 9000); }
+  function convoText(t) { return t.messages.slice(-14).map(m => `${m.role === 'customer' ? '客户' : m.role === 'agent' ? '客服' : '备注'}：${m.text}`).join('\n'); }
+  async function runAI(prompt, system) {
+    if (!SDK?.ai?.run) throw new Error('AI 不可用：请在 3pace 内打开此小程序');
+    const res = await SDK.ai.run({ prompt, system, hidden: true });
+    if (!res || res.ok === false || !res.text) throw new Error(res?.error || 'AI 未返回内容');
+    return String(res.text).trim();
+  }
+  function hitEscalate(t) {
+    const kws = state.settings.escalate.split(/[,，\s]+/).filter(Boolean);
+    const text = t.messages.filter(m => m.role === 'customer').map(m => m.text).join(' ');
+    return kws.filter(k => text.includes(k));
+  }
+  async function draftReply(t) {
+    const c = cust(t.customerId), s = state.settings;
+    const system = `你是「${s.shopName}」的资深客服。语气要求：${s.tone}。只依据知识库作答，知识库没有的信息不要编造，应说明会核实后回复。用中文。`;
+    const prompt = `【知识库】\n${kbText() || '（空）'}\n\n【客户记忆】${c.name}：${c.memory || '无'}\n\n【最近对话】\n${convoText(t)}\n\n请为客户最新的消息拟定一条可直接发送的回复。严格按以下格式输出：\n回复：<回复正文>\n置信度：<高/中/低>\n理由：<一句话说明依据了哪条知识库，或为何需要人工确认>`;
+    const out = await runAI(prompt, system);
+    const m = out.match(/回复[:：]\s*([\s\S]*?)(?:\n\s*置信度[:：]|$)/);
+    t.draft = (m ? m[1] : out).trim();
+    t.confidence = (out.match(/置信度[:：]\s*(高|中|低)/) || [])[1] || '中';
+    const reason = (out.match(/理由[:：]\s*([\s\S]*)$/) || [])[1] || '';
+    const hits = hitEscalate(t);
+    t.reason = [reason.trim(), hits.length ? `命中升级关键词「${hits.join('、')}」，建议转收件箱审批后再发送。` : ''].filter(Boolean).join('\n');
+  }
+  async function refreshMemory(t) {
+    const c = cust(t.customerId);
+    const out = await runAI(`【现有客户记忆】\n${c.memory || '无'}\n\n【最近对话】\n${convoText(t)}\n\n请合并更新这位客户的记忆：保留仍有效的信息，加入新事实（偏好、订单、问题、情绪、承诺过的事项），删除过时内容。输出 3-6 行简洁陈述，不要标题。`, '你是 CRM 记忆整理助手，只输出事实，不编造。用中文。');
+    c.memory = out;
+  }
+
+  // ---------- Telegram ----------
+  async function tg(method, body) {
+    const token = state.settings.token.trim();
+    if (!token) throw new Error('请先在设置中填写 Bot Token');
+    const r = await fetch(`https://api.telegram.org/bot${encodeURIComponent(token).replace('%3A', ':')}/${method}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
+    const j = await r.json().catch(() => ({}));
+    if (!j.ok) throw new Error(j.description || `Telegram 请求失败 (${r.status})`);
+    return j.result;
+  }
+  async function pullUpdates() {
+    const ups = await tg('getUpdates', { offset: state.settings.offset || 0, timeout: 0, allowed_updates: ['message'] });
+    let n = 0;
+    for (const u of ups) {
+      state.settings.offset = u.update_id + 1;
+      const m = u.message; if (!m || !m.text) continue;
+      const chatId = String(m.chat.id);
+      let c = state.customers.find(x => x.chatId === chatId);
+      if (!c) { c = { id: uid(), name: [m.from?.first_name, m.from?.last_name].filter(Boolean).join(' ') || '新客户', handle: m.from?.username ? '@' + m.from.username : '', chatId, memory: '' }; state.customers.push(c); }
+      let t = state.threads.find(x => x.customerId === c.id && x.status !== 'resolved');
+      if (!t) { t = { id: uid(), customerId: c.id, status: 'open', updated: now(), draft: '', confidence: '', reason: '', messages: [] }; state.threads.push(t); }
+      t.messages.push({ id: uid(), role: 'customer', text: m.text, ts: m.date * 1000 }); t.updated = now(); t.status = 'open'; n++;
+    }
+    save(); return n;
+  }
+
+  // ---------- Actions ----------
+  async function withBusy(key, fn) {
+    if (busy[key]) return; busy[key] = true; renderMain();
+    try { await fn(); } catch (e) { toast(e.message || String(e)); } finally { busy[key] = false; render(); }
+  }
+  async function act(a) {
+    const t = state.threads.find(x => x.id === sel.threads);
+    switch (a) {
+      case 'back': $('#app').classList.remove('detail'); if (tab === 'settings') { tab = 'threads'; render(); } return;
+      case 'addCust': { const v = $('#custIn').value.trim(); if (!v) return; t.messages.push({ id: uid(), role: 'customer', text: v, ts: now() }); t.updated = now(); t.status = 'open'; save(); render(); $('#custIn')?.focus(); return; }
+      case 'ai': return withBusy('ai', async () => { await draftReply(t); save(); toast('草稿已生成，请确认后发送'); });
+      case 'mem': return withBusy('mem', async () => { await refreshMemory(t); save(); toast('客户记忆已更新'); });
+      case 'send': {
+        const text = t.draft.trim(); if (!text) return toast('草稿为空');
+        return withBusy('send', async () => {
+          const c = cust(t.customerId); let via = '本地记录';
+          if (c.chatId && state.settings.token.trim()) { await tg('sendMessage', { chat_id: c.chatId, text }); via = 'Telegram'; }
+          t.messages.push({ id: uid(), role: 'agent', text, ts: now() }); t.draft = ''; t.confidence = ''; t.reason = ''; t.status = 'resolved'; t.updated = now(); save();
+          toast(`已发送（${via}）`);
+        });
+      }
+      case 'ask': {
+        const bot = state.settings.helperBot;
+        if (!SDK?.bots?.ask) return toast('请在 3pace 内运行以请教 Bot');
+        if (!bot) { tab = 'settings'; $('#app').classList.add('detail'); render(); return toast('请先在设置中选择请教 Bot'); }
+        return withBusy('ask', async () => {
+          const c = cust(t.customerId);
+          const r = await SDK.bots.ask(bot, `我在处理一条客服咨询，请给出处理建议和可参考的回复要点（简洁）。\n客户：${c.name}（${c.memory || '无记忆'}）\n对话：\n${convoText(t)}\n当前草稿：${t.draft || '（无）'}`, { silent: true });
+          const text = typeof r === 'string' ? r : (r?.text || r?.reply || '');
+          if (!text) throw new Error('Bot 未返回内容');
+          t.messages.push({ id: uid(), role: 'note', text: `Bot 建议：${text.trim()}`, ts: now() }); save(); toast('已收到 Bot 建议（仅内部可见）');
+        });
+      }
+      case 'inbox': {
+        if (!t.draft.trim()) return toast('请先生成或填写草稿');
+        const c = cust(t.customerId);
+        try {
+          if (!SDK?.inbox?.push) throw new Error('收件箱不可用：请在 3pace 内运行');
+          await SDK.inbox.push({ title: `客服回复待审批 · ${c.name}`, summary: `客户：${(lastMsg(t) || {}).text || ''}\n拟回复：${t.draft}`, severity: hitEscalate(t).length || t.confidence === '低' ? 'warning' : 'info', payload: { app: 'smart-support-desk', threadId: t.id, draft: t.draft } });
+          t.status = 'pending'; t.messages.push({ id: uid(), role: 'note', text: '草稿已转收件箱等待审批', ts: now() }); save(); render(); toast('已推送到收件箱');
+        } catch (e) { toast(e.message); }
+        return;
+      }
+      case 'copy': {
+        const text = t.draft.trim(); if (!text) return toast('草稿为空');
+        try { if (SDK?.clipboard?.copyText) await SDK.clipboard.copyText(text); else await navigator.clipboard.writeText(text); toast('已复制'); } catch { toast('复制失败'); }
+        return;
+      }
+      case 'doc': {
+        const c = cust(t.customerId);
+        const md = `# 客服会话 · ${c.name}\n\n- 状态：${STATUS[t.status]}\n- 客户记忆：${c.memory || '无'}\n\n## 对话\n\n${t.messages.map(m => `- **${m.role === 'customer' ? c.name : m.role === 'agent' ? '客服' : '备注'}**（${fmt(m.ts)}）：${m.text.replace(/\n/g, ' ')}`).join('\n')}\n${t.draft ? `\n## 待发草稿\n\n${t.draft}\n` : ''}`;
+        return saveDoc(`客服会话 · ${c.name} · ${fmt(now())}`, md);
+      }
+      case 'kbDoc': { const k = state.kb.find(x => x.id === sel.kb); return saveDoc(`客服知识库 · ${k.title}`, `# ${k.title}\n\n${k.content}`); }
+      case 'delThread': if (confirm('删除这个会话？')) { state.threads = state.threads.filter(x => x.id !== t.id); sel.threads = null; $('#app').classList.remove('detail'); save(); render(); } return;
+      case 'delKb': if (confirm('删除这篇知识库文档？')) { state.kb = state.kb.filter(x => x.id !== sel.kb); sel.kb = null; $('#app').classList.remove('detail'); save(); render(); } return;
+      case 'delCust': if (confirm('删除客户及其全部会话？')) { const id = sel.customers; state.customers = state.customers.filter(x => x.id !== id); state.threads = state.threads.filter(x => x.customerId !== id); sel.customers = null; $('#app').classList.remove('detail'); save(); render(); } return;
+      case 'newThreadFor': { const nt = { id: uid(), customerId: sel.customers, status: 'open', updated: now(), draft: '', confidence: '', reason: '', messages: [] }; state.threads.push(nt); tab = 'threads'; sel.threads = nt.id; save(); render(); return; }
+      case 'testTg': return withBusy('test', async () => { const me = await tg('getMe'); toast(`连接成功：@${me.username}`); });
+      case 'pull': return withBusy('pull', async () => { const n = await pullUpdates(); toast(n ? `收到 ${n} 条新消息` : '暂无新消息'); });
+    }
+  }
+  async function saveDoc(title, content) {
+    try {
+      if (SDK?.docs?.create) { await SDK.docs.create({ title, content, category: 'support' }); toast('已保存到 3pace 文档'); }
+      else { const blob = new Blob([content], { type: 'text/markdown' }); const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = title.replace(/[\\/:*?"<>|]/g, '_') + '.md'; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000); toast('已导出 Markdown'); }
+    } catch (e) { toast('保存失败：' + (e.message || e)); }
+  }
+  $('#main').addEventListener('click', e => {
+    const d = e.target.closest('[data-del]');
+    if (d) { const t = state.threads.find(x => x.id === sel.threads); t.messages = t.messages.filter(m => m.id !== d.dataset.del); save(); render(); return; }
+    const g = e.target.closest('[data-goto]');
+    if (g) { tab = 'threads'; sel.threads = g.dataset.goto; render(); return; }
+    const b = e.target.closest('[data-act]'); if (b) act(b.dataset.act);
+  });
+  $('#addBtn').addEventListener('click', () => {
+    if (tab === 'kb') { const k = { id: uid(), title: '新知识文档', content: '' }; state.kb.unshift(k); sel.kb = k.id; }
+    else if (tab === 'customers') { const c = { id: uid(), name: '新客户', handle: '', chatId: '', memory: '' }; state.customers.unshift(c); sel.customers = c.id; }
+    else {
+      if (!state.customers.length) { tab = 'customers'; render(); return toast('请先添加客户'); }
+      const c = state.customers[0]; const t = { id: uid(), customerId: c.id, status: 'open', updated: now(), draft: '', confidence: '', reason: '', messages: [] };
+      state.threads.push(t); sel.threads = t.id; toast(`已为「${c.name}」新建会话，可在客户页切换`);
+    }
+    $('#app').classList.add('detail'); save(); render();
+  });
+  $('#pullBtn').addEventListener('click', () => { if (tab !== 'settings') { tab = 'settings'; $('#app').classList.add('detail'); render(); } act('pull'); });
+  $('#clearBtn').addEventListener('click', () => {
+    if (!confirm('清空全部会话、知识库与客户？（设置保留）')) return;
+    state.threads = []; state.kb = []; state.customers = []; sel = { threads: null, kb: null, customers: null }; save(); render(); toast('已清空');
+  });
+  $('#themeBtn').addEventListener('click', () => {
+    const cur = document.documentElement.dataset.theme || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+    const next = cur === 'dark' ? 'light' : 'dark'; document.documentElement.dataset.theme = next; try { localStorage.setItem(KEY + ':theme', next); } catch {}
+  });
+  try { const th = localStorage.getItem(KEY + ':theme'); if (th) document.documentElement.dataset.theme = th; } catch {}
+
+  load().then(() => {
+    if (innerWidth > 760) sel.threads = (state.threads.slice().sort((a, b) => b.updated - a.updated)[0] || {}).id || null;
+    render();
+  });
+})();
+</script>
+</body>
+</html>

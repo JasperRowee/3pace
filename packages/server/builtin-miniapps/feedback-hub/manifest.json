@@ -1,0 +1,11 @@
+{
+  "slug": "feedback-hub",
+  "name": "用户反馈聚类工单台",
+  "shortDesc": "汇总散落各处的用户反馈与工单，隐身 AI 自动聚类 Top 痛点并输出迭代优先级",
+  "category": "business",
+  "icon": "message-square-heart",
+  "accent": "#18181B",
+  "version": "1.0.0",
+  "permissions": ["ai.run", "storage", "inbox.push", "docs.write", "clipboard"],
+  "defaultPinToNav": false
+}

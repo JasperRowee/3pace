@@ -1,0 +1,436 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>会议纪要与行动项</title>
+<style>
+:root{
+  --bg:#FFFFFF;--surface:#F7F7F8;--raised:#EFEFF1;--ink:#111113;--ink2:#4A4A50;--ink3:#8A8A90;
+  --line:rgba(0,0,0,.08);--line2:rgba(0,0,0,.14);--accent:#111113;--on-accent:#FFFFFF;
+  --ok:#1F9D55;--warn:#C27A12;--danger:#D93A3A;--ease:cubic-bezier(.22,1,.36,1);
+  --shadow:0 12px 40px rgba(0,0,0,.12);
+}
+@media (prefers-color-scheme:dark){html:not([data-theme="light"]){
+  --bg:#121212;--surface:#1A1A1C;--raised:#242426;--ink:#F2F2F2;--ink2:#C4C4C4;--ink3:#8E8E93;
+  --line:rgba(255,255,255,.08);--line2:rgba(255,255,255,.16);--accent:#F2F2F2;--on-accent:#121212;
+  --ok:#3FCF7F;--warn:#E6B85C;--danger:#FF6B6B;--shadow:0 12px 40px rgba(0,0,0,.5);
+}}
+html[data-theme="dark"]{
+  --bg:#121212;--surface:#1A1A1C;--raised:#242426;--ink:#F2F2F2;--ink2:#C4C4C4;--ink3:#8E8E93;
+  --line:rgba(255,255,255,.08);--line2:rgba(255,255,255,.16);--accent:#F2F2F2;--on-accent:#121212;
+  --ok:#3FCF7F;--warn:#E6B85C;--danger:#FF6B6B;--shadow:0 12px 40px rgba(0,0,0,.5);
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{background:var(--bg);color:var(--ink)}
+body{font:14px/1.55 -apple-system,BlinkMacSystemFont,"SF Pro Text","Geist","PingFang SC","Helvetica Neue",sans-serif;-webkit-font-smoothing:antialiased;min-height:100vh;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+button,input,textarea{font:inherit;color:inherit}
+button{cursor:pointer;background:none;border:0;transition:transform .18s var(--ease),background .18s,opacity .18s}
+button:active:not(:disabled){transform:scale(.97)}
+button:disabled{opacity:.45;cursor:default}
+input,textarea{outline:none}
+.num{font-variant-numeric:tabular-nums}
+.wrap{max-width:1180px;margin:0 auto;padding:28px 28px 48px}
+header{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;margin-bottom:22px}
+h1{font-size:24px;font-weight:650;letter-spacing:-.02em}
+.sub{color:var(--ink3);font-size:13px;margin-top:2px}
+.hdr-actions{display:flex;gap:8px;align-items:center}
+.btn{height:34px;padding:0 16px;border-radius:999px;border:.5px solid var(--line2);font-size:13px;font-weight:500;display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+.btn:hover:not(:disabled){background:var(--surface)}
+.btn.primary{background:var(--accent);color:var(--on-accent);border-color:transparent}
+.btn.primary:hover:not(:disabled){background:var(--accent);opacity:.86}
+.btn.sm{height:28px;padding:0 12px;font-size:12px}
+.icon-btn{width:32px;height:32px;border-radius:9px;display:grid;place-items:center;color:var(--ink2);flex:none}
+.icon-btn:hover{background:var(--surface)}
+.icon-btn.del:hover{color:var(--danger)}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:22px}
+.stat{background:var(--surface);border-radius:16px;padding:14px 16px}
+.stat b{display:block;font-size:22px;font-weight:650;letter-spacing:-.02em}
+.stat span{font-size:12px;color:var(--ink3)}
+.stat.alert b{color:var(--danger)}
+.grid{display:grid;grid-template-columns:320px minmax(0,1fr);gap:20px;align-items:start}
+.grid>*{min-width:0}
+.panel{border:.5px solid var(--line2);border-radius:18px;background:var(--bg);overflow:hidden}
+.panel-h{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:12px 14px;border-bottom:.5px solid var(--line)}
+.panel-h h2{font-size:13px;font-weight:600}
+.search{flex:1;height:30px;border-radius:10px;background:var(--surface);border:0;padding:0 10px;font-size:13px}
+.list{padding:6px;max-height:calc(100vh - 260px);overflow:auto}
+.row{padding:10px 12px;border-radius:12px;cursor:pointer;transition:background .15s}
+.row:hover{background:var(--surface)}
+.row.sel{background:var(--raised)}
+.row-name{font-weight:550;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row-meta{font-size:12px;color:var(--ink3);display:flex;gap:8px;align-items:center;margin-top:2px}
+.dot{width:6px;height:6px;border-radius:50%;background:var(--ink3);display:inline-block}
+.dot.todo{background:var(--warn)}.dot.ok{background:var(--ok)}
+.empty{padding:28px 16px;text-align:center;color:var(--ink3);font-size:13px}
+.detail{padding:20px 22px 24px}
+.back{display:none;margin-bottom:10px}
+.title-in{width:100%;border:0;background:none;font-size:20px;font-weight:650;letter-spacing:-.01em;padding:2px 0}
+.meta-row{display:flex;gap:10px;flex-wrap:wrap;margin:10px 0 14px}
+.field{display:flex;align-items:center;gap:6px;height:32px;padding:0 10px;border-radius:10px;background:var(--surface);font-size:13px;color:var(--ink3)}
+.field input{border:0;background:none;color:var(--ink);min-width:0}
+.field.grow{flex:1;min-width:200px}.field.grow input{flex:1}
+input[type=date]{font-variant-numeric:tabular-nums;color-scheme:light dark}
+.raw{width:100%;min-height:200px;resize:vertical;border:.5px solid var(--line2);border-radius:14px;background:var(--bg);padding:12px 14px;font-size:13px;line-height:1.7;font-family:"SF Mono","Geist Mono",ui-monospace,Menlo,monospace}
+.raw:focus,.title-in:focus{border-color:var(--ink3)}
+.ai-bar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:12px 0 4px}
+.hint{font-size:12px;color:var(--ink3)}
+.hint.err{color:var(--danger)}
+.spin{width:13px;height:13px;border-radius:50%;border:2px solid currentColor;border-right-color:transparent;animation:sp .7s linear infinite;display:inline-block}
+@keyframes sp{to{transform:rotate(360deg)}}
+.sec{margin-top:22px}
+.sec-h{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px}
+.sec-h h3{font-size:12px;font-weight:600;color:var(--ink3);letter-spacing:.04em;text-transform:uppercase}
+.summary{width:100%;border:0;background:var(--surface);border-radius:14px;padding:12px 14px;font-size:14px;line-height:1.7;resize:vertical;min-height:64px}
+.item{display:flex;align-items:center;gap:10px;padding:6px 4px;border-bottom:.5px solid var(--line)}
+.item:last-child{border-bottom:0}
+.item .txt{flex:1;min-width:0;border:0;background:none;padding:6px 0}
+.bullet{width:18px;text-align:center;color:var(--ink3);flex:none;font-size:12px}
+.check{flex:none;width:22px;height:22px;border-radius:50%;border:1.5px solid var(--line2);display:grid;place-items:center;color:transparent}
+.check.on{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
+.item.done .txt{color:var(--ink3);text-decoration:line-through}
+.chip{display:flex;align-items:center;gap:4px;height:28px;padding:0 8px;border-radius:999px;background:var(--surface);font-size:12px;color:var(--ink3);flex:none}
+.chip input{border:0;background:none;color:var(--ink);font-size:12px;width:64px}
+.chip input[type=date]{width:118px}
+.chip.late{background:color-mix(in srgb,var(--danger) 12%,transparent)}
+.chip.late input{color:var(--danger)}
+.foot{display:flex;gap:8px;flex-wrap:wrap;margin-top:24px;padding-top:16px;border-top:.5px solid var(--line)}
+.foot .sp{flex:1}
+.toast{position:fixed;left:50%;bottom:calc(24px + env(safe-area-inset-bottom));transform:translate(-50%,20px);opacity:0;background:var(--accent);color:var(--on-accent);padding:9px 16px;border-radius:999px;font-size:13px;box-shadow:var(--shadow);transition:all .25s var(--ease);pointer-events:none;z-index:9}
+.toast.show{opacity:1;transform:translate(-50%,0)}
+@media (max-width:860px){
+  .wrap{padding:18px 16px 40px}
+  .stats{grid-template-columns:repeat(2,1fr);gap:8px}
+  .grid{grid-template-columns:1fr}
+  .list{max-height:none}
+  body.show-detail .side,body:not(.show-detail) .main{display:none}
+  .back{display:inline-flex}
+  .detail{padding:16px}
+  .item{flex-wrap:wrap}
+  .item .txt{flex-basis:calc(100% - 80px)}
+  .item .chip{margin-left:32px}
+  .item .chip+.chip{margin-left:0}
+  h1{font-size:21px}
+}
+@media (prefers-reduced-motion:reduce){*{transition:none!important;animation-duration:2s!important}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>会议纪要与行动项</h1>
+      <div class="sub">粘贴原始记录，隐身 AI 提炼决议与行动项，负责人与截止日一目了然</div>
+    </div>
+    <div class="hdr-actions">
+      <button class="icon-btn" id="themeBtn" title="切换深浅色" aria-label="切换深浅色"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 3v18" /><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor"/></svg></button>
+      <button class="btn" id="clearBtn">清空示例</button>
+      <button class="btn primary" id="newBtn">+ 新建纪要</button>
+    </div>
+  </header>
+
+  <div class="stats">
+    <div class="stat"><b class="num" id="stMeet">0</b><span>会议纪要</span></div>
+    <div class="stat"><b class="num" id="stOpen">0</b><span>待办行动项</span></div>
+    <div class="stat" id="stLateBox"><b class="num" id="stLate">0</b><span>已逾期</span></div>
+    <div class="stat"><b class="num" id="stRate">0%</b><span>行动项完成率</span></div>
+  </div>
+
+  <div class="grid">
+    <section class="panel side">
+      <div class="panel-h"><input class="search" id="search" placeholder="搜索会议、负责人…" aria-label="搜索"></div>
+      <div class="list" id="list"></div>
+    </section>
+    <section class="panel main" id="main"></section>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+(function(){
+'use strict';
+var KEY='meeting-notes:v1';
+var SDK=window.threePaceApp||null;
+var $=function(id){return document.getElementById(id);};
+var state={meetings:[],sel:null,theme:'auto'};
+var busy=false,aiMsg='',aiErr=false,query='',saveTimer=null;
+
+function pad(n){return n<10?'0'+n:''+n;}
+function dkey(d){return d.getFullYear()+'-'+pad(d.getMonth()+1)+'-'+pad(d.getDate());}
+function today(){return dkey(new Date());}
+function shift(n){var d=new Date();d.setDate(d.getDate()+n);return dkey(d);}
+function validDate(s){return /^\d{4}-\d{2}-\d{2}$/.test(s||'')&&!isNaN(new Date(s+'T00:00:00'));}
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+function uid(p){return (p||'m')+Date.now().toString(36)+Math.random().toString(36).slice(2,6);}
+function find(id){for(var i=0;i<state.meetings.length;i++)if(state.meetings[i].id===id)return state.meetings[i];return null;}
+function cur(){return find(state.sel);}
+function isLate(a){return !a.done&&validDate(a.due)&&a.due<today();}
+
+/* ---------- 示例数据 ---------- */
+function sample(){
+  return [
+    {id:'s1',title:'Q1 产品规划周会',date:shift(-1),attendees:'林悦、周航、陈默、Amy',
+     raw:'林悦：上周灰度数据出来了，新版引导页次日留存从 31% 涨到 36%。\n周航：安卓端还有两个崩溃没修，主要是低端机内存问题。\n结论：引导页方案全量上线，下周一发版。\n陈默：定价页 A/B 还要再跑一周，样本量不够。\n决定：定价实验延长到下周五，暂不调整价格。\nAmy：市场那边希望 2 月中旬有一次发布会素材。\n行动项：\n- 周航 本周五前修复安卓两个崩溃\n- 陈默 下周五出定价实验结论报告\n- Amy 2 月 10 日前准备发布会素材初稿\n- 林悦 周一负责全量发版',
+     summary:'灰度验证新版引导页有效（次日留存 31%→36%），决定全量上线；定价实验因样本不足延长一周；市场侧需在 2 月中旬前准备发布会素材。',
+     decisions:['新版引导页全量上线，下周一发版','定价 A/B 实验延长至下周五，期间不调价'],
+     actions:[
+       {id:'a1',task:'修复安卓端两个低端机内存崩溃',owner:'周航',due:shift(2),done:false},
+       {id:'a2',task:'输出定价实验结论报告',owner:'陈默',due:shift(8),done:false},
+       {id:'a3',task:'准备发布会素材初稿',owner:'Amy',due:shift(20),done:false},
+       {id:'a4',task:'执行引导页全量发版',owner:'林悦',due:shift(5),done:true}
+     ],extractedAt:Date.now()-86400000},
+    {id:'s2',title:'客户 B 续约沟通',date:shift(-6),attendees:'我、王总、小刘',
+     raw:'王总对上季度响应速度不满意，希望工单 SLA 从 24h 改成 8h。\n我们同意先给出 12h 方案并附带专属群支持。\n小刘：合同报价下调 5% 需要老板审批。\n结论：续约方向确定，报价待审批。\n小刘下周二前提交审批；我负责周三前把 SLA 方案发给王总。',
+     summary:'客户 B 续约意向明确，核心诉求是提升工单响应速度；我方提出 12h SLA + 专属群支持，5% 降价待内部审批。',
+     decisions:['续约方向确定，提供 12h SLA 与专属群支持','合同报价下调 5% 需走内部审批'],
+     actions:[
+       {id:'b1',task:'提交 5% 报价下调审批',owner:'小刘',due:shift(-2),done:false},
+       {id:'b2',task:'发送 12h SLA 方案给王总',owner:'我',due:shift(-3),done:true}
+     ],extractedAt:Date.now()-6*86400000},
+    {id:'s3',title:'设计评审 · 设置页改版',date:today(),attendees:'Kiki、阿哲',
+     raw:'设置页分组太多，用户找不到“通知”入口。\n讨论：合并为 4 个大组，搜索框置顶。\n待定：是否保留旧版入口一个版本周期。',
+     summary:'',decisions:[],actions:[],extractedAt:0}
+  ];
+}
+
+/* ---------- 持久化 ---------- */
+function load(){
+  var p=SDK&&SDK.storage&&SDK.storage.get?Promise.resolve().then(function(){return SDK.storage.get(KEY);}).catch(function(){return null;}):Promise.resolve(null);
+  return p.then(function(v){
+    if(!v){try{v=JSON.parse(localStorage.getItem(KEY)||'null');}catch(e){v=null;}}
+    if(typeof v==='string'){try{v=JSON.parse(v);}catch(e){v=null;}}
+    if(v&&Array.isArray(v.meetings)){state=Object.assign(state,v);}
+    else{state.meetings=sample();state.sel='s1';save();}
+    if(!cur()&&state.meetings.length)state.sel=state.meetings[0].id;
+  });
+}
+function save(){
+  try{localStorage.setItem(KEY,JSON.stringify(state));}catch(e){}
+  if(SDK&&SDK.storage&&SDK.storage.set){Promise.resolve().then(function(){return SDK.storage.set(KEY,state);}).catch(function(){});}
+}
+function saveSoon(){clearTimeout(saveTimer);saveTimer=setTimeout(function(){save();renderStats();renderList();},350);}
+
+/* ---------- 主题 ---------- */
+function applyTheme(){
+  if(state.theme==='auto')document.documentElement.removeAttribute('data-theme');
+  else document.documentElement.setAttribute('data-theme',state.theme);
+}
+$('themeBtn').onclick=function(){
+  var sysDark=window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches;
+  var isDark=state.theme==='dark'||(state.theme==='auto'&&sysDark);
+  state.theme=isDark?'light':'dark';applyTheme();save();
+};
+
+function toast(msg){var t=$('toast');t.textContent=msg;t.classList.add('show');clearTimeout(t._h);t._h=setTimeout(function(){t.classList.remove('show');},2000);}
+
+/* ---------- 渲染 ---------- */
+var CHECK='<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
+var TRASH='<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>';
+
+function renderStats(){
+  var n=0,done=0,late=0,open=0;
+  state.meetings.forEach(function(m){m.actions.forEach(function(a){n++;if(a.done)done++;else open++;if(isLate(a))late++;});});
+  $('stMeet').textContent=state.meetings.length;
+  $('stOpen').textContent=open;
+  $('stLate').textContent=late;
+  $('stLateBox').classList.toggle('alert',late>0);
+  $('stRate').textContent=(n?Math.round(done/n*100):0)+'%';
+}
+
+function renderList(){
+  var q=query.trim().toLowerCase();
+  var ms=state.meetings.slice().sort(function(a,b){return (b.date||'').localeCompare(a.date||'');}).filter(function(m){
+    if(!q)return true;
+    var hay=[m.title,m.attendees,m.raw,m.summary].concat(m.actions.map(function(a){return a.owner+' '+a.task;})).join(' ').toLowerCase();
+    return hay.indexOf(q)>=0;
+  });
+  if(!ms.length){$('list').innerHTML='<div class="empty">'+(q?'没有匹配的会议':'还没有纪要，点「新建纪要」开始')+'</div>';return;}
+  $('list').innerHTML=ms.map(function(m){
+    var open=m.actions.filter(function(a){return !a.done;}).length;
+    var late=m.actions.some(isLate);
+    var st=!m.extractedAt?'<span class="dot"></span>待提炼':open?'<span class="dot todo"></span>'+open+' 项待办'+(late?' · 有逾期':''):'<span class="dot ok"></span>全部完成';
+    return '<div class="row'+(m.id===state.sel?' sel':'')+'" data-id="'+m.id+'"><div class="row-name">'+esc(m.title||'未命名会议')+'</div><div class="row-meta"><span class="num">'+esc(m.date||'')+'</span><span>'+st+'</span></div></div>';
+  }).join('');
+}
+
+function renderMain(){
+  var m=cur();
+  if(!m){$('main').innerHTML='<div class="empty" style="padding:80px 16px">选择或新建一份会议纪要</div>';return;}
+  var h='<div class="detail">';
+  h+='<button class="btn sm back" data-act="back">‹ 返回列表</button>';
+  h+='<input class="title-in" data-f="title" value="'+esc(m.title)+'" placeholder="会议主题">';
+  h+='<div class="meta-row"><label class="field">日期<input type="date" data-f="date" value="'+esc(m.date)+'"></label>';
+  h+='<label class="field grow">参会<input data-f="attendees" value="'+esc(m.attendees)+'" placeholder="用顿号分隔，如：林悦、周航"></label></div>';
+  h+='<textarea class="raw" data-f="raw" placeholder="在此粘贴会议原始记录、速记或语音转写文字…">'+esc(m.raw)+'</textarea>';
+  h+='<div class="ai-bar"><button class="btn primary" data-act="ai"'+(busy?' disabled':'')+'>'+(busy?'<span class="spin"></span> 提炼中…':'✦ AI 一键提炼')+'</button>';
+  h+='<span class="hint'+(aiErr?' err':'')+'">'+esc(aiMsg||(m.extractedAt?'上次提炼：'+new Date(m.extractedAt).toLocaleString('zh-CN',{hour12:false}):'隐身 AI 不会出现在任何聊天里'))+'</span></div>';
+
+  h+='<div class="sec"><div class="sec-h"><h3>摘要</h3></div><textarea class="summary" data-f="summary" placeholder="一句话概括会议结论…">'+esc(m.summary)+'</textarea></div>';
+
+  h+='<div class="sec"><div class="sec-h"><h3>决议 · '+m.decisions.length+'</h3><button class="btn sm" data-act="addDec">+ 决议</button></div>';
+  h+=m.decisions.length?m.decisions.map(function(d,i){
+    return '<div class="item"><span class="bullet num">'+(i+1)+'</span><input class="txt" data-dec="'+i+'" value="'+esc(d)+'" placeholder="决议内容"><button class="icon-btn del" data-act="delDec" data-i="'+i+'" aria-label="删除">'+TRASH+'</button></div>';
+  }).join(''):'<div class="hint" style="padding:6px 4px">暂无决议</div>';
+  h+='</div>';
+
+  var open=m.actions.filter(function(a){return !a.done;}).length;
+  h+='<div class="sec"><div class="sec-h"><h3>行动项 · '+open+'/'+m.actions.length+' 待办</h3><button class="btn sm" data-act="addAct">+ 行动项</button></div>';
+  h+=m.actions.length?m.actions.map(function(a){
+    return '<div class="item'+(a.done?' done':'')+'" data-aid="'+a.id+'">'+
+      '<button class="check'+(a.done?' on':'')+'" data-act="toggle" aria-label="完成">'+CHECK+'</button>'+
+      '<input class="txt" data-af="task" value="'+esc(a.task)+'" placeholder="要做什么">'+
+      '<label class="chip">@<input data-af="owner" value="'+esc(a.owner)+'" placeholder="负责人"></label>'+
+      '<label class="chip'+(isLate(a)?' late':'')+'"><input type="date" data-af="due" value="'+esc(a.due)+'"></label>'+
+      '<button class="icon-btn del" data-act="delAct" aria-label="删除">'+TRASH+'</button></div>';
+  }).join(''):'<div class="hint" style="padding:6px 4px">暂无行动项，点上方 AI 一键提炼或手动添加</div>';
+  h+='</div>';
+
+  h+='<div class="foot"><button class="btn" data-act="inbox">推送到收件箱</button><button class="btn" data-act="doc">保存到 3pace 文档</button><button class="btn" data-act="copy">复制 Markdown</button><span class="sp"></span><button class="btn" data-act="delMeet" style="color:var(--danger)">删除纪要</button></div>';
+  h+='</div>';
+  $('main').innerHTML=h;
+}
+function render(){renderStats();renderList();renderMain();}
+
+/* ---------- 事件 ---------- */
+$('list').addEventListener('click',function(e){
+  var r=e.target.closest('.row');if(!r)return;
+  state.sel=r.dataset.id;aiMsg='';aiErr=false;document.body.classList.add('show-detail');save();render();window.scrollTo(0,0);
+});
+$('search').addEventListener('input',function(e){query=e.target.value;renderList();});
+$('newBtn').onclick=function(){
+  var m={id:uid('m'),title:'',date:today(),attendees:'',raw:'',summary:'',decisions:[],actions:[],extractedAt:0};
+  state.meetings.unshift(m);state.sel=m.id;aiMsg='';aiErr=false;save();document.body.classList.add('show-detail');render();
+  var t=document.querySelector('.title-in');if(t)t.focus();
+};
+$('clearBtn').onclick=function(){
+  var ids=['s1','s2','s3'],had=state.meetings.some(function(m){return ids.indexOf(m.id)>=0;});
+  if(!had){toast('没有示例数据');return;}
+  if(!confirm('移除 3 条示例纪要？你自己创建的纪要会保留。'))return;
+  state.meetings=state.meetings.filter(function(m){return ids.indexOf(m.id)<0;});
+  state.sel=state.meetings[0]?state.meetings[0].id:null;document.body.classList.remove('show-detail');save();render();toast('示例已清空');
+};
+
+$('main').addEventListener('input',function(e){
+  var m=cur(),t=e.target;if(!m)return;
+  if(t.dataset.f){m[t.dataset.f]=t.value;}
+  else if(t.dataset.dec!=null){m.decisions[+t.dataset.dec]=t.value;}
+  else if(t.dataset.af){
+    var a=actionOf(m,t);if(!a)return;a[t.dataset.af]=t.value;
+    if(t.dataset.af==='due')t.parentNode.classList.toggle('late',isLate(a));
+  }
+  saveSoon();
+});
+function actionOf(m,el){var it=el.closest('[data-aid]');if(!it)return null;for(var i=0;i<m.actions.length;i++)if(m.actions[i].id===it.dataset.aid)return m.actions[i];return null;}
+
+$('main').addEventListener('click',function(e){
+  var b=e.target.closest('[data-act]');if(!b)return;
+  var m=cur(),act=b.dataset.act;if(!m)return;
+  if(act==='back'){document.body.classList.remove('show-detail');renderList();return;}
+  if(act==='ai'){extract(m);return;}
+  if(act==='addDec'){m.decisions.push('');save();renderMain();focusLast('[data-dec]');return;}
+  if(act==='delDec'){m.decisions.splice(+b.dataset.i,1);save();renderMain();return;}
+  if(act==='addAct'){m.actions.push({id:uid('a'),task:'',owner:'',due:'',done:false});save();render();focusLast('[data-af="task"]');return;}
+  if(act==='toggle'){var a=actionOf(m,b);a.done=!a.done;save();render();return;}
+  if(act==='delAct'){var x=actionOf(m,b);m.actions.splice(m.actions.indexOf(x),1);save();render();return;}
+  if(act==='delMeet'){
+    if(!confirm('删除「'+(m.title||'未命名会议')+'」？此操作不可撤销。'))return;
+    state.meetings.splice(state.meetings.indexOf(m),1);state.sel=state.meetings[0]?state.meetings[0].id:null;
+    document.body.classList.remove('show-detail');save();render();toast('已删除');return;
+  }
+  if(act==='copy'){copy(toMarkdown(m));return;}
+  if(act==='doc'){saveDoc(m,b);return;}
+  if(act==='inbox'){pushInbox(m,b);return;}
+});
+function focusLast(sel){var els=document.querySelectorAll(sel);if(els.length)els[els.length-1].focus();}
+
+/* ---------- AI 提炼 ---------- */
+var SYSTEM='你是严谨的会议秘书。只根据用户提供的会议记录提炼信息，不编造。必须只输出一个 JSON 对象，不要 Markdown 代码块，不要任何解释。';
+function buildPrompt(m){
+  return '会议主题：'+(m.title||'未命名')+'\n会议日期：'+(m.date||today())+'（用于把“周五前”“下周二”等相对时间换算为具体日期）\n参会人：'+(m.attendees||'未知')+
+    '\n\n会议原始记录：\n"""\n'+m.raw+'\n"""\n\n请输出 JSON，格式：\n{"title":"若原主题为空则给出简短主题，否则沿用","summary":"60~120 字中文摘要","decisions":["已明确达成的决议，每条一句"],"actions":[{"task":"动词开头的具体任务","owner":"负责人姓名，未提及则为空字符串","due":"YYYY-MM-DD，未提及则为空字符串"}]}\n'+
+    '规则：决议只收录明确拍板的结论，待定事项不算决议；行动项必须可执行；due 必须是合法日期或空字符串。';
+}
+function parseJSON(text){
+  var s=String(text||'').replace(/```(?:json)?/gi,'').trim();
+  var i=s.indexOf('{'),j=s.lastIndexOf('}');
+  if(i<0||j<=i)throw new Error('AI 返回内容不是有效 JSON');
+  return JSON.parse(s.slice(i,j+1));
+}
+function extract(m){
+  if(busy)return;
+  if(!m.raw.trim()){aiMsg='请先粘贴会议原始记录';aiErr=true;renderMain();return;}
+  if(!(SDK&&SDK.ai&&SDK.ai.run)){aiMsg='AI 未连接：请在 3pace 内打开此小程序后重试，也可手动填写下方内容';aiErr=true;renderMain();return;}
+  busy=true;aiMsg='';aiErr=false;renderMain();
+  var id=m.id;
+  Promise.resolve().then(function(){return SDK.ai.run({prompt:buildPrompt(m),system:SYSTEM,hidden:true});})
+  .then(function(res){
+    if(!res||res.ok===false||!res.text)throw new Error((res&&res.error)||'AI 未返回内容');
+    var j=parseJSON(res.text),t=find(id);if(!t)return;
+    if(!t.title.trim()&&j.title)t.title=String(j.title).slice(0,60);
+    t.summary=String(j.summary||'').trim();
+    t.decisions=(Array.isArray(j.decisions)?j.decisions:[]).map(function(d){return String(d).trim();}).filter(Boolean);
+    var prev=t.actions.filter(function(a){return a.done;});
+    t.actions=(Array.isArray(j.actions)?j.actions:[]).filter(function(a){return a&&a.task;}).map(function(a){
+      var task=String(a.task).trim(),old=prev.filter(function(p){return p.task===task;})[0];
+      return {id:uid('a'),task:task,owner:String(a.owner||'').trim(),due:validDate(a.due)?a.due:'',done:!!old};
+    });
+    t.extractedAt=Date.now();
+    aiMsg='已提炼 '+t.decisions.length+' 条决议、'+t.actions.length+' 个行动项'+(res.model?' · '+res.model:'');aiErr=false;
+    save();
+  })
+  .catch(function(err){aiMsg='提炼失败：'+((err&&err.message)||'AI 暂不可用')+'，请稍后重试';aiErr=true;})
+  .then(function(){busy=false;render();});
+}
+
+/* ---------- 导出 ---------- */
+function toMarkdown(m){
+  var L=['# '+(m.title||'未命名会议'),'','- 日期：'+(m.date||'—'),'- 参会：'+(m.attendees||'—'),''];
+  if(m.summary)L.push('## 摘要','',m.summary,'');
+  var ds=m.decisions.filter(Boolean);
+  if(ds.length){L.push('## 决议','');ds.forEach(function(d,i){L.push((i+1)+'. '+d);});L.push('');}
+  if(m.actions.length){
+    L.push('## 行动项','');
+    m.actions.forEach(function(a){L.push('- ['+(a.done?'x':' ')+'] '+(a.task||'（未填写）')+(a.owner?' — @'+a.owner:'')+(a.due?' · 截止 '+a.due:''));});
+    L.push('');
+  }
+  if(m.raw.trim())L.push('## 原始记录','','```',m.raw.trim(),'```');
+  return L.join('\n');
+}
+function copy(text){
+  var p=SDK&&SDK.clipboard&&SDK.clipboard.copyText?Promise.resolve().then(function(){return SDK.clipboard.copyText(text);})
+    :navigator.clipboard&&navigator.clipboard.writeText?navigator.clipboard.writeText(text):Promise.reject();
+  p.then(function(){toast('已复制 Markdown');}).catch(function(){
+    var ta=document.createElement('textarea');ta.value=text;ta.style.position='fixed';ta.style.opacity='0';document.body.appendChild(ta);ta.select();
+    var ok=false;try{ok=document.execCommand('copy');}catch(e){}document.body.removeChild(ta);toast(ok?'已复制 Markdown':'复制失败，请手动选择文本');
+  });
+}
+function withBusy(btn,label,fn){
+  var txt=btn.textContent;btn.disabled=true;btn.innerHTML='<span class="spin"></span> '+label;
+  return Promise.resolve().then(fn).then(function(){btn.disabled=false;btn.textContent=txt;},function(e){btn.disabled=false;btn.textContent=txt;throw e;});
+}
+function saveDoc(m,btn){
+  if(!(SDK&&SDK.docs&&SDK.docs.create)){toast('文档服务不可用，已改为复制 Markdown');copy(toMarkdown(m));return;}
+  withBusy(btn,'保存中…',function(){return SDK.docs.create({title:(m.title||'未命名会议')+' · 会议纪要 '+(m.date||''),content:toMarkdown(m),category:'meeting'});})
+    .then(function(){toast('已保存到 3pace 文档');},function(){toast('保存失败，请稍后重试');});
+}
+function pushInbox(m,btn){
+  var open=m.actions.filter(function(a){return !a.done&&a.task;});
+  if(!open.length){toast('没有待办行动项可推送');return;}
+  if(!(SDK&&SDK.inbox&&SDK.inbox.push)){toast('收件箱不可用，请在 3pace 内打开');return;}
+  var late=open.filter(isLate).length;
+  var lines=open.slice(0,6).map(function(a){return '· '+a.task+(a.owner?'（'+a.owner+'）':'')+(a.due?' '+a.due.slice(5):'');});
+  if(open.length>6)lines.push('…另有 '+(open.length-6)+' 项');
+  withBusy(btn,'推送中…',function(){return SDK.inbox.push({
+    title:'行动项 · '+(m.title||'未命名会议'),
+    summary:open.length+' 项待办'+(late?'，'+late+' 项已逾期':'')+'\n'+lines.join('\n'),
+    severity:late?'warning':'info',
+    payload:{app:'meeting-notes',meetingId:m.id,date:m.date,actions:open}
+  });}).then(function(){toast('已推送 '+open.length+' 个行动项到收件箱');},function(){toast('推送失败，请稍后重试');});
+}
+
+/* ---------- 启动 ---------- */
+load().then(function(){applyTheme();render();});
+})();
+</script>
+</body>
+</html>

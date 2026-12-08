@@ -1,0 +1,11 @@
+{
+  "slug": "weekly-report",
+  "name": "周报与月报生成器",
+  "shortDesc": "收集每日零散进展，一键由隐身 AI 汇总为不同受众风格（精简/高管/技术）的周月报",
+  "category": "work",
+  "icon": "file-bar-chart",
+  "accent": "#18181B",
+  "version": "1.0.0",
+  "permissions": ["ai.run", "storage", "clipboard"],
+  "defaultPinToNav": false
+}

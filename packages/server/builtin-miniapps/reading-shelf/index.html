@@ -1,0 +1,492 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>个人书架与读书笔记</title>
+<style>
+  :root {
+    --bg: #ffffff; --surface: #f7f7f8; --raised: #efeff1; --ink: #111113; --ink2: #4a4a50; --ink3: #8a8a92;
+    --line: rgba(0,0,0,0.08); --line2: rgba(0,0,0,0.14); --accent: #111113; --on-accent: #ffffff;
+    --ok: #1f9d55; --warn: #c27a12; --danger: #d93a3a;
+    --ease: cubic-bezier(0.22, 1, 0.36, 1); color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #121212; --surface: #1a1a1c; --raised: #242426; --ink: #f2f2f2; --ink2: #c4c4c4; --ink3: #8e8e93;
+      --line: rgba(255,255,255,0.08); --line2: rgba(255,255,255,0.16); --accent: #f2f2f2; --on-accent: #121212;
+      --ok: #3fcf7f; --warn: #e6b85c; --danger: #ff6b6b; color-scheme: dark;
+    }
+  }
+  html[data-theme="dark"] {
+    --bg: #121212; --surface: #1a1a1c; --raised: #242426; --ink: #f2f2f2; --ink2: #c4c4c4; --ink3: #8e8e93;
+    --line: rgba(255,255,255,0.08); --line2: rgba(255,255,255,0.16); --accent: #f2f2f2; --on-accent: #121212;
+    --ok: #3fcf7f; --warn: #e6b85c; --danger: #ff6b6b; color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { margin: 0; background: var(--bg); color: var(--ink); height: 100%; }
+  body { font: 14px/1.55 -apple-system, BlinkMacSystemFont, "Geist", "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif; -webkit-font-smoothing: antialiased; }
+  .num { font-variant-numeric: tabular-nums; }
+  button, input, textarea { font: inherit; color: inherit; }
+  button { cursor: pointer; border: 0; background: none; transition: transform .18s var(--ease), background .18s var(--ease), opacity .18s; }
+  button:active { transform: scale(0.97); }
+  button:disabled { opacity: .45; cursor: default; }
+  .app { display: grid; grid-template-columns: 300px 1fr; height: 100vh; height: 100dvh; }
+  aside { border-right: .5px solid var(--line); background: var(--surface); display: flex; flex-direction: column; min-height: 0; padding-top: env(safe-area-inset-top); }
+  .side-head { padding: 18px 16px 10px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  h1 { font-size: 17px; font-weight: 600; letter-spacing: -0.01em; margin: 0; }
+  .sub { color: var(--ink3); font-size: 12px; }
+  .icon-btn { width: 30px; height: 30px; border-radius: 9px; display: grid; place-items: center; color: var(--ink2); flex: none; }
+  .icon-btn:hover { background: var(--raised); }
+  svg.i { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+  .search { margin: 0 12px 10px; display: flex; align-items: center; gap: 6px; height: 34px; padding: 0 10px; border-radius: 10px; background: var(--bg); border: .5px solid var(--line2); }
+  .search input { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; font-size: 13px; }
+  .search svg { width: 14px; height: 14px; stroke: var(--ink3); }
+  .seg { display: inline-flex; background: var(--raised); border-radius: 999px; padding: 3px; gap: 2px; }
+  .seg button { padding: 3px 11px; border-radius: 999px; font-size: 12px; color: var(--ink3); white-space: nowrap; }
+  .seg button.on { background: var(--bg); color: var(--ink); box-shadow: 0 0 0 .5px var(--line2); }
+  .filters { padding: 0 12px 10px; overflow-x: auto; scrollbar-width: none; }
+  .studio-entry { margin: 0 12px 10px; display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 12px; border: .5px solid var(--line2); background: var(--bg); text-align: left; width: calc(100% - 24px); }
+  .studio-entry:hover, .studio-entry.on { box-shadow: 0 0 0 .5px var(--ink3); }
+  .studio-entry b { font-size: 13px; font-weight: 600; display: block; }
+  .studio-entry span { font-size: 11.5px; color: var(--ink3); }
+  .list { flex: 1; overflow-y: auto; padding: 0 8px 12px; }
+  .item { display: flex; gap: 10px; align-items: center; width: 100%; text-align: left; padding: 9px 10px; border-radius: 12px; margin-bottom: 2px; }
+  .item:hover { background: var(--raised); }
+  .item.on { background: var(--bg); box-shadow: 0 0 0 .5px var(--line2); }
+  .spine { width: 30px; height: 40px; border-radius: 4px 6px 6px 4px; background: var(--raised); border: .5px solid var(--line2); display: grid; place-items: center; font-size: 13px; font-weight: 600; color: var(--ink2); flex: none; box-shadow: inset 3px 0 0 var(--line2); }
+  .item .body { min-width: 0; flex: 1; }
+  .item .t { font-weight: 500; font-size: 13.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .item .m { font-size: 11.5px; color: var(--ink3); display: flex; gap: 6px; align-items: center; margin-top: 2px; white-space: nowrap; overflow: hidden; }
+  .bar { height: 3px; border-radius: 3px; background: var(--raised); overflow: hidden; margin-top: 6px; }
+  .bar i { display: block; height: 100%; background: var(--ink2); border-radius: 3px; }
+  .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ink3); flex: none; }
+  .dot.reading { background: var(--warn); } .dot.done { background: var(--ok); }
+  .side-foot { padding: 10px 16px calc(12px + env(safe-area-inset-bottom)); border-top: .5px solid var(--line); display: flex; justify-content: space-between; align-items: center; }
+  .link { color: var(--ink3); font-size: 12px; text-decoration: underline; text-decoration-color: var(--line2); text-underline-offset: 3px; }
+  main { overflow-y: auto; min-width: 0; padding-top: env(safe-area-inset-top); }
+  .doc { max-width: 780px; margin: 0 auto; padding: 22px 28px calc(48px + env(safe-area-inset-bottom)); }
+  .topbar { display: flex; align-items: center; gap: 8px; margin-bottom: 16px; flex-wrap: wrap; }
+  .grow { flex: 1; }
+  .back { display: none; }
+  .title-in { width: 100%; border: 0; outline: 0; background: transparent; font-size: 24px; font-weight: 650; letter-spacing: -0.02em; padding: 0; }
+  .meta-in { width: 100%; border: 0; outline: 0; background: transparent; color: var(--ink2); font-size: 14px; padding: 4px 0; margin-top: 4px; }
+  .stats { display: flex; gap: 22px; align-items: center; flex-wrap: wrap; margin: 16px 0 20px; padding: 12px 0; border-top: .5px solid var(--line); border-bottom: .5px solid var(--line); }
+  .stat .k { font-size: 11px; color: var(--ink3); letter-spacing: .04em; margin-bottom: 4px; }
+  .stars { display: inline-flex; gap: 2px; }
+  .stars button { font-size: 17px; line-height: 1; color: var(--line2); padding: 0 1px; }
+  .stars button.on { color: var(--ink); }
+  .prog { display: flex; align-items: center; gap: 10px; }
+  .prog input[type=range] { -webkit-appearance: none; appearance: none; width: 160px; height: 4px; border-radius: 4px; background: var(--raised); outline: 0; }
+  .prog input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 16px; height: 16px; border-radius: 50%; background: var(--bg); border: .5px solid var(--line2); box-shadow: 0 1px 3px rgba(0,0,0,.2); }
+  .card { background: var(--surface); border: .5px solid var(--line); border-radius: 18px; padding: 16px 18px; margin-bottom: 14px; }
+  .card h2 { font-size: 12.5px; font-weight: 600; margin: 0 0 12px; color: var(--ink2); display: flex; align-items: center; justify-content: space-between; gap: 8px; letter-spacing: .02em; }
+  textarea.in, input.in { width: 100%; border: .5px solid var(--line2); border-radius: 12px; background: var(--bg); outline: 0; padding: 10px 12px; font-size: 13.5px; line-height: 1.65; }
+  textarea.in { resize: vertical; min-height: 72px; }
+  .in:focus { box-shadow: 0 0 0 3px var(--line); border-color: var(--ink3); }
+  .hl-form { display: grid; grid-template-columns: 1fr 110px; gap: 8px; }
+  .hl-form textarea { grid-column: 1 / -1; }
+  .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+  .btn { height: 34px; padding: 0 15px; border-radius: 999px; font-size: 13px; font-weight: 500; border: .5px solid var(--line2); background: var(--bg); display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+  .btn:hover:not(:disabled) { background: var(--raised); }
+  .btn.primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+  .btn.primary:hover:not(:disabled) { opacity: .88; background: var(--accent); }
+  .btn.sm { height: 28px; padding: 0 12px; font-size: 12px; }
+  .btn.danger { color: var(--danger); }
+  .spin { width: 12px; height: 12px; border-radius: 50%; border: 1.5px solid currentColor; border-right-color: transparent; animation: sp .7s linear infinite; display: inline-block; }
+  @keyframes sp { to { transform: rotate(360deg); } }
+  .hl { padding: 14px 0; border-top: .5px solid var(--line); }
+  .hl:first-child { border-top: 0; padding-top: 4px; }
+  .hl blockquote { margin: 0; padding-left: 12px; border-left: 2px solid var(--ink); font-size: 14.5px; line-height: 1.75; white-space: pre-wrap; }
+  .hl .note { color: var(--ink2); font-size: 13px; margin: 8px 0 0 14px; white-space: pre-wrap; }
+  .hl .foot { display: flex; align-items: center; gap: 4px; margin: 6px 0 0 14px; font-size: 11.5px; color: var(--ink3); }
+  .hl .foot button { color: var(--ink3); font-size: 11.5px; padding: 2px 6px; border-radius: 6px; }
+  .hl .foot button:hover { background: var(--raised); color: var(--ink); }
+  .empty-note { color: var(--ink3); font-size: 13px; padding: 14px 0 4px; text-align: center; }
+  .err { color: var(--danger); font-size: 12.5px; margin-top: 10px; white-space: pre-wrap; }
+  .md { font-size: 14px; line-height: 1.8; }
+  .md h3 { font-size: 15px; margin: 18px 0 6px; letter-spacing: -0.01em; } .md h3:first-child { margin-top: 0; }
+  .md p { margin: 0 0 10px; } .md ul { margin: 0 0 10px; padding-left: 20px; }
+  .md blockquote { margin: 0 0 10px; padding-left: 12px; border-left: 2px solid var(--line2); color: var(--ink2); }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip { font-size: 12.5px; padding: 5px 12px; border-radius: 999px; border: .5px solid var(--line2); background: var(--bg); color: var(--ink2); }
+  .chip.on { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+  .chip.ghost { border-style: dashed; }
+  .hist { display: flex; align-items: center; gap: 8px; width: 100%; text-align: left; padding: 9px 10px; border-radius: 10px; }
+  .hist:hover { background: var(--raised); }
+  .hist .t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+  .welcome { height: 100%; display: grid; place-items: center; text-align: center; color: var(--ink3); padding: 40px; }
+  .welcome b { display: block; color: var(--ink); font-size: 16px; margin-bottom: 6px; }
+  .toast { position: fixed; left: 50%; bottom: calc(24px + env(safe-area-inset-bottom)); transform: translate(-50%, 20px); background: var(--accent); color: var(--on-accent); font-size: 13px; padding: 8px 16px; border-radius: 999px; opacity: 0; pointer-events: none; transition: all .3s var(--ease); z-index: 9; }
+  .toast.show { opacity: 1; transform: translate(-50%, 0); }
+  @media (max-width: 760px) {
+    .app { grid-template-columns: 1fr; }
+    aside { border-right: 0; }
+    .app.detail aside { display: none; }
+    .app:not(.detail) main { display: none; }
+    .back { display: grid; }
+    .doc { padding: 14px 16px calc(40px + env(safe-area-inset-bottom)); }
+    .title-in { font-size: 21px; }
+    .card { padding: 14px; border-radius: 16px; }
+    .stats { gap: 16px; }
+    .prog input[type=range] { width: 120px; }
+  }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation-duration: 0s !important; } }
+</style>
+</head>
+<body>
+<div class="app" id="app">
+  <aside>
+    <div class="side-head">
+      <div><h1>书架</h1><div class="sub num" id="sideSub"></div></div>
+      <button class="icon-btn" id="addBtn" title="添加书籍"><svg class="i" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
+    </div>
+    <div class="search"><svg class="i" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><input id="q" placeholder="搜索书名、作者、书摘"></div>
+    <div class="filters"><div class="seg" id="filterSeg"></div></div>
+    <button class="studio-entry" id="studioBtn">
+      <svg class="i" viewBox="0 0 24 24"><path d="M12 3l1.8 4.7L18.5 9l-4.7 1.8L12 15.5l-1.8-4.7L5.5 9l4.7-1.3z"/><path d="M18 15l.8 2.2L21 18l-2.2.8L18 21l-.8-2.2L15 18l2.2-.8z"/></svg>
+      <div><b>主题书评</b><span>AI 跨书串联书摘与观点</span></div>
+    </button>
+    <div class="list" id="list"></div>
+    <div class="side-foot"><span class="sub num" id="hlCount"></span><button class="link" id="clearSample">清空示例</button></div>
+  </aside>
+  <main id="main"></main>
+</div>
+<div class="toast" id="toast"></div>
+<script>
+(() => {
+  'use strict';
+  const SDK = window.threePaceApp || null;
+  const KEY = 'reading-shelf:v1';
+  const STATUS = [{ id: 'want', name: '想读' }, { id: 'reading', name: '在读' }, { id: 'done', name: '已读' }];
+  const $ = id => document.getElementById(id);
+  const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const fmtDate = ts => { const d = new Date(ts); return `${d.getFullYear()}.${d.getMonth() + 1}.${d.getDate()}`; };
+  const statusName = id => (STATUS.find(s => s.id === id) || STATUS[0]).name;
+  const ICON = {
+    back: '<path d="m15 18-6-6 6-6"/>', trash: '<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/>',
+    copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/>', doc: '<path d="M14 3H6v18h12V7z"/><path d="M14 3v4h4M9 13h6M9 17h6"/>',
+    inbox: '<path d="M3 13h5l1.5 3h5L16 13h5"/><path d="M5 5h14l2 8v6H3v-6z"/>', spark: '<path d="M12 3l1.8 4.7L18.5 9l-4.7 1.8L12 15.5l-1.8-4.7L5.5 9l4.7-1.3z"/>'
+  };
+  const ic = n => `<svg class="i" viewBox="0 0 24 24">${ICON[n]}</svg>`;
+
+  let state = { books: [], reviews: [], sample: true };
+  const ui = { view: 'welcome', sel: null, filter: 'all', q: '', editHl: null, busy: '', err: '', theme: '', pick: null, suggest: [], openReview: null };
+
+  function sampleData() {
+    const now = Date.now(), day = 86400000;
+    const hl = (text, page, note, ago) => ({ id: uid(), text, page, note, created: now - ago * day });
+    return [
+      { id: uid(), title: '思考，快与慢', author: '丹尼尔·卡尼曼', status: 'done', progress: 100, rating: 5, insight: '', created: now - 60 * day, updated: now - 9 * day, highlights: [
+        hl('系统 1 的运行是无意识且快速的，不怎么费脑力，没有感觉，完全处于自主控制状态。', 'P5', '直觉判断是默认模式，理性只是偶尔被唤醒的“懒惰的监督者”。', 40),
+        hl('我们对自己知道的事情过于自信，而对自己的无知视而不见。', 'P198', '“眼见即为事实”——信息越少，故事反而越连贯。', 30),
+        hl('损失带来的痛苦，大约是同等收益带来快乐的两倍。', 'P263', '损失厌恶：解释了为什么人们不愿止损。', 20)] },
+      { id: uid(), title: '掌控习惯', author: '詹姆斯·克利尔', status: 'reading', progress: 62, rating: 4, insight: '', created: now - 20 * day, updated: now - day, highlights: [
+        hl('你不会上升到目标的高度，而是会跌落到系统的水平。', 'P23', '目标决定方向，系统决定结果。', 12),
+        hl('每一个行动都是在为你想成为的那种人投票。', 'P38', '身份认同 > 结果导向。习惯的终极形态是“我就是这样的人”。', 6),
+        hl('让好习惯显而易见、有吸引力、简便易行、令人愉悦。', 'P55', '', 2)] },
+      { id: uid(), title: '穷查理宝典', author: '彼得·考夫曼 编', status: 'reading', progress: 30, rating: 0, insight: '', created: now - 10 * day, updated: now - 3 * day, highlights: [
+        hl('反过来想，总是反过来想。', 'P101', '逆向思考：先列出必然失败的方式，再避开它们。', 5),
+        hl('手里拿着锤子的人，看什么都像钉子。', 'P156', '单一模型的危险，需要多元思维模型的“格栅”。', 3)] },
+      { id: uid(), title: '人类简史', author: '尤瓦尔·赫拉利', status: 'want', progress: 0, rating: 0, insight: '', created: now - 2 * day, updated: now - 2 * day, highlights: [] }
+    ];
+  }
+
+  async function load() {
+    let data = null;
+    try { if (SDK?.storage?.get) { const v = await SDK.storage.get(KEY); data = v && typeof v === 'object' && 'value' in v && !('books' in v) ? v.value : v; } } catch (e) { console.warn('storage.get failed', e); }
+    if (!data) { try { data = JSON.parse(localStorage.getItem(KEY) || 'null'); } catch { data = null; } }
+    if (typeof data === 'string') { try { data = JSON.parse(data); } catch { data = null; } }
+    if (data && Array.isArray(data.books)) state = { books: data.books.map(normalize), reviews: Array.isArray(data.reviews) ? data.reviews : [], sample: !!data.sample };
+    else { state = { books: sampleData(), reviews: [], sample: true }; persist(); }
+  }
+  function normalize(b) {
+    return { id: b.id || uid(), title: b.title || '', author: b.author || '', status: STATUS.some(s => s.id === b.status) ? b.status : 'want',
+      progress: Math.max(0, Math.min(100, +b.progress || 0)), rating: Math.max(0, Math.min(5, +b.rating || 0)), insight: b.insight || '',
+      highlights: Array.isArray(b.highlights) ? b.highlights.filter(h => h && h.text) : [], created: b.created || Date.now(), updated: b.updated || Date.now() };
+  }
+  let saveTimer = null;
+  function persist() {
+    try { localStorage.setItem(KEY, JSON.stringify(state)); } catch {}
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => { try { SDK?.storage?.set?.(KEY, state)?.catch?.(e => console.warn('storage.set failed', e)); } catch (e) { console.warn(e); } }, 300);
+  }
+  function toast(msg) { const t = $('toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove('show'), 1800); }
+  const cur = () => state.books.find(b => b.id === ui.sel) || null;
+  function touch(b) { b.updated = Date.now(); persist(); }
+
+  function filtered() {
+    const q = ui.q.trim().toLowerCase();
+    return state.books.filter(b => ui.filter === 'all' || b.status === ui.filter)
+      .filter(b => !q || [b.title, b.author, ...b.highlights.map(h => h.text + ' ' + h.note)].join(' ').toLowerCase().includes(q))
+      .sort((a, b) => b.updated - a.updated);
+  }
+
+  function renderSide() {
+    const counts = { all: state.books.length }; STATUS.forEach(s => counts[s.id] = state.books.filter(b => b.status === s.id).length);
+    $('sideSub').textContent = `${counts.reading} 本在读 · 今年已读 ${state.books.filter(b => b.status === 'done' && new Date(b.updated).getFullYear() === new Date().getFullYear()).length} 本`;
+    $('filterSeg').innerHTML = [{ id: 'all', name: '全部' }, ...STATUS].map(s => `<button data-f="${s.id}" class="${ui.filter === s.id ? 'on' : ''}">${s.name} <span class="num">${counts[s.id]}</span></button>`).join('');
+    $('studioBtn').classList.toggle('on', ui.view === 'studio');
+    const list = filtered();
+    $('list').innerHTML = list.length ? list.map(b => `
+      <button class="item ${ui.view === 'book' && ui.sel === b.id ? 'on' : ''}" data-id="${b.id}">
+        <div class="spine">${esc((b.title || '书').trim().charAt(0))}</div>
+        <div class="body"><div class="t">${esc(b.title || '未命名')}</div>
+          <div class="m"><span class="dot ${b.status}"></span>${statusName(b.status)}${b.author ? ' · ' + esc(b.author) : ''}<span class="num">· ${b.highlights.length} 摘</span></div>
+          ${b.status === 'reading' ? `<div class="bar"><i style="width:${b.progress}%"></i></div>` : ''}</div>
+      </button>`).join('') : `<div class="empty-note">${state.books.length ? '没有匹配的书' : '书架是空的，点右上角 + 添加'}</div>`;
+    $('hlCount').textContent = `共 ${state.books.reduce((n, b) => n + b.highlights.length, 0)} 条书摘`;
+    $('clearSample').hidden = !state.sample;
+  }
+
+  function renderMain() {
+    $('app').classList.toggle('detail', ui.view !== 'welcome');
+    const m = $('main');
+    if (ui.view === 'studio') { m.innerHTML = studioHTML(); return; }
+    const b = cur();
+    if (ui.view !== 'book' || !b) { m.innerHTML = `<div class="welcome"><div><b>选一本书开始</b>记录高亮书摘与想法，再让 AI 把多本书串成一篇主题书评</div></div>`; return; }
+    const busy = ui.busy === 'insight';
+    m.innerHTML = `<div class="doc">
+      <div class="topbar">
+        <button class="icon-btn back" data-act="back" title="返回">${ic('back')}</button>
+        <div class="seg" id="statusSeg">${STATUS.map(s => `<button data-st="${s.id}" class="${b.status === s.id ? 'on' : ''}">${s.name}</button>`).join('')}</div>
+        <div class="grow"></div>
+        <button class="icon-btn" data-act="del-book" title="删除这本书">${ic('trash')}</button>
+      </div>
+      <input class="title-in" id="fTitle" value="${esc(b.title)}" placeholder="书名">
+      <input class="meta-in" id="fAuthor" value="${esc(b.author)}" placeholder="作者">
+      <div class="stats">
+        <div class="stat"><div class="k">评分</div><div class="stars">${[1, 2, 3, 4, 5].map(n => `<button data-star="${n}" class="${n <= b.rating ? 'on' : ''}" title="${n} 星">★</button>`).join('')}</div></div>
+        <div class="stat"><div class="k">阅读进度</div><div class="prog"><input type="range" id="fProg" min="0" max="100" step="1" value="${b.progress}"><span class="num" id="progVal">${b.progress}%</span></div></div>
+        <div class="stat"><div class="k">加入书架</div><div class="num">${fmtDate(b.created)}</div></div>
+      </div>
+      <div class="card">
+        <h2>高亮书摘 <span class="sub num">${b.highlights.length} 条</span></h2>
+        <div class="hl-form">
+          <textarea class="in" id="hlText" placeholder="摘录一段打动你的原文…"></textarea>
+          <input class="in" id="hlNote" placeholder="我的想法（可选）">
+          <input class="in" id="hlPage" placeholder="页码">
+        </div>
+        <div class="row"><div class="grow sub">⌘ + Enter 快速添加</div><button class="btn primary sm" data-act="add-hl">添加书摘</button></div>
+      </div>
+      <div class="card">${b.highlights.length ? b.highlights.slice().sort((x, y) => y.created - x.created).map(h => ui.editHl === h.id ? `
+        <div class="hl"><textarea class="in" id="eText">${esc(h.text)}</textarea>
+          <div class="hl-form" style="margin-top:8px"><input class="in" id="eNote" value="${esc(h.note)}" placeholder="我的想法"><input class="in" id="ePage" value="${esc(h.page)}" placeholder="页码"></div>
+          <div class="row"><div class="grow"></div><button class="btn sm" data-act="cancel-hl">取消</button><button class="btn primary sm" data-act="save-hl" data-h="${h.id}">保存</button></div></div>` : `
+        <div class="hl"><blockquote>${esc(h.text)}</blockquote>${h.note ? `<div class="note">${esc(h.note)}</div>` : ''}
+          <div class="foot num">${h.page ? esc(h.page) + ' · ' : ''}${fmtDate(h.created)}<div class="grow"></div>
+            <button data-act="copy-hl" data-h="${h.id}">复制</button><button data-act="edit-hl" data-h="${h.id}">编辑</button><button data-act="del-hl" data-h="${h.id}">删除</button></div></div>`).join('')
+        : '<div class="empty-note">还没有书摘。读到好句子时，随手记下来。</div>'}</div>
+      <div class="card">
+        <h2>AI 读后提炼<button class="btn sm" data-act="insight" ${busy || !b.highlights.length ? 'disabled' : ''}>${busy ? '<span class="spin"></span>提炼中…' : ic('spark') + (b.insight ? '重新提炼' : '提炼核心观点')}</button></h2>
+        ${b.insight ? `<div class="md">${md(b.insight)}</div><div class="row"><button class="btn sm" data-act="copy-insight">${ic('copy')}复制</button></div>`
+          : `<div class="sub">${b.highlights.length ? '基于你的书摘与想法，隐身 AI 提炼这本书对你最重要的 3 个观点与一个行动。' : '先添加至少 1 条书摘。'}</div>`}
+        ${ui.err && ui.busy === '' && ui.errFor === 'insight' ? `<div class="err">${esc(ui.err)}</div>` : ''}
+      </div>
+    </div>`;
+  }
+
+  function studioHTML() {
+    const withHl = state.books.filter(b => b.highlights.length);
+    if (!ui.pick) ui.pick = new Set(withHl.map(b => b.id));
+    const rev = state.reviews.find(r => r.id === ui.openReview);
+    const busyR = ui.busy === 'review', busyS = ui.busy === 'suggest';
+    return `<div class="doc">
+      <div class="topbar"><button class="icon-btn back" data-act="back" title="返回">${ic('back')}</button><h1>主题书评</h1></div>
+      <div class="card">
+        <h2>1 · 选择参与串联的书 <span class="sub num">${[...ui.pick].filter(id => withHl.some(b => b.id === id)).length} / ${withHl.length}</span></h2>
+        ${withHl.length ? `<div class="chips">${withHl.map(b => `<button class="chip ${ui.pick.has(b.id) ? 'on' : ''}" data-pick="${b.id}">《${esc(b.title)}》<span class="num"> ${b.highlights.length}</span></button>`).join('')}</div>`
+          : '<div class="sub">还没有带书摘的书，先去书架里记几条吧。</div>'}
+      </div>
+      <div class="card">
+        <h2>2 · 设定主题 <button class="btn sm" data-act="suggest" ${busyS || busyR || !withHl.length ? 'disabled' : ''}>${busyS ? '<span class="spin"></span>思考中…' : ic('spark') + 'AI 推荐主题'}</button></h2>
+        <input class="in" id="theme" value="${esc(ui.theme)}" placeholder="例如：人为什么会做出非理性决策？">
+        ${ui.suggest.length ? `<div class="chips" style="margin-top:10px">${ui.suggest.map((s, i) => `<button class="chip ghost" data-sug="${i}">${esc(s)}</button>`).join('')}</div>` : ''}
+        <div class="row"><div class="grow"></div><button class="btn primary" data-act="review" ${busyR || busyS || !withHl.length ? 'disabled' : ''}>${busyR ? '<span class="spin"></span>跨书串联中…' : ic('spark') + '生成主题书评'}</button></div>
+        ${ui.err && (ui.errFor === 'review' || ui.errFor === 'suggest') ? `<div class="err">${esc(ui.err)}</div>` : ''}
+      </div>
+      ${rev ? `<div class="card">
+        <h2>${esc(rev.theme)}<span class="sub num">${fmtDate(rev.created)}</span></h2>
+        <div class="md">${md(rev.text)}</div>
+        <div class="row"><button class="btn sm" data-act="copy-review">${ic('copy')}复制</button><button class="btn sm" data-act="doc-review">${ic('doc')}保存到 3pace 文档</button><button class="btn sm" data-act="inbox-review">${ic('inbox')}推送到收件箱</button><div class="grow"></div><button class="btn sm danger" data-act="del-review">删除</button></div>
+      </div>` : ''}
+      <div class="card"><h2>历史书评 <span class="sub num">${state.reviews.length}</span></h2>
+        ${state.reviews.length ? state.reviews.map(r => `<button class="hist" data-rev="${r.id}"><span class="dot ${r.id === ui.openReview ? 'done' : ''}"></span><span class="t">${esc(r.theme)}</span><span class="sub num">${r.bookTitles.length} 本 · ${fmtDate(r.created)}</span></button>`).join('')
+          : '<div class="sub">生成的书评会保存在这里。</div>'}</div>
+    </div>`;
+  }
+
+  function md(text) {
+    const out = []; let list = false;
+    const inline = s => esc(s).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>');
+    String(text).split('\n').forEach(raw => {
+      const l = raw.trim();
+      if (/^[-*•]\s+/.test(l)) { if (!list) { out.push('<ul>'); list = true; } out.push(`<li>${inline(l.replace(/^[-*•]\s+/, ''))}</li>`); return; }
+      if (list) { out.push('</ul>'); list = false; }
+      if (!l) return;
+      if (/^#{1,4}\s+/.test(l)) out.push(`<h3>${inline(l.replace(/^#+\s+/, ''))}</h3>`);
+      else if (l.startsWith('>')) out.push(`<blockquote>${inline(l.replace(/^>\s?/, ''))}</blockquote>`);
+      else out.push(`<p>${inline(l)}</p>`);
+    });
+    if (list) out.push('</ul>');
+    return out.join('');
+  }
+  function render() { renderSide(); renderMain(); }
+
+  async function callAI(prompt, system) {
+    if (!SDK?.ai?.run) throw new Error('当前为独立预览，AI 仅在 3pace 内可用');
+    const res = await SDK.ai.run({ prompt, system, hidden: true });
+    if (res && res.ok === false) throw new Error(res.error || 'AI 返回失败');
+    const text = String((res && (res.text || res.output)) || '').trim();
+    if (!text) throw new Error('AI 未返回内容');
+    return text.replace(/^```(?:markdown|md)?\s*/i, '').replace(/```\s*$/, '').trim();
+  }
+  const bookDigest = b => `《${b.title}》${b.author ? '（' + b.author + '）' : ''}｜${statusName(b.status)}${b.rating ? '｜评分 ' + b.rating + '/5' : ''}\n` +
+    b.highlights.map((h, i) => `${i + 1}. 「${h.text}」${h.page ? '（' + h.page + '）' : ''}${h.note ? '\n   我的想法：' + h.note : ''}`).join('\n');
+
+  async function withBusy(kind, fn) {
+    if (ui.busy) return; ui.busy = kind; ui.err = ''; ui.errFor = kind; renderMain();
+    try { await fn(); } catch (e) { ui.err = `AI 暂不可用：${e.message || e}`; }
+    ui.busy = ''; render();
+  }
+  function runInsight() {
+    const b = cur(); if (!b || !b.highlights.length) return;
+    const id = b.id;
+    return withBusy('insight', async () => {
+      const text = await callAI(`以下是我在读的一本书和我的高亮书摘与想法：\n\n${bookDigest(b)}\n\n请输出 Markdown：\n### 三个核心观点\n- （每条一句话，结合我的书摘）\n### 与我的关联\n一段话，基于我的想法指出这本书对我最有价值之处\n### 一个可执行的行动\n- 一条具体行动`,
+        '你是一位克制、精准的读书教练。只基于用户提供的书摘与想法作答，不编造原文引用。中文，总字数不超过 350 字，不要寒暄。');
+      const t = state.books.find(x => x.id === id); if (t) { t.insight = text; touch(t); }
+    });
+  }
+  function pickedBooks() { return state.books.filter(b => b.highlights.length && ui.pick && ui.pick.has(b.id)); }
+  function runSuggest() {
+    const books = pickedBooks(); if (!books.length) { toast('至少选择 1 本书'); return; }
+    return withBusy('suggest', async () => {
+      const text = await callAI(`我的书摘如下：\n\n${books.map(bookDigest).join('\n\n')}\n\n请找出能把这些书串联起来的 4 个阅读主题，每个主题是一个不超过 18 字的问题或短语。只输出 JSON 数组，例如 ["主题一","主题二"]。`,
+        '你是擅长跨学科联想的读书编辑。只输出 JSON 数组，不要任何解释。');
+      let arr = [];
+      try { const a = text.indexOf('['), z = text.lastIndexOf(']'); arr = JSON.parse(text.slice(a, z + 1)); } catch { arr = text.split('\n').map(s => s.replace(/^[\s\-*\d.、"]+|[",\s]+$/g, '')); }
+      ui.suggest = arr.map(s => String(s).trim()).filter(Boolean).slice(0, 5);
+      if (!ui.suggest.length) throw new Error('未能解析推荐主题');
+    });
+  }
+  function runReview() {
+    const books = pickedBooks();
+    const inp = $('theme'); if (inp) ui.theme = inp.value.trim();
+    if (!books.length) { toast('至少选择 1 本带书摘的书'); return; }
+    if (!ui.theme) { toast('先写一个主题，或点「AI 推荐主题」'); inp?.focus(); return; }
+    const theme = ui.theme;
+    return withBusy('review', async () => {
+      const text = await callAI(`主题：「${theme}」\n\n以下是我在不同书中的高亮书摘与想法：\n\n${books.map(bookDigest).join('\n\n')}\n\n请围绕主题写一篇主题书评（Markdown，600–900 字）：\n### 引子\n一段，提出问题\n### 跨书串联\n2–3 个小标题，每个小标题下把至少两本书的书摘放在一起对照（可用 > 引用我的书摘原文），指出它们的共鸣与张力\n### 我的结论\n一段，回到我的想法\n### 延伸行动\n- 2 条具体可做的事`,
+        '你是一位文笔克制、洞察敏锐的书评人。只引用用户提供的书摘，绝不编造原文；书名用《》标注。中文，不要寒暄与总结套话。');
+      const r = { id: uid(), theme, bookTitles: books.map(b => b.title), text, created: Date.now() };
+      state.reviews.unshift(r); ui.openReview = r.id; persist();
+    });
+  }
+
+  async function copy(text) {
+    try { if (SDK?.clipboard?.copyText) await SDK.clipboard.copyText(text); else await navigator.clipboard.writeText(text); toast('已复制'); }
+    catch { const ta = document.createElement('textarea'); ta.value = text; document.body.appendChild(ta); ta.select(); try { document.execCommand('copy'); toast('已复制'); } catch { toast('复制失败'); } ta.remove(); }
+  }
+  const reviewMd = r => `# ${r.theme}\n\n> 串联书目：${r.bookTitles.map(t => '《' + t + '》').join('、')} · ${fmtDate(r.created)}\n\n${r.text}\n`;
+
+  function addHighlight() {
+    const b = cur(); if (!b) return;
+    const text = $('hlText').value.trim(); if (!text) { toast('先写下书摘内容'); $('hlText').focus(); return; }
+    b.highlights.push({ id: uid(), text, note: $('hlNote').value.trim(), page: $('hlPage').value.trim(), created: Date.now() });
+    if (b.status === 'want') b.status = 'reading';
+    touch(b); render(); toast('已添加书摘'); $('hlText')?.focus();
+  }
+  function addBook() {
+    const b = normalize({ title: '', author: '', status: 'reading', highlights: [] });
+    state.books.unshift(b); ui.sel = b.id; ui.view = 'book'; ui.filter = 'all'; ui.q = ''; $('q').value = '';
+    persist(); render(); $('fTitle')?.focus();
+  }
+
+  // ---- events ----
+  $('addBtn').onclick = addBook;
+  $('q').oninput = e => { ui.q = e.target.value; renderSide(); };
+  $('filterSeg').onclick = e => { const btn = e.target.closest('[data-f]'); if (btn) { ui.filter = btn.dataset.f; renderSide(); } };
+  $('list').onclick = e => { const it = e.target.closest('[data-id]'); if (!it) return; ui.sel = it.dataset.id; ui.view = 'book'; ui.editHl = null; ui.err = ''; render(); $('main').scrollTop = 0; };
+  $('studioBtn').onclick = () => { ui.view = 'studio'; ui.err = ''; ui.pick = null; render(); $('main').scrollTop = 0; };
+  $('clearSample').onclick = () => {
+    if (!confirm('清空全部示例书籍与书评？')) return;
+    state = { books: [], reviews: [], sample: false }; ui.sel = null; ui.view = 'welcome'; ui.pick = null; ui.openReview = null; ui.suggest = [];
+    persist(); render(); toast('已清空，开始搭建你的书架');
+  };
+
+  const main = $('main');
+  main.addEventListener('input', e => {
+    const b = cur();
+    if (e.target.id === 'theme') { ui.theme = e.target.value; return; }
+    if (!b) return;
+    if (e.target.id === 'fTitle') { b.title = e.target.value; touch(b); renderSide(); }
+    else if (e.target.id === 'fAuthor') { b.author = e.target.value; touch(b); renderSide(); }
+    else if (e.target.id === 'fProg') { b.progress = +e.target.value; $('progVal').textContent = b.progress + '%'; touch(b); renderSide(); }
+  });
+  main.addEventListener('change', e => {
+    const b = cur(); if (!b || e.target.id !== 'fProg') return;
+    if (b.progress === 100 && b.status !== 'done') { b.status = 'done'; touch(b); render(); toast('读完啦，已移入「已读」'); }
+    else if (b.progress > 0 && b.progress < 100 && b.status === 'want') { b.status = 'reading'; touch(b); render(); }
+  });
+  main.addEventListener('keydown', e => {
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && ['hlText', 'hlNote', 'hlPage'].includes(e.target.id)) { e.preventDefault(); addHighlight(); }
+    if (e.key === 'Enter' && e.target.id === 'theme' && !e.isComposing) { e.preventDefault(); runReview(); }
+  });
+  main.addEventListener('click', async e => {
+    const b = cur(), t = e.target;
+    const st = t.closest('[data-st]'); if (st && b) { b.status = st.dataset.st; if (b.status === 'done') b.progress = 100; touch(b); render(); return; }
+    const star = t.closest('[data-star]'); if (star && b) { const n = +star.dataset.star; b.rating = b.rating === n ? 0 : n; touch(b); render(); return; }
+    const pk = t.closest('[data-pick]'); if (pk) { const id = pk.dataset.pick; ui.pick.has(id) ? ui.pick.delete(id) : ui.pick.add(id); renderMain(); return; }
+    const sg = t.closest('[data-sug]'); if (sg) { ui.theme = ui.suggest[+sg.dataset.sug] || ''; renderMain(); return; }
+    const rv = t.closest('[data-rev]'); if (rv) { ui.openReview = rv.dataset.rev === ui.openReview ? null : rv.dataset.rev; renderMain(); return; }
+    const a = t.closest('[data-act]'); if (!a) return;
+    const act = a.dataset.act, hid = a.dataset.h, h = b?.highlights.find(x => x.id === hid);
+    const rev = state.reviews.find(r => r.id === ui.openReview);
+    switch (act) {
+      case 'back': ui.view = 'welcome'; ui.sel = null; render(); break;
+      case 'del-book':
+        if (b && confirm(`删除《${b.title || '未命名'}》及其 ${b.highlights.length} 条书摘？`)) { state.books = state.books.filter(x => x.id !== b.id); ui.sel = null; ui.view = 'welcome'; persist(); render(); toast('已删除'); }
+        break;
+      case 'add-hl': addHighlight(); break;
+      case 'edit-hl': ui.editHl = hid; renderMain(); $('eText')?.focus(); break;
+      case 'cancel-hl': ui.editHl = null; renderMain(); break;
+      case 'save-hl': {
+        if (!h) break; const txt = $('eText').value.trim(); if (!txt) { toast('书摘不能为空'); break; }
+        h.text = txt; h.note = $('eNote').value.trim(); h.page = $('ePage').value.trim(); ui.editHl = null; touch(b); render(); toast('已保存'); break;
+      }
+      case 'del-hl': if (h && confirm('删除这条书摘？')) { b.highlights = b.highlights.filter(x => x.id !== hid); touch(b); render(); } break;
+      case 'copy-hl': if (h) copy(`「${h.text}」\n—— 《${b.title}》${b.author ? ' ' + b.author : ''}${h.page ? ' ' + h.page : ''}${h.note ? '\n\n' + h.note : ''}`); break;
+      case 'insight': runInsight(); break;
+      case 'copy-insight': if (b?.insight) copy(`《${b.title}》读后提炼\n\n${b.insight}`); break;
+      case 'suggest': runSuggest(); break;
+      case 'review': runReview(); break;
+      case 'copy-review': if (rev) copy(reviewMd(rev)); break;
+      case 'doc-review':
+        if (!rev) break;
+        if (!SDK?.docs?.create) { copy(reviewMd(rev)); toast('独立预览：已复制 Markdown'); break; }
+        try { a.disabled = true; await SDK.docs.create({ title: `主题书评 · ${rev.theme}`, content: reviewMd(rev), category: 'learning' }); toast('已保存到 3pace 文档'); }
+        catch (err) { toast('保存失败：' + (err.message || err)); } finally { a.disabled = false; }
+        break;
+      case 'inbox-review':
+        if (!rev) break;
+        if (!SDK?.inbox?.push) { toast('独立预览中无法推送收件箱'); break; }
+        try { a.disabled = true; await SDK.inbox.push({ title: `主题书评：${rev.theme}`, summary: `串联 ${rev.bookTitles.map(x => '《' + x + '》').join('、')}`.slice(0, 160), severity: 'info', payload: { app: 'reading-shelf', id: rev.id, markdown: reviewMd(rev) } }); toast('已推送到收件箱'); }
+        catch (err) { toast('推送失败：' + (err.message || err)); } finally { a.disabled = false; }
+        break;
+      case 'del-review':
+        if (rev && confirm(`删除书评「${rev.theme}」？`)) { state.reviews = state.reviews.filter(r => r.id !== rev.id); ui.openReview = null; persist(); renderMain(); }
+        break;
+    }
+  });
+
+  load().then(() => {
+    if (window.innerWidth > 760) { const first = state.books.find(b => b.status === 'reading') || state.books[0]; if (first) { ui.sel = first.id; ui.view = 'book'; } }
+    render();
+  });
+})();
+</script>
+</body>
+</html>

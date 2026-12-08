@@ -1,0 +1,11 @@
+{
+  "slug": "trip-planner",
+  "name": "旅行行程规划师",
+  "shortDesc": "输入目的地与天数，隐身 AI 生成每日行程路线、预算表与打包清单并可存为 3pace 文档",
+  "category": "life",
+  "icon": "map",
+  "accent": "#18181B",
+  "version": "1.0.0",
+  "permissions": ["ai.run", "storage", "docs.write"],
+  "defaultPinToNav": false
+}

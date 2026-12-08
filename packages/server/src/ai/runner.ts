@@ -2875,7 +2875,42 @@ export function buildDynamicTurnContext(
     );
   }
 
+  // 8. Superpowers Active Guidance (strictly at the tail of dynamicContext so static KV-cache prefix stays 100% byte-identical)
+  if (options?.userPrompt && options?.sessionRole !== "front") {
+    const spGuidance = buildSuperpowersActiveGuidance(options.userPrompt);
+    if (spGuidance) {
+      parts.push(spGuidance);
+    }
+  }
+
   return parts.filter(Boolean).join("\n\n");
+}
+
+function buildSuperpowersActiveGuidance(userPrompt: string): string | null {
+  const text = userPrompt.trim();
+  if (!text) return null;
+  const matched: string[] = [];
+  if (/(?:debug|bug|fix|error|crash|stuck|hang|timeout|404|500|exception|traceback|排查|调试|报错|修复|卡住|异常|崩溃)/i.test(text)) {
+    matched.push("sk_sp_debugging");
+  }
+  if (/(?:plan|architect|design doc|roadmap|refactor|migrate|split|schema|架构|规划|方案|重构|迁移|拆解)/i.test(text)) {
+    matched.push("sk_sp_planning");
+  }
+  if (/(?:tdd|unit test|vitest|jest|pytest|test case|regression test|单测|测试驱动|测试用例|回归测试)/i.test(text)) {
+    matched.push("sk_sp_tdd");
+  }
+  if (/(?:verify|verification|typecheck|smoke check|acceptance|pre-release|验证|验收|自测|检查通过)/i.test(text)) {
+    matched.push("sk_sp_verification");
+  }
+  if (/(?:brainstorm|ideate|explore idea|product idea|requirements|头脑风暴|构思|需求梳理|创意)/i.test(text)) {
+    matched.push("sk_sp_brainstorming");
+  }
+  if (/(?:code review|review pr|pr review|audit|diff review|代码审查|代码评审|审查代码)/i.test(text)) {
+    matched.push("sk_sp_code_review");
+  }
+  if (matched.length === 0) return null;
+  const unique = Array.from(new Set(matched)).slice(0, 3);
+  return `[Superpowers Active Guidance] Before editing, invoke read_skill for ${unique.join(" / ")} to follow the structured engineering checklist.`;
 }
 
 export function buildSplitPromptContext(
@@ -3287,13 +3322,16 @@ export function buildSplitPromptContext(
       : group && group.thinkingPresetId !== undefined
         ? group.thinkingPresetId
         : snap.activeThinkingPresetId;
-  const effectivePresetId =
+  const explicitDisabled =
     typeof rawPresetId === "string" &&
-    rawPresetId.trim() &&
-    rawPresetId.trim() !== "none" &&
-    rawPresetId.trim() !== "preset_none"
+    (rawPresetId.trim() === "none" || rawPresetId.trim() === "preset_none");
+  const effectivePresetId = explicitDisabled
+    ? null
+    : typeof rawPresetId === "string" && rawPresetId.trim()
       ? rawPresetId.trim()
-      : null;
+      : (snap.thinkingPresets ?? []).some((p) => p.id === "preset_all_in")
+        ? "preset_all_in"
+        : null;
 
   const resolvedPreset =
     effectiveWf.thinkingPreset !== undefined
@@ -5088,6 +5126,35 @@ export function stopAiRunByTaskLineId(
   return true;
 }
 
+function finalizeMessageLiveTaskCard(
+  msg: Message,
+  phase: "completed" | "cancelled",
+  now: number,
+): void {
+  if (!msg.liveTaskCard) return;
+  const stepFinalStatus = phase === "cancelled" ? ("failed" as const) : ("done" as const);
+  msg.liveTaskCard = {
+    ...msg.liveTaskCard,
+    phase,
+    updatedAt: now,
+    steps: (msg.liveTaskCard.steps ?? []).map((s) =>
+      s.status === "running"
+        ? { ...s, status: stepFinalStatus, completedAt: s.completedAt ?? now }
+        : s,
+    ),
+  };
+}
+
+function isEmptyFinalizedBotMessage(msg: Message): boolean {
+  return (
+    msg.role === "bot" &&
+    !(msg.text || "").trim() &&
+    !msg.actionCard &&
+    !(msg.attachments && msg.attachments.length > 0) &&
+    !msg.liveTaskCard
+  );
+}
+
 export function stopThreadAiRun(
   store: ThreePaceStore,
   threadId: string,
@@ -5137,6 +5204,7 @@ export function stopThreadAiRun(
           msg.text = stoppedNote;
         }
         (msg as Message & { streaming?: boolean }).streaming = false;
+        finalizeMessageLiveTaskCard(msg, "cancelled", now);
         helpers.emitMessage(msg);
         finalText = msg.text;
       }
@@ -5157,7 +5225,7 @@ export function stopThreadAiRun(
   // in this thread even if the underlying in-memory run already exited or was lost on restart.
   const now = Date.now();
   const staleBroadcasts: Array<{ messageId: string; botId: string; text: string }> = [];
-  store.mutate("ai_run_stop_reconcile", (snap) => {
+  store.mutate("ai_run_stop_reconcile", (snap, helpers) => {
     const thread = snap.threads.find((t) => t.id === threadId);
     const candidateBotIds = new Set<string>();
     if (targetBotId) {
@@ -5216,14 +5284,26 @@ export function stopThreadAiRun(
 
     const msgs = snap.messagesByThread[threadId] ?? [];
     for (let i = Math.max(0, msgs.length - 6); i < msgs.length; i += 1) {
-      const m = msgs[i];
+      const m = msgs[i] as (Message & { streaming?: boolean }) | undefined;
       if (!m || m.role !== "bot") continue;
       if (targetBotId && m.senderBotId !== targetBotId) continue;
-      if (!m.text.trim() && !(m.attachments && m.attachments.length > 0)) {
+      let touched = false;
+      if (m.streaming === true || m.liveTaskCard?.phase === "running") {
+        m.streaming = false;
+        if (m.liveTaskCard?.phase === "running") {
+          finalizeMessageLiveTaskCard(m, "cancelled", now);
+        }
+        touched = true;
+      }
+      if (!m.text.trim() && !(m.attachments && m.attachments.length > 0) && !m.liveTaskCard && !m.actionCard) {
         m.text = "（已手动停止生成）";
         if (m.senderBotId) {
           staleBroadcasts.push({ messageId: m.id, botId: m.senderBotId, text: m.text });
         }
+        touched = true;
+      }
+      if (touched) {
+        helpers.emitMessage(m);
         stoppedAny = true;
       }
     }
@@ -6891,23 +6971,32 @@ export function startThreadAiRun(
               ),
             );
             existingMsg.text = resolvedText;
+            (existingMsg as Message & { streaming?: boolean }).streaming = false;
+            finalizeMessageLiveTaskCard(existingMsg, "completed", finishedAt);
             autoAttachBotFileLinks(store, existingMsg);
-            if (params.blindResult) {
-              existingMsg.blindResult = structuredClone(params.blindResult);
+            if (isEmptyFinalizedBotMessage(existingMsg)) {
+              const list = snap.messagesByThread[params.threadId];
+              if (list) {
+                snap.messagesByThread[params.threadId] = list.filter((m) => m.id !== existingMsg.id);
+              }
+            } else {
+              if (params.blindResult) {
+                existingMsg.blindResult = structuredClone(params.blindResult);
+              }
+              if (turnUsage) {
+                (existingMsg as MessageWithToolCalls).usage = { ...turnUsage };
+              }
+              const runReviews = (snap.reviewDiffs ?? [])
+                .filter((r) => r.threadId === params.threadId && r.botId === params.bot.id && r.createdAt >= startedAt - 1000)
+                .map((r) => r.id);
+              if (runReviews.length > 0) {
+                existingMsg.reviewDiffIds = Array.from(new Set([...(existingMsg.reviewDiffIds ?? []), ...runReviews]));
+              }
+              if (run.docRefs.length > 0 || existingMsg.liveTaskCard) {
+                helpers.emitMessage(existingMsg);
+              }
+              emittedDeliveryMessage = true;
             }
-            if (turnUsage) {
-              (existingMsg as MessageWithToolCalls).usage = { ...turnUsage };
-            }
-            const runReviews = (snap.reviewDiffs ?? [])
-              .filter((r) => r.threadId === params.threadId && r.botId === params.bot.id && r.createdAt >= startedAt - 1000)
-              .map((r) => r.id);
-            if (runReviews.length > 0) {
-              existingMsg.reviewDiffIds = Array.from(new Set([...(existingMsg.reviewDiffIds ?? []), ...runReviews]));
-            }
-            if (run.docRefs.length > 0) {
-              helpers.emitMessage(existingMsg);
-            }
-            emittedDeliveryMessage = true;
           } else if (suppressVisiblePlaceholder && !ownAwaitingApproval && !ownHasActiveWorkers) {
             // Live Task Card was suppressing the bottom placeholder: now emit Lead's ONE clean final delivery message!
             markRunningToolCallsDone(run.toolCalls);
@@ -6919,19 +7008,23 @@ export function startThreadAiRun(
               ...(turnUsage ? { usage: { ...turnUsage } } : {}),
               createdAt: finishedAt,
             };
+            (deliveryMsg as Message & { streaming?: boolean }).streaming = false;
+            finalizeMessageLiveTaskCard(deliveryMsg, "completed", finishedAt);
             autoAttachBotFileLinks(store, deliveryMsg);
-            markRunningToolCallsDone(run.toolCalls);
-            attachToolCallsSnapshot(deliveryMsg, run.toolCalls);
-            attachDocRefsSnapshot(deliveryMsg, run.docRefs);
-            const runReviews = (snap.reviewDiffs ?? [])
-              .filter((r) => r.threadId === params.threadId && r.botId === params.bot.id && r.createdAt >= startedAt - 1000)
-              .map((r) => r.id);
-            if (runReviews.length > 0) {
-              deliveryMsg.reviewDiffIds = runReviews;
+            if (!isEmptyFinalizedBotMessage(deliveryMsg)) {
+              markRunningToolCallsDone(run.toolCalls);
+              attachToolCallsSnapshot(deliveryMsg, run.toolCalls);
+              attachDocRefsSnapshot(deliveryMsg, run.docRefs);
+              const runReviews = (snap.reviewDiffs ?? [])
+                .filter((r) => r.threadId === params.threadId && r.botId === params.bot.id && r.createdAt >= startedAt - 1000)
+                .map((r) => r.id);
+              if (runReviews.length > 0) {
+                deliveryMsg.reviewDiffIds = runReviews;
+              }
+              (snap.messagesByThread[params.threadId] ??= []).push(deliveryMsg);
+              helpers.emitMessage(deliveryMsg);
+              emittedDeliveryMessage = true;
             }
-            (snap.messagesByThread[params.threadId] ??= []).push(deliveryMsg);
-            helpers.emitMessage(deliveryMsg);
-            emittedDeliveryMessage = true;
           }
 
           const thread = snap.threads.find((t) => t.id === params.threadId);

@@ -1,0 +1,11 @@
+{
+  "slug": "language-coach",
+  "name": "外语精读与口语陪练",
+  "shortDesc": "导入外文段落逐句精讲、沉淀生词本并由隐身 AI 生成情景对话与小测验",
+  "category": "learning",
+  "icon": "languages",
+  "accent": "#18181B",
+  "version": "1.0.0",
+  "permissions": ["ai.run", "storage", "inbox.push", "docs.write"],
+  "defaultPinToNav": false
+}

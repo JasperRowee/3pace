@@ -303,7 +303,7 @@ export function ChatInspectorSheet({
       steps: (card.steps ?? []).map((s) => ({
         id: s.id,
         title: s.title,
-        status: s.status,
+        status: s.status === "failed" ? "blocked" : s.status,
       })),
       subagents: [],
       liveTaskCard: card,

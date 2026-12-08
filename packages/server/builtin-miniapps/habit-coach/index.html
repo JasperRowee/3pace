@@ -1,0 +1,466 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>习惯打卡教练</title>
+<style>
+:root{
+  --bg:#FFFFFF;--surface:#F7F7F8;--raised:#EFEFF1;--ink:#111113;--ink2:#4A4A50;--ink3:#8A8A90;
+  --line:rgba(0,0,0,.08);--line2:rgba(0,0,0,.14);--accent:#111113;--on-accent:#FFFFFF;
+  --h0:#EDEDEF;--h1:#C9C9CD;--h2:#9C9CA2;--h3:#5E5E64;--h4:#111113;
+  --warn:#C27A12;--danger:#D93A3A;--ease:cubic-bezier(.22,1,.36,1);
+  --shadow:0 12px 40px rgba(0,0,0,.12);
+}
+@media (prefers-color-scheme:dark){html:not([data-theme="light"]){
+  --bg:#121212;--surface:#1A1A1C;--raised:#242426;--ink:#F2F2F2;--ink2:#C4C4C4;--ink3:#8E8E93;
+  --line:rgba(255,255,255,.08);--line2:rgba(255,255,255,.16);--accent:#F2F2F2;--on-accent:#121212;
+  --h0:#232325;--h1:#3A3A3E;--h2:#626268;--h3:#A0A0A6;--h4:#F2F2F2;--warn:#E6B85C;--danger:#FF6B6B;
+  --shadow:0 12px 40px rgba(0,0,0,.5);
+}}
+html[data-theme="dark"]{
+  --bg:#121212;--surface:#1A1A1C;--raised:#242426;--ink:#F2F2F2;--ink2:#C4C4C4;--ink3:#8E8E93;
+  --line:rgba(255,255,255,.08);--line2:rgba(255,255,255,.16);--accent:#F2F2F2;--on-accent:#121212;
+  --h0:#232325;--h1:#3A3A3E;--h2:#626268;--h3:#A0A0A6;--h4:#F2F2F2;--warn:#E6B85C;--danger:#FF6B6B;
+  --shadow:0 12px 40px rgba(0,0,0,.5);
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{background:var(--bg);color:var(--ink)}
+body{font:14px/1.55 -apple-system,BlinkMacSystemFont,"SF Pro Text","Geist","PingFang SC","Helvetica Neue",sans-serif;-webkit-font-smoothing:antialiased;min-height:100vh;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+button,input,textarea{font:inherit;color:inherit}
+button{cursor:pointer;background:none;border:0;transition:transform .18s var(--ease),background .18s,opacity .18s}
+button:active:not(:disabled){transform:scale(.97)}
+button:disabled{opacity:.45;cursor:default}
+.num{font-variant-numeric:tabular-nums}
+.wrap{max-width:1120px;margin:0 auto;padding:28px 28px 48px}
+header{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;margin-bottom:24px}
+h1{font-size:24px;font-weight:650;letter-spacing:-.02em}
+.sub{color:var(--ink3);font-size:13px;margin-top:2px}
+.hdr-actions{display:flex;gap:8px;align-items:center}
+.btn{height:34px;padding:0 16px;border-radius:999px;border:.5px solid var(--line2);font-size:13px;font-weight:500;display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+.btn:hover:not(:disabled){background:var(--surface)}
+.btn.primary{background:var(--accent);color:var(--on-accent);border-color:transparent}
+.btn.primary:hover:not(:disabled){background:var(--accent);opacity:.86}
+.btn.sm{height:28px;padding:0 12px;font-size:12px}
+.icon-btn{width:34px;height:34px;border-radius:9px;display:grid;place-items:center;color:var(--ink2)}
+.icon-btn:hover{background:var(--surface)}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:24px}
+.stat{background:var(--surface);border-radius:16px;padding:14px 16px}
+.stat b{display:block;font-size:22px;font-weight:650;letter-spacing:-.02em}
+.stat span{font-size:12px;color:var(--ink3)}
+.grid{display:grid;grid-template-columns:360px minmax(0,1fr);gap:20px;align-items:start}
+.grid>*{min-width:0}
+.panel{border:.5px solid var(--line2);border-radius:18px;background:var(--bg);overflow:hidden}
+.panel-h{display:flex;align-items:center;justify-content:space-between;padding:14px 16px;border-bottom:.5px solid var(--line)}
+.panel-h h2{font-size:13px;font-weight:600}
+.list{padding:6px}
+.row{display:flex;align-items:center;gap:12px;padding:10px;border-radius:12px;cursor:pointer;transition:background .15s}
+.row:hover{background:var(--surface)}
+.row.sel{background:var(--raised)}
+.check{flex:none;width:26px;height:26px;border-radius:50%;border:1.5px solid var(--line2);display:grid;place-items:center;color:transparent}
+.check.on{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
+.row-main{flex:1;min-width:0}
+.row-name{font-weight:550;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row-meta{font-size:12px;color:var(--ink3);display:flex;gap:8px;align-items:center}
+.tag-warn{color:var(--warn)}
+.streak{font-size:12px;color:var(--ink2);text-align:right;flex:none}
+.streak b{display:block;font-size:16px;color:var(--ink);font-weight:650}
+.empty{padding:28px 16px;text-align:center;color:var(--ink3);font-size:13px}
+.seg{display:inline-flex;background:var(--surface);border-radius:999px;padding:3px;gap:2px}
+.seg button{height:26px;padding:0 12px;border-radius:999px;font-size:12px;color:var(--ink3)}
+.seg button.on{background:var(--bg);color:var(--ink);box-shadow:0 1px 3px rgba(0,0,0,.08)}
+.detail{padding:18px}
+.d-title{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;margin-bottom:14px}
+.d-title h3{font-size:18px;font-weight:650;letter-spacing:-.01em}
+.d-title p{color:var(--ink3);font-size:13px}
+.kpis{display:flex;gap:24px;flex-wrap:wrap;margin-bottom:18px}
+.kpi b{font-size:18px;font-weight:650;display:block}
+.kpi span{font-size:12px;color:var(--ink3)}
+.heat-wrap{overflow-x:auto;padding-bottom:4px}
+.heat{display:grid;grid-auto-flow:column;grid-template-rows:repeat(7,14px);gap:4px;width:max-content}
+.cell{width:14px;height:14px;border-radius:4px;background:var(--h0);padding:0}
+.cell.l1{background:var(--h1)}.cell.l2{background:var(--h2)}.cell.l3{background:var(--h3)}.cell.l4{background:var(--h4)}
+.cell.future{background:transparent;border:.5px dashed var(--line);cursor:default}
+.cell.today{outline:1.5px solid var(--ink3);outline-offset:1px}
+.cell:hover:not(.future){transform:scale(1.2)}
+.legend{display:flex;align-items:center;gap:4px;font-size:11px;color:var(--ink3);margin-top:10px;justify-content:space-between}
+.legend .cells{display:flex;gap:3px;align-items:center}
+.legend .cell{width:10px;height:10px;border-radius:3px;cursor:default}
+.coach{margin-top:20px}
+.alerts{display:flex;flex-direction:column;gap:6px;margin-bottom:12px}
+.alert{font-size:13px;padding:10px 12px;border-radius:12px;background:var(--surface);display:flex;justify-content:space-between;flex-wrap:wrap;gap:4px 8px}
+.alert em{font-style:normal;color:var(--warn)}
+.out{min-height:120px;padding:16px;border-radius:14px;background:var(--surface);white-space:pre-wrap;font-size:14px;line-height:1.7;color:var(--ink)}
+.out.placeholder{color:var(--ink3)}
+.out.err{color:var(--danger)}
+.out-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+.spin{width:14px;height:14px;border-radius:50%;border:2px solid currentColor;border-right-color:transparent;animation:sp .7s linear infinite;display:inline-block}
+@keyframes sp{to{transform:rotate(360deg)}}
+.mask{position:fixed;inset:0;background:rgba(0,0,0,.32);display:none;align-items:center;justify-content:center;padding:20px;z-index:20}
+.mask.show{display:flex;animation:fade .2s var(--ease)}
+@keyframes fade{from{opacity:0}}
+.modal{background:var(--bg);border-radius:20px;width:100%;max-width:420px;padding:22px;box-shadow:var(--shadow);border:.5px solid var(--line)}
+.modal h3{font-size:17px;margin-bottom:16px}
+.field{margin-bottom:14px}
+.field label{display:block;font-size:12px;color:var(--ink3);margin-bottom:6px}
+.field input,.field textarea{width:100%;border:.5px solid var(--line2);background:var(--surface);border-radius:12px;padding:10px 12px;outline:none;resize:none}
+.field input:focus,.field textarea:focus{border-color:var(--ink3)}
+.modal-f{display:flex;justify-content:space-between;gap:8px;margin-top:8px}
+.modal-f div{display:flex;gap:8px}
+.danger-t{color:var(--danger)}
+.toast{position:fixed;left:50%;bottom:calc(28px + env(safe-area-inset-bottom));transform:translateX(-50%) translateY(20px);background:var(--accent);color:var(--on-accent);padding:9px 16px;border-radius:999px;font-size:13px;opacity:0;pointer-events:none;transition:all .25s var(--ease);z-index:30}
+.toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+@media (max-width:860px){
+  .wrap{padding:18px 16px 40px}
+  .grid{grid-template-columns:minmax(0,1fr)}
+  .stats{grid-template-columns:repeat(2,1fr);gap:8px;margin-bottom:16px}
+  header{flex-direction:column;align-items:stretch}
+  .hdr-actions{justify-content:space-between}
+  .detail{padding:14px}
+}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div><h1>习惯打卡教练</h1><div class="sub num" id="today"></div></div>
+    <div class="hdr-actions">
+      <div style="display:flex;gap:4px">
+        <button class="icon-btn" id="themeBtn" title="切换外观" aria-label="切换外观"></button>
+        <button class="icon-btn" id="resetBtn" title="清空示例" aria-label="清空示例"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg></button>
+      </div>
+      <button class="btn primary" id="addBtn">＋ 新习惯</button>
+    </div>
+  </header>
+
+  <section class="stats num" id="stats"></section>
+
+  <div class="grid">
+    <section class="panel">
+      <div class="panel-h"><h2>今日习惯</h2><span class="sub num" id="todayCount"></span></div>
+      <div class="list" id="list"></div>
+    </section>
+
+    <section>
+      <div class="panel">
+        <div class="detail" id="detail"></div>
+      </div>
+      <div class="panel coach">
+        <div class="panel-h">
+          <h2>AI 教练</h2>
+          <div class="seg" id="modeSeg">
+            <button data-mode="encourage" class="on">断签鼓励</button>
+            <button data-mode="review">本周复盘</button>
+          </div>
+        </div>
+        <div class="detail">
+          <div class="alerts" id="alerts"></div>
+          <div class="out placeholder" id="out">点击「生成」，教练会基于你的打卡记录写一段温和的话。</div>
+          <div class="out-actions">
+            <button class="btn primary sm" id="runBtn">生成</button>
+            <button class="btn sm" id="copyBtn" disabled>复制</button>
+            <button class="btn sm" id="inboxBtn" disabled>推送到收件箱</button>
+            <button class="btn sm" id="docBtn" disabled>保存到 3pace 文档</button>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+</div>
+
+<div class="mask" id="mask">
+  <div class="modal" role="dialog" aria-modal="true">
+    <h3 id="mTitle">新习惯</h3>
+    <div class="field"><label for="fName">名称</label><input id="fName" maxlength="24" placeholder="例如：晨跑 20 分钟"></div>
+    <div class="field"><label for="fNote">为什么想坚持（AI 鼓励时会参考）</label><textarea id="fNote" rows="3" maxlength="120" placeholder="例如：想让下午不再犯困"></textarea></div>
+    <div class="modal-f">
+      <button class="btn danger-t" id="mDel">删除</button>
+      <div><button class="btn" id="mCancel">取消</button><button class="btn primary" id="mSave">保存</button></div>
+    </div>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+(function(){
+'use strict';
+var KEY='habit-coach:v1';
+var SDK=window.threePaceApp||null;
+var $=function(id){return document.getElementById(id);};
+var state={habits:[],sel:'all',theme:'auto'};
+var mode='encourage',lastText='',busy=false,editingId=null;
+
+/* ---------- 日期工具 ---------- */
+function pad(n){return n<10?'0'+n:''+n;}
+function key(d){return d.getFullYear()+'-'+pad(d.getMonth()+1)+'-'+pad(d.getDate());}
+function addDays(d,n){var x=new Date(d.getFullYear(),d.getMonth(),d.getDate());x.setDate(x.getDate()+n);return x;}
+function today(){var n=new Date();return new Date(n.getFullYear(),n.getMonth(),n.getDate());}
+function parseKey(k){var p=k.split('-');return new Date(+p[0],+p[1]-1,+p[2]);}
+function diffDays(a,b){return Math.round((a-b)/86400000);}
+var WD=['日','一','二','三','四','五','六'];
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+function uid(){return 'h'+Date.now().toString(36)+Math.random().toString(36).slice(2,6);}
+
+/* ---------- 示例数据 ---------- */
+function sample(){
+  var t=today(),seed=7;
+  function rnd(){seed=(seed*9301+49297)%233280;return seed/233280;}
+  var defs=[
+    {name:'晨跑 20 分钟',note:'想让下午不再犯困，体检报告更好看',rate:.72,skipRecent:0,doneToday:true},
+    {name:'阅读 30 页',note:'今年读完 24 本书',rate:.85,skipRecent:0,doneToday:false},
+    {name:'23:30 前睡觉',note:'早上能从容起床，不靠咖啡续命',rate:.6,skipRecent:3,doneToday:false},
+    {name:'喝水 8 杯',note:'皮肤和专注力都需要',rate:.9,skipRecent:0,doneToday:true}
+  ];
+  return defs.map(function(d,i){
+    var log={};
+    for(var k=112;k>=1;k--){
+      if(k<=d.skipRecent)continue;
+      if(rnd()<d.rate)log[key(addDays(t,-k))]=1;
+    }
+    if(!d.skipRecent)log[key(addDays(t,-1))]=1;
+    if(d.doneToday)log[key(t)]=1;
+    return{id:'s'+i,name:d.name,note:d.note,createdAt:key(addDays(t,-112)),log:log};
+  });
+}
+
+/* ---------- 持久化 ---------- */
+function load(){
+  var p=SDK&&SDK.storage&&SDK.storage.get?Promise.resolve().then(function(){return SDK.storage.get(KEY);}).catch(function(){return null;}):Promise.resolve(null);
+  return p.then(function(v){
+    if(!v){try{v=JSON.parse(localStorage.getItem(KEY)||'null');}catch(e){v=null;}}
+    if(typeof v==='string'){try{v=JSON.parse(v);}catch(e){v=null;}}
+    if(v&&Array.isArray(v.habits)){state=Object.assign(state,v);}
+    else{state.habits=sample();save();}
+  });
+}
+function save(){
+  try{localStorage.setItem(KEY,JSON.stringify(state));}catch(e){}
+  if(SDK&&SDK.storage&&SDK.storage.set){Promise.resolve().then(function(){return SDK.storage.set(KEY,state);}).catch(function(){});}
+}
+
+/* ---------- 统计 ---------- */
+function runEnding(h,d){var n=0;while(h.log[key(d)]){n++;d=addDays(d,-1);}return n;}
+function current(h){var t=today();return h.log[key(t)]?runEnding(h,t):runEnding(h,addDays(t,-1));}
+function best(h){
+  var ks=Object.keys(h.log).sort(),b=0,run=0,prev=null;
+  ks.forEach(function(k){var d=parseKey(k);run=(prev&&diffDays(d,prev)===1)?run+1:1;if(run>b)b=run;prev=d;});
+  return b;
+}
+function rate(h,days){var t=today(),c=0;for(var i=0;i<days;i++)if(h.log[key(addDays(t,-i))])c++;return Math.round(c/days*100);}
+function lastDone(h){var ks=Object.keys(h.log).filter(function(k){return parseKey(k)<=today();}).sort();return ks.length?parseKey(ks[ks.length-1]):null;}
+function brokenInfo(h){
+  var t=today();if(h.log[key(t)]||h.log[key(addDays(t,-1))])return null;
+  var ld=lastDone(h);if(!ld)return null;
+  return{missed:diffDays(t,ld)-1,prev:runEnding(h,ld),habit:h};
+}
+function find(id){for(var i=0;i<state.habits.length;i++)if(state.habits[i].id===id)return state.habits[i];return null;}
+
+/* ---------- 渲染 ---------- */
+var CHECK='<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
+function render(){
+  var t=today(),tk=key(t),hs=state.habits;
+  $('today').textContent=t.getFullYear()+' 年 '+(t.getMonth()+1)+' 月 '+t.getDate()+' 日 · 星期'+WD[t.getDay()];
+  var done=hs.filter(function(h){return h.log[tk];}).length;
+  $('todayCount').textContent=done+' / '+hs.length;
+  var top=hs.reduce(function(m,h){return Math.max(m,current(h));},0);
+  var avg=hs.length?Math.round(hs.reduce(function(s,h){return s+rate(h,30);},0)/hs.length):0;
+  var total=hs.reduce(function(s,h){return s+Object.keys(h.log).length;},0);
+  $('stats').innerHTML=[[done+'/'+hs.length,'今日完成'],[top+' 天','当前最长连续'],[avg+'%','近 30 天完成率'],[total,'累计打卡']]
+    .map(function(s){return '<div class="stat"><b>'+s[0]+'</b><span>'+s[1]+'</span></div>';}).join('');
+
+  var html='<div class="row'+(state.sel==='all'?' sel':'')+'" data-sel="all"><div class="check" style="border-style:dashed"></div><div class="row-main"><div class="row-name">全部习惯</div><div class="row-meta">综合热力图</div></div></div>';
+  if(!hs.length)html+='<div class="empty">还没有习惯，点击「新习惯」开始吧。</div>';
+  hs.forEach(function(h){
+    var on=!!h.log[tk],c=current(h),b=brokenInfo(h);
+    html+='<div class="row'+(state.sel===h.id?' sel':'')+'" data-sel="'+h.id+'">'+
+      '<button class="check'+(on?' on':'')+'" data-toggle="'+h.id+'" aria-label="打卡">'+CHECK+'</button>'+
+      '<div class="row-main"><div class="row-name">'+esc(h.name)+'</div><div class="row-meta num">'+
+      (b?'<span class="tag-warn">已断签 '+b.missed+' 天</span>':'近 30 天 '+rate(h,30)+'%')+'</div></div>'+
+      '<div class="streak num"><b>'+c+'</b>连续天</div></div>';
+  });
+  $('list').innerHTML=html;
+  renderDetail();renderAlerts();
+}
+
+function renderDetail(){
+  var h=state.sel==='all'?null:find(state.sel);
+  if(state.sel!=='all'&&!h){state.sel='all';}
+  var t=today(),hs=state.habits,head;
+  if(h){
+    head='<div class="d-title"><div><h3>'+esc(h.name)+'</h3><p>'+esc(h.note||'点击热力图格子可补卡或撤销')+'</p></div>'+
+      '<button class="btn sm" data-edit="'+h.id+'">编辑</button></div>'+
+      '<div class="kpis num">'+[[current(h)+' 天','当前连续'],[best(h)+' 天','最长连续'],[rate(h,30)+'%','近 30 天'],[Object.keys(h.log).length+' 次','累计']]
+        .map(function(k){return '<div class="kpi"><b>'+k[0]+'</b><span>'+k[1]+'</span></div>';}).join('')+'</div>';
+  }else{
+    head='<div class="d-title"><div><h3>全部习惯</h3><p>颜色越深，当天完成的习惯越多。选中单个习惯后可点格子补卡。</p></div></div>';
+  }
+  var weeks=18,start=addDays(t,-(weeks-1)*7-((t.getDay()+6)%7)),cells='';
+  for(var i=0;i<weeks*7;i++){
+    var d=addDays(start,i),k=key(d),fut=d>t,lv=0,tip=(d.getMonth()+1)+'/'+d.getDate();
+    if(!fut){
+      if(h){lv=h.log[k]?4:0;tip+=h.log[k]?' 已完成':' 未完成';}
+      else if(hs.length){var c=hs.filter(function(x){return x.log[k];}).length;lv=c?Math.max(1,Math.ceil(c/hs.length*4)):0;tip+=' 完成 '+c+'/'+hs.length;}
+    }
+    cells+='<button class="cell'+(fut?' future':' l'+lv)+(k===key(t)?' today':'')+'" '+(fut?'disabled':'data-day="'+k+'"')+' title="'+tip+'" aria-label="'+tip+'"></button>';
+  }
+  $('detail').innerHTML=head+'<div class="heat-wrap"><div class="heat">'+cells+'</div></div>'+
+    '<div class="legend"><span>近 '+weeks+' 周 · 周一至周日</span><span class="cells">少 <i class="cell"></i><i class="cell l1"></i><i class="cell l2"></i><i class="cell l3"></i><i class="cell l4"></i> 多</span></div>';
+  var hw=$('detail').querySelector('.heat-wrap');if(hw)hw.scrollLeft=hw.scrollWidth;
+}
+
+function renderAlerts(){
+  var list=state.habits.map(brokenInfo).filter(Boolean);
+  if(mode==='review'){$('alerts').innerHTML='<div class="alert"><span>基于近 7 天全部习惯的打卡数据生成复盘</span></div>';return;}
+  $('alerts').innerHTML=list.length?list.map(function(b){
+    return '<div class="alert num"><span>'+esc(b.habit.name)+'</span><span><em>已断 '+b.missed+' 天</em> · 之前连续 '+b.prev+' 天</span></div>';
+  }).join(''):'<div class="alert"><span>目前没有断签，状态很好。也可以让教练写一句继续保持的话。</span></div>';
+}
+
+/* ---------- 交互 ---------- */
+function toggle(id,k){
+  var h=find(id);if(!h)return;
+  if(h.log[k])delete h.log[k];else h.log[k]=1;
+  save();render();
+}
+$('list').addEventListener('click',function(e){
+  var tg=e.target.closest('[data-toggle]');
+  if(tg){e.stopPropagation();var h=find(tg.dataset.toggle);toggle(tg.dataset.toggle,key(today()));if(h&&h.log[key(today())])toast('已打卡 · 连续 '+current(h)+' 天');return;}
+  var r=e.target.closest('[data-sel]');if(r){state.sel=r.dataset.sel;save();render();}
+});
+$('detail').addEventListener('click',function(e){
+  var c=e.target.closest('[data-day]');
+  if(c&&state.sel!=='all'){toggle(state.sel,c.dataset.day);return;}
+  if(c){toast('先在左侧选中一个习惯，再点格子补卡');return;}
+  var ed=e.target.closest('[data-edit]');if(ed)openModal(ed.dataset.edit);
+});
+$('modeSeg').addEventListener('click',function(e){
+  var b=e.target.closest('[data-mode]');if(!b||busy)return;
+  mode=b.dataset.mode;
+  Array.prototype.forEach.call(this.children,function(x){x.classList.toggle('on',x===b);});
+  setOut(mode==='review'?'点击「生成」，教练会为你写一份本周复盘与下周建议。':'点击「生成」，教练会基于你的打卡记录写一段温和的话。','placeholder');
+  lastText='';setActions(false);renderAlerts();
+});
+
+/* ---------- 弹窗 CRUD ---------- */
+function openModal(id){
+  editingId=id||null;var h=id?find(id):null;
+  $('mTitle').textContent=h?'编辑习惯':'新习惯';
+  $('fName').value=h?h.name:'';$('fNote').value=h?(h.note||''):'';
+  $('mDel').style.visibility=h?'visible':'hidden';
+  $('mask').classList.add('show');setTimeout(function(){$('fName').focus();},50);
+}
+function closeModal(){$('mask').classList.remove('show');editingId=null;}
+$('addBtn').onclick=function(){openModal(null);};
+$('mCancel').onclick=closeModal;
+$('mask').addEventListener('click',function(e){if(e.target===this)closeModal();});
+document.addEventListener('keydown',function(e){
+  if(!$('mask').classList.contains('show'))return;
+  if(e.key==='Escape')closeModal();
+  if(e.key==='Enter'&&e.target.id==='fName'){e.preventDefault();$('mSave').click();}
+});
+$('mSave').onclick=function(){
+  var name=$('fName').value.trim(),note=$('fNote').value.trim();
+  if(!name){$('fName').focus();toast('请填写习惯名称');return;}
+  if(editingId){var h=find(editingId);if(h){h.name=name;h.note=note;}}
+  else{var n={id:uid(),name:name,note:note,createdAt:key(today()),log:{}};state.habits.push(n);state.sel=n.id;}
+  save();closeModal();render();toast('已保存');
+};
+$('mDel').onclick=function(){
+  var h=find(editingId);if(!h)return;
+  if(!confirm('删除「'+h.name+'」及其全部打卡记录？'))return;
+  state.habits=state.habits.filter(function(x){return x.id!==h.id;});
+  if(state.sel===h.id)state.sel='all';
+  save();closeModal();render();toast('已删除');
+};
+$('resetBtn').onclick=function(){
+  if(!state.habits.length){state.habits=sample();save();render();toast('已恢复示例数据');return;}
+  if(!confirm('清空全部习惯与打卡记录？'))return;
+  state.habits=[];state.sel='all';save();render();toast('已清空，可点击同一按钮恢复示例');
+};
+
+/* ---------- 主题 ---------- */
+var THEMES=['auto','light','dark'],TICON={
+  auto:'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 1 0 16z" fill="currentColor"/></svg>',
+  light:'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>',
+  dark:'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M20 14.5A8 8 0 0 1 9.5 4 8 8 0 1 0 20 14.5z"/></svg>'};
+function applyTheme(){
+  if(state.theme==='auto')document.documentElement.removeAttribute('data-theme');
+  else document.documentElement.setAttribute('data-theme',state.theme);
+  $('themeBtn').innerHTML=TICON[state.theme]||TICON.auto;
+}
+$('themeBtn').onclick=function(){state.theme=THEMES[(THEMES.indexOf(state.theme)+1)%3];applyTheme();save();toast({auto:'跟随系统',light:'浅色',dark:'深色'}[state.theme]);};
+
+/* ---------- AI 教练 ---------- */
+function setOut(text,cls){var o=$('out');o.className='out'+(cls?' '+cls:'');o.textContent=text;}
+function setActions(on){['copyBtn','inboxBtn','docBtn'].forEach(function(id){$(id).disabled=!on;});}
+function weekDigest(){
+  var t=today();
+  return state.habits.map(function(h){
+    var days=[];for(var i=6;i>=0;i--)days.push(h.log[key(addDays(t,-i))]?'✓':'·');
+    return '- '+h.name+'（动机：'+(h.note||'未填写')+'）近 7 天：'+days.join('')+'，当前连续 '+current(h)+' 天，最长 '+best(h)+' 天，近 30 天完成率 '+rate(h,30)+'%';
+  }).join('\n');
+}
+function buildPrompt(){
+  var digest=weekDigest();
+  if(mode==='review')return '这是我本周的习惯打卡记录（✓=完成，·=未完成，从 6 天前到今天）：\n'+digest+
+    '\n\n请写一份本周复盘：1) 一句话总评；2) 做得好的 1-2 点；3) 最容易掉链子的环节和可能原因；4) 下周 3 条具体、可执行的小调整。不超过 260 字。';
+  var br=state.habits.map(brokenInfo).filter(Boolean);
+  var focus=br.length?br.map(function(b){return '「'+b.habit.name+'」已经断了 '+b.missed+' 天，之前连续坚持了 '+b.prev+' 天，我的动机是：'+(b.habit.note||'未填写');}).join('\n')
+    :'目前没有断签的习惯，请写一段继续保持的鼓励。';
+  return '我的习惯打卡情况：\n'+digest+'\n\n重点：\n'+focus+
+    '\n\n请用温和、不说教的语气给我写一段鼓励（120-200 字）：先接纳断签这件事，再提醒我已经积累的成果，最后给一个今天就能做的、最小的重启动作（2 分钟内能完成）。';
+}
+$('runBtn').onclick=function(){
+  if(busy)return;
+  if(!state.habits.length){toast('先添加一个习惯');return;}
+  if(!(SDK&&SDK.ai&&SDK.ai.run)){setOut('当前不在 3pace 内运行，AI 教练暂不可用。请在 3pace 小程序中打开本应用。','err');return;}
+  busy=true;setActions(false);
+  var btn=$('runBtn');btn.disabled=true;btn.innerHTML='<span class="spin"></span> 生成中';
+  setOut('教练正在翻看你的打卡记录…','placeholder');
+  Promise.resolve().then(function(){
+    return SDK.ai.run({prompt:buildPrompt(),system:'你是一位温和、务实的习惯养成教练。用简体中文回复，语气像一位理解你的朋友：不责备、不打鸡血、不用感叹号堆砌，建议具体可执行。直接输出正文，不要使用 Markdown 标题。',hidden:true});
+  }).then(function(res){
+    var text=res&&(res.text||res.content||res.output);
+    if(!res||res.ok===false||!text)throw new Error((res&&res.error)||'AI 没有返回内容');
+    lastText=String(text).trim();setOut(lastText);setActions(true);
+  }).catch(function(err){
+    lastText='';setOut('生成失败：'+((err&&err.message)||'AI 暂时离线')+'。请稍后重试。','err');
+  }).then(function(){busy=false;btn.disabled=false;btn.textContent='重新生成';});
+};
+function titleText(){return mode==='review'?'本周习惯复盘 · '+key(today()):'习惯教练的鼓励 · '+key(today());}
+$('copyBtn').onclick=function(){
+  if(!lastText)return;
+  var p=SDK&&SDK.clipboard&&SDK.clipboard.copyText?Promise.resolve().then(function(){return SDK.clipboard.copyText(lastText);})
+    :(navigator.clipboard?navigator.clipboard.writeText(lastText):Promise.reject(new Error('no clipboard')));
+  p.then(function(){toast('已复制');}).catch(function(){
+    var ta=document.createElement('textarea');ta.value=lastText;document.body.appendChild(ta);ta.select();
+    try{document.execCommand('copy');toast('已复制');}catch(e){toast('复制失败');}ta.remove();
+  });
+};
+$('inboxBtn').onclick=function(){
+  if(!lastText)return;
+  if(!(SDK&&SDK.inbox&&SDK.inbox.push)){toast('需在 3pace 内使用收件箱');return;}
+  var br=state.habits.map(brokenInfo).filter(Boolean);
+  Promise.resolve().then(function(){return SDK.inbox.push({title:titleText(),summary:lastText.slice(0,140),severity:(mode==='encourage'&&br.length)?'warning':'info',payload:{app:'habit-coach',mode:mode,text:lastText}});})
+    .then(function(){toast('已推送到收件箱');}).catch(function(e){toast('推送失败：'+((e&&e.message)||'未知错误'));});
+};
+$('docBtn').onclick=function(){
+  if(!lastText)return;
+  if(!(SDK&&SDK.docs&&SDK.docs.create)){toast('需在 3pace 内保存文档');return;}
+  var content='# '+titleText()+'\n\n'+lastText+'\n\n## 打卡数据\n\n'+weekDigest()+'\n';
+  Promise.resolve().then(function(){return SDK.docs.create({title:titleText(),content:content,category:'life'});})
+    .then(function(){toast('已保存到 3pace 文档');}).catch(function(e){toast('保存失败：'+((e&&e.message)||'未知错误'));});
+};
+
+var tt;function toast(m){var el=$('toast');el.textContent=m;el.classList.add('show');clearTimeout(tt);tt=setTimeout(function(){el.classList.remove('show');},1800);}
+
+/* 跨午夜自动刷新 */
+var dayKey=key(today());
+setInterval(function(){if(key(today())!==dayKey){dayKey=key(today());render();}},60000);
+
+load().then(function(){applyTheme();render();});
+})();
+</script>
+</body>
+</html>

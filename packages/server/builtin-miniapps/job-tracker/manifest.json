@@ -1,0 +1,11 @@
+{
+  "slug": "job-tracker",
+  "name": "求职简历与投递看板",
+  "shortDesc": "管理投递阶段与面试日程，隐身 AI 对照岗位 JD 优化简历要点与模拟面试题",
+  "category": "work",
+  "icon": "briefcase",
+  "accent": "#18181B",
+  "version": "1.0.0",
+  "permissions": ["ai.run", "storage"],
+  "defaultPinToNav": false
+}

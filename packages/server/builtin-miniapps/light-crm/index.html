@@ -1,0 +1,485 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>轻量 CRM 客户跟进本</title>
+<style>
+  :root {
+    color-scheme: light;
+    --canvas:#f7f7f8; --paper:#fff; --control:#f0f0f2; --hover:#e9e9ed; --ink:#111113;
+    --muted:#6b6b72; --line:rgba(0,0,0,.08); --strong:rgba(0,0,0,.16);
+    --button:#18181b; --inverse:#fff; --veil:rgba(10,10,13,.44); --warn:#c27a12; --danger:#d93a3a;
+    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      color-scheme: dark;
+      --canvas:#121214; --paper:#1b1b1e; --control:#242427; --hover:#2f2f34; --ink:#f3f3f5;
+      --muted:#a3a4ab; --line:rgba(255,255,255,.10); --strong:rgba(255,255,255,.20);
+      --button:#f2f2f4; --inverse:#171719; --veil:rgba(0,0,0,.6); --warn:#e6b85c; --danger:#ff6b6b;
+    }
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --canvas:#121214; --paper:#1b1b1e; --control:#242427; --hover:#2f2f34; --ink:#f3f3f5;
+    --muted:#a3a4ab; --line:rgba(255,255,255,.10); --strong:rgba(255,255,255,.20);
+    --button:#f2f2f4; --inverse:#171719; --veil:rgba(0,0,0,.6); --warn:#e6b85c; --danger:#ff6b6b;
+  }
+  *,*::before,*::after { box-sizing:border-box; }
+  body { margin:0; background:var(--canvas); color:var(--ink); -webkit-font-smoothing:antialiased; }
+  main { width:min(1180px,100%); margin:auto; padding:40px 28px 64px; }
+  h1,h2,h3,p { margin:0; }
+  h1 { font-size:clamp(24px,4vw,34px); font-weight:700; letter-spacing:-.05em; }
+  h2 { font-size:20px; letter-spacing:-.03em; }
+  h3 { font-size:13px; font-weight:600; color:var(--muted); letter-spacing:.02em; }
+  .muted,small { color:var(--muted); }
+  .num { font-variant-numeric:tabular-nums; }
+  button,input,textarea { font:inherit; color:inherit; }
+  button { cursor:pointer; }
+  button:disabled { opacity:.45; cursor:default; }
+  :focus-visible { outline:2px solid var(--muted); outline-offset:2px; }
+  .row { display:flex; align-items:center; gap:10px; }
+  .between { justify-content:space-between; }
+  .wrap { flex-wrap:wrap; }
+  .top { margin-bottom:24px; }
+  .logo { width:42px; height:42px; padding:9px; border:1px solid var(--line); border-radius:12px; background:var(--paper); flex-shrink:0; }
+  .btn { min-height:36px; border:1px solid transparent; border-radius:999px; padding:6px 14px; background:var(--control); font-weight:550; white-space:nowrap; transition:transform .12s cubic-bezier(.22,1,.36,1), background .15s; }
+  .btn:hover:not(:disabled) { background:var(--hover); }
+  .btn:active:not(:disabled) { transform:scale(.97); }
+  .btn.primary { background:var(--button); color:var(--inverse); }
+  .btn.ghost { background:transparent; border-color:var(--line); }
+  .btn.sm { min-height:30px; padding:4px 11px; font-size:13px; }
+  .btn.danger { color:var(--danger); }
+  .funnel { display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); border:1px solid var(--line); border-radius:16px; background:var(--paper); overflow:hidden; margin-bottom:20px; }
+  .stage { padding:13px 16px; border:0; background:transparent; text-align:left; display:grid; gap:4px; border-left:1px solid var(--line); }
+  .stage:first-child { border-left:0; }
+  .stage:hover { background:var(--control); }
+  .stage[aria-pressed="true"] { background:var(--control); }
+  .stage b { font-size:22px; letter-spacing:-.03em; }
+  .stage small { font-size:12px; }
+  .bar { height:3px; border-radius:3px; background:var(--line); overflow:hidden; }
+  .bar i { display:block; height:100%; background:var(--ink); }
+  .layout { display:grid; grid-template-columns:340px minmax(0,1fr); gap:18px; align-items:start; }
+  .panel { border:1px solid var(--line); border-radius:18px; background:var(--paper); }
+  .list-head { padding:12px; border-bottom:1px solid var(--line); }
+  .search { width:100%; height:36px; border:1px solid transparent; border-radius:10px; background:var(--control); padding:0 12px; outline:none; }
+  .search:focus { border-color:var(--strong); }
+  .list { max-height:calc(100vh - 290px); min-height:240px; overflow:auto; padding:6px; }
+  .item { width:100%; display:grid; grid-template-columns:36px 1fr auto; gap:10px; align-items:center; padding:10px; border:0; border-radius:12px; background:transparent; text-align:left; }
+  .item:hover { background:var(--control); }
+  .item[aria-current="true"] { background:var(--hover); }
+  .avatar { width:36px; height:36px; border-radius:50%; display:grid; place-items:center; background:var(--control); border:1px solid var(--line); font-weight:650; font-size:14px; }
+  .item .name { font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .item .sub { font-size:12px; color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .tag { font-size:11.5px; padding:2px 8px; border-radius:999px; border:1px solid var(--line); color:var(--muted); white-space:nowrap; }
+  .tag.due { color:var(--warn); border-color:currentColor; }
+  .empty { padding:40px 16px; text-align:center; color:var(--muted); }
+  .detail { padding:24px; display:grid; gap:22px; }
+  .meta { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:1px; background:var(--line); border:1px solid var(--line); border-radius:14px; overflow:hidden; }
+  .meta div { background:var(--paper); padding:10px 14px; display:grid; gap:2px; min-width:0; }
+  .meta span { font-size:12px; color:var(--muted); }
+  .meta b { font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .seg { display:inline-flex; flex-wrap:wrap; gap:2px; padding:3px; border-radius:999px; background:var(--control); }
+  .seg button { border:0; background:transparent; border-radius:999px; padding:5px 12px; font-size:13px; color:var(--muted); }
+  .seg button[aria-pressed="true"] { background:var(--paper); color:var(--ink); box-shadow:0 1px 2px rgba(0,0,0,.08); font-weight:600; }
+  .note-box { display:grid; gap:8px; }
+  textarea,.field input { width:100%; border:1px solid var(--line); border-radius:12px; background:var(--canvas); padding:10px 12px; outline:none; resize:vertical; }
+  textarea:focus,.field input:focus { border-color:var(--strong); }
+  .timeline { display:grid; gap:0; }
+  .log { display:grid; grid-template-columns:14px 1fr auto; gap:12px; padding:10px 0; border-top:1px solid var(--line); }
+  .log:first-child { border-top:0; }
+  .dot { width:7px; height:7px; border-radius:50%; background:var(--ink); margin:7px 0 0 3px; }
+  .log p { white-space:pre-wrap; }
+  .log time { font-size:12px; color:var(--muted); }
+  .x { border:0; background:transparent; color:var(--muted); padding:2px 6px; border-radius:6px; }
+  .x:hover { background:var(--control); color:var(--danger); }
+  .ai { border:1px solid var(--line); border-radius:14px; padding:16px; background:var(--canvas); display:grid; gap:12px; }
+  .ai-out { white-space:pre-wrap; line-height:1.7; font-size:13.5px; max-height:420px; overflow:auto; }
+  .spin { width:14px; height:14px; border-radius:50%; border:2px solid var(--strong); border-top-color:var(--ink); animation:sp .8s linear infinite; display:inline-block; }
+  @keyframes sp { to { transform:rotate(360deg); } }
+  .err { color:var(--danger); font-size:13px; }
+  .veil { position:fixed; inset:0; background:var(--veil); display:none; place-items:center; padding:16px; z-index:20; }
+  .veil.open { display:grid; }
+  .modal { width:min(520px,100%); max-height:92vh; overflow:auto; background:var(--paper); border:1px solid var(--line); border-radius:20px; padding:22px; display:grid; gap:14px; }
+  .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+  .field { display:grid; gap:5px; }
+  .field label { font-size:12px; color:var(--muted); }
+  .field input { height:38px; padding:0 12px; }
+  .toast { position:fixed; left:50%; bottom:max(24px,env(safe-area-inset-bottom)); transform:translate(-50%,20px); opacity:0; background:var(--button); color:var(--inverse); padding:9px 16px; border-radius:999px; font-size:13px; transition:.25s cubic-bezier(.22,1,.36,1); pointer-events:none; z-index:30; }
+  .toast.show { opacity:1; transform:translate(-50%,0); }
+  .back { display:none; }
+  @media (max-width:860px) {
+    main { padding:22px 14px 48px; }
+    .funnel { grid-template-columns:repeat(3,minmax(0,1fr)); }
+    .stage:nth-child(4) { border-left:0; }
+    .stage:nth-child(n+4) { border-top:1px solid var(--line); }
+    .layout { grid-template-columns:1fr; }
+    .layout.show-detail .list-panel { display:none; }
+    .layout:not(.show-detail) .detail-panel { display:none; }
+    .list { max-height:none; }
+    .back { display:inline-flex; }
+    .meta { grid-template-columns:1fr 1fr; }
+    .detail { padding:18px; }
+    .grid2 { grid-template-columns:1fr; }
+    .top .sub-title { display:none; }
+  }
+  @media (prefers-reduced-motion:reduce) { *,*::before,*::after { transition:none!important; animation-duration:.01s!important; } }
+</style>
+</head>
+<body>
+<main>
+  <header class="row between top wrap">
+    <div class="row">
+      <svg class="logo" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+      <div><h1>客户跟进本</h1><p class="muted sub-title">客户档案 · 阶段漏斗 · 沟通记录 · 会前 AI 简报</p></div>
+    </div>
+    <div class="row wrap">
+      <button class="btn ghost" id="exportBtn">导出 CSV</button>
+      <button class="btn ghost" id="resetBtn">清空示例</button>
+      <button class="btn primary" id="addBtn">＋ 新客户</button>
+    </div>
+  </header>
+
+  <section class="funnel" id="funnel" aria-label="阶段漏斗"></section>
+
+  <section class="layout" id="layout">
+    <aside class="panel list-panel">
+      <div class="list-head"><input class="search" id="search" placeholder="搜索客户、公司、标签…" autocomplete="off"></div>
+      <div class="list" id="list"></div>
+    </aside>
+    <article class="panel detail-panel" id="detail"></article>
+  </section>
+</main>
+
+<div class="veil" id="veil" role="dialog" aria-modal="true">
+  <form class="modal" id="form">
+    <h2 id="formTitle">新客户</h2>
+    <div class="grid2">
+      <div class="field"><label>联系人 *</label><input name="name" required maxlength="40"></div>
+      <div class="field"><label>公司</label><input name="company" maxlength="60"></div>
+      <div class="field"><label>职位</label><input name="title" maxlength="40"></div>
+      <div class="field"><label>联系方式</label><input name="contact" maxlength="60"></div>
+      <div class="field"><label>预计金额（元）</label><input name="amount" type="number" min="0" step="100"></div>
+      <div class="field"><label>下次跟进</label><input name="nextDate" type="date"></div>
+    </div>
+    <div class="field"><label>标签（逗号分隔）</label><input name="tags" maxlength="80"></div>
+    <div class="field"><label>背景与需求</label><textarea name="need" rows="3" maxlength="600"></textarea></div>
+    <div class="row between">
+      <button type="button" class="btn ghost danger" id="delBtn">删除客户</button>
+      <div class="row"><button type="button" class="btn ghost" id="cancelBtn">取消</button><button class="btn primary" type="submit">保存</button></div>
+    </div>
+  </form>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+(() => {
+  'use strict';
+  const KEY = 'light-crm:v1';
+  const STAGES = [
+    { id: 'lead', label: '线索' }, { id: 'contact', label: '初步接触' }, { id: 'demand', label: '需求确认' },
+    { id: 'proposal', label: '方案报价' }, { id: 'won', label: '成交' }, { id: 'lost', label: '流失' }
+  ];
+  const stageLabel = id => (STAGES.find(s => s.id === id) || STAGES[0]).label;
+  const $ = s => document.querySelector(s);
+  const sdk = () => window.threePaceApp;
+  const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const pad = n => String(n).padStart(2, '0');
+  const ymd = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  const dayOffset = n => { const d = new Date(); d.setDate(d.getDate() + n); return ymd(d); };
+  const today = () => ymd(new Date());
+  const money = n => n ? '¥' + Number(n).toLocaleString('zh-CN') : '—';
+  const fmtTime = ts => { const d = new Date(ts); return `${d.getMonth() + 1}/${d.getDate()} ${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+
+  function sample() {
+    const t = Date.now(), h = 3600e3, day = 24 * h;
+    return [
+      { id: uid(), name: '林晓雯', company: '青禾咖啡连锁', title: '运营总监', contact: '138 0000 1123', amount: 48000, stage: 'proposal', nextDate: dayOffset(0), tags: ['餐饮', '门店 12 家'], need: '希望统一 12 家门店的会员积分与储值系统，目前用 Excel 对账，月底对不上。', createdAt: t - 20 * day,
+        logs: [
+          { id: uid(), at: t - 2 * day, text: '发送报价单 V2：基础版 3.6 万 + 实施 1.2 万。对方表示预算在 4 万左右，需要和老板确认。' },
+          { id: uid(), at: t - 7 * day, text: '线上演示 40 分钟，重点关注储值卡跨店核销和员工权限。' },
+          { id: uid(), at: t - 15 * day, text: '展会扫码加微信，初步聊了门店数与现有系统痛点。' }
+        ] },
+      { id: uid(), name: '周启明', company: '启明工作室', title: '创始人', contact: 'zhou@qiming.studio', amount: 12000, stage: 'demand', nextDate: dayOffset(2), tags: ['设计', '小团队'], need: '5 人设计团队，需要项目进度与客户反馈统一管理，对价格敏感。', createdAt: t - 9 * day,
+        logs: [
+          { id: uid(), at: t - 3 * day, text: '电话沟通 20 分钟，确认核心需求：客户反馈收集 + 工时统计。担心学习成本。' },
+          { id: uid(), at: t - 9 * day, text: '官网表单留资，自述团队 5 人。' }
+        ] },
+      { id: uid(), name: '赵蕾', company: '禾川教育', title: '校区负责人', contact: '139 1111 2233', amount: 26000, stage: 'contact', nextDate: dayOffset(-1), tags: ['教育', '转介绍'], need: '老客户转介绍，三个校区排课冲突频繁。', createdAt: t - 5 * day,
+        logs: [ { id: uid(), at: t - 5 * day, text: '林晓雯转介绍，已加微信，约了下周一电话。' } ] },
+      { id: uid(), name: '陈默', company: '远帆物流', title: 'IT 经理', contact: 'chenmo@yf-logistics.cn', amount: 0, stage: 'lead', nextDate: dayOffset(5), tags: ['物流'], need: '', createdAt: t - 1 * day, logs: [] },
+      { id: uid(), name: '许安然', company: '安然花艺', title: '店主', contact: '136 2222 8899', amount: 6800, stage: 'won', nextDate: dayOffset(30), tags: ['零售', '续费关注'], need: '单店花艺，年付已签。', createdAt: t - 60 * day,
+        logs: [ { id: uid(), at: t - 30 * day, text: '签约年付 6800，下月回访使用情况，争取转介绍。' } ] }
+    ];
+  }
+
+  let state = { customers: [], selectedId: null, filter: 'all', query: '' };
+  const drafts = {};
+  let ai = { busy: false, text: '', error: '', forId: null, kind: '' };
+
+  async function load() {
+    let data = null;
+    try { data = await sdk()?.storage?.get(KEY); } catch (e) { /* fall through */ }
+    if (!data) { try { data = JSON.parse(localStorage.getItem(KEY) || 'null'); } catch (e) { data = null; } }
+    state.customers = Array.isArray(data?.customers) ? data.customers : sample();
+    state.selectedId = state.customers[0]?.id || null;
+    render();
+    if (!data) save();
+  }
+  function save() {
+    const payload = { customers: state.customers };
+    try { localStorage.setItem(KEY, JSON.stringify(payload)); } catch (e) { /* quota */ }
+    try { sdk()?.storage?.set(KEY, payload)?.catch?.(() => {}); } catch (e) { /* offline */ }
+  }
+  function toast(msg) { const t = $('#toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove('show'), 1800); }
+  const current = () => state.customers.find(c => c.id === state.selectedId) || null;
+
+  function visible() {
+    const q = state.query.trim().toLowerCase();
+    return state.customers
+      .filter(c => state.filter === 'all' || c.stage === state.filter)
+      .filter(c => !q || [c.name, c.company, c.title, c.need, ...(c.tags || [])].join(' ').toLowerCase().includes(q))
+      .sort((a, b) => {
+        const closed = x => (x.stage === 'won' || x.stage === 'lost') ? 1 : 0;
+        return closed(a) - closed(b) || (a.nextDate || '9999').localeCompare(b.nextDate || '9999');
+      });
+  }
+
+  function renderFunnel() {
+    const total = state.customers.length || 1;
+    $('#funnel').innerHTML = STAGES.map(s => {
+      const list = state.customers.filter(c => c.stage === s.id);
+      const sum = list.reduce((a, c) => a + (Number(c.amount) || 0), 0);
+      return `<button class="stage" data-stage="${s.id}" aria-pressed="${state.filter === s.id}">
+        <small class="muted">${s.label}</small><b class="num">${list.length}</b>
+        <div class="bar"><i style="width:${Math.round(list.length / total * 100)}%"></i></div>
+        <small class="muted num">${money(sum)}</small></button>`;
+    }).join('');
+  }
+
+  function renderList() {
+    const items = visible();
+    const t = today();
+    const head = state.filter !== 'all' ? `<div class="row between" style="padding:6px 10px 8px"><small>筛选：${stageLabel(state.filter)}</small><button class="btn sm ghost" data-clear>全部</button></div>` : '';
+    $('#list').innerHTML = head + (items.length ? items.map(c => {
+      const open = c.stage !== 'won' && c.stage !== 'lost';
+      const due = open && c.nextDate && c.nextDate <= t;
+      return `<button class="item" data-id="${c.id}" aria-current="${c.id === state.selectedId}">
+        <span class="avatar">${esc((c.name || '?').slice(0, 1))}</span>
+        <span style="min-width:0"><div class="name">${esc(c.name)}</div><div class="sub">${esc(c.company || '未填写公司')} · ${stageLabel(c.stage)}</div></span>
+        <span class="tag num ${due ? 'due' : ''}">${due ? (c.nextDate < t ? '已逾期' : '今天') : (c.nextDate ? c.nextDate.slice(5) : '—')}</span>
+      </button>`;
+    }).join('') : `<div class="empty">${state.customers.length ? '没有匹配的客户' : '还没有客户，点右上角「新客户」开始'}</div>`);
+  }
+
+  function renderDetail() {
+    const c = current();
+    const el = $('#detail');
+    const prev = $('#noteInput');
+    if (prev && prev.dataset.for) drafts[prev.dataset.for] = prev.value;
+    if (!c) { el.innerHTML = '<div class="empty">选择左侧客户查看详情</div>'; return; }
+    const showAi = ai.forId === c.id && (ai.busy || ai.text || ai.error);
+    el.innerHTML = `<div class="detail">
+      <div class="row between wrap">
+        <div class="row" style="min-width:0">
+          <button class="btn sm ghost back" data-back>‹ 返回</button>
+          <span class="avatar" style="width:44px;height:44px;font-size:17px">${esc(c.name.slice(0, 1))}</span>
+          <div style="min-width:0"><h2>${esc(c.name)}</h2><small>${esc([c.company, c.title].filter(Boolean).join(' · ') || '—')}</small></div>
+        </div>
+        <button class="btn sm ghost" data-edit>编辑档案</button>
+      </div>
+      <div class="meta">
+        <div><span>联系方式</span><b>${esc(c.contact || '—')}</b></div>
+        <div><span>预计金额</span><b class="num">${money(c.amount)}</b></div>
+        <div><span>下次跟进</span><b class="num">${esc(c.nextDate || '—')}</b></div>
+        <div><span>标签</span><b>${esc((c.tags || []).join('、') || '—')}</b></div>
+      </div>
+      ${c.need ? `<p class="muted" style="white-space:pre-wrap">${esc(c.need)}</p>` : ''}
+      <div style="display:grid;gap:8px"><h3>阶段</h3><div class="seg">${STAGES.map(s => `<button data-set-stage="${s.id}" aria-pressed="${c.stage === s.id}">${s.label}</button>`).join('')}</div></div>
+      <div class="ai">
+        <div class="row between wrap">
+          <div><h3 style="color:var(--ink)">会前 AI 简报</h3><small>隐身 AI 基于档案与沟通记录生成，不会出现在聊天中</small></div>
+          <div class="row wrap">
+            <button class="btn sm primary" data-ai="brief" ${ai.busy ? 'disabled' : ''}>生成客户简报</button>
+            <button class="btn sm" data-ai="script" ${ai.busy ? 'disabled' : ''}>跟进话术</button>
+          </div>
+        </div>
+        ${showAi ? (ai.busy ? `<div class="row muted"><span class="spin"></span>AI 正在梳理客户情况…</div>`
+          : ai.error ? `<div class="err">${esc(ai.error)}</div>`
+          : `<div class="ai-out">${esc(ai.text)}</div>
+             <div class="row wrap"><button class="btn sm ghost" data-copy>复制</button><button class="btn sm ghost" data-doc>保存到 3pace 文档</button><button class="btn sm ghost" data-inbox>推送到收件箱</button></div>`) : ''}
+      </div>
+      <div class="note-box">
+        <h3>沟通记录 <span class="num">· ${c.logs.length}</span></h3>
+        <textarea id="noteInput" data-for="${c.id}" rows="2" placeholder="记录这次沟通：谈了什么、对方顾虑、下一步… （⌘/Ctrl + Enter 保存）"></textarea>
+        <div class="row between wrap">
+          <div class="row wrap"><small>下次跟进</small>
+            <button class="btn sm ghost" data-next="1">明天</button><button class="btn sm ghost" data-next="3">3 天后</button><button class="btn sm ghost" data-next="7">下周</button></div>
+          <button class="btn sm primary" data-add-log>添加记录</button>
+        </div>
+      </div>
+      <div class="timeline">${c.logs.length ? c.logs.map(l => `<div class="log"><span class="dot"></span><div><time class="num">${fmtTime(l.at)}</time><p>${esc(l.text)}</p></div><button class="x" data-del-log="${l.id}" aria-label="删除记录">✕</button></div>`).join('') : '<small>暂无沟通记录</small>'}</div>
+    </div>`;
+    if (drafts[c.id]) $('#noteInput').value = drafts[c.id];
+  }
+
+  function render() {
+    renderFunnel(); renderList(); renderDetail();
+    $('#layout').classList.toggle('show-detail', !!state.showDetail && !!current());
+  }
+
+  // ---------- AI ----------
+  function customerContext(c) {
+    const logs = c.logs.slice(0, 12).map(l => `- ${new Date(l.at).toLocaleDateString('zh-CN')}：${l.text}`).join('\n') || '（暂无）';
+    return `客户：${c.name}（${c.title || '职位未知'}，${c.company || '公司未知'}）\n阶段：${stageLabel(c.stage)}\n预计金额：${money(c.amount)}\n标签：${(c.tags || []).join('、') || '无'}\n下次跟进：${c.nextDate || '未定'}（今天 ${today()}）\n背景与需求：${c.need || '未填写'}\n沟通记录（由近到远）：\n${logs}`;
+  }
+  async function runAi(kind) {
+    const c = current(); if (!c || ai.busy) return;
+    ai = { busy: true, text: '', error: '', forId: c.id, kind };
+    renderDetail();
+    const prompt = kind === 'brief'
+      ? `请为即将进行的客户沟通生成一份会前简报，结构：\n1. 一句话现状\n2. 客户核心诉求与痛点\n3. 已知顾虑 / 风险\n4. 本次沟通目标（具体、可衡量）\n5. 建议准备的材料\n6. 推进到下一阶段的关键动作\n\n${customerContext(c)}`
+      : `请基于以下客户情况写跟进话术：\n1. 开场白（自然、不推销感，20-40 字）\n2. 3 个探询问题\n3. 针对已知顾虑的 2 条回应话术\n4. 收尾并约定下一步的话术\n5. 一条可直接发送的微信跟进消息（80 字以内）\n\n${customerContext(c)}`;
+    try {
+      const api = sdk()?.ai?.run;
+      if (!api) throw new Error('当前未连接 3pace AI，请在 3pace 内打开此小程序后重试。');
+      const res = await sdk().ai.run({ prompt, system: '你是经验丰富的 B2B 销售教练，回复使用简体中文，务实简洁，直接给结论，不要客套，不要编造记录中没有的事实，使用纯文本与编号列表，不用 Markdown 表格。', hidden: true });
+      const text = (res && (res.text || res.output) || '').trim();
+      if (!res || res.ok === false || !text) throw new Error(res?.error || 'AI 没有返回内容，请稍后重试。');
+      ai = { busy: false, text, error: '', forId: c.id, kind };
+    } catch (e) {
+      ai = { busy: false, text: '', error: e?.message || 'AI 暂不可用，请稍后重试。', forId: c.id, kind };
+    }
+    if (state.selectedId === c.id) renderDetail();
+  }
+  const aiTitle = c => `${c.name}${c.company ? '（' + c.company + '）' : ''} · ${ai.kind === 'brief' ? '会前简报' : '跟进话术'}`;
+  async function copyText(text) {
+    try {
+      if (sdk()?.clipboard?.copyText) await sdk().clipboard.copyText(text);
+      else await navigator.clipboard.writeText(text);
+      toast('已复制');
+    } catch (e) {
+      const ta = document.createElement('textarea'); ta.value = text; document.body.appendChild(ta); ta.select();
+      try { document.execCommand('copy'); toast('已复制'); } catch (_) { toast('复制失败'); }
+      ta.remove();
+    }
+  }
+  async function saveDoc() {
+    const c = current(); if (!c || !ai.text) return;
+    if (!sdk()?.docs?.create) return toast('需在 3pace 内使用文档功能');
+    try {
+      await sdk().docs.create({ title: aiTitle(c), content: `# ${aiTitle(c)}\n\n> 生成于 ${new Date().toLocaleString('zh-CN')} · 阶段：${stageLabel(c.stage)}\n\n${ai.text}\n`, category: 'crm' });
+      toast('已保存到 3pace 文档');
+    } catch (e) { toast('保存失败：' + (e?.message || '未知错误')); }
+  }
+  async function pushInbox() {
+    const c = current(); if (!c || !ai.text) return;
+    if (!sdk()?.inbox?.push) return toast('需在 3pace 内使用收件箱');
+    try {
+      await sdk().inbox.push({ title: aiTitle(c), summary: ai.text.slice(0, 280), severity: 'info', payload: { customerId: c.id, kind: ai.kind } });
+      toast('已推送到收件箱');
+    } catch (e) { toast('推送失败：' + (e?.message || '未知错误')); }
+  }
+
+  // ---------- CRUD ----------
+  let editingId = null;
+  function openForm(c) {
+    editingId = c ? c.id : null;
+    const f = $('#form');
+    f.reset();
+    $('#formTitle').textContent = c ? '编辑客户' : '新客户';
+    $('#delBtn').style.visibility = c ? 'visible' : 'hidden';
+    if (c) {
+      ['name', 'company', 'title', 'contact', 'nextDate', 'need'].forEach(k => { f.elements[k].value = c[k] || ''; });
+      f.elements.amount.value = c.amount || '';
+      f.elements.tags.value = (c.tags || []).join('，');
+    } else f.elements.nextDate.value = dayOffset(1);
+    $('#veil').classList.add('open');
+    setTimeout(() => f.elements.name.focus(), 30);
+  }
+  const closeForm = () => $('#veil').classList.remove('open');
+
+  $('#form').addEventListener('submit', e => {
+    e.preventDefault();
+    const f = e.target, v = k => f.elements[k].value.trim();
+    if (!v('name')) return;
+    const data = { name: v('name'), company: v('company'), title: v('title'), contact: v('contact'), amount: Number(v('amount')) || 0,
+      nextDate: v('nextDate'), need: v('need'), tags: v('tags').split(/[,，、]/).map(s => s.trim()).filter(Boolean) };
+    if (editingId) Object.assign(state.customers.find(c => c.id === editingId) || {}, data);
+    else { const c = { id: uid(), stage: 'lead', createdAt: Date.now(), logs: [], ...data }; state.customers.unshift(c); state.selectedId = c.id; state.showDetail = true; }
+    save(); closeForm(); render(); toast(editingId ? '已更新' : '已添加客户');
+  });
+  $('#delBtn').addEventListener('click', () => {
+    const c = state.customers.find(x => x.id === editingId);
+    if (!c || !confirm(`删除客户「${c.name}」及其全部沟通记录？`)) return;
+    state.customers = state.customers.filter(x => x.id !== editingId);
+    state.selectedId = visible()[0]?.id || state.customers[0]?.id || null;
+    state.showDetail = false;
+    save(); closeForm(); render(); toast('已删除');
+  });
+  $('#cancelBtn').addEventListener('click', closeForm);
+  $('#veil').addEventListener('click', e => { if (e.target.id === 'veil') closeForm(); });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') closeForm(); });
+
+  $('#addBtn').addEventListener('click', () => openForm(null));
+  $('#resetBtn').addEventListener('click', () => {
+    if (!state.customers.length || !confirm('清空全部客户数据？此操作不可撤销。')) return;
+    state.customers = []; state.selectedId = null; state.showDetail = false; ai = { busy: false, text: '', error: '', forId: null, kind: '' };
+    save(); render(); toast('已清空');
+  });
+  $('#exportBtn').addEventListener('click', () => {
+    const cell = s => `"${String(s ?? '').replace(/"/g, '""')}"`;
+    const rows = [['联系人', '公司', '职位', '联系方式', '阶段', '预计金额', '下次跟进', '标签', '背景与需求', '最近沟通']]
+      .concat(state.customers.map(c => [c.name, c.company, c.title, c.contact, stageLabel(c.stage), c.amount || '', c.nextDate, (c.tags || []).join('、'), c.need, c.logs[0]?.text || '']));
+    const csv = '﻿' + rows.map(r => r.map(cell).join(',')).join('\n');
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
+    a.download = `客户跟进本-${today()}.csv`; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    toast('已导出 CSV');
+  });
+  $('#search').addEventListener('input', e => { state.query = e.target.value; renderList(); });
+  $('#funnel').addEventListener('click', e => {
+    const b = e.target.closest('[data-stage]'); if (!b) return;
+    state.filter = state.filter === b.dataset.stage ? 'all' : b.dataset.stage;
+    renderFunnel(); renderList();
+  });
+  $('#list').addEventListener('click', e => {
+    if (e.target.closest('[data-clear]')) { state.filter = 'all'; renderFunnel(); renderList(); return; }
+    const b = e.target.closest('[data-id]'); if (!b) return;
+    state.selectedId = b.dataset.id; state.showDetail = true; render();
+  });
+  function addLog() {
+    const c = current(), input = $('#noteInput');
+    const text = input?.value.trim(); if (!c || !text) return input?.focus();
+    c.logs.unshift({ id: uid(), at: Date.now(), text });
+    input.value = ''; delete drafts[c.id];
+    if (c.stage === 'lead') c.stage = 'contact';
+    save(); render(); toast('已记录');
+  }
+  $('#detail').addEventListener('click', e => {
+    const c = current(); if (!c) return;
+    const t = e.target.closest('button'); if (!t) return;
+    const d = t.dataset;
+    if ('back' in d) { state.showDetail = false; render(); }
+    else if ('edit' in d) openForm(c);
+    else if (d.setStage) { c.stage = d.setStage; save(); render(); }
+    else if (d.ai) runAi(d.ai);
+    else if ('copy' in d) copyText(ai.text);
+    else if ('doc' in d) saveDoc();
+    else if ('inbox' in d) pushInbox();
+    else if (d.next) { c.nextDate = dayOffset(Number(d.next)); save(); render(); toast('下次跟进：' + c.nextDate); }
+    else if ('addLog' in d) addLog();
+    else if (d.delLog) { if (!confirm('删除这条沟通记录？')) return; c.logs = c.logs.filter(l => l.id !== d.delLog); save(); render(); }
+  });
+  $('#detail').addEventListener('keydown', e => {
+    if (e.target.id === 'noteInput' && e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); addLog(); }
+  });
+
+  load();
+})();
+</script>
+</body>
+</html>

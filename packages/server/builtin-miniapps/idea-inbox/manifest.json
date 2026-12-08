@@ -1,0 +1,11 @@
+{
+  "slug": "idea-inbox",
+  "name": "灵感卡片盒",
+  "shortDesc": "极速记录碎片灵感与标签筛选，隐身 AI 自动聚合相关卡片并生成专题写作大纲",
+  "category": "creation",
+  "icon": "lightbulb",
+  "accent": "#18181B",
+  "version": "1.0.0",
+  "permissions": ["storage", "ai.run"],
+  "defaultPinToNav": false
+}

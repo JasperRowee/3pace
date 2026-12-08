@@ -1,0 +1,11 @@
+{
+  "slug": "meeting-notes",
+  "name": "会议纪要与行动项",
+  "shortDesc": "粘贴会议记录一键由隐身 AI 提炼决议、行动项（负责人/截止日）并推送收件箱",
+  "category": "work",
+  "icon": "clipboard-list",
+  "accent": "#18181B",
+  "version": "1.0.0",
+  "permissions": ["ai.run", "storage", "inbox.push", "docs.write", "clipboard"],
+  "defaultPinToNav": false
+}

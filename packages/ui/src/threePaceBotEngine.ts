@@ -1706,6 +1706,7 @@ export interface ThreePaceBotController {
 }
 
 const activeControllers = new Set<LiveBotActor>();
+const IDLE_FRAME_INTERVAL_MS = 70; // ~14fps cap when all avatars are pure idle
 let masterRafId: number | null = null;
 let masterLastTime = 0;
 
@@ -1713,6 +1714,7 @@ let globalPointerX = 0;
 let globalPointerY = 0;
 let globalPointerActive = false;
 let pointerListenersAttached = false;
+let visibilityListenerAttached = false;
 
 function onGlobalPointerMove(e: PointerEvent) {
   globalPointerX = e.clientX;
@@ -1726,8 +1728,28 @@ function ensurePointerListener() {
   window.addEventListener("pointermove", onGlobalPointerMove, { passive: true });
 }
 
+function onVisibilityChange() {
+  if (typeof document === "undefined") return;
+  if (document.hidden) {
+    if (masterRafId !== null && typeof window !== "undefined") {
+      window.cancelAnimationFrame(masterRafId);
+      masterRafId = null;
+    }
+  } else if (activeControllers.size > 0) {
+    scheduleMasterLoop();
+  }
+}
+
+function ensureVisibilityListener() {
+  if (visibilityListenerAttached || typeof document === "undefined") return;
+  visibilityListenerAttached = true;
+  document.addEventListener("visibilitychange", onVisibilityChange);
+}
+
 function scheduleMasterLoop() {
   if (masterRafId !== null || typeof window === "undefined") return;
+  ensureVisibilityListener();
+  if (typeof document !== "undefined" && document.hidden) return;
   masterLastTime = performance.now();
   masterRafId = window.requestAnimationFrame(masterTick);
 }
@@ -1735,6 +1757,21 @@ function scheduleMasterLoop() {
 function masterTick(now: number) {
   masterRafId = null;
   if (activeControllers.size === 0) return;
+  if (typeof document !== "undefined" && document.hidden) return;
+
+  let hasHighPriority = false;
+  for (const actor of activeControllers) {
+    if (actor.isHighPriority()) {
+      hasHighPriority = true;
+      break;
+    }
+  }
+
+  // When all bots are pure idle (no hover/speaking/thinking/working/poke), cap to ~14fps
+  if (!hasHighPriority && now - masterLastTime < IDLE_FRAME_INTERVAL_MS) {
+    masterRafId = window.requestAnimationFrame(masterTick);
+    return;
+  }
 
   const dt = Math.min(0.04, Math.max(0.001, (now - masterLastTime) / 1000));
   masterLastTime = now;
@@ -1747,7 +1784,7 @@ function masterTick(now: number) {
     }
   }
 
-  if (activeControllers.size > 0) {
+  if (activeControllers.size > 0 && !(typeof document !== "undefined" && document.hidden)) {
     masterRafId = window.requestAnimationFrame(masterTick);
   }
 }
@@ -1883,6 +1920,11 @@ class LiveBotActor implements ThreePaceBotController {
 
     this.renderFrame(0.4);
     this.syncActivation();
+  }
+
+  isHighPriority(): boolean {
+    if (this.destroyed || this.isStatic) return false;
+    return this.state !== "idle" || (this.hovered && this.interactive) || this.pokeTimer > 0;
   }
 
   private needsLoop(): boolean {

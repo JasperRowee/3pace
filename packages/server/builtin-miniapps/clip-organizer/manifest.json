@@ -1,0 +1,11 @@
+{
+  "slug": "clip-organizer",
+  "name": "超级剪贴板与素材库",
+  "shortDesc": "收藏常用链接、代码段、话术与地址，支持全文检索、一键复制与隐身 AI 自动分类整理",
+  "category": "dev",
+  "icon": "clipboard",
+  "accent": "#18181B",
+  "version": "1.0.0",
+  "permissions": ["ai.run", "storage"],
+  "defaultPinToNav": false
+}

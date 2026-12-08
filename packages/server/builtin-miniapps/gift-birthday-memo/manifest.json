@@ -1,0 +1,11 @@
+{
+  "slug": "gift-birthday-memo",
+  "name": "人情往来与生日备忘",
+  "shortDesc": "记录亲友生日、喜好与送礼往来，临近提醒并由隐身 AI 推荐走心礼物",
+  "category": "life",
+  "icon": "gift",
+  "accent": "#18181B",
+  "version": "1.0.0",
+  "permissions": ["ai.run", "storage", "inbox.push"],
+  "defaultPinToNav": false
+}

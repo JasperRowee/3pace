@@ -1,0 +1,11 @@
+{
+  "slug": "newsletter-studio",
+  "name": "独立博客与专栏编辑台",
+  "shortDesc": "极简 Markdown 写作预览，隐身 AI 自动生成多版标题、摘要、SEO 标签并导出 HTML",
+  "category": "creation",
+  "icon": "newspaper",
+  "accent": "#18181B",
+  "version": "1.0.0",
+  "permissions": ["ai.run", "storage"],
+  "defaultPinToNav": false
+}

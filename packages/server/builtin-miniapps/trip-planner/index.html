@@ -1,0 +1,606 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f7f7f8" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#161617" media="(prefers-color-scheme: dark)">
+<title>旅行行程规划师</title>
+<style>
+  :root {
+    color-scheme: light;
+    --canvas: #f7f7f8; --paper: #fff; --subtle: #efeff0; --hover: #e9e9eb;
+    --ink: #111113; --secondary: #545459; --muted: #626268; --line: rgba(0,0,0,.10);
+    --action: #18181b; --on-action: #fff; --focus: #717176; --danger: #ab332f;
+    --dark-canvas: #161617; --dark-paper: #1e1e20; --dark-subtle: #28282b; --dark-hover: #303034;
+    --dark-ink: #f5f5f6; --dark-secondary: #d3d3d6; --dark-muted: #a9a9af; --dark-line: rgba(255,255,255,.12);
+    --dark-action: #ededee; --dark-on-action: #19191b; --dark-focus: #b1b1b7; --dark-danger: #ffa7a2;
+    --mono: ui-monospace, "SF Mono", monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      color-scheme: dark;
+      --canvas: var(--dark-canvas); --paper: var(--dark-paper); --subtle: var(--dark-subtle); --hover: var(--dark-hover);
+      --ink: var(--dark-ink); --secondary: var(--dark-secondary); --muted: var(--dark-muted); --line: var(--dark-line);
+      --action: var(--dark-action); --on-action: var(--dark-on-action); --focus: var(--dark-focus); --danger: var(--dark-danger);
+    }
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --canvas: var(--dark-canvas); --paper: var(--dark-paper); --subtle: var(--dark-subtle); --hover: var(--dark-hover);
+    --ink: var(--dark-ink); --secondary: var(--dark-secondary); --muted: var(--dark-muted); --line: var(--dark-line);
+    --action: var(--dark-action); --on-action: var(--dark-on-action); --focus: var(--dark-focus); --danger: var(--dark-danger);
+  }
+  *, *::before, *::after { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; background: var(--canvas); color: var(--ink); font: 15px/1.55 -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; }
+  button, input, textarea { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+  button:disabled { cursor: default; opacity: .58; }
+  button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
+  h1, h2, h3, p { margin: 0; }
+  h2 { font-size: 18px; letter-spacing: -.025em; line-height: 1.35; }
+  h3 { font-size: 15px; line-height: 1.4; }
+  small { color: var(--muted); }
+  .wrap { max-width: 1256px; margin: 0 auto; padding-inline: max(24px, env(safe-area-inset-left)) max(24px, env(safe-area-inset-right)); }
+  .top { background: var(--paper); border-bottom: 1px solid var(--line); padding-top: env(safe-area-inset-top); }
+  .top .wrap, .row { display: flex; align-items: center; gap: 10px; }
+  .top .wrap { justify-content: space-between; min-height: 66px; padding-block: 9px; }
+  .brand { display: flex; align-items: center; gap: 12px; font-size: 14px; font-weight: 700; }
+  .mark { width: 28px; height: 28px; border: 1px solid var(--line); border-radius: 8px; position: relative; background: var(--canvas); flex: none; }
+  .mark::before, .mark::after { position: absolute; content: ""; }
+  .mark::before { inset: 7px 6px; border: 1px dashed var(--secondary); border-inline: 0; transform: rotate(-38deg); }
+  .mark::after { left: 10px; top: 10px; width: 6px; height: 6px; border: 1px solid var(--secondary); background: var(--paper); border-radius: 50%; }
+  .button { display: inline-flex; justify-content: center; align-items: center; gap: 7px; min-height: 38px; padding: 6px 13px; border: 1px solid var(--line); border-radius: 8px; background: var(--paper); font-size: 13px; font-weight: 600; white-space: nowrap; }
+  .button:hover:not(:disabled) { background: var(--subtle); }
+  .button:active:not(:disabled) { transform: scale(.98); }
+  .primary, .primary:hover:not(:disabled) { background: var(--action); color: var(--on-action); border-color: transparent; }
+  .primary:hover:not(:disabled) { opacity: .86; }
+  .quiet { border-color: transparent; background: transparent; color: var(--secondary); }
+  .danger { color: var(--danger); }
+  .layout { display: grid; grid-template-columns: minmax(165px, 215px) minmax(0, 1fr); gap: 30px; align-items: start; padding-block: 32px max(42px, env(safe-area-inset-bottom)); }
+  .rail { min-width: 0; padding-top: 8px; }
+  .rail-head { justify-content: space-between; margin: 0 2px 13px; }
+  .rail-head h2 { font-size: 13px; color: var(--secondary); }
+  .trip-list { display: grid; gap: 5px; }
+  .trip-link { text-align: left; min-width: 0; border: 1px solid transparent; background: transparent; border-radius: 8px; padding: 9px 12px; min-height: 45px; }
+  .trip-link:hover { background: var(--subtle); }
+  .trip-link[aria-current="true"] { border-color: var(--line); background: var(--paper); }
+  .trip-link strong, .trip-link small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .trip-link strong { font-size: 14px; }
+  .work { min-width: 0; }
+  .hero { padding: clamp(20px, 4vw, 38px); min-height: 186px; background: var(--paper); border: 1px solid var(--line); border-radius: 12px; }
+  .hero .row { justify-content: space-between; flex-wrap: wrap; align-items: flex-start; }
+  .hero-title { min-width: 0; flex: 1 1 200px; }
+  .hero h1 { font-size: clamp(32px, 5vw, 55px); font-weight: 720; line-height: 1.1; letter-spacing: -.055em; overflow-wrap: anywhere; }
+  .hero p { margin-top: 14px; color: var(--secondary); overflow-wrap: anywhere; }
+  .hero .edit { margin-top: 2px; }
+  .hero .meta { margin-top: 10px; color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+  .tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 7px; margin-block: 19px; }
+  .tab { min-width: 0; text-align: left; padding: 10px 13px; min-height: 62px; border: 1px solid transparent; border-radius: 8px; background: transparent; color: var(--secondary); }
+  .tab:hover { background: var(--subtle); }
+  .tab[aria-pressed="true"] { color: var(--ink); background: var(--paper); border-color: var(--line); }
+  .tab span, .tab small { display: block; }
+  .tab span { font-size: 14px; font-weight: 650; }
+  .tab small { font-size: 12px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .panel { min-width: 0; background: var(--paper); border: 1px solid var(--line); border-radius: 12px; padding: clamp(16px, 3vw, 28px); }
+  .panel-head, .section-head { justify-content: space-between; flex-wrap: wrap; }
+  .panel-head { margin-bottom: 14px; }
+  .panel-head p { color: var(--muted); margin-top: 4px; font-size: 13px; }
+  .day + .day { margin-top: 18px; padding-top: 19px; border-top: 1px solid var(--line); }
+  .day-title { min-width: 0; flex-wrap: wrap; gap: 4px 9px; }
+  .day h3, .item-name { overflow-wrap: anywhere; }
+  .day-no { color: var(--muted); font-size: 12px; flex: none; }
+  .items { list-style: none; padding: 0; margin: 3px 0 0; }
+  .entry { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; padding: 9px 0; border-bottom: 1px solid var(--line); }
+  .entry:last-child { border-bottom: 0; }
+  .entry p { color: var(--muted); font-size: 13px; margin-top: 3px; overflow-wrap: anywhere; white-space: pre-wrap; }
+  .stop { grid-template-columns: 51px minmax(0, 1fr) auto; }
+  .stop time { color: var(--muted); align-self: start; padding-top: 4px; font: 12px/1.6 var(--mono); font-variant-numeric: tabular-nums; }
+  .item-name { font-weight: 650; }
+  .entry .button { margin-right: -5px; }
+  .section-head .button { margin-right: -5px; }
+  .amount { font-variant-numeric: tabular-nums; }
+  .check { display: flex; align-items: center; gap: 10px; cursor: pointer; min-height: 33px; }
+  .check input { flex: none; width: 17px; height: 17px; margin: 0; accent-color: var(--action); }
+  .check input:checked + span { text-decoration: line-through; color: var(--muted); }
+  .empty { color: var(--muted); font-size: 13px; padding: 9px 0; }
+  .empty-page { padding-block: 40px; }
+  .empty-page p { margin: 7px 0 16px; color: var(--secondary); }
+  dialog { width: min(480px, calc(100% - 28px)); max-height: calc(100% - 32px); padding: 0; color: var(--ink); background: var(--paper); border: 1px solid var(--line); border-radius: 12px; }
+  dialog::backdrop { background: rgba(0,0,0,.42); }
+  form { padding: 22px; }
+  form h2 { margin-bottom: 15px; }
+  .fields { display: grid; gap: 13px; }
+  .fields label { display: grid; gap: 4px; color: var(--secondary); font-size: 13px; }
+  input:not([type="checkbox"]), textarea { background: var(--canvas); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; width: 100%; min-height: 42px; font-size: 16px; }
+  textarea { resize: vertical; min-height: 78px; }
+  .dialog-actions { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: 7px; margin-top: 20px; }
+  .dialog-actions .danger { margin-right: auto; }
+  .error { color: var(--danger); font-size: 13px; margin-top: 10px; }
+  #notice { position: fixed; z-index: 2; inset: auto max(18px, env(safe-area-inset-right)) max(18px, env(safe-area-inset-bottom)) auto; max-width: min(390px, calc(100% - 36px)); padding: 8px 9px 8px 13px; background: var(--paper); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 2px 8px rgba(0,0,0,.04); font-size: 13px; }
+  #notice .button { min-height: 32px; }
+  .spinning::before { content: ""; width: 12px; height: 12px; border: 1.5px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin .7s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @media (max-width: 720px) {
+    .wrap { padding-inline: max(15px, env(safe-area-inset-left)) max(15px, env(safe-area-inset-right)); }
+    .layout { grid-template-columns: minmax(0, 1fr); gap: 15px; padding-top: 13px; }
+    .rail { padding-top: 0; }
+    .rail-head { margin-bottom: 5px; }
+    .trip-list { display: flex; overflow: auto; padding: 3px; margin: -3px; }
+    .trip-link { flex: 0 0 auto; max-width: 78%; }
+    .trip-link strong, .trip-link small { display: inline; }
+    .trip-link small { margin-left: 8px; }
+    .hero { min-height: auto; }
+    .tabs { margin-block: 11px; }
+    .button { min-height: 44px; padding-inline: 10px; }
+    .brand { gap: 6px; font-size: 13px; }
+    .top .row { gap: 4px; }
+    .top .wrap { gap: 6px; }
+    .stop { grid-template-columns: 42px minmax(0, 1fr) auto; }
+  }
+  @media (prefers-reduced-motion: reduce) { *, *::before { animation: none !important; transition: none !important; } }
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="wrap">
+    <div class="brand"><span class="mark" aria-hidden="true"></span>旅行行程规划师</div>
+    <div class="row" aria-label="行程操作">
+      <button class="button" id="export" type="button">导出</button>
+      <button class="button primary" id="generate" type="button">AI 规划</button>
+    </div>
+  </div>
+</header>
+<main class="layout wrap">
+  <aside class="rail" aria-labelledby="trips-title">
+    <div class="row rail-head"><h2 id="trips-title">我的行程</h2><button class="button quiet" id="new" type="button">＋ 新建</button></div>
+    <nav class="trip-list" id="trips" aria-label="行程列表"></nav>
+  </aside>
+  <div class="work" id="work"></div>
+</main>
+<div id="notice" class="row" hidden><span id="notice-text" role="status"></span><button class="button quiet" type="button" id="dismiss">关闭</button></div>
+<dialog id="dialog" aria-labelledby="dialog-title">
+  <form id="editor">
+    <h2 id="dialog-title"></h2>
+    <div class="fields" id="fields"></div>
+    <p class="error" id="dialog-error" role="alert" hidden></p>
+    <div class="dialog-actions" id="dialog-actions"></div>
+  </form>
+</dialog>
+<script>
+'use strict';
+
+const key = 'trip-planner:v1';
+const $ = id => document.getElementById(id);
+const sdk = () => window.threePaceApp;
+const integer = (value, min, max) => Number.isInteger(value) && value >= min && value <= max;
+const id = () => globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36).slice(2);
+const esc = value => String(value ?? '').replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
+const button = (label, action, variant = 'quiet', index = '', day = '', title = '') =>
+  `<button class="button ${variant}" type="button" data-action="${action}" data-index="${index}" data-day="${day}"${title ? ` aria-label="${esc(title)}"` : ''}>${esc(label)}</button>`;
+const formatAmount = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 });
+const sample = {
+  id: 'kyoto-sample', destination: '京都', currency: 'JPY', notes: '三天两夜，住四条附近。把早晨留给寺社，下午边走边逛。',
+  days: [
+    { title: '东山与鸭川', stops: [
+      { time: '09:00', name: '清水寺', note: '从五条坂步行上山，留一个半小时。' },
+      { time: '11:30', name: '二年坂 · 三年坂', note: '沿坡道向祇园散步，午餐留在东山。' },
+      { time: '16:00', name: '祇园 → 鸭川', note: '经花见小路走到四条大桥，在河边休息。' }
+    ] },
+    { title: '岚山慢行', stops: [
+      { time: '08:30', name: '嵯峨岚山站 → 竹林小径', note: '从京都站搭 JR 嵯峨野线，抵达后步行。' },
+      { time: '11:00', name: '天龙寺', note: '看庭园，午餐后走到渡月桥。' },
+      { time: '15:00', name: '渡月桥与桂川', note: '沿河散步，傍晚搭车回四条。' }
+    ] },
+    { title: '伏见稻荷与锦市场', stops: [
+      { time: '08:00', name: '伏见稻荷大社', note: '从京都站搭 JR 奈良线；爬升到四辻后折返。' },
+      { time: '13:00', name: '锦市场', note: '从伏见稻荷站搭京阪线前往祇园四条，再步行。' },
+      { time: '16:30', name: '取行李 → 京都站', note: '预留从住宿返车站的交通时间。' }
+    ] }
+  ],
+  budget: [
+    { name: '住宿 · 2 晚', amount: 24000 }, { name: '市内交通', amount: 3200 },
+    { name: '三日餐饮', amount: 10500 }, { name: '门票与备用金', amount: 4800 }
+  ],
+  packing: [
+    { name: '护照与住宿确认单', checked: true }, { name: '交通卡与备用现金', checked: true },
+    { name: '轻便雨伞', checked: false }, { name: '充电宝与线材', checked: false }, { name: '适合步行的鞋', checked: false }
+  ]
+};
+
+function validTrip(trip) {
+  return trip && typeof trip.id === 'string' && typeof trip.destination === 'string' && trip.destination.trim() &&
+    typeof trip.notes === 'string' && /^[A-Z]{3}$/.test(trip.currency) &&
+    Array.isArray(trip.days) && integer(trip.days.length, 1, 30) && trip.days.every(day =>
+      day && typeof day.title === 'string' && Array.isArray(day.stops) && day.stops.every(stop =>
+        stop && typeof stop.name === 'string' && typeof stop.note === 'string' && typeof stop.time === 'string')) &&
+    Array.isArray(trip.budget) && trip.budget.every(item =>
+      item && typeof item.name === 'string' && Number.isFinite(item.amount) && item.amount >= 0) &&
+    Array.isArray(trip.packing) && trip.packing.every(item =>
+      item && typeof item.name === 'string' && typeof item.checked === 'boolean');
+}
+function validState(value) {
+  return value && Number.isFinite(value.updatedAt) && Array.isArray(value.trips) && value.trips.every(validTrip);
+}
+function readLocal() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(key));
+    if (validState(saved)) return saved;
+  } catch {}
+  return { updatedAt: 0, active: sample.id, trips: [structuredClone(sample)] };
+}
+
+let state = readLocal();
+let view = 'route';
+let pendingWrite = Promise.resolve();
+let noticeTimer;
+const current = () => state.trips.find(trip => trip.id === state.active) ?? state.trips[0];
+
+function notice(message, persistent = false) {
+  clearTimeout(noticeTimer);
+  $('notice-text').textContent = message;
+  $('notice').hidden = false;
+  if (!persistent) noticeTimer = setTimeout(() => { $('notice').hidden = true; }, 4400);
+}
+function mirror(value) {
+  try { localStorage.setItem(key, value); return true; } catch { return false; }
+}
+function writeState() {
+  const snapshot = JSON.stringify(state);
+  const localSaved = mirror(snapshot);
+  const storage = sdk()?.storage;
+  if (storage?.set) {
+    pendingWrite = pendingWrite.then(async () => {
+      try {
+        const result = await storage.set(key, JSON.parse(snapshot));
+        if (result?.ok === false) throw new Error('storage');
+      } catch {
+        if (!localSaved && state.updatedAt === JSON.parse(snapshot).updatedAt) notice('保存失败，请导出行程以保留本次修改。', true);
+      }
+    });
+  } else if (!localSaved) notice('本地存储不可用，请导出行程以保留本次修改。', true);
+}
+function commit(redraw = true) {
+  state.updatedAt = Math.max(Date.now(), state.updatedAt + 1);
+  writeState();
+  if (redraw) render();
+}
+async function hydrate() {
+  const storage = sdk()?.storage;
+  if (!storage?.get) return;
+  const original = state.updatedAt;
+  try {
+    const remote = await storage.get(key);
+    if ($('dialog').open) await new Promise(resolve => $('dialog').addEventListener('close', resolve, { once: true }));
+    if (state.updatedAt !== original) return;
+    if (validState(remote) && remote.updatedAt > original) {
+      state = remote;
+      mirror(JSON.stringify(state));
+      render();
+    } else if (original && (!validState(remote) || original > remote.updatedAt)) writeState();
+  } catch {}
+}
+
+function route(trip) {
+  return `<div class="row panel-head"><h2>每日路线</h2></div>` + trip.days.map((day, dayIndex) =>
+    `<section class="day">
+      <div class="row section-head">
+        <div class="row day-title"><span class="day-no">第 ${dayIndex + 1} 天</span><h3>${esc(day.title)}</h3>${button('编辑', 'day', 'quiet', '', dayIndex, '编辑第 ' + (dayIndex + 1) + ' 天主题')}</div>
+        ${button('＋ 加站点', 'stop', 'quiet', '', dayIndex, '添加第 ' + (dayIndex + 1) + ' 天站点')}
+      </div>
+      ${day.stops.length ? `<ol class="items">${day.stops.map((stop, i) => `<li class="entry stop">
+        <time${stop.time ? ` datetime="${esc(stop.time)}"` : ''}>${esc(stop.time || '—')}</time>
+        <div><div class="item-name">${esc(stop.name)}</div>${stop.note ? `<p>${esc(stop.note)}</p>` : ''}</div>
+        ${button('编辑', 'stop', 'quiet', i, dayIndex, '编辑站点 ' + stop.name)}
+      </li>`).join('')}</ol>` : '<p class="empty">当天还没有站点。</p>'}
+    </section>`).join('');
+}
+function budget(trip) {
+  const total = trip.budget.reduce((sum, line) => sum + Math.round(line.amount * 100), 0) / 100;
+  return `<div class="row panel-head"><div><h2>预算表</h2><p class="amount">预计合计 ${esc(trip.currency)} ${formatAmount.format(total)}</p></div>
+    ${button('＋ 加项目', 'budget', 'quiet')}</div>
+    ${trip.budget.length ? `<ul class="items">${trip.budget.map((item, i) => `<li class="entry">
+      <div><div class="item-name">${esc(item.name)}</div><p class="amount">${esc(trip.currency)} ${formatAmount.format(item.amount)}</p></div>
+      ${button('编辑', 'budget', 'quiet', i, '', '编辑预算 ' + item.name)}
+    </li>`).join('')}</ul>` : '<p class="empty">还没有预算项目。</p>'}`;
+}
+function packing(trip) {
+  return `<div class="row panel-head"><h2>打包清单</h2>${button('＋ 加物品', 'packing', 'quiet')}</div>
+    ${trip.packing.length ? `<ul class="items">${trip.packing.map((item, i) => `<li class="entry">
+      <label class="check"><input type="checkbox" data-pack="${i}"${item.checked ? ' checked' : ''}><span class="item-name">${esc(item.name)}</span></label>
+      ${button('编辑', 'packing', 'quiet', i, '', '编辑物品 ' + item.name)}
+    </li>`).join('')}</ul>` : '<p class="empty">还没有打包物品。</p>'}`;
+}
+
+function updatePackingCount(trip) {
+  $('packing-count').textContent = `已打包 ${trip.packing.filter(item => item.checked).length} / ${trip.packing.length}`;
+}
+function render() {
+  const trip = current();
+  $('export').disabled = !trip;
+  $('trips').innerHTML = state.trips.map((item, index) =>
+    `<button class="trip-link" type="button" data-action="select" data-index="${index}" aria-current="${item === trip}"><strong>${esc(item.destination)}</strong><small>${item.days.length} 天${item.id === sample.id ? ' · 示例' : ''}</small></button>`).join('');
+  if (!trip) {
+    $('work').innerHTML = `<section class="panel empty-page"><h2>还没有行程</h2><p>输入目的地和天数，或从空白行程开始。</p>${button('新建行程', 'new', 'primary')}</section>`;
+    return;
+  }
+  const tabs = [
+    ['route', '路线', `${trip.days.length} 天 · ${trip.days.reduce((sum, day) => sum + day.stops.length, 0)} 站`],
+    ['budget', '预算', `${trip.currency} · ${trip.budget.length} 项`],
+    ['packing', '打包', '']
+  ];
+  const panels = { route, budget, packing };
+  $('work').innerHTML = `<section class="hero" aria-labelledby="trip-title">
+      <div class="row"><div class="hero-title"><h1 id="trip-title">${esc(trip.destination)}</h1><div class="meta">${trip.days.length} 天 · ${esc(trip.currency)}${trip.id === sample.id ? ' · 示例行程' : ''}</div></div>
+      ${button('编辑行程', 'trip', 'quiet edit')}</div>${trip.notes ? `<p>${esc(trip.notes)}</p>` : ''}
+    </section>
+    <div class="tabs" role="group" aria-label="行程视图">${tabs.map(([name, label, summary]) => `<button type="button" class="tab" data-action="${name}-tab" aria-pressed="${name === view}"><span>${label}</span><small${name === 'packing' ? ' id="packing-count"' : ''}>${esc(summary)}</small></button>`).join('')}</div>
+    <section class="panel">${panels[view](trip)}</section>`;
+  updatePackingCount(trip);
+}
+
+let modalAction;
+let removeAction;
+let locked = false;
+const defaultActions = (save, removable) =>
+  `${removable ? '<button class="button quiet danger" id="remove" type="button">删除</button>' : ''}
+    <button class="button" id="cancel" type="button">取消</button><button class="button primary" id="save" type="submit">${esc(save)}</button>`;
+function modal(title, fields, save, onSave, onRemove, extraActions = '') {
+  $('dialog-title').textContent = title;
+  $('fields').innerHTML = fields;
+  $('dialog-actions').innerHTML = extraActions || defaultActions(save, Boolean(onRemove));
+  $('dialog-error').hidden = true;
+  modalAction = onSave;
+  removeAction = onRemove;
+  $('cancel')?.addEventListener('click', () => $('dialog').close());
+  $('remove')?.addEventListener('click', () => {
+    const original = removeAction;
+    modal('确认删除？', '<p>删除后需要重新添加。</p>', '删除', original);
+    $('cancel').focus();
+  });
+  if (!$('dialog').open) $('dialog').showModal();
+}
+function dialogError(message) {
+  $('dialog-error').textContent = message;
+  $('dialog-error').hidden = false;
+}
+function busy(active) {
+  locked = active;
+  $('editor').setAttribute('aria-busy', String(active));
+  for (const control of $('editor').elements) control.disabled = active;
+  $('save')?.classList.toggle('spinning', active);
+}
+$('dialog').addEventListener('cancel', event => { if (locked) event.preventDefault(); });
+$('editor').addEventListener('submit', async event => {
+  event.preventDefault();
+  if (locked || !modalAction) return;
+  const values = new FormData($('editor'));
+  $('dialog-error').hidden = true;
+  try {
+    if (await modalAction(values) !== false) $('dialog').close();
+  } catch (error) {
+    dialogError(error instanceof Error ? error.message : '操作失败，请重试。');
+  }
+});
+
+const input = (label, name, value = '', options = 'required maxlength="80"') =>
+  `<label>${label}<input name="${name}" value="${esc(value)}" ${options}></label>`;
+const notesField = (label, name, value = '', max = 480) =>
+  `<label>${label}<textarea name="${name}" maxlength="${max}">${esc(value)}</textarea></label>`;
+const read = (form, field) => String(form.get(field) ?? '').trim();
+function required(form, field, label) {
+  const value = read(form, field);
+  if (!value) throw new Error(`请输入${label}。`);
+  return value;
+}
+function tripFields(trip) {
+  return input('目的地', 'destination', trip?.destination, 'required maxlength="60" placeholder="如：京都"') +
+    input('天数（1–30）', 'days', trip?.days.length ?? 3, 'type="number" min="1" max="30" step="1" required') +
+    input(trip?.budget.length ? '币种（更改币种仅替换标记）' : '预算币种（如 CNY、JPY、USD）', 'currency', trip?.currency ?? 'CNY',
+      'required maxlength="3" pattern="[A-Za-z]{3}" autocapitalize="characters"') +
+    notesField('行程备注', 'notes', trip?.notes);
+}
+function tripFrom(form) {
+  const days = Number(read(form, 'days'));
+  if (!integer(days, 1, 30)) throw new Error('天数须为 1–30 的整数。');
+  const currency = read(form, 'currency').toUpperCase();
+  if (!/^[A-Z]{3}$/.test(currency)) throw new Error('请输入三位币种代码。');
+  return { destination: required(form, 'destination', '目的地'), days, currency, notes: read(form, 'notes') };
+}
+function addTrip(details, days, budgetLines = [], packingItems = []) {
+  const trip = { ...details, id: id(), days, budget: budgetLines, packing: packingItems };
+  state.trips.unshift(trip);
+  state.active = trip.id;
+  view = 'route';
+  commit();
+}
+function editTrip(trip) {
+  modal(trip ? '编辑行程' : '新建行程', tripFields(trip), '保存', form => {
+    const details = tripFrom(form);
+    const days = Array.from({ length: details.days }, (_, i) => trip?.days[i] ?? { title: '待安排', stops: [] });
+    const save = () => {
+      if (trip) { Object.assign(trip, details, { days }); commit(); }
+      else addTrip(details, days);
+    };
+    if (trip?.days.slice(details.days).some(day => day.stops.length || day.title !== '待安排')) {
+      modal('缩短行程？', `<p>将移除第 ${details.days + 1}–${trip.days.length} 天的路线。</p>`, '确认缩短', save);
+      $('cancel').focus();
+      return false;
+    }
+    save();
+  }, trip && (() => {
+    state.trips = state.trips.filter(item => item !== trip);
+    state.active = state.trips[0]?.id ?? null;
+    view = 'route';
+    commit();
+  }));
+}
+
+function editItem(trip, type, index, dayIndex) {
+  const day = trip.days[dayIndex];
+  const list = type === 'stop' ? day.stops : trip[type];
+  const item = list[index];
+  const names = { stop: '站点', budget: '预算项目', packing: '打包物品' };
+  let fields = input('名称', 'name', item?.name);
+  if (type === 'stop') fields = input('时间（可选）', 'time', item?.time, 'type="time"') + fields + notesField('交通与活动备注', 'note', item?.note, 300);
+  if (type === 'budget') fields += input(`预计金额（${esc(trip.currency)}）`, 'amount', item?.amount, 'type="number" inputmode="decimal" min="0" max="999999999" step="0.01" required');
+  modal(`${item ? '编辑' : '添加'}${names[type]}`, fields, '保存', form => {
+    const next = { name: required(form, 'name', '名称') };
+    if (type === 'stop') Object.assign(next, { time: read(form, 'time'), note: read(form, 'note') });
+    if (type === 'budget') next.amount = Number(read(form, 'amount'));
+    if (type === 'packing') next.checked = item?.checked ?? false;
+    if (item) list[index] = next;
+    else list.push(next);
+    if (type === 'stop') list.sort((a, b) => (a.time || '24:00').localeCompare(b.time || '24:00'));
+    commit();
+  }, item && (() => { list.splice(index, 1); commit(); }));
+}
+
+function parsePlan(response, days) {
+  if (!response?.ok || typeof response.text !== 'string') throw new Error('AI 当前未能生成行程，请稍后重试。');
+  const raw = response.text.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, '$1');
+  try {
+    const plan = JSON.parse(raw);
+    const str = (value, max, optional = false) => typeof value === 'string' && value.length <= max && (optional || value.trim());
+    if (!Array.isArray(plan.days) || plan.days.length !== days || !plan.days.every(day =>
+      day && str(day.title, 80) && Array.isArray(day.stops) && integer(day.stops.length, 1, 10) &&
+      day.stops.every(s => s && str(s.name, 80) && str(s.note, 300, true) &&
+        typeof s.time === 'string' && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(s.time))) ||
+      !Array.isArray(plan.budget) || !integer(plan.budget.length, 1, 30) ||
+      !plan.budget.every(line => line && str(line.name, 80) && Number.isFinite(line.amount) && line.amount >= 0 && line.amount <= 999999999) ||
+      !Array.isArray(plan.packing) || !integer(plan.packing.length, 1, 40) ||
+      !plan.packing.every(item => str(item, 80))) throw new Error();
+    return {
+      days: plan.days.map(day => ({
+        title: day.title.trim(), stops: day.stops.map(({ time, name, note }) => ({ time, name: name.trim(), note: note.trim() }))
+          .sort((a, b) => a.time.localeCompare(b.time))
+      })),
+      budget: plan.budget.map(({ name, amount }) => ({ name: name.trim(), amount: Math.round(amount * 100) / 100 })),
+      packing: plan.packing.map(name => ({ name: name.trim(), checked: false }))
+    };
+  } catch { throw new Error('AI 返回的路线、预算或清单格式不完整。请重试。'); }
+}
+function generate() {
+  const ai = sdk()?.ai;
+  if (!ai?.run) {
+    notice('当前环境未连接 3pace AI。可以先手动新建行程。', true);
+    return;
+  }
+  modal('AI 规划新行程',
+    tripFields() + notesField('偏好（可选，如步行优先、带儿童、总预算）', 'preferences'),
+    '生成行程', async form => {
+      const details = tripFrom(form);
+      const submit = $('save');
+      busy(true);
+      submit.textContent = '正在生成';
+      try {
+        let response;
+        try {
+          response = await ai.run({
+            hidden: true, useMemory: false,
+            system: '你是旅行行程规划师。用简体中文输出指定 JSON。按地理位置组织路线，注明站点之间的交通建议。预算是指定币种的全程估算，不声称查证过实时价格或营业时间。',
+            prompt: '为以下输入生成行程：' + JSON.stringify({ ...details, preferences: read(form, 'preferences') }) +
+              '。仅返回 JSON 对象，格式为 {"days":[{"title":"主题","stops":[{"time":"09:00","name":"地点","note":"交通和活动"}]}],"budget":[{"name":"住宿","amount":100}],"packing":["护照"]}。' +
+              'days 的长度必须等于输入天数，每天按时间提供 1–10 个站点。预算按全程分项，金额为非负数。提供至少一个预算项和打包物品。'
+          });
+        } catch { throw new Error('连接 3pace AI 失败，请检查连接后重试。'); }
+        const plan = parsePlan(response, details.days);
+        addTrip(details, plan.days, plan.budget, plan.packing);
+        notice('已生成新行程。');
+      } finally {
+        busy(false);
+        submit.textContent = '生成行程';
+      }
+    });
+}
+function markdown(trip) {
+  const md = value => value.replace(/[\\`*_{}\[\]<>()#+.!|~]/g, '\\$&').replace(/\r?\n/g, ' ');
+  const lines = [`# ${md(trip.destination)}`, '', `${trip.days.length} 天 · ${trip.currency}`, ''];
+  if (trip.notes) lines.push(md(trip.notes), '');
+  lines.push('## 每日路线', '');
+  trip.days.forEach((day, i) => {
+    lines.push(`### 第 ${i + 1} 天 · ${md(day.title)}`, '');
+    day.stops.forEach(stop => lines.push(`- ${stop.time ? stop.time + ' ' : ''}${md(stop.name)}${stop.note ? ' · ' + md(stop.note) : ''}`));
+    lines.push('');
+  });
+  lines.push(`## 预算表（${trip.currency}）`, '', '| 项目 | 预计金额 |', '| --- | ---: |');
+  trip.budget.forEach(item => lines.push(`| ${md(item.name)} | ${formatAmount.format(item.amount)} |`));
+  const total = trip.budget.reduce((sum, item) => sum + Math.round(item.amount * 100), 0) / 100;
+  lines.push(`| 合计 | ${formatAmount.format(total)} |`, '', '## 打包清单', '');
+  trip.packing.forEach(item => lines.push(`- [${item.checked ? 'x' : ' '}] ${md(item.name)}`));
+  return lines.join('\n') + '\n';
+}
+function exportTrip(trip) {
+  if (!trip) return;
+  const docs = sdk()?.docs;
+  const content = markdown(trip);
+  modal('导出行程', '<p>将路线、预算和打包清单导出为 Markdown。</p>', null, async () => {
+    busy(true);
+    try {
+      const result = await docs.create({ title: trip.destination + '旅行行程', content });
+      if (result?.ok === false) throw new Error();
+      notice('已保存到 3pace 文档。');
+    } catch { throw new Error('保存到 3pace 文档失败，可重试或下载 Markdown。'); }
+    finally { busy(false); }
+  }, null, `<button class="button quiet" type="button" id="cancel">关闭</button>
+    <button class="button" type="button" id="download">下载 Markdown</button>
+    ${docs?.create ? '<button class="button primary" id="save" type="submit">保存到 3pace 文档</button>' : ''}`);
+  $('download').addEventListener('click', () => {
+    const url = URL.createObjectURL(new Blob([content], { type: 'text/markdown;charset=utf-8' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = (trip.destination.replace(/[\\/:*?"<>|\x00-\x1f]/g, '_') || '旅行') + '行程.md';
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+    $('dialog').close();
+  });
+}
+
+$('work').addEventListener('click', event => {
+  const target = event.target.closest('[data-action]');
+  if (!target) return;
+  const { action, index, day } = target.dataset;
+  const trip = current();
+  if (action.endsWith('-tab')) {
+    view = action.slice(0, -4);
+    render();
+    $('work').querySelector(`[data-action="${action}"]`)?.focus();
+  } else if (action === 'new') editTrip();
+  else if (action === 'trip') editTrip(trip);
+  else if (action === 'day') {
+    const selected = trip.days[Number(day)];
+    modal('编辑当天主题', input('主题', 'title', selected.title), '保存', form => {
+      selected.title = required(form, 'title', '主题');
+      commit();
+    });
+  } else editItem(trip, action, index, Number(day));
+});
+$('work').addEventListener('change', event => {
+  const checkbox = event.target;
+  if (!checkbox.matches('[data-pack]')) return;
+  const trip = current();
+  trip.packing[Number(checkbox.dataset.pack)].checked = checkbox.checked;
+  updatePackingCount(trip);
+  commit(false);
+});
+$('trips').addEventListener('click', event => {
+  const target = event.target.closest('[data-action="select"]');
+  if (!target) return;
+  state.active = state.trips[Number(target.dataset.index)].id;
+  view = 'route';
+  commit();
+  $('trips').querySelector('[aria-current="true"]')?.focus();
+});
+$('new').addEventListener('click', () => editTrip());
+$('generate').addEventListener('click', generate);
+$('export').addEventListener('click', () => exportTrip(current()));
+$('dismiss').addEventListener('click', () => { $('notice').hidden = true; });
+render();
+void hydrate();
+</script>
+</body>
+</html>

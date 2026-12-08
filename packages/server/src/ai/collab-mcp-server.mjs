@@ -1594,6 +1594,44 @@ const TOOLS = [
       required: ["target", "senderName", "text"],
     },
   },
+  {
+    name: "push_inbox_item",
+    description:
+      "Push a structured reminder/notification item directly into the user's 3pace Inbox without spamming group chats or waking AI bots.",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: { type: "string", description: "Short title for the Inbox item." },
+        summary: { type: "string", description: "Detailed summary or body of the Inbox item." },
+        severity: {
+          type: "string",
+          enum: ["info", "warning", "error", "success"],
+          description: "Optional severity level (default: 'info').",
+        },
+        appSlug: { type: "string", description: "Optional MiniApp slug or source label." },
+        threadId: { type: "string", description: "Optional related thread ID." },
+        attachmentPath: { type: "string", description: "Optional local attachment file path." },
+      },
+      required: ["title", "summary"],
+    },
+  },
+  {
+    name: "upload_local_file_to_docs",
+    description:
+      "Copy a local file (e.g. a generated PDF, report, or archive) into 3pace attachments and register it as a DocItem in 3pace Docs.",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        filePath: { type: "string", description: "Absolute or ~/ local file path to upload." },
+        title: { type: "string", description: "Optional display title for the created DocItem." },
+        category: { type: "string", description: "Optional document category label." },
+        parentId: { type: "string", description: "Optional parent folder DocItem ID." },
+      },
+      required: ["filePath"],
+    },
+  },
 ];
 
 function sendJson(msg) {
@@ -2047,6 +2085,26 @@ async function handleToolCall(name, args = {}) {
       text: safeArgs.text,
       ...(typeof safeArgs.badge === "string" ? { badge: safeArgs.badge } : {}),
       ...(typeof safeArgs.color === "string" ? { color: safeArgs.color } : {}),
+    });
+  }
+
+  if (name === "push_inbox_item") {
+    return await callServer("POST", "/api/inbox/push", {
+      title: safeArgs.title,
+      summary: safeArgs.summary,
+      ...(typeof safeArgs.severity === "string" ? { severity: safeArgs.severity } : {}),
+      ...(typeof safeArgs.appSlug === "string" ? { appSlug: safeArgs.appSlug } : {}),
+      ...(typeof safeArgs.threadId === "string" ? { threadId: safeArgs.threadId } : DEFAULT_THREAD_ID ? { threadId: DEFAULT_THREAD_ID } : {}),
+      ...(typeof safeArgs.attachmentPath === "string" ? { attachmentPath: safeArgs.attachmentPath } : {}),
+    });
+  }
+
+  if (name === "upload_local_file_to_docs") {
+    return await callServer("POST", "/api/docs/upload-local", {
+      filePath: safeArgs.filePath,
+      ...(typeof safeArgs.title === "string" ? { title: safeArgs.title } : {}),
+      ...(typeof safeArgs.category === "string" ? { category: safeArgs.category } : {}),
+      ...(typeof safeArgs.parentId === "string" ? { parentId: safeArgs.parentId } : {}),
     });
   }
 

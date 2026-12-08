@@ -1,0 +1,11 @@
+{
+  "slug": "api-workbench",
+  "name": "轻量 API 调试与拨测台",
+  "shortDesc": "保存请求集合、发送 HTTP 请求查看响应与耗时，报错时一键呼叫隐身 AI 排查原因",
+  "category": "dev",
+  "icon": "globe",
+  "accent": "#18181B",
+  "version": "1.0.0",
+  "permissions": ["ai.run", "storage", "inbox.push", "docs.write"],
+  "defaultPinToNav": false
+}

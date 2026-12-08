@@ -1,0 +1,558 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>图文封面排版工坊</title>
+<style>
+  :root {
+    --bg: #ffffff; --panel: #f7f7f8; --card: #ffffff; --ink: #111113; --ink2: #55565c; --ink3: #8e8f96;
+    --line: rgba(0,0,0,0.08); --line2: rgba(0,0,0,0.14); --hover: rgba(0,0,0,0.04); --sel: rgba(0,0,0,0.07);
+    --accent: #111113; --on-accent: #ffffff; --danger: #d93a3a; --ok: #1f9d55;
+    --ease: cubic-bezier(0.22, 1, 0.36, 1);
+    --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
+    --mono: "SF Mono", ui-monospace, Menlo, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #121212; --panel: #0e0e0e; --card: #1c1c1c; --ink: #f2f2f2; --ink2: #c4c4c4; --ink3: #939393;
+      --line: rgba(255,255,255,0.08); --line2: rgba(255,255,255,0.16); --hover: rgba(255,255,255,0.05); --sel: rgba(255,255,255,0.09);
+      --accent: #f2f2f2; --on-accent: #121212; --danger: #ff6b6b; --ok: #3fcf7f;
+    }
+  }
+  html[data-theme="dark"] {
+    --bg: #121212; --panel: #0e0e0e; --card: #1c1c1c; --ink: #f2f2f2; --ink2: #c4c4c4; --ink3: #939393;
+    --line: rgba(255,255,255,0.08); --line2: rgba(255,255,255,0.16); --hover: rgba(255,255,255,0.05); --sel: rgba(255,255,255,0.09);
+    --accent: #f2f2f2; --on-accent: #121212; --danger: #ff6b6b; --ok: #3fcf7f;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; background: var(--bg); color: var(--ink); font: 14px/1.5 var(--font); -webkit-font-smoothing: antialiased; }
+  button, input, textarea { font: inherit; color: inherit; }
+  button { cursor: pointer; border: 0; background: none; transition: transform .18s var(--ease), background .18s var(--ease), opacity .18s; }
+  button:active:not(:disabled) { transform: scale(0.97); }
+  button:disabled { opacity: .45; cursor: default; }
+  .app { display: grid; grid-template-columns: 260px 340px 1fr; height: 100%; }
+  aside.list { background: var(--panel); border-right: .5px solid var(--line2); display: flex; flex-direction: column; min-height: 0; }
+  .head { padding: 18px 16px 12px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .head h1 { font-size: 15px; font-weight: 650; letter-spacing: -.01em; }
+  .head small { display: block; color: var(--ink3); font-size: 12px; font-weight: 400; }
+  .items { flex: 1; overflow: auto; padding: 4px 8px 12px; }
+  .item { display: flex; gap: 10px; align-items: center; padding: 8px; border-radius: 12px; cursor: pointer; transition: background .18s var(--ease); }
+  .item:hover { background: var(--hover); }
+  .item.on { background: var(--sel); }
+  .thumb { width: 40px; height: 40px; border-radius: 8px; border: .5px solid var(--line2); background: var(--card); flex: none; object-fit: contain; }
+  .item .t { font-size: 13px; font-weight: 550; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .item .s { font-size: 11.5px; color: var(--ink3); font-family: var(--mono); }
+  .item .meta { min-width: 0; flex: 1; }
+  .foot { padding: 10px 12px 14px; border-top: .5px solid var(--line); display: flex; gap: 6px; }
+  .btn { height: 32px; padding: 0 14px; border-radius: 999px; font-size: 13px; font-weight: 550; display: inline-flex; align-items: center; justify-content: center; gap: 6px; white-space: nowrap; }
+  .btn.pri { background: var(--accent); color: var(--on-accent); }
+  .btn.sec { background: var(--card); border: .5px solid var(--line2); }
+  .btn.sec:hover { background: var(--hover); }
+  .btn.ghost { color: var(--ink2); }
+  .btn.ghost:hover { background: var(--hover); }
+  .btn.danger { color: var(--danger); }
+  .icon-btn { width: 30px; height: 30px; border-radius: 8px; display: inline-flex; align-items: center; justify-content: center; color: var(--ink2); }
+  .icon-btn:hover { background: var(--hover); }
+  section.editor { border-right: .5px solid var(--line2); overflow: auto; padding: 18px 18px 28px; display: flex; flex-direction: column; gap: 18px; }
+  .field label, .lbl { display: block; font-size: 12px; color: var(--ink3); margin-bottom: 6px; font-weight: 500; }
+  .field input, .field textarea { width: 100%; background: var(--panel); border: .5px solid var(--line2); border-radius: 12px; padding: 9px 12px; outline: none; resize: vertical; transition: border-color .18s; }
+  .field input:focus, .field textarea:focus { border-color: var(--ink3); }
+  .seg { display: inline-flex; background: var(--panel); border: .5px solid var(--line2); border-radius: 999px; padding: 3px; gap: 2px; }
+  .seg button { height: 26px; padding: 0 12px; border-radius: 999px; font-size: 12.5px; color: var(--ink2); font-family: var(--mono); }
+  .seg button.on { background: var(--card); color: var(--ink); box-shadow: 0 1px 3px rgba(0,0,0,.08), 0 0 0 .5px var(--line2); }
+  .tpls { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+  .tpl { min-width: 0; border: .5px solid var(--line2); border-radius: 12px; padding: 6px; background: var(--card); text-align: center; font-size: 11.5px; color: var(--ink2); }
+  .tpl canvas { width: 100%; aspect-ratio: 3/4; border-radius: 6px; display: block; margin-bottom: 4px; border: .5px solid var(--line); }
+  .tpl.on { border-color: var(--ink); box-shadow: 0 0 0 1px var(--ink); color: var(--ink); }
+  .ai-box { background: var(--panel); border: .5px solid var(--line2); border-radius: 18px; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+  .ai-box .row { display: flex; gap: 6px; flex-wrap: wrap; }
+  .sugg { display: flex; flex-direction: column; gap: 6px; }
+  .sugg button { text-align: left; padding: 9px 12px; border-radius: 12px; background: var(--card); border: .5px solid var(--line); font-size: 13px; }
+  .sugg button:hover { border-color: var(--ink3); }
+  .sugg button small { display: block; color: var(--ink3); font-size: 12px; }
+  .msg { font-size: 12px; color: var(--ink3); }
+  .msg.err { color: var(--danger); }
+  .spin { width: 12px; height: 12px; border: 1.5px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: sp .7s linear infinite; display: inline-block; }
+  @keyframes sp { to { transform: rotate(360deg); } }
+  main.stage { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--panel); }
+  .bar { display: flex; align-items: center; justify-content: space-between; padding: 14px 18px; gap: 8px; flex-wrap: wrap; border-bottom: .5px solid var(--line); background: var(--bg); }
+  .bar .dim { font-family: var(--mono); font-size: 12px; color: var(--ink3); font-variant-numeric: tabular-nums; }
+  .canvas-wrap { flex: 1; display: flex; align-items: center; justify-content: center; padding: 28px; min-height: 0; overflow: hidden; }
+  #main { max-width: 100%; max-height: 100%; border-radius: 4px; box-shadow: 0 1px 2px rgba(0,0,0,.06), 0 12px 40px rgba(0,0,0,.12), 0 0 0 .5px var(--line2); background: #fff; }
+  .toast { position: fixed; left: 50%; bottom: calc(24px + env(safe-area-inset-bottom)); transform: translate(-50%, 20px); background: var(--accent); color: var(--on-accent); padding: 9px 16px; border-radius: 999px; font-size: 13px; opacity: 0; pointer-events: none; transition: all .3s var(--ease); z-index: 9; }
+  .toast.show { opacity: 1; transform: translate(-50%, 0); }
+  .empty { color: var(--ink3); font-size: 13px; padding: 24px 12px; text-align: center; }
+  @media (max-width: 1080px) { .app { grid-template-columns: 220px 300px 1fr; } }
+  @media (max-width: 860px) {
+    .app { display: flex; flex-direction: column; height: auto; min-height: 100%; }
+    aside.list { border-right: 0; border-bottom: .5px solid var(--line2); padding-top: env(safe-area-inset-top); }
+    .items { display: flex; overflow-x: auto; gap: 6px; padding: 0 12px 10px; }
+    .item { flex: none; width: 190px; }
+    body { overflow-x: hidden; }
+    aside.list, section.editor, .stage-mobile, main.stage { min-width: 0; width: 100%; }
+    .stage-mobile { display: block !important; }
+    .bar { padding: 12px; }
+    .bar .dim { display: none; }
+    section.editor { border-right: 0; padding-bottom: calc(28px + env(safe-area-inset-bottom)); }
+    .canvas-wrap { padding: 16px; }
+    #main { width: min(100%, calc(62vh * var(--ar, 0.75))); height: auto; max-height: none; }
+  }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="list">
+    <div class="head">
+      <h1>封面工坊<small id="count">0 张封面</small></h1>
+      <div>
+        <button class="icon-btn" id="themeBtn" title="切换深浅色">◐</button>
+        <button class="btn pri" id="newBtn">＋ 新建</button>
+      </div>
+    </div>
+    <div class="items" id="items"></div>
+    <div class="foot">
+      <button class="btn ghost" id="dupBtn">复制一份</button>
+      <button class="btn ghost danger" id="delBtn">删除</button>
+      <button class="btn ghost" id="resetBtn" title="恢复示例数据">示例</button>
+    </div>
+  </aside>
+
+  <section class="editor">
+    <div class="stage-mobile" style="display:none" id="mobileSlot"></div>
+    <div class="field"><label>标题</label><textarea id="fTitle" rows="2" maxlength="60" placeholder="例如：慢下来，才看得清"></textarea></div>
+    <div class="field"><label>副标题</label><textarea id="fSub" rows="2" maxlength="90" placeholder="一句话补充说明"></textarea></div>
+    <div class="field"><label>角标 / 署名</label><input id="fTag" maxlength="28" placeholder="例如：VOL.12 · 3PACE" /></div>
+    <div>
+      <span class="lbl">比例</span>
+      <div class="seg" id="ratioSeg"></div>
+    </div>
+    <div>
+      <span class="lbl">模板</span>
+      <div class="tpls" id="tpls"></div>
+    </div>
+    <div class="ai-box">
+      <div class="lbl" style="margin:0">AI 标题助手</div>
+      <div class="field"><textarea id="fTopic" rows="2" placeholder="描述这篇内容讲什么，AI 会给出 4 组标题 + 副标题"></textarea></div>
+      <div class="row">
+        <button class="btn pri" id="aiBtn">生成标题</button>
+        <button class="btn sec" id="aiPolishBtn">精炼当前标题</button>
+      </div>
+      <div class="msg" id="aiMsg"></div>
+      <div class="sugg" id="sugg"></div>
+    </div>
+  </section>
+
+  <main class="stage" id="stage">
+    <div class="bar">
+      <span class="dim" id="dim">1080 × 1440</span>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <button class="btn sec" id="copyImgBtn">复制图片</button>
+        <button class="btn sec" id="inboxBtn">推送到收件箱</button>
+        <button class="btn pri" id="exportBtn">导出 PNG</button>
+      </div>
+    </div>
+    <div class="canvas-wrap"><canvas id="main"></canvas></div>
+  </main>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+(() => {
+  const SDK = window.threePaceApp;
+  const KEY = 'cover-studio:v1';
+  const RATIOS = { '3:4': [1080, 1440], '16:9': [1920, 1080], '1:1': [1080, 1080] };
+  const SANS = '-apple-system, "SF Pro Display", "PingFang SC", "Helvetica Neue", "Microsoft YaHei", sans-serif';
+  const SERIF = '"Songti SC", "Noto Serif SC", "Source Han Serif SC", Georgia, "Times New Roman", serif';
+  const MONO = '"SF Mono", ui-monospace, Menlo, Consolas, monospace';
+  const $ = (id) => document.getElementById(id);
+  const uid = () => Math.random().toString(36).slice(2, 10);
+
+  const SAMPLES = () => [
+    { id: uid(), title: '慢下来，才看得清', sub: '关于专注、留白与一个人的周末', tag: 'VOL.12 · NOTES', ratio: '3:4', tpl: 'swiss', at: Date.now() },
+    { id: uid(), title: '本地优先的工作台', sub: '数据留在本机，多智能体在同一处协作', tag: '3PACE · 2026', ratio: '16:9', tpl: 'ink', at: Date.now() - 1000 },
+    { id: uid(), title: '一张表格的二十种用法', sub: '从记账到项目管理的极简模板', tag: 'GUIDE', ratio: '1:1', tpl: 'grid', at: Date.now() - 2000 },
+    { id: uid(), title: '冬天的第一杯热茶', sub: '写给忙碌时也想好好生活的你', tag: '散文 · 第七篇', ratio: '3:4', tpl: 'serif', at: Date.now() - 3000 }
+  ];
+
+  let state = { covers: [], cur: null };
+
+  // ---------- Text layout ----------
+  function tokens(text) {
+    // keep latin words/numbers together, split CJK per char
+    return String(text).match(/[A-Za-z0-9][A-Za-z0-9.'’\-]*\s*|\s+|./gu) || [];
+  }
+  function wrap(ctx, text, maxW, maxLines) {
+    const lines = [];
+    for (const para of String(text || '').split('\n')) {
+      let line = '';
+      for (const tk of tokens(para)) {
+        const test = line + tk;
+        if (ctx.measureText(test.trimEnd()).width > maxW && line) { lines.push(line.trimEnd()); line = tk.trimStart(); }
+        else line = test;
+      }
+      lines.push(line.trimEnd());
+    }
+    if (maxLines && lines.length > maxLines) {
+      const cut = lines.slice(0, maxLines);
+      let last = cut[maxLines - 1];
+      while (last && ctx.measureText(last + '…').width > maxW) last = last.slice(0, -1);
+      cut[maxLines - 1] = last + '…';
+      return cut;
+    }
+    return lines;
+  }
+  function fitTitle(ctx, text, family, weight, maxW, maxLines, start, min) {
+    let size = start;
+    while (size > min) {
+      ctx.font = `${weight} ${size}px ${family}`;
+      const ls = wrap(ctx, text, maxW);
+      const widow = ls.length > 1 && ls[ls.length - 1].replace(/[\s，。、！？,.!?]/g, '').length <= 1;
+      if (ls.length <= maxLines && !(widow && size - 4 > min)) return { size, lines: ls };
+      size -= 4;
+    }
+    ctx.font = `${weight} ${min}px ${family}`;
+    return { size: min, lines: wrap(ctx, text, maxW, maxLines) };
+  }
+  function drawLines(ctx, lines, x, y, lh) { lines.forEach((l, i) => ctx.fillText(l, x, y + i * lh)); return y + lines.length * lh; }
+
+  // ---------- Templates ----------
+  const TEMPLATES = [
+    { id: 'swiss', name: '瑞士', draw(ctx, W, H, c) {
+      const u = Math.min(W, H) / 1080, m = 88 * u, wide = W > H;
+      ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, W, H);
+      ctx.fillStyle = '#111113'; ctx.fillRect(m, m, W - 2 * m, 3 * u);
+      ctx.textBaseline = 'top'; ctx.font = `500 ${24 * u}px ${MONO}`; ctx.fillStyle = '#111113';
+      ctx.fillText((c.tag || '').toUpperCase(), m, m + 24 * u);
+      ctx.textAlign = 'right'; ctx.fillText(new Date(c.at).toISOString().slice(0, 10).replace(/-/g, '.'), W - m, m + 24 * u); ctx.textAlign = 'left';
+      const t = fitTitle(ctx, c.title, SANS, 700, W - 2 * m, wide ? 2 : 4, (wide ? 150 : 128) * u, 56 * u);
+      const lh = t.size * 1.12; ctx.font = `700 ${t.size}px ${SANS}`;
+      ctx.textBaseline = 'alphabetic';
+      ctx.font = `400 ${34 * u}px ${SANS}`; const sub = wrap(ctx, c.sub, W - 2 * m - 120 * u, 3);
+      const subH = sub.length * 34 * u * 1.5;
+      const titleTop = H - m - subH - 48 * u - t.lines.length * lh;
+      ctx.font = `700 ${t.size}px ${SANS}`; ctx.fillStyle = '#111113';
+      drawLines(ctx, t.lines, m - t.size * 0.04, titleTop + t.size, lh);
+      ctx.font = `400 ${34 * u}px ${SANS}`; ctx.fillStyle = '#55565c';
+      drawLines(ctx, sub, m, H - m - subH + 34 * u, 34 * u * 1.5);
+    } },
+    { id: 'ink', name: '墨色', draw(ctx, W, H, c) {
+      const u = Math.min(W, H) / 1080, m = 96 * u, wide = W > H;
+      ctx.fillStyle = '#0d0d0e'; ctx.fillRect(0, 0, W, H);
+      ctx.textAlign = 'center'; ctx.textBaseline = 'alphabetic';
+      const t = fitTitle(ctx, c.title, SANS, 700, W - 2 * m, wide ? 2 : 3, (wide ? 140 : 120) * u, 56 * u);
+      const lh = t.size * 1.15;
+      ctx.font = `400 ${32 * u}px ${SANS}`; const sub = wrap(ctx, c.sub, Math.min(W - 2 * m, 820 * u), 2);
+      const total = t.lines.length * lh + 56 * u + sub.length * 48 * u;
+      let y = (H - total) / 2 + t.size * 0.9;
+      ctx.font = `700 ${t.size}px ${SANS}`; ctx.fillStyle = '#f5f5f6';
+      y = drawLines(ctx, t.lines, W / 2, y, lh);
+      ctx.fillStyle = 'rgba(255,255,255,.28)'; ctx.fillRect(W / 2 - 24 * u, y - lh + t.size * 0.35 + 18 * u, 48 * u, 2 * u);
+      ctx.font = `400 ${32 * u}px ${SANS}`; ctx.fillStyle = 'rgba(255,255,255,.62)';
+      drawLines(ctx, sub, W / 2, y - lh + t.size * 0.35 + 80 * u, 48 * u);
+      ctx.font = `500 ${22 * u}px ${MONO}`; ctx.fillStyle = 'rgba(255,255,255,.45)';
+      ctx.fillText((c.tag || '').toUpperCase(), W / 2, H - m * 0.8);
+      ctx.textAlign = 'left';
+    } },
+    { id: 'grid', name: '网格', draw(ctx, W, H, c) {
+      const u = Math.min(W, H) / 1080, m = 80 * u, step = 54 * u;
+      ctx.fillStyle = '#f4f4f5'; ctx.fillRect(0, 0, W, H);
+      ctx.strokeStyle = 'rgba(0,0,0,.06)'; ctx.lineWidth = 1 * u; ctx.beginPath();
+      for (let x = step; x < W; x += step) { ctx.moveTo(x, 0); ctx.lineTo(x, H); }
+      for (let y = step; y < H; y += step) { ctx.moveTo(0, y); ctx.lineTo(W, y); }
+      ctx.stroke();
+      ctx.fillStyle = '#ffffff'; ctx.strokeStyle = '#111113'; ctx.lineWidth = 2 * u;
+      const bx = m, bw = W - 2 * m;
+      const t = fitTitle(ctx, c.title, SANS, 700, bw - 96 * u, W > H ? 2 : 3, 104 * u, 48 * u);
+      const lh = t.size * 1.15;
+      ctx.font = `400 ${30 * u}px ${SANS}`; const sub = wrap(ctx, c.sub, bw - 96 * u, 2);
+      const bh = 48 * u + 40 * u + t.lines.length * lh + 28 * u + sub.length * 46 * u + 48 * u;
+      const by = (H - bh) / 2;
+      ctx.fillRect(bx, by, bw, bh); ctx.strokeRect(bx, by, bw, bh);
+      ctx.textBaseline = 'alphabetic'; ctx.font = `500 ${22 * u}px ${MONO}`; ctx.fillStyle = '#8e8f96';
+      ctx.fillText('● ' + (c.tag || 'COVER').toUpperCase(), bx + 48 * u, by + 64 * u);
+      ctx.font = `700 ${t.size}px ${SANS}`; ctx.fillStyle = '#111113';
+      let y = drawLines(ctx, t.lines, bx + 48 * u, by + 88 * u + t.size * 0.95, lh);
+      ctx.font = `400 ${30 * u}px ${SANS}`; ctx.fillStyle = '#55565c';
+      drawLines(ctx, sub, bx + 48 * u, y - lh + t.size * 0.2 + 70 * u, 46 * u);
+    } },
+    { id: 'serif', name: '书卷', draw(ctx, W, H, c) {
+      const u = Math.min(W, H) / 1080, m = 110 * u, wide = W > H;
+      ctx.fillStyle = '#f6f3ee'; ctx.fillRect(0, 0, W, H);
+      ctx.textAlign = 'center'; ctx.textBaseline = 'alphabetic'; ctx.fillStyle = '#2a2724';
+      ctx.font = `400 ${24 * u}px ${SERIF}`; ctx.fillText(c.tag || '', W / 2, m);
+      ctx.fillStyle = 'rgba(42,39,36,.3)'; ctx.fillRect(W / 2 - 1 * u, m + 30 * u, 2 * u, 60 * u);
+      const t = fitTitle(ctx, c.title, SERIF, 600, W - 2 * m, wide ? 2 : 3, (wide ? 128 : 112) * u, 52 * u);
+      const lh = t.size * 1.3;
+      ctx.font = `400 ${32 * u}px ${SERIF}`; const sub = wrap(ctx, c.sub, W - 2 * m, 2);
+      const total = t.lines.length * lh + 60 * u + sub.length * 50 * u;
+      let y = (H - total) / 2 + t.size + (wide ? 30 : 40) * u;
+      ctx.font = `600 ${t.size}px ${SERIF}`; ctx.fillStyle = '#1d1b19';
+      y = drawLines(ctx, t.lines, W / 2, y, lh);
+      ctx.font = `italic 400 ${32 * u}px ${SERIF}`; ctx.fillStyle = '#6b655e';
+      drawLines(ctx, sub, W / 2, y - lh + 60 * u + 32 * u, 50 * u);
+      ctx.font = `400 ${22 * u}px ${SERIF}`; ctx.fillStyle = 'rgba(42,39,36,.5)'; ctx.fillText('—  ' + new Date(c.at).getFullYear() + '  —', W / 2, H - m * 0.7);
+      ctx.textAlign = 'left';
+    } },
+    { id: 'orb', name: '圆环', draw(ctx, W, H, c) {
+      const u = Math.min(W, H) / 1080, m = 88 * u, wide = W > H;
+      ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, W, H);
+      const sq = W === H, r = wide ? H * 0.36 : sq ? W * 0.2 : W * 0.3;
+      const cx = wide ? W - m - r : sq ? W - m - r : W - m - r * 0.7, cy = wide ? H / 2 : sq ? m + r + 20 * u : m + r * 1.1;
+      ctx.strokeStyle = '#111113'; ctx.lineWidth = 2 * u; ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.stroke();
+      ctx.fillStyle = '#111113'; ctx.beginPath(); ctx.arc(cx, cy, r * 0.42, 0, Math.PI * 2); ctx.fill();
+      ctx.textBaseline = 'alphabetic';
+      const maxW = wide ? W - 2 * m - 2 * r - 60 * u : W - 2 * m;
+      const t = fitTitle(ctx, c.title, SANS, 700, maxW, 3, (wide ? 104 : sq ? 92 : 116) * u, 48 * u);
+      const lh = t.size * 1.12;
+      ctx.font = `400 ${30 * u}px ${SANS}`; const sub = wrap(ctx, c.sub, maxW, 3);
+      const block = t.lines.length * lh + 36 * u + sub.length * 46 * u;
+      let y = wide ? (H - block) / 2 + t.size * 0.9 : H - m - block + t.size * 0.9;
+      ctx.font = `700 ${t.size}px ${SANS}`; ctx.fillStyle = '#111113';
+      y = drawLines(ctx, t.lines, m, y, lh);
+      ctx.font = `400 ${30 * u}px ${SANS}`; ctx.fillStyle = '#55565c';
+      drawLines(ctx, sub, m, y - lh + t.size * 0.1 + 66 * u, 46 * u);
+      ctx.font = `500 ${22 * u}px ${MONO}`; ctx.fillStyle = '#8e8f96'; ctx.fillText((c.tag || '').toUpperCase(), m, m + 10 * u);
+    } },
+    { id: 'frame', name: '画框', draw(ctx, W, H, c) {
+      const u = Math.min(W, H) / 1080, m = 56 * u, p = 72 * u;
+      ctx.fillStyle = '#111113'; ctx.fillRect(0, 0, W, H);
+      ctx.fillStyle = '#fafafa'; ctx.fillRect(m, m, W - 2 * m, H - 2 * m);
+      const L = m + p, R = W - m - p;
+      ctx.textBaseline = 'alphabetic'; ctx.font = `500 ${22 * u}px ${MONO}`; ctx.fillStyle = '#111113';
+      ctx.fillText('№ ' + (c.tag || '').toUpperCase(), L, m + p);
+      ctx.fillRect(L, m + p + 24 * u, R - L, 1.5 * u);
+      const t = fitTitle(ctx, c.title, SANS, 800, R - L, W > H ? 2 : 4, (W > H ? 136 : 124) * u, 52 * u);
+      const lh = t.size * 1.06;
+      ctx.font = `800 ${t.size}px ${SANS}`;
+      let y = m + p + 24 * u + 60 * u + t.size * 0.9;
+      y = drawLines(ctx, t.lines, L - t.size * 0.04, y, lh);
+      ctx.font = `400 ${30 * u}px ${SANS}`; const sub = wrap(ctx, c.sub, (R - L) * 0.8, 3);
+      ctx.fillStyle = '#55565c';
+      drawLines(ctx, sub, L, H - m - p - (sub.length - 1) * 46 * u, 46 * u);
+    } }
+  ];
+  const tplById = (id) => TEMPLATES.find((t) => t.id === id) || TEMPLATES[0];
+
+  function render(canvas, c, scale = 1, ratioOverride) {
+    const [W0, H0] = RATIOS[ratioOverride || c.ratio] || RATIOS['3:4'];
+    canvas.width = Math.round(W0 * scale); canvas.height = Math.round(H0 * scale);
+    const ctx = canvas.getContext('2d');
+    ctx.setTransform(scale, 0, 0, scale, 0, 0);
+    ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
+    try { tplById(c.tpl).draw(ctx, W0, H0, { ...c, title: c.title || '未命名封面', sub: c.sub || '' }); }
+    catch (e) { console.error(e); }
+  }
+
+  // ---------- Persistence ----------
+  async function load() {
+    let data = null;
+    try { if (SDK?.storage) data = await SDK.storage.get(KEY); } catch (e) { console.warn(e); }
+    if (!data) { try { data = JSON.parse(localStorage.getItem(KEY) || 'null'); } catch (e) {} }
+    if (data && Array.isArray(data.covers)) state = { covers: data.covers, cur: data.cur };
+    else state = { covers: SAMPLES(), cur: null };
+    if (!state.covers.find((c) => c.id === state.cur)) state.cur = state.covers[0]?.id || null;
+  }
+  let saveT;
+  function save() {
+    clearTimeout(saveT);
+    saveT = setTimeout(async () => {
+      const data = { covers: state.covers, cur: state.cur };
+      try { localStorage.setItem(KEY, JSON.stringify(data)); } catch (e) {}
+      try { if (SDK?.storage) await SDK.storage.set(KEY, data); } catch (e) { console.warn(e); }
+    }, 300);
+  }
+
+  // ---------- UI ----------
+  const cur = () => state.covers.find((c) => c.id === state.cur);
+  const mainCanvas = $('main');
+  let toastT;
+  function toast(msg) { const t = $('toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('show'), 1800); }
+
+  function renderList() {
+    const box = $('items'); box.innerHTML = '';
+    $('count').textContent = `${state.covers.length} 张封面`;
+    if (!state.covers.length) { box.innerHTML = '<div class="empty">还没有封面，点击「新建」开始</div>'; return; }
+    for (const c of state.covers) {
+      const el = document.createElement('div'); el.className = 'item' + (c.id === state.cur ? ' on' : '');
+      const th = document.createElement('canvas'); th.className = 'thumb'; render(th, c, 0.08);
+      const meta = document.createElement('div'); meta.className = 'meta';
+      const t = document.createElement('div'); t.className = 't'; t.textContent = c.title || '未命名封面';
+      const s = document.createElement('div'); s.className = 's'; s.textContent = `${c.ratio} · ${tplById(c.tpl).name}`;
+      meta.append(t, s); el.append(th, meta);
+      el.onclick = () => { state.cur = c.id; save(); renderAll(); };
+      box.append(el);
+    }
+  }
+  function renderEditor() {
+    const c = cur(); const dis = !c;
+    ['fTitle', 'fSub', 'fTag'].forEach((id) => { $(id).disabled = dis; });
+    $('fTitle').value = c?.title || ''; $('fSub').value = c?.sub || ''; $('fTag').value = c?.tag || '';
+    const seg = $('ratioSeg'); seg.innerHTML = '';
+    Object.keys(RATIOS).forEach((r) => {
+      const b = document.createElement('button'); b.textContent = r; b.className = c?.ratio === r ? 'on' : '';
+      b.onclick = () => { if (!c) return; c.ratio = r; touch(); renderAll(); };
+      seg.append(b);
+    });
+    const tp = $('tpls'); tp.innerHTML = '';
+    TEMPLATES.forEach((t) => {
+      const b = document.createElement('button'); b.className = 'tpl' + (c?.tpl === t.id ? ' on' : '');
+      const cv = document.createElement('canvas');
+      render(cv, { ...(c || SAMPLES()[0]), tpl: t.id }, 0.16, '3:4');
+      b.append(cv, document.createTextNode(t.name));
+      b.onclick = () => { if (!c) return; c.tpl = t.id; touch(); renderAll(); };
+      tp.append(b);
+    });
+  }
+  function renderStage() {
+    const c = cur();
+    ['exportBtn', 'copyImgBtn', 'inboxBtn', 'dupBtn', 'delBtn', 'aiPolishBtn'].forEach((id) => { $(id).disabled = !c; });
+    if (!c) { const ctx = mainCanvas.getContext('2d'); mainCanvas.width = 1080; mainCanvas.height = 1440; ctx.fillStyle = '#f4f4f5'; ctx.fillRect(0, 0, 1080, 1440); return; }
+    render(mainCanvas, c, 1);
+    mainCanvas.style.setProperty('--ar', (mainCanvas.width / mainCanvas.height).toFixed(4));
+    $('dim').textContent = `${mainCanvas.width} × ${mainCanvas.height} · ${c.ratio}`;
+  }
+  function renderAll() { renderList(); renderEditor(); renderStage(); }
+  function touch() { const c = cur(); if (c) c.at = c.at || Date.now(); save(); }
+
+  let liveT;
+  function liveEdit(field, id) {
+    $(id).addEventListener('input', (e) => {
+      const c = cur(); if (!c) return; c[field] = e.target.value; save();
+      renderStage();
+      clearTimeout(liveT); liveT = setTimeout(() => { renderList(); renderEditor(); restoreFocus(id); }, 500);
+    });
+  }
+  function restoreFocus(id) { const el = $(id); const pos = el.value.length; el.focus(); try { el.setSelectionRange(pos, pos); } catch (e) {} }
+  liveEdit('title', 'fTitle'); liveEdit('sub', 'fSub'); liveEdit('tag', 'fTag');
+  // Avoid re-rendering editor (which resets inputs) while typing: only refresh templates
+  renderEditor = ((orig) => function () {
+    const active = document.activeElement?.id;
+    if (['fTitle', 'fSub', 'fTag'].includes(active)) {
+      const c = cur(); const tp = $('tpls');
+      [...tp.querySelectorAll('canvas')].forEach((cv, i) => render(cv, { ...c, tpl: TEMPLATES[i].id }, 0.16, '3:4'));
+      return;
+    }
+    orig();
+  })(renderEditor);
+
+  $('newBtn').onclick = () => {
+    const base = cur();
+    const c = { id: uid(), title: '新的封面标题', sub: '在左侧编辑副标题', tag: base?.tag || 'COVER', ratio: base?.ratio || '3:4', tpl: base?.tpl || 'swiss', at: Date.now() };
+    state.covers.unshift(c); state.cur = c.id; save(); renderAll(); $('fTitle').focus(); $('fTitle').select();
+  };
+  $('dupBtn').onclick = () => {
+    const c = cur(); if (!c) return;
+    const d = { ...c, id: uid(), title: c.title + '（副本）', at: Date.now() };
+    state.covers.splice(state.covers.indexOf(c) + 1, 0, d); state.cur = d.id; save(); renderAll(); toast('已复制');
+  };
+  $('delBtn').onclick = () => {
+    const c = cur(); if (!c || !confirm(`删除「${c.title || '未命名封面'}」？`)) return;
+    const i = state.covers.indexOf(c); state.covers.splice(i, 1);
+    state.cur = state.covers[Math.min(i, state.covers.length - 1)]?.id || null; save(); renderAll(); toast('已删除');
+  };
+  $('resetBtn').onclick = () => {
+    if (!confirm('添加 4 张示例封面到列表？')) return;
+    const s = SAMPLES(); state.covers = [...s, ...state.covers]; state.cur = s[0].id; save(); renderAll();
+  };
+  $('themeBtn').onclick = () => {
+    const html = document.documentElement;
+    const dark = html.dataset.theme ? html.dataset.theme === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
+    html.dataset.theme = dark ? 'light' : 'dark';
+    try { localStorage.setItem(KEY + ':theme', html.dataset.theme); } catch (e) {}
+  };
+
+  // ---------- Export ----------
+  const fileName = (c) => `${(c.title || 'cover').replace(/[\\/:*?"<>|\s]+/g, '-').slice(0, 40)}-${c.ratio.replace(':', 'x')}.png`;
+  const toBlob = () => new Promise((res) => mainCanvas.toBlob(res, 'image/png'));
+  $('exportBtn').onclick = async () => {
+    const c = cur(); if (!c) return;
+    const blob = await toBlob(); if (!blob) return toast('导出失败');
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a'); a.href = url; a.download = fileName(c); document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000); toast('已导出 ' + a.download);
+  };
+  $('copyImgBtn').onclick = async () => {
+    try {
+      const blob = await toBlob();
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+      toast('图片已复制到剪贴板');
+    } catch (e) {
+      const c = cur(); const text = `${c.title}\n${c.sub}`;
+      try { if (SDK?.clipboard) await SDK.clipboard.copyText(text); else await navigator.clipboard.writeText(text); toast('当前环境不支持复制图片，已复制文字'); }
+      catch (_) { toast('复制失败'); }
+    }
+  };
+  $('inboxBtn').onclick = async () => {
+    const c = cur(); if (!c) return;
+    if (!SDK?.inbox) return toast('需在 3pace 内使用收件箱');
+    try {
+      await SDK.inbox.push({ title: `封面已就绪：${c.title}`, summary: `${c.sub || ''}（${c.ratio} · ${tplById(c.tpl).name}模板）`, severity: 'info', payload: { app: 'cover-studio', coverId: c.id, title: c.title, sub: c.sub, ratio: c.ratio, tpl: c.tpl } });
+      toast('已推送到收件箱');
+    } catch (e) { toast('推送失败：' + (e?.message || e)); }
+  };
+
+  // ---------- AI ----------
+  const SYS = '你是资深中文内容编辑与封面文案设计师。风格克制、具体、有画面感，不用感叹号与浮夸词。只输出 JSON，不要任何解释或代码块标记。';
+  function parseJSON(text) {
+    const s = String(text || '').replace(/```(json)?/g, '');
+    const a = s.indexOf('['), b = s.lastIndexOf(']');
+    if (a < 0 || b < a) throw new Error('AI 返回格式无法解析');
+    const arr = JSON.parse(s.slice(a, b + 1));
+    return arr.filter((x) => x && x.title).map((x) => ({ title: String(x.title).slice(0, 60), sub: String(x.sub || x.subtitle || '').slice(0, 90) }));
+  }
+  async function runAI(prompt, btn) {
+    const msg = $('aiMsg'); const box = $('sugg');
+    if (!SDK?.ai?.run) { msg.className = 'msg err'; msg.textContent = 'AI 不可用：请在 3pace 中打开此小程序。'; return; }
+    const label = btn.textContent; btn.disabled = true; btn.innerHTML = '<span class="spin"></span> 生成中';
+    msg.className = 'msg'; msg.textContent = '隐身 AI 正在构思…'; box.innerHTML = '';
+    try {
+      const res = await SDK.ai.run({ prompt, system: SYS, hidden: true });
+      if (!res || res.ok === false) throw new Error(res?.error || 'AI 暂时无响应');
+      const list = parseJSON(res.text);
+      if (!list.length) throw new Error('没有得到可用标题');
+      msg.textContent = `点击任一方案套用到当前封面${res.model ? ' · ' + res.model : ''}`;
+      list.forEach((s) => {
+        const b = document.createElement('button');
+        b.textContent = s.title; const sm = document.createElement('small'); sm.textContent = s.sub; b.append(sm);
+        b.onclick = () => {
+          let c = cur();
+          if (!c) { $('newBtn').click(); c = cur(); }
+          c.title = s.title; c.sub = s.sub; save(); renderAll(); toast('已套用');
+        };
+        box.append(b);
+      });
+    } catch (e) {
+      msg.className = 'msg err'; msg.textContent = 'AI 生成失败：' + (e?.message || e) + '，请稍后重试。';
+    } finally { btn.disabled = false; btn.textContent = label; renderStage(); }
+  }
+  $('aiBtn').onclick = () => {
+    const topic = $('fTopic').value.trim() || [cur()?.title, cur()?.sub].filter(Boolean).join('，');
+    if (!topic) { $('aiMsg').className = 'msg err'; $('aiMsg').textContent = '先描述一下内容主题。'; return; }
+    const ratio = cur()?.ratio || '3:4';
+    runAI(`为以下内容设计 4 组封面文案，用于 ${ratio} 比例封面。\n要求：标题 6–16 字，副标题 10–26 字，四组风格各异（直陈、提问、意象、数字）。\n输出格式：[{"title":"...","sub":"..."}]\n\n内容：${topic}`, $('aiBtn'));
+  };
+  $('aiPolishBtn').onclick = () => {
+    const c = cur(); if (!c) return;
+    runAI(`精炼下面这组封面文案，保留原意，让标题更短更有力量、副标题更具体。给出 3 个版本。\n输出格式：[{"title":"...","sub":"..."}]\n\n标题：${c.title}\n副标题：${c.sub}`, $('aiPolishBtn'));
+  };
+
+  // ---------- Responsive: move stage into editor on mobile ----------
+  const mq = matchMedia('(max-width: 860px)');
+  const stage = $('stage'), slot = $('mobileSlot'), app = document.querySelector('.app');
+  function place() {
+    if (mq.matches) { if (stage.parentElement !== slot) slot.append(stage); stage.style.display = 'flex'; stage.style.borderRadius = '18px'; stage.style.overflow = 'hidden'; stage.style.border = '.5px solid var(--line2)'; }
+    else { if (stage.parentElement !== app) app.append(stage); stage.removeAttribute('style'); }
+  }
+  mq.addEventListener ? mq.addEventListener('change', place) : mq.addListener(place);
+
+  (async () => {
+    try { const th = localStorage.getItem(KEY + ':theme'); if (th) document.documentElement.dataset.theme = th; } catch (e) {}
+    await load(); place(); renderAll();
+    if (document.fonts?.ready) document.fonts.ready.then(renderAll);
+  })();
+})();
+</script>
+</body>
+</html>

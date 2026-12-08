@@ -1,0 +1,11 @@
+{
+  "slug": "github-radar",
+  "name": "GitHub 每日技术雷达",
+  "shortDesc": "管理关注仓库与版本动态，隐身 AI 提炼 Release 重点与升级风险并可推收件箱",
+  "category": "dev",
+  "icon": "git-branch",
+  "accent": "#18181B",
+  "version": "1.0.0",
+  "permissions": ["ai.run", "storage", "inbox.push", "docs.write"],
+  "defaultPinToNav": false
+}

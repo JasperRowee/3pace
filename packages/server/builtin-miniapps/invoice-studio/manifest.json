@@ -1,0 +1,11 @@
+{
+  "slug": "invoice-studio",
+  "name": "通用报价单与发票工坊",
+  "shortDesc": "可视化填写明细、税率与币种，实时预览干净正式的报价单/Invoice 并支持一键打印导出 PDF",
+  "category": "business",
+  "icon": "receipt",
+  "accent": "#18181B",
+  "version": "1.0.0",
+  "permissions": ["storage", "ai.run"],
+  "defaultPinToNav": false
+}

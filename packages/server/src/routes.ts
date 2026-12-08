@@ -9,9 +9,11 @@ import { gzipSync } from "node:zlib";
 import type {
   ActionCardPayload,
   DocItem,
+  InboxItem,
   LiveTaskCardPayload,
   LiveTaskCardPhase,
   Message,
+  MiniAppItem,
   ModuleRoutingRule,
   RemoteDebugApprovalRule,
   RemoteDebugPolicy,
@@ -24,6 +26,7 @@ import {
   getLocalBotRuntimeDebug,
   listActiveLocalBotProcesses,
   runModelLabArena,
+  runSinglePrompt,
   sanitizeDebugLine,
   stopLocalBotTurn,
 } from "./ai/runner.ts";
@@ -46,6 +49,7 @@ import {
 } from "./chat-engine.ts";
 import { renderBotAvatarSvg } from "./avatar-svg.ts";
 import { handleEntityMutations } from "./crud-handlers.ts";
+import { makeId } from "./permissions.ts";
 import type { ThreePaceStore } from "./db.ts";
 import {
   type ExportSelectionOptions,
@@ -245,6 +249,140 @@ function matchPath(pathname: string, pattern: string): Record<string, string> | 
     }
   }
   return params;
+}
+
+const ROUTES_DIRNAME = path.dirname(fileURLToPath(import.meta.url));
+
+function resolveBuiltinMiniAppsDir(): string {
+  const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+  const candidates = [
+    resourcesPath ? path.join(resourcesPath, "builtin-miniapps") : null,
+    path.join(process.cwd(), "packages/server/builtin-miniapps"),
+    path.resolve(ROUTES_DIRNAME, "../builtin-miniapps"),
+    path.resolve(ROUTES_DIRNAME, "../../builtin-miniapps"),
+  ].filter((p): p is string => Boolean(p));
+
+  for (const dir of candidates) {
+    try {
+      if (fs.existsSync(dir) && fs.statSync(dir).isDirectory()) {
+        return dir;
+      }
+    } catch {
+      // ignore stat errors
+    }
+  }
+  return path.join(process.cwd(), "packages/server/builtin-miniapps");
+}
+
+function sanitizeMiniAppSlug(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes("..") || !/^[a-zA-Z0-9._-]+$/.test(trimmed)) {
+    return null;
+  }
+  return trimmed;
+}
+
+function readMiniAppStorageFile(dataDir: string, safeSlug: string): Record<string, unknown> {
+  const filePath = path.join(dataDir, "miniapp-storage", `${safeSlug}.json`);
+  try {
+    if (!fs.existsSync(filePath)) return {};
+    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeMiniAppStorageFile(dataDir: string, safeSlug: string, data: Record<string, unknown>): void {
+  const dir = path.join(dataDir, "miniapp-storage");
+  fs.mkdirSync(dir, { recursive: true });
+  const filePath = path.join(dir, `${safeSlug}.json`);
+  const tmpPath = path.join(dir, `.${safeSlug}.${process.pid}.${Date.now()}.tmp`);
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), "utf8");
+  fs.renameSync(tmpPath, filePath);
+}
+
+function buildThreePaceAppOsSdkScript(slug: string): string {
+  const safeSlugJson = JSON.stringify(slug);
+  return `<script>(function(){
+if(window.threePaceApp)return;
+var SLUG=${safeSlugJson};
+var qsToken=(function(){try{return new URLSearchParams(window.location.search).get("token")||"";}catch(_){return "";}})();
+function req(method,path,body){
+  var headers={};
+  if(body!==undefined)headers["Content-Type"]="application/json";
+  if(qsToken)headers["Authorization"]="Bearer "+qsToken;
+  return fetch(path,{method:method,headers:headers,body:body!==undefined?JSON.stringify(body):undefined}).then(function(r){
+    return r.text().then(function(t){
+      var d={};
+      try{d=t?JSON.parse(t):{};}catch(_){d={ok:r.ok,raw:t};}
+      if(!r.ok)throw new Error((d&&(d.error||d.message))||("HTTP "+r.status));
+      return d;
+    });
+  });
+}
+window.threePaceApp={
+  slug:SLUG,
+  ai:{
+    run:function(opts){return req("POST","/api/miniapp-sdk/ai-run",Object.assign({hidden:true},opts||{}));}
+  },
+  bots:{
+    list:function(){return req("GET","/api/bootstrap?slim=1").then(function(d){return (d&&d.bots)||[];});},
+    ask:function(botId,prompt){return req("POST","/api/miniapp-sdk/bots/ask",{botId:botId,prompt:prompt});}
+  },
+  storage:{
+    get:function(key){
+      return req("GET","/api/miniapp-sdk/storage/"+encodeURIComponent(SLUG)).then(function(d){
+        var data=(d&&d.data)||{};
+        return key===undefined?data:data[key];
+      });
+    },
+    set:function(keyOrObj,val){
+      var patch={};
+      if(typeof keyOrObj==="string"){patch[keyOrObj]=val;}
+      else if(keyOrObj&&typeof keyOrObj==="object"&&!Array.isArray(keyOrObj)){patch=keyOrObj;}
+      return req("POST","/api/miniapp-sdk/storage/"+encodeURIComponent(SLUG),{patch:patch}).then(function(d){return (d&&d.data)||{};});
+    }
+  },
+  inbox:{
+    push:function(payload){return req("POST","/api/inbox/push",Object.assign({appSlug:SLUG},payload||{}));}
+  },
+  docs:{
+    list:function(){return req("GET","/api/bootstrap?slim=1").then(function(d){return (d&&d.docs)||[];});},
+    read:function(docId){return req("GET","/api/bootstrap?slim=1").then(function(d){var docs=(d&&d.docs)||[];return docs.find(function(x){return x.id===docId;})||null;});},
+    create:function(payload){return req("POST","/api/docs",payload||{});},
+    uploadLocal:function(payload){return req("POST","/api/docs/upload-local",payload||{});}
+  },
+  notify:function(payload){
+    var p=typeof payload==="string"?{title:SLUG,summary:payload}:(payload||{});
+    return req("POST","/api/inbox/push",Object.assign({appSlug:SLUG},p));
+  },
+  routines:{
+    register:function(payload){return req("POST","/api/script-routines",payload||{});}
+  },
+  clipboard:{
+    copyText:function(text){
+      var s=String(text==null?"":text);
+      if(navigator.clipboard&&typeof navigator.clipboard.writeText==="function"){
+        return navigator.clipboard.writeText(s).then(function(){return true;});
+      }
+      try{
+        var ta=document.createElement("textarea");
+        ta.value=s;
+        ta.style.position="fixed";
+        ta.style.opacity="0";
+        document.body.appendChild(ta);
+        ta.select();
+        var ok=document.execCommand("copy");
+        document.body.removeChild(ta);
+        return Promise.resolve(Boolean(ok));
+      }catch(_){return Promise.resolve(false);}
+    }
+  }
+};
+})();</script>`;
 }
 
 export function createRequestHandler(
@@ -487,6 +625,63 @@ export function createRequestHandler(
         return;
       }
 
+      if (method === "GET" && pathname === "/api/sync/delta") {
+        const snap = store.getSnapshot();
+        const serverAt = Date.now();
+        const rawSince = url.searchParams.get("since");
+        const parsedSince = rawSince !== null ? Number(rawSince) : NaN;
+        const since = Number.isFinite(parsedSince) && parsedSince >= 0 ? parsedSince : serverAt - 60_000;
+
+        const messagesByThread: Record<string, Message[]> = {};
+        for (const [tid, list] of Object.entries(snap.messagesByThread ?? {})) {
+          if (!Array.isArray(list) || list.length === 0) continue;
+          const deltaMsgs = list.filter((m) => {
+            const mAny = m as Message & { streaming?: boolean; editedAt?: number };
+            return (
+              (typeof m.createdAt === "number" && m.createdAt > since) ||
+              (typeof mAny.editedAt === "number" && mAny.editedAt > since) ||
+              mAny.streaming === true ||
+              m.liveTaskCard?.phase === "running"
+            );
+          });
+          if (deltaMsgs.length > 0) {
+            messagesByThread[tid] = deltaMsgs;
+          }
+        }
+
+        const bots = (snap.bots ?? []).map((b) => ({
+          id: b.id,
+          busy: Boolean(b.busy),
+          turnPhase: b.turnPhase ?? null,
+          activeThreadId: b.activeThreadId ?? null,
+          currentActivity: b.currentActivity ?? null,
+        }));
+
+        const threads = (snap.threads ?? []).map((t) => ({
+          id: t.id,
+          lastMessageAt: t.lastMessageAt,
+          lastMessagePreview: t.lastMessagePreview,
+          unreadCount: t.unreadCount,
+          hidden: t.hidden,
+          pinned: t.pinned,
+        }));
+
+        sendJson(
+          res,
+          200,
+          {
+            ok: true,
+            serverAt,
+            messagesByThread,
+            bots,
+            threads,
+            needsYou: snap.needsYou ?? [],
+          },
+          req,
+        );
+        return;
+      }
+
       if (method === "GET" && pathname === "/api/events") {
         res.writeHead(200, {
           "Content-Type": "text/event-stream; charset=utf-8",
@@ -688,6 +883,117 @@ export function createRequestHandler(
             "Cache-Control": "no-store",
           });
           res.end(rendered.html);
+          return;
+        }
+        if (pathname === "/api/store/catalog") {
+          const appsDir = resolveBuiltinMiniAppsDir();
+          const snap = store.getSnapshot();
+          const installedApps = snap.miniApps ?? [];
+          const catalog: Array<Record<string, unknown>> = [];
+          try {
+            if (fs.existsSync(appsDir) && fs.statSync(appsDir).isDirectory()) {
+              for (const entry of fs.readdirSync(appsDir, { withFileTypes: true })) {
+                if (!entry.isDirectory()) continue;
+                const slug = sanitizeMiniAppSlug(entry.name);
+                if (!slug) continue;
+                const manifestPath = path.join(appsDir, slug, "manifest.json");
+                if (!fs.existsSync(manifestPath)) continue;
+                try {
+                  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as Record<string, unknown>;
+                  const installedApp = installedApps.find(
+                    (a) =>
+                      a.storeSlug === slug ||
+                      a.url === `/api/store/apps/${slug}/index.html` ||
+                      a.url === `/api/store/apps/${slug}`,
+                  );
+                  catalog.push({
+                    ...manifest,
+                    slug: typeof manifest.slug === "string" && manifest.slug.trim() ? manifest.slug.trim() : slug,
+                    installed: Boolean(installedApp),
+                    ...(installedApp ? { installedAppId: installedApp.id } : {}),
+                  });
+                } catch {
+                  // skip malformed manifest
+                }
+              }
+            }
+          } catch {
+            // ignore scan error
+          }
+          catalog.sort((a, b) => {
+            const catCmp = String(a.category ?? "").localeCompare(String(b.category ?? ""));
+            if (catCmp !== 0) return catCmp;
+            return String(a.name ?? a.slug ?? "").localeCompare(String(b.name ?? b.slug ?? ""));
+          });
+          sendJson(res, 200, { ok: true, apps: catalog }, req);
+          return;
+        }
+        if (pathname.startsWith("/api/store/apps/")) {
+          const rest = pathname.slice("/api/store/apps/".length);
+          const slashIdx = rest.indexOf("/");
+          const rawSlug = slashIdx === -1 ? rest : rest.slice(0, slashIdx);
+          const rawSubpath = slashIdx === -1 ? "" : rest.slice(slashIdx + 1);
+          const slug = sanitizeMiniAppSlug(decodeURIComponent(rawSlug));
+          if (!slug) {
+            sendJson(res, 400, { ok: false, error: "Invalid miniapp slug" });
+            return;
+          }
+          const appsDir = resolveBuiltinMiniAppsDir();
+          const appRoot = path.resolve(appsDir, slug);
+          const relFile = rawSubpath ? decodeURIComponent(rawSubpath) : "index.html";
+          const safeRel = relFile.replace(/^\/+/, "") || "index.html";
+          const targetPath = path.resolve(appRoot, safeRel);
+          if (targetPath !== appRoot && !targetPath.startsWith(appRoot + path.sep)) {
+            sendJson(res, 403, { ok: false, error: "Forbidden path" });
+            return;
+          }
+          let finalPath = targetPath;
+          try {
+            if (fs.existsSync(finalPath) && fs.statSync(finalPath).isDirectory()) {
+              finalPath = path.join(finalPath, "index.html");
+            }
+          } catch {
+            // ignore
+          }
+          if (!fs.existsSync(finalPath) || !fs.statSync(finalPath).isFile()) {
+            sendJson(res, 404, { ok: false, error: `Store app asset not found: ${slug}/${safeRel}` });
+            return;
+          }
+          const ext = path.extname(finalPath).toLowerCase();
+          if (ext === ".html" || ext === ".htm") {
+            let html = fs.readFileSync(finalPath, "utf8");
+            const sdkScript = buildThreePaceAppOsSdkScript(slug);
+            if (/<\/head>/i.test(html)) {
+              html = html.replace(/<\/head>/i, `${sdkScript}\n</head>`);
+            } else {
+              html = `${sdkScript}\n${html}`;
+            }
+            res.writeHead(200, {
+              "Content-Type": "text/html; charset=utf-8",
+              "Cache-Control": "no-store",
+            });
+            res.end(html);
+            return;
+          }
+          const mime = inferMimeTypeFromPath(finalPath);
+          const buf = fs.readFileSync(finalPath);
+          res.writeHead(200, {
+            "Content-Type": mime,
+            "Content-Length": String(buf.byteLength),
+            "Cache-Control": "no-store",
+          });
+          res.end(buf);
+          return;
+        }
+        const storageGetParams = matchPath(pathname, "/api/miniapp-sdk/storage/:slug");
+        if (storageGetParams?.slug) {
+          const safeSlug = sanitizeMiniAppSlug(storageGetParams.slug);
+          if (!safeSlug) {
+            sendJson(res, 400, { ok: false, error: "Invalid miniapp slug" });
+            return;
+          }
+          const data = readMiniAppStorageFile(store.dataDir, safeSlug);
+          sendJson(res, 200, { ok: true, slug: safeSlug, data });
           return;
         }
         const extGet = await handleExtendedGetRoute(store, p2pEngine, pathname, url.searchParams);
@@ -3088,6 +3394,300 @@ export function createRequestHandler(
 
       if (method === "POST" && pathname === "/api/mini-apps") return sendJson(res, 200, crud.createMiniApp(body));
       if (method === "PATCH" && (params = matchPath(pathname, "/api/mini-apps/:appId"))) return sendJson(res, 200, crud.patchMiniApp(params.appId!, body));
+
+      if (method === "POST" && pathname === "/api/store/install") {
+        const rawSlug = typeof body.slug === "string" ? body.slug : "";
+        const slug = sanitizeMiniAppSlug(rawSlug);
+        if (!slug) {
+          sendJson(res, 400, { ok: false, error: "Invalid or missing store app slug" });
+          return;
+        }
+        const appsDir = resolveBuiltinMiniAppsDir();
+        const manifestPath = path.join(appsDir, slug, "manifest.json");
+        if (!fs.existsSync(manifestPath)) {
+          sendJson(res, 404, { ok: false, error: `Store app not found: ${slug}` });
+          return;
+        }
+        let manifest: Record<string, unknown> = {};
+        try {
+          manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as Record<string, unknown>;
+        } catch {
+          sendJson(res, 500, { ok: false, error: `Invalid manifest.json for store app: ${slug}` });
+          return;
+        }
+        const now = Date.now();
+        const appUrl = `/api/store/apps/${slug}/index.html`;
+        const installResult = store.mutate("store_app_installed", (snap) => {
+          const existing = (snap.miniApps ?? []).find(
+            (a) => a.storeSlug === slug || a.url === appUrl || a.url === `/api/store/apps/${slug}`,
+          );
+          if (existing) {
+            if (body.pinToNav !== undefined) {
+              existing.pinnedToNav = Boolean(body.pinToNav);
+              existing.updatedAt = now;
+            }
+            if (!existing.storeSlug) existing.storeSlug = slug;
+            return { ok: true, miniApp: existing, alreadyInstalled: true };
+          }
+          const created: MiniAppItem = {
+            id: makeId("app"),
+            name: typeof manifest.name === "string" && manifest.name.trim() ? manifest.name.trim() : slug,
+            description: typeof manifest.description === "string" ? manifest.description : "",
+            kind: "url",
+            url: appUrl,
+            storeSlug: slug,
+            pinnedToNav: Boolean(body.pinToNav),
+            navIcon:
+              typeof manifest.navIcon === "string"
+                ? manifest.navIcon
+                : typeof manifest.icon === "string"
+                  ? manifest.icon
+                  : null,
+            readDefaultAllow: true,
+            writeRequiresConfirmCard: false,
+            sessionSignedIn: true,
+            updatedAt: now,
+          };
+          (snap.miniApps ??= []).push(created);
+          return { ok: true, miniApp: created, alreadyInstalled: false };
+        });
+        sendJson(res, 200, installResult);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/miniapp-sdk/ai-run") {
+        const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
+        if (!prompt) {
+          sendJson(res, 400, { ok: false, error: "prompt is required" });
+          return;
+        }
+        const snap = store.getSnapshot();
+        const requestedBotId = typeof body.botId === "string" ? body.botId.trim() : "";
+        const localBots = (snap.bots ?? []).filter((b) => b.isRemoteFriendBot !== true);
+        const baseBot = requestedBotId
+          ? localBots.find(
+              (b) =>
+                b.id === requestedBotId ||
+                b.name.trim().toLowerCase() === requestedBotId.toLowerCase(),
+            )
+          : localBots.find((b) => b.id === snap.me.assistantBotId) ?? localBots[0];
+        if (!baseBot) {
+          sendJson(res, 404, { ok: false, error: "No local bot available for ai-run" });
+          return;
+        }
+        const overrideModel = typeof body.model === "string" && body.model.trim() ? body.model.trim() : baseBot.model;
+        const effectiveBot = overrideModel !== baseBot.model ? { ...baseBot, model: overrideModel } : baseBot;
+        const sysParts: string[] = [];
+        if (typeof body.system === "string" && body.system.trim()) {
+          sysParts.push(body.system.trim());
+        }
+        if (body.useMemory === true) {
+          if (effectiveBot.systemPrompt?.trim()) sysParts.push(`[Persona]\n${effectiveBot.systemPrompt.trim()}`);
+          if (effectiveBot.memoryGeneral?.trim()) sysParts.push(`[Memory]\n${effectiveBot.memoryGeneral.trim()}`);
+          if (effectiveBot.memoryOwnerPrivate?.trim()) {
+            sysParts.push(`[Owner Memory]\n${effectiveBot.memoryOwnerPrivate.trim()}`);
+          }
+        }
+        try {
+          const text = await runSinglePrompt(store, {
+            bot: effectiveBot,
+            systemContext: sysParts.join("\n\n"),
+            userPrompt: prompt,
+            disableCollabMcp: true,
+            readOnly: true,
+          });
+          sendJson(res, 200, { ok: true, text, model: effectiveBot.model, botId: effectiveBot.id });
+        } catch (err) {
+          sendJson(res, 500, {
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/miniapp-sdk/bots/ask") {
+        const botId = typeof body.botId === "string" ? body.botId.trim() : "";
+        const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
+        if (!botId || !prompt) {
+          sendJson(res, 400, { ok: false, error: "botId and prompt are required" });
+          return;
+        }
+        const snap = store.getSnapshot();
+        const bot = (snap.bots ?? []).find(
+          (b) =>
+            b.isRemoteFriendBot !== true &&
+            (b.id === botId || b.name.trim().toLowerCase() === botId.toLowerCase()),
+        );
+        if (!bot) {
+          sendJson(res, 404, { ok: false, error: `Local bot not found: ${botId}` });
+          return;
+        }
+        const sysParts: string[] = [
+          `You are ${bot.name}${bot.title ? ` (${bot.title})` : ""}. Answer concisely and directly.`,
+        ];
+        if (bot.systemPrompt?.trim()) sysParts.push(`[Persona]\n${bot.systemPrompt.trim()}`);
+        if (bot.memoryGeneral?.trim()) sysParts.push(`[Memory]\n${bot.memoryGeneral.trim()}`);
+        if (bot.memoryOwnerPrivate?.trim()) sysParts.push(`[Owner Memory]\n${bot.memoryOwnerPrivate.trim()}`);
+        try {
+          const text = await runSinglePrompt(store, {
+            bot,
+            systemContext: sysParts.join("\n\n"),
+            userPrompt: prompt,
+            disableCollabMcp: true,
+            readOnly: true,
+          });
+          sendJson(res, 200, { ok: true, text, botId: bot.id, botName: bot.name, model: bot.model });
+        } catch (err) {
+          sendJson(res, 500, {
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+        return;
+      }
+
+      if (method === "POST" && (params = matchPath(pathname, "/api/miniapp-sdk/storage/:slug"))) {
+        const safeSlug = sanitizeMiniAppSlug(params.slug!);
+        if (!safeSlug) {
+          sendJson(res, 400, { ok: false, error: "Invalid miniapp slug" });
+          return;
+        }
+        const existing = readMiniAppStorageFile(store.dataDir, safeSlug);
+        const patchSource =
+          body.patch && typeof body.patch === "object" && !Array.isArray(body.patch)
+            ? (body.patch as Record<string, unknown>)
+            : body.data && typeof body.data === "object" && !Array.isArray(body.data)
+              ? (body.data as Record<string, unknown>)
+              : typeof body.key === "string"
+                ? { [body.key]: body.value }
+                : body;
+        const merged: Record<string, unknown> = { ...existing };
+        for (const [k, v] of Object.entries(patchSource)) {
+          if (v === undefined) {
+            delete merged[k];
+          } else {
+            merged[k] = v;
+          }
+        }
+        writeMiniAppStorageFile(store.dataDir, safeSlug, merged);
+        sendJson(res, 200, { ok: true, slug: safeSlug, data: merged });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/inbox/push") {
+        const title = typeof body.title === "string" ? body.title.trim() : "";
+        const summary = typeof body.summary === "string" ? body.summary.trim() : "";
+        if (!title && !summary) {
+          sendJson(res, 400, { ok: false, error: "title or summary is required" });
+          return;
+        }
+        const severity = typeof body.severity === "string" && body.severity.trim() ? body.severity.trim() : "info";
+        const appSlug = typeof body.appSlug === "string" && body.appSlug.trim() ? body.appSlug.trim() : null;
+        const threadId = typeof body.threadId === "string" && body.threadId.trim() ? body.threadId.trim() : null;
+        const attachmentPath =
+          typeof body.attachmentPath === "string" && body.attachmentPath.trim() ? body.attachmentPath.trim() : null;
+        const now = Date.now();
+        const item = store.mutate("inbox_item_pushed", (snap) => {
+          const matchedApp = appSlug
+            ? (snap.miniApps ?? []).find((a) => a.storeSlug === appSlug || a.id === appSlug)
+            : undefined;
+          const nextItem: InboxItem = {
+            id: makeId("inb"),
+            kind: "script_routine_alert",
+            title: title || summary.slice(0, 80),
+            body: summary || title,
+            summary: summary || title,
+            fromNodeId: appSlug ? `miniapp:${appSlug}` : "local_inbox_push",
+            fromName: matchedApp?.name || appSlug || "3pace",
+            miniAppId: matchedApp?.id ?? null,
+            status: "info",
+            read: false,
+            bucket: "reminders",
+            sourceChannel: "internal",
+            createdAt: now,
+            metadata: {
+              severity,
+              appSlug,
+              threadId,
+              attachmentPath,
+            },
+          };
+          (snap.inbox ??= []).unshift(nextItem);
+          if (snap.inbox.length > 200) {
+            snap.inbox.length = 200;
+          }
+          return structuredClone(nextItem);
+        });
+        sendJson(res, 200, { ok: true, item });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/docs/upload-local") {
+        const rawFilePath = typeof body.filePath === "string" ? body.filePath.trim() : "";
+        if (!rawFilePath) {
+          sendJson(res, 400, { ok: false, error: "filePath is required" });
+          return;
+        }
+        const expandedPath = rawFilePath.startsWith("~/")
+          ? path.join(os.homedir(), rawFilePath.slice(2))
+          : rawFilePath;
+        const resolvedPath = path.resolve(expandedPath);
+        if (!fs.existsSync(resolvedPath) || !fs.statSync(resolvedPath).isFile()) {
+          sendJson(res, 404, { ok: false, error: `Local file not found: ${resolvedPath}` });
+          return;
+        }
+        const baseName = path.basename(resolvedPath);
+        const ext = path.extname(baseName).toLowerCase();
+        const uploaded = saveUploadedAttachment(store, {
+          name: baseName,
+          sourcePath: resolvedPath,
+        });
+        const att = uploaded.attachment;
+        const customTitle = typeof body.title === "string" && body.title.trim() ? body.title.trim() : baseName;
+        const category = typeof body.category === "string" && body.category.trim() ? body.category.trim() : undefined;
+        const parentId = typeof body.parentId === "string" && body.parentId.trim() ? body.parentId.trim() : null;
+        const isPdf = ext === ".pdf" || att.mimeType === "application/pdf";
+        const now = Date.now();
+        const doc = store.mutate("doc_uploaded_local", (snap) => {
+          const nextDoc: DocItem = {
+            id: makeId("doc"),
+            title: customTitle,
+            kind: isPdf ? "pdf" : "file",
+            ownerId: snap.me.id,
+            ownerName: snap.me.name,
+            ownerNodeId: snap.me.irohNodeId || null,
+            projectId: null,
+            groupId: null,
+            ...(category ? { category } : {}),
+            parentId,
+            visibility: "private",
+            grants: [],
+            content: att.textPreview ?? "",
+            ...(isPdf
+              ? {
+                  pdfUrl: att.url,
+                  pdfAttachmentId: att.id,
+                  pdfFileName: att.name,
+                  pdfSizeBytes: att.sizeBytes,
+                }
+              : {
+                  fileUrl: att.url,
+                  fileAttachmentId: att.id,
+                  fileName: att.name,
+                  fileSizeBytes: att.sizeBytes,
+                  fileMime: att.mimeType,
+                }),
+            createdBy: "bot",
+            createdAt: now,
+            updatedAt: now,
+          };
+          snap.docs.unshift(nextDoc);
+          return structuredClone(nextDoc);
+        });
+        sendJson(res, 200, { ok: true, doc, attachment: att });
+        return;
+      }
 
       if (method === "POST" && pathname === "/api/routines") return sendJson(res, 200, crud.createRoutine(body));
       if (method === "POST" && (params = matchPath(pathname, "/api/routines/:routineId/run"))) return sendJson(res, 200, await executeRoutineNow(store, params.routineId!));

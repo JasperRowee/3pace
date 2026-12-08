@@ -1,0 +1,463 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>社媒多平台改写工坊</title>
+<style>
+  :root {
+    --bg: #ffffff; --surface: #f7f7f8; --raised: #efeff1; --ink: #111113; --ink2: #4a4a50; --ink3: #8a8a91;
+    --line: rgba(0,0,0,0.08); --line2: rgba(0,0,0,0.14); --accent: #111113; --on-accent: #ffffff;
+    --danger: #d93a3a; --ok: #1f9d55; --warn: #c27a12; --ease: cubic-bezier(0.22, 1, 0.36, 1);
+    --mono: "Geist Mono Variable", "SF Mono", ui-monospace, Menlo, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #121212; --surface: #18181a; --raised: #232326; --ink: #f2f2f2; --ink2: #c4c4c4; --ink3: #8d8d93;
+      --line: rgba(255,255,255,0.08); --line2: rgba(255,255,255,0.16); --accent: #f2f2f2; --on-accent: #121212;
+      --danger: #ff6b6b; --ok: #3fcf7f; --warn: #e6b85c;
+    }
+  }
+  html[data-theme="dark"] {
+    --bg: #121212; --surface: #18181a; --raised: #232326; --ink: #f2f2f2; --ink2: #c4c4c4; --ink3: #8d8d93;
+    --line: rgba(255,255,255,0.08); --line2: rgba(255,255,255,0.16); --accent: #f2f2f2; --on-accent: #121212;
+    --danger: #ff6b6b; --ok: #3fcf7f; --warn: #e6b85c;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--ink); }
+  body { font: 14px/1.55 "Geist Variable", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans", sans-serif; -webkit-font-smoothing: antialiased; }
+  button, input, textarea { font: inherit; color: inherit; }
+  button { cursor: pointer; border: 0; background: none; transition: transform .16s var(--ease), background .16s var(--ease), opacity .16s; }
+  button:active:not(:disabled) { transform: scale(0.97); }
+  button:disabled { opacity: .45; cursor: default; }
+  .app { display: grid; grid-template-columns: 260px 1fr; min-height: 100vh; }
+  aside { border-right: 0.5px solid var(--line2); background: var(--surface); padding: 22px 14px; padding-top: max(22px, env(safe-area-inset-top)); display: flex; flex-direction: column; gap: 12px; }
+  .brand h1 { font-size: 17px; letter-spacing: -0.02em; margin: 0; font-weight: 650; }
+  .brand .sub { color: var(--ink3); font-size: 12px; margin-top: 2px; }
+  .search { width: 100%; border: 0.5px solid var(--line2); background: var(--bg); border-radius: 12px; padding: 8px 11px; outline: none; font-size: 13px; }
+  .list { display: flex; flex-direction: column; gap: 2px; overflow-y: auto; flex: 1; }
+  .src { text-align: left; padding: 10px 11px; border-radius: 12px; width: 100%; }
+  .src:hover { background: var(--raised); }
+  .src.on { background: var(--bg); box-shadow: 0 0 0 0.5px var(--line2), 0 1px 2px rgba(0,0,0,.05); }
+  .src .t { font-weight: 550; font-size: 13.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .src .d { color: var(--ink3); font-size: 11.5px; margin-top: 3px; display: flex; gap: 6px; align-items: center; font-variant-numeric: tabular-nums; }
+  .dots { display: inline-flex; gap: 3px; }
+  .dots i { width: 5px; height: 5px; border-radius: 50%; background: var(--line2); display: inline-block; }
+  .dots i.on { background: var(--ink); }
+  .aside-foot { display: flex; gap: 6px; flex-wrap: wrap; }
+  main { padding: 26px 30px 60px; padding-top: max(26px, env(safe-area-inset-top)); max-width: 1100px; width: 100%; }
+  .panel { border: 0.5px solid var(--line2); border-radius: 18px; background: var(--bg); padding: 18px; }
+  .panel + .panel { margin-top: 18px; }
+  .ph { font-size: 12px; font-weight: 600; color: var(--ink3); text-transform: uppercase; letter-spacing: .06em; margin: 0 0 12px; display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+  .title-in { width: 100%; border: 0; outline: none; background: none; font-size: 20px; font-weight: 650; letter-spacing: -0.02em; padding: 2px 0 8px; }
+  textarea, .field { width: 100%; border: 0.5px solid var(--line2); background: var(--surface); border-radius: 12px; padding: 10px 12px; outline: none; resize: vertical; transition: border-color .16s, background .16s; }
+  textarea:focus, .field:focus, .search:focus { border-color: var(--ink3); background: var(--bg); }
+  ::placeholder { color: var(--ink3); }
+  #body { min-height: 190px; line-height: 1.7; }
+  label.f { display: block; font-size: 12px; color: var(--ink2); margin: 14px 0 6px; font-weight: 550; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .between { justify-content: space-between; }
+  .muted { color: var(--ink3); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .chips { display: flex; gap: 6px; flex-wrap: wrap; }
+  .chip { padding: 6px 13px; border-radius: 999px; font-size: 13px; border: 0.5px solid var(--line2); color: var(--ink2); background: var(--bg); }
+  .chip.on { background: var(--accent); color: var(--on-accent); border-color: transparent; font-weight: 550; }
+  .seg { display: inline-flex; background: var(--surface); border: 0.5px solid var(--line); border-radius: 999px; padding: 3px; gap: 2px; flex-wrap: wrap; }
+  .seg button { padding: 5px 13px; border-radius: 999px; font-size: 13px; color: var(--ink2); }
+  .seg button.on { background: var(--bg); color: var(--ink); box-shadow: 0 0 0 0.5px var(--line2), 0 1px 2px rgba(0,0,0,.06); font-weight: 550; }
+  .btn { padding: 8px 15px; border-radius: 999px; border: 0.5px solid var(--line2); background: var(--bg); font-size: 13px; font-weight: 500; display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+  .btn:hover:not(:disabled) { background: var(--surface); }
+  .btn.primary { background: var(--accent); color: var(--on-accent); border-color: transparent; }
+  .btn.primary:hover:not(:disabled) { background: var(--accent); opacity: .88; }
+  .btn.ghost { border-color: transparent; color: var(--ink2); }
+  .btn.sm { padding: 5px 11px; font-size: 12px; }
+  .btn.danger:hover:not(:disabled) { color: var(--danger); }
+  .spin { width: 12px; height: 12px; border: 1.6px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: sp .7s linear infinite; display: inline-block; }
+  @keyframes sp { to { transform: rotate(360deg); } }
+  .tabs { display: flex; gap: 4px; overflow-x: auto; border-bottom: 0.5px solid var(--line); margin: 0 -18px 14px; padding: 0 18px; scrollbar-width: none; }
+  .tabs::-webkit-scrollbar { display: none; }
+  .tab { padding: 9px 12px; font-size: 13px; color: var(--ink3); border-bottom: 1.5px solid transparent; margin-bottom: -0.5px; display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; border-radius: 0; }
+  .tab:active:not(:disabled) { transform: none; }
+  .tab.on { color: var(--ink); border-bottom-color: var(--ink); font-weight: 550; }
+  .tab .st { width: 6px; height: 6px; border-radius: 50%; background: var(--line2); }
+  .tab .st.ok { background: var(--ink); }
+  .tab .st.err { background: var(--danger); }
+  .out { min-height: 300px; line-height: 1.75; font-size: 14px; }
+  .empty { color: var(--ink3); text-align: center; padding: 56px 12px; font-size: 13px; border: 0.5px dashed var(--line2); border-radius: 14px; }
+  .err { margin-bottom: 12px; font-size: 13px; color: var(--danger); background: color-mix(in srgb, var(--danger) 8%, transparent); border-radius: 12px; padding: 10px 12px; }
+  .meter { font-family: var(--mono); font-size: 11.5px; color: var(--ink3); font-variant-numeric: tabular-nums; }
+  .meter.over { color: var(--warn); }
+  .hint { font-size: 12px; color: var(--ink3); margin-top: 8px; }
+  .toast { position: fixed; left: 50%; bottom: max(24px, env(safe-area-inset-bottom)); transform: translate(-50%, 20px); background: var(--accent); color: var(--on-accent); padding: 9px 16px; border-radius: 999px; font-size: 13px; opacity: 0; pointer-events: none; transition: all .25s var(--ease); z-index: 30; }
+  .toast.show { opacity: 1; transform: translate(-50%, 0); }
+  .mobile-bar { display: none; }
+  @media (max-width: 860px) {
+    .app { grid-template-columns: 1fr; }
+    aside { border-right: 0; border-bottom: 0.5px solid var(--line2); padding: 16px 16px 12px; padding-top: max(16px, env(safe-area-inset-top)); }
+    .list { flex-direction: row; overflow-x: auto; flex: none; gap: 6px; scrollbar-width: none; }
+    .list::-webkit-scrollbar { display: none; }
+    .src { min-width: 168px; max-width: 200px; background: var(--bg); box-shadow: 0 0 0 0.5px var(--line); }
+    main { padding: 16px 16px 90px; }
+    .panel { padding: 14px; border-radius: 16px; }
+    .tabs { margin: 0 -14px 12px; padding: 0 14px; }
+    .title-in { font-size: 18px; }
+  }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation-duration: 0s !important; } }
+</style>
+</head>
+<body>
+<div class="app">
+  <aside>
+    <div class="row between">
+      <div class="brand"><h1>多平台改写工坊</h1><div class="sub">一稿多发 · 隐身 AI 改写</div></div>
+      <button class="btn sm primary" id="newBtn" title="新建素材">＋ 新建</button>
+    </div>
+    <input class="search" id="search" placeholder="搜索素材…" />
+    <div class="list" id="list"></div>
+    <div class="aside-foot">
+      <button class="btn sm ghost" id="resetBtn">清空示例</button>
+      <button class="btn sm ghost" id="themeBtn">切换深浅色</button>
+    </div>
+  </aside>
+
+  <main id="main"></main>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+(function () {
+  "use strict";
+  const SDK = window.threePaceApp || null;
+  const KEY = "social-repurposer:v1";
+  const PLATFORMS = [
+    { id: "wechat", label: "公众号", limit: 2000,
+      spec: "微信公众号长文：给出一个有吸引力但不标题党的标题（第一行以「标题：」开头），一段 2-3 句的导语，然后用 3-4 个小标题（以「## 」开头）组织正文，段落短、适合手机阅读，结尾一句引导关注或留言。全文 800-1500 字。" },
+    { id: "xhs", label: "小红书", limit: 1000,
+      spec: "小红书笔记：第一行为标题（≤20 字，可含 1 个 emoji），正文口语化、第一人称、真实分享感，短段落，每段可用 1 个 emoji 起头但不要堆砌；中间给出 3-5 条清单式干货；结尾 5-8 个话题标签（#话题）。全文 300-700 字。" },
+    { id: "x", label: "X 推文", limit: 1400,
+      spec: "X（Twitter）推文串（thread）：4-7 条，每条单独一段并以「1/」「2/」这样的编号开头，每条不超过 140 个汉字；第 1 条必须是强钩子，最后一条总结并引导转发/关注；不用话题标签或最多 2 个。" },
+    { id: "zhihu", label: "知乎", limit: 3000,
+      spec: "知乎回答：先给出一个自然的问题（第一行以「问题：」开头），回答首段直接亮出结论，随后用「一、二、三」分点论证，有数据或案例时引用素材原文，语气理性克制、有信息密度，结尾补充局限或适用边界。全文 800-1800 字。" },
+    { id: "video", label: "短视频口播", limit: 450,
+      spec: "60 秒竖屏短视频口播稿：开头 3 秒强钩子；全文 220-300 字，句子短、口语、有节奏；用【画面：…】标注 4-6 处关键镜头或字幕建议，独占一行；结尾一句行动号召。" }
+  ];
+  const TONES = [
+    { id: "pro", label: "专业", desc: "专业可信、克制、有信息密度" },
+    { id: "warm", label: "亲和", desc: "温暖亲和、像朋友分享" },
+    { id: "sharp", label: "犀利", desc: "观点鲜明、节奏快、有态度但不刻薄" }
+  ];
+  const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const fmtTime = (t) => { const d = new Date(t); const p = (n) => String(n).padStart(2, "0"); return `${d.getMonth() + 1}/${d.getDate()} ${p(d.getHours())}:${p(d.getMinutes())}`; };
+  const plat = (id) => PLATFORMS.find((p) => p.id === id) || PLATFORMS[0];
+  const count = (s) => Array.from(String(s || "").replace(/\s/g, "")).length;
+
+  const SAMPLE = () => {
+    const now = Date.now();
+    return {
+      selectedId: "s1", tone: "pro", platforms: ["wechat", "xhs", "x", "zhihu", "video"], tab: "xhs",
+      sources: [
+        { id: "s1", title: "我们为什么坚持做本地优先", createdAt: now - 3 * 86400000, updatedAt: now - 3600000,
+          audience: "独立开发者、注重隐私的知识工作者",
+          body: "过去一年，我们把 3pace 的全部数据都放在用户自己的电脑上：聊天记录、文档、表格、附件全部存在本机 SQLite 里，不经过我们的服务器。\n\n很多人问：云端不是更方便吗？我们的答案是，方便不应该以失去控制为代价。本地优先意味着：断网也能用；打开速度是毫秒级；你的数据你说了算，想导出就导出，想删除就彻底删除。\n\n当然，本地优先也有难题：多设备同步。我们用 P2P 直连解决，设备之间点对点加密传输，中间不落地。\n\n三个数字：冷启动 0.8 秒，离线可用率 100%，上线至今 0 次数据泄露。我们相信，好工具应该像一把趁手的刀，而不是一个需要按月交租的仓库。",
+          outputs: {
+            xhs: { text: "我把所有工作数据都搬回了自己电脑💻\n\n用了一年本地优先的工具，说说真实感受。\n\n✨ 为什么不放云端？\n不是云不好，是我想要「说了算」的感觉。数据在自己硬盘里，想导出就导出，想删就删得干干净净。\n\n📌 实际体验 3 点：\n1. 断网照样用，高铁上也能写文档\n2. 冷启动 0.8 秒，几乎没有等待\n3. 多设备靠 P2P 加密直连同步，中间不落地\n\n🤔 缺点也说一句：初次配对设备要多一步，但只需一次。\n\n好工具应该像一把趁手的刀，而不是按月交租的仓库。\n\n#效率工具 #本地优先 #隐私保护 #独立开发 #数字极简", at: now - 3600000, model: "sample" }
+          } },
+        { id: "s2", title: "周末读书会：《深度工作》三点笔记", createdAt: now - 6 * 86400000, updatedAt: now - 5 * 86400000,
+          audience: "职场新人、学生",
+          body: "1. 深度工作是稀缺能力：在注意力碎片化的时代，能连续 90 分钟专注的人越来越少，因此越来越值钱。\n2. 用仪式代替意志力：固定时间、固定地点、关掉通知，比靠自律可靠得多。\n3. 拥抱无聊：排队时不刷手机，训练大脑容忍没有刺激的状态，专注力才会回来。\n\n我的实践：每天早上 8:30-10:00 设为深度时段，手机放在另一个房间，两周后日均有效产出提升明显。",
+          outputs: {} }
+      ]
+    };
+  };
+
+  let state = SAMPLE();
+  const running = {};   // `${srcId}:${platformId}` -> true
+  const errors = {};    // same key -> message
+  let query = "";
+
+  async function load() {
+    let data = null;
+    try { if (SDK && SDK.storage) data = await SDK.storage.get(KEY); } catch (e) { data = null; }
+    if (!data) { try { data = JSON.parse(localStorage.getItem(KEY) || "null"); } catch (e) { data = null; } }
+    if (data && typeof data === "object" && Array.isArray(data.sources)) state = Object.assign(SAMPLE(), data);
+  }
+  let saveTimer = null;
+  function save() {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(async () => {
+      const snap = JSON.parse(JSON.stringify(state));
+      try { localStorage.setItem(KEY, JSON.stringify(snap)); } catch (e) {}
+      try { if (SDK && SDK.storage) await SDK.storage.set(KEY, snap); } catch (e) {}
+    }, 300);
+  }
+  let toastTimer = null;
+  function toast(msg) { const t = $("toast"); t.textContent = msg; t.classList.add("show"); clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove("show"), 1800); }
+  const current = () => state.sources.find((s) => s.id === state.selectedId) || null;
+
+  /* ---------- Sidebar ---------- */
+  function renderList() {
+    const q = query.trim().toLowerCase();
+    const items = state.sources.slice().sort((a, b) => b.updatedAt - a.updatedAt)
+      .filter((s) => !q || (s.title + s.body).toLowerCase().includes(q));
+    $("list").innerHTML = items.length ? items.map((s) => {
+      const dots = PLATFORMS.map((p) => `<i class="${s.outputs && s.outputs[p.id] && s.outputs[p.id].text ? "on" : ""}"></i>`).join("");
+      return `<button class="src ${s.id === state.selectedId ? "on" : ""}" data-id="${s.id}">
+        <div class="t">${esc(s.title || "未命名素材")}</div>
+        <div class="d"><span class="dots">${dots}</span><span>${fmtTime(s.updatedAt)}</span></div></button>`;
+    }).join("") : `<div class="muted" style="padding:12px 6px">${q ? "没有匹配的素材" : "还没有素材，点击「新建」开始"}</div>`;
+  }
+
+  /* ---------- Main ---------- */
+  function renderMain() {
+    const s = current();
+    if (!s) {
+      $("main").innerHTML = `<div class="empty" style="margin-top:40px">选择或新建一篇原始素材，<br/>隐身 AI 会把它改写成 5 个平台的版本</div>`;
+      return;
+    }
+    const busyAny = PLATFORMS.some((p) => running[s.id + ":" + p.id]);
+    $("main").innerHTML = `
+      <section class="panel">
+        <div class="ph"><span>原始素材</span><span class="row">
+          <span class="muted" id="srcCount">${count(s.body)} 字</span>
+          <button class="btn sm ghost" id="dupBtn">复制一份</button>
+          <button class="btn sm ghost danger" id="delBtn">删除</button></span></div>
+        <input class="title-in" id="title" placeholder="素材标题" value="${esc(s.title)}" />
+        <textarea id="body" placeholder="粘贴你的原始素材：一篇长文、一段会议纪要、产品更新日志、读书笔记……">${esc(s.body)}</textarea>
+        <label class="f">目标读者（可选）</label>
+        <input class="field" id="audience" placeholder="例如：独立开发者、宝妈、跨境卖家" value="${esc(s.audience || "")}" />
+        <label class="f">语气</label>
+        <div class="seg" id="toneSeg">${TONES.map((t) => `<button data-id="${t.id}" class="${t.id === state.tone ? "on" : ""}">${t.label}</button>`).join("")}</div>
+        <label class="f">目标平台</label>
+        <div class="chips" id="platChips">${PLATFORMS.map((p) => `<button class="chip ${state.platforms.includes(p.id) ? "on" : ""}" data-id="${p.id}">${p.label}</button>`).join("")}</div>
+        <div class="row between" style="margin-top:16px">
+          <span class="muted">${SDK && SDK.ai ? "各平台并行改写，互不阻塞" : "独立预览模式：AI 需在 3pace 内使用"}</span>
+          <button class="btn primary" id="runAll" ${busyAny ? "disabled" : ""}>${busyAny ? '<span class="spin"></span>改写中…' : "一键改写 " + state.platforms.length + " 个平台"}</button>
+        </div>
+      </section>
+      <section class="panel" id="outPanel"></section>`;
+    renderOutput();
+    bindMain(s);
+  }
+
+  function renderOutput() {
+    const s = current(); const panel = $("outPanel"); if (!s || !panel) return;
+    if (!PLATFORMS.some((p) => p.id === state.tab)) state.tab = PLATFORMS[0].id;
+    const p = plat(state.tab); const k = s.id + ":" + p.id;
+    const o = (s.outputs || {})[p.id];
+    const tabs = PLATFORMS.map((x) => {
+      const kk = s.id + ":" + x.id;
+      const st = running[kk] ? '<span class="spin" style="width:9px;height:9px"></span>' : `<span class="st ${errors[kk] ? "err" : (s.outputs[x.id] && s.outputs[x.id].text ? "ok" : "")}"></span>`;
+      return `<button class="tab ${x.id === p.id ? "on" : ""}" data-id="${x.id}">${st}${x.label}</button>`;
+    }).join("");
+    let body;
+    if (running[k]) body = `<div class="empty"><div class="row" style="justify-content:center"><span class="spin"></span>隐身 AI 正在改写为${p.label}版本…</div></div>`;
+    else if (o && o.text) {
+      const n = count(o.text);
+      body = `<textarea class="out" id="outText">${esc(o.text)}</textarea>
+        <div class="row between" style="margin-top:10px">
+          <span class="meter ${n > p.limit ? "over" : ""}" id="meter">${n} / ${p.limit} 字${o.model && o.model !== "sample" ? " · " + esc(o.model) : ""} · ${fmtTime(o.at)}</span>
+          <span class="row">
+            <button class="btn sm ghost" id="regen">重新生成</button>
+            <button class="btn sm ghost danger" id="clearOut">清除</button>
+            <button class="btn sm" id="copyOne">复制</button>
+          </span></div>`;
+    } else body = `<div class="empty">还没有${p.label}版本<div style="margin-top:12px"><button class="btn sm" id="regen">仅生成${p.label}</button></div></div>`;
+    const hasAny = PLATFORMS.some((x) => s.outputs[x.id] && s.outputs[x.id].text);
+    panel.innerHTML = `
+      <div class="ph"><span>改写结果</span><span class="row">
+        <button class="btn sm ghost" id="copyAll" ${hasAny ? "" : "disabled"}>复制全部</button>
+        <button class="btn sm ghost" id="inboxBtn" ${hasAny ? "" : "disabled"}>推送收件箱</button>
+        <button class="btn sm" id="docBtn" ${hasAny ? "" : "disabled"}>保存到 3pace 文档</button></span></div>
+      <div class="tabs" id="tabs">${tabs}</div>
+      ${errors[k] ? `<div class="err">${esc(errors[k])}</div>` : ""}
+      ${body}`;
+    bindOutput(s, p);
+  }
+
+  function renderAll() { renderList(); renderMain(); }
+  // Light refresh during generation: keeps focus in the source editor / output textarea.
+  function refresh(s) {
+    renderList();
+    if (current() !== s) return;
+    const btn = $("runAll");
+    if (btn) {
+      const busy = PLATFORMS.some((p) => running[s.id + ":" + p.id]);
+      btn.disabled = busy;
+      btn.innerHTML = busy ? '<span class="spin"></span>改写中…' : "一键改写 " + state.platforms.length + " 个平台";
+    }
+    const a = document.activeElement;
+    if (!(a && a.id === "outText")) renderOutput();
+  }
+
+  function touch(s) { s.updatedAt = Date.now(); save(); }
+
+  function bindMain(s) {
+    let listTimer = null;
+    const relist = () => { clearTimeout(listTimer); listTimer = setTimeout(renderList, 400); };
+    $("title").oninput = (e) => { s.title = e.target.value; touch(s); relist(); };
+    $("body").oninput = (e) => { s.body = e.target.value; $("srcCount").textContent = count(s.body) + " 字"; touch(s); };
+    $("audience").oninput = (e) => { s.audience = e.target.value; touch(s); };
+    $("toneSeg").onclick = (e) => { const b = e.target.closest("button"); if (!b) return; state.tone = b.dataset.id; save();
+      $("toneSeg").querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b)); };
+    $("platChips").onclick = (e) => {
+      const b = e.target.closest("button"); if (!b) return; const id = b.dataset.id;
+      if (state.platforms.includes(id)) { if (state.platforms.length === 1) { toast("至少保留一个平台"); return; } state.platforms = state.platforms.filter((x) => x !== id); }
+      else state.platforms = PLATFORMS.map((p) => p.id).filter((x) => x === id || state.platforms.includes(x));
+      save(); renderMain();
+    };
+    $("runAll").onclick = () => runAll(s);
+    $("delBtn").onclick = () => {
+      if (!confirm(`删除素材「${s.title || "未命名素材"}」及其全部改写结果？`)) return;
+      state.sources = state.sources.filter((x) => x.id !== s.id);
+      state.selectedId = state.sources.length ? state.sources.slice().sort((a, b) => b.updatedAt - a.updatedAt)[0].id : null;
+      save(); renderAll(); toast("已删除");
+    };
+    $("dupBtn").onclick = () => {
+      const c = JSON.parse(JSON.stringify(s)); c.id = uid(); c.title = (s.title || "未命名素材") + "（副本）"; c.createdAt = c.updatedAt = Date.now();
+      state.sources.push(c); state.selectedId = c.id; save(); renderAll(); toast("已复制素材");
+    };
+  }
+
+  function bindOutput(s, p) {
+    $("tabs").onclick = (e) => { const b = e.target.closest("button"); if (!b) return; state.tab = b.dataset.id; save(); renderOutput(); };
+    const out = $("outText");
+    if (out) out.oninput = (e) => {
+      s.outputs[p.id].text = e.target.value; touch(s);
+      const n = count(e.target.value); const m = $("meter");
+      m.textContent = m.textContent.replace(/^\d+/, String(n)); m.classList.toggle("over", n > p.limit);
+    };
+    const regen = $("regen"); if (regen) regen.onclick = () => runOne(s, p.id, true).then(renderAll);
+    const clr = $("clearOut"); if (clr) clr.onclick = () => { delete s.outputs[p.id]; touch(s); renderAll(); };
+    const c1 = $("copyOne"); if (c1) c1.onclick = () => copyText(s.outputs[p.id].text);
+    $("copyAll").onclick = () => copyText(bundle(s, false));
+    $("docBtn").onclick = () => saveDoc(s);
+    $("inboxBtn").onclick = () => pushInbox(s);
+  }
+
+  /* ---------- AI ---------- */
+  function cleanText(t) {
+    return String(t || "").replace(/^```[a-z]*\s*\n?/i, "").replace(/\n?```\s*$/, "").trim();
+  }
+  async function runOne(s, pid, single) {
+    const k = s.id + ":" + pid; const p = plat(pid);
+    if (running[k]) return;
+    if (!s.body.trim()) { toast("先写下原始素材"); return; }
+    if (!SDK || !SDK.ai || typeof SDK.ai.run !== "function") {
+      errors[k] = "AI 当前不可用：请在 3pace 中打开本小程序以使用隐身 AI 改写。你仍可编辑素材与已有结果。"; return;
+    }
+    const tone = TONES.find((t) => t.id === state.tone) || TONES[0];
+    const prev = s.outputs[pid] && s.outputs[pid].text;
+    running[k] = true; delete errors[k];
+    if (single) renderAll();
+    const system = [
+      "你是资深中文新媒体主编，擅长把同一份素材改写成适配不同平台调性的内容。",
+      `本次目标平台与格式要求：${p.spec}`,
+      `整体语气：${tone.desc}。`,
+      "严格忠于原始素材：不得编造素材中没有的数据、人名、时间、引用或经历；素材信息不足时宁可少写。",
+      "只输出可直接发布的正文本身，不要任何前言、解释、Markdown 代码块或「以下是…」之类的说明。"
+    ].join("\n");
+    const prompt = [
+      `素材标题：${s.title || "（无）"}`,
+      s.audience ? `目标读者：${s.audience}` : "",
+      `原始素材：\n${s.body}`,
+      single && prev ? `请生成一个与以下已有版本角度和表达明显不同的新版本：\n${prev}` : ""
+    ].filter(Boolean).join("\n\n");
+    try {
+      const res = await SDK.ai.run({ prompt, system, hidden: true });
+      if (!res || res.ok === false) throw new Error((res && (res.error || res.text)) || "AI 未返回结果");
+      const text = cleanText(res.text);
+      if (!text) throw new Error("AI 返回内容为空");
+      s.outputs[pid] = { text, at: Date.now(), model: res.model || "" };
+      touch(s);
+    } catch (e) {
+      errors[k] = `${p.label}改写失败：${(e && e.message) || "未知错误"}。可点击「重新生成」重试。`;
+    } finally {
+      delete running[k];
+    }
+  }
+  async function runAll(s) {
+    if (!s.body.trim()) { toast("先写下原始素材"); $("body") && $("body").focus(); return; }
+    const ids = state.platforms.slice();
+    if (!ids.includes(state.tab)) state.tab = ids[0];
+    // runOne marks `running` synchronously before its first await, so spinners render right away.
+    const tasks = ids.map((id) => runOne(s, id, false).then(() => refresh(s)));
+    renderAll();
+    await Promise.allSettled(tasks);
+    refresh(s);
+    const failed = ids.filter((id) => errors[s.id + ":" + id]).length;
+    toast(failed ? `完成 ${ids.length - failed} 个，${failed} 个失败` : `已改写 ${ids.length} 个平台`);
+  }
+
+  /* ---------- Export ---------- */
+  function bundle(s, md) {
+    const parts = PLATFORMS.filter((p) => s.outputs[p.id] && s.outputs[p.id].text)
+      .map((p) => md ? `## ${p.label}\n\n${s.outputs[p.id].text}` : `【${p.label}】\n${s.outputs[p.id].text}`);
+    return parts.join(md ? "\n\n---\n\n" : "\n\n————————\n\n");
+  }
+  async function copyText(text) {
+    try {
+      if (SDK && SDK.clipboard && SDK.clipboard.copyText) await SDK.clipboard.copyText(text);
+      else if (navigator.clipboard) await navigator.clipboard.writeText(text);
+      else throw new Error("no clipboard");
+      toast("已复制到剪贴板");
+    } catch (e) {
+      const ta = document.createElement("textarea"); ta.value = text; document.body.appendChild(ta); ta.select();
+      try { document.execCommand("copy"); toast("已复制到剪贴板"); } catch (err) { toast("复制失败，请手动选择"); }
+      ta.remove();
+    }
+  }
+  async function saveDoc(s) {
+    if (!SDK || !SDK.docs || !SDK.docs.create) { toast("需在 3pace 中使用文档功能"); return; }
+    const tone = (TONES.find((t) => t.id === state.tone) || TONES[0]).label;
+    const content = `# ${s.title || "未命名素材"} · 多平台改写\n\n> 语气：${tone}${s.audience ? " · 读者：" + s.audience : ""} · ${fmtTime(Date.now())}\n\n${bundle(s, true)}\n\n---\n\n## 原始素材\n\n${s.body}\n`;
+    try { await SDK.docs.create({ title: `改写 · ${s.title || fmtTime(Date.now())}`, content, category: "creation" }); toast("已保存到 3pace 文档"); }
+    catch (e) { toast("保存失败：" + ((e && e.message) || "未知错误")); }
+  }
+  async function pushInbox(s) {
+    if (!SDK || !SDK.inbox || !SDK.inbox.push) { toast("需在 3pace 中使用收件箱"); return; }
+    const done = PLATFORMS.filter((p) => s.outputs[p.id] && s.outputs[p.id].text);
+    try {
+      await SDK.inbox.push({
+        title: `待发布：${s.title || "未命名素材"}`,
+        summary: `已就绪 ${done.length} 个平台版本：${done.map((p) => p.label).join("、")}`,
+        severity: "info",
+        payload: { sourceId: s.id, outputs: Object.fromEntries(done.map((p) => [p.id, s.outputs[p.id].text])) }
+      });
+      toast("已推送到收件箱");
+    } catch (e) { toast("推送失败：" + ((e && e.message) || "未知错误")); }
+  }
+
+  /* ---------- Global events ---------- */
+  $("list").onclick = (e) => { const b = e.target.closest(".src"); if (!b) return; state.selectedId = b.dataset.id; save(); renderAll(); };
+  $("search").oninput = (e) => { query = e.target.value; renderList(); };
+  $("newBtn").onclick = () => {
+    const s = { id: uid(), title: "", body: "", audience: "", createdAt: Date.now(), updatedAt: Date.now(), outputs: {} };
+    state.sources.push(s); state.selectedId = s.id; query = ""; $("search").value = ""; save(); renderAll();
+    setTimeout(() => $("title") && $("title").focus(), 30);
+  };
+  $("resetBtn").onclick = () => {
+    if (!confirm("清空全部素材与改写结果？此操作不可撤销。")) return;
+    state.sources = []; state.selectedId = null; save(); renderAll(); toast("已清空");
+  };
+  $("themeBtn").onclick = () => {
+    const root = document.documentElement;
+    const dark = root.dataset.theme ? root.dataset.theme === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
+    root.dataset.theme = dark ? "light" : "dark";
+    try { localStorage.setItem(KEY + ":theme", root.dataset.theme); } catch (e) {}
+  };
+  document.addEventListener("keydown", (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") { const s = current(); if (s) { e.preventDefault(); runAll(s); } }
+  });
+
+  (async function init() {
+    try { const t = localStorage.getItem(KEY + ":theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) {}
+    await load();
+    state.sources.forEach((s) => { if (!s.outputs || typeof s.outputs !== "object") s.outputs = {}; });
+    if (!current() && state.sources.length) state.selectedId = state.sources[0].id;
+    renderAll();
+  })();
+})();
+</script>
+</body>
+</html>

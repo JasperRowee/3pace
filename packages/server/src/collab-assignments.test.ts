@@ -368,6 +368,8 @@ describe("3-Primitive Chorus3 Collaboration & Workflow Core", () => {
       "create_doc",
       "update_doc",
       "send_notifier_message",
+      "push_inbox_item",
+      "upload_local_file_to_docs",
     ]);
 
     const callRes = responses.find((r) => r.id === 3) as { result?: { content?: Array<{ text: string }> } };

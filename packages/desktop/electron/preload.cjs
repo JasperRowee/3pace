@@ -9,6 +9,12 @@ const pdfBridge = {
   printToPdf: (payload) => ipcRenderer.invoke("threePace:printToPdf", payload),
 };
 
+const clipboardBridge = {
+  copyFilesToClipboard: (filePaths) => ipcRenderer.invoke("desktop:copy-files-to-clipboard", filePaths),
+  sendTrustedWebContentsClick: (webContentsId, x, y) =>
+    ipcRenderer.invoke("desktop:webcontents-trusted-click", { webContentsId, x, y }),
+};
+
 const browserBridge = {
   browserDetach: (roomId) => ipcRenderer.invoke("threePace:browserDetach", roomId),
   browserDock: (roomId) => ipcRenderer.invoke("threePace:browserDock", roomId),
@@ -42,6 +48,7 @@ contextBridge.exposeInMainWorld("threePace", {
   setDockBadge: (count) => ipcRenderer.invoke("threePace:setDockBadge", Number(count) || 0),
   ...macPermBridge,
   ...pdfBridge,
+  ...clipboardBridge,
   ...browserBridge,
   ...incomingShareBridge,
   getPathForFile: (file) => {
@@ -57,6 +64,7 @@ contextBridge.exposeInMainWorld("threePaceDesktop", {
   isElectron: true,
   ...macPermBridge,
   ...pdfBridge,
+  ...clipboardBridge,
   ...browserBridge,
   ...incomingShareBridge,
 });

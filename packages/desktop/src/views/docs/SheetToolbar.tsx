@@ -10,7 +10,10 @@ import {
   Check,
   ChevronDown,
   Columns3,
+  Copy,
   Download,
+  FileDown,
+  Forward,
   Italic,
   Kanban,
   Loader2,
@@ -91,6 +94,8 @@ export interface SheetToolbarProps {
   canDeleteCol: boolean;
   importing?: boolean;
   exporting?: boolean;
+  exportingPdf?: boolean;
+  copied?: boolean;
   onUndo: () => void;
   onRedo: () => void;
   onFormulaFocus: () => void;
@@ -105,6 +110,9 @@ export interface SheetToolbarProps {
   onDeleteSelectedRows: () => void;
   onDeleteSelectedCols: () => void;
   onImportFile: (file: File) => void;
+  onCopySheet?: () => void;
+  onForwardSheet?: () => void;
+  onExportPdf?: () => void;
   onExportXlsx: () => void;
   onExportCsv: () => void;
 }
@@ -132,6 +140,8 @@ export function SheetToolbar({
   canDeleteCol,
   importing = false,
   exporting = false,
+  exportingPdf = false,
+  copied = false,
   onUndo,
   onRedo,
   onFormulaFocus,
@@ -146,6 +156,9 @@ export function SheetToolbar({
   onDeleteSelectedRows,
   onDeleteSelectedCols,
   onImportFile,
+  onCopySheet,
+  onForwardSheet,
+  onExportPdf,
   onExportXlsx,
   onExportCsv,
 }: SheetToolbarProps) {
@@ -565,8 +578,8 @@ export function SheetToolbar({
           </button>
         </div>
 
-        {/* Right .xlsx / .csv Import & Export Actions */}
-        <div className="flex shrink-0 items-center gap-0.5">
+        {/* Right Copy / Forward / Export Actions */}
+        <div className="flex shrink-0 items-center gap-1">
           <input
             ref={fileInputRef}
             type="file"
@@ -578,15 +591,72 @@ export function SheetToolbar({
               e.target.value = "";
             }}
           />
+          {onCopySheet ? (
+            <button
+              type="button"
+              title={copied ? "已复制，可直接 ⌘V 粘贴" : "复制表格文件或内容"}
+              onClick={onCopySheet}
+              className="inline-flex h-6.5 items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium transition-colors cursor-pointer"
+              style={{
+                background: copied
+                  ? isDark
+                    ? "rgba(34, 197, 94, 0.16)"
+                    : "rgba(22, 163, 74, 0.10)"
+                  : isDark
+                    ? "rgba(255,255,255,0.05)"
+                    : "rgba(0,0,0,0.03)",
+                border: copied
+                  ? "0.5px solid rgba(22, 163, 74, 0.35)"
+                  : isDark
+                    ? "0.5px solid rgba(255,255,255,0.08)"
+                    : "0.5px solid rgba(0,0,0,0.06)",
+                color: copied ? "var(--status-online)" : "var(--ink-primary)",
+              }}
+            >
+              {copied ? <Check size={11.5} strokeWidth={2.2} /> : <Copy size={11.5} />}
+              <span>{copied ? "已复制" : "复制"}</span>
+            </button>
+          ) : null}
+          {onForwardSheet ? (
+            <button
+              type="button"
+              title="转发到聊天"
+              onClick={onForwardSheet}
+              className="inline-flex h-6.5 items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium transition-colors cursor-pointer hover:bg-black/[0.05] dark:hover:bg-white/[0.08]"
+              style={{
+                background: "transparent",
+                border: isDark ? "0.5px solid rgba(255,255,255,0.08)" : "0.5px solid rgba(0,0,0,0.06)",
+                color: "var(--ink-secondary)",
+              }}
+            >
+              <Forward size={11.5} />
+              <span>转发</span>
+            </button>
+          ) : null}
+          {onExportPdf ? (
+            <button
+              type="button"
+              disabled={exportingPdf}
+              title="导出 PDF"
+              onClick={onExportPdf}
+              className="inline-flex h-6.5 items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium transition-colors cursor-pointer disabled:opacity-50"
+              style={{
+                background: isDark ? "rgba(255,255,255,0.10)" : "#1F1F1F",
+                color: "#FFFFFF",
+              }}
+            >
+              {exportingPdf ? <Loader2 size={11.5} className="animate-spin" /> : <FileDown size={11.5} />}
+              <span>{exportingPdf ? "导出中…" : "导出 PDF"}</span>
+            </button>
+          ) : null}
           <button
             type="button"
-            disabled={readOnly || importing}
-            title="导入 .xlsx 或 .csv 文件"
-            onClick={() => fileInputRef.current?.click()}
+            title="导出 CSV"
+            onClick={onExportCsv}
             className={actionChipClass()}
           >
-            {importing ? <Loader2 size={12.5} className="animate-spin" /> : <Upload size={12.5} strokeWidth={1.65} />}
-            <span>{importing ? "导入中…" : "导入 .xlsx"}</span>
+            <Download size={12} strokeWidth={1.65} />
+            <span>导出 CSV</span>
           </button>
           <button
             type="button"
@@ -595,16 +665,18 @@ export function SheetToolbar({
             onClick={onExportXlsx}
             className={actionChipClass()}
           >
-            {exporting ? <Loader2 size={12.5} className="animate-spin" /> : <Download size={12.5} strokeWidth={1.65} />}
-            <span>{exporting ? "导出中…" : "导出 .xlsx"}</span>
+            {exporting ? <Loader2 size={12} className="animate-spin" /> : <Download size={12} strokeWidth={1.65} />}
+            <span>{exporting ? "导出中…" : ".xlsx"}</span>
           </button>
           <button
             type="button"
-            title="导出 CSV"
-            onClick={onExportCsv}
+            disabled={readOnly || importing}
+            title="导入 .xlsx 或 .csv 文件"
+            onClick={() => fileInputRef.current?.click()}
             className={actionChipClass()}
           >
-            <span>CSV</span>
+            {importing ? <Loader2 size={12} className="animate-spin" /> : <Upload size={12} strokeWidth={1.65} />}
+            <span>{importing ? "导入中…" : "导入"}</span>
           </button>
         </div>
       </div>

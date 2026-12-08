@@ -18,6 +18,7 @@ import {
   ShareMenu,
   shell,
   systemPreferences,
+  webContents,
 } from "electron";
 import { createBrowserHost, isBrowserHostWindow } from "./browser-host.mjs";
 import { createHeadlessMiniAppPool } from "./miniapp-pool.mjs";
@@ -1571,6 +1572,103 @@ function registerIpcHandlers() {
     if (typeof absPath !== "string" || !absPath.trim()) return false;
     const resolvedPath = path.resolve(absPath.trim());
     return copyLocalPathToPasteboard(resolvedPath);
+  });
+
+  ipcMain.handle("desktop:copy-files-to-clipboard", async (_event, filePaths) => {
+    const existingPaths = Array.isArray(filePaths)
+      ? Array.from(
+          new Set(
+            filePaths
+              .filter((p) => typeof p === "string" && p.trim().length > 0)
+              .map((p) => path.resolve(p.trim()))
+              .filter((p) => {
+                try {
+                  return fs.existsSync(p);
+                } catch {
+                  return false;
+                }
+              }),
+          ),
+        )
+      : [];
+    if (existingPaths.length === 0) {
+      return { ok: false, count: 0, error: "没有可复制的本地文件" };
+    }
+    try {
+      if (process.platform === "darwin") {
+        const helper = resolveNativeInputHelper();
+        if (helper) {
+          try {
+            await execFileAsync(helper, ["copy-files", ...existingPaths], { timeout: 5000 });
+            return { ok: true, count: existingPaths.length };
+          } catch {
+            // Fall through to osascript fallback below
+          }
+        }
+        if (existingPaths.length === 1) {
+          try {
+            await execFileAsync(
+              "osascript",
+              ["-e", "on run argv", "-e", "set the clipboard to (POSIX file (item 1 of argv))", "-e", "end run", "--", existingPaths[0]],
+              { timeout: 4000 },
+            );
+            return { ok: true, count: 1 };
+          } catch {
+            const ok = copyLocalPathToPasteboard(existingPaths[0]);
+            return ok ? { ok: true, count: 1 } : { ok: false, count: 0, error: "写入剪贴板失败" };
+          }
+        }
+        // Multi-file JXA fallback when helper binary is not present in dev mode
+        const jxa = [
+          'ObjC.import("AppKit");',
+          'ObjC.import("Foundation");',
+          "function run(argv) {",
+          "  var pb = $.NSPasteboard.generalPasteboard;",
+          "  pb.clearContents;",
+          "  var objs = $.NSMutableArray.alloc.init;",
+          "  for (var i = 0; i < argv.length; i++) {",
+          "    objs.addObject($.NSURL.fileURLWithPath(argv[i]));",
+          "  }",
+          "  var ok = pb.writeObjects(objs);",
+          "  return ok ? '1' : '0';",
+          "}",
+        ].join("\n");
+        const { stdout } = await execFileAsync("osascript", ["-l", "JavaScript", "-e", jxa, "--", ...existingPaths], {
+          timeout: 5000,
+        });
+        const ok = String(stdout || "").trim() === "1";
+        return ok
+          ? { ok: true, count: existingPaths.length }
+          : { ok: false, count: 0, error: "写入多文件剪贴板失败" };
+      }
+      clipboard.writeText(existingPaths.join("\n"));
+      return { ok: true, count: existingPaths.length };
+    } catch (err) {
+      return { ok: false, count: 0, error: err instanceof Error ? err.message : "写入剪贴板失败" };
+    }
+  });
+
+  ipcMain.handle("desktop:webcontents-trusted-click", async (_event, payload) => {
+    const wcId = Number(payload?.webContentsId);
+    const x = Math.round(Number(payload?.x));
+    const y = Math.round(Number(payload?.y));
+    if (!Number.isFinite(wcId) || !Number.isFinite(x) || !Number.isFinite(y)) {
+      return { ok: false, error: "Invalid webContentsId or coordinates" };
+    }
+    try {
+      const wc = webContents.fromId(wcId);
+      if (!wc || wc.isDestroyed()) {
+        return { ok: false, error: "Target webContents not found or destroyed" };
+      }
+      wc.sendInputEvent({ type: "mouseMove", x, y });
+      await new Promise((r) => setTimeout(r, 15));
+      wc.sendInputEvent({ type: "mouseDown", x, y, button: "left", clickCount: 1 });
+      await new Promise((r) => setTimeout(r, 25));
+      wc.sendInputEvent({ type: "mouseUp", x, y, button: "left", clickCount: 1 });
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
   });
 
   ipcMain.handle("threePace:copyAttachmentToClipboard", async (_event, payload) => {

@@ -19,6 +19,7 @@ import {
 } from "../api.ts";
 import { SwipeBackScreen } from "../components/SwipeBackScreen.tsx";
 import { buildMobileDownloadUrl, resolveMobileFileUrl, shareExternally } from "../lib/nativeShare.ts";
+import { copyMobileFilesToClipboard } from "../lib/mobileClipboard.ts";
 
 export interface MobileFilePreviewTarget {
   attachment?: ChatAttachment;
@@ -81,6 +82,7 @@ export function MobileFilePreviewSheet({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [copying, setCopying] = useState(false);
   const [sharing, setSharing] = useState(false);
   const [shareToast, setShareToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -227,14 +229,30 @@ export function MobileFilePreviewSheet({
 
   if (!target) return null;
 
-  const handleCopyText = async () => {
-    if (!formattedText) return;
+  const handleCopyFile = async () => {
+    if (copying) return;
+    setCopying(true);
     try {
-      await navigator.clipboard.writeText(formattedText);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1500);
-    } catch {
-      // ignore clipboard errors
+      const res = await copyMobileFilesToClipboard(
+        [
+          {
+            url: rawCandidate || "",
+            mimeType: effectiveMime || undefined,
+            fileName,
+            fallbackText: formattedText ?? rawUrl ?? fileName,
+          },
+        ],
+        { apiBase: api.baseUrl },
+      );
+      if (res.ok) {
+        setCopied(true);
+        showShareToast("已复制");
+        window.setTimeout(() => setCopied(false), 2000);
+      } else if (res.error) {
+        showShareToast(res.error);
+      }
+    } finally {
+      setCopying(false);
     }
   };
 
@@ -334,33 +352,11 @@ export function MobileFilePreviewSheet({
             </div>
 
             <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-              {formattedText !== null && (
-                <button
-                  type="button"
-                  onClick={() => void handleCopyText()}
-                  aria-label="复制内容"
-                  className="tp-tap"
-                  style={{
-                    height: 30,
-                    minHeight: 30,
-                    padding: "0 10px",
-                    borderRadius: 999,
-                    border: "0.5px solid var(--m-border)",
-                    background: "var(--m-surface)",
-                    color: "var(--m-ink-2)",
-                    fontSize: 12,
-                    fontWeight: 500,
-                    gap: 4,
-                  }}
-                >
-                  {copied ? <Check size={12.5} /> : <Copy size={12.5} />}
-                  <span>{copied ? "已复制" : "复制"}</span>
-                </button>
-              )}
-
               <button
                 type="button"
-                onClick={() => onForward(target)}
+                disabled={copying}
+                onClick={() => void handleCopyFile()}
+                aria-label="复制文件"
                 className="tp-tap"
                 style={{
                   height: 30,
@@ -368,8 +364,37 @@ export function MobileFilePreviewSheet({
                   padding: "0 12px",
                   borderRadius: 999,
                   border: "none",
-                  background: "var(--m-capsule-bg)",
-                  color: "var(--m-capsule-ink)",
+                  background: copied ? "rgba(16, 185, 129, 0.92)" : "var(--m-capsule-bg)",
+                  color: copied ? "#FFFFFF" : "var(--m-capsule-ink)",
+                  fontSize: 12,
+                  fontWeight: 550,
+                  gap: 4,
+                  opacity: copying ? 0.65 : 1,
+                }}
+              >
+                {copying ? (
+                  <Loader2 size={12.5} className="animate-spin" />
+                ) : copied ? (
+                  <Check size={12.5} strokeWidth={2.3} />
+                ) : (
+                  <Copy size={12.5} />
+                )}
+                <span>{copied ? "已复制" : "复制"}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onForward(target)}
+                aria-label="转发"
+                className="tp-tap"
+                style={{
+                  height: 30,
+                  minHeight: 30,
+                  padding: "0 10px",
+                  borderRadius: 999,
+                  border: "0.5px solid var(--m-border)",
+                  background: "var(--m-surface)",
+                  color: "var(--m-ink-2)",
                   fontSize: 12,
                   fontWeight: 500,
                   gap: 4,
@@ -644,7 +669,7 @@ export function MobileFilePreviewSheet({
           </div>
         )}
 
-        {/* Bottom Action Bar: Forward to 3pace + Share to Other Apps + Download */}
+        {/* Bottom Action Bar: Copy (Primary) + Forward + Share + Download */}
         <div
           className="tp-hairline-t tp-safe-bottom"
           style={{
@@ -658,7 +683,8 @@ export function MobileFilePreviewSheet({
         >
           <button
             type="button"
-            onClick={() => onForward(target)}
+            disabled={copying}
+            onClick={() => void handleCopyFile()}
             className="tp-tap"
             style={{
               flex: 1,
@@ -668,28 +694,32 @@ export function MobileFilePreviewSheet({
               padding: "0 12px",
               borderRadius: 12,
               border: "none",
-              background: "var(--m-capsule-bg)",
-              color: "var(--m-capsule-ink)",
+              background: copied ? "rgba(16, 185, 129, 0.92)" : "var(--m-capsule-bg)",
+              color: copied ? "#FFFFFF" : "var(--m-capsule-ink)",
               fontSize: 13,
-              fontWeight: 550,
+              fontWeight: 600,
               gap: 5,
               overflow: "hidden",
+              opacity: copying ? 0.65 : 1,
             }}
           >
-            <Forward size={14} style={{ flexShrink: 0 }} />
+            {copying ? (
+              <Loader2 size={14} className="animate-spin" style={{ flexShrink: 0 }} />
+            ) : copied ? (
+              <Check size={14} strokeWidth={2.4} style={{ flexShrink: 0 }} />
+            ) : (
+              <Copy size={14} style={{ flexShrink: 0 }} />
+            )}
             <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-              转发到 3pace
+              {copied ? "已复制" : "复制"}
             </span>
           </button>
 
           <button
             type="button"
-            disabled={sharing}
-            onClick={() => void handleExternalShare()}
+            onClick={() => onForward(target)}
             className="tp-tap"
             style={{
-              flex: 1,
-              minWidth: 0,
               height: 40,
               minHeight: 40,
               padding: "0 12px",
@@ -700,7 +730,30 @@ export function MobileFilePreviewSheet({
               fontSize: 13,
               fontWeight: 500,
               gap: 5,
-              overflow: "hidden",
+              flexShrink: 0,
+            }}
+          >
+            <Forward size={14} style={{ flexShrink: 0 }} />
+            <span>转发</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={sharing}
+            onClick={() => void handleExternalShare()}
+            className="tp-tap"
+            style={{
+              height: 40,
+              minHeight: 40,
+              padding: "0 12px",
+              borderRadius: 12,
+              border: "0.5px solid var(--m-border)",
+              background: "var(--m-subtle)",
+              color: "var(--m-ink)",
+              fontSize: 13,
+              fontWeight: 500,
+              gap: 5,
+              flexShrink: 0,
             }}
           >
             {sharing ? (
@@ -708,9 +761,7 @@ export function MobileFilePreviewSheet({
             ) : (
               <Share2 size={14} style={{ flexShrink: 0 }} />
             )}
-            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-              {sharing ? "正在分享…" : "分享到其他 App"}
-            </span>
+            <span>{sharing ? "分享中…" : "分享"}</span>
           </button>
 
           {(downloadUrl || rawUrl) && (

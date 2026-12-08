@@ -6799,6 +6799,18 @@ export class P2pSyncCoordinator {
 
       let upsertedMessageId: string | null = null;
       const botIdToMatch = matchedBot?.id || incomingBotId || "";
+      const matchSameBot = (m: Message): boolean => {
+        if (m.role !== "bot" || m.isRemoteFriend === true) return false;
+        if (botIdToMatch && m.senderBotId) {
+          return (
+            m.senderBotId === botIdToMatch ||
+            m.senderBotId.endsWith(`:${botIdToMatch}`) ||
+            botIdToMatch.endsWith(`:${m.senderBotId}`)
+          );
+        }
+        const targetBotName = (matchedBot?.name || incomingBotName || "").trim().toLowerCase();
+        return Boolean(targetBotName && (m.senderName || "").trim().toLowerCase() === targetBotName);
+      };
       if (resolvedThread && errorText) {
         const list = (snap.messagesByThread[resolvedThread.id] ??= []);
         const errMsgId = messageId || makeId("p2p_bot_err");
@@ -6838,8 +6850,19 @@ export class P2pSyncCoordinator {
           streaming?: boolean;
           toolCalls?: P2pBotTurnStatusToolCall[];
         };
-        let target = (messageId ? list.find((m) => m.id === messageId) : undefined) as RemoteLiveMessage | undefined;
-        if (!target && botIdToMatch) {
+        const turnRefTime = startedAt ?? at;
+        const alreadyHasFinalReply = list.some((m) => {
+          const msgWithStream = m as RemoteLiveMessage;
+          if (msgWithStream.id.startsWith("p2p_live_")) return false;
+          if (msgWithStream.streaming === true) return false;
+          if (!matchSameBot(msgWithStream)) return false;
+          return (msgWithStream.createdAt ?? 0) >= turnRefTime - 5_000;
+        });
+
+        let target = alreadyHasFinalReply
+          ? undefined
+          : ((messageId ? list.find((m) => m.id === messageId) : undefined) as RemoteLiveMessage | undefined);
+        if (!alreadyHasFinalReply && !target && botIdToMatch) {
           for (let i = list.length - 1; i >= 0; i -= 1) {
             const candidate = list[i] as RemoteLiveMessage;
             if (candidate.role === "bot" && candidate.streaming === true && candidate.senderBotId === botIdToMatch) {
@@ -6854,7 +6877,7 @@ export class P2pSyncCoordinator {
           Boolean(target!.senderBotId) &&
           snap.bots.some((b) => b.id === target!.senderBotId && b.isRemoteFriendBot !== true);
 
-        if (!target) {
+        if (!alreadyHasFinalReply && !target) {
           const liveId = messageId || makeId("p2p_live");
           target = {
             id: liveId,
@@ -6870,7 +6893,7 @@ export class P2pSyncCoordinator {
             createdAt: startedAt ?? at,
           };
           list.push(target);
-        } else if (!isLocalOwnedBotMsg) {
+        } else if (!alreadyHasFinalReply && target && !isLocalOwnedBotMsg) {
           if (partialText) {
             const existingLen = (target.text || "").trim().length;
             const incomingLen = partialText.trim().length;
@@ -6885,7 +6908,7 @@ export class P2pSyncCoordinator {
           target.streaming = true;
         }
 
-        if (target && !isLocalOwnedBotMsg) {
+        if (!alreadyHasFinalReply && target && !isLocalOwnedBotMsg) {
           if (sanitizedToolCalls.length > 0) {
             target.toolCalls = sanitizedToolCalls;
           }
@@ -6923,73 +6946,72 @@ export class P2pSyncCoordinator {
           helpers.emitMessage(target);
           upsertedMessageId = target.id;
         }
-      } else if (resolvedThread && (rawPhase === "idle" || !busy)) {
-        const list = snap.messagesByThread[resolvedThread.id] ?? [];
-        const matches: Array<Message & { streaming?: boolean }> = [];
-        const matchSameBot = (m: Message): boolean => {
-          if (m.role !== "bot" || m.isRemoteFriend === true) return false;
-          if (botIdToMatch && m.senderBotId) {
-            return (
-              m.senderBotId === botIdToMatch ||
-              m.senderBotId.endsWith(`:${botIdToMatch}`) ||
-              botIdToMatch.endsWith(`:${m.senderBotId}`)
-            );
-          }
-          const targetBotName = (matchedBot?.name || incomingBotName || "").trim().toLowerCase();
-          return Boolean(targetBotName && (m.senderName || "").trim().toLowerCase() === targetBotName);
-        };
-        if (messageId) {
-          const byId = list.find((m) => m.id === messageId) as (Message & { streaming?: boolean }) | undefined;
-          if (byId) matches.push(byId);
+      } else if (rawPhase === "idle" || !busy) {
+        const threadIdsToClean = new Set<string>(Object.keys(snap.messagesByThread));
+        if (resolvedThread) {
+          threadIdsToClean.add(resolvedThread.id);
         }
-        for (const m of list) {
-          const msgWithStream = m as Message & { streaming?: boolean };
-          if (matches.includes(msgWithStream)) continue;
-          const isStreamingMatch =
-            Boolean(botIdToMatch) &&
-            msgWithStream.role === "bot" &&
-            msgWithStream.streaming === true &&
-            msgWithStream.senderBotId === botIdToMatch;
-          const isEmptyLivePlaceholderMatch =
-            msgWithStream.id.startsWith("p2p_live_") &&
-            !(msgWithStream.text || "").trim() &&
-            matchSameBot(msgWithStream);
-          if (isStreamingMatch || isEmptyLivePlaceholderMatch) {
-            matches.push(msgWithStream);
+        for (const tid of threadIdsToClean) {
+          const list = snap.messagesByThread[tid] ?? [];
+          if (list.length === 0) continue;
+          const matches: Array<Message & { streaming?: boolean }> = [];
+          if (messageId && (!resolvedThread || tid === resolvedThread.id)) {
+            const byId = list.find((m) => m.id === messageId) as (Message & { streaming?: boolean }) | undefined;
+            if (byId) matches.push(byId);
           }
-        }
-        const ghostIdsToRemove = new Set<string>();
-        for (const existing of matches) {
-          const isLocalOwnedBotMsg =
-            existing.role === "bot" &&
-            Boolean(existing.senderBotId) &&
-            snap.bots.some((b) => b.id === existing.senderBotId && b.isRemoteFriendBot !== true);
-          if (isLocalOwnedBotMsg) continue;
-          if (existing.id.startsWith("p2p_live_") && !(existing.text || "").trim()) {
-            ghostIdsToRemove.add(existing.id);
-            removedGhostIds.push({ threadId: resolvedThread.id, messageId: existing.id });
-            continue;
-          }
-          existing.streaming = false;
-          if (existing.role === "bot") {
-            existing.isRemoteFriend = false;
-          }
-          if (existing.liveTaskCard) {
-            if ((existing.text || "").trim().length > 0) {
-              existing.liveTaskCard = {
-                ...existing.liveTaskCard,
-                phase: "completed",
-                updatedAt: Date.now(),
-              };
-            } else {
-              existing.liveTaskCard = null;
+          for (const m of list) {
+            const msgWithStream = m as Message & { streaming?: boolean };
+            if (matches.includes(msgWithStream)) continue;
+            const isStreamingMatch =
+              msgWithStream.role === "bot" &&
+              msgWithStream.streaming === true &&
+              matchSameBot(msgWithStream);
+            const isEmptyLivePlaceholderMatch =
+              msgWithStream.id.startsWith("p2p_live_") &&
+              !(msgWithStream.text || "").trim() &&
+              matchSameBot(msgWithStream);
+            const isRunningLiveTaskCardMatch =
+              msgWithStream.id.startsWith("p2p_live_") &&
+              msgWithStream.liveTaskCard?.phase === "running" &&
+              matchSameBot(msgWithStream);
+            if (isStreamingMatch || isEmptyLivePlaceholderMatch || isRunningLiveTaskCardMatch) {
+              matches.push(msgWithStream);
             }
           }
-          helpers.emitMessage(existing);
-          upsertedMessageId = existing.id;
-        }
-        if (ghostIdsToRemove.size > 0) {
-          snap.messagesByThread[resolvedThread.id] = list.filter((m) => !ghostIdsToRemove.has(m.id));
+          if (matches.length === 0) continue;
+          const ghostIdsToRemove = new Set<string>();
+          for (const existing of matches) {
+            const isLocalOwnedBotMsg =
+              existing.role === "bot" &&
+              Boolean(existing.senderBotId) &&
+              snap.bots.some((b) => b.id === existing.senderBotId && b.isRemoteFriendBot !== true);
+            if (isLocalOwnedBotMsg) continue;
+            if (existing.id.startsWith("p2p_live_") && !(existing.text || "").trim()) {
+              ghostIdsToRemove.add(existing.id);
+              removedGhostIds.push({ threadId: tid, messageId: existing.id });
+              continue;
+            }
+            existing.streaming = false;
+            if (existing.role === "bot") {
+              existing.isRemoteFriend = false;
+            }
+            if (existing.liveTaskCard) {
+              if ((existing.text || "").trim().length > 0) {
+                existing.liveTaskCard = {
+                  ...existing.liveTaskCard,
+                  phase: "completed",
+                  updatedAt: Date.now(),
+                };
+              } else {
+                existing.liveTaskCard = null;
+              }
+            }
+            helpers.emitMessage(existing);
+            upsertedMessageId = existing.id;
+          }
+          if (ghostIdsToRemove.size > 0) {
+            snap.messagesByThread[tid] = list.filter((m) => !ghostIdsToRemove.has(m.id));
+          }
         }
       }
 
@@ -9241,17 +9263,19 @@ export class P2pSyncCoordinator {
         const incomingThreadId = result.threadId;
         const incomingMessage = result.message;
         const incomingPeerRunContext = envelope.peerRunContext ?? null;
-        void Promise.resolve()
-          .then(() => {
-            dispatchIncomingPeerMessageToLocalBots(
-              this.store,
-              incomingThreadId,
-              incomingMessage,
-              undefined,
-              incomingPeerRunContext,
-            );
-          })
-          .catch(() => {});
+        if (!incomingMessage.isNotifier) {
+          void Promise.resolve()
+            .then(() => {
+              dispatchIncomingPeerMessageToLocalBots(
+                this.store,
+                incomingThreadId,
+                incomingMessage,
+                undefined,
+                incomingPeerRunContext,
+              );
+            })
+            .catch(() => {});
+        }
       }
       const snapForPush = this.store.getSnapshot();
       const myName = snapForPush.me.name;

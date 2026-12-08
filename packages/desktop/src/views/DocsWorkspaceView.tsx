@@ -13,6 +13,8 @@ import {
 import { Button, IconButton, SplitPane, cn } from "@3pace/ui";
 import {
   ArrowLeft,
+  Check,
+  Copy,
   ExternalLink,
   FileText,
   Globe,
@@ -25,7 +27,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { EmptyState } from "../components/Page.tsx";
 import { ShareAccessModal } from "../components/ShareAccessModal.tsx";
-import { desktopApi, normalizeNodeId } from "../lib/api.ts";
+import { copyItemsToSystemClipboard, desktopApi, normalizeNodeId } from "../lib/api.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
 import { ArchiveFileViewer } from "./docs/ArchiveFileViewer.tsx";
 import { SlideEditor } from "./docs/BoardAndSlideEditors.tsx";
@@ -170,6 +172,7 @@ export function DocsWorkspaceView() {
   const [shareOpen, setShareOpen] = useState(false);
   const [deletingDoc, setDeletingDoc] = useState(false);
   const [confirmDeleteDoc, setConfirmDeleteDoc] = useState(false);
+  const [copiedActiveDoc, setCopiedActiveDoc] = useState(false);
   const [workspaceNotice, setWorkspaceNotice] = useState<{ tone: "err" | "info"; text: string } | null>(null);
 
   const prevDocIdRef = useRef<string | null>(activeDocId);
@@ -742,6 +745,33 @@ export function DocsWorkspaceView() {
               </button>
             ) : !isCodeMode && activeDoc ? (
               <>
+                <button
+                  type="button"
+                  title={copiedActiveDoc ? "已复制，可直接 ⌘V 粘贴" : "复制当前文件（可直接 ⌘V 粘贴）"}
+                  className="tp-press inline-flex h-7 items-center gap-1 rounded-[7px] px-2.5 transition-colors hover:bg-[var(--bg-subtle)] cursor-pointer"
+                  style={{
+                    fontSize: 12.5,
+                    fontWeight: 450,
+                    color: copiedActiveDoc ? "var(--status-online)" : "var(--ink-secondary)",
+                    background: copiedActiveDoc ? "rgba(22, 163, 74, 0.08)" : undefined,
+                  }}
+                  onClick={async () => {
+                    const res = await copyItemsToSystemClipboard({
+                      docIds: [activeDoc.id],
+                      fallbackText: activeDoc.content || activeDoc.title,
+                    });
+                    if (res.ok) {
+                      setCopiedActiveDoc(true);
+                      showWorkspaceNotice("info", "已复制 1 个文件，可直接 ⌘V 粘贴");
+                      window.setTimeout(() => setCopiedActiveDoc(false), 1800);
+                    } else {
+                      showWorkspaceNotice("err", res.error || "复制失败");
+                    }
+                  }}
+                >
+                  {copiedActiveDoc ? <Check size={13} strokeWidth={2.2} /> : <Copy size={13} strokeWidth={1.65} />}
+                  <span>{copiedActiveDoc ? "已复制" : "复制"}</span>
+                </button>
                 {activeDocReadOnly ? (
                   <span
                     className="inline-flex h-7 items-center gap-1.5 rounded-[7px] px-2.5"

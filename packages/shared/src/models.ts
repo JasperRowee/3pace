@@ -917,6 +917,12 @@ export interface Message {
   needsStartApproval?: boolean;
   /** User ID that triggered this bot reply (e.g. "me" or P2P friend ID) */
   triggeredByUserId?: string;
+  /** Silent custom-sender notification message (0 AI cost, never wakes bots by default) */
+  isNotifier?: boolean;
+  /** Optional badge label rendered next to a notifier's senderName (e.g. "通知器") */
+  notifierBadge?: string | null;
+  /** Optional accent color for a notifier badge/avatar */
+  notifierColor?: string | null;
   createdAt: number;
 }
 

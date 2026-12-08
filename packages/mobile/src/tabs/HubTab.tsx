@@ -18,6 +18,7 @@ import {
   ChevronRight,
   Clock,
   Code2,
+  Copy,
   FileCode2,
   FileSpreadsheet,
   FileText,
@@ -28,6 +29,7 @@ import {
   GitBranch,
   Globe,
   Layers,
+  ListChecks,
   Loader2,
   Play,
   Plug,
@@ -41,6 +43,7 @@ import {
 import { getAuthHeaders, type MobileApiClient } from "../api.ts";
 import { flattenLocalTree, formatShortTime } from "../format.ts";
 import { useMobileI18n } from "../lib/i18n.tsx";
+import { buildDocClipboardItem, copyMobileFilesToClipboard } from "../lib/mobileClipboard.ts";
 import { MobileRootHeader, type CapsuleOption, type ConnectionState } from "../MobileHeader.tsx";
 import { MobileShareSheet } from "../screens/MobileShareSheet.tsx";
 import { NeedsYouSheet } from "../screens/NeedsYouSheet.tsx";
@@ -177,6 +180,11 @@ export function HubTab({
   const [treesByFolder, setTreesByFolder] = useState<Record<string, LocalFileNode[]>>({});
   const [uploadingPdf, setUploadingPdf] = useState(false);
   const [pdfUploadFeedback, setPdfUploadFeedback] = useState<string | null>(null);
+  const [docSelectMode, setDocSelectMode] = useState(false);
+  const [selectedDocIds, setSelectedDocIds] = useState<Record<string, boolean>>({});
+  const [copiedDocId, setCopiedDocId] = useState<string | null>(null);
+  const [batchCopyingDocs, setBatchCopyingDocs] = useState(false);
+  const [docCopyToast, setDocCopyToast] = useState<string | null>(null);
   const pdfInputRef = useRef<HTMLInputElement | null>(null);
   const [shareTarget, setShareTarget] = useState<{
     kind: "doc" | "mini_app";
@@ -188,6 +196,72 @@ export function HubTab({
     sharedByName?: string | null;
     isOwner?: boolean;
   } | null>(null);
+
+  const showDocCopyToast = (msg: string) => {
+    setDocCopyToast(msg);
+    window.setTimeout(() => setDocCopyToast((cur) => (cur === msg ? null : cur)), 2000);
+  };
+
+  const resolveClipboardItemForDoc = async (doc: DocItem) => {
+    let targetDoc = doc;
+    if (
+      doc.kind !== "pdf" &&
+      doc.kind !== "file" &&
+      doc.kind !== "folder" &&
+      !(doc.content && doc.content.trim()) &&
+      !(doc.sheets && doc.sheets.length > 0)
+    ) {
+      try {
+        const fullDoc = await api.fetchDoc(doc.id);
+        if (fullDoc) targetDoc = fullDoc;
+      } catch {
+        // Fall back to summary doc
+      }
+    }
+    return buildDocClipboardItem(targetDoc, api.baseUrl);
+  };
+
+  const handleQuickCopyDoc = async (doc: DocItem) => {
+    const item = await resolveClipboardItemForDoc(doc);
+    const res = await copyMobileFilesToClipboard([item], { apiBase: api.baseUrl });
+    if (res.ok) {
+      setCopiedDocId(doc.id);
+      showDocCopyToast(`已复制「${doc.title}」`);
+      window.setTimeout(() => setCopiedDocId((cur) => (cur === doc.id ? null : cur)), 2000);
+    } else if (res.error) {
+      showDocCopyToast(res.error);
+    }
+  };
+
+  const toggleSelectDocId = (docId: string) => {
+    setSelectedDocIds((prev) => {
+      const next = { ...prev };
+      if (next[docId]) delete next[docId];
+      else next[docId] = true;
+      return next;
+    });
+  };
+
+  const handleBatchCopySelectedDocs = async () => {
+    const ids = Object.keys(selectedDocIds).filter((id) => selectedDocIds[id]);
+    if (ids.length === 0 || batchCopyingDocs) return;
+    setBatchCopyingDocs(true);
+    try {
+      const targets = ids.map((id) => docById.get(id)).filter((d): d is DocItem => Boolean(d && d.kind !== "folder"));
+      if (targets.length === 0) return;
+      const items = await Promise.all(targets.map((d) => resolveClipboardItemForDoc(d)));
+      const res = await copyMobileFilesToClipboard(items, { apiBase: api.baseUrl });
+      if (res.ok) {
+        showDocCopyToast(`已复制 ${res.count || items.length} 项文件`);
+        setDocSelectMode(false);
+        setSelectedDocIds({});
+      } else {
+        showDocCopyToast(res.error || "批量复制失败");
+      }
+    } finally {
+      setBatchCopyingDocs(false);
+    }
+  };
 
   const botMap = useMemo(
     () => new Map<string, Bot>(snapshot.bots.map((b) => [b.id, b])),
@@ -953,6 +1027,31 @@ export function HubTab({
                 <FolderPlus size={11} />
                 <span>+ 文件夹</span>
               </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setDocSelectMode((v) => {
+                    if (v) setSelectedDocIds({});
+                    return !v;
+                  });
+                }}
+                className="tp-tap"
+                style={{
+                  height: 24,
+                  minHeight: 24,
+                  padding: "0 8px",
+                  borderRadius: 999,
+                  border: "0.5px solid var(--m-border)",
+                  background: docSelectMode ? "var(--m-capsule-bg)" : "var(--m-surface)",
+                  color: docSelectMode ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
+                  fontSize: 11,
+                  fontWeight: 600,
+                  gap: 4,
+                }}
+              >
+                <ListChecks size={11} />
+                <span>{docSelectMode ? "取消" : "批量复制"}</span>
+              </button>
             </div>
             <div className="tp-capsule-strip">
               {filterPills.map((p) => (
@@ -1405,34 +1504,63 @@ export function HubTab({
               docsList.map((doc) => {
                 const projName = doc.projectId ? projectMap.get(doc.projectId) : null;
                 const docCategory = getDocCategory(doc);
+                const isSelected = Boolean(selectedDocIds[doc.id]);
+                const isCopied = copiedDocId === doc.id;
                 return (
                   <button
                     key={doc.id}
                     type="button"
-                    onClick={() => onOpenDoc(doc.id)}
+                    onClick={() => {
+                      if (docSelectMode) {
+                        toggleSelectDocId(doc.id);
+                      } else {
+                        onOpenDoc(doc.id);
+                      }
+                    }}
                     className="tp-hairline-b"
                     style={{
                       width: "100%",
-                      minHeight: 54,
-                      padding: "9px 16px",
+                      minHeight: 60,
+                      padding: "11px 16px",
                       borderLeft: "none",
                       borderRight: "none",
                       borderTop: "none",
-                      background: "var(--m-canvas)",
+                      background: isSelected ? "var(--m-subtle)" : "var(--m-canvas)",
                       color: "var(--m-ink)",
                       display: "flex",
                       alignItems: "center",
-                      gap: 11,
+                      gap: 12,
                       textAlign: "left",
                       cursor: "pointer",
+                      transition: "background 120ms ease",
                     }}
                   >
+                    {docSelectMode && (
+                      <span
+                        aria-hidden="true"
+                        style={{
+                          width: 20,
+                          height: 20,
+                          borderRadius: 999,
+                          border: isSelected ? "none" : "1.5px solid var(--m-border-strong, var(--m-border))",
+                          background: isSelected ? "var(--m-capsule-bg)" : "transparent",
+                          color: isSelected ? "var(--m-capsule-ink)" : "transparent",
+                          display: "inline-flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          flexShrink: 0,
+                        }}
+                      >
+                        {isSelected ? <Check size={12} strokeWidth={2.6} /> : null}
+                      </span>
+                    )}
                     <span
                       style={{
-                        width: 34,
-                        height: 34,
-                        borderRadius: 10,
-                        background: doc.kind === "pdf" ? "rgba(239, 68, 68, 0.12)" : "var(--m-subtle)",
+                        width: 36,
+                        height: 36,
+                        borderRadius: 11,
+                        border: "0.5px solid var(--m-border)",
+                        background: doc.kind === "pdf" ? "rgba(239, 68, 68, 0.10)" : "var(--m-surface)",
                         color: doc.kind === "pdf" ? "#DC2626" : "var(--m-ink)",
                         display: "inline-flex",
                         alignItems: "center",
@@ -1446,8 +1574,9 @@ export function HubTab({
                       <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                         <span
                           style={{
-                            fontSize: 14,
+                            fontSize: 14.5,
                             fontWeight: 600,
+                            letterSpacing: "-0.01em",
                             overflow: "hidden",
                             textOverflow: "ellipsis",
                             whiteSpace: "nowrap",
@@ -1501,7 +1630,7 @@ export function HubTab({
                           </span>
                         )}
                       </div>
-                      <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 2 }}>
+                      <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 3 }}>
                         {[
                           doc.kind === "pdf" ? "PDF" : doc.kind.toUpperCase(),
                           doc.kind === "pdf" ? formatPdfSize(doc.pdfSizeBytes) : "",
@@ -1516,7 +1645,43 @@ export function HubTab({
                           .join(" · ")}
                       </div>
                     </div>
-                    {!doc.isRemoteShared && (
+                    {!docSelectMode && (
+                      <span
+                        role="button"
+                        tabIndex={0}
+                        aria-label={`复制 ${doc.title}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleQuickCopyDoc(doc);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            void handleQuickCopyDoc(doc);
+                          }
+                        }}
+                        style={{
+                          height: 26,
+                          padding: "0 8px",
+                          borderRadius: 999,
+                          border: "0.5px solid var(--m-border)",
+                          background: isCopied ? "rgba(16, 185, 129, 0.14)" : "var(--m-surface)",
+                          color: isCopied ? "#059669" : "var(--m-ink-2)",
+                          fontSize: 11,
+                          fontWeight: 600,
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 3,
+                          flexShrink: 0,
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {isCopied ? <Check size={11} strokeWidth={2.4} /> : <Copy size={11} />}
+                        <span>{isCopied ? "已复制" : "复制"}</span>
+                      </span>
+                    )}
+                    {!docSelectMode && !doc.isRemoteShared && (
                       <span
                         role="button"
                         tabIndex={0}
@@ -1565,7 +1730,7 @@ export function HubTab({
                         <Share2 size={12.5} />
                       </span>
                     )}
-                    <ChevronRight size={15} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />
+                    {!docSelectMode && <ChevronRight size={15} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />}
                   </button>
                 );
               })}
@@ -1575,34 +1740,63 @@ export function HubTab({
               sheetsList.map((sheet) => {
                 const projName = sheet.projectId ? projectMap.get(sheet.projectId) : null;
                 const sheetCategory = getDocCategory(sheet);
+                const isSelected = Boolean(selectedDocIds[sheet.id]);
+                const isCopied = copiedDocId === sheet.id;
                 return (
                   <button
                     key={sheet.id}
                     type="button"
-                    onClick={() => onOpenDoc(sheet.id)}
+                    onClick={() => {
+                      if (docSelectMode) {
+                        toggleSelectDocId(sheet.id);
+                      } else {
+                        onOpenDoc(sheet.id);
+                      }
+                    }}
                     className="tp-hairline-b"
                     style={{
                       width: "100%",
-                      minHeight: 54,
-                      padding: "9px 16px",
+                      minHeight: 60,
+                      padding: "11px 16px",
                       borderLeft: "none",
                       borderRight: "none",
                       borderTop: "none",
-                      background: "var(--m-canvas)",
+                      background: isSelected ? "var(--m-subtle)" : "var(--m-canvas)",
                       color: "var(--m-ink)",
                       display: "flex",
                       alignItems: "center",
-                      gap: 11,
+                      gap: 12,
                       textAlign: "left",
                       cursor: "pointer",
+                      transition: "background 120ms ease",
                     }}
                   >
+                    {docSelectMode && (
+                      <span
+                        aria-hidden="true"
+                        style={{
+                          width: 20,
+                          height: 20,
+                          borderRadius: 999,
+                          border: isSelected ? "none" : "1.5px solid var(--m-border-strong, var(--m-border))",
+                          background: isSelected ? "var(--m-capsule-bg)" : "transparent",
+                          color: isSelected ? "var(--m-capsule-ink)" : "transparent",
+                          display: "inline-flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          flexShrink: 0,
+                        }}
+                      >
+                        {isSelected ? <Check size={12} strokeWidth={2.6} /> : null}
+                      </span>
+                    )}
                     <span
                       style={{
-                        width: 34,
-                        height: 34,
-                        borderRadius: 10,
-                        background: "var(--m-subtle)",
+                        width: 36,
+                        height: 36,
+                        borderRadius: 11,
+                        border: "0.5px solid var(--m-border)",
+                        background: "var(--m-surface)",
                         color: "var(--m-ink)",
                         display: "inline-flex",
                         alignItems: "center",
@@ -1616,8 +1810,9 @@ export function HubTab({
                       <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                         <span
                           style={{
-                            fontSize: 14,
+                            fontSize: 14.5,
                             fontWeight: 600,
+                            letterSpacing: "-0.01em",
                             overflow: "hidden",
                             textOverflow: "ellipsis",
                             whiteSpace: "nowrap",
@@ -1667,7 +1862,7 @@ export function HubTab({
                           </span>
                         )}
                       </div>
-                      <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 2 }}>
+                      <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 3 }}>
                         表格 ·{" "}
                         {sheet.isRemoteShared
                           ? `来自 ${sheet.sharedByName || sheet.ownerName || "好友"}`
@@ -1677,7 +1872,43 @@ export function HubTab({
                         · {formatShortTime(sheet.updatedAt)}
                       </div>
                     </div>
-                    {!sheet.isRemoteShared && (
+                    {!docSelectMode && (
+                      <span
+                        role="button"
+                        tabIndex={0}
+                        aria-label={`复制 ${sheet.title}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleQuickCopyDoc(sheet);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            void handleQuickCopyDoc(sheet);
+                          }
+                        }}
+                        style={{
+                          height: 26,
+                          padding: "0 8px",
+                          borderRadius: 999,
+                          border: "0.5px solid var(--m-border)",
+                          background: isCopied ? "rgba(16, 185, 129, 0.14)" : "var(--m-surface)",
+                          color: isCopied ? "#059669" : "var(--m-ink-2)",
+                          fontSize: 11,
+                          fontWeight: 600,
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 3,
+                          flexShrink: 0,
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {isCopied ? <Check size={11} strokeWidth={2.4} /> : <Copy size={11} />}
+                        <span>{isCopied ? "已复制" : "复制"}</span>
+                      </span>
+                    )}
+                    {!docSelectMode && !sheet.isRemoteShared && (
                       <span
                         role="button"
                         tabIndex={0}
@@ -1726,7 +1957,7 @@ export function HubTab({
                         <Share2 size={12.5} />
                       </span>
                     )}
-                    <ChevronRight size={15} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />
+                    {!docSelectMode && <ChevronRight size={15} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />}
                   </button>
                 );
               })}
@@ -2751,6 +2982,115 @@ export function HubTab({
           </div>
         );
       })()}
+
+      {docSelectMode && (() => {
+        const selectableDocs = [
+          ...(showDocs ? docsList : []),
+          ...(showSheets ? sheetsList : []),
+        ];
+        const selectedCount = Object.keys(selectedDocIds).filter((id) => selectedDocIds[id]).length;
+        const allSelected = selectableDocs.length > 0 && selectableDocs.every((d) => selectedDocIds[d.id]);
+        return (
+          <div
+            style={{
+              position: "fixed",
+              left: 14,
+              right: 14,
+              bottom: "calc(var(--m-tabbar-h, 88px) + max(var(--tp-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)) + 8px)",
+              zIndex: 85,
+              padding: "10px 12px",
+              borderRadius: 16,
+              border: "0.5px solid var(--m-border)",
+              background: "var(--m-surface)",
+              boxShadow: "0 10px 28px rgba(0,0,0,0.14)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+            }}
+          >
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+              <button
+                type="button"
+                onClick={() => {
+                  if (allSelected) {
+                    setSelectedDocIds({});
+                  } else {
+                    const next: Record<string, boolean> = {};
+                    selectableDocs.forEach((d) => {
+                      next[d.id] = true;
+                    });
+                    setSelectedDocIds(next);
+                  }
+                }}
+                className="tp-tap"
+                style={{
+                  height: 30,
+                  minHeight: 30,
+                  padding: "0 10px",
+                  borderRadius: 999,
+                  border: "0.5px solid var(--m-border)",
+                  background: "var(--m-canvas)",
+                  color: "var(--m-ink)",
+                  fontSize: 12,
+                  fontWeight: 550,
+                }}
+              >
+                {allSelected ? "取消全选" : "全选"}
+              </button>
+              <span className="tp-tabular" style={{ fontSize: 12.5, fontWeight: 550, color: "var(--m-ink-2)" }}>
+                已选 {selectedCount} 项
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={selectedCount === 0 || batchCopyingDocs}
+              onClick={() => void handleBatchCopySelectedDocs()}
+              className="tp-tap"
+              style={{
+                height: 34,
+                minHeight: 34,
+                padding: "0 14px",
+                borderRadius: 999,
+                border: "none",
+                background: "var(--m-capsule-bg)",
+                color: "var(--m-capsule-ink)",
+                fontSize: 12.5,
+                fontWeight: 600,
+                gap: 5,
+                opacity: selectedCount === 0 || batchCopyingDocs ? 0.5 : 1,
+              }}
+            >
+              {batchCopyingDocs ? <Loader2 size={13} className="animate-spin" /> : <Copy size={13} />}
+              <span>{batchCopyingDocs ? "复制中…" : `批量复制 (${selectedCount})`}</span>
+            </button>
+          </div>
+        );
+      })()}
+
+      {docCopyToast && (
+        <div
+          role="status"
+          style={{
+            position: "fixed",
+            left: "50%",
+            bottom: "calc(var(--m-tabbar-h, 88px) + max(var(--tp-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)) + 64px)",
+            transform: "translateX(-50%)",
+            zIndex: 95,
+            padding: "8px 14px",
+            borderRadius: 999,
+            background: "var(--m-capsule-bg, #111315)",
+            color: "var(--m-capsule-ink, #FFFFFF)",
+            fontSize: 12.5,
+            fontWeight: 550,
+            boxShadow: "0 8px 22px rgba(0,0,0,0.18)",
+            whiteSpace: "nowrap",
+            pointerEvents: "none",
+          }}
+        >
+          {docCopyToast}
+        </div>
+      )}
 
       {shareTarget && (
         <MobileShareSheet

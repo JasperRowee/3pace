@@ -7,6 +7,7 @@ import {
   ChevronRight,
   Clapperboard,
   Code2,
+  Copy,
   Download,
   ExternalLink,
   Eye,
@@ -25,6 +26,7 @@ import { SwipeBackScreen } from "../components/SwipeBackScreen.tsx";
 import { computeSimpleDiff } from "../format.ts";
 import { isDocReadOnly } from "../lib/docPermissions.ts";
 import { buildMobileDownloadUrl, resolveMobileFileUrl, shareExternally } from "../lib/nativeShare.ts";
+import { buildDocClipboardItem, copyMobileFilesToClipboard, openDocExportPdf } from "../lib/mobileClipboard.ts";
 import { MobileShareSheet } from "./MobileShareSheet.tsx";
 
 const KIND_BADGE_LABELS: Record<DocKind, string> = {
@@ -175,6 +177,8 @@ export function DocAndCodeViewer({
   const [shareSheetOpen, setShareSheetOpen] = useState(false);
   const [exportingPdf, setExportingPdf] = useState(false);
   const [sharingPdf, setSharingPdf] = useState(false);
+  const [copiedDoc, setCopiedDoc] = useState(false);
+  const [copyingDoc, setCopyingDoc] = useState(false);
   const [pdfFeedback, setPdfFeedback] = useState<string | null>(null);
   const [slideIdx, setSlideIdx] = useState(0);
   const [designSubView, setDesignSubView] = useState<"preview" | "source">("preview");
@@ -296,32 +300,42 @@ export function DocAndCodeViewer({
     await api.revertReviewDiff(matchingDiff.id, decision);
   };
 
+  const handleCopyCurrent = async () => {
+    if (copyingDoc) return;
+    setCopyingDoc(true);
+    try {
+      const item = doc
+        ? buildDocClipboardItem(doc, api.baseUrl, { content: draft })
+        : {
+            url: "",
+            mimeType: "text/plain",
+            fileName: localFile?.title || "code.txt",
+            fallbackText: effectiveCodeText,
+          };
+      const res = await copyMobileFilesToClipboard([item], { apiBase: api.baseUrl });
+      if (res.ok) {
+        setCopiedDoc(true);
+        window.setTimeout(() => setCopiedDoc(false), 2000);
+      }
+    } finally {
+      setCopyingDoc(false);
+    }
+  };
+
   const handleExportPdf = async () => {
     if (!doc || exportingPdf) return;
     setExportingPdf(true);
     setPdfFeedback(null);
     try {
-      const res = await api.exportDocPdf(doc.id, {
-        filename: `${(doc.title || "document").trim()}.pdf`,
-      });
-      if (res.ok && res.url) {
-        const a = document.createElement("a");
-        a.href = res.url;
-        a.download = res.filename || `${doc.title || "document"}.pdf`;
-        a.target = "_blank";
-        a.rel = "noopener noreferrer";
-        a.click();
-        setPdfFeedback("已导出");
-      } else {
-        setPdfFeedback(res.error || "导出失败");
-      }
-      setTimeout(() => setPdfFeedback(null), 2400);
+      openDocExportPdf(doc.id, api.baseUrl);
+      setPdfFeedback("已导出 PDF");
+      setTimeout(() => setPdfFeedback(null), 2200);
     } finally {
       setExportingPdf(false);
     }
   };
 
-  const canExportPdf = Boolean(doc && (doc.kind === "pdf_template" || doc.kind === "doc" || doc.kind === "slide"));
+  const canExportPdf = Boolean(doc && doc.kind !== "pdf" && doc.kind !== "folder" && doc.kind !== "file");
   const isPdfDoc = doc?.kind === "pdf";
   const rawPdfCandidate = isPdfDoc
     ? doc.pdfUrl || (doc.pdfAttachmentId ? `/api/files/raw?attachmentId=${encodeURIComponent(doc.pdfAttachmentId)}` : "")
@@ -409,6 +423,35 @@ export function DocAndCodeViewer({
           </div>
 
           <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+            <button
+              type="button"
+              disabled={copyingDoc}
+              onClick={() => void handleCopyCurrent()}
+              aria-label="复制"
+              className="tp-tap"
+              style={{
+                height: 30,
+                minHeight: 30,
+                padding: "0 10px",
+                borderRadius: 999,
+                border: "0.5px solid var(--m-border)",
+                background: copiedDoc ? "rgba(16, 185, 129, 0.14)" : "var(--m-surface)",
+                color: copiedDoc ? "#059669" : "var(--m-ink)",
+                fontSize: 12,
+                fontWeight: 600,
+                gap: 4,
+                opacity: copyingDoc ? 0.6 : 1,
+              }}
+            >
+              {copyingDoc ? (
+                <Loader2 size={12.5} className="animate-spin" />
+              ) : copiedDoc ? (
+                <Check size={12.5} strokeWidth={2.3} />
+              ) : (
+                <Copy size={12.5} />
+              )}
+              <span>{copiedDoc ? "已复制" : "复制"}</span>
+            </button>
             {canExportPdf && (
               <button
                 type="button"
@@ -430,7 +473,7 @@ export function DocAndCodeViewer({
                 }}
               >
                 {exportingPdf ? <Loader2 size={12.5} className="animate-spin" /> : <FileDown size={12.5} />}
-                <span>{pdfFeedback ?? (exportingPdf ? "导出中" : "PDF")}</span>
+                <span>{pdfFeedback ?? (exportingPdf ? "导出中" : "导出 PDF")}</span>
               </button>
             )}
             {doc && !doc.isRemoteShared && (

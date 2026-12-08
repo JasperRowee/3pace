@@ -645,22 +645,29 @@ export function cleanupStaleP2pLiveMessages(snap: AppBootstrapSnapshot): boolean
         continue;
       }
 
-      // Check if a real bot reply from the same bot follows within 60 seconds
-      const hasFollowingRealReply = list.some((other, j) => {
-        if (j <= i || !other || typeof other.id !== "string") return false;
+      // Check if a real bot reply from the same bot exists within 60 seconds (before or after)
+      const hasNearbyRealReply = list.some((other, j) => {
+        if (j === i || !other || typeof other.id !== "string") return false;
         if (other.id.startsWith("p2p_live_")) return false;
         if (other.role !== "bot" || other.isRemoteFriend === true) return false;
         if (!isSameBotMessage(m, other)) return false;
         const deltaMs = Math.abs((other.createdAt ?? 0) - (m.createdAt ?? 0));
         return deltaMs <= 60_000;
       });
-      if (hasFollowingRealReply) {
+      if (hasNearbyRealReply) {
         toRemove.add(m.id);
         continue;
       }
 
-      if (isStreaming) {
+      if (isStreaming || m.liveTaskCard?.phase === "running") {
         m.streaming = false;
+        if (m.liveTaskCard?.phase === "running") {
+          m.liveTaskCard = {
+            ...m.liveTaskCard,
+            phase: "completed",
+            updatedAt: Date.now(),
+          };
+        }
         changed = true;
       }
     }

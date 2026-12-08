@@ -68,6 +68,7 @@ import {
 } from "../api.ts";
 import { formatShortTime } from "../format.ts";
 import { resolveMobileFileUrl } from "../lib/nativeShare.ts";
+import { copyMobileFilesToClipboard } from "../lib/mobileClipboard.ts";
 import { isTtsSupported, speakMessage } from "../lib/tts.ts";
 import {
   formatBotPhaseWithActivity,
@@ -1529,7 +1530,7 @@ function MessageActionPopover({
   if (onReply) {
     actions.push({ key: "reply", label: "回复", icon: <Reply size={18} strokeWidth={1.8} />, onClick: onReply });
   }
-  if (msg.text && onCopy) {
+  if ((msg.text || (msg.attachments && msg.attachments.length > 0)) && onCopy) {
     actions.push({
       key: "copy",
       label: copied ? "已复制" : "复制",
@@ -1876,23 +1877,20 @@ function MobileAttachmentsStrip({
 
   const handleCopyAttachment = async (att: ChatAttachment, fullUrl: string) => {
     try {
-      const isTextLike =
-        Boolean(att.mimeType?.startsWith("text/")) ||
-        /\.(txt|md|json|csv|ts|tsx|js|jsx|py|html|css|yml|yaml|xml|log)$/i.test(att.name || "");
-      if (isTextLike && fullUrl) {
-        const res = await fetch(fullUrl);
-        if (res.ok) {
-          const txt = await res.text();
-          await navigator.clipboard.writeText(txt);
-          setCopiedAttId(att.id);
-          window.setTimeout(() => setCopiedAttId((c) => (c === att.id ? null : c)), 1400);
-          return;
-        }
-      }
-      if (fullUrl) {
-        await navigator.clipboard.writeText(fullUrl);
+      const res = await copyMobileFilesToClipboard(
+        [
+          {
+            url: fullUrl,
+            mimeType: att.mimeType,
+            fileName: att.name,
+            fallbackText: fullUrl || att.name,
+          },
+        ],
+        { apiBase },
+      );
+      if (res.ok) {
         setCopiedAttId(att.id);
-        window.setTimeout(() => setCopiedAttId((c) => (c === att.id ? null : c)), 1400);
+        window.setTimeout(() => setCopiedAttId((c) => (c === att.id ? null : c)), 2000);
       }
     } catch {
       // Ignore clipboard errors in restricted frames
@@ -1907,31 +1905,73 @@ function MobileAttachmentsStrip({
           att.kind === "image" ||
           Boolean(att.mimeType?.toLowerCase().startsWith("image/")) ||
           /\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i.test(att.name || "");
+        const isCopied = copiedAttId === att.id;
         if (isImage && fullUrl) {
           return (
-            <button
+            <div
               key={att.id}
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                if (onOpenAttachment?.(att, fullUrl)) return;
-                onPreview(fullUrl);
+              style={{
+                position: "relative",
+                display: "inline-block",
+                borderRadius: 14,
+                overflow: "hidden",
               }}
-              style={{ border: "none", padding: 0, background: "transparent", cursor: "pointer" }}
             >
-              <img
-                src={fullUrl}
-                alt={att.name}
-                style={{
-                  maxWidth: 200,
-                  maxHeight: 200,
-                  borderRadius: 14,
-                  objectFit: "cover",
-                  border: "1px solid var(--m-border)",
-                  display: "block",
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (onOpenAttachment?.(att, fullUrl)) return;
+                  onPreview(fullUrl);
                 }}
-              />
-            </button>
+                style={{ border: "none", padding: 0, background: "transparent", cursor: "pointer", display: "block" }}
+              >
+                <img
+                  src={fullUrl}
+                  alt={att.name}
+                  style={{
+                    maxWidth: 200,
+                    maxHeight: 200,
+                    borderRadius: 14,
+                    objectFit: "cover",
+                    border: "1px solid var(--m-border)",
+                    display: "block",
+                  }}
+                />
+              </button>
+              <button
+                type="button"
+                aria-label="复制图片"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void handleCopyAttachment(att, fullUrl);
+                }}
+                className="tp-tap"
+                style={{
+                  position: "absolute",
+                  right: 6,
+                  bottom: 6,
+                  height: 24,
+                  minHeight: 24,
+                  padding: "0 8px",
+                  borderRadius: 999,
+                  border: "0.5px solid rgba(255,255,255,0.22)",
+                  background: isCopied ? "rgba(16, 185, 129, 0.92)" : "rgba(15, 23, 42, 0.72)",
+                  color: "#FFFFFF",
+                  backdropFilter: "blur(8px)",
+                  WebkitBackdropFilter: "blur(8px)",
+                  fontSize: 11,
+                  fontWeight: 600,
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 3,
+                  cursor: "pointer",
+                }}
+              >
+                {isCopied ? <Check size={11} strokeWidth={2.4} /> : <Copy size={11} strokeWidth={2} />}
+                <span>{isCopied ? "已复制" : "复制"}</span>
+              </button>
+            </div>
           );
         }
         const isPdf =
@@ -2012,7 +2052,7 @@ function MobileAttachmentsStrip({
             <button
               type="button"
               aria-label="复制文件"
-              title={copiedAttId === att.id ? "已复制" : "复制"}
+              title={isCopied ? "已复制" : "复制"}
               onClick={(e) => {
                 e.stopPropagation();
                 void handleCopyAttachment(att, fullUrl);
@@ -2021,17 +2061,22 @@ function MobileAttachmentsStrip({
                 display: "inline-flex",
                 alignItems: "center",
                 justifyContent: "center",
-                width: 22,
+                gap: 3,
                 height: 22,
-                borderRadius: 6,
-                border: "none",
-                background: "transparent",
-                color: copiedAttId === att.id ? "var(--m-accent)" : "var(--m-ink-3)",
+                padding: "0 7px",
+                borderRadius: 999,
+                border: "0.5px solid var(--m-border)",
+                background: isCopied ? "rgba(16, 185, 129, 0.14)" : "var(--m-surface)",
+                color: isCopied ? "#059669" : "var(--m-ink)",
+                fontSize: 11,
+                fontWeight: 600,
                 cursor: "pointer",
                 flexShrink: 0,
+                whiteSpace: "nowrap",
               }}
             >
-              {copiedAttId === att.id ? <Check size={12} /> : <Copy size={12} />}
+              {isCopied ? <Check size={10.5} strokeWidth={2.3} /> : <Copy size={10.5} strokeWidth={2} />}
+              <span>{isCopied ? "已复制" : "复制"}</span>
             </button>
           </div>
         );
@@ -2937,19 +2982,25 @@ export function ChatMessageItem({
     const text = (msg.text || "").trim();
     if (!text && (!msg.attachments || msg.attachments.length === 0)) return;
     try {
-      if (text) {
+      if (msg.attachments && msg.attachments.length > 0 && !text) {
+        const items = msg.attachments.map((att) => {
+          const raw = att.url || (att.id ? `/api/files/raw?attachmentId=${encodeURIComponent(att.id)}` : "");
+          return {
+            url: resolveMobileFileUrl(raw, apiBase),
+            mimeType: att.mimeType,
+            fileName: att.name,
+            fallbackText: resolveMobileFileUrl(raw, apiBase) || att.name,
+          };
+        });
+        await copyMobileFilesToClipboard(items, { apiBase });
+      } else if (text) {
         await navigator.clipboard.writeText(msg.text);
-      } else if (msg.attachments && msg.attachments.length > 0) {
-        const first = msg.attachments[0]!;
-        const raw = first.url || (first.id ? `/api/files/raw?attachmentId=${encodeURIComponent(first.id)}` : "");
-        const fullUrl = resolveMobileFileUrl(raw, apiBase);
-        await navigator.clipboard.writeText(fullUrl || first.name);
       }
     } catch {
       // Ignore in restricted frames
     }
     setCopied(true);
-    window.setTimeout(() => setCopied(false), 1400);
+    window.setTimeout(() => setCopied(false), 2000);
   };
 
   const handleSelectPickBot = (bot: Bot) => {
@@ -3304,7 +3355,7 @@ export function ChatMessageItem({
       onClose={() => setActionSheetOpen(false)}
       onToggleReaction={onToggleReaction ? (emoji) => onToggleReaction(msg.id, emoji) : undefined}
       onReply={onReply ? () => onReply(msg) : undefined}
-      onCopy={msg.text ? () => void handleCopy() : undefined}
+      onCopy={msg.text || (msg.attachments && msg.attachments.length > 0) ? () => void handleCopy() : undefined}
       onForward={onForward ? () => onForward(msg) : undefined}
       onMultiSelect={onEnterMultiSelect ? () => onEnterMultiSelect(msg.id) : undefined}
       onOpenPickBot={canPickBot ? () => setPickOpen(true) : undefined}
@@ -3720,6 +3771,9 @@ export function ChatMessageItem({
     );
   }
 
+  const notifierFields = msg as Message & { isNotifier?: boolean; notifierBadge?: string };
+  const isNotifierMsg = Boolean(notifierFields.isNotifier);
+  const notifierBadgeText = notifierFields.notifierBadge || "通知器";
   const presentation = parseBotMessagePresentation(msg);
   const senderDisplayName = isRemoteHuman
     ? (matchedFriend?.name ?? msg.senderName ?? "好友")
@@ -3747,6 +3801,22 @@ export function ChatMessageItem({
             <span style={{ fontSize: 12, fontWeight: 550, color: "var(--m-ink-2)", letterSpacing: "-0.01em" }}>
               {senderDisplayName}
             </span>
+            {isNotifierMsg && (
+              <span
+                style={{
+                  fontSize: 10,
+                  fontWeight: 550,
+                  color: "var(--m-ink-2)",
+                  background: "var(--m-subtle)",
+                  border: "0.5px solid var(--m-border)",
+                  padding: "1px 6.5px",
+                  borderRadius: 999,
+                  lineHeight: 1.4,
+                }}
+              >
+                {notifierBadgeText}
+              </span>
+            )}
             {effectivePinned && (
               <span
                 style={{
@@ -5022,6 +5092,22 @@ export function ChatMessageItem({
           <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--m-ink-2)", letterSpacing: "-0.01em" }}>
             {senderDisplayName}
           </span>
+          {(isNotifierMsg || chainMessages.some((cm) => Boolean((cm as Message & { isNotifier?: boolean }).isNotifier))) && (
+            <span
+              style={{
+                fontSize: 10,
+                fontWeight: 550,
+                color: "var(--m-ink-2)",
+                background: "var(--m-subtle)",
+                border: "0.5px solid var(--m-border)",
+                padding: "1px 6.5px",
+                borderRadius: 999,
+                lineHeight: 1.4,
+              }}
+            >
+              {(chainMessages.find((cm) => Boolean((cm as Message & { isNotifier?: boolean }).isNotifier)) as (Message & { notifierBadge?: string }) | undefined)?.notifierBadge || notifierBadgeText}
+            </span>
+          )}
           {effectivePinned && (
             <span
               style={{

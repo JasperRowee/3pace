@@ -11,6 +11,8 @@ import {
   Code2,
   Copy,
   Download,
+  FileDown,
+  Forward,
   Heading1,
   Heading2,
   Heading3,
@@ -22,7 +24,6 @@ import {
   Loader2,
   Minus,
   Pilcrow,
-  FileDown,
   Quote,
   Redo2,
   Replace,
@@ -33,8 +34,9 @@ import {
   X,
 } from "lucide-react";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { desktopApi } from "../../lib/api.ts";
+import { copyItemsToSystemClipboard, desktopApi } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
+import { ForwardMessageModal, type ForwardMessageTarget } from "../messages/ForwardMessageModal.tsx";
 import { buildMarkdownPrintHtml, exportHtmlAsVectorPdf } from "./docTemplates.ts";
 
 const API_ORIGIN =
@@ -659,6 +661,9 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
   const [exportingPdf, setExportingPdf] = useState(false);
   const [uploadingImg, setUploadingImg] = useState(false);
   const [pdfNotice, setPdfNotice] = useState<string | null>(null);
+  const [copiedDoc, setCopiedDoc] = useState(false);
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [forwardTarget, setForwardTarget] = useState<ForwardMessageTarget | null>(null);
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
   const [replaceQuery, setReplaceQuery] = useState("");
@@ -676,6 +681,7 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const findInputRef = useRef<HTMLInputElement | null>(null);
   const blockMenuRef = useRef<HTMLDivElement | null>(null);
+  const exportMenuRef = useRef<HTMLDivElement | null>(null);
   const selectionRef = useRef<{ start: number; end: number }>({ start: 0, end: 0 });
   const textRef = useRef(text);
   textRef.current = text;
@@ -1420,6 +1426,42 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
     URL.revokeObjectURL(url);
   };
 
+  useEffect(() => {
+    if (!exportMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (exportMenuRef.current?.contains(e.target as Node | null)) return;
+      setExportMenuOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setExportMenuOpen(false);
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [exportMenuOpen]);
+
+  const handleCopyDoc = async () => {
+    const res = await copyItemsToSystemClipboard({
+      docIds: [doc.id],
+      fallbackText: textRef.current || doc.title,
+    });
+    if (res.ok) {
+      setCopiedDoc(true);
+      window.setTimeout(() => setCopiedDoc(false), 1800);
+    }
+  };
+
+  const handleOpenForwardDoc = () => {
+    const preview = (textRef.current || "").trim();
+    setForwardTarget({
+      title: doc.title || "未命名文档",
+      text: preview ? `# ${doc.title || "未命名文档"}\n\n${preview.slice(0, 2400)}` : doc.title || "未命名文档",
+    });
+  };
+
   const handleExportPdf = async () => {
     if (exportingPdf) return;
     setExportingPdf(true);
@@ -1454,20 +1496,20 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
 
   const toolBtnClass = cn(
     "inline-flex h-7 w-7 items-center justify-center rounded-full transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed",
-    isDark ? "text-[#D1D5DB] hover:bg-white/10 hover:text-white" : "text-[#444746] hover:bg-[#D3E3FD]/60 hover:text-[#1F1F1F]",
+    isDark ? "text-[#D1D5DB] hover:bg-white/10 hover:text-white" : "text-[#4B5563] hover:bg-black/[0.06] hover:text-[#111827]",
   );
 
   const divider = (
     <span
-      className="mx-1 h-4 w-[1px] shrink-0"
-      style={{ background: isDark ? "rgba(255,255,255,0.12)" : "#D3D9E3" }}
+      className="mx-1 h-3.5 w-[1px] shrink-0"
+      style={{ background: isDark ? "rgba(255,255,255,0.10)" : "rgba(0,0,0,0.08)" }}
     />
   );
 
   return (
     <div
       className="flex flex-1 min-h-0 flex-col overflow-hidden"
-      style={{ background: isDark ? "#131416" : "#F8F9FA" }}
+      style={{ background: isDark ? "#131416" : "#FAF9F7" }}
     >
       <style>{`
         @media print {
@@ -1493,20 +1535,20 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
         }
       `}</style>
 
-      {/* Google Docs White Top Chrome + Compact Pill Toolbar */}
+      {/* Clean Paper Airy Header & Compact Toolbar */}
       <div
-        className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-3 py-2"
+        className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-4 py-2"
         style={{
           background: isDark ? "var(--bg-panel)" : "#FFFFFF",
-          borderBottom: isDark ? "1px solid var(--edge-hairline)" : "1px solid #E5E7EB",
+          borderBottom: isDark ? "0.5px solid rgba(255,255,255,0.08)" : "0.5px solid rgba(0,0,0,0.06)",
         }}
       >
-        {/* Google Docs Pill Bar (hidden when readOnly) */}
+        {/* Subtle Neutral Formatting Pill Bar (hidden when readOnly) */}
         {readOnly ? (
           <div
             className="inline-flex h-7 items-center gap-1.5 rounded-full px-3 text-[12px] font-medium"
             style={{
-              background: isDark ? "var(--bg-subtle)" : "#F1F3F4",
+              background: isDark ? "rgba(255,255,255,0.05)" : "rgba(0,0,0,0.04)",
               color: "var(--ink-tertiary)",
             }}
           >
@@ -1514,10 +1556,10 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
           </div>
         ) : (
         <div
-          className="flex flex-wrap items-center gap-0.5 rounded-full px-2 py-1"
+          className="flex flex-wrap items-center gap-0.5 rounded-full px-1.5 py-0.5"
           style={{
-            background: isDark ? "var(--bg-subtle)" : "rgba(237, 242, 250, 0.72)",
-            border: isDark ? "0.5px solid var(--edge-hairline)" : "0.5px solid rgba(211, 227, 253, 0.9)",
+            background: isDark ? "rgba(255,255,255,0.04)" : "rgba(0,0,0,0.028)",
+            border: isDark ? "0.5px solid rgba(255,255,255,0.08)" : "0.5px solid rgba(0,0,0,0.06)",
           }}
         >
           {/* Undo / Redo */}
@@ -1855,34 +1897,111 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
 
           <button
             type="button"
-            title="导出 Markdown (.md)"
-            onClick={handleExportMarkdown}
-            className={cn(
-              "inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium transition-colors cursor-pointer",
-              isDark
-                ? "border border-white/10 bg-white/5 text-[#E5E7EB] hover:bg-white/10"
-                : "border border-[#DADCE0] bg-white text-[#3C4043] hover:bg-[#F8F9FA]",
-            )}
+            title={copiedDoc ? "已复制，可直接 ⌘V 粘贴" : "复制文档文件或内容"}
+            onClick={() => void handleCopyDoc()}
+            className="inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium transition-colors cursor-pointer"
+            style={{
+              background: copiedDoc
+                ? isDark
+                  ? "rgba(34, 197, 94, 0.16)"
+                  : "rgba(22, 163, 74, 0.10)"
+                : isDark
+                  ? "rgba(255,255,255,0.05)"
+                  : "rgba(0,0,0,0.03)",
+              border: copiedDoc
+                ? "0.5px solid rgba(22, 163, 74, 0.35)"
+                : isDark
+                  ? "0.5px solid rgba(255,255,255,0.08)"
+                  : "0.5px solid rgba(0,0,0,0.06)",
+              color: copiedDoc ? "var(--status-online)" : "var(--ink-primary)",
+            }}
           >
-            <Download size={12} />
-            <span>.md</span>
+            {copiedDoc ? <Check size={12} strokeWidth={2.2} /> : <Copy size={12} />}
+            <span>{copiedDoc ? "已复制" : "复制"}</span>
           </button>
 
           <button
             type="button"
-            title="导出矢量 PDF"
-            disabled={exportingPdf}
-            onClick={() => void handleExportPdf()}
-            className={cn(
-              "inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium transition-colors cursor-pointer disabled:opacity-50",
-              isDark
-                ? "border border-white/12 bg-white/10 text-[#F9FAFB] hover:bg-white/15"
-                : "border border-[#1F1F1F]/15 bg-[#1F1F1F] text-white hover:bg-[#111111]",
-            )}
+            title="转发到聊天"
+            onClick={handleOpenForwardDoc}
+            className="inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium transition-colors cursor-pointer hover:bg-black/[0.05] dark:hover:bg-white/[0.08]"
+            style={{
+              background: "transparent",
+              border: isDark ? "0.5px solid rgba(255,255,255,0.08)" : "0.5px solid rgba(0,0,0,0.06)",
+              color: "var(--ink-secondary)",
+            }}
           >
-            {exportingPdf ? <Loader2 size={12} className="animate-spin" /> : <FileDown size={12} />}
-            <span>{pdfNotice ?? (exportingPdf ? "导出中…" : "导出 PDF")}</span>
+            <Forward size={12} />
+            <span>转发</span>
           </button>
+
+          <div ref={exportMenuRef} className="relative inline-flex items-center">
+            <button
+              type="button"
+              title="导出矢量 PDF"
+              disabled={exportingPdf}
+              onClick={() => void handleExportPdf()}
+              className={cn(
+                "inline-flex h-7 items-center gap-1 rounded-l-full px-2.5 text-[11.5px] font-medium transition-colors cursor-pointer disabled:opacity-50",
+                isDark
+                  ? "border border-r-0 border-white/10 bg-white/10 text-[#F9FAFB] hover:bg-white/15"
+                  : "border border-r-0 border-[#1F1F1F]/15 bg-[#1F1F1F] text-white hover:bg-[#111111]",
+              )}
+            >
+              {exportingPdf ? <Loader2 size={12} className="animate-spin" /> : <FileDown size={12} />}
+              <span>{pdfNotice ?? (exportingPdf ? "导出中…" : "导出 PDF")}</span>
+            </button>
+            <button
+              type="button"
+              aria-label="更多导出格式"
+              title="更多导出格式"
+              onClick={() => setExportMenuOpen((v) => !v)}
+              className={cn(
+                "inline-flex h-7 w-6 items-center justify-center rounded-r-full transition-colors cursor-pointer",
+                isDark
+                  ? "border border-white/10 bg-white/10 text-[#F9FAFB] hover:bg-white/18"
+                  : "border border-[#1F1F1F]/15 bg-[#1F1F1F] text-white hover:bg-[#2A2A2A]",
+              )}
+            >
+              <ChevronDown size={11.5} />
+            </button>
+            {exportMenuOpen ? (
+              <div
+                role="menu"
+                className="tp-popover absolute right-0 top-full z-50 mt-1.5 w-44 rounded-[11px] p-1"
+                style={{
+                  background: "var(--bg-elevated)",
+                  border: isDark ? "0.5px solid rgba(255,255,255,0.10)" : "0.5px solid rgba(0,0,0,0.08)",
+                  boxShadow: "var(--shadow-popover)",
+                }}
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setExportMenuOpen(false);
+                    void handleExportPdf();
+                  }}
+                  className="tp-menu-item flex w-full items-center gap-2 rounded-[8px] px-2.5 py-1.5 text-left text-[12px] text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                >
+                  <FileDown size={13} className="opacity-75" />
+                  <span>导出 PDF (.pdf)</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setExportMenuOpen(false);
+                    handleExportMarkdown();
+                  }}
+                  className="tp-menu-item flex w-full items-center gap-2 rounded-[8px] px-2.5 py-1.5 text-left text-[12px] text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                >
+                  <Download size={13} className="opacity-75" />
+                  <span>导出 Markdown (.md)</span>
+                </button>
+              </div>
+            ) : null}
+          </div>
         </div>
       </div>
 
@@ -2139,8 +2258,8 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
         {mode === "edit" ? (
           <div
             ref={editScrollRef}
-            className="flex-1 overflow-y-auto px-6 py-7"
-            style={{ background: isDark ? "#131416" : "#F8F9FA" }}
+            className="flex-1 overflow-y-auto px-6 py-8"
+            style={{ background: isDark ? "#131416" : "#FAF9F7" }}
             onClick={(e) => {
               if (e.target === e.currentTarget) {
                 taRef.current?.focus();
@@ -2148,11 +2267,11 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
             }}
           >
             <div
-              className="mx-auto w-full max-w-[816px] min-h-[720px] rounded-[4px] px-12 py-10"
+              className="mx-auto w-full max-w-[780px] min-h-[720px] rounded-[14px] px-12 py-11"
               style={{
                 background: isDark ? "#1B1C1F" : "#FFFFFF",
-                border: isDark ? "1px solid rgba(255,255,255,0.08)" : "1px solid #E5E7EB",
-                boxShadow: isDark ? "0 1px 6px rgba(0,0,0,0.35)" : "0 1px 4px rgba(0,0,0,0.05)",
+                border: isDark ? "0.5px solid rgba(255,255,255,0.08)" : "0.5px solid rgba(0,0,0,0.06)",
+                boxShadow: isDark ? "0 2px 12px rgba(0,0,0,0.32)" : "0 1px 6px rgba(15,23,42,0.04)",
               }}
               onClick={() => taRef.current?.focus()}
             >
@@ -2227,15 +2346,15 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
 
             {/* Right Paper Preview Pane */}
             <div
-              className="tp-doc-print-area flex-1 min-w-0 overflow-y-auto px-6 py-6"
-              style={{ background: isDark ? "#131416" : "#F8F9FA" }}
+              className="tp-doc-print-area flex-1 min-w-0 overflow-y-auto px-6 py-7"
+              style={{ background: isDark ? "#131416" : "#FAF9F7" }}
             >
               <div
-                className="mx-auto w-full max-w-[760px] min-h-[680px] rounded-[4px] px-10 py-9"
+                className="mx-auto w-full max-w-[780px] min-h-[680px] rounded-[14px] px-11 py-10"
                 style={{
                   background: isDark ? "#1B1C1F" : "#FFFFFF",
-                  border: isDark ? "1px solid rgba(255,255,255,0.08)" : "1px solid #E5E7EB",
-                  boxShadow: isDark ? "0 1px 6px rgba(0,0,0,0.35)" : "0 1px 4px rgba(0,0,0,0.05)",
+                  border: isDark ? "0.5px solid rgba(255,255,255,0.08)" : "0.5px solid rgba(0,0,0,0.06)",
+                  boxShadow: isDark ? "0 2px 12px rgba(0,0,0,0.32)" : "0 1px 6px rgba(15,23,42,0.04)",
                 }}
               >
                 <div className="hidden print:block mb-4 pb-2" style={{ borderBottom: "1px solid #d4d4d4" }}>
@@ -2256,17 +2375,17 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
             </div>
           </div>
         ) : (
-          /* Reading / Preview Mode: Centered Google Docs Paper */
+          /* Reading / Preview Mode: Centered Clean Paper */
           <div
-            className="tp-doc-print-area flex-1 overflow-y-auto px-6 py-7"
-            style={{ background: isDark ? "#131416" : "#F8F9FA" }}
+            className="tp-doc-print-area flex-1 overflow-y-auto px-6 py-8"
+            style={{ background: isDark ? "#131416" : "#FAF9F7" }}
           >
             <div
-              className="mx-auto w-full max-w-[816px] min-h-[720px] rounded-[4px] px-12 py-10"
+              className="mx-auto w-full max-w-[780px] min-h-[720px] rounded-[14px] px-12 py-11"
               style={{
                 background: isDark ? "#1B1C1F" : "#FFFFFF",
-                border: isDark ? "1px solid rgba(255,255,255,0.08)" : "1px solid #E5E7EB",
-                boxShadow: isDark ? "0 1px 6px rgba(0,0,0,0.35)" : "0 1px 4px rgba(0,0,0,0.05)",
+                border: isDark ? "0.5px solid rgba(255,255,255,0.08)" : "0.5px solid rgba(0,0,0,0.06)",
+                boxShadow: isDark ? "0 2px 12px rgba(0,0,0,0.32)" : "0 1px 6px rgba(15,23,42,0.04)",
               }}
             >
               <div className="hidden print:block mb-4 pb-2" style={{ borderBottom: "1px solid #d4d4d4" }}>
@@ -2284,13 +2403,13 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
         )}
       </div>
 
-      {/* Bottom Google Docs Status Footer: Word/Char count + Live Saved Status */}
+      {/* Bottom Status Footer: Word/Char count + Live Saved Status */}
       <div
         className="flex h-7 shrink-0 items-center justify-between px-4 text-[11.5px]"
         style={{
           background: isDark ? "var(--bg-panel)" : "#FFFFFF",
-          borderTop: isDark ? "1px solid var(--edge-hairline)" : "1px solid #E5E7EB",
-          color: isDark ? "#9CA3AF" : "#5F6368",
+          borderTop: isDark ? "0.5px solid rgba(255,255,255,0.08)" : "0.5px solid rgba(0,0,0,0.06)",
+          color: isDark ? "#9CA3AF" : "#6B7280",
         }}
       >
         <div className="tp-tabular flex items-center gap-3">
@@ -2302,6 +2421,11 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
           <DocSaveStatus id={doc.id} pending={saveState === "saving"} readOnly={readOnly} />
         </div>
       </div>
+
+      <ForwardMessageModal
+        target={forwardTarget}
+        onClose={() => setForwardTarget(null)}
+      />
     </div>
   );
 }

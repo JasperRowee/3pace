@@ -13,6 +13,9 @@ import {
   letterToColIndex,
 } from "../../lib/formulas.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
+import { copyItemsToSystemClipboard, getDocExportUrl } from "../../lib/api.ts";
+import { ForwardMessageModal, type ForwardMessageTarget } from "../messages/ForwardMessageModal.tsx";
+import { exportHtmlAsVectorPdf } from "./docTemplates.ts";
 import {
   SheetToolbar,
   resolveCellDisplayFormat,
@@ -306,6 +309,9 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
   const [dragOverLane, setDragOverLane] = useState<string | null>(null);
   const [importingXlsx, setImportingXlsx] = useState(false);
   const [exportingXlsx, setExportingXlsx] = useState(false);
+  const [exportingPdf, setExportingPdf] = useState(false);
+  const [copiedSheet, setCopiedSheet] = useState(false);
+  const [forwardTarget, setForwardTarget] = useState<ForwardMessageTarget | null>(null);
   const [ioNotice, setIoNotice] = useState<string | null>(null);
 
   const [scrollTop, setScrollTop] = useState(0);
@@ -939,6 +945,87 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
     }
   };
 
+  const buildSheetPlainSummary = () => {
+    const lines: string[] = [];
+    const maxRows = Math.min(activeTab.rows.length, 60);
+    for (let r = 0; r < maxRows; r += 1) {
+      const row = activeTab.rows[r] ?? [];
+      const vals = row.map((cell, c) => {
+        const raw = (cell?.raw ?? "").trim();
+        if (!raw) return "";
+        const ev = evaluateSheetCell(activeTab.rows, r, c);
+        return formatCellDisplay(ev, cell?.format);
+      });
+      if (vals.some(Boolean)) lines.push(vals.join("\t"));
+    }
+    return lines.join("\n");
+  };
+
+  const handleCopySheet = async () => {
+    const res = await copyItemsToSystemClipboard({
+      docIds: [doc.id],
+      fallbackText: buildSheetPlainSummary() || doc.title || "表格",
+    });
+    if (res.ok) {
+      setCopiedSheet(true);
+      showTransientNotice("已复制，可直接 ⌘V 粘贴");
+      window.setTimeout(() => setCopiedSheet(false), 1800);
+    }
+  };
+
+  const handleForwardSheet = () => {
+    const summary = buildSheetPlainSummary();
+    setForwardTarget({
+      title: doc.title || activeTab.title || "表格",
+      text: summary ? `【表格】${doc.title || activeTab.title}\n\n${summary.slice(0, 2200)}` : doc.title || "表格",
+    });
+  };
+
+  const handleExportPdf = async () => {
+    if (exportingPdf) return;
+    setExportingPdf(true);
+    try {
+      const esc = (s: string) =>
+        s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+      let lastNonEmptyRow = 0;
+      let lastNonEmptyCol = 0;
+      for (let r = 0; r < activeTab.rows.length; r += 1) {
+        const row = activeTab.rows[r] ?? [];
+        for (let c = 0; c < row.length; c += 1) {
+          if ((row[c]?.raw ?? "").trim()) {
+            if (r > lastNonEmptyRow) lastNonEmptyRow = r;
+            if (c > lastNonEmptyCol) lastNonEmptyCol = c;
+          }
+        }
+      }
+      const rowsHtml = Array.from({ length: lastNonEmptyRow + 1 }, (_, r) => {
+        const row = activeTab.rows[r] ?? [];
+        const cells = Array.from({ length: lastNonEmptyCol + 1 }, (__, c) => {
+          const cell = row[c];
+          const ev = evaluateSheetCell(activeTab.rows, r, c);
+          const display = formatCellDisplay(ev, cell?.format);
+          const tag = r === 0 ? "th" : "td";
+          return `<${tag}>${esc(display)}</${tag}>`;
+        }).join("");
+        return `<tr>${cells}</tr>`;
+      }).join("");
+      const html = `<!doctype html><html><head><meta charset="utf-8"><title>${esc(doc.title || "表格")}</title><style>body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;padding:24px;color:#111827}h1{font-size:18px;margin:0 0 14px}table{width:100%;border-collapse:collapse;font-size:12px}th,td{border:1px solid #e5e7eb;padding:6px 8px;text-align:left}th{background:#f9fafb;font-weight:600}</style></head><body><h1>${esc(doc.title || activeTab.title || "表格")}</h1><table>${rowsHtml}</table></body></html>`;
+      const res = await exportHtmlAsVectorPdf({
+        docId: doc.id,
+        html,
+        landscape: true,
+        filename: `${(doc.title || activeTab.title || "sheet").trim()}.pdf`,
+      });
+      if (res.ok) {
+        showTransientNotice(res.savedPath ? "已导出 PDF" : "PDF 已开始下载");
+      } else if (!res.canceled) {
+        window.open(getDocExportUrl(doc.id, "pdf"), "_blank", "noopener,noreferrer");
+      }
+    } finally {
+      setExportingPdf(false);
+    }
+  };
+
   const handleImportCsvLocally = async (file: File) => {
     const text = await file.text();
     const parsed = parseCsvText(text);
@@ -1348,9 +1435,9 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
       ? n.toLocaleString("en-US")
       : n.toLocaleString("en-US", { maximumFractionDigits: 2 });
 
-  const gridLineColor = isDark ? "rgba(255,255,255,0.08)" : "#E2E4E9";
-  const headerBg = isDark ? "#1C1D21" : "#F8F9FA";
-  const headerActiveBg = isDark ? "rgba(26,115,232,0.25)" : "#D3E3FD";
+  const gridLineColor = isDark ? "rgba(255,255,255,0.07)" : "rgba(0,0,0,0.06)";
+  const headerBg = isDark ? "#1A1B1E" : "#FAFAFA";
+  const headerActiveBg = isDark ? "rgba(26,115,232,0.22)" : "#E8F0FE";
   const headerActiveInk = isDark ? "#93C5FD" : "#1A73E8";
 
   return (
@@ -1358,7 +1445,6 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
       className="flex flex-1 min-h-0 flex-col overflow-hidden"
       style={{ background: isDark ? "#141517" : "#FFFFFF", fontFamily: MACOS_SHEET_FONT }}
     >
-      <div className="px-3 text-xs"><DocSaveStatus id={doc.id} readOnly={readOnly} /></div>
       <SheetToolbar
         isDark={isDark}
         readOnly={readOnly}
@@ -1378,6 +1464,11 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
         canDeleteCol={colCount - (maxC - minC + 1) >= 1}
         importing={importingXlsx}
         exporting={exportingXlsx}
+        exportingPdf={exportingPdf}
+        copied={copiedSheet}
+        onCopySheet={() => void handleCopySheet()}
+        onForwardSheet={handleForwardSheet}
+        onExportPdf={() => void handleExportPdf()}
         onUndo={handleUndo}
         onRedo={handleRedo}
         onFormulaFocus={() => {
@@ -2227,6 +2318,8 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
             </span>
           </div>
 
+          <DocSaveStatus id={doc.id} readOnly={readOnly} />
+
           {!readOnly ? (
             <button
               type="button"
@@ -2245,6 +2338,11 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
           )}
         </div>
       </div>
+
+      <ForwardMessageModal
+        target={forwardTarget}
+        onClose={() => setForwardTarget(null)}
+      />
     </div>
   );
 }

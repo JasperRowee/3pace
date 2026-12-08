@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import ApplicationServices
@@ -6,19 +7,22 @@ import ApplicationServices
 //   3pace-input-helper click <x> <y> <left|right|double>
 //   3pace-input-helper scroll <dx> <dy> [x y]
 //   3pace-input-helper key <virtualKeyCode> <modifierFlagsRaw>
+//   3pace-input-helper copy-files <path1> [path2 ...]
 
 func usage() -> Never {
-    fputs("Usage: 3pace-input-helper <click x y button | scroll dx dy [x y] | key keycode flags>\n", stderr)
+    fputs("Usage: 3pace-input-helper <click x y button | scroll dx dy [x y] | key keycode flags | copy-files path1 [path2 ...]>\n", stderr)
     exit(2)
+}
+
+func requireAccessibility() {
+    if !AXIsProcessTrusted() {
+        fputs("ACCESSIBILITY_DENIED\n", stderr)
+        exit(13)
+    }
 }
 
 let args = CommandLine.arguments
 guard args.count >= 2 else { usage() }
-
-if !AXIsProcessTrusted() {
-    fputs("ACCESSIBILITY_DENIED\n", stderr)
-    exit(13)
-}
 
 let cmd = args[1]
 
@@ -33,7 +37,30 @@ func postMouse(_ type: CGEventType, at pt: CGPoint, button: CGMouseButton, click
 }
 
 switch cmd {
+case "copy-files":
+    guard args.count >= 3 else { usage() }
+    let fm = FileManager.default
+    var urls: [NSURL] = []
+    for rawPath in args[2...] {
+        let p = (rawPath as NSString).expandingTildeInPath
+        if fm.fileExists(atPath: p) {
+            urls.append(NSURL(fileURLWithPath: p))
+        }
+    }
+    guard !urls.isEmpty else {
+        fputs("NO_EXISTING_FILES\n", stderr)
+        exit(1)
+    }
+    let pb = NSPasteboard.general
+    pb.clearContents()
+    guard pb.writeObjects(urls) else {
+        fputs("PASTEBOARD_WRITE_FAILED\n", stderr)
+        exit(1)
+    }
+    exit(0)
+
 case "click":
+    requireAccessibility()
     guard args.count >= 5,
           let x = Double(args[2]),
           let y = Double(args[3]) else { usage() }
@@ -63,6 +90,7 @@ case "click":
     }
 
 case "scroll":
+    requireAccessibility()
     guard args.count >= 4,
           let dx = Int32(args[2]),
           let dy = Int32(args[3]) else { usage() }
@@ -88,6 +116,7 @@ case "scroll":
     }
 
 case "key":
+    requireAccessibility()
     guard args.count >= 4,
           let keyCode = UInt16(args[2]),
           let flagsRaw = UInt64(args[3]) else { usage() }

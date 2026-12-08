@@ -15,16 +15,19 @@ import {
   ChevronDown,
   ChevronRight,
   Clapperboard,
+  Copy,
   File,
   FileArchive,
   FileCheck2,
   FileCode2,
+  FileDown,
   FileText,
   Folder,
   FolderGit2,
   FolderInput,
   FolderOpen,
   FolderPlus,
+  Forward,
   Globe,
   Home,
   Loader2,
@@ -52,8 +55,9 @@ import {
 } from "react";
 import { EmptyState } from "../../components/Page.tsx";
 import { ProjectLogo } from "../../components/ProjectLogo.tsx";
-import { desktopApi, normalizeNodeId } from "../../lib/api.ts";
+import { copyItemsToSystemClipboard, desktopApi, getDocExportUrl, normalizeNodeId } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
+import { ForwardMessageModal, type ForwardMessageTarget } from "../messages/ForwardMessageModal.tsx";
 import { isDocSharedWithMe, type DocsNavFilter } from "./DocsLeftTree.tsx";
 import {
   DOC_KIND_LABEL,
@@ -1071,6 +1075,8 @@ export function DocsCardWall({
   const [dragOverFolderId, setDragOverFolderId] = useState<string | null>(null);
   // Brief toast feedback
   const [wallToast, setWallToast] = useState<string | null>(null);
+  const [copiedDocId, setCopiedDocId] = useState<string | null>(null);
+  const [forwardTarget, setForwardTarget] = useState<ForwardMessageTarget | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const dragDepthRef = useRef(0);
   const toastTimerRef = useRef<number | null>(null);
@@ -1082,6 +1088,74 @@ export function DocsCardWall({
       toastTimerRef.current = null;
       setWallToast((curr) => (curr === msg ? null : curr));
     }, 2600);
+  };
+
+  const handleQuickCopyDoc = async (doc: DocItem) => {
+    const res = await copyItemsToSystemClipboard({
+      docIds: [doc.id],
+      fallbackText: doc.content || doc.title,
+    });
+    if (res.ok) {
+      setCopiedDocId(doc.id);
+      showToast("已复制 1 个文件，可直接 ⌘V 粘贴");
+      window.setTimeout(() => {
+        setCopiedDocId((cur) => (cur === doc.id ? null : cur));
+      }, 1600);
+    } else {
+      setWallError(res.error || "复制失败");
+    }
+  };
+
+  const handleQuickForwardDoc = (doc: DocItem) => {
+    const preview = (doc.content || "").trim();
+    setForwardTarget({
+      title: doc.title || "未命名文档",
+      text: preview ? `# ${doc.title || "未命名文档"}\n\n${preview.slice(0, 2000)}` : doc.title || "未命名文档",
+    });
+  };
+
+  const handleQuickExportPdf = (doc: DocItem) => {
+    const url = getDocExportUrl(doc.id, "pdf");
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${(doc.title || "document").trim()}.pdf`;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    a.click();
+    showToast("正在导出 PDF…");
+  };
+
+  const handleBatchCopy = async () => {
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0) return;
+    setBatchBusy(true);
+    try {
+      const selectedDocs = docs.filter((d) => selectedIds.has(d.id));
+      const res = await copyItemsToSystemClipboard({
+        docIds: ids,
+        fallbackText: selectedDocs.map((d) => d.title).join("\n"),
+      });
+      if (res.ok) {
+        const count = res.count || ids.length;
+        showToast(`已复制 ${count} 个文件，可直接 ⌘V 粘贴`);
+      } else {
+        setWallError(res.error || "批量复制失败");
+      }
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
+  const handleBatchForward = () => {
+    const selectedDocs = docs.filter((d) => selectedIds.has(d.id));
+    if (selectedDocs.length === 0) return;
+    const summary = selectedDocs
+      .map((d, idx) => `${idx + 1}. ${d.title || "未命名文档"}`)
+      .join("\n");
+    setForwardTarget({
+      title: `已选 ${selectedDocs.length} 个文档`,
+      text: `转发 ${selectedDocs.length} 个文档：\n${summary}`,
+    });
   };
 
   useEffect(() => {
@@ -2530,57 +2604,97 @@ export function DocsCardWall({
                     {isSelected ? <Check size={12} strokeWidth={2.6} /> : null}
                   </button>
 
-                  {!isRemoteDoc ? (
-                    confirmTarget?.kind === "doc" && confirmTarget.id === doc.id ? (
-                      <div
-                        className="absolute top-2 right-2 z-20 flex items-center gap-1 rounded-full px-1.5 py-1"
-                        style={{
-                          background: "var(--bg-elevated)",
-                          border: "0.5px solid var(--edge-hairline)",
-                          boxShadow: "var(--shadow-sm)",
-                        }}
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        <button
-                          type="button"
-                          onClick={() => void handleDeleteDocCard(doc)}
-                          className="rounded-full px-2 py-0.5 text-[10.5px] font-medium text-white cursor-pointer border-0"
-                          style={{ background: "var(--status-danger)" }}
-                        >
-                          {isFolder && folderChildren.length > 0
-                            ? `删除（保留 ${folderChildren.length} 项）`
-                            : "确认删除"}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setConfirmTarget(null)}
-                          className="rounded-full px-1.5 py-0.5 text-[10.5px] cursor-pointer border-0 bg-transparent hover:bg-black/5"
-                          style={{ color: "var(--ink-secondary)" }}
-                        >
-                          取消
-                        </button>
-                      </div>
-                    ) : (
+                  {confirmTarget?.kind === "doc" && confirmTarget.id === doc.id ? (
+                    <div
+                      className="absolute top-2 right-2 z-20 flex items-center gap-1 rounded-full px-1.5 py-1"
+                      style={{
+                        background: "var(--bg-elevated)",
+                        border: "0.5px solid var(--edge-hairline)",
+                        boxShadow: "var(--shadow-sm)",
+                      }}
+                      onClick={(e) => e.stopPropagation()}
+                    >
                       <button
                         type="button"
-                        aria-label={`删除文档 ${doc.title}`}
-                        title="删除文档"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setConfirmTarget({ kind: "doc", id: doc.id });
-                        }}
-                        className="absolute top-2.5 right-2.5 z-10 hidden h-6 w-6 items-center justify-center rounded-full border-0 transition-opacity group-hover:inline-flex cursor-pointer"
-                        style={{
-                          background: "var(--bg-elevated)",
-                          border: "0.5px solid var(--edge-hairline)",
-                          color: "var(--ink-secondary)",
-                          boxShadow: "var(--shadow-xs)",
-                        }}
+                        onClick={() => void handleDeleteDocCard(doc)}
+                        className="rounded-full px-2 py-0.5 text-[10.5px] font-medium text-white cursor-pointer border-0"
+                        style={{ background: "var(--status-danger)" }}
                       >
-                        <Trash2 size={11.5} />
+                        {isFolder && folderChildren.length > 0
+                          ? `删除（保留 ${folderChildren.length} 项）`
+                          : "确认删除"}
                       </button>
-                    )
-                  ) : null}
+                      <button
+                        type="button"
+                        onClick={() => setConfirmTarget(null)}
+                        className="rounded-full px-1.5 py-0.5 text-[10.5px] cursor-pointer border-0 bg-transparent hover:bg-black/5"
+                        style={{ color: "var(--ink-secondary)" }}
+                      >
+                        取消
+                      </button>
+                    </div>
+                  ) : (
+                    <div
+                      className={cn(
+                        "absolute top-2 right-2 z-20 flex items-center gap-0.5 rounded-full p-0.5 transition-opacity",
+                        copiedDocId === doc.id ? "opacity-100" : "opacity-0 group-hover:opacity-100 focus-within:opacity-100",
+                      )}
+                      style={{
+                        background: "color-mix(in srgb, var(--bg-elevated) 94%, transparent)",
+                        border: "0.5px solid var(--edge-hairline)",
+                        boxShadow: "var(--shadow-xs)",
+                        backdropFilter: "blur(8px)",
+                      }}
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      {!isFolder ? (
+                        <>
+                          <button
+                            type="button"
+                            aria-label={`复制 ${doc.title}`}
+                            title={copiedDocId === doc.id ? "已复制，可直接 ⌘V 粘贴" : "复制文件（可直接 ⌘V 粘贴）"}
+                            onClick={() => void handleQuickCopyDoc(doc)}
+                            className="inline-flex h-6 items-center gap-1 rounded-full border-0 bg-transparent px-1.5 text-[10.5px] font-medium transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
+                            style={{
+                              color: copiedDocId === doc.id ? "var(--status-online)" : "var(--ink-primary)",
+                            }}
+                          >
+                            {copiedDocId === doc.id ? <Check size={11} strokeWidth={2.2} /> : <Copy size={11} />}
+                            <span>{copiedDocId === doc.id ? "已复制" : "复制"}</span>
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`转发 ${doc.title}`}
+                            title="转发到聊天"
+                            onClick={() => handleQuickForwardDoc(doc)}
+                            className="inline-flex h-6 w-6 items-center justify-center rounded-full border-0 bg-transparent text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                          >
+                            <Forward size={11.5} />
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`导出 PDF ${doc.title}`}
+                            title="导出 PDF"
+                            onClick={() => handleQuickExportPdf(doc)}
+                            className="inline-flex h-6 w-6 items-center justify-center rounded-full border-0 bg-transparent text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                          >
+                            <FileDown size={11.5} />
+                          </button>
+                        </>
+                      ) : null}
+                      {!isRemoteDoc ? (
+                        <button
+                          type="button"
+                          aria-label={`删除文档 ${doc.title}`}
+                          title="删除文档"
+                          onClick={() => setConfirmTarget({ kind: "doc", id: doc.id })}
+                          className="inline-flex h-6 w-6 items-center justify-center rounded-full border-0 bg-transparent text-[var(--ink-secondary)] transition-colors hover:bg-red-500/10 hover:text-[var(--status-danger)] cursor-pointer"
+                        >
+                          <Trash2 size={11.5} />
+                        </button>
+                      ) : null}
+                    </div>
+                  )}
                   <div
                     className="relative flex h-[144px] w-full overflow-hidden rounded-t-[18px]"
                     style={{ background: "var(--bg-subtle)", borderBottom: "0.5px solid var(--edge-hairline)" }}
@@ -2989,6 +3103,41 @@ export function DocsCardWall({
             取消选择
           </button>
 
+          <button
+            type="button"
+            disabled={batchBusy}
+            onClick={() => void handleBatchCopy()}
+            title="复制全部选中文件到系统剪贴板（可直接 ⌘V 粘贴）"
+            className="tp-press inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-full border-0 px-3 transition-opacity hover:opacity-90 disabled:opacity-50"
+            style={{
+              background: "var(--ink-primary)",
+              color: "var(--bg-canvas)",
+              fontSize: 12,
+              fontWeight: 500,
+            }}
+          >
+            <Copy size={12.5} strokeWidth={1.85} />
+            <span>批量复制</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={batchBusy}
+            onClick={handleBatchForward}
+            title="转发选中文档"
+            className="tp-press inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-full px-2.5 transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
+            style={{
+              background: "var(--bg-subtle)",
+              border: "0.5px solid var(--edge-hairline)",
+              fontSize: 12,
+              fontWeight: 500,
+              color: "var(--ink-primary)",
+            }}
+          >
+            <Forward size={12.5} strokeWidth={1.75} />
+            <span>转发</span>
+          </button>
+
           <div data-batch-folder-popover className="relative">
             <button
               type="button"
@@ -3273,6 +3422,11 @@ export function DocsCardWall({
           ) : null}
         </div>
       </Modal>
+
+      <ForwardMessageModal
+        target={forwardTarget}
+        onClose={() => setForwardTarget(null)}
+      />
     </div>
   );
 }

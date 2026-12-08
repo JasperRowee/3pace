@@ -1577,6 +1577,23 @@ const TOOLS = [
       },
     },
   },
+  {
+    name: "send_notifier_message",
+    description:
+      "Send a silent custom-sender notification message to a 3pace room/thread without waking any AI bots (0 token cost). Ideal for automation scripts, cron alerts, or custom status feeds.",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        target: { type: "string", description: "Target threadId, groupId, or groupName." },
+        senderName: { type: "string", description: "Custom sender display name for the notifier." },
+        text: { type: "string", description: "Notification message content (Markdown supported)." },
+        badge: { type: "string", description: "Optional short badge label (default: '通知器')." },
+        color: { type: "string", description: "Optional accent hex color for the notifier badge/avatar." },
+      },
+      required: ["target", "senderName", "text"],
+    },
+  },
 ];
 
 function sendJson(msg) {
@@ -2019,6 +2036,17 @@ async function handleToolCall(name, args = {}) {
       botId: DEFAULT_BOT_ID || "bot_assistant",
       ...(threadId ? { threadId } : {}),
       args: safeArgs,
+    });
+  }
+
+  if (name === "send_notifier_message") {
+    const target = typeof safeArgs.target === "string" ? safeArgs.target.trim() : "";
+    return await callServer("POST", "/api/internal/notify", {
+      ...(target ? { target } : DEFAULT_THREAD_ID ? { threadId: DEFAULT_THREAD_ID } : {}),
+      senderName: safeArgs.senderName,
+      text: safeArgs.text,
+      ...(typeof safeArgs.badge === "string" ? { badge: safeArgs.badge } : {}),
+      ...(typeof safeArgs.color === "string" ? { color: safeArgs.color } : {}),
     });
   }
 

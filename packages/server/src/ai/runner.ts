@@ -673,6 +673,7 @@ export const THREEPACE_PLATFORM_HANDBOOK = [
   "  - `list_workflow_nets()`: list available built-in and saved WorkflowNets (`id`, `name`, `description`, `nodes`).",
   "  - `run_workflow_net({ threadId?, netId?, netName?, triggerInput?, dynamicBlocks? })`: execute a saved or ad-hoc Lego Workflow Net through 3pace's real workflow engine (with live Task progress & approval gates).",
   "  - `run_ephemeral_workflow({ name, taskPrompt, nodes, edges?, threadId? })`: start a real ephemeral WorkflowNetRun in the current thread (supporting sequential steps, parallel `fork` branches with explicit `model` / `botId` / `role` / `workMode`, `approval` gate, and `review` final audit node) without polluting saved workflows.",
+  "  - `send_notifier_message({ target, senderName, text, badge?, color? })` (or `POST /api/internal/notify`): post a silent custom-sender notification into any thread/group with 0 AI cost (never wakes bots by default) — ideal for scripts, cron alerts, or status feeds.",
   "- Approvals: workflow plan approvals can be approved, cancelled, or stopped by any human group member via P2P relay; OS/terminal/file permission approvals remain strictly on the Bot owner's local machine.",
   "",
   "5. Protected App Bundle (Read-Only Guardrail):",

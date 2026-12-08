@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 import type {
   ActionCardPayload,
+  DocItem,
   LiveTaskCardPayload,
   LiveTaskCardPhase,
   Message,
@@ -79,7 +80,7 @@ import {
 } from "./runtime/archive-viewer.ts";
 import { getI18nState } from "./runtime/i18n-packs.ts";
 import { listImPlugins } from "./runtime/im-plugins.ts";
-import { exportDocToPdf } from "./runtime/pdf-export.ts";
+import { exportDocToPdf, renderDocToPrintHtml, renderHtmlToPdfBuffer } from "./runtime/pdf-export.ts";
 import { getOrGenerateDocPdfThumbnail } from "./runtime/pdf-thumbnail.ts";
 import { controlRealProcess, execRealProcessCommand } from "./runtime/process-runner.ts";
 import {
@@ -915,6 +916,101 @@ export function createRequestHandler(
         return;
       }
 
+      if (method === "GET" && (params = matchPath(pathname, "/api/docs/:docId/export"))) {
+        const doc = store.getSnapshot().docs.find((d) => d.id === params!.docId);
+        if (!doc) {
+          sendJson(res, 404, { ok: false, error: `Doc not found: ${params.docId}` });
+          return;
+        }
+        const format = (url.searchParams.get("format") || "pdf").trim().toLowerCase();
+        const rawStem = path
+          .basename((doc.title || doc.id || "document").trim())
+          .replace(/\.[^.]+$/, "")
+          .replace(/[^\w.\-\u4e00-\u9fa5]+/g, "_")
+          .replace(/^_+|_+$/g, "")
+          .slice(0, 72);
+        const stem = rawStem || "document";
+        const buildDisposition = (filename: string) => {
+          const asciiFallback = filename.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_") || "export";
+          return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(filename)}`;
+        };
+
+        if (format === "pdf") {
+          const landscape =
+            url.searchParams.get("landscape") === "1" ||
+            (doc.kind === "sheet" && url.searchParams.get("landscape") !== "0");
+          const html = renderDocToPrintHtml(doc, { landscape });
+          const rendered = await renderHtmlToPdfBuffer(html);
+          if (rendered.engine === "chrome_pdf" && rendered.buffer) {
+            const filename = `${stem}.pdf`;
+            res.writeHead(200, {
+              "Content-Type": "application/pdf",
+              "Content-Length": String(rendered.buffer.length),
+              "Content-Disposition": buildDisposition(filename),
+            });
+            res.end(rendered.buffer);
+          } else {
+            const htmlBuf = Buffer.from(html, "utf8");
+            const filename = `${stem}.html`;
+            res.writeHead(200, {
+              "Content-Type": "text/html; charset=utf-8",
+              "Content-Length": String(htmlBuf.length),
+              "Content-Disposition": buildDisposition(filename),
+              "X-Export-Fallback": "html",
+            });
+            res.end(htmlBuf);
+          }
+          return;
+        }
+
+        if (format === "html") {
+          const landscape =
+            url.searchParams.get("landscape") === "1" ||
+            (doc.kind === "sheet" && url.searchParams.get("landscape") !== "0");
+          const html = renderDocToPrintHtml(doc, { landscape });
+          const htmlBuf = Buffer.from(html, "utf8");
+          const filename = `${stem}.html`;
+          res.writeHead(200, {
+            "Content-Type": "text/html; charset=utf-8",
+            "Content-Length": String(htmlBuf.length),
+            "Content-Disposition": buildDisposition(filename),
+          });
+          res.end(htmlBuf);
+          return;
+        }
+
+        if (format === "md" || format === "markdown") {
+          const mdText = docToMarkdownForExport(doc);
+          const mdBuf = Buffer.from(mdText, "utf8");
+          const filename = `${stem}.md`;
+          res.writeHead(200, {
+            "Content-Type": "text/markdown; charset=utf-8",
+            "Content-Length": String(mdBuf.length),
+            "Content-Disposition": buildDisposition(filename),
+          });
+          res.end(mdBuf);
+          return;
+        }
+
+        if (format === "csv") {
+          const sheetIdxRaw = Number(url.searchParams.get("sheetIndex") ?? 0);
+          const sheetIdx = Number.isFinite(sheetIdxRaw) && sheetIdxRaw >= 0 ? Math.floor(sheetIdxRaw) : 0;
+          const csvText = docToCsvForExport(doc, sheetIdx);
+          const csvBuf = Buffer.from(csvText, "utf8");
+          const filename = `${stem}.csv`;
+          res.writeHead(200, {
+            "Content-Type": "text/csv; charset=utf-8",
+            "Content-Length": String(csvBuf.length),
+            "Content-Disposition": buildDisposition(filename),
+          });
+          res.end(csvBuf);
+          return;
+        }
+
+        sendJson(res, 400, { ok: false, error: `Unsupported export format: ${format}` });
+        return;
+      }
+
       if (method === "GET" && pathname === "/api/ai/local-models") {
         const force = url.searchParams.get("force") === "1" || url.searchParams.get("force") === "true";
         const detected = await detectLocalModels({ force });
@@ -1493,6 +1589,105 @@ export function createRequestHandler(
         sendJson(res, status, out);
         return;
       }
+      if (method === "POST" && (pathname === "/api/internal/notify" || pathname === "/api/notifiers/send")) {
+        const rawText = typeof body.text === "string" ? body.text : "";
+        if (!rawText.trim()) {
+          sendJson(res, 400, { ok: false, error: "text is required" });
+          return;
+        }
+        const rawThreadId = typeof body.threadId === "string" ? body.threadId.trim() : "";
+        const rawGroupId = typeof body.groupId === "string" ? body.groupId.trim() : "";
+        const rawGroupName = typeof body.groupName === "string" ? body.groupName.trim() : "";
+        const rawTarget = typeof body.target === "string" ? body.target.trim() : "";
+        const senderName =
+          typeof body.senderName === "string" && body.senderName.trim() ? body.senderName.trim() : "通知器";
+        const notifierBadge =
+          typeof body.badge === "string" && body.badge.trim() ? body.badge.trim() : "通知器";
+        const notifierColor =
+          typeof body.color === "string" && body.color.trim() ? body.color.trim() : null;
+        const senderAvatarUrl =
+          typeof body.avatarUrl === "string" && body.avatarUrl.trim() ? body.avatarUrl.trim() : null;
+
+        const notifyOutcome = store.mutate("notifier_message", (snap, helpers) => {
+          const resolveTargetThread = () => {
+            if (rawThreadId) {
+              const byId = snap.threads.find((t) => t.id === rawThreadId);
+              if (byId) return byId;
+            }
+            if (rawGroupId) {
+              const group = snap.groups.find((g) => g.id === rawGroupId);
+              if (group) {
+                const byGroupThread = snap.threads.find((t) => t.id === group.threadId || t.targetId === group.id);
+                if (byGroupThread) return byGroupThread;
+              }
+              const directByGroup = snap.threads.find((t) => t.kind === "group" && t.targetId === rawGroupId);
+              if (directByGroup) return directByGroup;
+            }
+            const nameCandidate = rawGroupName || rawTarget;
+            if (nameCandidate) {
+              // Exact threadId / groupId match when passed via `target`
+              const exactThread = snap.threads.find((t) => t.id === nameCandidate);
+              if (exactThread) return exactThread;
+              const exactGroup = snap.groups.find((g) => g.id === nameCandidate);
+              if (exactGroup) {
+                const byGroupThread = snap.threads.find((t) => t.id === exactGroup.threadId || t.targetId === exactGroup.id);
+                if (byGroupThread) return byGroupThread;
+              }
+              const lower = nameCandidate.toLowerCase();
+              const groupByName =
+                snap.groups.find((g) => g.name.trim().toLowerCase() === lower) ??
+                snap.groups.find((g) => g.name.trim().toLowerCase().includes(lower));
+              if (groupByName) {
+                const byGroupThread = snap.threads.find((t) => t.id === groupByName.threadId || t.targetId === groupByName.id);
+                if (byGroupThread) return byGroupThread;
+              }
+              const threadByTitle =
+                snap.threads.find((t) => t.title.trim().toLowerCase() === lower) ??
+                snap.threads.find((t) => t.title.trim().toLowerCase().includes(lower));
+              if (threadByTitle) return threadByTitle;
+            }
+            return null;
+          };
+
+          const targetThread = resolveTargetThread();
+          if (!targetThread) {
+            return { ok: false as const, error: "Target thread or group not found" };
+          }
+
+          const now = Date.now();
+          const msg: Message = {
+            id: `msg_notify_${crypto.randomBytes(6).toString("hex")}`,
+            threadId: targetThread.id,
+            role: "bot",
+            kind: "text",
+            isNotifier: true,
+            senderName,
+            notifierBadge,
+            notifierColor,
+            senderAvatarUrl,
+            text: rawText,
+            createdAt: now,
+          };
+          const list = (snap.messagesByThread[targetThread.id] ??= []);
+          list.push(msg);
+          targetThread.hidden = false;
+          targetThread.lastMessagePreview = rawText.trim().slice(0, 120);
+          targetThread.lastMessageAt = Math.max(targetThread.lastMessageAt || 0, now);
+          helpers.emitMessage(msg);
+          return { ok: true as const, threadId: targetThread.id, message: msg };
+        });
+
+        if (!notifyOutcome.ok) {
+          sendJson(res, 404, notifyOutcome);
+          return;
+        }
+        // Sync to P2P peers if this thread belongs to a shared group/DM
+        pushMessageToP2pIfRegistered(store, notifyOutcome.threadId, notifyOutcome.message);
+        // NOTE: By default (triggerMentionWakeup !== true), NEVER wakes any AI bot (0 AI, 0 token cost).
+        sendJson(res, 200, notifyOutcome);
+        return;
+      }
+
       if (method === "POST" && (pathname === "/api/internal/workflow-progress" || pathname === "/api/workflow-progress")) {
         const op = typeof body.op === "string" ? body.op.trim().toLowerCase() : "";
         const threadId = typeof body.threadId === "string" ? body.threadId.trim() : "";
@@ -2446,6 +2641,88 @@ export function createRequestHandler(
           void p2pMiniApp.sync.pushDocUpdate(created.doc).catch(() => {});
         }
         return sendJson(res, 200, created);
+      }
+      if (method === "POST" && pathname === "/api/docs/resolve-clipboard-files") {
+        const snap = store.getSnapshot();
+        const docIds = Array.isArray(body.docIds)
+          ? body.docIds.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+          : [];
+        const attachmentIds = Array.isArray(body.attachmentIds)
+          ? body.attachmentIds.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+          : [];
+        const fileUrls = Array.isArray(body.fileUrls)
+          ? body.fileUrls.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+          : [];
+
+        const resolvedSet = new Set<string>();
+        const filePaths: string[] = [];
+        const addPath = (p: string | null | undefined) => {
+          if (!p) return;
+          try {
+            if (!fs.existsSync(p) || !fs.statSync(p).isFile()) return;
+          } catch {
+            return;
+          }
+          if (!resolvedSet.has(p)) {
+            resolvedSet.add(p);
+            filePaths.push(p);
+          }
+        };
+
+        let clipboardTmpDir: string | null = null;
+        const ensureClipboardTmpDir = (): string => {
+          if (!clipboardTmpDir) {
+            clipboardTmpDir = path.join(os.tmpdir(), "3pace-clipboard");
+            fs.mkdirSync(clipboardTmpDir, { recursive: true });
+          }
+          return clipboardTmpDir;
+        };
+
+        for (const docId of docIds) {
+          const doc = snap.docs.find((d) => d.id === docId.trim());
+          if (!doc) continue;
+          const existingDiskPath = resolveDocAttachmentFilePath(store.dataDir, doc);
+          if (existingDiskPath) {
+            addPath(existingDiskPath);
+            continue;
+          }
+          const rawTitle = (doc.title || doc.id || "document").trim();
+          const safeStem =
+            path
+              .basename(rawTitle)
+              .replace(/[^\w.\-\u4e00-\u9fa5]+/g, "_")
+              .replace(/^_+|_+$/g, "")
+              .slice(0, 72) || doc.id;
+          const dir = ensureClipboardTmpDir();
+          if (doc.kind === "sheet") {
+            const filename = safeStem.toLowerCase().endsWith(".csv") ? safeStem : `${safeStem.replace(/\.[^.]+$/, "") || safeStem}.csv`;
+            const targetPath = path.join(dir, filename);
+            fs.writeFileSync(targetPath, docToCsvForExport(doc, 0), "utf8");
+            addPath(targetPath);
+          } else {
+            const hasExt = doc.kind === "code" && /\.[a-z0-9]{1,8}$/i.test(safeStem);
+            const filename = hasExt
+              ? safeStem
+              : safeStem.toLowerCase().endsWith(".md")
+                ? safeStem
+                : `${safeStem.replace(/\.[^.]+$/, "") || safeStem}.md`;
+            const targetPath = path.join(dir, filename);
+            fs.writeFileSync(targetPath, docToMarkdownForExport(doc), "utf8");
+            addPath(targetPath);
+          }
+        }
+
+        for (const attId of attachmentIds) {
+          const p = resolveDocAttachmentFilePath(store.dataDir, { fileAttachmentId: attId.trim() });
+          addPath(p);
+        }
+
+        for (const fUrl of fileUrls) {
+          const p = resolveDocAttachmentFilePath(store.dataDir, { fileUrl: fUrl.trim() });
+          addPath(p);
+        }
+
+        return sendJson(res, 200, { ok: true, filePaths });
       }
       if (method === "POST" && pathname === "/api/docs/batch") {
         const action =
@@ -3545,4 +3822,47 @@ function handleRenameFile(
     name: displayNewName,
     snapshotUpdated,
   });
+}
+
+function escapeCsvCell(val: unknown): string {
+  const s = String(val ?? "");
+  if (/[",\r\n]/.test(s)) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
+}
+
+function docToCsvForExport(doc: DocItem, sheetIdx = 0): string {
+  const extracted = extractSheetDataFromDoc(doc, sheetIdx);
+  const lines: string[] = [];
+  if (extracted.columns.length > 0) {
+    lines.push(extracted.columns.map(escapeCsvCell).join(","));
+  }
+  for (const row of extracted.rows) {
+    lines.push(row.map(escapeCsvCell).join(","));
+  }
+  return `\uFEFF${lines.join("\r\n")}`;
+}
+
+function docToMarkdownForExport(doc: DocItem): string {
+  if (doc.kind === "sheet" && Array.isArray(doc.sheets) && doc.sheets.length > 0) {
+    return doc.sheets
+      .map((tab) => {
+        const rows = tab.rows ?? [];
+        if (rows.length === 0) return `## ${tab.title}\n`;
+        const header = rows[0]!.map((c) => String(c?.raw ?? "").replace(/\|/g, "\\|").replace(/\n/g, " "));
+        const sep = header.map(() => "---");
+        const body = rows.slice(1).map((r) =>
+          header.map((_, idx) => String(r[idx]?.raw ?? "").replace(/\|/g, "\\|").replace(/\n/g, " ")),
+        );
+        return [
+          `## ${tab.title}`,
+          `| ${header.join(" | ")} |`,
+          `| ${sep.join(" | ")} |`,
+          ...body.map((r) => `| ${r.join(" | ")} |`),
+        ].join("\n");
+      })
+      .join("\n\n");
+  }
+  return doc.content ?? "";
 }

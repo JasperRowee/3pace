@@ -1,11 +1,12 @@
 import React, { useEffect, useRef, useState } from "react";
 import type { CellAlign, DocItem, Friend, Project, ProjectContentPolicy, SheetCell, SheetTab } from "@3pace/shared";
 import { IconButton } from "@3pace/ui";
-import { AlignCenter, AlignLeft, AlignRight, ArrowLeft, Bold, Check, Download, Loader2, Lock, Share2 } from "lucide-react";
+import { AlignCenter, AlignLeft, AlignRight, ArrowLeft, Bold, Check, Copy, Download, FileDown, Loader2, Lock, Share2 } from "lucide-react";
 import type { MobileApiClient } from "../api.ts";
 import { SwipeBackScreen } from "../components/SwipeBackScreen.tsx";
 import { colIndexToLetter, evaluateSheetCell } from "../format.ts";
 import { isDocReadOnly } from "../lib/docPermissions.ts";
+import { copyMobileFilesToClipboard, formatSheetTabsAsTsv, openDocExportPdf } from "../lib/mobileClipboard.ts";
 import { MobileShareSheet } from "./MobileShareSheet.tsx";
 
 export interface SheetMobileViewerProps {
@@ -61,6 +62,7 @@ export function SheetMobileViewer({
   const [shareSheetOpen, setShareSheetOpen] = useState(false);
   const [exportingXlsx, setExportingXlsx] = useState(false);
   const [exportLabel, setExportLabel] = useState<string | null>(null);
+  const [copiedSheet, setCopiedSheet] = useState(false);
   const [loadingFullSheet, setLoadingFullSheet] = useState<boolean>(
     () => !(sheetOverrides && sheetOverrides.length > 0) && !(doc.sheets && doc.sheets.length > 0),
   );
@@ -193,6 +195,29 @@ export function SheetMobileViewer({
     await api.updateDoc(doc.id, { sheets: nextTabs });
   };
 
+  const handleCopySheet = async () => {
+    const tsv = formatSheetTabsAsTsv(tabs);
+    const res = await copyMobileFilesToClipboard(
+      [
+        {
+          url: "",
+          mimeType: "text/tab-separated-values",
+          fileName: `${(doc.title || "sheet").trim()}.tsv`,
+          fallbackText: tsv || doc.title,
+        },
+      ],
+      { apiBase: api.baseUrl },
+    );
+    if (res.ok) {
+      setCopiedSheet(true);
+      window.setTimeout(() => setCopiedSheet(false), 2000);
+    }
+  };
+
+  const handleExportPdf = () => {
+    openDocExportPdf(doc.id, api.baseUrl);
+  };
+
   const handleExportXlsx = async () => {
     if (exportingXlsx) return;
     setExportingXlsx(true);
@@ -265,6 +290,48 @@ export function SheetMobileViewer({
           </div>
 
           <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+            <button
+              type="button"
+              onClick={() => void handleCopySheet()}
+              aria-label="复制表格"
+              className="tp-tap"
+              style={{
+                height: 30,
+                minHeight: 30,
+                padding: "0 9px",
+                borderRadius: 999,
+                border: "0.5px solid var(--m-border)",
+                background: copiedSheet ? "rgba(16, 185, 129, 0.14)" : "var(--m-surface)",
+                color: copiedSheet ? "#059669" : "var(--m-ink)",
+                fontSize: 12,
+                fontWeight: 600,
+                gap: 4,
+              }}
+            >
+              {copiedSheet ? <Check size={12.5} strokeWidth={2.3} /> : <Copy size={12.5} />}
+              <span>{copiedSheet ? "已复制" : "复制"}</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleExportPdf}
+              aria-label="导出 PDF"
+              className="tp-tap"
+              style={{
+                height: 30,
+                minHeight: 30,
+                padding: "0 9px",
+                borderRadius: 999,
+                border: "0.5px solid var(--m-border)",
+                background: "var(--m-surface)",
+                color: "var(--m-ink)",
+                fontSize: 12,
+                fontWeight: 600,
+                gap: 4,
+              }}
+            >
+              <FileDown size={12.5} />
+              <span>导出 PDF</span>
+            </button>
             <button
               type="button"
               disabled={exportingXlsx}

@@ -3852,7 +3852,115 @@ export const desktopApi = {
       error: res.data?.error ?? (!res.ok ? `测试简报发送失败 (HTTP ${res.status})` : undefined),
     };
   },
+
+  async resolveClipboardFiles(payload: {
+    docIds?: string[];
+    attachmentIds?: string[];
+    fileUrls?: string[];
+  }): Promise<{ ok: boolean; filePaths: string[]; error?: string }> {
+    return resolveClipboardFiles(payload);
+  },
+
+  async copyItemsToSystemClipboard(payload: {
+    docIds?: string[];
+    attachmentIds?: string[];
+    fileUrls?: string[];
+    fallbackText?: string;
+  }): Promise<{ ok: boolean; count: number; error?: string }> {
+    return copyItemsToSystemClipboard(payload);
+  },
+
+  getDocExportUrl(docId: string, format: "pdf" | "md" | "csv"): string {
+    return getDocExportUrl(docId, format);
+  },
 };
+
+export interface ResolveClipboardFilesPayload {
+  docIds?: string[];
+  attachmentIds?: string[];
+  fileUrls?: string[];
+}
+
+export async function resolveClipboardFiles(
+  payload: ResolveClipboardFilesPayload,
+): Promise<{ ok: boolean; filePaths: string[]; error?: string }> {
+  const res = await reqJson<{ ok?: boolean; filePaths?: string[]; error?: string }>(
+    "/api/docs/resolve-clipboard-files",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+  );
+  const filePaths = Array.isArray(res.data?.filePaths)
+    ? res.data.filePaths.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+    : [];
+  return {
+    ok: Boolean(res.ok && res.data?.ok !== false && filePaths.length > 0),
+    filePaths,
+    error: res.data?.error,
+  };
+}
+
+export async function copyItemsToSystemClipboard(
+  payload: ResolveClipboardFilesPayload & { fallbackText?: string },
+): Promise<{ ok: boolean; count: number; error?: string }> {
+  const { fallbackText, ...resolvePayload } = payload;
+  const resolved = await resolveClipboardFiles(resolvePayload);
+  const filePaths = resolved.filePaths;
+
+  if (filePaths.length > 0) {
+    const copyMulti =
+      window.threePaceDesktop?.copyFilesToClipboard ?? window.threePace?.copyFilesToClipboard;
+    if (typeof copyMulti === "function") {
+      try {
+        const res = await copyMulti(filePaths);
+        if (res?.ok) {
+          return { ok: true, count: res.count ?? filePaths.length };
+        }
+      } catch {
+        // Fall through to single-file or browser clipboard fallback
+      }
+    }
+    if (filePaths.length === 1 && filePaths[0] && typeof window.threePace?.copyFileToClipboard === "function") {
+      try {
+        const ok = await window.threePace.copyFileToClipboard(filePaths[0]);
+        if (ok) return { ok: true, count: 1 };
+      } catch {
+        // Fall through to browser clipboard fallback
+      }
+    }
+  }
+
+  // Graceful fallback in plain browser mode or when native file copy is unavailable
+  const textCandidates = [
+    fallbackText?.trim(),
+    ...(payload.fileUrls ?? []).filter((u) => typeof u === "string" && u.trim().length > 0),
+    ...filePaths,
+  ].filter((v): v is string => Boolean(v));
+
+  if (textCandidates.length > 0 && typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+    try {
+      const textToCopy = fallbackText?.trim() ? fallbackText.trim() : textCandidates.join("\n");
+      await navigator.clipboard.writeText(textToCopy);
+      const count = Math.max(
+        filePaths.length,
+        payload.docIds?.length ?? 0,
+        payload.attachmentIds?.length ?? 0,
+        payload.fileUrls?.length ?? 0,
+        1,
+      );
+      return { ok: true, count };
+    } catch {
+      // ignore
+    }
+  }
+
+  return { ok: false, count: 0, error: resolved.error || "复制失败" };
+}
+
+export function getDocExportUrl(docId: string, format: "pdf" | "md" | "csv"): string {
+  return `${API_ORIGIN}/api/docs/${encodeURIComponent(docId)}/export?format=${format}`;
+}
 
 export interface IdeTerminalSessionInfo {
   id: string;

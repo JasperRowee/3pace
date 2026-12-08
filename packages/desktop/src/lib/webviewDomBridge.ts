@@ -47,7 +47,73 @@ export async function executeWebviewDomCommand(
     if (action === "click") {
       const selJson = JSON.stringify(ev.selector ?? "");
       const textJson = JSON.stringify(ev.text ?? "");
-      const result = await el.executeJavaScript(`(() => {
+      const located = (await el.executeJavaScript(`(() => {
+        const selector = ${selJson};
+        const matchText = ${textJson}.trim().toLowerCase();
+        let target = selector ? document.querySelector(selector) : null;
+        if (!target && matchText) {
+          const candidates = Array.from(document.querySelectorAll("button, a, [role='button'], input[type='submit']"));
+          target = candidates.find((n) => (n.textContent || n.getAttribute("value") || "").trim().toLowerCase().includes(matchText)) || null;
+        }
+        if (!target) return { found: false, error: "Element not found" };
+        target.scrollIntoView({ block: "center", inline: "center" });
+        const rect = target.getBoundingClientRect();
+        return {
+          found: true,
+          x: rect.left + rect.width / 2,
+          y: rect.top + rect.height / 2,
+          width: rect.width,
+          height: rect.height,
+          tagName: target.tagName.toLowerCase(),
+          text: (target.textContent || "").trim().slice(0, 120),
+        };
+      })()`)) as {
+        found?: boolean;
+        x?: number;
+        y?: number;
+        width?: number;
+        height?: number;
+        tagName?: string;
+        text?: string;
+        error?: string;
+      } | null;
+
+      if (!located?.found) {
+        return { ok: false, result: located, error: located?.error || "Element not found" };
+      }
+
+      const sendTrusted =
+        window.threePaceDesktop?.sendTrustedWebContentsClick ?? window.threePace?.sendTrustedWebContentsClick;
+      if (
+        typeof el.getWebContentsId === "function" &&
+        typeof sendTrusted === "function" &&
+        typeof located.width === "number" &&
+        typeof located.height === "number" &&
+        located.width > 0 &&
+        located.height > 0 &&
+        typeof located.x === "number" &&
+        typeof located.y === "number"
+      ) {
+        try {
+          const wcId = el.getWebContentsId();
+          const trustedRes = await sendTrusted(wcId, Math.round(located.x), Math.round(located.y));
+          if (trustedRes?.ok) {
+            return {
+              ok: true,
+              result: {
+                clicked: true,
+                trusted: true,
+                tagName: located.tagName,
+                text: located.text,
+              },
+            };
+          }
+        } catch {
+          // Fall through to synthetic click fallback
+        }
+      }
+
+      const fallbackResult = await el.executeJavaScript(`(() => {
         const selector = ${selJson};
         const matchText = ${textJson}.trim().toLowerCase();
         let target = selector ? document.querySelector(selector) : null;
@@ -58,12 +124,12 @@ export async function executeWebviewDomCommand(
         if (!target) return { clicked: false, error: "Element not found" };
         target.scrollIntoView({ block: "center", inline: "center" });
         target.click();
-        return { clicked: true, tagName: target.tagName.toLowerCase(), text: (target.textContent || "").trim().slice(0, 120) };
+        return { clicked: true, trusted: false, tagName: target.tagName.toLowerCase(), text: (target.textContent || "").trim().slice(0, 120) };
       })()`);
-      const parsed = result as { clicked?: boolean; error?: string } | null;
+      const parsed = fallbackResult as { clicked?: boolean; error?: string } | null;
       return parsed?.clicked === false
-        ? { ok: false, result, error: parsed.error || "Element not found" }
-        : { ok: true, result };
+        ? { ok: false, result: fallbackResult, error: parsed.error || "Element not found" }
+        : { ok: true, result: fallbackResult };
     }
 
     if (action === "type" || action === "fill") {

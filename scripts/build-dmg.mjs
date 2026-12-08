@@ -419,7 +419,23 @@ if (fs.existsSync(inputHelperSrc)) {
   const swiftTarget = TARGET_ARCH === "x64" ? "x86_64-apple-macos13.0" : "arm64-apple-macos13.0";
   execFileSync(
     "xcrun",
-    ["swiftc", "-O", "-target", swiftTarget, inputHelperSrc, "-o", inputHelperDest],
+    [
+      "swiftc",
+      "-O",
+      "-target",
+      swiftTarget,
+      "-framework",
+      "AppKit",
+      "-framework",
+      "CoreGraphics",
+      "-framework",
+      "Foundation",
+      "-framework",
+      "ApplicationServices",
+      inputHelperSrc,
+      "-o",
+      inputHelperDest,
+    ],
     { stdio: "inherit" },
   );
   fs.chmodSync(inputHelperDest, 0o755);

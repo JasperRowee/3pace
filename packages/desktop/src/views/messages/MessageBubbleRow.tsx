@@ -36,6 +36,7 @@ import {
 } from "@3pace/ui";
 import {
   ArrowUpRight,
+  Bell,
   Check,
   CheckCheck,
   ChevronDown,
@@ -79,7 +80,7 @@ import {
 } from "lucide-react";
 import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { desktopApi } from "../../lib/api.ts";
+import { copyItemsToSystemClipboard, desktopApi } from "../../lib/api.ts";
 import { InterviewCard } from "../../components/InterviewCard.tsx";
 import { getSpeakingMessageId, isTtsSupported, subscribeTts, toggleSpeakMessage } from "../../lib/tts.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
@@ -1972,7 +1973,14 @@ function MessageAttachmentsList({
       }
       const resolvedUrl = att.url ? resolveAttachmentUrl(att.url) : "";
       let ok = false;
-      if (window.threePace?.copyAttachmentToClipboard) {
+      // Prefer multi-file native clipboard resolver (resolves attachmentIds/fileUrls -> real NSURL on macOS NSPasteboard)
+      const clipRes = await copyItemsToSystemClipboard({
+        attachmentIds: [att.id],
+        fileUrls: att.url ? [att.url] : undefined,
+      });
+      if (clipRes.ok) {
+        ok = true;
+      } else if (window.threePace?.copyAttachmentToClipboard) {
         ok = await window.threePace.copyAttachmentToClipboard({
           localPath: att.localPath,
           url: resolvedUrl,
@@ -1996,7 +2004,7 @@ function MessageAttachmentsList({
         setCopiedAttId(att.id);
         window.setTimeout(() => {
           setCopiedAttId((cur) => (cur === att.id ? null : cur));
-        }, 1400);
+        }, 1600);
       }
     } catch {
       // ignore clipboard errors
@@ -2082,7 +2090,12 @@ function MessageAttachmentsList({
                   </button>
                 )}
 
-                <div className="pointer-events-auto absolute top-1.5 right-1.5 flex items-center gap-1 opacity-0 transition-opacity group-hover/att:opacity-100">
+                <div
+                  className={cn(
+                    "pointer-events-auto absolute top-1.5 right-1.5 flex items-center gap-1 transition-opacity",
+                    copiedAttId === img.id ? "opacity-100" : "opacity-0 group-hover/att:opacity-100",
+                  )}
+                >
                   {pendingSync && !imgFailed ? (
                     <button
                       type="button"
@@ -2105,18 +2118,24 @@ function MessageAttachmentsList({
                   <button
                     type="button"
                     aria-label="复制图片"
-                    title={copiedAttId === img.id ? "已复制" : "复制图片"}
+                    title={copiedAttId === img.id ? "已复制，可直接 ⌘V 粘贴" : "复制图片文件（可直接 ⌘V 粘贴）"}
                     onClick={(e) => {
                       e.stopPropagation();
                       void handleCopyAttachment(img);
                     }}
-                    className="inline-flex h-[24px] w-[24px] items-center justify-center rounded-full border-0 text-[var(--ink-primary)] cursor-pointer"
+                    className="inline-flex h-[24px] items-center gap-1 rounded-full border-0 px-2 text-[11px] font-medium cursor-pointer transition-colors"
                     style={{
-                      background: "color-mix(in srgb, var(--bg-elevated) 92%, transparent)",
+                      background:
+                        copiedAttId === img.id
+                          ? "color-mix(in srgb, var(--status-online) 16%, var(--bg-elevated))"
+                          : "color-mix(in srgb, var(--bg-elevated) 94%, transparent)",
+                      color: copiedAttId === img.id ? "var(--status-online)" : "var(--ink-primary)",
                       boxShadow: "0 0 0 0.5px var(--edge-strong)",
+                      backdropFilter: "blur(8px)",
                     }}
                   >
-                    {copiedAttId === img.id ? <Check size={11.5} /> : <Copy size={11.5} />}
+                    {copiedAttId === img.id ? <Check size={11} strokeWidth={2.2} /> : <Copy size={11} />}
+                    <span>{copiedAttId === img.id ? "已复制" : "复制"}</span>
                   </button>
                   <button
                     type="button"
@@ -2126,10 +2145,11 @@ function MessageAttachmentsList({
                       e.stopPropagation();
                       onForwardAttachment(img);
                     }}
-                    className="inline-flex h-[24px] w-[24px] items-center justify-center rounded-full border-0 text-[var(--ink-primary)] cursor-pointer"
+                    className="inline-flex h-[24px] w-[24px] items-center justify-center rounded-full border-0 text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] cursor-pointer"
                     style={{
                       background: "color-mix(in srgb, var(--bg-elevated) 92%, transparent)",
                       boxShadow: "0 0 0 0.5px var(--edge-strong)",
+                      backdropFilter: "blur(8px)",
                     }}
                   >
                     <Forward size={11.5} />
@@ -2244,23 +2264,47 @@ function MessageAttachmentsList({
                   <button
                     type="button"
                     aria-label="复制文件"
-                    title={copiedAttId === file.id ? "已复制文件" : "复制文件"}
-                    onClick={() => void handleCopyAttachment(file)}
-                    className="tp-icon-btn opacity-0 transition-opacity group-hover/file:opacity-100 focus:opacity-100"
-                    style={{ width: 24, height: 24 }}
+                    title={copiedAttId === file.id ? "已复制，可直接 ⌘V 粘贴" : "复制文件（可直接 ⌘V 粘贴）"}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void handleCopyAttachment(file);
+                    }}
+                    className="inline-flex h-[24px] shrink-0 cursor-pointer items-center gap-1 rounded-full px-2.5 text-[11px] font-medium transition-colors hover:bg-[var(--bg-hover)]"
+                    style={{
+                      background:
+                        copiedAttId === file.id
+                          ? "rgba(22, 163, 74, 0.10)"
+                          : "var(--bg-subtle)",
+                      border:
+                        copiedAttId === file.id
+                          ? "0.5px solid rgba(22, 163, 74, 0.35)"
+                          : "0.5px solid var(--edge-hairline)",
+                      color:
+                        copiedAttId === file.id
+                          ? "var(--status-online)"
+                          : "var(--ink-primary)",
+                    }}
                   >
-                    {copiedAttId === file.id ? <Check size={12.5} /> : <Copy size={12.5} />}
+                    {copiedAttId === file.id ? (
+                      <Check size={11} strokeWidth={2.2} />
+                    ) : (
+                      <Copy size={11} />
+                    )}
+                    <span>{copiedAttId === file.id ? "已复制" : "复制"}</span>
                   </button>
 
                   <button
                     type="button"
                     aria-label="转发文件"
                     title="转发"
-                    onClick={() => onForwardAttachment(file)}
-                    className="tp-icon-btn opacity-0 transition-opacity group-hover/file:opacity-100 focus:opacity-100"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onForwardAttachment(file);
+                    }}
+                    className="tp-icon-btn text-[var(--ink-tertiary)] opacity-70 transition-opacity hover:text-[var(--ink-primary)] hover:opacity-100 group-hover/file:opacity-100 focus:opacity-100"
                     style={{ width: 24, height: 24 }}
                   >
-                    <Forward size={12.5} />
+                    <Forward size={12} />
                   </button>
 
                   {canReveal ? (
@@ -3183,21 +3227,29 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
     };
     const textToCopy = (msg.text || "").trim();
     if (!textToCopy && (msg.attachments?.length ?? 0) > 0) {
-      const firstAtt = msg.attachments![0]!;
-      const resolvedUrl = firstAtt.url ? resolveAttachmentUrl(firstAtt.url) : "";
-      if (window.threePace?.copyAttachmentToClipboard) {
-        void window.threePace
-          .copyAttachmentToClipboard({
-            localPath: firstAtt.localPath,
-            url: resolvedUrl,
-            name: firstAtt.name,
-          })
-          .then((ok) => {
+      const atts = msg.attachments!;
+      void copyItemsToSystemClipboard({
+        attachmentIds: atts.map((a) => a.id),
+        fileUrls: atts.map((a) => a.url).filter((u): u is string => Boolean(u)),
+      })
+        .then(async (res) => {
+          if (res.ok) {
+            finishCopied();
+            return;
+          }
+          const firstAtt = atts[0]!;
+          const resolvedUrl = firstAtt.url ? resolveAttachmentUrl(firstAtt.url) : "";
+          if (window.threePace?.copyAttachmentToClipboard) {
+            const ok = await window.threePace.copyAttachmentToClipboard({
+              localPath: firstAtt.localPath,
+              url: resolvedUrl,
+              name: firstAtt.name,
+            });
             if (ok) finishCopied();
-          })
-          .catch(() => {});
-        return;
-      }
+          }
+        })
+        .catch(() => {});
+      return;
     }
     void navigator.clipboard
       .writeText(msg.text)
@@ -4669,6 +4721,195 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
         ) : null}
       </div>
     ) : null;
+
+  if (msg.isNotifier === true) {
+    const notifierName = (msg.senderName || "").trim() || "通知器";
+    const notifierBadgeText = (msg.notifierBadge || "").trim() || "通知器";
+    return (
+      <div
+        id={`msg-${msg.id}`}
+        data-message-id={msg.id}
+        onClick={
+          multiSelectMode
+            ? (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                onToggleSelect?.(msg.id);
+              }
+            : undefined
+        }
+        onMouseEnter={(e) => {
+          setNearBottomEdge(e.currentTarget.getBoundingClientRect().bottom > window.innerHeight - 130);
+        }}
+        className={cn(
+          "group relative flex w-full min-w-0 items-start gap-2.5 overflow-visible transition-colors hover:z-20 focus-within:z-20",
+          keepToolsVisible && "z-20",
+          multiSelectMode && "cursor-pointer rounded-[14px] px-2 py-1.5 -mx-2 hover:bg-[var(--bg-hover)]/60",
+          multiSelectMode && isSelected && "bg-[var(--bg-active)]/55",
+        )}
+      >
+        {multiSelectMode ? (
+          <div className="mt-7 shrink-0">
+            <MultiSelectCheckbox checked={isSelected} />
+          </div>
+        ) : null}
+        <div className={cn("relative flex min-w-0 flex-1 flex-col gap-1.5", multiSelectMode && "pointer-events-none")}>
+          <div className="flex min-w-0 items-center gap-1.5" style={{ paddingLeft: rowGutter }}>
+            <span className="shrink-0 font-medium text-[var(--ink-secondary)]" style={{ fontSize: 12.5 }}>
+              {notifierName}
+            </span>
+            <span
+              className="inline-flex h-[18px] shrink-0 items-center rounded-full px-2 text-[10.5px] font-medium"
+              style={{
+                background: "rgba(10, 132, 255, 0.09)",
+                color: "#0A84FF",
+                border: "0.5px solid rgba(10, 132, 255, 0.18)",
+              }}
+            >
+              {notifierBadgeText}
+            </span>
+            {msg.pinned ? <Pin size={11} className="shrink-0" style={{ color: "var(--ink-muted)" }} /> : null}
+          </div>
+
+          <div className="flex items-end gap-2">
+            <div className="shrink-0" style={{ width: rowAvatarSize }}>
+              <div
+                className="flex h-[28px] w-[28px] items-center justify-center rounded-full"
+                style={{
+                  background: "rgba(10, 132, 255, 0.10)",
+                  border: "0.5px solid rgba(10, 132, 255, 0.18)",
+                  color: "#0A84FF",
+                }}
+              >
+                <Bell size={13.5} strokeWidth={1.85} />
+              </div>
+            </div>
+            <div
+              className="flex min-w-0 flex-col items-start gap-1.5"
+              style={{ maxWidth: `calc(100% - ${rowGutter}px)` }}
+            >
+              {attachments.length > 0 ? (
+                <div className="flex max-w-full items-start gap-2">
+                  <MessageAttachmentsList
+                    attachments={attachments}
+                    align="start"
+                    isRemoteMessage={false}
+                    projectId={effectiveProjectId}
+                    onOpenPreview={setPreviewAttachment}
+                    onForwardAttachment={handleOpenForwardAttachment}
+                    onRefresh={onRefresh}
+                  />
+                </div>
+              ) : null}
+
+              {hasTextBody ? (
+                <div
+                  className={cn(
+                    "tp-msg-bubble-body max-w-full rounded-[16px] rounded-bl-[5px] px-3.5 py-2.5 break-words transition-shadow",
+                    searchRingClass,
+                  )}
+                  style={{
+                    fontSize: 14,
+                    lineHeight: 1.55,
+                    color: "var(--ink-primary)",
+                    background: "var(--bg-elevated)",
+                    border: "0.5px solid var(--edge-hairline)",
+                  }}
+                >
+                  <StreamingMarkdown
+                    text={bodyText}
+                    isStreaming={false}
+                    inlineMembers={effectiveInlineMembers}
+                    onMentionBot={onMentionBot}
+                    onPreviewLocalFile={handlePreviewLocalFile}
+                    onForwardLocalFile={handleForwardLocalFile}
+                    onSendToTerminal={onSendToTerminal}
+                  />
+                  {reactions.length > 0 || bubbleTime ? (
+                    <div className="mt-1.5 flex flex-wrap items-end justify-between gap-x-2.5 gap-y-1">
+                      {reactions.length > 0 ? (
+                        <MessageReactionsBar
+                          reactions={reactions}
+                          localActorIds={localActorIds}
+                          align="start"
+                          onToggle={(emoji) => void handleToggleReaction(emoji)}
+                        />
+                      ) : (
+                        <span />
+                      )}
+                      {bubbleTime ? (
+                        <span className="tp-tabular ml-auto shrink-0 text-[10.5px] leading-none text-[var(--ink-muted)] select-none">
+                          {bubbleTime}
+                        </span>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+          </div>
+
+          {!multiSelectMode ? (
+            <div
+              className={cn(
+                "pointer-events-none absolute -top-2 right-2 z-30 transition-opacity",
+                keepToolsVisible
+                  ? "pointer-events-auto opacity-100"
+                  : "opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100",
+              )}
+            >
+              <div
+                className="tp-hover-action-bar relative flex items-center gap-0.5 rounded-[16px] px-1.5 py-0.5 text-[var(--ink-tertiary)]"
+                style={{
+                  background: "color-mix(in srgb, var(--bg-elevated) 96%, transparent)",
+                  border: "0.5px solid var(--edge-strong)",
+                  boxShadow: "0 4px 14px rgba(0, 0, 0, 0.08)",
+                  backdropFilter: "blur(10px)",
+                }}
+              >
+                <Tool label="回复" onClick={() => onReply(msg)}>
+                  <CornerUpLeft size={13.5} />
+                </Tool>
+                <Tool label={copied ? "已复制" : "复制"} onClick={handleCopy}>
+                  {copied ? <Check size={13.5} /> : <Copy size={13.5} />}
+                </Tool>
+                <Tool label="转发" onClick={handleOpenForwardMessage}>
+                  <Forward size={13.5} />
+                </Tool>
+                <Tool label={msg.pinned ? "取消置顶" : "置顶"} onClick={() => onTogglePin(msg)}>
+                  {msg.pinned ? <PinOff size={13.5} /> : <Pin size={13.5} />}
+                </Tool>
+              </div>
+            </div>
+          ) : null}
+        </div>
+
+        <FilePreviewModal
+          target={
+            previewLocalFile
+              ? previewLocalFile
+              : previewAttachment
+                ? {
+                    attachment: previewAttachment,
+                    sourceThreadId: msg.threadId,
+                    messageId: msg.id,
+                  }
+                : null
+          }
+          onClose={() => {
+            setPreviewAttachment(null);
+            setPreviewLocalFile(null);
+          }}
+          onRefresh={onRefresh}
+        />
+        <ForwardMessageModal
+          target={forwardTarget}
+          currentThreadId={msg.threadId}
+          onClose={() => setForwardTarget(null)}
+        />
+      </div>
+    );
+  }
 
   if (unifiedChainMode && !isRemoteHuman) {
     const showSegmentFooter =

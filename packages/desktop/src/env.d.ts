@@ -38,6 +38,12 @@ export interface IncomingSharePayload {
   receivedAt?: number;
 }
 
+export interface CopyFilesToClipboardResult {
+  ok: boolean;
+  count?: number;
+  error?: string;
+}
+
 export interface ThreePaceElectronBridge {
   isElectron: true;
   pickFolder: () => Promise<string | null>;
@@ -45,6 +51,12 @@ export interface ThreePaceElectronBridge {
   setLoginItem: (enabled: boolean) => Promise<boolean>;
   revealInFinder: (absPath: string) => Promise<boolean>;
   copyFileToClipboard?: (absPath: string) => Promise<boolean>;
+  copyFilesToClipboard?: (filePaths: string[]) => Promise<CopyFilesToClipboardResult>;
+  sendTrustedWebContentsClick?: (
+    webContentsId: number,
+    x: number,
+    y: number,
+  ) => Promise<{ ok: boolean; error?: string }>;
   copyAttachmentToClipboard?: (payload: { localPath?: string; url?: string; name?: string }) => Promise<boolean>;
   openExternalPath?: (absPath: string) => Promise<boolean>;
   openWithApp?: (absPath: string, appName: string) => Promise<boolean>;
@@ -71,6 +83,12 @@ export interface ThreePaceElectronBridge {
 export interface ThreePaceDesktopBridge {
   isElectron: true;
   printToPdf?: (payload: PrintToPdfPayload) => Promise<PrintToPdfResult>;
+  copyFilesToClipboard?: (filePaths: string[]) => Promise<CopyFilesToClipboardResult>;
+  sendTrustedWebContentsClick?: (
+    webContentsId: number,
+    x: number,
+    y: number,
+  ) => Promise<{ ok: boolean; error?: string }>;
   getMacPermissions?: () => Promise<Record<string, unknown>>;
   promptMacPermission?: (permissionId: string) => Promise<Record<string, unknown>>;
 }
@@ -86,6 +104,7 @@ export interface ElectronWebviewElement extends HTMLElement {
   reload: () => void;
   stop: () => void;
   getURL: () => string;
+  getWebContentsId?: () => number;
   loadURL: (url: string) => Promise<void> | void;
   setZoomFactor?: (factor: number) => void;
   executeJavaScript: <T = unknown>(code: string, userGesture?: boolean) => Promise<T>;

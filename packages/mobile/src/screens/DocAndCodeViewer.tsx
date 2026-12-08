@@ -179,9 +179,11 @@ export function DocAndCodeViewer({
   const [slideIdx, setSlideIdx] = useState(0);
   const [designSubView, setDesignSubView] = useState<"preview" | "source">("preview");
   const [codeSubView, setCodeSubView] = useState<"code" | "preview">("code");
+  const [loadingFullDoc, setLoadingFullDoc] = useState(false);
   const slideTouchStartXRef = useRef<number | null>(null);
 
   const lastDocIdRef = useRef<string | undefined>(doc?.id);
+  const fetchedFullDocIdRef = useRef<string | null>(null);
   const lastSyncedRef = useRef<string>(initialText);
   const draftRef = useRef<string>(draft);
   draftRef.current = draft;
@@ -224,6 +226,47 @@ export function DocAndCodeViewer({
       }
     }
   }, [doc?.id, doc?.content, docContentOverride]);
+
+  useEffect(() => {
+    let active = true;
+    if (
+      !doc ||
+      doc.kind === "pdf" ||
+      doc.kind === "file" ||
+      doc.kind === "folder"
+    ) {
+      setLoadingFullDoc(false);
+      return;
+    }
+    const existing = docContentOverride ?? doc.content ?? "";
+    if (existing.length > 0) {
+      setLoadingFullDoc(false);
+      return;
+    }
+    if (fetchedFullDocIdRef.current === doc.id) {
+      return;
+    }
+    fetchedFullDocIdRef.current = doc.id;
+    setLoadingFullDoc(true);
+    void api
+      .fetchDoc(doc.id)
+      .then((fullDoc) => {
+        if (!active || !fullDoc) return;
+        const fullContent = typeof fullDoc.content === "string" ? fullDoc.content : "";
+        if (fullContent.length > 0 && draftRef.current === lastSyncedRef.current) {
+          lastSyncedRef.current = fullContent;
+          draftRef.current = fullContent;
+          setDraft(fullContent);
+          onSaveDocLocal(doc.id, fullContent);
+        }
+      })
+      .finally(() => {
+        if (active) setLoadingFullDoc(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [api, doc?.id, doc?.kind, doc?.content, docContentOverride, onSaveDocLocal]);
 
   useEffect(() => {
     let active = true;
@@ -517,7 +560,25 @@ export function DocAndCodeViewer({
         </div>
       )}
 
-      {isPdfDoc && mode !== "diff" ? (
+      {loadingFullDoc && !draft && mode !== "diff" && !isPdfDoc ? (
+        <div
+          className="tp-safe-bottom"
+          style={{
+            flex: 1,
+            minHeight: 0,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: 8,
+            color: "var(--m-ink-3)",
+            fontSize: 13,
+            background: "var(--m-canvas)",
+          }}
+        >
+          <Loader2 size={15} className="animate-spin" />
+          <span>正在加载文档内容…</span>
+        </div>
+      ) : isPdfDoc && mode !== "diff" ? (
         <div
           className="tp-safe-bottom"
           style={{

@@ -4,6 +4,7 @@ import type {
   Friend,
   FriendRemoteControlPolicy,
   Project,
+  RemoteDebugPolicy,
   TeamCustomPermission,
   TeamCustomPermissionRule,
   TeamPermissionDomain,
@@ -47,6 +48,11 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ProjectLogo, ProjectLogoModal } from "../../components/ProjectLogo.tsx";
 import { QuickCreateBotModal } from "../../components/QuickCreateBotModal.tsx";
+import {
+  RemoteDebugPolicySelector,
+  getRemoteDebugPolicyOption,
+  resolveFriendRemoteDebugPolicy,
+} from "../../components/RemoteDebugPolicySelector.tsx";
 import { desktopApi, normalizeNodeId, type P2pSyncStatusClient } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
 import {
@@ -2778,7 +2784,8 @@ export function FriendInspector({
   );
   const [savingRcPolicy, setSavingRcPolicy] = useState(false);
   const [savingRemoteDebug, setSavingRemoteDebug] = useState(false);
-  const [optimisticRemoteDebug, setOptimisticRemoteDebug] = useState<boolean | null>(null);
+  const [optimisticRemoteDebugPolicy, setOptimisticRemoteDebugPolicy] =
+    useState<RemoteDebugPolicy | null>(null);
   const [rcTarget, setRcTarget] = useState<RemoteScreenControlTarget | null>(null);
 
   const joinedGroups = useMemo(
@@ -2808,28 +2815,26 @@ export function FriendInspector({
     setRcPolicy(friend.remoteControlPolicy ?? "ask");
   }, [friend.id, friend.remoteControlPolicy, availableGroups.length]);
 
-  const serverRemoteDebugAllowed = Boolean(
-    snapshot.me.remoteDebugAllowedFriendIds?.includes(friend.id),
-  );
-  const remoteDebugAllowed = optimisticRemoteDebug ?? serverRemoteDebugAllowed;
+  const serverRemoteDebugPolicy = resolveFriendRemoteDebugPolicy(snapshot.me, friend.id);
+  const remoteDebugPolicy = optimisticRemoteDebugPolicy ?? serverRemoteDebugPolicy;
 
   useEffect(() => {
-    setOptimisticRemoteDebug(null);
-  }, [friend.id, serverRemoteDebugAllowed]);
+    setOptimisticRemoteDebugPolicy(null);
+  }, [friend.id, serverRemoteDebugPolicy]);
 
-  const handleToggleRemoteDebug = async (nextAllowed: boolean) => {
-    if (savingRemoteDebug) return;
-    setOptimisticRemoteDebug(nextAllowed);
+  const handleChangeRemoteDebugPolicy = async (nextPolicy: RemoteDebugPolicy) => {
+    if (savingRemoteDebug || nextPolicy === remoteDebugPolicy) return;
+    setOptimisticRemoteDebugPolicy(nextPolicy);
     setSavingRemoteDebug(true);
     try {
       const res = await desktopApi.updateRemoteDebugGrants({
         friendId: friend.id,
-        allowed: nextAllowed,
+        policy: nextPolicy,
       });
       if (res.ok) {
         await refreshSnapshot();
       } else {
-        setOptimisticRemoteDebug(null);
+        setOptimisticRemoteDebugPolicy(null);
       }
     } finally {
       setSavingRemoteDebug(false);
@@ -3280,21 +3285,21 @@ export function FriendInspector({
 
           {!isRemovedByPeer && effectiveStatus !== "pending_in" && effectiveStatus !== "pending_out" ? (
             <div
-              className="flex items-center justify-between gap-3 py-3"
+              className="flex flex-wrap items-center justify-between gap-3 py-3"
               style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
             >
-              <div className="min-w-0">
+              <div className="min-w-0 flex-1">
                 <div style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
                   允许远程调试本机 Bot
                 </div>
                 <div className="mt-0.5" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
-                  允许该好友查看你本机 Bot 的运行终端日志并远程停止卡死任务
+                  {getRemoteDebugPolicyOption(remoteDebugPolicy).description}
                 </div>
               </div>
-              <Switch
-                checked={remoteDebugAllowed}
+              <RemoteDebugPolicySelector
+                value={remoteDebugPolicy}
                 disabled={savingRemoteDebug}
-                onChange={(checked) => void handleToggleRemoteDebug(checked)}
+                onChange={(policy) => void handleChangeRemoteDebugPolicy(policy)}
               />
             </div>
           ) : null}

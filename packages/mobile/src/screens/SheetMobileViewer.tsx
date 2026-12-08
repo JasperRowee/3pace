@@ -61,8 +61,12 @@ export function SheetMobileViewer({
   const [shareSheetOpen, setShareSheetOpen] = useState(false);
   const [exportingXlsx, setExportingXlsx] = useState(false);
   const [exportLabel, setExportLabel] = useState<string | null>(null);
+  const [loadingFullSheet, setLoadingFullSheet] = useState<boolean>(
+    () => !(sheetOverrides && sheetOverrides.length > 0) && !(doc.sheets && doc.sheets.length > 0),
+  );
 
   const lastDocIdRef = useRef<string>(doc.id);
+  const fetchedSheetDocIdRef = useRef<string | null>(null);
   const isEditingCellRef = useRef<boolean>(false);
   const cellDraftRef = useRef<string>(cellDraft);
   cellDraftRef.current = cellDraft;
@@ -81,6 +85,8 @@ export function SheetMobileViewer({
 
   // Sync tabs when switching documents or receiving external sheet updates while not actively editing a cell
   useEffect(() => {
+    const hasRealSheets =
+      (sheetOverrides && sheetOverrides.length > 0) || (doc.sheets && doc.sheets.length > 0);
     const incoming =
       sheetOverrides && sheetOverrides.length > 0
         ? sheetOverrides
@@ -97,6 +103,10 @@ export function SheetMobileViewer({
       return;
     }
 
+    if (!hasRealSheets) {
+      return;
+    }
+
     if (isEditingCellRef.current || cellDraftRef.current !== activeCellRawRef.current) {
       return;
     }
@@ -104,6 +114,39 @@ export function SheetMobileViewer({
     setTabs(incoming);
     setActiveTabId((cur) => (incoming.some((t) => t.id === cur) ? cur : (incoming[0]?.id ?? "sheet-1")));
   }, [doc.id, doc.sheets, sheetOverrides]);
+
+  // On-demand full sheet fetch when opened from a slim bootstrap snapshot (doc.sheets stripped)
+  useEffect(() => {
+    let active = true;
+    const hasExistingSheets =
+      (sheetOverrides && sheetOverrides.length > 0) || (doc.sheets && doc.sheets.length > 0);
+    if (hasExistingSheets) {
+      setLoadingFullSheet(false);
+      return;
+    }
+    if (fetchedSheetDocIdRef.current === doc.id) {
+      return;
+    }
+    fetchedSheetDocIdRef.current = doc.id;
+    setLoadingFullSheet(true);
+    void api
+      .fetchDoc(doc.id)
+      .then((fullDoc) => {
+        if (!active || !fullDoc) return;
+        if (Array.isArray(fullDoc.sheets) && fullDoc.sheets.length > 0) {
+          setTabs(fullDoc.sheets);
+          setActiveTabId(fullDoc.sheets[0]?.id ?? "sheet-1");
+          setSel({ r: 0, c: 0 });
+          onSaveSheetsLocal(doc.id, fullDoc.sheets);
+        }
+      })
+      .finally(() => {
+        if (active) setLoadingFullSheet(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [api, doc.id, doc.sheets, sheetOverrides, onSaveSheetsLocal]);
 
   useEffect(() => {
     setCellDraft(activeCell.raw);
@@ -307,7 +350,27 @@ export function SheetMobileViewer({
         </div>
       </div>
 
-      <div className="tp-hairline-b" style={{ padding: "8px 14px", background: "var(--m-canvas)", display: "flex", flexDirection: "column", gap: 8 }}>
+      {loadingFullSheet ? (
+        <div
+          className="tp-safe-bottom"
+          style={{
+            flex: 1,
+            minHeight: 0,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: 8,
+            color: "var(--m-ink-3)",
+            fontSize: 13,
+            background: "var(--m-canvas)",
+          }}
+        >
+          <Loader2 size={15} className="animate-spin" />
+          <span>正在加载表格数据…</span>
+        </div>
+      ) : (
+        <>
+          <div className="tp-hairline-b" style={{ padding: "8px 14px", background: "var(--m-canvas)", display: "flex", flexDirection: "column", gap: 8 }}>
         {tabs.length > 1 && (
           <div className="tp-capsule-strip">
             {tabs.map((t) => (
@@ -446,6 +509,8 @@ export function SheetMobileViewer({
           </tbody>
         </table>
       </div>
+        </>
+      )}
 
       <MobileShareSheet
         open={shareSheetOpen}

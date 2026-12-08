@@ -62,7 +62,16 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
 
   const imgRef = useRef<HTMLImageElement | null>(null);
   const activeSessionRef = useRef<{ friendId: string; sessionId: string } | null>(null);
-  const wheelThrottleRef = useRef<number>(0);
+  const wheelAccumRef = useRef<{
+    dx: number;
+    dy: number;
+    x: number;
+    y: number;
+    timer: number | null;
+  }>({ dx: 0, dy: 0, x: 0.5, y: 0.5, timer: null });
+  const sendActionRef = useRef<(payload: { action: string; [key: string]: unknown }) => Promise<void>>(
+    async () => {},
+  );
 
   const isPeer = target?.mode === "peer";
   const peerFriendId = target?.mode === "peer" ? target.friendId : null;
@@ -126,6 +135,12 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
 
     return () => {
       cancelled = true;
+      if (wheelAccumRef.current.timer !== null) {
+        window.clearTimeout(wheelAccumRef.current.timer);
+        wheelAccumRef.current.timer = null;
+      }
+      wheelAccumRef.current.dx = 0;
+      wheelAccumRef.current.dy = 0;
       endPeerSessionIfAny();
     };
   }, [target, endPeerSessionIfAny]);
@@ -275,6 +290,8 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
     [target, phase, sessionId, fetchFrame],
   );
 
+  sendActionRef.current = sendAction;
+
   const computeNormalizedCoords = (e: ReactMouseEvent<HTMLElement> | ReactWheelEvent<HTMLElement>) => {
     const imgEl = imgRef.current;
     if (!imgEl) return null;
@@ -311,17 +328,33 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
   };
 
   const handleScreenWheel = (e: ReactWheelEvent<HTMLImageElement>) => {
-    const now = Date.now();
-    if (now - wheelThrottleRef.current < 140) return;
-    wheelThrottleRef.current = now;
     const coords = computeNormalizedCoords(e);
     if (!coords) return;
-    const x = Math.max(0, Math.min(1, coords.x));
-    const y = Math.max(0, Math.min(1, coords.y));
-    const dx = Math.max(-12, Math.min(12, Math.round(-e.deltaX / 20)));
-    const dy = Math.max(-12, Math.min(12, Math.round(-e.deltaY / 20)));
-    if (dx === 0 && dy === 0) return;
-    void sendAction({ action: "scroll", dx, dy, x, y });
+    const acc = wheelAccumRef.current;
+    acc.dx += -e.deltaX;
+    acc.dy += -e.deltaY;
+    acc.x = Math.max(0, Math.min(1, coords.x));
+    acc.y = Math.max(0, Math.min(1, coords.y));
+
+    if (acc.timer === null) {
+      acc.timer = window.setTimeout(() => {
+        const current = wheelAccumRef.current;
+        current.timer = null;
+        const rawDx = current.dx;
+        const rawDy = current.dy;
+        const x = current.x;
+        const y = current.y;
+        current.dx = 0;
+        current.dy = 0;
+
+        const dx =
+          Math.abs(rawDx) >= 2 ? Math.max(-480, Math.min(480, Math.round(rawDx))) : 0;
+        const dy =
+          Math.abs(rawDy) >= 2 ? Math.max(-480, Math.min(480, Math.round(rawDy))) : 0;
+        if (dx === 0 && dy === 0) return;
+        void sendActionRef.current({ action: "scroll", dx, dy, x, y });
+      }, 55);
+    }
   };
 
   const handleSendText = () => {

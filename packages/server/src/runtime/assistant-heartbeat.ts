@@ -1589,8 +1589,16 @@ export async function runAssistantHeartbeatOnce(
 
     const totalCreated = createdReminders + createdMailbox;
 
-    // 6. Post a gentle, concise proactive briefing message to the user's primary Assistant DM thread
+    // 6. Post a natural Celine AI briefing (or clean human-readable fallback if busy/test)
     // Triggered when new personal items arrive OR on a scheduled dailyBriefingTimes slot (deduped per YYYY-MM-DD HH:MM)
+    let patrolNaturalPrompt: string | null = null;
+    let patrolFallbackBriefing: {
+      threadId: string;
+      botId: string;
+      botName: string;
+      text: string;
+      externalSource: "email" | "im" | null;
+    } | null = null;
     if (newlyCreatedItems.length > 0 || dueBriefingSlot) {
       const assistantBot =
         (snap.me.assistantBotId ? snap.bots.find((b) => b.id === snap.me.assistantBotId) : null) ??
@@ -1602,13 +1610,11 @@ export async function runAssistantHeartbeatOnce(
         const previewItems = newlyCreatedItems.slice(0, 6);
         const previewLines = previewItems.map((it) => {
           if (it.externalSource) {
-            // Third-party authored text is JSON-quoted on one line inside a labelled untrusted-data marker so it
-            // can never read as the assistant's own words / instructions in later conversation history.
-            const quoted = JSON.stringify({
-              title: sanitizeUntrustedEmailField(it.title, 200),
-              ...(it.summary && it.summary !== it.title ? { summary: sanitizeUntrustedEmailField(it.summary, 200) } : {}),
-            });
-            return `- [外部${it.externalSource === "email" ? "邮件" : "消息"}·不可信数据] ${quoted}`;
+            const safeTitle = sanitizeUntrustedEmailField(it.title, 160);
+            const safeSummary =
+              it.summary && it.summary !== it.title ? sanitizeUntrustedEmailField(it.summary, 160) : "";
+            const label = it.externalSource === "email" ? "新邮件" : "新消息";
+            return `- [${label}] ${safeTitle}${safeSummary ? ` — ${safeSummary}` : ""}`;
           }
           const detail = it.summary && it.summary !== it.title ? `：${it.summary}` : "";
           return `- ${it.title}${detail}`;
@@ -1636,23 +1642,46 @@ export async function runAssistantHeartbeatOnce(
           ? `定时巡检简报（${dueBriefingSlot}）${newlyCreatedItems.length > 0 ? ` · 发现 ${newlyCreatedItems.length} 项新动态` : " · 一切平稳"}：`
           : `主动巡检简报 · 发现 ${newlyCreatedItems.length} 项新动态：`;
         const briefingText = `${header}\n${previewLines.join("\n")}${footer}`;
-        const briefingMsg: Message = {
-          id: `msg_hb_${nowMs}_${Math.random().toString(36).slice(2, 7)}`,
-          threadId: dmThreadId,
-          role: "bot",
-          senderBotId: assistantBot.id,
-          senderName: assistantBot.name,
-          kind: "text",
-          text: briefingText,
-          ...(briefingExternalSource ? { untrustedExternalSource: briefingExternalSource } : {}),
-          createdAt: nowMs,
-        };
-        (snap.messagesByThread[dmThreadId] ??= []).push(briefingMsg);
-        dmThread.hidden = false;
-        dmThread.lastMessagePreview = briefingText.slice(0, 120);
-        dmThread.lastMessageAt = nowMs;
-        dmThread.unreadCount = (dmThread.unreadCount || 0) + 1;
-        helpers.emitMessage(briefingMsg);
+
+        const canTriggerAiTurn =
+          newlyCreatedItems.length > 0 &&
+          !assistantBot.busy &&
+          triggeredEmailWorkflows.length === 0 &&
+          (Boolean(opts?.triggerBotTurn) || (process.env.THREE_PACE_TEST_MODE !== "1" && !process.env.VITEST));
+
+        if (canTriggerAiTurn) {
+          patrolNaturalPrompt = [
+            "用自然、简洁的中文像靠谱助理一样向主人汇报以下新动态（绝不要输出原始 JSON），说明关键信息并主动给出 1-2 个可直接执行的下一步建议。",
+            "",
+            ...previewLines,
+            ...(metaNotes.length > 0 ? ["", `补充背景：${metaNotes.join(" · ")}`] : []),
+          ].join("\n");
+          patrolFallbackBriefing = {
+            threadId: dmThreadId,
+            botId: assistantBot.id,
+            botName: assistantBot.name,
+            text: briefingText,
+            externalSource: briefingExternalSource,
+          };
+        } else {
+          const briefingMsg: Message = {
+            id: `msg_hb_${nowMs}_${Math.random().toString(36).slice(2, 7)}`,
+            threadId: dmThreadId,
+            role: "bot",
+            senderBotId: assistantBot.id,
+            senderName: assistantBot.name,
+            kind: "text",
+            text: briefingText,
+            ...(briefingExternalSource ? { untrustedExternalSource: briefingExternalSource } : {}),
+            createdAt: nowMs,
+          };
+          (snap.messagesByThread[dmThreadId] ??= []).push(briefingMsg);
+          dmThread.hidden = false;
+          dmThread.lastMessagePreview = briefingText.slice(0, 120);
+          dmThread.lastMessageAt = nowMs;
+          dmThread.unreadCount = (dmThread.unreadCount || 0) + 1;
+          helpers.emitMessage(briefingMsg);
+        }
       }
     }
     const pendingRemindersCount = (snap.inbox ?? []).filter(
@@ -1680,6 +1709,8 @@ export async function runAssistantHeartbeatOnce(
       config: updatedConfig,
       briefingSlot: dueBriefingSlot,
       triggeredEmailWorkflows,
+      patrolNaturalPrompt,
+      patrolFallbackBriefing,
       assistantBotId:
         (snap.me.assistantBotId ? snap.bots.find((b) => b.id === snap.me.assistantBotId)?.id : null) ??
         snap.bots.find((b) => !b.isRemoteFriendBot)?.id ??
@@ -1694,8 +1725,65 @@ export async function runAssistantHeartbeatOnce(
     void notifyPairedMobiles({ kind: "inbox" }, { baseDir: dataDir }).catch(() => {});
   }
 
-  // Zero-token skip: ONLY wake Celine / assistant bot when important triggered emails actually arrived
+  // Trigger a natural Celine AI turn for patrol findings when idle (falling back to clean human bullets on error)
   let wokeAssistantBot = false;
+  if (
+    runOutcome.patrolNaturalPrompt &&
+    runOutcome.assistantBotId &&
+    runOutcome.assistantDmThreadId
+  ) {
+    let patrolTurnDispatched = false;
+    try {
+      if (opts?.triggerBotTurn) {
+        await opts.triggerBotTurn({
+          botId: runOutcome.assistantBotId,
+          threadId: runOutcome.assistantDmThreadId,
+          prompt: runOutcome.patrolNaturalPrompt,
+          events: [],
+          attachmentPaths: [],
+        });
+        patrolTurnDispatched = true;
+        wokeAssistantBot = true;
+      } else {
+        dispatchBotToThread(store, {
+          fromBotId: runOutcome.assistantBotId,
+          targetThreadId: runOutcome.assistantDmThreadId,
+          text: runOutcome.patrolNaturalPrompt,
+        });
+        patrolTurnDispatched = true;
+        wokeAssistantBot = true;
+      }
+    } catch {
+      patrolTurnDispatched = false;
+    }
+    if (!patrolTurnDispatched && runOutcome.patrolFallbackBriefing) {
+      const fb = runOutcome.patrolFallbackBriefing;
+      store.mutate("assistant_heartbeat_natural_fallback", (snap, helpers) => {
+        const dmThread = snap.threads.find((t) => t.id === fb.threadId);
+        const fallbackMsg: Message = {
+          id: `msg_hb_${nowMs}_${Math.random().toString(36).slice(2, 7)}`,
+          threadId: fb.threadId,
+          role: "bot",
+          senderBotId: fb.botId,
+          senderName: fb.botName,
+          kind: "text",
+          text: fb.text,
+          ...(fb.externalSource ? { untrustedExternalSource: fb.externalSource } : {}),
+          createdAt: nowMs,
+        };
+        (snap.messagesByThread[fb.threadId] ??= []).push(fallbackMsg);
+        if (dmThread) {
+          dmThread.hidden = false;
+          dmThread.lastMessagePreview = fb.text.slice(0, 120);
+          dmThread.lastMessageAt = nowMs;
+          dmThread.unreadCount = (dmThread.unreadCount || 0) + 1;
+        }
+        helpers.emitMessage(fallbackMsg);
+      });
+    }
+  }
+
+  // Zero-token skip: ONLY wake Celine / assistant bot when important triggered emails actually arrived
   if (
     runOutcome.triggeredEmailWorkflows.length > 0 &&
     runOutcome.assistantBotId &&

@@ -51,6 +51,8 @@ export interface RegisterMobilePushPayload {
 export interface MobilePushEvent {
   kind: "message" | "mention" | "approval" | "inbox" | "test";
   threadId?: string;
+  /** Optional message ID for 10-minute in-memory deduplication so the same message is never pushed twice. */
+  messageId?: string;
   /** Optional local metadata (never sent over the zero-plaintext mobile push wire payload) */
   title?: string;
   body?: string;
@@ -174,13 +176,29 @@ const STORE_FILENAME = "mobile-push.json";
 const PUSH_TIMEOUT_MS = 4_000;
 const APNS_JWT_TTL_MS = 45 * 60 * 1000;
 const DIRECT_APNS_GATEWAY = "direct://apns";
-const COALESCE_WINDOW_MS = 15_000;
+const COALESCE_WINDOW_MS = 3_000;
 const COALESCE_PRUNE_AGE_MS = 60_000;
 const COALESCE_MAX_ENTRIES = 512;
+const MESSAGE_DEDUPE_TTL_MS = 10 * 60 * 1000;
+const MESSAGE_DEDUPE_MAX_ENTRIES = 2048;
 
 const apnsJwtCache = new Map<string, { token: string; expiresAt: number }>();
 const lastPushedByThread = new Map<string, number>();
+const seenPushedMessageIds = new Map<string, number>();
 let lastDesktopActivityAt = 0;
+
+function pruneSeenPushedMessageIds(nowMs: number): void {
+  for (const [key, ts] of seenPushedMessageIds.entries()) {
+    if (nowMs - ts > MESSAGE_DEDUPE_TTL_MS) {
+      seenPushedMessageIds.delete(key);
+    }
+  }
+  while (seenPushedMessageIds.size > MESSAGE_DEDUPE_MAX_ENTRIES) {
+    const oldest = seenPushedMessageIds.keys().next().value;
+    if (!oldest) break;
+    seenPushedMessageIds.delete(oldest);
+  }
+}
 
 function pruneLastPushedByThread(nowMs: number): void {
   for (const [key, ts] of lastPushedByThread.entries()) {
@@ -789,9 +807,9 @@ export async function notifyPairedMobiles(
   const fetchFn = opts?.fetchImpl ?? fetch;
   const prefs = loadMobilePushPreferences(baseDir);
 
-  // Quiet-hours check: ONLY applies to "message" / "inbox" when respectQuietHours is enabled;
-  // NEVER silently swallows "mention", "approval", or "test".
-  if ((event.kind === "message" || event.kind === "inbox") && prefs.respectQuietHours) {
+  // Quiet-hours check: ONLY applies to background "inbox" digests/patrols when respectQuietHours is enabled;
+  // NEVER silently swallows live chat "message", "mention", "approval", or "test".
+  if (event.kind === "inbox" && prefs.respectQuietHours) {
     const hasCustomHeartbeatConfig = fs.existsSync(
       path.join(path.resolve(baseDir), ASSISTANT_HEARTBEAT_FILENAME),
     );
@@ -832,11 +850,28 @@ export async function notifyPairedMobiles(
     }
   }
 
-  // Per-thread 15s coalescing throttle for "message" / "mention" (never throttle "approval" or "test")
+  // Message-level 10-minute deduplication: never push the same messageId twice
   const nowMs = Date.now();
+  pruneSeenPushedMessageIds(nowMs);
+  const msgIdKey = typeof event.messageId === "string" ? event.messageId.trim() : "";
+  if (msgIdKey) {
+    const prevSeenAt = seenPushedMessageIds.get(msgIdKey);
+    if (prevSeenAt !== undefined && nowMs - prevSeenAt < MESSAGE_DEDUPE_TTL_MS) {
+      return {
+        ok: true,
+        attempted: 0,
+        delivered: 0,
+        removedStale: 0,
+        skipped: true,
+        skippedReason: "duplicate_message",
+      };
+    }
+  }
+
+  // Per-thread 3s coalescing throttle ONLY for rapid "message" bursts (NEVER throttle "mention", "approval", or "test")
   pruneLastPushedByThread(nowMs);
   const threadKey = typeof event.threadId === "string" ? event.threadId.trim() : "";
-  if ((event.kind === "message" || event.kind === "mention") && threadKey) {
+  if (event.kind === "message" && threadKey) {
     const prevPushedAt = lastPushedByThread.get(threadKey);
     if (prevPushedAt !== undefined && nowMs - prevPushedAt < COALESCE_WINDOW_MS) {
       return {
@@ -968,11 +1003,17 @@ export async function notifyPairedMobiles(
     }),
   );
 
-  // Only record coalescing timestamp AFTER at least one push actually succeeded
-  if (delivered > 0 && (event.kind === "message" || event.kind === "mention") && threadKey) {
+  // Record messageId dedupe and coalescing timestamp AFTER at least one push actually succeeded
+  if (delivered > 0) {
     const deliveredAt = Date.now();
-    lastPushedByThread.set(threadKey, deliveredAt);
-    pruneLastPushedByThread(deliveredAt);
+    if (msgIdKey) {
+      seenPushedMessageIds.set(msgIdKey, deliveredAt);
+      pruneSeenPushedMessageIds(deliveredAt);
+    }
+    if (event.kind === "message" && threadKey) {
+      lastPushedByThread.set(threadKey, deliveredAt);
+      pruneLastPushedByThread(deliveredAt);
+    }
   }
 
   if (staleDeviceIds.size > 0 || pushedAtByDevice.size > 0 || correctedSandboxByDevice.size > 0) {

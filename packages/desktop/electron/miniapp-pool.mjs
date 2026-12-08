@@ -191,7 +191,46 @@ async function executeDomCommandOnWindow(entry, ev, opts = {}) {
     if (action === "click") {
       const selJson = JSON.stringify(ev.selector ?? "");
       const textJson = JSON.stringify(ev.text ?? "");
-      const result = await wc.executeJavaScript(`(() => {
+      const located = await wc.executeJavaScript(`(() => {
+        const selector = ${selJson};
+        const matchText = ${textJson}.trim().toLowerCase();
+        let target = selector ? document.querySelector(selector) : null;
+        if (!target && matchText) {
+          const candidates = Array.from(document.querySelectorAll("button, a, [role='button'], input[type='submit']"));
+          target = candidates.find((n) => (n.textContent || n.getAttribute("value") || "").trim().toLowerCase().includes(matchText)) || null;
+        }
+        if (!target) return { found: false, clicked: false, error: "Element not found" };
+        target.scrollIntoView({ block: "center", inline: "center" });
+        const rect = target.getBoundingClientRect();
+        return {
+          found: true,
+          x: Math.round(rect.left + rect.width / 2),
+          y: Math.round(rect.top + rect.height / 2),
+          width: rect.width,
+          height: rect.height,
+          tagName: target.tagName.toLowerCase(),
+          text: (target.textContent || "").trim().slice(0, 120),
+        };
+      })()`);
+      if (!located || located.found === false) {
+        return { ok: false, result: located, error: located?.error || "Element not found" };
+      }
+      const { x, y, width, height, tagName, text } = located;
+      if (width > 0 && height > 0 && x >= 0 && y >= 0 && typeof wc.sendInputEvent === "function") {
+        wc.sendInputEvent({ type: "mouseMove", x, y });
+        await new Promise((r) => setTimeout(r, 15));
+        if (!isWindowAlive(win)) {
+          return { ok: false, error: "Hidden MiniApp window was destroyed during click" };
+        }
+        wc.sendInputEvent({ type: "mouseDown", x, y, button: "left", clickCount: 1 });
+        await new Promise((r) => setTimeout(r, 35));
+        if (!isWindowAlive(win)) {
+          return { ok: false, error: "Hidden MiniApp window was destroyed during click" };
+        }
+        wc.sendInputEvent({ type: "mouseUp", x, y, button: "left", clickCount: 1 });
+        return { ok: true, result: { clicked: true, trusted: true, x, y, tagName, text } };
+      }
+      const fallback = await wc.executeJavaScript(`(() => {
         const selector = ${selJson};
         const matchText = ${textJson}.trim().toLowerCase();
         let target = selector ? document.querySelector(selector) : null;
@@ -200,14 +239,13 @@ async function executeDomCommandOnWindow(entry, ev, opts = {}) {
           target = candidates.find((n) => (n.textContent || n.getAttribute("value") || "").trim().toLowerCase().includes(matchText)) || null;
         }
         if (!target) return { clicked: false, error: "Element not found" };
-        target.scrollIntoView({ block: "center", inline: "center" });
         target.click();
-        return { clicked: true, tagName: target.tagName.toLowerCase(), text: (target.textContent || "").trim().slice(0, 120) };
+        return { clicked: true, trusted: false, tagName: target.tagName.toLowerCase(), text: (target.textContent || "").trim().slice(0, 120) };
       })()`);
-      if (result && result.clicked === false) {
-        return { ok: false, result, error: result.error || "Element not found" };
+      if (fallback && fallback.clicked === false) {
+        return { ok: false, result: fallback, error: fallback.error || "Element not found" };
       }
-      return { ok: true, result };
+      return { ok: true, result: fallback };
     }
 
     if (action === "fill" || action === "type") {
@@ -255,6 +293,98 @@ async function executeDomCommandOnWindow(entry, ev, opts = {}) {
     return { ok: false, error: `Unsupported DOM action: ${action}` };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/**
+ * Read cookies for a MiniApp's Electron session partition(s) so Mobile Web MiniApps
+ * proxied through the Mac server can share the Mac's authenticated login session.
+ */
+export async function getMiniAppPartitionCookies(appId, upstreamUrl, partitionOverride) {
+  if (!appId || !upstreamUrl || typeof session?.fromPartition !== "function") {
+    return [];
+  }
+  const candidatePartitions = Array.from(
+    new Set(
+      [
+        partitionOverride,
+        `persist:miniapp_${appId}`,
+        `persist:3pace-app-${appId}`,
+        "persist:3pace-shared",
+      ].filter((p) => typeof p === "string" && p.trim().length > 0),
+    ),
+  );
+  const byName = new Map();
+  for (const part of candidatePartitions) {
+    try {
+      const ses = session.fromPartition(part);
+      const cookies = await ses.cookies.get({ url: upstreamUrl });
+      for (const c of cookies || []) {
+        if (c && c.name && !byName.has(c.name)) {
+          byName.set(c.name, { name: c.name, value: c.value ?? "" });
+        }
+      }
+    } catch {
+      // ignore partition read errors
+    }
+  }
+  return Array.from(byName.values());
+}
+
+/**
+ * Write upstream Set-Cookie headers back into the MiniApp's Electron session partition
+ * so session refreshes from Mobile stay in sync with Desktop.
+ */
+export async function setMiniAppPartitionCookies(appId, upstreamUrl, setCookieHeaders, partitionOverride) {
+  if (!appId || !upstreamUrl || typeof session?.fromPartition !== "function") {
+    return;
+  }
+  const list = Array.isArray(setCookieHeaders)
+    ? setCookieHeaders
+    : typeof setCookieHeaders === "string"
+      ? [setCookieHeaders]
+      : [];
+  if (list.length === 0) return;
+  const part = partitionOverride || `persist:miniapp_${appId}`;
+  try {
+    const ses = session.fromPartition(part);
+    for (const raw of list) {
+      const parts = String(raw || "")
+        .split(";")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (parts.length === 0) continue;
+      const eqIdx = parts[0].indexOf("=");
+      if (eqIdx <= 0) continue;
+      const name = parts[0].slice(0, eqIdx).trim();
+      const value = parts[0].slice(eqIdx + 1).trim();
+      if (!name) continue;
+      const details = { url: upstreamUrl, name, value };
+      for (let i = 1; i < parts.length; i += 1) {
+        const attr = parts[i];
+        const aEq = attr.indexOf("=");
+        const k = (aEq > 0 ? attr.slice(0, aEq) : attr).trim().toLowerCase();
+        const v = aEq > 0 ? attr.slice(aEq + 1).trim() : "";
+        if (k === "path" && v) details.path = v;
+        else if (k === "domain" && v) details.domain = v;
+        else if (k === "secure") details.secure = true;
+        else if (k === "httponly") details.httpOnly = true;
+        else if (k === "max-age" && v) {
+          const secs = Number(v);
+          if (Number.isFinite(secs)) {
+            details.expirationDate = Math.floor(Date.now() / 1000) + secs;
+          }
+        } else if (k === "expires" && v) {
+          const ts = Date.parse(v);
+          if (Number.isFinite(ts)) {
+            details.expirationDate = Math.floor(ts / 1000);
+          }
+        }
+      }
+      await ses.cookies.set(details).catch(() => {});
+    }
+  } catch {
+    // ignore partition write errors
   }
 }
 
@@ -614,6 +744,8 @@ export function createHeadlessMiniAppPool({ serverPort, isQuitting }) {
   }
 
   return {
+    getMiniAppPartitionCookies,
+    setMiniAppPartitionCookies,
     start() {
       if (started || stopped) return;
       started = true;

@@ -6,10 +6,13 @@ import {
   AlertTriangle,
   ArrowDown,
   Check,
+  Clock,
   Loader2,
   Pause,
   Play,
   RefreshCw,
+  RotateCcw,
+  Send,
   ShieldAlert,
   Square,
   Terminal,
@@ -43,6 +46,17 @@ function formatTime(ts?: number | null): string {
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
 }
 
+interface RemoteCommandEntry {
+  id: string;
+  command: string;
+  status: "running" | "done" | "pending_approval" | "error";
+  output?: string;
+  stderr?: string;
+  exitCode?: number | null;
+  message?: string;
+  createdAt: number;
+}
+
 export function MobileRemoteBotDebugSheet({
   bot,
   open,
@@ -55,13 +69,17 @@ export function MobileRemoteBotDebugSheet({
   const [paused, setPaused] = useState(false);
   const [pinnedToBottom, setPinnedToBottom] = useState(true);
   const [stopping, setStopping] = useState(false);
-  const [notice, setNotice] = useState<{ kind: "success" | "error"; text: string } | null>(null);
+  const [resetting, setResetting] = useState(false);
+  const [cmdInput, setCmdInput] = useState("");
+  const [executingCmd, setExecutingCmd] = useState(false);
+  const [commandEntries, setCommandEntries] = useState<RemoteCommandEntry[]>([]);
+  const [notice, setNotice] = useState<{ kind: "success" | "warning" | "error"; text: string } | null>(null);
 
   const terminalRef = useRef<HTMLDivElement | null>(null);
   const inFlightRef = useRef(false);
   const noticeTimerRef = useRef<number | null>(null);
 
-  const showNotice = useCallback((kind: "success" | "error", text: string) => {
+  const showNotice = useCallback((kind: "success" | "warning" | "error", text: string) => {
     setNotice({ kind, text });
     if (noticeTimerRef.current) {
       window.clearTimeout(noticeTimerRef.current);
@@ -69,7 +87,7 @@ export function MobileRemoteBotDebugSheet({
     noticeTimerRef.current = window.setTimeout(() => {
       setNotice(null);
       noticeTimerRef.current = null;
-    }, 3500);
+    }, 4000);
   }, []);
 
   useEffect(() => {
@@ -112,8 +130,12 @@ export function MobileRemoteBotDebugSheet({
       setNotice(null);
       setPaused(false);
       setPinnedToBottom(true);
+      setCmdInput("");
+      setCommandEntries([]);
       return;
     }
+    setCommandEntries([]);
+    setCmdInput("");
     void fetchSnapshot({ silent: false });
   }, [open, bot?.id, fetchSnapshot]);
 
@@ -126,16 +148,18 @@ export function MobileRemoteBotDebugSheet({
     return () => window.clearInterval(timer);
   }, [open, bot?.id, paused, fetchSnapshot]);
 
-  // Auto-scroll to bottom when pinned and terminal lines update
+  // Auto-scroll to bottom when pinned and terminal lines or command entries update
   const lineCount = runtime?.recentTerminalLines?.length ?? 0;
   const lastLine = lineCount > 0 ? runtime?.recentTerminalLines[lineCount - 1] : "";
+  const commandEntryCount = commandEntries.length;
+  const lastCommandStatus = commandEntryCount > 0 ? commandEntries[commandEntryCount - 1]?.status : "";
   useEffect(() => {
     if (!pinnedToBottom) return;
     const el = terminalRef.current;
     if (el) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [pinnedToBottom, lineCount, lastLine]);
+  }, [pinnedToBottom, lineCount, lastLine, commandEntryCount, lastCommandStatus]);
 
   const handleTerminalScroll = () => {
     const el = terminalRef.current;
@@ -149,7 +173,12 @@ export function MobileRemoteBotDebugSheet({
     setStopping(true);
     try {
       const res = await api.stopBotRemoteTurn(bot.id);
-      if (res.ok) {
+      if (res.pendingApproval) {
+        showNotice(
+          "warning",
+          res.message || `已向 ${bot.ownerName || "对方"} 发送远程停止审批请求，等待对方确认`,
+        );
+      } else if (res.ok) {
         showNotice(
           "success",
           res.stopped === false ? "该 Bot 当前已处于空闲状态" : `已向 ${bot.name} 发送远程停止指令`,
@@ -160,6 +189,92 @@ export function MobileRemoteBotDebugSheet({
       }
     } finally {
       setStopping(false);
+    }
+  };
+
+  const handleResetRemoteSession = async () => {
+    if (!bot?.id || resetting) return;
+    setResetting(true);
+    try {
+      const res = await api.resetRemoteBotSession(bot.id);
+      if (res.pendingApproval) {
+        showNotice(
+          "warning",
+          res.message || `已向 ${bot.ownerName || "对方"} 发送重置会话审批请求，等待对方确认`,
+        );
+      } else if (res.ok) {
+        showNotice("success", res.message || `已重置 ${bot.name} 的远程会话上下文`);
+        void fetchSnapshot({ silent: true });
+      } else {
+        showNotice("error", res.error || "远程重置会话失败");
+      }
+    } finally {
+      setResetting(false);
+    }
+  };
+
+  const handleExecCommand = async () => {
+    const cmd = cmdInput.trim();
+    if (!bot?.id || !cmd || executingCmd) return;
+    const entryId = `cmd-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    setCmdInput("");
+    setExecutingCmd(true);
+    setPinnedToBottom(true);
+    setCommandEntries((prev) => [
+      ...prev,
+      {
+        id: entryId,
+        command: cmd,
+        status: "running",
+        createdAt: Date.now(),
+      },
+    ]);
+    try {
+      const res = await api.execRemoteDebugCommand(bot.id, cmd);
+      if (res.pendingApproval) {
+        const msg =
+          res.message ||
+          `对方已开启写入审批，命令已提交给 ${bot.ownerName || "对方"} 确认`;
+        setCommandEntries((prev) =>
+          prev.map((item) =>
+            item.id === entryId
+              ? { ...item, status: "pending_approval", message: msg }
+              : item,
+          ),
+        );
+        showNotice("warning", msg);
+      } else if (res.ok) {
+        const combinedOutput =
+          res.output ??
+          [res.stdout, res.stderr].filter((s) => typeof s === "string" && s.length > 0).join("\n");
+        setCommandEntries((prev) =>
+          prev.map((item) =>
+            item.id === entryId
+              ? {
+                  ...item,
+                  status: "done",
+                  output: combinedOutput || "(无输出)",
+                  stderr: res.stderr,
+                  exitCode: res.exitCode ?? 0,
+                  message: res.message,
+                }
+              : item,
+          ),
+        );
+        void fetchSnapshot({ silent: true });
+      } else {
+        const errMsg = res.error || "命令执行失败";
+        setCommandEntries((prev) =>
+          prev.map((item) =>
+            item.id === entryId
+              ? { ...item, status: "error", message: errMsg }
+              : item,
+          ),
+        );
+        showNotice("error", errMsg);
+      }
+    } finally {
+      setExecutingCmd(false);
     }
   };
 
@@ -395,13 +510,40 @@ export function MobileRemoteBotDebugSheet({
 
           <button
             type="button"
+            disabled={resetting || isNotAllowed}
+            onClick={() => void handleResetRemoteSession()}
+            className="tp-tap"
+            style={{
+              height: 32,
+              minHeight: 32,
+              padding: "0 10px",
+              borderRadius: 9,
+              border: "0.5px solid rgba(210, 153, 34, 0.36)",
+              background: "rgba(210, 153, 34, 0.14)",
+              color: "#e3b341",
+              fontSize: 12,
+              fontWeight: 580,
+              gap: 5,
+              opacity: resetting || isNotAllowed ? 0.5 : 1,
+            }}
+          >
+            {resetting ? (
+              <Loader2 size={12} className="animate-spin" />
+            ) : (
+              <RotateCcw size={11.5} />
+            )}
+            <span>{resetting ? "重置中…" : "重置会话"}</span>
+          </button>
+
+          <button
+            type="button"
             disabled={stopping || isNotAllowed}
             onClick={() => void handleStopRemoteTurn()}
             className="tp-tap"
             style={{
               height: 32,
               minHeight: 32,
-              padding: "0 13px",
+              padding: "0 11px",
               borderRadius: 9,
               border: "0.5px solid rgba(255, 129, 130, 0.42)",
               background: "#da3633",
@@ -417,7 +559,7 @@ export function MobileRemoteBotDebugSheet({
             ) : (
               <Square size={10.5} fill="currentColor" />
             )}
-            <span>{stopping ? "停止中…" : "远程停止任务"}</span>
+            <span>{stopping ? "停止中…" : "远程停止"}</span>
           </button>
         </div>
       </div>
@@ -439,15 +581,27 @@ export function MobileRemoteBotDebugSheet({
                   borderBottom: "0.5px solid rgba(46, 160, 67, 0.3)",
                   color: "#7ee787",
                 }
-              : {
-                  background: "rgba(248, 81, 73, 0.14)",
-                  borderBottom: "0.5px solid rgba(248, 81, 73, 0.3)",
-                  color: "#ff7b72",
-                }),
+              : notice.kind === "warning"
+                ? {
+                    background: "rgba(210, 153, 34, 0.16)",
+                    borderBottom: "0.5px solid rgba(210, 153, 34, 0.34)",
+                    color: "#e3b341",
+                  }
+                : {
+                    background: "rgba(248, 81, 73, 0.14)",
+                    borderBottom: "0.5px solid rgba(248, 81, 73, 0.3)",
+                    color: "#ff7b72",
+                  }),
           }}
         >
           <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-            {notice.kind === "success" ? <Check size={13} /> : <AlertTriangle size={13} />}
+            {notice.kind === "success" ? (
+              <Check size={13} />
+            ) : notice.kind === "warning" ? (
+              <Clock size={13} />
+            ) : (
+              <AlertTriangle size={13} />
+            )}
             <span>{notice.text}</span>
           </span>
           <button
@@ -714,34 +868,167 @@ export function MobileRemoteBotDebugSheet({
                   <Loader2 size={14} className="animate-spin" />
                   <span>正在通过 P2P 拉取 {bot.name} 的运行终端快照…</span>
                 </div>
-              ) : terminalLines.length > 0 ? (
-                <pre
-                  style={{
-                    margin: 0,
-                    whiteSpace: "pre-wrap",
-                    wordBreak: "break-word",
-                    fontFamily: "inherit",
-                  }}
-                >
-                  {terminalLines.map((line, idx) => (
-                    <div key={idx} style={{ display: "flex", gap: 10 }}>
-                      <span
-                        className="tp-tabular"
-                        style={{
-                          width: 26,
-                          flexShrink: 0,
-                          textAlign: "right",
-                          color: "#484f58",
-                          userSelect: "none",
-                          WebkitUserSelect: "none",
-                        }}
-                      >
-                        {idx + 1}
-                      </span>
-                      <span style={{ flex: 1, minWidth: 0 }}>{line}</span>
+              ) : terminalLines.length > 0 || commandEntries.length > 0 ? (
+                <>
+                  {terminalLines.length > 0 ? (
+                    <pre
+                      style={{
+                        margin: 0,
+                        whiteSpace: "pre-wrap",
+                        wordBreak: "break-word",
+                        fontFamily: "inherit",
+                      }}
+                    >
+                      {terminalLines.map((line, idx) => (
+                        <div key={idx} style={{ display: "flex", gap: 10 }}>
+                          <span
+                            className="tp-tabular"
+                            style={{
+                              width: 26,
+                              flexShrink: 0,
+                              textAlign: "right",
+                              color: "#484f58",
+                              userSelect: "none",
+                              WebkitUserSelect: "none",
+                            }}
+                          >
+                            {idx + 1}
+                          </span>
+                          <span style={{ flex: 1, minWidth: 0 }}>{line}</span>
+                        </div>
+                      ))}
+                    </pre>
+                  ) : null}
+
+                  {commandEntries.length > 0 ? (
+                    <div
+                      style={{
+                        marginTop: terminalLines.length > 0 ? 12 : 0,
+                        paddingTop: terminalLines.length > 0 ? 10 : 0,
+                        borderTop:
+                          terminalLines.length > 0
+                            ? "0.5px dashed rgba(240, 246, 252, 0.14)"
+                            : "none",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 10,
+                      }}
+                    >
+                      {commandEntries.map((entry) => (
+                        <div
+                          key={entry.id}
+                          style={{
+                            borderRadius: 10,
+                            padding: "8px 10px",
+                            background: "rgba(22, 27, 34, 0.85)",
+                            border:
+                              entry.status === "pending_approval"
+                                ? "0.5px solid rgba(210, 153, 34, 0.4)"
+                                : entry.status === "error"
+                                  ? "0.5px solid rgba(248, 81, 73, 0.35)"
+                                  : "0.5px solid rgba(240, 246, 252, 0.1)",
+                          }}
+                        >
+                          <div
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 8,
+                            }}
+                          >
+                            <span style={{ color: "#79c0ff", fontWeight: 600 }}>
+                              $ {entry.command}
+                            </span>
+                            {entry.status === "running" ? (
+                              <span
+                                style={{
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: 4,
+                                  fontSize: 10.5,
+                                  color: "#8b949e",
+                                }}
+                              >
+                                <Loader2 size={10} className="animate-spin" />
+                                <span>执行中</span>
+                              </span>
+                            ) : entry.status === "pending_approval" ? (
+                              <span
+                                style={{
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: 4,
+                                  fontSize: 10.5,
+                                  color: "#e3b341",
+                                  fontWeight: 600,
+                                }}
+                              >
+                                <Clock size={10.5} />
+                                <span>等待审批</span>
+                              </span>
+                            ) : entry.status === "done" ? (
+                              <span
+                                className="tp-tabular"
+                                style={{
+                                  fontSize: 10.5,
+                                  color:
+                                    entry.exitCode && entry.exitCode !== 0 ? "#ff7b72" : "#56d364",
+                                }}
+                              >
+                                exit {entry.exitCode ?? 0}
+                              </span>
+                            ) : (
+                              <span style={{ fontSize: 10.5, color: "#ff7b72" }}>失败</span>
+                            )}
+                          </div>
+
+                          {entry.status === "pending_approval" ? (
+                            <div
+                              style={{
+                                marginTop: 6,
+                                padding: "6px 8px",
+                                borderRadius: 7,
+                                background: "rgba(210, 153, 34, 0.12)",
+                                color: "#e3b341",
+                                fontSize: 11,
+                                lineHeight: 1.5,
+                                fontFamily:
+                                  '-apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif',
+                              }}
+                            >
+                              {entry.message ||
+                                `已提交审批请求，需等待 ${ownerName} 同意后才会在对方本机执行`}
+                            </div>
+                          ) : entry.status === "error" ? (
+                            <div
+                              style={{
+                                marginTop: 5,
+                                color: "#ff7b72",
+                                whiteSpace: "pre-wrap",
+                                wordBreak: "break-word",
+                              }}
+                            >
+                              {entry.message}
+                            </div>
+                          ) : entry.output ? (
+                            <pre
+                              style={{
+                                margin: "6px 0 0",
+                                whiteSpace: "pre-wrap",
+                                wordBreak: "break-word",
+                                fontFamily: "inherit",
+                                color: "#c9d1d9",
+                              }}
+                            >
+                              {entry.output}
+                            </pre>
+                          ) : null}
+                        </div>
+                      ))}
                     </div>
-                  ))}
-                </pre>
+                  ) : null}
+                </>
               ) : (
                 <div
                   style={{
@@ -801,6 +1088,84 @@ export function MobileRemoteBotDebugSheet({
           </>
         )}
       </div>
+
+      {/* Dark Terminal Command Input Bar */}
+      {!isNotAllowed ? (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void handleExecCommand();
+          }}
+          style={{
+            flexShrink: 0,
+            display: "flex",
+            alignItems: "center",
+            gap: 8,
+            padding: "8px 12px",
+            background: "#12171e",
+            borderTop: "0.5px solid rgba(240, 246, 252, 0.12)",
+          }}
+        >
+          <span
+            style={{
+              fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+              fontSize: 13,
+              fontWeight: 700,
+              color: "#56d364",
+              flexShrink: 0,
+              userSelect: "none",
+            }}
+          >
+            $
+          </span>
+          <input
+            type="text"
+            value={cmdInput}
+            disabled={executingCmd}
+            onChange={(e) => setCmdInput(e.target.value)}
+            placeholder="输入命令执行…"
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
+            style={{
+              flex: 1,
+              minWidth: 0,
+              height: 34,
+              padding: "0 10px",
+              borderRadius: 9,
+              border: "0.5px solid rgba(240, 246, 252, 0.14)",
+              background: "#0d1117",
+              color: "#e6edf3",
+              fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+              fontSize: 12.5,
+              outline: "none",
+            }}
+          />
+          <button
+            type="submit"
+            disabled={executingCmd || !cmdInput.trim()}
+            className="tp-tap"
+            aria-label="发送命令"
+            style={{
+              height: 34,
+              minHeight: 34,
+              padding: "0 12px",
+              borderRadius: 9,
+              border: "0.5px solid rgba(88, 166, 255, 0.4)",
+              background: executingCmd || !cmdInput.trim() ? "rgba(56, 139, 253, 0.2)" : "#238636",
+              color: "#ffffff",
+              fontSize: 12,
+              fontWeight: 600,
+              gap: 5,
+              opacity: executingCmd || !cmdInput.trim() ? 0.55 : 1,
+              flexShrink: 0,
+            }}
+          >
+            {executingCmd ? <Loader2 size={12.5} className="animate-spin" /> : <Send size={12} />}
+            <span>发送</span>
+          </button>
+        </form>
+      ) : null}
 
       {/* Footer Status Bar */}
       <div

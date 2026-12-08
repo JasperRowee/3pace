@@ -262,6 +262,17 @@ export function MiniAppViewerScreen({
   const isLocalApp =
     !isHtmlApp && (isLocalMiniAppUrl(app.url) || Boolean(app.localPath) || Boolean(app.startCommand));
   const isExternalWebApp = !isHtmlApp && !isLocalApp && Boolean(app.url);
+  const isHttpWebUrl = Boolean(app.url && /^https?:\/\//i.test(app.url.trim()));
+  const hasMacServerConnection =
+    !effectiveOffline &&
+    (Boolean(api.baseUrl?.trim()) ||
+      (typeof window !== "undefined" &&
+        (window.location.protocol === "http:" || window.location.protocol === "https:")));
+  const appKind = (app as MiniAppItem & { appKind?: string }).appKind;
+  const shouldUseMacWebProxy =
+    isExternalWebApp &&
+    (appKind === "web" || app.kind === "url" || isHttpWebUrl) &&
+    hasMacServerConnection;
   const hasLocalServiceControl = Boolean(app.startCommand?.trim() || app.localPath?.trim());
   const hasIframe = isHtmlApp || isLocalApp || (isExternalWebApp && Boolean(app.url));
 
@@ -321,7 +332,7 @@ export function MiniAppViewerScreen({
     ? undefined
     : isHtmlApp
       ? authedRenderUrl
-      : isLocalApp
+      : isLocalApp || shouldUseMacWebProxy
         ? authedProxyUrl
         : app.url ?? "";
 

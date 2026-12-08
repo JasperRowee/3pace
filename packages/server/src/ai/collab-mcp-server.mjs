@@ -986,6 +986,125 @@ const TOOLS = [
     },
   },
   {
+    name: "workflow_progress",
+    description:
+      "Create or update a live Unified Hot Bubble (task_card / liveTaskCard) in a 3pace thread from an AI turn or script. Supports op='start', 'step', 'gate', and 'finish'.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        op: {
+          type: "string",
+          enum: ["start", "step", "gate", "finish"],
+          description: "Progress operation: start a live card, update a step, pause at approval gate, or finish.",
+        },
+        threadId: {
+          type: "string",
+          description: "Target thread ID (defaults to current thread).",
+        },
+        botId: {
+          type: "string",
+          description: "Optional lead bot ID.",
+        },
+        taskLineId: {
+          type: "string",
+          description: "Task line ID returned by op='start' (required for step/gate/finish).",
+        },
+        title: {
+          type: "string",
+          description: "Card or step title.",
+        },
+        steps: {
+          type: "array",
+          description: "Initial steps for op='start': [{ id, title, status?, assigneeName? }].",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string" },
+              title: { type: "string" },
+              status: { type: "string" },
+              assigneeName: { type: "string" },
+            },
+          },
+        },
+        stepId: {
+          type: "string",
+          description: "Step ID for op='step'.",
+        },
+        status: {
+          type: "string",
+          description: "Step status (pending|running|done|blocked) or finish status (completed|failed).",
+        },
+        detail: {
+          type: "string",
+          description: "Optional detail note for op='step'.",
+        },
+        assigneeName: {
+          type: "string",
+          description: "Optional assignee name for op='step'.",
+        },
+        summary: {
+          type: "string",
+          description: "Optional summary text for op='gate' or op='finish'.",
+        },
+        docRefs: {
+          type: "array",
+          description: "Optional referenced docs for op='finish': [{ id, title }].",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string" },
+              title: { type: "string" },
+            },
+          },
+        },
+      },
+      required: ["op"],
+    },
+  },
+  {
+    name: "upsert_script_routine",
+    description:
+      "Create or update a Zero-AI deterministic automation script/program in 3pace's「专属自动化」(scriptRoutines). Provide id to update an existing routine, or omit id to register a new one.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: {
+          type: "string",
+          description: "Optional existing script routine ID to update.",
+        },
+        name: {
+          type: "string",
+          description: "Human-readable name for the automation script.",
+        },
+        command: {
+          type: "string",
+          description: "Shell command to execute.",
+        },
+        cwd: {
+          type: "string",
+          description: "Optional working directory path.",
+        },
+        schedule: {
+          type: "string",
+          description: "Cron expression or interval (default '*/15 * * * *').",
+        },
+        miniAppId: {
+          type: "string",
+          description: "Optional MiniApp ID to associate this automation with.",
+        },
+        description: {
+          type: "string",
+          description: "Optional short description.",
+        },
+        enabled: {
+          type: "boolean",
+          description: "Whether the scheduled routine is enabled.",
+        },
+      },
+      required: ["name", "command"],
+    },
+  },
+  {
     name: "register_script_routine",
     description:
       "Register a Zero-AI deterministic automation script/program into 3pace's「专属自动化」(scriptRoutines) so the user can view, run, toggle, and schedule it directly in the UI (optionally scoped to a MiniApp via miniAppId).",
@@ -1817,8 +1936,19 @@ async function handleToolCall(name, args = {}) {
     });
   }
 
-  if (name === "register_script_routine") {
-    return await callServer("POST", "/api/script-routines", {
+  if (name === "workflow_progress") {
+    const threadId = (typeof safeArgs.threadId === "string" && safeArgs.threadId.trim()) || DEFAULT_THREAD_ID;
+    const botId = (typeof safeArgs.botId === "string" && safeArgs.botId.trim()) || DEFAULT_BOT_ID;
+    return await callServer("POST", "/api/internal/workflow-progress", {
+      ...safeArgs,
+      ...(threadId ? { threadId } : {}),
+      ...(botId ? { botId } : {}),
+    });
+  }
+
+  if (name === "upsert_script_routine" || name === "register_script_routine") {
+    const routineId = typeof safeArgs.id === "string" && safeArgs.id.trim() ? safeArgs.id.trim() : "";
+    const payload = {
       name: typeof safeArgs.name === "string" ? safeArgs.name.trim() : "",
       command: typeof safeArgs.command === "string" ? safeArgs.command.trim() : "",
       ...(typeof safeArgs.cwd === "string" && safeArgs.cwd.trim() ? { cwd: safeArgs.cwd.trim() } : {}),
@@ -1832,7 +1962,11 @@ async function handleToolCall(name, args = {}) {
         ? { description: safeArgs.description.trim() }
         : {}),
       ...(typeof safeArgs.enabled === "boolean" ? { enabled: safeArgs.enabled } : {}),
-    });
+    };
+    if (routineId) {
+      return await callServer("PATCH", `/api/script-routines/${encodeURIComponent(routineId)}`, payload);
+    }
+    return await callServer("POST", "/api/script-routines", payload);
   }
 
   if (name === "list_script_routines") {

@@ -31,6 +31,7 @@ import type {
   MountedFolder,
   ProjectContentPolicy,
   RemoteBotRuntimeSnapshot,
+  RemoteDebugPolicy,
   RhythmDesignFirst,
   SheetTab,
   SkillItem,
@@ -169,7 +170,44 @@ export interface MobileApiClient {
   ) => Promise<{ ok: boolean; runtime?: RemoteBotRuntimeSnapshot; error?: string; code?: string }>;
   stopBotRemoteTurn: (
     botId: string,
-  ) => Promise<{ ok: boolean; stopped?: boolean; error?: string; code?: string }>;
+  ) => Promise<{ ok: boolean; stopped?: boolean; pendingApproval?: boolean; message?: string; error?: string; code?: string }>;
+  execRemoteDebugCommand: (
+    botId: string,
+    command: string,
+  ) => Promise<{
+    ok: boolean;
+    stdout?: string;
+    stderr?: string;
+    output?: string;
+    exitCode?: number | null;
+    pendingApproval?: boolean;
+    approvalId?: string;
+    message?: string;
+    error?: string;
+    code?: string;
+  }>;
+  resetRemoteBotSession: (
+    botId: string,
+  ) => Promise<{
+    ok: boolean;
+    reset?: boolean;
+    pendingApproval?: boolean;
+    approvalId?: string;
+    message?: string;
+    error?: string;
+    code?: string;
+  }>;
+  fetchRemoteDebugLogs: (
+    botId: string,
+  ) => Promise<{
+    ok: boolean;
+    lines?: string[];
+    logs?: string[];
+    runtime?: RemoteBotRuntimeSnapshot;
+    pendingApproval?: boolean;
+    error?: string;
+    code?: string;
+  }>;
   fireWakeup: (wakeupId: string, triggerSummary?: string) => Promise<boolean>;
   cancelWakeup: (wakeupId: string) => Promise<boolean>;
   controlThreadLoop: (threadId: string, action: "pause" | "resume" | "stop") => Promise<boolean>;
@@ -280,8 +318,15 @@ export interface MobileApiClient {
   toggleRemoteControl: (enabled: boolean) => Promise<boolean>;
   updateFriendRemoteControlPolicy: (friendId: string, policy: FriendRemoteControlPolicy) => Promise<boolean>;
   updateRemoteDebugGrants: (
-    payload: { friendId: string; allowed: boolean } | { allowedFriendIds: string[] },
-  ) => Promise<{ ok: boolean; allowedFriendIds: string[] }>;
+    payload:
+      | { friendId: string; policy: RemoteDebugPolicy }
+      | { friendId: string; allowed: boolean }
+      | { allowedFriendIds: string[] },
+  ) => Promise<{
+    ok: boolean;
+    allowedFriendIds: string[];
+    remoteDebugPolicies?: Record<string, RemoteDebugPolicy>;
+  }>;
   getFriendRemoteControlPermission: (friendId: string) => Promise<{
     ok: boolean;
     allowIncomingControl: boolean;
@@ -457,6 +502,7 @@ export interface MobileApiClient {
     planId: string,
     payload?: { botId?: string },
   ) => Promise<{ ok: boolean; threadId?: string; plan?: MobilePlanItem }>;
+  fetchDoc: (docId: string) => Promise<DocItem | null>;
   createDoc: (payload: {
     title: string;
     kind: DocKind;
@@ -1132,16 +1178,24 @@ export function createMobileApi(
         const data = (await res.json().catch(() => null)) as {
           ok?: boolean;
           stopped?: boolean;
+          pendingApproval?: boolean;
+          message?: string;
           error?: string;
           code?: string;
         } | null;
         if (res.ok && data?.ok !== false) {
           await refresh();
-          return { ok: true, stopped: data?.stopped ?? true };
+          return {
+            ok: true,
+            stopped: data?.stopped ?? !data?.pendingApproval,
+            ...(data?.pendingApproval ? { pendingApproval: true } : {}),
+            ...(data?.message ? { message: data.message } : {}),
+          };
         }
         return {
           ok: false,
           stopped: false,
+          ...(data?.pendingApproval ? { pendingApproval: true } : {}),
           error:
             data?.error ??
             (res.status === 403
@@ -1151,6 +1205,205 @@ export function createMobileApi(
         };
       } catch {
         return { ok: false, stopped: false, error: "无法连接本机服务", code: "NETWORK_ERROR" };
+      } finally {
+        if (timeoutId !== null) clearTimeout(timeoutId);
+      }
+    },
+
+    async execRemoteDebugCommand(botId, command) {
+      const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const timeoutId = controller ? setTimeout(() => controller.abort(), 30_000) : null;
+      try {
+        const res = await fetch(`${base}/api/bots/${encodeURIComponent(botId)}/remote-exec`, {
+          method: "POST",
+          cache: "no-store",
+          ...(controller ? { signal: controller.signal } : {}),
+          headers: {
+            "Content-Type": "application/json",
+            ...getAuthHeaders(),
+          },
+          body: JSON.stringify({ command }),
+        });
+        const data = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          stdout?: string;
+          stderr?: string;
+          output?: string;
+          exitCode?: number | null;
+          pendingApproval?: boolean;
+          approvalId?: string;
+          message?: string;
+          error?: string;
+          code?: string;
+        } | null;
+        if (data?.pendingApproval) {
+          return {
+            ok: false,
+            pendingApproval: true,
+            ...(data.approvalId ? { approvalId: data.approvalId } : {}),
+            ...(data.message ? { message: data.message } : {}),
+            ...(data.error ? { error: data.error } : {}),
+            code: data.code ?? "PENDING_APPROVAL",
+          };
+        }
+        if (res.ok && data?.ok !== false) {
+          return {
+            ok: true,
+            stdout: data?.stdout,
+            stderr: data?.stderr,
+            output: data?.output,
+            exitCode: data?.exitCode ?? null,
+            ...(data?.message ? { message: data.message } : {}),
+          };
+        }
+        return {
+          ok: false,
+          ...(data?.message ? { message: data.message } : {}),
+          error:
+            data?.error ??
+            (res.status === 403
+              ? "当前权限级别不允许远程执行命令"
+              : res.status === 503
+                ? "对方设备当前离线"
+                : `远程执行失败 (HTTP ${res.status})`),
+          code:
+            data?.code ??
+            (res.status === 403
+              ? "REMOTE_DEBUG_NOT_ALLOWED"
+              : res.status === 503
+                ? "PEER_OFFLINE"
+                : undefined),
+        };
+      } catch {
+        return { ok: false, error: "无法连接本机服务", code: "NETWORK_ERROR" };
+      } finally {
+        if (timeoutId !== null) clearTimeout(timeoutId);
+      }
+    },
+
+    async resetRemoteBotSession(botId) {
+      const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const timeoutId = controller ? setTimeout(() => controller.abort(), 15_000) : null;
+      try {
+        const res = await fetch(`${base}/api/bots/${encodeURIComponent(botId)}/remote-reset`, {
+          method: "POST",
+          cache: "no-store",
+          ...(controller ? { signal: controller.signal } : {}),
+          headers: {
+            "Content-Type": "application/json",
+            ...getAuthHeaders(),
+          },
+          body: "{}",
+        });
+        const data = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          reset?: boolean;
+          pendingApproval?: boolean;
+          approvalId?: string;
+          message?: string;
+          error?: string;
+          code?: string;
+        } | null;
+        if (data?.pendingApproval) {
+          return {
+            ok: false,
+            reset: false,
+            pendingApproval: true,
+            ...(data.approvalId ? { approvalId: data.approvalId } : {}),
+            ...(data.message ? { message: data.message } : {}),
+            ...(data.error ? { error: data.error } : {}),
+            code: data.code ?? "PENDING_APPROVAL",
+          };
+        }
+        if (res.ok && data?.ok !== false) {
+          await refresh();
+          return {
+            ok: true,
+            reset: data?.reset ?? true,
+            ...(data?.message ? { message: data.message } : {}),
+          };
+        }
+        return {
+          ok: false,
+          reset: false,
+          error:
+            data?.error ??
+            (res.status === 403
+              ? "当前权限级别不允许远程重置会话"
+              : `远程重置会话失败 (HTTP ${res.status})`),
+          code: data?.code ?? (res.status === 403 ? "REMOTE_DEBUG_NOT_ALLOWED" : undefined),
+        };
+      } catch {
+        return { ok: false, reset: false, error: "无法连接本机服务", code: "NETWORK_ERROR" };
+      } finally {
+        if (timeoutId !== null) clearTimeout(timeoutId);
+      }
+    },
+
+    async fetchRemoteDebugLogs(botId) {
+      const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const timeoutId = controller ? setTimeout(() => controller.abort(), 15_000) : null;
+      try {
+        const res = await fetch(`${base}/api/bots/${encodeURIComponent(botId)}/remote-logs`, {
+          method: "GET",
+          cache: "no-store",
+          ...(controller ? { signal: controller.signal } : {}),
+          headers: {
+            "Content-Type": "application/json",
+            ...getAuthHeaders(),
+          },
+        });
+        const data = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          lines?: string[];
+          logs?: string[];
+          runtime?: RemoteBotRuntimeSnapshot;
+          pendingApproval?: boolean;
+          error?: string;
+          code?: string;
+        } | null;
+        if (data?.pendingApproval) {
+          return {
+            ok: false,
+            lines: [],
+            logs: [],
+            pendingApproval: true,
+            ...(data.error ? { error: data.error } : {}),
+            code: data.code ?? "PENDING_APPROVAL",
+          };
+        }
+        if (res.ok && data?.ok !== false) {
+          const lines = Array.isArray(data?.lines)
+            ? data.lines
+            : Array.isArray(data?.logs)
+              ? data.logs
+              : Array.isArray(data?.runtime?.recentTerminalLines)
+                ? data.runtime.recentTerminalLines
+                : [];
+          return {
+            ok: true,
+            lines,
+            logs: lines,
+            ...(data?.runtime ? { runtime: data.runtime } : {}),
+          };
+        }
+        return {
+          ok: false,
+          error:
+            data?.error ??
+            (res.status === 403
+              ? "对方尚未为你开启远程调试权限"
+              : `获取远程日志失败 (HTTP ${res.status})`),
+          code:
+            data?.code ??
+            (res.status === 403
+              ? "REMOTE_DEBUG_NOT_ALLOWED"
+              : res.status === 503
+                ? "PEER_OFFLINE"
+                : undefined),
+        };
+      } catch {
+        return { ok: false, error: "无法连接本机服务", code: "NETWORK_ERROR" };
       } finally {
         if (timeoutId !== null) clearTimeout(timeoutId);
       }
@@ -1657,7 +1910,11 @@ export function createMobileApi(
     },
 
     async updateRemoteDebugGrants(payload) {
-      const res = await requestJson<{ ok?: boolean; allowedFriendIds?: string[] }>(
+      const res = await requestJson<{
+        ok?: boolean;
+        allowedFriendIds?: string[];
+        remoteDebugPolicies?: Record<string, RemoteDebugPolicy>;
+      }>(
         `${base}/api/p2p/remote-debug-grants`,
         {
           method: "PATCH",
@@ -1668,6 +1925,7 @@ export function createMobileApi(
       return {
         ok: Boolean(res.ok && res.data?.ok !== false),
         allowedFriendIds: Array.isArray(res.data?.allowedFriendIds) ? res.data.allowedFriendIds : [],
+        ...(res.data?.remoteDebugPolicies ? { remoteDebugPolicies: res.data.remoteDebugPolicies } : {}),
       };
     },
 
@@ -2146,6 +2404,20 @@ export function createMobileApi(
         ...(res.data?.threadId ? { threadId: res.data.threadId } : {}),
         ...(res.data?.plan ? { plan: res.data.plan } : {}),
       };
+    },
+
+    async fetchDoc(docId) {
+      const res = await requestJson<{ ok?: boolean; doc?: DocItem } & Partial<DocItem>>(
+        `${base}/api/docs/${encodeURIComponent(docId)}`,
+      );
+      if (!res.ok || !res.data) return null;
+      if (res.data.doc && typeof res.data.doc === "object") {
+        return res.data.doc;
+      }
+      if (typeof res.data.id === "string") {
+        return res.data as DocItem;
+      }
+      return null;
     },
 
     async createDoc(payload) {

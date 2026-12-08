@@ -1009,6 +1009,180 @@ export function rewriteMiniAppProxyHtml(
   return rewritten;
 }
 
+interface MiniAppCookieEntry {
+  value: string;
+  expiresAt?: number;
+}
+
+const miniAppProxyCookieJar = new Map<string, Map<string, MiniAppCookieEntry>>();
+
+function parseCookieHeaderPairs(header: string): Array<[string, string]> {
+  const out: Array<[string, string]> = [];
+  for (const seg of header.split(";")) {
+    const trimmed = seg.trim();
+    if (!trimmed) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) continue;
+    const k = trimmed.slice(0, eq).trim();
+    const v = trimmed.slice(eq + 1).trim();
+    if (k) out.push([k, v]);
+  }
+  return out;
+}
+
+function mergeCookieHeaders(primary?: string, secondary?: string): string | undefined {
+  const map = new Map<string, string>();
+  if (secondary) {
+    for (const [k, v] of parseCookieHeaderPairs(secondary)) {
+      map.set(k, v);
+    }
+  }
+  if (primary) {
+    for (const [k, v] of parseCookieHeaderPairs(primary)) {
+      map.set(k, v);
+    }
+  }
+  if (map.size === 0) return undefined;
+  return Array.from(map.entries())
+    .map(([k, v]) => `${k}=${v}`)
+    .join("; ");
+}
+
+function getJarCookiesForApp(appId: string): string {
+  const jar = miniAppProxyCookieJar.get(appId);
+  if (!jar || jar.size === 0) return "";
+  const now = Date.now();
+  const pairs: string[] = [];
+  for (const [name, entry] of jar.entries()) {
+    if (entry.expiresAt !== undefined && entry.expiresAt <= now) {
+      jar.delete(name);
+      continue;
+    }
+    pairs.push(`${name}=${entry.value}`);
+  }
+  return pairs.join("; ");
+}
+
+function recordJarCookiesForApp(appId: string, setCookieHeaders: string | string[] | undefined): void {
+  if (!setCookieHeaders) return;
+  const list = Array.isArray(setCookieHeaders) ? setCookieHeaders : [setCookieHeaders];
+  if (list.length === 0) return;
+  let jar = miniAppProxyCookieJar.get(appId);
+  if (!jar) {
+    jar = new Map<string, MiniAppCookieEntry>();
+    miniAppProxyCookieJar.set(appId, jar);
+  }
+  for (const raw of list) {
+    const parts = String(raw || "")
+      .split(";")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (parts.length === 0) continue;
+    const eqIdx = parts[0]!.indexOf("=");
+    if (eqIdx <= 0) continue;
+    const name = parts[0]!.slice(0, eqIdx).trim();
+    const value = parts[0]!.slice(eqIdx + 1).trim();
+    if (!name) continue;
+    let expiresAt: number | undefined;
+    let shouldDelete = false;
+    for (let i = 1; i < parts.length; i += 1) {
+      const attr = parts[i]!;
+      const aEq = attr.indexOf("=");
+      const k = (aEq > 0 ? attr.slice(0, aEq) : attr).trim().toLowerCase();
+      const v = aEq > 0 ? attr.slice(aEq + 1).trim() : "";
+      if (k === "max-age" && v) {
+        const secs = Number(v);
+        if (Number.isFinite(secs)) {
+          if (secs <= 0) shouldDelete = true;
+          else expiresAt = Date.now() + secs * 1000;
+        }
+      } else if (k === "expires" && v) {
+        const ts = Date.parse(v);
+        if (Number.isFinite(ts)) {
+          if (ts <= Date.now()) shouldDelete = true;
+          else expiresAt = ts;
+        }
+      }
+    }
+    if (shouldDelete) {
+      jar.delete(name);
+    } else {
+      jar.set(name, { value, ...(expiresAt !== undefined ? { expiresAt } : {}) });
+    }
+  }
+}
+
+export async function getMiniAppPartitionCookies(appId: string, upstreamUrl: string): Promise<string> {
+  let bridgeCookies = "";
+  const bridgeBase = (process.env.THREEPACE_ELECTRON_BRIDGE_URL || "").trim().replace(/\/+$/, "");
+  if (bridgeBase) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 1500);
+      timer.unref?.();
+      try {
+        const resp = await fetch(`${bridgeBase}/miniapp-cookies/get`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ appId, url: upstreamUrl }),
+          signal: controller.signal,
+        });
+        if (resp.ok) {
+          const data = (await resp.json()) as {
+            cookieHeader?: string;
+            cookies?: Array<{ name?: string; value?: string }>;
+          };
+          if (typeof data.cookieHeader === "string" && data.cookieHeader.trim()) {
+            bridgeCookies = data.cookieHeader.trim();
+          } else if (Array.isArray(data.cookies)) {
+            bridgeCookies = data.cookies
+              .filter((c) => typeof c?.name === "string" && c.name.trim())
+              .map((c) => `${c.name!.trim()}=${c.value ?? ""}`)
+              .join("; ");
+          }
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch {
+      // Graceful no-op when Electron bridge is unavailable
+    }
+  }
+  const jarCookies = getJarCookiesForApp(appId);
+  return mergeCookieHeaders(jarCookies, bridgeCookies) ?? "";
+}
+
+export async function setMiniAppPartitionCookies(
+  appId: string,
+  upstreamUrl: string,
+  setCookieHeaders: string | string[] | undefined,
+): Promise<void> {
+  if (!setCookieHeaders) return;
+  const list = Array.isArray(setCookieHeaders) ? setCookieHeaders : [setCookieHeaders];
+  if (list.length === 0) return;
+  recordJarCookiesForApp(appId, list);
+
+  const bridgeBase = (process.env.THREEPACE_ELECTRON_BRIDGE_URL || "").trim().replace(/\/+$/, "");
+  if (!bridgeBase) return;
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 1500);
+    timer.unref?.();
+    try {
+      await fetch(`${bridgeBase}/miniapp-cookies/set`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ appId, url: upstreamUrl, setCookies: list }),
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    // Graceful no-op when Electron bridge is unavailable
+  }
+}
+
 export async function handleMiniAppProxyRequest(
   store: ThreePaceStore,
   appId: string,
@@ -1145,6 +1319,21 @@ export async function handleMiniAppProxyRequest(
   forwardHeaders.host = targetBaseUrl.host;
   // Request uncompressed upstream payloads so HTML root-relative asset/API rewriting works cleanly
   forwardHeaders["accept-encoding"] = "identity";
+
+  // Inject shared Mac Electron partition cookies + in-memory per-app cookie jar for web MiniApps
+  const sharedPartitionCookies = await getMiniAppPartitionCookies(appId, resolvedTarget.toString());
+  if (sharedPartitionCookies) {
+    const existingCookie =
+      typeof forwardHeaders.cookie === "string"
+        ? forwardHeaders.cookie
+        : Array.isArray(forwardHeaders.cookie)
+          ? forwardHeaders.cookie.join("; ")
+          : "";
+    const mergedCookie = mergeCookieHeaders(existingCookie, sharedPartitionCookies);
+    if (mergedCookie) {
+      forwardHeaders.cookie = mergedCookie;
+    }
+  }
 
   const method = (req.method || "GET").toUpperCase();
   const transport = resolvedTarget.protocol === "https:" ? https : http;
@@ -1338,6 +1527,9 @@ export async function handleMiniAppProxyRequest(
       },
       (proxyRes) => {
         const upstreamHeaders: IncomingHttpHeaders = proxyRes.headers;
+        if (upstreamHeaders["set-cookie"]) {
+          void setMiniAppPartitionCookies(appId, resolvedTarget.toString(), upstreamHeaders["set-cookie"]).catch(() => {});
+        }
         const outHeaders = sanitizeProxyUpstreamHeaders(
           upstreamHeaders,
           targetOrigin,
@@ -1760,6 +1952,26 @@ export function registerP2pAndMiniAppRoutes(
 
   const onP2pDebugBotStop = async (body: Record<string, unknown>): Promise<ExtRouteResult> => {
     const result = sync.handleIncomingRemoteDebugStop(body);
+    return { handled: true, status: result.status ?? (result.ok ? 200 : 400), payload: result };
+  };
+
+  const onP2pDebugExec = async (body: Record<string, unknown>): Promise<ExtRouteResult> => {
+    const result = await sync.handleIncomingRemoteDebugExec(body);
+    return { handled: true, status: result.status ?? (result.ok ? 200 : 400), payload: result };
+  };
+
+  const onP2pDebugProcesses = async (body: Record<string, unknown>): Promise<ExtRouteResult> => {
+    const result = sync.handleIncomingRemoteDebugProcesses(body);
+    return { handled: true, status: result.status ?? (result.ok ? 200 : 400), payload: result };
+  };
+
+  const onP2pDebugServerLogs = async (body: Record<string, unknown>): Promise<ExtRouteResult> => {
+    const result = sync.handleIncomingRemoteDebugServerLogs(body);
+    return { handled: true, status: result.status ?? (result.ok ? 200 : 400), payload: result };
+  };
+
+  const onP2pDebugBotReset = async (body: Record<string, unknown>): Promise<ExtRouteResult> => {
+    const result = sync.handleIncomingRemoteDebugBotReset(body);
     return { handled: true, status: result.status ?? (result.ok ? 200 : 400), payload: result };
   };
 
@@ -4003,6 +4215,10 @@ export function registerP2pAndMiniAppRoutes(
     app.post("/api/p2p/remote-control/end", (req) => onP2pRemoteControlEnd(req.body ?? {}));
     app.post("/api/p2p/debug/bot-runtime", (req) => onP2pDebugBotRuntime(req.body ?? {}));
     app.post("/api/p2p/debug/bot-stop", (req) => onP2pDebugBotStop(req.body ?? {}));
+    app.post("/api/p2p/debug/exec", (req) => onP2pDebugExec(req.body ?? {}));
+    app.post("/api/p2p/debug/processes", (req) => onP2pDebugProcesses(req.body ?? {}));
+    app.post("/api/p2p/debug/server-logs", (req) => onP2pDebugServerLogs(req.body ?? {}));
+    app.post("/api/p2p/debug/bot-reset", (req) => onP2pDebugBotReset(req.body ?? {}));
     app.post("/api/remote-control/incoming/:sessionId/respond", (req) =>
       onRemoteControlIncomingRespond(req.params?.sessionId ?? "", req.body ?? {}),
     );
@@ -4173,6 +4389,10 @@ export function registerP2pAndMiniAppRoutes(
     if (pathname === "/api/p2p/remote-control/end") return onP2pRemoteControlEnd(body);
     if (pathname === "/api/p2p/debug/bot-runtime") return onP2pDebugBotRuntime(body);
     if (pathname === "/api/p2p/debug/bot-stop") return onP2pDebugBotStop(body);
+    if (pathname === "/api/p2p/debug/exec") return onP2pDebugExec(body);
+    if (pathname === "/api/p2p/debug/processes") return onP2pDebugProcesses(body);
+    if (pathname === "/api/p2p/debug/server-logs") return onP2pDebugServerLogs(body);
+    if (pathname === "/api/p2p/debug/bot-reset") return onP2pDebugBotReset(body);
     if (pathname === "/api/skills/import-shared") return onImportSharedSkill(body);
     if (pathname === "/api/messages/forward") return onForwardMessage(body);
     if (pathname === "/api/mini-apps") return onCreateMiniApp(body);

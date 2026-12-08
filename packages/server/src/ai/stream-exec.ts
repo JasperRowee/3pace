@@ -7,6 +7,46 @@ export interface StreamRunHandle {
   child?: ChildProcess;
 }
 
+/**
+ * Cleanly terminate a spawned CLI child and its entire process group (on POSIX),
+ * sending SIGTERM first and escalating to SIGKILL after 1500ms if still alive.
+ */
+export function killChildProcessGroup(child: ChildProcess | undefined | null): void {
+  if (!child) return;
+  const pid = child.pid;
+  const isPosix = process.platform !== "win32";
+  try {
+    if (isPosix && typeof pid === "number" && pid > 0) {
+      try {
+        process.kill(-pid, "SIGTERM");
+      } catch {
+        child.kill("SIGTERM");
+      }
+    } else {
+      child.kill("SIGTERM");
+    }
+  } catch {
+    // ignore already exited child
+  }
+  const forceKillTimer = setTimeout(() => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    try {
+      if (isPosix && typeof pid === "number" && pid > 0) {
+        try {
+          process.kill(-pid, "SIGKILL");
+        } catch {
+          child.kill("SIGKILL");
+        }
+      } else {
+        child.kill("SIGKILL");
+      }
+    } catch {
+      // ignore already exited child
+    }
+  }, 1_500);
+  forceKillTimer.unref?.();
+}
+
 export interface CliToolEvent {
   name: string;
   /** "error" = the tool call finished but failed (e.g. Claude tool_result with is_error: true). */
@@ -1344,6 +1384,7 @@ export async function runCliEngine(
       ...(validCwd ? { cwd: validCwd } : {}),
       env: childEnv,
       stdio: ["ignore", "pipe", "pipe"],
+      detached: process.platform !== "win32",
     });
     run.child = child;
     let accumulated = "";
@@ -1391,7 +1432,9 @@ export async function runCliEngine(
       }
     };
 
-    const onAbort = () => { try { child.kill("SIGTERM"); } catch { /* ignore */ } };
+    const onAbort = () => {
+      killChildProcessGroup(child);
+    };
     run.controller.signal.addEventListener("abort", onAbort, { once: true });
 
     child.stdout.on("data", (buf: Buffer) => {
@@ -1534,17 +1577,14 @@ export async function runOpenCodeHarness(
       ...(validCwd ? { cwd: validCwd } : {}),
       env: childEnv,
       stdio: ["ignore", "pipe", "pipe"],
+      detached: process.platform !== "win32",
     });
     run.child = child;
     let accumulated = "";
     let stderrText = "";
 
     const onAbort = () => {
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        /* ignore */
-      }
+      killChildProcessGroup(child);
     };
     run.controller.signal.addEventListener("abort", onAbort, { once: true });
 

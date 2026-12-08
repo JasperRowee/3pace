@@ -264,6 +264,37 @@ export function LiveTaskStepsChecklist({
 }
 
 const STOPPED_GENERATION_MARKER = "（已手动停止生成）";
+const STOPPED_MARKER_SUFFIX_RE =
+  /(?:[（(\[]\s*(?:⏹\s*)?已手动停止(?:生成)?\s*[）)\]]|⏹\s*已手动停止(?:生成)?|已手动停止生成)$/;
+
+function detectStoppedMarker(trimmed: string): { isStopped: boolean; cleaned: string } {
+  if (!trimmed) return { isStopped: false, cleaned: trimmed };
+  if (
+    trimmed === STOPPED_GENERATION_MARKER ||
+    trimmed === "（已手动停止）" ||
+    trimmed === "[已手动停止]" ||
+    trimmed === "⏹ 已手动停止" ||
+    trimmed === "已手动停止"
+  ) {
+    return { isStopped: true, cleaned: "" };
+  }
+  if (trimmed.endsWith(STOPPED_GENERATION_MARKER)) {
+    return {
+      isStopped: true,
+      cleaned: trimmed.slice(0, -STOPPED_GENERATION_MARKER.length).trimEnd(),
+    };
+  }
+  if (STOPPED_MARKER_SUFFIX_RE.test(trimmed)) {
+    return {
+      isStopped: true,
+      cleaned: trimmed.replace(STOPPED_MARKER_SUFFIX_RE, "").trimEnd(),
+    };
+  }
+  if (trimmed.length <= 60 && trimmed.includes("已手动停止")) {
+    return { isStopped: true, cleaned: trimmed };
+  }
+  return { isStopped: false, cleaned: trimmed };
+}
 
 export function isBotMessageHot(
   msg: Message,
@@ -319,8 +350,7 @@ export function isBotMessageHot(
   }
 
   const trimmed = (msg.text ?? "").trim();
-  const isStopped =
-    trimmed === STOPPED_GENERATION_MARKER || trimmed.endsWith(STOPPED_GENERATION_MARKER);
+  const isStopped = detectStoppedMarker(trimmed).isStopped;
   if (
     !trimmed &&
     !(msg.attachments && msg.attachments.length > 0) &&
@@ -463,15 +493,9 @@ function parseBotMessagePresentation(msg: Message): {
   }
 
   const trimmed = strippedText.trim();
-  let isStopped = false;
-  let bodyText = strippedText;
-  if (trimmed === STOPPED_GENERATION_MARKER) {
-    isStopped = true;
-    bodyText = "";
-  } else if (trimmed.endsWith(STOPPED_GENERATION_MARKER)) {
-    isStopped = true;
-    bodyText = trimmed.slice(0, -STOPPED_GENERATION_MARKER.length).trimEnd();
-  }
+  const stoppedMatch = detectStoppedMarker(trimmed);
+  const isStopped = stoppedMatch.isStopped;
+  const bodyText = isStopped ? stoppedMatch.cleaned : strippedText;
 
   return {
     toolCalls: recorded.length > 0 ? recorded : digestToolCalls,
@@ -1402,12 +1426,15 @@ function SettledScaffoldingFooter({
   toolCalls,
   narrationSegments = [],
   isStopped,
+  onContinue,
 }: {
   toolCalls: RecordedToolCall[];
   narrationSegments?: string[];
   isStopped: boolean;
+  onContinue?: () => void | Promise<void>;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const [continuing, setContinuing] = useState(false);
 
   const narrationCount = narrationSegments.length;
   const totalToolCount = toolCalls.length;
@@ -1416,38 +1443,75 @@ function SettledScaffoldingFooter({
     return null;
   }
 
-  const parts: string[] = [];
-  if (isStopped) {
-    parts.push("已手动停止");
-  } else {
-    parts.push("已完成");
-  }
-
   const itemCount = totalToolCount + narrationCount;
-  if (itemCount > 0) {
-    parts.push(`查阅 ${itemCount} 项`);
-  }
-
   const canExpand = toolCalls.length > 0 || narrationCount > 0;
+
+  const handleContinueClick = async () => {
+    if (!onContinue || continuing) return;
+    setContinuing(true);
+    try {
+      await onContinue();
+    } finally {
+      setContinuing(false);
+    }
+  };
 
   return (
     <div
       className="mt-2 pt-1.5"
       style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
     >
-      {canExpand ? (
-        <button
-          type="button"
-          onClick={() => setExpanded((v) => !v)}
-          aria-expanded={expanded}
-          className="inline-flex items-center gap-1 border-0 bg-transparent p-0 text-[11px] text-[var(--ink-muted)] transition-colors hover:text-[var(--ink-secondary)] cursor-pointer"
-        >
-          <span>{parts.join(" · ")}</span>
-          {expanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
-        </button>
-      ) : (
-        <span className="text-[11px] text-[var(--ink-muted)]">{parts.join(" · ")}</span>
-      )}
+      <div className="flex flex-wrap items-center gap-2">
+        {isStopped ? (
+          <div className="inline-flex flex-wrap items-center gap-1.5">
+            <span
+              className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
+              style={{
+                background: "color-mix(in srgb, var(--status-warning) 12%, var(--bg-subtle))",
+                border: "0.5px solid color-mix(in srgb, var(--status-warning) 28%, var(--edge-hairline))",
+                color: "var(--ink-secondary)",
+              }}
+            >
+              <span aria-hidden="true" style={{ fontSize: 10, lineHeight: 1 }}>⏹</span>
+              <span>已手动停止</span>
+            </span>
+            {onContinue ? (
+              <button
+                type="button"
+                disabled={continuing}
+                onClick={() => void handleContinueClick()}
+                className="tp-press inline-flex h-[22px] items-center gap-1 rounded-full px-2.5 text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-50"
+                style={{
+                  background: "var(--bg-elevated)",
+                  border: "0.5px solid var(--edge-strong)",
+                  color: "var(--ink-primary)",
+                }}
+              >
+                {continuing ? (
+                  <Loader2 size={10} className="animate-spin" />
+                ) : (
+                  <Play size={9.5} fill="currentColor" />
+                )}
+                <span>{continuing ? "发送中…" : "继续"}</span>
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+
+        {canExpand ? (
+          <button
+            type="button"
+            onClick={() => setExpanded((v) => !v)}
+            aria-expanded={expanded}
+            className="inline-flex items-center gap-1 border-0 bg-transparent p-0 text-[11px] text-[var(--ink-muted)] transition-colors hover:text-[var(--ink-secondary)] cursor-pointer"
+          >
+            <span>{isStopped ? `查阅 ${itemCount} 项` : `已完成 · 查阅 ${itemCount} 项`}</span>
+            {expanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+          </button>
+        ) : !isStopped ? (
+          <span className="text-[11px] text-[var(--ink-muted)]">已完成</span>
+        ) : null}
+      </div>
 
       {expanded && canExpand ? (
         <div className="mt-2 flex flex-col gap-2 text-[11.5px]">
@@ -4457,6 +4521,32 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
           toolCalls={toolCalls}
           narrationSegments={narrationSegments}
           isStopped={isStopped}
+          onContinue={
+            msg.role === "bot" && !isRemoteHuman
+              ? async () => {
+                  const targetBot = resolvedBot ?? bot;
+                  if (msg.threadId) {
+                    const continueText =
+                      threadKind === "group" && targetBot?.name
+                        ? `@${targetBot.name} 继续`
+                        : "继续";
+                    await desktopApi.sendMessage({
+                      threadId: msg.threadId,
+                      text: continueText,
+                      replyToId: msg.id,
+                      targetBotId: targetBot?.id,
+                    });
+                    await onRefresh();
+                    return;
+                  }
+                  if (targetBot?.name && onMentionBot) {
+                    onMentionBot(targetBot.name);
+                  } else {
+                    onReply(msg);
+                  }
+                }
+              : undefined
+          }
         />
       ) : null}
     </div>

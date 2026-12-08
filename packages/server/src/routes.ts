@@ -6,13 +6,24 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
-import type { ActionCardPayload, ModuleRoutingRule } from "@3pace/shared";
+import type {
+  ActionCardPayload,
+  LiveTaskCardPayload,
+  LiveTaskCardPhase,
+  Message,
+  ModuleRoutingRule,
+  RemoteDebugApprovalRule,
+  RemoteDebugPolicy,
+} from "@3pace/shared";
 import { saveModelDomainPrefs, syncArtificialAnalysisScoreboard } from "./ai/aa-sync.ts";
 import { detectLocalModels, ensureOpenCodeHarnessOnDemand, saveAaApiKey } from "./ai/engines.ts";
 import {
   type ModelLabArenaInput,
+  clearBotCliSessions,
   getLocalBotRuntimeDebug,
+  listActiveLocalBotProcesses,
   runModelLabArena,
+  sanitizeDebugLine,
   stopLocalBotTurn,
 } from "./ai/runner.ts";
 import { saveUploadedAttachment, serveAttachmentFile, serveDirectAttachmentFile } from "./attachments.ts";
@@ -22,6 +33,7 @@ import {
   dispatchBotToThread,
   pickMessageForBot,
   postThreadMessage,
+  pushMessageToP2pIfRegistered,
   registerP2pBotStatusPusher,
   registerP2pMessagePusher,
   registerP2pWakeupPusher,
@@ -177,7 +189,13 @@ function appendVaryHeader(res: ServerResponse, token: string): void {
   }
 }
 
-function sendJson(res: ServerResponse, status: number, payload: unknown, req?: IncomingMessage): void {
+function sendJson(
+  res: ServerResponse,
+  status: number,
+  payload: unknown,
+  req?: IncomingMessage,
+  forceGzip?: boolean,
+): void {
   res.statusCode = status;
   res.setHeader("Content-Type", "application/json; charset=utf-8");
   if (!res.getHeader("Cache-Control")) {
@@ -189,7 +207,7 @@ function sendJson(res: ServerResponse, status: number, payload: unknown, req?: I
     (typeof acceptEncoding === "string" && /\bgzip\b/i.test(acceptEncoding)) ||
     resAcceptsGzipMap.get(res) === true;
   const buf = Buffer.from(json, "utf8");
-  if (acceptsGzip && buf.byteLength > GZIP_MIN_BYTES) {
+  if (acceptsGzip && (forceGzip || buf.byteLength > GZIP_MIN_BYTES)) {
     const compressed = gzipSync(buf, { level: 6 });
     res.setHeader("Content-Encoding", "gzip");
     appendVaryHeader(res, "Accept-Encoding");
@@ -371,16 +389,33 @@ export function createRequestHandler(
             ...proj,
             sharedMarkdown: "",
           }));
-          const SLIM_DOC_CONTENT_LIMIT = 8 * 1024;
-          const slimDocs = (rawSnap.docs ?? []).map((doc) => {
-            if (typeof doc.content === "string" && doc.content.length > SLIM_DOC_CONTENT_LIMIT) {
-              return {
-                ...doc,
-                content: "",
-              };
-            }
-            return doc;
-          });
+          const slimDocs = (rawSnap.docs ?? []).map((doc) => ({
+            id: doc.id,
+            title: doc.title,
+            kind: doc.kind,
+            ownerId: doc.ownerId,
+            ownerName: doc.ownerName,
+            ...(doc.ownerNodeId !== undefined ? { ownerNodeId: doc.ownerNodeId } : {}),
+            ...(doc.isRemoteShared !== undefined ? { isRemoteShared: doc.isRemoteShared } : {}),
+            ...(doc.projectId !== undefined ? { projectId: doc.projectId } : {}),
+            ...(doc.groupId !== undefined ? { groupId: doc.groupId } : {}),
+            ...(doc.category !== undefined ? { category: doc.category } : {}),
+            ...(doc.parentId !== undefined ? { parentId: doc.parentId } : {}),
+            visibility: doc.visibility,
+            grants: doc.grants,
+            content: "",
+            ...(doc.pdfUrl !== undefined ? { pdfUrl: doc.pdfUrl } : {}),
+            ...(doc.pdfFileName !== undefined ? { pdfFileName: doc.pdfFileName } : {}),
+            ...(doc.pdfSizeBytes !== undefined ? { pdfSizeBytes: doc.pdfSizeBytes } : {}),
+            ...(doc.fileUrl !== undefined ? { fileUrl: doc.fileUrl } : {}),
+            ...(doc.fileName !== undefined ? { fileName: doc.fileName } : {}),
+            ...(doc.fileSizeBytes !== undefined ? { fileSizeBytes: doc.fileSizeBytes } : {}),
+            ...(doc.fileMime !== undefined ? { fileMime: doc.fileMime } : {}),
+            createdBy: doc.createdBy,
+            ...(doc.createdByBotId !== undefined ? { createdByBotId: doc.createdByBotId } : {}),
+            updatedAt: doc.updatedAt,
+            createdAt: doc.createdAt,
+          }));
           workflowNetRunsPayload = [...allWorkflowNetRuns]
             .sort((a, b) => (b.updatedAt ?? b.startedAt ?? 0) - (a.updatedAt ?? a.startedAt ?? 0))
             .slice(0, 10)
@@ -446,6 +481,7 @@ export function createRequestHandler(
             workflowNetRuns: workflowNetRunsPayload,
           },
           req,
+          true,
         );
         return;
       }
@@ -691,6 +727,60 @@ export function createRequestHandler(
           return;
         }
         sendJson(res, 200, { ok: true, runtime });
+        return;
+      }
+
+      if (method === "GET" && (params = matchPath(pathname, "/api/bots/:botId/remote-processes"))) {
+        const botId = params.botId!;
+        const bot = store.getSnapshot().bots.find((b) => b.id === botId);
+        if (!bot) {
+          sendJson(res, 404, { ok: false, error: `Bot not found: ${botId}` });
+          return;
+        }
+        if (bot.isRemoteFriendBot) {
+          const remoteRes = await p2pMiniApp.sync.fetchRemoteBotProcesses(botId);
+          sendJson(res, remoteRes.status, remoteRes);
+          return;
+        }
+        sendJson(res, 200, {
+          ok: true,
+          processes: listActiveLocalBotProcesses(store),
+          serverPid: process.pid,
+          uptimeSec: Math.round(process.uptime()),
+        });
+        return;
+      }
+
+      if (method === "GET" && (params = matchPath(pathname, "/api/bots/:botId/remote-logs"))) {
+        const botId = params.botId!;
+        const bot = store.getSnapshot().bots.find((b) => b.id === botId);
+        if (!bot) {
+          sendJson(res, 404, { ok: false, error: `Bot not found: ${botId}` });
+          return;
+        }
+        if (bot.isRemoteFriendBot) {
+          const remoteRes = await p2pMiniApp.sync.fetchRemoteServerLogs(botId);
+          sendJson(res, remoteRes.status, remoteRes);
+          return;
+        }
+        const syncStatus = p2pMiniApp.sync.getP2pSyncStatus();
+        const botLogs = store
+          .getSnapshot()
+          .bots.filter((b) => !b.isRemoteFriendBot)
+          .slice(0, 10)
+          .map((b) => ({
+            botId: b.id,
+            botName: b.name,
+            lines: (getLocalBotRuntimeDebug(store, b.id)?.recentTerminalLines ?? []).slice(-30),
+          }));
+        sendJson(res, 200, {
+          ok: true,
+          serverPid: process.pid,
+          uptimeSec: Math.round(process.uptime()),
+          outboxCount: syncStatus.outboxCount ?? 0,
+          receivedCount: syncStatus.receivedCount,
+          botLogs,
+        });
         return;
       }
 
@@ -1403,13 +1493,253 @@ export function createRequestHandler(
         sendJson(res, status, out);
         return;
       }
+      if (method === "POST" && (pathname === "/api/internal/workflow-progress" || pathname === "/api/workflow-progress")) {
+        const op = typeof body.op === "string" ? body.op.trim().toLowerCase() : "";
+        const threadId = typeof body.threadId === "string" ? body.threadId.trim() : "";
+        if (!threadId) {
+          sendJson(res, 400, { ok: false, error: "threadId is required" });
+          return;
+        }
+        if (op !== "start" && op !== "step" && op !== "gate" && op !== "finish") {
+          sendJson(res, 400, { ok: false, error: `Unsupported workflow-progress op: ${op || "(empty)"}` });
+          return;
+        }
+        const now = Date.now();
+        const normalizeStepStatus = (raw: unknown): "pending" | "running" | "done" | "blocked" => {
+          const s = String(raw ?? "").trim().toLowerCase();
+          if (s === "running" || s === "in_progress") return "running";
+          if (s === "done" || s === "completed" || s === "success") return "done";
+          if (s === "blocked" || s === "failed" || s === "error") return "blocked";
+          return "pending";
+        };
+
+        const outcome = store.mutate("workflow_progress_update", (snap, helpers) => {
+          const msgs = (snap.messagesByThread[threadId] ??= []);
+          const requestedTaskLineId =
+            typeof body.taskLineId === "string" && body.taskLineId.trim() ? body.taskLineId.trim() : "";
+          const requestedBotId = typeof body.botId === "string" && body.botId.trim() ? body.botId.trim() : "";
+          const bot =
+            (requestedBotId ? snap.bots.find((b) => b.id === requestedBotId) : null) ??
+            snap.bots.find((b) => b.dmThreadId === threadId) ??
+            snap.bots.find((b) => !b.isRemoteFriendBot) ??
+            null;
+          const leadBotId = requestedBotId || bot?.id || "bot_system";
+          const senderName = bot?.name || "Workflow";
+
+          const findExistingMsg = (tlId: string): Message | undefined => {
+            if (!tlId) return undefined;
+            for (let i = msgs.length - 1; i >= 0; i -= 1) {
+              const m = msgs[i];
+              if (m?.liveTaskCard?.taskLineId === tlId) return m;
+            }
+            return undefined;
+          };
+
+          if (op === "start") {
+            const taskLineId = requestedTaskLineId || `wf_prog_${now}_${Math.random().toString(36).slice(2, 7)}`;
+            const title =
+              typeof body.title === "string" && body.title.trim() ? body.title.trim() : "自动化工作流执行中";
+            const rawSteps = Array.isArray(body.steps) ? body.steps : [];
+            const steps: NonNullable<LiveTaskCardPayload["steps"]> = rawSteps.map((st, idx) => {
+              const rec = st && typeof st === "object" ? (st as Record<string, unknown>) : {};
+              const stepStatus = normalizeStepStatus(rec.status);
+              return {
+                id: typeof rec.id === "string" && rec.id.trim() ? rec.id.trim() : `step_${idx + 1}`,
+                title: typeof rec.title === "string" && rec.title.trim() ? rec.title.trim() : `步骤 ${idx + 1}`,
+                status: stepStatus,
+                ...(typeof rec.assigneeName === "string" && rec.assigneeName.trim()
+                  ? { prompt: rec.assigneeName.trim() }
+                  : {}),
+                ...(stepStatus === "running" ? { startedAt: now } : {}),
+                ...(stepStatus === "done" ? { completedAt: now } : {}),
+              };
+            });
+
+            const existing = findExistingMsg(taskLineId);
+            if (existing && existing.liveTaskCard) {
+              existing.text = title;
+              existing.liveTaskCard = {
+                ...existing.liveTaskCard,
+                title,
+                phase: "running",
+                steps: steps.length > 0 ? steps : existing.liveTaskCard.steps,
+                updatedAt: now,
+              };
+              const thread = snap.threads.find((t) => t.id === threadId);
+              if (thread) {
+                thread.lastMessagePreview = title.slice(0, 120);
+                thread.lastMessageAt = now;
+              }
+              return { ok: true as const, created: false, taskLineId, message: structuredClone(existing) };
+            }
+
+            const card: LiveTaskCardPayload = {
+              taskLineId,
+              mode: "solo",
+              specEnabled: false,
+              approvalRequired: false,
+              phase: "running",
+              leadBotId,
+              title,
+              startedAt: now,
+              updatedAt: now,
+              steps,
+            };
+            const msg: Message = {
+              id: `msg_wf_${now}_${Math.random().toString(36).slice(2, 7)}`,
+              threadId,
+              role: "bot",
+              senderBotId: leadBotId,
+              senderName,
+              kind: "task_card",
+              text: title,
+              liveTaskCard: card,
+              createdAt: now,
+            };
+            msgs.push(msg);
+            const thread = snap.threads.find((t) => t.id === threadId);
+            if (thread) {
+              thread.lastMessagePreview = title.slice(0, 120);
+              thread.lastMessageAt = now;
+            }
+            helpers.emitMessage(msg);
+            return { ok: true as const, created: true, taskLineId, message: structuredClone(msg) };
+          }
+
+          if (!requestedTaskLineId) {
+            return { ok: false as const, status: 400, error: "taskLineId is required for step/gate/finish" };
+          }
+          const existing = findExistingMsg(requestedTaskLineId);
+          if (!existing || !existing.liveTaskCard) {
+            return {
+              ok: false as const,
+              status: 404,
+              error: `Live task card not found for taskLineId=${requestedTaskLineId}`,
+            };
+          }
+
+          if (op === "step") {
+            const stepId = typeof body.stepId === "string" ? body.stepId.trim() : "";
+            if (!stepId) {
+              return { ok: false as const, status: 400, error: "stepId is required for op=step" };
+            }
+            const nextStatus = normalizeStepStatus(body.status);
+            const steps = [...(existing.liveTaskCard.steps ?? [])];
+            const idx = steps.findIndex((s) => s.id === stepId);
+            const detail = typeof body.detail === "string" && body.detail.trim() ? body.detail.trim() : undefined;
+            const stepTitle = typeof body.title === "string" && body.title.trim() ? body.title.trim() : undefined;
+            const assigneeName =
+              typeof body.assigneeName === "string" && body.assigneeName.trim() ? body.assigneeName.trim() : undefined;
+            if (idx >= 0) {
+              const prev = steps[idx]!;
+              steps[idx] = {
+                ...prev,
+                ...(stepTitle ? { title: stepTitle } : {}),
+                ...(detail || assigneeName ? { prompt: detail ?? assigneeName } : {}),
+                status: nextStatus,
+                ...(nextStatus === "running" && !prev.startedAt ? { startedAt: now } : {}),
+                ...(nextStatus === "done" || nextStatus === "blocked" ? { completedAt: now } : {}),
+              };
+            } else {
+              steps.push({
+                id: stepId,
+                title: stepTitle ?? stepId,
+                ...(detail || assigneeName ? { prompt: detail ?? assigneeName } : {}),
+                status: nextStatus,
+                ...(nextStatus === "running" ? { startedAt: now } : {}),
+                ...(nextStatus === "done" || nextStatus === "blocked" ? { completedAt: now } : {}),
+              });
+            }
+            existing.liveTaskCard = {
+              ...existing.liveTaskCard,
+              phase: existing.liveTaskCard.phase === "awaiting_approval" ? "running" : existing.liveTaskCard.phase,
+              steps,
+              updatedAt: now,
+            };
+          } else if (op === "gate") {
+            const gateTitle = typeof body.title === "string" && body.title.trim() ? body.title.trim() : undefined;
+            const summary = typeof body.summary === "string" && body.summary.trim() ? body.summary.trim() : undefined;
+            existing.liveTaskCard = {
+              ...existing.liveTaskCard,
+              ...(gateTitle ? { title: gateTitle } : {}),
+              phase: "awaiting_approval",
+              approvalRequired: true,
+              updatedAt: now,
+            };
+            if (summary) {
+              existing.text = summary;
+            }
+          } else if (op === "finish") {
+            const rawStatus = typeof body.status === "string" ? body.status.trim().toLowerCase() : "completed";
+            const finalPhase = (rawStatus === "failed" ? "failed" : "completed") as LiveTaskCardPhase;
+            const summary = typeof body.summary === "string" && body.summary.trim() ? body.summary.trim() : undefined;
+            const docRefs = Array.isArray(body.docRefs)
+              ? body.docRefs
+                  .filter((d): d is Record<string, unknown> => Boolean(d && typeof d === "object"))
+                  .map((d) => ({
+                    id: typeof d.id === "string" ? d.id : "",
+                    title: typeof d.title === "string" ? d.title : typeof d.id === "string" ? d.id : "文档",
+                  }))
+                  .filter((d) => d.id || d.title)
+              : [];
+            existing.liveTaskCard = {
+              ...existing.liveTaskCard,
+              phase: finalPhase,
+              updatedAt: now,
+              ...(docRefs.length > 0 ? ({ docRefs } as Record<string, unknown>) : {}),
+            };
+            if (summary) {
+              existing.text =
+                docRefs.length > 0
+                  ? `${summary}\n\n相关文档：${docRefs.map((d) => d.title).join("、")}`
+                  : summary;
+            } else if (docRefs.length > 0) {
+              existing.text = `${existing.liveTaskCard.title}\n\n相关文档：${docRefs.map((d) => d.title).join("、")}`;
+            }
+          }
+
+          const thread = snap.threads.find((t) => t.id === threadId);
+          if (thread) {
+            thread.lastMessagePreview = existing.text.slice(0, 120);
+            thread.lastMessageAt = now;
+          }
+          return { ok: true as const, created: false, taskLineId: requestedTaskLineId, message: structuredClone(existing) };
+        });
+
+        if (!outcome.ok) {
+          sendJson(res, outcome.status ?? 400, { ok: false, error: outcome.error });
+          return;
+        }
+        if (!outcome.created) {
+          store.broadcast({
+            type: "message_updated",
+            threadId,
+            message: outcome.message,
+            at: now,
+          } as unknown as Parameters<typeof store.broadcast>[0]);
+        }
+        pushMessageToP2pIfRegistered(store, threadId, outcome.message);
+        sendJson(res, 200, {
+          ok: true,
+          taskLineId: outcome.taskLineId,
+          messageId: outcome.message.id,
+          liveTaskCard: outcome.message.liveTaskCard,
+        });
+        return;
+      }
+
       if (method === "PATCH" && pathname === "/api/p2p/remote-debug-grants") {
-        const allowedFriendIds = store.mutate("p2p_remote_debug_grants_update", (snap) => {
-          const current = new Set(
+        const VALID_POLICIES = new Set<RemoteDebugPolicy>(["off", "readonly", "write_approve", "rw_approve", "full"]);
+        const result = store.mutate("p2p_remote_debug_grants_update", (snap) => {
+          const currentAllowed = new Set(
             Array.isArray(snap.me.remoteDebugAllowedFriendIds)
               ? snap.me.remoteDebugAllowedFriendIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0)
               : [],
           );
+          const policies: Record<string, RemoteDebugPolicy> = {
+            ...(snap.me.remoteDebugPolicies ?? {}),
+          };
+
           if (Array.isArray(body.allowedFriendIds)) {
             const next = Array.from(
               new Set(
@@ -1418,25 +1748,46 @@ export function createRequestHandler(
                   .map((id) => id.trim()),
               ),
             );
+            const nextSet = new Set(next);
+            for (const fid of Object.keys(policies)) {
+              if (!nextSet.has(fid)) policies[fid] = "off";
+            }
+            for (const fid of next) {
+              if (!policies[fid] || policies[fid] === "off") policies[fid] = "full";
+            }
             snap.me.remoteDebugAllowedFriendIds = next;
-            return next;
+            snap.me.remoteDebugPolicies = policies;
+            return { allowedFriendIds: next, remoteDebugPolicies: policies };
           }
+
           if (typeof body.friendId === "string" && body.friendId.trim()) {
             const fid = body.friendId.trim();
-            if (body.allowed === true) {
-              current.add(fid);
-            } else {
-              current.delete(fid);
+            let nextPolicy: RemoteDebugPolicy | null = null;
+            if (typeof body.policy === "string" && VALID_POLICIES.has(body.policy as RemoteDebugPolicy)) {
+              nextPolicy = body.policy as RemoteDebugPolicy;
+            } else if (typeof body.allowed === "boolean") {
+              nextPolicy = body.allowed ? "full" : "off";
             }
-            const next = Array.from(current);
+            if (nextPolicy !== null) {
+              policies[fid] = nextPolicy;
+              if (nextPolicy !== "off") {
+                currentAllowed.add(fid);
+              } else {
+                currentAllowed.delete(fid);
+              }
+            }
+            const next = Array.from(currentAllowed);
             snap.me.remoteDebugAllowedFriendIds = next;
-            return next;
+            snap.me.remoteDebugPolicies = policies;
+            return { allowedFriendIds: next, remoteDebugPolicies: policies };
           }
-          const next = Array.from(current);
+
+          const next = Array.from(currentAllowed);
           snap.me.remoteDebugAllowedFriendIds = next;
-          return next;
+          snap.me.remoteDebugPolicies = policies;
+          return { allowedFriendIds: next, remoteDebugPolicies: policies };
         });
-        sendJson(res, 200, { ok: true, allowedFriendIds });
+        sendJson(res, 200, { ok: true, ...result });
         return;
       }
 
@@ -1624,6 +1975,66 @@ export function createRequestHandler(
               }
             : undefined;
         const cardId = params.cardId!;
+        // Anti-Self-Approval Lock for remote_debug_approval cards while under active incoming Remote Screen Control
+        const snapForCard = store.getSnapshot();
+        type RemoteDebugActionCard = Omit<ActionCardPayload, "kind"> & {
+          kind: string;
+          remoteDebugRequest?: {
+            friendId: string;
+            opKind?: "read" | "write";
+            scope?: RemoteDebugApprovalRule["scope"];
+            pattern?: string;
+          };
+        };
+        let targetActionCard: RemoteDebugActionCard | null = null;
+        for (const msgs of Object.values(snapForCard.messagesByThread)) {
+          const found = msgs.find((m) => m.actionCard?.id === cardId);
+          if (found?.actionCard) {
+            targetActionCard = found.actionCard as unknown as RemoteDebugActionCard;
+            break;
+          }
+        }
+        if (targetActionCard && targetActionCard.kind === "remote_debug_approval") {
+          const hasActiveIncomingRc = p2pMiniApp.sync
+            .listIncomingRemoteControlSessions()
+            .some((s) => s.status === "active");
+          const rawAuth = typeof req.headers.authorization === "string" ? req.headers.authorization.trim() : "";
+          const bearerMatch = rawAuth.match(/^Bearer\s+(.+)$/i);
+          const hasPairedMobileToken = Boolean(
+            bearerMatch?.[1] && remoteAccessCfg.pairToken && bearerMatch[1].trim() === remoteAccessCfg.pairToken,
+          );
+          const remoteIp = (req.socket?.remoteAddress ?? "").trim();
+          const hasProxyHdr = Boolean(req.headers["x-forwarded-for"] || req.headers["x-real-ip"]);
+          const isLoopbackDirect =
+            !hasProxyHdr &&
+            (!remoteIp ||
+              remoteIp === "127.0.0.1" ||
+              remoteIp === "::1" ||
+              remoteIp === "::ffff:127.0.0.1");
+          const isDesktopOrigin = isLoopbackDirect && !hasPairedMobileToken;
+          if (hasActiveIncomingRc && isDesktopOrigin) {
+            sendJson(res, 403, {
+              ok: false,
+              code: "REMOTE_CONTROL_ACTIVE_APPROVAL_LOCKED",
+              error: "当前正在被远程控制屏幕，禁止在桌面端确认高危审批，请在手机 3pace 上确认",
+            });
+            return;
+          }
+          if (resolution === "approved_always" && targetActionCard.remoteDebugRequest?.friendId) {
+            const reqMeta = targetActionCard.remoteDebugRequest;
+            store.mutate("remote_debug_permanent_rule_add", (snap) => {
+              const rules = (snap.me.remoteDebugPermanentRules ??= []);
+              const newRule: RemoteDebugApprovalRule = {
+                id: `rdr_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+                friendId: reqMeta.friendId,
+                scope: reqMeta.scope ?? (reqMeta.opKind === "read" ? "read" : "write"),
+                ...(reqMeta.pattern ? { pattern: reqMeta.pattern } : {}),
+                createdAt: Date.now(),
+              };
+              rules.push(newRule);
+            });
+          }
+        }
         // If this ActionCard belongs to a paused WorkflowNetRun gate, resume/reject the DAG directly
         // without triggering resolveActionCard's execution_plan silentResume bot turn.
         const pendingWfRun = listWorkflowNetRuns(store).find(
@@ -1856,6 +2267,104 @@ export function createRequestHandler(
         }
         const stopped = stopLocalBotTurn(store, botId);
         sendJson(res, 200, { ok: true, stopped, botId: bot.id, botName: bot.name });
+        return;
+      }
+      if (method === "POST" && (params = matchPath(pathname, "/api/bots/:botId/remote-exec"))) {
+        const botId = params.botId!;
+        const bot = store.getSnapshot().bots.find((b) => b.id === botId);
+        if (!bot) {
+          sendJson(res, 404, { ok: false, error: `Bot not found: ${botId}` });
+          return;
+        }
+        const command = typeof body.command === "string" ? body.command.trim() : "";
+        const cwd = typeof body.cwd === "string" && body.cwd.trim() ? body.cwd.trim() : undefined;
+        if (!command) {
+          sendJson(res, 400, { ok: false, error: "command is required" });
+          return;
+        }
+        if (bot.isRemoteFriendBot) {
+          const remoteRes = await p2pMiniApp.sync.execRemoteBotCommand(botId, { command, cwd });
+          sendJson(res, remoteRes.status, remoteRes);
+          return;
+        }
+        const shellBin = process.platform === "win32" ? "cmd.exe" : "/bin/sh";
+        const shellArgs = process.platform === "win32" ? ["/c", command] : ["-c", command];
+        const execOutcome = await new Promise<{ ok: boolean; exitCode: number; stdout: string; stderr: string }>((resolve) => {
+          execFile(
+            shellBin,
+            shellArgs,
+            { ...(cwd && fs.existsSync(cwd) ? { cwd } : {}), timeout: 15_000, maxBuffer: 512 * 1024 },
+            (err, stdout, stderr) => {
+              const sanitizeBlock = (raw: string): string =>
+                String(raw || "")
+                  .split(/\r?\n/)
+                  .map((line) => sanitizeDebugLine(line))
+                  .join("\n")
+                  .slice(0, 16_000);
+              const exitCode =
+                err && typeof (err as NodeJS.ErrnoException & { code?: number | string }).code === "number"
+                  ? ((err as unknown as { code: number }).code)
+                  : err
+                    ? 1
+                    : 0;
+              resolve({
+                ok: !err,
+                exitCode,
+                stdout: sanitizeBlock(stdout),
+                stderr: sanitizeBlock(stderr || (err && !stderr ? err.message : "")),
+              });
+            },
+          );
+        });
+        sendJson(res, 200, execOutcome);
+        return;
+      }
+      if (method === "POST" && (params = matchPath(pathname, "/api/bots/:botId/remote-kill-process"))) {
+        const botId = params.botId!;
+        const bot = store.getSnapshot().bots.find((b) => b.id === botId);
+        if (!bot) {
+          sendJson(res, 404, { ok: false, error: `Bot not found: ${botId}` });
+          return;
+        }
+        const pid = typeof body.pid === "number" && Number.isInteger(body.pid) ? body.pid : 0;
+        if (pid <= 0) {
+          sendJson(res, 400, { ok: false, error: "Valid pid is required" });
+          return;
+        }
+        if (bot.isRemoteFriendBot) {
+          const remoteRes = await p2pMiniApp.sync.killRemoteBotProcess(botId, pid);
+          sendJson(res, remoteRes.status, remoteRes);
+          return;
+        }
+        const matched = listActiveLocalBotProcesses(store).find((p) => p.pid === pid);
+        if (!matched) {
+          sendJson(res, 404, { ok: false, error: `Active 3pace bot process not found for pid=${pid}` });
+          return;
+        }
+        let killed = false;
+        try {
+          process.kill(pid, "SIGTERM");
+          killed = true;
+        } catch {
+          killed = false;
+        }
+        sendJson(res, 200, { ok: true, killed, pid });
+        return;
+      }
+      if (method === "POST" && (params = matchPath(pathname, "/api/bots/:botId/remote-reset"))) {
+        const botId = params.botId!;
+        const bot = store.getSnapshot().bots.find((b) => b.id === botId);
+        if (!bot) {
+          sendJson(res, 404, { ok: false, error: `Bot not found: ${botId}` });
+          return;
+        }
+        if (bot.isRemoteFriendBot) {
+          const remoteRes = await p2pMiniApp.sync.resetRemoteBotSession(botId);
+          sendJson(res, remoteRes.status, remoteRes);
+          return;
+        }
+        const clearedSessions = clearBotCliSessions(store, botId);
+        sendJson(res, 200, { ok: true, botId: bot.id, botName: bot.name, clearedSessions });
         return;
       }
       if (method === "PATCH" && (params = matchPath(pathname, "/api/bots/:botId"))) return sendJson(res, 200, crud.patchBot(params.botId!, body));

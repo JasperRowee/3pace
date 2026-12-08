@@ -1,9 +1,11 @@
+import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import path from "node:path";
 import {
+  type ActionCardPayload,
   type Bot,
   type BotTurnPhase,
   type ChatAttachment,
@@ -20,6 +22,8 @@ import {
   type Project,
   type ProjectNormDoc,
   type RemoteBotRuntimeSnapshot,
+  type RemoteDebugApprovalRule,
+  type RemoteDebugPolicy,
   type TeamCustomPermission,
   type ThreadReadReceipt,
   type ThreadSummary,
@@ -29,7 +33,13 @@ import {
   normalizeFileAccessLevel,
 } from "@3pace/shared";
 import { getEngineStatuses } from "../ai/engines.ts";
-import { getLocalBotRuntimeDebug, stopLocalBotTurn } from "../ai/runner.ts";
+import {
+  clearBotCliSessions,
+  getLocalBotRuntimeDebug,
+  listActiveLocalBotProcesses,
+  sanitizeDebugLine,
+  stopLocalBotTurn,
+} from "../ai/runner.ts";
 import { externalizeInlineAvatar } from "../attachments.ts";
 import { renderBotAvatarSvg } from "../avatar-svg.ts";
 import {
@@ -60,6 +70,7 @@ import {
   formatTaskCardPreview,
   formatTaskCardPushNotification,
   notifyPairedMobiles,
+  shouldSkipMutedGroupNotification,
 } from "../runtime/push-notify.ts";
 import {
   RemoteControlManager,
@@ -2546,6 +2557,18 @@ export class P2pSyncCoordinator {
       }
       if (reqPath === "/api/p2p/debug/bot-stop") {
         return this.handleIncomingRemoteDebugStop(body, remoteNodeId) as unknown as Record<string, unknown>;
+      }
+      if (reqPath === "/api/p2p/debug/exec") {
+        return (await this.handleIncomingRemoteDebugExec(body, remoteNodeId)) as unknown as Record<string, unknown>;
+      }
+      if (reqPath === "/api/p2p/debug/processes") {
+        return this.handleIncomingRemoteDebugProcesses(body, remoteNodeId) as unknown as Record<string, unknown>;
+      }
+      if (reqPath === "/api/p2p/debug/server-logs") {
+        return this.handleIncomingRemoteDebugServerLogs(body, remoteNodeId) as unknown as Record<string, unknown>;
+      }
+      if (reqPath === "/api/p2p/debug/bot-reset") {
+        return this.handleIncomingRemoteDebugBotReset(body, remoteNodeId) as unknown as Record<string, unknown>;
       }
       const avatarPrefix = "/api/p2p/avatar/";
       if (reqPath.startsWith(avatarPrefix)) {
@@ -9233,45 +9256,57 @@ export class P2pSyncCoordinator {
       const snapForPush = this.store.getSnapshot();
       const myName = snapForPush.me.name;
       const pushThread = snapForPush.threads.find((t) => t.id === result.threadId);
-      if (result.message?.kind === "task_card" || result.message?.liveTaskCard) {
-        const cardPush = formatTaskCardPushNotification(result.message, {
-          isGroup: pushThread?.kind === "group",
-          threadTitle: pushThread?.title,
-        });
-        if (cardPush) {
-          void notifyPairedMobiles(
-            {
-              kind: cardPush.kind,
-              threadId: result.threadId,
-              title: cardPush.title,
-              body: cardPush.body,
-            },
-            { baseDir: this.store.dataDir },
-          ).catch(() => {});
+      const isStaleMessage =
+        !result.message?.createdAt || Date.now() - (result.message.createdAt || 0) > 3 * 60 * 1000;
+      if (!isStaleMessage && result.message) {
+        if (result.message.kind === "task_card" || result.message.liveTaskCard) {
+          const cardPush = formatTaskCardPushNotification(result.message, {
+            isGroup: pushThread?.kind === "group",
+            threadTitle: pushThread?.title,
+          });
+          if (
+            cardPush &&
+            !shouldSkipMutedGroupNotification(snapForPush, result.threadId, result.message.text, cardPush.kind)
+          ) {
+            void notifyPairedMobiles(
+              {
+                kind: cardPush.kind,
+                threadId: result.threadId,
+                messageId: result.message.id,
+                title: cardPush.title,
+                body: cardPush.body,
+              },
+              { baseDir: this.store.dataDir },
+            ).catch(() => {});
+          }
+        } else {
+          const pushKind = classifyMessagePushKind(result.message.text, myName);
+          if (!shouldSkipMutedGroupNotification(snapForPush, result.threadId, result.message.text, pushKind)) {
+            const rawSender = result.message.senderName?.trim() || pushThread?.title || "3pace";
+            const rawText = (result.message.text ?? "").replace(/\s+/g, " ").trim();
+            const attFallback =
+              result.message.attachments && result.message.attachments.length > 0
+                ? `[文件] ${result.message.attachments[0]!.name}`
+                : "收到一条新消息";
+            const previewBody = (rawText || attFallback).slice(0, 90);
+            const pushTitle =
+              pushThread?.kind === "group" && pushThread.title
+                ? pushThread.title
+                : rawSender;
+            const pushBody =
+              pushThread?.kind === "group" ? `${rawSender}：${previewBody}` : previewBody;
+            void notifyPairedMobiles(
+              {
+                kind: pushKind,
+                threadId: result.threadId,
+                messageId: result.message.id,
+                title: pushTitle,
+                body: pushBody,
+              },
+              { baseDir: this.store.dataDir },
+            ).catch(() => {});
+          }
         }
-      } else {
-        const rawSender = result.message?.senderName?.trim() || pushThread?.title || "3pace";
-        const rawText = (result.message?.text ?? "").replace(/\s+/g, " ").trim();
-        const attFallback =
-          result.message?.attachments && result.message.attachments.length > 0
-            ? `[文件] ${result.message.attachments[0]!.name}`
-            : "收到一条新消息";
-        const previewBody = (rawText || attFallback).slice(0, 90);
-        const pushTitle =
-          pushThread?.kind === "group" && pushThread.title
-            ? pushThread.title
-            : rawSender;
-        const pushBody =
-          pushThread?.kind === "group" ? `${rawSender}：${previewBody}` : previewBody;
-        void notifyPairedMobiles(
-          {
-            kind: classifyMessagePushKind(result.message?.text, myName),
-            threadId: result.threadId,
-            title: pushTitle,
-            body: pushBody,
-          },
-          { baseDir: this.store.dataDir },
-        ).catch(() => {});
       }
     }
     return result;
@@ -10784,21 +10819,94 @@ export class P2pSyncCoordinator {
   }
   // ==================== Friend P2P Remote Bot Debug ====================
 
-  private checkRemoteDebugAuthorization(
+  private createRemoteDebugApprovalCard(
+    friend: Friend,
+    opts: {
+      opKind: "read" | "write";
+      scope: RemoteDebugApprovalRule["scope"];
+      summary: string;
+      pattern?: string;
+    },
+  ): string {
+    const now = Date.now();
+    const cardId = `ac_rdbg_${now}_${Math.random().toString(36).slice(2, 7)}`;
+    const dmThreadId = friend.dmThreadId || `dm_${friend.id}`;
+    this.store.mutate("remote_debug_approval_card_create", (snap, helpers) => {
+      const actionCard = {
+        id: cardId,
+        kind: "remote_debug_approval",
+        status: "pending",
+        botId: "remote_debug",
+        botName: friend.name,
+        surface: "shell",
+        targetName: friend.name,
+        actionSummary: opts.summary,
+        remoteDebugRequest: {
+          friendId: friend.id,
+          opKind: opts.opKind,
+          scope: opts.scope,
+          ...(opts.pattern ? { pattern: opts.pattern } : {}),
+        },
+        createdAt: now,
+      } as unknown as ActionCardPayload;
+      const msg: Message = {
+        id: `msg_rdbg_${now}_${Math.random().toString(36).slice(2, 7)}`,
+        threadId: dmThreadId,
+        role: "system",
+        senderName: friend.name,
+        kind: "action_card",
+        text: opts.summary,
+        actionCard,
+        createdAt: now,
+      };
+      (snap.messagesByThread[dmThreadId] ??= []).push(msg);
+      const thread = snap.threads.find((t) => t.id === dmThreadId);
+      if (thread) {
+        thread.lastMessagePreview = opts.summary.slice(0, 120);
+        thread.lastMessageAt = now;
+        thread.unreadCount = (thread.unreadCount || 0) + 1;
+      }
+      helpers.emitMessage(msg);
+    });
+    void notifyPairedMobiles(
+      {
+        kind: "approval",
+        threadId: dmThreadId,
+        title: `${friend.name} 请求远程调试审批`,
+        body: opts.summary.slice(0, 90),
+      },
+      { baseDir: this.store.dataDir },
+    ).catch(() => {});
+    return cardId;
+  }
+
+  private authorizeRemoteDebugOp(
     body: Record<string, unknown>,
-    remoteNodeId?: string,
+    remoteNodeId: string | undefined,
+    opts: {
+      opKind: "read" | "write";
+      scope: RemoteDebugApprovalRule["scope"];
+      summary: string;
+      pattern?: string;
+      allowSharedGroupFallback?: boolean;
+      bot?: Bot | null;
+    },
   ):
-    | { ok: true; friend: Friend }
-    | { ok: false; status: 403; code: "REMOTE_DEBUG_NOT_ALLOWED"; error: string } {
+    | { ok: true; friend: Friend; policy: RemoteDebugPolicy }
+    | {
+        ok: false;
+        status: 403 | 202;
+        code?: string;
+        error?: string;
+        pendingApproval?: true;
+        cardId?: string;
+        message?: string;
+      } {
     const effectiveNodeId = (
       remoteNodeId || (typeof body.fromNodeId === "string" ? body.fromNodeId : "")
     ).trim();
     const friend = this.findAcceptedFriendByNodeId(effectiveNodeId);
-    const snap = this.store.getSnapshot();
-    const allowedIds = Array.isArray(snap.me.remoteDebugAllowedFriendIds)
-      ? snap.me.remoteDebugAllowedFriendIds
-      : [];
-    if (!friend || !allowedIds.includes(friend.id)) {
+    if (!friend) {
       return {
         ok: false,
         status: 403,
@@ -10806,7 +10914,75 @@ export class P2pSyncCoordinator {
         error: "对方尚未对你开启远程调试权限（需在对方 3pace「好友/设置 → 远程调试」中勾选允许）",
       };
     }
-    return { ok: true, friend };
+
+    const snap = this.store.getSnapshot();
+    const policy = resolveRemoteDebugPolicy(snap, friend.id);
+
+    if (opts.allowSharedGroupFallback && opts.bot) {
+      const sharesGroupWithBot = snap.groups.some(
+        (g) => g.memberBotIds.includes(opts.bot!.id) && g.memberFriendIds.includes(friend.id),
+      );
+      if (sharesGroupWithBot) {
+        return { ok: true, friend, policy };
+      }
+    }
+
+    if (policy === "off") {
+      return {
+        ok: false,
+        status: 403,
+        code: "REMOTE_DEBUG_NOT_ALLOWED",
+        error: "对方尚未对你开启远程调试权限（需在对方 3pace「好友/设置 → 远程调试」中勾选允许）",
+      };
+    }
+
+    if (policy === "readonly") {
+      if (opts.opKind === "read") {
+        return { ok: true, friend, policy };
+      }
+      return {
+        ok: false,
+        status: 403,
+        code: "REMOTE_DEBUG_READONLY",
+        error: "对方仅对你开放只读远程调试权限，禁止执行写入或修改操作",
+      };
+    }
+
+    if (policy === "write_approve") {
+      if (opts.opKind === "read") {
+        return { ok: true, friend, policy };
+      }
+      if (matchesRemoteDebugPermanentRule(snap, friend.id, opts.opKind, opts.scope, opts.pattern)) {
+        return { ok: true, friend, policy };
+      }
+      const cardId = this.createRemoteDebugApprovalCard(friend, opts);
+      return {
+        ok: false,
+        status: 202,
+        pendingApproval: true,
+        cardId,
+        message: "已向对方发送写入审批请求，等待主人确认",
+      };
+    }
+
+    if (policy === "rw_approve") {
+      if (matchesRemoteDebugPermanentRule(snap, friend.id, opts.opKind, opts.scope, opts.pattern)) {
+        return { ok: true, friend, policy };
+      }
+      const cardId = this.createRemoteDebugApprovalCard(friend, opts);
+      return {
+        ok: false,
+        status: 202,
+        pendingApproval: true,
+        cardId,
+        message:
+          opts.opKind === "read"
+            ? "已向对方发送读取审批请求，等待主人确认"
+            : "已向对方发送写入审批请求，等待主人确认",
+      };
+    }
+
+    return { ok: true, friend, policy };
   }
 
   private resolveLocalBotForRemoteDebug(body: Record<string, unknown>): Bot | null {
@@ -10837,12 +11013,20 @@ export class P2pSyncCoordinator {
     status?: number;
     code?: string;
     error?: string;
+    pendingApproval?: boolean;
+    cardId?: string;
+    message?: string;
     runtime?: RemoteBotRuntimeSnapshot;
   } {
-    const auth = this.checkRemoteDebugAuthorization(body, remoteNodeId);
+    const bot = this.resolveLocalBotForRemoteDebug(body);
+    const auth = this.authorizeRemoteDebugOp(body, remoteNodeId, {
+      opKind: "read",
+      scope: "read",
+      summary: `查看本地 Bot「${bot?.name ?? String(body.botName || body.botId || "未知")}」运行状态与终端日志`,
+      pattern: bot?.id,
+    });
     if (!auth.ok) return auth;
 
-    const bot = this.resolveLocalBotForRemoteDebug(body);
     if (!bot) {
       return { ok: false, status: 404, error: "Local bot not found" };
     }
@@ -10861,45 +11045,26 @@ export class P2pSyncCoordinator {
     status?: number;
     code?: string;
     error?: string;
+    pendingApproval?: boolean;
+    cardId?: string;
+    message?: string;
     stopped?: boolean;
     botId?: string;
     botName?: string;
   } {
-    const effectiveNodeId = (
-      remoteNodeId || (typeof body.fromNodeId === "string" ? body.fromNodeId : "")
-    ).trim();
-    const friend = this.findAcceptedFriendByNodeId(effectiveNodeId);
     const bot = this.resolveLocalBotForRemoteDebug(body);
-    if (!friend) {
-      return {
-        ok: false,
-        status: 403,
-        code: "REMOTE_DEBUG_NOT_ALLOWED",
-        error: "对方尚未对你开启远程调试权限（需在对方 3pace「好友名片 → 远程协作权限」中勾选允许）",
-      };
-    }
+    const auth = this.authorizeRemoteDebugOp(body, remoteNodeId, {
+      opKind: "write",
+      scope: "stop",
+      summary: `远程停止本地 Bot「${bot?.name ?? String(body.botName || body.botId || "未知")}」当前任务`,
+      pattern: bot?.id,
+      allowSharedGroupFallback: true,
+      bot,
+    });
+    if (!auth.ok) return auth;
     if (!bot) {
       return { ok: false, status: 404, error: "Local bot not found" };
     }
-
-    const snap = this.store.getSnapshot();
-    const allowedIds = Array.isArray(snap.me.remoteDebugAllowedFriendIds)
-      ? snap.me.remoteDebugAllowedFriendIds
-      : [];
-    const hasDebugGrant = allowedIds.includes(friend.id);
-    const sharesGroupWithBot = snap.groups.some(
-      (g) => g.memberBotIds.includes(bot.id) && g.memberFriendIds.includes(friend.id),
-    );
-    if (!hasDebugGrant && !sharesGroupWithBot) {
-      return {
-        ok: false,
-        status: 403,
-        code: "REMOTE_DEBUG_NOT_ALLOWED",
-        error: "对方尚未对你开启远程调试权限（需在对方 3pace「好友名片 → 远程协作权限」中勾选允许）",
-      };
-    }
-
-    const auth = { ok: true as const, friend };
     const runtimeBefore = getLocalBotRuntimeDebug(this.store, bot.id);
     const activeThreadId = runtimeBefore?.activeThreadId ?? bot.activeThreadId ?? null;
     const stopped = stopLocalBotTurn(this.store, bot.id);
@@ -10938,6 +11103,214 @@ export class P2pSyncCoordinator {
       stopped,
       botId: bot.id,
       botName: bot.name,
+    };
+  }
+
+  public async handleIncomingRemoteDebugExec(
+    body: Record<string, unknown>,
+    remoteNodeId?: string,
+  ): Promise<{
+    ok: boolean;
+    status?: number;
+    code?: string;
+    error?: string;
+    pendingApproval?: boolean;
+    cardId?: string;
+    message?: string;
+    exitCode?: number;
+    stdout?: string;
+    stderr?: string;
+  }> {
+    const command = typeof body.command === "string" ? body.command.trim() : "";
+    const cwd = typeof body.cwd === "string" && body.cwd.trim() ? body.cwd.trim() : undefined;
+    if (!command) {
+      return { ok: false, status: 400, error: "command is required" };
+    }
+    const auth = this.authorizeRemoteDebugOp(body, remoteNodeId, {
+      opKind: "write",
+      scope: "exec",
+      summary: `远程执行命令：${command.slice(0, 120)}`,
+      pattern: command,
+    });
+    if (!auth.ok) return auth;
+
+    const shellBin = process.platform === "win32" ? "cmd.exe" : "/bin/sh";
+    const shellArgs = process.platform === "win32" ? ["/c", command] : ["-c", command];
+    return await new Promise((resolve) => {
+      execFile(
+        shellBin,
+        shellArgs,
+        {
+          ...(cwd && fs.existsSync(cwd) ? { cwd } : {}),
+          timeout: 15_000,
+          maxBuffer: 512 * 1024,
+        },
+        (err, stdout, stderr) => {
+          const sanitizeBlock = (raw: string): string =>
+            String(raw || "")
+              .split(/\r?\n/)
+              .map((line) => sanitizeDebugLine(line))
+              .join("\n")
+              .slice(0, 16_000);
+          const exitCode =
+            err && typeof (err as NodeJS.ErrnoException & { code?: number | string }).code === "number"
+              ? ((err as unknown as { code: number }).code)
+              : err
+                ? 1
+                : 0;
+          resolve({
+            ok: !err,
+            status: 200,
+            exitCode,
+            stdout: sanitizeBlock(stdout),
+            stderr: sanitizeBlock(stderr || (err && !stderr ? err.message : "")),
+          });
+        },
+      );
+    });
+  }
+
+  public handleIncomingRemoteDebugProcesses(
+    body: Record<string, unknown>,
+    remoteNodeId?: string,
+  ): {
+    ok: boolean;
+    status?: number;
+    code?: string;
+    error?: string;
+    pendingApproval?: boolean;
+    cardId?: string;
+    message?: string;
+    killed?: boolean;
+    pid?: number;
+    processes?: ReturnType<typeof listActiveLocalBotProcesses>;
+    serverPid?: number;
+    uptimeSec?: number;
+  } {
+    const isKill = body.action === "kill" || typeof body.pid === "number";
+    const targetPid = typeof body.pid === "number" && Number.isInteger(body.pid) ? body.pid : null;
+    const auth = this.authorizeRemoteDebugOp(body, remoteNodeId, {
+      opKind: isKill ? "write" : "read",
+      scope: isKill ? "write" : "read",
+      summary: isKill ? `远程终止进程 PID ${targetPid ?? "?"}` : "查看本地 3pace 活跃 Bot 与进程列表",
+      pattern: targetPid ? String(targetPid) : undefined,
+    });
+    if (!auth.ok) return auth;
+
+    const processes = listActiveLocalBotProcesses(this.store);
+    if (isKill) {
+      if (!targetPid || targetPid <= 0) {
+        return { ok: false, status: 400, error: "Valid pid is required" };
+      }
+      const matched = processes.find((p) => p.pid === targetPid);
+      if (!matched) {
+        return { ok: false, status: 404, error: `Active 3pace bot process not found for pid=${targetPid}` };
+      }
+      let killed = false;
+      try {
+        if (process.platform !== "win32") {
+          try {
+            process.kill(-targetPid, "SIGTERM");
+          } catch {
+            process.kill(targetPid, "SIGTERM");
+          }
+        } else {
+          process.kill(targetPid, "SIGTERM");
+        }
+        killed = true;
+      } catch {
+        killed = false;
+      }
+      return { ok: true, status: 200, killed, pid: targetPid };
+    }
+
+    return {
+      ok: true,
+      status: 200,
+      processes,
+      serverPid: process.pid,
+      uptimeSec: Math.round(process.uptime()),
+    };
+  }
+
+  public handleIncomingRemoteDebugServerLogs(
+    body: Record<string, unknown>,
+    remoteNodeId?: string,
+  ): {
+    ok: boolean;
+    status?: number;
+    code?: string;
+    error?: string;
+    pendingApproval?: boolean;
+    cardId?: string;
+    message?: string;
+    serverPid?: number;
+    uptimeSec?: number;
+    outboxCount?: number;
+    receivedCount?: number;
+    botLogs?: Array<{ botId: string; botName: string; lines: string[] }>;
+  } {
+    const auth = this.authorizeRemoteDebugOp(body, remoteNodeId, {
+      opKind: "read",
+      scope: "read",
+      summary: "查看本地 3pace 服务端状态、P2P 队列与近期运行日志",
+    });
+    if (!auth.ok) return auth;
+
+    const snap = this.store.getSnapshot();
+    const botLogs = snap.bots
+      .filter((b) => !b.isRemoteFriendBot)
+      .slice(0, 10)
+      .map((b) => ({
+        botId: b.id,
+        botName: b.name,
+        lines: (getLocalBotRuntimeDebug(this.store, b.id)?.recentTerminalLines ?? []).slice(-30),
+      }));
+
+    return {
+      ok: true,
+      status: 200,
+      serverPid: process.pid,
+      uptimeSec: Math.round(process.uptime()),
+      outboxCount: this.outbox.length,
+      receivedCount: this.receivedCount,
+      botLogs,
+    };
+  }
+
+  public handleIncomingRemoteDebugBotReset(
+    body: Record<string, unknown>,
+    remoteNodeId?: string,
+  ): {
+    ok: boolean;
+    status?: number;
+    code?: string;
+    error?: string;
+    pendingApproval?: boolean;
+    cardId?: string;
+    message?: string;
+    botId?: string;
+    botName?: string;
+    clearedSessions?: number;
+  } {
+    const bot = this.resolveLocalBotForRemoteDebug(body);
+    const auth = this.authorizeRemoteDebugOp(body, remoteNodeId, {
+      opKind: "write",
+      scope: "reset",
+      summary: `重置本地 Bot「${bot?.name ?? String(body.botName || body.botId || "未知")}」的 CLI 会话缓存`,
+      pattern: bot?.id,
+    });
+    if (!auth.ok) return auth;
+    if (!bot) {
+      return { ok: false, status: 404, error: "Local bot not found" };
+    }
+    const clearedSessions = clearBotCliSessions(this.store, bot.id);
+    return {
+      ok: true,
+      status: 200,
+      botId: bot.id,
+      botName: bot.name,
+      clearedSessions,
     };
   }
 
@@ -11078,6 +11451,187 @@ export class P2pSyncCoordinator {
       botName: typeof data.botName === "string" ? data.botName : target.bot.name,
     };
   }
+
+  public async execRemoteBotCommand(
+    botId: string,
+    opts: { command: string; cwd?: string },
+  ): Promise<Record<string, unknown> & { ok: boolean; status: number }> {
+    const target = this.resolveRemoteBotTargetPeer(botId);
+    if ("error" in target) {
+      return { ok: false, status: target.status, error: target.error };
+    }
+    const myNodeId = this.p2p?.getStatus()?.nodeId || this.store.getSnapshot().me.irohNodeId;
+    const res = await this.sendPeerRequest(
+      target.peerNodeId,
+      "/api/p2p/debug/exec",
+      {
+        fromNodeId: myNodeId,
+        botId: target.bot.id,
+        botName: target.bot.name,
+        command: opts.command,
+        ...(opts.cwd ? { cwd: opts.cwd } : {}),
+      },
+      { peerUrl: target.peerUrl, timeoutMs: 20_000 },
+    );
+    const data = res.data;
+    if (!data) {
+      return { ok: false, status: 502, error: res.error ?? "对方节点离线或无法连接" };
+    }
+    const status = typeof data.status === "number" ? data.status : data.ok ? 200 : 502;
+    return { ...data, ok: Boolean(data.ok), status };
+  }
+
+  public async fetchRemoteBotProcesses(
+    botId: string,
+  ): Promise<Record<string, unknown> & { ok: boolean; status: number }> {
+    const target = this.resolveRemoteBotTargetPeer(botId);
+    if ("error" in target) {
+      return { ok: false, status: target.status, error: target.error };
+    }
+    const myNodeId = this.p2p?.getStatus()?.nodeId || this.store.getSnapshot().me.irohNodeId;
+    const res = await this.sendPeerRequest(
+      target.peerNodeId,
+      "/api/p2p/debug/processes",
+      {
+        fromNodeId: myNodeId,
+        botId: target.bot.id,
+        botName: target.bot.name,
+      },
+      { peerUrl: target.peerUrl, timeoutMs: 8_000 },
+    );
+    const data = res.data;
+    if (!data) {
+      return { ok: false, status: 502, error: res.error ?? "对方节点离线或无法连接" };
+    }
+    const status = typeof data.status === "number" ? data.status : data.ok ? 200 : 502;
+    return { ...data, ok: Boolean(data.ok), status };
+  }
+
+  public async killRemoteBotProcess(
+    botId: string,
+    pid: number,
+  ): Promise<Record<string, unknown> & { ok: boolean; status: number }> {
+    const target = this.resolveRemoteBotTargetPeer(botId);
+    if ("error" in target) {
+      return { ok: false, status: target.status, error: target.error };
+    }
+    const myNodeId = this.p2p?.getStatus()?.nodeId || this.store.getSnapshot().me.irohNodeId;
+    const res = await this.sendPeerRequest(
+      target.peerNodeId,
+      "/api/p2p/debug/processes",
+      {
+        fromNodeId: myNodeId,
+        botId: target.bot.id,
+        botName: target.bot.name,
+        action: "kill",
+        pid,
+      },
+      { peerUrl: target.peerUrl, timeoutMs: 8_000 },
+    );
+    const data = res.data;
+    if (!data) {
+      return { ok: false, status: 502, error: res.error ?? "对方节点离线或无法连接" };
+    }
+    const status = typeof data.status === "number" ? data.status : data.ok ? 200 : 502;
+    return { ...data, ok: Boolean(data.ok), status };
+  }
+
+  public async fetchRemoteServerLogs(
+    botId: string,
+  ): Promise<Record<string, unknown> & { ok: boolean; status: number }> {
+    const target = this.resolveRemoteBotTargetPeer(botId);
+    if ("error" in target) {
+      return { ok: false, status: target.status, error: target.error };
+    }
+    const myNodeId = this.p2p?.getStatus()?.nodeId || this.store.getSnapshot().me.irohNodeId;
+    const res = await this.sendPeerRequest(
+      target.peerNodeId,
+      "/api/p2p/debug/server-logs",
+      {
+        fromNodeId: myNodeId,
+        botId: target.bot.id,
+        botName: target.bot.name,
+      },
+      { peerUrl: target.peerUrl, timeoutMs: 8_000 },
+    );
+    const data = res.data;
+    if (!data) {
+      return { ok: false, status: 502, error: res.error ?? "对方节点离线或无法连接" };
+    }
+    const status = typeof data.status === "number" ? data.status : data.ok ? 200 : 502;
+    return { ...data, ok: Boolean(data.ok), status };
+  }
+
+  public async resetRemoteBotSession(
+    botId: string,
+  ): Promise<Record<string, unknown> & { ok: boolean; status: number }> {
+    const target = this.resolveRemoteBotTargetPeer(botId);
+    if ("error" in target) {
+      return { ok: false, status: target.status, error: target.error };
+    }
+    const myNodeId = this.p2p?.getStatus()?.nodeId || this.store.getSnapshot().me.irohNodeId;
+    const res = await this.sendPeerRequest(
+      target.peerNodeId,
+      "/api/p2p/debug/bot-reset",
+      {
+        fromNodeId: myNodeId,
+        botId: target.bot.id,
+        botName: target.bot.name,
+      },
+      { peerUrl: target.peerUrl, timeoutMs: 8_000 },
+    );
+    const data = res.data;
+    if (!data) {
+      return { ok: false, status: 502, error: res.error ?? "对方节点离线或无法连接" };
+    }
+    const status = typeof data.status === "number" ? data.status : data.ok ? 200 : 502;
+    return { ...data, ok: Boolean(data.ok), status };
+  }
+}
+
+const VALID_REMOTE_DEBUG_POLICIES = new Set<RemoteDebugPolicy>([
+  "off",
+  "readonly",
+  "write_approve",
+  "rw_approve",
+  "full",
+]);
+
+export function resolveRemoteDebugPolicy(
+  snap: {
+    me?: {
+      remoteDebugPolicies?: Record<string, RemoteDebugPolicy>;
+      remoteDebugAllowedFriendIds?: string[];
+    };
+  },
+  friendId: string,
+): RemoteDebugPolicy {
+  const explicit = snap.me?.remoteDebugPolicies?.[friendId];
+  if (explicit && VALID_REMOTE_DEBUG_POLICIES.has(explicit)) {
+    return explicit;
+  }
+  const allowedIds = Array.isArray(snap.me?.remoteDebugAllowedFriendIds)
+    ? snap.me!.remoteDebugAllowedFriendIds
+    : [];
+  return allowedIds.includes(friendId) ? "full" : "off";
+}
+
+export function matchesRemoteDebugPermanentRule(
+  snap: { me?: { remoteDebugPermanentRules?: RemoteDebugApprovalRule[] } },
+  friendId: string,
+  opKind: "read" | "write",
+  scope: RemoteDebugApprovalRule["scope"],
+  detail?: string,
+): boolean {
+  const rules = Array.isArray(snap.me?.remoteDebugPermanentRules) ? snap.me!.remoteDebugPermanentRules : [];
+  for (const rule of rules) {
+    if (!rule || rule.friendId !== friendId) continue;
+    const scopeMatches = rule.scope === "all" || rule.scope === opKind || rule.scope === scope;
+    if (!scopeMatches) continue;
+    if (!rule.pattern || rule.pattern === "*") return true;
+    if (detail && detail.includes(rule.pattern)) return true;
+  }
+  return false;
 }
 
 const coordinatorsByStore = new WeakMap<ThreePaceStore, P2pSyncCoordinator>();

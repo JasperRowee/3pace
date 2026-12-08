@@ -16,8 +16,22 @@ export interface UserProfile {
   assistantBotId?: string | null;
   /** Set once the first-run setup is done; until then the app shows the setup flow. */
   onboardedAt?: number | null;
-  /** Friend IDs explicitly authorized to inspect local bot runtime logs and stop stuck turns over P2P. */
+  /** Friend IDs explicitly authorized to inspect local bot runtime logs and stop stuck turns over P2P (legacy boolean list). */
   remoteDebugAllowedFriendIds?: string[];
+  /** Per-friend 5-level remote debugging & remote agent permission policy. */
+  remoteDebugPolicies?: Record<string, RemoteDebugPolicy>;
+  /** Owner-approved permanent remote debug allow rules (for write_approve / rw_approve). */
+  remoteDebugPermanentRules?: RemoteDebugApprovalRule[];
+}
+
+export type RemoteDebugPolicy = "off" | "readonly" | "write_approve" | "rw_approve" | "full";
+
+export interface RemoteDebugApprovalRule {
+  id: string;
+  friendId: string;
+  scope: "read" | "write" | "exec" | "stop" | "reset" | "all";
+  pattern?: string;
+  createdAt: number;
 }
 
 export interface RemoteBotRuntimeSnapshot {

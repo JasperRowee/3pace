@@ -1,5 +1,5 @@
-import type { Friend, FriendRemoteControlPolicy, UserProfile } from "@3pace/shared";
-import { BotAvatar, Button, Modal, PersonAvatar, SegmentedControl, Switch, cn } from "@3pace/ui";
+import type { Friend, FriendRemoteControlPolicy, RemoteDebugPolicy, UserProfile } from "@3pace/shared";
+import { BotAvatar, Button, Modal, PersonAvatar, SegmentedControl, cn } from "@3pace/ui";
 import {
   Camera,
   Check,
@@ -19,6 +19,11 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react";
 import { desktopApi, type UserPresence } from "../lib/api.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
+import {
+  RemoteDebugPolicySelector,
+  getRemoteDebugPolicyOption,
+  resolveFriendRemoteDebugPolicy,
+} from "./RemoteDebugPolicySelector.tsx";
 import { UsageHeatmapCard } from "./UsageHeatmapCard.tsx";
 
 export type OpenProfileEventDetail =
@@ -202,7 +207,7 @@ export function ProfileModal({ open, mode, friendId, onClose }: ProfileModalProp
   // Remote collaboration permission state (independent for Remote Control vs Remote Bot Debug)
   const [optimisticRcPolicies, setOptimisticRcPolicies] = useState<Record<string, FriendRemoteControlPolicy>>({});
   const [savingRcFriendId, setSavingRcFriendId] = useState<string | null>(null);
-  const [optimisticDebugGrants, setOptimisticDebugGrants] = useState<Record<string, boolean>>({});
+  const [optimisticDebugPolicies, setOptimisticDebugPolicies] = useState<Record<string, RemoteDebugPolicy>>({});
   const [savingDebugFriendId, setSavingDebugFriendId] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -214,7 +219,7 @@ export function ProfileModal({ open, mode, friendId, onClose }: ProfileModalProp
     setCopiedCard(false);
     setCopiedQrLink(false);
     setOptimisticRcPolicies({});
-    setOptimisticDebugGrants({});
+    setOptimisticDebugPolicies({});
 
     if (mode === "me") {
       setName(me.name || "");
@@ -361,15 +366,18 @@ export function ProfileModal({ open, mode, friendId, onClose }: ProfileModalProp
     }
   };
 
-  const handleToggleFriendRemoteDebug = async (targetFriendId: string, allowed: boolean) => {
-    setOptimisticDebugGrants((prev) => ({ ...prev, [targetFriendId]: allowed }));
+  const handleSetFriendRemoteDebugPolicy = async (
+    targetFriendId: string,
+    policy: RemoteDebugPolicy,
+  ) => {
+    setOptimisticDebugPolicies((prev) => ({ ...prev, [targetFriendId]: policy }));
     setSavingDebugFriendId(targetFriendId);
     try {
-      const res = await desktopApi.updateRemoteDebugGrants({ friendId: targetFriendId, allowed });
+      const res = await desktopApi.updateRemoteDebugGrants({ friendId: targetFriendId, policy });
       if (res.ok) {
         await refreshSnapshot();
       } else {
-        setOptimisticDebugGrants((prev) => {
+        setOptimisticDebugPolicies((prev) => {
           const copy = { ...prev };
           delete copy[targetFriendId];
           return copy;
@@ -390,7 +398,7 @@ export function ProfileModal({ open, mode, friendId, onClose }: ProfileModalProp
       setSavingRcFriendId(targetFriendId);
     }
     if (hasDebug) {
-      setOptimisticDebugGrants((prev) => ({ ...prev, [targetFriendId]: false }));
+      setOptimisticDebugPolicies((prev) => ({ ...prev, [targetFriendId]: "off" }));
       setSavingDebugFriendId(targetFriendId);
     }
     try {
@@ -399,7 +407,7 @@ export function ProfileModal({ open, mode, friendId, onClose }: ProfileModalProp
         tasks.push(desktopApi.setFriendRemoteControlPolicy(targetFriendId, "off"));
       }
       if (hasDebug) {
-        tasks.push(desktopApi.updateRemoteDebugGrants({ friendId: targetFriendId, allowed: false }));
+        tasks.push(desktopApi.updateRemoteDebugGrants({ friendId: targetFriendId, policy: "off" }));
       }
       await Promise.all(tasks);
       await refreshSnapshot();
@@ -409,11 +417,6 @@ export function ProfileModal({ open, mode, friendId, onClose }: ProfileModalProp
     }
   };
 
-  const remoteDebugAllowedSet = useMemo(
-    () => new Set(snapshot.me.remoteDebugAllowedFriendIds ?? []),
-    [snapshot.me.remoteDebugAllowedFriendIds],
-  );
-
   const friendsWithRemoteGrants = useMemo(() => {
     return (snapshot.friends as FriendExt[])
       .filter((f) => {
@@ -421,16 +424,17 @@ export function ProfileModal({ open, mode, friendId, onClose }: ProfileModalProp
         if (removed || f.status === "pending_in" || f.status === "pending_out") return false;
         const rcPolicy: FriendRemoteControlPolicy =
           optimisticRcPolicies[f.id] ?? f.remoteControlPolicy ?? "off";
-        const debugAllowed =
-          optimisticDebugGrants[f.id] ?? remoteDebugAllowedSet.has(f.id);
-        return rcPolicy !== "off" || debugAllowed;
+        const debugPolicy: RemoteDebugPolicy =
+          optimisticDebugPolicies[f.id] ?? resolveFriendRemoteDebugPolicy(snapshot.me, f.id);
+        return rcPolicy !== "off" || debugPolicy !== "off";
       })
       .map((f) => ({
         friend: f,
         rcPolicy: (optimisticRcPolicies[f.id] ?? f.remoteControlPolicy ?? "off") as FriendRemoteControlPolicy,
-        debugAllowed: optimisticDebugGrants[f.id] ?? remoteDebugAllowedSet.has(f.id),
+        debugPolicy: (optimisticDebugPolicies[f.id] ??
+          resolveFriendRemoteDebugPolicy(snapshot.me, f.id)) as RemoteDebugPolicy,
       }));
-  }, [snapshot.friends, optimisticRcPolicies, optimisticDebugGrants, remoteDebugAllowedSet]);
+  }, [snapshot.friends, snapshot.me, optimisticRcPolicies, optimisticDebugPolicies]);
 
   if (mode === "friend") {
     const isRemoved = Boolean(friend?.removedByPeer || (friend?.status as string) === "removed");
@@ -440,9 +444,9 @@ export function ProfileModal({ open, mode, friendId, onClose }: ProfileModalProp
     const friendRcPolicy: FriendRemoteControlPolicy = friend
       ? (optimisticRcPolicies[friend.id] ?? friend.remoteControlPolicy ?? "off")
       : "off";
-    const friendDebugAllowed = friend
-      ? (optimisticDebugGrants[friend.id] ?? remoteDebugAllowedSet.has(friend.id))
-      : false;
+    const friendDebugPolicy: RemoteDebugPolicy = friend
+      ? (optimisticDebugPolicies[friend.id] ?? resolveFriendRemoteDebugPolicy(snapshot.me, friend.id))
+      : "off";
     const statusBadge = !friend
       ? null
       : isRemoved
@@ -702,25 +706,26 @@ export function ProfileModal({ open, mode, friendId, onClose }: ProfileModalProp
 
                 {/* Permission 2: Remote Debug My Bot */}
                 <div
-                  className="flex items-center justify-between gap-3 pt-2.5"
+                  className="flex flex-col gap-2 pt-2.5"
                   style={{
                     borderTop: "0.5px solid var(--edge-hairline)",
                     opacity: savingDebugFriendId === friend.id ? 0.72 : 1,
                   }}
                 >
-                  <div className="min-w-0 flex-1">
+                  <div className="min-w-0">
                     <div className="flex items-center gap-1.5" style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
                       <Terminal size={13} style={{ color: "var(--ink-secondary)" }} />
                       <span>远程调试我的 Bot</span>
                     </div>
                     <div className="mt-0.5" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
-                      允许查看终端日志并远程停止卡死任务
+                      {getRemoteDebugPolicyOption(friendDebugPolicy).description}
                     </div>
                   </div>
-                  <Switch
-                    checked={friendDebugAllowed}
+                  <RemoteDebugPolicySelector
+                    compact
+                    value={friendDebugPolicy}
                     disabled={savingDebugFriendId === friend.id}
-                    onChange={(allowed) => void handleToggleFriendRemoteDebug(friend.id, allowed)}
+                    onChange={(policy) => void handleSetFriendRemoteDebugPolicy(friend.id, policy)}
                   />
                 </div>
               </div>
@@ -1075,7 +1080,7 @@ export function ProfileModal({ open, mode, friendId, onClose }: ProfileModalProp
             </div>
           ) : (
             <div className="flex flex-col divide-y" style={{ borderColor: "var(--edge-hairline)" }}>
-              {friendsWithRemoteGrants.map(({ friend: f, rcPolicy, debugAllowed }) => {
+              {friendsWithRemoteGrants.map(({ friend: f, rcPolicy, debugPolicy }) => {
                 const isBusy = savingRcFriendId === f.id || savingDebugFriendId === f.id;
                 return (
                   <div
@@ -1102,7 +1107,11 @@ export function ProfileModal({ open, mode, friendId, onClose }: ProfileModalProp
                         type="button"
                         disabled={isBusy}
                         onClick={() =>
-                          void handleRevokeAllRemoteAccess(f.id, rcPolicy !== "off", debugAllowed)
+                          void handleRevokeAllRemoteAccess(
+                            f.id,
+                            rcPolicy !== "off",
+                            debugPolicy !== "off",
+                          )
                         }
                         className="tp-btn tp-btn-secondary tp-btn-xs shrink-0"
                       >
@@ -1122,15 +1131,16 @@ export function ProfileModal({ open, mode, friendId, onClose }: ProfileModalProp
                           options={FRIEND_RC_POLICY_OPTIONS}
                         />
                       </div>
-                      <div className="flex items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="inline-flex items-center gap-1.5" style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
                           <Terminal size={12} style={{ color: "var(--ink-tertiary)" }} />
                           远程调试 Bot
                         </span>
-                        <Switch
-                          checked={debugAllowed}
+                        <RemoteDebugPolicySelector
+                          compact
+                          value={debugPolicy}
                           disabled={savingDebugFriendId === f.id}
-                          onChange={(allowed) => void handleToggleFriendRemoteDebug(f.id, allowed)}
+                          onChange={(policy) => void handleSetFriendRemoteDebugPolicy(f.id, policy)}
                         />
                       </div>
                     </div>

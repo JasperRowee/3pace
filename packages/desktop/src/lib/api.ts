@@ -60,6 +60,7 @@ import type {
   ModuleRoutingRule,
   Project,
   RemoteBotRuntimeSnapshot,
+  RemoteDebugPolicy,
   RhythmDesignFirst,
   RoutineItem,
   RuntimeEnvironmentStatus,
@@ -307,6 +308,51 @@ export interface BatchDocsResponse {
   updated?: number;
   deleted?: number;
   error?: string;
+}
+
+export interface RemoteDebugExecResponse {
+  ok: boolean;
+  stdout?: string;
+  stderr?: string;
+  exitCode?: number | null;
+  durationMs?: number;
+  cwd?: string;
+  pendingApproval?: boolean;
+  approvalId?: string;
+  error?: string;
+  code?: string;
+}
+
+export interface RemoteDebugProcessItem {
+  pid: number;
+  name?: string;
+  command?: string;
+  botId?: string | null;
+  botName?: string | null;
+  elapsedMs?: number;
+  status?: string;
+  cpu?: string;
+  mem?: string;
+}
+
+export interface RemoteDebugLogsResponse {
+  ok: boolean;
+  serverStatus?: {
+    online?: boolean;
+    uptimeSec?: number;
+    version?: string;
+    p2pOnline?: boolean;
+    outboxCount?: number;
+    activeBots?: number;
+    port?: number;
+    nodeId?: string;
+  };
+  outboxCount?: number;
+  logs: string[];
+  pendingApproval?: boolean;
+  approvalId?: string;
+  error?: string;
+  code?: string;
 }
 
 const API_ORIGIN =
@@ -1801,27 +1847,57 @@ export const desktopApi = {
   },
 
   async updateRemoteDebugGrants(
-    payload: { friendId: string; allowed: boolean } | { allowedFriendIds: string[] },
-  ): Promise<{ ok: boolean; allowedFriendIds: string[] }> {
-    const res = await reqJson<{ ok?: boolean; allowedFriendIds?: string[] }>(
-      "/api/p2p/remote-debug-grants",
-      { method: "PATCH", body: JSON.stringify(payload) },
-    );
+    payload:
+      | { friendId: string; policy: RemoteDebugPolicy }
+      | { friendId: string; allowed: boolean }
+      | { allowedFriendIds: string[] },
+  ): Promise<{
+    ok: boolean;
+    allowedFriendIds: string[];
+    remoteDebugPolicies?: Record<string, RemoteDebugPolicy>;
+    error?: string;
+  }> {
+    const res = await reqJson<{
+      ok?: boolean;
+      allowedFriendIds?: string[];
+      remoteDebugPolicies?: Record<string, RemoteDebugPolicy>;
+      error?: string;
+    }>("/api/p2p/remote-debug-grants", { method: "PATCH", body: JSON.stringify(payload) });
     return {
       ok: Boolean(res.ok && res.data?.ok !== false),
       allowedFriendIds: Array.isArray(res.data?.allowedFriendIds) ? res.data.allowedFriendIds : [],
+      remoteDebugPolicies: res.data?.remoteDebugPolicies,
+      error: res.data?.error,
     };
   },
 
   async fetchBotRemoteDebug(
     botId: string,
-  ): Promise<{ ok: boolean; runtime?: RemoteBotRuntimeSnapshot; error?: string; code?: string }> {
+  ): Promise<{
+    ok: boolean;
+    runtime?: RemoteBotRuntimeSnapshot;
+    pendingApproval?: boolean;
+    approvalId?: string;
+    error?: string;
+    code?: string;
+  }> {
     const res = await reqJson<{
       ok?: boolean;
       runtime?: RemoteBotRuntimeSnapshot;
+      pendingApproval?: boolean;
+      approvalId?: string;
       error?: string;
       code?: string;
     }>(`/api/bots/${encodeURIComponent(botId)}/remote-debug`);
+    if (res.data?.pendingApproval) {
+      return {
+        ok: false,
+        pendingApproval: true,
+        approvalId: res.data.approvalId,
+        error: res.data.error,
+        code: res.data.code ?? "PENDING_APPROVAL",
+      };
+    }
     if (res.ok && res.data?.ok !== false && res.data?.runtime) {
       return { ok: true, runtime: res.data.runtime };
     }
@@ -1843,16 +1919,35 @@ export const desktopApi = {
 
   async stopBotRemoteTurn(
     botId: string,
-  ): Promise<{ ok: boolean; stopped?: boolean; error?: string; code?: string }> {
+  ): Promise<{
+    ok: boolean;
+    stopped?: boolean;
+    pendingApproval?: boolean;
+    approvalId?: string;
+    error?: string;
+    code?: string;
+  }> {
     const res = await reqJson<{
       ok?: boolean;
       stopped?: boolean;
+      pendingApproval?: boolean;
+      approvalId?: string;
       error?: string;
       code?: string;
     }>(`/api/bots/${encodeURIComponent(botId)}/remote-stop`, {
       method: "POST",
       body: "{}",
     });
+    if (res.data?.pendingApproval) {
+      return {
+        ok: false,
+        stopped: false,
+        pendingApproval: true,
+        approvalId: res.data.approvalId,
+        error: res.data.error,
+        code: res.data.code ?? "PENDING_APPROVAL",
+      };
+    }
     if (res.ok && res.data?.ok !== false) {
       return { ok: true, stopped: res.data?.stopped ?? true };
     }
@@ -1866,6 +1961,230 @@ export const desktopApi = {
           : res.status === 0
             ? "无法连接本机服务"
             : `远程停止任务失败 (HTTP ${res.status})`),
+      code: res.data?.code ?? (res.status === 403 ? "REMOTE_DEBUG_NOT_ALLOWED" : undefined),
+    };
+  },
+
+  async execRemoteDebugCommand(
+    botId: string,
+    command: string,
+    cwd?: string,
+  ): Promise<RemoteDebugExecResponse> {
+    const res = await reqJson<RemoteDebugExecResponse>(
+      `/api/bots/${encodeURIComponent(botId)}/remote-exec`,
+      {
+        method: "POST",
+        body: JSON.stringify(cwd ? { command, cwd } : { command }),
+      },
+    );
+    if (res.data?.pendingApproval) {
+      return {
+        ok: false,
+        pendingApproval: true,
+        approvalId: res.data.approvalId,
+        error: res.data.error,
+        code: res.data.code ?? "PENDING_APPROVAL",
+      };
+    }
+    if (res.ok && res.data?.ok !== false) {
+      return {
+        ok: true,
+        stdout: res.data?.stdout ?? "",
+        stderr: res.data?.stderr ?? "",
+        exitCode: res.data?.exitCode ?? 0,
+        durationMs: res.data?.durationMs,
+        cwd: res.data?.cwd,
+      };
+    }
+    return {
+      ok: false,
+      stdout: res.data?.stdout,
+      stderr: res.data?.stderr,
+      exitCode: res.data?.exitCode,
+      error:
+        res.data?.error ??
+        (res.status === 403
+          ? "当前权限级别不允许远程执行命令"
+          : res.status === 0
+            ? "无法连接本机服务"
+            : `远程执行命令失败 (HTTP ${res.status})`),
+      code: res.data?.code ?? (res.status === 403 ? "REMOTE_DEBUG_NOT_ALLOWED" : undefined),
+    };
+  },
+
+  async fetchRemoteDebugProcesses(botId: string): Promise<{
+    ok: boolean;
+    processes: RemoteDebugProcessItem[];
+    pendingApproval?: boolean;
+    approvalId?: string;
+    error?: string;
+    code?: string;
+  }> {
+    const res = await reqJson<{
+      ok?: boolean;
+      processes?: RemoteDebugProcessItem[];
+      pendingApproval?: boolean;
+      approvalId?: string;
+      error?: string;
+      code?: string;
+    }>(`/api/bots/${encodeURIComponent(botId)}/remote-processes`);
+    if (res.data?.pendingApproval) {
+      return {
+        ok: false,
+        processes: [],
+        pendingApproval: true,
+        approvalId: res.data.approvalId,
+        error: res.data.error,
+        code: res.data.code ?? "PENDING_APPROVAL",
+      };
+    }
+    if (res.ok && res.data?.ok !== false) {
+      return {
+        ok: true,
+        processes: Array.isArray(res.data?.processes) ? res.data.processes : [],
+      };
+    }
+    return {
+      ok: false,
+      processes: [],
+      error:
+        res.data?.error ??
+        (res.status === 403
+          ? "对方尚未为你开启远程调试权限"
+          : res.status === 0
+            ? "无法连接本机服务"
+            : `获取远程进程列表失败 (HTTP ${res.status})`),
+      code: res.data?.code ?? (res.status === 403 ? "REMOTE_DEBUG_NOT_ALLOWED" : undefined),
+    };
+  },
+
+  async killRemoteDebugProcess(
+    botId: string,
+    pid: number,
+  ): Promise<{
+    ok: boolean;
+    killed?: boolean;
+    pendingApproval?: boolean;
+    approvalId?: string;
+    error?: string;
+    code?: string;
+  }> {
+    const res = await reqJson<{
+      ok?: boolean;
+      killed?: boolean;
+      pendingApproval?: boolean;
+      approvalId?: string;
+      error?: string;
+      code?: string;
+    }>(`/api/bots/${encodeURIComponent(botId)}/remote-kill-process`, {
+      method: "POST",
+      body: JSON.stringify({ pid }),
+    });
+    if (res.data?.pendingApproval) {
+      return {
+        ok: false,
+        killed: false,
+        pendingApproval: true,
+        approvalId: res.data.approvalId,
+        error: res.data.error,
+        code: res.data.code ?? "PENDING_APPROVAL",
+      };
+    }
+    if (res.ok && res.data?.ok !== false) {
+      return { ok: true, killed: res.data?.killed ?? true };
+    }
+    return {
+      ok: false,
+      killed: false,
+      error:
+        res.data?.error ??
+        (res.status === 403
+          ? "当前权限级别不允许远程结束进程"
+          : res.status === 0
+            ? "无法连接本机服务"
+            : `远程结束进程失败 (HTTP ${res.status})`),
+      code: res.data?.code ?? (res.status === 403 ? "REMOTE_DEBUG_NOT_ALLOWED" : undefined),
+    };
+  },
+
+  async fetchRemoteDebugLogs(botId: string): Promise<RemoteDebugLogsResponse> {
+    const res = await reqJson<Partial<RemoteDebugLogsResponse>>(
+      `/api/bots/${encodeURIComponent(botId)}/remote-logs`,
+    );
+    if (res.data?.pendingApproval) {
+      return {
+        ok: false,
+        logs: [],
+        pendingApproval: true,
+        approvalId: res.data.approvalId,
+        error: res.data.error,
+        code: res.data.code ?? "PENDING_APPROVAL",
+      };
+    }
+    if (res.ok && res.data?.ok !== false) {
+      return {
+        ok: true,
+        serverStatus: res.data?.serverStatus,
+        outboxCount: res.data?.outboxCount ?? res.data?.serverStatus?.outboxCount,
+        logs: Array.isArray(res.data?.logs) ? res.data.logs : [],
+      };
+    }
+    return {
+      ok: false,
+      logs: [],
+      error:
+        res.data?.error ??
+        (res.status === 403
+          ? "对方尚未为你开启远程调试权限"
+          : res.status === 0
+            ? "无法连接本机服务"
+            : `获取远程服务日志失败 (HTTP ${res.status})`),
+      code: res.data?.code ?? (res.status === 403 ? "REMOTE_DEBUG_NOT_ALLOWED" : undefined),
+    };
+  },
+
+  async resetRemoteBotSession(botId: string): Promise<{
+    ok: boolean;
+    reset?: boolean;
+    pendingApproval?: boolean;
+    approvalId?: string;
+    error?: string;
+    code?: string;
+  }> {
+    const res = await reqJson<{
+      ok?: boolean;
+      reset?: boolean;
+      pendingApproval?: boolean;
+      approvalId?: string;
+      error?: string;
+      code?: string;
+    }>(`/api/bots/${encodeURIComponent(botId)}/remote-reset`, {
+      method: "POST",
+      body: "{}",
+    });
+    if (res.data?.pendingApproval) {
+      return {
+        ok: false,
+        reset: false,
+        pendingApproval: true,
+        approvalId: res.data.approvalId,
+        error: res.data.error,
+        code: res.data.code ?? "PENDING_APPROVAL",
+      };
+    }
+    if (res.ok && res.data?.ok !== false) {
+      return { ok: true, reset: res.data?.reset ?? true };
+    }
+    return {
+      ok: false,
+      reset: false,
+      error:
+        res.data?.error ??
+        (res.status === 403
+          ? "当前权限级别不允许远程重置会话"
+          : res.status === 0
+            ? "无法连接本机服务"
+            : `远程重置会话失败 (HTTP ${res.status})`),
       code: res.data?.code ?? (res.status === 403 ? "REMOTE_DEBUG_NOT_ALLOWED" : undefined),
     };
   },

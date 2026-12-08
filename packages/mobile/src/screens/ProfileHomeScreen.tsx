@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import type { AppBootstrapSnapshot, Friend, FriendRemoteControlPolicy } from "@3pace/shared";
+import type { AppBootstrapSnapshot, Friend, FriendRemoteControlPolicy, RemoteDebugPolicy } from "@3pace/shared";
 import { BotAvatar, PersonAvatar, Switch } from "@3pace/ui";
 import {
   ArrowLeft,
@@ -25,6 +25,18 @@ const PRESENCE_OPTIONS: Array<{ value: UserPresence; label: string; dot: string 
   { value: "online", label: "在线", dot: "var(--status-online)" },
   { value: "focus", label: "专注中", dot: "var(--status-warning)" },
   { value: "busy", label: "忙碌", dot: "var(--status-danger)" },
+];
+
+const REMOTE_DEBUG_POLICY_OPTIONS: ReadonlyArray<{
+  value: RemoteDebugPolicy;
+  label: string;
+  hint: string;
+}> = [
+  { value: "off", label: "关闭", hint: "不允许该好友查看或远程调试你的本机 Bot" },
+  { value: "readonly", label: "只读", hint: "仅允许查看本机 Bot 运行状态与终端日志" },
+  { value: "write_approve", label: "写入审批", hint: "可直接查看日志，执行命令/停止/重置需你审批" },
+  { value: "rw_approve", label: "读写审批", hint: "查看日志与执行写操作均需你审批确认" },
+  { value: "full", label: "完全访问", hint: "允许直接查看日志、执行调试命令、停止与重置会话" },
 ];
 
 function resolveMediaUrl(url: string | null | undefined, apiBase: string): string | null {
@@ -116,21 +128,26 @@ export function ProfileHomeScreen({
   const [removing, setRemoving] = useState(false);
   const [remotePolicyOverride, setRemotePolicyOverride] = useState<FriendRemoteControlPolicy | null>(null);
   const [savingRemotePolicy, setSavingRemotePolicy] = useState(false);
-  const [remoteDebugOverride, setRemoteDebugOverride] = useState<boolean | null>(null);
+  const [remoteDebugPolicyOverride, setRemoteDebugPolicyOverride] = useState<RemoteDebugPolicy | null>(null);
   const [savingRemoteDebug, setSavingRemoteDebug] = useState(false);
 
   useEffect(() => {
     setRemotePolicyOverride(null);
-    setRemoteDebugOverride(null);
+    setRemoteDebugPolicyOverride(null);
   }, [friend?.id]);
 
   const effectiveRemotePolicy: FriendRemoteControlPolicy =
     remotePolicyOverride ?? friend?.remoteControlPolicy ?? "off";
   const remoteControlAllowed = effectiveRemotePolicy !== "off";
-  const serverRemoteDebugAllowed = Boolean(
-    friend && snapshot.me.remoteDebugAllowedFriendIds?.includes(friend.id),
-  );
-  const remoteDebugAllowed = remoteDebugOverride ?? serverRemoteDebugAllowed;
+  const serverRemoteDebugPolicy: RemoteDebugPolicy = friend
+    ? (snapshot.me.remoteDebugPolicies?.[friend.id] ??
+        (snapshot.me.remoteDebugAllowedFriendIds?.includes(friend.id) ? "readonly" : "off"))
+    : "off";
+  const effectiveRemoteDebugPolicy: RemoteDebugPolicy =
+    remoteDebugPolicyOverride ?? serverRemoteDebugPolicy;
+  const activeRemoteDebugMeta =
+    REMOTE_DEBUG_POLICY_OPTIONS.find((opt) => opt.value === effectiveRemoteDebugPolicy) ??
+    REMOTE_DEBUG_POLICY_OPTIONS[0]!;
 
   const handleUpdateRemotePolicy = async (next: FriendRemoteControlPolicy) => {
     if (!friend || !api || savingRemotePolicy) return;
@@ -144,19 +161,19 @@ export function ProfileHomeScreen({
     }
   };
 
-  const handleToggleRemoteDebug = async (allowed: boolean) => {
-    if (!friend || !api || savingRemoteDebug) return;
-    setRemoteDebugOverride(allowed);
+  const handleUpdateRemoteDebugPolicy = async (policy: RemoteDebugPolicy) => {
+    if (!friend || !api || savingRemoteDebug || policy === effectiveRemoteDebugPolicy) return;
+    setRemoteDebugPolicyOverride(policy);
     setSavingRemoteDebug(true);
     try {
-      const res = await api.updateRemoteDebugGrants({ friendId: friend.id, allowed });
+      const res = await api.updateRemoteDebugGrants({ friendId: friend.id, policy });
       if (!res.ok) {
-        setRemoteDebugOverride(serverRemoteDebugAllowed);
+        setRemoteDebugPolicyOverride(serverRemoteDebugPolicy);
       } else {
         await onRefresh?.();
       }
     } catch {
-      setRemoteDebugOverride(serverRemoteDebugAllowed);
+      setRemoteDebugPolicyOverride(serverRemoteDebugPolicy);
     } finally {
       setSavingRemoteDebug(false);
     }
@@ -947,30 +964,71 @@ export function ProfileHomeScreen({
                     style={{
                       paddingTop: 12,
                       display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
+                      flexDirection: "column",
                       gap: 10,
                       opacity: savingRemoteDebug ? 0.65 : 1,
                     }}
                   >
-                    <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-                      <Terminal size={15} style={{ color: "var(--m-ink-2)", flexShrink: 0 }} />
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ fontSize: 13.5, fontWeight: 620, color: "var(--m-ink)" }}>
-                          远程调试我的 Bot
-                        </div>
-                        <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 1 }}>
-                          {remoteDebugAllowed
-                            ? "已允许该好友查看本机 Bot 运行日志并远程停止卡死任务"
-                            : "允许该好友查看你本机 Bot 的运行日志并远程停止卡死任务"}
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                        <Terminal size={15} style={{ color: "var(--m-ink-2)", flexShrink: 0 }} />
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: 13.5, fontWeight: 620, color: "var(--m-ink)" }}>
+                            远程调试我的 Bot
+                          </div>
+                          <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 1 }}>
+                            {activeRemoteDebugMeta.hint}
+                          </div>
                         </div>
                       </div>
                     </div>
-                    <Switch
-                      checked={remoteDebugAllowed}
-                      disabled={savingRemoteDebug}
-                      onChange={(enabled) => void handleToggleRemoteDebug(enabled)}
-                    />
+
+                    <div
+                      role="radiogroup"
+                      aria-label="远程调试权限级别"
+                      style={{
+                        display: "grid",
+                        gridTemplateColumns: "repeat(5, minmax(0, 1fr))",
+                        gap: 2,
+                        padding: 3,
+                        borderRadius: 12,
+                        background: "var(--m-subtle)",
+                      }}
+                    >
+                      {REMOTE_DEBUG_POLICY_OPTIONS.map((opt) => {
+                        const active = effectiveRemoteDebugPolicy === opt.value;
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            role="radio"
+                            aria-checked={active}
+                            disabled={savingRemoteDebug}
+                            onClick={() => void handleUpdateRemoteDebugPolicy(opt.value)}
+                            style={{
+                              height: 30,
+                              padding: "0 2px",
+                              borderRadius: 9,
+                              border: "none",
+                              background: active ? "var(--m-surface)" : "transparent",
+                              color: active
+                                ? opt.value === "full"
+                                  ? "#DC2626"
+                                  : "var(--m-ink)"
+                                : "var(--m-ink-3)",
+                              boxShadow: active ? "0 1px 2px rgba(0, 0, 0, 0.08)" : "none",
+                              fontSize: 11,
+                              fontWeight: active ? 620 : 450,
+                              whiteSpace: "nowrap",
+                              cursor: "pointer",
+                              transition: "background 120ms ease, color 120ms ease",
+                            }}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
                 </div>
               )}

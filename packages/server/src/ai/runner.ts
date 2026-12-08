@@ -108,6 +108,7 @@ import {
   deduplicateRepeatedBotReply,
   isApiOnlyHarnessEngine,
   isOpenAiCompatibleEngine,
+  killChildProcessGroup,
   runCliEngine,
   runLocalOpenAiStream,
   runOllamaStream,
@@ -2242,6 +2243,59 @@ export function cliSessionKey(
 ): string {
   const cleanAcc = typeof accountId === "string" ? accountId.trim() : "";
   return cleanAcc ? `${threadId}::${botId}::${engine}::${cleanAcc}` : `${threadId}::${botId}::${engine}`;
+}
+
+export function clearBotCliSessions(store: ThreePaceStore, botId: string): number {
+  const cleanBotId = botId.trim();
+  if (!cleanBotId) return 0;
+  const map = getCliSessionMap(store.dataDir);
+  let removed = 0;
+  for (const key of Array.from(map.keys())) {
+    if (key.includes(`::${cleanBotId}::`)) {
+      map.delete(key);
+      removed += 1;
+    }
+  }
+  if (removed > 0) {
+    persistCliSessions(store.dataDir, map);
+  }
+  appendBotDebugLog(cleanBotId, `[session:reset] cleared ${removed} cached CLI session(s)`);
+  return removed;
+}
+
+export function listActiveLocalBotProcesses(store: ThreePaceStore): Array<{
+  botId: string;
+  botName: string;
+  threadId: string | null;
+  pid: number | null;
+  busy: boolean;
+  turnPhase: string;
+  startedAt: number | null;
+}> {
+  const snap = store.getSnapshot();
+  const pidByBotId = new Map<string, { pid: number | null; threadId: string }>();
+  for (const [key, run] of activeRuns.entries()) {
+    const threadId = key.includes("::") ? key.slice(0, key.indexOf("::")) : key;
+    pidByBotId.set(run.botId, {
+      pid: typeof run.child?.pid === "number" ? run.child.pid : null,
+      threadId,
+    });
+  }
+  return snap.bots
+    .filter((b) => !b.isRemoteFriendBot)
+    .map((b) => {
+      const runInfo = pidByBotId.get(b.id);
+      const meta = activeBotTurnMeta.get(b.id);
+      return {
+        botId: b.id,
+        botName: b.name,
+        threadId: runInfo?.threadId ?? meta?.activeThreadId ?? b.activeThreadId ?? null,
+        pid: runInfo?.pid ?? null,
+        busy: Boolean(b.busy || runInfo),
+        turnPhase: b.turnPhase ?? (b.busy ? "thinking" : "idle"),
+        startedAt: meta?.startedAt ?? null,
+      };
+    });
 }
 
 function getCliSessionsFilePath(dataDir: string): string {
@@ -4943,13 +4997,14 @@ export function stopThreadAiRun(
   for (const [key, existing] of matchingEntries) {
     stoppedAny = true;
     activeRuns.delete(key);
+    const startedAt = activeBotTurnMeta.get(existing.botId)?.startedAt ?? Date.now();
     activeBotTurnMeta.delete(existing.botId);
     appendBotDebugLog(existing.botId, `[turn:aborted] stopped in thread=${threadId}`);
     terminateRunGracefully(existing);
 
     let finalText = "";
     const now = Date.now();
-    store.mutate("ai_run_stopped", (snap) => {
+    store.mutate("ai_run_stopped", (snap, helpers) => {
       const bot = snap.bots.find((b) => b.id === existing.botId);
       if (bot) {
         bot.busy = false;
@@ -4962,11 +5017,17 @@ export function stopThreadAiRun(
       if (msg) {
         markRunningToolCallsDone(existing.toolCalls);
         attachToolCallsSnapshot(msg, existing.toolCalls);
-        if (!msg.text.trim()) {
-          msg.text = existing.streamedText.trim()
-            ? `${existing.streamedText.trim()}\n\n（已手动停止生成）`
-            : "（已手动停止生成）";
+        const doneTools = existing.toolCalls.length;
+        const elapsedSec = Math.max(0, Math.round((now - startedAt) / 1000));
+        const stoppedNote = `> ⏹ 已手动停止（已完成 ${doneTools} 项操作 · 耗时 ${elapsedSec}s）`;
+        const partial = existing.streamedText.trim() || msg.text.trim();
+        if (partial && !partial.includes("⏹ 已手动停止")) {
+          msg.text = `${partial}\n\n${stoppedNote}`;
+        } else if (!partial) {
+          msg.text = stoppedNote;
         }
+        (msg as Message & { streaming?: boolean }).streaming = false;
+        helpers.emitMessage(msg);
         finalText = msg.text;
       }
       updateTaskLineOnCompletion(snap, existing.taskLineId, existing.taskStepId, existing.botId, "failed", now, true);
@@ -5074,21 +5135,7 @@ export function stopThreadAiRun(
 
 function terminateRunGracefully(run: ActiveRun): void {
   run.controller.abort();
-  const child = run.child;
-  if (!child) return;
-  try {
-    child.kill("SIGTERM");
-    const forceKill = setTimeout(() => {
-      try {
-        if (!child.killed && child.exitCode === null) child.kill("SIGKILL");
-      } catch {
-        // ignore already exited child
-      }
-    }, 1_500);
-    forceKill.unref?.();
-  } catch {
-    // ignore
-  }
+  killChildProcessGroup(run.child);
 }
 
 export function steerThreadAiRun(

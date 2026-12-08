@@ -26,7 +26,7 @@ export interface LlmTokenUsage {
 }
 
 export type CliStreamEvent =
-  | { kind: "text"; text: string }
+  | { kind: "text"; text: string; isFullMessage?: boolean }
   | { kind: "status"; statusText: string }
   | { kind: "session"; sessionId: string }
   | { kind: "tool_event"; tool: CliToolEvent }
@@ -286,7 +286,75 @@ function findNormalizedPrefixEndIndex(raw: string, normPrefix: string): number {
   return normIdx === normPrefix.length ? i : -1;
 }
 
+function collapseExactDoubledHalves(raw: string, minHalfLen = 60): string | null {
+  const trimmed = raw.trim();
+  if (trimmed.length < minHalfLen * 2) return null;
+
+  const mid = Math.floor(trimmed.length / 2);
+  for (let offset = -4; offset <= 4; offset += 1) {
+    const splitIdx = mid + offset;
+    if (splitIdx < minHalfLen || splitIdx > trimmed.length - minHalfLen) continue;
+    const left = trimmed.slice(0, splitIdx).trim();
+    const right = trimmed.slice(splitIdx).trim();
+    if (left.length >= minHalfLen && left === right) {
+      return left;
+    }
+  }
+
+  const norm = normalizeWsForDedupe(trimmed);
+  if (norm.length >= minHalfLen * 2) {
+    const normMid = Math.floor(norm.length / 2);
+    for (let offset = -4; offset <= 4; offset += 1) {
+      const splitIdx = normMid + offset;
+      if (splitIdx < minHalfLen || splitIdx > norm.length - minHalfLen) continue;
+      const normLeft = norm.slice(0, splitIdx).trim();
+      const normRight = norm.slice(splitIdx).trim();
+      if (normLeft.length >= minHalfLen && normLeft === normRight) {
+        const cutIdx = findNormalizedPrefixEndIndex(trimmed, normLeft);
+        if (cutIdx > 0 && cutIdx < trimmed.length) {
+          return trimmed.slice(0, cutIdx).trim();
+        }
+        return normLeft;
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Safety deduplicator for bot replies where a CLI stream (e.g. Gemini / agy) concatenated
+ * the exact same response twice (`A + A` or `shortPreamble + A + A`, with `A.length >= 60`).
+ */
+export function deduplicateRepeatedBotReply(text: string): string {
+  if (!text || typeof text !== "string") return text;
+
+  const direct = collapseExactDoubledHalves(text, 60);
+  if (direct) return direct;
+
+  // Check after a short 1-line (or up to 2-line) preamble, e.g. "同步包精简重打中...\n" + body + "\n" + body
+  const maxPreambleScan = Math.min(text.length, 300);
+  let searchFrom = 0;
+  for (let lineCount = 0; lineCount < 3; lineCount += 1) {
+    const nlIdx = text.indexOf("\n", searchFrom);
+    if (nlIdx < 0 || nlIdx >= maxPreambleScan) break;
+    const preambleRaw = text.slice(0, nlIdx + 1);
+    const rest = text.slice(nlIdx + 1);
+    const collapsed = collapseExactDoubledHalves(rest, 60);
+    if (collapsed) {
+      const leadingNewlines = rest.match(/^[\r\n]*/)?.[0] ?? "";
+      return `${preambleRaw}${leadingNewlines}${collapsed}`;
+    }
+    searchFrom = nlIdx + 1;
+  }
+
+  return text;
+}
+
 export function dedupeRepeatedFinalText(raw: string): string {
+  const dedupedLong = deduplicateRepeatedBotReply(raw);
+  if (dedupedLong !== raw) return dedupedLong;
+
   const trimmed = raw.trim();
   if (trimmed.length < 8) return raw;
   const mid = Math.floor(trimmed.length / 2);
@@ -326,6 +394,7 @@ export function mergeStreamTextChunk(
   accumulated: string,
   incoming: string,
   engine?: string,
+  isFullMessage?: boolean,
 ): { next: string; delta: string } {
   if (!incoming) return { next: accumulated, delta: "" };
   if (!accumulated) return { next: incoming, delta: incoming };
@@ -336,6 +405,9 @@ export function mergeStreamTextChunk(
   const trimmedInc = incoming.trim();
   if (trimmedAcc && trimmedInc) {
     if (trimmedAcc === trimmedInc || trimmedAcc.endsWith(trimmedInc)) {
+      return { next: accumulated, delta: "" };
+    }
+    if ((isFullMessage || trimmedInc.length >= 60) && trimmedAcc.includes(trimmedInc)) {
       return { next: accumulated, delta: "" };
     }
     // If final result is a superset of streamed deltas, replace cleanly and emit only the missing tail.
@@ -350,6 +422,9 @@ export function mergeStreamTextChunk(
     const normInc = normalizeWsForDedupe(trimmedInc);
     if (normAcc && normInc) {
       if (normAcc === normInc || normAcc.endsWith(normInc)) {
+        return { next: accumulated, delta: "" };
+      }
+      if ((isFullMessage || normInc.length >= 60) && normAcc.includes(normInc)) {
         return { next: accumulated, delta: "" };
       }
       if (normInc.length >= 40 && normInc.length >= normAcc.length * 0.5 && normAcc.includes(normInc)) {
@@ -577,8 +652,8 @@ export function parseCliEvent(engine: AiEngineId, line: string): CliStreamEvent[
   const pushStatus = (statusText: string | null) => {
     if (statusText) events.push({ kind: "status", statusText });
   };
-  const pushText = (text: string) => {
-    if (text) events.push({ kind: "text", text });
+  const pushText = (text: string, isFullMessage = false) => {
+    if (text) events.push({ kind: "text", text, ...(isFullMessage ? { isFullMessage: true } : {}) });
   };
 
   try {
@@ -676,7 +751,7 @@ export function parseCliEvent(engine: AiEngineId, line: string): CliStreamEvent[
         return events;
       }
       if (evt.type === "result" && typeof evt.result === "string") {
-        pushText(evt.result);
+        pushText(evt.result, true);
         return events;
       }
       pushStatus(extractBlockStatus(evt));
@@ -738,7 +813,7 @@ export function parseCliEvent(engine: AiEngineId, line: string): CliStreamEvent[
         return events;
       }
       if (typeof evt.result === "string") {
-        pushText(evt.result);
+        pushText(evt.result, true);
         return events;
       }
       if (typeof evt.content === "string") {
@@ -812,12 +887,12 @@ export function parseCliEvent(engine: AiEngineId, line: string): CliStreamEvent[
             events.push({ kind: "session", sessionId: resSid });
           }
           if (typeof resRec.response === "string" && resRec.response) {
-            pushText(resRec.response);
+            pushText(resRec.response, true);
           } else if (typeof resRec.text === "string" && resRec.text) {
-            pushText(resRec.text);
+            pushText(resRec.text, true);
           }
         } else if (typeof evt.result === "string" && evt.result) {
-          pushText(evt.result);
+          pushText(evt.result, true);
         }
         return events;
       }
@@ -923,7 +998,7 @@ export function parseCliEvent(engine: AiEngineId, line: string): CliStreamEvent[
           if (evt.role === "status" || msgRec.role === "status" || evt.subtype === "status") {
             pushStatus(formatGenericStatus(content) ?? content.slice(0, 60));
           } else {
-            pushText(content);
+            pushText(content, true);
           }
         } else if (Array.isArray(content)) {
           let textParts = "";
@@ -937,7 +1012,7 @@ export function parseCliEvent(engine: AiEngineId, line: string): CliStreamEvent[
               textParts += block.text;
             }
           }
-          if (textParts) pushText(textParts);
+          if (textParts) pushText(textParts, true);
         } else if (evt.type === "message") {
           if (typeof evt.message === "string" && evt.message.trim()) {
             pushStatus(formatGenericStatus(evt.message) ?? evt.message.trim().slice(0, 60));
@@ -945,7 +1020,7 @@ export function parseCliEvent(engine: AiEngineId, line: string): CliStreamEvent[
             if (evt.role === "status" || evt.subtype === "status") {
               pushStatus(formatGenericStatus(evt.text) ?? evt.text.slice(0, 60));
             } else {
-              pushText(evt.text);
+              pushText(evt.text, true);
             }
           }
         }
@@ -970,7 +1045,7 @@ export function parseCliEvent(engine: AiEngineId, line: string): CliStreamEvent[
         return events;
       }
       if (typeof evt.result === "string") {
-        pushText(evt.result);
+        pushText(evt.result, true);
         return events;
       }
       if (typeof evt.text === "string") {
@@ -1305,9 +1380,9 @@ export async function runCliEngine(
         } else if (evt.kind === "usage") {
           options?.onUsage?.(evt.usage);
         } else if (evt.kind === "text") {
-          const mergedAll = mergeStreamTextChunk(accumulated, evt.text, engine);
+          const mergedAll = mergeStreamTextChunk(accumulated, evt.text, engine, evt.isFullMessage);
           accumulated = mergedAll.next;
-          const mergedSeg = mergeStreamTextChunk(currentSegment, evt.text, engine);
+          const mergedSeg = mergeStreamTextChunk(currentSegment, evt.text, engine, evt.isFullMessage);
           currentSegment = mergedSeg.next;
           if (mergedSeg.delta) {
             onDelta(mergedSeg.delta);

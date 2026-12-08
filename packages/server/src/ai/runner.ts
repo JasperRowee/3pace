@@ -100,6 +100,7 @@ import {
   type OpenAiToolExecutor,
   type StreamRunHandle,
   dedupeRepeatedFinalText,
+  deduplicateRepeatedBotReply,
   isApiOnlyHarnessEngine,
   isOpenAiCompatibleEngine,
   runCliEngine,
@@ -109,7 +110,7 @@ import {
   runOpenCodeHarness,
 } from "./stream-exec.ts";
 
-export { runLocalOpenAiStream, runOllamaStream };
+export { deduplicateRepeatedBotReply, runLocalOpenAiStream, runOllamaStream };
 
 const execFileAsync = promisify(execFile);
 
@@ -6259,7 +6260,7 @@ export function startThreadAiRun(
             });
       workPromise.catch(() => { /* handled via Promise.race */ });
       const finalText = await Promise.race([workPromise, timeoutBarrier]);
-      finalOutput = (finalText || streamed).trim();
+      finalOutput = deduplicateRepeatedBotReply((finalText || streamed).trim());
     } catch (err) {
       runErr = err;
       appendBotDebugLog(
@@ -6604,8 +6605,10 @@ export function startThreadAiRun(
             }
           }
 
-          const cleanOutput = dedupeRepeatedFinalText(
-            output || preToolNarrationSegments.join("\n\n").trim(),
+          const cleanOutput = deduplicateRepeatedBotReply(
+            dedupeRepeatedFinalText(
+              output || preToolNarrationSegments.join("\n\n").trim(),
+            ),
           );
           const existingMsg = (snap.messagesByThread[params.threadId] ?? []).find((m) => m.id === placeholder.id);
           if (existingMsg) {
@@ -6615,8 +6618,10 @@ export function startThreadAiRun(
             if (cleanOutput || !existingMsg.text.trim() || finalOutput) {
               existingMsg.text = cleanOutput;
             }
-            resolvedText = dedupeRepeatedFinalText(
-              existingMsg.text || preToolNarrationSegments.join("\n\n").trim() || fallbackText,
+            resolvedText = deduplicateRepeatedBotReply(
+              dedupeRepeatedFinalText(
+                existingMsg.text || preToolNarrationSegments.join("\n\n").trim() || fallbackText,
+              ),
             );
             existingMsg.text = resolvedText;
             autoAttachBotFileLinks(store, existingMsg);

@@ -30,6 +30,7 @@ import type {
   MiniAppItem,
   MountedFolder,
   ProjectContentPolicy,
+  RemoteBotRuntimeSnapshot,
   RhythmDesignFirst,
   SheetTab,
   SkillItem,
@@ -163,6 +164,12 @@ export interface MobileApiClient {
     },
   ) => Promise<boolean>;
   stopThread: (threadId: string, botId?: string) => Promise<boolean>;
+  fetchBotRemoteDebug: (
+    botId: string,
+  ) => Promise<{ ok: boolean; runtime?: RemoteBotRuntimeSnapshot; error?: string; code?: string }>;
+  stopBotRemoteTurn: (
+    botId: string,
+  ) => Promise<{ ok: boolean; stopped?: boolean; error?: string; code?: string }>;
   fireWakeup: (wakeupId: string, triggerSummary?: string) => Promise<boolean>;
   cancelWakeup: (wakeupId: string) => Promise<boolean>;
   controlThreadLoop: (threadId: string, action: "pause" | "resume" | "stop") => Promise<boolean>;
@@ -1062,6 +1069,88 @@ export function createMobileApi(
       });
       await refresh();
       return res.ok;
+    },
+
+    async fetchBotRemoteDebug(botId) {
+      const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const timeoutId = controller ? setTimeout(() => controller.abort(), 15_000) : null;
+      try {
+        const res = await fetch(`${base}/api/bots/${encodeURIComponent(botId)}/remote-debug`, {
+          method: "GET",
+          cache: "no-store",
+          ...(controller ? { signal: controller.signal } : {}),
+          headers: {
+            "Content-Type": "application/json",
+            ...getAuthHeaders(),
+          },
+        });
+        const data = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          runtime?: RemoteBotRuntimeSnapshot;
+          error?: string;
+          code?: string;
+        } | null;
+        if (res.ok && data?.ok !== false && data?.runtime) {
+          return { ok: true, runtime: data.runtime };
+        }
+        const inferredCode =
+          data?.code ??
+          (res.status === 403 ? "REMOTE_DEBUG_NOT_ALLOWED" : res.status === 503 ? "PEER_OFFLINE" : undefined);
+        return {
+          ok: false,
+          error:
+            data?.error ??
+            (res.status === 403
+              ? "对方尚未为你开启远程调试权限"
+              : `获取远程终端失败 (HTTP ${res.status})`),
+          code: inferredCode,
+        };
+      } catch {
+        return { ok: false, error: "无法连接本机服务", code: "NETWORK_ERROR" };
+      } finally {
+        if (timeoutId !== null) clearTimeout(timeoutId);
+      }
+    },
+
+    async stopBotRemoteTurn(botId) {
+      const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const timeoutId = controller ? setTimeout(() => controller.abort(), 15_000) : null;
+      try {
+        const res = await fetch(`${base}/api/bots/${encodeURIComponent(botId)}/remote-stop`, {
+          method: "POST",
+          cache: "no-store",
+          ...(controller ? { signal: controller.signal } : {}),
+          headers: {
+            "Content-Type": "application/json",
+            ...getAuthHeaders(),
+          },
+          body: "{}",
+        });
+        const data = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          stopped?: boolean;
+          error?: string;
+          code?: string;
+        } | null;
+        if (res.ok && data?.ok !== false) {
+          await refresh();
+          return { ok: true, stopped: data?.stopped ?? true };
+        }
+        return {
+          ok: false,
+          stopped: false,
+          error:
+            data?.error ??
+            (res.status === 403
+              ? "对方尚未为你开启远程调试权限"
+              : `远程停止任务失败 (HTTP ${res.status})`),
+          code: data?.code ?? (res.status === 403 ? "REMOTE_DEBUG_NOT_ALLOWED" : undefined),
+        };
+      } catch {
+        return { ok: false, stopped: false, error: "无法连接本机服务", code: "NETWORK_ERROR" };
+      } finally {
+        if (timeoutId !== null) clearTimeout(timeoutId);
+      }
     },
 
     async fireWakeup(wakeupId, triggerSummary) {

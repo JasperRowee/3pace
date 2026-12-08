@@ -317,6 +317,8 @@ export function createRequestHandler(
         const isSlim = url.searchParams.get("slim") === "1" || url.searchParams.get("slim") === "true";
 
         let snapPayload = rawSnap;
+        const allWorkflowNetRuns = listWorkflowNetRuns(store);
+        let workflowNetRunsPayload: unknown[] = allWorkflowNetRuns;
         if (isSlim) {
           const topThreadIds = new Set(
             [...rawSnap.threads]
@@ -324,9 +326,19 @@ export function createRequestHandler(
               .slice(0, 10)
               .map((t) => t.id),
           );
+          const isStreamingMsg = (m: unknown): boolean =>
+            Boolean(m && typeof m === "object" && (m as { streaming?: boolean }).streaming === true);
+          const SLIM_MAX_MESSAGES_PER_THREAD = 15;
           const slimMessagesByThread: typeof rawSnap.messagesByThread = {};
           for (const [threadId, msgs] of Object.entries(rawSnap.messagesByThread)) {
-            slimMessagesByThread[threadId] = topThreadIds.has(threadId) ? msgs.slice(-15) : [];
+            if (topThreadIds.has(threadId)) {
+              const recent = msgs.slice(-SLIM_MAX_MESSAGES_PER_THREAD);
+              const recentIds = new Set(recent.map((m) => m.id));
+              const extraStreaming = msgs.filter((m) => isStreamingMsg(m) && !recentIds.has(m.id));
+              slimMessagesByThread[threadId] = extraStreaming.length > 0 ? [...extraStreaming, ...recent] : recent;
+            } else {
+              slimMessagesByThread[threadId] = msgs.filter((m) => isStreamingMsg(m));
+            }
           }
           const slimSkills = (rawSnap.skills ?? []).map((sk) => ({
             id: sk.id,
@@ -359,6 +371,53 @@ export function createRequestHandler(
             ...proj,
             sharedMarkdown: "",
           }));
+          const SLIM_DOC_CONTENT_LIMIT = 8 * 1024;
+          const slimDocs = (rawSnap.docs ?? []).map((doc) => {
+            if (typeof doc.content === "string" && doc.content.length > SLIM_DOC_CONTENT_LIMIT) {
+              return {
+                ...doc,
+                content: "",
+              };
+            }
+            return doc;
+          });
+          workflowNetRunsPayload = [...allWorkflowNetRuns]
+            .sort((a, b) => (b.updatedAt ?? b.startedAt ?? 0) - (a.updatedAt ?? a.startedAt ?? 0))
+            .slice(0, 10)
+            .map((run) => {
+              const r = run as typeof run & Record<string, unknown>;
+              const compactNodeStates: Record<
+                string,
+                { status: string; error?: string; startedAt?: number; finishedAt?: number }
+              > = {};
+              if (run.nodeStates && typeof run.nodeStates === "object") {
+                for (const [nodeId, st] of Object.entries(run.nodeStates)) {
+                  if (!st) continue;
+                  compactNodeStates[nodeId] = {
+                    status: st.status,
+                    ...(st.error ? { error: String(st.error).slice(0, 300) } : {}),
+                    ...(st.startedAt !== undefined ? { startedAt: st.startedAt } : {}),
+                    ...(st.finishedAt !== undefined ? { finishedAt: st.finishedAt } : {}),
+                  };
+                }
+              }
+              return {
+                id: run.id,
+                netId: run.netId,
+                netName: run.netName,
+                threadId: run.threadId,
+                kind: run.kind,
+                status: run.status,
+                ...(run.currentNodeId !== undefined ? { currentNodeId: run.currentNodeId } : {}),
+                ...(r.currentNodeIds !== undefined ? { currentNodeIds: r.currentNodeIds } : {}),
+                ...(run.pendingGateCardId !== undefined ? { pendingGateCardId: run.pendingGateCardId } : {}),
+                ...(r.error !== undefined ? { error: r.error } : {}),
+                nodeStates: compactNodeStates,
+                startedAt: run.startedAt,
+                ...(run.finishedAt !== undefined ? { finishedAt: run.finishedAt } : {}),
+                updatedAt: run.updatedAt,
+              };
+            });
           snapPayload = {
             ...rawSnap,
             messagesByThread: slimMessagesByThread,
@@ -367,6 +426,7 @@ export function createRequestHandler(
             taskLines: slimTaskLines,
             miniApps: slimMiniApps,
             projects: slimProjects,
+            docs: slimDocs,
           };
         }
 
@@ -383,7 +443,7 @@ export function createRequestHandler(
             eventTriggers: listEventTriggers(store),
             cloudSync: getPublicCloudSyncConfig(store),
             workflowNets: listWorkflowNets(store),
-            workflowNetRuns: listWorkflowNetRuns(store),
+            workflowNetRuns: workflowNetRunsPayload,
           },
           req,
         );
@@ -953,8 +1013,68 @@ export function createRequestHandler(
       }
 
       if (method === "POST" && (params = matchPath(pathname, "/api/threads/:threadId/stop"))) {
+        const threadId = params.threadId!;
         const botId = typeof body.botId === "string" && body.botId.trim() ? body.botId.trim() : undefined;
-        sendJson(res, 200, stopThreadAndClearQueues(store, params.threadId!, botId));
+        const snapBeforeStop = store.getSnapshot();
+        const threadMsgs = snapBeforeStop.messagesByThread[threadId] ?? [];
+        const activeRemoteBotIdsInThread = new Set<string>();
+        for (const msg of threadMsgs) {
+          const isActiveStreaming = (msg as typeof msg & { streaming?: boolean }).streaming === true;
+          const isRunningTaskCard =
+            Boolean(msg.liveTaskCard) &&
+            msg.liveTaskCard!.phase !== "completed" &&
+            msg.liveTaskCard!.phase !== "cancelled";
+          if (isActiveStreaming || isRunningTaskCard) {
+            if (msg.senderBotId) activeRemoteBotIdsInThread.add(msg.senderBotId);
+            if (msg.liveTaskCard?.leadBotId) activeRemoteBotIdsInThread.add(msg.liveTaskCard.leadBotId);
+          }
+        }
+        const targetRemoteBots = snapBeforeStop.bots.filter((b) => {
+          if (b.isRemoteFriendBot !== true) return false;
+          if (botId) return b.id === botId;
+          const isBusyInThread =
+            (b.busy === true || (b.turnPhase !== undefined && b.turnPhase !== "idle")) &&
+            b.activeThreadId === threadId;
+          return isBusyInThread || activeRemoteBotIdsInThread.has(b.id);
+        });
+
+        const localResult = stopThreadAndClearQueues(store, threadId, botId);
+
+        const remoteStoppedBotIds: string[] = [];
+        if (targetRemoteBots.length > 0) {
+          const REMOTE_STOP_TIMEOUT_MS = 4_000;
+          const settled = await Promise.allSettled(
+            targetRemoteBots.map(async (remoteBot) => {
+              let timer: ReturnType<typeof setTimeout> | undefined;
+              try {
+                const stopRes = await Promise.race([
+                  p2pMiniApp.sync.stopRemoteBotTurn(remoteBot.id),
+                  new Promise<{ ok: false; status: number; error: string }>((resolve) => {
+                    timer = setTimeout(
+                      () => resolve({ ok: false, status: 504, error: "remote stop timed out" }),
+                      REMOTE_STOP_TIMEOUT_MS,
+                    );
+                    timer.unref?.();
+                  }),
+                ]);
+                return { botId: remoteBot.id, ok: Boolean(stopRes?.ok) };
+              } finally {
+                if (timer) clearTimeout(timer);
+              }
+            }),
+          );
+          for (const item of settled) {
+            if (item.status === "fulfilled" && item.value.ok) {
+              remoteStoppedBotIds.push(item.value.botId);
+            }
+          }
+        }
+
+        sendJson(res, 200, {
+          ...localResult,
+          stopped: localResult.stopped || remoteStoppedBotIds.length > 0,
+          remoteStoppedBotIds,
+        });
         return;
       }
 

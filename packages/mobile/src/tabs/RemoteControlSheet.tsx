@@ -64,15 +64,23 @@ const HOTKEY_SHORTCUTS: ReadonlyArray<{ label: string; keys: string }> = [
 
 const FULLSCREEN_HELPER_KEYS: ReadonlyArray<{ label: string; keys: string }> = [
   { label: "Esc", keys: "escape" },
+  { label: "Tab", keys: "tab" },
+  { label: "←", keys: "left" },
+  { label: "→", keys: "right" },
+  { label: "↑", keys: "up" },
+  { label: "↓", keys: "down" },
+  { label: "⌫", keys: "backspace" },
+  { label: "⏎", keys: "return" },
   { label: "⌘C", keys: "cmd+c" },
   { label: "⌘V", keys: "cmd+v" },
-  { label: "Tab", keys: "tab" },
-  { label: "退格", keys: "backspace" },
-  { label: "回车", keys: "return" },
+  { label: "⌘Z", keys: "cmd+z" },
+  { label: "⌘A", keys: "cmd+a" },
+  { label: "⌘W", keys: "cmd+w" },
+  { label: "Space", keys: "space" },
 ];
 
 interface TrackpadTouchState {
-  mode: "one" | "two" | "double_drag";
+  mode: "one" | "two" | "three" | "double_drag";
   startTime: number;
   startX: number;
   startY: number;
@@ -87,6 +95,12 @@ interface TrackpadTouchState {
   twoFingerLastMidY: number;
   twoFingerMoved: boolean;
   twoFingerTotalMove: number;
+  twoFingerStartDist: number;
+  pinchFired: boolean;
+  lastPinchSentAt: number;
+  threeFingerStartX: number;
+  threeFingerStartY: number;
+  threeFingerFired: boolean;
   accumScrollDx: number;
   accumScrollDy: number;
   lastScrollSentAt: number;
@@ -202,6 +216,7 @@ export function RemoteControlSheet({ apiBase, api, friends = [], onClose }: Remo
 
   // Keyboard & hotkeys bar
   const [keyboardOpen, setKeyboardOpen] = useState(false);
+  const [gestureHelpOpen, setGestureHelpOpen] = useState(false);
   const [textDraft, setTextDraft] = useState("");
   const [hiddenInputValue, setHiddenInputValue] = useState("");
   const keyboardInputRef = useRef<HTMLInputElement | null>(null);
@@ -756,24 +771,30 @@ export function RemoteControlSheet({ apiBase, api, friends = [], onClose }: Remo
     triggerClickAt(x, y);
   };
 
-  const openKeyboard = useCallback(() => {
-    setKeyboardOpen((prev) => {
-      const next = !prev;
-      if (next) {
-        window.setTimeout(() => {
-          if (isFullscreen) {
-            fullscreenInputRef.current?.focus();
-          } else {
-            keyboardInputRef.current?.focus();
-          }
-        }, 40);
-      } else {
-        fullscreenInputRef.current?.blur();
-        keyboardInputRef.current?.blur();
+  const triggerLightHaptic = useCallback((ms = 10) => {
+    if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
+      try {
+        navigator.vibrate(ms);
+      } catch {
+        // ignore unsupported vibrate
       }
-      return next;
-    });
-  }, [isFullscreen]);
+    }
+  }, []);
+
+  const openKeyboard = useCallback(() => {
+    const next = !keyboardOpen;
+    setKeyboardOpen(next);
+    if (next) {
+      // iOS WKWebView requires synchronous .focus() directly inside the user gesture handler
+      const targetInput = isFullscreen
+        ? fullscreenInputRef.current
+        : keyboardInputRef.current;
+      targetInput?.focus();
+    } else {
+      fullscreenInputRef.current?.blur();
+      keyboardInputRef.current?.blur();
+    }
+  }, [keyboardOpen, isFullscreen]);
 
   const sendDraftText = () => {
     const val = textDraft;
@@ -811,11 +832,48 @@ export function RemoteControlSheet({ apiBase, api, friends = [], onClose }: Remo
         prev.longPressTimer = null;
       }
 
-      if (e.touches.length >= 2) {
+      if (e.touches.length >= 3) {
+        const t0 = e.touches[0]!;
+        const t1 = e.touches[1]!;
+        const t2 = e.touches[2]!;
+        const midX = (t0.clientX + t1.clientX + t2.clientX) / 3;
+        const midY = (t0.clientY + t1.clientY + t2.clientY) / 3;
+        setIsDraggingCursor(false);
+        trackpadStateRef.current = {
+          mode: "three",
+          startTime: now,
+          startX: midX,
+          startY: midY,
+          lastX: midX,
+          lastY: midY,
+          lastTs: now,
+          totalMove: 0,
+          moved: false,
+          longPressFired: false,
+          longPressTimer: null,
+          twoFingerLastMidX: midX,
+          twoFingerLastMidY: midY,
+          twoFingerMoved: false,
+          twoFingerTotalMove: 0,
+          twoFingerStartDist: 0,
+          pinchFired: false,
+          lastPinchSentAt: 0,
+          threeFingerStartX: midX,
+          threeFingerStartY: midY,
+          threeFingerFired: false,
+          accumScrollDx: 0,
+          accumScrollDy: 0,
+          lastScrollSentAt: now,
+        };
+        return;
+      }
+
+      if (e.touches.length === 2) {
         const t0 = e.touches[0]!;
         const t1 = e.touches[1]!;
         const midX = (t0.clientX + t1.clientX) / 2;
         const midY = (t0.clientY + t1.clientY) / 2;
+        const startDist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
         setIsDraggingCursor(false);
         trackpadStateRef.current = {
           mode: "two",
@@ -833,6 +891,12 @@ export function RemoteControlSheet({ apiBase, api, friends = [], onClose }: Remo
           twoFingerLastMidY: midY,
           twoFingerMoved: false,
           twoFingerTotalMove: 0,
+          twoFingerStartDist: startDist,
+          pinchFired: false,
+          lastPinchSentAt: 0,
+          threeFingerStartX: midX,
+          threeFingerStartY: midY,
+          threeFingerFired: false,
           accumScrollDx: 0,
           accumScrollDy: 0,
           lastScrollSentAt: now,
@@ -865,6 +929,12 @@ export function RemoteControlSheet({ apiBase, api, friends = [], onClose }: Remo
         twoFingerLastMidY: t.clientY,
         twoFingerMoved: false,
         twoFingerTotalMove: 0,
+        twoFingerStartDist: 0,
+        pinchFired: false,
+        lastPinchSentAt: 0,
+        threeFingerStartX: t.clientX,
+        threeFingerStartY: t.clientY,
+        threeFingerFired: false,
         accumScrollDx: 0,
         accumScrollDy: 0,
         lastScrollSentAt: now,
@@ -898,11 +968,64 @@ export function RemoteControlSheet({ apiBase, api, friends = [], onClose }: Remo
       if (!state) return;
       const now = Date.now();
 
+      if (state.mode === "three" && e.touches.length >= 3) {
+        if (state.threeFingerFired) return;
+        const t0 = e.touches[0]!;
+        const t1 = e.touches[1]!;
+        const t2 = e.touches[2]!;
+        const midX = (t0.clientX + t1.clientX + t2.clientX) / 3;
+        const midY = (t0.clientY + t1.clientY + t2.clientY) / 3;
+        const dx = midX - state.threeFingerStartX;
+        const dy = midY - state.threeFingerStartY;
+        if (Math.abs(dy) >= Math.abs(dx)) {
+          if (dy < -48) {
+            state.threeFingerFired = true;
+            triggerLightHaptic(12);
+            sendHotkey("ctrl+up");
+          } else if (dy > 48) {
+            state.threeFingerFired = true;
+            triggerLightHaptic(12);
+            sendHotkey("ctrl+down");
+          }
+        } else {
+          if (dx < -55) {
+            state.threeFingerFired = true;
+            triggerLightHaptic(12);
+            sendHotkey("ctrl+right");
+          } else if (dx > 55) {
+            state.threeFingerFired = true;
+            triggerLightHaptic(12);
+            sendHotkey("ctrl+left");
+          }
+        }
+        return;
+      }
+
       if (state.mode === "two" && e.touches.length >= 2) {
         const t0 = e.touches[0]!;
         const t1 = e.touches[1]!;
         const midX = (t0.clientX + t1.clientX) / 2;
         const midY = (t0.clientY + t1.clientY) / 2;
+        const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+        const distDelta = dist - state.twoFingerStartDist;
+        const midDelta = Math.hypot(midX - state.startX, midY - state.startY);
+
+        // Two-finger pinch in/out (only when fingers spread/pinch faster than parallel scroll)
+        if (Math.abs(distDelta) > 42 && Math.abs(distDelta) > midDelta * 1.15) {
+          state.pinchFired = true;
+          state.twoFingerMoved = true;
+          state.accumScrollDx = 0;
+          state.accumScrollDy = 0;
+          if (now - state.lastPinchSentAt >= 350) {
+            state.lastPinchSentAt = now;
+            state.twoFingerStartDist = dist;
+            triggerLightHaptic(10);
+            sendHotkey(distDelta > 0 ? "cmd+=" : "cmd+-");
+          }
+          return;
+        }
+        if (state.pinchFired) return;
+
         const dx = midX - state.twoFingerLastMidX;
         const dy = midY - state.twoFingerLastMidY;
         state.twoFingerLastMidX = midX;
@@ -913,7 +1036,7 @@ export function RemoteControlSheet({ apiBase, api, friends = [], onClose }: Remo
         }
         state.accumScrollDx += dx * 2.4;
         state.accumScrollDy += dy * 2.4;
-        if (state.twoFingerMoved && now - state.lastScrollSentAt >= 120) {
+        if (state.twoFingerMoved && now - state.lastScrollSentAt >= 50) {
           flushScrollDelta(state);
         }
         return;
@@ -949,7 +1072,7 @@ export function RemoteControlSheet({ apiBase, api, friends = [], onClose }: Remo
         });
       }
     },
-    [flushScrollDelta, isFullscreen, updateCursor],
+    [flushScrollDelta, isFullscreen, sendHotkey, triggerLightHaptic, updateCursor],
   );
 
   const handleTrackpadTouchEnd = useCallback(
@@ -961,7 +1084,7 @@ export function RemoteControlSheet({ apiBase, api, friends = [], onClose }: Remo
         state.longPressTimer = null;
       }
       if (e.touches.length > 0) {
-        if (state.mode === "two" && state.twoFingerMoved) {
+        if (state.mode === "two" && state.twoFingerMoved && !state.pinchFired) {
           flushScrollDelta(state);
         }
         return;
@@ -973,10 +1096,18 @@ export function RemoteControlSheet({ apiBase, api, friends = [], onClose }: Remo
       const elapsed = now - state.startTime;
       lastTouchTapAtRef.current = now;
 
+      if (state.mode === "three") {
+        return;
+      }
+
       if (state.mode === "two") {
+        if (state.pinchFired) {
+          return;
+        }
         if (state.twoFingerMoved) {
           flushScrollDelta(state);
-        } else if (elapsed < 320 && state.twoFingerTotalMove < 12) {
+        } else if (elapsed < 280 && state.twoFingerTotalMove < 12) {
+          triggerLightHaptic(10);
           triggerClickAt(cursorRef.current.x, cursorRef.current.y, "right");
         }
         return;
@@ -998,7 +1129,7 @@ export function RemoteControlSheet({ apiBase, api, friends = [], onClose }: Remo
         triggerClickAt(cursorRef.current.x, cursorRef.current.y, isFullscreen ? "left" : undefined);
       }
     },
-    [flushScrollDelta, isFullscreen, triggerClickAt],
+    [flushScrollDelta, isFullscreen, triggerClickAt, triggerLightHaptic],
   );
 
   const isPeerMode = selectedTarget !== "self";
@@ -1013,6 +1144,7 @@ export function RemoteControlSheet({ apiBase, api, friends = [], onClose }: Remo
     if (typeof window !== "undefined" && window.innerWidth > window.innerHeight && window.innerWidth >= 520) {
       manualExitLandscapeRef.current = true;
     }
+    setGestureHelpOpen(false);
     setIsFullscreen(false);
   }, []);
 
@@ -1201,7 +1333,7 @@ export function RemoteControlSheet({ apiBase, api, friends = [], onClose }: Remo
           </div>
         )}
 
-        {/* Compact Translucent Top-Right Floating Pill: ⌨ / ↻ / ✕ */}
+        {/* Compact Translucent Top-Right Floating Pill: 手势 / ⌨ / ↻ / ✕ */}
         <div
           onTouchStart={(e) => e.stopPropagation()}
           onTouchMove={(e) => e.stopPropagation()}
@@ -1212,73 +1344,133 @@ export function RemoteControlSheet({ apiBase, api, friends = [], onClose }: Remo
             top: "max(12px, env(safe-area-inset-top, 0px))",
             right: "max(12px, env(safe-area-inset-right, 0px))",
             zIndex: 10001,
-            display: "inline-flex",
-            alignItems: "center",
-            gap: 2,
-            padding: "4px 6px",
-            borderRadius: 999,
-            background: "rgba(20,20,24,0.72)",
-            backdropFilter: "blur(12px)",
-            WebkitBackdropFilter: "blur(12px)",
-            border: "0.5px solid rgba(255,255,255,0.16)",
-            boxShadow: "0 6px 20px rgba(0,0,0,0.42)",
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "flex-end",
+            gap: 8,
           }}
         >
-          <button
-            type="button"
-            aria-label="切换键盘"
-            onClick={openKeyboard}
-            className="tp-tap"
+          <div
             style={{
-              width: 34,
-              minWidth: 34,
-              height: 32,
-              minHeight: 32,
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 2,
+              padding: "4px 6px",
               borderRadius: 999,
-              border: "none",
-              background: keyboardOpen ? "rgba(255,255,255,0.22)" : "transparent",
-              color: "#FFFFFF",
-              fontSize: 15,
+              background: "rgba(20,20,24,0.72)",
+              backdropFilter: "blur(12px)",
+              WebkitBackdropFilter: "blur(12px)",
+              border: "0.5px solid rgba(255,255,255,0.16)",
+              boxShadow: "0 6px 20px rgba(0,0,0,0.42)",
             }}
           >
-            <Keyboard size={16} strokeWidth={1.9} />
-          </button>
-          <button
-            type="button"
-            aria-label="刷新画面"
-            onClick={handleRefreshScreen}
-            className="tp-tap"
-            style={{
-              width: 34,
-              minWidth: 34,
-              height: 32,
-              minHeight: 32,
-              borderRadius: 999,
-              border: "none",
-              background: "transparent",
-              color: "#FFFFFF",
-            }}
-          >
-            <RefreshCw size={15} strokeWidth={1.9} className={screenLoading ? "animate-spin" : undefined} />
-          </button>
-          <button
-            type="button"
-            aria-label="退出全屏"
-            onClick={exitFullscreen}
-            className="tp-tap"
-            style={{
-              width: 34,
-              minWidth: 34,
-              height: 32,
-              minHeight: 32,
-              borderRadius: 999,
-              border: "none",
-              background: "transparent",
-              color: "#FFFFFF",
-            }}
-          >
-            <X size={16} strokeWidth={2.1} />
-          </button>
+            <button
+              type="button"
+              aria-label="触控板手势说明"
+              onClick={() => setGestureHelpOpen((v) => !v)}
+              className="tp-tap"
+              style={{
+                height: 32,
+                minHeight: 32,
+                padding: "0 10px",
+                borderRadius: 999,
+                border: "none",
+                background: gestureHelpOpen ? "rgba(255,255,255,0.22)" : "transparent",
+                color: "#FFFFFF",
+                fontSize: 11.5,
+                fontWeight: 550,
+                whiteSpace: "nowrap",
+              }}
+            >
+              手势
+            </button>
+            <button
+              type="button"
+              aria-label="切换键盘"
+              onClick={openKeyboard}
+              className="tp-tap"
+              style={{
+                width: 34,
+                minWidth: 34,
+                height: 32,
+                minHeight: 32,
+                borderRadius: 999,
+                border: "none",
+                background: keyboardOpen ? "rgba(255,255,255,0.22)" : "transparent",
+                color: "#FFFFFF",
+                fontSize: 15,
+              }}
+            >
+              <Keyboard size={16} strokeWidth={1.9} />
+            </button>
+            <button
+              type="button"
+              aria-label="刷新画面"
+              onClick={handleRefreshScreen}
+              className="tp-tap"
+              style={{
+                width: 34,
+                minWidth: 34,
+                height: 32,
+                minHeight: 32,
+                borderRadius: 999,
+                border: "none",
+                background: "transparent",
+                color: "#FFFFFF",
+              }}
+            >
+              <RefreshCw size={15} strokeWidth={1.9} className={screenLoading ? "animate-spin" : undefined} />
+            </button>
+            <button
+              type="button"
+              aria-label="退出全屏"
+              onClick={exitFullscreen}
+              className="tp-tap"
+              style={{
+                width: 34,
+                minWidth: 34,
+                height: 32,
+                minHeight: 32,
+                borderRadius: 999,
+                border: "none",
+                background: "transparent",
+                color: "#FFFFFF",
+              }}
+            >
+              <X size={16} strokeWidth={2.1} />
+            </button>
+          </div>
+
+          {gestureHelpOpen && (
+            <div
+              style={{
+                width: 248,
+                padding: "10px 12px",
+                borderRadius: 14,
+                background: "rgba(18,18,22,0.88)",
+                backdropFilter: "blur(16px)",
+                WebkitBackdropFilter: "blur(16px)",
+                border: "0.5px solid rgba(255,255,255,0.16)",
+                boxShadow: "0 12px 32px rgba(0,0,0,0.5)",
+                color: "#F3F4F6",
+                fontSize: 11.5,
+                lineHeight: 1.55,
+                display: "flex",
+                flexDirection: "column",
+                gap: 5,
+              }}
+            >
+              <div style={{ fontSize: 12, fontWeight: 650, color: "#FFFFFF", marginBottom: 2 }}>
+                Mac 触控板手势
+              </div>
+              <div><strong style={{ color: "#FFFFFF" }}>单指</strong>：移动光标 / 轻点左键 / 长按右键</div>
+              <div><strong style={{ color: "#FFFFFF" }}>双指轻点</strong>：右键菜单</div>
+              <div><strong style={{ color: "#FFFFFF" }}>双指滑动</strong>：自然滚轮滚动</div>
+              <div><strong style={{ color: "#FFFFFF" }}>双指捏合</strong>：缩放页面（⌘+ / ⌘-）</div>
+              <div><strong style={{ color: "#FFFFFF" }}>三指上 / 下滑</strong>：调度中心 / 应用窗口</div>
+              <div><strong style={{ color: "#FFFFFF" }}>三指左 / 右滑</strong>：切换桌面空间</div>
+            </div>
+          )}
         </div>
 
         {/* Hidden Native Keyboard Bridge (fontSize: 16 prevents iOS zoom) */}
@@ -1333,7 +1525,7 @@ export function RemoteControlSheet({ apiBase, api, friends = [], onClose }: Remo
           }}
           style={{
             position: "fixed",
-            left: -9999,
+            left: 0,
             bottom: 0,
             width: 1,
             height: 1,
@@ -2245,72 +2437,96 @@ export function RemoteControlSheet({ apiBase, api, friends = [], onClose }: Remo
                 </div>
               </div>
 
-              {/* 5. Native Keyboard Input Row */}
-              {keyboardOpen && (
-                <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-                  <input
-                    ref={keyboardInputRef}
-                    value={textDraft}
-                    onChange={(e) => setTextDraft(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") {
-                        e.preventDefault();
-                        if (textDraft) sendDraftText();
-                        else sendHotkey("return");
+              {/* 5. Native Keyboard Input Row (always mounted so iOS synchronous .focus() works 100%) */}
+              <div
+                style={
+                  keyboardOpen
+                    ? { display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }
+                    : {
+                        position: "fixed",
+                        left: 0,
+                        bottom: 0,
+                        width: 1,
+                        height: 1,
+                        opacity: 0,
+                        pointerEvents: "none",
+                        overflow: "hidden",
                       }
-                    }}
-                    placeholder="输入内容直接发送到 Mac…"
-                    style={{
-                      flex: 1,
-                      minWidth: 0,
-                      height: 40,
-                      borderRadius: 12,
-                      border: "1px solid var(--m-border)",
-                      background: "var(--m-surface)",
-                      color: "var(--m-ink)",
-                      padding: "0 12px",
-                      fontSize: 16,
-                      outline: "none",
-                    }}
-                  />
-                  <button
-                    type="button"
-                    aria-label="发送回车"
-                    onClick={() => sendHotkey("return")}
-                    className="tp-tap"
-                    style={{
-                      width: 40,
-                      minWidth: 40,
-                      height: 40,
-                      minHeight: 40,
-                      borderRadius: 12,
-                      border: "none",
-                      background: "var(--m-subtle)",
-                      color: "var(--m-ink)",
-                    }}
-                  >
-                    <CornerDownLeft size={15} />
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!textDraft}
-                    onClick={sendDraftText}
-                    className="tp-tap"
-                    style={{
-                      width: 40,
-                      minWidth: 40,
-                      height: 40,
-                      minHeight: 40,
-                      borderRadius: 12,
-                      border: "none",
-                      background: textDraft ? "var(--m-capsule-bg)" : "var(--m-subtle)",
-                      color: textDraft ? "var(--m-capsule-ink)" : "var(--m-ink-3)",
-                    }}
-                  >
-                    <Send size={15} />
-                  </button>
-                </div>
-              )}
+                }
+              >
+                <input
+                  ref={keyboardInputRef}
+                  value={textDraft}
+                  onCompositionStart={() => {
+                    isComposingRef.current = true;
+                  }}
+                  onCompositionEnd={() => {
+                    isComposingRef.current = false;
+                  }}
+                  onChange={(e) => setTextDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (isComposingRef.current) return;
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      if (textDraft) sendDraftText();
+                      else sendHotkey("return");
+                    }
+                  }}
+                  placeholder="输入内容直接发送到 Mac…"
+                  style={{
+                    flex: 1,
+                    minWidth: 0,
+                    height: 40,
+                    borderRadius: 12,
+                    border: "1px solid var(--m-border)",
+                    background: "var(--m-surface)",
+                    color: "var(--m-ink)",
+                    padding: "0 12px",
+                    fontSize: 16,
+                    outline: "none",
+                  }}
+                />
+                {keyboardOpen && (
+                  <>
+                    <button
+                      type="button"
+                      aria-label="发送回车"
+                      onClick={() => sendHotkey("return")}
+                      className="tp-tap"
+                      style={{
+                        width: 40,
+                        minWidth: 40,
+                        height: 40,
+                        minHeight: 40,
+                        borderRadius: 12,
+                        border: "none",
+                        background: "var(--m-subtle)",
+                        color: "var(--m-ink)",
+                      }}
+                    >
+                      <CornerDownLeft size={15} />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!textDraft}
+                      onClick={sendDraftText}
+                      className="tp-tap"
+                      style={{
+                        width: 40,
+                        minWidth: 40,
+                        height: 40,
+                        minHeight: 40,
+                        borderRadius: 12,
+                        border: "none",
+                        background: textDraft ? "var(--m-capsule-bg)" : "var(--m-subtle)",
+                        color: textDraft ? "var(--m-capsule-ink)" : "var(--m-ink-3)",
+                      }}
+                    >
+                      <Send size={15} />
+                    </button>
+                  </>
+                )}
+              </div>
             </>
           )}
         </div>

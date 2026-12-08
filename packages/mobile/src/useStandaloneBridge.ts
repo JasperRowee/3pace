@@ -353,8 +353,19 @@ function applyIncrementalMessage(
       nextList.sort((a, b) => a.createdAt - b.createdAt);
     }
   } else {
+    type ExtendedMessage = Message & { streaming?: boolean; toolCalls?: unknown[] };
+    const prevMsg = existingList[idx] as ExtendedMessage;
+    const incoming = message as ExtendedMessage;
+    const mergedMsg: ExtendedMessage = {
+      ...prevMsg,
+      ...incoming,
+      liveTaskCard: incoming.liveTaskCard !== undefined ? incoming.liveTaskCard : prevMsg.liveTaskCard,
+      docRefs: incoming.docRefs !== undefined ? incoming.docRefs : prevMsg.docRefs,
+      toolCalls: incoming.toolCalls !== undefined ? incoming.toolCalls : prevMsg.toolCalls,
+      streaming: incoming.streaming !== undefined ? incoming.streaming : prevMsg.streaming,
+    };
     nextList = existingList.slice();
-    nextList[idx] = message;
+    nextList[idx] = mergedMsg;
   }
 
   const preview = deriveMessagePreview(message);
@@ -462,7 +473,7 @@ function applyStreamDone(
   if (!existingList) return prev;
   const idx = existingList.findIndex((m) => m.id === messageId);
   if (idx === -1) return prev;
-  const updatedMsg: Message = { ...existingList[idx]!, text };
+  const updatedMsg: Message = { ...existingList[idx]!, text, streaming: false } as Message;
   const nextList = existingList.slice();
   nextList[idx] = updatedMsg;
   const isLast = idx === nextList.length - 1;
@@ -863,13 +874,13 @@ export function useStandaloneBridge({
       }
     };
 
-    const scheduleThrottledBootstrap = () => {
+    const scheduleThrottledBootstrap = (delayMs = 450) => {
       if (disposed) return;
       if (bootstrapInFlightRef.current) {
         bootstrapPendingRef.current = true;
         return;
       }
-      // 2500ms trailing debounce so bursts of structural SSE events coalesce into a single slim bootstrap fetch
+      // Fast trailing debounce (default 450ms, 250ms for bot status/workflow events) so bursts coalesce cleanly
       clearThrottleTimer();
       bootstrapThrottleTimerRef.current = window.setTimeout(() => {
         bootstrapThrottleTimerRef.current = null;
@@ -878,10 +889,10 @@ export function useStandaloneBridge({
         void fetchAutoBootstrap().finally(() => {
           if (!disposed && bootstrapPendingRef.current) {
             bootstrapPendingRef.current = false;
-            scheduleThrottledBootstrap();
+            scheduleThrottledBootstrap(450);
           }
         });
-      }, 2500);
+      }, delayMs);
     };
 
     const connectSSE = () => {
@@ -989,6 +1000,14 @@ export function useStandaloneBridge({
           // db.ts broadcasts `message_created` immediately followed by `snapshot_updated(reason: "message_posted")`.
           // Skip redundant full bootstrap when we just applied the message incrementally.
           if (reason === "message_posted" && Date.now() - lastIncrementalMsgAt < 1000) {
+            return;
+          }
+          if (
+            reason === "p2p_remote_bot_status" ||
+            reason === "workflow_net_taskline_sync" ||
+            reason === "live_task_card_remote_synced"
+          ) {
+            scheduleThrottledBootstrap(250);
             return;
           }
         }

@@ -39,6 +39,7 @@ import {
   Send,
   SlidersHorizontal,
   Sparkles,
+  Terminal,
   Trash2,
   X,
 } from "lucide-react";
@@ -72,6 +73,7 @@ import {
   type ForwardSourcePayload,
 } from "./MobileForwardSheet.tsx";
 import { MobileBrowserScreenSheet } from "./MobileBrowserScreenSheet.tsx";
+import { MobileRemoteBotDebugSheet } from "./MobileRemoteBotDebugSheet.tsx";
 import { MobileWorkflowNetSheet } from "./MobileWorkflowNetSheet.tsx";
 
 interface LiveMobileStream {
@@ -209,6 +211,7 @@ export function ChatDetailScreen({
   const [workflowTab, setWorkflowTab] = useState<WorkflowTopMode>("none");
   const [workflowNetSheetOpen, setWorkflowNetSheetOpen] = useState(false);
   const [browserSheetOpen, setBrowserSheetOpen] = useState(false);
+  const [remoteDebugBot, setRemoteDebugBot] = useState<Bot | null>(null);
   const [greenlighting, setGreenlighting] = useState(false);
   const [localApprovalPolicy, setLocalApprovalPolicy] = useState<"auto_internal" | "strict" | null>(null);
   const [localDiscussionOverride, setLocalDiscussionOverride] = useState<DiscussionChannelState | null>(null);
@@ -550,6 +553,7 @@ export function ChatDetailScreen({
   useEffect(() => {
     setSelectedHeaderBotId(null);
     setBrowserSheetOpen(false);
+    setRemoteDebugBot(null);
     setLocalDiscussionOverride(null);
     setReplyingTo(null);
     setClearedAfterTs(0);
@@ -779,8 +783,6 @@ export function ChatDetailScreen({
     [busyBots, streamingBotIds],
   );
 
-  const isBotBusy = busyBots.length > 0 || activeStreams.length > 0;
-
   // Reset hydration marker when offline so reconnecting re-fetches latest messages for the open thread
   useEffect(() => {
     if (isOffline) {
@@ -881,6 +883,23 @@ export function ChatDetailScreen({
       });
     return [...merged, ...streamOrphans].sort((a, b) => a.createdAt - b.createdAt);
   }, [snapshot.messagesByThread, thread.id, hydratedMessages, localMessages, clearedAfterTs, streamsByMsgId, activeStreams, botMap, reactionOverrides]);
+
+  const hasActiveThreadMessage = useMemo(() => {
+    const now = Date.now();
+    const ACTIVE_PHASES = new Set(["planning", "dispatching", "running", "summarizing"]);
+    const TEN_MIN_MS = 10 * 60 * 1000;
+    return messages.some((m) => {
+      if ((m as Message & { streaming?: boolean }).streaming === true) return true;
+      const card = m.liveTaskCard;
+      if (card && ACTIVE_PHASES.has(card.phase)) {
+        const updatedAt = card.updatedAt ?? m.createdAt ?? 0;
+        if (updatedAt > 0 && now - updatedAt <= TEN_MIN_MS) return true;
+      }
+      return false;
+    });
+  }, [messages]);
+
+  const isBotBusy = busyBots.length > 0 || activeStreams.length > 0 || hasActiveThreadMessage;
 
   const messageById = useMemo(() => new Map<string, Message>(messages.map((m) => [m.id, m])), [messages]);
 
@@ -1130,9 +1149,18 @@ export function ChatDetailScreen({
   const handleStopGeneration = async () => {
     if (stopping) return;
     setStopping(true);
+    const hasBusyRemoteBot = busyBots.some((b) => b.isRemoteFriendBot);
     try {
       await api.stopThread(thread.id);
       setStreamsByMsgId({});
+      if (hasBusyRemoteBot) {
+        void api
+          .fetchThreadMessages(thread.id, 50)
+          .then((fetched) => {
+            if (fetched.length > 0) setHydratedMessages(fetched);
+          })
+          .catch(() => {});
+      }
     } catch {
       // Ignore network errors
     } finally {
@@ -1934,8 +1962,34 @@ export function ChatDetailScreen({
               </div>
             )}
 
-            {/* Right: Computer Browser + Details Buttons inside the same unified pill */}
+            {/* Right: Remote Terminal (for remote friend bot DM) + Computer Browser + Details Buttons inside the same unified pill */}
             <div style={{ display: "inline-flex", alignItems: "center", gap: 2, flexShrink: 0 }}>
+              {targetBot?.isRemoteFriendBot && (
+                <button
+                  type="button"
+                  aria-label="远程终端"
+                  title="远程终端"
+                  onClick={() => {
+                    setSelectedHeaderBotId(null);
+                    setRemoteDebugBot(targetBot);
+                  }}
+                  className="tp-tap"
+                  style={{
+                    position: "relative",
+                    width: 34,
+                    minWidth: 34,
+                    height: 34,
+                    minHeight: 34,
+                    borderRadius: 999,
+                    border: "none",
+                    background: "transparent",
+                    color: "var(--m-ink)",
+                    flexShrink: 0,
+                  }}
+                >
+                  <Terminal size={15.5} strokeWidth={1.9} />
+                </button>
+              )}
               <button
                 type="button"
                 aria-label="电脑浏览器"
@@ -2121,32 +2175,61 @@ export function ChatDetailScreen({
                       </div>
                     </div>
 
-                    {!isRemovedByPeer && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setExternalMentionInsert({ id: Date.now(), name: selectedHeaderBot.name });
-                          setSelectedHeaderBotId(null);
-                        }}
-                        className="tp-tap"
-                        style={{
-                          height: 28,
-                          minHeight: 28,
-                          padding: "0 11px",
-                          borderRadius: 999,
-                          border: "none",
-                          background: "var(--m-capsule-bg)",
-                          color: "var(--m-capsule-ink)",
-                          fontSize: 11.5,
-                          fontWeight: 620,
-                          gap: 3.5,
-                          flexShrink: 0,
-                        }}
-                      >
-                        <AtSign size={11.5} />
-                        <span>提及</span>
-                      </button>
-                    )}
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                      {selectedHeaderBot.isRemoteFriendBot && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const target = selectedHeaderBot;
+                            setSelectedHeaderBotId(null);
+                            setRemoteDebugBot(target);
+                          }}
+                          className="tp-tap"
+                          style={{
+                            height: 28,
+                            minHeight: 28,
+                            padding: "0 10px",
+                            borderRadius: 999,
+                            border: "0.5px solid var(--m-border)",
+                            background: "var(--m-subtle)",
+                            color: "var(--m-ink)",
+                            fontSize: 11.5,
+                            fontWeight: 600,
+                            gap: 4,
+                            flexShrink: 0,
+                          }}
+                        >
+                          <Terminal size={11.5} />
+                          <span>远程终端</span>
+                        </button>
+                      )}
+                      {!isRemovedByPeer && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setExternalMentionInsert({ id: Date.now(), name: selectedHeaderBot.name });
+                            setSelectedHeaderBotId(null);
+                          }}
+                          className="tp-tap"
+                          style={{
+                            height: 28,
+                            minHeight: 28,
+                            padding: "0 11px",
+                            borderRadius: 999,
+                            border: "none",
+                            background: "var(--m-capsule-bg)",
+                            color: "var(--m-capsule-ink)",
+                            fontSize: 11.5,
+                            fontWeight: 620,
+                            gap: 3.5,
+                            flexShrink: 0,
+                          }}
+                        >
+                          <AtSign size={11.5} />
+                          <span>提及</span>
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   {/* Unified Logged-In Brands (or Catalog Brands for Remote Friend Bots) */}
@@ -4256,6 +4339,12 @@ export function ChatDetailScreen({
         api={api}
         onClose={() => setBrowserSheetOpen(false)}
       />
+      <MobileRemoteBotDebugSheet
+        bot={remoteDebugBot}
+        open={Boolean(remoteDebugBot)}
+        api={api}
+        onClose={() => setRemoteDebugBot(null)}
+      />
     </>
   );
 
@@ -4291,6 +4380,7 @@ export function ChatDetailScreen({
         Boolean(forwardSource) ||
         workflowNetSheetOpen ||
         browserSheetOpen ||
+        Boolean(remoteDebugBot) ||
         multiSelectMode ||
         Boolean(batchForwardMode)
       }

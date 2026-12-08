@@ -186,6 +186,7 @@ export interface MobileApiClient {
     patch: {
       hidden?: boolean;
       pinned?: boolean;
+      muted?: boolean;
       markRead?: boolean;
       loopEnabled?: boolean;
       loopMaxRounds?: number | null;
@@ -316,6 +317,8 @@ export interface MobileApiClient {
       requirePlanApproval?: boolean;
       loopEnabled?: boolean;
       loopMaxRounds?: number | null;
+      muted?: boolean;
+      notifyMode?: "all" | "mentions" | "muted";
       discussionState?: DiscussionChannelState | null;
     },
   ) => Promise<boolean>;

@@ -1017,6 +1017,37 @@ export async function handleMiniAppProxyRequest(
     return;
   }
 
+  const accessPolicy = app.accessPolicy ?? app.permissions?.accessPolicy ?? "normal";
+  const reqMethod = (req.method || "GET").toUpperCase();
+  const isReadOnlyMethod = reqMethod === "GET" || reqMethod === "HEAD" || reqMethod === "OPTIONS";
+  const hasAutomationHeader = String(req.headers["x-3pace-automation"] ?? "").trim() === "1";
+
+  if (accessPolicy === "readonly_locked" && !isReadOnlyMethod) {
+    res.writeHead(403, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ ok: false, error: "MiniApp is locked to read-only mode" }));
+    return;
+  }
+
+  if (accessPolicy === "automation_only" && (!isReadOnlyMethod || !hasAutomationHeader)) {
+    const acceptHeader = String(req.headers.accept ?? "").toLowerCase();
+    const wantsHtml = acceptHeader.includes("text/html") && !acceptHeader.includes("application/json");
+    const errMsg = !isReadOnlyMethod
+      ? "MiniApp is locked to automation-only mode (write requests are blocked)"
+      : "MiniApp is locked to automation-only mode (interactive browser access requires x-3pace-automation: 1)";
+    if (wantsHtml) {
+      res.writeHead(403, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(
+        `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>403 Access Locked</title></head>` +
+          `<body style="font-family:system-ui,sans-serif;padding:32px;background:#0f172a;color:#e2e8f0">` +
+          `<h2>403 · MiniApp 已锁定为仅自动化访问</h2><p>${escapeHtmlText(errMsg)}</p></body></html>`,
+      );
+    } else {
+      res.writeHead(403, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ ok: false, error: errMsg, accessPolicy: "automation_only" }));
+    }
+    return;
+  }
+
   let targetBaseUrl: URL;
   try {
     targetBaseUrl = new URL((app.url || "").trim());
@@ -1759,6 +1790,15 @@ export function registerP2pAndMiniAppRoutes(
         typeof body.writeRequiresConfirmCard === "boolean" ? body.writeRequiresConfirmCard : undefined,
     });
 
+    const validAccessPolicy = (v: unknown): "normal" | "automation_only" | "readonly_locked" | undefined =>
+      v === "normal" || v === "automation_only" || v === "readonly_locked" ? v : undefined;
+    const resolvedAccessPolicy =
+      validAccessPolicy(body.accessPolicy) ??
+      validAccessPolicy((body.permissions as MiniAppItem["permissions"] | undefined)?.accessPolicy);
+    if (resolvedAccessPolicy) {
+      permissions.accessPolicy = resolvedAccessPolicy;
+    }
+
     const threadId = typeof body.threadId === "string" && body.threadId.trim() ? body.threadId.trim() : undefined;
     const result = ctx.store.mutate("mini_app_created", (snap) => {
       let resolvedProjectId: string | null | undefined =
@@ -1815,6 +1855,7 @@ export function registerP2pAndMiniAppRoutes(
         ...(iconPreset ? { iconPreset } : {}),
         ...(cachedIconDataUrl ? { cachedIconDataUrl } : {}),
         permissions,
+        ...(resolvedAccessPolicy ? { accessPolicy: resolvedAccessPolicy } : {}),
         automations: sanitizeAutomations(body.automations),
         readDefaultAllow: permissions.readDefaultAllow,
         writeRequiresConfirmCard: permissions.writeRequiresConfirm,
@@ -1901,6 +1942,16 @@ export function registerP2pAndMiniAppRoutes(
       }
       if (body.visibility === "private" || body.visibility === "shared") {
         target.visibility = body.visibility;
+      }
+      const rawPolicyPatch =
+        body.accessPolicy !== undefined
+          ? body.accessPolicy
+          : (body.permissions as MiniAppItem["permissions"] | undefined)?.accessPolicy;
+      if (rawPolicyPatch === "normal" || rawPolicyPatch === "automation_only" || rawPolicyPatch === "readonly_locked") {
+        target.accessPolicy = rawPolicyPatch;
+        if (target.permissions) {
+          target.permissions = { ...target.permissions, accessPolicy: rawPolicyPatch };
+        }
       }
       if (Array.isArray(body.accessGrants)) {
         const sanitizeAccess = (raw: unknown): FileAccessLevel =>
@@ -2007,6 +2058,16 @@ export function registerP2pAndMiniAppRoutes(
       }
       if (body.visibility === "private" || body.visibility === "shared") {
         target.visibility = body.visibility;
+      }
+      const rawPolicyPatch =
+        body.accessPolicy !== undefined
+          ? body.accessPolicy
+          : (body.permissions as MiniAppItem["permissions"] | undefined)?.accessPolicy;
+      if (rawPolicyPatch === "normal" || rawPolicyPatch === "automation_only" || rawPolicyPatch === "readonly_locked") {
+        target.accessPolicy = rawPolicyPatch;
+        if (target.permissions) {
+          target.permissions = { ...target.permissions, accessPolicy: rawPolicyPatch };
+        }
       } else if (Array.isArray(body.accessGrants)) {
         const hasWorkspaceGrant = (target.accessGrants ?? []).some(
           (g) => g.targetKind === "project" || (g.targetKind as string) === "group",

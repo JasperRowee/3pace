@@ -17,6 +17,7 @@ import {
   Activity,
   ArrowUpRight,
   Bell,
+  BellOff,
   Check,
   Globe,
   Loader2,
@@ -44,8 +45,10 @@ export interface ChatInspectorSheetProps {
   snapshot: AppBootstrapSnapshot;
   api: MobileApiClient;
   pinnedOverride?: boolean;
+  mutedOverride?: boolean;
   diffStatusOverrides: Record<string, ReviewDiffItem["status"]>;
   onTogglePinnedLocal?: (threadId: string, pinned: boolean) => void;
+  onToggleMutedLocal?: (threadId: string, muted: boolean) => void;
   onUpdateDiffLocal: (diffId: string, status: ReviewDiffItem["status"]) => void;
   onOpenThread?: (threadId: string) => void;
   onJumpToMessage?: (messageId: string) => void;
@@ -97,8 +100,10 @@ export function ChatInspectorSheet({
   snapshot,
   api,
   pinnedOverride,
+  mutedOverride,
   diffStatusOverrides,
   onTogglePinnedLocal,
+  onToggleMutedLocal,
   onUpdateDiffLocal,
   onOpenThread,
   onJumpToMessage,
@@ -161,6 +166,17 @@ export function ChatInspectorSheet({
   const [nameSaving, setNameSaving] = useState(false);
   const [nameSaved, setNameSaved] = useState(false);
   const [pinnedLocal, setPinnedLocal] = useState(pinnedOverride ?? thread.pinned);
+  const resolveServerMuted = () => {
+    const tExt = thread as ThreadSummary & { muted?: boolean; notifyMode?: string };
+    const gExt = group as (Group & { muted?: boolean; notifyMode?: string }) | undefined;
+    if (mutedOverride !== undefined) return mutedOverride;
+    if (typeof gExt?.muted === "boolean") return gExt.muted;
+    if (gExt?.notifyMode === "muted") return true;
+    if (typeof tExt.muted === "boolean") return tExt.muted;
+    if (tExt.notifyMode === "muted") return true;
+    return false;
+  };
+  const [mutedLocal, setMutedLocal] = useState<boolean>(resolveServerMuted);
   const [compacting, setCompacting] = useState(false);
   const [compactedHint, setCompactedHint] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
@@ -240,6 +256,10 @@ export function ChatInspectorSheet({
   useEffect(() => {
     setPinnedLocal(pinnedOverride ?? thread.pinned);
   }, [thread.id, thread.pinned, pinnedOverride]);
+
+  useEffect(() => {
+    setMutedLocal(resolveServerMuted());
+  }, [thread.id, mutedOverride, group]);
 
   useEffect(() => {
     setMdDraft(project?.sharedMarkdown ?? "");
@@ -400,6 +420,19 @@ export function ChatInspectorSheet({
     setPinnedLocal(next);
     onTogglePinnedLocal?.(thread.id, next);
     await api.updateThreadFlags(thread.id, { pinned: next });
+  };
+
+  const handleToggleMute = async () => {
+    const next = !mutedLocal;
+    setMutedLocal(next);
+    onToggleMutedLocal?.(thread.id, next);
+    await api.updateThreadFlags(thread.id, { muted: next });
+    if (group) {
+      await api.updateGroupMembers(group.id, {
+        muted: next,
+        notifyMode: next ? "muted" : "all",
+      });
+    }
   };
 
   const handleToggleFriendRemoteControl = async () => {
@@ -2065,6 +2098,64 @@ export function ChatInspectorSheet({
                   />
                 </button>
               </div>
+
+              {/* Group Mute (群免打扰) Toggle */}
+              {thread.kind === "group" && (
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 12,
+                    padding: "11px 12px",
+                    borderRadius: 13,
+                    border: "1px solid var(--m-border)",
+                    background: "var(--m-surface)",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                    <BellOff size={15} style={{ color: "var(--m-ink-2)", flexShrink: 0 }} />
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 13.5, fontWeight: 500, color: "var(--m-ink)" }}>
+                        群免打扰
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--m-ink-3)", marginTop: 1 }}>
+                        开启后新消息静默接收，不弹出提醒
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={mutedLocal}
+                    onClick={() => void handleToggleMute()}
+                    style={{
+                      width: 44,
+                      height: 26,
+                      borderRadius: 999,
+                      border: "none",
+                      padding: 3,
+                      background: mutedLocal ? "var(--m-capsule-bg)" : "var(--m-subtle)",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      justifyContent: mutedLocal ? "flex-end" : "flex-start",
+                      cursor: "pointer",
+                      transition: "background-color 140ms ease",
+                      flexShrink: 0,
+                    }}
+                  >
+                    <span
+                      style={{
+                        width: 20,
+                        height: 20,
+                        borderRadius: 999,
+                        background: mutedLocal ? "var(--m-capsule-ink)" : "var(--m-surface)",
+                        boxShadow: "0 1px 3px rgba(0, 0, 0, 0.2)",
+                      }}
+                    />
+                  </button>
+                </div>
+              )}
 
               {/* Personal Assistant Proactive Heartbeat (ONLY on Personal Assistant DM) */}
               {isPersonalAssistantDm && (

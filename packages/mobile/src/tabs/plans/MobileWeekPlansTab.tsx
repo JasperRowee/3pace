@@ -278,8 +278,8 @@ export function MobileWeekPlansTab({
                   justifyContent: "center",
                   gap: 4,
                   padding: "4px 0",
-                  minHeight: 58,
-                  borderRadius: 12,
+                  minHeight: 54,
+                  borderRadius: 0,
                   border: "none",
                   background: "transparent",
                   color: "var(--m-ink)",
@@ -290,8 +290,12 @@ export function MobileWeekPlansTab({
                 <span
                   style={{
                     fontSize: 10.5,
-                    fontWeight: 400,
-                    color: isSelected ? "var(--m-ink)" : "var(--m-ink-3)",
+                    fontWeight: isSelected || isToday ? 500 : 400,
+                    color: isSelected
+                      ? "var(--m-ink)"
+                      : isToday
+                        ? "var(--accent, #2563EB)"
+                        : "var(--m-ink-3)",
                   }}
                 >
                   {WEEKDAY_LABELS[idx]}
@@ -299,17 +303,21 @@ export function MobileWeekPlansTab({
                 <span
                   className="tp-tabular"
                   style={{
-                    width: 30,
-                    height: 30,
+                    width: 26,
+                    height: 26,
                     borderRadius: 999,
                     display: "inline-flex",
                     alignItems: "center",
                     justifyContent: "center",
-                    fontSize: 14,
-                    fontWeight: isSelected || isToday ? 500 : 400,
+                    fontSize: 13.5,
+                    fontWeight: isSelected ? 600 : isToday ? 650 : 400,
                     background: isSelected ? "var(--m-capsule-bg)" : "transparent",
-                    color: isSelected ? "var(--m-capsule-ink)" : "var(--m-ink)",
-                    border: !isSelected && isToday ? "1px solid var(--m-ink)" : "1px solid transparent",
+                    color: isSelected
+                      ? "var(--m-capsule-ink)"
+                      : isToday
+                        ? "var(--accent, #2563EB)"
+                        : "var(--m-ink)",
+                    border: "none",
                     transition: "background-color 140ms ease, color 140ms ease",
                   }}
                 >
@@ -324,6 +332,17 @@ export function MobileWeekPlansTab({
                     height: 5,
                   }}
                 >
+                  {!isSelected && isToday && (
+                    <span
+                      title="今天"
+                      style={{
+                        width: 4,
+                        height: 4,
+                        borderRadius: 999,
+                        background: "var(--accent, #2563EB)",
+                      }}
+                    />
+                  )}
                   {dayCount > 0 && (
                     <span
                       style={{

@@ -11,6 +11,12 @@ import {
 import { listImPlugins } from "./im-plugins.ts";
 import { listPlans } from "./plans.ts";
 import { notifyPairedMobiles } from "./push-notify.ts";
+import {
+  loadSentMailSync,
+  saveSentMailSync,
+  type SentMailSyncRecord,
+} from "./celine-watchlist.ts";
+import { dispatchBotToThread } from "../chat-engine.ts";
 
 export const ASSISTANT_HEARTBEAT_FILENAME = "assistant-heartbeat.json";
 export const EMAIL_WORKFLOW_TRIGGERS_LOG_FILENAME = "email-workflow-triggers.json";
@@ -48,6 +54,9 @@ export interface EmailWorkflowTriggerEvent {
   targetGroupName?: string;
   targetBotName?: string;
   instruction?: string;
+  accountId?: string;
+  bodyExcerpt?: string;
+  attachmentPaths?: string[];
   triggeredAt: number;
 }
 
@@ -640,6 +649,12 @@ interface CuratedSignalCandidate {
   groupId?: string | null;
   /** Full untruncated sender+subject+body used for intake matching; carried through to workflow dispatch. */
   matchText?: string;
+  /** Extended body excerpt for Celine wakeup payloads while keeping inbox preview bounded to 400 chars. */
+  fullBody?: string;
+  /** Optional mailbox/account identifier for multi-mailbox polling */
+  accountId?: string;
+  /** Optional local paths of downloaded image attachments */
+  attachmentPaths?: string[];
 }
 
 interface CachedExternalMessage {
@@ -899,6 +914,62 @@ function parseEmailTimestampMs(raw: unknown, fallbackMs: number): number {
   return fallbackMs;
 }
 
+function persistInlineEmailImageAttachments(
+  dataDir: string,
+  emailId: string,
+  msg: Record<string, unknown>,
+): string[] {
+  const savedPaths: string[] = [];
+  const rawAttachments = Array.isArray(msg.attachments)
+    ? msg.attachments
+    : Array.isArray((msg.payload as Record<string, unknown> | undefined)?.parts)
+      ? ((msg.payload as Record<string, unknown>).parts as unknown[])
+      : [];
+  if (rawAttachments.length === 0) return savedPaths;
+  const attachDir = path.join(path.resolve(dataDir), "email-attachments");
+  let idx = 0;
+  for (const item of rawAttachments) {
+    if (!item || typeof item !== "object") continue;
+    const obj = item as Record<string, unknown>;
+    const mime = String(obj.mimeType ?? obj.contentType ?? "").toLowerCase();
+    const filename = String(obj.filename ?? obj.name ?? "").trim();
+    const isImage =
+      mime.startsWith("image/") || /\.(png|jpe?g|gif|webp|bmp)$/i.test(filename);
+    if (!isImage) continue;
+
+    // If attachment already has a verified local path on disk, keep it
+    if (typeof obj.localPath === "string" && obj.localPath.trim() && fs.existsSync(obj.localPath.trim())) {
+      savedPaths.push(obj.localPath.trim());
+      continue;
+    }
+
+    const base64Data =
+      typeof obj.data === "string"
+        ? obj.data
+        : typeof (obj.body as Record<string, unknown> | undefined)?.data === "string"
+          ? String((obj.body as Record<string, unknown>).data)
+          : "";
+    if (!base64Data) continue;
+
+    try {
+      fs.mkdirSync(attachDir, { recursive: true });
+      const ext =
+        path.extname(filename) ||
+        (mime.includes("png") ? ".png" : mime.includes("webp") ? ".webp" : mime.includes("gif") ? ".gif" : ".jpg");
+      const safeName = `${emailId.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 40)}_${idx}${ext}`;
+      const fullPath = path.join(attachDir, safeName);
+      const normalizedB64 = base64Data.replace(/-/g, "+").replace(/_/g, "/");
+      fs.writeFileSync(fullPath, Buffer.from(normalizedB64, "base64"));
+      savedPaths.push(fullPath);
+      idx += 1;
+      if (savedPaths.length >= 4) break;
+    } catch {
+      // ignore malformed attachment payload
+    }
+  }
+  return savedPaths;
+}
+
 export async function pollComposioGmailUnreadEmails(
   store: ThreePaceStore,
   config: AssistantHeartbeatConfig,
@@ -918,104 +989,172 @@ export async function pollComposioGmailUnreadEmails(
 
     const cfg = loadComposioConfig(store);
     const apiKey = cfg.apiKey?.trim() || process.env.COMPOSIO_API_KEY?.trim() || "";
-    const activeAcc =
-      gmailApp.accounts.find((a) => a.status === "connected") ?? gmailApp.accounts[0];
-    const userId = activeAcc?.userId || cfg.userId;
-    const connectedAccountId = activeAcc?.connectedAccountId || undefined;
+    const connectedAccounts = gmailApp.accounts.filter((a) => a.status === "connected");
+    const accountsToPoll =
+      connectedAccounts.length > 0
+        ? connectedAccounts
+        : gmailApp.accounts[0]
+          ? [gmailApp.accounts[0]]
+          : [undefined];
 
-    let rawPayload: unknown = null;
-    const toolArgs = { query: "is:unread", max_results: 10, include_payload: false };
+    const fetchGmailQuery = async (
+      query: string,
+      maxResults: number,
+      userId: string,
+      connectedAccountId?: string,
+    ): Promise<Array<Record<string, unknown>>> => {
+      let rawPayload: unknown = null;
+      const toolArgs = { query, max_results: maxResults, include_payload: true };
 
-    if (apiKey) {
-      try {
-        const executeUrl = `${composioToolkitsApiBase()}/tools/execute/GMAIL_FETCH_EMAILS`;
-        const res = await fetch(executeUrl, {
-          method: "POST",
-          signal: AbortSignal.timeout(COMPOSIO_GMAIL_POLL_TIMEOUT_MS),
-          headers: {
-            Accept: "application/json",
-            "Content-Type": "application/json",
-            "x-api-key": apiKey,
-          },
-          body: JSON.stringify({
-            user_id: userId,
-            ...(connectedAccountId ? { connected_account_id: connectedAccountId } : {}),
-            arguments: toolArgs,
+      if (apiKey) {
+        try {
+          const executeUrl = `${composioToolkitsApiBase()}/tools/execute/GMAIL_FETCH_EMAILS`;
+          const res = await fetch(executeUrl, {
+            method: "POST",
+            signal: AbortSignal.timeout(COMPOSIO_GMAIL_POLL_TIMEOUT_MS),
+            headers: {
+              Accept: "application/json",
+              "Content-Type": "application/json",
+              "x-api-key": apiKey,
+            },
+            body: JSON.stringify({
+              user_id: userId,
+              ...(connectedAccountId ? { connected_account_id: connectedAccountId } : {}),
+              arguments: toolArgs,
+            }),
+          });
+          if (res.ok) {
+            rawPayload = await res.json();
+          }
+        } catch {
+          rawPayload = null;
+        }
+      }
+
+      if (!rawPayload) {
+        rawPayload = await Promise.race([
+          relayComposioMcp(store, {
+            jsonrpc: "2.0",
+            id: `hb_gmail_${nowMs}_${Math.random().toString(36).slice(2, 6)}`,
+            method: "tools/call",
+            params: {
+              name: "GMAIL_FETCH_EMAILS",
+              arguments: toolArgs,
+            },
+          }).catch(() => null),
+          new Promise<null>((resolve) => {
+            const t = setTimeout(() => resolve(null), COMPOSIO_GMAIL_POLL_TIMEOUT_MS);
+            t.unref?.();
           }),
+        ]);
+      }
+      return unwrapComposioGmailMessages(rawPayload);
+    };
+
+    const out: CuratedSignalCandidate[] = [];
+    const seenIds = new Set<string>();
+    const sentRecords: SentMailSyncRecord[] = [];
+
+    for (const acc of accountsToPoll) {
+      const userId = acc?.userId || cfg.userId;
+      const connectedAccountId = acc?.connectedAccountId || undefined;
+      const accountLabel =
+        (acc as { email?: string; label?: string } | undefined)?.email ||
+        (acc as { label?: string } | undefined)?.label ||
+        connectedAccountId ||
+        userId;
+
+      // 1. Poll Inbox (is:unread)
+      const inboxMessages = await fetchGmailQuery("is:unread", 10, userId, connectedAccountId);
+      for (let idx = 0; idx < inboxMessages.length && out.length < 20; idx += 1) {
+        const msg = inboxMessages[idx];
+        if (!msg) continue;
+        const payloadObj = msg.payload && typeof msg.payload === "object" ? (msg.payload as Record<string, unknown>) : null;
+        const headers = payloadObj?.headers ?? msg.headers;
+        const previewObj = msg.preview && typeof msg.preview === "object" ? (msg.preview as Record<string, unknown>) : null;
+
+        const sender = String(
+          msg.sender ?? msg.from ?? msg.fromName ?? extractHeaderValue(headers, "from") ?? "Gmail",
+        ).trim();
+        const subject = String(
+          msg.subject ?? msg.title ?? extractHeaderValue(headers, "subject") ?? "",
+        ).trim();
+        const bodyRaw = String(
+          msg.messageText ?? msg.snippet ?? previewObj?.body ?? msg.body ?? msg.text ?? "",
+        )
+          .replace(/\s+/g, " ")
+          .trim();
+
+        const combined = `${sender} ${subject} ${bodyRaw}`.trim();
+        if (!combined) continue;
+
+        const verdict = evaluateExternalEmailSignal(combined, config);
+        if (!verdict.keep) continue;
+
+        const rawId = String(msg.messageId ?? msg.id ?? msg.threadId ?? `${idx}_${subject.slice(0, 16)}`).replace(
+          /[^a-zA-Z0-9_-]/g,
+          "_",
+        );
+        const dedupeId = `hb_mail_gmail_${rawId}`;
+        if (seenIds.has(dedupeId)) continue;
+        seenIds.add(dedupeId);
+
+        const createdAt = parseEmailTimestampMs(
+          msg.messageTimestamp ?? msg.internalDate ?? msg.date ?? msg.createdAt ?? extractHeaderValue(headers, "date"),
+          nowMs,
+        );
+        const attachmentPaths = persistInlineEmailImageAttachments(store.dataDir, rawId, msg);
+        const summary = (bodyRaw || subject).slice(0, 140);
+        out.push({
+          id: dedupeId,
+          sourceChannel: "gmail",
+          fromName: sender,
+          title: subject || `Gmail · ${sender}`,
+          body: (bodyRaw || subject).slice(0, 400),
+          fullBody: (bodyRaw || subject).slice(0, 2000),
+          summary,
+          createdAt,
+          matchText: combined,
+          accountId: accountLabel,
+          ...(attachmentPaths.length > 0 ? { attachmentPaths } : {}),
         });
-        if (res.ok) {
-          rawPayload = await res.json();
+      }
+
+      // 2. Poll Sent mail silently so Celine sees manual replies sent by Jasper
+      try {
+        const sentMessages = await fetchGmailQuery("in:sent newer_than:2d", 5, userId, connectedAccountId);
+        for (let idx = 0; idx < sentMessages.length; idx += 1) {
+          const msg = sentMessages[idx];
+          if (!msg) continue;
+          const payloadObj = msg.payload && typeof msg.payload === "object" ? (msg.payload as Record<string, unknown>) : null;
+          const headers = payloadObj?.headers ?? msg.headers;
+          const rawId = String(msg.messageId ?? msg.id ?? `sent_${idx}_${nowMs}`);
+          const to = String(msg.to ?? extractHeaderValue(headers, "to") ?? "").trim();
+          const subject = String(msg.subject ?? extractHeaderValue(headers, "subject") ?? "").trim();
+          const snippet = String(msg.snippet ?? msg.messageText ?? msg.body ?? "")
+            .replace(/\s+/g, " ")
+            .trim()
+            .slice(0, 200);
+          sentRecords.push({
+            id: rawId,
+            threadId: typeof msg.threadId === "string" ? msg.threadId : undefined,
+            accountId: accountLabel,
+            to,
+            subject,
+            snippet,
+            sentAt: parseEmailTimestampMs(msg.messageTimestamp ?? msg.internalDate ?? msg.date, nowMs),
+          });
         }
       } catch {
-        rawPayload = null;
+        // non-fatal sent mail sync failure
       }
     }
 
-    if (!rawPayload) {
-      rawPayload = await Promise.race([
-        relayComposioMcp(store, {
-          jsonrpc: "2.0",
-          id: `hb_gmail_${nowMs}`,
-          method: "tools/call",
-          params: {
-            name: "GMAIL_FETCH_EMAILS",
-            arguments: toolArgs,
-          },
-        }).catch(() => null),
-        new Promise<null>((resolve) => {
-          const t = setTimeout(() => resolve(null), COMPOSIO_GMAIL_POLL_TIMEOUT_MS);
-          t.unref?.();
-        }),
-      ]);
+    if (sentRecords.length > 0) {
+      const existingSent = loadSentMailSync(store.dataDir);
+      saveSentMailSync(store.dataDir, [...sentRecords, ...existingSent]);
     }
 
-    const messages = unwrapComposioGmailMessages(rawPayload);
-    const out: CuratedSignalCandidate[] = [];
-    for (let idx = 0; idx < messages.length && out.length < 10; idx += 1) {
-      const msg = messages[idx];
-      if (!msg) continue;
-      const payloadObj = msg.payload && typeof msg.payload === "object" ? (msg.payload as Record<string, unknown>) : null;
-      const headers = payloadObj?.headers ?? msg.headers;
-      const previewObj = msg.preview && typeof msg.preview === "object" ? (msg.preview as Record<string, unknown>) : null;
-
-      const sender = String(
-        msg.sender ?? msg.from ?? msg.fromName ?? extractHeaderValue(headers, "from") ?? "Gmail",
-      ).trim();
-      const subject = String(
-        msg.subject ?? msg.title ?? extractHeaderValue(headers, "subject") ?? "",
-      ).trim();
-      const bodyRaw = String(
-        msg.messageText ?? msg.snippet ?? previewObj?.body ?? msg.body ?? msg.text ?? "",
-      )
-        .replace(/\s+/g, " ")
-        .trim();
-
-      const combined = `${sender} ${subject} ${bodyRaw}`.trim();
-      if (!combined) continue;
-
-      const verdict = evaluateExternalEmailSignal(combined, config);
-      if (!verdict.keep) continue;
-
-      const rawId = String(msg.messageId ?? msg.id ?? msg.threadId ?? `${idx}_${subject.slice(0, 16)}`).replace(
-        /[^a-zA-Z0-9_-]/g,
-        "_",
-      );
-      const createdAt = parseEmailTimestampMs(
-        msg.messageTimestamp ?? msg.internalDate ?? msg.date ?? msg.createdAt ?? extractHeaderValue(headers, "date"),
-        nowMs,
-      );
-      const summary = (bodyRaw || subject).slice(0, 140);
-      out.push({
-        id: `hb_mail_gmail_${rawId}`,
-        sourceChannel: "gmail",
-        fromName: sender,
-        title: subject || `Gmail · ${sender}`,
-        body: (bodyRaw || subject).slice(0, 400),
-        summary,
-        createdAt,
-        matchText: combined,
-      });
-    }
     return out;
   } catch {
     return [];
@@ -1031,12 +1170,25 @@ export interface AssistantHeartbeatRunResult {
   summary: string;
   briefingSlot?: string | null;
   triggeredEmailWorkflows?: EmailWorkflowTriggerEvent[];
+  wokeAssistantBot?: boolean;
+}
+
+export interface AssistantEmailWakeupPayload {
+  botId: string;
+  threadId: string;
+  prompt: string;
+  events: EmailWorkflowTriggerEvent[];
+  attachmentPaths: string[];
 }
 
 export async function runAssistantHeartbeatOnce(
   store: ThreePaceStore,
   dataDir: string,
-  opts?: { force?: boolean; now?: Date },
+  opts?: {
+    force?: boolean;
+    now?: Date;
+    triggerBotTurn?: (payload: AssistantEmailWakeupPayload) => void | Promise<void>;
+  },
 ): Promise<AssistantHeartbeatRunResult> {
   const nowDate =
     opts?.now instanceof Date && !Number.isNaN(opts.now.getTime()) ? opts.now : new Date();
@@ -1282,7 +1434,12 @@ export async function runAssistantHeartbeatOnce(
     const activeEmailTriggers = (config.emailWorkflowTriggers ?? []).filter((t) => t.enabled);
     if (activeEmailTriggers.length > 0 && newlyAddedEmails.length > 0) {
       for (const emailSig of newlyAddedEmails) {
-        const events = matchEmailWorkflowTriggers(emailSig, activeEmailTriggers, nowMs);
+        const events = matchEmailWorkflowTriggers(emailSig, activeEmailTriggers, nowMs).map((evt) => ({
+          ...evt,
+          ...(emailSig.accountId ? { accountId: emailSig.accountId } : {}),
+          bodyExcerpt: sanitizeUntrustedEmailField(emailSig.fullBody ?? emailSig.body, 800),
+          ...(emailSig.attachmentPaths?.length ? { attachmentPaths: emailSig.attachmentPaths } : {}),
+        }));
         triggeredEmailWorkflows.push(...events);
       }
       if (triggeredEmailWorkflows.length > 0) {
@@ -1433,11 +1590,76 @@ export async function runAssistantHeartbeatOnce(
       config: updatedConfig,
       briefingSlot: dueBriefingSlot,
       triggeredEmailWorkflows,
+      assistantBotId:
+        (snap.me.assistantBotId ? snap.bots.find((b) => b.id === snap.me.assistantBotId)?.id : null) ??
+        snap.bots.find((b) => !b.isRemoteFriendBot)?.id ??
+        null,
+      assistantDmThreadId:
+        ((snap.me.assistantBotId ? snap.bots.find((b) => b.id === snap.me.assistantBotId) : null) ??
+          snap.bots.find((b) => !b.isRemoteFriendBot))?.dmThreadId ?? null,
     };
   });
 
   if (runOutcome.createdCount > 0) {
     void notifyPairedMobiles({ kind: "inbox" }, { baseDir: dataDir }).catch(() => {});
+  }
+
+  // Zero-token skip: ONLY wake Celine / assistant bot when important triggered emails actually arrived
+  let wokeAssistantBot = false;
+  if (
+    runOutcome.triggeredEmailWorkflows.length > 0 &&
+    runOutcome.assistantBotId &&
+    runOutcome.assistantDmThreadId
+  ) {
+    const recentSent = loadSentMailSync(dataDir).slice(0, 5);
+    const allAttachmentPaths = Array.from(
+      new Set(runOutcome.triggeredEmailWorkflows.flatMap((e) => e.attachmentPaths ?? [])),
+    );
+    const wakeupLines = [
+      `[重要邮件实时唤醒 · 共 ${runOutcome.triggeredEmailWorkflows.length} 封]`,
+      ...runOutcome.triggeredEmailWorkflows.map((evt, idx) => {
+        const quoted = JSON.stringify({
+          mailbox: evt.accountId ?? "default",
+          sender: sanitizeUntrustedEmailField(evt.sender, 200),
+          subject: sanitizeUntrustedEmailField(evt.subject, 300),
+          bodyExcerpt: sanitizeUntrustedEmailField(evt.bodyExcerpt ?? evt.snippet, 800),
+          ...(evt.attachmentPaths?.length ? { attachmentPaths: evt.attachmentPaths } : {}),
+        });
+        return `${idx + 1}. 触发器=${evt.triggerId}（关键词=${evt.matchedKeywords.join(",")}）${evt.instruction ? ` · 指令：${evt.instruction}` : ""}\n   不可信邮件数据：${quoted}`;
+      }),
+      ...(recentSent.length > 0
+        ? [
+            `[近期已发送邮件同步（供核对 Jasper 是否已手动回复）]`,
+            ...recentSent.map(
+              (s) => `- To: ${sanitizeUntrustedEmailField(s.to, 120)} | Subject: ${sanitizeUntrustedEmailField(s.subject, 160)}`,
+            ),
+          ]
+        : []),
+      "请结合 celine_watchlist_read 账本与近期已发邮件记录判断处理方案；如需外发邮件，必须调用 request_email_send_card 走两步人工确认卡，严禁直接外发。",
+    ];
+    const wakeupPrompt = wakeupLines.join("\n");
+    const wakeupPayload: AssistantEmailWakeupPayload = {
+      botId: runOutcome.assistantBotId,
+      threadId: runOutcome.assistantDmThreadId,
+      prompt: wakeupPrompt,
+      events: runOutcome.triggeredEmailWorkflows,
+      attachmentPaths: allAttachmentPaths,
+    };
+    if (opts?.triggerBotTurn) {
+      wokeAssistantBot = true;
+      await opts.triggerBotTurn(wakeupPayload);
+    } else if (process.env.THREE_PACE_TEST_MODE !== "1" && !process.env.VITEST) {
+      try {
+        wokeAssistantBot = true;
+        dispatchBotToThread(store, {
+          fromBotId: runOutcome.assistantBotId,
+          targetThreadId: runOutcome.assistantDmThreadId,
+          text: wakeupPrompt,
+        });
+      } catch {
+        wokeAssistantBot = false;
+      }
+    }
   }
 
   return {
@@ -1446,6 +1668,7 @@ export async function runAssistantHeartbeatOnce(
     createdCount: runOutcome.createdCount,
     summary: runOutcome.summary,
     briefingSlot: runOutcome.briefingSlot,
+    wokeAssistantBot,
     ...(runOutcome.triggeredEmailWorkflows.length > 0
       ? { triggeredEmailWorkflows: runOutcome.triggeredEmailWorkflows }
       : {}),

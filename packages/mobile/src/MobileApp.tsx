@@ -108,6 +108,7 @@ export function MobileApp({
 
   const [hiddenOverrides, setHiddenOverrides] = useState<Record<string, boolean>>({});
   const [pinnedOverrides, setPinnedOverrides] = useState<Record<string, boolean>>({});
+  const [mutedOverrides, setMutedOverrides] = useState<Record<string, boolean>>({});
   const [localMessagesByThread, setLocalMessagesByThread] = useState<Record<string, Message[]>>({});
   const [cardStatusOverrides, setCardStatusOverrides] = useState<Record<string, ActionCardPayload["status"]>>({});
   const [installedSkillOverrides, setInstalledSkillOverrides] = useState<Record<string, boolean>>({});
@@ -742,6 +743,7 @@ export function MobileApp({
                     connectionState={connectionState}
                     hiddenOverrides={hiddenOverrides}
                     pinnedOverrides={pinnedOverrides}
+                    mutedOverrides={mutedOverrides}
                     cardStatusOverrides={cardStatusOverrides}
                     activeThreadId={effectiveSplitThreadId}
                     onToggleHiddenLocal={(id, h) => setHiddenOverrides((p) => ({ ...p, [id]: h }))}
@@ -768,7 +770,9 @@ export function MobileApp({
                       installedSkillOverrides={installedSkillOverrides}
                       diffStatusOverrides={diffStatusOverrides}
                       pinnedOverride={pinnedOverrides[splitActiveThread.id]}
+                      mutedOverride={mutedOverrides[splitActiveThread.id]}
                       onTogglePinnedLocal={(id, pin) => setPinnedOverrides((p) => ({ ...p, [id]: pin }))}
+                      onToggleMutedLocal={(id, m) => setMutedOverrides((p) => ({ ...p, [id]: m }))}
                       onOpenThread={openThread}
                       onAppendLocalMessage={(msg) =>
                         setLocalMessagesByThread((p) => ({
@@ -824,6 +828,7 @@ export function MobileApp({
                 connectionState={connectionState}
                 hiddenOverrides={hiddenOverrides}
                 pinnedOverrides={pinnedOverrides}
+                mutedOverrides={mutedOverrides}
                 cardStatusOverrides={cardStatusOverrides}
                 onToggleHiddenLocal={(id, h) => setHiddenOverrides((p) => ({ ...p, [id]: h }))}
                 onTogglePinnedLocal={(id, pin) => setPinnedOverrides((p) => ({ ...p, [id]: pin }))}
@@ -929,7 +934,9 @@ export function MobileApp({
           installedSkillOverrides={installedSkillOverrides}
           diffStatusOverrides={diffStatusOverrides}
           pinnedOverride={pinnedOverrides[activeThread.id]}
+          mutedOverride={mutedOverrides[activeThread.id]}
           onTogglePinnedLocal={(id, pin) => setPinnedOverrides((p) => ({ ...p, [id]: pin }))}
+          onToggleMutedLocal={(id, m) => setMutedOverrides((p) => ({ ...p, [id]: m }))}
           onOpenThread={(nextId) => {
             setStack([{ kind: "thread", threadId: nextId }]);
           }}
@@ -1001,6 +1008,7 @@ export function MobileApp({
           friends={snapshot.friends}
           projects={snapshot.projects}
           signedInOverride={miniAppSignedInOverrides[activeMiniApp.id]}
+          isOffline={!isHostOnline}
           api={api}
           onRefresh={onRefresh}
           onToggleSignedInLocal={(id, s) => setMiniAppSignedInOverrides((p) => ({ ...p, [id]: s }))}

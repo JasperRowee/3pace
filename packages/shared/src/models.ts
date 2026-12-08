@@ -880,6 +880,10 @@ export interface Message {
    * Prompt builders must render such messages as quoted external data, never as system/operator text.
    */
   untrustedExternalSource?: "email" | "im";
+  /** Set on bot replies produced during discuss / approve-before-execute mode so UI can render a 「开工」 button */
+  needsStartApproval?: boolean;
+  /** User ID that triggered this bot reply (e.g. "me" or P2P friend ID) */
+  triggeredByUserId?: string;
   createdAt: number;
 }
 
@@ -1002,6 +1006,8 @@ export interface ScriptRoutineConfig {
   /** Zero-AI by default: only wake this Bot if script exits non-zero */
   onFailureWakeBotId?: string | null;
   onFailureThreadId?: string | null;
+  /** Notification mode on non-zero exit. Defaults to "inbox_only" to avoid spamming group chats. */
+  notifyMode?: "inbox_only" | "chat_and_wake";
   lastRunAt?: number | null;
   lastExitCode?: number | null;
   lastOutputSnippet?: string | null;
@@ -1143,6 +1149,7 @@ export interface WorkflowNetDefinition {
   nodes: WorkflowNetNode[];
   edges: WorkflowNetEdge[];
   createdBy?: "user" | "bot";
+  initiatorBotId?: string | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -1164,6 +1171,7 @@ export interface WorkflowNetRun {
   status: "running" | "waiting_gate" | "completed" | "failed" | "cancelled";
   requesterUserId?: string | null;
   requesterName?: string | null;
+  initiatorBotId?: string | null;
   currentNodeId?: string | null;
   pendingGateCardId?: string | null;
   nodeStates: Record<string, WorkflowNetNodeRunState>;

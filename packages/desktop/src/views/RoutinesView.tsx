@@ -1,13 +1,14 @@
 import type { EngineAccountStatus, RoutineItem } from "@3pace/shared";
 import { Button, Modal, SelectMenu, cn } from "@3pace/ui";
-import { ChevronDown, Clock, ListChecks, Plus } from "lucide-react";
+import { ChevronDown, Clock, ListChecks, Network, Plus, Zap } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { desktopApi } from "../lib/api.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
+import { EventTriggersTab } from "./plans/EventTriggersTab.tsx";
 import { MonthRoutinesTab } from "./plans/MonthRoutinesTab.tsx";
 import { PlanEditorModal } from "./plans/PlanEditorModal.tsx";
-import { ScriptRoutinesTab } from "./plans/ScriptRoutinesTab.tsx";
 import { SubscriptionBillingModal } from "./plans/SubscriptionBillingModal.tsx";
+import { WorkflowNetworkTab } from "./plans/WorkflowNetworkTab.tsx";
 import {
   LOCAL_TZ,
   buildConnectedQuotaCards,
@@ -88,7 +89,7 @@ export function RoutinesView() {
   const [activeTab, setActiveTab] = useState<PlansTab>(() => {
     try {
       const initial = window.sessionStorage.getItem("3pace:routines-initial-tab");
-      if (initial === "routines" || initial === "plans") {
+      if (initial === "routines" || initial === "plans" || initial === "automations" || initial === "network") {
         window.sessionStorage.removeItem("3pace:routines-initial-tab");
         return initial;
       }
@@ -194,7 +195,7 @@ export function RoutinesView() {
   useEffect(() => {
     const onOpenTab = (ev: Event) => {
       const tab = (ev as CustomEvent<{ tab?: PlansTab }>).detail?.tab;
-      if (tab === "routines" || tab === "plans") {
+      if (tab === "routines" || tab === "plans" || tab === "automations" || tab === "network") {
         setActiveTab(tab);
       }
     };
@@ -498,6 +499,61 @@ export function RoutinesView() {
     }
   };
 
+  const allScriptRoutines = snapshot.scriptRoutines ?? [];
+  const allEventTriggers = snapshot.eventTriggers ?? [];
+
+  // Strict 2-category split:
+  // 1) Scheduled (定时任务): ANY item with a trigger time / cron / interval
+  const scheduledScripts = useMemo(
+    () => allScriptRoutines.filter((s) => Boolean(s.schedule && s.schedule.trim())),
+    [allScriptRoutines],
+  );
+  const scheduledTriggers = useMemo(
+    () => allEventTriggers.filter((t) => t.source === "cron" && Boolean(t.matchFilter?.trim())),
+    [allEventTriggers],
+  );
+  // 2) Automations (自动化): ALL non-scheduled items (event / email / manual scripts)
+  const automationTriggers = useMemo(
+    () => allEventTriggers.filter((t) => !(t.source === "cron" && Boolean(t.matchFilter?.trim()))),
+    [allEventTriggers],
+  );
+  const manualScripts = useMemo(
+    () => allScriptRoutines.filter((s) => !s.schedule || !s.schedule.trim()),
+    [allScriptRoutines],
+  );
+
+  const scheduledTotalCount =
+    snapshot.routines.length + scheduledScripts.length + scheduledTriggers.length;
+  const automationsTotalCount = automationTriggers.length + manualScripts.length;
+
+  const handleRunScript = async (id: string) => {
+    setRunningId(id);
+    try {
+      await desktopApi.runScriptRoutine(id);
+      await refreshSnapshot();
+    } finally {
+      setRunningId(null);
+    }
+  };
+
+  const handleToggleScript = async (id: string, enabled: boolean) => {
+    await desktopApi.updateScriptRoutine(id, { enabled });
+    await refreshSnapshot();
+  };
+
+  const handleUpdateScriptNotifyMode = async (
+    id: string,
+    notifyMode: "inbox_only" | "chat_and_wake",
+  ) => {
+    await desktopApi.updateScriptRoutine(id, { notifyMode } as Parameters<typeof desktopApi.updateScriptRoutine>[1]);
+    await refreshSnapshot();
+  };
+
+  const handleDeleteScript = async (id: string) => {
+    await desktopApi.deleteScriptRoutine(id);
+    await refreshSnapshot();
+  };
+
   const billingChipLabel =
     billingTotals.totalUsd > 0
       ? `订阅 · 本月预计 ${formatMoneyAmount(billingTotals.totalUsd, "USD")}`
@@ -525,7 +581,7 @@ export function RoutinesView() {
                 计划
               </h1>
 
-              {/* 2-Tab Crisp Swiss Segmented Switcher (AI Plans & Scheduled Routines) */}
+              {/* Crisp Swiss Segmented Switcher: 待办与提醒 / 定时任务 / 自动化 / 工作流网络 */}
               <div
                 role="tablist"
                 aria-label="计划视图切换"
@@ -538,8 +594,20 @@ export function RoutinesView() {
                     {
                       id: "routines" as const,
                       label: "定时任务",
-                      count: snapshot.routines.length + (snapshot.scriptRoutines?.length ?? 0),
+                      count: scheduledTotalCount,
                       Icon: Clock,
+                    },
+                    {
+                      id: "automations" as const,
+                      label: "自动化",
+                      count: automationsTotalCount,
+                      Icon: Zap,
+                    },
+                    {
+                      id: "network" as const,
+                      label: "工作流网络",
+                      count: 0,
+                      Icon: Network,
                     },
                   ] as const
                 ).map(({ id, label, count, Icon }) => {
@@ -657,41 +725,81 @@ export function RoutinesView() {
               onDispatchPlan={handleDispatchPlan}
               onEditSubscription={openBillingModal}
             />
-          ) : (
-            <div className="flex flex-col gap-8">
-              <MonthRoutinesTab
-                routines={snapshot.routines}
-                quotaCards={quotaCards}
+          ) : activeTab === "automations" ? (
+            <div className="flex flex-col gap-6">
+              <EventTriggersTab
+                initialItems={automationTriggers}
                 bots={snapshot.bots}
                 groups={snapshot.groups}
-                nowMs={nowMs}
-                runningId={runningId}
-                deletingRoutineId={deletingRoutineId}
-                onRunNow={handleRunNow}
-                onToggleRoutine={handleToggleRoutine}
-                onUpdateRoutine={handleUpdateRoutine}
-                onBatchToggleRoutines={handleBatchToggleRoutines}
-                onEditRoutine={openEditRoutineModal}
-                onDeleteRoutine={handleDeleteRoutine}
-                onOpenCreate={openCreateRoutineModal}
-                onGoToMessages={() => setActiveSection("messages")}
-                onEditSubscription={openBillingModal}
+                threads={snapshot.threads}
+                skills={snapshot.skills}
+                onRefreshSnapshot={refreshSnapshot}
               />
-
-              {/* Unified Pure-Code Scheduled Scripts Section */}
-              <section
-                className="flex flex-col gap-3 pt-6"
-                style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
-              >
-                <ScriptRoutinesTab
-                  initialItems={snapshot.scriptRoutines ?? []}
-                  bots={snapshot.bots}
-                  groups={snapshot.groups}
-                  threads={snapshot.threads}
-                  onRefreshSnapshot={refreshSnapshot}
-                />
-              </section>
+              {manualScripts.length > 0 ? (
+                <section
+                  className="flex flex-col gap-2 pt-4"
+                  style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+                >
+                  <h2 style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                    手动 / 非定时脚本 ({manualScripts.length})
+                  </h2>
+                  <div className="flex flex-col" style={{ borderTop: "0.5px solid var(--edge-hairline)" }}>
+                    {manualScripts.map((sc) => (
+                      <div
+                        key={sc.id}
+                        className="flex items-center justify-between gap-3 py-2.5"
+                        style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+                      >
+                        <div className="min-w-0">
+                          <div className="text-[13.5px] font-medium text-[var(--ink-primary)]">{sc.name}</div>
+                          <div className="truncate font-mono-code text-[11.5px] text-[var(--ink-tertiary)]">
+                            {sc.command}
+                          </div>
+                        </div>
+                        <Button size="xs" variant="secondary" onClick={() => void handleRunScript(sc.id)}>
+                          运行
+                        </Button>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              ) : null}
             </div>
+          ) : activeTab === "network" ? (
+            <WorkflowNetworkTab
+              routines={snapshot.routines}
+              scriptRoutines={allScriptRoutines}
+              eventTriggers={allEventTriggers}
+              bots={snapshot.bots}
+              groups={snapshot.groups}
+              onJumpToTab={(tab) => setActiveTab(tab)}
+              onOpenThread={(threadId) => openThread(threadId)}
+            />
+          ) : (
+            <MonthRoutinesTab
+              routines={snapshot.routines}
+              scheduledScripts={scheduledScripts}
+              scheduledTriggers={scheduledTriggers}
+              quotaCards={quotaCards}
+              bots={snapshot.bots}
+              groups={snapshot.groups}
+              nowMs={nowMs}
+              runningId={runningId}
+              deletingRoutineId={deletingRoutineId}
+              onRunNow={handleRunNow}
+              onToggleRoutine={handleToggleRoutine}
+              onUpdateRoutine={handleUpdateRoutine}
+              onBatchToggleRoutines={handleBatchToggleRoutines}
+              onEditRoutine={openEditRoutineModal}
+              onDeleteRoutine={handleDeleteRoutine}
+              onOpenCreate={openCreateRoutineModal}
+              onRunScript={handleRunScript}
+              onToggleScript={handleToggleScript}
+              onUpdateScriptNotifyMode={handleUpdateScriptNotifyMode}
+              onDeleteScript={handleDeleteScript}
+              onGoToMessages={() => setActiveSection("messages")}
+              onEditSubscription={openBillingModal}
+            />
           )}
         </div>
       </div>

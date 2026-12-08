@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import type { Bot, Friend, ThreadSummary } from "@3pace/shared";
 import { BotAvatar, GroupAvatar, PersonAvatar } from "@3pace/ui";
-import { EyeOff, Pin, PinOff } from "lucide-react";
+import { BellOff, EyeOff, Pin, PinOff } from "lucide-react";
 import { resolveAuthedMediaUrl } from "../api.ts";
 import { formatShortTime } from "../format.ts";
 import { formatBotPhaseWithActivity, isBotTurnActive } from "../lib/botTurnPhase.ts";
@@ -12,6 +12,7 @@ export interface ChatThreadRowProps {
   bot?: Bot;
   groupBots?: Bot[];
   friend?: Friend;
+  muted?: boolean;
   isSelected?: boolean;
   isActionsOpen: boolean;
   onToggleActions: () => void;
@@ -51,6 +52,7 @@ export function ChatThreadRow({
   bot,
   groupBots = [],
   friend,
+  muted,
   isSelected = false,
   isActionsOpen,
   onToggleActions,
@@ -278,6 +280,17 @@ export function ChatThreadRow({
               </span>
             )}
             {thread.pinned && <Pin size={11} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />}
+            {(muted ??
+              Boolean(
+                (thread as ThreadSummary & { muted?: boolean; notifyMode?: string }).muted ||
+                  (thread as ThreadSummary & { notifyMode?: string }).notifyMode === "muted",
+              )) && (
+              <BellOff
+                size={11.5}
+                aria-label="已免打扰"
+                style={{ color: "var(--m-ink-3)", opacity: 0.78, flexShrink: 0 }}
+              />
+            )}
             <span
               className="tp-tabular"
               style={{ marginLeft: "auto", fontSize: 11.5, color: "var(--m-ink-3)", flexShrink: 0 }}
@@ -311,27 +324,35 @@ export function ChatThreadRow({
                 </span>
               );
             })()}
-            {thread.unreadCount > 0 && (
-              <span
-                className="tp-tabular"
-                style={{
-                  minWidth: 19,
-                  height: 19,
-                  padding: "0 5.5px",
-                  borderRadius: 999,
-                  background: "var(--m-capsule-bg)",
-                  color: "var(--m-capsule-ink)",
-                  fontSize: 11,
-                  fontWeight: 700,
-                  display: "inline-flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                  flexShrink: 0,
-                }}
-              >
-                {thread.unreadCount}
-              </span>
-            )}
+            {thread.unreadCount > 0 && (() => {
+              const isMuted =
+                muted ??
+                Boolean(
+                  (thread as ThreadSummary & { muted?: boolean; notifyMode?: string }).muted ||
+                    (thread as ThreadSummary & { notifyMode?: string }).notifyMode === "muted",
+                );
+              return (
+                <span
+                  className="tp-tabular"
+                  style={{
+                    minWidth: 19,
+                    height: 19,
+                    padding: "0 5.5px",
+                    borderRadius: 999,
+                    background: isMuted ? "var(--m-subtle)" : "var(--m-capsule-bg)",
+                    color: isMuted ? "var(--m-ink-3)" : "var(--m-capsule-ink)",
+                    fontSize: 11,
+                    fontWeight: isMuted ? 600 : 700,
+                    display: "inline-flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    flexShrink: 0,
+                  }}
+                >
+                  {thread.unreadCount}
+                </span>
+              );
+            })()}
           </div>
         </div>
       </div>

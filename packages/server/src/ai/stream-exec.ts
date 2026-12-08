@@ -1247,9 +1247,19 @@ export async function runCliEngine(
     });
     run.child = child;
     let accumulated = "";
+    let currentSegment = "";
+    const preToolSegments: string[] = [];
     let stdoutBuf = "";
     let stderrText = "";
     let lastSessionId = "";
+
+    const flushPreToolSegment = () => {
+      const trimmed = currentSegment.trim();
+      if (trimmed) {
+        preToolSegments.push(trimmed);
+        currentSegment = "";
+      }
+    };
 
     const handleLine = (line: string) => {
       const events = parseCliEvent(engine, line);
@@ -1260,16 +1270,22 @@ export async function runCliEngine(
             options?.onSessionId?.(evt.sessionId);
           }
         } else if (evt.kind === "status") {
+          if (/^(?:调用|执行|读取|编辑|运行|搜索|查看|检查)/.test(evt.statusText.trim())) {
+            flushPreToolSegment();
+          }
           options?.onStatus?.(evt.statusText);
         } else if (evt.kind === "tool_event") {
+          flushPreToolSegment();
           options?.onToolEvent?.(evt.tool);
         } else if (evt.kind === "usage") {
           options?.onUsage?.(evt.usage);
         } else if (evt.kind === "text") {
-          const merged = mergeStreamTextChunk(accumulated, evt.text, engine);
-          accumulated = merged.next;
-          if (merged.delta) {
-            onDelta(merged.delta);
+          const mergedAll = mergeStreamTextChunk(accumulated, evt.text, engine);
+          accumulated = mergedAll.next;
+          const mergedSeg = mergeStreamTextChunk(currentSegment, evt.text, engine);
+          currentSegment = mergedSeg.next;
+          if (mergedSeg.delta) {
+            onDelta(mergedSeg.delta);
           }
         }
       }
@@ -1309,11 +1325,15 @@ export async function runCliEngine(
       if (stdoutBuf.trim()) {
         handleLine(stdoutBuf);
       }
-      if (run.controller.signal.aborted) return resolve(accumulated);
-      if (code !== 0 && !accumulated.trim()) {
+      if (run.controller.signal.aborted) {
+        return resolve(currentSegment.trim() || preToolSegments.join("\n\n").trim() || accumulated);
+      }
+      const finalResolved =
+        currentSegment.trim() || preToolSegments.join("\n\n").trim() || accumulated.trim();
+      if (code !== 0 && !finalResolved) {
         return reject(new Error(`${engine} exited with code ${code}: ${stderrText.slice(0, 240)}`));
       }
-      resolve(dedupeRepeatedFinalText(accumulated.trim()));
+      resolve(dedupeRepeatedFinalText(finalResolved));
     });
   });
 }
@@ -1686,6 +1706,8 @@ export async function runOpenAiStream(
   };
 
   let fullAccumulated = "";
+  const preToolNarrations: string[] = [];
+  let postToolFinalText = "";
   let toolsEnabled = useTools;
 
   for (let iter = 0; iter < maxIterations; iter += 1) {
@@ -1730,7 +1752,15 @@ export async function runOpenAiStream(
     }
 
     if (!toolsEnabled || !options?.toolExecutor || turnResult.toolCalls.length === 0) {
+      if (turnResult.text.trim()) {
+        postToolFinalText = turnResult.text.trim();
+      }
       break;
+    }
+
+    // Multi-step tool turn: keep pre-tool narration out of the final answer body
+    if (turnResult.text.trim()) {
+      preToolNarrations.push(turnResult.text.trim());
     }
 
     messages.push({
@@ -1779,7 +1809,7 @@ export async function runOpenAiStream(
     }
   }
 
-  return fullAccumulated.trim();
+  return postToolFinalText || preToolNarrations.join("\n\n").trim() || fullAccumulated.trim();
 }
 
 export async function runOpenAiCompatEngineStream(

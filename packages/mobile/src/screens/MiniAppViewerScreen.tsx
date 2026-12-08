@@ -1,5 +1,4 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { createPortal } from "react-dom";
 import {
   isLocalMiniAppUrl,
   normalizeMiniAppPermissions,
@@ -14,14 +13,17 @@ import {
   ArrowLeft,
   Check,
   CheckCircle2,
+  ChevronLeft,
   ExternalLink,
   Globe,
   Loader2,
+  Lock,
   LogOut,
   Maximize2,
   Minimize2,
   Play,
   RefreshCw,
+  RotateCw,
   Share2,
   Shield,
   ShieldCheck,
@@ -32,12 +34,23 @@ import type { MobileApiClient } from "../api.ts";
 import { SwipeBackScreen } from "../components/SwipeBackScreen.tsx";
 import { MobileShareSheet } from "./MobileShareSheet.tsx";
 
+export type MiniAppAccessPolicy = "normal" | "automation_only" | "readonly_locked";
+
+type MiniAppPermsWithPolicy = MiniAppPermissions & {
+  accessPolicy?: MiniAppAccessPolicy;
+};
+
+type MiniAppItemWithPolicy = MiniAppItem & {
+  accessPolicy?: MiniAppAccessPolicy;
+};
+
 export interface MiniAppViewerScreenProps {
   app: MiniAppItem;
   bots?: Bot[];
   friends?: Friend[];
   projects?: Project[];
   signedInOverride?: boolean;
+  isOffline?: boolean;
   api: MobileApiClient;
   onRefresh?: () => Promise<void>;
   onToggleSignedInLocal: (appId: string, signedIn: boolean) => void;
@@ -53,6 +66,10 @@ interface NativeMiniAppBridge {
   }) => void;
 }
 
+interface NativeOrientationBridge {
+  postMessage?: (msg: { mode: "landscape" | "portrait" }) => void;
+}
+
 function getNativeMiniAppBridge(): NativeMiniAppBridge | null {
   if (typeof window === "undefined") return null;
   const bridge = (
@@ -63,10 +80,78 @@ function getNativeMiniAppBridge(): NativeMiniAppBridge | null {
   return bridge?.postMessage ? bridge : null;
 }
 
+function postNativeOrientation(mode: "landscape" | "portrait"): void {
+  if (typeof window === "undefined") return;
+  try {
+    const bridge = (
+      window as unknown as {
+        webkit?: { messageHandlers?: { threePaceOrientation?: NativeOrientationBridge } };
+      }
+    ).webkit?.messageHandlers?.threePaceOrientation;
+    bridge?.postMessage?.({ mode });
+  } catch {
+    // Safe no-op on web
+  }
+}
+
 function isLandscapeViewport(): boolean {
   if (typeof window === "undefined") return false;
   return window.innerWidth > window.innerHeight && window.innerWidth >= 520;
 }
+
+const MINIAPP_HTML_CACHE_PREFIX = "3pace_miniapp_html_";
+
+function readCachedMiniAppHtml(appId: string): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    return window.localStorage.getItem(`${MINIAPP_HTML_CACHE_PREFIX}${appId}`);
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedMiniAppHtml(appId: string, html: string): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(`${MINIAPP_HTML_CACHE_PREFIX}${appId}`, html);
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function injectOfflineMobileHint(html: string): string {
+  const hintScript =
+    '<script>window.threePaceApp = Object.assign(window.threePaceApp || {}, { device: "mobile", isMobile: true, offline: true });</script>';
+  if (/<head(\s[^>]*)?>/i.test(html)) {
+    return html.replace(/<head(\s[^>]*)?>/i, (m) => `${m}${hintScript}`);
+  }
+  if (/<html(\s[^>]*)?>/i.test(html)) {
+    return html.replace(/<html(\s[^>]*)?>/i, (m) => `${m}${hintScript}`);
+  }
+  return `${hintScript}${html}`;
+}
+
+function resolveAccessPolicy(app: MiniAppItem, perms: MiniAppPermissions): MiniAppAccessPolicy {
+  const fromPerms = (perms as MiniAppPermsWithPolicy).accessPolicy;
+  if (fromPerms === "automation_only" || fromPerms === "readonly_locked" || fromPerms === "normal") {
+    return fromPerms;
+  }
+  const fromApp = (app as MiniAppItemWithPolicy).accessPolicy;
+  if (fromApp === "automation_only" || fromApp === "readonly_locked" || fromApp === "normal") {
+    return fromApp;
+  }
+  return "normal";
+}
+
+const ACCESS_POLICY_OPTIONS: ReadonlyArray<{
+  value: MiniAppAccessPolicy;
+  label: string;
+  hint: string;
+}> = [
+  { value: "normal", label: "正常", hint: "按下方读写权限与确认卡策略运行" },
+  { value: "automation_only", label: "仅允许自动化", hint: "仅定时任务/自动化可操作，对话 Bot 受限" },
+  { value: "readonly_locked", label: "全局只读锁", hint: "禁止任何写入与修改，仅允许读取查看" },
+];
 
 export function MiniAppViewerScreen({
   app,
@@ -74,6 +159,7 @@ export function MiniAppViewerScreen({
   friends = [],
   projects = [],
   signedInOverride,
+  isOffline = false,
   api,
   onRefresh,
   onToggleSignedInLocal,
@@ -81,6 +167,7 @@ export function MiniAppViewerScreen({
 }: MiniAppViewerScreenProps) {
   const signedIn = signedInOverride ?? app.sessionSignedIn;
   const [iframeKey, setIframeKey] = useState(0);
+  const [renderVersion, setRenderVersion] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
   const [launching, setLaunching] = useState(false);
   const [stopping, setStopping] = useState(false);
@@ -88,63 +175,263 @@ export function MiniAppViewerScreen({
   const [permSheetOpen, setPermSheetOpen] = useState(false);
   const [shareSheetOpen, setShareSheetOpen] = useState(false);
   const [savingPerms, setSavingPerms] = useState(false);
-  const [isFullscreen, setIsFullscreen] = useState(() => isLandscapeViewport());
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [orientationMode, setOrientationMode] = useState<"landscape" | "portrait">("portrait");
+  const [navigatorOffline, setNavigatorOffline] = useState<boolean>(
+    () => typeof navigator !== "undefined" && navigator.onLine === false,
+  );
+  const [cachedHtml, setCachedHtml] = useState<string | null>(() =>
+    app.kind === "html" ? app.htmlContent || readCachedMiniAppHtml(app.id) : null,
+  );
+
+  // Fullscreen auto-collapsing & vertically draggable edge handle state
+  const [edgeBarExpanded, setEdgeBarExpanded] = useState(false);
+  const [edgeTopPct, setEdgeTopPct] = useState(38);
+  const edgeCollapseTimerRef = useRef<number | null>(null);
+  const edgeDragRef = useRef<{
+    active: boolean;
+    startY: number;
+    startTopPct: number;
+    moved: boolean;
+  }>({ active: false, startY: 0, startTopPct: 38, moved: false });
+  const manualExitFullscreenRef = useRef(false);
   const lastLandscapeRef = useRef(isLandscapeViewport());
 
   const normalizedPerms = useMemo(() => normalizeMiniAppPermissions(app), [app]);
-  const [draftPerms, setDraftPerms] = useState<MiniAppPermissions>(normalizedPerms);
+  const [draftPerms, setDraftPerms] = useState<MiniAppPermsWithPolicy>(() => ({
+    ...normalizedPerms,
+    accessPolicy: resolveAccessPolicy(app, normalizedPerms),
+  }));
 
   useEffect(() => {
-    setDraftPerms(normalizedPerms);
-  }, [normalizedPerms]);
+    setDraftPerms({
+      ...normalizedPerms,
+      accessPolicy: resolveAccessPolicy(app, normalizedPerms),
+    });
+  }, [app, normalizedPerms]);
 
-  const isHtmlApp = app.kind === "html" && Boolean(app.htmlContent);
+  // Cache HTML content for offline playback whenever available
+  useEffect(() => {
+    if (app.kind !== "html") {
+      setCachedHtml(null);
+      return;
+    }
+    if (app.htmlContent) {
+      writeCachedMiniAppHtml(app.id, app.htmlContent);
+      setCachedHtml(app.htmlContent);
+    } else {
+      setCachedHtml(readCachedMiniAppHtml(app.id));
+    }
+  }, [app.id, app.kind, app.htmlContent]);
+
+  // Track browser online/offline state
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onOnline = () => setNavigatorOffline(false);
+    const onOffline = () => setNavigatorOffline(true);
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+    };
+  }, []);
+
+  // Reset renderVersion only when switching to a different MiniApp
+  useEffect(() => {
+    setRenderVersion(0);
+    setIframeKey(0);
+    manualExitFullscreenRef.current = false;
+  }, [app.id]);
+
+  const effectiveOffline = isOffline || navigatorOffline;
+  const effectiveHtmlContent = app.htmlContent || cachedHtml;
+  const isHtmlApp = app.kind === "html" && Boolean(effectiveHtmlContent);
   const isLocalApp =
     !isHtmlApp && (isLocalMiniAppUrl(app.url) || Boolean(app.localPath) || Boolean(app.startCommand));
   const isExternalWebApp = !isHtmlApp && !isLocalApp && Boolean(app.url);
   const hasLocalServiceControl = Boolean(app.startCommand?.trim() || app.localPath?.trim());
   const hasIframe = isHtmlApp || isLocalApp || (isExternalWebApp && Boolean(app.url));
 
-  // Auto-enter fullscreen on landscape rotation (allowing manual toggle/exit anytime)
+  // Only auto-enter fullscreen on real orientation change (never on keyboard/tiny resize),
+  // and respect manual fullscreen exit until orientation returns to portrait.
   useEffect(() => {
     if (!hasIframe || typeof window === "undefined") return;
     let orientationTimer: number | null = null;
-    const syncLandscape = () => {
+    const syncOrientation = () => {
       const nextLandscape = isLandscapeViewport();
-      if (nextLandscape && !lastLandscapeRef.current) {
+      if (!nextLandscape) {
+        manualExitFullscreenRef.current = false;
+      } else if (!lastLandscapeRef.current && !manualExitFullscreenRef.current) {
         setIsFullscreen(true);
       }
       lastLandscapeRef.current = nextLandscape;
     };
     const handleOrientationChange = () => {
-      syncLandscape();
+      syncOrientation();
       if (orientationTimer !== null) window.clearTimeout(orientationTimer);
       orientationTimer = window.setTimeout(() => {
         orientationTimer = null;
-        syncLandscape();
-      }, 120);
+        syncOrientation();
+      }, 160);
     };
-    window.addEventListener("resize", syncLandscape);
     window.addEventListener("orientationchange", handleOrientationChange);
+    const screenOrientation = window.screen?.orientation;
+    screenOrientation?.addEventListener?.("change", handleOrientationChange);
     return () => {
       if (orientationTimer !== null) window.clearTimeout(orientationTimer);
-      window.removeEventListener("resize", syncLandscape);
       window.removeEventListener("orientationchange", handleOrientationChange);
+      screenOrientation?.removeEventListener?.("change", handleOrientationChange);
     };
   }, [hasIframe]);
 
+  // Stabilized render URL: does NOT change on routine app.updatedAt snapshot ticks;
+  // only changes when app.id changes or user explicitly taps refresh (renderVersion).
   const authedRenderUrl = useMemo(
     () =>
       api.buildAuthedUrl(
-        `/api/mini-apps/${encodeURIComponent(app.id)}/render?v=${encodeURIComponent(String(app.updatedAt || 0))}`,
+        `/api/mini-apps/${encodeURIComponent(app.id)}/render${renderVersion > 0 ? `?v=${renderVersion}` : ""}`,
       ),
-    [api, app.id, app.updatedAt],
+    [api, app.id, renderVersion],
   );
 
   const authedProxyUrl = useMemo(
     () => api.buildAuthedUrl(`/api/mini-apps/${encodeURIComponent(app.id)}/proxy/`),
     [api, app.id],
   );
+
+  const offlineSrcDoc = useMemo(() => {
+    if (!isHtmlApp || !effectiveOffline || !effectiveHtmlContent) return null;
+    return injectOfflineMobileHint(effectiveHtmlContent);
+  }, [isHtmlApp, effectiveOffline, effectiveHtmlContent]);
+
+  const iframeSrc = offlineSrcDoc
+    ? undefined
+    : isHtmlApp
+      ? authedRenderUrl
+      : isLocalApp
+        ? authedProxyUrl
+        : app.url ?? "";
+
+  const effectiveFullscreen = isFullscreen && hasIframe && Boolean(offlineSrcDoc || iframeSrc);
+
+  // Video-like native landscape rotation on fullscreen enter/exit and unmount
+  useEffect(() => {
+    if (effectiveFullscreen) {
+      setOrientationMode("landscape");
+      postNativeOrientation("landscape");
+    } else {
+      setOrientationMode("portrait");
+      postNativeOrientation("portrait");
+    }
+  }, [effectiveFullscreen]);
+
+  useEffect(() => {
+    return () => {
+      postNativeOrientation("portrait");
+      if (edgeCollapseTimerRef.current !== null) {
+        window.clearTimeout(edgeCollapseTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Auto-collapse fullscreen edge handle after 3 seconds
+  const scheduleEdgeCollapse = () => {
+    if (edgeCollapseTimerRef.current !== null) {
+      window.clearTimeout(edgeCollapseTimerRef.current);
+    }
+    edgeCollapseTimerRef.current = window.setTimeout(() => {
+      edgeCollapseTimerRef.current = null;
+      setEdgeBarExpanded(false);
+    }, 3000);
+  };
+
+  useEffect(() => {
+    if (!effectiveFullscreen) {
+      setEdgeBarExpanded(false);
+      if (edgeCollapseTimerRef.current !== null) {
+        window.clearTimeout(edgeCollapseTimerRef.current);
+        edgeCollapseTimerRef.current = null;
+      }
+      return;
+    }
+    // Briefly show expanded controls when entering fullscreen, then auto-collapse after 3s
+    setEdgeBarExpanded(true);
+    scheduleEdgeCollapse();
+  }, [effectiveFullscreen]);
+
+  const handleToggleFullscreen = () => {
+    setIsFullscreen((prev) => {
+      const next = !prev;
+      manualExitFullscreenRef.current = !next;
+      return next;
+    });
+  };
+
+  const handleExitFullscreen = () => {
+    manualExitFullscreenRef.current = true;
+    setIsFullscreen(false);
+  };
+
+  const handleExplicitReload = () => {
+    setRenderVersion((v) => v + 1);
+    setIframeKey((k) => k + 1);
+  };
+
+  const handleToggleOrientation = () => {
+    const next = orientationMode === "landscape" ? "portrait" : "landscape";
+    setOrientationMode(next);
+    postNativeOrientation(next);
+    scheduleEdgeCollapse();
+  };
+
+  const handleEdgePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.stopPropagation();
+    edgeDragRef.current = {
+      active: true,
+      startY: e.clientY,
+      startTopPct: edgeTopPct,
+      moved: false,
+    };
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleEdgePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = edgeDragRef.current;
+    if (!drag.active) return;
+    const dy = e.clientY - drag.startY;
+    if (Math.abs(dy) > 6) {
+      drag.moved = true;
+    }
+    if (!drag.moved) return;
+    const vh = Math.max(320, window.innerHeight || 700);
+    const nextPct = Math.min(84, Math.max(12, drag.startTopPct + (dy / vh) * 100));
+    setEdgeTopPct(nextPct);
+  };
+
+  const handleEdgePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = edgeDragRef.current;
+    if (!drag.active) return;
+    const wasDrag = drag.moved;
+    drag.active = false;
+    drag.moved = false;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+    if (!wasDrag) {
+      setEdgeBarExpanded((prev) => {
+        const next = !prev;
+        if (next) scheduleEdgeCollapse();
+        return next;
+      });
+    }
+  };
 
   const selectableBots = useMemo(
     () => bots.filter((b) => b.isRemoteFriendBot !== true),
@@ -162,7 +449,7 @@ export function MiniAppViewerScreen({
     if (refreshing) return;
     setRefreshing(true);
     try {
-      setIframeKey((k) => k + 1);
+      handleExplicitReload();
       await api.markMiniAppSignedIn(app.id, true);
     } finally {
       setRefreshing(false);
@@ -171,7 +458,7 @@ export function MiniAppViewerScreen({
 
   const handleMarkSignedIn = async () => {
     onToggleSignedInLocal(app.id, true);
-    setIframeKey((k) => k + 1);
+    handleExplicitReload();
     await api.markMiniAppSignedIn(app.id, true);
   };
 
@@ -188,7 +475,7 @@ export function MiniAppViewerScreen({
       if (res.ok) {
         showNotice("服务已启动，正在加载…");
         await onRefresh?.();
-        window.setTimeout(() => setIframeKey((k) => k + 1), 600);
+        window.setTimeout(() => handleExplicitReload(), 600);
       } else {
         showNotice(res.error ?? "启动服务失败");
       }
@@ -229,12 +516,13 @@ export function MiniAppViewerScreen({
     window.open(targetUrl, "_blank", "noopener,noreferrer");
   };
 
-  const persistPermissions = async (nextPerms: MiniAppPermissions) => {
+  const persistPermissions = async (nextPerms: MiniAppPermsWithPolicy) => {
     setDraftPerms(nextPerms);
     setSavingPerms(true);
     try {
       const ok = await api.updateMiniApp(app.id, {
         permissions: nextPerms,
+        accessPolicy: nextPerms.accessPolicy ?? "normal",
         readDefaultAllow: nextPerms.readDefaultAllow,
         writeRequiresConfirmCard: nextPerms.writeRequiresConfirm,
       });
@@ -250,128 +538,43 @@ export function MiniAppViewerScreen({
     const current = draftPerms.allowedBotIds ?? [];
     const exists = current.includes(botId);
     const nextIds = exists ? current.filter((id) => id !== botId) : [...current, botId];
-    const nextPerms: MiniAppPermissions = {
+    const nextPerms: MiniAppPermsWithPolicy = {
       ...draftPerms,
       allowedBotIds: nextIds.length > 0 ? nextIds : undefined,
     };
     void persistPermissions(nextPerms);
   };
 
-  const modeBadgeLabel = isHtmlApp ? "团队小应用" : isLocalApp ? "Mac 本地服务" : "Web 应用";
-  const iframeSrc = isHtmlApp ? authedRenderUrl : isLocalApp ? authedProxyUrl : app.url ?? "";
-  const effectiveFullscreen = isFullscreen && hasIframe && Boolean(iframeSrc);
+  const activeAccessPolicy: MiniAppAccessPolicy = draftPerms.accessPolicy ?? "normal";
+  const accessLockBadgeLabel =
+    activeAccessPolicy === "readonly_locked"
+      ? "只读锁"
+      : activeAccessPolicy === "automation_only"
+        ? "仅自动化"
+        : null;
 
-  if (effectiveFullscreen) {
-    const fullscreenPortal = (
-      <div
-        style={{
-          position: "fixed",
-          inset: 0,
-          width: "100vw",
-          height: "100dvh",
-          zIndex: 9999,
-          background: "var(--m-canvas)",
-          display: "flex",
-          flexDirection: "column",
-          overflow: "hidden",
-          overscrollBehavior: "none",
-        }}
-      >
-        <iframe
-          key={iframeKey}
-          title={app.name}
-          src={iframeSrc}
-          sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-downloads"
-          style={{
-            flex: 1,
-            width: "100%",
-            height: "100%",
-            minHeight: 0,
-            display: "block",
-            border: "none",
-            background: "var(--m-canvas)",
-            overscrollBehavior: "none",
-          }}
-        />
-
-        {/* Compact Translucent Top-Right Control Pill */}
-        <div
-          style={{
-            position: "fixed",
-            top: "max(12px, env(safe-area-inset-top))",
-            right: "max(12px, env(safe-area-inset-right))",
-            zIndex: 10000,
-            display: "inline-flex",
-            alignItems: "center",
-            gap: 2,
-            padding: "4px",
-            borderRadius: 999,
-            background: "rgba(20, 20, 24, 0.68)",
-            backdropFilter: "blur(12px)",
-            WebkitBackdropFilter: "blur(12px)",
-            border: "0.5px solid rgba(255, 255, 255, 0.16)",
-            boxShadow: "0 6px 20px rgba(0, 0, 0, 0.34)",
-          }}
-        >
-          <button
-            type="button"
-            aria-label="刷新"
-            title="刷新"
-            onClick={() => setIframeKey((k) => k + 1)}
-            className="tp-tap"
-            style={{
-              width: 34,
-              minWidth: 34,
-              height: 32,
-              minHeight: 32,
-              borderRadius: 999,
-              border: "none",
-              background: "transparent",
-              color: "#ffffff",
-              fontSize: 16,
-              lineHeight: 1,
-              display: "inline-flex",
-              alignItems: "center",
-              justifyContent: "center",
-            }}
-          >
-            ↻
-          </button>
-          <button
-            type="button"
-            aria-label="退出全屏"
-            title="退出全屏"
-            onClick={() => setIsFullscreen(false)}
-            className="tp-tap"
-            style={{
-              width: 34,
-              minWidth: 34,
-              height: 32,
-              minHeight: 32,
-              borderRadius: 999,
-              border: "none",
-              background: "transparent",
-              color: "#ffffff",
-              fontSize: 14,
-              lineHeight: 1,
-              display: "inline-flex",
-              alignItems: "center",
-              justifyContent: "center",
-            }}
-          >
-            ✕
-          </button>
-        </div>
-      </div>
-    );
-    return typeof document !== "undefined"
-      ? createPortal(fullscreenPortal, document.body)
-      : fullscreenPortal;
-  }
+  const modeBadgeLabel = isHtmlApp
+    ? offlineSrcDoc
+      ? "离线缓存"
+      : "团队小应用"
+    : isLocalApp
+      ? "Mac 本地服务"
+      : "Web 应用";
 
   return (
-    <SwipeBackScreen onBack={onBack}>
-      <div className="tp-safe-top tp-hairline-b" style={{ background: "var(--m-canvas)" }}>
+    <SwipeBackScreen
+      onBack={onBack}
+      disabled={effectiveFullscreen}
+      style={effectiveFullscreen ? { zIndex: 9999, animation: "none" } : undefined}
+    >
+      {/* Top Navigation Bar (hidden via CSS in fullscreen so the iframe tree never unmounts) */}
+      <div
+        className="tp-safe-top tp-hairline-b"
+        style={{
+          background: "var(--m-canvas)",
+          display: effectiveFullscreen ? "none" : undefined,
+        }}
+      >
         <div
           style={{
             height: 52,
@@ -402,16 +605,40 @@ export function MiniAppViewerScreen({
           </button>
 
           <div style={{ flex: 1, minWidth: 0 }}>
-            <div
-              style={{
-                fontSize: 15.5,
-                fontWeight: 700,
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-                whiteSpace: "nowrap",
-              }}
-            >
-              {app.name}
+            <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+              <span
+                style={{
+                  fontSize: 15.5,
+                  fontWeight: 700,
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {app.name}
+              </span>
+              {accessLockBadgeLabel && (
+                <span
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 3,
+                    padding: "1px 6px",
+                    borderRadius: 999,
+                    fontSize: 10,
+                    fontWeight: 600,
+                    flexShrink: 0,
+                    background:
+                      activeAccessPolicy === "readonly_locked"
+                        ? "rgba(220, 38, 38, 0.1)"
+                        : "rgba(217, 119, 6, 0.12)",
+                    color: activeAccessPolicy === "readonly_locked" ? "#DC2626" : "#B45309",
+                  }}
+                >
+                  <Lock size={9.5} strokeWidth={2.2} />
+                  <span>{accessLockBadgeLabel}</span>
+                </span>
+              )}
             </div>
             <div
               style={{
@@ -427,11 +654,33 @@ export function MiniAppViewerScreen({
             </div>
           </div>
 
-          <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
+            {isExternalWebApp && Boolean(app.url) && (
+              <button
+                type="button"
+                onClick={handleOpenExternalBrowser}
+                className="tp-tap"
+                aria-label="在独立浏览器中打开"
+                title="在独立浏览器中打开"
+                style={{
+                  width: 30,
+                  minWidth: 30,
+                  height: 30,
+                  minHeight: 30,
+                  borderRadius: 999,
+                  border: "0.5px solid var(--m-border)",
+                  background: "var(--m-surface)",
+                  color: "var(--m-ink-2)",
+                }}
+              >
+                <ExternalLink size={13} />
+              </button>
+            )}
+
             {hasIframe && (
               <button
                 type="button"
-                onClick={() => setIsFullscreen((v) => !v)}
+                onClick={handleToggleFullscreen}
                 className="tp-tap"
                 aria-label={isFullscreen ? "退出全屏" : "全屏"}
                 style={{
@@ -454,7 +703,7 @@ export function MiniAppViewerScreen({
 
             <button
               type="button"
-              onClick={() => setIframeKey((k) => k + 1)}
+              onClick={handleExplicitReload}
               className="tp-tap"
               aria-label="重新加载"
               style={{
@@ -475,55 +724,51 @@ export function MiniAppViewerScreen({
               type="button"
               onClick={() => setShareSheetOpen(true)}
               className="tp-tap"
+              aria-label="共享"
               style={{
+                width: 30,
+                minWidth: 30,
                 height: 30,
                 minHeight: 30,
-                padding: "0 10px",
                 borderRadius: 999,
                 border: "0.5px solid var(--m-border)",
                 background: "var(--m-surface)",
                 color: "var(--m-ink)",
-                fontSize: 12,
-                fontWeight: 600,
-                gap: 4,
               }}
             >
-              <Share2 size={12.5} />
-              <span>共享</span>
+              <Share2 size={13} />
             </button>
 
             <button
               type="button"
               onClick={() => setPermSheetOpen(true)}
               className="tp-tap"
+              aria-label="权限"
               style={{
+                width: 30,
+                minWidth: 30,
                 height: 30,
                 minHeight: 30,
-                padding: "0 10px",
                 borderRadius: 999,
                 border: "0.5px solid var(--m-border)",
-                background: "var(--m-surface)",
-                color: "var(--m-ink)",
-                fontSize: 12,
-                fontWeight: 600,
-                gap: 4,
+                background: activeAccessPolicy !== "normal" ? "var(--m-capsule-bg)" : "var(--m-surface)",
+                color: activeAccessPolicy !== "normal" ? "var(--m-capsule-ink)" : "var(--m-ink)",
               }}
             >
-              <Shield size={12.5} />
-              <span>权限</span>
+              <Shield size={13} />
             </button>
           </div>
         </div>
       </div>
 
-      {/* Contextual Status / Control Bar */}
+      {/* Contextual Status / Control Bar for Local Mac Services */}
       {isLocalApp && (
         <div
           className="tp-hairline-b"
           style={{
             padding: "7px 14px",
             background: "var(--m-card-soft)",
-            display: "flex",
+            display: effectiveFullscreen ? "none" : "flex",
             alignItems: "center",
             justifyContent: "space-between",
             gap: 8,
@@ -593,117 +838,41 @@ export function MiniAppViewerScreen({
         </div>
       )}
 
-      {isExternalWebApp && (
-        <div
-          className="tp-hairline-b"
-          style={{
-            padding: "8px 14px",
-            background: "var(--m-card-soft)",
-            display: "flex",
-            flexDirection: "column",
-            gap: 7,
-          }}
-        >
-          <button
-            type="button"
-            onClick={handleOpenExternalBrowser}
-            className="tp-tap"
-            style={{
-              width: "100%",
-              height: 36,
-              minHeight: 36,
-              padding: "0 14px",
-              borderRadius: 11,
-              border: "none",
-              background: "var(--m-capsule-bg)",
-              color: "var(--m-capsule-ink)",
-              fontSize: 13,
-              fontWeight: 650,
-              gap: 6,
-            }}
-          >
-            <ExternalLink size={14} />
-            <span>在独立浏览器中打开（支持完整登录）</span>
-          </button>
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 8,
-              fontSize: 11,
-              color: "var(--m-ink-3)",
-            }}
-          >
-            <span
-              style={{
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-                whiteSpace: "nowrap",
-                fontFamily: "var(--font-mono)",
-              }}
-            >
-              {app.url}
-            </span>
-            <span style={{ flexShrink: 0, fontWeight: 600, color: signedIn ? "var(--m-ink-2)" : "var(--m-ink-3)" }}>
-              {signedIn ? "会话就绪" : "待验证"}
-            </span>
-          </div>
-        </div>
-      )}
-
-      {/* Main Content Surface */}
+      {/* Single Persistent Main Content Surface (Zero-Reload Fullscreen via CSS Positioning) */}
       <div
-        className="tp-safe-bottom"
-        style={{
-          flex: 1,
-          minHeight: 0,
-          display: "flex",
-          flexDirection: "column",
-          overflow: "hidden",
-          overscrollBehavior: "none",
-          background: "var(--m-canvas)",
-        }}
+        key="miniapp-iframe-stage"
+        className={effectiveFullscreen ? undefined : "tp-safe-bottom"}
+        style={
+          effectiveFullscreen
+            ? {
+                position: "fixed",
+                inset: 0,
+                width: "100vw",
+                height: "100dvh",
+                zIndex: 9999,
+                display: "flex",
+                flexDirection: "column",
+                overflow: "hidden",
+                overscrollBehavior: "none",
+                background: "var(--m-canvas)",
+              }
+            : {
+                flex: 1,
+                minHeight: 0,
+                display: "flex",
+                flexDirection: "column",
+                overflow: "hidden",
+                overscrollBehavior: "none",
+                background: "var(--m-canvas)",
+              }
+        }
       >
-        {isHtmlApp ? (
+        {hasIframe && (offlineSrcDoc || iframeSrc) ? (
           <iframe
             key={iframeKey}
             title={app.name}
-            src={authedRenderUrl}
-            sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-downloads"
-            style={{
-              flex: 1,
-              width: "100%",
-              height: "100%",
-              minHeight: 0,
-              display: "block",
-              border: "none",
-              background: "var(--m-canvas)",
-              overscrollBehavior: "none",
-            }}
-          />
-        ) : isLocalApp ? (
-          <iframe
-            key={iframeKey}
-            title={app.name}
-            src={authedProxyUrl}
-            sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-downloads"
-            style={{
-              flex: 1,
-              width: "100%",
-              height: "100%",
-              minHeight: 0,
-              display: "block",
-              border: "none",
-              background: "var(--m-canvas)",
-              overscrollBehavior: "none",
-            }}
-          />
-        ) : isExternalWebApp && app.url ? (
-          <iframe
-            key={iframeKey}
-            title={app.name}
-            src={app.url}
+            src={offlineSrcDoc ? undefined : iframeSrc}
+            srcDoc={offlineSrcDoc ?? undefined}
             sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-downloads"
             style={{
               flex: 1,
@@ -733,6 +902,154 @@ export function MiniAppViewerScreen({
               </div>
             </div>
           </div>
+        )}
+
+        {/* Fullscreen Auto-Collapsing Draggable Edge Handle */}
+        {effectiveFullscreen && (
+          <>
+            {edgeBarExpanded && (
+              <div
+                onClick={() => setEdgeBarExpanded(false)}
+                style={{
+                  position: "fixed",
+                  inset: 0,
+                  zIndex: 9999,
+                  background: "transparent",
+                }}
+              />
+            )}
+            <div
+              style={{
+                position: "fixed",
+                right: 0,
+                top: `${edgeTopPct}%`,
+                transform: "translateY(-50%)",
+                zIndex: 10000,
+                display: "inline-flex",
+                alignItems: "center",
+                touchAction: "none",
+              }}
+            >
+              {edgeBarExpanded ? (
+                <div
+                  style={{
+                    marginRight: "max(10px, env(safe-area-inset-right))",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 4,
+                    padding: "4px 6px",
+                    borderRadius: 999,
+                    background: "rgba(20, 20, 24, 0.76)",
+                    backdropFilter: "blur(14px)",
+                    WebkitBackdropFilter: "blur(14px)",
+                    border: "0.5px solid rgba(255, 255, 255, 0.18)",
+                    boxShadow: "0 8px 24px rgba(0, 0, 0, 0.36)",
+                  }}
+                >
+                  <button
+                    type="button"
+                    aria-label="刷新"
+                    onClick={() => {
+                      handleExplicitReload();
+                      scheduleEdgeCollapse();
+                    }}
+                    className="tp-tap"
+                    style={{
+                      height: 30,
+                      minHeight: 30,
+                      padding: "0 9px",
+                      borderRadius: 999,
+                      border: "none",
+                      background: "transparent",
+                      color: "#ffffff",
+                      fontSize: 11.5,
+                      fontWeight: 550,
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 4,
+                    }}
+                  >
+                    <RefreshCw size={12.5} />
+                    <span>刷新</span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="旋转"
+                    onClick={handleToggleOrientation}
+                    className="tp-tap"
+                    style={{
+                      height: 30,
+                      minHeight: 30,
+                      padding: "0 9px",
+                      borderRadius: 999,
+                      border: "none",
+                      background: "transparent",
+                      color: "#ffffff",
+                      fontSize: 11.5,
+                      fontWeight: 550,
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 4,
+                    }}
+                  >
+                    <RotateCw size={12.5} />
+                    <span>旋转</span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="退出全屏"
+                    onClick={handleExitFullscreen}
+                    className="tp-tap"
+                    style={{
+                      height: 30,
+                      minHeight: 30,
+                      padding: "0 9px",
+                      borderRadius: 999,
+                      border: "none",
+                      background: "rgba(255, 255, 255, 0.14)",
+                      color: "#ffffff",
+                      fontSize: 11.5,
+                      fontWeight: 600,
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 4,
+                    }}
+                  >
+                    <Minimize2 size={12} />
+                    <span>退出全屏</span>
+                  </button>
+                </div>
+              ) : (
+                <div
+                  role="button"
+                  tabIndex={0}
+                  aria-label="展开全屏控制条"
+                  onPointerDown={handleEdgePointerDown}
+                  onPointerMove={handleEdgePointerMove}
+                  onPointerUp={handleEdgePointerUp}
+                  onPointerCancel={handleEdgePointerUp}
+                  style={{
+                    width: 20,
+                    height: 46,
+                    borderRadius: "10px 0 0 10px",
+                    background: "rgba(20, 20, 24, 0.44)",
+                    backdropFilter: "blur(10px)",
+                    WebkitBackdropFilter: "blur(10px)",
+                    border: "0.5px solid rgba(255, 255, 255, 0.16)",
+                    borderRight: "none",
+                    color: "rgba(255, 255, 255, 0.86)",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    cursor: "grab",
+                    boxShadow: "-2px 4px 12px rgba(0, 0, 0, 0.22)",
+                  }}
+                >
+                  <ChevronLeft size={13} strokeWidth={2.2} />
+                </div>
+              )}
+            </div>
+          </>
         )}
       </div>
 
@@ -772,6 +1089,72 @@ export function MiniAppViewerScreen({
             </div>
 
             <div className="tp-scroll-y" style={{ padding: "14px 16px 24px", display: "flex", flexDirection: "column", gap: 16 }}>
+              {/* MiniApp Access Policy Lock Selector */}
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12.5, fontWeight: 600, color: "var(--m-ink)" }}>
+                    <Lock size={13} />
+                    <span>访问锁策略</span>
+                  </span>
+                  {accessLockBadgeLabel && (
+                    <span
+                      style={{
+                        fontSize: 11,
+                        fontWeight: 600,
+                        color: activeAccessPolicy === "readonly_locked" ? "#DC2626" : "#B45309",
+                      }}
+                    >
+                      已开启 · {accessLockBadgeLabel}
+                    </span>
+                  )}
+                </div>
+                <div
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
+                    gap: 4,
+                    padding: 3,
+                    borderRadius: 12,
+                    background: "var(--m-subtle)",
+                    border: "0.5px solid var(--m-border)",
+                  }}
+                >
+                  {ACCESS_POLICY_OPTIONS.map((opt) => {
+                    const selected = activeAccessPolicy === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() =>
+                          void persistPermissions({
+                            ...draftPerms,
+                            accessPolicy: opt.value,
+                          })
+                        }
+                        className="tp-tap"
+                        style={{
+                          height: 32,
+                          minHeight: 32,
+                          borderRadius: 9,
+                          border: "none",
+                          background: selected ? "var(--m-capsule-bg)" : "transparent",
+                          color: selected ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
+                          fontSize: 12,
+                          fontWeight: selected ? 600 : 500,
+                          padding: "0 4px",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", lineHeight: 1.45 }}>
+                  {ACCESS_POLICY_OPTIONS.find((o) => o.value === activeAccessPolicy)?.hint}
+                </div>
+              </div>
+
               {/* Permission Toggles */}
               <div
                 style={{

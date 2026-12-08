@@ -18,11 +18,14 @@ export type MiniAppIconPreset =
   | "zap"
   | "layers";
 
+export type MiniAppAccessPolicy = "normal" | "automation_only" | "readonly_locked";
+
 export interface MiniAppPermissions {
   readDefaultAllow: boolean;
   writeRequiresConfirm: boolean;
   isolateSession: boolean;
   allowedBotIds?: string[];
+  accessPolicy?: MiniAppAccessPolicy;
 }
 
 export interface MiniAppAutomation {
@@ -43,7 +46,8 @@ export type InboxItemKind =
   | "group_invite"
   | "resource_shared"
   | "friend_removed"
-  | "group_removed";
+  | "group_removed"
+  | "script_routine_alert";
 
 export type InboxItemStatus = "pending" | "accepted" | "ignored" | "info";
 
@@ -68,6 +72,7 @@ export interface InboxItem {
   sourceChannel?: "internal" | "gmail" | "feishu" | "lark" | "wechat" | "whatsapp" | "telegram" | "imessage" | "slack" | "discord";
   feedback?: "always" | "less" | null;
   summary?: string | null;
+  metadata?: Record<string, unknown>;
 }
 
 declare module "./models.ts" {
@@ -97,6 +102,7 @@ declare module "./models.ts" {
   interface Group {
     removedByPeer?: boolean;
     removedAt?: number;
+    muted?: boolean;
     workflowTopMode?: import("./models.ts").WorkflowTopMode;
     approvalPolicy?: import("./models.ts").ApprovalReleasePolicy;
   }
@@ -126,6 +132,7 @@ declare module "./models.ts" {
     iconPreset?: MiniAppIconPreset | string;
     cachedIconDataUrl?: string;
     permissions?: MiniAppPermissions;
+    accessPolicy?: MiniAppAccessPolicy;
     automations?: MiniAppAutomation[];
     /** P2P-synced key-value state store for native team MiniApps */
     stateData?: Record<string, unknown>;
@@ -333,6 +340,7 @@ export function getNativeEffortOptions(
         { value: "low", label: "low" },
         { value: "medium", label: "medium" },
         { value: "high", label: "high" },
+        { value: "xhigh", label: "xhigh" },
       ];
     }
     if (m.includes("gemini-3") && m.includes("flash")) {

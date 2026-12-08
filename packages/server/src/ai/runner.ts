@@ -55,7 +55,11 @@ import {
 import { getActiveLocale, getI18nState } from "../runtime/i18n-packs.ts";
 import { isImPluginId, listImPlugins, queryImPluginMessages } from "../runtime/im-plugins.ts";
 import { savePersistentMemory, type SaveMemoryAction, type SaveMemoryScope } from "../runtime/memory-ops.ts";
-import { classifyMessagePushKind, notifyPairedMobiles } from "../runtime/push-notify.ts";
+import {
+  classifyMessagePushKind,
+  notifyPairedMobiles,
+  shouldSkipMutedGroupNotification,
+} from "../runtime/push-notify.ts";
 import { listVaultKeys, loadUserSettings } from "../runtime/settings-store.ts";
 import { createWakeup } from "../runtime/wakeups.ts";
 import {
@@ -201,6 +205,55 @@ const COLLAB_MCP_SERVER_PATH = path.resolve(
   "collab-mcp-server.mjs",
 );
 
+export interface ResolvedChildNodeBinary {
+  command: string;
+  usesElectronFallback: boolean;
+}
+
+export function resolveNodeBinaryForChild(options?: {
+  candidates?: string[];
+  pathEnv?: string;
+  execPath?: string;
+  existsSync?: (p: string) => boolean;
+}): ResolvedChildNodeBinary {
+  const exists =
+    options?.existsSync ??
+    ((p: string) => {
+      try {
+        return fs.existsSync(p) && fs.statSync(p).isFile();
+      } catch {
+        return false;
+      }
+    });
+
+  const fixedCandidates = options?.candidates ?? [
+    "/opt/homebrew/bin/node",
+    "/usr/local/bin/node",
+    "/usr/bin/node",
+  ];
+  for (const candidate of fixedCandidates) {
+    if (candidate && exists(candidate)) {
+      return { command: candidate, usesElectronFallback: false };
+    }
+  }
+
+  const pathEnv = options?.pathEnv ?? process.env.PATH ?? "";
+  const nodeBinName = process.platform === "win32" ? "node.exe" : "node";
+  for (const dir of pathEnv.split(path.delimiter)) {
+    const trimmed = dir.trim();
+    if (!trimmed) continue;
+    const candidate = path.join(trimmed, nodeBinName);
+    if (exists(candidate)) {
+      return { command: candidate, usesElectronFallback: false };
+    }
+  }
+
+  return {
+    command: options?.execPath ?? process.execPath,
+    usesElectronFallback: true,
+  };
+}
+
 export interface CollabMcpBridgeConfig {
   serverUrl: string;
   env: Record<string, string>;
@@ -212,16 +265,19 @@ export function prepareCollabMcpBridge(
   dataDir: string,
   threadId: string | undefined,
   botId: string,
+  nodeBinaryOverride?: ResolvedChildNodeBinary,
 ): CollabMcpBridgeConfig {
   const serverUrl = (
     process.env.THREEPACE_SERVER_URL || `http://127.0.0.1:${process.env.PORT || SERVER_PORT}`
   ).replace(/\/+$/, "");
+  const resolvedNode = nodeBinaryOverride ?? resolveNodeBinaryForChild();
   const env: Record<string, string> = {
     THREEPACE_SERVER_URL: serverUrl,
     THREEPACE_THREAD_ID: threadId || "",
     THREEPACE_BOT_ID: botId,
     // Server-signed identity binding verified by POST /api/tools/invoke (see runtime/mcp-session.ts).
     THREEPACE_MCP_SESSION_TOKEN: issueMcpSessionToken(botId, threadId),
+    ...(resolvedNode.usesElectronFallback ? { ELECTRON_RUN_AS_NODE: "1" } : {}),
   };
 
   if (!fs.existsSync(COLLAB_MCP_SERVER_PATH)) {
@@ -237,7 +293,7 @@ export function prepareCollabMcpBridge(
     const payload = {
       mcpServers: {
         threepace_collab: {
-          command: process.execPath,
+          command: resolvedNode.command,
           args: [COLLAB_MCP_SERVER_PATH],
           env,
         },
@@ -250,12 +306,15 @@ export function prepareCollabMcpBridge(
   }
 
   const codexConfigOverrides = [
-    `mcp_servers.threepace_collab.command=${JSON.stringify(process.execPath)}`,
+    `mcp_servers.threepace_collab.command=${JSON.stringify(resolvedNode.command)}`,
     `mcp_servers.threepace_collab.args=${JSON.stringify([COLLAB_MCP_SERVER_PATH])}`,
     `mcp_servers.threepace_collab.env.THREEPACE_SERVER_URL=${JSON.stringify(env.THREEPACE_SERVER_URL)}`,
     `mcp_servers.threepace_collab.env.THREEPACE_THREAD_ID=${JSON.stringify(env.THREEPACE_THREAD_ID)}`,
     `mcp_servers.threepace_collab.env.THREEPACE_BOT_ID=${JSON.stringify(env.THREEPACE_BOT_ID)}`,
     `mcp_servers.threepace_collab.env.THREEPACE_MCP_SESSION_TOKEN=${JSON.stringify(env.THREEPACE_MCP_SESSION_TOKEN)}`,
+    ...(resolvedNode.usesElectronFallback
+      ? [`mcp_servers.threepace_collab.env.ELECTRON_RUN_AS_NODE="1"`]
+      : []),
   ];
 
   return { serverUrl, env, claudeMcpConfigPath, codexConfigOverrides };
@@ -4439,6 +4498,8 @@ export interface StartThreadAiRunParams {
   workflowSnapshot?: TurnWorkflowSnapshot;
   /** Explicit physical CLI read-only override for this turn (used by 「获准再动手」 greenlight state machine) */
   readOnly?: boolean;
+  needsStartApproval?: boolean;
+  triggeredByUserId?: string;
   isWorkflowDeliveryTurn?: boolean;
   blindResult?: LiveTaskBlindResult;
   customWorkerRunner?: WorkerCustomRunner;
@@ -4644,7 +4705,10 @@ export function startThreadAiRun(
     id: makeId("msg"), threadId: params.threadId, role: "bot", senderBotId: params.bot.id,
     senderName: params.bot.name, kind: "text", text: "",
     replyToId: params.omitReplyTo || !params.userMsg.id ? null : params.userMsg.id,
-    contextCapsule: params.contextCapsule ?? null, createdAt: startedAt,
+    contextCapsule: params.contextCapsule ?? null,
+    ...(params.needsStartApproval ? { needsStartApproval: true } : {}),
+    ...(params.triggeredByUserId ? { triggeredByUserId: params.triggeredByUserId } : {}),
+    createdAt: startedAt,
   };
 
   const startState = store.mutate("ai_run_started", (snap, helpers) => {
@@ -5153,9 +5217,34 @@ export function startThreadAiRun(
     }
   };
 
+  const preToolNarrationSegments: string[] = [];
+  const stashPreToolNarrationIfAny = () => {
+    const trimmed = streamed.trim();
+    if (!trimmed) return;
+    preToolNarrationSegments.push(trimmed);
+    const nowMs = Date.now();
+    run.toolCalls.push({
+      id: makeId("tc"),
+      name: "thinking",
+      summary: trimmed.slice(0, 240),
+      status: "done",
+      startedAt: nowMs,
+      finishedAt: nowMs,
+    });
+    if (run.toolCalls.length > MAX_RECORDED_TOOL_CALLS) {
+      run.toolCalls.splice(0, run.toolCalls.length - MAX_RECORDED_TOOL_CALLS);
+    }
+    streamed = "";
+    run.streamedText = "";
+    lastPushedPartialLen = 0;
+  };
+
   const onToolEvent = (tool: CliToolEvent) => {
     resetIdleWatchdog();
     if (activeRuns.get(runKey) !== run) return;
+    if (tool.state === "running") {
+      stashPreToolNarrationIfAny();
+    }
     const classified = tool.state === "done" || tool.state === "error"
       ? { turnPhase: "thinking" as BotTurnPhase, currentActivity: null }
       : classifyToolTurnPhase(tool.name, tool.summary);
@@ -5184,6 +5273,9 @@ export function startThreadAiRun(
     const clean = statusText.trim();
     if (!clean) return;
     const toolChanged = recordToolStatusOnRun(run, clean);
+    if (toolChanged) {
+      stashPreToolNarrationIfAny();
+    }
     const parsedTool = parseToolStatus(clean);
     if (parsedTool && normalizeSyncedToolName(parsedTool.name) === "invoke_subagent") {
       store.mutate("ai_tool_step_sync", (snap) => {
@@ -5710,15 +5802,19 @@ export function startThreadAiRun(
             }
           }
 
-          const cleanOutput = dedupeRepeatedFinalText(output);
+          const cleanOutput = dedupeRepeatedFinalText(
+            output || preToolNarrationSegments.join("\n\n").trim(),
+          );
           const existingMsg = (snap.messagesByThread[params.threadId] ?? []).find((m) => m.id === placeholder.id);
           if (existingMsg) {
             markRunningToolCallsDone(run.toolCalls);
             attachToolCallsSnapshot(existingMsg, run.toolCalls);
-            if (!existingMsg.text.trim() || finalOutput) {
+            if (cleanOutput || !existingMsg.text.trim() || finalOutput) {
               existingMsg.text = cleanOutput;
             }
-            resolvedText = dedupeRepeatedFinalText(existingMsg.text || fallbackText);
+            resolvedText = dedupeRepeatedFinalText(
+              existingMsg.text || preToolNarrationSegments.join("\n\n").trim() || fallbackText,
+            );
             existingMsg.text = resolvedText;
             autoAttachBotFileLinks(store, existingMsg);
             if (params.blindResult) {
@@ -5817,18 +5913,20 @@ export function startThreadAiRun(
           if (!isFailure && !run.controller.signal.aborted) {
             const snapNow = store.getSnapshot();
             const pushKind = classifyMessagePushKind(resolvedText, snapNow.me.name);
-            const pushThread = snapNow.threads.find((t) => t.id === params.threadId);
-            const cleanPreview = resolvedText.replace(/\s+/g, " ").trim().slice(0, 90) || "回复已完成";
-            const pushTitle =
-              pushThread?.kind === "group" && pushThread.title
-                ? pushThread.title
-                : params.bot.name || "3pace";
-            const pushBody =
-              pushThread?.kind === "group" ? `${params.bot.name}：${cleanPreview}` : cleanPreview;
-            void notifyPairedMobiles(
-              { kind: pushKind, threadId: params.threadId, title: pushTitle, body: pushBody },
-              { baseDir: store.dataDir },
-            ).catch(() => {});
+            if (!shouldSkipMutedGroupNotification(snapNow, params.threadId, resolvedText, pushKind)) {
+              const pushThread = snapNow.threads.find((t) => t.id === params.threadId);
+              const cleanPreview = resolvedText.replace(/\s+/g, " ").trim().slice(0, 90) || "回复已完成";
+              const pushTitle =
+                pushThread?.kind === "group" && pushThread.title
+                  ? pushThread.title
+                  : params.bot.name || "3pace";
+              const pushBody =
+                pushThread?.kind === "group" ? `${params.bot.name}：${cleanPreview}` : cleanPreview;
+              void notifyPairedMobiles(
+                { kind: pushKind, threadId: params.threadId, title: pushTitle, body: pushBody },
+                { baseDir: store.dataDir },
+              ).catch(() => {});
+            }
           }
         }
         emitTurnCompleteOnce(run, {

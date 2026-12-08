@@ -144,7 +144,9 @@ export interface ChatDetailScreenProps {
   installedSkillOverrides: Record<string, boolean>;
   diffStatusOverrides: Record<string, ReviewDiffItem["status"]>;
   pinnedOverride?: boolean;
+  mutedOverride?: boolean;
   onTogglePinnedLocal?: (threadId: string, pinned: boolean) => void;
+  onToggleMutedLocal?: (threadId: string, muted: boolean) => void;
   onOpenThread?: (threadId: string) => void;
   onAppendLocalMessage: (msg: Message) => void;
   onResolveCardLocal: (cardId: string, status: Exclude<ActionCardPayload["status"], "pending">) => void;
@@ -167,7 +169,9 @@ export function ChatDetailScreen({
   installedSkillOverrides,
   diffStatusOverrides,
   pinnedOverride,
+  mutedOverride,
   onTogglePinnedLocal,
+  onToggleMutedLocal,
   onOpenThread,
   onAppendLocalMessage,
   onResolveCardLocal,
@@ -887,6 +891,31 @@ export function ChatDetailScreen({
     }
     return null;
   }, [messages]);
+
+  const coalescedMessageEntries = useMemo(() => {
+    if (multiSelectMode) {
+      return messages.map((msg) => ({ msg, priorMessages: [] as Message[] }));
+    }
+    const entries: Array<{ msg: Message; priorMessages: Message[] }> = [];
+    const getBotKey = (m: Message): string | null => {
+      if (m.role !== "bot") return null;
+      if (m.senderBotId) return `bot:${m.senderBotId}`;
+      if (m.senderName) return `name:${m.senderName}`;
+      return null;
+    };
+    for (const m of messages) {
+      const botKey = getBotKey(m);
+      const prev = entries.length > 0 ? entries[entries.length - 1] : undefined;
+      const prevBotKey = prev ? getBotKey(prev.msg) : null;
+      if (botKey && prev && prevBotKey === botKey) {
+        prev.priorMessages.push(prev.msg);
+        prev.msg = m;
+      } else {
+        entries.push({ msg: m, priorMessages: [] });
+      }
+    }
+    return entries;
+  }, [messages, multiSelectMode]);
 
   const latestServerMsgId = useMemo(() => {
     for (let i = messages.length - 1; i >= 0; i--) {
@@ -2341,15 +2370,45 @@ export function ChatDetailScreen({
             gap: 16,
           }}
         >
-          {messages.map((msg) => (
+          {coalescedMessageEntries.map(({ msg, priorMessages }) => {
+            const isHighlighted =
+              highlightedMsgId === msg.id || priorMessages.some((pm) => pm.id === highlightedMsgId);
+            const rawQuotedMsg = msg.replyToId ? messageById.get(msg.replyToId) : undefined;
+            const isSelfQuote = Boolean(
+              rawQuotedMsg &&
+                msg.role === "bot" &&
+                rawQuotedMsg.role === "bot" &&
+                ((rawQuotedMsg.senderBotId && msg.senderBotId && rawQuotedMsg.senderBotId === msg.senderBotId) ||
+                  priorMessages.some((pm) => pm.id === rawQuotedMsg.id)),
+            );
+            const explicitNeedsStart = (msg as Message & { needsStartApproval?: boolean }).needsStartApproval;
+            const needsStartApproval =
+              explicitNeedsStart !== undefined
+                ? explicitNeedsStart === true
+                : effectiveDiscussionState.enabled && msg.id === latestBotMessageId;
+            const triggeredByUserId = (msg as Message & { triggeredByUserId?: string | null }).triggeredByUserId;
+            const isTriggeredByMe = triggeredByUserId
+              ? localActorIds.has(triggeredByUserId)
+              : (precedingUserMsgIsMeByMsgId.get(msg.id) ?? false);
+            const showStartButton =
+              msg.role === "bot" &&
+              thread.kind !== "friend_dm" &&
+              !isRemovedByPeer &&
+              !isOffline &&
+              !streamsByMsgId[msg.id] &&
+              needsStartApproval &&
+              isTriggeredByMe;
+
+            return (
             <div
               key={msg.id}
               data-message-id={msg.id}
-              className={highlightedMsgId === msg.id ? "tp-m-msg-jump-highlight" : undefined}
+              className={isHighlighted ? "tp-m-msg-jump-highlight" : undefined}
             >
               <ChatMessageItem
                 msg={msg}
-                quotedMsg={msg.replyToId ? messageById.get(msg.replyToId) : undefined}
+                coalescedPriorMessages={priorMessages}
+                quotedMsg={isSelfQuote ? undefined : rawQuotedMsg}
                 apiBase={api.baseUrl}
                 botMap={botMap}
                 friends={snapshot.friends}
@@ -2414,12 +2473,7 @@ export function ChatDetailScreen({
                 }
                 precedingUserMsgIsMe={precedingUserMsgIsMeByMsgId.get(msg.id) ?? false}
               />
-              {thread.kind !== "friend_dm" &&
-                effectiveDiscussionState.enabled &&
-                !isRemovedByPeer &&
-                !isOffline &&
-                msg.id === latestBotMessageId &&
-                !streamsByMsgId[msg.id] && (
+              {showStartButton && (
                   <div
                     style={{
                       display: "flex",
@@ -2455,7 +2509,8 @@ export function ChatDetailScreen({
                   </div>
                 )}
             </div>
-          ))}
+            );
+          })}
 
           {liveThinkingBots.length > 0 && (
             <div style={{ display: "flex", flexDirection: "column", gap: 6, paddingTop: 2 }}>
@@ -3851,8 +3906,10 @@ export function ChatDetailScreen({
           snapshot={snapshot}
           api={api}
           pinnedOverride={pinnedOverride}
+          mutedOverride={mutedOverride}
           diffStatusOverrides={diffStatusOverrides}
           onTogglePinnedLocal={onTogglePinnedLocal}
+          onToggleMutedLocal={onToggleMutedLocal}
           onUpdateDiffLocal={onUpdateDiffLocal}
           onOpenThread={(nextThreadId) => {
             setInspectorOpen(false);

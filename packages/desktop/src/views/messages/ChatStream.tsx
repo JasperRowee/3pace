@@ -2044,6 +2044,7 @@ export function ChatStream({
         isRemoteFriend?: boolean;
         senderFriendId?: string | null;
         botId?: string | null;
+        triggeredByUserId?: string | null;
       };
       const isMeHuman = m.role === "user" && !rm.isRemoteFriend && !rm.senderFriendId;
       const isRemoteHuman = Boolean(
@@ -2061,18 +2062,38 @@ export function ChatStream({
         lastHumanWasMe = false;
       } else {
         let triggeredByMe = lastHumanWasMe;
-        if (m.replyToId) {
-          const parent = messageById.get(m.replyToId);
-          if (parent) {
-            const rp = parent as Message & {
+        if (rm.triggeredByUserId === "me") {
+          triggeredByMe = true;
+        } else if (typeof rm.triggeredByUserId === "string" && rm.triggeredByUserId.trim()) {
+          triggeredByMe = false;
+        } else if (m.replyToId) {
+          // Walk up replyToId chain (up to 6 hops) to find the originating human message if any
+          let cursor: Message | undefined = messageById.get(m.replyToId);
+          let hops = 0;
+          while (cursor && hops < 6) {
+            const rc = cursor as Message & {
               isRemoteFriend?: boolean;
               senderFriendId?: string | null;
+              triggeredByUserId?: string | null;
             };
-            if (parent.role === "user" && !rp.isRemoteFriend && !rp.senderFriendId) {
+            if (rc.triggeredByUserId === "me") {
               triggeredByMe = true;
-            } else if (rp.isRemoteFriend || rp.senderFriendId) {
-              triggeredByMe = false;
+              break;
             }
+            if (typeof rc.triggeredByUserId === "string" && rc.triggeredByUserId.trim()) {
+              triggeredByMe = false;
+              break;
+            }
+            if (cursor.role === "user" && !rc.isRemoteFriend && !rc.senderFriendId) {
+              triggeredByMe = true;
+              break;
+            }
+            if (rc.isRemoteFriend || rc.senderFriendId) {
+              triggeredByMe = false;
+              break;
+            }
+            cursor = cursor.replyToId ? messageById.get(cursor.replyToId) : undefined;
+            hops += 1;
           }
         }
         if (triggeredByMe) {
@@ -3309,67 +3330,168 @@ export function ChatStream({
           ) : null}
 
           {(() => {
+            // Exact rule for 「开工 / 编辑工作流」:
+            // Only show on the latest qualifying bot message when:
+            //  a) generated with approval mode active (`needsStartApproval === true`, or fallback ONLY when
+            //     `activeDiscussion.enabled` and the latest bot message lacks the field yet — NEVER when `false`)
+            //  b) triggered by local user (`me`): `triggeredByUserId === "me"` or traced via `triggeredByMeMsgIds`
+            // Remote friend bots ARE included if triggered by `me`.
             let latestBotMsgId: string | null = null;
-            if (activeDiscussion.enabled && thread.kind !== "friend_dm") {
+            if (thread.kind !== "friend_dm") {
+              let seenLatestBot = false;
               for (let i = visibleMessages.length - 1; i >= 0; i--) {
                 const candidate = visibleMessages[i]!;
-                if (candidate.role === "bot") {
+                const rawCand = candidate as Message & {
+                  isRemoteFriend?: boolean;
+                  senderFriendId?: string | null;
+                  needsStartApproval?: boolean;
+                  triggeredByUserId?: string | null;
+                };
+                const isBotCandidate =
+                  candidate.role === "bot" && !rawCand.isRemoteFriend && !rawCand.senderFriendId;
+                if (!isBotCandidate) continue;
+                const isFirstSeenBot = !seenLatestBot;
+                seenLatestBot = true;
+
+                if (rawCand.needsStartApproval === false) {
+                  // Explicitly produced without approval mode — never show launch button
+                  break;
+                }
+                const producedInApprovalMode =
+                  rawCand.needsStartApproval === true ||
+                  (rawCand.needsStartApproval === undefined &&
+                    activeDiscussion.enabled &&
+                    isFirstSeenBot);
+                if (!producedInApprovalMode) {
+                  break;
+                }
+                const triggeredByMe =
+                  rawCand.triggeredByUserId === "me" ||
+                  (!rawCand.triggeredByUserId && triggeredByMeMsgIds.has(candidate.id));
+                if (triggeredByMe) {
                   latestBotMsgId = candidate.id;
                   break;
                 }
               }
             }
-            return visibleMessages.map((msg) => (
-              <div key={msg.id} className="flex flex-col">
-                <MessageBubbleRow
-                  msg={msg}
-                  quoted={msg.replyToId ? messageById.get(msg.replyToId) : undefined}
-                  bot={msg.senderBotId ? botMap.get(msg.senderBotId) : dmBot}
-                  friends={snapshot.friends}
-                  groupBots={group && !isRemovedByPeer ? memberBots : undefined}
-                  inlineMembers={roomInlineMembers}
-                  skills={snapshot.skills}
-                  reviewDiffs={reviewDiffsByMessageId.get(msg.id)}
-                  modelOptions={modelOptions}
-                  blindTaskLineId={blindTaskLineIdByMsgId.get(msg.id) ?? null}
-                  isSearchMatch={searchMatchSet.has(msg.id)}
-                  isActiveSearchMatch={activeSearchMatchId === msg.id}
-                  isFlashHighlighted={flashMessageId === msg.id}
-                  isStreaming={streamingMessageIds.has(msg.id)}
-                  isTriggeredByMe={triggeredByMeMsgIds.has(msg.id)}
-                  showWakeMember={wakeMemberMessageIds.has(msg.id)}
-                  threadKind={thread.kind}
-                  threadTargetId={thread.targetId}
-                  projectId={resolvedProjectId}
-                  readReceipts={thread.readReceipts}
-                  multiSelectMode={multiSelectMode}
-                  isSelected={selectedMessageIds.has(msg.id)}
-                  onToggleSelect={handleToggleSelectMessage}
-                  onEnterMultiSelect={handleEnterMultiSelect}
-                  onReply={handleReplyMessage}
-                  onTogglePin={handleTogglePinMessage}
-                  onPickBot={group && !isRemovedByPeer ? handlePickBotCallback : undefined}
-                  onMentionBot={insertMentionAtCaret}
-                  onResolveCard={handleResolveCardCallback}
-                  onResolveReview={handleResolveReviewCallback}
-                  onPreviewDiff={handlePreviewDiffCallback}
-                  onFocusLiveSurface={focusLiveSurface}
-                  onSendToTerminal={onSendToTerminal}
-                  onEnterExecuteFromInterview={handleEnterExecuteFromInterview}
-                  launchActions={
-                    latestBotMsgId === msg.id && !streamingMessageIds.has(msg.id)
-                      ? {
-                          onStartWork: () => void handleGreenlightAndLaunchFromBotMsg(msg),
-                          onEditWorkflow: handleOpenWorkflowEditor,
-                          launching: greenlightingLatestBot,
-                        }
-                      : undefined
-                  }
-                  onOpenDoc={handleOpenDocCallback}
-                  onRefresh={refreshSnapshot}
-                />
-              </div>
-            ));
+
+            // Group consecutive messages from the same bot into a unified task chain
+            const getBotChainKey = (m: Message): string | null => {
+              const rm = m as Message & {
+                isRemoteFriend?: boolean;
+                senderFriendId?: string | null;
+                botId?: string | null;
+              };
+              if (m.role !== "bot" || rm.isRemoteFriend || rm.senderFriendId) return null;
+              const botKey = m.senderBotId || rm.botId || m.actionCard?.botId;
+              if (botKey) return `bot:${botKey}`;
+              if (m.senderName) return `name:${m.senderName}`;
+              return null;
+            };
+
+            const chains: Array<{ key: string; botChainKey: string | null; items: Message[] }> = [];
+            for (const msg of visibleMessages) {
+              const bk = getBotChainKey(msg);
+              const prev = chains[chains.length - 1];
+              if (bk && prev && prev.botChainKey === bk) {
+                prev.items.push(msg);
+              } else {
+                chains.push({ key: msg.id, botChainKey: bk, items: [msg] });
+              }
+            }
+
+            return chains.map((chain) => {
+              const isMultiChain = chain.items.length > 1;
+              const chainMsgIds = isMultiChain ? new Set(chain.items.map((m) => m.id)) : null;
+
+              const renderRow = (msg: Message, idx: number) => {
+                const isFirst = idx === 0;
+                const isLast = idx === chain.items.length - 1;
+                const rawQuoted = msg.replyToId ? messageById.get(msg.replyToId) : undefined;
+                // Suppress redundant self-quotes pointing to an earlier message in the same bot chain
+                const suppressSelfQuote =
+                  isMultiChain &&
+                  Boolean(
+                    rawQuoted &&
+                      ((msg.replyToId && chainMsgIds?.has(msg.replyToId)) ||
+                        (getBotChainKey(rawQuoted) &&
+                          getBotChainKey(rawQuoted) === chain.botChainKey &&
+                          !isFirst)),
+                  );
+                const hasPendingCard =
+                  msg.actionCard?.status === "pending" ||
+                  msg.liveTaskCard?.phase === "awaiting_approval";
+                const chainCollapsible =
+                  isMultiChain &&
+                  !isLast &&
+                  !hasPendingCard &&
+                  !streamingMessageIds.has(msg.id);
+
+                return (
+                  <div key={msg.id} className="flex flex-col">
+                    <MessageBubbleRow
+                      msg={msg}
+                      quoted={suppressSelfQuote ? undefined : rawQuoted}
+                      bot={msg.senderBotId ? botMap.get(msg.senderBotId) : dmBot}
+                      friends={snapshot.friends}
+                      groupBots={group && !isRemovedByPeer ? memberBots : undefined}
+                      inlineMembers={roomInlineMembers}
+                      skills={snapshot.skills}
+                      reviewDiffs={reviewDiffsByMessageId.get(msg.id)}
+                      modelOptions={modelOptions}
+                      blindTaskLineId={blindTaskLineIdByMsgId.get(msg.id) ?? null}
+                      isSearchMatch={searchMatchSet.has(msg.id)}
+                      isActiveSearchMatch={activeSearchMatchId === msg.id}
+                      isFlashHighlighted={flashMessageId === msg.id}
+                      isStreaming={streamingMessageIds.has(msg.id)}
+                      isTriggeredByMe={triggeredByMeMsgIds.has(msg.id)}
+                      showWakeMember={wakeMemberMessageIds.has(msg.id)}
+                      threadKind={thread.kind}
+                      threadTargetId={thread.targetId}
+                      projectId={resolvedProjectId}
+                      readReceipts={thread.readReceipts}
+                      multiSelectMode={multiSelectMode}
+                      isSelected={selectedMessageIds.has(msg.id)}
+                      onToggleSelect={handleToggleSelectMessage}
+                      onEnterMultiSelect={handleEnterMultiSelect}
+                      onReply={handleReplyMessage}
+                      onTogglePin={handleTogglePinMessage}
+                      onPickBot={group && !isRemovedByPeer ? handlePickBotCallback : undefined}
+                      onMentionBot={insertMentionAtCaret}
+                      onResolveCard={handleResolveCardCallback}
+                      onResolveReview={handleResolveReviewCallback}
+                      onPreviewDiff={handlePreviewDiffCallback}
+                      onFocusLiveSurface={focusLiveSurface}
+                      onSendToTerminal={onSendToTerminal}
+                      onEnterExecuteFromInterview={handleEnterExecuteFromInterview}
+                      launchActions={
+                        latestBotMsgId === msg.id && !streamingMessageIds.has(msg.id)
+                          ? {
+                              onStartWork: () => void handleGreenlightAndLaunchFromBotMsg(msg),
+                              onEditWorkflow: handleOpenWorkflowEditor,
+                              launching: greenlightingLatestBot,
+                            }
+                          : undefined
+                      }
+                      chainHideHeader={isMultiChain && !isFirst}
+                      chainCollapsible={chainCollapsible}
+                      chainCompactAvatarTop={isMultiChain && isFirst}
+                      onOpenDoc={handleOpenDocCallback}
+                      onRefresh={refreshSnapshot}
+                    />
+                  </div>
+                );
+              };
+
+              if (!isMultiChain) {
+                return renderRow(chain.items[0]!, 0);
+              }
+              return (
+                <div key={`chain-${chain.key}`} className="flex flex-col gap-1">
+                  {chain.items.map((msg, idx) => renderRow(msg, idx))}
+                </div>
+              );
+            });
           })()}
 
           {/* 0ms Instant Live Thinking / Activity Bubble (all 8 live states, local & P2P remote) */}

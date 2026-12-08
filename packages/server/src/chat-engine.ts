@@ -71,6 +71,7 @@ import {
   classifyMessagePushKind,
   formatTaskCardPushNotification,
   notifyPairedMobiles,
+  shouldSkipMutedGroupNotification,
 } from "./runtime/push-notify.ts";
 import { loadUserSettings } from "./runtime/settings-store.ts";
 import { listWorkflowNetRuns, startEphemeralWorkflowNetRun } from "./runtime/workflow-net.ts";
@@ -1898,6 +1899,7 @@ export function dispatchIncomingPeerMessageToLocalBots(
           promptText: effectivePrompt,
           workflowSnapshot: turnWorkflowSnapshot,
           readOnly: turnReadOnly,
+          ...(isReadOnlyDiscussion ? { needsStartApproval: true, triggeredByUserId: callerUserId } : {}),
         },
         {
           handoffDepth: 0,
@@ -1935,6 +1937,7 @@ export function dispatchIncomingPeerMessageToLocalBots(
         text: replyText,
         replyToId: incomingMsg.id,
         contextCapsule: incomingMsg.contextCapsule ?? null,
+        ...(isReadOnlyDiscussion ? { needsStartApproval: true, triggeredByUserId: callerUserId } : {}),
         createdAt: Date.now(),
       };
       (draft.messagesByThread[threadId] ??= []).push(replyMsg);
@@ -2301,6 +2304,8 @@ function scheduleBotTurnWithHandoff(
     promptText?: string;
     workflowSnapshot?: TurnWorkflowSnapshot;
     readOnly?: boolean;
+    needsStartApproval?: boolean;
+    triggeredByUserId?: string;
     relockGreenlightAfterTurn?: boolean;
   },
   chain: HandoffChainContext,
@@ -2330,6 +2335,8 @@ function scheduleBotTurnWithHandoff(
           taskStepId: runOpts.taskStepId ?? null,
           workflowSnapshot: runOpts.workflowSnapshot,
           readOnly: runOpts.readOnly,
+          needsStartApproval: runOpts.needsStartApproval,
+          triggeredByUserId: runOpts.triggeredByUserId,
           customRunner: boundCustomRunner,
           onTurnComplete: (info: TurnCompleteInfo) => {
             handleBotTurnCompleteHandoff(store, info, chain);
@@ -3073,6 +3080,7 @@ export function postThreadMessage(
     rhythmId?: string | null;
     loopEnabled?: boolean;
     loopMaxRounds?: number | null;
+    steerTaskLineId?: string | null;
   },
   execOpts?: PostThreadExecOptions,
 ) {
@@ -3293,8 +3301,32 @@ export function postThreadMessage(
 
     // Check for active mid-flight Live Task Card in this thread
     const activeLiveTaskLine = findActiveLiveTaskCardForThread(snap, threadId);
+    const activeTaskCardBotId =
+      activeLiveTaskLine?.liveTaskCard?.leadBotId || activeLiveTaskLine?.leadBotId || null;
+    const isReplyingToActiveTaskLine = Boolean(
+      activeLiveTaskLine &&
+        body.replyToId &&
+        (body.replyToId === activeLiveTaskLine.cardMessageId ||
+          repliedMsg?.liveTaskCard?.taskLineId === activeLiveTaskLine.id ||
+          (repliedMsg as (Message & { taskLineId?: string }) | undefined)?.taskLineId === activeLiveTaskLine.id),
+    );
+    const isExplicitlyMentioningTaskBot = Boolean(
+      activeLiveTaskLine &&
+        activeTaskCardBotId &&
+        explicitMentionedBot?.id === activeTaskCardBotId,
+    );
+    const isExplicitSteerFlag = Boolean(
+      activeLiveTaskLine &&
+        typeof body.steerTaskLineId === "string" &&
+        body.steerTaskLineId.trim() === activeLiveTaskLine.id,
+    );
+    const shouldSteerActiveLiveTaskLine = Boolean(
+      activeLiveTaskLine &&
+        body.text.trim() &&
+        (isReplyingToActiveTaskLine || isExplicitlyMentioningTaskBot || isExplicitSteerFlag),
+    );
     let midFlightSteeringPrefix = "";
-    if (activeLiveTaskLine && body.text.trim()) {
+    if (shouldSteerActiveLiveTaskLine && activeLiveTaskLine) {
       recordMidFlightSteeringNote(snap, activeLiveTaskLine.id, body.text);
       midFlightSteeringPrefix = [
         buildActiveLiveTaskCardSummary(activeLiveTaskLine),
@@ -3323,6 +3355,7 @@ export function postThreadMessage(
         !isMentionOnly &&
         !explicitMentionedBot &&
         !repliedToBot &&
+        shouldSteerActiveLiveTaskLine &&
         activeLiveTaskLine?.liveTaskCard?.leadBotId
           ? activeLiveTaskLine.liveTaskCard.leadBotId
           : contextualCapsuleBotId),
@@ -3769,6 +3802,8 @@ export function postThreadMessage(
             initialVisitedIds,
             workflowSnapshot: turnWorkflowSnapshot,
             readOnly: turnReadOnly,
+            needsStartApproval: isReadOnlyDiscussion ? true : undefined,
+            triggeredByUserId: isReadOnlyDiscussion ? senderUserId : undefined,
             relockGreenlightAfterTurn: false,
             loopEnabled: effectiveLoopEnabled && idx === 0,
             loopMaxRounds: effectiveLoopMaxRounds,
@@ -3812,6 +3847,7 @@ export function postThreadMessage(
         text: replyText,
         replyToId: userMsg.id,
         contextCapsule: body.contextCapsule ?? null,
+        ...(isReadOnlyDiscussion ? { needsStartApproval: true, triggeredByUserId: senderUserId } : {}),
         createdAt: Date.now() + idx,
       };
       (snap.messagesByThread[threadId] ??= []).push(replyMsg);
@@ -3858,7 +3894,7 @@ export function postThreadMessage(
         isGroup: pushThread?.kind === "group",
         threadTitle: pushThread?.title,
       });
-      if (cardPush) {
+      if (cardPush && !shouldSkipMutedGroupNotification(snapNow, threadId, cardPush.body, cardPush.kind)) {
         void notifyPairedMobiles(
           { kind: cardPush.kind, threadId, title: cardPush.title, body: cardPush.body },
           { baseDir: store.dataDir },
@@ -3867,14 +3903,16 @@ export function postThreadMessage(
     } else {
       const lastText = lastBotMsg?.text;
       const pushKind = classifyMessagePushKind(lastText, snapNow.me.name);
-      const senderLabel = lastBotMsg?.senderName?.trim() || pushThread?.title || "3pace";
-      const cleanPreview = (lastText ?? "").replace(/\s+/g, " ").trim().slice(0, 90) || "收到一条新消息";
-      const pushTitle = pushThread?.kind === "group" && pushThread.title ? pushThread.title : senderLabel;
-      const pushBody = pushThread?.kind === "group" ? `${senderLabel}：${cleanPreview}` : cleanPreview;
-      void notifyPairedMobiles(
-        { kind: pushKind, threadId, title: pushTitle, body: pushBody },
-        { baseDir: store.dataDir },
-      ).catch(() => {});
+      if (!shouldSkipMutedGroupNotification(snapNow, threadId, lastText, pushKind)) {
+        const senderLabel = lastBotMsg?.senderName?.trim() || pushThread?.title || "3pace";
+        const cleanPreview = (lastText ?? "").replace(/\s+/g, " ").trim().slice(0, 90) || "收到一条新消息";
+        const pushTitle = pushThread?.kind === "group" && pushThread.title ? pushThread.title : senderLabel;
+        const pushBody = pushThread?.kind === "group" ? `${senderLabel}：${cleanPreview}` : cleanPreview;
+        void notifyPairedMobiles(
+          { kind: pushKind, threadId, title: pushTitle, body: pushBody },
+          { baseDir: store.dataDir },
+        ).catch(() => {});
+      }
     }
   }
 
@@ -3935,6 +3973,8 @@ export function postThreadMessage(
         promptText: runPrompt,
         workflowSnapshot: deferred.workflowSnapshot,
         readOnly: deferred.readOnly,
+        needsStartApproval: deferred.needsStartApproval,
+        triggeredByUserId: deferred.triggeredByUserId,
         relockGreenlightAfterTurn: deferred.relockGreenlightAfterTurn,
       },
       {
@@ -4820,7 +4860,7 @@ export function pickMessageForBot(
         isGroup: pushThread?.kind === "group",
         threadTitle: pushThread?.title,
       });
-      if (cardPush) {
+      if (cardPush && !shouldSkipMutedGroupNotification(snapNow, threadId, cardPush.body, cardPush.kind)) {
         void notifyPairedMobiles(
           { kind: cardPush.kind, threadId, title: cardPush.title, body: cardPush.body },
           { baseDir: store.dataDir },
@@ -4829,14 +4869,16 @@ export function pickMessageForBot(
     } else {
       const lastText = lastBotMsg?.text;
       const pushKind = classifyMessagePushKind(lastText, snapNow.me.name);
-      const senderLabel = lastBotMsg?.senderName?.trim() || pushThread?.title || "3pace";
-      const cleanPreview = (lastText ?? "").replace(/\s+/g, " ").trim().slice(0, 90) || "收到一条新消息";
-      const pushTitle = pushThread?.kind === "group" && pushThread.title ? pushThread.title : senderLabel;
-      const pushBody = pushThread?.kind === "group" ? `${senderLabel}：${cleanPreview}` : cleanPreview;
-      void notifyPairedMobiles(
-        { kind: pushKind, threadId, title: pushTitle, body: pushBody },
-        { baseDir: store.dataDir },
-      ).catch(() => {});
+      if (!shouldSkipMutedGroupNotification(snapNow, threadId, lastText, pushKind)) {
+        const senderLabel = lastBotMsg?.senderName?.trim() || pushThread?.title || "3pace";
+        const cleanPreview = (lastText ?? "").replace(/\s+/g, " ").trim().slice(0, 90) || "收到一条新消息";
+        const pushTitle = pushThread?.kind === "group" && pushThread.title ? pushThread.title : senderLabel;
+        const pushBody = pushThread?.kind === "group" ? `${senderLabel}：${cleanPreview}` : cleanPreview;
+        void notifyPairedMobiles(
+          { kind: pushKind, threadId, title: pushTitle, body: pushBody },
+          { baseDir: store.dataDir },
+        ).catch(() => {});
+      }
     }
   }
 

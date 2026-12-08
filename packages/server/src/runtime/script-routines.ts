@@ -3,12 +3,14 @@ import fs from "node:fs";
 import type {
   ActionCardPayload,
   EventTriggerRule,
+  InboxItem,
   Message,
   ScriptRoutineConfig,
 } from "@3pace/shared";
 import { dispatchBotToThread } from "../chat-engine.ts";
 import type { ThreePaceStore } from "../db.ts";
 import { createActionCardAndNeedsYou, makeId } from "../permissions.ts";
+import { notifyPairedMobiles } from "./push-notify.ts";
 
 export const SCRIPT_ROUTINES_KV_KEY = "script_routines";
 export const EVENT_TRIGGERS_KV_KEY = "event_triggers";
@@ -74,6 +76,7 @@ export function createScriptRoutine(
       typeof body.onFailureThreadId === "string" && body.onFailureThreadId.trim()
         ? body.onFailureThreadId.trim()
         : null,
+    notifyMode: body.notifyMode === "chat_and_wake" ? "chat_and_wake" : "inbox_only",
     lastRunAt: null,
     lastExitCode: null,
     lastOutputSnippet: null,
@@ -130,6 +133,11 @@ export function patchScriptRoutine(
             typeof body.onFailureThreadId === "string" && body.onFailureThreadId.trim()
               ? body.onFailureThreadId.trim()
               : null,
+        }
+      : {}),
+    ...("notifyMode" in body
+      ? {
+          notifyMode: body.notifyMode === "chat_and_wake" ? "chat_and_wake" : "inbox_only",
         }
       : {}),
   };
@@ -218,6 +226,7 @@ export async function runScriptRoutine(
   aiTokensUsed?: number;
   wokeBot?: boolean;
   alertMessage?: Message | null;
+  inboxItem?: InboxItem | null;
 }> {
   const items = listScriptRoutines(store);
   const idx = items.findIndex((r) => r.id === id);
@@ -238,9 +247,68 @@ export async function runScriptRoutine(
 
   let wokeBot = false;
   let alertMessage: Message | null = null;
+  let inboxItem: InboxItem | null = null;
 
-  // Zero-AI by default: ONLY wake Bot if script exits non-zero AND failure target is configured
-  if (exitCode !== 0 && routine.onFailureWakeBotId && routine.onFailureThreadId) {
+  const effectiveNotifyMode: "inbox_only" | "chat_and_wake" =
+    routine.notifyMode === "chat_and_wake" ? "chat_and_wake" : "inbox_only";
+
+  if (exitCode !== 0 && effectiveNotifyMode === "inbox_only") {
+    const summaryText = outputSnippet
+      ? outputSnippet.slice(0, 300)
+      : `脚本退出码 ${exitCode}`;
+    const bodyText = [
+      `脚本巡检失败：**${routine.name}**（exitCode=${exitCode}）`,
+      `命令：\`${routine.command}\``,
+      outputSnippet ? `输出摘要：\n${outputSnippet.slice(0, 500)}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    inboxItem = store.mutate("script_routine_inbox_alert", (snap) => {
+      const item: InboxItem = {
+        id: makeId("inb"),
+        kind: "script_routine_alert",
+        title: `脚本巡检异常：${routine.name}（exit ${exitCode}）`,
+        body: bodyText,
+        summary: summaryText,
+        fromNodeId: "local_script_engine",
+        fromName: "脚本巡检引擎",
+        miniAppId: routine.miniAppId ?? null,
+        status: "info",
+        read: false,
+        bucket: "reminders",
+        sourceChannel: "internal",
+        createdAt: now,
+        metadata: {
+          routineId: routine.id,
+          routineName: routine.name,
+          exitCode,
+          command: routine.command,
+          outputSnippet: outputSnippet.slice(0, 500),
+          onFailureThreadId: routine.onFailureThreadId ?? null,
+          onFailureWakeBotId: routine.onFailureWakeBotId ?? null,
+          miniAppId: routine.miniAppId ?? null,
+        },
+      };
+      (snap.inbox ??= []).unshift(item);
+      if (snap.inbox.length > 200) {
+        snap.inbox.length = 200;
+      }
+      return structuredClone(item);
+    });
+
+    if (process.env.THREE_PACE_TEST_MODE !== "1" && !process.env.VITEST) {
+      void notifyPairedMobiles(
+        {
+          kind: "inbox",
+          threadId: routine.onFailureThreadId ?? "inbox",
+          title: `脚本巡检异常：${routine.name}`,
+          body: `exitCode=${exitCode} · ${summaryText.slice(0, 140)}`,
+        },
+        { baseDir: store.dataDir },
+      ).catch(() => {});
+    }
+  } else if (exitCode !== 0 && effectiveNotifyMode === "chat_and_wake" && routine.onFailureWakeBotId && routine.onFailureThreadId) {
     const targetThreadId = routine.onFailureThreadId;
     const wakeBotId = routine.onFailureWakeBotId;
 
@@ -299,6 +367,7 @@ export async function runScriptRoutine(
     aiTokensUsed: 0,
     wokeBot,
     alertMessage,
+    inboxItem,
   };
 }
 

@@ -1,6 +1,6 @@
-import type { AppBootstrapSnapshot, Message, ThreadSummary } from "@3pace/shared";
+import type { AppBootstrapSnapshot, Group, Message, ThreadSummary } from "@3pace/shared";
 import { BotAvatar, Button, ContextMenu, Modal, cn, type ContextMenuItem } from "@3pace/ui";
-import { PanelLeft, Pin, Plus, Search, X } from "lucide-react";
+import { BellOff, PanelLeft, Pin, Plus, Search, X } from "lucide-react";
 import { useMemo, useState, type ReactNode } from "react";
 import { desktopApi } from "../lib/api.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
@@ -249,6 +249,11 @@ export function AppSidebar() {
   const renderRow = (t: ThreadSummary) => {
     const active = inChat && t.id === activeThreadId;
     const unread = t.unreadCount > 0;
+    const matchedGroup =
+      t.kind === "group" ? snapshot.groups.find((g) => g.id === t.targetId) : undefined;
+    const isGroupMuted = Boolean(
+      (matchedGroup as (Group & { muted?: boolean }) | undefined)?.muted,
+    );
     return (
       <Row key={t.id} active={active} onClick={() => openThread(t.id)} onContextMenu={(e) => openCtx(e, t)} className="gap-3 px-2.5 py-2">
         <ThreadFace thread={t} snapshot={snapshot} size={40} showOnline />
@@ -258,6 +263,11 @@ export function AppSidebar() {
               {t.title}
             </span>
             {t.pinned ? <Pin size={11} className="shrink-0" style={{ color: "var(--ink-muted)" }} /> : null}
+            {isGroupMuted ? (
+              <span title="群免打扰" className="inline-flex shrink-0 items-center">
+                <BellOff size={11} style={{ color: "var(--ink-muted)" }} />
+              </span>
+            ) : null}
           </span>
           <span className="mt-0.5 block truncate" style={{ fontSize: 12.5, color: "var(--ink-tertiary)" }}>
             {computeThreadLatestPreview(t, snapshot)}

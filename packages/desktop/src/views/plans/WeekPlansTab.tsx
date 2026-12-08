@@ -259,74 +259,72 @@ export function WeekPlansTab({
                 type="button"
                 title={tooltipParts.length > 0 ? tooltipParts.join("\n") : undefined}
                 onClick={() => setSelectedDateKey((prev) => (prev === key ? null : key))}
-                className={cn(
-                  "flex flex-col items-center justify-center rounded-[14px] py-2.5 px-1 cursor-pointer transition-all duration-150 outline-none border-0",
-                  !isSelected && "bg-transparent hover:bg-[var(--bg-hover)]",
-                )}
-                style={{
-                  background: isSelected ? "var(--accent)" : undefined,
-                  color: isSelected ? "var(--accent-ink)" : "var(--ink-primary)",
-                }}
+                className="flex flex-col items-center justify-center rounded-[10px] border-0 bg-transparent py-1.5 px-1 cursor-pointer transition-colors duration-150 outline-none hover:bg-[var(--bg-hover)]/60"
               >
                 <span
                   style={{
                     fontSize: 11,
-                    fontWeight: 400,
-                    color: isSelected ? "var(--accent-ink)" : "var(--ink-muted)",
-                    opacity: isSelected ? 0.72 : 1,
+                    fontWeight: isToday ? 500 : 400,
+                    color: isToday ? "var(--accent-text, var(--accent))" : "var(--ink-muted)",
                   }}
                 >
                   周{WEEKDAY_LABELS[idx]}
                 </span>
 
                 <span
-                  className="tp-tabular mt-1.5 flex h-8 w-8 items-center justify-center rounded-full"
+                  className="tp-tabular mt-1 flex h-[26px] w-[26px] items-center justify-center rounded-full transition-colors"
                   style={{
-                    fontSize: 15.5,
-                    fontWeight: isSelected || isToday ? 500 : 400,
-                    background: !isSelected && isToday ? "var(--bg-subtle)" : "transparent",
-                    border: !isSelected && isToday ? "0.5px solid var(--edge-strong)" : "0.5px solid transparent",
+                    fontSize: 13.5,
+                    fontWeight: isSelected || isToday ? 600 : 400,
+                    background: isSelected ? "var(--accent)" : "transparent",
+                    color: isSelected
+                      ? "var(--accent-ink)"
+                      : isToday
+                        ? "var(--accent-text, var(--accent))"
+                        : "var(--ink-primary)",
                   }}
                 >
                   {day.getDate()}
                 </span>
 
                 {/* Subtle indicator dots */}
-                <div className="mt-1.5 flex h-2 items-center justify-center gap-1">
+                <div className="mt-1 flex h-2 items-center justify-center gap-1">
+                  {!isSelected && isToday && dayPlans.length === 0 && !hasRenewal && !hasReset ? (
+                    <span
+                      className="h-[4px] w-[4px] rounded-full"
+                      style={{ background: "var(--accent)" }}
+                    />
+                  ) : null}
                   {dayPlans.length > 0 ? (
                     <span
-                      className="h-[5px] w-[5px] rounded-full"
+                      className="h-[4.5px] w-[4.5px] rounded-full"
                       style={{
-                        background: isSelected
-                          ? "var(--accent-ink)"
-                          : hasHighPriority
-                            ? "var(--status-danger)"
+                        background: hasHighPriority
+                          ? "var(--status-danger)"
+                          : isToday
+                            ? "var(--accent)"
                             : "var(--ink-primary)",
                       }}
                     />
                   ) : null}
                   {hasRenewal || hasReset ? (
                     <span
-                      className="flex h-[6.5px] w-[6.5px] items-center justify-center rounded-full"
+                      className="flex h-[6px] w-[6px] items-center justify-center rounded-full"
                       style={{
-                        border: isSelected
-                          ? "1.3px solid var(--accent-ink)"
-                          : hasPastOnlyRenewal
-                            ? "1.2px solid var(--ink-muted)"
-                            : hasRenewal
-                              ? "1.35px solid var(--ink-primary)"
-                              : "1.25px solid var(--ink-tertiary)",
+                        border: hasPastOnlyRenewal
+                          ? "1.2px solid var(--ink-muted)"
+                          : hasRenewal
+                            ? "1.35px solid var(--ink-primary)"
+                            : "1.25px solid var(--ink-tertiary)",
                       }}
                     >
                       {hasRenewal ? (
                         <span
                           className="h-[2px] w-[2px] rounded-full"
                           style={{
-                            background: isSelected
-                              ? "var(--accent-ink)"
-                              : hasPastOnlyRenewal
-                                ? "var(--ink-muted)"
-                                : "var(--ink-primary)",
+                            background: hasPastOnlyRenewal
+                              ? "var(--ink-muted)"
+                              : "var(--ink-primary)",
                           }}
                         />
                       ) : null}

@@ -1,6 +1,7 @@
-import type { Bot, Group, RoutineItem } from "@3pace/shared";
+import type { Bot, EventTriggerRule, Group, RoutineItem, ScriptRoutineConfig } from "@3pace/shared";
 import { BotAvatar, Button, Switch, cn } from "@3pace/ui";
 import {
+  Bell,
   Check,
   ChevronLeft,
   ChevronRight,
@@ -10,8 +11,10 @@ import {
   Play,
   PlayCircle,
   Plus,
+  Terminal,
   Trash2,
   X,
+  Zap,
 } from "lucide-react";
 import { useMemo, useState } from "react";
 import { EmptyState } from "../../components/Page.tsx";
@@ -96,6 +99,8 @@ function applyTimeToRoutineSchedule(
 
 interface MonthRoutinesTabProps {
   routines: RoutineItem[];
+  scheduledScripts?: ScriptRoutineConfig[];
+  scheduledTriggers?: EventTriggerRule[];
   quotaCards: QuotaResetCardRow[];
   bots: Bot[];
   groups: Group[];
@@ -109,12 +114,18 @@ interface MonthRoutinesTabProps {
   onEditRoutine: (routine: RoutineItem) => void;
   onDeleteRoutine: (id: string) => Promise<void>;
   onOpenCreate: () => void;
+  onRunScript?: (id: string) => Promise<void>;
+  onToggleScript?: (id: string, enabled: boolean) => Promise<void>;
+  onUpdateScriptNotifyMode?: (id: string, notifyMode: "inbox_only" | "chat_and_wake") => Promise<void>;
+  onDeleteScript?: (id: string) => Promise<void>;
   onGoToMessages: () => void;
   onEditSubscription: (rowId?: string | null) => void;
 }
 
 export function MonthRoutinesTab({
   routines,
+  scheduledScripts = [],
+  scheduledTriggers = [],
   quotaCards,
   bots,
   groups,
@@ -128,6 +139,10 @@ export function MonthRoutinesTab({
   onEditRoutine,
   onDeleteRoutine,
   onOpenCreate,
+  onRunScript,
+  onToggleScript,
+  onUpdateScriptNotifyMode,
+  onDeleteScript,
   onGoToMessages,
   onEditSubscription,
 }: MonthRoutinesTabProps) {
@@ -177,10 +192,27 @@ export function MonthRoutinesTab({
     return map;
   }, [weeks, routines]);
 
+  const scheduledScriptsByDate = useMemo(() => {
+    const map = new Map<string, ScriptRoutineConfig[]>();
+    for (const week of weeks) {
+      for (const day of week.days) {
+        const key = toDateKey(day);
+        const matching = scheduledScripts.filter((sc) =>
+          doesRoutineRunOnDate({ cronExpr: sc.schedule } as RoutineItem, day),
+        );
+        if (matching.length > 0) map.set(key, matching);
+      }
+    }
+    return map;
+  }, [weeks, scheduledScripts]);
+
   const selectedDayInfo = useMemo(() => {
     const d = fromDateKey(selectedDateKey);
     const wd = WEEKDAY_LABELS[(d.getDay() + 6) % 7];
     const dayRoutines = routines.filter((rt) => doesRoutineRunOnDate(rt, d));
+    const dayScripts = scheduledScripts.filter((sc) =>
+      doesRoutineRunOnDate({ cronExpr: sc.schedule } as RoutineItem, d),
+    );
     const dayBilling =
       billingEventsByDate.get(selectedDateKey) ??
       buildCalendarBillingEvents(quotaCards, [d], nowMs).get(selectedDateKey) ??
@@ -188,8 +220,16 @@ export function MonthRoutinesTab({
     const isToday = selectedDateKey === todayKey;
     const isPast = selectedDateKey < todayKey;
     const label = `${d.getMonth() + 1}月${d.getDate()}日 · 周${wd}`;
-    return { date: d, label, isToday, isPast, routines: dayRoutines, billingEvents: dayBilling };
-  }, [selectedDateKey, routines, billingEventsByDate, quotaCards, nowMs, todayKey]);
+    return {
+      date: d,
+      label,
+      isToday,
+      isPast,
+      routines: dayRoutines,
+      scripts: dayScripts,
+      billingEvents: dayBilling,
+    };
+  }, [selectedDateKey, routines, scheduledScripts, billingEventsByDate, quotaCards, nowMs, todayKey]);
 
   const getWeekSummary = (week: MonthCalendarWeek) => {
     const uniqueRoutines = new Map<string, { routine: RoutineItem; daysCount: number }>();
@@ -409,17 +449,22 @@ export function MonthRoutinesTab({
                       const isToday = key === todayKey;
                       const isSelected = key === selectedDateKey;
                       const dayRoutines = routinesByDate.get(key) ?? [];
+                      const dayScripts = scheduledScriptsByDate.get(key) ?? [];
                       const dayBilling = billingEventsByDate.get(key) ?? [];
                       const enabledRoutines = dayRoutines.filter((r) => r.enabled);
                       const disabledRoutines = dayRoutines.filter((r) => !r.enabled);
                       const orderedForDots = [...enabledRoutines, ...disabledRoutines];
+                      const totalScheduledCount = orderedForDots.length + dayScripts.length;
                       const hasRenewal = dayBilling.some((ev) => ev.kind === "renewal");
                       const hasPastOnlyRenewal = hasRenewal && dayBilling.every((ev) => ev.isPast);
                       const hasReset = dayBilling.some((ev) => ev.kind === "quota_reset");
 
                       const tooltipLines: string[] = [];
                       for (const r of dayRoutines) {
-                        tooltipLines.push(`${getRoutineTimeLabel(r)} ${r.name}${r.enabled ? "" : "（已停用）"}`);
+                        tooltipLines.push(`[AI] ${getRoutineTimeLabel(r)} ${r.name}${r.enabled ? "" : "（已停用）"}`);
+                      }
+                      for (const sc of dayScripts) {
+                        tooltipLines.push(`[脚本] ${sc.schedule} ${sc.name}${sc.enabled ? "" : "（已停用）"}`);
                       }
                       for (const ev of dayBilling) {
                         tooltipLines.push(`${ev.title}（${ev.subtitle}）`);
@@ -434,47 +479,40 @@ export function MonthRoutinesTab({
                             setEditingTimeRoutineId(null);
                             setSelectedDateKey(key);
                           }}
-                          className={cn(
-                            "flex h-[58px] w-full flex-col items-center justify-between rounded-[11px] border-0 py-1.5 px-1 cursor-pointer transition-colors duration-150 outline-none",
-                            isSelected
-                              ? "bg-[var(--bg-subtle)]"
-                              : "bg-transparent hover:bg-[var(--bg-hover)]/70",
-                          )}
+                          className="flex h-[52px] w-full flex-col items-center justify-center gap-1 rounded-[10px] border-0 bg-transparent py-1 px-1 cursor-pointer transition-colors duration-150 outline-none hover:bg-[var(--bg-hover)]/60"
                           style={{ opacity: inMonth ? 1 : 0.34 }}
                         >
-                          {/* Date Number Pill */}
+                          {/* Crisp Apple Calendar / Things Date Cell */}
                           <span
-                            className="tp-tabular flex h-7 w-7 items-center justify-center rounded-full transition-colors"
+                            className="tp-tabular flex h-[26px] w-[26px] items-center justify-center rounded-full transition-colors"
                             style={{
-                              fontSize: 13.5,
-                              fontWeight: isSelected || isToday ? 500 : 400,
-                              background: isSelected
-                                ? "var(--accent)"
-                                : isToday
-                                  ? "var(--bg-elevated)"
-                                  : "transparent",
+                              fontSize: 13,
+                              fontWeight: isSelected || isToday ? 600 : 400,
+                              background: isSelected ? "var(--accent)" : "transparent",
                               color: isSelected
                                 ? "var(--accent-ink)"
                                 : isToday
-                                  ? "var(--ink-primary)"
+                                  ? "var(--accent-text, var(--accent))"
                                   : "var(--ink-secondary)",
-                              border:
-                                !isSelected && isToday
-                                  ? "0.5px solid var(--edge-strong)"
-                                  : "0.5px solid transparent",
                             }}
                           >
                             {day.getDate()}
                           </span>
 
                           {/* Subtle Dots + Renewal/Reset Ring */}
-                          <div className="flex h-2.5 items-center justify-center gap-1">
-                            {orderedForDots.slice(0, 3).map((rt) => {
+                          <div className="flex h-2 items-center justify-center gap-1">
+                            {!isSelected && isToday && totalScheduledCount === 0 && !hasRenewal && !hasReset ? (
+                              <span
+                                className="h-[4px] w-[4px] shrink-0 rounded-full"
+                                style={{ background: "var(--accent)" }}
+                              />
+                            ) : null}
+                            {orderedForDots.slice(0, 2).map((rt) => {
                               const tone = routineToneMap.get(rt.id) ?? ROUTINE_DOT_TONES[0];
                               return (
                                 <span
                                   key={rt.id}
-                                  className="h-[4.5px] w-[4.5px] shrink-0 rounded-full"
+                                  className="h-[4px] w-[4px] shrink-0 rounded-full"
                                   style={{
                                     background: tone,
                                     opacity: rt.enabled ? 0.85 : 0.24,
@@ -482,12 +520,22 @@ export function MonthRoutinesTab({
                                 />
                               );
                             })}
-                            {orderedForDots.length > 3 ? (
+                            {dayScripts.slice(0, Math.max(0, 3 - Math.min(2, orderedForDots.length))).map((sc) => (
+                              <span
+                                key={sc.id}
+                                className="h-[4px] w-[4px] shrink-0 rounded-full"
+                                style={{
+                                  background: "#059669",
+                                  opacity: sc.enabled ? 0.85 : 0.24,
+                                }}
+                              />
+                            ))}
+                            {totalScheduledCount > 3 ? (
                               <span
                                 className="tp-tabular"
                                 style={{ fontSize: 9, fontWeight: 400, color: "var(--ink-muted)" }}
                               >
-                                +{orderedForDots.length - 3}
+                                +{totalScheduledCount - 3}
                               </span>
                             ) : null}
                             {hasRenewal || hasReset ? (
@@ -658,7 +706,7 @@ export function MonthRoutinesTab({
               ) : null}
             </div>
             <span className="tp-tabular" style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-muted)" }}>
-              {selectedDayInfo.routines.length} 定时
+              {selectedDayInfo.routines.length + selectedDayInfo.scripts.length} 定时
               {selectedDayInfo.billingEvents.length > 0 ? ` · ${selectedDayInfo.billingEvents.length} 订阅` : ""}
             </span>
           </div>
@@ -759,7 +807,7 @@ export function MonthRoutinesTab({
               ) : null}
             </div>
 
-            {selectedDayInfo.routines.length === 0 ? (
+            {selectedDayInfo.routines.length === 0 && selectedDayInfo.scripts.length === 0 ? (
               <div
                 className="py-6 text-center"
                 style={{
@@ -773,6 +821,93 @@ export function MonthRoutinesTab({
               </div>
             ) : (
               <div className="flex flex-col" style={{ borderTop: "0.5px solid var(--edge-hairline)" }}>
+                {selectedDayInfo.scripts.map((sc) => {
+                  const notifyMode =
+                    ((sc as ScriptRoutineConfig & { notifyMode?: "inbox_only" | "chat_and_wake" }).notifyMode) ??
+                    (sc.onFailureWakeBotId ? "chat_and_wake" : "inbox_only");
+                  return (
+                    <div
+                      key={`day-script-${sc.id}`}
+                      className="flex flex-col gap-1.5 py-2.5"
+                      style={{
+                        borderBottom: "0.5px solid var(--edge-hairline)",
+                        opacity: sc.enabled ? 1 : 0.56,
+                      }}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span
+                            className="font-mono-code shrink-0 rounded-[6px] px-1.5 py-0.5"
+                            style={{
+                              background: "var(--bg-subtle)",
+                              fontSize: 11,
+                              fontWeight: 500,
+                              color: "var(--ink-primary)",
+                            }}
+                          >
+                            {sc.schedule}
+                          </span>
+                          <span
+                            className="shrink-0 rounded-full px-1.5 py-[1px] text-[10px] font-medium"
+                            style={{
+                              background: "rgba(16, 185, 129, 0.12)",
+                              color: "#059669",
+                            }}
+                          >
+                            脚本
+                          </span>
+                          <span
+                            className="truncate"
+                            style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}
+                          >
+                            {sc.name}
+                          </span>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1">
+                          {onRunScript ? (
+                            <button
+                              type="button"
+                              title="立即运行"
+                              disabled={runningId === sc.id}
+                              onClick={() => void onRunScript(sc.id)}
+                              className="flex h-6 w-6 items-center justify-center rounded-[6px] border-0 bg-transparent cursor-pointer hover:bg-[var(--bg-hover)]"
+                              style={{ color: "var(--ink-secondary)" }}
+                            >
+                              <Play size={11.5} />
+                            </button>
+                          ) : null}
+                          {onToggleScript ? (
+                            <Switch
+                              checked={sc.enabled}
+                              onChange={(next) => void onToggleScript(sc.id, next)}
+                            />
+                          ) : null}
+                        </div>
+                      </div>
+                      {onUpdateScriptNotifyMode ? (
+                        <div className="flex items-center gap-1.5 pl-0.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void onUpdateScriptNotifyMode(
+                                sc.id,
+                                notifyMode === "chat_and_wake" ? "inbox_only" : "chat_and_wake",
+                              )
+                            }
+                            className="inline-flex items-center gap-1 rounded-full border-0 px-2 py-0.5 text-[10.5px] cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
+                            style={{
+                              background: "var(--bg-subtle)",
+                              color: "var(--ink-secondary)",
+                            }}
+                          >
+                            <Bell size={10} />
+                            <span>{notifyMode === "chat_and_wake" ? "群内告警并唤醒" : "仅提醒通知"}</span>
+                          </button>
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })}
                 {selectedDayInfo.routines.map((rt) => {
                   const bot = botMap.get(rt.botId);
                   const status = rt.lastStatus ? ROUTINE_STATUS[rt.lastStatus] : null;
@@ -806,6 +941,15 @@ export function MonthRoutinesTab({
                             {getRoutineTimeLabel(rt)}
                           </button>
                           <BotAvatar bot={bot ?? { id: rt.botId, name: "Bot" }} size={18} />
+                          <span
+                            className="shrink-0 rounded-full px-1.5 py-[1px] text-[10px] font-medium"
+                            style={{
+                              background: "var(--bg-subtle)",
+                              color: "var(--ink-secondary)",
+                            }}
+                          >
+                            AI
+                          </span>
                           <span
                             className="truncate"
                             style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}
@@ -894,18 +1038,18 @@ export function MonthRoutinesTab({
         </aside>
       </div>
 
-      {/* Below Split: All Scheduled Routines (Clean Hairline Editorial List) */}
+      {/* Below Split: All Scheduled Routines (AI + Scheduled Scripts + Scheduled Triggers unified) */}
       <section className="flex flex-col gap-2">
         <div className="flex items-center justify-between px-0.5 pb-1">
           <div className="flex items-baseline gap-2">
             <h2 style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-secondary)" }}>全部定时任务</h2>
             <span className="tp-tabular" style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-muted)" }}>
-              {activeRoutineCount} 启用 / 共 {routines.length}
+              {activeRoutineCount + scheduledScripts.filter((s) => s.enabled).length + scheduledTriggers.filter((t) => t.enabled).length} 启用 / 共 {routines.length + scheduledScripts.length + scheduledTriggers.length}
             </span>
           </div>
         </div>
 
-        {routines.length === 0 ? (
+        {routines.length === 0 && scheduledScripts.length === 0 && scheduledTriggers.length === 0 ? (
           <EmptyState
             icon={<Clock size={22} strokeWidth={1.55} />}
             title="还没有定时任务"
@@ -958,6 +1102,15 @@ export function MonthRoutinesTab({
                       >
                         {rt.name}
                       </h3>
+                      <span
+                        className="rounded-full px-1.5 py-[1px] text-[10px] font-medium"
+                        style={{
+                          background: "var(--bg-subtle)",
+                          color: "var(--ink-secondary)",
+                        }}
+                      >
+                        AI
+                      </span>
                       <span
                         className="tp-tabular rounded-full px-2 py-0.5"
                         style={{
@@ -1032,6 +1185,167 @@ export function MonthRoutinesTab({
                     >
                       <Trash2 size={13} />
                     </button>
+                  </div>
+                </article>
+              );
+            })}
+            {scheduledScripts.map((sc) => {
+              const wakeBot = sc.onFailureWakeBotId ? botMap.get(sc.onFailureWakeBotId) : null;
+              const notifyMode =
+                ((sc as ScriptRoutineConfig & { notifyMode?: "inbox_only" | "chat_and_wake" }).notifyMode) ??
+                (sc.onFailureWakeBotId ? "chat_and_wake" : "inbox_only");
+              return (
+                <article
+                  key={`script-${sc.id}`}
+                  className="group flex items-start gap-3.5 px-2 py-3.5 transition-colors hover:bg-[var(--bg-hover)]/60"
+                  style={{
+                    borderBottom: "0.5px solid var(--edge-hairline)",
+                    opacity: sc.enabled ? 1 : 0.56,
+                  }}
+                >
+                  <div className="pt-0.5">
+                    <span
+                      className="inline-flex h-[30px] w-[30px] items-center justify-center rounded-full"
+                      style={{ background: "rgba(16, 185, 129, 0.12)", color: "#059669" }}
+                    >
+                      <Terminal size={14} />
+                    </span>
+                  </div>
+
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3
+                        style={{
+                          fontSize: 14,
+                          fontWeight: 500,
+                          color: "var(--ink-primary)",
+                          letterSpacing: "-0.01em",
+                        }}
+                      >
+                        {sc.name}
+                      </h3>
+                      <span
+                        className="rounded-full px-1.5 py-[1px] text-[10px] font-medium"
+                        style={{ background: "rgba(16, 185, 129, 0.12)", color: "#059669" }}
+                      >
+                        脚本
+                      </span>
+                      <span
+                        className="font-mono-code rounded-full px-2 py-0.5"
+                        style={{
+                          background: "var(--bg-subtle)",
+                          fontSize: 11.5,
+                          color: "var(--ink-secondary)",
+                        }}
+                      >
+                        {sc.schedule}
+                      </span>
+                      {onUpdateScriptNotifyMode ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void onUpdateScriptNotifyMode(
+                              sc.id,
+                              notifyMode === "chat_and_wake" ? "inbox_only" : "chat_and_wake",
+                            )
+                          }
+                          className="inline-flex items-center gap-1 rounded-full border-0 px-2 py-0.5 text-[11px] cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
+                          style={{
+                            background: "var(--bg-subtle)",
+                            color: "var(--ink-secondary)",
+                          }}
+                        >
+                          <Bell size={10.5} />
+                          <span>{notifyMode === "chat_and_wake" ? "群内告警并唤醒" : "仅提醒通知"}</span>
+                        </button>
+                      ) : null}
+                      {wakeBot ? (
+                        <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>
+                          异常唤醒 {wakeBot.name}
+                        </span>
+                      ) : null}
+                    </div>
+                    <p
+                      className="mt-1 truncate font-mono-code"
+                      style={{ fontSize: 12, color: "var(--ink-tertiary)" }}
+                    >
+                      {sc.command}
+                    </p>
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-1.5 pt-0.5">
+                    {onRunScript ? (
+                      <button
+                        type="button"
+                        title="立即运行"
+                        disabled={runningId === sc.id}
+                        onClick={() => void onRunScript(sc.id)}
+                        className="flex h-7 w-7 items-center justify-center rounded-[7px] border-0 bg-transparent cursor-pointer opacity-0 transition-opacity group-hover:opacity-100 hover:bg-[var(--bg-hover)]"
+                        style={{ color: "var(--ink-secondary)" }}
+                      >
+                        <Play size={13} />
+                      </button>
+                    ) : null}
+                    {onToggleScript ? (
+                      <Switch checked={sc.enabled} onChange={(next) => void onToggleScript(sc.id, next)} />
+                    ) : null}
+                    {onDeleteScript ? (
+                      <button
+                        type="button"
+                        title="删除"
+                        onClick={() => void onDeleteScript(sc.id)}
+                        className="flex h-7 w-7 items-center justify-center rounded-[7px] border-0 bg-transparent cursor-pointer opacity-0 transition-opacity group-hover:opacity-100 hover:bg-[var(--bg-hover)]"
+                        style={{ color: "var(--ink-tertiary)" }}
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    ) : null}
+                  </div>
+                </article>
+              );
+            })}
+            {scheduledTriggers.map((tr) => {
+              const bot = tr.targetBotId ? botMap.get(tr.targetBotId) : null;
+              return (
+                <article
+                  key={`trigger-${tr.id}`}
+                  className="group flex items-start gap-3.5 px-2 py-3.5 transition-colors hover:bg-[var(--bg-hover)]/60"
+                  style={{
+                    borderBottom: "0.5px solid var(--edge-hairline)",
+                    opacity: tr.enabled ? 1 : 0.56,
+                  }}
+                >
+                  <div className="pt-0.5">
+                    <span
+                      className="inline-flex h-[30px] w-[30px] items-center justify-center rounded-full"
+                      style={{ background: "var(--bg-subtle)", color: "var(--ink-secondary)" }}
+                    >
+                      <Zap size={14} />
+                    </span>
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 style={{ fontSize: 14, fontWeight: 500, color: "var(--ink-primary)" }}>
+                        {tr.name}
+                      </h3>
+                      <span
+                        className="rounded-full px-1.5 py-[1px] text-[10px] font-medium"
+                        style={{ background: "var(--bg-subtle)", color: "var(--ink-secondary)" }}
+                      >
+                        AI
+                      </span>
+                      {tr.matchFilter ? (
+                        <span
+                          className="font-mono-code rounded-full px-2 py-0.5"
+                          style={{ background: "var(--bg-subtle)", fontSize: 11.5, color: "var(--ink-secondary)" }}
+                        >
+                          {tr.matchFilter}
+                        </span>
+                      ) : null}
+                      {bot ? (
+                        <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>{bot.name}</span>
+                      ) : null}
+                    </div>
                   </div>
                 </article>
               );

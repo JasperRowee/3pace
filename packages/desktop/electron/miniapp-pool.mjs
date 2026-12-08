@@ -1,5 +1,13 @@
 import http from "node:http";
-import { BrowserWindow, session, webContents } from "electron";
+import { BrowserWindow, powerMonitor, session, webContents } from "electron";
+
+function isWindowAlive(win) {
+  try {
+    return Boolean(win && !win.isDestroyed() && win.webContents && !win.webContents.isDestroyed());
+  } catch {
+    return false;
+  }
+}
 
 const IDLE_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes
 const GRACE_WINDOW_MS = 450;
@@ -66,7 +74,7 @@ function httpRequestJson(port, method, pathname, bodyObj) {
 
 function waitForWindowLoad(win, targetUrl, timeoutMs = LOAD_TIMEOUT_MS) {
   return new Promise((resolve) => {
-    if (win.isDestroyed()) {
+    if (!isWindowAlive(win)) {
       resolve();
       return;
     }
@@ -75,9 +83,13 @@ function waitForWindowLoad(win, targetUrl, timeoutMs = LOAD_TIMEOUT_MS) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      if (!win.isDestroyed()) {
-        win.webContents.removeListener("did-finish-load", onFinish);
-        win.webContents.removeListener("did-fail-load", onFail);
+      if (isWindowAlive(win)) {
+        try {
+          win.webContents.removeListener("did-finish-load", onFinish);
+          win.webContents.removeListener("did-fail-load", onFail);
+        } catch {
+          // ignore
+        }
       }
       resolve();
     };
@@ -88,15 +100,19 @@ function waitForWindowLoad(win, targetUrl, timeoutMs = LOAD_TIMEOUT_MS) {
     };
     const timer = setTimeout(done, timeoutMs);
     if (typeof timer.unref === "function") timer.unref();
-    win.webContents.once("did-finish-load", onFinish);
-    win.webContents.once("did-fail-load", onFail);
-    void win.loadURL(targetUrl).catch(() => done());
+    try {
+      win.webContents.once("did-finish-load", onFinish);
+      win.webContents.once("did-fail-load", onFail);
+      void win.loadURL(targetUrl).catch(() => done());
+    } catch {
+      done();
+    }
   });
 }
 
-async function executeDomCommandOnWindow(entry, ev) {
+async function executeDomCommandOnWindow(entry, ev, opts = {}) {
   const { win, consoleLogs } = entry;
-  if (!win || win.isDestroyed()) {
+  if (!isWindowAlive(win)) {
     return { ok: false, error: "Hidden MiniApp window is destroyed" };
   }
   const wc = win.webContents;
@@ -109,11 +125,23 @@ async function executeDomCommandOnWindow(entry, ev) {
         return { ok: false, error: `Blocked non-HTTP(S) URL: ${targetUrl}` };
       }
       await waitForWindowLoad(win, targetUrl);
+      if (!isWindowAlive(win)) {
+        return { ok: false, error: "Hidden MiniApp window was destroyed during navigation" };
+      }
       return { ok: true, result: { navigated: true, url: wc.getURL() || targetUrl } };
     }
 
     if (action === "screenshot") {
+      if (opts.isScreenLockedOrSuspended?.()) {
+        return { ok: false, error: "Screenshot skipped: system is locked or suspended" };
+      }
+      if (!isWindowAlive(win)) {
+        return { ok: false, error: "Hidden MiniApp window is destroyed" };
+      }
       const image = await wc.capturePage();
+      if (!isWindowAlive(win)) {
+        return { ok: false, error: "Hidden MiniApp window was destroyed during capturePage" };
+      }
       const size = image.getSize();
       return {
         ok: true,
@@ -127,6 +155,9 @@ async function executeDomCommandOnWindow(entry, ev) {
     }
 
     if (action === "console") {
+      if (!isWindowAlive(win)) {
+        return { ok: false, error: "Hidden MiniApp window is destroyed" };
+      }
       return {
         ok: true,
         result: {
@@ -237,6 +268,36 @@ export function createHeadlessMiniAppPool({ serverPort, isQuitting }) {
   let stopped = false;
   let activeSseReq = null;
   let reconnectTimer = null;
+  let systemSuspended = false;
+  let systemLocked = false;
+
+  const onSuspend = () => {
+    systemSuspended = true;
+  };
+  const onResume = () => {
+    systemSuspended = false;
+  };
+  const onLockScreen = () => {
+    systemLocked = true;
+  };
+  const onUnlockScreen = () => {
+    systemLocked = false;
+  };
+
+  function isScreenLockedOrSuspended() {
+    if (systemSuspended || systemLocked) return true;
+    try {
+      if (typeof powerMonitor?.isLocked === "function" && powerMonitor.isLocked()) {
+        return true;
+      }
+      if (typeof powerMonitor?.getSystemIdleState === "function" && powerMonitor.getSystemIdleState(1) === "locked") {
+        return true;
+      }
+    } catch {
+      // ignore powerMonitor query failures
+    }
+    return false;
+  }
 
   function markClaimed(requestId) {
     claimedRequests.add(requestId);
@@ -344,7 +405,7 @@ export function createHeadlessMiniAppPool({ serverPort, isQuitting }) {
     }
 
     const existing = pool.get(appId);
-    if (existing && !existing.win.isDestroyed() && existing.partition === partition) {
+    if (existing && isWindowAlive(existing.win) && existing.partition === partition) {
       touchPoolEntry(appId);
       return existing;
     }
@@ -376,6 +437,22 @@ export function createHeadlessMiniAppPool({ serverPort, isQuitting }) {
       });
       if (consoleLogs.length > MAX_CONSOLE_LOGS) {
         consoleLogs.shift();
+      }
+    });
+
+    win.webContents.on("render-process-gone", () => {
+      try {
+        closePoolEntry(appId);
+      } catch {
+        // ignore
+      }
+    });
+
+    win.on("unresponsive", () => {
+      try {
+        closePoolEntry(appId);
+      } catch {
+        // ignore
       }
     });
 
@@ -442,7 +519,7 @@ export function createHeadlessMiniAppPool({ serverPort, isQuitting }) {
       return;
     }
 
-    const outcome = await executeDomCommandOnWindow(entry, ev);
+    const outcome = await executeDomCommandOnWindow(entry, ev, { isScreenLockedOrSuspended });
     touchPoolEntry(appId);
 
     await httpRequestJson(serverPort, "POST", `/api/mini-apps/${encodeURIComponent(appId)}/dom-result`, {
@@ -540,10 +617,26 @@ export function createHeadlessMiniAppPool({ serverPort, isQuitting }) {
     start() {
       if (started || stopped) return;
       started = true;
+      try {
+        powerMonitor?.on?.("suspend", onSuspend);
+        powerMonitor?.on?.("resume", onResume);
+        powerMonitor?.on?.("lock-screen", onLockScreen);
+        powerMonitor?.on?.("unlock-screen", onUnlockScreen);
+      } catch {
+        // ignore if powerMonitor unavailable before app ready
+      }
       connectSse();
     },
     destroyAll() {
       stopped = true;
+      try {
+        powerMonitor?.removeListener?.("suspend", onSuspend);
+        powerMonitor?.removeListener?.("resume", onResume);
+        powerMonitor?.removeListener?.("lock-screen", onLockScreen);
+        powerMonitor?.removeListener?.("unlock-screen", onUnlockScreen);
+      } catch {
+        // ignore
+      }
       if (reconnectTimer) {
         clearTimeout(reconnectTimer);
         reconnectTimer = null;

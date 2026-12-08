@@ -76,6 +76,25 @@ export function classifyMessagePushKind(
   return mentionsLocalUser(text, myName) ? "mention" : "message";
 }
 
+/**
+ * Returns true if push/desktop notification should be suppressed because the target thread
+ * belongs to a muted group (unless it explicitly @mentions the local user).
+ */
+export function shouldSkipMutedGroupNotification(
+  snap: { groups?: Array<{ threadId?: string; muted?: boolean }>; me?: { name?: string } },
+  threadId: string | undefined,
+  text: string | undefined,
+  kind?: MobilePushEvent["kind"],
+): boolean {
+  if (!threadId) return false;
+  const group = (snap.groups ?? []).find((g) => g.threadId === threadId);
+  if (!group?.muted) return false;
+  if (kind === "mention" || mentionsLocalUser(text, snap.me?.name)) {
+    return false;
+  }
+  return true;
+}
+
 export function stripLeadingBotMentions(text: string | undefined): string {
   return (text ?? "").replace(/^(?:@[^\s@]+\s+)+/, "").trim();
 }

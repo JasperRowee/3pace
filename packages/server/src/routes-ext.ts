@@ -3253,6 +3253,8 @@ export async function handleExtendedMutationRoute(
       snapNow.threads[0]?.id ||
       snapNow.bots[0]?.dmThreadId ||
       null;
+    const initiatorBotId =
+      typeof body.initiatorBotId === "string" && body.initiatorBotId.trim() ? body.initiatorBotId.trim() : null;
     const resolved = resolveOrCreateDynamicWorkflowNet(store, {
       threadId: threadIdArg,
       projectId: typeof body.projectId === "string" ? body.projectId : null,
@@ -3260,6 +3262,7 @@ export async function handleExtendedMutationRoute(
       netName: typeof body.netName === "string" ? body.netName : null,
       triggerInput: typeof body.triggerInput === "string" ? body.triggerInput : undefined,
       dynamicBlocks: Array.isArray(body.dynamicBlocks) ? (body.dynamicBlocks as DynamicLegoBlockSpec[]) : undefined,
+      initiatorBotId,
     });
     if (!resolved.ok || !resolved.net) {
       return {
@@ -3272,6 +3275,7 @@ export async function handleExtendedMutationRoute(
     const executor = buildRealWorkflowAgentExecutor(body.dryRun === true);
     const runRes = await startWorkflowNetRun(store, resolved.net.id, {
       threadId: threadIdArg,
+      initiatorBotId,
       triggerInput: typeof body.triggerInput === "string" ? body.triggerInput : undefined,
       async: true,
       ...(typeof body.dryRun === "boolean" ? { dryRun: body.dryRun } : {}),
@@ -3313,6 +3317,7 @@ export async function handleExtendedMutationRoute(
       threadId: typeof body.threadId === "string" ? body.threadId : null,
       projectId: typeof body.projectId === "string" ? body.projectId : null,
       createdBy: body.createdBy === "bot" ? "bot" : "user",
+      initiatorBotId: typeof body.initiatorBotId === "string" && body.initiatorBotId.trim() ? body.initiatorBotId.trim() : null,
     });
     return { handled: true, status: res.status ?? (res.ok ? 200 : 400), payload: res };
   }
@@ -3349,6 +3354,8 @@ export async function handleExtendedMutationRoute(
     const ws = resolveThreadExecutionWorkspace(snapNow, threadIdArg ?? undefined);
     const executor = buildRealWorkflowAgentExecutor(body.dryRun === true);
     const isAsyncRun = body.async !== false && body.dryRun !== true;
+    const initiatorBotId =
+      typeof body.initiatorBotId === "string" && body.initiatorBotId.trim() ? body.initiatorBotId.trim() : null;
     const res = await startEphemeralWorkflowNetRun(
       store,
       {
@@ -3359,11 +3366,13 @@ export async function handleExtendedMutationRoute(
         threadId: threadIdArg,
         projectId: typeof body.projectId === "string" ? body.projectId : null,
         createdBy: body.createdBy === "bot" ? "bot" : "user",
+        initiatorBotId,
       },
       {
         threadId: threadIdArg,
         requesterUserId: typeof body.requesterUserId === "string" ? body.requesterUserId : null,
         requesterName: typeof body.requesterName === "string" ? body.requesterName : null,
+        initiatorBotId,
         ...(triggerInput !== undefined ? { triggerInput } : {}),
         ...(typeof body.dryRun === "boolean" ? { dryRun: body.dryRun } : {}),
         ...(isAsyncRun ? { async: true } : {}),
@@ -3436,6 +3445,7 @@ export async function handleExtendedMutationRoute(
       threadId: threadIdArg,
       requesterUserId: typeof body.requesterUserId === "string" ? body.requesterUserId : null,
       requesterName: typeof body.requesterName === "string" ? body.requesterName : null,
+      initiatorBotId: typeof body.initiatorBotId === "string" && body.initiatorBotId.trim() ? body.initiatorBotId.trim() : null,
       ...(triggerInput !== undefined ? { triggerInput } : {}),
       ...(typeof body.dryRun === "boolean" ? { dryRun: body.dryRun } : {}),
       ...(isAsyncRun ? { async: true } : {}),

@@ -1939,9 +1939,10 @@ class LiveBotActor implements ThreePaceBotController {
     if (this.destroyed || this.isStatic || this.hovered === hovered) return;
     this.hovered = hovered;
     if (hovered) {
-      this.vsy += 1.4;
-      this.vsx -= 1.1;
-      this.voy -= 4.5;
+      this.vsy += 1.8;
+      this.vsx -= 1.4;
+      this.voy -= 6.0;
+      this.vroll += (Math.random() > 0.5 ? 1 : -1) * 2.2;
     }
     activeControllers.add(this);
     scheduleMasterLoop();

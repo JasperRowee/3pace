@@ -135,6 +135,10 @@ export interface MessageBubbleRowProps {
     onEditWorkflow: () => void;
     launching?: boolean;
   };
+  /** Same-bot consecutive task chain coalescing */
+  chainHideHeader?: boolean;
+  chainCollapsible?: boolean;
+  chainCompactAvatarTop?: boolean;
   onOpenDoc: (docId: string) => void;
   onRefresh: () => Promise<void>;
 }
@@ -274,27 +278,85 @@ interface RecordedToolCall {
   id: string;
   name: string;
   summary?: string;
+  kind?: string;
+  text?: string;
   status: "running" | "done";
   startedAt?: number;
   finishedAt?: number;
 }
 
+interface TraceNarrationStep {
+  id?: string;
+  kind?: string;
+  text?: string;
+  summary?: string;
+}
+
 type MessageWithToolCalls = Message & {
   toolCalls?: RecordedToolCall[];
+  preToolNarration?: string | string[] | null;
+  narrationSegments?: string[] | null;
+  thinkingTrace?: string | null;
+  thinkingSteps?: Array<string | TraceNarrationStep> | null;
+  traceSteps?: TraceNarrationStep[] | null;
 };
+
+const THINK_BLOCK_RE = /<(?:think|thinking|pre_tool_narration)>([\s\S]*?)<\/(?:think|thinking|pre_tool_narration)>/gi;
 
 function parseBotMessagePresentation(msg: Message): {
   toolCalls: RecordedToolCall[];
+  narrationSegments: string[];
   bodyText: string;
   isStopped: boolean;
 } {
   const rawText = msg.text ?? "";
-  const recorded = Array.isArray((msg as MessageWithToolCalls).toolCalls)
-    ? ((msg as MessageWithToolCalls).toolCalls ?? []).filter(
-        (item): item is RecordedToolCall =>
-          Boolean(item && typeof item.name === "string" && item.name.trim()),
-      )
-    : [];
+  const extMsg = msg as MessageWithToolCalls;
+  const narrationSegments: string[] = [];
+  const pushNarration = (val: unknown) => {
+    if (typeof val === "string") {
+      const t = val.trim();
+      if (t) narrationSegments.push(t);
+    }
+  };
+
+  if (typeof extMsg.preToolNarration === "string") {
+    pushNarration(extMsg.preToolNarration);
+  } else if (Array.isArray(extMsg.preToolNarration)) {
+    for (const s of extMsg.preToolNarration) pushNarration(s);
+  }
+  if (Array.isArray(extMsg.narrationSegments)) {
+    for (const s of extMsg.narrationSegments) pushNarration(s);
+  }
+  if (typeof extMsg.thinkingTrace === "string") {
+    pushNarration(extMsg.thinkingTrace);
+  }
+  if (Array.isArray(extMsg.thinkingSteps)) {
+    for (const step of extMsg.thinkingSteps) {
+      if (typeof step === "string") pushNarration(step);
+      else if (step && typeof step === "object") pushNarration(step.text ?? step.summary);
+    }
+  }
+  if (Array.isArray(extMsg.traceSteps)) {
+    for (const step of extMsg.traceSteps) {
+      if (!step || typeof step !== "object") continue;
+      const k = (step.kind ?? "").toLowerCase();
+      if (k === "narration" || k === "thought" || k === "thinking" || k === "draft" || k === "pre_tool") {
+        pushNarration(step.text ?? step.summary);
+      }
+    }
+  }
+
+  const rawRecorded = Array.isArray(extMsg.toolCalls) ? extMsg.toolCalls : [];
+  const recorded: RecordedToolCall[] = [];
+  for (const item of rawRecorded) {
+    if (!item || typeof item.name !== "string" || !item.name.trim()) continue;
+    const kind = (item.kind ?? "").toLowerCase();
+    if (kind === "narration" || kind === "thought" || kind === "thinking" || kind === "draft") {
+      pushNarration(item.text ?? item.summary);
+      continue;
+    }
+    recorded.push(item);
+  }
 
   let strippedText = rawText;
   let digestToolCalls: RecordedToolCall[] = [];
@@ -314,6 +376,29 @@ function parseBotMessagePresentation(msg: Message): {
     }));
   }
 
+  // Fold any inline <think> / <thinking> / <pre_tool_narration> blocks strictly into the drawer
+  strippedText = strippedText
+    .replace(THINK_BLOCK_RE, (_full, inner: string) => {
+      pushNarration(inner);
+      return "";
+    })
+    .replace(/^\s*\n+/, "");
+
+  // If a recorded narration segment was mistakenly prepended verbatim into bodyText, strip it from bodyText
+  if (narrationSegments.length > 0 && strippedText.trim()) {
+    let cleaned = strippedText;
+    for (const seg of narrationSegments) {
+      const tSeg = seg.trim();
+      if (tSeg.length >= 4 && cleaned.trimStart().startsWith(tSeg)) {
+        const after = cleaned.trimStart().slice(tSeg.length).trimStart();
+        if (after.length > 0) {
+          cleaned = after;
+        }
+      }
+    }
+    strippedText = cleaned;
+  }
+
   const trimmed = strippedText.trim();
   let isStopped = false;
   let bodyText = strippedText;
@@ -327,6 +412,7 @@ function parseBotMessagePresentation(msg: Message): {
 
   return {
     toolCalls: recorded.length > 0 ? recorded : digestToolCalls,
+    narrationSegments,
     bodyText,
     isStopped,
   };
@@ -844,6 +930,7 @@ function CompactDiffAttachments({
 
 function SettledScaffoldingFooter({
   toolCalls,
+  narrationSegments = [],
   workflowSteps,
   actionCard,
   liveTaskCard,
@@ -852,6 +939,7 @@ function SettledScaffoldingFooter({
   onRefresh,
 }: {
   toolCalls: RecordedToolCall[];
+  narrationSegments?: string[];
   workflowSteps?: Message["workflowSteps"];
   actionCard?: ActionCardPayload | null;
   liveTaskCard?: LiveTaskCardPayload | null;
@@ -862,6 +950,7 @@ function SettledScaffoldingFooter({
   const [expanded, setExpanded] = useState(false);
 
   const stepCount = workflowSteps?.length ?? 0;
+  const narrationCount = narrationSegments.length;
   const liveStepCount =
     liveTaskCard?.steps?.length ??
     liveTaskCard?.workers?.length ??
@@ -876,6 +965,7 @@ function SettledScaffoldingFooter({
 
   if (
     totalToolCount === 0 &&
+    narrationCount === 0 &&
     stepCount === 0 &&
     !hasResolvedAction &&
     !hasSettledLiveTask &&
@@ -893,7 +983,8 @@ function SettledScaffoldingFooter({
     parts.push("已完成");
   }
 
-  const itemCount = totalToolCount + stepCount + (totalToolCount === 0 ? liveStepCount : 0);
+  const itemCount =
+    totalToolCount + narrationCount + stepCount + (totalToolCount === 0 ? liveStepCount : 0);
   if (itemCount > 0) {
     parts.push(`查阅 ${itemCount} 项`);
   }
@@ -902,7 +993,11 @@ function SettledScaffoldingFooter({
   }
 
   const canExpand =
-    toolCalls.length > 0 || stepCount > 0 || hasResolvedAction || hasSettledLiveTask;
+    toolCalls.length > 0 ||
+    narrationCount > 0 ||
+    stepCount > 0 ||
+    hasResolvedAction ||
+    hasSettledLiveTask;
 
   return (
     <div
@@ -925,6 +1020,18 @@ function SettledScaffoldingFooter({
 
       {expanded && canExpand ? (
         <div className="mt-2 flex flex-col gap-2 text-[11.5px]">
+          {narrationSegments.length > 0 ? (
+            <div className="flex flex-col gap-1.5 rounded-[8px] bg-[var(--bg-subtle)]/80 px-2.5 py-1.5 text-[var(--ink-secondary)]">
+              {narrationSegments.map((seg, idx) => (
+                <div
+                  key={`narration-${idx}`}
+                  className="whitespace-pre-wrap break-words text-[11.5px] leading-relaxed text-[var(--ink-tertiary)]"
+                >
+                  {seg}
+                </div>
+              ))}
+            </div>
+          ) : null}
           {toolCalls.length > 0 ? (
             <div className="flex flex-col gap-1 rounded-[8px] bg-[var(--bg-subtle)]/80 px-2.5 py-1.5">
               {toolCalls.map((step, idx) => (
@@ -2152,10 +2259,14 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
   onSendToTerminal,
   onEnterExecuteFromInterview,
   launchActions,
+  chainHideHeader = false,
+  chainCollapsible = false,
+  chainCompactAvatarTop = false,
   onOpenDoc,
   onRefresh,
 }: MessageBubbleRowProps) {
   const { snapshot } = useAppState();
+  const [chainExpanded, setChainExpanded] = useState(false);
   const [copied, setCopied] = useState(false);
   const [nearBottomEdge, setNearBottomEdge] = useState(false);
   const [editing, setEditing] = useState(false);
@@ -3385,7 +3496,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
     msg.senderName ?? (isRemoteHuman ? matchedFriend?.name ?? "好友" : resolvedBot?.name ?? bot?.name ?? "AI");
   const remoteAvatarUrl = rawMsg.senderAvatarUrl || matchedFriend?.avatarUrl || undefined;
   const remoteFriendId = matchedFriend?.id ?? rawMsg.senderFriendId ?? null;
-  const { toolCalls, bodyText, isStopped } = parseBotMessagePresentation(msg);
+  const { toolCalls, narrationSegments, bodyText, isStopped } = parseBotMessagePresentation(msg);
   const isRedundantTaskCardTitle = Boolean(
     msg.kind === "task_card" &&
       msg.liveTaskCard &&
@@ -3528,6 +3639,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
   const hasSettledScaffolding =
     !isRemoteHuman &&
     (toolCalls.length > 0 ||
+      narrationSegments.length > 0 ||
       (msg.workflowSteps?.length ?? 0) > 0 ||
       Boolean(msg.actionCard && msg.actionCard.status !== "pending") ||
       Boolean(
@@ -3672,27 +3784,101 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
         </div>
       ) : null}
       <div className={cn("relative flex min-w-0 flex-1 flex-col gap-1.5", multiSelectMode && "pointer-events-none")}>
-        <div className="flex min-w-0 items-center gap-2" style={{ paddingLeft: rowGutter }}>
-          <span
-            className={cn(
-              "shrink-0",
-              isRemoteHuman ? "font-medium text-[var(--ink-secondary)]" : "text-[var(--ink-tertiary)]",
-            )}
-            style={{ fontSize: 12.5 }}
-          >
-            {name}
-          </span>
-          {msg.pinned ? <Pin size={11} className="shrink-0" style={{ color: "var(--ink-muted)" }} /> : null}
-        </div>
+        {!chainHideHeader ? (
+          <div className="flex min-w-0 items-center gap-2" style={{ paddingLeft: rowGutter }}>
+            <span
+              className={cn(
+                "shrink-0",
+                isRemoteHuman ? "font-medium text-[var(--ink-secondary)]" : "text-[var(--ink-tertiary)]",
+              )}
+              style={{ fontSize: 12.5 }}
+            >
+              {name}
+            </span>
+            {msg.pinned ? <Pin size={11} className="shrink-0" style={{ color: "var(--ink-muted)" }} /> : null}
+          </div>
+        ) : null}
         {quoted ? (
           <div style={{ paddingLeft: rowGutter }} className="flex min-w-0 max-w-full">
             <QuotePill quoted={quoted} align="start" inlineMembers={effectiveInlineMembers} />
           </div>
         ) : null}
 
-        <div className="flex items-end gap-2">
+        {chainCollapsible &&
+        !chainExpanded &&
+        !isRemoteHuman &&
+        !isLiveDraft &&
+        !isAwaitingApproval &&
+        !isSearchMatch &&
+        !isFlashHighlighted &&
+        !multiSelectMode ? (
+          <div className={cn("flex gap-2", chainCompactAvatarTop ? "items-start" : "items-center")}>
+            <div className="shrink-0" style={{ width: rowAvatarSize }}>
+              {!chainHideHeader ? (
+                <BotAvatar
+                  bot={
+                    resolvedBot ?? {
+                      id: msg.senderBotId ?? msg.actionCard?.botId ?? msg.id,
+                      name,
+                      avatarShape: rawMsg.senderAvatarShape ?? undefined,
+                      avatarColor: rawMsg.senderAvatarColor ?? undefined,
+                    }
+                  }
+                  state={activeBotTurnPhase ? (avatarStateForTurnPhase(activeBotTurnPhase) ?? undefined) : undefined}
+                  size={BOT_AVATAR}
+                />
+              ) : null}
+            </div>
+            <button
+              type="button"
+              onClick={() => setChainExpanded(true)}
+              className="inline-flex max-w-full items-center gap-1.5 rounded-[10px] px-2.5 py-1 text-left text-[11.5px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
+              style={{
+                background: "color-mix(in srgb, var(--bg-subtle) 78%, transparent)",
+                border: "0.5px solid var(--edge-hairline)",
+              }}
+            >
+              <Check size={11} className="shrink-0 text-[var(--status-online)]" />
+              <span className="truncate">
+                {(() => {
+                  const summaryParts: string[] = [];
+                  if (msg.actionCard && msg.actionCard.status !== "pending") {
+                    const statusLbl = ACTION_STATUS_META[msg.actionCard.status]?.label ?? "已批准";
+                    summaryParts.push(statusLbl);
+                    if (msg.actionCard.targetName) summaryParts.push(msg.actionCard.targetName);
+                  } else {
+                    const cleanSnippet = bodyText.replace(/\s+/g, " ").trim();
+                    summaryParts.push(cleanSnippet ? cleanSnippet.slice(0, 48) + (cleanSnippet.length > 48 ? "…" : "") : "已完成阶段步骤");
+                  }
+                  const count =
+                    Math.max(toolCalls.length, msg.liveTaskCard?.toolCallCount ?? 0) +
+                    narrationSegments.length +
+                    (msg.workflowSteps?.length ?? 0) +
+                    (matchedDiffs.length > 0 ? matchedDiffs.length : 0);
+                  if (count > 0) summaryParts.push(`查阅 ${count} 项`);
+                  return summaryParts.join(" · ");
+                })()}
+              </span>
+              <ChevronRight size={11.5} className="shrink-0 text-[var(--ink-muted)]" />
+            </button>
+          </div>
+        ) : (
+        <>
+        {chainCollapsible && chainExpanded ? (
+          <div style={{ paddingLeft: rowGutter }} className="flex items-center">
+            <button
+              type="button"
+              onClick={() => setChainExpanded(false)}
+              className="inline-flex items-center gap-1 border-0 bg-transparent p-0 text-[11px] text-[var(--ink-muted)] hover:text-[var(--ink-secondary)] cursor-pointer"
+            >
+              <ChevronDown size={11} />
+              <span>收起过程消息</span>
+            </button>
+          </div>
+        ) : null}
+        <div className={cn("flex gap-2", chainCompactAvatarTop ? "items-start" : "items-end")}>
           <div className="shrink-0" style={{ width: rowAvatarSize }}>
-            {isRemoteHuman ? (
+            {chainHideHeader && !isRemoteHuman ? null : isRemoteHuman ? (
               remoteFriendId ? (
                 <button
                   type="button"
@@ -4024,6 +4210,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
                     ) : (
                       <SettledScaffoldingFooter
                         toolCalls={toolCalls}
+                        narrationSegments={narrationSegments}
                         workflowSteps={msg.workflowSteps}
                         actionCard={msg.actionCard}
                         liveTaskCard={msg.liveTaskCard}
@@ -4243,6 +4430,8 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
             ) : null}
           </div>
         </div>
+        </>
+        )}
 
         {!multiSelectMode ? (
           launchActions ? (

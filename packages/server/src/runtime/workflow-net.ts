@@ -1240,6 +1240,7 @@ export function createWorkflowNet(
           ],
     edges,
     createdBy: body.createdBy === "bot" ? "bot" : "user",
+    initiatorBotId: typeof body.initiatorBotId === "string" && body.initiatorBotId.trim() ? body.initiatorBotId.trim() : null,
     createdAt: now,
     updatedAt: now,
   };
@@ -1383,6 +1384,7 @@ export function generateWorkflowNetFromPrompt(
     threadId?: string | null;
     projectId?: string | null;
     createdBy?: "user" | "bot";
+    initiatorBotId?: string | null;
   },
 ): { ok: boolean; status?: number; error?: string; net?: WorkflowNetDefinition } {
   const prompt = typeof input.prompt === "string" ? input.prompt.trim() : "";
@@ -1658,6 +1660,7 @@ export function generateWorkflowNetFromPrompt(
     nodes,
     edges,
     createdBy: input.createdBy === "bot" ? "bot" : "user",
+    initiatorBotId: input.initiatorBotId ?? null,
   });
 }
 
@@ -1757,6 +1760,7 @@ function resolveTargetBot(
   threadId: string,
   botId?: string | null,
   botName?: string | null,
+  fallbackBotIds?: Array<string | null | undefined>,
 ): Bot | null {
   const snap = store.getSnapshot();
   if (botId) {
@@ -1768,7 +1772,19 @@ function resolveTargetBot(
     const byName = snap.bots.find((b) => b.name.toLowerCase() === lower);
     if (byName) return byName;
   }
+  if (fallbackBotIds?.length) {
+    for (const fbId of fallbackBotIds) {
+      if (!fbId) continue;
+      const byFallback = snap.bots.find((b) => b.id === fbId);
+      if (byFallback) return byFallback;
+    }
+  }
   const group = snap.groups.find((g) => g.threadId === threadId);
+  const defResp = group?.defaultResponder;
+  if (defResp?.kind === "bot" && defResp.botId) {
+    const defBot = snap.bots.find((b) => b.id === defResp.botId);
+    if (defBot) return defBot;
+  }
   if (group?.memberBotIds?.[0]) {
     const gBot = snap.bots.find((b) => b.id === group.memberBotIds[0]);
     if (gBot) return gBot;
@@ -2127,7 +2143,10 @@ async function executeDagFromQueueInner(
         const useReviewer = node.config.blockKind === "converge" && node.config.independentReview === true;
         const resolvedBotId = useReviewer ? (node.config.reviewerBotId ?? node.config.botId) : node.config.botId;
         const resolvedBotName = useReviewer ? (node.config.reviewerBotName ?? node.config.botName) : node.config.botName;
-        const bot = resolveTargetBot(store, run.threadId, resolvedBotId, resolvedBotName);
+        const bot = resolveTargetBot(store, run.threadId, resolvedBotId, resolvedBotName, [
+          run.initiatorBotId,
+          net.initiatorBotId,
+        ]);
         const access: "read" | "write" =
           node.config.executeMode === "readonly" ||
           node.config.blockKind === "interview" ||
@@ -2263,7 +2282,10 @@ async function executeDagFromQueueInner(
         const runOutputs = (run.outputs ??= {});
         const branchOutputs = await Promise.all(
           branches.map(async (br, idx) => {
-            const bot = resolveTargetBot(store, run.threadId, br.botId, br.botName);
+            const bot = resolveTargetBot(store, run.threadId, br.botId, br.botName, [
+              run.initiatorBotId,
+              net.initiatorBotId,
+            ]);
             const access =
               br.access === "write"
                 ? "write"
@@ -2411,7 +2433,10 @@ async function executeDagFromQueueInner(
           ctx.prevOutput,
           run.contextSummary,
         );
-        const bot = resolveTargetBot(store, run.threadId, node.config.botId, node.config.botName);
+        const bot = resolveTargetBot(store, run.threadId, node.config.botId, node.config.botName, [
+          run.initiatorBotId,
+          net.initiatorBotId,
+        ]);
         const roundLogs: string[] = [];
         let passed = false;
 
@@ -2694,7 +2719,10 @@ async function executeDagFromQueueInner(
       run.outputs[`__approved:${node.id}`] !== "1"
     ) {
       const approverKind = node.config.approverKind === "owner" ? "owner" : "requester";
-      const bot = resolveTargetBot(store, run.threadId, node.config.botId, node.config.botName);
+      const bot = resolveTargetBot(store, run.threadId, node.config.botId, node.config.botName, [
+        run.initiatorBotId,
+        net.initiatorBotId,
+      ]);
       const effectiveBot = createGateFallbackBot(run, bot);
       const createdCardId = store.mutate("workflow_net_gate_created", (draft, helpers) => {
         const cardRes = createActionCardAndNeedsYou(draft, helpers, {
@@ -2847,6 +2875,7 @@ export interface WorkflowNetRunOptions {
   threadId?: string | null;
   requesterUserId?: string | null;
   requesterName?: string | null;
+  initiatorBotId?: string | null;
   triggerInput?: string;
   dryRun?: boolean;
   async?: boolean;
@@ -2890,6 +2919,7 @@ export function resolveOrCreateDynamicWorkflowNet(
     netName?: string | null;
     triggerInput?: string;
     dynamicBlocks?: DynamicLegoBlockSpec[];
+    initiatorBotId?: string | null;
   },
 ): { ok: boolean; status?: number; error?: string; net?: WorkflowNetDefinition } {
   const netId = typeof input.netId === "string" ? input.netId.trim() : "";
@@ -3015,6 +3045,7 @@ export function resolveOrCreateDynamicWorkflowNet(
       nodes,
       edges,
       createdBy: "bot",
+      initiatorBotId: input.initiatorBotId ?? null,
     });
   }
 
@@ -3024,6 +3055,7 @@ export function resolveOrCreateDynamicWorkflowNet(
       threadId: input.threadId ?? null,
       projectId: input.projectId ?? null,
       createdBy: "bot",
+      initiatorBotId: input.initiatorBotId ?? null,
     });
   }
 
@@ -3063,6 +3095,10 @@ export function startWorkflowNetRunAsync(
     status: "running",
     requesterUserId: opts?.requesterUserId ?? snap.me.id,
     requesterName: opts?.requesterName ?? snap.me.name,
+    initiatorBotId:
+      typeof opts?.initiatorBotId === "string" && opts.initiatorBotId.trim()
+        ? opts.initiatorBotId.trim()
+        : (net.initiatorBotId ?? null),
     currentNodeId: null,
     pendingGateCardId: null,
     nodeStates,
@@ -3142,6 +3178,10 @@ export async function startWorkflowNetRun(
     status: "running",
     requesterUserId: opts?.requesterUserId ?? snap.me.id,
     requesterName: opts?.requesterName ?? snap.me.name,
+    initiatorBotId:
+      typeof opts?.initiatorBotId === "string" && opts.initiatorBotId.trim()
+        ? opts.initiatorBotId.trim()
+        : (net.initiatorBotId ?? null),
     currentNodeId: null,
     pendingGateCardId: null,
     nodeStates,
@@ -3202,6 +3242,7 @@ export async function startEphemeralWorkflowNetRun(
     threadId?: string | null;
     projectId?: string | null;
     createdBy?: "user" | "bot";
+    initiatorBotId?: string | null;
   },
   opts?: WorkflowNetRunOptions,
 ): Promise<{
@@ -3265,6 +3306,12 @@ export async function startEphemeralWorkflowNetRun(
     nodes,
     edges,
     createdBy: input.createdBy === "bot" ? "bot" : "user",
+    initiatorBotId:
+      typeof input.initiatorBotId === "string" && input.initiatorBotId.trim()
+        ? input.initiatorBotId.trim()
+        : typeof opts?.initiatorBotId === "string" && opts.initiatorBotId.trim()
+          ? opts.initiatorBotId.trim()
+          : null,
     createdAt: now,
     updatedAt: now,
   };
@@ -3273,6 +3320,7 @@ export async function startEphemeralWorkflowNetRun(
   const runRes = await startWorkflowNetRun(store, ephemeralNet.id, {
     ...opts,
     threadId: opts?.threadId ?? ephemeralNet.threadId,
+    initiatorBotId: opts?.initiatorBotId ?? ephemeralNet.initiatorBotId ?? null,
   });
   return {
     ...runRes,

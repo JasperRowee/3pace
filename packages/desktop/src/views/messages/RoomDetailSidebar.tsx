@@ -1727,6 +1727,26 @@ export function RoomDetailSidebar({
                   />
                 </div>
 
+                {group ? (
+                  <div
+                    className="flex items-center justify-between gap-2 px-3 py-2.5"
+                    style={{ borderColor: "var(--edge-hairline)" }}
+                  >
+                    <div>
+                      <div style={{ fontSize: 12.5, fontWeight: 550 }}>群免打扰</div>
+                      <div style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
+                        开启后不再弹出新消息提醒，左侧显示静音图标
+                      </div>
+                    </div>
+                    <Switch
+                      checked={Boolean((group as typeof group & { muted?: boolean }).muted)}
+                      onChange={(next) =>
+                        void updateGroup(group.id, { muted: next } as Parameters<typeof updateGroup>[1])
+                      }
+                    />
+                  </div>
+                ) : null}
+
                 <div
                   className="flex items-center justify-between gap-2 px-3 py-2.5"
                   style={{ borderColor: "var(--edge-hairline)" }}

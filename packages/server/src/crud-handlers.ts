@@ -1039,6 +1039,9 @@ export function handleEntityMutations(store: ThreePaceStore) {
         if ("loopEnabled" in body && typeof body.loopEnabled === "boolean") {
           group.loopEnabled = body.loopEnabled;
         }
+        if ("muted" in body && typeof body.muted === "boolean") {
+          group.muted = body.muted;
+        }
         if ("loopMaxRounds" in body) {
           group.loopMaxRounds =
             body.loopMaxRounds === null

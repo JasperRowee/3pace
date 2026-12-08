@@ -13,6 +13,7 @@ import {
 import { cn } from "./cn";
 import {
   createThreePaceBotController,
+  hashSeed,
   normalizeBotState,
   renderThreePaceBotSvg,
   resolveColorHex,
@@ -175,6 +176,10 @@ export function GrokAvatar({
   const look = botLook({ agentId, avatarShape: shape ?? undefined, avatarColor: color ?? undefined });
   const effectiveCoreState = normalizeBotState(motionState ?? state ?? "idle");
   const isStatic = staticOnly || !playing;
+  const idleDelaySec = useMemo(
+    () => -(((hashSeed(agentId) % 380) / 100)).toFixed(2),
+    [agentId],
+  );
 
   // Fast zero-timer static SVG when staticOnly or paused
   const staticSvg = useMemo(() => {
@@ -238,16 +243,19 @@ export function GrokAvatar({
       <div
         title={title}
         aria-hidden={title ? undefined : true}
-        className={cn("tp-grok-avatar", className)}
-        style={{
-          width: size,
-          height: size,
-          flexShrink: 0,
-          display: "inline-flex",
-          alignItems: "center",
-          justifyContent: "center",
-          ...style,
-        }}
+        className={cn("tp-grok-avatar", !playing && "tp-grok-avatar--paused", className)}
+        style={
+          {
+            width: size,
+            height: size,
+            flexShrink: 0,
+            display: "inline-flex",
+            alignItems: "center",
+            justifyContent: "center",
+            "--tp-avatar-delay": `${idleDelaySec}s`,
+            ...style,
+          } as CSSProperties
+        }
         dangerouslySetInnerHTML={{ __html: staticSvg }}
       />
     );
@@ -261,15 +269,18 @@ export function GrokAvatar({
       className={cn("tp-grok-avatar", className)}
       onMouseEnter={() => ctrlRef.current?.setHovered(true)}
       onMouseLeave={() => ctrlRef.current?.setHovered(false)}
-      style={{
-        width: size,
-        height: size,
-        flexShrink: 0,
-        display: "inline-flex",
-        alignItems: "center",
-        justifyContent: "center",
-        ...style,
-      }}
+      style={
+        {
+          width: size,
+          height: size,
+          flexShrink: 0,
+          display: "inline-flex",
+          alignItems: "center",
+          justifyContent: "center",
+          "--tp-avatar-delay": `${idleDelaySec}s`,
+          ...style,
+        } as CSSProperties
+      }
     />
   );
 }
@@ -341,7 +352,7 @@ export function BotAvatar({
     <span
       onClick={onClick}
       title={resolvedTitle}
-      className={cn("tp-bot-avatar", className)}
+      className={cn("tp-bot-avatar", !playing && "tp-bot-avatar--paused", className)}
       style={{
         position: "relative",
         width: size,

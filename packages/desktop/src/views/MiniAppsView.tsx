@@ -3318,6 +3318,39 @@ export function MiniAppsView() {
                     {activeOwnership.roleLabel}
                   </span>
                 ) : null}
+                {(() => {
+                  const ap = (
+                    activeApp as MiniAppItem & {
+                      accessPolicy?: "normal" | "automation_only" | "readonly_locked";
+                    }
+                  ).accessPolicy;
+                  if (ap !== "automation_only" && ap !== "readonly_locked") return null;
+                  return (
+                    <span
+                      className="inline-flex items-center gap-1 rounded-full px-1.5 py-[1px]"
+                      title={
+                        ap === "readonly_locked"
+                          ? "全局只读锁：禁止手动与自动化写操作"
+                          : "仅允许自动化：手动打开为受限提醒模式"
+                      }
+                      style={{
+                        fontSize: 10.5,
+                        fontWeight: 500,
+                        background:
+                          ap === "readonly_locked"
+                            ? "rgba(239, 68, 68, 0.12)"
+                            : "rgba(245, 158, 11, 0.14)",
+                        color:
+                          ap === "readonly_locked"
+                            ? "var(--status-danger)"
+                            : "var(--status-warning, #B45309)",
+                      }}
+                    >
+                      <Lock size={9.5} strokeWidth={2.2} />
+                      <span>{ap === "readonly_locked" ? "全局只读锁" : "仅允许自动化"}</span>
+                    </span>
+                  );
+                })()}
               </span>
             </div>
           </div>
@@ -3402,8 +3435,62 @@ export function MiniAppsView() {
             </button>
 
             {policyOpen ? (
-              <div className="tp-popover absolute top-9 right-16 z-30 flex w-[272px] flex-col gap-3 p-4">
-                <div className="flex items-center justify-between gap-3">
+              <div className="tp-popover absolute top-9 right-16 z-30 flex w-[288px] flex-col gap-3 p-4">
+                <div className="flex flex-col gap-1.5">
+                  <span style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                    访问锁策略
+                  </span>
+                  <div
+                    className="grid grid-cols-3 gap-0.5 rounded-[9px] p-0.5"
+                    style={{
+                      background: "var(--bg-subtle)",
+                      border: "0.5px solid var(--edge-hairline)",
+                    }}
+                  >
+                    {(
+                      [
+                        { value: "normal", label: "正常" },
+                        { value: "automation_only", label: "仅允许自动化" },
+                        { value: "readonly_locked", label: "全局只读锁" },
+                      ] as const
+                    ).map((opt) => {
+                      const currentPolicy =
+                        (
+                          activeApp as MiniAppItem & {
+                            accessPolicy?: "normal" | "automation_only" | "readonly_locked";
+                          }
+                        ).accessPolicy ?? "normal";
+                      const active = currentPolicy === opt.value;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          onClick={() =>
+                            void updateMiniApp(
+                              activeApp.id,
+                              { accessPolicy: opt.value } as Partial<MiniAppItem>,
+                            )
+                          }
+                          className={cn(
+                            "rounded-[7px] border-0 px-1.5 py-1 text-[11px] cursor-pointer transition-all",
+                            active && "shadow-[var(--shadow-xs)]",
+                          )}
+                          style={{
+                            background: active ? "var(--bg-elevated)" : "transparent",
+                            color: active ? "var(--ink-primary)" : "var(--ink-tertiary)",
+                            fontWeight: active ? 500 : 400,
+                          }}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+                <div
+                  className="flex items-center justify-between gap-3 pt-2"
+                  style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+                >
                   <span style={{ fontSize: 12.5 }}>AI 读屏与只读查询放行</span>
                   <Switch
                     checked={activePerms.readDefaultAllow}
@@ -3477,6 +3564,56 @@ export function MiniAppsView() {
             </button>
           </div>
         </header>
+
+        {/* Access Lock Notice Banner when automation_only or readonly_locked */}
+        {(() => {
+          const ap = (
+            activeApp as MiniAppItem & {
+              accessPolicy?: "normal" | "automation_only" | "readonly_locked";
+            }
+          ).accessPolicy;
+          if (ap !== "automation_only" && ap !== "readonly_locked") return null;
+          return (
+            <div
+              className="flex items-center justify-between gap-3 px-4 py-1.5"
+              style={{
+                background:
+                  ap === "readonly_locked"
+                    ? "rgba(239, 68, 68, 0.08)"
+                    : "rgba(245, 158, 11, 0.09)",
+                borderBottom: "0.5px solid var(--edge-hairline)",
+                fontSize: 12,
+                color: "var(--ink-secondary)",
+              }}
+            >
+              <div className="flex min-w-0 items-center gap-2">
+                <Lock
+                  size={12.5}
+                  className="shrink-0"
+                  style={{
+                    color:
+                      ap === "readonly_locked"
+                        ? "var(--status-danger)"
+                        : "var(--status-warning, #B45309)",
+                  }}
+                />
+                <span className="truncate">
+                  {ap === "readonly_locked"
+                    ? "当前小程序已开启「全局只读锁」，已拦截所有 AI 与自动化写入操作。"
+                    : "当前小程序已设为「仅允许自动化」模式——手动访问仅作查看提醒，可在右上角「AI 权限」中调整。"}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPolicyOpen(true)}
+                className="shrink-0 border-0 bg-transparent p-0 text-[11.5px] font-medium cursor-pointer hover:underline"
+                style={{ color: "var(--ink-primary)" }}
+              >
+                调整权限
+              </button>
+            </div>
+          );
+        })()}
 
         {/* Host-Owned IDE Live Service Status Bar */}
         {isHostOwnedIde && (!ideRunning || activeFeedback) ? (

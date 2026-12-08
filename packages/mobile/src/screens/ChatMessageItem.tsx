@@ -115,23 +115,142 @@ interface RecordedToolCall {
   status: "running" | "done";
 }
 
+interface RecordedTraceStep {
+  id: string;
+  kind: "thinking" | "narration" | "trace";
+  label: string;
+  text: string;
+}
+
+type MessageWithTraceFields = Message & {
+  toolCalls?: RecordedToolCall[];
+  traceSteps?: Array<
+    | string
+    | {
+        id?: string;
+        kind?: string;
+        title?: string;
+        label?: string;
+        text?: string;
+        summary?: string;
+        content?: string;
+      }
+  >;
+  thinkingSteps?: Array<
+    | string
+    | {
+        id?: string;
+        kind?: string;
+        title?: string;
+        label?: string;
+        text?: string;
+        summary?: string;
+        content?: string;
+      }
+  >;
+  narrationSteps?: Array<string | { id?: string; text?: string; summary?: string }>;
+  preToolTexts?: string[];
+  intermediateTexts?: string[];
+  thinking?: string | null;
+  reasoning?: string | null;
+};
+
+const INLINE_THINK_TAG_RE = /<(?:thinking|thought)>([\s\S]*?)<\/(?:thinking|thought)>/gi;
+
+function extractTraceStepsFromMessage(msg: Message): RecordedTraceStep[] {
+  const ext = msg as MessageWithTraceFields;
+  const out: RecordedTraceStep[] = [];
+  const pushItem = (
+    raw: unknown,
+    fallbackKind: RecordedTraceStep["kind"],
+    fallbackLabel: string,
+    idx: number,
+  ) => {
+    if (typeof raw === "string") {
+      const trimmed = raw.trim();
+      if (trimmed) {
+        out.push({ id: `${fallbackKind}-${idx}`, kind: fallbackKind, label: fallbackLabel, text: trimmed });
+      }
+      return;
+    }
+    if (!raw || typeof raw !== "object") return;
+    const obj = raw as Record<string, unknown>;
+    const text = String(obj.text ?? obj.content ?? obj.summary ?? "").trim();
+    const title = String(obj.title ?? obj.label ?? "").trim();
+    if (!text && !title) return;
+    const rawKind = String(obj.kind ?? "").toLowerCase();
+    const kind: RecordedTraceStep["kind"] =
+      rawKind.includes("think") || rawKind.includes("reason")
+        ? "thinking"
+        : rawKind.includes("narrat") || rawKind.includes("draft") || rawKind.includes("interim")
+          ? "narration"
+          : fallbackKind;
+    const label =
+      title || (kind === "thinking" ? "思考" : kind === "narration" ? "过程说明" : fallbackLabel);
+    out.push({
+      id: typeof obj.id === "string" && obj.id ? obj.id : `${kind}-${idx}`,
+      kind,
+      label,
+      text: text || title,
+    });
+  };
+
+  if (typeof ext.thinking === "string" && ext.thinking.trim()) {
+    pushItem(ext.thinking, "thinking", "思考", out.length);
+  }
+  if (typeof ext.reasoning === "string" && ext.reasoning.trim()) {
+    pushItem(ext.reasoning, "thinking", "思考", out.length);
+  }
+  if (Array.isArray(ext.thinkingSteps)) {
+    ext.thinkingSteps.forEach((item, i) => pushItem(item, "thinking", "思考", out.length + i));
+  }
+  if (Array.isArray(ext.traceSteps)) {
+    ext.traceSteps.forEach((item, i) => pushItem(item, "trace", "过程说明", out.length + i));
+  }
+  if (Array.isArray(ext.narrationSteps)) {
+    ext.narrationSteps.forEach((item, i) => pushItem(item, "narration", "过程说明", out.length + i));
+  }
+  if (Array.isArray(ext.preToolTexts)) {
+    ext.preToolTexts.forEach((item, i) => pushItem(item, "narration", "过程说明", out.length + i));
+  }
+  if (Array.isArray(ext.intermediateTexts)) {
+    ext.intermediateTexts.forEach((item, i) => pushItem(item, "narration", "过程说明", out.length + i));
+  }
+  return out;
+}
+
 function parseBotMessagePresentation(msg: Message): {
   toolCalls: RecordedToolCall[];
+  traceSteps: RecordedTraceStep[];
   bodyText: string;
   isStopped: boolean;
 } {
   const rawText = msg.text ?? "";
-  const recorded = Array.isArray((msg as Message & { toolCalls?: RecordedToolCall[] }).toolCalls)
-    ? ((msg as Message & { toolCalls?: RecordedToolCall[] }).toolCalls ?? []).filter(
+  const recorded = Array.isArray((msg as MessageWithTraceFields).toolCalls)
+    ? ((msg as MessageWithTraceFields).toolCalls ?? []).filter(
         (item): item is RecordedToolCall => Boolean(item && typeof item.name === "string" && item.name.trim()),
       )
     : [];
 
-  let strippedText = rawText;
+  const traceSteps = extractTraceStepsFromMessage(msg);
+
+  let strippedText = rawText.replace(INLINE_THINK_TAG_RE, (_full, inner: string) => {
+    const trimmedInner = (inner ?? "").trim();
+    if (trimmedInner) {
+      traceSteps.push({
+        id: `inline-think-${traceSteps.length}`,
+        kind: "thinking",
+        label: "思考",
+        text: trimmedInner,
+      });
+    }
+    return "";
+  });
+
   let digestToolCalls: RecordedToolCall[] = [];
-  const digestMatch = rawText.match(DIGEST_TOOLS_HEADER_RE);
+  const digestMatch = strippedText.match(DIGEST_TOOLS_HEADER_RE);
   if (digestMatch) {
-    strippedText = rawText.slice(digestMatch[0].length);
+    strippedText = strippedText.slice(digestMatch[0].length);
     const names = (digestMatch[1] ?? "")
       .split(/[,，/·•|]+/)
       .map((s) => s.trim())
@@ -146,7 +265,7 @@ function parseBotMessagePresentation(msg: Message): {
 
   const trimmed = strippedText.trim();
   let isStopped = false;
-  let bodyText = strippedText;
+  let bodyText = strippedText.trim();
   if (trimmed === STOPPED_GENERATION_MARKER) {
     isStopped = true;
     bodyText = "";
@@ -157,6 +276,7 @@ function parseBotMessagePresentation(msg: Message): {
 
   return {
     toolCalls: recorded.length > 0 ? recorded : digestToolCalls,
+    traceSteps,
     bodyText,
     isStopped,
   };
@@ -1586,6 +1706,7 @@ export interface InlineMentionMember {
 
 export interface ChatMessageItemProps {
   msg: Message;
+  coalescedPriorMessages?: Message[];
   quotedMsg?: Message;
   apiBase?: string;
   botMap: Map<string, Bot>;
@@ -2046,6 +2167,7 @@ function capsulePrefix(kind: FileContextCapsule["targetKind"]) {
 
 export function ChatMessageItem({
   msg,
+  coalescedPriorMessages = [],
   quotedMsg,
   apiBase = "",
   botMap,
@@ -3334,6 +3456,66 @@ export function ChatMessageItem({
           ? `${msg.liveTaskCard?.phase === "summarizing" ? "汇总结果中" : "并行执行中"}`
           : senderPhaseStatus || "思考中…";
 
+  const coalescedPriorItems = useMemo(() => {
+    if (!coalescedPriorMessages || coalescedPriorMessages.length === 0) return [];
+    const items: Array<
+      | { id: string; kind: "text"; text: string; createdAt: number }
+      | { id: string; kind: "approval"; targetName: string; statusLabel: string; denied: boolean; summary?: string }
+      | { id: string; kind: "tool"; name: string; summary?: string; status: "running" | "done" }
+      | { id: string; kind: "trace"; label: string; text: string }
+    > = [];
+    for (const prior of coalescedPriorMessages) {
+      const priorPres = parseBotMessagePresentation(prior);
+      for (const tr of priorPres.traceSteps) {
+        items.push({ id: `${prior.id}-${tr.id}`, kind: "trace", label: tr.label, text: tr.text });
+      }
+      for (const tc of priorPres.toolCalls) {
+        items.push({
+          id: `${prior.id}-${tc.id}`,
+          kind: "tool",
+          name: tc.name,
+          summary: tc.summary,
+          status: tc.status,
+        });
+      }
+      if (prior.actionCard) {
+        const effStatus = cardStatusOverrides[prior.actionCard.id] ?? prior.actionCard.status;
+        const resolvedPriorCard: ActionCardPayload = { ...prior.actionCard, status: effStatus };
+        items.push({
+          id: `${prior.id}-card-${prior.actionCard.id}`,
+          kind: "approval",
+          targetName: prior.actionCard.targetName || "操作审批",
+          statusLabel: effStatus === "pending" ? "待确认" : getActionCardResolvedLabel(resolvedPriorCard),
+          denied: effStatus === "denied",
+          summary: prior.actionCard.actionSummary,
+        });
+      }
+      const cleanText = priorPres.bodyText.trim();
+      if (cleanText) {
+        items.push({
+          id: `${prior.id}-text`,
+          kind: "text",
+          text: cleanText,
+          createdAt: prior.createdAt,
+        });
+      }
+    }
+    return items;
+  }, [coalescedPriorMessages, cardStatusOverrides]);
+
+  const effectiveQuotedMsg = useMemo(() => {
+    if (!quotedMsg) return undefined;
+    if (msg.role === "bot" && quotedMsg.role === "bot") {
+      if (quotedMsg.senderBotId && msg.senderBotId && quotedMsg.senderBotId === msg.senderBotId) {
+        return undefined;
+      }
+      if (coalescedPriorMessages.some((pm) => pm.id === quotedMsg.id)) {
+        return undefined;
+      }
+    }
+    return quotedMsg;
+  }, [quotedMsg, msg.role, msg.senderBotId, coalescedPriorMessages]);
+
   const liveTaskStepCount =
     (msg.liveTaskCard?.steps?.length ?? 0) +
     (msg.liveTaskCard?.workers?.length ?? 0) +
@@ -3341,14 +3523,114 @@ export function ChatMessageItem({
   const resolvedCard = card && card.status !== "pending" ? card : null;
   const settledStepCount =
     presentation.toolCalls.length +
+    presentation.traceSteps.length +
     workflowSteps.length +
+    coalescedPriorItems.length +
     (resolvedCard ? 1 : 0) +
     (msg.liveTaskCard && isTerminalTaskCard ? Math.max(1, liveTaskStepCount) : 0);
 
   const settledFooterLabel =
-    resolvedCard && presentation.toolCalls.length === 0 && workflowSteps.length === 0 && !msg.liveTaskCard
-      ? `${ACTION_CARD_RESOLVED_LABEL[resolvedCard.status as Exclude<ActionCardPayload["status"], "pending">]}`
-      : `已完成 · ${settledStepCount} 步`;
+    resolvedCard &&
+    presentation.toolCalls.length === 0 &&
+    presentation.traceSteps.length === 0 &&
+    workflowSteps.length === 0 &&
+    coalescedPriorItems.length === 0 &&
+    !msg.liveTaskCard
+      ? `${getActionCardResolvedLabel(resolvedCard)}`
+      : `已完成 · 查阅 ${settledStepCount} 项`;
+
+  const renderCoalescedPriorRows = () => (
+    <>
+      {coalescedPriorItems.map((item) => {
+        if (item.kind === "approval") {
+          return (
+            <div
+              key={item.id}
+              style={{
+                fontSize: 11.5,
+                color: "var(--m-ink-3)",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+                padding: "4px 7px",
+                borderRadius: 8,
+                background: "var(--m-card-soft)",
+              }}
+            >
+              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", color: "var(--m-ink-2)" }}>
+                {item.targetName}
+              </span>
+              <span
+                style={{
+                  flexShrink: 0,
+                  fontSize: 10.5,
+                  fontWeight: 550,
+                  color: item.denied ? "#DC2626" : "#16A34A",
+                }}
+              >
+                {item.statusLabel}
+              </span>
+            </div>
+          );
+        }
+        if (item.kind === "tool") {
+          return (
+            <div key={item.id} style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11.5 }}>
+              <span style={{ color: item.status === "running" ? "#D97706" : "#16A34A", fontWeight: 700, flexShrink: 0 }}>
+                {item.status === "running" ? "●" : "✓"}
+              </span>
+              <span style={{ fontFamily: "var(--font-mono)", fontWeight: 550, color: "var(--m-ink)", flexShrink: 0 }}>
+                {item.name}
+              </span>
+              {item.summary && (
+                <span style={{ color: "var(--m-ink-3)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {item.summary}
+                </span>
+              )}
+            </div>
+          );
+        }
+        if (item.kind === "trace") {
+          return (
+            <div
+              key={item.id}
+              style={{
+                fontSize: 11.5,
+                lineHeight: 1.45,
+                color: "var(--m-ink-3)",
+                padding: "4px 7px",
+                borderRadius: 8,
+                background: "var(--m-card-soft)",
+                whiteSpace: "pre-wrap",
+                wordBreak: "break-word",
+              }}
+            >
+              <span style={{ fontWeight: 600, color: "var(--m-ink-2)", marginRight: 5 }}>{item.label}</span>
+              {item.text}
+            </div>
+          );
+        }
+        return (
+          <div
+            key={item.id}
+            style={{
+              fontSize: 11.5,
+              lineHeight: 1.48,
+              color: "var(--m-ink-2)",
+              padding: "5px 8px",
+              borderRadius: 8,
+              background: "var(--m-card-soft)",
+              whiteSpace: "pre-wrap",
+              wordBreak: "break-word",
+            }}
+          >
+            {item.text}
+          </div>
+        );
+      })}
+    </>
+  );
 
   const renderCollapsibleProcessDetails = () => (
     <div
@@ -3361,6 +3643,27 @@ export function ChatMessageItem({
         gap: 5,
       }}
     >
+      {coalescedPriorItems.length > 0 && renderCoalescedPriorRows()}
+
+      {presentation.traceSteps.map((tr) => (
+        <div
+          key={tr.id}
+          style={{
+            fontSize: 11.5,
+            lineHeight: 1.45,
+            color: "var(--m-ink-3)",
+            padding: "4px 7px",
+            borderRadius: 8,
+            background: "var(--m-card-soft)",
+            whiteSpace: "pre-wrap",
+            wordBreak: "break-word",
+          }}
+        >
+          <span style={{ fontWeight: 600, color: "var(--m-ink-2)", marginRight: 5 }}>{tr.label}</span>
+          {tr.text}
+        </div>
+      ))}
+
       {presentation.toolCalls.map((step) => (
         <div key={step.id} style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11.5 }}>
           <span style={{ color: step.status === "running" ? "#D97706" : "#16A34A", fontWeight: 700, flexShrink: 0 }}>
@@ -3828,7 +4131,44 @@ export function ChatMessageItem({
           )}
         </div>
 
-        {quotedMsg && <CompactReplyQuote quotedMsg={quotedMsg} align="left" />}
+        {effectiveQuotedMsg && <CompactReplyQuote quotedMsg={effectiveQuotedMsg} align="left" />}
+
+        {isApprovalState && coalescedPriorItems.length > 0 && (
+          <div
+            style={{
+              width: "100%",
+              maxWidth: 332,
+              borderRadius: 12,
+              border: "0.5px solid var(--m-border)",
+              background: "var(--m-surface)",
+              padding: "7px 10px",
+              display: "flex",
+              flexDirection: "column",
+              gap: 5,
+            }}
+          >
+            <button
+              type="button"
+              onClick={() => setProcessExpanded((v) => !v)}
+              style={{
+                width: "100%",
+                border: "none",
+                background: "transparent",
+                padding: 0,
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                color: "var(--m-ink-3)",
+                fontSize: 11.5,
+                cursor: "pointer",
+              }}
+            >
+              <span>前期过程 · 查阅 {coalescedPriorItems.length} 项</span>
+              {processExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+            </button>
+            {processExpanded && renderCoalescedPriorRows()}
+          </div>
+        )}
 
         {isApprovalState ? (
           renderApprovalBubble()
@@ -3861,7 +4201,7 @@ export function ChatMessageItem({
                     {liveStatusHeader}
                   </span>
                 </div>
-                {!isConfirmBeforeRender && (presentation.toolCalls.length > 0 || workflowSteps.length > 0 || hasActiveTaskCard) && (
+                {!isConfirmBeforeRender && (presentation.toolCalls.length > 0 || presentation.traceSteps.length > 0 || coalescedPriorItems.length > 0 || workflowSteps.length > 0 || hasActiveTaskCard) && (
                   <button
                     type="button"
                     onClick={() => setProcessExpanded((v) => !v)}
@@ -3888,7 +4228,7 @@ export function ChatMessageItem({
               {loopState && renderLoopControlsStrip()}
 
               {/* Single compact rolling line for tools / steps inside live bubble */}
-              {!isConfirmBeforeRender && (presentation.toolCalls.length > 0 || workflowSteps.length > 0) && !processExpanded && (
+              {!isConfirmBeforeRender && (presentation.toolCalls.length > 0 || presentation.traceSteps.length > 0 || coalescedPriorItems.length > 0 || workflowSteps.length > 0) && !processExpanded && (
                 <button
                   type="button"
                   onClick={() => setProcessExpanded(true)}
@@ -3915,7 +4255,7 @@ export function ChatMessageItem({
                         ? runningTool.summary || `正在调用 ${runningTool.name}`
                         : runningWorkflowStep
                           ? `${runningWorkflowStep.botName} · ${runningWorkflowStep.title}`
-                          : `已执行 ${presentation.toolCalls.length + workflowSteps.length} 步`}
+                          : `已完成 · 查阅 ${presentation.toolCalls.length + presentation.traceSteps.length + coalescedPriorItems.length + workflowSteps.length} 项`}
                     </span>
                   </span>
                   <ChevronRight size={11.5} style={{ flexShrink: 0 }} />

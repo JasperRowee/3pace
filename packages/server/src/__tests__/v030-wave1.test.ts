@@ -632,10 +632,10 @@ describe("3pace v0.3.0 Wave 1A backend upgrade", () => {
     expect(runOk.body.outputSnippet).toContain("service-healthy");
     expect((srv.store.getSnapshot().messagesByThread[group.threadId] ?? []).length).toBe(msgCountBeforeOk);
 
-    // Patch command to exit 1 -> posts failure alert in onFailureThreadId
+    // Patch command to exit 1 with notifyMode="chat_and_wake" -> posts failure alert in onFailureThreadId
     await api(srv.baseUrl, `/api/script-routines/${okRoutineId}`, {
       method: "PATCH",
-      body: JSON.stringify({ command: "echo 'disk-usage-99pct' && exit 1" }),
+      body: JSON.stringify({ command: "echo 'disk-usage-99pct' && exit 1", notifyMode: "chat_and_wake" }),
     });
     const runFail = await api<{
       ok: boolean;

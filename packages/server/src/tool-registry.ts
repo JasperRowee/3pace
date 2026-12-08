@@ -18,6 +18,13 @@ import {
   listAvailableMediaCapabilities,
 } from "./ai/media-gen.ts";
 import { dispatchBotToThread, pushMessageToP2pIfRegistered } from "./chat-engine.ts";
+import {
+  appendBrandEmailSignature,
+  loadCelineWatchlist,
+  upsertCelineWatchlistItem,
+  type CelineWatchlistCategory,
+  type CelineWatchlistStatus,
+} from "./runtime/celine-watchlist.ts";
 import type { StoreHelpers, ThreePaceStore } from "./db.ts";
 import { getP2pSyncCoordinator } from "./p2p/sync.ts";
 import {
@@ -137,6 +144,8 @@ export const TOOL_DESCRIPTORS: ToolDescriptor[] = [
   { name: "contact_member", category: "automation", description: "向房间/工作区内的指定成员 Bot（按 botName 或 botId）发送定向交接或协作提问并记录派单", surface: "read" },
   { name: "manage_heartbeat", category: "automation", description: "查看或管理个人助理主动巡检配置（频率、免打扰时段、关注/忽略规则、每日简报时间、自定义巡检项）或触发即时状态简报", surface: "read" },
   { name: "request_email_send_card", category: "im", description: "生成邮件发送确认卡 (email_send_confirm)，展示收件人、抄送、主题与正文草稿，待用户确认或编辑后再通过 Gmail 发送", surface: "read" },
+  { name: "celine_watchlist_read", category: "automation", description: "读取 Celine 持久化待办与新闻/告警去重账本 (celine-watchlist.json)", surface: "read" },
+  { name: "celine_watchlist_upsert", category: "automation", description: "新增或更新 Celine 持久化待办与去重账本条目 (celine-watchlist.json)", surface: "read" },
   { name: "request_login_card", category: "mini_app", description: "生成动态安全登录卡 (login_challenge)，让用户在安全表单中填写账号/密码/邮箱验证码，凭据仅在内存中透传绝不落盘", surface: "read" },
 ];
 
@@ -294,6 +303,8 @@ export interface CreateEmailSendCardInput {
   body?: string;
   attachments?: string[];
   accountId?: string;
+  /** Optional sender mailbox address (e.g. service@bit2go.io) for automatic brand signature */
+  from?: string;
   /** Internal-only AI judgement reason shown on the approval card — NEVER sent in the customer email body */
   reason?: string;
   /** Optional Gmail threadId to reply within the same thread */
@@ -312,11 +323,13 @@ export function createEmailSendConfirmCard(
   }
   const cc = typeof input.cc === "string" && input.cc.trim() ? input.cc.trim() : undefined;
   const subject = typeof input.subject === "string" ? input.subject.trim() : "";
-  const body = typeof input.body === "string" ? input.body : "";
+  const rawBody = typeof input.body === "string" ? input.body : "";
   const attachments = Array.isArray(input.attachments)
     ? input.attachments.filter((x): x is string => typeof x === "string" && x.trim().length > 0).map((x) => x.trim())
     : undefined;
   const accountId = typeof input.accountId === "string" && input.accountId.trim() ? input.accountId.trim() : undefined;
+  const fromHint = typeof input.from === "string" && input.from.trim() ? input.from.trim() : accountId;
+  const body = appendBrandEmailSignature(rawBody, fromHint);
   const reason = typeof input.reason === "string" && input.reason.trim() ? input.reason.trim() : undefined;
   const replyToThreadId =
     typeof input.replyToThreadId === "string" && input.replyToThreadId.trim()
@@ -581,6 +594,7 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
       body: typeof args.body === "string" ? args.body : "",
       attachments: Array.isArray(args.attachments) ? (args.attachments as string[]) : undefined,
       accountId: typeof args.accountId === "string" ? args.accountId : undefined,
+      from: typeof args.from === "string" ? args.from : undefined,
       reason: typeof args.reason === "string" ? args.reason : undefined,
       replyToThreadId: typeof args.replyToThreadId === "string" ? args.replyToThreadId : undefined,
       targetName: typeof args.targetName === "string" ? args.targetName : undefined,
@@ -598,6 +612,58 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
       needsYou: res.needsYou,
       data: { cardId: res.card.id, messageId: res.message.id, threadId: res.threadId },
     };
+  }
+
+  if (input.tool === "celine_watchlist_read") {
+    const args = input.args ?? {};
+    const category =
+      typeof args.category === "string" &&
+      ["pending_task", "news_dedupe", "email_thread", "alert", "note"].includes(args.category)
+        ? (args.category as CelineWatchlistCategory)
+        : undefined;
+    const status =
+      typeof args.status === "string" &&
+      ["open", "waiting", "done", "dismissed"].includes(args.status)
+        ? (args.status as CelineWatchlistStatus)
+        : undefined;
+    const items = loadCelineWatchlist(store.dataDir, {
+      category,
+      status,
+      includeExpired: args.includeExpired === true,
+    });
+    return { ok: true, status: "executed", code: "OK", data: { count: items.length, items } };
+  }
+
+  if (input.tool === "celine_watchlist_upsert") {
+    const args = input.args ?? {};
+    const key = typeof args.key === "string" ? args.key.trim() : "";
+    if (!key) {
+      return { ok: false, status: "confirmation_required", code: "INVALID_ARGS", reason: "key is required" };
+    }
+    const category =
+      typeof args.category === "string" &&
+      ["pending_task", "news_dedupe", "email_thread", "alert", "note"].includes(args.category)
+        ? (args.category as CelineWatchlistCategory)
+        : undefined;
+    const status =
+      typeof args.status === "string" &&
+      ["open", "waiting", "done", "dismissed"].includes(args.status)
+        ? (args.status as CelineWatchlistStatus)
+        : undefined;
+    const res = upsertCelineWatchlistItem(store.dataDir, {
+      id: typeof args.id === "string" ? args.id : undefined,
+      key,
+      title: typeof args.title === "string" && args.title.trim() ? args.title.trim() : key,
+      category,
+      status,
+      summary: typeof args.summary === "string" ? args.summary : undefined,
+      metadata:
+        args.metadata && typeof args.metadata === "object" && !Array.isArray(args.metadata)
+          ? (args.metadata as Record<string, unknown>)
+          : undefined,
+      expiresAt: typeof args.expiresAt === "number" ? args.expiresAt : undefined,
+    });
+    return { ok: true, status: "executed", code: "OK", data: res as unknown as Record<string, unknown> };
   }
 
   if (input.tool === "request_login_card") {
@@ -686,6 +752,7 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
             ? input.projectId
             : null,
       createdBy: "bot",
+      initiatorBotId: input.botId ?? null,
     });
     if (!res.ok) {
       return { ok: false, status: "confirmation_required", code: "WORKFLOW_NET_CREATE_FAILED", reason: res.error };
@@ -714,6 +781,7 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
       netName: typeof args.netName === "string" ? args.netName : null,
       triggerInput: typeof args.triggerInput === "string" ? args.triggerInput : undefined,
       dynamicBlocks: Array.isArray(args.dynamicBlocks) ? (args.dynamicBlocks as DynamicLegoBlockSpec[]) : undefined,
+      initiatorBotId: input.botId ?? null,
     });
     if (!resolved.ok || !resolved.net) {
       return {
@@ -725,6 +793,7 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
     }
     const runRes = startWorkflowNetRunAsync(store, resolved.net.id, {
       threadId: resolvedThreadId,
+      initiatorBotId: input.botId ?? null,
       triggerInput: typeof args.triggerInput === "string" ? args.triggerInput : undefined,
       dryRun: args.dryRun === true,
     });

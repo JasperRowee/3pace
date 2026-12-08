@@ -1080,6 +1080,51 @@ const TOOLS = [
     },
   },
   {
+    name: "celine_watchlist_read",
+    description:
+      "Read Celine's persistent Watchlist / Pending Ledger (celine-watchlist.json) to inspect open pending items or deduplicate news/alerts across turns.",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        category: {
+          type: "string",
+          enum: ["pending_task", "news_dedupe", "email_thread", "alert", "note"],
+        },
+        status: {
+          type: "string",
+          enum: ["open", "waiting", "done", "dismissed"],
+        },
+        includeExpired: { type: "boolean" },
+      },
+    },
+  },
+  {
+    name: "celine_watchlist_upsert",
+    description:
+      "Create or update an item in Celine's persistent Watchlist / Pending Ledger (celine-watchlist.json), deduplicated by `key`.",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        key: { type: "string", description: "Stable deduplication key (e.g. email threadId or news slug)." },
+        title: { type: "string", description: "Short summary title of the tracked item." },
+        category: {
+          type: "string",
+          enum: ["pending_task", "news_dedupe", "email_thread", "alert", "note"],
+        },
+        status: {
+          type: "string",
+          enum: ["open", "waiting", "done", "dismissed"],
+        },
+        summary: { type: "string" },
+        metadata: { type: "object" },
+        expiresAt: { type: "number" },
+      },
+      required: ["key", "title"],
+    },
+  },
+  {
     name: "macos_ui_action",
     description:
       "Perform a semantic macOS Accessibility action (click, type, press_key, menu_item) on an element identified by role/name without pixel Computer Use. Gated by 3pace os_control permissions / ActionCard.",
@@ -1339,12 +1384,14 @@ async function handleToolCall(name, args = {}) {
       threadId: safeArgs.threadId || DEFAULT_THREAD_ID || null,
       ...(typeof safeArgs.projectId === "string" ? { projectId: safeArgs.projectId } : {}),
       createdBy: "bot",
+      ...(DEFAULT_BOT_ID ? { initiatorBotId: DEFAULT_BOT_ID } : {}),
     });
   }
 
   if (name === "run_workflow_net") {
     return await callServer("POST", "/api/internal/collab/run-workflow-net", {
       threadId: safeArgs.threadId || DEFAULT_THREAD_ID || null,
+      ...(DEFAULT_BOT_ID ? { initiatorBotId: DEFAULT_BOT_ID } : {}),
       ...(typeof safeArgs.netId === "string" && safeArgs.netId.trim() ? { netId: safeArgs.netId.trim() } : {}),
       ...(typeof safeArgs.netName === "string" && safeArgs.netName.trim() ? { netName: safeArgs.netName.trim() } : {}),
       ...(typeof safeArgs.triggerInput === "string" ? { triggerInput: safeArgs.triggerInput } : {}),
@@ -1395,6 +1442,7 @@ async function handleToolCall(name, args = {}) {
       ...(Array.isArray(safeArgs.edges) ? { edges: safeArgs.edges } : {}),
       threadId: safeArgs.threadId || DEFAULT_THREAD_ID || null,
       createdBy: "bot",
+      ...(DEFAULT_BOT_ID ? { initiatorBotId: DEFAULT_BOT_ID } : {}),
       ...(typeof safeArgs.dryRun === "boolean" ? { dryRun: safeArgs.dryRun } : {}),
       ...(typeof safeArgs.async === "boolean" ? { async: safeArgs.async } : {}),
     });
@@ -1547,6 +1595,15 @@ async function handleToolCall(name, args = {}) {
       return { ok: false, error: "skillId is required" };
     }
     return await callServer("GET", `/api/internal/skills/${encodeURIComponent(skillId)}`);
+  }
+
+  if (name === "celine_watchlist_read" || name === "celine_watchlist_upsert") {
+    return await callServer("POST", "/api/tools/invoke", {
+      tool: name,
+      botId: DEFAULT_BOT_ID || "bot_assistant",
+      ...(DEFAULT_THREAD_ID ? { threadId: DEFAULT_THREAD_ID } : {}),
+      args: safeArgs,
+    });
   }
 
   if (name === "macos_ui_tree" || name === "macos_ui_action" || name === "macos_jxa_run") {

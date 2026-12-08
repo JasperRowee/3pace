@@ -30,6 +30,7 @@ export interface ChatsTabProps {
   connectionState?: ConnectionState;
   hiddenOverrides: Record<string, boolean>;
   pinnedOverrides: Record<string, boolean>;
+  mutedOverrides?: Record<string, boolean>;
   cardStatusOverrides?: Record<string, ActionCardPayload["status"]>;
   activeThreadId?: string | null;
   onToggleHiddenLocal: (threadId: string, hidden: boolean) => void;
@@ -92,6 +93,7 @@ export function ChatsTab({
   connectionState,
   hiddenOverrides,
   pinnedOverrides,
+  mutedOverrides = {},
   cardStatusOverrides = {},
   activeThreadId,
   onToggleHiddenLocal,
@@ -765,6 +767,17 @@ export function ChatsTab({
             const groupBots = grp
               ? grp.memberBotIds.map((id) => botMap.get(id)).filter((b): b is Bot => Boolean(b))
               : [];
+            const tExt = t as ThreadSummary & { muted?: boolean; notifyMode?: string };
+            const gExt = grp as (typeof grp & { muted?: boolean; notifyMode?: string }) | undefined;
+            const isMuted =
+              mutedOverrides[t.id] ??
+              (typeof gExt?.muted === "boolean"
+                ? gExt.muted
+                : gExt?.notifyMode === "muted"
+                  ? true
+                  : typeof tExt.muted === "boolean"
+                    ? tExt.muted
+                    : tExt.notifyMode === "muted");
             return (
               <ChatThreadRow
                 key={t.id}
@@ -773,6 +786,7 @@ export function ChatsTab({
                 bot={t.kind === "bot_dm" ? botMap.get(t.targetId) : undefined}
                 groupBots={groupBots}
                 friend={t.kind === "friend_dm" ? friendMap.get(t.targetId) : undefined}
+                muted={isMuted}
                 isSelected={activeThreadId === t.id}
                 isActionsOpen={openActionRowId === t.id}
                 onToggleActions={() => setOpenActionRowId(openActionRowId === t.id ? null : t.id)}

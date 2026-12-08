@@ -591,6 +591,9 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
               : accessGrants.length > 0
                 ? "shared"
                 : "private";
+        const validPolicy = (v: unknown): "normal" | "automation_only" | "readonly_locked" | undefined =>
+          v === "normal" || v === "automation_only" || v === "readonly_locked" ? v : undefined;
+        const resolvedAccessPolicy = validPolicy(body.accessPolicy) ?? validPolicy(body.permissions?.accessPolicy);
         const app: MiniAppItem = {
           id: body.id ?? makeId("app"),
           name: body.name ?? "新小程序",
@@ -601,6 +604,8 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
           readDefaultAllow: body.readDefaultAllow ?? sec.readDefaultAllow,
           writeRequiresConfirmCard: body.writeRequiresConfirmCard ?? sec.writeConfirmCard,
           sessionSignedIn: body.sessionSignedIn ?? true,
+          ...(body.permissions ? { permissions: body.permissions } : {}),
+          ...(resolvedAccessPolicy ? { accessPolicy: resolvedAccessPolicy } : {}),
           visibility,
           accessGrants,
           ownerName: body.ownerName ?? snap.me.name,
@@ -625,6 +630,15 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
         }
         if (body.accessGrants !== undefined) {
           app.accessGrants = sanitizeFileAccessGrants(body.accessGrants);
+        }
+        if (body.accessPolicy !== undefined || body.permissions?.accessPolicy !== undefined) {
+          const rawPolicy = body.accessPolicy ?? body.permissions?.accessPolicy;
+          if (rawPolicy === "normal" || rawPolicy === "automation_only" || rawPolicy === "readonly_locked") {
+            app.accessPolicy = rawPolicy;
+            if (app.permissions) {
+              app.permissions = { ...app.permissions, accessPolicy: rawPolicy };
+            }
+          }
         }
         if (body.kind && body.kind !== prevKind && body.appKind === undefined) {
           app.appKind = inferMiniAppKind({ kind: app.kind, url: app.url });

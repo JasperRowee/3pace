@@ -4,11 +4,13 @@ import type {
   ActionCardPayload,
   Bot,
   ChatAttachment,
+  DocKind,
   FileContextCapsule,
   Friend,
   InterviewSession,
   LiveTaskCardPayload,
   Message,
+  MessageDocRef,
   MessageReaction,
   SkillItem,
   SkillSharePayload,
@@ -2156,6 +2158,7 @@ export interface ChatMessageItemProps {
   onInstallSkill: (skillId: string) => void;
   onImportSharedSkill?: (skillShare: SkillSharePayload, msg: Message) => Promise<boolean> | void;
   onOpenCapsule: (capsule: FileContextCapsule) => void;
+  onOpenDoc?: (docId: string) => void;
   onOpenAttachment?: (att: ChatAttachment, resolvedUrl: string) => boolean;
   onSavePdfToDocs?: (att: ChatAttachment) => Promise<boolean>;
   onOpenLocalFileLink?: (filePath: string, label: string) => void;
@@ -2604,6 +2607,7 @@ export function ChatMessageItem({
   onInstallSkill,
   onImportSharedSkill,
   onOpenCapsule,
+  onOpenDoc,
   onOpenAttachment,
   onSavePdfToDocs,
   onOpenLocalFileLink,
@@ -4549,6 +4553,103 @@ export function ChatMessageItem({
   const botAccentColor = senderBot ? botInk(senderBot.avatarColor ?? senderBot) : undefined;
   // Keep unified Hot Bubble glowing in Bot's signature color while streaming, running workflow/subtask, or awaiting approval
   const liveHotColor = botAccentColor ?? "#16A34A";
+
+  const chainDocRefs = useMemo<MessageDocRef[]>(() => {
+    const byId = new Map<string, MessageDocRef>();
+    for (const m of [...coalescedPriorMessages, msg]) {
+      const refs = m.docRefs;
+      if (!Array.isArray(refs)) continue;
+      for (const ref of refs) {
+        if (ref && typeof ref.docId === "string" && ref.docId.trim()) {
+          byId.set(ref.docId, ref);
+        }
+      }
+    }
+    return Array.from(byId.values());
+  }, [coalescedPriorMessages, msg]);
+
+  const renderDocRefPills = () => {
+    if (chainDocRefs.length === 0) return null;
+    const KIND_LABELS: Record<DocKind, string> = {
+      doc: "文档",
+      sheet: "表格",
+      pdf: "PDF",
+      pdf_template: "PDF 模板",
+      board: "画布",
+      slide: "幻灯片",
+      design: "设计",
+      code: "代码",
+      media: "媒体",
+      file: "文件",
+      folder: "文件夹",
+    };
+    const ACTION_LABELS: Record<MessageDocRef["action"], string> = {
+      created: "已新建",
+      updated: "已更新",
+      imported: "已导入",
+    };
+    return (
+      <div
+        style={{
+          display: "flex",
+          flexWrap: "wrap",
+          gap: 6,
+          marginTop: 2,
+        }}
+      >
+        {chainDocRefs.map((ref) => {
+          const kindLabel = KIND_LABELS[ref.kind] ?? "文档";
+          const actionLabel = ACTION_LABELS[ref.action] ?? "已更新";
+          const IconComp =
+            ref.kind === "sheet"
+              ? FileSpreadsheet
+              : ref.kind === "code"
+                ? FileCode2
+                : FileText;
+          return (
+            <button
+              key={ref.docId}
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenDoc?.(ref.docId);
+              }}
+              className="tp-tap"
+              style={{
+                maxWidth: "100%",
+                height: 28,
+                minHeight: 28,
+                padding: "0 10px 0 8px",
+                borderRadius: 999,
+                border: "0.5px solid var(--m-border)",
+                background: "var(--m-card-soft)",
+                color: "var(--m-ink)",
+                fontSize: 12,
+                fontWeight: 500,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 5,
+                cursor: "pointer",
+              }}
+            >
+              <IconComp size={12.5} strokeWidth={1.9} style={{ color: "var(--m-ink-2)", flexShrink: 0 }} />
+              <span
+                style={{
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {kindLabel} · {ref.title} · {actionLabel}
+              </span>
+              <ChevronRight size={12} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />
+            </button>
+          );
+        })}
+      </div>
+    );
+  };
+
   const hasBlindInsideTaskCards = chainTaskCards.some((t) => Boolean(t.card.blindResult));
   const hasVisibleStandaloneBlind = Boolean(msg.blindResult && !hasBlindInsideTaskCards);
   const hasVisibleResolvedActionCard = Boolean(
@@ -4559,6 +4660,7 @@ export function ChatMessageItem({
   const hasChainWorkflows = chainTaskCards.length > 0 || chainWorkflowSteps.length > 0;
   const botHasRichBlocks = Boolean(
     chainAttachments.length > 0 ||
+      chainDocRefs.length > 0 ||
       hasChainWorkflows ||
       Boolean(loopState) ||
       presentation.isStopped ||
@@ -4718,6 +4820,8 @@ export function ChatMessageItem({
                 </div>
               )}
 
+              {!isConfirmBeforeRender && renderDocRefPills()}
+
               {hasVisibleStandaloneBlind && msg.blindResult && (
                 <MobileBlindResultCard
                   blindResult={msg.blindResult}
@@ -4800,6 +4904,8 @@ export function ChatMessageItem({
                     {renderBotProse(currentBodyText, handleOpenFileLink, memberMatcher)}
                   </div>
                 )}
+
+                {renderDocRefPills()}
 
                 {presentation.isStopped && (
                   <div

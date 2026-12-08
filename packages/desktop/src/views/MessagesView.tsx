@@ -92,6 +92,7 @@ export function MessagesView() {
   });
 
   const [focusedDocId, setFocusedDocId] = useState<string | null>(null);
+  const [focusedDocNonce, setFocusedDocNonce] = useState(0);
   const [focusedBotId, setFocusedBotId] = useState<string | null>(null);
 
   const [pendingInsert, setPendingInsert] = useState<{
@@ -443,13 +444,19 @@ export function MessagesView() {
   const handleFocusLiveSurface = useCallback(
     (surface: UpperDockTab | WorkspaceToolKind, opts?: FocusLiveSurfaceOpts) => {
       setFloatingDockVisible(true);
-      if (opts?.docId !== undefined) setFocusedDocId(opts.docId);
+      if (opts?.docId !== undefined) {
+        setFocusedDocId(opts.docId);
+        if (opts.docId) setFocusedDocNonce((n) => n + 1);
+      }
       if (opts?.botId !== undefined) setFocusedBotId(opts.botId);
 
       if (surface === "terminal") {
         setActiveDockSection("screen");
         setActiveScreenSubTab("terminal");
       } else if (surface === "file" || surface === "files") {
+        setExpandedFile(null);
+        setScreenDisplayMode("dock");
+        if (browserSplitOpen) handleCloseSplitBrowser();
         setActiveDockSection("files");
       } else if (surface === "browser" || surface === "web") {
         setActiveDockSection("screen");
@@ -462,7 +469,7 @@ export function MessagesView() {
         setActiveScreenSubTab("control");
       }
     },
-    [handleSelectScreenKind],
+    [browserSplitOpen, handleCloseSplitBrowser],
   );
 
   const hasActiveBadge =
@@ -558,6 +565,7 @@ export function MessagesView() {
           onInsertText={handleInsertText}
           focusedBotId={focusedBotId}
           focusedDocId={focusedDocId}
+          focusedDocNonce={focusedDocNonce}
           pendingTerminalCommand={pendingTerminalCommand}
           onConsumePendingTerminalCommand={consumePendingTerminalCommand}
         />

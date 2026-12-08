@@ -13,15 +13,20 @@ import {
   Check,
   CheckSquare,
   ChevronDown,
+  ChevronRight,
   Clapperboard,
   File,
   FileArchive,
   FileCheck2,
   FileCode2,
   FileText,
+  Folder,
   FolderGit2,
   FolderInput,
+  FolderOpen,
+  FolderPlus,
   Globe,
+  Home,
   Loader2,
   Lock,
   PenTool,
@@ -59,6 +64,7 @@ import {
   getDocFileExtension,
   isDocVisibleInCategory,
   isFileDoc,
+  isFolderDoc,
   isZipFileDoc,
   parseMediaStoryboard,
   parsePdfTemplateData,
@@ -128,6 +134,7 @@ const CREATE_DROPDOWN_ITEMS: ReadonlyArray<{
   desc: string;
   Icon: typeof FileText;
 }> = [
+  { kind: "folder", label: "文件夹", desc: "多层嵌套整理文档、表格与附件", Icon: Folder },
   { kind: "doc", label: "文档", desc: "Markdown / 富文本双视图文档", Icon: FileText },
   { kind: "sheet", label: "表格", desc: "万行虚拟化电子表格 + 看板视图", Icon: Table2 },
   { kind: "pdf_template", label: "PDF 模板", desc: "A4 矢量发票 / 报价单 / 协议 / 周报", Icon: FileCheck2 },
@@ -149,6 +156,7 @@ const KIND_ICON: Record<string, typeof FileText> = {
   code: FileCode2,
   media: Clapperboard,
   file: FileArchive,
+  folder: Folder,
 };
 
 const KIND_LABEL: Record<string, string> = DOC_KIND_LABEL;
@@ -845,6 +853,131 @@ function DocThumbnail({ doc }: { doc: DocItem }) {
   );
 }
 
+function DocFolderThumbnail({
+  childDocs,
+  isDropTarget,
+}: {
+  childDocs: DocItem[];
+  isDropTarget?: boolean;
+}) {
+  const previewChildren = childDocs.slice(0, 4);
+  const count = childDocs.length;
+
+  return (
+    <div className="flex h-full w-full flex-col px-3 pt-2.5 pb-2">
+      {/* Subtle macOS folder tab */}
+      <div
+        className="ml-1.5 h-[9px] w-[52px] shrink-0 rounded-t-[6px] transition-colors"
+        style={{
+          background: isDropTarget
+            ? "rgba(0, 113, 227, 0.22)"
+            : "color-mix(in srgb, var(--ink-primary) 9%, var(--bg-elevated))",
+          border: isDropTarget
+            ? "0.5px solid rgba(0, 113, 227, 0.45)"
+            : "0.5px solid var(--edge-hairline)",
+          borderBottom: 0,
+        }}
+      />
+      {/* Main folder body */}
+      <div
+        className="relative flex flex-1 flex-col justify-center overflow-hidden rounded-[10px] rounded-tl-[4px] p-2 transition-colors"
+        style={{
+          background: isDropTarget
+            ? "color-mix(in srgb, rgba(0, 113, 227, 0.1) 70%, var(--bg-elevated))"
+            : "var(--bg-elevated)",
+          border: isDropTarget
+            ? "1px solid rgba(0, 113, 227, 0.55)"
+            : "0.5px solid var(--edge-hairline)",
+          boxShadow: "var(--shadow-xs)",
+        }}
+      >
+        {previewChildren.length > 0 ? (
+          <div className="grid h-full w-full grid-cols-2 grid-rows-2 gap-1.5">
+            {previewChildren.map((child) => {
+              const ChildIcon = KIND_ICON[child.kind] ?? FileText;
+              const isChildFolder = isFolderDoc(child);
+              return (
+                <div
+                  key={child.id}
+                  className="flex min-w-0 items-center gap-1.5 rounded-[6px] px-1.5 py-1"
+                  style={{
+                    background: "var(--bg-subtle)",
+                    border: "0.5px solid var(--edge-hairline)",
+                  }}
+                >
+                  <ChildIcon
+                    size={11}
+                    strokeWidth={1.8}
+                    className="shrink-0"
+                    style={{
+                      color: isChildFolder
+                        ? "#0071E3"
+                        : child.kind === "sheet"
+                          ? "#059669"
+                          : "var(--ink-tertiary)",
+                    }}
+                  />
+                  <span
+                    className="truncate"
+                    style={{ fontSize: 9.5, fontWeight: 500, color: "var(--ink-secondary)" }}
+                  >
+                    {child.title}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="flex flex-col items-center justify-center gap-1.5 py-2">
+            <div
+              className="flex h-9 w-9 items-center justify-center rounded-[10px]"
+              style={{
+                background: isDropTarget ? "rgba(0, 113, 227, 0.14)" : "var(--bg-subtle)",
+                color: isDropTarget ? "#0071E3" : "var(--ink-tertiary)",
+              }}
+            >
+              {isDropTarget ? <FolderOpen size={18} strokeWidth={1.7} /> : <Folder size={18} strokeWidth={1.65} />}
+            </div>
+            <span style={{ fontSize: 10, color: isDropTarget ? "#0071E3" : "var(--ink-muted)" }}>
+              {isDropTarget ? "松开移入此文件夹" : "空文件夹"}
+            </span>
+          </div>
+        )}
+
+        {isDropTarget && previewChildren.length > 0 ? (
+          <div
+            className="pointer-events-none absolute inset-0 flex items-center justify-center"
+            style={{
+              background: "rgba(0, 113, 227, 0.12)",
+              backdropFilter: "blur(1px)",
+            }}
+          >
+            <span
+              className="rounded-full px-2.5 py-1 text-[10.5px] font-medium text-white shadow-sm"
+              style={{ background: "#0071E3" }}
+            >
+              松开移入此文件夹
+            </span>
+          </div>
+        ) : null}
+
+        <span
+          className="tp-tabular pointer-events-none absolute right-2 bottom-1.5 rounded-full px-1.5 py-[1px]"
+          style={{
+            background: "color-mix(in srgb, var(--bg-elevated) 92%, transparent)",
+            border: "0.5px solid var(--edge-hairline)",
+            fontSize: 9.5,
+            fontWeight: 500,
+            color: "var(--ink-tertiary)",
+          }}
+        >
+          {count > 0 ? `${count} 项` : "空"}
+        </span>
+      </div>
+    </div>
+  );
+}
+
 function FolderThumbnail({ folder }: { folder: MountedFolder }) {
   const segments = folder.rootPath.split("/").filter(Boolean);
   const parentPath = segments.length > 1 ? `/${segments.slice(0, -1).join("/")}` : "/";
@@ -887,15 +1020,21 @@ function FolderThumbnail({ folder }: { folder: MountedFolder }) {
 
 export function DocsCardWall({
   navFilter = { kind: "all" },
+  requestedFolderId,
+  onClearRequestedFolderId,
   onOpenDoc,
   onOpenFolder,
 }: {
   navFilter?: DocsNavFilter;
+  requestedFolderId?: string | null;
+  onClearRequestedFolderId?: () => void;
   onOpenDoc: (doc: DocItem) => void;
   onOpenFolder: (folder: MountedFolder) => void;
 }) {
   const { snapshot, refreshSnapshot } = useAppState();
   const [query, setQuery] = useState("");
+  const [currentFolderId, setCurrentFolderId] = useState<string | null>(null);
+  const [creatingFolder, setCreatingFolder] = useState(false);
   const [createMenuOpen, setCreateMenuOpen] = useState(false);
   const createMenuRef = useRef<HTMLDivElement | null>(null);
   const [mountModal, setMountModal] = useState(false);
@@ -923,11 +1062,13 @@ export function DocsCardWall({
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [lastSelectedDocId, setLastSelectedDocId] = useState<string | null>(null);
   const [batchCategoryMenuOpen, setBatchCategoryMenuOpen] = useState(false);
+  const [batchFolderMenuOpen, setBatchFolderMenuOpen] = useState(false);
   const [batchConfirmDelete, setBatchConfirmDelete] = useState(false);
   const [batchBusy, setBatchBusy] = useState(false);
-  // Drag-to-category state
+  // Drag-to-category & drag-to-folder state
   const [draggingDocIds, setDraggingDocIds] = useState<string[] | null>(null);
   const [dragOverCategory, setDragOverCategory] = useState<string | null>(null);
+  const [dragOverFolderId, setDragOverFolderId] = useState<string | null>(null);
   // Brief toast feedback
   const [wallToast, setWallToast] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -1091,14 +1232,145 @@ export function DocsCardWall({
       ? snapshot.projects.find((p) => p.id === navFilter.projectId) ?? null
       : null;
 
+  // Sync external folder navigation request (e.g. clicking a folder pill in chat)
+  useEffect(() => {
+    if (!requestedFolderId) return;
+    const match = snapshot.docs.find((d) => d.id === requestedFolderId && isFolderDoc(d));
+    if (match) {
+      setCurrentFolderId(match.id);
+      setSelectedCategory(null);
+    }
+    onClearRequestedFolderId?.();
+  }, [requestedFolderId, snapshot.docs, onClearRequestedFolderId]);
+
+  // Reset folder navigation when switching top-level navFilter
+  const navFilterKey =
+    navFilter.kind === "project" ? `project:${navFilter.projectId}` : navFilter.kind;
+  useEffect(() => {
+    setCurrentFolderId(null);
+  }, [navFilterKey]);
+
+  const docById = useMemo(
+    () => new Map(snapshot.docs.map((d) => [d.id, d])),
+    [snapshot.docs],
+  );
+
+  // If current folder was deleted externally, step back to root
+  useEffect(() => {
+    if (currentFolderId && !docById.has(currentFolderId)) {
+      setCurrentFolderId(null);
+    }
+  }, [currentFolderId, docById]);
+
+  const normalizeParentId = (doc: DocItem): string | null => {
+    const pid = doc.parentId?.trim();
+    if (!pid || pid === doc.id) return null;
+    const parent = docById.get(pid);
+    if (!parent || !isFolderDoc(parent)) return null;
+    return pid;
+  };
+
   const q = query.trim().toLowerCase();
+  const scopeDocs = useMemo(
+    () => snapshot.docs.filter((d) => isDocVisibleInCategory(d, navFilter, localNodeId)),
+    [snapshot.docs, navFilter, localNodeId],
+  );
+
+  const childrenByParentId = useMemo(() => {
+    const map = new Map<string | null, DocItem[]>();
+    for (const d of scopeDocs) {
+      const pid = normalizeParentId(d);
+      const list = map.get(pid);
+      if (list) list.push(d);
+      else map.set(pid, [d]);
+    }
+    for (const list of map.values()) {
+      list.sort((a, b) => {
+        const af = isFolderDoc(a) ? 0 : 1;
+        const bf = isFolderDoc(b) ? 0 : 1;
+        if (af !== bf) return af - bf;
+        return b.updatedAt - a.updatedAt;
+      });
+    }
+    return map;
+  }, [scopeDocs, docById]);
+
+  const breadcrumbChain = useMemo(() => {
+    const chain: DocItem[] = [];
+    const visited = new Set<string>();
+    let cursor = currentFolderId;
+    while (cursor && !visited.has(cursor)) {
+      visited.add(cursor);
+      const folder = docById.get(cursor);
+      if (!folder || !isFolderDoc(folder)) break;
+      chain.unshift(folder);
+      cursor = normalizeParentId(folder);
+    }
+    return chain;
+  }, [currentFolderId, docById]);
+
+  const getFolderPathLabel = (doc: DocItem): string | null => {
+    const parts: string[] = [];
+    const visited = new Set<string>([doc.id]);
+    let cursor = normalizeParentId(doc);
+    while (cursor && !visited.has(cursor)) {
+      visited.add(cursor);
+      const folder = docById.get(cursor);
+      if (!folder) break;
+      parts.unshift(folder.title);
+      cursor = normalizeParentId(folder);
+    }
+    return parts.length > 0 ? parts.join(" / ") : null;
+  };
+
+  const getDescendantIds = (rootIds: Iterable<string>): Set<string> => {
+    const result = new Set<string>();
+    const queue: string[] = [];
+    for (const id of rootIds) {
+      if (!result.has(id)) {
+        result.add(id);
+        queue.push(id);
+      }
+    }
+    while (queue.length > 0) {
+      const curr = queue.shift()!;
+      const kids = childrenByParentId.get(curr) ?? [];
+      for (const kid of kids) {
+        if (!result.has(kid.id)) {
+          result.add(kid.id);
+          queue.push(kid.id);
+        }
+      }
+    }
+    return result;
+  };
+
+  const allFolderOptions = useMemo(() => {
+    const out: Array<{ id: string; title: string; depth: number; pathLabel: string }> = [];
+    const visited = new Set<string>();
+    const walk = (parentId: string | null, depth: number, prefix: string) => {
+      const kids = (childrenByParentId.get(parentId) ?? []).filter((d) => isFolderDoc(d));
+      for (const f of kids) {
+        if (visited.has(f.id)) continue;
+        visited.add(f.id);
+        const pathLabel = prefix ? `${prefix} / ${f.title}` : f.title;
+        out.push({ id: f.id, title: f.title, depth, pathLabel });
+        walk(f.id, depth + 1, pathLabel);
+      }
+    };
+    walk(null, 0, "");
+    return out;
+  }, [childrenByParentId]);
+
   const baseDocs = useMemo(
     () =>
-      snapshot.docs.filter((d) => {
-        if (!isDocVisibleInCategory(d, navFilter, localNodeId)) return false;
-        return !q || d.title.toLowerCase().includes(q) || d.content.toLowerCase().includes(q);
+      scopeDocs.filter((d) => {
+        if (q) {
+          return d.title.toLowerCase().includes(q) || d.content.toLowerCase().includes(q);
+        }
+        return normalizeParentId(d) === currentFolderId;
       }),
-    [snapshot.docs, navFilter, localNodeId, q],
+    [scopeDocs, q, currentFolderId, docById],
   );
 
   const categoryCounts = useMemo(() => {
@@ -1118,11 +1390,16 @@ export function DocsCardWall({
           const docCat = ((d as DocWithCategory).category ?? "").trim();
           return docCat === selectedCategory;
         })
-        .sort((a, b) => b.updatedAt - a.updatedAt),
+        .sort((a, b) => {
+          const aFolder = isFolderDoc(a) ? 0 : 1;
+          const bFolder = isFolderDoc(b) ? 0 : 1;
+          if (aFolder !== bFolder) return aFolder - bFolder;
+          return b.updatedAt - a.updatedAt;
+        }),
     [baseDocs, selectedCategory],
   );
 
-  const showFolders = !selectedCategory;
+  const showFolders = !selectedCategory && (currentFolderId === null || Boolean(q));
   const folders = !showFolders
     ? []
     : navFilter.kind === "all"
@@ -1165,14 +1442,20 @@ export function DocsCardWall({
   const handleDeleteDocCard = async (doc: DocItem) => {
     setConfirmTarget(null);
     setWallError(null);
+    const childCount = isFolderDoc(doc) ? (childrenByParentId.get(doc.id)?.length ?? 0) : 0;
     try {
-      const res = await fetch(`${API_ORIGIN}/api/docs/${encodeURIComponent(doc.id)}`, { method: "DELETE" });
-      if (!res.ok) {
-        const data = (await res.json().catch(() => null)) as { error?: string } | null;
-        setWallError(data?.error ?? `删除文档失败 (HTTP ${res.status})`);
+      const ok = await desktopApi.deleteDoc(doc.id, { deleteChildren: false });
+      if (!ok) {
+        setWallError("删除失败，请稍后重试");
         return;
       }
+      if (currentFolderId === doc.id) {
+        setCurrentFolderId(normalizeParentId(doc));
+      }
       await refreshSnapshot();
+      if (isFolderDoc(doc) && childCount > 0) {
+        showToast(`已删除文件夹，${childCount} 个子项已保留并移至上一级`);
+      }
     } catch {
       setWallError("删除文档失败，无法连接本机服务");
     }
@@ -1189,14 +1472,47 @@ export function DocsCardWall({
     await refreshSnapshot();
   };
 
+  const handleCreateFolder = async () => {
+    if (creatingFolder) return;
+    setCreatingFolder(true);
+    setWallError(null);
+    try {
+      const created = await desktopApi.createDoc({
+        title: "新建文件夹",
+        kind: "folder",
+        parentId: currentFolderId,
+        projectId: navFilter.kind === "project" ? navFilter.projectId : null,
+        ...(selectedCategory ? { category: selectedCategory } : {}),
+        visibility: "private",
+        content: "",
+      });
+      if (!created) {
+        setWallError("新建文件夹失败，请检查本机服务连接");
+        return;
+      }
+      await refreshSnapshot();
+      startInlineRename(created);
+    } finally {
+      setCreatingFolder(false);
+    }
+  };
+
   const handleQuickCreate = async (kind: DocKind) => {
     setCreateMenuOpen(false);
+    if (kind === "folder") {
+      await handleCreateFolder();
+      return;
+    }
     const payload = getDefaultDocCreatePayload(
       kind,
       undefined,
       navFilter.kind === "project" ? navFilter.projectId : null,
     );
-    const created = await desktopApi.createDoc(payload);
+    const created = await desktopApi.createDoc({
+      ...payload,
+      parentId: currentFolderId,
+      ...(selectedCategory ? { category: selectedCategory } : {}),
+    });
     await refreshSnapshot();
     if (created) {
       onOpenDoc(created);
@@ -1219,6 +1535,7 @@ export function DocsCardWall({
             title: file.name.replace(/\.pdf$/i, "") || "未命名 PDF",
             kind: "pdf",
             projectId,
+            parentId: currentFolderId,
             ...(selectedCategory ? { category: selectedCategory } : {}),
             dataBase64,
             fileName: file.name,
@@ -1245,6 +1562,7 @@ export function DocsCardWall({
             title: stripFileExtension(file.name),
             kind: "file",
             projectId,
+            parentId: currentFolderId,
             ...(selectedCategory ? { category: selectedCategory } : {}),
             fileUrl: att.url,
             fileAttachmentId: att.id,
@@ -1337,21 +1655,27 @@ export function DocsCardWall({
       setSelectedIds(next);
       if (next.size === 0) {
         setBatchCategoryMenuOpen(false);
+        setBatchFolderMenuOpen(false);
         setBatchConfirmDelete(false);
       }
     }
   }, [docs, selectedIds]);
 
-  // Close batch category menu on outside click / Escape
+  // Close batch category & folder menus on outside click / Escape
   useEffect(() => {
-    if (!batchCategoryMenuOpen) return;
+    if (!batchCategoryMenuOpen && !batchFolderMenuOpen) return;
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as HTMLElement | null;
       if (target?.closest("[data-batch-category-popover]")) return;
+      if (target?.closest("[data-batch-folder-popover]")) return;
       setBatchCategoryMenuOpen(false);
+      setBatchFolderMenuOpen(false);
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setBatchCategoryMenuOpen(false);
+      if (e.key === "Escape") {
+        setBatchCategoryMenuOpen(false);
+        setBatchFolderMenuOpen(false);
+      }
     };
     window.addEventListener("pointerdown", onPointerDown, true);
     window.addEventListener("keydown", onKeyDown);
@@ -1359,12 +1683,13 @@ export function DocsCardWall({
       window.removeEventListener("pointerdown", onPointerDown, true);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [batchCategoryMenuOpen]);
+  }, [batchCategoryMenuOpen, batchFolderMenuOpen]);
 
   const clearSelection = () => {
     setSelectedIds(new Set());
     setLastSelectedDocId(null);
     setBatchCategoryMenuOpen(false);
+    setBatchFolderMenuOpen(false);
     setBatchConfirmDelete(false);
   };
 
@@ -1410,6 +1735,11 @@ export function DocsCardWall({
     if (multiSelectMode) {
       e.preventDefault();
       toggleDocSelection(doc.id, false);
+      return;
+    }
+    if (isFolderDoc(doc)) {
+      clearSelection();
+      setCurrentFolderId(doc.id);
       return;
     }
     onOpenDoc(doc);
@@ -1462,13 +1792,52 @@ export function DocsCardWall({
     }
   };
 
-  const handleBatchDelete = async () => {
-    const ids = Array.from(selectedIds);
+  const handleBatchMoveFolder = async (ids: string[], targetParentId: string | null) => {
     if (ids.length === 0 || batchBusy) return;
+    const blocked = getDescendantIds(ids);
+    if (targetParentId && blocked.has(targetParentId)) {
+      setWallError("不能将文件夹移动到自身或其子文件夹中");
+      return;
+    }
+    const validIds = ids.filter((id) => id !== targetParentId);
+    if (validIds.length === 0) return;
+
     setBatchBusy(true);
     setWallError(null);
     try {
-      const res = await desktopApi.batchDocs({ ids, action: "delete" });
+      const res = await desktopApi.batchDocs({
+        ids: validIds,
+        action: "move_folder",
+        parentId: targetParentId,
+      });
+      if (!res.ok) {
+        setWallError(res.error ?? "移动到文件夹失败，请稍后重试");
+        return;
+      }
+      clearSelection();
+      await refreshSnapshot();
+      const targetFolder = targetParentId ? docById.get(targetParentId) : null;
+      showToast(
+        targetFolder
+          ? `已将 ${validIds.length} 项移动到「${targetFolder.title}」`
+          : `已将 ${validIds.length} 项移动到根目录`,
+      );
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
+  const handleBatchDelete = async () => {
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0 || batchBusy) return;
+    const hasNonEmptyFolder = ids.some((id) => {
+      const d = docById.get(id);
+      return Boolean(d && isFolderDoc(d) && (childrenByParentId.get(d.id)?.length ?? 0) > 0);
+    });
+    setBatchBusy(true);
+    setWallError(null);
+    try {
+      const res = await desktopApi.batchDocs({ ids, action: "delete", deleteChildren: false });
       if (!res.ok) {
         setWallError(res.error ?? "批量删除失败，请稍后重试");
         return;
@@ -1476,11 +1845,83 @@ export function DocsCardWall({
       clearSelection();
       setMultiSelectMode(false);
       await refreshSnapshot();
-      showToast(`已删除 ${ids.length} 项文档`);
+      showToast(
+        hasNonEmptyFolder
+          ? `已删除 ${ids.length} 项（文件夹内子项已保留）`
+          : `已删除 ${ids.length} 项文档`,
+      );
     } finally {
       setBatchBusy(false);
     }
   };
+
+  const extractDraggedDocIds = (e: DragEvent<HTMLElement>): string[] => {
+    let ids: string[] = [];
+    try {
+      const raw = e.dataTransfer.getData(DOC_DRAG_MIME);
+      const parsed = raw ? (JSON.parse(raw) as unknown) : null;
+      if (Array.isArray(parsed)) {
+        ids = parsed.filter((x): x is string => typeof x === "string" && x.length > 0);
+      }
+    } catch {
+      // fallback below
+    }
+    if (ids.length === 0 && draggingDocIds && draggingDocIds.length > 0) {
+      ids = draggingDocIds;
+    }
+    return ids;
+  };
+
+  const canDropIntoFolder = (targetFolderId: string | null): boolean => {
+    if (!draggingDocIds || draggingDocIds.length === 0) return true;
+    if (targetFolderId === null) {
+      return draggingDocIds.some((id) => {
+        const d = docById.get(id);
+        return Boolean(d && normalizeParentId(d) !== null);
+      });
+    }
+    const blocked = getDescendantIds(draggingDocIds);
+    return !blocked.has(targetFolderId);
+  };
+
+  const handleFolderDropTargetDragOver = (
+    e: DragEvent<HTMLElement>,
+    targetFolderId: string | null,
+  ) => {
+    if (!e.dataTransfer.types.includes(DOC_DRAG_MIME)) return;
+    if (!canDropIntoFolder(targetFolderId)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = "move";
+    const key = targetFolderId ?? "__root__";
+    if (dragOverFolderId !== key) setDragOverFolderId(key);
+  };
+
+  const handleFolderDropTargetDragLeave = (
+    e: DragEvent<HTMLElement>,
+    targetFolderId: string | null,
+  ) => {
+    if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+    const key = targetFolderId ?? "__root__";
+    if (dragOverFolderId === key) setDragOverFolderId(null);
+  };
+
+  const handleFolderDropTargetDrop = (
+    e: DragEvent<HTMLElement>,
+    targetFolderId: string | null,
+  ) => {
+    if (!e.dataTransfer.types.includes(DOC_DRAG_MIME)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    setDragOverFolderId(null);
+    const ids = extractDraggedDocIds(e);
+    setDraggingDocIds(null);
+    if (ids.length > 0) {
+      void handleBatchMoveFolder(ids, targetParentIdOrNull(targetFolderId));
+    }
+  };
+
+  const targetParentIdOrNull = (id: string | null): string | null => (id ? id : null);
 
   const handleCategoryPillDragOver = (e: DragEvent<HTMLElement>, targetKey: string) => {
     if (!e.dataTransfer.types.includes(DOC_DRAG_MIME)) return;
@@ -1851,7 +2292,113 @@ export function DocsCardWall({
                 <span>新建类别</span>
               </button>
             )}
+
+            <button
+              type="button"
+              disabled={creatingFolder}
+              onClick={() => void handleCreateFolder()}
+              className="tp-press inline-flex h-[32px] shrink-0 items-center gap-1.5 rounded-full px-3.5 text-[12.5px] font-medium transition-all duration-150 hover:bg-[var(--bg-hover)] cursor-pointer disabled:opacity-50"
+              style={{
+                background: "var(--bg-subtle)",
+                color: "var(--ink-primary)",
+                border: "0.5px solid var(--edge-hairline)",
+              }}
+            >
+              {creatingFolder ? (
+                <Loader2 size={13} className="animate-spin" />
+              ) : (
+                <FolderPlus size={13.5} strokeWidth={1.75} />
+              )}
+              <span>新建文件夹</span>
+            </button>
           </div>
+
+          {/* Folder Breadcrumb Bar (clickable + drag-drop target on every ancestor) */}
+          {currentFolderId !== null && breadcrumbChain.length > 0 ? (
+            <nav
+              aria-label="文件夹路径"
+              className="app-no-drag flex flex-wrap items-center gap-1 text-[12px]"
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  clearSelection();
+                  setCurrentFolderId(null);
+                }}
+                onDragOver={(e) => handleFolderDropTargetDragOver(e, null)}
+                onDragLeave={(e) => handleFolderDropTargetDragLeave(e, null)}
+                onDrop={(e) => handleFolderDropTargetDrop(e, null)}
+                title={draggingDocIds ? "松开以移动到根目录" : "返回全部文件"}
+                className="tp-press inline-flex h-[26px] items-center gap-1.5 rounded-full px-2.5 font-medium transition-all cursor-pointer"
+                style={{
+                  background:
+                    dragOverFolderId === "__root__"
+                      ? "rgba(0, 113, 227, 0.14)"
+                      : "var(--bg-subtle)",
+                  color:
+                    dragOverFolderId === "__root__"
+                      ? "#0071E3"
+                      : "var(--ink-secondary)",
+                  border:
+                    dragOverFolderId === "__root__"
+                      ? "1px solid #0071E3"
+                      : "0.5px solid var(--edge-hairline)",
+                  boxShadow:
+                    dragOverFolderId === "__root__"
+                      ? "0 0 0 2px rgba(0, 113, 227, 0.25)"
+                      : "none",
+                }}
+              >
+                <Home size={12} strokeWidth={1.8} />
+                <span>全部文件</span>
+              </button>
+
+              {breadcrumbChain.map((crumb, idx) => {
+                const isLast = idx === breadcrumbChain.length - 1;
+                const isDropTarget = dragOverFolderId === crumb.id;
+                return (
+                  <div key={crumb.id} className="flex items-center gap-1">
+                    <ChevronRight size={13} className="shrink-0 opacity-45" style={{ color: "var(--ink-muted)" }} />
+                    {isLast ? (
+                      <span
+                        className="inline-flex h-[26px] max-w-[200px] items-center gap-1.5 rounded-full px-2.5 font-semibold"
+                        style={{
+                          background: "var(--bg-elevated)",
+                          color: "var(--ink-primary)",
+                          border: "0.5px solid var(--edge-hairline)",
+                        }}
+                      >
+                        <FolderOpen size={12} strokeWidth={1.85} className="shrink-0 text-[#0071E3]" />
+                        <span className="truncate">{crumb.title}</span>
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          clearSelection();
+                          setCurrentFolderId(crumb.id);
+                        }}
+                        onDragOver={(e) => handleFolderDropTargetDragOver(e, crumb.id)}
+                        onDragLeave={(e) => handleFolderDropTargetDragLeave(e, crumb.id)}
+                        onDrop={(e) => handleFolderDropTargetDrop(e, crumb.id)}
+                        title={draggingDocIds ? `松开以移动到「${crumb.title}」` : `进入「${crumb.title}」`}
+                        className="tp-press inline-flex h-[26px] max-w-[180px] items-center gap-1.5 rounded-full px-2.5 font-medium transition-all cursor-pointer"
+                        style={{
+                          background: isDropTarget ? "rgba(0, 113, 227, 0.14)" : "var(--bg-subtle)",
+                          color: isDropTarget ? "#0071E3" : "var(--ink-secondary)",
+                          border: isDropTarget ? "1px solid #0071E3" : "0.5px solid var(--edge-hairline)",
+                          boxShadow: isDropTarget ? "0 0 0 2px rgba(0, 113, 227, 0.25)" : "none",
+                        }}
+                      >
+                        <Folder size={12} strokeWidth={1.8} className="shrink-0" />
+                        <span className="truncate">{crumb.title}</span>
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </nav>
+          ) : null}
         </div>
       </header>
 
@@ -1888,6 +2435,10 @@ export function DocsCardWall({
             <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4">
             {docs.map((doc) => {
               const Icon = KIND_ICON[doc.kind] ?? FileText;
+              const isFolder = isFolderDoc(doc);
+              const folderChildren = isFolder ? (childrenByParentId.get(doc.id) ?? []) : [];
+              const isFolderDropTarget = isFolder && dragOverFolderId === doc.id;
+              const folderPathHint = q ? getFolderPathLabel(doc) : null;
               const proj = snapshot.projects.find((p) => p.id === doc.projectId);
               const ownership = resolveDocAccessBadge(doc, snapshot.me, snapshot.projects, localNodeId);
               const isRemoteDoc = ownership.isRemote;
@@ -1914,7 +2465,11 @@ export function DocsCardWall({
                   onDragEnd={() => {
                     setDraggingDocIds(null);
                     setDragOverCategory(null);
+                    setDragOverFolderId(null);
                   }}
+                  onDragOver={isFolder ? (e) => handleFolderDropTargetDragOver(e, doc.id) : undefined}
+                  onDragLeave={isFolder ? (e) => handleFolderDropTargetDragLeave(e, doc.id) : undefined}
+                  onDrop={isFolder ? (e) => handleFolderDropTargetDrop(e, doc.id) : undefined}
                   onClick={(e) => handleCardClick(e, doc)}
                   role="button"
                   tabIndex={0}
@@ -1923,7 +2478,12 @@ export function DocsCardWall({
                     if (e.key === "Enter" || e.key === " ") {
                       e.preventDefault();
                       if (multiSelectMode) toggleDocSelection(doc.id, false);
-                      else onOpenDoc(doc);
+                      else if (isFolder) {
+                        clearSelection();
+                        setCurrentFolderId(doc.id);
+                      } else {
+                        onOpenDoc(doc);
+                      }
                     }
                   }}
                   className={cn(
@@ -1933,8 +2493,17 @@ export function DocsCardWall({
                   )}
                   style={{
                     background: "var(--bg-elevated)",
-                    border: isSelected ? "1.5px solid #0071E3" : "0.5px solid var(--edge-hairline)",
-                    boxShadow: isSelected ? "0 0 0 2px rgba(0, 113, 227, 0.16)" : undefined,
+                    border: isFolderDropTarget
+                      ? "1.5px solid #0071E3"
+                      : isSelected
+                        ? "1.5px solid #0071E3"
+                        : "0.5px solid var(--edge-hairline)",
+                    boxShadow: isFolderDropTarget
+                      ? "0 0 0 3px rgba(0, 113, 227, 0.24), var(--shadow-float)"
+                      : isSelected
+                        ? "0 0 0 2px rgba(0, 113, 227, 0.16)"
+                        : undefined,
+                    transform: isFolderDropTarget ? "scale(1.02)" : undefined,
                   }}
                 >
                   {/* Top-left multi-select checkbox */}
@@ -1978,7 +2547,9 @@ export function DocsCardWall({
                           className="rounded-full px-2 py-0.5 text-[10.5px] font-medium text-white cursor-pointer border-0"
                           style={{ background: "var(--status-danger)" }}
                         >
-                          确认删除
+                          {isFolder && folderChildren.length > 0
+                            ? `删除（保留 ${folderChildren.length} 项）`
+                            : "确认删除"}
                         </button>
                         <button
                           type="button"
@@ -2014,8 +2585,12 @@ export function DocsCardWall({
                     className="relative flex h-[144px] w-full overflow-hidden rounded-t-[18px]"
                     style={{ background: "var(--bg-subtle)", borderBottom: "0.5px solid var(--edge-hairline)" }}
                   >
-                    <DocThumbnail doc={doc} />
-                    {doc.kind !== "pdf" && !isFileDoc(doc) ? (
+                    {isFolder ? (
+                      <DocFolderThumbnail childDocs={folderChildren} isDropTarget={isFolderDropTarget} />
+                    ) : (
+                      <DocThumbnail doc={doc} />
+                    )}
+                    {!isFolder && doc.kind !== "pdf" && !isFileDoc(doc) ? (
                       <span
                         className="pointer-events-none absolute right-2.5 bottom-2 inline-flex items-center gap-1 rounded-full px-2 py-0.5"
                         style={{
@@ -2232,6 +2807,16 @@ export function DocsCardWall({
                         ) : null}
                       </div>
                     </div>
+                    {folderPathHint ? (
+                      <div
+                        className="flex items-center gap-1 truncate text-[10.5px]"
+                        style={{ color: "var(--ink-tertiary)" }}
+                        title={`所在文件夹：${folderPathHint}`}
+                      >
+                        <Folder size={10} className="shrink-0 opacity-75" />
+                        <span className="truncate">{folderPathHint}</span>
+                      </div>
+                    ) : null}
                     <div className="flex items-center gap-1.5" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
                       <span className="inline-flex items-center gap-1 truncate">
                         {doc.visibility === "shared" || isRemoteDoc ? <Globe size={11} /> : <Lock size={11} />}
@@ -2404,12 +2989,94 @@ export function DocsCardWall({
             取消选择
           </button>
 
+          <div data-batch-folder-popover className="relative">
+            <button
+              type="button"
+              disabled={batchBusy}
+              onClick={() => {
+                setBatchConfirmDelete(false);
+                setBatchCategoryMenuOpen(false);
+                setBatchFolderMenuOpen((v) => !v);
+              }}
+              className="tp-press inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-full px-3 transition-colors hover:bg-[var(--bg-hover)]"
+              style={{
+                background: "var(--bg-subtle)",
+                border: "0.5px solid var(--edge-hairline)",
+                fontSize: 12,
+                fontWeight: 500,
+                color: "var(--ink-primary)",
+              }}
+            >
+              <Folder size={13} strokeWidth={1.7} />
+              <span>移动到文件夹</span>
+              <ChevronDown size={12} className="opacity-70" />
+            </button>
+
+            {batchFolderMenuOpen ? (
+              <div
+                className="tp-popover absolute right-0 bottom-full z-50 mb-2 w-[216px] p-1.5"
+                style={{ borderRadius: 12 }}
+              >
+                <div className="px-2 py-1" style={{ fontSize: 10.5, fontWeight: 500, color: "var(--ink-muted)" }}>
+                  移动 {selectedIds.size} 项到文件夹
+                </div>
+                <button
+                  type="button"
+                  disabled={batchBusy}
+                  onClick={() => void handleBatchMoveFolder(Array.from(selectedIds), null)}
+                  className="flex w-full items-center gap-2 rounded-[7px] border-0 bg-transparent px-2 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
+                  style={{ fontSize: 12, color: "var(--ink-primary)" }}
+                >
+                  <Home size={11.5} className="shrink-0 opacity-70" />
+                  <span className="truncate font-medium">根目录（全部文件）</span>
+                </button>
+                {(() => {
+                  const blocked = getDescendantIds(selectedIds);
+                  const eligible = allFolderOptions.filter((opt) => !blocked.has(opt.id));
+                  if (eligible.length === 0) {
+                    return (
+                      <div className="px-2 py-1.5" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                        暂无其他可选文件夹
+                      </div>
+                    );
+                  }
+                  return (
+                    <>
+                      <div className="my-1" style={{ borderTop: "0.5px solid var(--edge-hairline)" }} />
+                      <div className="flex max-h-[196px] flex-col gap-0.5 overflow-y-auto">
+                        {eligible.map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            disabled={batchBusy}
+                            onClick={() => void handleBatchMoveFolder(Array.from(selectedIds), opt.id)}
+                            title={opt.pathLabel}
+                            className="flex w-full items-center gap-1.5 rounded-[7px] border-0 bg-transparent py-1.5 pr-2 text-left transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
+                            style={{
+                              paddingLeft: `${8 + Math.min(opt.depth, 4) * 12}px`,
+                              fontSize: 12,
+                              color: "var(--ink-primary)",
+                            }}
+                          >
+                            <Folder size={11.5} className="shrink-0 opacity-70" />
+                            <span className="truncate">{opt.title}</span>
+                          </button>
+                        ))}
+                      </div>
+                    </>
+                  );
+                })()}
+              </div>
+            ) : null}
+          </div>
+
           <div data-batch-category-popover className="relative">
             <button
               type="button"
               disabled={batchBusy}
               onClick={() => {
                 setBatchConfirmDelete(false);
+                setBatchFolderMenuOpen(false);
                 setBatchCategoryMenuOpen((v) => !v);
               }}
               className="tp-press inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-full px-3 transition-colors hover:bg-[var(--bg-hover)]"
@@ -2479,7 +3146,14 @@ export function DocsCardWall({
                 style={{ background: "var(--status-danger)" }}
               >
                 {batchBusy ? <Loader2 size={12} className="animate-spin" /> : null}
-                <span>确认删除 {selectedIds.size} 项</span>
+                <span>
+                  {Array.from(selectedIds).some((id) => {
+                    const d = docById.get(id);
+                    return Boolean(d && isFolderDoc(d) && (childrenByParentId.get(d.id)?.length ?? 0) > 0);
+                  })
+                    ? `确认删除 ${selectedIds.size} 项（子项保留）`
+                    : `确认删除 ${selectedIds.size} 项`}
+                </span>
               </button>
               <button
                 type="button"
@@ -2497,6 +3171,7 @@ export function DocsCardWall({
               disabled={batchBusy}
               onClick={() => {
                 setBatchCategoryMenuOpen(false);
+                setBatchFolderMenuOpen(false);
                 setBatchConfirmDelete(true);
               }}
               className="tp-press inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-full border-0 bg-transparent px-2.5 transition-colors hover:bg-red-500/10"

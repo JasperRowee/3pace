@@ -38,6 +38,7 @@ const KIND_BADGE_LABELS: Record<DocKind, string> = {
   code: "代码",
   media: "媒体导演",
   file: "文件",
+  folder: "文件夹",
 };
 
 interface MobilePdfTemplateParsed {

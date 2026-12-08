@@ -1,9 +1,11 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   isLocalMiniAppUrl,
   normalizeMiniAppPermissions,
   type Bot,
   type Friend,
+  type MiniAppDuoLayoutPayload,
+  type MiniAppDuoRailItem,
   type MiniAppItem,
   type MiniAppPermissions,
   type Project,
@@ -32,6 +34,7 @@ import {
 } from "lucide-react";
 import type { MobileApiClient } from "../api.ts";
 import { SwipeBackScreen } from "../components/SwipeBackScreen.tsx";
+import { useDuoLayout } from "../useDuoLayout.ts";
 import { MobileShareSheet } from "./MobileShareSheet.tsx";
 
 export type MiniAppAccessPolicy = "normal" | "automation_only" | "readonly_locked";
@@ -54,6 +57,8 @@ export interface MiniAppViewerScreenProps {
   api: MobileApiClient;
   onRefresh?: () => Promise<void>;
   onToggleSignedInLocal: (appId: string, signedIn: boolean) => void;
+  onDuoRailItemsChange?: (items: MiniAppDuoRailItem[] | null, activeId?: string | null) => void;
+  duoRailSelectEvent?: { seq: number; itemId: string } | null;
   onBack: () => void;
 }
 
@@ -163,8 +168,15 @@ export function MiniAppViewerScreen({
   api,
   onRefresh,
   onToggleSignedInLocal,
+  onDuoRailItemsChange,
+  duoRailSelectEvent,
   onBack,
 }: MiniAppViewerScreenProps) {
+  const { isDuoWide, isSplitWide, railEdge, width, height } = useDuoLayout();
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const onDuoRailItemsChangeRef = useRef(onDuoRailItemsChange);
+  onDuoRailItemsChangeRef.current = onDuoRailItemsChange;
+
   const signedIn = signedInOverride ?? app.sessionSignedIn;
   const [iframeKey, setIframeKey] = useState(0);
   const [renderVersion, setRenderVersion] = useState(0);
@@ -314,6 +326,106 @@ export function MiniAppViewerScreen({
         : app.url ?? "";
 
   const effectiveFullscreen = isFullscreen && hasIframe && Boolean(offlineSrcDoc || iframeSrc);
+
+  const sendDuoLayoutToIframe = useCallback(() => {
+    const win = iframeRef.current?.contentWindow;
+    if (!win) return;
+    const layout: MiniAppDuoLayoutPayload = {
+      isDuo: isDuoWide,
+      isSplitWide,
+      railEdge,
+      railWidth: isDuoWide ? 68 : 0,
+      viewport: { width, height },
+    };
+    try {
+      win.postMessage({ type: "3pace:duo:layout", layout }, "*");
+    } catch {
+      // Safe no-op if iframe window cannot accept messages yet
+    }
+  }, [isDuoWide, isSplitWide, railEdge, width, height]);
+
+  // Push updated Duo layout metrics whenever viewport / rail state changes
+  useEffect(() => {
+    sendDuoLayoutToIframe();
+  }, [sendDuoLayoutToIframe]);
+
+  // Listen for MiniApp Duo bridge messages (ready / setRailItems / clearRailItems)
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const handleMessage = (e: MessageEvent) => {
+      const iframeWin = iframeRef.current?.contentWindow;
+      if (iframeWin && e.source && e.source !== iframeWin) return;
+      const data = e.data as Record<string, unknown> | null;
+      if (!data || typeof data !== "object" || typeof data.type !== "string") return;
+
+      if (data.type === "3pace:duo:ready") {
+        sendDuoLayoutToIframe();
+        return;
+      }
+
+      if (data.type === "3pace:duo:clearRailItems") {
+        onDuoRailItemsChangeRef.current?.(null, null);
+        return;
+      }
+
+      if (data.type === "3pace:duo:setRailItems") {
+        const rawItems = Array.isArray(data.items) ? data.items : [];
+        const sanitized: MiniAppDuoRailItem[] = [];
+        for (const raw of rawItems) {
+          if (sanitized.length >= 6) break;
+          if (!raw || typeof raw !== "object") continue;
+          const rec = raw as Record<string, unknown>;
+          const id = typeof rec.id === "string" ? rec.id.trim() : "";
+          const label = typeof rec.label === "string" ? rec.label.trim() : "";
+          if (!id || !label) continue;
+          const icon = typeof rec.icon === "string" && rec.icon.trim() ? rec.icon.trim() : undefined;
+          const badge =
+            typeof rec.badge === "number" || (typeof rec.badge === "string" && rec.badge.trim())
+              ? rec.badge
+              : undefined;
+          const active = typeof rec.active === "boolean" ? rec.active : undefined;
+          sanitized.push({
+            id,
+            label,
+            ...(icon !== undefined ? { icon } : {}),
+            ...(badge !== undefined ? { badge } : {}),
+            ...(active !== undefined ? { active } : {}),
+          });
+        }
+        const explicitActiveId =
+          typeof data.activeId === "string" && data.activeId.trim() ? data.activeId.trim() : null;
+        const activeId =
+          explicitActiveId ?? sanitized.find((item) => item.active)?.id ?? null;
+        onDuoRailItemsChangeRef.current?.(sanitized.length > 0 ? sanitized : null, activeId);
+      }
+    };
+
+    window.addEventListener("message", handleMessage);
+    return () => window.removeEventListener("message", handleMessage);
+  }, [sendDuoLayoutToIframe]);
+
+  // Forward custom Duo rail selection events into the MiniApp iframe
+  useEffect(() => {
+    if (!duoRailSelectEvent?.itemId) return;
+    const win = iframeRef.current?.contentWindow;
+    if (!win) return;
+    try {
+      win.postMessage(
+        { type: "3pace:duo:railSelect", itemId: duoRailSelectEvent.itemId },
+        "*",
+      );
+    } catch {
+      // ignore
+    }
+  }, [duoRailSelectEvent]);
+
+  // Reset custom host rail items when switching apps or unmounting
+  useEffect(() => {
+    onDuoRailItemsChangeRef.current?.(null, null);
+    return () => {
+      onDuoRailItemsChangeRef.current?.(null, null);
+    };
+  }, [app.id]);
 
   // Video-like native landscape rotation on fullscreen enter/exit and unmount
   useEffect(() => {
@@ -869,10 +981,12 @@ export function MiniAppViewerScreen({
       >
         {hasIframe && (offlineSrcDoc || iframeSrc) ? (
           <iframe
+            ref={iframeRef}
             key={iframeKey}
             title={app.name}
             src={offlineSrcDoc ? undefined : iframeSrc}
             srcDoc={offlineSrcDoc ?? undefined}
+            onLoad={sendDuoLayoutToIframe}
             sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-downloads"
             style={{
               flex: 1,

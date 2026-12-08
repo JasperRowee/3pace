@@ -892,15 +892,15 @@ export function DockFilesTab({
     setInlineEditing(false);
     setEditingCell(null);
 
-    if (pendingNow.length > 0) {
-      setSelected({ kind: "diff", id: pendingNow[0]!.id });
-      setViewMode("diff");
-    } else if (focusedReviewId && threadDiffs.some((d) => d.id === focusedReviewId)) {
+    if (focusedReviewId && threadDiffs.some((d) => d.id === focusedReviewId)) {
       setSelected({ kind: "diff", id: focusedReviewId });
       setViewMode("diff");
     } else if (focusedDocId && syncedDocs.some((d) => d.id === focusedDocId)) {
       setSelected({ kind: "doc", id: focusedDocId });
       setViewMode("preview");
+    } else if (pendingNow.length > 0) {
+      setSelected({ kind: "diff", id: pendingNow[0]!.id });
+      setViewMode("diff");
     } else if (syncedDocs.length > 0) {
       setSelected({ kind: "doc", id: syncedDocs[0]!.id });
       setViewMode("preview");

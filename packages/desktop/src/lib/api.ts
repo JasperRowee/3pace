@@ -869,10 +869,11 @@ export const desktopApi = {
     reqJson(`/api/bots/${encodeURIComponent(botId)}`, { method: "DELETE" }).then((r) => r.ok),
 
   async createDoc(
-    payload: Omit<Partial<DocItem>, "kind" | "category"> & {
+    payload: Omit<Partial<DocItem>, "kind" | "category" | "parentId"> & {
       title: string;
-      kind: DocItem["kind"] | "file";
+      kind: DocItem["kind"] | "file" | "folder";
       category?: string | null;
+      parentId?: string | null;
       dataBase64?: string;
       fileName?: string;
       fileUrl?: string | null;
@@ -904,8 +905,10 @@ export const desktopApi = {
 
   async batchDocs(payload: {
     ids: string[];
-    action: "move_category" | "delete";
+    action: "move_category" | "move_folder" | "delete";
     category?: string | null;
+    parentId?: string | null;
+    deleteChildren?: boolean;
   }): Promise<BatchDocsResponse> {
     const res = await reqJson<BatchDocsResponse>("/api/docs/batch", {
       method: "POST",
@@ -920,10 +923,22 @@ export const desktopApi = {
     return res.data;
   },
 
-  patchDoc: (docId: string, patch: Omit<Partial<DocItem>, "category"> & { category?: string | null }) =>
+  patchDoc: (
+    docId: string,
+    patch: Omit<Partial<DocItem>, "category" | "parentId"> & {
+      category?: string | null;
+      parentId?: string | null;
+    },
+  ) =>
     reqJson(`/api/docs/${encodeURIComponent(docId)}`, { method: "PATCH", body: JSON.stringify(patch) }).then((r) => r.ok),
 
-  updateDoc: (docId: string, patch: Omit<Partial<DocItem>, "category"> & { category?: string | null }) =>
+  updateDoc: (
+    docId: string,
+    patch: Omit<Partial<DocItem>, "category" | "parentId"> & {
+      category?: string | null;
+      parentId?: string | null;
+    },
+  ) =>
     reqJson(`/api/docs/${encodeURIComponent(docId)}`, { method: "PATCH", body: JSON.stringify(patch) }).then((r) => r.ok),
 
   async addDocCategory(name: string): Promise<string[] | null> {
@@ -951,8 +966,15 @@ export const desktopApi = {
     return res.data.categories ?? res.data.docCategories ?? null;
   },
 
-  deleteDoc: (docId: string) =>
-    reqJson(`/api/docs/${encodeURIComponent(docId)}`, { method: "DELETE" }).then((r) => r.ok),
+  deleteDoc: (docId: string, opts?: { deleteChildren?: boolean }) => {
+    const qs = opts?.deleteChildren ? "?deleteChildren=true" : "";
+    return reqJson(`/api/docs/${encodeURIComponent(docId)}${qs}`, {
+      method: "DELETE",
+      ...(opts?.deleteChildren !== undefined
+        ? { body: JSON.stringify({ deleteChildren: opts.deleteChildren }) }
+        : {}),
+    }).then((r) => r.ok);
+  },
 
   async fetchFolderTree(folderId: string): Promise<LocalFileNode[]> {
     const res = await reqJson<{ tree?: LocalFileNode[]; nodes?: LocalFileNode[] } | LocalFileNode[]>(

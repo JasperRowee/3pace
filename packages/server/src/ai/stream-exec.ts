@@ -14,6 +14,7 @@ export interface CliToolEvent {
   toolUseId?: string;
   input?: Record<string, unknown>;
   summary?: string;
+  result?: unknown;
 }
 
 export interface LlmTokenUsage {
@@ -120,11 +121,33 @@ function extractToolUseId(rec: Record<string, unknown>, toolInfo?: Record<string
   return undefined;
 }
 
+function extractToolResultPayload(rec: Record<string, unknown>): unknown {
+  if (rec.result !== undefined) return rec.result;
+  if (rec.output !== undefined) return rec.output;
+  if (rec.data !== undefined) return rec.data;
+  if (typeof rec.content === "string") return rec.content;
+  if (Array.isArray(rec.content)) {
+    const texts: string[] = [];
+    for (const block of rec.content) {
+      if (typeof block === "string") {
+        texts.push(block);
+      } else if (block && typeof block === "object" && typeof (block as Record<string, unknown>).text === "string") {
+        texts.push((block as Record<string, unknown>).text as string);
+      }
+    }
+    if (texts.length > 0) return texts.join("\n");
+    return rec.content;
+  }
+  if (rec.content && typeof rec.content === "object") return rec.content;
+  return undefined;
+}
+
 function extractToolResultEvent(rec: Record<string, unknown>): CliToolEvent | null {
   const toolUseId = extractToolUseId(rec);
   if (!toolUseId) return null;
   const rawName = rec.name ?? rec.tool_name ?? rec.tool;
   const name = typeof rawName === "string" && rawName.trim() ? rawName.trim() : "tool_result";
+  const rawResult = extractToolResultPayload(rec);
   const rawSummary =
     typeof rec.summary === "string" && rec.summary.trim()
       ? rec.summary.trim()
@@ -143,6 +166,7 @@ function extractToolResultEvent(rec: Record<string, unknown>): CliToolEvent | nu
     state: isError ? "error" : "done",
     toolUseId,
     ...(rawSummary ? { summary: rawSummary } : {}),
+    ...(rawResult !== undefined ? { result: rawResult } : {}),
   };
 }
 
@@ -1788,16 +1812,25 @@ export async function runOpenAiStream(
       }
       options.onToolEvent?.({ name: toolName, state: "running", input: parsedArgs });
       let resultText: string;
+      let rawResult: unknown;
+      let toolFailed = false;
       try {
-        const rawRes = await options.toolExecutor(toolName, parsedArgs);
-        resultText = typeof rawRes === "string" ? rawRes : JSON.stringify(rawRes);
+        rawResult = await options.toolExecutor(toolName, parsedArgs);
+        resultText = typeof rawResult === "string" ? rawResult : JSON.stringify(rawResult);
       } catch (toolErr) {
-        resultText = JSON.stringify({
+        toolFailed = true;
+        rawResult = {
           ok: false,
           error: toolErr instanceof Error ? toolErr.message : String(toolErr),
-        });
+        };
+        resultText = JSON.stringify(rawResult);
       } finally {
-        options.onToolEvent?.({ name: toolName, state: "done", input: parsedArgs });
+        options.onToolEvent?.({
+          name: toolName,
+          state: toolFailed ? "error" : "done",
+          input: parsedArgs,
+          result: rawResult,
+        });
       }
       if (resultText.length > MAX_TOOL_OUTPUT_CHARS) {
         resultText = `${resultText.slice(0, MAX_TOOL_OUTPUT_CHARS)}\n...[truncated ${resultText.length - MAX_TOOL_OUTPUT_CHARS} chars]`;

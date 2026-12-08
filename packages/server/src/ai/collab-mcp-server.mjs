@@ -1289,6 +1289,10 @@ const TOOLS = [
           type: "string",
           description: "Optional document category label (e.g. '产品宣传图', '合同发票'); automatically added to docCategories.",
         },
+        parentId: {
+          type: ["string", "null"],
+          description: "Optional target parent folder doc ID (null = root level). Local subdirectories create nested folder docs inside parentId.",
+        },
         visibility: {
           type: "string",
           enum: ["private", "shared"],
@@ -1315,8 +1319,12 @@ const TOOLS = [
         category: { type: "string", description: "Optional document category filter (e.g. '产品报价', '合同发票')." },
         kind: {
           type: "string",
-          enum: ["doc", "sheet", "pdf_template", "pdf", "board", "slide", "file"],
+          enum: ["doc", "sheet", "pdf_template", "pdf", "board", "slide", "file", "folder"],
           description: "Optional document kind filter.",
+        },
+        parentId: {
+          type: ["string", "null"],
+          description: "Optional parent folder doc ID filter (null = root level items only).",
         },
         query: { type: "string", description: "Optional search keyword matching title, category, pdfFileName, fileName, or sheet tab titles." },
         limit: { type: "integer", description: "Optional max number of docs to return (1-200, default 50)." },
@@ -1353,11 +1361,12 @@ const TOOLS = [
         title: { type: "string", description: "Document title." },
         kind: {
           type: "string",
-          enum: ["doc", "sheet", "pdf_template", "board", "slide"],
-          description: "Document kind (default 'doc', or 'sheet' if sheets is provided).",
+          enum: ["doc", "sheet", "pdf_template", "board", "slide", "folder"],
+          description: "Document kind (default 'doc', 'sheet' if sheets is provided, or 'folder' for a native folder).",
         },
         category: { type: "string", description: "Optional category label (automatically registered in docCategories)." },
         projectId: { type: "string", description: "Optional project ID to attach this document to." },
+        parentId: { type: ["string", "null"], description: "Optional parent folder doc ID (null = root level)." },
         content: { type: "string", description: "Markdown or text content for doc/pdf_template." },
         sheets: {
           type: "array",
@@ -1395,6 +1404,7 @@ const TOOLS = [
         docTitle: { type: "string", description: "Fuzzy document title match (used when docId is omitted)." },
         newTitle: { type: "string", description: "New title to rename the document." },
         category: { type: ["string", "null"], description: "New category name (auto-registered) or null/'' to clear." },
+        parentId: { type: ["string", "null"], description: "Move doc or folder into another folder ID, or null for root level." },
         content: { type: "string", description: "Replace document markdown/text content." },
         appendContent: { type: "string", description: "Append markdown/text content to the end of the document." },
         upsertSheetTab: {

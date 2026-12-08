@@ -1142,12 +1142,14 @@ function InlineFilesPanel({
   groupId,
   projectId,
   focusedDocId,
+  focusedDocNonce,
   onExpandFileSidebar,
 }: {
   threadId: string;
   groupId?: string;
   projectId?: string | null;
   focusedDocId?: string | null;
+  focusedDocNonce?: number;
   onExpandFileSidebar: (item: InlineFileItem) => void;
 }) {
   const { snapshot, refreshSnapshot } = useAppState();
@@ -1268,11 +1270,23 @@ function InlineFilesPanel({
     }
     const sortedDocs = [...docMap.values()].sort((a, b) => b.updatedAt - a.updatedAt);
     for (const d of sortedDocs) {
+      const kindText =
+        d.kind === "sheet"
+          ? "表格"
+          : d.kind === "code"
+            ? "代码"
+            : d.kind === "folder"
+              ? "文件夹"
+              : d.kind === "file"
+                ? "文件"
+                : d.kind === "pdf"
+                  ? "PDF"
+                  : "文档";
       list.push({
         key: `doc:${d.id}`,
         category: "doc",
         title: d.title,
-        subtitle: `${d.kind === "sheet" ? "表格" : d.kind === "code" ? "代码" : "文档"} · ${formatRelativeTime(d.updatedAt)}`,
+        subtitle: `${kindText} · ${formatRelativeTime(d.updatedAt)}`,
         kind: d.kind === "sheet" ? "sheet" : d.kind === "code" ? "code" : "markdown",
         content: d.content ?? "",
         doc: d,
@@ -1317,10 +1331,11 @@ function InlineFilesPanel({
     if (focusedDocId) {
       const targetKey = `doc:${focusedDocId}`;
       if (allFiles.some((f) => f.key === targetKey)) {
+        setFilter("all");
         setSelectedKey(targetKey);
       }
     }
-  }, [focusedDocId, allFiles]);
+  }, [focusedDocId, focusedDocNonce, allFiles]);
 
   useEffect(() => {
     setSelectedKey(null);
@@ -4658,6 +4673,7 @@ export interface RightFloatingDockProps {
   onInsertText?: (text: string) => void;
   focusedBotId?: string | null;
   focusedDocId?: string | null;
+  focusedDocNonce?: number;
   pendingTerminalCommand?: { id: number; command: string } | null;
   onConsumePendingTerminalCommand?: () => void;
 }
@@ -4680,6 +4696,7 @@ export function RightFloatingDock({
   onInsertText,
   focusedBotId,
   focusedDocId,
+  focusedDocNonce,
   pendingTerminalCommand,
   onConsumePendingTerminalCommand,
 }: RightFloatingDockProps) {
@@ -4917,6 +4934,7 @@ export function RightFloatingDock({
             groupId={group?.id}
             projectId={resolvedProjectId}
             focusedDocId={focusedDocId}
+            focusedDocNonce={focusedDocNonce}
             onExpandFileSidebar={onExpandFileSidebar}
           />
         ) : null}

@@ -112,6 +112,7 @@ declare module "./models.ts" {
     senderAvatarUrl?: string | null;
     isRemoteFriend?: boolean;
     interviewSession?: import("./models.ts").InterviewSession | null;
+    docRefs?: import("./models.ts").MessageDocRef[];
   }
 
   interface AppBootstrapSnapshot {

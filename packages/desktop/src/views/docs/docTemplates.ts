@@ -157,6 +157,7 @@ export const DOC_KIND_LABEL: Record<string, string> = {
   code: "代码",
   media: "媒体导演",
   file: "文件",
+  folder: "文件夹",
 };
 
 export interface FileDocFields {
@@ -172,6 +173,10 @@ export type DocItemWithFile = DocItem & FileDocFields;
 
 export function isFileDoc(doc: DocItem | null | undefined): boolean {
   return Boolean(doc && (doc.kind as string) === "file");
+}
+
+export function isFolderDoc(doc: DocItem | null | undefined): boolean {
+  return Boolean(doc && (doc.kind as string) === "folder");
 }
 
 export function getDocFileExtension(fileName?: string | null): string {
@@ -656,12 +661,23 @@ export function getDefaultDocCreatePayload(
 ): Partial<DocItem> & { title: string; kind: DocKind } {
   const defaultTitle =
     customTitle ??
-    (kind === "pdf_template"
-      ? "商业发票 / 报价单"
-      : kind === "media"
-        ? "未命名媒体分镜"
-        : `未命名${DOC_KIND_LABEL[kind] ?? "文档"}`);
+    (kind === "folder"
+      ? "新建文件夹"
+      : kind === "pdf_template"
+        ? "商业发票 / 报价单"
+        : kind === "media"
+          ? "未命名媒体分镜"
+          : `未命名${DOC_KIND_LABEL[kind] ?? "文档"}`);
 
+  if (kind === "folder") {
+    return {
+      title: defaultTitle,
+      kind: "folder",
+      projectId: projectId ?? null,
+      visibility: "private",
+      content: "",
+    };
+  }
   if (kind === "pdf") {
     return {
       title: defaultTitle,

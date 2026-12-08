@@ -971,6 +971,12 @@ export function rewriteMiniAppProxyHtml(
     `var A=${safeAppIdJson};var EA=encodeURIComponent(A);` +
     `function sdkFetch(path,init){if(!origFetch)return Promise.reject(new Error("fetch unavailable"));var opts=init?Object.assign({},init):{};opts.credentials="same-origin";return origFetch.call(window,addTok(path),opts).then(function(res){return res.json().catch(function(){return {};}).then(function(data){if(!res.ok){var err=new Error((data&&(data.error||data.message))||("HTTP "+res.status));err.status=res.status;err.data=data;throw err;}return data;});});}` +
     `var _uCache=null,_uCacheAt=0;` +
+    `var _duoLayout={isDuo:false,isSplitWide:false,railEdge:null,railWidth:0,viewport:{width:(typeof window!=="undefined"&&window.innerWidth)||0,height:(typeof window!=="undefined"&&window.innerHeight)||0}};` +
+    `var _duoLayoutCbs=[];var _duoSelectCbs=[];` +
+    `function _cloneDuoLayout(l){return {isDuo:Boolean(l.isDuo),isSplitWide:Boolean(l.isSplitWide),railEdge:l.railEdge!=null?l.railEdge:null,railWidth:typeof l.railWidth==="number"?l.railWidth:0,viewport:{width:l.viewport&&typeof l.viewport.width==="number"?l.viewport.width:0,height:l.viewport&&typeof l.viewport.height==="number"?l.viewport.height:0}};}` +
+    `function _postToParent(payload){try{if(typeof window!=="undefined"&&window.parent&&window.parent!==window){window.parent.postMessage(payload,"*");}}catch(_){}}` +
+    `if(typeof window!=="undefined"&&typeof window.addEventListener==="function"){window.addEventListener("message",function(ev){var msg=ev&&ev.data;if(!msg||typeof msg!=="object")return;if(msg.type==="3pace:duo:layout"&&msg.layout&&typeof msg.layout==="object"){var layout=msg.layout;_duoLayout={isDuo:Boolean(layout.isDuo),isSplitWide:Boolean(layout.isSplitWide),railEdge:layout.railEdge==="right"||layout.railEdge==="left"?layout.railEdge:null,railWidth:typeof layout.railWidth==="number"&&isFinite(layout.railWidth)?layout.railWidth:0,viewport:{width:layout.viewport&&typeof layout.viewport.width==="number"?layout.viewport.width:(window.innerWidth||0),height:layout.viewport&&typeof layout.viewport.height==="number"?layout.viewport.height:(window.innerHeight||0)}};try{if(typeof document!=="undefined"&&document.documentElement){document.documentElement.style.setProperty("--tp-duo-rail-width",(_duoLayout.railWidth||0)+"px");document.documentElement.setAttribute("data-3pace-duo",_duoLayout.isDuo?"1":"0");}}catch(_){}var snap=_cloneDuoLayout(_duoLayout);for(var i=0;i<_duoLayoutCbs.length;i++){try{_duoLayoutCbs[i](snap);}catch(_){}}}else if(msg.type==="3pace:duo:railSelect"&&typeof msg.itemId==="string"){for(var j=0;j<_duoSelectCbs.length;j++){try{_duoSelectCbs[j](msg.itemId);}catch(_){}}}});}` +
+    `_postToParent({type:"3pace:duo:ready",appId:A});` +
     `window.threePaceApp={` +
     `version:"1.0",appId:A,` +
     `getUser:function(){var now=Date.now();if(_uCache&&now-_uCacheAt<5000)return Promise.resolve(_uCache);return sdkFetch("/api/mini-apps/"+EA+"/sdk-context",{method:"GET"}).then(function(d){var u=(d&&d.user)||{};var appInfo=(d&&d.app)||{};var out={nodeId:u.nodeId||"",name:u.name||"",avatarUrl:u.avatarUrl!=null?u.avatarUrl:null,isOwner:Boolean(u.isOwner),role:u.role||"viewer",appId:appInfo.id||A,projectId:appInfo.projectId!=null?appInfo.projectId:null};_uCache=out;_uCacheAt=Date.now();return out;});},` +
@@ -982,6 +988,13 @@ export function rewriteMiniAppProxyHtml(
     `settings:{` +
     `get:function(){return sdkFetch("/api/mini-apps/"+EA+"/user-settings",{method:"GET"}).then(function(d){return (d&&d.settings)||{};});},` +
     `set:function(patch){return sdkFetch("/api/mini-apps/"+EA+"/user-settings",{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify(patch&&typeof patch==="object"&&!Array.isArray(patch)?patch:{})}).then(function(d){return (d&&d.settings)||{};});}` +
+    `},` +
+    `duo:{` +
+    `getLayout:function(){return _cloneDuoLayout(_duoLayout);},` +
+    `onLayoutChange:function(cb){if(typeof cb!=="function")return function(){};_duoLayoutCbs.push(cb);try{cb(_cloneDuoLayout(_duoLayout));}catch(_){}return function(){var idx=_duoLayoutCbs.indexOf(cb);if(idx>=0)_duoLayoutCbs.splice(idx,1);};},` +
+    `setRailItems:function(items,opts){_postToParent({type:"3pace:duo:setRailItems",appId:A,items:Array.isArray(items)?items.slice(0,6):[],activeId:opts&&opts.activeId!=null?opts.activeId:undefined});},` +
+    `clearRailItems:function(){_postToParent({type:"3pace:duo:clearRailItems",appId:A});},` +
+    `onRailSelect:function(cb){if(typeof cb!=="function")return function(){};_duoSelectCbs.push(cb);return function(){var idx=_duoSelectCbs.indexOf(cb);if(idx>=0)_duoSelectCbs.splice(idx,1);};}` +
     `}` +
     `};`;
   const runtimeShim =

@@ -162,11 +162,76 @@ function sanitizeFileAccessGrants(raw: unknown): FileAccessGrant[] {
   return out;
 }
 
+function validateParentFolderId(
+  docs: DocItem[],
+  rawParentId: unknown,
+): { ok: true; parentId: string | null } | { ok: false; error: string } {
+  if (rawParentId === undefined || rawParentId === null || rawParentId === "") {
+    return { ok: true, parentId: null };
+  }
+  if (typeof rawParentId !== "string") {
+    return { ok: false, error: "parentId must be a string or null" };
+  }
+  const trimmed = rawParentId.trim();
+  if (!trimmed) {
+    return { ok: true, parentId: null };
+  }
+  const parent = docs.find((d) => d.id === trimmed);
+  if (!parent) {
+    return { ok: false, error: `Parent folder not found: ${trimmed}` };
+  }
+  if (parent.kind !== "folder") {
+    return { ok: false, error: `Parent doc is not a folder: ${trimmed}` };
+  }
+  return { ok: true, parentId: parent.id };
+}
+
+function wouldCreateFolderCycle(docs: DocItem[], docId: string, candidateParentId: string | null): boolean {
+  if (!candidateParentId) return false;
+  if (candidateParentId === docId) return true;
+  const byId = new Map(docs.map((d) => [d.id, d]));
+  const visited = new Set<string>([docId]);
+  let curr: string | null | undefined = candidateParentId;
+  while (curr) {
+    if (visited.has(curr)) return true;
+    visited.add(curr);
+    curr = byId.get(curr)?.parentId ?? null;
+  }
+  return false;
+}
+
+function collectDescendantDocIds(docs: DocItem[], rootIds: Iterable<string>): Set<string> {
+  const result = new Set<string>();
+  const frontier: string[] = [];
+  for (const id of rootIds) {
+    if (!result.has(id)) {
+      result.add(id);
+      frontier.push(id);
+    }
+  }
+  while (frontier.length > 0) {
+    const parentId = frontier.pop()!;
+    for (const d of docs) {
+      if (d.parentId === parentId && !result.has(d.id)) {
+        result.add(d.id);
+        frontier.push(d.id);
+      }
+    }
+  }
+  return result;
+}
+
 export function handleAssetAndStudioMutations(store: ThreePaceStore) {
   return {
     createDoc(body: Partial<DocItem> & { category?: string | null; accessGrants?: FileAccessGrant[] }) {
       return store.mutate("doc_created", (snap) => {
         const now = Date.now();
+        const parentCheck = validateParentFolderId(snap.docs, body.parentId);
+        if (!parentCheck.ok) {
+          const err = new Error(parentCheck.error) as Error & { status?: number };
+          err.status = 400;
+          throw err;
+        }
         const rawCategory = typeof body.category === "string" ? body.category.trim() : "";
         const rawGrants = body.accessGrants !== undefined ? body.accessGrants : body.grants;
         const grants = sanitizeFileAccessGrants(rawGrants);
@@ -199,6 +264,7 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
           ...(body.isRemoteShared !== undefined ? { isRemoteShared: body.isRemoteShared } : {}),
           projectId: body.projectId ?? null,
           groupId: body.groupId ?? null,
+          parentId: parentCheck.parentId,
           ...(rawCategory ? { category: rawCategory } : {}),
           visibility,
           grants,
@@ -536,9 +602,28 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
           }
         }
 
-        const { actorUserId: _a, botId: _b, threadId: _t, category: rawPatchCategory, ...patch } = body;
+        const { actorUserId: _a, botId: _b, threadId: _t, category: rawPatchCategory, parentId: rawPatchParentId, ...patch } = body;
         const hasCategoryField = Object.prototype.hasOwnProperty.call(body, "category");
+        const hasParentIdField = Object.prototype.hasOwnProperty.call(body, "parentId");
+        let resolvedParentId: string | null = doc.parentId ?? null;
+        if (hasParentIdField) {
+          const parentCheck = validateParentFolderId(snap.docs, rawPatchParentId);
+          if (!parentCheck.ok) {
+            const err = new Error(parentCheck.error) as Error & { status?: number };
+            err.status = 400;
+            throw err;
+          }
+          if (wouldCreateFolderCycle(snap.docs, doc.id, parentCheck.parentId)) {
+            const err = new Error("Cannot move a folder into itself or one of its descendants") as Error & { status?: number };
+            err.status = 400;
+            throw err;
+          }
+          resolvedParentId = parentCheck.parentId;
+        }
         Object.assign(doc, patch, { id: doc.id, updatedAt: Date.now() });
+        if (hasParentIdField) {
+          doc.parentId = resolvedParentId;
+        }
         for (const field of ["fileUrl", "fileAttachmentId", "fileName", "fileMime"] as const) {
           if (Object.prototype.hasOwnProperty.call(patch, field)) {
             const rawVal = patch[field];
@@ -587,19 +672,62 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
       return result;
     },
 
-    deleteDoc(docId: string) {
+    deleteDoc(docId: string, opts?: { deleteChildren?: boolean }) {
       return store.mutate("doc_deleted", (snap) => {
         const deletedDoc = snap.docs.find((d) => d.id === docId) ?? null;
+        if (!deletedDoc) {
+          return { ok: true, deletedId: docId, deletedIds: [] as string[], deletedDoc: null, deletedDocs: [] as DocItem[], reparentedDocs: [] as DocItem[] };
+        }
+        const now = Date.now();
+        const deleteChildren = opts?.deleteChildren === true;
+        if (deletedDoc.kind === "folder") {
+          if (deleteChildren) {
+            const deleteIdSet = collectDescendantDocIds(snap.docs, [docId]);
+            const deletedDocs = snap.docs.filter((d) => deleteIdSet.has(d.id)).map((d) => structuredClone(d));
+            const deletedIds = deletedDocs.map((d) => d.id);
+            snap.docs = snap.docs.filter((d) => !deleteIdSet.has(d.id));
+            snap.artifacts = snap.artifacts.filter((a) => !a.docId || !deleteIdSet.has(a.docId));
+            return { ok: true, deletedId: docId, deletedIds, deletedDoc: structuredClone(deletedDoc), deletedDocs, reparentedDocs: [] as DocItem[] };
+          }
+          const fallbackParentId = deletedDoc.parentId ?? null;
+          const reparentedDocs: DocItem[] = [];
+          for (const child of snap.docs) {
+            if (child.id !== docId && child.parentId === docId) {
+              child.parentId = fallbackParentId;
+              child.updatedAt = now;
+              reparentedDocs.push(structuredClone(child));
+            }
+          }
+          snap.docs = snap.docs.filter((d) => d.id !== docId);
+          snap.artifacts = snap.artifacts.filter((a) => a.docId !== docId);
+          return {
+            ok: true,
+            deletedId: docId,
+            deletedIds: [docId],
+            deletedDoc: structuredClone(deletedDoc),
+            deletedDocs: [structuredClone(deletedDoc)],
+            reparentedDocs,
+          };
+        }
         snap.docs = snap.docs.filter((d) => d.id !== docId);
         snap.artifacts = snap.artifacts.filter((a) => a.docId !== docId);
-        return { ok: true, deletedId: docId, deletedDoc };
+        return {
+          ok: true,
+          deletedId: docId,
+          deletedIds: [docId],
+          deletedDoc: structuredClone(deletedDoc),
+          deletedDocs: [structuredClone(deletedDoc)],
+          reparentedDocs: [] as DocItem[],
+        };
       });
     },
 
     batchDocs(body: {
       ids: string[];
-      action: "move_category" | "delete";
+      action: "move_category" | "move_folder" | "delete";
       category?: string | null;
+      parentId?: string | null;
+      deleteChildren?: boolean;
       actorUserId?: string;
     }) {
       const uniqueIds = Array.from(
@@ -704,18 +832,130 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
         });
       }
 
-      if (body.action === "delete") {
-        return store.mutate("docs_batch_deleted", (snap) => {
+      if (body.action === "move_folder") {
+        return store.mutate("docs_batch_moved_folder", (snap) => {
+          const parentCheck = validateParentFolderId(snap.docs, body.parentId);
+          if (!parentCheck.ok) {
+            const err = new Error(parentCheck.error) as Error & { status?: number };
+            err.status = 400;
+            throw err;
+          }
+          const targetParentId = parentCheck.parentId;
+          const actorId =
+            typeof body.actorUserId === "string" && body.actorUserId.trim()
+              ? body.actorUserId.trim()
+              : snap.me.id || snap.me.irohNodeId || "u_me";
+          const isLocalActor =
+            actorId === snap.me.id ||
+            actorId === "me" ||
+            (Boolean(snap.me.irohNodeId) && normalizeNodeId(actorId) === normalizeNodeId(snap.me.irohNodeId));
+          const normMyNode = normalizeNodeId(snap.me.irohNodeId);
+          const userProjectIds = getUserProjectIds(snap, actorId);
           const idSet = new Set(uniqueIds);
-          const deletedDocs = snap.docs.filter((d) => idSet.has(d.id));
+          const now = Date.now();
+          const updatedIds: string[] = [];
+          const updatedDocs: DocItem[] = [];
+
+          for (const doc of snap.docs) {
+            if (!idSet.has(doc.id)) continue;
+            if (wouldCreateFolderCycle(snap.docs, doc.id, targetParentId)) continue;
+            const normDocOwner = normalizeNodeId(doc.ownerId);
+            const normDocOwnerNode = normalizeNodeId(doc.ownerNodeId ?? "");
+            const isRemoteOwnedDoc =
+              doc.isRemoteShared === true ||
+              (Boolean(normDocOwnerNode) && (!normMyNode || normDocOwnerNode !== normMyNode));
+            const isOwner = isLocalActor
+              ? !isRemoteOwnedDoc &&
+                (doc.ownerId === actorId ||
+                  doc.ownerId === snap.me.id ||
+                  Boolean(normMyNode && normDocOwner && normMyNode === normDocOwner) ||
+                  Boolean(normMyNode && normDocOwnerNode && normMyNode === normDocOwnerNode))
+              : doc.ownerId === actorId ||
+                (Boolean(normDocOwnerNode) && normalizeNodeId(actorId) === normDocOwnerNode);
+            const explicitSelfGrants = (doc.grants ?? []).filter(
+              (g) =>
+                g.targetKind === "friend" &&
+                (g.targetId === actorId ||
+                  (isLocalActor &&
+                    (g.targetId === snap.me.id ||
+                      g.targetId === "me" ||
+                      (normMyNode && normalizeNodeId(g.targetId) === normMyNode)))),
+            );
+            const hasExplicitReadOnlySelfGrant =
+              explicitSelfGrants.length > 0 && !explicitSelfGrants.some((g) => canFileAccessWrite(g.access));
+            const isSharedWorkspaceDocForLocal =
+              isLocalActor &&
+              doc.visibility === "shared" &&
+              !hasExplicitReadOnlySelfGrant &&
+              (Boolean(doc.projectId && snap.projects.some((p) => p.id === doc.projectId)) ||
+                Boolean(doc.groupId && snap.groups.some((g) => g.id === doc.groupId && !g.removedByPeer)));
+
+            let writable = isOwner || isSharedWorkspaceDocForLocal;
+            if (!writable) {
+              const fa = checkFileAccess({ doc, userId: actorId, userProjectIds, requiredAccess: "write" });
+              if (fa.allowed) {
+                writable = true;
+              } else if (isLocalActor && normMyNode) {
+                writable = (doc.grants ?? []).some(
+                  (g) => g.targetKind === "friend" && canFileAccessWrite(g.access) && normalizeNodeId(g.targetId) === normMyNode,
+                );
+              }
+            }
+            if (!writable) continue;
+
+            doc.parentId = targetParentId;
+            doc.updatedAt = now;
+            updatedIds.push(doc.id);
+            updatedDocs.push(structuredClone(doc));
+          }
+
+          return {
+            ok: true as const,
+            updatedIds,
+            updatedDocs,
+          };
+        });
+      }
+
+      if (body.action === "delete") {
+        const deleteChildren = body.deleteChildren === true;
+        return store.mutate("docs_batch_deleted", (snap) => {
+          const now = Date.now();
+          const initialSet = new Set(uniqueIds);
+          const deleteIdSet = deleteChildren
+            ? collectDescendantDocIds(snap.docs, initialSet)
+            : initialSet;
+          const reparentedDocs: DocItem[] = [];
+          if (!deleteChildren) {
+            const byId = new Map(snap.docs.map((d) => [d.id, d]));
+            const resolveSurvivingParent = (startParentId: string | null | undefined): string | null => {
+              let curr: string | null | undefined = startParentId ?? null;
+              const seen = new Set<string>();
+              while (curr && deleteIdSet.has(curr) && !seen.has(curr)) {
+                seen.add(curr);
+                curr = byId.get(curr)?.parentId ?? null;
+              }
+              return curr && !deleteIdSet.has(curr) ? curr : null;
+            };
+            for (const doc of snap.docs) {
+              if (deleteIdSet.has(doc.id)) continue;
+              if (doc.parentId && deleteIdSet.has(doc.parentId)) {
+                doc.parentId = resolveSurvivingParent(doc.parentId);
+                doc.updatedAt = now;
+                reparentedDocs.push(structuredClone(doc));
+              }
+            }
+          }
+          const deletedDocs = snap.docs.filter((d) => deleteIdSet.has(d.id));
           const deletedIds = deletedDocs.map((d) => d.id);
-          const deletedIdSet = new Set(deletedIds);
-          snap.docs = snap.docs.filter((d) => !deletedIdSet.has(d.id));
-          snap.artifacts = snap.artifacts.filter((a) => !a.docId || !deletedIdSet.has(a.docId));
+          const actualDeletedSet = new Set(deletedIds);
+          snap.docs = snap.docs.filter((d) => !actualDeletedSet.has(d.id));
+          snap.artifacts = snap.artifacts.filter((a) => !a.docId || !actualDeletedSet.has(a.docId));
           return {
             ok: true as const,
             deletedIds,
             deletedDocs: deletedDocs.map((d) => structuredClone(d)),
+            reparentedDocs,
           };
         });
       }

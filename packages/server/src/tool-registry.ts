@@ -14,6 +14,7 @@ import {
   type LiveBrowserActionPayload,
   type LiveBrowserActionType,
   type Message,
+  type MessageDocRef,
   type MountedFolder,
   type SheetCell,
   type SheetTab,
@@ -36,6 +37,7 @@ import {
   listAvailableMediaCapabilities,
 } from "./ai/media-gen.ts";
 import { dispatchBotToThread, pushMessageToP2pIfRegistered } from "./chat-engine.ts";
+import { recordDocRefsForActiveRun } from "./ai/runner.ts";
 import {
   appendBrandEmailSignature,
   loadCelineWatchlist,
@@ -710,10 +712,14 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
       paths: rawPaths,
       projectId: typeof args.projectId === "string" && args.projectId.trim() ? args.projectId.trim() : undefined,
       category: typeof args.category === "string" && args.category.trim() ? args.category.trim() : undefined,
+      parentId: typeof args.parentId === "string" ? args.parentId : args.parentId === null ? null : undefined,
       visibility: args.visibility === "shared" ? "shared" : "private",
       mode: args.mode === "mount_folder" ? "mount_folder" : "import_docs",
       createdByBotId: input.botId ?? null,
     });
+    if (res.docRefs && res.docRefs.length > 0) {
+      recordDocRefsForActiveRun(store, input.threadId, input.botId, res.docRefs);
+    }
     return {
       ok: true,
       status: "executed",
@@ -724,10 +730,14 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
 
   if (input.tool === "list_docs") {
     const args = input.args ?? {};
+    const hasParentId = Object.prototype.hasOwnProperty.call(args, "parentId");
     const res = listWorkspaceDocs(store, {
       projectId: typeof args.projectId === "string" ? args.projectId : undefined,
       category: typeof args.category === "string" ? args.category : undefined,
       kind: typeof args.kind === "string" ? args.kind : undefined,
+      ...(hasParentId
+        ? { parentId: typeof args.parentId === "string" ? args.parentId : null }
+        : {}),
       query: typeof args.query === "string" ? args.query : undefined,
       limit: typeof args.limit === "number" ? args.limit : undefined,
     });
@@ -756,6 +766,7 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
       kind: typeof args.kind === "string" ? (args.kind as DocKind) : undefined,
       category: typeof args.category === "string" ? args.category : undefined,
       projectId: typeof args.projectId === "string" ? args.projectId : undefined,
+      parentId: typeof args.parentId === "string" ? args.parentId : args.parentId === null ? null : undefined,
       content: typeof args.content === "string" ? args.content : undefined,
       sheets: Array.isArray(args.sheets) ? (args.sheets as SheetTabInput[]) : undefined,
       visibility: args.visibility === "shared" ? "shared" : args.visibility === "private" ? "private" : undefined,
@@ -764,18 +775,25 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
     if (!res.ok) {
       return { ok: false, status: "confirmation_required", code: res.code, reason: res.error };
     }
+    if (res.payload.docRef) {
+      recordDocRefsForActiveRun(store, input.threadId, input.botId, [res.payload.docRef]);
+    }
     return { ok: true, status: "executed", code: "OK", data: res.payload as unknown as Record<string, unknown> };
   }
 
   if (input.tool === "update_doc") {
     const args = input.args ?? {};
     const hasCategory = Object.prototype.hasOwnProperty.call(args, "category");
+    const hasParentId = Object.prototype.hasOwnProperty.call(args, "parentId");
     const res = updateWorkspaceDoc(store, {
       docId: typeof args.docId === "string" ? args.docId : undefined,
       docTitle: typeof args.docTitle === "string" ? args.docTitle : undefined,
       newTitle: typeof args.newTitle === "string" ? args.newTitle : undefined,
       ...(hasCategory
         ? { category: typeof args.category === "string" ? args.category : null }
+        : {}),
+      ...(hasParentId
+        ? { parentId: typeof args.parentId === "string" ? args.parentId : null }
         : {}),
       content: typeof args.content === "string" ? args.content : undefined,
       appendContent: typeof args.appendContent === "string" ? args.appendContent : undefined,
@@ -792,6 +810,9 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
     });
     if (!res.ok) {
       return { ok: false, status: "confirmation_required", code: res.code, reason: res.error };
+    }
+    if (res.payload.docRef) {
+      recordDocRefsForActiveRun(store, input.threadId, input.botId, [res.payload.docRef]);
     }
     return { ok: true, status: "executed", code: "OK", data: res.payload as unknown as Record<string, unknown> };
   }
@@ -2523,11 +2544,17 @@ function resolveUserLocalPath(raw: string): string {
   return path.resolve(trimmed);
 }
 
-function collectSupportedLocalFiles(inputPaths: string[]): string[] {
-  const collected: string[] = [];
+interface CollectedLocalFile {
+  filePath: string;
+  /** Relative subdirectory segments under the imported root directory (empty for direct files or top-level files). */
+  subDirSegments: string[];
+}
+
+function collectSupportedLocalFilesWithHierarchy(inputPaths: string[]): CollectedLocalFile[] {
+  const collected: CollectedLocalFile[] = [];
   const seen = new Set<string>();
 
-  const walk = (targetPath: string, depth: number) => {
+  const walk = (targetPath: string, depth: number, subDirSegments: string[]) => {
     let stat: fs.Stats;
     try {
       stat = fs.statSync(targetPath);
@@ -2538,7 +2565,7 @@ function collectSupportedLocalFiles(inputPaths: string[]): string[] {
       const ext = path.extname(targetPath).toLowerCase();
       if (SUPPORTED_IMPORT_EXTENSIONS.has(ext) && !seen.has(targetPath)) {
         seen.add(targetPath);
-        collected.push(targetPath);
+        collected.push({ filePath: targetPath, subDirSegments });
       }
       return;
     }
@@ -2551,13 +2578,15 @@ function collectSupportedLocalFiles(inputPaths: string[]): string[] {
       }
       for (const entry of entries) {
         if (entry.name.startsWith(".") || SKIPPED_IMPORT_DIRS.has(entry.name)) continue;
-        walk(path.join(targetPath, entry.name), depth + 1);
+        const nextPath = path.join(targetPath, entry.name);
+        const nextSegments = entry.isDirectory() ? [...subDirSegments, entry.name] : subDirSegments;
+        walk(nextPath, depth + 1, nextSegments);
       }
     }
   };
 
   for (const rawPath of inputPaths) {
-    walk(resolveUserLocalPath(rawPath), 0);
+    walk(resolveUserLocalPath(rawPath), 0, []);
   }
   return collected;
 }
@@ -2566,6 +2595,7 @@ export interface ImportLocalFilesToDocsInput {
   paths: string[];
   projectId?: string;
   category?: string;
+  parentId?: string | null;
   visibility?: "private" | "shared";
   mode?: "import_docs" | "mount_folder";
   createdByBotId?: string | null;
@@ -2575,7 +2605,8 @@ export interface ImportLocalFilesToDocsResult {
   ok: true;
   importedCount: number;
   skippedCount: number;
-  docs: Array<{ id: string; title: string; kind: DocItem["kind"]; category?: string }>;
+  docs: Array<{ id: string; title: string; kind: DocItem["kind"]; category?: string; parentId?: string | null }>;
+  docRefs?: MessageDocRef[];
   mountedFolders?: MountedFolder[];
 }
 
@@ -2636,39 +2667,89 @@ export function importLocalFilesToDocs(
     };
   }
 
-  const files = collectSupportedLocalFiles(input.paths);
+  const collectedFiles = collectSupportedLocalFilesWithHierarchy(input.paths);
   let importedCount = 0;
   let skippedCount = 0;
-  const createdSummaries: Array<{ id: string; title: string; kind: DocItem["kind"]; category?: string }> = [];
+  const createdSummaries: Array<{ id: string; title: string; kind: DocItem["kind"]; category?: string; parentId?: string | null }> = [];
+  const createdDocRefs: MessageDocRef[] = [];
 
   // Pre-check existing docs for deduplication before copying files into dataDir/attachments
   const existingDocs = store.getSnapshotReadOnly().docs ?? [];
+  const requestedParentId =
+    typeof input.parentId === "string" && input.parentId.trim() ? input.parentId.trim() : null;
+  const validatedRootParent = requestedParentId
+    ? existingDocs.find((d) => d.id === requestedParentId && d.kind === "folder")?.id ?? null
+    : null;
+
   const existingPdfKeys = new Set(
     existingDocs
       .filter((d) => d.kind === "pdf" && typeof d.pdfFileName === "string" && d.pdfFileName.trim().length > 0)
-      .map((d) => `${(d.projectId ?? "")}::${d.pdfFileName!.trim().toLowerCase()}`),
+      .map((d) => `${(d.projectId ?? "")}::${d.parentId ?? ""}::${d.pdfFileName!.trim().toLowerCase()}`),
   );
   const existingFileKeys = new Set(
     existingDocs
       .filter((d) => d.kind === "file" && typeof d.fileName === "string" && d.fileName.trim().length > 0)
-      .map((d) => `${(d.projectId ?? "")}::${d.fileName!.trim().toLowerCase()}`),
+      .map((d) => `${(d.projectId ?? "")}::${d.parentId ?? ""}::${d.fileName!.trim().toLowerCase()}`),
   );
   const existingTextDocKeys = new Set(
     existingDocs
       .filter((d) => d.kind === "doc")
-      .map((d) => `${(d.projectId ?? "")}::${(d.title ?? "").trim().toLowerCase()}`),
+      .map((d) => `${(d.projectId ?? "")}::${d.parentId ?? ""}::${(d.title ?? "").trim().toLowerCase()}`),
   );
+
+  // Track existing & newly staged folders by `${parentId ?? ""}::${title.toLowerCase()}`
+  const folderIdByKey = new Map<string, string>();
+  for (const d of existingDocs) {
+    if (d.kind === "folder" && (d.projectId ?? null) === projectId) {
+      folderIdByKey.set(`${d.parentId ?? ""}::${(d.title ?? "").trim().toLowerCase()}`, d.id);
+    }
+  }
 
   const stagedDocs: Array<Omit<DocItem, "ownerId" | "ownerName" | "ownerNodeId">> = [];
   const now = Date.now();
 
-  for (const filePath of files) {
+  const ensureFolderChain = (segments: string[]): string | null => {
+    let currentParentId: string | null = validatedRootParent;
+    for (const seg of segments) {
+      const folderTitle = seg.trim();
+      if (!folderTitle) continue;
+      const key = `${currentParentId ?? ""}::${folderTitle.toLowerCase()}`;
+      const existingFolderId = folderIdByKey.get(key);
+      if (existingFolderId) {
+        currentParentId = existingFolderId;
+        continue;
+      }
+      const newFolderId = makeId("doc");
+      folderIdByKey.set(key, newFolderId);
+      stagedDocs.push({
+        id: newFolderId,
+        title: folderTitle,
+        kind: "folder",
+        projectId,
+        groupId: null,
+        parentId: currentParentId,
+        ...(category ? { category } : {}),
+        visibility,
+        grants: [],
+        content: "",
+        createdBy: input.createdByBotId ? "bot" : "person",
+        createdByBotId: input.createdByBotId ?? null,
+        createdAt: now,
+        updatedAt: now,
+      });
+      currentParentId = newFolderId;
+    }
+    return currentParentId;
+  };
+
+  for (const { filePath, subDirSegments } of collectedFiles) {
     const ext = path.extname(filePath).toLowerCase();
     const baseName = path.basename(filePath);
     const stemTitle = baseName.slice(0, baseName.length - ext.length).trim() || baseName;
+    const targetParentId = ensureFolderChain(subDirSegments);
 
     if (ext === ".pdf") {
-      const dedupeKey = `${projectId ?? ""}::${baseName.toLowerCase()}`;
+      const dedupeKey = `${projectId ?? ""}::${targetParentId ?? ""}::${baseName.toLowerCase()}`;
       if (existingPdfKeys.has(dedupeKey)) {
         skippedCount += 1;
         continue;
@@ -2686,6 +2767,7 @@ export function importLocalFilesToDocs(
           kind: "pdf",
           projectId,
           groupId: null,
+          parentId: targetParentId,
           ...(category ? { category } : {}),
           visibility,
           grants: [],
@@ -2703,7 +2785,7 @@ export function importLocalFilesToDocs(
         skippedCount += 1;
       }
     } else if (BINARY_FILE_DOC_EXTENSIONS.has(ext)) {
-      const dedupeKey = `${projectId ?? ""}::${baseName.toLowerCase()}`;
+      const dedupeKey = `${projectId ?? ""}::${targetParentId ?? ""}::${baseName.toLowerCase()}`;
       if (existingFileKeys.has(dedupeKey)) {
         skippedCount += 1;
         continue;
@@ -2722,6 +2804,7 @@ export function importLocalFilesToDocs(
           kind: "file",
           projectId,
           groupId: null,
+          parentId: targetParentId,
           ...(category ? { category } : {}),
           visibility,
           grants: [],
@@ -2740,7 +2823,7 @@ export function importLocalFilesToDocs(
         skippedCount += 1;
       }
     } else {
-      const dedupeKey = `${projectId ?? ""}::${stemTitle.toLowerCase()}`;
+      const dedupeKey = `${projectId ?? ""}::${targetParentId ?? ""}::${stemTitle.toLowerCase()}`;
       if (existingTextDocKeys.has(dedupeKey)) {
         skippedCount += 1;
         continue;
@@ -2759,6 +2842,7 @@ export function importLocalFilesToDocs(
           kind: "doc",
           projectId,
           groupId: null,
+          parentId: targetParentId,
           ...(category ? { category } : {}),
           visibility,
           grants: [],
@@ -2790,13 +2874,24 @@ export function importLocalFilesToDocs(
           ...(snap.me.irohNodeId ? { ownerNodeId: snap.me.irohNodeId } : {}),
         };
         snap.docs.unshift(doc);
-        importedCount += 1;
+        if (doc.kind !== "folder") {
+          importedCount += 1;
+        }
         createdSummaries.push({
           id: doc.id,
           title: doc.title,
           kind: doc.kind,
           ...(doc.category ? { category: doc.category } : {}),
+          parentId: doc.parentId ?? null,
         });
+        if (createdDocRefs.length < 20) {
+          createdDocRefs.push({
+            docId: doc.id,
+            title: doc.title,
+            kind: doc.kind,
+            action: "imported",
+          });
+        }
       }
     });
   }
@@ -2806,6 +2901,7 @@ export function importLocalFilesToDocs(
     importedCount,
     skippedCount,
     docs: createdSummaries,
+    ...(createdDocRefs.length > 0 ? { docRefs: createdDocRefs } : {}),
   };
 }
 
@@ -2829,7 +2925,21 @@ export interface UpdateSheetCellsInput {
   updates: Array<{ row: number; col: number; value: string }>;
 }
 
-const ALLOWED_CREATE_DOC_KINDS = new Set<DocKind>(["doc", "sheet", "pdf_template", "board", "slide", "pdf", "file"]);
+const ALLOWED_CREATE_DOC_KINDS = new Set<DocKind>(["doc", "sheet", "pdf_template", "board", "slide", "pdf", "file", "folder"]);
+
+function wouldCreateWorkspaceFolderCycle(docs: DocItem[], docId: string, candidateParentId: string | null): boolean {
+  if (!candidateParentId) return false;
+  if (candidateParentId === docId) return true;
+  const byId = new Map(docs.map((d) => [d.id, d]));
+  const visited = new Set<string>([docId]);
+  let curr: string | null | undefined = candidateParentId;
+  while (curr) {
+    if (visited.has(curr)) return true;
+    visited.add(curr);
+    curr = byId.get(curr)?.parentId ?? null;
+  }
+  return false;
+}
 
 function normalizeSheetCellInput(cell: unknown): SheetCell {
   if (typeof cell === "string") return { raw: cell };
@@ -2941,12 +3051,15 @@ function findWorkspaceDocByIdOrTitle(docs: DocItem[], docId?: string, docTitle?:
 
 export function listWorkspaceDocs(
   store: ThreePaceStore,
-  input: { projectId?: string; category?: string; kind?: string; query?: string; limit?: number },
+  input: { projectId?: string; category?: string; kind?: string; parentId?: string | null; query?: string; limit?: number },
 ) {
   const snap = store.getSnapshotReadOnly();
   const projectId = input.projectId?.trim() || "";
   const category = input.category?.trim().toLowerCase() || "";
   const kind = input.kind?.trim() || "";
+  const hasParentIdFilter = Object.prototype.hasOwnProperty.call(input, "parentId") && input.parentId !== undefined;
+  const parentIdFilter =
+    typeof input.parentId === "string" && input.parentId.trim() ? input.parentId.trim() : null;
   const query = input.query?.trim().toLowerCase() || "";
   const limit =
     typeof input.limit === "number" && Number.isFinite(input.limit)
@@ -2958,6 +3071,7 @@ export function listWorkspaceDocs(
       if (projectId && (d.projectId ?? "") !== projectId) return false;
       if (category && (d.category ?? "").trim().toLowerCase() !== category) return false;
       if (kind && d.kind !== kind) return false;
+      if (hasParentIdFilter && (d.parentId ?? null) !== parentIdFilter) return false;
       if (query) {
         const hay = [
           d.title ?? "",
@@ -2980,6 +3094,7 @@ export function listWorkspaceDocs(
     kind: d.kind,
     ...(d.category ? { category: d.category } : {}),
     projectId: d.projectId ?? null,
+    parentId: d.parentId ?? null,
     visibility: d.visibility,
     updatedAt: d.updatedAt,
     ...(d.sheets && d.sheets.length > 0 ? { sheetTabs: d.sheets.map((s) => s.title) } : {}),
@@ -3167,13 +3282,22 @@ export function createWorkspaceDoc(
     kind?: DocKind;
     category?: string;
     projectId?: string;
+    parentId?: string | null;
     content?: string;
     sheets?: SheetTabInput[];
     visibility?: "private" | "shared";
     createdByBotId?: string | null;
   },
 ):
-  | { ok: true; fullDoc: DocItem; payload: { ok: true; doc: { id: string; title: string; kind: DocKind; category?: string; sheetTabs?: string[] } } }
+  | {
+      ok: true;
+      fullDoc: DocItem;
+      payload: {
+        ok: true;
+        doc: { id: string; title: string; kind: DocKind; category?: string; parentId?: string | null; sheetTabs?: string[] };
+        docRef: MessageDocRef;
+      };
+    }
   | { ok: false; code: string; error: string } {
   const title = input.title?.trim() ?? "";
   if (!title) {
@@ -3187,6 +3311,17 @@ export function createWorkspaceDoc(
         : "doc";
   const category = input.category?.trim() || undefined;
   const projectId = input.projectId?.trim() || null;
+  const requestedParentId =
+    typeof input.parentId === "string" && input.parentId.trim() ? input.parentId.trim() : null;
+  if (requestedParentId) {
+    const parentDoc = (store.getSnapshotReadOnly().docs ?? []).find((d) => d.id === requestedParentId);
+    if (!parentDoc) {
+      return { ok: false, code: "NOT_FOUND", error: `Parent folder not found: ${requestedParentId}` };
+    }
+    if (parentDoc.kind !== "folder") {
+      return { ok: false, code: "INVALID_ARGS", error: `Parent doc is not a folder: ${requestedParentId}` };
+    }
+  }
   const visibility: "private" | "shared" = input.visibility === "shared" ? "shared" : "private";
   const normalizedSheets: SheetTab[] | undefined =
     Array.isArray(input.sheets) && input.sheets.length > 0
@@ -3215,6 +3350,7 @@ export function createWorkspaceDoc(
       ...(snap.me.irohNodeId ? { ownerNodeId: snap.me.irohNodeId } : {}),
       projectId,
       groupId: null,
+      parentId: requestedParentId,
       ...(category ? { category } : {}),
       visibility,
       grants: [],
@@ -3239,6 +3375,13 @@ export function createWorkspaceDoc(
 
   void getP2pSyncCoordinator(store).pushDocUpdate(created).catch(() => {});
 
+  const docRef: MessageDocRef = {
+    docId: created.id,
+    title: created.title,
+    kind: created.kind,
+    action: "created",
+  };
+
   return {
     ok: true,
     fullDoc: created,
@@ -3249,8 +3392,10 @@ export function createWorkspaceDoc(
         title: created.title,
         kind: created.kind,
         ...(created.category ? { category: created.category } : {}),
+        parentId: created.parentId ?? null,
         ...(created.sheets && created.sheets.length > 0 ? { sheetTabs: created.sheets.map((s) => s.title) } : {}),
       },
+      docRef,
     },
   };
 }
@@ -3262,6 +3407,7 @@ export function updateWorkspaceDoc(
     docTitle?: string;
     newTitle?: string;
     category?: string | null;
+    parentId?: string | null;
     content?: string;
     appendContent?: string;
     upsertSheetTab?: SheetTabInput;
@@ -3270,7 +3416,15 @@ export function updateWorkspaceDoc(
     sheets?: SheetTabInput[];
   },
 ):
-  | { ok: true; fullDoc: DocItem; payload: { ok: true; doc: { id: string; title: string; kind: DocKind; category?: string; sheetTabs?: string[] } } }
+  | {
+      ok: true;
+      fullDoc: DocItem;
+      payload: {
+        ok: true;
+        doc: { id: string; title: string; kind: DocKind; category?: string; parentId?: string | null; sheetTabs?: string[] };
+        docRef: MessageDocRef;
+      };
+    }
   | { ok: false; code: string; error: string } {
   if (!input.docId?.trim() && !input.docTitle?.trim()) {
     return { ok: false, code: "INVALID_ARGS", error: "docId or docTitle is required" };
@@ -3308,6 +3462,24 @@ export function updateWorkspaceDoc(
         } else {
           delete doc.category;
         }
+      }
+
+      if (Object.prototype.hasOwnProperty.call(input, "parentId")) {
+        const nextParentId =
+          typeof input.parentId === "string" && input.parentId.trim() ? input.parentId.trim() : null;
+        if (nextParentId) {
+          const parentDoc = (snap.docs ?? []).find((d) => d.id === nextParentId);
+          if (!parentDoc) {
+            return abortMutation("NOT_FOUND", `Parent folder not found: ${nextParentId}`);
+          }
+          if (parentDoc.kind !== "folder") {
+            return abortMutation("INVALID_ARGS", `Parent doc is not a folder: ${nextParentId}`);
+          }
+          if (wouldCreateWorkspaceFolderCycle(snap.docs ?? [], doc.id, nextParentId)) {
+            return abortMutation("INVALID_ARGS", "Cannot move a folder into itself or one of its descendants");
+          }
+        }
+        doc.parentId = nextParentId;
       }
 
       if (typeof input.content === "string") {
@@ -3405,6 +3577,13 @@ export function updateWorkspaceDoc(
   const finalDoc = updatedDoc as DocItem;
   void getP2pSyncCoordinator(store).pushDocUpdate(finalDoc).catch(() => {});
 
+  const docRef: MessageDocRef = {
+    docId: finalDoc.id,
+    title: finalDoc.title,
+    kind: finalDoc.kind,
+    action: "updated",
+  };
+
   return {
     ok: true,
     fullDoc: finalDoc,
@@ -3415,8 +3594,10 @@ export function updateWorkspaceDoc(
         title: finalDoc.title,
         kind: finalDoc.kind,
         ...(finalDoc.category ? { category: finalDoc.category } : {}),
+        parentId: finalDoc.parentId ?? null,
         ...(finalDoc.sheets && finalDoc.sheets.length > 0 ? { sheetTabs: finalDoc.sheets.map((s) => s.title) } : {}),
       },
+      docRef,
     },
   };
 }

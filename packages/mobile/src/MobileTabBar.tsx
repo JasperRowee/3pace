@@ -1,5 +1,22 @@
 import React from "react";
-import { AppWindow, CalendarCheck2, MessageSquare, User, Users } from "lucide-react";
+import type { MiniAppDuoRailItem } from "@3pace/shared";
+import {
+  AppWindow,
+  ArrowLeft,
+  BarChart2,
+  Bell,
+  CalendarCheck2,
+  Home,
+  LayoutGrid,
+  List,
+  MessageSquare,
+  Plus,
+  Search,
+  Settings,
+  Star,
+  User,
+  Users,
+} from "lucide-react";
 import { useMobileI18n } from "./lib/i18n.tsx";
 
 export type MobileTabId = "chats" | "plans" | "hub" | "contacts" | "me";
@@ -13,6 +30,39 @@ export interface MobileTabBarProps {
   hidden?: boolean;
   orientation?: MobileTabOrientation;
   onSelectTab: (tab: MobileTabId) => void;
+  customRailItems?: MiniAppDuoRailItem[] | null;
+  customRailActiveId?: string | null;
+  onSelectCustomRailItem?: (itemId: string) => void;
+  onExitCustomRail?: () => void;
+}
+
+const CUSTOM_RAIL_ICON_MAP = {
+  home: Home,
+  list: List,
+  search: Search,
+  chart: BarChart2,
+  settings: Settings,
+  plus: Plus,
+  user: User,
+  bell: Bell,
+  star: Star,
+  grid: LayoutGrid,
+} as const;
+
+function renderCustomRailIcon(icon: string | undefined, active: boolean) {
+  const key = (icon ?? "").trim().toLowerCase();
+  const MatchedIcon = CUSTOM_RAIL_ICON_MAP[key as keyof typeof CUSTOM_RAIL_ICON_MAP];
+  if (MatchedIcon) {
+    return <MatchedIcon size={19} strokeWidth={active ? 2.2 : 1.7} />;
+  }
+  if (icon && icon.trim()) {
+    return (
+      <span style={{ fontSize: 17, lineHeight: 1, display: "inline-flex", alignItems: "center", justifyContent: "center" }}>
+        {icon.trim()}
+      </span>
+    );
+  }
+  return <LayoutGrid size={19} strokeWidth={active ? 2.2 : 1.7} />;
 }
 
 function triggerLightHaptic(): void {
@@ -41,6 +91,10 @@ export function MobileTabBar({
   hidden = false,
   orientation = "bottom",
   onSelectTab,
+  customRailItems,
+  customRailActiveId,
+  onSelectCustomRailItem,
+  onExitCustomRail,
 }: MobileTabBarProps) {
   const { t } = useMobileI18n();
   const items = [
@@ -57,10 +111,11 @@ export function MobileTabBar({
     const hiddenTransform = isLeft
       ? "translate3d(-24px, 0, 0) scale(0.96)"
       : "translate3d(24px, 0, 0) scale(0.96)";
+    const hasCustomRail = Boolean(customRailItems && customRailItems.length > 0);
 
     return (
       <nav
-        aria-label="侧边导航"
+        aria-label={hasCustomRail ? "小应用侧边导航" : "侧边导航"}
         aria-hidden={hidden || undefined}
         className="tp-floating-rail"
         style={{
@@ -70,7 +125,7 @@ export function MobileTabBar({
           width: 66,
           maxHeight: "calc(100dvh - 196px)",
           overflowY: "auto",
-          zIndex: 25,
+          zIndex: 35,
           borderRadius: 22,
           padding: "5px 4px",
           display: "flex",
@@ -88,7 +143,160 @@ export function MobileTabBar({
           transition: "opacity 180ms ease, transform 220ms cubic-bezier(0.22, 1, 0.36, 1)",
         }}
       >
-        {items.map(({ id, label, Icon, badge }) => {
+        {hasCustomRail ? (
+          <>
+            {(customRailItems ?? []).map((item) => {
+              const active =
+                customRailActiveId != null ? item.id === customRailActiveId : Boolean(item.active);
+              const badgeText =
+                typeof item.badge === "number"
+                  ? item.badge > 0
+                    ? item.badge > 99
+                      ? "99+"
+                      : String(item.badge)
+                    : null
+                  : typeof item.badge === "string" && item.badge.trim()
+                    ? item.badge.trim()
+                    : null;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  tabIndex={hidden ? -1 : undefined}
+                  onClick={() => {
+                    triggerLightHaptic();
+                    onSelectCustomRailItem?.(item.id);
+                  }}
+                  aria-current={active ? "page" : undefined}
+                  className="tp-tap"
+                  style={{
+                    width: "100%",
+                    minHeight: 54,
+                    height: 54,
+                    minWidth: 0,
+                    display: "inline-flex",
+                    flexDirection: "column",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    gap: 3,
+                    border: "none",
+                    borderRadius: 15,
+                    padding: "5px 3px",
+                    background: active ? "var(--m-subtle-hover)" : "transparent",
+                    color: active ? "var(--m-ink)" : "var(--m-ink-3)",
+                    boxShadow: active ? "inset 0 0.5px 0 rgba(255,255,255,0.45)" : "none",
+                    cursor: "pointer",
+                    position: "relative",
+                    WebkitTapHighlightColor: "transparent",
+                    transition:
+                      "background-color 180ms cubic-bezier(0.22, 1, 0.36, 1), color 160ms ease, transform 140ms cubic-bezier(0.22, 1, 0.36, 1)",
+                  }}
+                >
+                  <span
+                    style={{
+                      position: "relative",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                    }}
+                  >
+                    {renderCustomRailIcon(item.icon, active)}
+                    {badgeText && (
+                      <span
+                        className="tp-tabular"
+                        style={{
+                          position: "absolute",
+                          top: -5,
+                          right: -11,
+                          minWidth: 16,
+                          height: 16,
+                          padding: "0 4px",
+                          borderRadius: 999,
+                          background: "#EF4444",
+                          color: "#FFFFFF",
+                          fontSize: 9.5,
+                          fontWeight: 700,
+                          display: "inline-flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          lineHeight: 1,
+                        }}
+                      >
+                        {badgeText}
+                      </span>
+                    )}
+                  </span>
+                  <span
+                    style={{
+                      fontSize: 11,
+                      fontWeight: active ? 500 : 400,
+                      lineHeight: 1.15,
+                      letterSpacing: "-0.01em",
+                      whiteSpace: "nowrap",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      maxWidth: "100%",
+                    }}
+                  >
+                    {item.label}
+                  </span>
+                </button>
+              );
+            })}
+            <div
+              aria-hidden="true"
+              style={{
+                height: 1,
+                margin: "2px 10px",
+                background: "var(--m-hairline)",
+                flexShrink: 0,
+              }}
+            />
+            <button
+              type="button"
+              tabIndex={hidden ? -1 : undefined}
+              onClick={() => {
+                triggerLightHaptic();
+                onExitCustomRail?.();
+              }}
+              className="tp-tap"
+              style={{
+                width: "100%",
+                minHeight: 48,
+                height: 48,
+                minWidth: 0,
+                display: "inline-flex",
+                flexDirection: "column",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: 3,
+                border: "none",
+                borderRadius: 15,
+                padding: "4px 3px",
+                background: "transparent",
+                color: "var(--m-ink-2)",
+                cursor: "pointer",
+                WebkitTapHighlightColor: "transparent",
+                transition:
+                  "background-color 180ms cubic-bezier(0.22, 1, 0.36, 1), color 160ms ease, transform 140ms cubic-bezier(0.22, 1, 0.36, 1)",
+              }}
+            >
+              <ArrowLeft size={18} strokeWidth={1.9} />
+              <span
+                style={{
+                  fontSize: 11,
+                  fontWeight: 500,
+                  lineHeight: 1.15,
+                  letterSpacing: "-0.01em",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                返回
+              </span>
+            </button>
+          </>
+        ) : (
+          items.map(({ id, label, Icon, badge }) => {
           const active = activeTab === id;
           return (
             <button
@@ -174,7 +382,8 @@ export function MobileTabBar({
               </span>
             </button>
           );
-        })}
+        })
+        )}
       </nav>
     );
   }

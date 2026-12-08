@@ -7,6 +7,7 @@ import type {
   EngineAccountStatus,
   Friend,
   Message,
+  MiniAppDuoRailItem,
   ProjectContentPolicy,
   ReviewDiffItem,
   SheetTab,
@@ -122,6 +123,14 @@ export function MobileApp({
   const [routineEnabledOverrides, setRoutineEnabledOverrides] = useState<Record<string, boolean>>({});
   const [routineLastRunOverrides, setRoutineLastRunOverrides] = useState<Record<string, number>>({});
   const [miniAppSignedInOverrides, setMiniAppSignedInOverrides] = useState<Record<string, boolean>>({});
+  const [miniAppDuoRail, setMiniAppDuoRail] = useState<{
+    items: MiniAppDuoRailItem[];
+    activeId: string | null;
+  } | null>(null);
+  const [duoRailSelectEvent, setDuoRailSelectEvent] = useState<{
+    seq: number;
+    itemId: string;
+  } | null>(null);
   const [engines, setEngines] = useState<EngineAccountStatus[]>(loadCachedEngines);
   const [enginesLoading, setEnginesLoading] = useState(false);
   const [incomingShare, setIncomingShare] = useState<IncomingSharePayload | null>(null);
@@ -292,6 +301,13 @@ export function MobileApp({
     return () => window.clearInterval(timer);
   }, [pendingOfflineShares.length, isHostOnline, flushPendingOfflineShares, onRefresh]);
   const topScreen = stack[stack.length - 1] ?? null;
+
+  useEffect(() => {
+    if (topScreen?.kind !== "mini_app") {
+      setMiniAppDuoRail(null);
+      setDuoRailSelectEvent(null);
+    }
+  }, [topScreen?.kind]);
 
   const pushScreen = (next: StackScreenState) => setStack((prev) => [...prev, next]);
   const popScreen = () => setStack((prev) => prev.slice(0, -1));
@@ -920,6 +936,13 @@ export function MobileApp({
           setStack([]);
           setActiveTab(tab);
         }}
+        customRailItems={topScreen?.kind === "mini_app" ? (miniAppDuoRail?.items ?? null) : null}
+        customRailActiveId={topScreen?.kind === "mini_app" ? (miniAppDuoRail?.activeId ?? null) : null}
+        onSelectCustomRailItem={(itemId) => {
+          setMiniAppDuoRail((prev) => (prev ? { ...prev, activeId: itemId } : prev));
+          setDuoRailSelectEvent((prev) => ({ seq: (prev?.seq ?? 0) + 1, itemId }));
+        }}
+        onExitCustomRail={popScreen}
       />
 
       {topScreen?.kind === "thread" && activeThread && (
@@ -1012,6 +1035,14 @@ export function MobileApp({
           api={api}
           onRefresh={onRefresh}
           onToggleSignedInLocal={(id, s) => setMiniAppSignedInOverrides((p) => ({ ...p, [id]: s }))}
+          onDuoRailItemsChange={(items, activeId) => {
+            if (!items || items.length === 0) {
+              setMiniAppDuoRail(null);
+            } else {
+              setMiniAppDuoRail({ items, activeId: activeId ?? null });
+            }
+          }}
+          duoRailSelectEvent={duoRailSelectEvent}
           onBack={popScreen}
         />
       )}

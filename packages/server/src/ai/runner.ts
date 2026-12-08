@@ -12,11 +12,14 @@ import {
   type BotTurnPhase,
   type CoreWorkflowRhythm,
   type DiscussionChannelState,
+  type DocKind,
   type FileContextCapsule,
   type Group,
   type LiveTaskBlindResult,
   type LiveTaskCardPayload,
+  type LiveTaskWorkerSlot,
   type Message,
+  type MessageDocRef,
   type ReviewDiffItem,
   type RhythmApprovalMode,
   type RhythmDesignFirst,
@@ -156,6 +159,7 @@ interface ActiveRun extends StreamRunHandle {
   userPrompt: string;
   streamedText: string;
   toolCalls: RecordedToolCall[];
+  docRefs: MessageDocRef[];
   taskLineId?: string | null;
   taskStepId?: string | null;
   workflowSnapshot?: TurnWorkflowSnapshot;
@@ -166,6 +170,205 @@ interface ActiveRun extends StreamRunHandle {
 
 const MAX_RECORDED_TOOL_CALLS = 50;
 const MAX_TASK_LINES = 60;
+const MAX_MESSAGE_DOC_REFS = 20;
+const P2P_TASK_CARD_THROTTLE_MS = 900;
+
+const VALID_DOC_REF_KINDS = new Set<DocKind>([
+  "doc",
+  "sheet",
+  "pdf",
+  "pdf_template",
+  "board",
+  "slide",
+  "design",
+  "code",
+  "media",
+  "file",
+  "folder",
+]);
+
+function normalizeSingleDocRef(raw: unknown): MessageDocRef | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const docId = typeof rec.docId === "string" ? rec.docId.trim() : "";
+  const title = typeof rec.title === "string" ? rec.title.trim() : "";
+  const kind = typeof rec.kind === "string" && VALID_DOC_REF_KINDS.has(rec.kind as DocKind) ? (rec.kind as DocKind) : null;
+  const action =
+    rec.action === "created" || rec.action === "updated" || rec.action === "imported"
+      ? rec.action
+      : null;
+  if (!docId || !title || !kind || !action) return null;
+  return { docId, title, kind, action };
+}
+
+export function extractDocRefsFromToolResult(raw: unknown): MessageDocRef[] {
+  if (raw === null || raw === undefined) return [];
+  let parsed: unknown = raw;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return [];
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      // Some CLIs wrap JSON inside prose; try to locate a JSON object containing docRef/docRefs
+      const firstBrace = trimmed.indexOf("{");
+      const lastBrace = trimmed.lastIndexOf("}");
+      if (firstBrace >= 0 && lastBrace > firstBrace) {
+        try {
+          parsed = JSON.parse(trimmed.slice(firstBrace, lastBrace + 1));
+        } catch {
+          return [];
+        }
+      } else {
+        return [];
+      }
+    }
+  }
+  if (Array.isArray(parsed)) {
+    const out: MessageDocRef[] = [];
+    for (const item of parsed) {
+      const direct = normalizeSingleDocRef(item);
+      if (direct) {
+        out.push(direct);
+      } else if (item && typeof item === "object" && typeof (item as Record<string, unknown>).text === "string") {
+        out.push(...extractDocRefsFromToolResult((item as Record<string, unknown>).text));
+      }
+      if (out.length >= MAX_MESSAGE_DOC_REFS) break;
+    }
+    return out.slice(0, MAX_MESSAGE_DOC_REFS);
+  }
+  if (!parsed || typeof parsed !== "object") return [];
+  const rec = parsed as Record<string, unknown>;
+  const out: MessageDocRef[] = [];
+  const single = normalizeSingleDocRef(rec.docRef);
+  if (single) out.push(single);
+  if (Array.isArray(rec.docRefs)) {
+    for (const item of rec.docRefs) {
+      const ref = normalizeSingleDocRef(item);
+      if (ref) out.push(ref);
+      if (out.length >= MAX_MESSAGE_DOC_REFS) break;
+    }
+  }
+  if (rec.data && typeof rec.data === "object") {
+    const nested = extractDocRefsFromToolResult(rec.data);
+    for (const ref of nested) {
+      out.push(ref);
+      if (out.length >= MAX_MESSAGE_DOC_REFS) break;
+    }
+  }
+  return mergeDocRefs([], out);
+}
+
+export function mergeDocRefs(existing: MessageDocRef[], incoming: MessageDocRef[]): MessageDocRef[] {
+  const byId = new Map<string, MessageDocRef>();
+  const order: string[] = [];
+  const apply = (ref: MessageDocRef) => {
+    const prev = byId.get(ref.docId);
+    if (!prev) {
+      if (order.length >= MAX_MESSAGE_DOC_REFS) return;
+      byId.set(ref.docId, { ...ref });
+      order.push(ref.docId);
+      return;
+    }
+    const preferredAction: MessageDocRef["action"] =
+      prev.action === "created" || prev.action === "imported"
+        ? prev.action
+        : ref.action;
+    byId.set(ref.docId, {
+      docId: ref.docId,
+      title: ref.title || prev.title,
+      kind: ref.kind || prev.kind,
+      action: preferredAction,
+    });
+  };
+  for (const r of existing) apply(r);
+  for (const r of incoming) apply(r);
+  return order.map((id) => byId.get(id)!);
+}
+
+function attachDocRefsSnapshot(msg: Message | undefined, docRefs: MessageDocRef[]): void {
+  if (!msg || docRefs.length === 0) return;
+  msg.docRefs = mergeDocRefs(msg.docRefs ?? [], docRefs);
+}
+
+const p2pTaskCardThrottleMap = new Map<
+  string,
+  {
+    lastPushedAt: number;
+    timer: ReturnType<typeof setTimeout> | null;
+    latestMsg: Message;
+    threadId: string;
+  }
+>();
+
+export function scheduleP2pTaskCardPush(
+  store: ThreePaceStore,
+  threadId: string,
+  cardMsg: Message,
+  immediate = false,
+): void {
+  const now = Date.now();
+  const snapshotCopy = structuredClone(cardMsg);
+  const existing = p2pTaskCardThrottleMap.get(cardMsg.id);
+
+  if (immediate || !existing || now - existing.lastPushedAt >= P2P_TASK_CARD_THROTTLE_MS) {
+    if (existing?.timer) {
+      clearTimeout(existing.timer);
+    }
+    p2pTaskCardThrottleMap.set(cardMsg.id, {
+      lastPushedAt: now,
+      timer: null,
+      latestMsg: snapshotCopy,
+      threadId,
+    });
+    pushMessageToP2pIfRegistered(store, threadId, snapshotCopy);
+    return;
+  }
+
+  existing.latestMsg = snapshotCopy;
+  existing.threadId = threadId;
+  if (!existing.timer) {
+    const delay = Math.max(50, P2P_TASK_CARD_THROTTLE_MS - (now - existing.lastPushedAt));
+    existing.timer = setTimeout(() => {
+      const entry = p2pTaskCardThrottleMap.get(cardMsg.id);
+      if (!entry) return;
+      entry.timer = null;
+      entry.lastPushedAt = Date.now();
+      pushMessageToP2pIfRegistered(store, entry.threadId, entry.latestMsg);
+    }, delay);
+    existing.timer.unref?.();
+  }
+}
+
+function isP2pSharedThread(snap: AppBootstrapSnapshot, threadId: string): boolean {
+  const thread = snap.threads.find((t) => t.id === threadId);
+  if (!thread) return false;
+  if (thread.kind === "friend_dm") return true;
+  if (thread.kind === "group") {
+    const group = snap.groups.find((g) => g.id === thread.targetId || g.threadId === threadId);
+    return Boolean(group && Array.isArray(group.memberFriendIds) && group.memberFriendIds.length > 0);
+  }
+  return false;
+}
+
+export function recordDocRefsForActiveRun(
+  store: ThreePaceStore,
+  threadId: string | undefined,
+  botId: string | undefined,
+  incoming: MessageDocRef[],
+): void {
+  if (!threadId || !botId || incoming.length === 0) return;
+  const run = activeRuns.get(`${threadId}::${botId}`);
+  if (!run) return;
+  run.docRefs = mergeDocRefs(run.docRefs, incoming);
+  store.mutate("ai_doc_refs_updated", (snap, helpers) => {
+    const msg = (snap.messagesByThread[threadId] ?? []).find((m) => m.id === run.messageId);
+    if (msg) {
+      attachDocRefsSnapshot(msg, run.docRefs);
+      helpers.emitMessage(msg);
+    }
+  });
+}
 
 export const THREEPACE_PLATFORM_HANDBOOK = [
   "[3pace Platform Handbook — Native AI Team Member Context]",
@@ -1119,25 +1322,126 @@ function mapExternalStepStatus(raw: unknown): "pending" | "running" | "done" | "
   return "pending";
 }
 
-function mirrorStepsToLiveTaskCardInDraft(
+export function mirrorStepsToLiveTaskCardInDraft(
   snap: AppBootstrapSnapshot,
   threadId: string,
   tl: TaskLineItem,
   now: number,
-): void {
-  if (!tl.liveTaskCard) return;
+): Message | null {
+  if (!tl.liveTaskCard) return null;
   tl.liveTaskCard.steps = tl.steps.map((s) => ({
     id: s.id,
     title: s.title,
     status: s.status,
   }));
+
+  if (Array.isArray(tl.subagents) && tl.subagents.length > 0) {
+    const existingWorkers = Array.isArray(tl.liveTaskCard.workers)
+      ? tl.liveTaskCard.workers.map((w) => ({ ...w }))
+      : [];
+    const byId = new Map<string, number>();
+    for (let i = 0; i < existingWorkers.length; i += 1) {
+      byId.set(existingWorkers[i]!.id, i);
+    }
+    for (const sub of tl.subagents) {
+      const subExt = sub as SubagentRun & { model?: string; finishedAt?: number };
+      const subBot = snap.bots.find((b) => b.id === sub.botId);
+      const mappedStatus: LiveTaskWorkerSlot["status"] =
+        sub.status === "done" ? "done" : sub.status === "failed" ? "failed" : "running";
+      const completedAt =
+        typeof subExt.finishedAt === "number"
+          ? subExt.finishedAt
+          : mappedStatus === "done" || mappedStatus === "failed"
+            ? now
+            : undefined;
+      const idx = byId.get(sub.id);
+      if (idx !== undefined) {
+        const prev = existingWorkers[idx]!;
+        existingWorkers[idx] = {
+          ...prev,
+          role: sub.role || prev.role,
+          task: sub.summary || prev.task,
+          status: mappedStatus,
+          summary: sub.summary || prev.summary,
+          startedAt: prev.startedAt ?? sub.startedAt,
+          ...(completedAt !== undefined ? { completedAt: prev.completedAt ?? completedAt } : {}),
+        };
+      } else {
+        const slot: LiveTaskWorkerSlot = {
+          id: sub.id,
+          role: sub.role,
+          engine: subBot?.engine ?? "codex",
+          model: subExt.model || subBot?.model || "subagent",
+          task: sub.summary,
+          status: mappedStatus,
+          summary: sub.summary,
+          startedAt: sub.startedAt,
+          ...(completedAt !== undefined ? { completedAt } : {}),
+        };
+        byId.set(sub.id, existingWorkers.length);
+        existingWorkers.push(slot);
+      }
+    }
+    tl.liveTaskCard.workers = existingWorkers;
+  }
+
   tl.liveTaskCard.updatedAt = now;
   const cardMsg = (snap.messagesByThread[threadId] ?? []).find(
     (m) => m.kind === "task_card" && m.liveTaskCard?.taskLineId === tl.id,
   );
   if (cardMsg) {
     cardMsg.liveTaskCard = structuredClone(tl.liveTaskCard);
+    return cardMsg;
   }
+  return null;
+}
+
+function ensureLiveTaskCardForP2pInDraft(
+  snap: AppBootstrapSnapshot,
+  threadId: string,
+  tl: TaskLineItem,
+  botId: string,
+  now: number,
+): boolean {
+  if (tl.liveTaskCard) return false;
+  if (!isP2pSharedThread(snap, threadId)) return false;
+  const botName = snap.bots.find((b) => b.id === botId)?.name ?? "AI";
+  tl.liveTaskCard = {
+    taskLineId: tl.id,
+    mode: "solo",
+    specEnabled: false,
+    approvalRequired: false,
+    phase: "running",
+    leadBotId: tl.leadBotId || botId,
+    title: tl.title,
+    startedAt: tl.createdAt ?? now,
+    updatedAt: now,
+    steps: [],
+    workers: [],
+  };
+  const threadMsgs = (snap.messagesByThread[threadId] ??= []);
+  const existing = threadMsgs.find(
+    (m) => m.kind === "task_card" && m.liveTaskCard?.taskLineId === tl.id,
+  );
+  if (existing) {
+    existing.liveTaskCard = structuredClone(tl.liveTaskCard);
+    tl.cardMessageId = existing.id;
+    return false;
+  }
+  const cardMsg: Message = {
+    id: makeId("msg"),
+    threadId,
+    role: "bot",
+    senderBotId: tl.leadBotId || botId,
+    senderName: botName,
+    kind: "task_card",
+    text: tl.liveTaskCard.title,
+    liveTaskCard: structuredClone(tl.liveTaskCard),
+    createdAt: tl.createdAt ?? now,
+  };
+  threadMsgs.push(cardMsg);
+  tl.cardMessageId = cardMsg.id;
+  return true;
 }
 
 function sanitizeToolUseIdForStep(toolUseId: string): string {
@@ -1255,6 +1559,7 @@ export function syncToolEventToTaskLineInDraft(
     const doneCount = mapped.filter((s) => s.status === "done").length;
     tl.progressPct = Math.round((doneCount / mapped.length) * 100);
     tl.updatedAt = now;
+    ensureLiveTaskCardForP2pInDraft(snap, threadId, tl, botId, now);
     mirrorStepsToLiveTaskCardInDraft(snap, threadId, tl, now);
     return true;
   }
@@ -1285,6 +1590,7 @@ export function syncToolEventToTaskLineInDraft(
     const doneCount = tl.steps.filter((s) => s.status === "done").length;
     tl.progressPct = tl.steps.length > 0 ? Math.round((doneCount / tl.steps.length) * 100) : 0;
     tl.updatedAt = now;
+    ensureLiveTaskCardForP2pInDraft(snap, threadId, tl, botId, now);
     mirrorStepsToLiveTaskCardInDraft(snap, threadId, tl, now);
     return true;
   }
@@ -1406,6 +1712,7 @@ export function syncToolEventToTaskLineInDraft(
     const doneCount = tl.steps.filter((s) => s.status === "done").length;
     tl.progressPct = total > 0 ? Math.round((doneCount / total) * 100) : 0;
     tl.updatedAt = now;
+    ensureLiveTaskCardForP2pInDraft(snap, threadId, tl, botId, now);
     mirrorStepsToLiveTaskCardInDraft(snap, threadId, tl, now);
     return true;
   }
@@ -1495,6 +1802,7 @@ function updateTaskLineOnCompletion(
       tl.completedAt = now;
     }
     tl.updatedAt = now;
+    mirrorStepsToLiveTaskCardInDraft(snap, tl.threadId, tl, now);
     return;
   }
 
@@ -1512,6 +1820,7 @@ function updateTaskLineOnCompletion(
     tl.completedAt = now;
   }
   tl.updatedAt = now;
+  mirrorStepsToLiveTaskCardInDraft(snap, tl.threadId, tl, now);
 }
 
 function syncAutoPhaseStepsInDraft(
@@ -5171,6 +5480,7 @@ export function startThreadAiRun(
     userPrompt: runPromptForModel,
     streamedText: "",
     toolCalls: [],
+    docRefs: [],
     taskLineId: resolvedTaskLineId,
     taskStepId: resolvedTaskStepId,
     workflowSnapshot: effectiveWorkflowSnapshot,
@@ -5305,7 +5615,7 @@ export function startThreadAiRun(
       : isGenericStatusText
         ? null
         : statusText;
-    store.mutate("ai_stage", (snap) => {
+    const statusCardToPush = store.mutate("ai_stage", (snap) => {
       const b = snap.bots.find((item) => item.id === params.bot.id);
       if (b) {
         b.activeThreadId = params.threadId;
@@ -5324,6 +5634,7 @@ export function startThreadAiRun(
       if (nextPhase) {
         syncAutoPhaseStepsInDraft(snap, params.threadId, run.taskLineId, params.bot.id, nextPhase);
       }
+      let cardMsgToPush: Message | null = null;
       if (run.toolCalls.length > 0) {
         if (!suppressVisiblePlaceholder) {
           const msg = (snap.messagesByThread[params.threadId] ?? []).find((m) => m.id === placeholder.id);
@@ -5333,10 +5644,20 @@ export function startThreadAiRun(
           }
         }
         syncLiveTaskCardToolCallsInDraft(snap, params.threadId, run.taskLineId, run.toolCalls);
+        if (run.taskLineId) {
+          const foundCard = (snap.messagesByThread[params.threadId] ?? []).find(
+            (m) => m.kind === "task_card" && m.liveTaskCard?.taskLineId === run.taskLineId,
+          );
+          if (foundCard) cardMsgToPush = structuredClone(foundCard);
+        }
       }
+      return cardMsgToPush;
     });
     if (nextPhase) {
       pushP2pPhase(nextPhase, nextActivity);
+    }
+    if (statusCardToPush) {
+      scheduleP2pTaskCardPush(store, params.threadId, statusCardToPush, false);
     }
   };
 
@@ -5368,16 +5689,36 @@ export function startThreadAiRun(
     if (tool.state === "running") {
       stashPreToolNarrationIfAny();
     }
+    const extractedRefs =
+      tool.state !== "error" && tool.result !== undefined
+        ? extractDocRefsFromToolResult(tool.result)
+        : [];
+    if (extractedRefs.length > 0) {
+      run.docRefs = mergeDocRefs(run.docRefs, extractedRefs);
+    }
     const classified = tool.state === "done" || tool.state === "error"
       ? { turnPhase: "thinking" as BotTurnPhase, currentActivity: null }
       : classifyToolTurnPhase(tool.name, tool.summary);
-    store.mutate("ai_tool_step_sync", (snap) => {
+    const toolSyncOut = store.mutate("ai_tool_step_sync", (snap, helpers) => {
       const b = snap.bots.find((item) => item.id === params.bot.id);
       if (b) {
         b.turnPhase = classified.turnPhase;
         b.activeThreadId = params.threadId;
         b.currentActivity = classified.currentActivity;
       }
+      if (extractedRefs.length > 0 && !suppressVisiblePlaceholder) {
+        const msg = (snap.messagesByThread[params.threadId] ?? []).find((m) => m.id === placeholder.id);
+        if (msg) {
+          attachDocRefsSnapshot(msg, run.docRefs);
+          helpers.emitMessage(msg);
+        }
+      }
+      const hadCardBefore = Boolean(
+        run.taskLineId &&
+          (snap.messagesByThread[params.threadId] ?? []).some(
+            (m) => m.kind === "task_card" && m.liveTaskCard?.taskLineId === run.taskLineId,
+          ),
+      );
       const synced = syncToolEventToTaskLineInDraft(snap, params.threadId, run.taskLineId, params.bot.id, tool);
       if (synced && !run.taskLineId) {
         const autoTl = (snap.taskLines ?? []).find(
@@ -5386,8 +5727,23 @@ export function startThreadAiRun(
         if (autoTl) run.taskLineId = autoTl.id;
       }
       syncAutoPhaseStepsInDraft(snap, params.threadId, run.taskLineId, params.bot.id, classified.turnPhase);
+      const cardAfter = run.taskLineId
+        ? (snap.messagesByThread[params.threadId] ?? []).find(
+            (m) => m.kind === "task_card" && m.liveTaskCard?.taskLineId === run.taskLineId,
+          )
+        : undefined;
+      if (cardAfter && !hadCardBefore) {
+        helpers.emitMessage(cardAfter);
+      }
+      return {
+        cardMsg: cardAfter && (synced || !hadCardBefore) ? structuredClone(cardAfter) : null,
+        immediate: Boolean(cardAfter && !hadCardBefore),
+      };
     });
     pushP2pPhase(classified.turnPhase, classified.currentActivity);
+    if (toolSyncOut.cardMsg) {
+      scheduleP2pTaskCardPush(store, params.threadId, toolSyncOut.cardMsg, toolSyncOut.immediate);
+    }
   };
 
   const onStatus = (statusText: string) => {
@@ -5401,13 +5757,40 @@ export function startThreadAiRun(
     }
     const parsedTool = parseToolStatus(clean);
     if (parsedTool && normalizeSyncedToolName(parsedTool.name) === "invoke_subagent") {
-      store.mutate("ai_tool_step_sync", (snap) => {
-        syncToolEventToTaskLineInDraft(snap, params.threadId, run.taskLineId, params.bot.id, {
+      const subCardOut = store.mutate("ai_tool_step_sync", (snap, helpers) => {
+        const hadCardBefore = Boolean(
+          run.taskLineId &&
+            (snap.messagesByThread[params.threadId] ?? []).some(
+              (m) => m.kind === "task_card" && m.liveTaskCard?.taskLineId === run.taskLineId,
+            ),
+        );
+        const synced = syncToolEventToTaskLineInDraft(snap, params.threadId, run.taskLineId, params.bot.id, {
           name: parsedTool.name,
           state: "running",
           summary: parsedTool.summary,
         });
+        if (synced && !run.taskLineId) {
+          const autoTl = (snap.taskLines ?? []).find(
+            (t) => t.threadId === params.threadId && t.leadBotId === params.bot.id && t.status === "running",
+          );
+          if (autoTl) run.taskLineId = autoTl.id;
+        }
+        const cardAfter = run.taskLineId
+          ? (snap.messagesByThread[params.threadId] ?? []).find(
+              (m) => m.kind === "task_card" && m.liveTaskCard?.taskLineId === run.taskLineId,
+            )
+          : undefined;
+        if (cardAfter && !hadCardBefore) {
+          helpers.emitMessage(cardAfter);
+        }
+        return {
+          cardMsg: cardAfter ? structuredClone(cardAfter) : null,
+          immediate: Boolean(cardAfter && !hadCardBefore),
+        };
       });
+      if (subCardOut.cardMsg) {
+        scheduleP2pTaskCardPush(store, params.threadId, subCardOut.cardMsg, subCardOut.immediate);
+      }
     }
     if (clean === lastStatusText && !pendingStatusText && !toolChanged) return;
     const elapsed = Date.now() - lastStatusAt;
@@ -5440,7 +5823,7 @@ export function startThreadAiRun(
       clearPendingStatus();
       lastStatusText = needsPlanOrchestration ? "正在拆解执行计划…" : "思考中";
       lastStatusAt = Date.now();
-      store.mutate("ai_run_thinking", (snap) => {
+      const deltaCardToPush = store.mutate("ai_run_thinking", (snap) => {
         const b = snap.bots.find((item) => item.id === params.bot.id);
         if (b) {
           b.turnPhase = "thinking";
@@ -5459,8 +5842,18 @@ export function startThreadAiRun(
           if (finishedRunningTools) {
             markRunningSubagentStepsDoneInDraft(snap, params.threadId, run.taskLineId, params.bot.id);
           }
+          if (run.taskLineId) {
+            const foundCard = (snap.messagesByThread[params.threadId] ?? []).find(
+              (m) => m.kind === "task_card" && m.liveTaskCard?.taskLineId === run.taskLineId,
+            );
+            if (foundCard) return structuredClone(foundCard);
+          }
         }
+        return null;
       });
+      if (deltaCardToPush) {
+        scheduleP2pTaskCardPush(store, params.threadId, deltaCardToPush, false);
+      }
       pushP2pPhase("thinking", "思考中");
     }
     streamed += delta;
@@ -5527,7 +5920,7 @@ export function startThreadAiRun(
                 resetIdleWatchdog();
                 if (activeRuns.get(runKey) !== run) return;
                 recordToolStatusOnRun(run, activity);
-                store.mutate("ai_stage", (snap) => {
+                const stageCardToPush = store.mutate("ai_stage", (snap) => {
                   const b = snap.bots.find((item) => item.id === params.bot.id);
                   if (b) b.currentActivity = activity;
                   if (run.toolCalls.length > 0) {
@@ -5536,8 +5929,18 @@ export function startThreadAiRun(
                       attachToolCallsSnapshot(msg, run.toolCalls);
                     }
                     syncLiveTaskCardToolCallsInDraft(snap, params.threadId, run.taskLineId, run.toolCalls);
+                    if (run.taskLineId) {
+                      const foundCard = (snap.messagesByThread[params.threadId] ?? []).find(
+                        (m) => m.kind === "task_card" && m.liveTaskCard?.taskLineId === run.taskLineId,
+                      );
+                      if (foundCard) return structuredClone(foundCard);
+                    }
                   }
+                  return null;
                 });
+                if (stageCardToPush) {
+                  scheduleP2pTaskCardPush(store, params.threadId, stageCardToPush, false);
+                }
               },
               onDelta,
             })
@@ -5816,7 +6219,7 @@ export function startThreadAiRun(
           });
           pushP2pPhase("waiting_approval", "等你拍板", { busy: false, force: true });
           if (createdCardMessage) {
-            pushMessageToP2pIfRegistered(store, params.threadId, createdCardMessage);
+            scheduleP2pTaskCardPush(store, params.threadId, createdCardMessage, true);
           }
           void notifyPairedMobiles(
             {
@@ -5932,6 +6335,7 @@ export function startThreadAiRun(
           if (existingMsg) {
             markRunningToolCallsDone(run.toolCalls);
             attachToolCallsSnapshot(existingMsg, run.toolCalls);
+            attachDocRefsSnapshot(existingMsg, run.docRefs);
             if (cleanOutput || !existingMsg.text.trim() || finalOutput) {
               existingMsg.text = cleanOutput;
             }
@@ -5952,6 +6356,9 @@ export function startThreadAiRun(
             if (runReviews.length > 0) {
               existingMsg.reviewDiffIds = Array.from(new Set([...(existingMsg.reviewDiffIds ?? []), ...runReviews]));
             }
+            if (run.docRefs.length > 0) {
+              helpers.emitMessage(existingMsg);
+            }
             emittedDeliveryMessage = true;
           } else if (suppressVisiblePlaceholder && !ownAwaitingApproval && !ownHasActiveWorkers) {
             // Live Task Card was suppressing the bottom placeholder: now emit Lead's ONE clean final delivery message!
@@ -5967,6 +6374,7 @@ export function startThreadAiRun(
             autoAttachBotFileLinks(store, deliveryMsg);
             markRunningToolCallsDone(run.toolCalls);
             attachToolCallsSnapshot(deliveryMsg, run.toolCalls);
+            attachDocRefsSnapshot(deliveryMsg, run.docRefs);
             const runReviews = (snap.reviewDiffs ?? [])
               .filter((r) => r.threadId === params.threadId && r.botId === params.bot.id && r.createdAt >= startedAt - 1000)
               .map((r) => r.id);
@@ -6007,7 +6415,7 @@ export function startThreadAiRun(
         });
 
         if (completedTaskCardForP2p) {
-          pushMessageToP2pIfRegistered(store, params.threadId, completedTaskCardForP2p);
+          scheduleP2pTaskCardPush(store, params.threadId, completedTaskCardForP2p, true);
         }
 
         const postBot = store.getSnapshot().bots.find((b) => b.id === params.bot.id);

@@ -41,7 +41,7 @@ import { PdfFileViewer } from "./docs/PdfFileViewer.tsx";
 import { PdfTemplateEditor } from "./docs/PdfTemplateEditor.tsx";
 import { SheetEditor } from "./docs/SheetEditor.tsx";
 import { UiDesignCanvas } from "./docs/UiDesignCanvas.tsx";
-import { DOC_KIND_LABEL, getDefaultDocCreatePayload, isFileDoc } from "./docs/docTemplates.ts";
+import { DOC_KIND_LABEL, getDefaultDocCreatePayload, isFileDoc, isFolderDoc } from "./docs/docTemplates.ts";
 
 const API_ORIGIN =
   typeof window !== "undefined" && window.location.protocol === "file:" ? "http://127.0.0.1:19300" : "";
@@ -164,6 +164,7 @@ export function DocsWorkspaceView() {
   const [navFilter, setNavFilter] = useState<DocsNavFilter>({ kind: "all" });
   const [sharedQuery, setSharedQuery] = useState("");
   const [openedFolderId, setOpenedFolderId] = useState<string | null>(activeLocalFile?.folderId ?? null);
+  const [requestedDocFolderId, setRequestedDocFolderId] = useState<string | null>(null);
   const [leftTreeVisible, setLeftTreeVisible] = useState(!activeLocalFile);
   const [aiWidth, setAiWidth] = useState(344);
   const [shareOpen, setShareOpen] = useState(false);
@@ -190,15 +191,24 @@ export function DocsWorkspaceView() {
     }
   }, [activeLocalFile]);
 
-  // When user clicks a Doc in DocsLeftTree while in Code IDE mode, exit Code IDE mode cleanly
+  // When user clicks a Doc in DocsLeftTree while in Code IDE mode, exit Code IDE mode cleanly.
+  // If the target doc is a native folder, open it inside DocsCardWall rather than a doc editor.
   useEffect(() => {
     if (activeDocId && activeDocId !== prevDocIdRef.current && !activeLocalFile) {
       setOpenedFolderId(null);
+      const targetDoc = snapshot.docs.find((d) => d.id === activeDocId);
+      if (targetDoc && isFolderDoc(targetDoc)) {
+        setRequestedDocFolderId(targetDoc.id);
+        setInWall(true);
+      }
     }
     prevDocIdRef.current = activeDocId;
-  }, [activeDocId, activeLocalFile]);
+  }, [activeDocId, activeLocalFile, snapshot.docs]);
 
-  const serverDoc = snapshot.docs.find((d) => d.id === activeDocId) ?? snapshot.docs[0];
+  const serverDoc =
+    snapshot.docs.find((d) => d.id === activeDocId && !isFolderDoc(d)) ??
+    snapshot.docs.find((d) => !isFolderDoc(d)) ??
+    snapshot.docs[0];
   const draft = useDocDraft(serverDoc?.id ?? "");
   const activeDoc = useMemo(() => serverDoc && draft ? { ...serverDoc, ...draft.patch } : serverDoc, [serverDoc, draft]);
   const [titleDraft, setTitleDraft] = useState(activeDoc?.title ?? "");
@@ -584,7 +594,14 @@ export function DocsWorkspaceView() {
         ) : (
           <DocsCardWall
             navFilter={navFilter}
+            requestedFolderId={requestedDocFolderId}
+            onClearRequestedFolderId={() => setRequestedDocFolderId(null)}
             onOpenDoc={(doc) => {
+              if (isFolderDoc(doc)) {
+                setRequestedDocFolderId(doc.id);
+                setInWall(true);
+                return;
+              }
               setOpenedFolderId(null);
               setLeftTreeVisible(true);
               openDocInWorkspace(doc.id);

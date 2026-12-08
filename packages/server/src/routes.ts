@@ -1741,9 +1741,12 @@ export function createRequestHandler(
         return sendJson(res, 200, created);
       }
       if (method === "POST" && pathname === "/api/docs/batch") {
-        const action = body.action === "move_category" || body.action === "delete" ? body.action : null;
+        const action =
+          body.action === "move_category" || body.action === "move_folder" || body.action === "delete"
+            ? body.action
+            : null;
         if (!action) {
-          return sendJson(res, 400, { ok: false, error: 'action must be "move_category" or "delete"' });
+          return sendJson(res, 400, { ok: false, error: 'action must be "move_category", "move_folder", or "delete"' });
         }
         const ids = Array.isArray(body.ids)
           ? body.ids.filter((id): id is string => typeof id === "string" && id.trim().length > 0)
@@ -1755,6 +1758,8 @@ export function createRequestHandler(
           ids,
           action,
           category: typeof body.category === "string" ? body.category : body.category === null ? null : undefined,
+          parentId: typeof body.parentId === "string" ? body.parentId : body.parentId === null ? null : undefined,
+          deleteChildren: body.deleteChildren === true,
           actorUserId: typeof body.actorUserId === "string" ? body.actorUserId : undefined,
         });
         if (action === "move_category" && "updatedDocs" in result) {
@@ -1764,7 +1769,16 @@ export function createRequestHandler(
           return sendJson(res, 200, {
             ok: true,
             updatedIds: result.updatedIds,
-            categories: result.categories,
+            categories: "categories" in result ? result.categories : [],
+          });
+        }
+        if (action === "move_folder" && "updatedDocs" in result) {
+          for (const doc of result.updatedDocs) {
+            void p2pMiniApp.sync.pushDocUpdate(doc).catch(() => {});
+          }
+          return sendJson(res, 200, {
+            ok: true,
+            updatedIds: result.updatedIds,
           });
         }
         if (action === "delete" && "deletedDocs" in result) {
@@ -1772,6 +1786,11 @@ export function createRequestHandler(
           for (const doc of result.deletedDocs) {
             p2pMiniApp.sync.recordDocTombstone(doc.id, deletedAt);
             void p2pMiniApp.sync.pushDocDelete(doc.id, doc.projectId ?? null, deletedAt, doc).catch(() => {});
+          }
+          if ("reparentedDocs" in result && Array.isArray(result.reparentedDocs)) {
+            for (const doc of result.reparentedDocs) {
+              void p2pMiniApp.sync.pushDocUpdate(doc).catch(() => {});
+            }
           }
           return sendJson(res, 200, {
             ok: true,
@@ -1943,14 +1962,19 @@ export function createRequestHandler(
       }
       if (method === "DELETE" && (params = matchPath(pathname, "/api/docs/:docId"))) {
         const docId = params.docId!;
-        const deleted = crud.deleteDoc(docId);
+        const deleteChildren =
+          body.deleteChildren === true ||
+          url.searchParams.get("deleteChildren") === "true" ||
+          url.searchParams.get("deleteChildren") === "1";
+        const deleted = crud.deleteDoc(docId, { deleteChildren });
         if (deleted.ok) {
           const deletedAt = Date.now();
-          p2pMiniApp.sync.recordDocTombstone(docId, deletedAt);
-          if (deleted.deletedDoc) {
-            void p2pMiniApp.sync
-              .pushDocDelete(docId, deleted.deletedDoc.projectId ?? null, deletedAt, deleted.deletedDoc)
-              .catch(() => {});
+          for (const d of deleted.deletedDocs ?? (deleted.deletedDoc ? [deleted.deletedDoc] : [])) {
+            p2pMiniApp.sync.recordDocTombstone(d.id, deletedAt);
+            void p2pMiniApp.sync.pushDocDelete(d.id, d.projectId ?? null, deletedAt, d).catch(() => {});
+          }
+          for (const d of deleted.reparentedDocs ?? []) {
+            void p2pMiniApp.sync.pushDocUpdate(d).catch(() => {});
           }
         }
         return sendJson(res, 200, deleted);

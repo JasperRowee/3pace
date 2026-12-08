@@ -12,6 +12,7 @@ import type {
   DefaultResponderMode,
   DiscussionChannelState,
   DocItem,
+  DocKind,
   EngineAccountStatus,
   FileAccessGrant,
   FileAccessLevel,
@@ -446,9 +447,18 @@ export interface MobileApiClient {
     planId: string,
     payload?: { botId?: string },
   ) => Promise<{ ok: boolean; threadId?: string; plan?: MobilePlanItem }>;
+  createDoc: (payload: {
+    title: string;
+    kind: DocKind;
+    parentId?: string | null;
+    category?: string;
+    projectId?: string | null;
+    groupId?: string | null;
+    content?: string;
+  }) => Promise<{ ok: boolean; doc?: DocItem; error?: string }>;
   updateDoc: (
     docId: string,
-    patch: { content?: string; sheets?: SheetTab[]; title?: string },
+    patch: { content?: string; sheets?: SheetTab[]; title?: string; parentId?: string | null; category?: string },
   ) => Promise<boolean>;
   addDocCategory: (
     name: string,
@@ -2028,6 +2038,24 @@ export function createMobileApi(
         ok: Boolean(res.ok && (res.data?.ok ?? true)),
         ...(res.data?.threadId ? { threadId: res.data.threadId } : {}),
         ...(res.data?.plan ? { plan: res.data.plan } : {}),
+      };
+    },
+
+    async createDoc(payload) {
+      const res = await requestJson<{ ok?: boolean; doc?: DocItem; error?: string }>(`${base}/api/docs`, {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok || res.data?.ok === false) {
+        return {
+          ok: false,
+          error: res.data?.error ?? "创建文件失败",
+        };
+      }
+      await refresh();
+      return {
+        ok: true,
+        doc: res.data?.doc,
       };
     },
 

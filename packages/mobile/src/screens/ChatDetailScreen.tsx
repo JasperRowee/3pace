@@ -2493,6 +2493,7 @@ export function ChatDetailScreen({
                 onInstallSkill={(id) => void handleInstallSkill(id)}
                 onImportSharedSkill={handleImportSharedSkill}
                 onOpenCapsule={openCapsule}
+                onOpenDoc={onOpenDoc}
                 onOpenAttachment={handleOpenAttachment}
                 onSavePdfToDocs={handleSavePdfToDocs}
                 onOpenLocalFileLink={handleOpenLocalFileLink}

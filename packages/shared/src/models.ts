@@ -977,7 +977,30 @@ export interface BackgroundProcessItem {
 }
 
 /** 4. Unified Docs + Sheet + PDF Template + Board + Slide + UI Design + Code + Media Director */
-export type DocKind = "doc" | "sheet" | "pdf" | "pdf_template" | "board" | "slide" | "design" | "code" | "media" | "file";
+export type DocKind = "doc" | "sheet" | "pdf" | "pdf_template" | "board" | "slide" | "design" | "code" | "media" | "file" | "folder";
+
+export interface MessageDocRef {
+  docId: string;
+  title: string;
+  kind: DocKind;
+  action: "created" | "updated" | "imported";
+}
+
+export interface MiniAppDuoRailItem {
+  id: string;
+  label: string;
+  icon?: string;
+  badge?: number | string;
+  active?: boolean;
+}
+
+export interface MiniAppDuoLayoutPayload {
+  isDuo: boolean;
+  isSplitWide: boolean;
+  railEdge: "right" | "left" | null;
+  railWidth: number;
+  viewport: { width: number; height: number };
+}
 
 export interface EventTriggerRule {
   id: string;
@@ -1335,6 +1358,8 @@ export interface DocItem {
   groupId?: string | null;
   /** Optional user-defined document category (e.g. "产品宣传图", "合同发票") */
   category?: string;
+  /** Optional parent folder doc ID (null/undefined = root level) */
+  parentId?: string | null;
   /** Google Workspace model: default private, explicit grants for friends or projects */
   visibility: "private" | "shared";
   grants: FileAccessGrant[];

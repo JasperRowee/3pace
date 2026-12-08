@@ -10,6 +10,7 @@ import type {
   TaskLineItem,
 } from "@3pace/shared";
 import { listActiveAiRuns, resolveThreadExecutionWorkspace } from "../ai/runner.ts";
+import { pushMessageToP2pIfRegistered } from "../chat-engine.ts";
 import type { ThreePaceStore } from "../db.ts";
 import { createActionCardAndNeedsYou, makeId } from "../permissions.ts";
 
@@ -252,6 +253,7 @@ function syncLoopCardMessageInDraft(
     existing.liveTaskCard = structuredClone(card);
     taskLine.cardMessageId = existing.id;
     if (card.loopState) card.loopState.cardMessageId = existing.id;
+    helpers.emitMessage(existing);
     return existing;
   }
 
@@ -562,9 +564,14 @@ export function startThreadLoop(
       loopState: structuredClone(taskLine.liveTaskCard.loopState!),
       taskLineId: taskLine.id,
       cardMessageId: cardMsg.id,
+      cardMsg: structuredClone(cardMsg),
       botId,
     };
   });
+
+  if (created.cardMsg) {
+    pushMessageToP2pIfRegistered(store, input.threadId, created.cardMsg);
+  }
 
   activeLoopMetaByThread.set(input.threadId, {
     threadId: input.threadId,
@@ -609,7 +616,7 @@ export function advanceLoopRound(
   const now = Date.now();
   const meta = activeLoopMetaByThread.get(threadId);
 
-  const tx = store.mutate<AdvanceLoopResult & { botId?: string; taskLineId?: string; cardMessageId?: string | null }>(
+  const tx = store.mutate<AdvanceLoopResult & { botId?: string; taskLineId?: string; cardMessageId?: string | null; cardMsg?: Message | null }>(
     "loop_round_advanced",
     (snap, helpers) => {
       const taskLine = findActiveLoopTaskLine(snap, threadId);
@@ -642,11 +649,12 @@ export function advanceLoopRound(
         loopState.updatedAt = now;
         taskLine.liveTaskCard.updatedAt = now;
         taskLine.updatedAt = now;
-        syncLoopCardMessageInDraft(snap, helpers, taskLine, botName);
+        const pausedCardMsg = syncLoopCardMessageInDraft(snap, helpers, taskLine, botName);
         return {
           ok: true,
           shouldContinue: false,
           loopState: structuredClone(loopState),
+          cardMsg: structuredClone(pausedCardMsg),
         };
       }
 
@@ -741,12 +749,17 @@ export function advanceLoopRound(
         botId: loopState.botId,
         taskLineId: taskLine.id,
         cardMessageId: cardMsg.id,
+        cardMsg: structuredClone(cardMsg),
       };
     },
   );
 
   if (!tx.ok || !tx.loopState) {
     return { ok: false, shouldContinue: false, error: tx.error };
+  }
+
+  if (tx.cardMsg) {
+    pushMessageToP2pIfRegistered(store, threadId, tx.cardMsg);
   }
 
   if (tx.loopState.status === "completed" || tx.loopState.status === "stopped") {
@@ -872,7 +885,7 @@ export function controlThreadLoop(
   }
 
   const tx = store.mutate<
-    AdvanceLoopResult & { botId?: string; taskLineId?: string; cardMessageId?: string | null }
+    AdvanceLoopResult & { botId?: string; taskLineId?: string; cardMessageId?: string | null; cardMsg?: Message | null }
   >("loop_controlled", (snap, helpers) => {
     const taskLine = findActiveLoopTaskLine(snap, threadId);
     const loopState = taskLine?.liveTaskCard?.loopState;
@@ -941,11 +954,16 @@ export function controlThreadLoop(
       botId: loopState.botId,
       taskLineId: taskLine.id,
       cardMessageId: cardMsg.id,
+      cardMsg: structuredClone(cardMsg),
     };
   });
 
   if (!tx.ok || !tx.loopState) {
     return { ok: false, shouldContinue: false, error: tx.error };
+  }
+
+  if (tx.cardMsg) {
+    pushMessageToP2pIfRegistered(store, threadId, tx.cardMsg);
   }
 
   if (action === "stop") {
@@ -1034,8 +1052,9 @@ export function prepareLoopsForRestart(
   restartPendingModeByStore.set(store, mode);
   stopAllLoopTimers();
 
-  const checkpointedLoops = store.mutate("runtime_prepare_restart", (snap, helpers) => {
+  const checkpointedOut = store.mutate("runtime_prepare_restart", (snap, helpers) => {
     const marked: LoopRunState[] = [];
+    const cardsToPush: Array<{ threadId: string; cardMsg: Message }> = [];
     for (const tl of snap.taskLines ?? []) {
       const ls = tl.liveTaskCard?.loopState;
       if (!ls) continue;
@@ -1050,12 +1069,17 @@ export function prepareLoopsForRestart(
         tl.liveTaskCard!.updatedAt = now;
         tl.updatedAt = now;
         const bot = snap.bots.find((b) => b.id === ls.botId) ?? snap.bots[0];
-        syncLoopCardMessageInDraft(snap, helpers, tl, bot?.name ?? "AI");
+        const cardMsg = syncLoopCardMessageInDraft(snap, helpers, tl, bot?.name ?? "AI");
+        cardsToPush.push({ threadId: tl.threadId, cardMsg: structuredClone(cardMsg) });
         marked.push(structuredClone(ls));
       }
     }
-    return marked;
+    return { marked, cardsToPush };
   });
+  const checkpointedLoops = checkpointedOut.marked;
+  for (const item of checkpointedOut.cardsToPush) {
+    pushMessageToP2pIfRegistered(store, item.threadId, item.cardMsg);
+  }
 
   persistActiveLoopsToDisk(store);
 

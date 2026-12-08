@@ -5,11 +5,14 @@ import {
   type Bot,
   type BotTurnPhase,
   type ChatAttachment,
+  type DocItem,
+  type DocKind,
   type Friend,
   type InterviewSession,
   type LiveTaskCardPayload,
   type LoopRunState,
   type Message,
+  type MessageDocRef,
   type MessageReaction,
   type ReviewDiffItem,
   type SkillItem,
@@ -32,6 +35,7 @@ import {
   cn,
 } from "@3pace/ui";
 import {
+  ArrowUpRight,
   Check,
   CheckCheck,
   ChevronDown,
@@ -41,9 +45,12 @@ import {
   CornerUpLeft,
   Download,
   ExternalLink,
+  File,
+  FileArchive,
   FileCode2,
   FilePlus2,
   FileText,
+  Folder,
   FolderOpen,
   Forward,
   KeyRound,
@@ -64,6 +71,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Square,
+  Table2,
   Trash2,
   Undo2,
   Volume2,
@@ -879,6 +887,220 @@ function LiveToolTicker({ toolCalls }: { toolCalls: RecordedToolCall[] }) {
           })}
         </div>
       ) : null}
+    </div>
+  );
+}
+
+const DOC_REF_KIND_LABEL: Record<DocKind, string> = {
+  doc: "文档",
+  sheet: "表格",
+  pdf: "PDF",
+  pdf_template: "PDF 模板",
+  board: "白板",
+  slide: "演示",
+  design: "画布",
+  code: "代码",
+  media: "媒体",
+  file: "文件",
+  folder: "文件夹",
+};
+
+const DOC_REF_ACTION_LABEL: Record<MessageDocRef["action"], string> = {
+  created: "已新建",
+  updated: "已更新",
+  imported: "已导入",
+};
+
+function deriveMessageDocRefs(
+  msg: Message,
+  toolCalls: RecordedToolCall[],
+  docs: DocItem[],
+): MessageDocRef[] {
+  if (msg.role !== "bot") return [];
+  const docById = new Map(docs.map((d) => [d.id, d]));
+  const resultMap = new Map<string, MessageDocRef>();
+
+  const explicitRefs = Array.isArray(msg.docRefs) ? msg.docRefs : [];
+  for (const ref of explicitRefs) {
+    if (!ref || typeof ref.docId !== "string" || !ref.docId.trim()) continue;
+    const liveDoc = docById.get(ref.docId);
+    resultMap.set(ref.docId, {
+      docId: ref.docId,
+      title: liveDoc?.title || ref.title || "未命名文档",
+      kind: liveDoc?.kind ?? ref.kind ?? "doc",
+      action: ref.action ?? "updated",
+    });
+  }
+
+  // Fallback for legacy messages that called create_doc / update_doc / import_local_files_to_docs
+  // before msg.docRefs persistence existed.
+  if (resultMap.size === 0 && toolCalls.length > 0) {
+    for (const tc of toolCalls) {
+      const normName = (tc.name ?? "").toLowerCase();
+      let action: MessageDocRef["action"] | null = null;
+      if (normName.endsWith("create_doc") || normName === "create_doc") {
+        action = "created";
+      } else if (normName.endsWith("update_doc") || normName === "update_doc") {
+        action = "updated";
+      } else if (
+        normName.endsWith("import_local_files_to_docs") ||
+        normName === "import_local_files_to_docs"
+      ) {
+        action = "imported";
+      }
+      if (!action) continue;
+
+      const rawBlob = [
+        tc.summary ?? "",
+        tc.text ?? "",
+        typeof (tc as RecordedToolCall & { result?: unknown }).result === "string"
+          ? ((tc as RecordedToolCall & { result?: string }).result ?? "")
+          : "",
+      ]
+        .filter(Boolean)
+        .join(" ");
+      if (!rawBlob) continue;
+
+      const foundIds = new Set<string>();
+      const explicitIdRe = /\bdocId\s*[:=]\s*["']?([a-zA-Z0-9_-]{3,})["']?/gi;
+      let m: RegExpExecArray | null;
+      while ((m = explicitIdRe.exec(rawBlob)) !== null) {
+        if (m[1]) foundIds.add(m[1]);
+      }
+      if (foundIds.size === 0) {
+        const prefixIdRe = /\b(doc[-_][a-zA-Z0-9_-]{3,})\b/g;
+        while ((m = prefixIdRe.exec(rawBlob)) !== null) {
+          if (m[1]) foundIds.add(m[1]);
+        }
+      }
+      if (foundIds.size === 0) {
+        const quotedTitleMatch = rawBlob.match(/[《「"]([^《》「」"\n]{2,80})[》」"]/);
+        if (quotedTitleMatch?.[1]) {
+          const matchedDoc = docs.find((d) => d.title === quotedTitleMatch[1]);
+          if (matchedDoc) foundIds.add(matchedDoc.id);
+        }
+      }
+
+      for (const docId of foundIds) {
+        const liveDoc = docById.get(docId);
+        if (!liveDoc && !/^(?:doc[-_]|[a-z0-9]{6,})/i.test(docId)) continue;
+        resultMap.set(docId, {
+          docId,
+          title: liveDoc?.title || docId,
+          kind: liveDoc?.kind ?? "doc",
+          action,
+        });
+      }
+    }
+  }
+
+  return Array.from(resultMap.values());
+}
+
+function DocRefKindIcon({ kind }: { kind: DocKind }) {
+  switch (kind) {
+    case "sheet":
+      return <Table2 size={12.5} strokeWidth={1.85} className="shrink-0 text-emerald-600/85 dark:text-emerald-400/85" />;
+    case "folder":
+      return <Folder size={12.5} strokeWidth={1.85} className="shrink-0 text-sky-600/85 dark:text-sky-400/85" />;
+    case "file":
+      return <FileArchive size={12.5} strokeWidth={1.85} className="shrink-0 text-indigo-600/85 dark:text-indigo-400/85" />;
+    case "code":
+      return <FileCode2 size={12.5} strokeWidth={1.85} className="shrink-0 text-[var(--ink-secondary)]" />;
+    case "doc":
+    case "pdf":
+    case "pdf_template":
+      return <FileText size={12.5} strokeWidth={1.85} className="shrink-0 text-[var(--ink-secondary)]" />;
+    default:
+      return <File size={12.5} strokeWidth={1.85} className="shrink-0 text-[var(--ink-secondary)]" />;
+  }
+}
+
+function MessageDocRefPills({
+  docRefs,
+  botId,
+  onFocusLiveSurface,
+  onOpenDoc,
+}: {
+  docRefs: MessageDocRef[];
+  botId?: string | null;
+  onFocusLiveSurface?: (
+    surface: "file" | "terminal" | "web",
+    opts?: { docId?: string | null; reviewId?: string | null; botId?: string | null },
+  ) => void;
+  onOpenDoc?: (docId: string) => void;
+}) {
+  if (docRefs.length === 0) return null;
+
+  return (
+    <div className="mt-2 flex w-full flex-wrap items-center gap-1.5">
+      {docRefs.map((ref) => {
+        const kindLabel = DOC_REF_KIND_LABEL[ref.kind] ?? "文档";
+        const actionLabel = DOC_REF_ACTION_LABEL[ref.action] ?? "已更新";
+        return (
+          <div
+            key={ref.docId}
+            className="group/docpill inline-flex max-w-full items-center overflow-hidden rounded-[9px] transition-colors"
+            style={{
+              background: "var(--bg-subtle)",
+              border: "0.5px solid var(--edge-hairline)",
+            }}
+          >
+            <button
+              type="button"
+              onClick={() => {
+                if (onFocusLiveSurface) {
+                  onFocusLiveSurface("file", {
+                    docId: ref.docId,
+                    botId: botId ?? null,
+                  });
+                } else {
+                  onOpenDoc?.(ref.docId);
+                }
+              }}
+              title={`在右侧预览 ${ref.title}`}
+              className="tp-press inline-flex h-[27px] min-w-0 max-w-[268px] cursor-pointer items-center gap-1.5 border-0 bg-transparent pl-2.5 pr-2 text-left text-[11.5px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+            >
+              <DocRefKindIcon kind={ref.kind} />
+              <span className="shrink-0 text-[11px] text-[var(--ink-tertiary)]">{kindLabel}</span>
+              <span className="shrink-0 text-[var(--ink-muted)]">·</span>
+              <span className="truncate font-medium text-[var(--ink-primary)]">{ref.title}</span>
+              <span
+                className="shrink-0 rounded-full px-1.5 py-[1px] text-[10px] font-medium leading-tight"
+                style={{
+                  background:
+                    ref.action === "created"
+                      ? "color-mix(in srgb, var(--status-online) 12%, transparent)"
+                      : "color-mix(in srgb, var(--ink-primary) 7%, transparent)",
+                  color:
+                    ref.action === "created"
+                      ? "var(--status-online)"
+                      : "var(--ink-tertiary)",
+                }}
+              >
+                {actionLabel}
+              </span>
+            </button>
+            {onOpenDoc ? (
+              <button
+                type="button"
+                title="在文件中查看"
+                aria-label={`在文件中查看 ${ref.title}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenDoc(ref.docId);
+                }}
+                className="tp-press inline-flex h-[27px] w-[26px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent text-[var(--ink-tertiary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+                style={{
+                  borderLeft: "0.5px solid var(--edge-hairline)",
+                }}
+              >
+                <ArrowUpRight size={12.5} strokeWidth={1.85} />
+              </button>
+            ) : null}
+          </div>
+        );
+      })}
     </div>
   );
 }
@@ -4017,6 +4239,15 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
           onFocusLiveSurface={onFocusLiveSurface}
           onOpenDoc={onOpenDoc}
           onRefresh={onRefresh}
+        />
+      ) : null}
+
+      {msg.role === "bot" ? (
+        <MessageDocRefPills
+          docRefs={deriveMessageDocRefs(msg, toolCalls, snapshot.docs)}
+          botId={msg.senderBotId ?? null}
+          onFocusLiveSurface={onFocusLiveSurface}
+          onOpenDoc={onOpenDoc}
         />
       ) : null}
 

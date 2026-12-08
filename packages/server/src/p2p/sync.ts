@@ -1063,6 +1063,7 @@ function sanitizeDocForP2p(
     ...(doc.sharedByName ?? snap?.me.name ? { sharedByName: doc.sharedByName ?? snap?.me.name } : {}),
     projectId: doc.projectId ?? null,
     groupId: doc.groupId ?? null,
+    parentId: doc.parentId ?? null,
     visibility: doc.visibility === "private" ? "private" : "shared",
     grants: scopedGrants,
     content: doc.content,
@@ -1257,7 +1258,7 @@ export function upsertIncomingDocIntoSnapshot(
     }
   }
 
-  const validKinds = new Set<DocItem["kind"]>(["doc", "sheet", "board", "slide", "design", "code"]);
+  const validKinds = new Set<DocItem["kind"]>(["doc", "sheet", "pdf", "pdf_template", "board", "slide", "design", "code", "media", "file", "folder"]);
   const kind: DocItem["kind"] = validKinds.has(item.kind as DocItem["kind"]) ? (item.kind as DocItem["kind"]) : "doc";
   const updatedAt = typeof item.updatedAt === "number" && Number.isFinite(item.updatedAt) ? item.updatedAt : now;
 
@@ -1351,6 +1352,10 @@ export function upsertIncomingDocIntoSnapshot(
         if (!existing.sharedByFriendId) existing.sharedByFriendId = opts.senderFriend.id;
       }
     }
+    if (Object.prototype.hasOwnProperty.call(item, "parentId")) {
+      existing.parentId =
+        typeof item.parentId === "string" && item.parentId.trim() ? item.parentId.trim() : null;
+    }
     if (typeof item.content === "string") existing.content = item.content;
     if (Array.isArray(item.sheets)) existing.sheets = item.sheets;
     if (Array.isArray(item.boardNodes)) existing.boardNodes = item.boardNodes;
@@ -1419,6 +1424,7 @@ export function upsertIncomingDocIntoSnapshot(
         }),
     projectId,
     groupId,
+    parentId: typeof item.parentId === "string" && item.parentId.trim() ? item.parentId.trim() : null,
     visibility: item.visibility === "private" ? "private" : "shared",
     grants: isActuallyMyDoc ? [] : incomingSelfGrants,
     content: typeof item.content === "string" ? item.content : "",
@@ -8086,10 +8092,14 @@ export class P2pSyncCoordinator {
   }
 
   public buildOutboundMessageForP2p(rawMessage: Message): Message {
-    const message: Message =
+    const baseMessage: Message =
       rawMessage.actionCard?.emailDraft?.reason !== undefined
         ? { ...rawMessage, actionCard: stripApproverOnlyActionCardFields(rawMessage.actionCard) }
         : rawMessage;
+    const message: Message =
+      Array.isArray(baseMessage.docRefs) && baseMessage.docRefs.length > 0
+        ? { ...baseMessage, docRefs: baseMessage.docRefs.slice(0, 20).map((r) => ({ ...r })) }
+        : baseMessage;
     if (!Array.isArray(message.attachments) || message.attachments.length === 0) {
       return message;
     }
@@ -8542,6 +8552,7 @@ export class P2pSyncCoordinator {
           (incomingIsRemoteBot && existingAuthorizedMsg.isRemoteFriend === true) ||
           (msg.attachments?.length ?? 0) > (existingAuthorizedMsg.attachments?.length ?? 0) ||
           (incomingToolCalls?.length ?? 0) > (existingToolCalls?.length ?? 0) ||
+          (msg.docRefs?.length ?? 0) > (existingAuthorizedMsg.docRefs?.length ?? 0) ||
           (Boolean(msg.actionCard) && !existingAuthorizedMsg.actionCard) ||
           (Boolean(msg.liveTaskCard) && !existingAuthorizedMsg.liveTaskCard) ||
           (Boolean(msg.blindResult) && !existingAuthorizedMsg.blindResult);
@@ -8590,6 +8601,18 @@ export class P2pSyncCoordinator {
             }
             if (Array.isArray(incomingToolCalls) && incomingToolCalls.length >= (targetExt.toolCalls?.length ?? 0)) {
               targetExt.toolCalls = incomingToolCalls;
+            }
+            if (Array.isArray(msg.docRefs) && msg.docRefs.length > 0) {
+              const mergedById = new Map<string, NonNullable<Message["docRefs"]>[number]>();
+              for (const r of target.docRefs ?? []) mergedById.set(r.docId, { ...r });
+              for (const r of msg.docRefs) {
+                const prev = mergedById.get(r.docId);
+                mergedById.set(r.docId, {
+                  ...r,
+                  action: prev && (prev.action === "created" || prev.action === "imported") ? prev.action : r.action,
+                });
+              }
+              target.docRefs = Array.from(mergedById.values()).slice(0, 20);
             }
             if (msg.actionCard) target.actionCard = mergeIncomingActionCard(target.actionCard, msg.actionCard);
             if (msg.liveTaskCard) {
@@ -8663,6 +8686,9 @@ export class P2pSyncCoordinator {
         const incomingReactionsChanged =
           Array.isArray(msg.reactions) &&
           JSON.stringify(msg.reactions) !== JSON.stringify(existingAuthorizedMsg.reactions ?? []);
+        const incomingDocRefsChanged =
+          Array.isArray(msg.docRefs) &&
+          JSON.stringify(msg.docRefs) !== JSON.stringify(existingAuthorizedMsg.docRefs ?? []);
         const incomingCardChanged =
           (msg.liveTaskCard && JSON.stringify(msg.liveTaskCard) !== JSON.stringify(existingAuthorizedMsg.liveTaskCard)) ||
           (msg.actionCard &&
@@ -8672,6 +8698,7 @@ export class P2pSyncCoordinator {
             JSON.stringify(msg.blindResult) !== JSON.stringify(existingAuthorizedMsg.blindResult)) ||
           (Boolean(msg.text?.trim()) && msg.text !== existingAuthorizedMsg.text) ||
           incomingToolCallsChanged ||
+          incomingDocRefsChanged ||
           incomingReactionsChanged;
         if (incomingCardChanged) {
           this.store.mutate("p2p_sync_message_update", (snap, helpers) => {
@@ -8698,6 +8725,18 @@ export class P2pSyncCoordinator {
             if (msg.blindResult !== undefined) target.blindResult = msg.blindResult;
             if (Array.isArray(incomingToolCalls)) {
               (target as Message & { toolCalls?: unknown[] }).toolCalls = incomingToolCalls;
+            }
+            if (Array.isArray(msg.docRefs) && msg.docRefs.length > 0) {
+              const mergedById = new Map<string, NonNullable<Message["docRefs"]>[number]>();
+              for (const r of target.docRefs ?? []) mergedById.set(r.docId, { ...r });
+              for (const r of msg.docRefs) {
+                const prev = mergedById.get(r.docId);
+                mergedById.set(r.docId, {
+                  ...r,
+                  action: prev && (prev.action === "created" || prev.action === "imported") ? prev.action : r.action,
+                });
+              }
+              target.docRefs = Array.from(mergedById.values()).slice(0, 20);
             }
             let textUpdated = false;
             const isLocalOwnedMsg =

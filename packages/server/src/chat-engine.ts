@@ -2584,7 +2584,7 @@ function handleBotTurnCompleteHandoff(
     const now = Date.now();
     let effectiveParentTlId = parentTlId;
 
-    store.mutate("dispatch_subtasks_assigned", (draft) => {
+    const dispatchedCardMsg = store.mutate("dispatch_subtasks_assigned", (draft, helpers) => {
       draft.taskLines ??= [];
       let tl = effectiveParentTlId
         ? draft.taskLines.find((t) => t.id === effectiveParentTlId)
@@ -2641,7 +2641,86 @@ function handleBotTurnCompleteHandoff(
       tl.completedAt = null;
       tl.progressPct = totalSteps > 0 ? Math.round((doneSteps / totalSteps) * 100) : 0;
       tl.updatedAt = now;
+
+      const existingWorkers = Array.isArray(tl.liveTaskCard?.workers)
+        ? tl.liveTaskCard.workers.map((w) => ({ ...w }))
+        : [];
+      const workerIdxById = new Map<string, number>(existingWorkers.map((w, idx) => [w.id, idx]));
+      for (const sub of tl.subagents) {
+        const subBot = draft.bots.find((b) => b.id === sub.botId);
+        const mappedStatus = sub.status === "done" ? "done" : sub.status === "failed" ? "failed" : "running";
+        const idx = workerIdxById.get(sub.id);
+        if (idx !== undefined) {
+          existingWorkers[idx] = {
+            ...existingWorkers[idx]!,
+            role: sub.role,
+            task: sub.summary,
+            status: mappedStatus,
+            summary: sub.summary,
+          };
+        } else {
+          workerIdxById.set(sub.id, existingWorkers.length);
+          existingWorkers.push({
+            id: sub.id,
+            role: sub.role,
+            engine: subBot?.engine ?? info.bot.engine,
+            model: subBot?.model ?? "subagent",
+            task: sub.summary,
+            status: mappedStatus,
+            summary: sub.summary,
+            startedAt: sub.startedAt,
+          });
+        }
+      }
+
+      tl.liveTaskCard = {
+        taskLineId: tl.id,
+        mode: tl.liveTaskCard?.mode ?? "parallel",
+        specEnabled: tl.liveTaskCard?.specEnabled ?? false,
+        approvalRequired: tl.liveTaskCard?.approvalRequired ?? false,
+        phase: "running",
+        leadBotId: tl.leadBotId,
+        title: tl.title,
+        startedAt: tl.liveTaskCard?.startedAt ?? tl.createdAt ?? now,
+        updatedAt: now,
+        steps: tl.steps.map((s) => ({
+          id: s.id,
+          title: s.title,
+          status: s.status,
+        })),
+        workers: existingWorkers,
+      };
+
+      const threadMsgs = (draft.messagesByThread[info.threadId] ??= []);
+      const existingCard =
+        (tl.cardMessageId ? threadMsgs.find((m) => m.id === tl.cardMessageId) : undefined) ??
+        threadMsgs.find((m) => m.kind === "task_card" && m.liveTaskCard?.taskLineId === tl.id);
+      if (existingCard) {
+        existingCard.text = tl.liveTaskCard.title;
+        existingCard.liveTaskCard = structuredClone(tl.liveTaskCard);
+        tl.cardMessageId = existingCard.id;
+        helpers.emitMessage(existingCard);
+        return structuredClone(existingCard);
+      }
+      const cardMsg: Message = {
+        id: makeId("msg"),
+        threadId: info.threadId,
+        role: "bot",
+        senderBotId: info.bot.id,
+        senderName: info.bot.name,
+        kind: "task_card",
+        text: tl.liveTaskCard.title,
+        liveTaskCard: structuredClone(tl.liveTaskCard),
+        createdAt: now,
+      };
+      threadMsgs.push(cardMsg);
+      tl.cardMessageId = cardMsg.id;
+      helpers.emitMessage(cardMsg);
+      return structuredClone(cardMsg);
     });
+    if (dispatchedCardMsg) {
+      pushMessageToP2pIfRegistered(store, info.threadId, dispatchedCardMsg);
+    }
 
     const nextVisited = new Set<string>([
       ...chain.visitedBotIds,

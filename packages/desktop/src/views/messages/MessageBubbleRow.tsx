@@ -135,10 +135,10 @@ export interface MessageBubbleRowProps {
     onEditWorkflow: () => void;
     launching?: boolean;
   };
-  /** Same-bot consecutive task chain coalescing */
-  chainHideHeader?: boolean;
-  chainCollapsible?: boolean;
-  chainCompactAvatarTop?: boolean;
+  /** Rendered as a segment inside a UnifiedBotChainBubble (no outer avatar/header/bubble shell) */
+  unifiedChainMode?: boolean;
+  unifiedChainIsFirst?: boolean;
+  unifiedChainIsLast?: boolean;
   onOpenDoc: (docId: string) => void;
   onRefresh: () => Promise<void>;
 }
@@ -191,18 +191,6 @@ export function LiveTaskStepsChecklist({
   accentColor?: string;
 }) {
   if (!steps || steps.length === 0) return null;
-  const maxVisible = 5;
-  let visible = steps;
-  if (steps.length > maxVisible) {
-    const runningIdx = steps.findIndex((s) => s.status === "running");
-    if (runningIdx >= maxVisible) {
-      const start = Math.max(0, Math.min(steps.length - maxVisible, runningIdx - 2));
-      visible = steps.slice(start, start + maxVisible);
-    } else {
-      visible = steps.slice(0, maxVisible);
-    }
-  }
-  const hiddenCount = Math.max(0, steps.length - visible.length);
 
   return (
     <div
@@ -213,7 +201,7 @@ export function LiveTaskStepsChecklist({
         minWidth: 210,
       }}
     >
-      {visible.map((step) => {
+      {steps.map((step) => {
         const isDone = step.status === "done";
         const isRunning = step.status === "running";
         const isBlocked = step.status === "blocked";
@@ -245,7 +233,7 @@ export function LiveTaskStepsChecklist({
                 className={cn(
                   "truncate",
                   isDone
-                    ? "text-[var(--ink-tertiary)] line-through decoration-[var(--edge-strong)]"
+                    ? "text-[var(--ink-secondary)]"
                     : isRunning
                       ? "font-medium text-[var(--ink-primary)]"
                       : "text-[var(--ink-secondary)]",
@@ -262,16 +250,82 @@ export function LiveTaskStepsChecklist({
           </div>
         );
       })}
-      {hiddenCount > 0 ? (
-        <div className="pl-4 text-[10.5px] text-[var(--ink-muted)]">
-          还有 {hiddenCount} 个步骤…
-        </div>
-      ) : null}
     </div>
   );
 }
 
 const STOPPED_GENERATION_MARKER = "（已手动停止生成）";
+
+export function isBotMessageHot(
+  msg: Message,
+  isStreaming: boolean,
+  botBusy?: boolean,
+  activeTaskLineIds?: ReadonlySet<string>,
+): boolean {
+  if (msg.role !== "bot") return false;
+  const raw = msg as Message & {
+    isRemoteFriend?: boolean;
+    senderFriendId?: string | null;
+    streaming?: boolean;
+    toolCalls?: RecordedToolCall[];
+  };
+  if (raw.isRemoteFriend || raw.senderFriendId) return false;
+
+  if (isStreaming || raw.streaming === true) return true;
+  if (msg.actionCard?.status === "pending") return true;
+
+  const toolCalls = Array.isArray(raw.toolCalls) ? raw.toolCalls : [];
+  const hasRunningTool = toolCalls.some((t) => t && t.status === "running");
+  if (hasRunningTool && (isStreaming || raw.streaming || botBusy || !msg.text.trim())) {
+    return true;
+  }
+
+  if ((msg.workflowSteps ?? []).some((s) => s.status === "running" || s.status === "pending")) {
+    return true;
+  }
+
+  if (msg.liveTaskCard) {
+    const card = msg.liveTaskCard;
+    if (card.phase === "awaiting_approval") return true;
+    const isTerminal = card.phase === "completed" || card.phase === "cancelled";
+    const isStaleZombie =
+      !isTerminal &&
+      Date.now() - (card.updatedAt || card.startedAt || 0) > 30 * 60_000;
+    if (!isTerminal && !isStaleZombie) return true;
+
+    const loopState = card.loopState;
+    if (
+      loopState &&
+      (loopState.status === "running" ||
+        loopState.status === "waiting_process" ||
+        loopState.status === "paused" ||
+        loopState.status === "awaiting_approval")
+    ) {
+      return true;
+    }
+
+    if (activeTaskLineIds && card.taskLineId && activeTaskLineIds.has(card.taskLineId)) {
+      return true;
+    }
+  }
+
+  const trimmed = (msg.text ?? "").trim();
+  const isStopped =
+    trimmed === STOPPED_GENERATION_MARKER || trimmed.endsWith(STOPPED_GENERATION_MARKER);
+  if (
+    !trimmed &&
+    !(msg.attachments && msg.attachments.length > 0) &&
+    !msg.actionCard &&
+    !msg.blindResult &&
+    !msg.liveTaskCard &&
+    !msg.skillShare &&
+    !isStopped
+  ) {
+    return true;
+  }
+
+  return false;
+}
 const DIGEST_TOOLS_HEADER_RE = /^\s*\[digest\]\s*[·•|/-]?\s*tools?\s*[:：]\s*([^\n]+)(?:\r?\n+|$)/i;
 
 interface RecordedToolCall {
@@ -931,73 +985,34 @@ function CompactDiffAttachments({
 function SettledScaffoldingFooter({
   toolCalls,
   narrationSegments = [],
-  workflowSteps,
-  actionCard,
-  liveTaskCard,
   isStopped,
-  modelOptions,
-  onRefresh,
 }: {
   toolCalls: RecordedToolCall[];
   narrationSegments?: string[];
-  workflowSteps?: Message["workflowSteps"];
-  actionCard?: ActionCardPayload | null;
-  liveTaskCard?: LiveTaskCardPayload | null;
   isStopped: boolean;
-  modelOptions: QuickModelOption[];
-  onRefresh: () => Promise<void>;
 }) {
   const [expanded, setExpanded] = useState(false);
 
-  const stepCount = workflowSteps?.length ?? 0;
   const narrationCount = narrationSegments.length;
-  const liveStepCount =
-    liveTaskCard?.steps?.length ??
-    liveTaskCard?.workers?.length ??
-    liveTaskCard?.claimPool?.tasks.length ??
-    0;
-  const totalToolCount = Math.max(toolCalls.length, liveTaskCard?.toolCallCount ?? 0);
-  const hasResolvedAction = Boolean(actionCard && actionCard.status !== "pending");
-  const hasSettledLiveTask = Boolean(
-    liveTaskCard &&
-      (liveTaskCard.phase === "completed" || liveTaskCard.phase === "cancelled"),
-  );
+  const totalToolCount = toolCalls.length;
 
-  if (
-    totalToolCount === 0 &&
-    narrationCount === 0 &&
-    stepCount === 0 &&
-    !hasResolvedAction &&
-    !hasSettledLiveTask &&
-    !isStopped
-  ) {
+  if (totalToolCount === 0 && narrationCount === 0 && !isStopped) {
     return null;
   }
 
   const parts: string[] = [];
   if (isStopped) {
     parts.push("已手动停止");
-  } else if (liveTaskCard?.phase === "cancelled") {
-    parts.push("已取消");
   } else {
     parts.push("已完成");
   }
 
-  const itemCount =
-    totalToolCount + narrationCount + stepCount + (totalToolCount === 0 ? liveStepCount : 0);
+  const itemCount = totalToolCount + narrationCount;
   if (itemCount > 0) {
     parts.push(`查阅 ${itemCount} 项`);
   }
-  if (hasResolvedAction && actionCard) {
-    parts.push(ACTION_STATUS_META[actionCard.status]?.label ?? "已处理");
-  }
 
-  const canExpand =
-    toolCalls.length > 0 ||
-    narrationCount > 0 ||
-    stepCount > 0 ||
-    hasResolvedAction ||
-    hasSettledLiveTask;
+  const canExpand = toolCalls.length > 0 || narrationCount > 0;
 
   return (
     <div
@@ -1051,52 +1066,6 @@ function SettledScaffoldingFooter({
                 </div>
               ))}
             </div>
-          ) : null}
-
-          {workflowSteps && workflowSteps.length > 0 ? (
-            <div className="flex flex-col gap-1 rounded-[8px] bg-[var(--bg-subtle)]/80 px-2.5 py-1.5">
-              {workflowSteps.map((step) => (
-                <div key={step.id} className="flex items-center justify-between gap-3">
-                  <span className="flex min-w-0 items-center gap-1.5 text-[var(--ink-primary)]">
-                    <span
-                      className="h-1.5 w-1.5 shrink-0 rounded-full"
-                      style={{
-                        background:
-                          step.status === "done"
-                            ? "var(--status-online)"
-                            : step.status === "running"
-                              ? "var(--accent-text)"
-                              : "var(--edge-strong)",
-                      }}
-                    />
-                    <span className="truncate">{step.title}</span>
-                  </span>
-                  <span className="shrink-0 text-[11px] text-[var(--ink-tertiary)]">
-                    {step.botName}
-                  </span>
-                </div>
-              ))}
-            </div>
-          ) : null}
-
-          {hasResolvedAction && actionCard ? (
-            <div className="flex items-center justify-between gap-2 rounded-[8px] bg-[var(--bg-subtle)]/80 px-2.5 py-1.5 text-[var(--ink-secondary)]">
-              <span className="truncate">
-                {actionCard.targetName}
-                {actionCard.actionSummary ? ` · ${actionCard.actionSummary}` : ""}
-              </span>
-              <span className="shrink-0 text-[10.5px] text-[var(--ink-tertiary)]">
-                {ACTION_STATUS_META[actionCard.status]?.label ?? actionCard.status}
-              </span>
-            </div>
-          ) : null}
-
-          {hasSettledLiveTask && liveTaskCard ? (
-            <LiveTaskCard
-              card={liveTaskCard}
-              modelOptions={modelOptions}
-              onRefresh={onRefresh}
-            />
           ) : null}
         </div>
       ) : null}
@@ -2223,6 +2192,117 @@ function ApprovalBubbleContent({
   );
 }
 
+export interface UnifiedBotChainBubbleProps {
+  firstMsg: Message;
+  bot?: Bot;
+  quoted?: Message;
+  inlineMembers?: InlineMemberEntity[];
+  isHot: boolean;
+  anyPinned?: boolean;
+  children: ReactNode;
+  liveTailFooter?: ReactNode;
+  launchActionsFooter?: ReactNode;
+}
+
+export function UnifiedBotChainBubble({
+  firstMsg,
+  bot,
+  quoted,
+  inlineMembers,
+  isHot,
+  anyPinned = false,
+  children,
+  liveTailFooter,
+  launchActionsFooter,
+}: UnifiedBotChainBubbleProps) {
+  const rawFirst = firstMsg as Message & {
+    senderAvatarShape?: Bot["avatarShape"] | null;
+    senderAvatarColor?: string | null;
+  };
+  const name = firstMsg.senderName ?? bot?.name ?? "AI";
+  const rowGutter = BOT_AVATAR + 8;
+  const botAccentColor = botInk(
+    bot ?? {
+      id: firstMsg.senderBotId ?? firstMsg.actionCard?.botId ?? firstMsg.id,
+      name,
+      avatarColor: rawFirst.senderAvatarColor ?? undefined,
+    },
+  );
+  const avatarTurnPhase: BotTurnPhase | null = isHot
+    ? bot && isActiveBotTurnPhase(bot.turnPhase)
+      ? bot.turnPhase!
+      : "thinking"
+    : null;
+
+  return (
+    <div className="flex w-full min-w-0 flex-col gap-1.5">
+      <div className="flex min-w-0 items-center gap-2" style={{ paddingLeft: rowGutter }}>
+        <span className="shrink-0 text-[var(--ink-tertiary)]" style={{ fontSize: 12.5 }}>
+          {name}
+        </span>
+        {anyPinned ? (
+          <Pin size={11} className="shrink-0" style={{ color: "var(--ink-muted)" }} />
+        ) : null}
+      </div>
+
+      {quoted ? (
+        <div style={{ paddingLeft: rowGutter }} className="flex min-w-0 max-w-full">
+          <QuotePill quoted={quoted} align="start" inlineMembers={inlineMembers} />
+        </div>
+      ) : null}
+
+      <div className="flex items-start gap-2">
+        <div className="shrink-0" style={{ width: BOT_AVATAR }}>
+          <BotAvatar
+            bot={
+              bot ?? {
+                id: firstMsg.senderBotId ?? firstMsg.actionCard?.botId ?? firstMsg.id,
+                name,
+                avatarShape: rawFirst.senderAvatarShape ?? undefined,
+                avatarColor: rawFirst.senderAvatarColor ?? undefined,
+              }
+            }
+            state={avatarTurnPhase ? (avatarStateForTurnPhase(avatarTurnPhase) ?? undefined) : undefined}
+            size={BOT_AVATAR}
+          />
+        </div>
+
+        <div
+          className="flex min-w-0 flex-col items-start gap-1.5"
+          style={{ maxWidth: `calc(100% - ${rowGutter}px)` }}
+        >
+          <div
+            className={cn(
+              "tp-msg-bubble-body flex max-w-full flex-col rounded-[16px] rounded-bl-[5px] px-3.5 py-2.5 break-words transition-all",
+              isHot ? "tp-bot-bubble-live" : "tp-bot-bubble",
+            )}
+            style={
+              {
+                fontSize: 14.5,
+                lineHeight: 1.55,
+                color: "var(--ink-primary)",
+                "--tp-bot-accent": botAccentColor,
+              } as CSSProperties
+            }
+          >
+            {children}
+            {liveTailFooter ? (
+              <div
+                className="mt-2.5 pt-2"
+                style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+              >
+                {liveTailFooter}
+              </div>
+            ) : null}
+          </div>
+
+          {launchActionsFooter}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export const MessageBubbleRow = memo(function MessageBubbleRow({
   msg,
   quoted,
@@ -2259,14 +2339,13 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
   onSendToTerminal,
   onEnterExecuteFromInterview,
   launchActions,
-  chainHideHeader = false,
-  chainCollapsible = false,
-  chainCompactAvatarTop = false,
+  unifiedChainMode = false,
+  unifiedChainIsFirst = true,
+  unifiedChainIsLast = true,
   onOpenDoc,
   onRefresh,
 }: MessageBubbleRowProps) {
   const { snapshot } = useAppState();
-  const [chainExpanded, setChainExpanded] = useState(false);
   const [copied, setCopied] = useState(false);
   const [nearBottomEdge, setNearBottomEdge] = useState(false);
   const [editing, setEditing] = useState(false);
@@ -3509,6 +3588,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
     !isRedundantTaskCardTitle;
 
   const hasPendingActionCard = Boolean(msg.actionCard && msg.actionCard.status === "pending");
+  const hasResolvedActionCard = Boolean(msg.actionCard && msg.actionCard.status !== "pending");
   const isAwaitingApproval =
     !isRemoteHuman &&
     (hasPendingActionCard || msg.liveTaskCard?.phase === "awaiting_approval");
@@ -3563,27 +3643,28 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
             ? "#3b82f6"
             : "var(--ink-primary)";
 
-  const activeLiveTaskLine = (() => {
+  const matchedTaskLine = (() => {
     if (isRemoteHuman) return null;
-    const candidates = snapshot.taskLines.filter(
-      (tl) =>
-        tl.threadId === msg.threadId &&
-        (tl.status === "running" || tl.status === "waiting_user") &&
-        Array.isArray(tl.steps) &&
-        tl.steps.length > 0,
+    const threadLines = snapshot.taskLines.filter(
+      (tl) => tl.threadId === msg.threadId && Array.isArray(tl.steps) && tl.steps.length > 0,
     );
-    if (candidates.length === 0) return null;
-    const byMsg = candidates.find(
+    if (threadLines.length === 0) return null;
+    // Direct link to this message (keep visible even after completion so subtasks never collapse/vanish)
+    const byMsg = threadLines.find(
       (tl) =>
         tl.cardMessageId === msg.id ||
         (msg.liveTaskCard?.taskLineId && tl.id === msg.liveTaskCard.taskLineId),
     );
     if (byMsg) return byMsg;
+    const activeCandidates = threadLines.filter(
+      (tl) => tl.status === "running" || tl.status === "waiting_user",
+    );
+    if (activeCandidates.length === 0) return null;
     if (effectiveBot?.id) {
-      const byBot = candidates.find((tl) => tl.leadBotId === effectiveBot.id);
+      const byBot = activeCandidates.find((tl) => tl.leadBotId === effectiveBot.id);
       if (byBot) return byBot;
     }
-    return candidates.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))[0] ?? null;
+    return activeCandidates.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))[0] ?? null;
   })();
 
   const hasRunningToolLive = Boolean(runningTool) && (isMessageLiveGenerating || Boolean(effectiveBot?.busy) || !msg.text.trim());
@@ -3638,17 +3719,15 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
 
   const hasSettledScaffolding =
     !isRemoteHuman &&
-    (toolCalls.length > 0 ||
-      narrationSegments.length > 0 ||
-      (msg.workflowSteps?.length ?? 0) > 0 ||
-      Boolean(msg.actionCard && msg.actionCard.status !== "pending") ||
-      Boolean(
-        msg.liveTaskCard &&
-          (isStaleZombieLiveTask ||
-            msg.liveTaskCard.phase === "completed" ||
-            msg.liveTaskCard.phase === "cancelled"),
-      ) ||
-      isStopped);
+    (toolCalls.length > 0 || narrationSegments.length > 0 || isStopped);
+
+  const hasWorkflowSteps = Boolean(msg.workflowSteps && msg.workflowSteps.length > 0);
+  const hasVisibleTaskLineSteps = Boolean(
+    !msg.liveTaskCard &&
+      matchedTaskLine &&
+      matchedTaskLine.steps.length > 0 &&
+      (isLiveDraft || matchedTaskLine.cardMessageId === msg.id),
+  );
 
   const shouldRenderBotBubble =
     !isRemoteHuman &&
@@ -3657,6 +3736,10 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
       hasTextBody ||
       matchedDiffs.length > 0 ||
       hasSettledScaffolding ||
+      hasWorkflowSteps ||
+      hasVisibleTaskLineSteps ||
+      hasResolvedActionCard ||
+      Boolean(msg.liveTaskCard) ||
       Boolean(loopState));
 
   const botAccentColor = !isRemoteHuman
@@ -3728,11 +3811,16 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
     ) : null;
 
   const canBotInlineTime =
+    !unifiedChainMode &&
     !isRemoteHuman &&
     shouldRenderBotBubble &&
     !isLiveDraft &&
     !isAwaitingApproval &&
     !loopState &&
+    !msg.liveTaskCard &&
+    !hasWorkflowSteps &&
+    !hasVisibleTaskLineSteps &&
+    !hasResolvedActionCard &&
     hasTextBody &&
     matchedDiffs.length === 0 &&
     !hasSettledScaffolding &&
@@ -3754,6 +3842,482 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
       {bubbleTime}
     </span>
   ) : undefined;
+
+  const botBubbleInnerContent = canBotInlineTime ? (
+    <div className="tp-inline-ts-wrap">
+      <StreamingMarkdown
+        text={bodyText}
+        isStreaming={false}
+        trailingSpacer={opponentTimeSpacer}
+        inlineMembers={effectiveInlineMembers}
+        onMentionBot={onMentionBot}
+        onPreviewLocalFile={handlePreviewLocalFile}
+        onForwardLocalFile={handleForwardLocalFile}
+        onSendToTerminal={onSendToTerminal}
+      />
+      <span className="tp-inline-ts-badge tp-tabular text-[var(--ink-muted)]">
+        {bubbleTime}
+      </span>
+    </div>
+  ) : (
+    <div className="flex flex-col gap-2">
+      {isLiveDraft ? (
+        <div className="flex min-w-0 items-center gap-1.5 text-[11.5px] font-medium text-[var(--ink-secondary)]">
+          <span
+            aria-hidden="true"
+            className="h-1.5 w-1.5 shrink-0 rounded-full animate-pulse"
+            style={{ background: botAccentColor ?? activeBotPhaseDotColor }}
+          />
+          <span className="truncate">{liveDraftHeaderLabel}</span>
+        </div>
+      ) : null}
+
+      {hasVisibleTaskLineSteps && matchedTaskLine ? (
+        <LiveTaskStepsChecklist
+          steps={matchedTaskLine.steps}
+          accentColor={botAccentColor}
+        />
+      ) : null}
+
+      {loopState ? (
+        <LoopStatusBar
+          loopState={loopState}
+          threadId={msg.threadId}
+          onRefresh={onRefresh}
+        />
+      ) : null}
+
+      {isLiveDraft && toolCalls.length > 0 ? <LiveToolTicker toolCalls={toolCalls} /> : null}
+
+      {hasWorkflowSteps && msg.workflowSteps ? (
+        <div
+          className="flex flex-col gap-1 rounded-[10px] px-2.5 py-1.5"
+          style={{
+            background: "var(--bg-subtle)",
+            border: "0.5px solid var(--edge-hairline)",
+            minWidth: 240,
+          }}
+        >
+          {msg.workflowSteps.map((step) => {
+            const isDone = step.status === "done";
+            const isRunning = step.status === "running";
+            return (
+              <div
+                key={step.id}
+                className="flex items-center justify-between gap-3 text-[12px]"
+              >
+                <span className="flex min-w-0 items-center gap-1.5">
+                  {isDone ? (
+                    <Check size={11} className="shrink-0 text-[var(--status-online)]" />
+                  ) : (
+                    <span
+                      className={cn(
+                        "h-1.5 w-1.5 shrink-0 rounded-full",
+                        isRunning && "animate-pulse",
+                      )}
+                      style={{
+                        background: isRunning
+                          ? (botAccentColor ?? "var(--ink-primary)")
+                          : "var(--edge-strong)",
+                      }}
+                    />
+                  )}
+                  <span
+                    className={cn(
+                      "truncate",
+                      isRunning ? "font-medium text-[var(--ink-primary)]" : "text-[var(--ink-secondary)]",
+                    )}
+                  >
+                    {step.title}
+                  </span>
+                </span>
+                <span className="shrink-0 text-[11px] text-[var(--ink-tertiary)]">
+                  {step.botName}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      ) : null}
+
+      {msg.liveTaskCard ? (
+        <LiveTaskCard
+          key={msg.liveTaskCard.taskLineId || msg.id}
+          card={msg.liveTaskCard}
+          modelOptions={modelOptions ?? []}
+          onRefresh={onRefresh}
+          canApprove={canApproveLiveTask}
+          approverOwnerName={liveTaskLeadBot?.ownerName}
+        />
+      ) : null}
+
+      {hasTextBody ? (
+        <StreamingMarkdown
+          text={bodyText}
+          isStreaming={isLiveDraft ? isStreaming : false}
+          inlineMembers={effectiveInlineMembers}
+          onMentionBot={onMentionBot}
+          onPreviewLocalFile={handlePreviewLocalFile}
+          onForwardLocalFile={handleForwardLocalFile}
+          onSendToTerminal={onSendToTerminal}
+        />
+      ) : null}
+
+      {hasPendingActionCard && msg.actionCard ? (
+        msg.actionCard.kind === "email_send_confirm" ? (
+          <EmailSendConfirmCard card={msg.actionCard} onResolved={onRefresh} />
+        ) : msg.actionCard.kind === "login_challenge" ? (
+          <LoginChallengeCard card={msg.actionCard} onResolved={onRefresh} />
+        ) : (
+          <ApprovalBubbleContent
+            card={msg.actionCard}
+            localActorIds={localActorIds}
+            isRemoteBot={isRemoteBot}
+            ownerName={resolvedBot?.ownerName}
+            onResolve={(decision) => onResolveCard(msg.actionCard!.id, decision)}
+          />
+        )
+      ) : null}
+
+      {hasResolvedActionCard && msg.actionCard ? (
+        <div
+          className="inline-flex max-w-full items-center gap-1.5 self-start rounded-[8px] px-2.5 py-1 text-[11.5px] text-[var(--ink-secondary)]"
+          style={{
+            background: "color-mix(in srgb, var(--bg-subtle) 82%, transparent)",
+            border: "0.5px solid var(--edge-hairline)",
+          }}
+        >
+          {msg.actionCard.status === "denied" ? (
+            <ShieldAlert size={11} className="shrink-0 text-[var(--status-danger)]" />
+          ) : (
+            <Check size={11} className="shrink-0 text-[var(--status-online)]" />
+          )}
+          <span className="shrink-0 font-medium text-[var(--ink-primary)]">
+            {ACTION_STATUS_META[msg.actionCard.status]?.label ?? "已处理"}
+          </span>
+          {msg.actionCard.targetName ? (
+            <>
+              <span className="shrink-0 text-[var(--ink-muted)]">·</span>
+              <span className="truncate">{msg.actionCard.targetName}</span>
+            </>
+          ) : null}
+          {msg.actionCard.actionSummary && msg.actionCard.actionSummary !== msg.actionCard.targetName ? (
+            <span className="truncate text-[var(--ink-tertiary)]">
+              {msg.actionCard.actionSummary}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
+
+      {matchedDiffs.length > 0 ? (
+        <CompactDiffAttachments
+          diffs={matchedDiffs}
+          onResolveReview={onResolveReview}
+          onPreviewDiff={onPreviewDiff}
+          onFocusLiveSurface={onFocusLiveSurface}
+          onOpenDoc={onOpenDoc}
+          onRefresh={onRefresh}
+        />
+      ) : null}
+
+      {!isLiveDraft ? (
+        <SettledScaffoldingFooter
+          toolCalls={toolCalls}
+          narrationSegments={narrationSegments}
+          isStopped={isStopped}
+        />
+      ) : null}
+    </div>
+  );
+
+  const guardrailComposerBlock =
+    guardrailOpen && msg.role === "bot" && !isRemoteHuman ? (
+      <div
+        ref={guardrailPopoverRef}
+        role="dialog"
+        aria-label="沉淀护栏"
+        className="mt-1 flex w-full max-w-[440px] flex-col gap-2 rounded-[12px] p-2.5"
+        style={{
+          background: "var(--bg-elevated)",
+          border: "0.5px solid var(--edge-strong)",
+          boxShadow: "var(--shadow-popover)",
+        }}
+      >
+        <input
+          type="text"
+          autoFocus
+          value={guardrailNote}
+          disabled={guardrailSaving}
+          placeholder="输入一句大白话，如：不要动 seed-studio.ts / 改完前端必须先跑验收"
+          onChange={(e) => {
+            setGuardrailNote(e.target.value);
+            if (guardrailError) setGuardrailError(null);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+              e.preventDefault();
+              void handleSubmitGuardrail();
+            } else if (e.key === "Escape") {
+              e.preventDefault();
+              if (!guardrailSaving) setGuardrailOpen(false);
+            }
+          }}
+          className="h-8 w-full rounded-[8px] px-2.5 text-[12.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] outline-none focus:ring-1 focus:ring-[var(--ink-primary)]/20"
+          style={{
+            background: "var(--bg-subtle)",
+            border: "0.5px solid var(--edge-hairline)",
+          }}
+        />
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          {effectiveProjectId ? (
+            <div
+              role="group"
+              aria-label="护栏作用范围"
+              className="inline-flex items-center rounded-[7px] p-0.5"
+              style={{
+                background: "var(--bg-subtle)",
+                border: "0.5px solid var(--edge-hairline)",
+              }}
+            >
+              <button
+                type="button"
+                disabled={guardrailSaving}
+                onClick={() => setGuardrailScope("bot")}
+                className={cn(
+                  "h-6 rounded-[5.5px] border-0 px-2 text-[11px] transition-colors cursor-pointer outline-none",
+                  guardrailScope === "bot"
+                    ? "bg-[var(--bg-elevated)] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
+                    : "bg-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
+                )}
+              >
+                仅此 Bot
+              </button>
+              <button
+                type="button"
+                disabled={guardrailSaving}
+                onClick={() => setGuardrailScope("project")}
+                className={cn(
+                  "h-6 rounded-[5.5px] border-0 px-2 text-[11px] transition-colors cursor-pointer outline-none",
+                  guardrailScope === "project"
+                    ? "bg-[var(--bg-elevated)] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
+                    : "bg-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
+                )}
+              >
+                当前项目
+              </button>
+            </div>
+          ) : (
+            <span className="inline-flex items-center gap-1 text-[11px] text-[var(--ink-muted)]">
+              <Shield size={11} />
+              <span>仅此 Bot</span>
+            </span>
+          )}
+
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              disabled={guardrailSaving}
+              onClick={() => setGuardrailOpen(false)}
+              className="h-6.5 rounded-[7px] border-0 bg-transparent px-2 text-[11.5px] text-[var(--ink-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer outline-none"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              disabled={guardrailSaving || !guardrailNote.trim()}
+              onClick={() => void handleSubmitGuardrail()}
+              className={cn(
+                "tp-press inline-flex h-6.5 items-center gap-1 rounded-[7px] border-0 px-2.5 text-[11.5px] font-medium outline-none transition-opacity",
+                guardrailSaving || !guardrailNote.trim()
+                  ? "cursor-not-allowed bg-[var(--ink-primary)] text-[var(--bg-canvas)] opacity-45"
+                  : "cursor-pointer bg-[var(--ink-primary)] text-[var(--bg-canvas)] hover:opacity-90",
+              )}
+            >
+              {guardrailSaving ? (
+                <Loader2 size={11.5} className="animate-spin" />
+              ) : (
+                <Shield size={11.5} />
+              )}
+              <span>沉淀护栏</span>
+            </button>
+          </div>
+        </div>
+        {guardrailError ? (
+          <div className="text-[11px] text-red-500">{guardrailError}</div>
+        ) : null}
+      </div>
+    ) : null;
+
+  if (unifiedChainMode && !isRemoteHuman) {
+    const showSegmentFooter =
+      reactions.length > 0 || (unifiedChainIsLast && Boolean(bubbleTime || cacheHitBadge));
+
+    return (
+      <div
+        id={`msg-${msg.id}`}
+        data-message-id={msg.id}
+        onClick={
+          multiSelectMode
+            ? (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                onToggleSelect?.(msg.id);
+              }
+            : undefined
+        }
+        onMouseEnter={(e) => {
+          setNearBottomEdge(e.currentTarget.getBoundingClientRect().bottom > window.innerHeight - 130);
+        }}
+        className={cn(
+          "group relative flex w-full min-w-0 items-start gap-2 overflow-visible transition-colors hover:z-20 focus-within:z-20",
+          !unifiedChainIsFirst && "mt-2.5 border-t border-[var(--edge-hairline)]/65 pt-2.5",
+          searchRingClass && "rounded-[10px] px-1.5 py-1 -mx-1.5",
+          searchRingClass,
+          keepToolsVisible && "z-20",
+          multiSelectMode && "cursor-pointer rounded-[10px] px-1.5 py-1 -mx-1.5 hover:bg-[var(--bg-hover)]/60",
+          multiSelectMode && isSelected && "bg-[var(--bg-active)]/55",
+        )}
+      >
+        {multiSelectMode ? (
+          <div className="mt-0.5 shrink-0">
+            <MultiSelectCheckbox checked={isSelected} />
+          </div>
+        ) : null}
+
+        <div className={cn("relative flex min-w-0 flex-1 flex-col gap-2", multiSelectMode && "pointer-events-none")}>
+          {attachments.length > 0 ? (
+            <div className="flex max-w-full items-start gap-2">
+              <MessageAttachmentsList
+                attachments={attachments}
+                align="start"
+                isRemoteMessage={false}
+                projectId={effectiveProjectId}
+                onOpenPreview={setPreviewAttachment}
+                onForwardAttachment={handleOpenForwardAttachment}
+                onRefresh={onRefresh}
+              />
+            </div>
+          ) : null}
+
+          {shouldRenderBotBubble ? botBubbleInnerContent : null}
+
+          {msg.interviewSession ? (
+            <InterviewCard
+              session={msg.interviewSession}
+              onRefresh={onRefresh}
+              onEnterExecute={onEnterExecuteFromInterview}
+            />
+          ) : null}
+
+          {msg.blindResult &&
+          !(msg.liveTaskCard && msg.liveTaskCard.phase === "completed" && msg.liveTaskCard.blindResult) ? (
+            <BlindResultFooter
+              blindResult={msg.blindResult}
+              taskLineId={msg.liveTaskCard?.taskLineId ?? blindTaskLineId ?? null}
+              onRefresh={onRefresh}
+            />
+          ) : null}
+
+          {skill ? (
+            <SkillShareCard
+              messageId={msg.id}
+              threadId={msg.threadId}
+              skill={skill}
+              installed={skillInstalled}
+              onRefresh={onRefresh}
+            />
+          ) : null}
+
+          {showSegmentFooter ? (
+            <div className="mt-0.5 flex flex-wrap items-end justify-between gap-x-2.5 gap-y-1">
+              {reactions.length > 0 ? (
+                <MessageReactionsBar
+                  reactions={reactions}
+                  localActorIds={localActorIds}
+                  align="start"
+                  onToggle={(emoji) => void handleToggleReaction(emoji)}
+                />
+              ) : (
+                <span />
+              )}
+              {unifiedChainIsLast && (bubbleTime || cacheHitBadge) ? (
+                <div className="ml-auto flex shrink-0 items-center gap-1.5">
+                  {cacheHitBadge}
+                  {bubbleTime ? (
+                    <span className="tp-tabular shrink-0 text-[10.5px] leading-none text-[var(--ink-muted)] select-none">
+                      {bubbleTime}
+                    </span>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
+          {guardrailComposerBlock}
+
+          {guardrailBadge ? (
+            <div
+              className="mt-0.5 inline-flex self-start items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)]"
+              style={{
+                background: "var(--bg-subtle)",
+                border: "0.5px solid var(--edge-hairline)",
+              }}
+            >
+              <Check size={11} style={{ color: "var(--status-online)" }} />
+              <span>{guardrailBadge}</span>
+            </div>
+          ) : null}
+
+          {!multiSelectMode ? (
+            <div
+              className={cn(
+                "pointer-events-none absolute right-0 -top-2 z-20 transition-opacity",
+                keepToolsVisible
+                  ? "pointer-events-auto opacity-100"
+                  : "opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100",
+              )}
+            >
+              <div
+                className="tp-hover-action-bar relative flex max-w-full flex-wrap items-center gap-0.5 rounded-[16px] px-1.5 py-0.5 text-[var(--ink-tertiary)]"
+                style={{
+                  background: "color-mix(in srgb, var(--bg-elevated) 96%, transparent)",
+                  border: "0.5px solid var(--edge-strong)",
+                  boxShadow: "0 4px 14px rgba(0, 0, 0, 0.08)",
+                  backdropFilter: "blur(10px)",
+                }}
+              >
+                {tools}
+              </div>
+            </div>
+          ) : null}
+        </div>
+
+        <FilePreviewModal
+          target={
+            previewLocalFile
+              ? previewLocalFile
+              : previewAttachment
+                ? {
+                    attachment: previewAttachment,
+                    sourceThreadId: msg.threadId,
+                    messageId: msg.id,
+                  }
+                : null
+          }
+          onClose={() => {
+            setPreviewAttachment(null);
+            setPreviewLocalFile(null);
+          }}
+          onRefresh={onRefresh}
+        />
+        <ForwardMessageModal
+          target={forwardTarget}
+          currentThreadId={msg.threadId}
+          onClose={() => setForwardTarget(null)}
+        />
+      </div>
+    );
+  }
 
   return (
     <div
@@ -3784,101 +4348,27 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
         </div>
       ) : null}
       <div className={cn("relative flex min-w-0 flex-1 flex-col gap-1.5", multiSelectMode && "pointer-events-none")}>
-        {!chainHideHeader ? (
-          <div className="flex min-w-0 items-center gap-2" style={{ paddingLeft: rowGutter }}>
-            <span
-              className={cn(
-                "shrink-0",
-                isRemoteHuman ? "font-medium text-[var(--ink-secondary)]" : "text-[var(--ink-tertiary)]",
-              )}
-              style={{ fontSize: 12.5 }}
-            >
-              {name}
-            </span>
-            {msg.pinned ? <Pin size={11} className="shrink-0" style={{ color: "var(--ink-muted)" }} /> : null}
-          </div>
-        ) : null}
+        <div className="flex min-w-0 items-center gap-2" style={{ paddingLeft: rowGutter }}>
+          <span
+            className={cn(
+              "shrink-0",
+              isRemoteHuman ? "font-medium text-[var(--ink-secondary)]" : "text-[var(--ink-tertiary)]",
+            )}
+            style={{ fontSize: 12.5 }}
+          >
+            {name}
+          </span>
+          {msg.pinned ? <Pin size={11} className="shrink-0" style={{ color: "var(--ink-muted)" }} /> : null}
+        </div>
         {quoted ? (
           <div style={{ paddingLeft: rowGutter }} className="flex min-w-0 max-w-full">
             <QuotePill quoted={quoted} align="start" inlineMembers={effectiveInlineMembers} />
           </div>
         ) : null}
 
-        {chainCollapsible &&
-        !chainExpanded &&
-        !isRemoteHuman &&
-        !isLiveDraft &&
-        !isAwaitingApproval &&
-        !isSearchMatch &&
-        !isFlashHighlighted &&
-        !multiSelectMode ? (
-          <div className={cn("flex gap-2", chainCompactAvatarTop ? "items-start" : "items-center")}>
-            <div className="shrink-0" style={{ width: rowAvatarSize }}>
-              {!chainHideHeader ? (
-                <BotAvatar
-                  bot={
-                    resolvedBot ?? {
-                      id: msg.senderBotId ?? msg.actionCard?.botId ?? msg.id,
-                      name,
-                      avatarShape: rawMsg.senderAvatarShape ?? undefined,
-                      avatarColor: rawMsg.senderAvatarColor ?? undefined,
-                    }
-                  }
-                  state={activeBotTurnPhase ? (avatarStateForTurnPhase(activeBotTurnPhase) ?? undefined) : undefined}
-                  size={BOT_AVATAR}
-                />
-              ) : null}
-            </div>
-            <button
-              type="button"
-              onClick={() => setChainExpanded(true)}
-              className="inline-flex max-w-full items-center gap-1.5 rounded-[10px] px-2.5 py-1 text-left text-[11.5px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
-              style={{
-                background: "color-mix(in srgb, var(--bg-subtle) 78%, transparent)",
-                border: "0.5px solid var(--edge-hairline)",
-              }}
-            >
-              <Check size={11} className="shrink-0 text-[var(--status-online)]" />
-              <span className="truncate">
-                {(() => {
-                  const summaryParts: string[] = [];
-                  if (msg.actionCard && msg.actionCard.status !== "pending") {
-                    const statusLbl = ACTION_STATUS_META[msg.actionCard.status]?.label ?? "已批准";
-                    summaryParts.push(statusLbl);
-                    if (msg.actionCard.targetName) summaryParts.push(msg.actionCard.targetName);
-                  } else {
-                    const cleanSnippet = bodyText.replace(/\s+/g, " ").trim();
-                    summaryParts.push(cleanSnippet ? cleanSnippet.slice(0, 48) + (cleanSnippet.length > 48 ? "…" : "") : "已完成阶段步骤");
-                  }
-                  const count =
-                    Math.max(toolCalls.length, msg.liveTaskCard?.toolCallCount ?? 0) +
-                    narrationSegments.length +
-                    (msg.workflowSteps?.length ?? 0) +
-                    (matchedDiffs.length > 0 ? matchedDiffs.length : 0);
-                  if (count > 0) summaryParts.push(`查阅 ${count} 项`);
-                  return summaryParts.join(" · ");
-                })()}
-              </span>
-              <ChevronRight size={11.5} className="shrink-0 text-[var(--ink-muted)]" />
-            </button>
-          </div>
-        ) : (
-        <>
-        {chainCollapsible && chainExpanded ? (
-          <div style={{ paddingLeft: rowGutter }} className="flex items-center">
-            <button
-              type="button"
-              onClick={() => setChainExpanded(false)}
-              className="inline-flex items-center gap-1 border-0 bg-transparent p-0 text-[11px] text-[var(--ink-muted)] hover:text-[var(--ink-secondary)] cursor-pointer"
-            >
-              <ChevronDown size={11} />
-              <span>收起过程消息</span>
-            </button>
-          </div>
-        ) : null}
-        <div className={cn("flex gap-2", chainCompactAvatarTop ? "items-start" : "items-end")}>
+        <div className="flex items-end gap-2">
           <div className="shrink-0" style={{ width: rowAvatarSize }}>
-            {chainHideHeader && !isRemoteHuman ? null : isRemoteHuman ? (
+            {isRemoteHuman ? (
               remoteFriendId ? (
                 <button
                   type="button"
@@ -3908,7 +4398,13 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
                     avatarColor: rawMsg.senderAvatarColor ?? undefined,
                   }
                 }
-                state={activeBotTurnPhase ? (avatarStateForTurnPhase(activeBotTurnPhase) ?? undefined) : undefined}
+                state={
+                  activeBotTurnPhase
+                    ? (avatarStateForTurnPhase(activeBotTurnPhase) ?? undefined)
+                    : isLiveDraft || isAwaitingApproval
+                      ? (avatarStateForTurnPhase(isAwaitingApproval ? "waiting_approval" : "thinking") ?? undefined)
+                      : undefined
+                }
                 size={BOT_AVATAR}
               />
             )}
@@ -3996,11 +4492,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
               <div
                 className={cn(
                   "tp-msg-bubble-body max-w-full rounded-[16px] rounded-bl-[5px] px-3.5 py-2.5 break-words transition-all",
-                  isAwaitingApproval
-                    ? "tp-bot-bubble-approval"
-                    : isLiveDraft
-                      ? "tp-bot-bubble-live"
-                      : "tp-bot-bubble",
+                  isLiveDraft || isAwaitingApproval ? "tp-bot-bubble-live" : "tp-bot-bubble",
                   searchRingClass,
                 )}
                 style={
@@ -4012,215 +4504,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
                   } as CSSProperties
                 }
               >
-                {/* State 1 — Live Draft Bubble */}
-                {isLiveDraft ? (
-                  <div className="flex flex-col gap-2">
-                    <div className="flex min-w-0 items-center gap-1.5 text-[11.5px] font-medium text-[var(--ink-secondary)]">
-                      <span
-                        aria-hidden="true"
-                        className="h-1.5 w-1.5 shrink-0 rounded-full animate-pulse"
-                        style={{ background: botAccentColor ?? activeBotPhaseDotColor }}
-                      />
-                      <span className="truncate">{liveDraftHeaderLabel}</span>
-                    </div>
-
-                    {!hasActiveLiveTask &&
-                    activeLiveTaskLine &&
-                    activeLiveTaskLine.steps.length > 0 ? (
-                      <LiveTaskStepsChecklist
-                        steps={activeLiveTaskLine.steps}
-                        accentColor={botAccentColor}
-                      />
-                    ) : null}
-
-                    {loopState ? (
-                      <LoopStatusBar
-                        loopState={loopState}
-                        threadId={msg.threadId}
-                        onRefresh={onRefresh}
-                      />
-                    ) : null}
-
-                    {toolCalls.length > 0 ? <LiveToolTicker toolCalls={toolCalls} /> : null}
-
-                    {msg.workflowSteps && msg.workflowSteps.length > 0 ? (
-                      <div
-                        className="flex flex-col gap-1 rounded-[10px] px-2.5 py-1.5"
-                        style={{
-                          background: "var(--bg-subtle)",
-                          border: "0.5px solid var(--edge-hairline)",
-                          minWidth: 240,
-                        }}
-                      >
-                        {msg.workflowSteps.map((step) => (
-                          <div
-                            key={step.id}
-                            className="flex items-center justify-between gap-3 text-[12px]"
-                          >
-                            <span className="flex min-w-0 items-center gap-1.5">
-                              <span
-                                className={cn(
-                                  "h-1.5 w-1.5 shrink-0 rounded-full",
-                                  step.status === "running" && "animate-pulse",
-                                )}
-                                style={{
-                                  background:
-                                    step.status === "done"
-                                      ? "var(--status-online)"
-                                      : step.status === "running"
-                                        ? "var(--ink-primary)"
-                                        : "var(--edge-strong)",
-                                }}
-                              />
-                              <span className="truncate">{step.title}</span>
-                            </span>
-                            <span className="shrink-0 text-[11px] text-[var(--ink-tertiary)]">
-                              {step.botName}
-                            </span>
-                          </div>
-                        ))}
-                      </div>
-                    ) : null}
-
-                    {hasActiveLiveTask && msg.liveTaskCard ? (
-                      <LiveTaskCard
-                        card={msg.liveTaskCard}
-                        modelOptions={modelOptions ?? []}
-                        onRefresh={onRefresh}
-                      />
-                    ) : null}
-
-                    {hasTextBody ? (
-                      <StreamingMarkdown
-                        text={bodyText}
-                        isStreaming={isStreaming}
-                        inlineMembers={effectiveInlineMembers}
-                        onMentionBot={onMentionBot}
-                        onPreviewLocalFile={handlePreviewLocalFile}
-                        onForwardLocalFile={handleForwardLocalFile}
-                        onSendToTerminal={onSendToTerminal}
-                      />
-                    ) : null}
-                  </div>
-                ) : isAwaitingApproval ? (
-                  /* State 2 — Approval Bubble */
-                  <div className="flex flex-col gap-2.5">
-                    {hasTextBody ? (
-                      <StreamingMarkdown
-                        text={bodyText}
-                        isStreaming={false}
-                        inlineMembers={effectiveInlineMembers}
-                        onMentionBot={onMentionBot}
-                        onPreviewLocalFile={handlePreviewLocalFile}
-                        onForwardLocalFile={handleForwardLocalFile}
-                        onSendToTerminal={onSendToTerminal}
-                      />
-                    ) : null}
-
-                    {hasPendingActionCard && msg.actionCard ? (
-                      msg.actionCard.kind === "email_send_confirm" ? (
-                        <EmailSendConfirmCard card={msg.actionCard} onResolved={onRefresh} />
-                      ) : msg.actionCard.kind === "login_challenge" ? (
-                        <LoginChallengeCard card={msg.actionCard} onResolved={onRefresh} />
-                      ) : (
-                        <ApprovalBubbleContent
-                          card={msg.actionCard}
-                          localActorIds={localActorIds}
-                          isRemoteBot={isRemoteBot}
-                          ownerName={resolvedBot?.ownerName}
-                          onResolve={(decision) => onResolveCard(msg.actionCard!.id, decision)}
-                        />
-                      )
-                    ) : null}
-
-                    {msg.liveTaskCard?.phase === "awaiting_approval" ? (
-                      <LiveTaskCard
-                        card={msg.liveTaskCard}
-                        modelOptions={modelOptions ?? []}
-                        onRefresh={onRefresh}
-                        canApprove={canApproveLiveTask}
-                        approverOwnerName={liveTaskLeadBot?.ownerName}
-                      />
-                    ) : null}
-                  </div>
-                ) : canBotInlineTime ? (
-                  /* State 3a — Settled Final Bot Bubble with inline trailing timestamp */
-                  <div className="tp-inline-ts-wrap">
-                    <StreamingMarkdown
-                      text={bodyText}
-                      isStreaming={false}
-                      trailingSpacer={opponentTimeSpacer}
-                      inlineMembers={effectiveInlineMembers}
-                      onMentionBot={onMentionBot}
-                      onPreviewLocalFile={handlePreviewLocalFile}
-                      onForwardLocalFile={handleForwardLocalFile}
-                      onSendToTerminal={onSendToTerminal}
-                    />
-                    <span className="tp-inline-ts-badge tp-tabular text-[var(--ink-muted)]">
-                      {bubbleTime}
-                    </span>
-                  </div>
-                ) : (
-                  /* State 3b — Settled Final Bot Bubble with diffs / scaffolding / block tail */
-                  <div className="flex flex-col">
-                    {loopState ? (
-                      <div className="mb-2">
-                        <LoopStatusBar
-                          loopState={loopState}
-                          threadId={msg.threadId}
-                          onRefresh={onRefresh}
-                        />
-                      </div>
-                    ) : null}
-
-                    {hasTextBody ? (
-                      <StreamingMarkdown
-                        text={bodyText}
-                        isStreaming={false}
-                        inlineMembers={effectiveInlineMembers}
-                        onMentionBot={onMentionBot}
-                        onPreviewLocalFile={handlePreviewLocalFile}
-                        onForwardLocalFile={handleForwardLocalFile}
-                        onSendToTerminal={onSendToTerminal}
-                      />
-                    ) : null}
-
-                    <CompactDiffAttachments
-                      diffs={matchedDiffs}
-                      onResolveReview={onResolveReview}
-                      onPreviewDiff={onPreviewDiff}
-                      onFocusLiveSurface={onFocusLiveSurface}
-                      onOpenDoc={onOpenDoc}
-                      onRefresh={onRefresh}
-                    />
-
-                    {!hasTextBody &&
-                    msg.kind === "task_card" &&
-                    msg.liveTaskCard &&
-                    (isStaleZombieLiveTask ||
-                      msg.liveTaskCard.phase === "completed" ||
-                      msg.liveTaskCard.phase === "cancelled") ? (
-                      <div className="my-0.5">
-                        <LiveTaskCard
-                          card={msg.liveTaskCard}
-                          modelOptions={modelOptions ?? []}
-                          onRefresh={onRefresh}
-                        />
-                      </div>
-                    ) : (
-                      <SettledScaffoldingFooter
-                        toolCalls={toolCalls}
-                        narrationSegments={narrationSegments}
-                        workflowSteps={msg.workflowSteps}
-                        actionCard={msg.actionCard}
-                        liveTaskCard={msg.liveTaskCard}
-                        isStopped={isStopped}
-                        modelOptions={modelOptions ?? []}
-                        onRefresh={onRefresh}
-                      />
-                    )}
-                  </div>
-                )}
+                {botBubbleInnerContent}
 
                 {!canBotInlineTime ? (
                   botReactionsInsideBubble ? (
@@ -4299,122 +4583,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
             ) : null}
 
             {/* Poteto 1-Click Inline Guardrail Composer / Nudge / Confirmation */}
-            {guardrailOpen && msg.role === "bot" && !isRemoteHuman ? (
-              <div
-                ref={guardrailPopoverRef}
-                role="dialog"
-                aria-label="沉淀护栏"
-                className="mt-1 flex w-full max-w-[440px] flex-col gap-2 rounded-[12px] p-2.5"
-                style={{
-                  background: "var(--bg-elevated)",
-                  border: "0.5px solid var(--edge-strong)",
-                  boxShadow: "var(--shadow-popover)",
-                }}
-              >
-                <input
-                  type="text"
-                  autoFocus
-                  value={guardrailNote}
-                  disabled={guardrailSaving}
-                  placeholder="输入一句大白话，如：不要动 seed-studio.ts / 改完前端必须先跑验收"
-                  onChange={(e) => {
-                    setGuardrailNote(e.target.value);
-                    if (guardrailError) setGuardrailError(null);
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-                      e.preventDefault();
-                      void handleSubmitGuardrail();
-                    } else if (e.key === "Escape") {
-                      e.preventDefault();
-                      if (!guardrailSaving) setGuardrailOpen(false);
-                    }
-                  }}
-                  className="h-8 w-full rounded-[8px] px-2.5 text-[12.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] outline-none focus:ring-1 focus:ring-[var(--ink-primary)]/20"
-                  style={{
-                    background: "var(--bg-subtle)",
-                    border: "0.5px solid var(--edge-hairline)",
-                  }}
-                />
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  {effectiveProjectId ? (
-                    <div
-                      role="group"
-                      aria-label="护栏作用范围"
-                      className="inline-flex items-center rounded-[7px] p-0.5"
-                      style={{
-                        background: "var(--bg-subtle)",
-                        border: "0.5px solid var(--edge-hairline)",
-                      }}
-                    >
-                      <button
-                        type="button"
-                        disabled={guardrailSaving}
-                        onClick={() => setGuardrailScope("bot")}
-                        className={cn(
-                          "h-6 rounded-[5.5px] border-0 px-2 text-[11px] transition-colors cursor-pointer outline-none",
-                          guardrailScope === "bot"
-                            ? "bg-[var(--bg-elevated)] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
-                            : "bg-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
-                        )}
-                      >
-                        仅此 Bot
-                      </button>
-                      <button
-                        type="button"
-                        disabled={guardrailSaving}
-                        onClick={() => setGuardrailScope("project")}
-                        className={cn(
-                          "h-6 rounded-[5.5px] border-0 px-2 text-[11px] transition-colors cursor-pointer outline-none",
-                          guardrailScope === "project"
-                            ? "bg-[var(--bg-elevated)] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
-                            : "bg-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
-                        )}
-                      >
-                        当前项目
-                      </button>
-                    </div>
-                  ) : (
-                    <span className="inline-flex items-center gap-1 text-[11px] text-[var(--ink-muted)]">
-                      <Shield size={11} />
-                      <span>仅此 Bot</span>
-                    </span>
-                  )}
-
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      disabled={guardrailSaving}
-                      onClick={() => setGuardrailOpen(false)}
-                      className="h-6.5 rounded-[7px] border-0 bg-transparent px-2 text-[11.5px] text-[var(--ink-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer outline-none"
-                    >
-                      取消
-                    </button>
-                    <button
-                      type="button"
-                      disabled={guardrailSaving || !guardrailNote.trim()}
-                      onClick={() => void handleSubmitGuardrail()}
-                      className={cn(
-                        "tp-press inline-flex h-6.5 items-center gap-1 rounded-[7px] border-0 px-2.5 text-[11.5px] font-medium outline-none transition-opacity",
-                        guardrailSaving || !guardrailNote.trim()
-                          ? "cursor-not-allowed bg-[var(--ink-primary)] text-[var(--bg-canvas)] opacity-45"
-                          : "cursor-pointer bg-[var(--ink-primary)] text-[var(--bg-canvas)] hover:opacity-90",
-                      )}
-                    >
-                      {guardrailSaving ? (
-                        <Loader2 size={11.5} className="animate-spin" />
-                      ) : (
-                        <Shield size={11.5} />
-                      )}
-                      <span>沉淀护栏</span>
-                    </button>
-                  </div>
-                </div>
-                {guardrailError ? (
-                  <div className="text-[11px] text-red-500">{guardrailError}</div>
-                ) : null}
-              </div>
-            ) : null}
+            {guardrailComposerBlock}
 
             {guardrailBadge ? (
               <div
@@ -4430,8 +4599,6 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
             ) : null}
           </div>
         </div>
-        </>
-        )}
 
         {!multiSelectMode ? (
           launchActions ? (

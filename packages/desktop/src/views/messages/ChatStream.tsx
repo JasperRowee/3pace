@@ -90,7 +90,9 @@ import { ForwardMessageModal, type ForwardMessageTarget } from "./ForwardMessage
 import {
   LiveTaskStepsChecklist,
   MessageBubbleRow,
+  UnifiedBotChainBubble,
   filterConcreteBotActivity,
+  isBotMessageHot,
 } from "./MessageBubbleRow.tsx";
 import { WorkflowNetEditorModal } from "./WorkflowNetEditorModal.tsx";
 import {
@@ -3375,7 +3377,7 @@ export function ChatStream({
               }
             }
 
-            // Group consecutive messages from the same bot into a unified task chain
+            // Group consecutive messages from the same bot into ONE unified Hot Bubble container
             const getBotChainKey = (m: Message): string | null => {
               const rm = m as Message & {
                 isRemoteFriend?: boolean;
@@ -3383,7 +3385,12 @@ export function ChatStream({
                 botId?: string | null;
               };
               if (m.role !== "bot" || rm.isRemoteFriend || rm.senderFriendId) return null;
-              const botKey = m.senderBotId || rm.botId || m.actionCard?.botId;
+              const botKey =
+                m.senderBotId ||
+                rm.botId ||
+                m.actionCard?.botId ||
+                m.liveTaskCard?.leadBotId ||
+                (dmBot?.id ?? null);
               if (botKey) return `bot:${botKey}`;
               if (m.senderName) return `name:${m.senderName}`;
               return null;
@@ -3400,185 +3407,273 @@ export function ChatStream({
               }
             }
 
-            return chains.map((chain) => {
-              const isMultiChain = chain.items.length > 1;
-              const chainMsgIds = isMultiChain ? new Set(chain.items.map((m) => m.id)) : null;
+            const activeTaskLineIds = new Set<string>();
+            const activeTaskLineCardMsgIds = new Set<string>();
+            for (const tl of snapshot.taskLines) {
+              if (tl.threadId !== thread.id) continue;
+              if (tl.status === "running" || tl.status === "waiting_user") {
+                activeTaskLineIds.add(tl.id);
+                if (tl.cardMessageId) activeTaskLineCardMsgIds.add(tl.cardMessageId);
+              }
+            }
 
-              const renderRow = (msg: Message, idx: number) => {
+            const instantLiveBotKey = instantLiveDraftBot
+              ? `bot:${instantLiveDraftBot.id}`
+              : null;
+            const lastChain = chains[chains.length - 1];
+            const mergeInstantLiveIntoLastChain = Boolean(
+              showInstantLiveDraft &&
+                instantLiveBotKey &&
+                lastChain &&
+                lastChain.botChainKey === instantLiveBotKey,
+            );
+
+            const instantLiveInner = showInstantLiveDraft ? (
+              <div className="flex min-w-0 flex-col gap-2">
+                <div className="flex min-w-0 items-center justify-between gap-2.5">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium text-[var(--ink-primary)]"
+                      style={{
+                        background: "color-mix(in srgb, var(--bg-subtle) 85%, transparent)",
+                        border: "0.5px solid var(--edge-hairline)",
+                      }}
+                    >
+                      <span
+                        aria-hidden="true"
+                        className="inline-block h-1.5 w-1.5 shrink-0 rounded-full animate-pulse"
+                        style={{ background: instantLivePhaseDotColor }}
+                      />
+                      <span>{instantLivePhaseLabel}</span>
+                    </span>
+                    {instantLiveConcreteActivity ? (
+                      <span
+                        className="truncate text-[12px] text-[var(--ink-tertiary)]"
+                        title={instantLiveConcreteActivity}
+                      >
+                        {instantLiveConcreteActivity}
+                      </span>
+                    ) : null}
+                  </div>
+                  {isThreadBusy ? (
+                    <button
+                      type="button"
+                      disabled={stopping}
+                      onClick={() => void handleStop()}
+                      className="tp-press shrink-0 rounded-full bg-transparent px-2 py-0.5 text-[11px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer disabled:opacity-50"
+                      style={{ border: "0.5px solid var(--edge-hairline)" }}
+                    >
+                      {stopping ? "停止中…" : "停止"}
+                    </button>
+                  ) : null}
+                </div>
+                {instantLiveTaskLine && instantLiveTaskLine.steps.length > 0 ? (
+                  <LiveTaskStepsChecklist
+                    steps={instantLiveTaskLine.steps}
+                    accentColor={instantLiveAccentColor}
+                  />
+                ) : null}
+              </div>
+            ) : null;
+
+            const renderedChains = chains.map((chain, chainIdx) => {
+              const isLastChain = chainIdx === chains.length - 1;
+              const attachLiveTail = isLastChain && mergeInstantLiveIntoLastChain;
+              const useUnifiedContainer =
+                Boolean(chain.botChainKey) && (chain.items.length > 1 || attachLiveTail);
+
+              const renderRow = (msg: Message, idx: number, inUnified: boolean) => {
                 const isFirst = idx === 0;
                 const isLast = idx === chain.items.length - 1;
                 const rawQuoted = msg.replyToId ? messageById.get(msg.replyToId) : undefined;
-                // Suppress redundant self-quotes pointing to an earlier message in the same bot chain
-                const suppressSelfQuote =
-                  isMultiChain &&
-                  Boolean(
-                    rawQuoted &&
-                      ((msg.replyToId && chainMsgIds?.has(msg.replyToId)) ||
-                        (getBotChainKey(rawQuoted) &&
-                          getBotChainKey(rawQuoted) === chain.botChainKey &&
-                          !isFirst)),
-                  );
-                const hasPendingCard =
-                  msg.actionCard?.status === "pending" ||
-                  msg.liveTaskCard?.phase === "awaiting_approval";
-                const chainCollapsible =
-                  isMultiChain &&
-                  !isLast &&
-                  !hasPendingCard &&
-                  !streamingMessageIds.has(msg.id);
+                const resolvedMsgBotId =
+                  msg.senderBotId ?? msg.actionCard?.botId ?? msg.liveTaskCard?.leadBotId;
+                const resolvedMsgBot = resolvedMsgBotId ? botMap.get(resolvedMsgBotId) : dmBot;
 
                 return (
-                  <div key={msg.id} className="flex flex-col">
-                    <MessageBubbleRow
-                      msg={msg}
-                      quoted={suppressSelfQuote ? undefined : rawQuoted}
-                      bot={msg.senderBotId ? botMap.get(msg.senderBotId) : dmBot}
-                      friends={snapshot.friends}
-                      groupBots={group && !isRemovedByPeer ? memberBots : undefined}
-                      inlineMembers={roomInlineMembers}
-                      skills={snapshot.skills}
-                      reviewDiffs={reviewDiffsByMessageId.get(msg.id)}
-                      modelOptions={modelOptions}
-                      blindTaskLineId={blindTaskLineIdByMsgId.get(msg.id) ?? null}
-                      isSearchMatch={searchMatchSet.has(msg.id)}
-                      isActiveSearchMatch={activeSearchMatchId === msg.id}
-                      isFlashHighlighted={flashMessageId === msg.id}
-                      isStreaming={streamingMessageIds.has(msg.id)}
-                      isTriggeredByMe={triggeredByMeMsgIds.has(msg.id)}
-                      showWakeMember={wakeMemberMessageIds.has(msg.id)}
-                      threadKind={thread.kind}
-                      threadTargetId={thread.targetId}
-                      projectId={resolvedProjectId}
-                      readReceipts={thread.readReceipts}
-                      multiSelectMode={multiSelectMode}
-                      isSelected={selectedMessageIds.has(msg.id)}
-                      onToggleSelect={handleToggleSelectMessage}
-                      onEnterMultiSelect={handleEnterMultiSelect}
-                      onReply={handleReplyMessage}
-                      onTogglePin={handleTogglePinMessage}
-                      onPickBot={group && !isRemovedByPeer ? handlePickBotCallback : undefined}
-                      onMentionBot={insertMentionAtCaret}
-                      onResolveCard={handleResolveCardCallback}
-                      onResolveReview={handleResolveReviewCallback}
-                      onPreviewDiff={handlePreviewDiffCallback}
-                      onFocusLiveSurface={focusLiveSurface}
-                      onSendToTerminal={onSendToTerminal}
-                      onEnterExecuteFromInterview={handleEnterExecuteFromInterview}
-                      launchActions={
-                        latestBotMsgId === msg.id && !streamingMessageIds.has(msg.id)
-                          ? {
-                              onStartWork: () => void handleGreenlightAndLaunchFromBotMsg(msg),
-                              onEditWorkflow: handleOpenWorkflowEditor,
-                              launching: greenlightingLatestBot,
-                            }
-                          : undefined
-                      }
-                      chainHideHeader={isMultiChain && !isFirst}
-                      chainCollapsible={chainCollapsible}
-                      chainCompactAvatarTop={isMultiChain && isFirst}
-                      onOpenDoc={handleOpenDocCallback}
-                      onRefresh={refreshSnapshot}
-                    />
-                  </div>
+                  <MessageBubbleRow
+                    key={msg.id}
+                    msg={msg}
+                    quoted={inUnified ? undefined : rawQuoted}
+                    bot={resolvedMsgBot}
+                    friends={snapshot.friends}
+                    groupBots={group && !isRemovedByPeer ? memberBots : undefined}
+                    inlineMembers={roomInlineMembers}
+                    skills={snapshot.skills}
+                    reviewDiffs={reviewDiffsByMessageId.get(msg.id)}
+                    modelOptions={modelOptions}
+                    blindTaskLineId={blindTaskLineIdByMsgId.get(msg.id) ?? null}
+                    isSearchMatch={searchMatchSet.has(msg.id)}
+                    isActiveSearchMatch={activeSearchMatchId === msg.id}
+                    isFlashHighlighted={flashMessageId === msg.id}
+                    isStreaming={streamingMessageIds.has(msg.id)}
+                    isTriggeredByMe={triggeredByMeMsgIds.has(msg.id)}
+                    showWakeMember={wakeMemberMessageIds.has(msg.id)}
+                    threadKind={thread.kind}
+                    threadTargetId={thread.targetId}
+                    projectId={resolvedProjectId}
+                    readReceipts={thread.readReceipts}
+                    multiSelectMode={multiSelectMode}
+                    isSelected={selectedMessageIds.has(msg.id)}
+                    onToggleSelect={handleToggleSelectMessage}
+                    onEnterMultiSelect={handleEnterMultiSelect}
+                    onReply={handleReplyMessage}
+                    onTogglePin={handleTogglePinMessage}
+                    onPickBot={group && !isRemovedByPeer ? handlePickBotCallback : undefined}
+                    onMentionBot={insertMentionAtCaret}
+                    onResolveCard={handleResolveCardCallback}
+                    onResolveReview={handleResolveReviewCallback}
+                    onPreviewDiff={handlePreviewDiffCallback}
+                    onFocusLiveSurface={focusLiveSurface}
+                    onSendToTerminal={onSendToTerminal}
+                    onEnterExecuteFromInterview={handleEnterExecuteFromInterview}
+                    launchActions={
+                      !inUnified && latestBotMsgId === msg.id && !streamingMessageIds.has(msg.id)
+                        ? {
+                            onStartWork: () => void handleGreenlightAndLaunchFromBotMsg(msg),
+                            onEditWorkflow: handleOpenWorkflowEditor,
+                            launching: greenlightingLatestBot,
+                          }
+                        : undefined
+                    }
+                    unifiedChainMode={inUnified}
+                    unifiedChainIsFirst={isFirst}
+                    unifiedChainIsLast={isLast}
+                    onOpenDoc={handleOpenDocCallback}
+                    onRefresh={refreshSnapshot}
+                  />
                 );
               };
 
-              if (!isMultiChain) {
-                return renderRow(chain.items[0]!, 0);
+              if (!useUnifiedContainer) {
+                const onlyMsg = chain.items[0]!;
+                return (
+                  <div key={onlyMsg.id} className="flex flex-col">
+                    {renderRow(onlyMsg, 0, false)}
+                  </div>
+                );
               }
-              return (
-                <div key={`chain-${chain.key}`} className="flex flex-col gap-1">
-                  {chain.items.map((msg, idx) => renderRow(msg, idx))}
-                </div>
-              );
-            });
-          })()}
 
-          {/* 0ms Instant Live Thinking / Activity Bubble (all 8 live states, local & P2P remote) */}
-          {showInstantLiveDraft ? (
-            <div className="flex w-full min-w-0 flex-col gap-1.5">
-              {instantLiveDraftBot ? (
-                <div className="flex items-center gap-2" style={{ paddingLeft: 36 }}>
-                  <span className="text-[var(--ink-tertiary)]" style={{ fontSize: 12.5 }}>
-                    {instantLiveDraftBot.name}
-                  </span>
-                </div>
-              ) : null}
-              <div className="flex items-end gap-2">
-                <div className="shrink-0" style={{ width: 28 }}>
-                  {instantLiveDraftBot ? (
-                    <BotAvatar
-                      bot={instantLiveDraftBot}
-                      state={instantLiveAvatarState}
-                      size={28}
-                    />
-                  ) : (
-                    <div
-                      className="flex h-[28px] w-[28px] items-center justify-center rounded-full text-[11px] font-medium text-[var(--ink-secondary)]"
-                      style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
-                    >
-                      AI
-                    </div>
-                  )}
-                </div>
-                <div
-                  className="tp-bot-bubble-live tp-msg-bubble-body inline-flex max-w-[calc(100%-36px)] min-w-0 flex-col gap-2 rounded-[16px] rounded-bl-[5px] px-3 py-2"
-                  style={
-                    {
-                      fontSize: 12.5,
-                      lineHeight: 1.4,
-                      color: "var(--ink-secondary)",
-                      "--tp-bot-accent": instantLiveAccentColor,
-                    } as CSSProperties
+              const firstMsg = chain.items[0]!;
+              const lastMsg = chain.items[chain.items.length - 1]!;
+              const chainBotId =
+                firstMsg.senderBotId ??
+                firstMsg.actionCard?.botId ??
+                firstMsg.liveTaskCard?.leadBotId;
+              const chainBot = chainBotId ? botMap.get(chainBotId) : dmBot;
+              const firstRawQuoted = firstMsg.replyToId
+                ? messageById.get(firstMsg.replyToId)
+                : undefined;
+              const chainIsHot =
+                attachLiveTail ||
+                chain.items.some(
+                  (m) =>
+                    isBotMessageHot(
+                      m,
+                      streamingMessageIds.has(m.id),
+                      chainBot?.busy,
+                      activeTaskLineIds,
+                    ) || activeTaskLineCardMsgIds.has(m.id),
+                );
+              const anyPinned = chain.items.some((m) => m.pinned);
+              const showChainLaunchActions =
+                !multiSelectMode &&
+                latestBotMsgId === lastMsg.id &&
+                !streamingMessageIds.has(lastMsg.id);
+
+              return (
+                <UnifiedBotChainBubble
+                  key={`chain-${chain.key}`}
+                  firstMsg={firstMsg}
+                  bot={chainBot}
+                  quoted={firstRawQuoted}
+                  inlineMembers={roomInlineMembers}
+                  isHot={chainIsHot}
+                  anyPinned={anyPinned}
+                  liveTailFooter={attachLiveTail ? instantLiveInner : undefined}
+                  launchActionsFooter={
+                    showChainLaunchActions ? (
+                      <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={greenlightingLatestBot}
+                          onClick={() => void handleGreenlightAndLaunchFromBotMsg(lastMsg)}
+                          className="tp-press inline-flex h-[26px] cursor-pointer items-center gap-1.5 rounded-[7px] border-0 bg-[var(--ink-primary)] px-2.5 text-[11.5px] font-medium text-[var(--bg-canvas)] transition-opacity hover:opacity-90 disabled:opacity-50"
+                        >
+                          {greenlightingLatestBot ? (
+                            <Loader2 size={11} className="animate-spin" />
+                          ) : (
+                            <Play size={10} fill="currentColor" />
+                          )}
+                          <span>开工</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleOpenWorkflowEditor}
+                          className="tp-press inline-flex h-[26px] cursor-pointer items-center gap-1 rounded-[7px] bg-transparent px-2.5 text-[11.5px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+                          style={{ border: "0.5px solid var(--edge-hairline)" }}
+                        >
+                          <SlidersHorizontal size={11} strokeWidth={1.8} />
+                          <span>编辑工作流</span>
+                        </button>
+                      </div>
+                    ) : undefined
                   }
                 >
-                  <div className="flex min-w-0 items-center justify-between gap-2.5">
-                    <div className="flex min-w-0 items-center gap-2">
-                      <span
-                        className="inline-flex shrink-0 items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium text-[var(--ink-primary)]"
-                        style={{
-                          background: "color-mix(in srgb, var(--bg-subtle) 85%, transparent)",
-                          border: "0.5px solid var(--edge-hairline)",
-                        }}
-                      >
-                        <span
-                          aria-hidden="true"
-                          className="inline-block h-1.5 w-1.5 shrink-0 rounded-full animate-pulse"
-                          style={{ background: instantLivePhaseDotColor }}
-                        />
-                        <span>{instantLivePhaseLabel}</span>
-                      </span>
-                      {instantLiveConcreteActivity ? (
-                        <span
-                          className="truncate text-[12px] text-[var(--ink-tertiary)]"
-                          title={instantLiveConcreteActivity}
-                        >
-                          {instantLiveConcreteActivity}
+                  {chain.items.map((msg, idx) => renderRow(msg, idx, true))}
+                </UnifiedBotChainBubble>
+              );
+            });
+
+            return (
+              <>
+                {renderedChains}
+                {/* 0ms Instant Live Thinking / Activity Bubble (standalone when not merged into last same-bot Hot Bubble) */}
+                {showInstantLiveDraft && !mergeInstantLiveIntoLastChain ? (
+                  <div className="flex w-full min-w-0 flex-col gap-1.5">
+                    {instantLiveDraftBot ? (
+                      <div className="flex items-center gap-2" style={{ paddingLeft: 36 }}>
+                        <span className="text-[var(--ink-tertiary)]" style={{ fontSize: 12.5 }}>
+                          {instantLiveDraftBot.name}
                         </span>
-                      ) : null}
-                    </div>
-                    {isThreadBusy ? (
-                      <button
-                        type="button"
-                        disabled={stopping}
-                        onClick={() => void handleStop()}
-                        className="tp-press shrink-0 rounded-full bg-transparent px-2 py-0.5 text-[11px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer disabled:opacity-50"
-                        style={{ border: "0.5px solid var(--edge-hairline)" }}
-                      >
-                        {stopping ? "停止中…" : "停止"}
-                      </button>
+                      </div>
                     ) : null}
+                    <div className="flex items-end gap-2">
+                      <div className="shrink-0" style={{ width: 28 }}>
+                        {instantLiveDraftBot ? (
+                          <BotAvatar
+                            bot={instantLiveDraftBot}
+                            state={instantLiveAvatarState}
+                            size={28}
+                          />
+                        ) : (
+                          <div
+                            className="flex h-[28px] w-[28px] items-center justify-center rounded-full text-[11px] font-medium text-[var(--ink-secondary)]"
+                            style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
+                          >
+                            AI
+                          </div>
+                        )}
+                      </div>
+                      <div
+                        className="tp-bot-bubble-live tp-msg-bubble-body inline-flex max-w-[calc(100%-36px)] min-w-0 flex-col gap-2 rounded-[16px] rounded-bl-[5px] px-3 py-2"
+                        style={
+                          {
+                            fontSize: 12.5,
+                            lineHeight: 1.4,
+                            color: "var(--ink-secondary)",
+                            "--tp-bot-accent": instantLiveAccentColor,
+                          } as CSSProperties
+                        }
+                      >
+                        {instantLiveInner}
+                      </div>
+                    </div>
                   </div>
-                  {instantLiveTaskLine && instantLiveTaskLine.steps.length > 0 ? (
-                    <LiveTaskStepsChecklist
-                      steps={instantLiveTaskLine.steps}
-                      accentColor={instantLiveAccentColor}
-                    />
-                  ) : null}
-                </div>
-              </div>
-            </div>
-          ) : null}
+                ) : null}
+              </>
+            );
+          })()}
         </div>
       </div>
 

@@ -459,4 +459,80 @@ describe("Track 1 Wave — Server + Shared + Electron Main fixes", () => {
       expect(cardRes.card.emailDraft?.body).toContain("Bit2go Fintech Limited");
     }
   });
+
+  it("10. Parallel workflow attributes msg_wfcard_ & node outputs to initiatorBotId and folds completion summary into Hot Bubble without duplicate text spam", async () => {
+    const tmpDir = makeTempDir("3pace-wf-parallel-attr-");
+    const srv = await startThreePaceServer({ port: 0, dataDir: tmpDir });
+    runningServers.push(srv);
+
+    // group.memberBotIds is [bot1 (Simon), bot2 (Mingo)] — initiator is bot2 (Mingo), NOT first group member
+    const { bot1, bot2, group } = await seedBotsAndGroup(srv);
+    const msgsBefore = (srv.store.getSnapshot().messagesByThread[group.threadId] ?? []).length;
+
+    const res = await startEphemeralWorkflowNetRun(
+      srv.store,
+      {
+        name: "并行归属与热气泡聚合测试",
+        threadId: group.threadId,
+        createdBy: "bot",
+        initiatorBotId: bot2.id,
+        nodes: [
+          {
+            id: "n_parallel",
+            type: "parallel",
+            label: "并行调研",
+            x: 240,
+            y: 120,
+            config: {
+              blockKind: "dispatch",
+              branches: [
+                { id: "br_a", label: "分支 A", access: "read", instruction: "调研 A" },
+                { id: "br_b", label: "分支 B", access: "read", instruction: "调研 B" },
+              ],
+            },
+          },
+        ],
+      },
+      {
+        threadId: group.threadId,
+        initiatorBotId: bot2.id,
+        dryRun: false,
+        executeAgentNode: async (ctx) => ({
+          output: `完成 ${ctx.branch?.label ?? ctx.node.label}`,
+          botName: ctx.botName ?? undefined,
+        }),
+      },
+    );
+
+    expect(res.ok).toBe(true);
+    expect(res.run?.status).toBe("completed");
+    const runId = res.run!.id;
+
+    // Parallel node records __botId / __botName for downstream UI & task cards
+    expect(res.run?.outputs?.["__botId:n_parallel"]).toBe(bot2.id);
+    expect(res.run?.outputs?.["__botName:n_parallel"]).toBe(bot2.name);
+
+    const msgs = srv.store.getSnapshot().messagesByThread[group.threadId] ?? [];
+    // Only the single unified task_card bubble was added — NO separate duplicate text summary bubble
+    expect(msgs.length).toBe(msgsBefore + 1);
+
+    const cardMsg = msgs.find((m) => m.id === `msg_wfcard_${runId}`);
+    expect(cardMsg).toBeDefined();
+    expect(cardMsg!.kind).toBe("task_card");
+    // Attributed to initiator (bot2 / Mingo), NOT group's first member (bot1 / Simon)
+    expect(cardMsg!.senderBotId).toBe(bot2.id);
+    expect(cardMsg!.senderBotId).not.toBe(bot1.id);
+    expect(cardMsg!.senderName).toBe(bot2.name);
+    expect(cardMsg!.liveTaskCard?.leadBotId).toBe(bot2.id);
+    expect(cardMsg!.liveTaskCard?.phase).toBe("completed");
+    // Completion summary is folded into the unified task card
+    expect(cardMsg!.text).toContain("工作流「并行归属与热气泡聚合测试」已全部完成");
+    expect(cardMsg!.text).toContain("并行调研");
+
+    // No separate standalone completion text bubble
+    const duplicateTextSummaries = msgs.filter(
+      (m) => m.kind === "text" && m.text.includes("已全部完成"),
+    );
+    expect(duplicateTextSummaries).toHaveLength(0);
+  });
 });

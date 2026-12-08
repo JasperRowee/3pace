@@ -897,7 +897,9 @@ function syncWorkflowNetRunToTaskLine(
     draft.taskLines ??= [];
     const thread = draft.threads.find((t) => t.id === run.threadId);
     const group = thread?.kind === "group" ? draft.groups.find((g) => g.id === thread.targetId) : undefined;
+    const initiatorBotId = run.initiatorBotId || net.initiatorBotId;
     const leadBot =
+      (initiatorBotId ? draft.bots.find((b) => b.id === initiatorBotId) : undefined) ??
       stepNodes
         .map((n) => {
           const bid = run.outputs?.[`__botId:${n.id}`] || n.config.botId;
@@ -963,8 +965,13 @@ function syncWorkflowNetRunToTaskLine(
     if (!isDryRun && run.threadId) {
       const msgList = (draft.messagesByThread[run.threadId] ??= []);
       const existingCard = msgList.find((m) => m.id === cardMsgId);
+      const completionSummary = run.outputs?.["__completion_summary"]?.trim();
+      const cardText = completionSummary || run.netName || net.name;
       if (existingCard) {
-        existingCard.text = run.netName || net.name;
+        existingCard.text = cardText;
+        existingCard.senderBotId = leadBotId;
+        existingCard.senderName = leadBot?.name ?? existingCard.senderName ?? "工作流助手";
+        existingCard.senderAvatarUrl = leadBot?.avatarUrl ?? existingCard.senderAvatarUrl ?? null;
         existingCard.liveTaskCard = structuredClone(liveTaskCard);
         helpers.emitMessage(existingCard);
         cardMessageForP2p = structuredClone(existingCard);
@@ -978,7 +985,7 @@ function syncWorkflowNetRunToTaskLine(
           senderName: leadBot?.name ?? "工作流助手",
           senderAvatarUrl: leadBot?.avatarUrl ?? null,
           isRemoteFriend: false,
-          text: run.netName || net.name,
+          text: cardText,
           liveTaskCard: structuredClone(liveTaskCard),
           createdAt: run.startedAt,
         };
@@ -2280,6 +2287,17 @@ async function executeDagFromQueueInner(
               : [];
         const synthesizedNodeInstr = synthesizeLegoBlockInstruction(node);
         const runOutputs = (run.outputs ??= {});
+        const parallelOwnerBot = resolveTargetBot(store, run.threadId, node.config.botId, node.config.botName, [
+          run.initiatorBotId,
+          net.initiatorBotId,
+          ...branches.map((b) => b.botId),
+        ]);
+        if (parallelOwnerBot?.id ?? node.config.botId) {
+          runOutputs[`__botId:${node.id}`] = (parallelOwnerBot?.id ?? node.config.botId)!;
+        }
+        if (parallelOwnerBot?.name ?? node.config.botName) {
+          runOutputs[`__botName:${node.id}`] = (parallelOwnerBot?.name ?? node.config.botName)!;
+        }
         const branchOutputs = await Promise.all(
           branches.map(async (br, idx) => {
             const bot = resolveTargetBot(store, run.threadId, br.botId, br.botName, [
@@ -2371,6 +2389,24 @@ async function executeDagFromQueueInner(
             return `- [${botLabel} · ${access}] ${br.label}: ${dryOut}`;
           }),
         );
+        if (!runOutputs[`__botId:${node.id}`]) {
+          for (const br of branches) {
+            const brBid = runOutputs[`__branchBotId:${node.id}:${br.id}`] || br.botId;
+            if (brBid) {
+              runOutputs[`__botId:${node.id}`] = brBid;
+              break;
+            }
+          }
+        }
+        if (!runOutputs[`__botName:${node.id}`]) {
+          for (const br of branches) {
+            const brBname = runOutputs[`__branchBot:${node.id}:${br.id}`] || br.botName;
+            if (brBname) {
+              runOutputs[`__botName:${node.id}`] = brBname;
+              break;
+            }
+          }
+        }
         let output =
           branchOutputs.length > 0
             ? `并行完成 (${branchOutputs.length} 分支):\n${branchOutputs.join("\n")}`
@@ -2794,22 +2830,27 @@ function postWorkflowNetCompletionSummary(
       ? snapRead.groups.find((g) => g.id === threadRead.targetId)
       : undefined;
 
-  // Pick last/lead executing Bot, falling back to thread/default local Bot
-  let deliveryBot: Bot | undefined;
-  for (let i = net.nodes.length - 1; i >= 0; i -= 1) {
-    const node = net.nodes[i]!;
-    if (node.type === "trigger") continue;
-    const st = run.nodeStates[node.id];
-    if (!st || st.status !== "done") continue;
-    const bid = run.outputs?.[`__botId:${node.id}`] || node.config.botId;
-    const bname = run.outputs?.[`__botName:${node.id}`] || node.config.botName;
-    if (bid) {
-      deliveryBot = snapRead.bots.find((b) => b.id === bid);
-      if (deliveryBot) break;
-    }
-    if (bname) {
-      deliveryBot = snapRead.bots.find((b) => b.name.toLowerCase() === bname.trim().toLowerCase());
-      if (deliveryBot) break;
+  // Pick initiator Bot first, then last/lead executing Bot, falling back to thread/default local Bot
+  const initiatorBotId = run.initiatorBotId || net.initiatorBotId;
+  let deliveryBot: Bot | undefined = initiatorBotId
+    ? snapRead.bots.find((b) => b.id === initiatorBotId)
+    : undefined;
+  if (!deliveryBot) {
+    for (let i = net.nodes.length - 1; i >= 0; i -= 1) {
+      const node = net.nodes[i]!;
+      if (node.type === "trigger") continue;
+      const st = run.nodeStates[node.id];
+      if (!st || st.status !== "done") continue;
+      const bid = run.outputs?.[`__botId:${node.id}`] || node.config.botId;
+      const bname = run.outputs?.[`__botName:${node.id}`] || node.config.botName;
+      if (bid) {
+        deliveryBot = snapRead.bots.find((b) => b.id === bid);
+        if (deliveryBot) break;
+      }
+      if (bname) {
+        deliveryBot = snapRead.bots.find((b) => b.name.toLowerCase() === bname.trim().toLowerCase());
+        if (deliveryBot) break;
+      }
     }
   }
   if (!deliveryBot && threadRead?.kind === "bot_dm") {
@@ -2841,9 +2882,35 @@ function postWorkflowNetCompletionSummary(
       ? `### 工作流「${net.name}」已全部完成\n\n${sections.join("\n\n")}`
       : `### 工作流「${net.name}」已全部完成`;
 
+  run.outputs ??= {};
+  run.outputs["__completion_summary"] = summaryText;
+
   const now = Date.now();
-  let created: Message | null = null;
+  const cardMsgId = `msg_wfcard_${run.id}`;
+  let createdOrUpdated: Message | null = null;
   store.mutate("workflow_net_completion_summary", (snap, helpers) => {
+    const msgList = (snap.messagesByThread[threadId] ??= []);
+    const existingCard = msgList.find((m) => m.id === cardMsgId);
+    const thread = snap.threads.find((t) => t.id === threadId);
+    if (existingCard) {
+      existingCard.text = summaryText;
+      if (deliveryBot?.id) {
+        existingCard.senderBotId = deliveryBot.id;
+        existingCard.senderName = deliveryBot.name || existingCard.senderName || "3pace 助手";
+        existingCard.senderAvatarUrl = deliveryBot.avatarUrl ?? existingCard.senderAvatarUrl ?? null;
+      }
+      if (existingCard.liveTaskCard) {
+        existingCard.liveTaskCard.phase = "completed";
+        existingCard.liveTaskCard.updatedAt = now;
+      }
+      if (thread) {
+        thread.lastMessagePreview = truncateCleanMarkdown(summaryText.replace(/^#+\s*/gm, ""), 120);
+        thread.lastMessageAt = now;
+      }
+      helpers.emitMessage(existingCard);
+      createdOrUpdated = structuredClone(existingCard);
+      return;
+    }
     const msg: Message = {
       id: makeId("msg"),
       threadId,
@@ -2856,19 +2923,18 @@ function postWorkflowNetCompletionSummary(
       text: summaryText,
       createdAt: now,
     };
-    (snap.messagesByThread[threadId] ??= []).push(msg);
-    const thread = snap.threads.find((t) => t.id === threadId);
+    msgList.push(msg);
     if (thread) {
       thread.lastMessagePreview = truncateCleanMarkdown(summaryText.replace(/^#+\s*/gm, ""), 120);
       thread.lastMessageAt = now;
     }
     helpers.emitMessage(msg);
-    created = msg;
+    createdOrUpdated = msg;
   });
-  if (created) {
-    pushMessageToP2pIfRegistered(store, threadId, created);
+  if (createdOrUpdated) {
+    pushMessageToP2pIfRegistered(store, threadId, createdOrUpdated);
   }
-  return created;
+  return createdOrUpdated;
 }
 
 export interface WorkflowNetRunOptions {

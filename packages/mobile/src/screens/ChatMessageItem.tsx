@@ -7,12 +7,14 @@ import type {
   FileContextCapsule,
   Friend,
   InterviewSession,
+  LiveTaskCardPayload,
   Message,
   MessageReaction,
   SkillItem,
   SkillSharePayload,
   ThreadReadReceipt,
   ThreadSummary,
+  WorkflowExecutionMode,
 } from "@3pace/shared";
 import {
   BotAvatar,
@@ -22,10 +24,13 @@ import {
   botInk,
 } from "@3pace/ui";
 import {
+  AlertCircle,
   Check,
   CheckCheck,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Circle,
   Copy,
   Download,
   Eye,
@@ -280,6 +285,392 @@ function parseBotMessagePresentation(msg: Message): {
     bodyText,
     isStopped,
   };
+}
+
+const WORKFLOW_MODE_LABELS: Record<WorkflowExecutionMode, string> = {
+  solo: "自己做",
+  parallel: "并行派单",
+  self_claim: "自领任务",
+  blind: "盲选",
+};
+
+function CompletedSubtaskStatusIcon({
+  status,
+}: {
+  status: "pending" | "running" | "claimed" | "done" | "failed" | "blocked" | "idle";
+}) {
+  if (status === "done") {
+    return <CheckCircle2 size={13} strokeWidth={1.9} style={{ color: "var(--status-online, #16A34A)", flexShrink: 0 }} />;
+  }
+  if (status === "failed") {
+    return <AlertCircle size={13} strokeWidth={1.9} style={{ color: "var(--status-danger, #DC2626)", flexShrink: 0 }} />;
+  }
+  if (status === "blocked") {
+    return <AlertCircle size={13} strokeWidth={1.9} style={{ color: "var(--status-warning, #D97706)", flexShrink: 0 }} />;
+  }
+  if (status === "running" || status === "claimed") {
+    return <Loader2 size={13} strokeWidth={2} className="animate-spin" style={{ color: "var(--m-ink)", flexShrink: 0 }} />;
+  }
+  return <Circle size={12} strokeWidth={1.7} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />;
+}
+
+/**
+ * Always-expanded completed workflow & subtasks card inside the Unified Hot Bubble.
+ * Unlike MobileLiveTaskCard (which auto-collapses when phase === "completed"),
+ * this keeps completed workflows and every completed subtask visibly expanded at a glance.
+ */
+function ExpandedCompletedWorkflowCard({
+  card: rawCard,
+  onAdoptBlind,
+  onSaveBlindReference,
+}: {
+  card: LiveTaskCardPayload;
+  onAdoptBlind?: (taskLineId: string, workerId: string) => Promise<boolean> | boolean | void;
+  onSaveBlindReference?: (taskLineId: string) => Promise<{ ok: boolean; error?: string } | boolean | void>;
+}) {
+  const isStaleZombie =
+    rawCard.phase !== "completed" &&
+    rawCard.phase !== "cancelled" &&
+    rawCard.phase !== "awaiting_approval" &&
+    Date.now() - (rawCard.updatedAt || rawCard.startedAt || 0) > 30 * 60_000;
+  const card: LiveTaskCardPayload = isStaleZombie ? { ...rawCard, phase: "completed" } : rawCard;
+  const [expanded, setExpanded] = useState(true);
+
+  const steps = card.steps ?? [];
+  const workers = card.workers ?? [];
+  const claimTasks = card.claimPool?.tasks ?? [];
+  const phaseStr = String(card.phase ?? "");
+  const isCancelled = phaseStr === "cancelled" || phaseStr === "stopped";
+  const isFailed = phaseStr === "failed";
+  const isCompleted = !isCancelled && !isFailed;
+
+  const totalCount = steps.length || workers.length || claimTasks.length;
+  const doneCount = isCompleted
+    ? totalCount
+    : steps.length > 0
+      ? steps.filter((s) => s.status === "done").length
+      : workers.length > 0
+        ? workers.filter((w) => w.status === "done").length
+        : claimTasks.filter((t) => t.status === "done").length;
+
+  const phaseText = isCancelled ? "已取消" : isFailed ? "执行失败" : "已完成";
+
+  return (
+    <div
+      className="tp-action-card"
+      style={{
+        width: "100%",
+        padding: "9px 11px",
+        borderRadius: 12,
+        border: "0.5px solid var(--m-border)",
+        background: "var(--m-surface)",
+        display: "flex",
+        flexDirection: "column",
+        gap: 7,
+      }}
+    >
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            setExpanded((v) => !v);
+          }}
+          style={{
+            flex: 1,
+            minWidth: 0,
+            border: "none",
+            background: "transparent",
+            padding: 0,
+            display: "flex",
+            alignItems: "center",
+            gap: 7,
+            textAlign: "left",
+            cursor: "pointer",
+          }}
+        >
+          {isCompleted ? (
+            <CheckCircle2 size={14} strokeWidth={1.9} style={{ color: "var(--status-online, #16A34A)", flexShrink: 0 }} />
+          ) : isFailed ? (
+            <AlertCircle size={14} strokeWidth={1.9} style={{ color: "var(--status-danger, #DC2626)", flexShrink: 0 }} />
+          ) : (
+            <span
+              style={{
+                width: 7,
+                height: 7,
+                borderRadius: 999,
+                background: "var(--m-ink-3)",
+                flexShrink: 0,
+              }}
+            />
+          )}
+          <span
+            style={{
+              fontSize: 13,
+              fontWeight: 550,
+              color: "var(--m-ink)",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+            }}
+          >
+            {card.title || "执行任务"}
+          </span>
+        </button>
+
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+          <span
+            style={{
+              fontSize: 10.5,
+              fontWeight: 450,
+              padding: "1.5px 7px",
+              borderRadius: 999,
+              background: "var(--m-subtle)",
+              color: "var(--m-ink-2)",
+            }}
+          >
+            {WORKFLOW_MODE_LABELS[card.mode] ?? card.mode}
+          </span>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setExpanded((v) => !v);
+            }}
+            style={{
+              border: "none",
+              background: "transparent",
+              padding: 0,
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 3,
+              cursor: "pointer",
+            }}
+          >
+            <span className="tp-tabular" style={{ fontSize: 11, fontWeight: 500, color: "var(--m-ink-3)" }}>
+              {totalCount > 0 ? `${doneCount}/${totalCount}` : phaseText}
+            </span>
+            {expanded ? (
+              <ChevronDown size={13} style={{ color: "var(--m-ink-3)" }} />
+            ) : (
+              <ChevronRight size={13} style={{ color: "var(--m-ink-3)" }} />
+            )}
+          </button>
+        </div>
+      </div>
+
+      {totalCount > 0 && (
+        <div
+          style={{
+            height: 2,
+            borderRadius: 999,
+            background: "var(--m-subtle)",
+            overflow: "hidden",
+          }}
+        >
+          <div
+            style={{
+              width: `${Math.round((doneCount / totalCount) * 100)}%`,
+              height: "100%",
+              borderRadius: 999,
+              background: isCompleted ? "var(--status-online, #16A34A)" : "var(--m-ink)",
+            }}
+          />
+        </div>
+      )}
+
+      {expanded && (steps.length > 0 || (workers.length > 0 && card.mode !== "blind") || claimTasks.length > 0) && (
+        <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+          {steps.length > 0 && (
+            <div
+              style={{
+                display: "flex",
+                flexDirection: "column",
+                borderRadius: 10,
+                background: "var(--m-card-soft)",
+                border: "0.5px solid var(--m-hairline)",
+                overflow: "hidden",
+              }}
+            >
+              {steps.map((step, idx) => (
+                <div
+                  key={step.id || `${idx}`}
+                  className={idx > 0 ? "tp-hairline-t" : undefined}
+                  style={{
+                    padding: "6px 9px",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    fontSize: 12,
+                    color: "var(--m-ink-2)",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0, flex: 1 }}>
+                    <CompletedSubtaskStatusIcon
+                      status={
+                        isCompleted && (step.status === "running" || step.status === "pending")
+                          ? "done"
+                          : isCancelled && (step.status === "running" || step.status === "pending")
+                            ? "blocked"
+                            : step.status
+                      }
+                    />
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {step.title}
+                    </span>
+                  </div>
+                  {step.toolCalls && step.toolCalls.length > 0 && (
+                    <span className="tp-tabular" style={{ fontSize: 10.5, color: "var(--m-ink-3)", flexShrink: 0 }}>
+                      {step.toolCalls.length} 次工具
+                    </span>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+
+          {workers.length > 0 && card.mode !== "blind" && (
+            <div
+              style={{
+                display: "flex",
+                flexDirection: "column",
+                borderRadius: 10,
+                background: "var(--m-card-soft)",
+                border: "0.5px solid var(--m-hairline)",
+                overflow: "hidden",
+              }}
+            >
+              {workers.map((w, idx) => (
+                <div
+                  key={w.id}
+                  className={idx > 0 ? "tp-hairline-t" : undefined}
+                  style={{
+                    padding: "6px 9px",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
+                    <CompletedSubtaskStatusIcon
+                      status={
+                        isCompleted && (w.status === "running" || w.status === "pending")
+                          ? "done"
+                          : isCancelled && (w.status === "running" || w.status === "pending")
+                            ? "failed"
+                            : w.status
+                      }
+                    />
+                    <span
+                      style={{
+                        fontSize: 12,
+                        fontWeight: 500,
+                        color: "var(--m-ink)",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {w.role}
+                    </span>
+                    {(w.summary || w.task) && (
+                      <span
+                        style={{
+                          fontSize: 11.5,
+                          color: "var(--m-ink-3)",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        · {w.summary || w.task}
+                      </span>
+                    )}
+                  </div>
+                  {w.model && (
+                    <span
+                      style={{
+                        fontSize: 10.5,
+                        fontFamily: "var(--font-mono)",
+                        color: "var(--m-ink-3)",
+                        flexShrink: 0,
+                      }}
+                    >
+                      {w.model}
+                    </span>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+
+          {claimTasks.length > 0 && (
+            <div
+              style={{
+                display: "flex",
+                flexDirection: "column",
+                borderRadius: 10,
+                background: "var(--m-card-soft)",
+                border: "0.5px solid var(--m-hairline)",
+                overflow: "hidden",
+              }}
+            >
+              {claimTasks.map((ct, idx) => (
+                <div
+                  key={ct.id}
+                  className={idx > 0 ? "tp-hairline-t" : undefined}
+                  style={{
+                    padding: "6px 9px",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                    <CompletedSubtaskStatusIcon
+                      status={
+                        isCompleted && (ct.status === "claimed" || ct.status === "pending")
+                          ? "done"
+                          : ct.status
+                      }
+                    />
+                    <span
+                      style={{
+                        fontSize: 12,
+                        color: "var(--m-ink)",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {ct.title}
+                    </span>
+                  </div>
+                  {ct.claimedByLabel && (
+                    <span style={{ fontSize: 11, color: "var(--m-ink-3)", flexShrink: 0 }}>
+                      {ct.claimedByLabel}
+                    </span>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {card.blindResult && (
+        <MobileBlindResultCard
+          blindResult={card.blindResult}
+          taskLineId={card.taskLineId}
+          onAdoptBlind={onAdoptBlind}
+          onSaveBlindReference={onSaveBlindReference}
+        />
+      )}
+    </div>
+  );
 }
 
 function CompactReplyQuote({ quotedMsg, align = "left" }: { quotedMsg: Message; align?: "left" | "right" }) {
@@ -1720,6 +2111,7 @@ export interface ChatMessageItemProps {
   installedSkillOverrides: Record<string, boolean>;
   isSpeaking?: boolean;
   isStreaming?: boolean;
+  isChainBotActive?: boolean;
   isPinned?: boolean;
   threadKind?: ThreadSummary["kind"];
   threadTargetId?: string;
@@ -2181,6 +2573,7 @@ export function ChatMessageItem({
   installedSkillOverrides,
   isSpeaking = false,
   isStreaming = false,
+  isChainBotActive = false,
   isPinned = false,
   threadKind,
   threadTargetId,
@@ -2237,7 +2630,6 @@ export function ChatMessageItem({
   } | null>(null);
   const [processExpanded, setProcessExpanded] = useState(false);
   const [approvalDetailsOpen, setApprovalDetailsOpen] = useState(false);
-  const [taskApprovalBusy, setTaskApprovalBusy] = useState<"approve" | "cancel" | null>(null);
   const [loopControlBusy, setLoopControlBusy] = useState<"pause" | "resume" | "stop" | null>(null);
   const [installingSkill, setInstallingSkill] = useState(false);
   const [skillInstallError, setSkillInstallError] = useState<string | null>(null);
@@ -3188,7 +3580,9 @@ export function ChatMessageItem({
     onOpenLocalFileLink?.(filePath, label || fileName);
   };
 
-  // ── 3. AI BOT (Left-Aligned Three-State Bot Bubble) ───────────────────────
+  // ── 3. AI BOT (Left-Aligned Unified Hot Bubble) ───────────────────────────
+  const chainMessages = coalescedPriorMessages.length > 0 ? [...coalescedPriorMessages, msg] : [msg];
+
   const card: ActionCardPayload | null = msg.actionCard
     ? { ...msg.actionCard, status: cardStatusOverrides[msg.actionCard.id] ?? msg.actionCard.status }
     : null;
@@ -3205,81 +3599,189 @@ export function ChatMessageItem({
     }
     return rawSenderBot;
   };
-  const actionCardBot = card ? resolveBotById(card.botId) : rawSenderBot;
-  const isRemoteActionCardBot = Boolean(actionCardBot?.isRemoteFriendBot);
-  const liveTaskLeadBot = msg.liveTaskCard ? resolveBotById(msg.liveTaskCard.leadBotId) : rawSenderBot;
-  const hideRemoteLiveTaskApproval = Boolean(
-    liveTaskLeadBot?.isRemoteFriendBot === true && !precedingUserMsgIsMe,
+
+  const isTerminalPhase = (phaseRaw: unknown): boolean => {
+    const p = String(phaseRaw ?? "");
+    return p === "cancelled" || p === "stopped" || p === "completed" || p === "done" || p === "failed";
+  };
+
+  // Aggregate ALL workflow liveTaskCards across the consecutive same-Bot chain (deduped by taskLineId keeping latest)
+  const chainTaskCards = useMemo(() => {
+    const order: string[] = [];
+    const byKey = new Map<
+      string,
+      {
+        key: string;
+        messageId: string;
+        card: LiveTaskCardPayload;
+        isTerminal: boolean;
+        isStaleZombie: boolean;
+        isAwaitingApproval: boolean;
+        isActive: boolean;
+        hideRemoteApproval: boolean;
+        leadBot?: Bot;
+      }
+    >();
+    const now = Date.now();
+    for (const cm of chainMessages) {
+      if (!cm.liveTaskCard) continue;
+      const tc = cm.liveTaskCard;
+      const key = tc.taskLineId || cm.id;
+      if (!byKey.has(key)) order.push(key);
+      const isTerm = isTerminalPhase(tc.phase);
+      const isAwait = tc.phase === "awaiting_approval";
+      const isZombie = Boolean(
+        !isTerm && !isAwait && now - (tc.updatedAt || tc.startedAt || 0) > 30 * 60_000,
+      );
+      const lead = resolveBotById(tc.leadBotId);
+      const hideRemote = Boolean(lead?.isRemoteFriendBot === true && !precedingUserMsgIsMe);
+      byKey.set(key, {
+        key,
+        messageId: cm.id,
+        card: tc,
+        isTerminal: isTerm || isZombie,
+        isStaleZombie: isZombie,
+        isAwaitingApproval: isAwait,
+        isActive: !isTerm && !isAwait && !isZombie,
+        hideRemoteApproval: hideRemote,
+        leadBot: lead,
+      });
+    }
+    return order
+      .map((k) => byKey.get(k)!)
+      .filter((entry) => {
+        if (entry.isTerminal || entry.isAwaitingApproval) return true;
+        return isTaskCardConfirmed(entry.card, entry.messageId === msg.id ? presentation.bodyText : "");
+      });
+  }, [chainMessages, msg.id, presentation.bodyText, botMap, rawSenderBot, precedingUserMsgIsMe]);
+
+  // Aggregate ALL workflowSteps across the chain (deduped by step id keeping latest status)
+  const chainWorkflowSteps = useMemo(() => {
+    const order: string[] = [];
+    const byId = new Map<string, NonNullable<Message["workflowSteps"]>[number]>();
+    for (const cm of chainMessages) {
+      for (const ws of cm.workflowSteps ?? []) {
+        if (!byId.has(ws.id)) order.push(ws.id);
+        byId.set(ws.id, ws);
+      }
+    }
+    return order.map((id) => byId.get(id)!);
+  }, [chainMessages]);
+
+  // Aggregate ALL pending approval actionCards across the chain so they render inline inside the Unified Hot Bubble
+  const chainPendingActionCards = useMemo(() => {
+    const out: Array<{ msg: Message; card: ActionCardPayload }> = [];
+    for (const cm of chainMessages) {
+      if (!cm.actionCard) continue;
+      const effStatus = cardStatusOverrides[cm.actionCard.id] ?? cm.actionCard.status;
+      if (effStatus === "pending") {
+        out.push({ msg: cm, card: { ...cm.actionCard, status: effStatus } });
+      }
+    }
+    return out;
+  }, [chainMessages, cardStatusOverrides]);
+
+  // Aggregate attachments across the chain (deduped)
+  const chainAttachments = useMemo(() => {
+    const out: ChatAttachment[] = [];
+    const seen = new Set<string>();
+    for (const cm of chainMessages) {
+      for (const att of cm.attachments ?? []) {
+        const k = att.id || att.url || att.localPath || att.name;
+        if (seen.has(k)) continue;
+        seen.add(k);
+        out.push(att);
+      }
+    }
+    return out;
+  }, [chainMessages]);
+
+  // Aggregate latest interviewSession across the chain
+  const chainInterviewSession = useMemo(() => {
+    for (let i = chainMessages.length - 1; i >= 0; i--) {
+      if (chainMessages[i]?.interviewSession) return chainMessages[i]!.interviewSession;
+    }
+    return undefined;
+  }, [chainMessages]);
+
+  // Aggregate latest loopState across the chain
+  const loopState = useMemo(() => {
+    for (let i = chainMessages.length - 1; i >= 0; i--) {
+      const ls = chainMessages[i]?.liveTaskCard?.loopState;
+      if (ls) return ls;
+    }
+    return null;
+  }, [chainMessages]);
+
+  const isRedundantTaskCardTitle = Boolean(
+    msg.kind === "task_card" &&
+      msg.liveTaskCard &&
+      presentation.bodyText.trim() === (msg.liveTaskCard.title ?? "").trim(),
   );
+  const currentBodyText = isRedundantTaskCardTitle ? "" : presentation.bodyText;
 
   const taskPhase = String(msg.liveTaskCard?.phase ?? "");
-  const isTerminalTaskCard =
-    taskPhase === "cancelled" ||
-    taskPhase === "stopped" ||
-    taskPhase === "completed" ||
-    taskPhase === "done" ||
-    taskPhase === "failed";
+  const isTerminalTaskCard = isTerminalPhase(taskPhase);
   const isUnconfirmedTaskCard =
     msg.kind === "task_card" &&
     !isTerminalTaskCard &&
     !isTaskCardConfirmed(msg.liveTaskCard, presentation.bodyText);
   const isUnconfirmedEmptyStream =
     isStreaming &&
-    !presentation.bodyText.trim() &&
+    !currentBodyText.trim() &&
     presentation.toolCalls.length === 0 &&
-    !card &&
-    !msg.liveTaskCard &&
-    !msg.interviewSession &&
+    chainPendingActionCards.length === 0 &&
+    chainTaskCards.length === 0 &&
+    chainWorkflowSteps.length === 0 &&
+    !chainInterviewSession &&
     !skill &&
-    !(msg.attachments && msg.attachments.length > 0);
+    chainAttachments.length === 0;
 
-  const isConfirmBeforeRender = isUnconfirmedTaskCard || isUnconfirmedEmptyStream;
+  const isConfirmBeforeRender =
+    coalescedPriorMessages.length === 0 && (isUnconfirmedTaskCard || isUnconfirmedEmptyStream);
 
   const runningTool = [...presentation.toolCalls].reverse().find((t) => t.status === "running");
-  const workflowSteps = msg.workflowSteps ?? [];
-  const runningWorkflowStep = workflowSteps.find((ws) => ws.status === "running");
-  const loopState = msg.liveTaskCard?.loopState ?? null;
+  const runningWorkflowStep = chainWorkflowSteps.find((ws) => ws.status === "running");
   const hasActiveLoop = Boolean(
     loopState && loopState.status !== "completed" && loopState.status !== "stopped",
   );
-  const hasPendingActionCard = Boolean(card && card.status === "pending");
-  const hasPendingTaskApproval = Boolean(msg.liveTaskCard && msg.liveTaskCard.phase === "awaiting_approval");
+  const hasPendingActionCard = chainPendingActionCards.length > 0;
+  const hasPendingTaskApproval = chainTaskCards.some((t) => t.isAwaitingApproval);
   const isApprovalState = hasPendingActionCard || hasPendingTaskApproval;
-  const isStaleZombieTaskCard = Boolean(
-    msg.liveTaskCard &&
-      !isTerminalTaskCard &&
-      !hasPendingTaskApproval &&
-      Date.now() - (msg.liveTaskCard.updatedAt || msg.liveTaskCard.startedAt || 0) > 30 * 60_000,
-  );
-  const hasActiveTaskCard = Boolean(
-    msg.liveTaskCard && !isTerminalTaskCard && !hasPendingTaskApproval && !isStaleZombieTaskCard,
-  );
+  const hasActiveTaskCard = chainTaskCards.some((t) => t.isActive);
   const isSenderBotActive = Boolean(
     rawSenderBot &&
       isBotTurnActive(rawSenderBot) &&
       (!rawSenderBot.activeThreadId || rawSenderBot.activeThreadId === msg.threadId),
   );
+  const anyChainStreaming =
+    isStreaming ||
+    chainMessages.some((cm) => Boolean((cm as Message & { streaming?: boolean }).streaming));
   const hasRunningToolLive =
-    Boolean(runningTool) && (isStreaming || isSenderBotActive || !msg.text.trim());
+    Boolean(runningTool) && (anyChainStreaming || isSenderBotActive || !msg.text.trim());
   const isEmptyPendingBotBubble =
     !isApprovalState &&
+    coalescedPriorMessages.length === 0 &&
     !msg.text.trim() &&
-    !(msg.attachments && msg.attachments.length > 0) &&
+    chainAttachments.length === 0 &&
     !card &&
     !msg.blindResult &&
     !msg.liveTaskCard &&
-    !msg.interviewSession &&
+    !chainInterviewSession &&
     !skill &&
     !presentation.isStopped;
-  const isLiveState =
-    !isApprovalState &&
-    (isConfirmBeforeRender ||
-      isStreaming ||
-      hasRunningToolLive ||
-      isEmptyPendingBotBubble ||
-      hasActiveTaskCard ||
-      hasActiveLoop ||
-      Boolean(runningWorkflowStep));
+  // Unified Hot Bubble stays hot while ANY item inside the chain is streaming, running a workflow/subtask,
+  // running a tool/loop, awaiting approval, or the tail bot is still actively working on this turn.
+  const isUnifiedHot =
+    isConfirmBeforeRender ||
+    anyChainStreaming ||
+    hasRunningToolLive ||
+    isEmptyPendingBotBubble ||
+    hasActiveTaskCard ||
+    isApprovalState ||
+    hasActiveLoop ||
+    Boolean(runningWorkflowStep) ||
+    isChainBotActive;
 
   const handleLoopControl = async (action: "pause" | "resume" | "stop") => {
     if (!onControlThreadLoop || loopControlBusy) return;
@@ -3444,17 +3946,22 @@ export function ChatMessageItem({
   const senderPhaseLabel = senderHasActivePhase ? getBotTurnPhaseLabel(rawSenderBot) : null;
   const senderPhaseStatus = senderHasActivePhase ? formatBotPhaseWithActivity(rawSenderBot) : null;
 
-  const liveStatusHeader = isConfirmBeforeRender
-    ? senderPhaseStatus || "思考中…"
-    : runningTool
-      ? senderPhaseLabel
-        ? `${senderPhaseLabel} · ${runningTool.summary?.startsWith("正在") ? runningTool.summary : `调用 ${runningTool.name}`}`
-        : `${runningTool.summary?.startsWith("正在") ? runningTool.summary : `调用 ${runningTool.name}`}`
-      : runningWorkflowStep
-        ? `${runningWorkflowStep.botName} · ${runningWorkflowStep.title}`
-        : hasActiveTaskCard
-          ? `${msg.liveTaskCard?.phase === "summarizing" ? "汇总结果中" : "并行执行中"}`
-          : senderPhaseStatus || "思考中…";
+  const activeTaskCardEntry = chainTaskCards.find((t) => t.isActive);
+  const liveStatusHeader = isApprovalState
+    ? hasPendingTaskApproval && !hasPendingActionCard
+      ? "待确认执行方案"
+      : "待你审批"
+    : isConfirmBeforeRender
+      ? senderPhaseStatus || "思考中…"
+      : runningTool
+        ? senderPhaseLabel
+          ? `${senderPhaseLabel} · ${runningTool.summary?.startsWith("正在") ? runningTool.summary : `调用 ${runningTool.name}`}`
+          : `${runningTool.summary?.startsWith("正在") ? runningTool.summary : `调用 ${runningTool.name}`}`
+        : runningWorkflowStep
+          ? `${runningWorkflowStep.botName} · ${runningWorkflowStep.title}`
+          : activeTaskCardEntry
+            ? `${activeTaskCardEntry.card.phase === "summarizing" ? "汇总结果中" : "并行执行中"}`
+            : senderPhaseStatus || "思考中…";
 
   const coalescedPriorItems = useMemo(() => {
     if (!coalescedPriorMessages || coalescedPriorMessages.length === 0) return [];
@@ -3480,18 +3987,26 @@ export function ChatMessageItem({
       }
       if (prior.actionCard) {
         const effStatus = cardStatusOverrides[prior.actionCard.id] ?? prior.actionCard.status;
-        const resolvedPriorCard: ActionCardPayload = { ...prior.actionCard, status: effStatus };
-        items.push({
-          id: `${prior.id}-card-${prior.actionCard.id}`,
-          kind: "approval",
-          targetName: prior.actionCard.targetName || "操作审批",
-          statusLabel: effStatus === "pending" ? "待确认" : getActionCardResolvedLabel(resolvedPriorCard),
-          denied: effStatus === "denied",
-          summary: prior.actionCard.actionSummary,
-        });
+        // Pending action cards render live inline inside the Unified Hot Bubble; only resolved ones fold here.
+        if (effStatus !== "pending") {
+          const resolvedPriorCard: ActionCardPayload = { ...prior.actionCard, status: effStatus };
+          items.push({
+            id: `${prior.id}-card-${prior.actionCard.id}`,
+            kind: "approval",
+            targetName: prior.actionCard.targetName || "操作审批",
+            statusLabel: getActionCardResolvedLabel(resolvedPriorCard),
+            denied: effStatus === "denied",
+            summary: prior.actionCard.actionSummary,
+          });
+        }
       }
       const cleanText = priorPres.bodyText.trim();
-      if (cleanText) {
+      const isRedundantPriorTaskTitle = Boolean(
+        prior.kind === "task_card" &&
+          prior.liveTaskCard &&
+          cleanText === (prior.liveTaskCard.title ?? "").trim(),
+      );
+      if (cleanText && !isRedundantPriorTaskTitle) {
         items.push({
           id: `${prior.id}-text`,
           kind: "text",
@@ -3516,26 +4031,20 @@ export function ChatMessageItem({
     return quotedMsg;
   }, [quotedMsg, msg.role, msg.senderBotId, coalescedPriorMessages]);
 
-  const liveTaskStepCount =
-    (msg.liveTaskCard?.steps?.length ?? 0) +
-    (msg.liveTaskCard?.workers?.length ?? 0) +
-    (msg.liveTaskCard?.claimPool?.tasks?.length ?? 0);
   const resolvedCard = card && card.status !== "pending" ? card : null;
+  // Fold ONLY pre-tool narrations/drafts, tool calls, trace steps, and resolved approvals.
+  // Completed workflows (chainTaskCards) and subtasks (chainWorkflowSteps) stay visibly expanded and are NEVER folded!
   const settledStepCount =
     presentation.toolCalls.length +
     presentation.traceSteps.length +
-    workflowSteps.length +
     coalescedPriorItems.length +
-    (resolvedCard ? 1 : 0) +
-    (msg.liveTaskCard && isTerminalTaskCard ? Math.max(1, liveTaskStepCount) : 0);
+    (resolvedCard ? 1 : 0);
 
   const settledFooterLabel =
     resolvedCard &&
     presentation.toolCalls.length === 0 &&
     presentation.traceSteps.length === 0 &&
-    workflowSteps.length === 0 &&
-    coalescedPriorItems.length === 0 &&
-    !msg.liveTaskCard
+    coalescedPriorItems.length === 0
       ? `${getActionCardResolvedLabel(resolvedCard)}`
       : `已完成 · 查阅 ${settledStepCount} 项`;
 
@@ -3680,15 +4189,6 @@ export function ChatMessageItem({
         </div>
       ))}
 
-      {workflowSteps.map((ws) => (
-        <div key={ws.id} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, fontSize: 11.5 }}>
-          <span style={{ color: "var(--m-ink-2)" }}>
-            {ws.status === "done" ? "✓" : ws.status === "running" ? "●" : "○"} {ws.title}
-          </span>
-          <span style={{ color: "var(--m-ink-3)", flexShrink: 0 }}>{ws.botName}</span>
-        </div>
-      ))}
-
       {resolvedCard && (
         <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
           <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
@@ -3699,50 +4199,110 @@ export function ChatMessageItem({
           </span>
         </div>
       )}
-
-      {msg.liveTaskCard && (
-        <MobileLiveTaskCard
-          card={msg.liveTaskCard}
-          bots={groupBots.length > 0 ? groupBots : fallbackBot ? [fallbackBot] : []}
-          onApprove={hideRemoteLiveTaskApproval ? undefined : onApproveTaskCard}
-          onCancel={hideRemoteLiveTaskApproval ? undefined : onCancelTaskCard}
-          onStop={onStopTaskCard}
-          onAddTask={onAddTaskCard}
-          onAdoptBlind={onAdoptBlind}
-          onSaveBlindReference={onSaveBlindReference}
-        />
-      )}
     </div>
   );
 
-  // Approval Bubble helpers
-  const renderApprovalBubble = () => {
+  // Render ALL workflow task_cards & workflowSteps in the chain visibly expanded (NEVER auto-collapsed on completion!)
+  const renderChainWorkflows = () => {
+    if (chainTaskCards.length === 0 && chainWorkflowSteps.length === 0) return null;
+    const taskCardBots = groupBots.length > 0 ? groupBots : fallbackBot ? [fallbackBot] : [];
+    return (
+      <div style={{ display: "flex", flexDirection: "column", gap: 7, width: "100%" }}>
+        {chainTaskCards.map((entry) =>
+          entry.isTerminal ? (
+            <ExpandedCompletedWorkflowCard
+              key={entry.key}
+              card={entry.card}
+              onAdoptBlind={onAdoptBlind}
+              onSaveBlindReference={onSaveBlindReference}
+            />
+          ) : (
+            <MobileLiveTaskCard
+              key={entry.key}
+              card={entry.card}
+              bots={taskCardBots}
+              onApprove={entry.hideRemoteApproval ? undefined : onApproveTaskCard}
+              onCancel={entry.hideRemoteApproval ? undefined : onCancelTaskCard}
+              onStop={onStopTaskCard}
+              onAddTask={onAddTaskCard}
+              onAdoptBlind={onAdoptBlind}
+              onSaveBlindReference={onSaveBlindReference}
+            />
+          ),
+        )}
+
+        {chainWorkflowSteps.length > 0 && (
+          <div
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              borderRadius: 11,
+              background: "var(--m-card-soft)",
+              border: "0.5px solid var(--m-hairline)",
+              overflow: "hidden",
+            }}
+          >
+            {chainWorkflowSteps.map((ws, idx) => (
+              <div
+                key={ws.id}
+                className={idx > 0 ? "tp-hairline-t" : undefined}
+                style={{
+                  padding: "6px 9px",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  fontSize: 12,
+                }}
+              >
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0, color: "var(--m-ink-2)" }}>
+                  <CompletedSubtaskStatusIcon
+                    status={ws.status === "done" ? "done" : ws.status === "running" ? "running" : "pending"}
+                  />
+                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {ws.title}
+                  </span>
+                </span>
+                <span style={{ fontSize: 11, color: "var(--m-ink-3)", flexShrink: 0 }}>{ws.botName}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  // Inline Pending Approval Card renderer inside the Unified Hot Bubble
+  const renderPendingActionCardInline = (pendingCard: ActionCardPayload, sourceMsg: Message) => {
+    const pendingCardBot = resolveBotById(pendingCard.botId);
+    const isRemotePendingBot = Boolean(pendingCardBot?.isRemoteFriendBot);
     const isEligibleApprover =
-      !card?.eligibleApproverIds ||
-      card.eligibleApproverIds.length === 0 ||
-      (localActorIds ? card.eligibleApproverIds.some((id) => localActorIds.has(id)) : true);
-    const isBusinessApproval = card?.approvalScope === "business";
+      !pendingCard.eligibleApproverIds ||
+      pendingCard.eligibleApproverIds.length === 0 ||
+      (localActorIds ? pendingCard.eligibleApproverIds.some((id) => localActorIds.has(id)) : true);
+    const isBusinessApproval = pendingCard.approvalScope === "business";
     const isLocalRequester = Boolean(
-      card?.requesterUserId && localActorIds?.has(card.requesterUserId),
+      pendingCard.requesterUserId && localActorIds?.has(pendingCard.requesterUserId),
     );
     const waitingForBusinessRequester = Boolean(
       isBusinessApproval &&
-        card?.requesterName &&
-        ((card.requesterUserId && !isLocalRequester) || !isEligibleApprover),
+        pendingCard.requesterName &&
+        ((pendingCard.requesterUserId && !isLocalRequester) || !isEligibleApprover),
     );
-    const waitingForRemoteOwner = Boolean(isRemoteActionCardBot && !isBusinessApproval);
+    const waitingForRemoteOwner = Boolean(isRemotePendingBot && !isBusinessApproval);
     const readOnlyNotice = waitingForBusinessRequester
-      ? `等待派单人 ${card?.requesterName} 拍板中…`
+      ? `等待派单人 ${pendingCard.requesterName} 拍板中…`
       : waitingForRemoteOwner
-        ? `等待 ${actionCardBot?.ownerName || "主人"} 审批中…`
+        ? `等待 ${pendingCardBot?.ownerName || "主人"} 审批中…`
         : !isEligibleApprover
           ? "等待有权限成员审批"
           : null;
 
-    if (hasPendingActionCard && card?.kind === "email_send_confirm") {
+    if (pendingCard.kind === "email_send_confirm") {
       return (
         <MobileEmailSendConfirmCard
-          card={card}
+          key={pendingCard.id}
+          card={pendingCard}
           readOnlyNotice={readOnlyNotice}
           onResolveEmailCard={onResolveEmailCard}
           onFallbackResolve={onResolveCard}
@@ -3750,43 +4310,48 @@ export function ChatMessageItem({
       );
     }
 
-    if (hasPendingActionCard && card?.kind === "login_challenge") {
+    if (pendingCard.kind === "login_challenge") {
       return (
         <MobileLoginChallengeCard
-          card={card}
+          key={pendingCard.id}
+          card={pendingCard}
           readOnlyNotice={readOnlyNotice}
           onSubmitLoginCard={onSubmitLoginCard}
           onFallbackResolve={onResolveCard}
         />
       );
     }
-    const requiredApprovals = card?.requiredApprovals ?? 0;
+
+    const requiredApprovals = pendingCard.requiredApprovals ?? 0;
     const isMultisig = requiredApprovals > 1;
-    const currentApprovals = card?.approvals?.length ?? 0;
+    const currentApprovals = pendingCard.approvals?.length ?? 0;
     const hasLocalApproved = Boolean(
-      localActorIds && card?.approvals?.some((a) => localActorIds.has(a.actorId)),
+      localActorIds && pendingCard.approvals?.some((a) => localActorIds.has(a.actorId)),
     );
-    const summaryTitle = card?.targetName || msg.liveTaskCard?.title || "需要你确认执行";
-    const summaryBody = card?.actionSummary || presentation.bodyText;
+    const sourcePres = sourceMsg.id === msg.id ? presentation : parseBotMessagePresentation(sourceMsg);
+    const summaryTitle = pendingCard.targetName || sourceMsg.liveTaskCard?.title || "需要你确认执行";
+    const summaryBody = pendingCard.actionSummary || sourcePres.bodyText;
     const hasDetails = Boolean(
-      (card?.planSteps && card.planSteps.length > 0) ||
-        (card?.planDispatches && card.planDispatches.length > 0) ||
-        msg.liveTaskCard ||
-        (card?.actionSummary && presentation.bodyText && presentation.bodyText !== card.actionSummary),
+      (pendingCard.planSteps && pendingCard.planSteps.length > 0) ||
+        (pendingCard.planDispatches && pendingCard.planDispatches.length > 0) ||
+        (pendingCard.actionSummary && sourcePres.bodyText && sourcePres.bodyText !== pendingCard.actionSummary),
     );
 
     return (
-      <div className="tp-msg-bubble-bot-approval">
+      <div
+        key={pendingCard.id}
+        className="tp-msg-bubble-bot-approval"
+        style={{ borderRadius: 12 }}
+      >
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
           <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
             <span style={{ width: 6.5, height: 6.5, borderRadius: 999, background: "#D97706", flexShrink: 0 }} />
             <span style={{ fontSize: 11.5, fontWeight: 600, color: "#B45309" }}>
-              {(hasPendingActionCard && isRemoteActionCardBot) ||
-              (!hasPendingActionCard && hasPendingTaskApproval && hideRemoteLiveTaskApproval)
+              {isRemotePendingBot
                 ? "等待审批中"
-                : card?.kind === "login_required"
+                : pendingCard.kind === "login_required"
                   ? "待拍板 · 需登录验证"
-                  : card?.kind === "execution_plan" || hasPendingTaskApproval
+                  : pendingCard.kind === "execution_plan"
                     ? "待确认执行方案"
                     : "待你审批"}
             </span>
@@ -3851,9 +4416,9 @@ export function ChatMessageItem({
               gap: 6,
             }}
           >
-            {card?.planSteps && card.planSteps.length > 0 && (
+            {pendingCard.planSteps && pendingCard.planSteps.length > 0 && (
               <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                {card.planSteps.map((step, idx) => (
+                {pendingCard.planSteps.map((step, idx) => (
                   <div key={idx} style={{ fontSize: 12.5, color: "var(--m-ink-2)", lineHeight: 1.45 }}>
                     <span className="tp-tabular" style={{ color: "var(--m-ink-3)", marginRight: 5 }}>
                       {idx + 1}.
@@ -3863,254 +4428,158 @@ export function ChatMessageItem({
                 ))}
               </div>
             )}
-            {card?.planDispatches && card.planDispatches.length > 0 && (
+            {pendingCard.planDispatches && pendingCard.planDispatches.length > 0 && (
               <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                {card.planDispatches.map((d, idx) => (
+                {pendingCard.planDispatches.map((d, idx) => (
                   <div key={idx} style={{ fontSize: 12, color: "var(--m-ink-2)" }}>
                     <strong style={{ fontWeight: 600, color: "var(--m-ink)" }}>{d.botName}</strong>：{d.task}
                   </div>
                 ))}
               </div>
             )}
-            {msg.liveTaskCard && (
-              <MobileLiveTaskCard
-                card={msg.liveTaskCard}
-                bots={groupBots.length > 0 ? groupBots : fallbackBot ? [fallbackBot] : []}
-                onApprove={onApproveTaskCard}
-                onCancel={onCancelTaskCard}
-                onStop={onStopTaskCard}
-                onAddTask={onAddTaskCard}
-                onAdoptBlind={onAdoptBlind}
-                onSaveBlindReference={onSaveBlindReference}
-              />
-            )}
           </div>
         )}
 
         <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 7, marginTop: 2 }}>
-          {hasPendingActionCard && card ? (
-            waitingForBusinessRequester ? (
-              <span
+          {waitingForBusinessRequester ? (
+            <span
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                padding: "4px 10px",
+                borderRadius: 999,
+                background: "var(--m-subtle)",
+                border: "0.5px solid var(--m-border)",
+                color: "var(--m-ink-3)",
+                fontSize: 12,
+                fontWeight: 500,
+              }}
+            >
+              {`等待派单人 ${pendingCard.requesterName} 拍板中…`}
+            </span>
+          ) : waitingForRemoteOwner ? (
+            <span
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                padding: "4px 10px",
+                borderRadius: 999,
+                background: "var(--m-subtle)",
+                border: "0.5px solid var(--m-border)",
+                color: "var(--m-ink-3)",
+                fontSize: 12,
+                fontWeight: 500,
+              }}
+            >
+              {`等待 ${pendingCardBot?.ownerName || "主人"} 审批中…`}
+            </span>
+          ) : !isEligibleApprover ? (
+            <span style={{ fontSize: 12, color: "var(--m-ink-3)" }}>等待有权限成员审批</span>
+          ) : isMultisig && hasLocalApproved ? (
+            <span className="tp-tabular" style={{ fontSize: 12, color: "var(--m-ink-3)" }}>
+              你已同意（{currentApprovals}/{requiredApprovals}），等待其他成员
+            </span>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={() =>
+                  onResolveCard(pendingCard.id, pendingCard.kind === "login_required" ? "signed_in" : "approved_once")
+                }
+                className="tp-tap"
                 style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  padding: "4px 10px",
+                  height: 32,
+                  minHeight: 32,
+                  padding: "0 15px",
                   borderRadius: 999,
-                  background: "var(--m-subtle)",
-                  border: "0.5px solid var(--m-border)",
-                  color: "var(--m-ink-3)",
-                  fontSize: 12,
-                  fontWeight: 500,
+                  border: "none",
+                  background: "var(--m-capsule-bg)",
+                  color: "var(--m-capsule-ink)",
+                  fontSize: 12.5,
+                  fontWeight: 600,
                 }}
               >
-                {`等待派单人 ${card.requesterName} 拍板中…`}
-              </span>
-            ) : waitingForRemoteOwner ? (
-              <span
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  padding: "4px 10px",
-                  borderRadius: 999,
-                  background: "var(--m-subtle)",
-                  border: "0.5px solid var(--m-border)",
-                  color: "var(--m-ink-3)",
-                  fontSize: 12,
-                  fontWeight: 500,
-                }}
-              >
-                {`等待 ${actionCardBot?.ownerName || "主人"} 审批中…`}
-              </span>
-            ) : !isEligibleApprover ? (
-              <span style={{ fontSize: 12, color: "var(--m-ink-3)" }}>等待有权限成员审批</span>
-            ) : isMultisig && hasLocalApproved ? (
-              <span className="tp-tabular" style={{ fontSize: 12, color: "var(--m-ink-3)" }}>
-                你已同意（{currentApprovals}/{requiredApprovals}），等待其他成员
-              </span>
-            ) : (
-              <>
+                {pendingCard.kind === "login_required" ? "已登录，继续" : "批准执行"}
+              </button>
+              {pendingCard.kind === "permission_confirm" && (
                 <button
                   type="button"
-                  onClick={() => onResolveCard(card.id, card.kind === "login_required" ? "signed_in" : "approved_once")}
+                  onClick={() => onResolveCard(pendingCard.id, "approved_always")}
                   className="tp-tap"
                   style={{
                     height: 32,
                     minHeight: 32,
-                    padding: "0 15px",
-                    borderRadius: 999,
-                    border: "none",
-                    background: "var(--m-capsule-bg)",
-                    color: "var(--m-capsule-ink)",
-                    fontSize: 12.5,
-                    fontWeight: 600,
-                  }}
-                >
-                  {card.kind === "login_required" ? "已登录，继续" : "批准执行"}
-                </button>
-                {card.kind === "permission_confirm" && (
-                  <button
-                    type="button"
-                    onClick={() => onResolveCard(card.id, "approved_always")}
-                    className="tp-tap"
-                    style={{
-                      height: 32,
-                      minHeight: 32,
-                      padding: "0 12px",
-                      borderRadius: 999,
-                      border: "0.5px solid var(--m-border)",
-                      background: "var(--m-surface)",
-                      color: "var(--m-ink-2)",
-                      fontSize: 12,
-                      fontWeight: 500,
-                    }}
-                  >
-                    始终允许
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => onResolveCard(card.id, "denied")}
-                  className="tp-tap"
-                  style={{
-                    height: 32,
-                    minHeight: 32,
-                    padding: "0 13px",
+                    padding: "0 12px",
                     borderRadius: 999,
                     border: "0.5px solid var(--m-border)",
                     background: "var(--m-surface)",
                     color: "var(--m-ink-2)",
-                    fontSize: 12.5,
+                    fontSize: 12,
                     fontWeight: 500,
                   }}
                 >
-                  拒绝
+                  始终允许
                 </button>
-              </>
-            )
-          ) : hasPendingTaskApproval && msg.liveTaskCard ? (
-            hideRemoteLiveTaskApproval ? (
-              <span
+              )}
+              <button
+                type="button"
+                onClick={() => onResolveCard(pendingCard.id, "denied")}
+                className="tp-tap"
                 style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  padding: "4px 10px",
+                  height: 32,
+                  minHeight: 32,
+                  padding: "0 13px",
                   borderRadius: 999,
-                  background: "var(--m-subtle)",
                   border: "0.5px solid var(--m-border)",
-                  color: "var(--m-ink-3)",
-                  fontSize: 12,
+                  background: "var(--m-surface)",
+                  color: "var(--m-ink-2)",
+                  fontSize: 12.5,
                   fontWeight: 500,
                 }}
               >
-                {`等待 ${liveTaskLeadBot?.ownerName || "对方"} 审批中…`}
-              </span>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  disabled={taskApprovalBusy !== null}
-                  onClick={async () => {
-                    if (!onApproveTaskCard || !msg.liveTaskCard) return;
-                    setTaskApprovalBusy("approve");
-                    try {
-                      await onApproveTaskCard(msg.liveTaskCard.taskLineId);
-                    } finally {
-                      setTaskApprovalBusy(null);
-                    }
-                  }}
-                  className="tp-tap"
-                  style={{
-                    height: 32,
-                    minHeight: 32,
-                    padding: "0 15px",
-                    borderRadius: 999,
-                    border: "none",
-                    background: "var(--m-capsule-bg)",
-                    color: "var(--m-capsule-ink)",
-                    fontSize: 12.5,
-                    fontWeight: 600,
-                  }}
-                >
-                  {taskApprovalBusy === "approve" ? "启动中…" : "批准执行"}
-                </button>
-                <button
-                  type="button"
-                  disabled={taskApprovalBusy !== null}
-                  onClick={async () => {
-                    if (!onCancelTaskCard || !msg.liveTaskCard) return;
-                    setTaskApprovalBusy("cancel");
-                    try {
-                      await onCancelTaskCard(msg.liveTaskCard.taskLineId);
-                    } finally {
-                      setTaskApprovalBusy(null);
-                    }
-                  }}
-                  className="tp-tap"
-                  style={{
-                    height: 32,
-                    minHeight: 32,
-                    padding: "0 13px",
-                    borderRadius: 999,
-                    border: "0.5px solid var(--m-border)",
-                    background: "var(--m-surface)",
-                    color: "var(--m-ink-2)",
-                    fontSize: 12.5,
-                    fontWeight: 500,
-                  }}
-                >
-                  拒绝
-                </button>
-              </>
-            )
-          ) : null}
+                拒绝
+              </button>
+            </>
+          )}
         </div>
-
-        <span className="tp-msg-time">{formatShortTime(msg.createdAt)}</span>
       </div>
     );
   };
 
   const botAccentColor = senderBot ? botInk(senderBot.avatarColor ?? senderBot) : undefined;
-  const liveHotColor =
-    rawSenderBot?.turnPhase === "waiting_approval"
-      ? "#D97706"
-      : botAccentColor ?? "#16A34A";
-  const hasVisibleStandaloneBlind = Boolean(
-    (msg.blindResult && !msg.liveTaskCard?.blindResult) ||
-      (msg.liveTaskCard?.blindResult && isTerminalTaskCard),
-  );
-  const hasVisibleSettledTaskCard = Boolean(
-    msg.kind === "task_card" &&
-      msg.liveTaskCard &&
-      isTerminalTaskCard &&
-      !presentation.bodyText.trim(),
-  );
+  // Keep unified Hot Bubble glowing in Bot's signature color while streaming, running workflow/subtask, or awaiting approval
+  const liveHotColor = botAccentColor ?? "#16A34A";
+  const hasBlindInsideTaskCards = chainTaskCards.some((t) => Boolean(t.card.blindResult));
+  const hasVisibleStandaloneBlind = Boolean(msg.blindResult && !hasBlindInsideTaskCards);
   const hasVisibleResolvedActionCard = Boolean(
     resolvedCard &&
-      (msg.kind === "action_card" || !presentation.bodyText.trim()),
+      chainTaskCards.length === 0 &&
+      (msg.kind === "action_card" || !currentBodyText.trim()),
   );
+  const hasChainWorkflows = chainTaskCards.length > 0 || chainWorkflowSteps.length > 0;
   const botHasRichBlocks = Boolean(
-    (msg.attachments && msg.attachments.length > 0) ||
+    chainAttachments.length > 0 ||
+      hasChainWorkflows ||
+      Boolean(loopState) ||
       presentation.isStopped ||
       hasVisibleStandaloneBlind ||
-      hasVisibleSettledTaskCard ||
       hasVisibleResolvedActionCard ||
-      msg.interviewSession ||
+      chainInterviewSession ||
       skill ||
       settledStepCount > 0 ||
-      presentation.bodyText.includes("```") ||
-      /(^|\n)\s*(#{1,3}\s+|[-*•]\s+)/.test(presentation.bodyText),
+      currentBodyText.includes("```") ||
+      /(^|\n)\s*(#{1,3}\s+|[-*•]\s+)/.test(currentBodyText),
   );
-  const botInlineTrailingTime = Boolean(presentation.bodyText && !botHasRichBlocks && !hasReactions);
+  const botInlineTrailingTime = Boolean(currentBodyText && !botHasRichBlocks && !hasReactions);
 
   return renderSelectableRow(
     <div className="tp-msg-row-bot">
       <div style={{ paddingTop: 2, flexShrink: 0 }}>
-        <BotAvatar bot={senderBot} size={28} showBusyDot={isLiveState} />
+        <BotAvatar bot={senderBot} size={28} showBusyDot={isUnifiedHot} />
       </div>
 
       <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 4 }}>
-        {/* Clean Bot Name Header (NO noisy engine pill badge!) */}
+        {/* Clean Bot Name Header (single header per unified Bot chain) */}
         <div style={{ display: "flex", alignItems: "center", gap: 6, paddingLeft: 2 }}>
           <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--m-ink-2)", letterSpacing: "-0.01em" }}>
             {senderDisplayName}
@@ -4133,47 +4602,8 @@ export function ChatMessageItem({
 
         {effectiveQuotedMsg && <CompactReplyQuote quotedMsg={effectiveQuotedMsg} align="left" />}
 
-        {isApprovalState && coalescedPriorItems.length > 0 && (
-          <div
-            style={{
-              width: "100%",
-              maxWidth: 332,
-              borderRadius: 12,
-              border: "0.5px solid var(--m-border)",
-              background: "var(--m-surface)",
-              padding: "7px 10px",
-              display: "flex",
-              flexDirection: "column",
-              gap: 5,
-            }}
-          >
-            <button
-              type="button"
-              onClick={() => setProcessExpanded((v) => !v)}
-              style={{
-                width: "100%",
-                border: "none",
-                background: "transparent",
-                padding: 0,
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                color: "var(--m-ink-3)",
-                fontSize: 11.5,
-                cursor: "pointer",
-              }}
-            >
-              <span>前期过程 · 查阅 {coalescedPriorItems.length} 项</span>
-              {processExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-            </button>
-            {processExpanded && renderCoalescedPriorRows()}
-          </div>
-        )}
-
-        {isApprovalState ? (
-          renderApprovalBubble()
-        ) : isLiveState ? (
-          /* State 1 — 热聊天气泡 (Live Draft Bubble with Bot-Color Halo) */
+        {isUnifiedHot ? (
+          /* Unified Hot Bubble (热聊天气泡 — wraps all consecutive same-Bot content, workflows, subtasks & approvals with Bot-Color Halo) */
           <div
             className="tp-msg-bubble-bot-live-wrap"
             style={{ "--m-bot-ink": liveHotColor } as React.CSSProperties}
@@ -4184,15 +4614,15 @@ export function ChatMessageItem({
                   <span
                     className="tp-m-live-dot"
                     style={{
-                      background: liveHotColor,
-                      boxShadow: `0 0 6px color-mix(in srgb, ${liveHotColor} 55%, transparent)`,
+                      background: isApprovalState ? "#D97706" : liveHotColor,
+                      boxShadow: `0 0 6px color-mix(in srgb, ${isApprovalState ? "#D97706" : liveHotColor} 55%, transparent)`,
                     }}
                   />
                   <span
                     style={{
                       fontSize: 11.5,
                       fontWeight: 550,
-                      color: "var(--m-ink-2)",
+                      color: isApprovalState ? "#B45309" : "var(--m-ink-2)",
                       overflow: "hidden",
                       textOverflow: "ellipsis",
                       whiteSpace: "nowrap",
@@ -4201,7 +4631,7 @@ export function ChatMessageItem({
                     {liveStatusHeader}
                   </span>
                 </div>
-                {!isConfirmBeforeRender && (presentation.toolCalls.length > 0 || presentation.traceSteps.length > 0 || coalescedPriorItems.length > 0 || workflowSteps.length > 0 || hasActiveTaskCard) && (
+                {!isConfirmBeforeRender && settledStepCount > 0 && (
                   <button
                     type="button"
                     onClick={() => setProcessExpanded((v) => !v)}
@@ -4224,11 +4654,11 @@ export function ChatMessageItem({
                 )}
               </div>
 
-              {/* Loop Round Progress & Controls inside Live Draft Bubble */}
+              {/* Loop Round Progress & Controls inside Unified Hot Bubble */}
               {loopState && renderLoopControlsStrip()}
 
-              {/* Single compact rolling line for tools / steps inside live bubble */}
-              {!isConfirmBeforeRender && (presentation.toolCalls.length > 0 || presentation.traceSteps.length > 0 || coalescedPriorItems.length > 0 || workflowSteps.length > 0) && !processExpanded && (
+              {/* Compact folded bar for pre-tool narrations / drafts / tool calls / trace steps */}
+              {!isConfirmBeforeRender && settledStepCount > 0 && !processExpanded && (
                 <button
                   type="button"
                   onClick={() => setProcessExpanded(true)}
@@ -4253,33 +4683,27 @@ export function ChatMessageItem({
                     <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                       {runningTool
                         ? runningTool.summary || `正在调用 ${runningTool.name}`
-                        : runningWorkflowStep
-                          ? `${runningWorkflowStep.botName} · ${runningWorkflowStep.title}`
-                          : `已完成 · 查阅 ${presentation.toolCalls.length + presentation.traceSteps.length + coalescedPriorItems.length + workflowSteps.length} 项`}
+                        : `已完成 · 查阅 ${settledStepCount} 项`}
                     </span>
                   </span>
                   <ChevronRight size={11.5} style={{ flexShrink: 0 }} />
                 </button>
               )}
 
-              {!isConfirmBeforeRender && processExpanded && renderCollapsibleProcessDetails()}
+              {!isConfirmBeforeRender && processExpanded && settledStepCount > 0 && renderCollapsibleProcessDetails()}
 
-              {!isConfirmBeforeRender && !processExpanded && hasActiveTaskCard && msg.liveTaskCard && (
-                <MobileLiveTaskCard
-                  card={msg.liveTaskCard}
-                  bots={groupBots.length > 0 ? groupBots : fallbackBot ? [fallbackBot] : []}
-                  onApprove={hideRemoteLiveTaskApproval ? undefined : onApproveTaskCard}
-                  onCancel={hideRemoteLiveTaskApproval ? undefined : onCancelTaskCard}
-                  onStop={onStopTaskCard}
-                  onAddTask={onAddTaskCard}
-                  onAdoptBlind={onAdoptBlind}
-                  onSaveBlindReference={onSaveBlindReference}
-                />
-              )}
+              {/* All Workflows & Subtasks across the chain — ALWAYS visibly expanded inside the Hot Bubble */}
+              {!isConfirmBeforeRender && renderChainWorkflows()}
 
-              {!isConfirmBeforeRender && msg.attachments && msg.attachments.length > 0 && (
+              {/* Any pending approval cards across the chain — rendered inline inside the Unified Hot Bubble */}
+              {!isConfirmBeforeRender &&
+                chainPendingActionCards.map(({ card: pendingCard, msg: sourceMsg }) =>
+                  renderPendingActionCardInline(pendingCard, sourceMsg),
+                )}
+
+              {!isConfirmBeforeRender && chainAttachments.length > 0 && (
                 <MobileAttachmentsStrip
-                  attachments={msg.attachments}
+                  attachments={chainAttachments}
                   apiBase={apiBase}
                   onPreview={setLightboxUrl}
                   onOpenAttachment={onOpenAttachment}
@@ -4287,26 +4711,49 @@ export function ChatMessageItem({
                 />
               )}
 
-              {!isConfirmBeforeRender && presentation.bodyText && (
+              {!isConfirmBeforeRender && currentBodyText && !(hasPendingActionCard && msg.actionCard?.status === "pending") && (
                 <div className="tp-msg-prose-bot">
-                  {renderBotProse(presentation.bodyText, handleOpenFileLink, memberMatcher)}
-                  {isStreaming && <span style={{ marginLeft: 3, color: "var(--m-ink-3)" }}>▍</span>}
+                  {renderBotProse(currentBodyText, handleOpenFileLink, memberMatcher)}
+                  {anyChainStreaming && <span style={{ marginLeft: 3, color: "var(--m-ink-3)" }}>▍</span>}
                 </div>
               )}
 
-              {msg.interviewSession && (
+              {hasVisibleStandaloneBlind && msg.blindResult && (
+                <MobileBlindResultCard
+                  blindResult={msg.blindResult}
+                  taskLineId={msg.liveTaskCard?.taskLineId ?? blindTaskLineId ?? null}
+                  onAdoptBlind={onAdoptBlind}
+                  onSaveBlindReference={onSaveBlindReference}
+                />
+              )}
+
+              {chainInterviewSession && (
                 <MobileInterviewCard
-                  session={msg.interviewSession}
+                  session={chainInterviewSession}
                   onAnswer={onAnswerInterview}
                   onCancel={onCancelInterview}
                 />
               )}
 
-              <span className="tp-msg-time">{formatShortTime(msg.createdAt)}</span>
+              {skill && renderSkillShareCard()}
+
+              <div className="tp-msg-bottom-row">
+                {hasReactions && (
+                  <MessageReactionPills
+                    reactions={msg.reactions}
+                    localActorIds={localActorIds}
+                    align="left"
+                    onToggleReaction={onToggleReaction ? (emoji) => onToggleReaction(msg.id, emoji) : undefined}
+                  />
+                )}
+                <span className="tp-msg-time" style={{ marginLeft: "auto" }}>
+                  {formatShortTime(msg.createdAt)}
+                </span>
+              </div>
             </div>
           </div>
         ) : (
-          /* State 3 — 正式机器人气泡 (Crisp Airy White Bubble + Character Accent) */
+          /* Cooled-down Unified Bot Bubble (Crisp Airy White Bubble + Character Accent — completed workflows & subtasks stay expanded!) */
           <div
             className={`tp-msg-bubble-bot ${botHasRichBlocks ? "is-wide" : ""}`}
             style={
@@ -4328,14 +4775,19 @@ export function ChatMessageItem({
           >
             {botInlineTrailingTime ? (
               <div className="tp-msg-prose-bot tp-msg-inline-flow" style={{ whiteSpace: "pre-wrap" }}>
-                <span>{renderInlineMarkdown(presentation.bodyText, handleOpenFileLink, memberMatcher)}</span>
+                <span>{renderInlineMarkdown(currentBodyText, handleOpenFileLink, memberMatcher)}</span>
                 <span className="tp-msg-meta-inline">{formatShortTime(msg.createdAt)}</span>
               </div>
             ) : (
               <>
-                {msg.attachments && msg.attachments.length > 0 && (
+                {loopState && renderLoopControlsStrip()}
+
+                {/* All Completed Workflows & Subtasks across the chain — NEVER auto-collapsed! */}
+                {renderChainWorkflows()}
+
+                {chainAttachments.length > 0 && (
                   <MobileAttachmentsStrip
-                    attachments={msg.attachments}
+                    attachments={chainAttachments}
                     apiBase={apiBase}
                     onPreview={setLightboxUrl}
                     onOpenAttachment={onOpenAttachment}
@@ -4343,9 +4795,9 @@ export function ChatMessageItem({
                   />
                 )}
 
-                {presentation.bodyText && (
+                {currentBodyText && (
                   <div className="tp-msg-prose-bot">
-                    {renderBotProse(presentation.bodyText, handleOpenFileLink, memberMatcher)}
+                    {renderBotProse(currentBodyText, handleOpenFileLink, memberMatcher)}
                   </div>
                 )}
 
@@ -4408,24 +4860,10 @@ export function ChatMessageItem({
                   </div>
                 )}
 
-                {/* Settled Task Card (parallel branches & workflow progress directly visible when task_card has no prose) */}
-                {hasVisibleSettledTaskCard && msg.liveTaskCard && (
-                  <MobileLiveTaskCard
-                    card={msg.liveTaskCard}
-                    bots={groupBots.length > 0 ? groupBots : fallbackBot ? [fallbackBot] : []}
-                    onApprove={hideRemoteLiveTaskApproval ? undefined : onApproveTaskCard}
-                    onCancel={hideRemoteLiveTaskApproval ? undefined : onCancelTaskCard}
-                    onStop={onStopTaskCard}
-                    onAddTask={onAddTaskCard}
-                    onAdoptBlind={onAdoptBlind}
-                    onSaveBlindReference={onSaveBlindReference}
-                  />
-                )}
-
-                {/* Standalone / Completed BlindResult summary & Adopt card */}
-                {hasVisibleStandaloneBlind && !hasVisibleSettledTaskCard && (msg.liveTaskCard?.blindResult ?? msg.blindResult) && (
+                {/* Standalone BlindResult summary & Adopt card */}
+                {hasVisibleStandaloneBlind && msg.blindResult && (
                   <MobileBlindResultCard
-                    blindResult={(msg.liveTaskCard?.blindResult ?? msg.blindResult)!}
+                    blindResult={msg.blindResult}
                     taskLineId={msg.liveTaskCard?.taskLineId ?? blindTaskLineId ?? null}
                     onAdoptBlind={onAdoptBlind}
                     onSaveBlindReference={onSaveBlindReference}
@@ -4433,9 +4871,9 @@ export function ChatMessageItem({
                 )}
 
                 {/* Paginated Interview Card */}
-                {msg.interviewSession && (
+                {chainInterviewSession && (
                   <MobileInterviewCard
-                    session={msg.interviewSession}
+                    session={chainInterviewSession}
                     onAnswer={onAnswerInterview}
                     onCancel={onCancelInterview}
                   />
@@ -4444,7 +4882,7 @@ export function ChatMessageItem({
                 {/* Skill Share Card */}
                 {skill && renderSkillShareCard()}
 
-                {/* Quiet Bottom Hairline Footer (auto-folds all intermediate tools / steps / resolved approvals; omitted when 0) */}
+                {/* Quiet Bottom Hairline Footer (folds ONLY pre-tool narration/drafts, tool calls, trace steps & resolved approvals) */}
                 {settledStepCount > 0 && (
                   <div style={{ paddingTop: 5, borderTop: "0.5px solid var(--m-hairline)" }}>
                     <button
@@ -4513,15 +4951,6 @@ export function ChatMessageItem({
               </>
             )}
           </div>
-        )}
-
-        {(isApprovalState || isLiveState) && hasReactions && (
-          <MessageReactionPills
-            reactions={msg.reactions}
-            localActorIds={localActorIds}
-            align="left"
-            onToggleReaction={onToggleReaction ? (emoji) => onToggleReaction(msg.id, emoji) : undefined}
-          />
         )}
 
         {pickOpen && canPickBot && (

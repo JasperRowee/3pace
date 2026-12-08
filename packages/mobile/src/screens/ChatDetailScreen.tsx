@@ -894,24 +894,29 @@ export function ChatDetailScreen({
 
   const coalescedMessageEntries = useMemo(() => {
     if (multiSelectMode) {
-      return messages.map((msg) => ({ msg, priorMessages: [] as Message[] }));
+      return messages.map((msg) => ({ msg, priorMessages: [] as Message[], botChainKey: null as string | null }));
     }
-    const entries: Array<{ msg: Message; priorMessages: Message[] }> = [];
+    const entries: Array<{ msg: Message; priorMessages: Message[]; botChainKey: string | null }> = [];
     const getBotKey = (m: Message): string | null => {
-      if (m.role !== "bot") return null;
-      if (m.senderBotId) return `bot:${m.senderBotId}`;
+      const rm = m as Message & {
+        isRemoteFriend?: boolean;
+        senderFriendId?: string | null;
+        botId?: string | null;
+      };
+      if (m.role !== "bot" || rm.isRemoteFriend || rm.senderFriendId) return null;
+      const botId = m.senderBotId || rm.botId || m.actionCard?.botId || m.liveTaskCard?.leadBotId;
+      if (botId) return `bot:${botId}`;
       if (m.senderName) return `name:${m.senderName}`;
       return null;
     };
     for (const m of messages) {
       const botKey = getBotKey(m);
       const prev = entries.length > 0 ? entries[entries.length - 1] : undefined;
-      const prevBotKey = prev ? getBotKey(prev.msg) : null;
-      if (botKey && prev && prevBotKey === botKey) {
+      if (botKey && prev && prev.botChainKey === botKey) {
         prev.priorMessages.push(prev.msg);
         prev.msg = m;
       } else {
-        entries.push({ msg: m, priorMessages: [] });
+        entries.push({ msg: m, priorMessages: [], botChainKey: botKey });
       }
     }
     return entries;
@@ -2370,16 +2375,47 @@ export function ChatDetailScreen({
             gap: 16,
           }}
         >
-          {coalescedMessageEntries.map(({ msg, priorMessages }) => {
+          {(() => {
+            const busyBotIds = new Set(busyBots.map((b) => b.id));
+            const lastEntry = coalescedMessageEntries[coalescedMessageEntries.length - 1];
+            const absorbedThinkingBotId =
+              lastEntry &&
+              lastEntry.botChainKey &&
+              lastEntry.botChainKey.startsWith("bot:") &&
+              busyBotIds.has(lastEntry.botChainKey.slice(4))
+                ? lastEntry.botChainKey.slice(4)
+                : null;
+            const standaloneThinkingBots = liveThinkingBots.filter((b) => b.id !== absorbedThinkingBotId);
+
+            return (
+              <>
+          {coalescedMessageEntries.map(({ msg, priorMessages, botChainKey }, entryIdx) => {
             const isHighlighted =
               highlightedMsgId === msg.id || priorMessages.some((pm) => pm.id === highlightedMsgId);
-            const rawQuotedMsg = msg.replyToId ? messageById.get(msg.replyToId) : undefined;
-            const isSelfQuote = Boolean(
-              rawQuotedMsg &&
-                msg.role === "bot" &&
-                rawQuotedMsg.role === "bot" &&
-                ((rawQuotedMsg.senderBotId && msg.senderBotId && rawQuotedMsg.senderBotId === msg.senderBotId) ||
-                  priorMessages.some((pm) => pm.id === rawQuotedMsg.id)),
+            const chainMessages = priorMessages.length > 0 ? [...priorMessages, msg] : [msg];
+            const chainMsgIds = priorMessages.length > 0 ? new Set(chainMessages.map((m) => m.id)) : null;
+            let initialQuotedMsg: Message | undefined;
+            for (const cm of chainMessages) {
+              if (!cm.replyToId) continue;
+              const candidate = messageById.get(cm.replyToId);
+              if (!candidate) continue;
+              const isSelf =
+                cm.role === "bot" &&
+                candidate.role === "bot" &&
+                ((candidate.senderBotId && cm.senderBotId && candidate.senderBotId === cm.senderBotId) ||
+                  Boolean(chainMsgIds?.has(candidate.id)));
+              if (!isSelf) {
+                initialQuotedMsg = candidate;
+                break;
+              }
+            }
+            const isChainStreaming =
+              Boolean(streamsByMsgId[msg.id]) || priorMessages.some((pm) => Boolean(streamsByMsgId[pm.id]));
+            const isTailChainEntry = entryIdx === coalescedMessageEntries.length - 1;
+            const isChainBotActive = Boolean(
+              isTailChainEntry &&
+                absorbedThinkingBotId &&
+                botChainKey === `bot:${absorbedThinkingBotId}`,
             );
             const explicitNeedsStart = (msg as Message & { needsStartApproval?: boolean }).needsStartApproval;
             const needsStartApproval =
@@ -2395,7 +2431,8 @@ export function ChatDetailScreen({
               thread.kind !== "friend_dm" &&
               !isRemovedByPeer &&
               !isOffline &&
-              !streamsByMsgId[msg.id] &&
+              !isChainStreaming &&
+              !isChainBotActive &&
               needsStartApproval &&
               isTriggeredByMe;
 
@@ -2408,7 +2445,7 @@ export function ChatDetailScreen({
               <ChatMessageItem
                 msg={msg}
                 coalescedPriorMessages={priorMessages}
-                quotedMsg={isSelfQuote ? undefined : rawQuotedMsg}
+                quotedMsg={initialQuotedMsg}
                 apiBase={api.baseUrl}
                 botMap={botMap}
                 friends={snapshot.friends}
@@ -2420,7 +2457,8 @@ export function ChatDetailScreen({
                 cardStatusOverrides={cardStatusOverrides}
                 installedSkillOverrides={installedSkillOverrides}
                 isSpeaking={speakingMessageId === msg.id}
-                isStreaming={Boolean(streamsByMsgId[msg.id])}
+                isStreaming={isChainStreaming}
+                isChainBotActive={isChainBotActive}
                 isPinned={pinnedMessageIds[msg.id]}
                 threadKind={thread.kind}
                 threadTargetId={thread.targetId}
@@ -2512,9 +2550,9 @@ export function ChatDetailScreen({
             );
           })}
 
-          {liveThinkingBots.length > 0 && (
+          {standaloneThinkingBots.length > 0 && (
             <div style={{ display: "flex", flexDirection: "column", gap: 6, paddingTop: 2 }}>
-              {liveThinkingBots.map((bot) => {
+              {standaloneThinkingBots.map((bot) => {
                 const ink = botInk(bot.avatarColor ?? bot);
                 const isWaitingApproval = bot.turnPhase === "waiting_approval";
                 const dotColor = isWaitingApproval ? "#D97706" : ink;
@@ -2562,6 +2600,9 @@ export function ChatDetailScreen({
               })}
             </div>
           )}
+              </>
+            );
+          })()}
         </div>
       </div>
 

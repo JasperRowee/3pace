@@ -52,24 +52,6 @@ import {
 const API_ORIGIN =
   typeof window !== "undefined" && window.location.protocol === "file:" ? "http://127.0.0.1:19300" : "";
 
-type OfficePillarFilter = "all" | "doc" | "sheet" | "pdf" | "pdf_template" | "code_slide" | "board" | "design" | "media";
-
-const PILLAR_TABS: ReadonlyArray<{
-  id: OfficePillarFilter;
-  label: string;
-  Icon: typeof FileText;
-}> = [
-  { id: "all", label: "全部", Icon: FileText },
-  { id: "doc", label: "文档", Icon: FileText },
-  { id: "sheet", label: "表格", Icon: Table2 },
-  { id: "pdf", label: "PDF 文件", Icon: FileText },
-  { id: "pdf_template", label: "PDF 模板", Icon: FileCheck2 },
-  { id: "code_slide", label: "代码与演示", Icon: FileCode2 },
-  { id: "board", label: "白板", Icon: Workflow },
-  { id: "design", label: "UI 画布", Icon: PenTool },
-  { id: "media", label: "媒体导演", Icon: Clapperboard },
-];
-
 const CREATE_DROPDOWN_ITEMS: ReadonlyArray<{
   kind: DocKind;
   label: string;
@@ -246,6 +228,82 @@ function extractDesignPreviewSummary(html: string, fallbackTitle: string): {
   const subcopy = (pMatch ? stripTags(pMatch[1] ?? "") : "") || "可视化组件与响应式样式检查";
   const cta = (btnMatch ? stripTags(btnMatch[1] ?? "") : "") || "立即开始";
   return { eyebrow: "UI CANVAS", headline, subcopy, cta };
+}
+
+function PdfCoverThumbnail({ doc }: { doc: DocItem }) {
+  const [loaded, setLoaded] = useState(false);
+  const [errored, setErrored] = useState(false);
+  const src = `${API_ORIGIN}/api/docs/${encodeURIComponent(doc.id)}/thumbnail`;
+  const fileName = doc.pdfFileName?.trim() || `${doc.title || "未命名"}.pdf`;
+  const sizeText = formatPdfBytes(doc.pdfSizeBytes);
+
+  useEffect(() => {
+    setLoaded(false);
+    setErrored(false);
+  }, [doc.id]);
+
+  return (
+    <div className="flex h-full w-full items-center justify-center px-3 pt-2.5 pb-0">
+      <div
+        className="relative h-full w-full overflow-hidden rounded-t-[10px] bg-white"
+        style={{
+          border: "0.5px solid rgba(15, 23, 42, 0.1)",
+          borderBottom: 0,
+          boxShadow: "0 2px 10px rgba(15, 23, 42, 0.08)",
+        }}
+      >
+        {!errored ? (
+          <img
+            src={src}
+            loading="lazy"
+            alt={doc.title}
+            onLoad={() => setLoaded(true)}
+            onError={() => setErrored(true)}
+            className={cn(
+              "h-full w-full object-cover object-top transition-opacity duration-300",
+              loaded ? "opacity-100" : "opacity-0",
+            )}
+          />
+        ) : null}
+
+        {!loaded || errored ? (
+          <div className="absolute inset-0 flex flex-col justify-between bg-white px-3.5 py-3 text-[#111827]">
+            <div>
+              <div className="flex items-center justify-between gap-1.5">
+                <span
+                  className="inline-flex items-center rounded-[4px] px-1.5 py-[1px]"
+                  style={{
+                    background: "rgba(220, 38, 38, 0.08)",
+                    color: "#C82333",
+                    fontSize: 8.5,
+                    fontWeight: 700,
+                    letterSpacing: "0.04em",
+                  }}
+                >
+                  PDF
+                </span>
+                {sizeText ? (
+                  <span className="tp-tabular truncate" style={{ fontSize: 9, color: "#6B7280" }}>
+                    {sizeText}
+                  </span>
+                ) : null}
+              </div>
+              <div
+                className="mt-2 line-clamp-2 break-all"
+                style={{ fontSize: 10.5, fontWeight: 500, color: "#1F2937", lineHeight: 1.4 }}
+              >
+                {fileName}
+              </div>
+            </div>
+            <div className="flex flex-col gap-1.5 opacity-40">
+              <div className="h-[2.5px] w-full rounded-full bg-[#CBD5E1]" />
+              <div className="h-[2.5px] w-2/3 rounded-full bg-[#CBD5E1]" />
+            </div>
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
 }
 
 function DocThumbnail({ doc }: { doc: DocItem }) {
@@ -467,51 +525,7 @@ function DocThumbnail({ doc }: { doc: DocItem }) {
   }
 
   if (doc.kind === "pdf") {
-    const fileName = doc.pdfFileName?.trim() || `${doc.title || "未命名"}.pdf`;
-    const sizeText = formatPdfBytes(doc.pdfSizeBytes);
-    return (
-      <div className="flex h-full w-full items-center justify-center px-6 pt-3 pb-2">
-        <div
-          className="flex h-full w-full max-w-[110px] flex-col justify-between rounded-[6px] bg-white px-2.5 py-2.5 text-[#111827]"
-          style={{
-            border: "0.5px solid rgba(15,23,42,0.12)",
-            boxShadow: "0 4px 12px rgba(15,23,42,0.08)",
-          }}
-        >
-          <div>
-            <div className="flex items-center justify-between gap-1">
-              <span
-                className="inline-flex items-center rounded-[4px] px-1.5 py-[1px]"
-                style={{
-                  background: "rgba(220, 38, 38, 0.1)",
-                  color: "#C82333",
-                  fontSize: 8,
-                  fontWeight: 700,
-                  letterSpacing: "0.03em",
-                }}
-              >
-                PDF
-              </span>
-              {sizeText ? (
-                <span className="tp-tabular truncate" style={{ fontSize: 6.5, color: "#6B7280" }}>
-                  {sizeText}
-                </span>
-              ) : null}
-            </div>
-            <div
-              className="mt-2 line-clamp-2 break-all"
-              style={{ fontSize: 8, fontWeight: 500, color: "#1F2937", lineHeight: 1.35 }}
-            >
-              {fileName}
-            </div>
-          </div>
-          <div className="flex flex-col gap-1 opacity-45">
-            <div className="h-[2px] w-full rounded-full bg-[#CBD5E1]" />
-            <div className="h-[2px] w-3/4 rounded-full bg-[#CBD5E1]" />
-          </div>
-        </div>
-      </div>
-    );
+    return <PdfCoverThumbnail doc={doc} />;
   }
 
   if (doc.kind === "pdf_template") {
@@ -746,7 +760,6 @@ export function DocsCardWall({
 }) {
   const { snapshot, refreshSnapshot } = useAppState();
   const [query, setQuery] = useState("");
-  const [pillarFilter, setPillarFilter] = useState<OfficePillarFilter>("all");
   const [createMenuOpen, setCreateMenuOpen] = useState(false);
   const createMenuRef = useRef<HTMLDivElement | null>(null);
   const [mountModal, setMountModal] = useState(false);
@@ -910,26 +923,38 @@ export function DocsCardWall({
       ? snapshot.projects.find((p) => p.id === navFilter.projectId) ?? null
       : null;
 
-  const matchesPillar = (kind: DocKind): boolean => {
-    if (pillarFilter === "all") return true;
-    if (pillarFilter === "code_slide") return kind === "code" || kind === "slide";
-    return kind === pillarFilter;
-  };
-
   const q = query.trim().toLowerCase();
-  const docs = snapshot.docs
-    .filter((d) => {
-      if (!isDocVisibleInCategory(d, navFilter, localNodeId)) return false;
-      if (!matchesPillar(d.kind)) return false;
-      if (selectedCategory) {
-        const docCat = ((d as DocWithCategory).category ?? "").trim();
-        if (docCat !== selectedCategory) return false;
-      }
-      return !q || d.title.toLowerCase().includes(q) || d.content.toLowerCase().includes(q);
-    })
-    .sort((a, b) => b.updatedAt - a.updatedAt);
+  const baseDocs = useMemo(
+    () =>
+      snapshot.docs.filter((d) => {
+        if (!isDocVisibleInCategory(d, navFilter, localNodeId)) return false;
+        return !q || d.title.toLowerCase().includes(q) || d.content.toLowerCase().includes(q);
+      }),
+    [snapshot.docs, navFilter, localNodeId, q],
+  );
 
-  const showFolders = !selectedCategory && (pillarFilter === "all" || pillarFilter === "code_slide");
+  const categoryCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const d of baseDocs) {
+      const cat = ((d as DocWithCategory).category ?? "").trim();
+      if (cat) counts.set(cat, (counts.get(cat) ?? 0) + 1);
+    }
+    return counts;
+  }, [baseDocs]);
+
+  const docs = useMemo(
+    () =>
+      baseDocs
+        .filter((d) => {
+          if (!selectedCategory) return true;
+          const docCat = ((d as DocWithCategory).category ?? "").trim();
+          return docCat === selectedCategory;
+        })
+        .sort((a, b) => b.updatedAt - a.updatedAt),
+    [baseDocs, selectedCategory],
+  );
+
+  const showFolders = !selectedCategory;
   const folders = !showFolders
     ? []
     : navFilter.kind === "all"
@@ -1238,80 +1263,47 @@ export function DocsCardWall({
             </div>
           </div>
 
-          {/* 6-Pillar Office & Creation Filter Tabs */}
-          <div className="app-no-drag flex items-center gap-1.5 overflow-x-auto pb-0.5">
-            {PILLAR_TABS.map(({ id, label, Icon }) => {
-              const active = pillarFilter === id;
-              return (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => setPillarFilter(id)}
-                  className="tp-press inline-flex h-[28px] shrink-0 items-center gap-1.5 rounded-full px-3 transition-all cursor-pointer"
-                  style={{
-                    fontSize: 12,
-                    fontWeight: active ? 600 : 450,
-                    background: active ? "var(--ink-primary)" : "var(--bg-subtle)",
-                    color: active ? "var(--bg-canvas)" : "var(--ink-secondary)",
-                    border: active ? "0.5px solid transparent" : "0.5px solid var(--edge-hairline)",
-                  }}
-                >
-                  <Icon size={12.5} strokeWidth={1.7} />
-                  <span>{label}</span>
-                </button>
-              );
-            })}
-          </div>
-
-          {/* Custom Categories Filter Row */}
-          <div className="app-no-drag flex flex-wrap items-center gap-1.5">
-            <span
-              className="inline-flex shrink-0 items-center gap-1 pr-1"
-              style={{ fontSize: 11.5, color: "var(--ink-muted)" }}
-            >
-              <Tag size={11.5} strokeWidth={1.7} />
-              <span>分类</span>
-            </span>
+          {/* Single Refined Category Bar */}
+          <div className="app-no-drag flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={() => setSelectedCategory(null)}
-              className="tp-press inline-flex h-[24px] shrink-0 items-center rounded-full px-2.5 transition-colors cursor-pointer"
+              className="tp-press inline-flex h-[32px] shrink-0 items-center gap-1.5 rounded-full px-3.5 text-[12.5px] font-medium transition-all duration-150 cursor-pointer"
               style={{
-                fontSize: 11.5,
-                fontWeight: selectedCategory === null ? 600 : 450,
-                background: selectedCategory === null ? "var(--ink-primary)" : "transparent",
+                background: selectedCategory === null ? "var(--ink-primary)" : "var(--bg-subtle)",
                 color: selectedCategory === null ? "var(--bg-canvas)" : "var(--ink-secondary)",
                 border:
                   selectedCategory === null
                     ? "0.5px solid var(--ink-primary)"
                     : "0.5px solid var(--edge-hairline)",
+                boxShadow: selectedCategory === null ? "var(--shadow-xs)" : "none",
               }}
             >
-              全部类别
+              <span>全部</span>
+              <span className="tabular-nums text-[11px] opacity-70">{baseDocs.length}</span>
             </button>
             {customCategories.map((cat) => {
               const active = selectedCategory === cat;
+              const count = categoryCounts.get(cat) ?? 0;
               return (
                 <div
                   key={cat}
-                  className="group/cat inline-flex h-[24px] shrink-0 items-center rounded-full transition-colors"
+                  className="group/cat inline-flex h-[32px] shrink-0 items-center rounded-full transition-all duration-150"
                   style={{
                     background: active ? "var(--ink-primary)" : "var(--bg-subtle)",
                     color: active ? "var(--bg-canvas)" : "var(--ink-secondary)",
                     border: active ? "0.5px solid var(--ink-primary)" : "0.5px solid var(--edge-hairline)",
+                    boxShadow: active ? "var(--shadow-xs)" : "none",
                   }}
                 >
                   <button
                     type="button"
                     onClick={() => setSelectedCategory(active ? null : cat)}
-                    className="h-full border-0 bg-transparent pl-2.5 pr-1.5 cursor-pointer"
-                    style={{
-                      fontSize: 11.5,
-                      fontWeight: active ? 600 : 450,
-                      color: "inherit",
-                    }}
+                    className="inline-flex h-full items-center gap-1.5 border-0 bg-transparent pl-3.5 pr-3.5 text-[12.5px] font-medium transition-[padding] duration-150 group-hover/cat:pr-1 cursor-pointer"
+                    style={{ color: "inherit" }}
                   >
-                    {cat}
+                    <span>{cat}</span>
+                    <span className="tabular-nums text-[11px] opacity-70">{count}</span>
                   </button>
                   <button
                     type="button"
@@ -1321,20 +1313,21 @@ export function DocsCardWall({
                       e.stopPropagation();
                       void handleDeleteCategory(cat);
                     }}
-                    className="mr-1 inline-flex h-4 w-4 items-center justify-center rounded-full border-0 bg-transparent opacity-0 transition-opacity group-hover/cat:opacity-100 hover:bg-black/10 dark:hover:bg-white/15 cursor-pointer"
+                    className="inline-flex h-5 w-0 items-center justify-center overflow-hidden rounded-full border-0 bg-transparent opacity-0 transition-all duration-150 group-hover/cat:mr-1.5 group-hover/cat:w-5 group-hover/cat:opacity-80 hover:!opacity-100 hover:bg-black/10 dark:hover:bg-white/15 cursor-pointer"
                     style={{ color: "inherit" }}
                   >
-                    <X size={10} />
+                    <X size={11} strokeWidth={2} />
                   </button>
                 </div>
               );
             })}
             {addingCategory ? (
               <div
-                className="inline-flex h-[24px] items-center gap-1 rounded-full pl-2.5 pr-1"
+                className="inline-flex h-[32px] items-center gap-1 rounded-full pl-3.5 pr-1.5 transition-all"
                 style={{
                   background: "var(--bg-elevated)",
                   border: "0.5px solid var(--edge-strong)",
+                  boxShadow: "var(--shadow-xs)",
                 }}
               >
                 <input
@@ -1350,20 +1343,20 @@ export function DocsCardWall({
                       setNewCategoryName("");
                     }
                   }}
-                  placeholder="类别名称…"
+                  placeholder="输入类别名称…"
                   disabled={savingCategory}
-                  className="w-[96px] border-0 bg-transparent outline-none"
-                  style={{ fontSize: 11.5, color: "var(--ink-primary)" }}
+                  className="w-[108px] border-0 bg-transparent text-[12.5px] font-medium outline-none"
+                  style={{ color: "var(--ink-primary)" }}
                 />
                 <button
                   type="button"
                   disabled={!newCategoryName.trim() || savingCategory}
                   onClick={() => void handleAddCategory()}
                   title="保存"
-                  className="inline-flex h-4 w-4 items-center justify-center rounded-full border-0 bg-transparent cursor-pointer disabled:opacity-40"
+                  className="inline-flex h-5 w-5 items-center justify-center rounded-full border-0 bg-transparent transition-colors hover:bg-[var(--bg-hover)] cursor-pointer disabled:opacity-35"
                   style={{ color: "var(--ink-primary)" }}
                 >
-                  <Check size={11} />
+                  <Check size={12.5} strokeWidth={2} />
                 </button>
                 <button
                   type="button"
@@ -1372,26 +1365,24 @@ export function DocsCardWall({
                     setNewCategoryName("");
                   }}
                   title="取消"
-                  className="inline-flex h-4 w-4 items-center justify-center rounded-full border-0 bg-transparent cursor-pointer"
+                  className="inline-flex h-5 w-5 items-center justify-center rounded-full border-0 bg-transparent transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
                   style={{ color: "var(--ink-muted)" }}
                 >
-                  <X size={10.5} />
+                  <X size={12} strokeWidth={2} />
                 </button>
               </div>
             ) : (
               <button
                 type="button"
                 onClick={() => setAddingCategory(true)}
-                className="tp-press inline-flex h-[24px] shrink-0 items-center gap-1 rounded-full px-2.5 transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
+                className="tp-press inline-flex h-[32px] shrink-0 items-center gap-1.5 rounded-full px-3.5 text-[12.5px] font-medium transition-all duration-150 hover:bg-[var(--bg-hover)] cursor-pointer"
                 style={{
-                  fontSize: 11.5,
-                  fontWeight: 450,
                   background: "transparent",
                   color: "var(--ink-tertiary)",
                   border: "0.5px dashed var(--edge-strong)",
                 }}
               >
-                <Plus size={11} />
+                <Plus size={12.5} strokeWidth={1.8} />
                 <span>新建类别</span>
               </button>
             )}
@@ -1509,20 +1500,22 @@ export function DocsCardWall({
                     style={{ background: "var(--bg-subtle)", borderBottom: "0.5px solid var(--edge-hairline)" }}
                   >
                     <DocThumbnail doc={doc} />
-                    <span
-                      className="pointer-events-none absolute right-2.5 bottom-2 inline-flex items-center gap-1 rounded-full px-2 py-0.5"
-                      style={{
-                        background: "var(--bg-elevated)",
-                        border: "0.5px solid var(--edge-hairline)",
-                        boxShadow: "var(--shadow-xs)",
-                        fontSize: 10.5,
-                        fontWeight: 500,
-                        color: "var(--ink-secondary)",
-                      }}
-                    >
-                      <Icon size={10.5} strokeWidth={1.7} />
-                      {KIND_LABEL[doc.kind]}
-                    </span>
+                    {doc.kind !== "pdf" ? (
+                      <span
+                        className="pointer-events-none absolute right-2.5 bottom-2 inline-flex items-center gap-1 rounded-full px-2 py-0.5"
+                        style={{
+                          background: "var(--bg-elevated)",
+                          border: "0.5px solid var(--edge-hairline)",
+                          boxShadow: "var(--shadow-xs)",
+                          fontSize: 10.5,
+                          fontWeight: 500,
+                          color: "var(--ink-secondary)",
+                        }}
+                      >
+                        <Icon size={10.5} strokeWidth={1.7} />
+                        {KIND_LABEL[doc.kind]}
+                      </span>
+                    ) : null}
                   </div>
                   <div className="flex flex-col gap-1.5 px-4 py-3">
                     <div className="flex items-center justify-between gap-1.5">

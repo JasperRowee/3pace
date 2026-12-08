@@ -56,6 +56,7 @@ import { loadAssistantHeartbeatConfig } from "./runtime/assistant-heartbeat.ts";
 import { getI18nState } from "./runtime/i18n-packs.ts";
 import { listImPlugins } from "./runtime/im-plugins.ts";
 import { exportDocToPdf } from "./runtime/pdf-export.ts";
+import { getOrGenerateDocPdfThumbnail } from "./runtime/pdf-thumbnail.ts";
 import { controlRealProcess, execRealProcessCommand } from "./runtime/process-runner.ts";
 import {
   buildSheetTabFromParsed,
@@ -608,6 +609,49 @@ export function createRequestHandler(
       if ((method === "GET" || method === "HEAD") && (params = matchPath(pathname, "/api/attachments/:filename"))) {
         const served = serveDirectAttachmentFile(store, params.filename!, req, res);
         if (!served) sendJson(res, 404, { ok: false, error: "Attachment not found" });
+        return;
+      }
+      if ((method === "GET" || method === "HEAD") && (params = matchPath(pathname, "/api/docs/:id/thumbnail"))) {
+        const docId = params.id!;
+        const doc = store.getSnapshot().docs.find((d) => d.id === docId);
+        if (!doc) {
+          sendJson(res, 404, { ok: false, error: "Thumbnail unavailable" });
+          return;
+        }
+        const thumbPath = await getOrGenerateDocPdfThumbnail(store.dataDir, doc);
+        if (!thumbPath) {
+          sendJson(res, 404, { ok: false, error: "Thumbnail unavailable" });
+          return;
+        }
+        let stat: fs.Stats;
+        try {
+          stat = await fs.promises.stat(thumbPath);
+          if (!stat.isFile() || stat.size <= 0) {
+            sendJson(res, 404, { ok: false, error: "Thumbnail unavailable" });
+            return;
+          }
+        } catch {
+          sendJson(res, 404, { ok: false, error: "Thumbnail unavailable" });
+          return;
+        }
+        res.writeHead(200, {
+          "Content-Type": "image/png",
+          "Content-Length": String(stat.size),
+          "Cache-Control": "public, max-age=86400",
+        });
+        if (method === "HEAD") {
+          res.end();
+        } else {
+          const stream = fs.createReadStream(thumbPath);
+          stream.on("error", () => {
+            if (!res.headersSent) {
+              sendJson(res, 404, { ok: false, error: "Thumbnail unavailable" });
+            } else {
+              res.end();
+            }
+          });
+          stream.pipe(res);
+        }
         return;
       }
 

@@ -37,6 +37,7 @@ import {
   type TurnCompleteInfo,
   type TurnWorkflowSnapshot,
   clearBotCliSessionsForThread,
+  getActiveWorkerSnapshot,
   isThreadAiRunActive,
   isWorkflowOrchestratedTurn,
   resolveEffectiveWorkflowTopMode,
@@ -744,38 +745,57 @@ async function drainBotTurnQueue(store: ThreePaceStore, botId: string): Promise<
   }
 }
 
+function isPrimaryAssistantBot(store: ThreePaceStore, botId: string): boolean {
+  const assistantId = store.getSnapshot().me.assistantBotId;
+  return Boolean(assistantId && botId === assistantId);
+}
+
 export function enqueueBotTurn(
   store: ThreePaceStore,
   botId: string,
   threadId: string,
   task: () => Promise<void>,
-  options?: { bypassStoreBusyCheck?: boolean },
+  options?: { bypassStoreBusyCheck?: boolean; queueKey?: string },
 ): { queued: boolean; queueLength: number } {
-  const isLocallyActive = activeBotTurns.has(botId);
-  const isRunnerActive = isThreadAiRunActive(undefined, botId);
-  const isStoreBusy = options?.bypassStoreBusyCheck
-    ? false
-    : Boolean(store.getSnapshot().bots.find((b) => b.id === botId)?.busy);
+  // Personal Assistant (Celine) runs with unlimited concurrency across all threads and follow-ups
+  if (!options?.queueKey && isPrimaryAssistantBot(store, botId)) {
+    void Promise.resolve()
+      .then(() => task())
+      .catch(() => {
+        // Isolate concurrent assistant turn failures
+      });
+    return { queued: false, queueLength: 0 };
+  }
+
+  const effectiveQueueKey = options?.queueKey ?? botId;
+  const isLocallyActive = activeBotTurns.has(effectiveQueueKey);
+  const isRunnerActive = effectiveQueueKey === botId ? isThreadAiRunActive(undefined, botId) : false;
+  const isStoreBusy =
+    options?.bypassStoreBusyCheck || effectiveQueueKey !== botId
+      ? false
+      : Boolean(store.getSnapshot().bots.find((b) => b.id === botId)?.busy);
   const isBusy = isLocallyActive || isRunnerActive || isStoreBusy;
 
-  let queue = botTurnQueues.get(botId);
+  let queue = botTurnQueues.get(effectiveQueueKey);
   if (!queue) {
     queue = [];
-    botTurnQueues.set(botId, queue);
+    botTurnQueues.set(effectiveQueueKey, queue);
   }
   queuedTurnThreadMap.set(task, threadId);
   queue.push(task);
 
   if (isBusy) {
-    updateBotQueueActivity(store, botId);
-    if (!isLocallyActive) {
-      ensureExternalBusyWatcher(store, botId);
+    if (effectiveQueueKey === botId) {
+      updateBotQueueActivity(store, botId);
+      if (!isLocallyActive) {
+        ensureExternalBusyWatcher(store, botId);
+      }
     }
     return { queued: true, queueLength: queue.length };
   }
 
-  void drainBotTurnQueue(store, botId);
-  return { queued: false, queueLength: botTurnQueues.get(botId)?.length ?? 0 };
+  void drainBotTurnQueue(store, effectiveQueueKey);
+  return { queued: false, queueLength: botTurnQueues.get(effectiveQueueKey)?.length ?? 0 };
 }
 
 export function getBotTurnQueueLength(botId: string): number {
@@ -1448,7 +1468,9 @@ export interface PostThreadExecOptions {
     onDelta: (delta: string) => void;
     userPrompt: string;
     systemContext: string;
+    dynamicContext?: string;
     readOnly?: boolean;
+    sessionRole?: "worker" | "front";
   }) => Promise<string>;
 }
 
@@ -1830,11 +1852,12 @@ export function dispatchIncomingPeerMessageToLocalBots(
     return { dispatchedBotIds: [], dispatchedBotNames: [], botMessages: [] };
   }
 
+  const assistantBotId = snap.me.assistantBotId;
   const busyElsewhereBots = allowedBots.filter(
-    (b) => Boolean(b.busy && b.activeThreadId && b.activeThreadId !== threadId),
+    (b) => b.id !== assistantBotId && Boolean(b.busy && b.activeThreadId && b.activeThreadId !== threadId),
   );
   const availableBots = allowedBots.filter(
-    (b) => !(b.busy && b.activeThreadId && b.activeThreadId !== threadId),
+    (b) => b.id === assistantBotId || !(b.busy && b.activeThreadId && b.activeThreadId !== threadId),
   );
   if (busyElsewhereBots.length > 0) {
     store.mutate("bot_busy_elsewhere_notice", (s, helpers) => {
@@ -2360,9 +2383,17 @@ function scheduleBotTurnWithHandoff(
   }
   let immediatePlaceholder: Message | null = null;
   const boundCustomRunner = chain.customRunner
-    ? (ctx: { signal: AbortSignal; onDelta: (delta: string) => void; userPrompt: string; systemContext: string; readOnly?: boolean }) =>
-        chain.customRunner!({ ...ctx, bot, threadId })
+    ? (ctx: {
+        signal: AbortSignal;
+        onDelta: (delta: string) => void;
+        userPrompt: string;
+        systemContext: string;
+        dynamicContext?: string;
+        readOnly?: boolean;
+        sessionRole?: "worker" | "front";
+      }) => chain.customRunner!({ ...ctx, bot, threadId })
     : undefined;
+  const allowConcurrent = runOpts.allowConcurrentInThread || isPrimaryAssistantBot(store, bot.id);
 
   enqueueBotTurn(store, bot.id, threadId, async () => {
     try {
@@ -2375,7 +2406,7 @@ function scheduleBotTurnWithHandoff(
           promptText: runOpts.promptText,
           isGroup: runOpts.isGroup,
           contextCapsule: chain.contextCapsule ?? null,
-          allowConcurrentInThread: runOpts.allowConcurrentInThread,
+          allowConcurrentInThread: allowConcurrent,
           taskLineId: runOpts.taskLineId ?? null,
           taskStepId: runOpts.taskStepId ?? null,
           workflowSnapshot: runOpts.workflowSnapshot,
@@ -3522,30 +3553,14 @@ export function postThreadMessage(
     let createdReview: ReviewDiffItem | null = null;
     if (!bot) return { response: { ok: true, message: userMsg, botMessages, thread, reviewDiff: null }, deferredAiList: [] };
 
-    const busyElsewhere = Boolean(bot.busy && bot.activeThreadId && bot.activeThreadId !== threadId);
-    if (busyElsewhere) {
-      const noticeMsg: Message = {
-        id: makeId("msg"),
-        threadId,
-        role: "system",
-        kind: "text",
-        text: `「${bot.name}」当前正在其他会话忙碌中，请稍后再试`,
-        createdAt: Date.now(),
-      };
-      (snap.messagesByThread[threadId] ??= []).push(noticeMsg);
-      helpers.emitMessage(noticeMsg);
-      return {
-        response: { ok: true, message: userMsg, botMessages, thread, reviewDiff: null },
-        deferredAiList: [],
-      };
-    }
-
     // Never execute remote friend bots locally — let the P2P push deliver the @mention
     // to the bot's owner Mac, which executes the bot and syncs the reply back.
     if (bot.isRemoteFriendBot === true) {
       return { response: { ok: true, message: userMsg, botMessages, thread, reviewDiff: null }, deferredAiList: [] };
     }
 
+    const isPrimaryAssistant = Boolean(snap.me.assistantBotId && bot.id === snap.me.assistantBotId);
+    const busyElsewhere = !isPrimaryAssistant && Boolean(bot.busy && bot.activeThreadId && bot.activeThreadId !== threadId);
     const isGroup = thread.kind === "group";
     const project = thread.projectId ? snap.projects.find((p) => p.id === thread.projectId) : undefined;
     const botPerm = checkBotCallPermission({
@@ -3577,6 +3592,47 @@ export function postThreadMessage(
       });
       botMessages.push(cardRes.message);
       return { response: { ok: true, message: userMsg, botMessages, thread, reviewDiff: null, actionCard: cardRes.card }, deferredAiList: [] };
+    }
+
+    if (busyElsewhere) {
+      const canRunFrontDesk = process.env.THREE_PACE_TEST_MODE !== "1" || Boolean(execOpts?.customRunner);
+      if (canRunFrontDesk) {
+        const frontWorkflowSnapshot = resolveTurnWorkflowSnapshot(snap, threadId, {
+          workflowTopMode: effectiveTopMode,
+          discussion: effectiveDiscussion,
+          workflowMode: body.workflowMode,
+          designFirst: explicitDesignFirst,
+          rhythm: isWorkflowNone ? null : activeRhythm,
+          workflow: isWorkflowNone ? undefined : activeWorkflow,
+          domain: detectPromptScoreboardDomain(body.text),
+        });
+        return {
+          response: { ok: true, message: userMsg, botMessages, thread, reviewDiff: null },
+          deferredAiList: [],
+          deferredFrontReply: {
+            bot: structuredClone(bot),
+            userMsg,
+            effectivePrompt,
+            isGroup,
+            workflowSnapshot: frontWorkflowSnapshot,
+            steeringQueuedForWorker: false,
+          },
+        };
+      }
+      const noticeMsg: Message = {
+        id: makeId("msg"),
+        threadId,
+        role: "system",
+        kind: "text",
+        text: `「${bot.name}」当前正在其他会话忙碌中，请稍后再试`,
+        createdAt: Date.now(),
+      };
+      (snap.messagesByThread[threadId] ??= []).push(noticeMsg);
+      helpers.emitMessage(noticeMsg);
+      return {
+        response: { ok: true, message: userMsg, botMessages, thread, reviewDiff: null },
+        deferredAiList: [],
+      };
     }
 
     const capsuleDoc = body.contextCapsule ? snap.docs.find((d) => d.id === body.contextCapsule?.targetId) : undefined;
@@ -3814,7 +3870,7 @@ export function postThreadMessage(
           group.memberBotIds.includes(b.id) &&
           b.id !== bot.id &&
           b.isRemoteFriendBot !== true &&
-          !(b.busy && b.activeThreadId && b.activeThreadId !== threadId),
+          !(b.id !== snap.me.assistantBotId && b.busy && b.activeThreadId && b.activeThreadId !== threadId),
       );
       const sortedPeers = [
         ...candidateGroupBots.filter((b) => !b.busy),
@@ -3935,7 +3991,7 @@ export function postThreadMessage(
             userMsg,
             effectivePrompt: promptForBot,
             isGroup,
-            allowConcurrentInThread: respondingBots.length > 1 || isGroup,
+            allowConcurrentInThread: respondingBots.length > 1 || isGroup || rb.id === snap.me.assistantBotId,
             taskLineId: createdTaskLine?.id ?? null,
             taskStepId: assignedStepId,
             senderUserId,
@@ -4092,6 +4148,41 @@ export function postThreadMessage(
     return tx.response;
   }
 
+  if ("deferredFrontReply" in tx && tx.deferredFrontReply) {
+    const front = tx.deferredFrontReply;
+    const boundFrontRunner = execOpts?.customRunner
+      ? (ctx: {
+          signal: AbortSignal;
+          onDelta: (delta: string) => void;
+          userPrompt: string;
+          systemContext: string;
+          dynamicContext?: string;
+          readOnly?: boolean;
+          sessionRole?: "worker" | "front";
+        }) => execOpts.customRunner!({ ...ctx, bot: front.bot, threadId })
+      : undefined;
+    const frontPlaceholder = startThreadAiRun(store, {
+      threadId,
+      bot: front.bot,
+      userMsg: front.userMsg,
+      promptText: front.effectivePrompt,
+      isGroup: front.isGroup,
+      contextCapsule: body.contextCapsule ?? null,
+      allowConcurrentInThread: true,
+      sessionRole: "front",
+      readOnly: true,
+      trackTaskLine: false,
+      steeringQueuedForWorker: front.steeringQueuedForWorker,
+      workflowSnapshot: front.workflowSnapshot,
+      customRunner: boundFrontRunner,
+      onTurnComplete: (info) => {
+        pushCompletedBotMessageToP2p(store, info);
+      },
+    });
+    tx.response.botMessages.push(frontPlaceholder);
+    return tx.response;
+  }
+
   for (const deferred of tx.deferredAiList) {
     let runTaskLineId = deferred.taskLineId;
     let runPrompt = deferred.effectivePrompt;
@@ -4106,6 +4197,13 @@ export function postThreadMessage(
       runTaskLineId = startedLoop.taskLineId;
       runPrompt = `${startedLoop.roundPrompt}\n\n${deferred.effectivePrompt}`;
     }
+    const isAssistantBot = isPrimaryAssistantBot(store, deferred.bot.id);
+    const isSpecialistBusyInSameThread =
+      !isAssistantBot &&
+      (getActiveWorkerSnapshot(deferred.bot.id).active ||
+        isThreadAiRunActive(threadId, deferred.bot.id) ||
+        activeBotTurns.has(deferred.bot.id));
+
     const immediatePlaceholder = scheduleBotTurnWithHandoff(
       store,
       threadId,
@@ -4113,7 +4211,7 @@ export function postThreadMessage(
       deferred.userMsg,
       {
         isGroup: deferred.isGroup,
-        allowConcurrentInThread: deferred.allowConcurrentInThread || deferred.isGroup,
+        allowConcurrentInThread: deferred.allowConcurrentInThread || deferred.isGroup || isAssistantBot,
         taskLineId: runTaskLineId,
         taskStepId: deferred.taskStepId,
         promptText: runPrompt,
@@ -4140,6 +4238,42 @@ export function postThreadMessage(
     );
     if (immediatePlaceholder) {
       tx.response.botMessages.push(immediatePlaceholder);
+    }
+
+    // Case A (Specialist bot busy in the SAME thread):
+    // The user's message has been queued above for the Worker's next step;
+    // immediately trigger a non-blocking Front-Desk fast reply so the bot responds in ~2-4s.
+    if (isSpecialistBusyInSameThread) {
+      const boundFrontRunner = execOpts?.customRunner
+        ? (ctx: {
+            signal: AbortSignal;
+            onDelta: (delta: string) => void;
+            userPrompt: string;
+            systemContext: string;
+            dynamicContext?: string;
+            readOnly?: boolean;
+            sessionRole?: "worker" | "front";
+          }) => execOpts.customRunner!({ ...ctx, bot: deferred.bot, threadId })
+        : undefined;
+      const frontPlaceholder = startThreadAiRun(store, {
+        threadId,
+        bot: deferred.bot,
+        userMsg: deferred.userMsg,
+        promptText: runPrompt,
+        isGroup: deferred.isGroup,
+        contextCapsule: body.contextCapsule ?? null,
+        allowConcurrentInThread: true,
+        sessionRole: "front",
+        readOnly: true,
+        trackTaskLine: false,
+        steeringQueuedForWorker: true,
+        workflowSnapshot: deferred.workflowSnapshot,
+        customRunner: boundFrontRunner,
+        onTurnComplete: (info) => {
+          pushCompletedBotMessageToP2p(store, info);
+        },
+      });
+      tx.response.botMessages.push(frontPlaceholder);
     }
   }
   return tx.response;

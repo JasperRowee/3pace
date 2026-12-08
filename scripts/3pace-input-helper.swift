@@ -74,8 +74,16 @@ case "scroll":
         postMouse(.mouseMoved, at: pt, button: .left)
         usleep(12_000)
     }
-    if let ev = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) {
-        ev.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+    func pxToLines(_ px: Int32) -> Int32 {
+        if px == 0 { return 0 }
+        let scaled = Int32(round(Double(px) / 14.0))
+        if px > 0 { return max(1, min(18, scaled)) }
+        return min(-1, max(-18, scaled))
+    }
+    let lineY = pxToLines(dy)
+    let lineX = pxToLines(dx)
+    if let ev = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: lineY, wheel2: lineX, wheel3: 0) {
+        ev.setIntegerValueField(.scrollWheelEventIsContinuous, value: 0)
         ev.post(tap: .cghidEventTap)
     }
 

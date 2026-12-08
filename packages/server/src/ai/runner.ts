@@ -163,6 +163,8 @@ export interface TurnWorkflowSnapshot {
 interface ActiveRun extends StreamRunHandle {
   botId: string;
   bot: Bot;
+  threadId?: string;
+  sessionRole?: "worker" | "front";
   messageId: string;
   userPrompt: string;
   streamedText: string;
@@ -186,7 +188,16 @@ const P2P_KEEPALIVE_INTERVAL_MS = 30_000;
 interface ActiveBotTurnMeta {
   startedAt: number;
   activeThreadId: string;
+  currentActivity?: string | null;
   activeToolCalls: Array<{ id: string; name: string; summary?: string; status: string }>;
+}
+
+export interface ActiveWorkerSnapshot {
+  active: boolean;
+  threadId: string | null;
+  startedAt: number | null;
+  currentActivity: string | null;
+  recentTools: string[];
 }
 
 const botDebugLogBuffers = new Map<string, string[]>();
@@ -245,6 +256,47 @@ function syncActiveBotTurnMetaTools(botId: string, toolCalls: RecordedToolCall[]
     ...(t.summary ? { summary: t.summary } : {}),
     status: t.status,
   }));
+}
+
+export function getActiveWorkerSnapshot(botId: string): ActiveWorkerSnapshot {
+  let workerRun: ActiveRun | undefined;
+  let workerRunKey: string | undefined;
+  for (const [key, run] of activeRuns.entries()) {
+    if (run.botId === botId && run.sessionRole !== "front") {
+      workerRun = run;
+      workerRunKey = key;
+      break;
+    }
+  }
+  const meta = activeBotTurnMeta.get(botId);
+  if (!workerRun) {
+    return {
+      active: false,
+      threadId: null,
+      startedAt: null,
+      currentActivity: null,
+      recentTools: [],
+    };
+  }
+  let threadId = meta?.activeThreadId ?? workerRun.threadId ?? null;
+  if (!threadId && workerRunKey) {
+    const sepIdx = workerRunKey.indexOf("::");
+    threadId = sepIdx >= 0 ? workerRunKey.slice(0, sepIdx) : workerRunKey;
+  }
+  const rawTools =
+    meta?.activeToolCalls && meta.activeToolCalls.length > 0
+      ? meta.activeToolCalls
+      : workerRun.toolCalls;
+  const recentTools = rawTools
+    .slice(-6)
+    .map((t) => (t.summary ? `${t.name}: ${t.summary}` : t.name));
+  return {
+    active: true,
+    threadId,
+    startedAt: meta?.startedAt ?? null,
+    currentActivity: meta?.currentActivity ?? null,
+    recentTools,
+  };
 }
 
 export function collectBotStatusTelemetry(
@@ -2670,7 +2722,14 @@ export function buildDynamicTurnContext(
   bot: Bot,
   isGroup: boolean,
   contextCapsule?: FileContextCapsule | null,
-  options?: { includeHistory?: boolean; now?: Date; userPrompt?: string },
+  options?: {
+    includeHistory?: boolean;
+    now?: Date;
+    userPrompt?: string;
+    sessionRole?: "worker" | "front";
+    workerSnapshot?: ActiveWorkerSnapshot | null;
+    steeringQueuedForWorker?: boolean;
+  },
 ): string {
   const includeHistory = options?.includeHistory !== false;
   const parts: string[] = [];
@@ -2788,6 +2847,33 @@ export function buildDynamicTurnContext(
   const nowDate = options?.now ?? new Date();
   parts.push(`[Current Turn Timestamp]\n${nowDate.toISOString()}`);
 
+  // 7. Front-Desk Fast Reply Mode & Active Worker Snapshot (strictly at the END of dynamicContext so static prefix stays 100% identical)
+  if (options?.sessionRole === "front") {
+    const workerSnap = options.workerSnapshot ?? getActiveWorkerSnapshot(bot.id);
+    const sameThreadAsWorker = Boolean(workerSnap.threadId && workerSnap.threadId === threadId);
+    const startedAtStr = workerSnap.startedAt
+      ? `${new Date(workerSnap.startedAt).toISOString()} (${Math.max(0, Math.round((nowDate.getTime() - workerSnap.startedAt) / 1000))}s elapsed)`
+      : "unknown";
+    const recentToolsStr =
+      workerSnap.recentTools.length > 0 ? workerSnap.recentTools.join("; ") : "none";
+    const steeringStatus = options.steeringQueuedForWorker
+      ? "YES — the user's message has been queued as a steering note for your Worker's next step."
+      : "NO — your Worker is currently busy in another thread and was NOT interrupted.";
+    parts.push(
+      [
+        "[Front-Desk Fast Reply Mode & Active Worker Snapshot]",
+        `You are responding in Front-Desk Fast Reply Mode while your background Worker session handles heavy execution.`,
+        `- workerActive: ${workerSnap.active ? "true" : "false"}`,
+        `- activeThreadId: ${workerSnap.threadId ?? "none"}${sameThreadAsWorker ? " (same thread)" : workerSnap.threadId ? " (another thread)" : ""}`,
+        `- startedAt: ${startedAtStr}`,
+        `- currentActivity: ${workerSnap.currentActivity ?? "working"}`,
+        `- recentTools: ${recentToolsStr}`,
+        `- steeringQueuedForWorker: ${steeringStatus}`,
+        "Instructions: Reply concisely in 2–4 seconds. Confirm receipt of the user's added point/steering note (if queued) or answer quick questions directly from context. Do NOT run heavy writes, edit files, execute mutating commands, or duplicate the Worker's in-progress task.",
+      ].join("\n"),
+    );
+  }
+
   return parts.filter(Boolean).join("\n\n");
 }
 
@@ -2800,6 +2886,11 @@ export function buildSplitPromptContext(
   store?: ThreePaceStore,
   workflowSnapshot?: TurnWorkflowSnapshot,
   userPrompt?: string,
+  options?: {
+    sessionRole?: "worker" | "front";
+    workerSnapshot?: ActiveWorkerSnapshot | null;
+    steeringQueuedForWorker?: boolean;
+  },
 ): SplitPromptContext {
   const settings = store ? loadUserSettings(store) : null;
   const activeLocale = store ? getActiveLocale(store.dataDir) : (snap.locale ?? "zh-CN");
@@ -3123,6 +3214,14 @@ export function buildSplitPromptContext(
   }
 
   if (!isReadOnlyDiscussion && isPrimaryAssistant) {
+    parts.push(
+      [
+        "[Personal Assistant Front-Desk & Orchestrator Mandate]",
+        "As the user's Muse-style personal assistant, you are ALWAYS responsive at the front desk across all threads and follow-ups.",
+        "- NEVER execute heavy multi-step coding, deep codebase research, large refactors, or long tool chains yourself at the front desk.",
+        "- ALWAYS delegate heavy, multi-step, or parallel work to ephemeral workers via `spawn_workers` (or explicit fixed teammates via `coordinate_bots` when the user names them), while keeping your own front-desk replies fast, clear, and concise.",
+      ].join("\n"),
+    );
     const localGroups = (snap.groups ?? [])
       .filter((g) => g.removedByPeer !== true)
       .sort((a, b) => a.id.localeCompare(b.id));
@@ -3146,11 +3245,13 @@ export function buildSplitPromptContext(
       );
     }
   } else if (!isReadOnlyDiscussion) {
-    const otherGroups = (snap.groups ?? [])
-      .filter((g) => g.removedByPeer !== true && g.memberBotIds.includes(bot.id) && g.id !== group?.id)
+    // Include ALL non-removed groups the bot belongs to, sorted deterministically by g.id
+    // (NEVER filtering out group?.id) so the static system prefix is 100% byte-identical across all rooms!
+    const memberGroups = (snap.groups ?? [])
+      .filter((g) => g.removedByPeer !== true && g.memberBotIds.includes(bot.id))
       .sort((a, b) => a.id.localeCompare(b.id));
-    if (otherGroups.length > 0) {
-      const otherGroupLines = otherGroups.map((g) => {
+    if (memberGroups.length > 0) {
+      const memberGroupLines = memberGroups.map((g) => {
         const memberNames = [...g.memberBotIds]
           .sort((a, b) => a.localeCompare(b))
           .map((id) => snap.bots.find((b) => b.id === id)?.name)
@@ -3159,9 +3260,9 @@ export function buildSplitPromptContext(
       });
       parts.push(
         [
-          "[你所在的其他群聊]",
-          ...otherGroupLines,
-          "如需向你所在的上述其他群聊同步信息或协作，请在回复中另起一行输出指令：",
+          "[你所在的群聊目录]",
+          ...memberGroupLines,
+          "如需向上述其他群聊同步信息或协作，请在回复中另起一行输出指令：",
           "[[post_group: <群名或groupId> | <消息内容>]]",
         ].join("\n"),
       );
@@ -3390,11 +3491,17 @@ export function buildSplitPromptContext(
     includeHistory: true,
     now,
     userPrompt,
+    sessionRole: options?.sessionRole,
+    workerSnapshot: options?.workerSnapshot,
+    steeringQueuedForWorker: options?.steeringQueuedForWorker,
   });
   const resumeDynamicContext = buildDynamicTurnContext(snap, threadId, bot, isGroup, contextCapsule, {
     includeHistory: false,
     now,
     userPrompt,
+    sessionRole: options?.sessionRole,
+    workerSnapshot: options?.workerSnapshot,
+    steeringQueuedForWorker: options?.steeringQueuedForWorker,
   });
 
   return { systemPrompt, dynamicContext, resumeDynamicContext };
@@ -4103,6 +4210,7 @@ export async function runSinglePrompt(
     addDirs?: string[];
     autoApprove?: boolean;
     readOnly?: boolean;
+    sessionRole?: "worker" | "front";
     imagePaths?: string[];
     turnAttachments?: Message["attachments"];
     disableCollabMcp?: boolean;
@@ -4655,20 +4763,21 @@ export async function runSinglePrompt(
       const cliPromptForEng = usesNativeCliSystemPrompt ? effectiveUserPrompt : fullPrompt;
       const cliSystemPromptForEng = usesNativeCliSystemPrompt ? effectiveSystemContext : undefined;
       const activeAccountId = currentCliCtx.profile.id;
+      const cliSessionBotId = opts.sessionRole === "front" ? `${opts.bot.id}::front` : opts.bot.id;
       const canSaveSession = Boolean(opts.threadId && supportsCliSessionResume(eng));
       const canResume = Boolean(accAttempt === 0 && canSaveSession);
       const onSessionId =
         canSaveSession || opts.onSessionId
           ? (sessionId: string) => {
               if (canSaveSession) {
-                setCliSessionSlot(store.dataDir, opts.threadId!, opts.bot.id, eng, sessionId, undefined, activeAccountId);
+                setCliSessionSlot(store.dataDir, opts.threadId!, cliSessionBotId, eng, sessionId, undefined, activeAccountId);
               }
               opts.onSessionId?.(sessionId);
             }
           : undefined;
       const markTurnLastSeen = () => {
         if (canSaveSession && opts.assistantMessageId) {
-          updateCliSessionLastSeen(store.dataDir, opts.threadId!, opts.bot.id, eng, opts.assistantMessageId, activeAccountId);
+          updateCliSessionLastSeen(store.dataDir, opts.threadId!, cliSessionBotId, eng, opts.assistantMessageId, activeAccountId);
         }
       };
 
@@ -4692,7 +4801,7 @@ export async function runSinglePrompt(
             : undefined;
         const existingSlot =
           !explicitResumeId && canResume
-            ? getCliSessionSlot(store.dataDir, opts.threadId!, opts.bot.id, eng, activeAccountId)
+            ? getCliSessionSlot(store.dataDir, opts.threadId!, cliSessionBotId, eng, activeAccountId)
             : undefined;
         const resumeTargetSessionId = explicitResumeId ?? existingSlot?.sessionId;
         if (resumeTargetSessionId && !run.controller.signal.aborted) {
@@ -4746,13 +4855,13 @@ export async function runSinglePrompt(
             }
             if (run.controller.signal.aborted) return "";
             if (!explicitResumeId && opts.threadId) {
-              deleteCliSessionSlot(store.dataDir, opts.threadId, opts.bot.id, eng, activeAccountId);
+              deleteCliSessionSlot(store.dataDir, opts.threadId, cliSessionBotId, eng, activeAccountId);
             }
           } catch (resumeErr) {
             if (run.controller.signal.aborted) return "";
             resetStreamBeforeRetry();
             if (!explicitResumeId && opts.threadId) {
-              deleteCliSessionSlot(store.dataDir, opts.threadId, opts.bot.id, eng, activeAccountId);
+              deleteCliSessionSlot(store.dataDir, opts.threadId, cliSessionBotId, eng, activeAccountId);
             }
             if (isRateLimitOrQuotaError(resumeErr)) {
               const msg = resumeErr instanceof Error ? resumeErr.message : String(resumeErr);
@@ -5217,6 +5326,10 @@ export interface StartThreadAiRunParams {
   workflowSnapshot?: TurnWorkflowSnapshot;
   /** Explicit physical CLI read-only override for this turn (used by 「获准再动手」 greenlight state machine) */
   readOnly?: boolean;
+  /** Dual-session role: "worker" (default single-threaded execution) vs "front" (concurrent fast front-desk reply) */
+  sessionRole?: "worker" | "front";
+  /** For "front" sessions: indicates whether the user's message was queued as a steering note for the active Worker */
+  steeringQueuedForWorker?: boolean;
   needsStartApproval?: boolean;
   triggeredByUserId?: string;
   isWorkflowDeliveryTurn?: boolean;
@@ -5227,7 +5340,9 @@ export interface StartThreadAiRunParams {
     onDelta: (delta: string) => void;
     userPrompt: string;
     systemContext: string;
+    dynamicContext?: string;
     readOnly?: boolean;
+    sessionRole?: "worker" | "front";
   }) => Promise<string>;
   onTurnComplete?: (info: TurnCompleteInfo) => void;
 }
@@ -5407,14 +5522,23 @@ export function startThreadAiRun(
   store: ThreePaceStore,
   params: StartThreadAiRunParams,
 ): Message {
+  const sessionRole: "worker" | "front" = params.sessionRole ?? "worker";
+  const isFrontSession = sessionRole === "front";
   const rawPrompt = params.promptText ?? params.userMsg.text;
-  const steer = params.allowConcurrentInThread
-    ? { steered: false, mergedPrompt: rawPrompt, previousPartial: "" }
-    : steerThreadAiRun(store, params.threadId, rawPrompt);
+  const steer =
+    isFrontSession || params.allowConcurrentInThread
+      ? { steered: false, mergedPrompt: rawPrompt, previousPartial: "" }
+      : steerThreadAiRun(store, params.threadId, rawPrompt);
   const effectivePrompt = steer.mergedPrompt;
-  const runKey = params.allowConcurrentInThread
-    ? `${params.threadId}::${params.bot.id}`
-    : params.threadId;
+  const uniqueSuffix = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const baseConcurrentKey = `${params.threadId}::${params.bot.id}`;
+  const runKey = isFrontSession
+    ? `${params.threadId}::${params.bot.id}::front::${uniqueSuffix}`
+    : params.allowConcurrentInThread
+      ? activeRuns.has(baseConcurrentKey)
+        ? `${baseConcurrentKey}::${uniqueSuffix}`
+        : baseConcurrentKey
+      : params.threadId;
 
   const cleanUserTitle = deriveCleanTaskTitle(params.userMsg.text, `${params.bot.name} 处理请求`);
   const rawUserRequest = extractRawUserRequest(params.userMsg.text, effectivePrompt);
@@ -5435,16 +5559,17 @@ export function startThreadAiRun(
       params.workflowSnapshot ?? resolveTurnWorkflowSnapshot(snap, params.threadId);
     const isDeliveryTurn = Boolean(params.isWorkflowDeliveryTurn);
     const isPlainReadOnlyTurn =
-      !isDeliveryTurn &&
-      isReadOnlyQueryPrompt(rawUserRequest) &&
-      (rawWfSnap.mode === "solo" || rawWfSnap.mode === "auto");
+      isFrontSession ||
+      (!isDeliveryTurn &&
+        isReadOnlyQueryPrompt(rawUserRequest) &&
+        (rawWfSnap.mode === "solo" || rawWfSnap.mode === "auto"));
     const wfSnap: TurnWorkflowSnapshot =
       isPlainReadOnlyTurn && rawWfSnap.approvalMode === "on"
         ? { ...rawWfSnap, approvalMode: "off" }
         : rawWfSnap;
     const wfMode = wfSnap.mode;
     const isApprovalOn = wfSnap.approvalMode === "on";
-    const wfTurn = !isDeliveryTurn && isWorkflowOrchestratedTurn(wfSnap);
+    const wfTurn = !isFrontSession && !isDeliveryTurn && isWorkflowOrchestratedTurn(wfSnap);
     const blindOrch = wfTurn && wfMode === "blind";
     const planOrch =
       wfTurn &&
@@ -5462,7 +5587,7 @@ export function startThreadAiRun(
     let cardMessage: Message | null = null;
 
     const bot = snap.bots.find((b) => b.id === params.bot.id);
-    if (bot) {
+    if (bot && !isFrontSession) {
       bot.busy = true;
       bot.turnPhase = "accepted";
       bot.activeThreadId = params.threadId;
@@ -5474,7 +5599,7 @@ export function startThreadAiRun(
             ? `正在规划拆解任务：${cleanUserTitle.slice(0, 24)}`
             : null;
     }
-    if (params.trackTaskLine !== false) {
+    if (!isFrontSession && params.trackTaskLine !== false) {
       snap.taskLines ??= [];
       const existingTl = params.taskLineId
         ? snap.taskLines.find((t) => t.id === params.taskLineId)
@@ -5763,6 +5888,8 @@ export function startThreadAiRun(
     controller: new AbortController(),
     botId: params.bot.id,
     bot: params.bot,
+    threadId: params.threadId,
+    sessionRole,
     messageId: placeholder.id,
     userPrompt: runPromptForModel,
     streamedText: "",
@@ -5774,14 +5901,17 @@ export function startThreadAiRun(
     onTurnComplete: params.onTurnComplete,
   };
   activeRuns.set(runKey, run);
-  activeBotTurnMeta.set(params.bot.id, {
-    startedAt,
-    activeThreadId: params.threadId,
-    activeToolCalls: [],
-  });
+  if (!isFrontSession) {
+    activeBotTurnMeta.set(params.bot.id, {
+      startedAt,
+      activeThreadId: params.threadId,
+      currentActivity: null,
+      activeToolCalls: [],
+    });
+  }
   appendBotDebugLog(
     params.bot.id,
-    `[turn:start] engine=${params.bot.engine} model=${params.bot.model} thread=${params.threadId}`,
+    `[turn:start] role=${sessionRole} engine=${params.bot.engine} model=${params.bot.model} thread=${params.threadId}`,
   );
   const snapForCtx = store.getSnapshot();
   const splitCtx = buildSplitPromptContext(
@@ -5793,6 +5923,10 @@ export function startThreadAiRun(
     store,
     effectiveWorkflowSnapshot,
     effectivePrompt,
+    {
+      sessionRole,
+      steeringQueuedForWorker: params.steeringQueuedForWorker,
+    },
   );
   const systemContext = splitCtx.systemPrompt;
 
@@ -5871,6 +6005,7 @@ export function startThreadAiRun(
     currentActivity: string | null,
     opts?: { busy?: boolean; partialText?: string | null; errorText?: string | null; force?: boolean },
   ) => {
+    if (isFrontSession) return;
     const busy = opts?.busy ?? (turnPhase !== "idle" && turnPhase !== "waiting_approval");
     const hasExtra = Boolean(opts?.partialText || opts?.errorText);
     const telemetry = busy ? collectBotStatusTelemetry(store, params.threadId, params.bot.id) : undefined;
@@ -5981,7 +6116,7 @@ export function startThreadAiRun(
         : statusText;
     const statusCardToPush = store.mutate("ai_stage", (snap) => {
       const b = snap.bots.find((item) => item.id === params.bot.id);
-      if (b) {
+      if (b && !isFrontSession) {
         b.activeThreadId = params.threadId;
         if (derived) {
           b.turnPhase = derived.turnPhase;
@@ -5993,6 +6128,10 @@ export function startThreadAiRun(
             nextPhase = "thinking";
             nextActivity = null;
           }
+        }
+        const meta = activeBotTurnMeta.get(params.bot.id);
+        if (meta) {
+          meta.currentActivity = b.currentActivity ?? null;
         }
       }
       if (nextPhase) {
@@ -6058,7 +6197,9 @@ export function startThreadAiRun(
       params.bot.id,
       `[tool:${tool.state ?? "running"}] ${tool.name}${tool.summary ? ` — ${tool.summary}` : ""}`,
     );
-    syncActiveBotTurnMetaTools(params.bot.id, run.toolCalls);
+    if (!isFrontSession) {
+      syncActiveBotTurnMetaTools(params.bot.id, run.toolCalls);
+    }
     if (tool.state === "running") {
       stashPreToolNarrationIfAny();
     }
@@ -6074,10 +6215,14 @@ export function startThreadAiRun(
       : classifyToolTurnPhase(tool.name, tool.summary);
     const toolSyncOut = store.mutate("ai_tool_step_sync", (snap, helpers) => {
       const b = snap.bots.find((item) => item.id === params.bot.id);
-      if (b) {
+      if (b && !isFrontSession) {
         b.turnPhase = classified.turnPhase;
         b.activeThreadId = params.threadId;
         b.currentActivity = classified.currentActivity;
+        const meta = activeBotTurnMeta.get(params.bot.id);
+        if (meta) {
+          meta.currentActivity = classified.currentActivity;
+        }
       }
       if (extractedRefs.length > 0 && !suppressVisiblePlaceholder) {
         const msg = (snap.messagesByThread[params.threadId] ?? []).find((m) => m.id === placeholder.id);
@@ -6195,7 +6340,7 @@ export function startThreadAiRun(
     resetIdleWatchdog();
     if (activeRuns.get(runKey) !== run) return;
     const finishedRunningTools = markRunningToolCallsDone(run.toolCalls);
-    if (finishedRunningTools) {
+    if (finishedRunningTools && !isFrontSession) {
       syncActiveBotTurnMetaTools(params.bot.id, run.toolCalls);
     }
     if (!markedThinking || finishedRunningTools) {
@@ -6205,7 +6350,7 @@ export function startThreadAiRun(
       lastStatusAt = Date.now();
       const deltaCardToPush = store.mutate("ai_run_thinking", (snap) => {
         const b = snap.bots.find((item) => item.id === params.bot.id);
-        if (b) {
+        if (b && !isFrontSession) {
           b.turnPhase = "thinking";
           b.activeThreadId = params.threadId;
           b.currentActivity = needsPlanOrchestration ? "正在拆解执行计划…" : null;
@@ -6277,8 +6422,9 @@ export function startThreadAiRun(
   void (async () => {
     let finalOutput = "";
     let runErr: unknown = null;
-    const turnReadOnly =
-      typeof params.readOnly === "boolean"
+    const turnReadOnly = isFrontSession
+      ? true
+      : typeof params.readOnly === "boolean"
         ? params.readOnly
         : effectiveWorkflowSnapshot.workflowTopMode === "discuss";
     try {
@@ -6288,7 +6434,9 @@ export function startThreadAiRun(
             onDelta,
             userPrompt: runPromptForModel,
             systemContext,
+            dynamicContext: splitCtx.dynamicContext,
             readOnly: turnReadOnly,
+            sessionRole,
           })
         : isCadencePreviewEnabled(store.dataDir)
           ? runCadencePreview({
@@ -6344,6 +6492,7 @@ export function startThreadAiRun(
               userPrompt: runPromptForModel,
               threadId: params.threadId,
               readOnly: turnReadOnly,
+              sessionRole,
               userMessageId: params.userMsg.id,
               assistantMessageId: suppressVisiblePlaceholder ? undefined : placeholder.id,
               imagePaths: (params.userMsg.attachments ?? [])
@@ -6380,9 +6529,17 @@ export function startThreadAiRun(
       clearP2pKeepalive();
       clearWatchdogs();
       clearPendingStatus();
-      activeBotTurnMeta.delete(params.bot.id);
       if (activeRuns.get(runKey) === run) {
         activeRuns.delete(runKey);
+        const hasOtherActiveRunsForBot = Array.from(activeRuns.values()).some(
+          (r) => r.botId === params.bot.id,
+        );
+        const hasOtherActiveWorkerRunsForBot = Array.from(activeRuns.values()).some(
+          (r) => r.botId === params.bot.id && r.sessionRole !== "front",
+        );
+        if (!isFrontSession && !hasOtherActiveWorkerRunsForBot) {
+          activeBotTurnMeta.delete(params.bot.id);
+        }
         const partial = streamed.trim();
         const fallbackText = timedOut
           ? `${partial ? `${partial}\n\n` : ""}（响应超时已自动终止，请重试或精简问题）`
@@ -6410,7 +6567,7 @@ export function startThreadAiRun(
           );
 
           if (alreadyDispatchedOrGatedByMcp) {
-            const keepBusy = hasActiveLiveWorkers(ownTlNow);
+            const keepBusy = hasActiveLiveWorkers(ownTlNow) || hasOtherActiveRunsForBot;
             store.mutate("plan_turn_mcp_honored", (draft) => {
               const b = draft.bots.find((item) => item.id === params.bot.id);
               if (b && !keepBusy) {
@@ -6419,7 +6576,7 @@ export function startThreadAiRun(
                 b.activeThreadId = null;
                 b.activeSurface = null;
                 b.currentActivity = null;
-              } else if (b && keepBusy) {
+              } else if (b && keepBusy && !hasOtherActiveRunsForBot) {
                 b.busy = true;
                 b.turnPhase = "thinking";
                 b.activeThreadId = params.threadId;
@@ -6650,13 +6807,13 @@ export function startThreadAiRun(
               hasActiveLiveWorkers(tl),
           );
           const keepLeadBusyForWorkers = ownHasActiveWorkers || hasOtherActiveDispatchedCard;
-          if (bot && !keepLeadBusyForWorkers) {
+          if (bot && !hasOtherActiveRunsForBot && !keepLeadBusyForWorkers) {
             bot.busy = false;
             bot.turnPhase = ownAwaitingApproval ? "waiting_approval" : "idle";
             bot.activeThreadId = ownAwaitingApproval ? params.threadId : null;
             bot.activeSurface = null;
             bot.currentActivity = ownAwaitingApproval ? "等你拍板" : null;
-          } else if (bot && keepLeadBusyForWorkers) {
+          } else if (bot && !hasOtherActiveRunsForBot && keepLeadBusyForWorkers) {
             bot.busy = true;
             bot.turnPhase = "delegating";
             bot.activeThreadId = params.threadId;

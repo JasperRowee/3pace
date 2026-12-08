@@ -1080,25 +1080,46 @@ function finalizeLiveTaskCardOnLeadComplete(
   }
 }
 
-function buildWorkerSystemContext(params: {
+export const EPHEMERAL_WORKER_STATIC_PREFIX = [
+  "You are an ephemeral specialist worker spawned inside 3pace.",
+  "Complete the assigned task directly, concisely, and accurately. Return a structured summary of changes, findings, and verification results.",
+  "WORKSPACE PATH HYGIENE: Return your complete findings, code, and report directly in your final response. Only write files inside the explicitly bound workspace working directory provided in your task context if file edits are needed — NEVER attempt to write into another session's brain/ directory or outside the workspace.",
+].join("\n\n");
+
+export function buildWorkerSystemContext(params: {
   role: string;
   fromBotName: string;
   workspaceCwd: string;
   projectMemory: string;
   executionDigest: string;
 }): string {
-  const systemParts: string[] = [
-    `You are an ephemeral specialist worker (${params.role}) spawned by ${params.fromBotName}.`,
-    "Complete the assigned task directly, concisely, and accurately. Return a structured summary of changes, findings, and verification results.",
-    `WORKSPACE PATH HYGIENE: Return your complete findings, code, and report directly in your final response. Only write files inside the explicitly bound workspace cwd (${params.workspaceCwd}) if file edits are needed — NEVER attempt to write into another session's brain/ directory or outside the workspace.`,
-  ];
+  // Static prefix MUST start at token 0 with 100% byte-identical rules + shared projectMemory
+  // across ALL concurrent workers so every worker hits the exact same cloud KV-Cache prefix.
+  const systemParts: string[] = [EPHEMERAL_WORKER_STATIC_PREFIX];
   if (params.projectMemory) {
     systemParts.push(params.projectMemory);
   }
-  if (params.executionDigest) {
-    systemParts.push(params.executionDigest);
-  }
   return systemParts.join("\n\n");
+}
+
+export function buildWorkerDynamicContext(params: {
+  role: string;
+  fromBotName: string;
+  workspaceCwd: string;
+  executionDigest: string;
+}): string {
+  const dynamicParts: string[] = [
+    [
+      "[Worker Assignment Metadata]",
+      `- Role: ${params.role}`,
+      `- Spawned By: ${params.fromBotName}`,
+      `- Working Directory: ${params.workspaceCwd}`,
+    ].join("\n"),
+  ];
+  if (params.executionDigest) {
+    dynamicParts.push(params.executionDigest);
+  }
+  return dynamicParts.join("\n\n");
 }
 
 function buildTempWorkerBot(params: {
@@ -1125,7 +1146,7 @@ function buildTempWorkerBot(params: {
     accountProfileId: params.fromBot?.engine === params.engine ? (params.fromBot.accountProfileId ?? null) : null,
     memoryGeneral: "",
     memoryOwnerPrivate: "",
-    systemPrompt: `You are an ephemeral specialist worker (${params.role}).`,
+    systemPrompt: EPHEMERAL_WORKER_STATIC_PREFIX,
     callPolicy: params.fromBot?.callPolicy
       ? { ...params.fromBot.callPolicy }
       : {
@@ -1187,7 +1208,13 @@ async function runSingleWorkerExecution(
     projectMemory: params.projectMemory,
     executionDigest: params.executionDigest,
   });
-  const workerTaskPrompt = `[Working Directory]\n${params.workspace.cwd}\n\n[Assigned Task]\n${params.task}`;
+  const workerDynamicContext = buildWorkerDynamicContext({
+    role: params.role,
+    fromBotName: params.fromBotName,
+    workspaceCwd: params.workspace.cwd,
+    executionDigest: params.executionDigest,
+  });
+  const workerTaskPrompt = `${workerDynamicContext}\n\n[Assigned Task]\n${params.task}`;
   const tempWorkerBot = buildTempWorkerBot({
     workerBotId: params.workerBotId,
     role: params.role,

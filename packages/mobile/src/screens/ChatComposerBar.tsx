@@ -1,6 +1,34 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { ChatAttachment, DocItem, FileContextCapsule, Message } from "@3pace/shared";
 import { ArrowUp, FileCode2, FileSpreadsheet, FileText, ImagePlus, Loader2, Mic, Paperclip, Plus, Square, X } from "lucide-react";
+import { getAuthHeaders, getNativeConfig } from "../api.ts";
+
+interface ThreePaceNativeVoiceBridge {
+  available: boolean;
+  start: (locale?: string) => void;
+  stop: () => void;
+}
+
+interface NativeVoiceEventDetail {
+  state?: string;
+  text?: string;
+  isFinal?: boolean;
+  error?: string | null;
+}
+
+function getNativeVoiceBridge(): ThreePaceNativeVoiceBridge | null {
+  if (typeof window === "undefined") return null;
+  const bridge = (window as unknown as { threePaceNativeVoice?: ThreePaceNativeVoiceBridge }).threePaceNativeVoice;
+  return bridge?.available ? bridge : null;
+}
+
+function mergeVoiceText(prefix: string, spoken: string): string {
+  const cleanSpoken = spoken.trim();
+  if (!cleanSpoken) return prefix;
+  if (!prefix) return cleanSpoken;
+  const sep = /\s$/.test(prefix) ? "" : " ";
+  return `${prefix}${sep}${cleanSpoken}`;
+}
 
 export interface MentionCandidate {
   id: string;
@@ -115,11 +143,89 @@ export function ChatComposerBar({
   const [pendingAttachments, setPendingAttachments] = useState<ChatAttachment[]>([]);
   const [uploading, setUploading] = useState(false);
   const [voiceActive, setVoiceActive] = useState(false);
+  const [voiceTranscribing, setVoiceTranscribing] = useState(false);
+  const [voiceHint, setVoiceHint] = useState<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const lastConsumedMentionIdRef = useRef<number | null>(null);
   const lastConsumedShareSeqRef = useRef<number | null>(null);
   const lastSubmitAtRef = useRef(0);
+  const voiceActiveRef = useRef(false);
+  const voicePrefixRef = useRef("");
+  const voiceHintTimerRef = useRef<number | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const isUnmountedRef = useRef(false);
+
+  useEffect(() => {
+    voiceActiveRef.current = voiceActive;
+  }, [voiceActive]);
+
+  const showTransientVoiceHint = (message: string, durationMs = 2600) => {
+    if (voiceHintTimerRef.current !== null) {
+      window.clearTimeout(voiceHintTimerRef.current);
+      voiceHintTimerRef.current = null;
+    }
+    setVoiceHint(message);
+    voiceHintTimerRef.current = window.setTimeout(() => {
+      voiceHintTimerRef.current = null;
+      if (!isUnmountedRef.current) setVoiceHint(null);
+    }, durationMs);
+  };
+
+  // Subscribe to iOS native Apple Speech.framework live dictation events
+  useEffect(() => {
+    const handleNativeVoice = (ev: Event) => {
+      const detail = (ev as CustomEvent<NativeVoiceEventDetail>).detail ?? {};
+      const state = detail.state ?? "";
+      const spoken = typeof detail.text === "string" ? detail.text : "";
+
+      if (spoken.trim()) {
+        setDraft(mergeVoiceText(voicePrefixRef.current, spoken));
+      }
+
+      if (state === "listening") {
+        setVoiceActive(true);
+        setVoiceHint("正在聆听…");
+      } else if (state === "error") {
+        setVoiceActive(false);
+        showTransientVoiceHint(detail.error || "语音识别失败", 3200);
+      } else if (state === "idle" || detail.isFinal) {
+        setVoiceActive(false);
+        setVoiceHint(null);
+      }
+    };
+
+    window.addEventListener("threepace-native-voice", handleNativeVoice as EventListener);
+    return () => {
+      window.removeEventListener("threepace-native-voice", handleNativeVoice as EventListener);
+    };
+  }, []);
+
+  // Cleanup active voice recording on unmount
+  useEffect(() => {
+    isUnmountedRef.current = false;
+    return () => {
+      isUnmountedRef.current = true;
+      if (voiceHintTimerRef.current !== null) {
+        window.clearTimeout(voiceHintTimerRef.current);
+        voiceHintTimerRef.current = null;
+      }
+      if (voiceActiveRef.current) {
+        getNativeVoiceBridge()?.stop();
+      }
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+        try {
+          mediaRecorderRef.current.stop();
+        } catch {
+          // ignore
+        }
+      }
+      mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
+      mediaStreamRef.current = null;
+    };
+  }, []);
 
   const pickerOpen = pickerOpenExternal ?? internalPickerOpen;
   const setPickerOpen = (next: boolean) => {
@@ -268,6 +374,11 @@ export function ChatComposerBar({
     const text = draft.trim().replace(/@{2,}/g, "@");
     if (!text && pendingAttachments.length === 0) return;
     lastSubmitAtRef.current = now;
+    if (voiceActiveRef.current) {
+      getNativeVoiceBridge()?.stop();
+      setVoiceActive(false);
+      setVoiceHint(null);
+    }
     onSend(text, attachedCapsule, pendingAttachments.length > 0 ? pendingAttachments : undefined, {
       replyToId: replyingTo?.id ?? null,
       workMode,
@@ -280,14 +391,144 @@ export function ChatComposerBar({
     onCancelReply?.();
   };
 
-  const toggleVoiceHint = () => {
-    if (disabled) return;
-    if (voiceActive) {
-      setVoiceActive(false);
+  const toggleVoiceInput = async () => {
+    if (disabled || voiceTranscribing) return;
+
+    // 1. iOS Native App: Apple Speech.framework live streaming dictation (zero API key)
+    const nativeVoice = getNativeVoiceBridge();
+    if (nativeVoice) {
+      if (voiceActive) {
+        nativeVoice.stop();
+        setVoiceActive(false);
+        setVoiceHint(null);
+        return;
+      }
+      if (voiceHintTimerRef.current !== null) {
+        window.clearTimeout(voiceHintTimerRef.current);
+        voiceHintTimerRef.current = null;
+      }
+      voicePrefixRef.current = draft;
+      setVoiceActive(true);
+      setVoiceHint("正在聆听…");
+      nativeVoice.start("zh-CN");
       return;
     }
-    setVoiceActive(true);
-    window.setTimeout(() => setVoiceActive(false), 1800);
+
+    // 2. Mobile Browser fallback: MediaRecorder -> POST /api/voice/transcribe
+    if (voiceActive) {
+      const recorder = mediaRecorderRef.current;
+      if (recorder && recorder.state !== "inactive") {
+        try {
+          recorder.stop();
+        } catch {
+          setVoiceActive(false);
+          setVoiceHint(null);
+        }
+      } else {
+        setVoiceActive(false);
+        setVoiceHint(null);
+      }
+      return;
+    }
+
+    if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+      showTransientVoiceHint("当前浏览器不支持麦克风录音，请使用键盘语音输入");
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (isUnmountedRef.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      mediaStreamRef.current = stream;
+      audioChunksRef.current = [];
+      const preferredMime = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+        ? "audio/webm;codecs=opus"
+        : MediaRecorder.isTypeSupported("audio/webm")
+          ? "audio/webm"
+          : MediaRecorder.isTypeSupported("audio/mp4")
+            ? "audio/mp4"
+            : "";
+      const recorder = preferredMime
+        ? new MediaRecorder(stream, { mimeType: preferredMime })
+        : new MediaRecorder(stream);
+      mediaRecorderRef.current = recorder;
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0) audioChunksRef.current.push(ev.data);
+      };
+
+      recorder.onstop = () => {
+        const mimeType = recorder.mimeType || preferredMime || "audio/webm";
+        const blob = new Blob(audioChunksRef.current, { type: mimeType });
+        audioChunksRef.current = [];
+        stream.getTracks().forEach((track) => track.stop());
+        mediaStreamRef.current = null;
+        mediaRecorderRef.current = null;
+
+        if (isUnmountedRef.current) return;
+        setVoiceActive(false);
+
+        if (blob.size === 0) {
+          showTransientVoiceHint("未录到有效语音");
+          return;
+        }
+
+        setVoiceTranscribing(true);
+        setVoiceHint("正在转文字…");
+        const reader = new FileReader();
+        reader.onloadend = async () => {
+          try {
+            const dataUrl = typeof reader.result === "string" ? reader.result : "";
+            const audioBase64 = dataUrl.includes(",") ? dataUrl.slice(dataUrl.indexOf(",") + 1) : dataUrl;
+            const apiBase = (getNativeConfig()?.apiBase || "").replace(/\/+$/, "");
+            const res = await fetch(`${apiBase}/api/voice/transcribe`, {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                ...getAuthHeaders(),
+              },
+              body: JSON.stringify({ audioBase64, mimeType, language: "zh-CN" }),
+            });
+            const data = (await res.json().catch(() => null)) as { ok?: boolean; text?: string; error?: string } | null;
+            if (isUnmountedRef.current) return;
+            if (data?.ok && data.text?.trim()) {
+              const spoken = data.text.trim();
+              setDraft((prev) => mergeVoiceText(prev, spoken));
+              setVoiceHint(null);
+              textareaRef.current?.focus();
+            } else if (data?.ok) {
+              showTransientVoiceHint("未识别到清晰文字");
+            } else {
+              showTransientVoiceHint(data?.error || "语音转文字失败", 3200);
+            }
+          } catch {
+            if (!isUnmountedRef.current) {
+              showTransientVoiceHint("连接语音服务失败", 2800);
+            }
+          } finally {
+            if (!isUnmountedRef.current) {
+              setVoiceTranscribing(false);
+            }
+          }
+        };
+        reader.onerror = () => {
+          if (!isUnmountedRef.current) {
+            setVoiceTranscribing(false);
+            showTransientVoiceHint("音频编码失败");
+          }
+        };
+        reader.readAsDataURL(blob);
+      };
+
+      recorder.start();
+      setVoiceActive(true);
+      setVoiceHint("正在录音，再次点击结束…");
+    } catch {
+      showTransientVoiceHint("无法访问麦克风，请检查浏览器权限");
+    }
   };
 
   const attachedMeta = attachedCapsule ? kindMeta(attachedCapsule.targetKind) : null;
@@ -702,41 +943,45 @@ export function ChatComposerBar({
 
             <button
               type="button"
-              disabled={disabled}
-              aria-label="语音输入"
-              onClick={toggleVoiceHint}
+              disabled={disabled || voiceTranscribing}
+              aria-label={voiceActive ? "停止语音输入" : "语音输入"}
+              onClick={() => void toggleVoiceInput()}
               style={{
                 width: 26,
                 height: 26,
                 borderRadius: 999,
                 border: "none",
-                background: voiceActive ? "var(--m-subtle)" : "transparent",
-                color: voiceActive ? "var(--m-ink)" : "var(--m-ink-3)",
+                background: voiceActive ? "rgba(220, 38, 38, 0.14)" : "transparent",
+                color: voiceActive ? "#DC2626" : "var(--m-ink-3)",
                 display: "inline-flex",
                 alignItems: "center",
                 justifyContent: "center",
                 padding: 0,
-                cursor: disabled ? "default" : "pointer",
+                cursor: disabled || voiceTranscribing ? "default" : "pointer",
                 flexShrink: 0,
               }}
             >
-              <Mic size={15} strokeWidth={1.8} />
+              {voiceTranscribing ? (
+                <Loader2 size={14} className="animate-spin" />
+              ) : (
+                <Mic size={15} strokeWidth={1.8} />
+              )}
             </button>
 
-            {voiceActive && (
+            {(voiceActive || voiceTranscribing || voiceHint) && (
               <span
                 style={{
                   fontSize: 11,
-                  color: "var(--m-ink-3)",
+                  color: voiceActive ? "#DC2626" : "var(--m-ink-3)",
                   overflow: "hidden",
                   textOverflow: "ellipsis",
                   whiteSpace: "nowrap",
                 }}
               >
-                点击键盘麦克风口述…
+                {voiceHint ?? (voiceTranscribing ? "正在转文字…" : "正在聆听…")}
               </span>
             )}
-            {!voiceActive && !disabled && threadKind !== "friend_dm" && onToggleApprovalGatedMode && (
+            {!voiceActive && !voiceTranscribing && !voiceHint && !disabled && threadKind !== "friend_dm" && onToggleApprovalGatedMode && (
               <div
                 role="group"
                 aria-label="执行权限模式"
@@ -792,7 +1037,7 @@ export function ChatComposerBar({
                 </button>
               </div>
             )}
-            {!voiceActive && (threadKind === "friend_dm" || !onToggleApprovalGatedMode) && contextHint && (
+            {!voiceActive && !voiceTranscribing && !voiceHint && (threadKind === "friend_dm" || !onToggleApprovalGatedMode) && contextHint && (
               <span
                 style={{
                   fontSize: 11,

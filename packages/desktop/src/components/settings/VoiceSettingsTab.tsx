@@ -9,6 +9,25 @@ import { SettingsGroup, SettingsRow } from "./SettingsRow.tsx";
 const PREVIEW_ID = "voice_preview";
 const PREVIEW_TEXT = "你好，我是 3pace 的语音助手，当前使用自然普通话神经网络音色。";
 
+function formatVoiceEngineLabel(engine?: string): string {
+  switch (engine) {
+    case "apple-speech":
+      return "Apple 原生语音识别（免费免 API）";
+    case "local-whisper":
+      return "本地内置 Whisper";
+    case "faster-whisper":
+      return "Faster-Whisper";
+    case "whisper-python":
+      return "Python Whisper";
+    case "whisper-cli":
+      return "Whisper CLI";
+    case "openai-whisper":
+      return "OpenAI Whisper API";
+    default:
+      return engine || "未知引擎";
+  }
+}
+
 const FALLBACK_NEURAL_VOICES: TtsVoiceOption[] = [
   {
     id: "zh-CN-XiaoxiaoNeural",
@@ -252,13 +271,13 @@ export function VoiceSettingsTab({
 
       <SettingsGroup title="语音输入">
         <SettingsRow
-          title="本地 Whisper 听写"
+          title="语音听写引擎"
           description={
             voiceStatus?.ready
-              ? `已就绪 · ${voiceStatus.engine}${voiceStatus.pythonPath ? ` (${voiceStatus.pythonPath})` : ""}`
+              ? `已就绪 · ${formatVoiceEngineLabel(voiceStatus.engine)}${voiceStatus.pythonPath ? ` (${voiceStatus.pythonPath})` : ""}`
               : voiceStatus?.hasOpenAiFallback
-                ? "未检测到本地 Whisper，将回退至 OpenAI 语音识别"
-                : "未检测到本机 Whisper 环境"
+                ? "未检测到本地语音引擎，将回退至 OpenAI 语音识别"
+                : "未检测到本机语音识别环境"
           }
           control={
             <Button size="xs" variant="ghost" onClick={onReload} disabled={loading}>

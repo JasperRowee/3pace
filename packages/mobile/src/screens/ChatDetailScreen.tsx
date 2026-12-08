@@ -785,8 +785,11 @@ export function ChatDetailScreen({
     [snapshot.threads],
   );
 
+  const assistantBotId = snapshot.me.assistantBotId;
+
   const isBusyElsewhere = useCallback(
     (b: Bot): boolean => {
+      if (assistantBotId && b.id === assistantBotId) return false;
       if (!isBotTurnActive(b)) return false;
       if (!b.activeThreadId) return false;
       if (b.activeThreadId === thread.id) return false;
@@ -798,7 +801,7 @@ export function ChatDetailScreen({
       }
       return true;
     },
-    [thread.id, targetGroup, localThreadIds],
+    [assistantBotId, thread.id, targetGroup, localThreadIds],
   );
 
   const busyBots = useMemo(() => {
@@ -1733,6 +1736,7 @@ export function ChatDetailScreen({
       >
         <div
           ref={topNavRef}
+          className="tp-chat-header"
           style={{
             padding: inline ? "4px 14px 4px" : "6px 12px 4px",
             pointerEvents: "auto",
@@ -1755,6 +1759,7 @@ export function ChatDetailScreen({
             }}
           >
             <div
+              className="tp-chat-header-row"
               style={{
                 width: "100%",
                 height: 54,

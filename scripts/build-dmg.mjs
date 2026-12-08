@@ -92,6 +92,11 @@ plistSet("CFBundleIdentifier", "io.3pace.desktop");
 plistSet("CFBundleShortVersionString", VERSION);
 plistSet("CFBundleVersion", VERSION);
 plistSet("CFBundleIconFile", "AppIcon");
+plistSet("NSMicrophoneUsageDescription", "3pace 需要使用麦克风进行语音输入。");
+plistSet(
+  "NSSpeechRecognitionUsageDescription",
+  "3pace 需要使用 Apple 语音识别将您的语音免费转为文字，无需外部 API。",
+);
 
 // 3b. Register macOS "Open With" file types (CFBundleDocumentTypes) and threepace:// URL scheme (CFBundleURLTypes)
 const plistCmd = (cmd) => {
@@ -424,6 +429,38 @@ if (fs.existsSync(inputHelperSrc)) {
     { stdio: "inherit" },
   );
   console.log(`[build-dmg] Compiled & signed native input helper at ${inputHelperDest}`);
+}
+
+// 5c-2. Compile & bundle native macOS Apple Speech.framework helper (zero-API-key dictation)
+const speechHelperSrc = path.join(REPO_ROOT, "scripts/3pace-speech-helper.swift");
+if (fs.existsSync(speechHelperSrc)) {
+  const speechHelperDest = path.join(APP_DEST, "Contents/Resources/bin/3pace-speech-helper");
+  fs.mkdirSync(path.dirname(speechHelperDest), { recursive: true });
+  const swiftTarget = TARGET_ARCH === "x64" ? "x86_64-apple-macos13.0" : "arm64-apple-macos13.0";
+  execFileSync(
+    "xcrun",
+    [
+      "swiftc",
+      "-O",
+      "-target",
+      swiftTarget,
+      "-framework",
+      "Speech",
+      "-framework",
+      "Foundation",
+      speechHelperSrc,
+      "-o",
+      speechHelperDest,
+    ],
+    { stdio: "inherit" },
+  );
+  fs.chmodSync(speechHelperDest, 0o755);
+  execFileSync(
+    "codesign",
+    ["--force", ...RUNTIME_SIGN_FLAGS, "--sign", CODESIGN_IDENTITY, speechHelperDest],
+    { stdio: "inherit" },
+  );
+  console.log(`[build-dmg] Compiled & signed native speech helper at ${speechHelperDest}`);
 }
 
 // 5d. Compile & bundle native macOS Share Extension (Contents/PlugIns/ThreePaceShare.appex)

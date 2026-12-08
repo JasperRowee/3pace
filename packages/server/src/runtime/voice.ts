@@ -3,12 +3,14 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 export type VoiceEngineKind =
   | "local-whisper"
   | "faster-whisper"
   | "whisper-python"
   | "whisper-cli"
+  | "apple-speech"
   | "openai-whisper"
   | "none";
 
@@ -44,11 +46,15 @@ interface DetectedRuntime {
   pythonPath?: string;
   pythonModule?: "faster_whisper" | "whisper" | "mlx_audio";
   cliPath?: string;
+  appleSpeechPath?: string;
   hasOpenAiFallback: boolean;
   checkedAt: number;
 }
 
 let cachedRuntime: DetectedRuntime | null = null;
+let appleSpeechCompileAttempted = false;
+
+const APPLE_SPEECH_DIRECT_EXTS = new Set([".wav", ".m4a", ".mp4", ".mp3", ".caf"]);
 
 function isExecutableFile(filePath: string): boolean {
   try {
@@ -70,6 +76,57 @@ function findExecutableInPath(binName: string): string | null {
   for (const dir of new Set([...extraDirs, ...pathDirs])) {
     const candidate = path.join(dir, binName);
     if (isExecutableFile(candidate)) return candidate;
+  }
+  return null;
+}
+
+function findAppleSpeechHelper(): string | null {
+  if (process.platform !== "darwin") return null;
+
+  const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+  const userBinPath = path.join(os.homedir(), ".3pace", "bin", "3pace-speech-helper");
+  const candidates = [
+    resourcesPath ? path.join(resourcesPath, "bin", "3pace-speech-helper") : null,
+    "/Applications/3pace.app/Contents/Resources/bin/3pace-speech-helper",
+    userBinPath,
+  ].filter((p): p is string => Boolean(p));
+
+  for (const candidate of candidates) {
+    if (isExecutableFile(candidate)) return candidate;
+  }
+
+  // Dev fallback on macOS: lazily compile scripts/3pace-speech-helper.swift into ~/.3pace/bin/3pace-speech-helper
+  if (appleSpeechCompileAttempted) return null;
+  appleSpeechCompileAttempted = true;
+
+  const currentDir = path.dirname(fileURLToPath(import.meta.url));
+  const swiftCandidates = [
+    path.resolve(currentDir, "../../../..", "scripts", "3pace-speech-helper.swift"),
+    path.resolve(process.cwd(), "scripts", "3pace-speech-helper.swift"),
+    path.resolve(process.cwd(), "..", "..", "scripts", "3pace-speech-helper.swift"),
+  ];
+  const swiftSrc = swiftCandidates.find((p) => {
+    try {
+      return fs.existsSync(p) && fs.statSync(p).isFile();
+    } catch {
+      return false;
+    }
+  });
+  if (!swiftSrc) return null;
+
+  try {
+    fs.mkdirSync(path.dirname(userBinPath), { recursive: true });
+    const res = spawnSync(
+      "swiftc",
+      ["-framework", "Speech", "-framework", "Foundation", swiftSrc, "-o", userBinPath],
+      { encoding: "utf8", timeout: 60_000, stdio: "pipe" },
+    );
+    if (res.status === 0 && fs.existsSync(userBinPath)) {
+      fs.chmodSync(userBinPath, 0o755);
+      if (isExecutableFile(userBinPath)) return userBinPath;
+    }
+  } catch {
+    // ignore lazy compilation failure
   }
   return null;
 }
@@ -184,7 +241,20 @@ function detectVoiceRuntime(forceRefresh = false): DetectedRuntime {
     return cachedRuntime;
   }
 
-  // 4. OpenAI Whisper API fallback
+  // 4. macOS built-in Apple Speech.framework (zero API key)
+  const appleSpeechHelper = findAppleSpeechHelper();
+  if (appleSpeechHelper) {
+    cachedRuntime = {
+      engine: "apple-speech",
+      appleSpeechPath: appleSpeechHelper,
+      cliPath: appleSpeechHelper,
+      hasOpenAiFallback,
+      checkedAt: now,
+    };
+    return cachedRuntime;
+  }
+
+  // 5. OpenAI Whisper API fallback
   if (hasOpenAiFallback) {
     cachedRuntime = {
       engine: "openai-whisper",
@@ -216,10 +286,68 @@ export function getVoiceStatus(forceRefresh = false): VoiceStatus {
 function extensionForMimeType(mimeType?: string): string {
   const clean = (mimeType || "audio/webm").split(";")[0]?.trim().toLowerCase() ?? "audio/webm";
   if (clean === "audio/wav" || clean === "audio/wave" || clean === "audio/x-wav") return ".wav";
-  if (clean === "audio/mp4" || clean === "audio/m4a" || clean === "audio/x-m4a") return ".mp4";
+  if (clean === "audio/m4a" || clean === "audio/x-m4a") return ".m4a";
+  if (clean === "audio/mp4") return ".mp4";
   if (clean === "audio/mpeg" || clean === "audio/mp3") return ".mp3";
+  if (clean === "audio/caf" || clean === "audio/x-caf") return ".caf";
   if (clean === "audio/ogg") return ".ogg";
   return ".webm";
+}
+
+function resolveAppleSpeechLocale(language?: string): string {
+  const raw = (language || "").trim();
+  if (!raw) return "zh-CN";
+  const lower = raw.toLowerCase();
+  if (lower === "zh" || lower === "zh-hans" || lower === "zh_cn") return "zh-CN";
+  if (lower === "zh-hant" || lower === "zh_tw") return "zh-TW";
+  if (lower === "en" || lower === "en_us") return "en-US";
+  if (lower === "ja" || lower === "jp") return "ja-JP";
+  return raw.replace("_", "-");
+}
+
+function findFfmpegPath(): string | null {
+  if (isExecutableFile("/opt/homebrew/bin/ffmpeg")) return "/opt/homebrew/bin/ffmpeg";
+  return findExecutableInPath("ffmpeg");
+}
+
+async function transcribeWithAppleSpeech(
+  helperPath: string,
+  audioFile: string,
+  ext: string,
+  language?: string,
+  extraCleanupFiles?: string[],
+): Promise<string> {
+  let speechInputPath = audioFile;
+
+  if (!APPLE_SPEECH_DIRECT_EXTS.has(ext.toLowerCase())) {
+    const ffmpegPath = findFfmpegPath();
+    if (!ffmpegPath) {
+      throw new Error(`无法转换 ${ext} 音频格式：未检测到 ffmpeg（请先安装 brew install ffmpeg）`);
+    }
+    const wavPath = path.join(os.tmpdir(), `3pace-voice-${Date.now()}-${randomUUID()}.wav`);
+    extraCleanupFiles?.push(wavPath);
+    const conv = await runSubprocess(
+      ffmpegPath,
+      ["-y", "-i", audioFile, "-ar", "16000", "-ac", "1", "-f", "wav", wavPath],
+      45_000,
+    );
+    if (conv.code !== 0 || !fs.existsSync(wavPath)) {
+      throw new Error(`ffmpeg 音频转码失败 (${conv.code}): ${conv.stderr.slice(0, 220)}`);
+    }
+    speechInputPath = wavPath;
+  }
+
+  const locale = resolveAppleSpeechLocale(language);
+  const { code, stdout, stderr } = await runSubprocess(helperPath, [speechInputPath, locale], 75_000);
+  if (stderr.includes("SPEECH_PERMISSION_DENIED") || code === 13) {
+    throw new Error(
+      "未获得 macOS 语音识别权限：请前往「系统设置 → 隐私与安全性 → 语音识别」为 3pace 开启权限后重试。",
+    );
+  }
+  if (code !== 0) {
+    throw new Error(`Apple Speech 识别失败 (${code}): ${stderr.trim().slice(0, 260)}`);
+  }
+  return stdout.trim();
 }
 
 function runSubprocess(
@@ -398,6 +526,7 @@ export async function transcribeAudio(input: TranscribeInput): Promise<Transcrib
 
   const ext = extensionForMimeType(mimeType);
   const tmpFile = path.join(os.tmpdir(), `3pace-voice-${Date.now()}-${randomUUID()}${ext}`);
+  const extraCleanupFiles: string[] = [];
   try {
     fs.writeFileSync(tmpFile, buffer);
 
@@ -414,7 +543,7 @@ export async function transcribeAudio(input: TranscribeInput): Promise<Transcrib
       }
     }
 
-    if (runtime.cliPath) {
+    if (runtime.engine === "whisper-cli" && runtime.cliPath) {
       try {
         const text = await transcribeWithWhisperCli(runtime.cliPath, tmpFile, input.language);
         return { ok: true, text, engine: "whisper-cli", durationMs: Date.now() - startedAt };
@@ -424,6 +553,26 @@ export async function transcribeAudio(input: TranscribeInput): Promise<Transcrib
           return { ok: true, text, engine: "openai-whisper", durationMs: Date.now() - startedAt };
         }
         throw cliErr;
+      }
+    }
+
+    if (runtime.engine === "apple-speech" && runtime.appleSpeechPath) {
+      try {
+        const text = await transcribeWithAppleSpeech(
+          runtime.appleSpeechPath,
+          tmpFile,
+          ext,
+          input.language,
+          extraCleanupFiles,
+        );
+        return { ok: true, text, engine: "apple-speech", durationMs: Date.now() - startedAt };
+      } catch (appleErr) {
+        const msg = appleErr instanceof Error ? appleErr.message : String(appleErr);
+        if (runtime.hasOpenAiFallback && !msg.includes("语音识别权限")) {
+          const text = await transcribeWithOpenAi(buffer, mimeType, input.language);
+          return { ok: true, text, engine: "openai-whisper", durationMs: Date.now() - startedAt };
+        }
+        throw appleErr;
       }
     }
 
@@ -448,10 +597,12 @@ export async function transcribeAudio(input: TranscribeInput): Promise<Transcrib
       error: err instanceof Error ? err.message : String(err),
     };
   } finally {
-    try {
-      if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
-    } catch {
-      // ignore temp cleanup errors
+    for (const f of [tmpFile, ...extraCleanupFiles]) {
+      try {
+        if (fs.existsSync(f)) fs.unlinkSync(f);
+      } catch {
+        // ignore temp cleanup errors
+      }
     }
   }
 }

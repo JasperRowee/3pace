@@ -1666,7 +1666,7 @@ export function ChatStream({
   // Mention candidates for @ autocomplete & + menu (Humans ALWAYS first)
   const mentionCandidates = useMemo<MentionCandidateItem[]>(() => {
     const mapBotCandidate = (b: Bot): MentionCandidateItem => {
-      const busyElsewhere = isBotBusyElsewhere(b, currentThreadId);
+      const busyElsewhere = isBotBusyElsewhere(b, currentThreadId, snapshot.me.assistantBotId);
       const otherTitle =
         busyElsewhere && b.activeThreadId
           ? (snapshot.threads.find((t) => t.id === b.activeThreadId)?.title?.trim() || "其他对话")
@@ -1701,7 +1701,7 @@ export function ChatStream({
       })),
       ...snapshot.bots.map(mapBotCandidate),
     ];
-  }, [group, memberBots, snapshot.bots, snapshot.friends, snapshot.threads, currentThreadId]);
+  }, [group, memberBots, snapshot.bots, snapshot.friends, snapshot.threads, snapshot.me.assistantBotId, currentThreadId]);
 
   // Current room member entities for inline [Avatar] Name chips in message bubbles
   const roomInlineMembers = useMemo<InlineMemberEntity[]>(() => {

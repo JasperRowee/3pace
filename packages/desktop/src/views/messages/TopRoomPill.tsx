@@ -50,7 +50,12 @@ import {
 
 export type BotTurnLifecyclePhase = BotTurnPhase;
 
-export function isBotBusyElsewhere(bot: Bot, currentThreadId?: string | null): boolean {
+export function isBotBusyElsewhere(
+  bot: Bot,
+  currentThreadId?: string | null,
+  assistantBotId?: string | null,
+): boolean {
+  if (assistantBotId && bot.id === assistantBotId) return false;
   return Boolean(
     (bot.busy || isActiveBotTurnPhase(bot.turnPhase)) &&
       bot.activeThreadId &&
@@ -582,7 +587,7 @@ export function TopRoomPill({
   };
 
   const renderBotAvatarUnit = (bot: Bot) => {
-    const busyElsewhere = isBotBusyElsewhere(bot, thread.id);
+    const busyElsewhere = isBotBusyElsewhere(bot, thread.id, snapshot.me.assistantBotId);
     const busyElsewhereTitle = busyElsewhere
       ? `正在「${resolveOtherThreadTitle(bot.activeThreadId)}」忙碌中`
       : null;
@@ -1222,7 +1227,7 @@ export function TopRoomPill({
                     <span
                       className="h-1.5 w-1.5 shrink-0 rounded-full"
                       style={{
-                        background: isBotBusyElsewhere(hoveredBot, thread.id)
+                        background: isBotBusyElsewhere(hoveredBot, thread.id, snapshot.me.assistantBotId)
                           ? "var(--status-warning)"
                           : hoveredPhase === "thinking" || hoveredPhase === "starting"
                             ? "var(--status-online)"
@@ -1232,7 +1237,7 @@ export function TopRoomPill({
                       }}
                     />
                     <span className="truncate">
-                      {isBotBusyElsewhere(hoveredBot, thread.id)
+                      {isBotBusyElsewhere(hoveredBot, thread.id, snapshot.me.assistantBotId)
                         ? `正在「${resolveOtherThreadTitle(hoveredBot.activeThreadId)}」忙碌中`
                         : phaseStatusLabel(hoveredPhase)}
                     </span>

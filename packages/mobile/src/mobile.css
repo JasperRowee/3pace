@@ -251,6 +251,31 @@ html[data-keyboard-open="1"] .tp-floating-tabbar {
   left: var(--tp-duo-pad-left);
 }
 
+html[data-keyboard-open="1"] .tp-mobile-root.tp-duo-wide {
+  --tp-duo-pad-top: max(var(--tp-safe-top, 0px), 4px);
+  --tp-duo-pad-bottom: 2px;
+}
+
+html[data-keyboard-open="1"] .tp-mobile-root.tp-duo-wide .tp-stack-screen {
+  border-radius: 12px;
+}
+
+html[data-keyboard-open="1"] .tp-mobile-root.tp-duo-wide .tp-composer-safe-bottom {
+  padding-bottom: 0px !important;
+}
+
+html[data-keyboard-open="1"] .tp-mobile-root.tp-duo-wide .tp-composer-card {
+  margin-bottom: 0px;
+}
+
+html[data-keyboard-open="1"] .tp-mobile-root.tp-duo-wide .tp-chat-header {
+  padding: 2px 10px 2px !important;
+}
+
+html[data-keyboard-open="1"] .tp-mobile-root.tp-duo-wide .tp-chat-header-row {
+  height: 44px !important;
+}
+
 .tp-duo-split-shell {
   display: flex;
   flex-direction: row;

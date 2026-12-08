@@ -351,6 +351,8 @@ describe("3-Primitive Chorus3 Collaboration & Workflow Core", () => {
       "browser_action",
       "miniapp_read_page",
       "miniapp_action",
+      "workflow_progress",
+      "upsert_script_routine",
       "register_script_routine",
       "list_script_routines",
       "read_skill",

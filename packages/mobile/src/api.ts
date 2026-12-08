@@ -599,7 +599,13 @@ export function recordAlternateApiUrls(patch: {
   if (typeof window === "undefined") return;
   try {
     const prev = getStoredAlternateApiUrls();
-    const next: StoredAlternateApiUrls = { ...prev };
+    const next: StoredAlternateApiUrls = {
+      lanUrl: prev.lanUrl && !isEphemeralLoopbackProxyUrl(prev.lanUrl) ? prev.lanUrl : undefined,
+      tailscaleUrl: prev.tailscaleUrl && !isEphemeralLoopbackProxyUrl(prev.tailscaleUrl) ? prev.tailscaleUrl : undefined,
+      tunnelUrl: prev.tunnelUrl && !isEphemeralLoopbackProxyUrl(prev.tunnelUrl) ? prev.tunnelUrl : undefined,
+      customUrl: prev.customUrl && !isEphemeralLoopbackProxyUrl(prev.customUrl) ? prev.customUrl : undefined,
+      activeUrl: prev.activeUrl && !isEphemeralLoopbackProxyUrl(prev.activeUrl) ? prev.activeUrl : undefined,
+    };
     const lan = normalizeBaseUrl(patch.lanUrl);
     const ts = normalizeBaseUrl(patch.tailscaleUrl);
     const tun = normalizeBaseUrl(patch.tunnelUrl);

@@ -528,6 +528,8 @@ export function useStandaloneBridge({
   const bootstrapPendingRef = useRef(false);
   const bootstrapThrottleTimerRef = useRef<number | null>(null);
   const nativeConnectedRef = useRef<boolean | undefined>(nativeConfig.isConnected);
+  const pendingNativeReconnectRef = useRef(false);
+  const sseOpenRef = useRef(false);
   nativeConnectedRef.current = nativeConfig.isConnected;
   const onNativeReconnectRef = useRef<(() => void) | null>(null);
   const [autoSnapshot, setAutoSnapshot] = useState<AppBootstrapSnapshot>(() =>
@@ -569,12 +571,24 @@ export function useStandaloneBridge({
       if (typeof merged.isConnected === "boolean") {
         const wasOffline = nativeConnectedRef.current === false;
         nativeConnectedRef.current = merged.isConnected;
-        setIsOffline(!merged.isConnected);
         if (!merged.isConnected) {
-          setConnectionState(merged.apiBase ? "reconnecting" : "offline");
-        } else if (wasOffline) {
-          // Promptly reset SSE backoff & recover without tearing down an existing healthy EventSource
-          onNativeReconnectRef.current?.();
+          // Do not clobber an actively open SSE stream with a transient native probe state
+          if (!sseOpenRef.current) {
+            setIsOffline(true);
+            setConnectionState(merged.apiBase ? "reconnecting" : "offline");
+          }
+        } else {
+          setIsOffline(false);
+          if (sseOpenRef.current) {
+            setConnectionState("connected");
+          }
+          if (wasOffline || !sseOpenRef.current) {
+            if (onNativeReconnectRef.current) {
+              onNativeReconnectRef.current();
+            } else {
+              pendingNativeReconnectRef.current = true;
+            }
+          }
         }
       }
     };
@@ -585,6 +599,21 @@ export function useStandaloneBridge({
       window as unknown as { __THREE_PACE_ON_NATIVE_RECONNECT__?: () => void }
     ).__THREE_PACE_ON_NATIVE_RECONNECT__ = nativeReconnectHook;
     window.addEventListener("3pace:native-config", handleNativeConfig);
+    // Tell native iOS shell that React listeners are mounted so it immediately pushes the latest
+    // apiBase + isConnected state (eliminating cold-boot race where pushNativeConfig fires before React mounts).
+    try {
+      (
+        window as unknown as {
+          webkit?: {
+            messageHandlers?: {
+              threePace?: { postMessage: (payload: unknown) => void };
+            };
+          };
+        }
+      ).webkit?.messageHandlers?.threePace?.postMessage({ action: "webReady" });
+    } catch {
+      // ignore outside native shell
+    }
     return () => {
       window.removeEventListener("3pace:native-config", handleNativeConfig);
       const win = window as unknown as { __THREE_PACE_ON_NATIVE_RECONNECT__?: () => void };
@@ -728,6 +757,7 @@ export function useStandaloneBridge({
     };
 
     const closeEventSource = () => {
+      sseOpenRef.current = false;
       if (es) {
         try {
           es.close();
@@ -861,6 +891,7 @@ export function useStandaloneBridge({
       lastSseActivityAt = Date.now();
       const nextEs = new EventSource(eventsUrl);
       nextEs.onopen = () => {
+        sseOpenRef.current = true;
         lastSseActivityAt = Date.now();
         retryAttempt = 0;
         consecutiveProbeFailures = 0;
@@ -874,6 +905,7 @@ export function useStandaloneBridge({
         }
       };
       nextEs.onmessage = (event) => {
+        sseOpenRef.current = true;
         lastSseActivityAt = Date.now();
         retryAttempt = 0;
         consecutiveProbeFailures = 0;
@@ -965,6 +997,7 @@ export function useStandaloneBridge({
         scheduleThrottledBootstrap();
       };
       nextEs.addEventListener("ping", () => {
+        sseOpenRef.current = true;
         lastSseActivityAt = Date.now();
         retryAttempt = 0;
         consecutiveProbeFailures = 0;
@@ -1049,9 +1082,15 @@ export function useStandaloneBridge({
         closeEventSource();
         void probeAndRecover(true);
       } else {
+        setIsOffline(false);
+        setConnectionState("connected");
         scheduleThrottledBootstrap();
       }
     };
+    if (pendingNativeReconnectRef.current) {
+      pendingNativeReconnectRef.current = false;
+      onNativeReconnectRef.current();
+    }
 
     const onBrowserOffline = () => {
       if (isNativeShell) {

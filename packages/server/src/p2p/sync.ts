@@ -10791,13 +10791,41 @@ export class P2pSyncCoordinator {
     botId?: string;
     botName?: string;
   } {
-    const auth = this.checkRemoteDebugAuthorization(body, remoteNodeId);
-    if (!auth.ok) return auth;
-
+    const effectiveNodeId = (
+      remoteNodeId || (typeof body.fromNodeId === "string" ? body.fromNodeId : "")
+    ).trim();
+    const friend = this.findAcceptedFriendByNodeId(effectiveNodeId);
     const bot = this.resolveLocalBotForRemoteDebug(body);
+    if (!friend) {
+      return {
+        ok: false,
+        status: 403,
+        code: "REMOTE_DEBUG_NOT_ALLOWED",
+        error: "对方尚未对你开启远程调试权限（需在对方 3pace「好友名片 → 远程协作权限」中勾选允许）",
+      };
+    }
     if (!bot) {
       return { ok: false, status: 404, error: "Local bot not found" };
     }
+
+    const snap = this.store.getSnapshot();
+    const allowedIds = Array.isArray(snap.me.remoteDebugAllowedFriendIds)
+      ? snap.me.remoteDebugAllowedFriendIds
+      : [];
+    const hasDebugGrant = allowedIds.includes(friend.id);
+    const sharesGroupWithBot = snap.groups.some(
+      (g) => g.memberBotIds.includes(bot.id) && g.memberFriendIds.includes(friend.id),
+    );
+    if (!hasDebugGrant && !sharesGroupWithBot) {
+      return {
+        ok: false,
+        status: 403,
+        code: "REMOTE_DEBUG_NOT_ALLOWED",
+        error: "对方尚未对你开启远程调试权限（需在对方 3pace「好友名片 → 远程协作权限」中勾选允许）",
+      };
+    }
+
+    const auth = { ok: true as const, friend };
     const runtimeBefore = getLocalBotRuntimeDebug(this.store, bot.id);
     const activeThreadId = runtimeBefore?.activeThreadId ?? bot.activeThreadId ?? null;
     const stopped = stopLocalBotTurn(this.store, bot.id);

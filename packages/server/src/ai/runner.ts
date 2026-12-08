@@ -4355,10 +4355,17 @@ export async function runSinglePrompt(
   if (
     effectiveBot.engine === "codex" ||
     effectiveBot.engine === "claude" ||
-    effectiveBot.engine === "gemini" ||
     effectiveBot.engine === "antigravity-acp"
   ) {
     cliCandidates.push(effectiveBot.engine);
+  } else if (effectiveBot.engine === "gemini") {
+    // Prefer native Antigravity CLI (agy) when installed for fast stream-json + session reuse,
+    // falling back to standalone gemini CLI if agy is unavailable.
+    if (resolveAntigravityAcpBinary()) {
+      cliCandidates.push("antigravity-acp", "gemini");
+    } else {
+      cliCandidates.push("gemini");
+    }
   } else if (effectiveBot.engine === "antigravity") {
     cliCandidates.push("antigravity-acp");
   } else if (effectiveBot.engine === "grok") {

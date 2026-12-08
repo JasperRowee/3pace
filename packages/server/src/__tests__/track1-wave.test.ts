@@ -14,6 +14,8 @@ import {
   saveAssistantHeartbeatConfig,
 } from "../runtime/assistant-heartbeat.ts";
 import { createScriptRoutine, listScriptRoutines, runScriptRoutine } from "../runtime/script-routines.ts";
+import { ensureAntigravityCollabMcpRegistered, ensureGeminiCollabMcpRegistered, prepareCollabMcpBridge } from "../ai/runner.ts";
+import { buildCliEngineArgs } from "../ai/stream-exec.ts";
 import { TOOL_DESCRIPTORS, invokeRegisteredTool, invokeRenderPdfTemplateAsync } from "../tool-registry.ts";
 
 function simpleMatchPath(pathname: string, pattern: string): Record<string, string> | null {
@@ -815,5 +817,228 @@ describe("Track 1 wave 2: docCategories, import_local_files_to_docs, inbox reply
     expect(lastUserMsg?.text).toContain("gmail_thr_9988");
     expect(lastUserMsg?.text).toContain("5000 USD");
     expect(lastUserMsg?.text).toContain("request_email_send_card");
+  });
+});
+
+describe("Native Doc/Sheet MCP tools & Gemini CLI MCP wiring", () => {
+  it("5a. create_doc, list_docs, read_doc, and update_doc support sheet normalization, fuzzy title lookup, rename, category, upsertSheetTab, and updateSheetCells without losing existing tabs", () => {
+    for (const toolName of ["list_docs", "read_doc", "create_doc", "update_doc"]) {
+      expect(TOOL_DESCRIPTORS.some((t) => t.name === toolName)).toBe(true);
+    }
+
+    const { store } = createTempStore();
+
+    // 1. create_doc (sheet) with plain string rows -> auto-normalized to { raw } cells & category auto-registered
+    const createRes = invokeRegisteredTool(store, {
+      tool: "create_doc",
+      botId: "bot_simon",
+      args: {
+        title: "Bit2Go 报价单 v1",
+        kind: "sheet",
+        category: "商务报价",
+        projectId: "proj_bit2go",
+        visibility: "shared",
+        sheets: [
+          {
+            title: "白标报价",
+            frozenRows: 1,
+            rows: [
+              ["方案", "设置费 (USD)", "年费 (USD)"],
+              ["标准白标", "5000", "3600"],
+              ["企业白标", "12000", "9600"],
+            ],
+          },
+        ],
+      },
+    });
+    expect(createRes.ok, JSON.stringify(createRes)).toBe(true);
+    const createdDoc = (createRes.data as { ok: boolean; doc: { id: string; title: string; kind: string; category: string } }).doc;
+    expect(createdDoc.id).toMatch(/^doc_/);
+    expect(createdDoc.title).toBe("Bit2Go 报价单 v1");
+    expect(createdDoc.kind).toBe("sheet");
+    expect(createdDoc.category).toBe("商务报价");
+    expect(store.getSnapshot().docCategories).toContain("商务报价");
+
+    // Verify rows were normalized to { raw: string }
+    const storedSheet = store.getSnapshot().docs.find((d) => d.id === createdDoc.id);
+    expect(storedSheet?.sheets?.[0]?.rows?.[0]?.[0]).toEqual({ raw: "方案" });
+    expect(storedSheet?.sheets?.[0]?.rows?.[1]?.[2]).toEqual({ raw: "3600" });
+
+    // Also create a markdown doc for list_docs filter testing
+    const createMdRes = invokeRegisteredTool(store, {
+      tool: "create_doc",
+      botId: "bot_simon",
+      args: {
+        title: "Bit2Go 产品介绍",
+        kind: "doc",
+        category: "产品资料",
+        projectId: "proj_bit2go",
+        content: "# Bit2Go\n全球加密支付基础设施",
+      },
+    });
+    expect(createMdRes.ok).toBe(true);
+
+    // 2. list_docs with kind / category / query filters
+    const listAll = invokeRegisteredTool(store, {
+      tool: "list_docs",
+      botId: "bot_simon",
+      args: { projectId: "proj_bit2go" },
+    });
+    expect(listAll.ok).toBe(true);
+    const listAllData = listAll.data as { ok: boolean; total: number; docs: Array<{ id: string; title: string; sheetTabs?: string[] }> };
+    expect(listAllData.total).toBe(2);
+    expect(listAllData.docs.find((d) => d.id === createdDoc.id)?.sheetTabs).toEqual(["白标报价"]);
+
+    const listSheetOnly = invokeRegisteredTool(store, {
+      tool: "list_docs",
+      botId: "bot_simon",
+      args: { kind: "sheet", query: "报价单" },
+    });
+    expect(listSheetOnly.ok).toBe(true);
+    expect((listSheetOnly.data as { total: number }).total).toBe(1);
+
+    // 3. read_doc via fuzzy docTitle + sheetTab
+    const readFuzzy = invokeRegisteredTool(store, {
+      tool: "read_doc",
+      botId: "bot_simon",
+      args: { docTitle: "Bit2Go 报价单", sheetTab: "白标报价", maxRows: 50 },
+    });
+    expect(readFuzzy.ok, JSON.stringify(readFuzzy)).toBe(true);
+    const readDocData = (readFuzzy.data as { ok: boolean; doc: { id: string; sheets: Array<{ title: string; rows: Array<Array<{ raw: string }>> }> } }).doc;
+    expect(readDocData.id).toBe(createdDoc.id);
+    expect(readDocData.sheets.length).toBe(1);
+    expect(readDocData.sheets[0]?.title).toBe("白标报价");
+    expect(readDocData.sheets[0]?.rows[1]?.[1]?.raw).toBe("5000");
+
+    // 4. update_doc: rename sheet doc, change category, add new `SaaS 报价` tab via upsertSheetTab
+    const update1 = invokeRegisteredTool(store, {
+      tool: "update_doc",
+      botId: "bot_simon",
+      args: {
+        docTitle: "Bit2Go 报价单",
+        newTitle: "Bit2Go 2026 完整报价表",
+        category: "核心商业文档",
+        upsertSheetTab: {
+          title: "SaaS 报价",
+          frozenRows: 1,
+          rows: [
+            ["版本", "月费 (USD)", "包含额度"],
+            ["Starter", "299", "100k USD/月"],
+            ["Growth", "799", "500k USD/月"],
+          ],
+        },
+      },
+    });
+    expect(update1.ok, JSON.stringify(update1)).toBe(true);
+    const updated1Doc = (update1.data as { ok: boolean; doc: { id: string; title: string; category: string; sheetTabs: string[] } }).doc;
+    expect(updated1Doc.title).toBe("Bit2Go 2026 完整报价表");
+    expect(updated1Doc.category).toBe("核心商业文档");
+    expect(updated1Doc.sheetTabs).toEqual(["白标报价", "SaaS 报价"]);
+    expect(store.getSnapshot().docCategories).toContain("核心商业文档");
+
+    // 5. update_doc: surgical updateSheetCells on `SaaS 报价` without clobbering `白标报价`
+    const update2 = invokeRegisteredTool(store, {
+      tool: "update_doc",
+      botId: "bot_simon",
+      args: {
+        docId: createdDoc.id,
+        updateSheetCells: {
+          tabTitle: "SaaS 报价",
+          updates: [
+            { row: 1, col: 1, value: "349" },
+            { row: 3, col: 0, value: "Enterprise" },
+            { row: 3, col: 1, value: "1999" },
+          ],
+        },
+      },
+    });
+    expect(update2.ok, JSON.stringify(update2)).toBe(true);
+
+    // Read back all tabs and verify BOTH tabs are intact and cell updates persisted
+    const readAfter = invokeRegisteredTool(store, {
+      tool: "read_doc",
+      botId: "bot_simon",
+      args: { docId: createdDoc.id },
+    });
+    expect(readAfter.ok).toBe(true);
+    const afterSheets = (readAfter.data as { doc: { sheets: Array<{ title: string; rows: Array<Array<{ raw: string }>> }> } }).doc.sheets;
+    expect(afterSheets.map((s) => s.title)).toEqual(["白标报价", "SaaS 报价"]);
+    // Existing tab untouched
+    expect(afterSheets[0]?.rows[1]?.[1]?.raw).toBe("5000");
+    expect(afterSheets[0]?.rows[2]?.[2]?.raw).toBe("9600");
+    // New tab updated surgically
+    expect(afterSheets[1]?.rows[1]?.[1]?.raw).toBe("349");
+    expect(afterSheets[1]?.rows[1]?.[2]?.raw).toBe("100k USD/月");
+    expect(afterSheets[1]?.rows[3]?.[0]?.raw).toBe("Enterprise");
+    expect(afterSheets[1]?.rows[3]?.[1]?.raw).toBe("1999");
+
+    // 6. update_doc: appendContent on markdown doc
+    const mdId = (createMdRes.data as { doc: { id: string } }).doc.id;
+    const appendRes = invokeRegisteredTool(store, {
+      tool: "update_doc",
+      botId: "bot_simon",
+      args: {
+        docId: mdId,
+        appendContent: "## 新增章节\n支持 SaaS 与白标双模式。",
+      },
+    });
+    expect(appendRes.ok).toBe(true);
+    expect(store.getSnapshot().docs.find((d) => d.id === mdId)?.content).toContain("支持 SaaS 与白标双模式。");
+  });
+
+  it("5b. Gemini & Antigravity CLI MCP wiring registers threepace_collab without clobbering existing MCP servers and emits --skip-trust", () => {
+    const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), "3pace-gemini-mcp-"));
+    tempDirs.push(fakeHome);
+
+    // Pre-populate an existing user MCP server to ensure it is preserved
+    const geminiDir = path.join(fakeHome, ".gemini");
+    fs.mkdirSync(geminiDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(geminiDir, "settings.json"),
+      JSON.stringify({ theme: "dark", mcpServers: { existing_srv: { command: "echo", args: ["hi"] } } }, null, 2),
+      "utf8",
+    );
+
+    const registeredPath = ensureGeminiCollabMcpRegistered(fakeHome, {
+      command: "/opt/homebrew/bin/node",
+      usesElectronFallback: false,
+    });
+    expect(registeredPath).toBe(path.join(geminiDir, "settings.json"));
+
+    const parsed = JSON.parse(fs.readFileSync(registeredPath!, "utf8")) as {
+      theme: string;
+      mcpServers: Record<string, { command: string; args: string[]; env?: Record<string, string>; trust?: boolean }>;
+    };
+    expect(parsed.theme).toBe("dark");
+    expect(parsed.mcpServers.existing_srv?.command).toBe("echo");
+    expect(parsed.mcpServers.threepace_collab?.command).toBe("/opt/homebrew/bin/node");
+    expect(parsed.mcpServers.threepace_collab?.args[0]).toContain("collab-mcp-server.mjs");
+    expect(parsed.mcpServers.threepace_collab?.env?.THREEPACE_BOT_ID).toBe("$THREEPACE_BOT_ID");
+    expect(parsed.mcpServers.threepace_collab?.env?.THREEPACE_MCP_SESSION_TOKEN).toBe("$THREEPACE_MCP_SESSION_TOKEN");
+    expect(parsed.mcpServers.threepace_collab?.trust).toBe(true);
+
+    // Antigravity mcp_config.json registration
+    const agyDir = path.join(fakeHome, ".gemini", "antigravity");
+    const agyCfgPath = ensureAntigravityCollabMcpRegistered(agyDir, {
+      command: "/opt/homebrew/bin/node",
+      usesElectronFallback: false,
+    });
+    expect(agyCfgPath).toBe(path.join(agyDir, "mcp_config.json"));
+    const agyParsed = JSON.parse(fs.readFileSync(agyCfgPath!, "utf8")) as {
+      mcpServers: Record<string, { command: string; args: string[] }>;
+    };
+    expect(agyParsed.mcpServers.threepace_collab?.args[0]).toContain("collab-mcp-server.mjs");
+
+    // buildCliEngineArgs emits --skip-trust for gemini when collab MCP bridge is attached
+    const bridge = prepareCollabMcpBridge(fakeHome, "thr_1", "bot_simon", {
+      command: "/opt/homebrew/bin/node",
+      usesElectronFallback: false,
+    });
+    const geminiArgs = buildCliEngineArgs("gemini", "列出所有文档", {
+      model: "gemini-2.5-pro",
+      claudeMcpConfigPath: bridge.claudeMcpConfigPath,
+    });
+    expect(geminiArgs).toContain("--skip-trust");
+    expect(geminiArgs).toContain("--model");
   });
 });

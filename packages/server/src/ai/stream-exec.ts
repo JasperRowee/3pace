@@ -1219,6 +1219,7 @@ export function buildCliEngineArgs(
     return [
       "-p",
       prompt,
+      ...(options?.claudeMcpConfigPath ? ["--skip-trust"] : []),
       ...(agyGeminiEffort ? ["--effort", agyGeminiEffort] : []),
       ...(options?.model ? ["--model", options.model] : []),
     ];

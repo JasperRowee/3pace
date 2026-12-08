@@ -5,11 +5,17 @@
  */
 import readline from "node:readline";
 
-const SERVER_URL = (process.env.THREEPACE_SERVER_URL || "http://127.0.0.1:19300").replace(/\/+$/, "");
-const DEFAULT_THREAD_ID = process.env.THREEPACE_THREAD_ID || "";
-const DEFAULT_BOT_ID = process.env.THREEPACE_BOT_ID || "";
-const DEFAULT_BOT_NAME = process.env.THREEPACE_BOT_NAME || "";
-const MCP_SESSION_TOKEN = process.env.THREEPACE_MCP_SESSION_TOKEN || "";
+function readEnvOrFallback(key, fallback = "") {
+  const val = process.env[key];
+  if (!val || val === `$${key}` || val === `\${${key}}`) return fallback;
+  return val;
+}
+
+const SERVER_URL = readEnvOrFallback("THREEPACE_SERVER_URL", "http://127.0.0.1:19300").replace(/\/+$/, "");
+const DEFAULT_THREAD_ID = readEnvOrFallback("THREEPACE_THREAD_ID", "");
+const DEFAULT_BOT_ID = readEnvOrFallback("THREEPACE_BOT_ID", "");
+const DEFAULT_BOT_NAME = readEnvOrFallback("THREEPACE_BOT_NAME", "");
+const MCP_SESSION_TOKEN = readEnvOrFallback("THREEPACE_MCP_SESSION_TOKEN", "");
 
 const SAFE_COLLAB_ANNOTATIONS = {
   readOnlyHint: true,
@@ -1297,6 +1303,147 @@ const TOOLS = [
       required: ["paths"],
     },
   },
+  {
+    name: "list_docs",
+    description:
+      "List or search 3pace workspace documents and spreadsheets (doc, sheet, pdf_template, pdf, board, slide). Supports filtering by projectId, category, kind, query, and limit.",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        projectId: { type: "string", description: "Optional project ID filter." },
+        category: { type: "string", description: "Optional document category filter (e.g. '产品报价', '合同发票')." },
+        kind: {
+          type: "string",
+          enum: ["doc", "sheet", "pdf_template", "pdf", "board", "slide"],
+          description: "Optional document kind filter.",
+        },
+        query: { type: "string", description: "Optional search keyword matching title, category, pdfFileName, or sheet tab titles." },
+        limit: { type: "integer", description: "Optional max number of docs to return (1-200, default 50)." },
+      },
+    },
+  },
+  {
+    name: "read_doc",
+    description:
+      "Read a 3pace workspace document or spreadsheet by exact docId or fuzzy docTitle. For sheets, returns all tabs or a specific sheetTab with rows up to maxRows (default 200).",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        docId: { type: "string", description: "Exact document ID." },
+        docTitle: { type: "string", description: "Fuzzy document title match (used when docId is omitted)." },
+        sheetTab: { type: "string", description: "Optional specific sheet tab title to read." },
+        maxRows: { type: "integer", description: "Optional max rows per sheet tab (default 200)." },
+      },
+    },
+  },
+  {
+    name: "create_doc",
+    description:
+      "Create a new 3pace document or spreadsheet (doc, sheet, pdf_template, board, slide). Sheet rows accept plain strings or { raw } cell objects and auto-sync to Desktop, Mobile, and P2P.",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: { type: "string", description: "Document title." },
+        kind: {
+          type: "string",
+          enum: ["doc", "sheet", "pdf_template", "board", "slide"],
+          description: "Document kind (default 'doc', or 'sheet' if sheets is provided).",
+        },
+        category: { type: "string", description: "Optional category label (automatically registered in docCategories)." },
+        projectId: { type: "string", description: "Optional project ID to attach this document to." },
+        content: { type: "string", description: "Markdown or text content for doc/pdf_template." },
+        sheets: {
+          type: "array",
+          description: "Optional sheet tabs for kind='sheet'. Rows accept plain strings ['A','B'] or cell objects [{ raw: 'A' }].",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string" },
+              title: { type: "string" },
+              rows: { type: "array", items: { type: "array" } },
+              frozenRows: { type: "integer" },
+              frozenCols: { type: "integer" },
+            },
+            required: ["title", "rows"],
+          },
+        },
+        visibility: {
+          type: "string",
+          enum: ["private", "shared"],
+          description: "Document visibility (default 'private').",
+        },
+      },
+      required: ["title"],
+    },
+  },
+  {
+    name: "update_doc",
+    description:
+      "Update an existing 3pace document or spreadsheet (lookup by docId or fuzzy docTitle). Supports renaming (newTitle), changing category, replacing/appending content, and surgical sheet operations (upsertSheetTab, updateSheetCells, deleteSheetTab, or full sheets replacement). Real-time synced to Desktop, Mobile, and P2P.",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        docId: { type: "string", description: "Exact document ID." },
+        docTitle: { type: "string", description: "Fuzzy document title match (used when docId is omitted)." },
+        newTitle: { type: "string", description: "New title to rename the document." },
+        category: { type: ["string", "null"], description: "New category name (auto-registered) or null/'' to clear." },
+        content: { type: "string", description: "Replace document markdown/text content." },
+        appendContent: { type: "string", description: "Append markdown/text content to the end of the document." },
+        upsertSheetTab: {
+          type: "object",
+          description: "Add a new sheet tab or replace an existing tab matched by title without affecting other tabs.",
+          properties: {
+            id: { type: "string" },
+            title: { type: "string" },
+            rows: { type: "array", items: { type: "array" } },
+            frozenRows: { type: "integer" },
+            frozenCols: { type: "integer" },
+          },
+          required: ["title", "rows"],
+        },
+        updateSheetCells: {
+          type: "object",
+          description: "Surgically update specific cells in a named sheet tab without clobbering other tabs or cells.",
+          properties: {
+            tabTitle: { type: "string", description: "Target sheet tab title." },
+            updates: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  row: { type: "integer", description: "0-based row index." },
+                  col: { type: "integer", description: "0-based column index." },
+                  value: { type: "string", description: "New cell raw value or formula." },
+                },
+                required: ["row", "col", "value"],
+              },
+            },
+          },
+          required: ["tabTitle", "updates"],
+        },
+        deleteSheetTab: { type: "string", description: "Title of a sheet tab to delete." },
+        sheets: {
+          type: "array",
+          description: "Full replacement array of sheet tabs.",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string" },
+              title: { type: "string" },
+              rows: { type: "array", items: { type: "array" } },
+              frozenRows: { type: "integer" },
+              frozenCols: { type: "integer" },
+            },
+            required: ["title", "rows"],
+          },
+        },
+      },
+    },
+  },
 ];
 
 function sendJson(msg) {
@@ -1711,6 +1858,16 @@ async function handleToolCall(name, args = {}) {
     const threadId = (typeof safeArgs.threadId === "string" && safeArgs.threadId.trim()) || DEFAULT_THREAD_ID;
     return await callServer("POST", "/api/tools/invoke", {
       tool: "import_local_files_to_docs",
+      botId: DEFAULT_BOT_ID || "bot_assistant",
+      ...(threadId ? { threadId } : {}),
+      args: safeArgs,
+    });
+  }
+
+  if (name === "list_docs" || name === "read_doc" || name === "create_doc" || name === "update_doc") {
+    const threadId = (typeof safeArgs.threadId === "string" && safeArgs.threadId.trim()) || DEFAULT_THREAD_ID;
+    return await callServer("POST", "/api/tools/invoke", {
+      tool: name,
       botId: DEFAULT_BOT_ID || "bot_assistant",
       ...(threadId ? { threadId } : {}),
       args: safeArgs,

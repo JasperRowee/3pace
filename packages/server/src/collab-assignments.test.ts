@@ -355,8 +355,16 @@ describe("3-Primitive Chorus3 Collaboration & Workflow Core", () => {
       "list_script_routines",
       "read_skill",
       "macos_ui_tree",
+      "celine_watchlist_read",
+      "celine_watchlist_upsert",
       "macos_ui_action",
       "macos_jxa_run",
+      "render_pdf_template",
+      "import_local_files_to_docs",
+      "list_docs",
+      "read_doc",
+      "create_doc",
+      "update_doc",
     ]);
 
     const callRes = responses.find((r) => r.id === 3) as { result?: { content?: Array<{ text: string }> } };

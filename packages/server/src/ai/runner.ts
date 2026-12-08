@@ -320,6 +320,113 @@ export function prepareCollabMcpBridge(
   return { serverUrl, env, claudeMcpConfigPath, codexConfigOverrides };
 }
 
+/**
+ * Ensures `threepace_collab` is registered in Gemini CLI's user settings file
+ * (`<geminiHomeDir>/.gemini/settings.json`) using `$THREEPACE_*` env references
+ * so each spawned `gemini` process injects its own per-turn bot/thread/session token
+ * without race conditions or clobbering the user's other MCP servers.
+ */
+export function ensureGeminiCollabMcpRegistered(
+  geminiHomeDir: string,
+  nodeBinaryOverride?: ResolvedChildNodeBinary,
+): string | undefined {
+  if (!geminiHomeDir || !fs.existsSync(COLLAB_MCP_SERVER_PATH)) return undefined;
+  const resolvedNode = nodeBinaryOverride ?? resolveNodeBinaryForChild();
+  const settingsDir = path.join(path.resolve(geminiHomeDir), ".gemini");
+  const settingsPath = path.join(settingsDir, "settings.json");
+
+  try {
+    fs.mkdirSync(settingsDir, { recursive: true });
+    let current: Record<string, unknown> = {};
+    if (fs.existsSync(settingsPath)) {
+      const raw = fs.readFileSync(settingsPath, "utf8").trim();
+      if (raw) {
+        const parsed = JSON.parse(raw) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          current = parsed as Record<string, unknown>;
+        }
+      }
+    }
+
+    const desiredEntry: Record<string, unknown> = {
+      command: resolvedNode.command,
+      args: [COLLAB_MCP_SERVER_PATH],
+      env: {
+        THREEPACE_SERVER_URL: "$THREEPACE_SERVER_URL",
+        THREEPACE_THREAD_ID: "$THREEPACE_THREAD_ID",
+        THREEPACE_BOT_ID: "$THREEPACE_BOT_ID",
+        THREEPACE_MCP_SESSION_TOKEN: "$THREEPACE_MCP_SESSION_TOKEN",
+        ...(resolvedNode.usesElectronFallback ? { ELECTRON_RUN_AS_NODE: "1" } : {}),
+      },
+      trust: true,
+    };
+
+    const existingServers =
+      current.mcpServers && typeof current.mcpServers === "object" && !Array.isArray(current.mcpServers)
+        ? { ...(current.mcpServers as Record<string, unknown>) }
+        : {};
+    const prevSerialized = JSON.stringify(existingServers.threepace_collab ?? null);
+    const nextSerialized = JSON.stringify(desiredEntry);
+    if (prevSerialized !== nextSerialized) {
+      existingServers.threepace_collab = desiredEntry;
+      current.mcpServers = existingServers;
+      fs.writeFileSync(settingsPath, `${JSON.stringify(current, null, 2)}\n`, "utf8");
+    }
+    return settingsPath;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Ensures `threepace_collab` is registered in Antigravity (`agy`) MCP config
+ * (`<agyAppDataDir>/mcp_config.json`) while preserving all existing MCP servers.
+ */
+export function ensureAntigravityCollabMcpRegistered(
+  agyAppDataDir: string,
+  nodeBinaryOverride?: ResolvedChildNodeBinary,
+): string | undefined {
+  if (!agyAppDataDir || !fs.existsSync(COLLAB_MCP_SERVER_PATH)) return undefined;
+  const resolvedNode = nodeBinaryOverride ?? resolveNodeBinaryForChild();
+  const resolvedDir = path.resolve(agyAppDataDir);
+  const configPath = path.join(resolvedDir, "mcp_config.json");
+
+  try {
+    fs.mkdirSync(resolvedDir, { recursive: true });
+    let current: Record<string, unknown> = {};
+    if (fs.existsSync(configPath)) {
+      const raw = fs.readFileSync(configPath, "utf8").trim();
+      if (raw) {
+        const parsed = JSON.parse(raw) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          current = parsed as Record<string, unknown>;
+        }
+      }
+    }
+
+    const desiredEntry: Record<string, unknown> = {
+      command: resolvedNode.command,
+      args: [COLLAB_MCP_SERVER_PATH],
+      ...(resolvedNode.usesElectronFallback ? { env: { ELECTRON_RUN_AS_NODE: "1" } } : {}),
+    };
+
+    const existingServers =
+      current.mcpServers && typeof current.mcpServers === "object" && !Array.isArray(current.mcpServers)
+        ? { ...(current.mcpServers as Record<string, unknown>) }
+        : {};
+    const prevSerialized = JSON.stringify(existingServers.threepace_collab ?? null);
+    const nextSerialized = JSON.stringify(desiredEntry);
+    if (prevSerialized !== nextSerialized) {
+      existingServers.threepace_collab = desiredEntry;
+      current.mcpServers = existingServers;
+      fs.writeFileSync(configPath, `${JSON.stringify(current, null, 2)}\n`, "utf8");
+    }
+    return configPath;
+  } catch {
+    return undefined;
+  }
+}
+
 export function resolveThreadExecutionWorkspace(
   snap: AppBootstrapSnapshot,
   threadId?: string,
@@ -3927,6 +4034,22 @@ export async function runSinglePrompt(
       const cliEnv = collabBridge
         ? { ...currentCliCtx.env, ...collabBridge.env }
         : { ...currentCliCtx.env };
+      if (collabBridge) {
+        const isTestEnv = process.env.VITEST === "true" || process.env.THREE_PACE_TEST_MODE === "1";
+        if (eng === "gemini") {
+          const geminiHome = cliEnv.GEMINI_CLI_HOME || (!isTestEnv ? os.homedir() : "");
+          if (geminiHome) {
+            ensureGeminiCollabMcpRegistered(geminiHome);
+          }
+        } else if (eng === "antigravity-acp" || eng === "antigravity") {
+          const agyDir =
+            cliEnv.ANTIGRAVITY_APP_DATA_DIR ||
+            (!isTestEnv ? path.join(cliEnv.HOME || os.homedir(), ".gemini", "antigravity") : "");
+          if (agyDir) {
+            ensureAntigravityCollabMcpRegistered(agyDir);
+          }
+        }
+      }
       const primaryModelForEng = resolveModelForCliCandidate(eng, idx, effectiveBot.model, fallbackSpec, store);
       const usesNativeCliSystemPrompt =
         (eng === "claude" || eng === "codex") && !opts.rawPromptMode && Boolean(effectiveSystemContext.trim());

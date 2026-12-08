@@ -9,11 +9,14 @@ import {
   type CellAlign,
   type CellFormat,
   type DocItem,
+  type DocKind,
   type FileAccessLevel,
   type LiveBrowserActionPayload,
   type LiveBrowserActionType,
   type Message,
   type MountedFolder,
+  type SheetCell,
+  type SheetTab,
   canFileAccessManage,
 } from "@3pace/shared";
 import { saveUploadedAttachment } from "./attachments.ts";
@@ -155,6 +158,10 @@ export const TOOL_DESCRIPTORS: ToolDescriptor[] = [
   { name: "request_login_card", category: "mini_app", description: "生成动态安全登录卡 (login_challenge)，让用户在安全表单中填写账号/密码/邮箱验证码，凭据仅在内存中透传绝不落盘", surface: "read" },
   { name: "render_pdf_template", category: "docs", description: "从 PDF 模板文档（支持多页按 pageName/pageIndex/allPages 选择与 overrides 覆盖字段）渲染矢量 A4 PDF 并可选直接发送到当前会话", surface: "read" },
   { name: "import_local_files_to_docs", category: "docs", description: "批量导入本地文件或文件夹（支持 .pdf/.md/.txt/.csv/.json，目录最多递归 3 层）到 3pace 文档库（支持自定义分类、自动去重）或挂载目录到工作区", surface: "read" },
+  { name: "list_docs", category: "docs", description: "列出或搜索 3pace 工作区文档与表格（支持按 projectId / category / kind / query 过滤）", surface: "read" },
+  { name: "read_doc", category: "docs", description: "读取 3pace 文档或表格完整内容（支持 docId 或 docTitle 模糊匹配，表格支持按 sheetTab 与 maxRows 切片读取）", surface: "read" },
+  { name: "create_doc", category: "docs", description: "在 3pace 文档库中创建新文档或表格（自动规范化表格行并注册分类，实时同步桌面端/移动端/P2P）", surface: "doc_write" },
+  { name: "update_doc", category: "docs", description: "更新 3pace 文档或表格（支持重命名、修改分类、替换或追加正文、以及表格精细操作 upsertSheetTab / updateSheetCells / deleteSheetTab）", surface: "doc_write" },
 ];
 
 export interface ToolInvokeInput {
@@ -703,6 +710,79 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
       code: "OK",
       data: res as unknown as Record<string, unknown>,
     };
+  }
+
+  if (input.tool === "list_docs") {
+    const args = input.args ?? {};
+    const res = listWorkspaceDocs(store, {
+      projectId: typeof args.projectId === "string" ? args.projectId : undefined,
+      category: typeof args.category === "string" ? args.category : undefined,
+      kind: typeof args.kind === "string" ? args.kind : undefined,
+      query: typeof args.query === "string" ? args.query : undefined,
+      limit: typeof args.limit === "number" ? args.limit : undefined,
+    });
+    return { ok: true, status: "executed", code: "OK", data: res as unknown as Record<string, unknown> };
+  }
+
+  if (input.tool === "read_doc") {
+    const args = input.args ?? {};
+    const res = readWorkspaceDoc(store, {
+      docId: typeof args.docId === "string" ? args.docId : undefined,
+      docTitle: typeof args.docTitle === "string" ? args.docTitle : undefined,
+      sheetTab: typeof args.sheetTab === "string" ? args.sheetTab : undefined,
+      maxRows: typeof args.maxRows === "number" ? args.maxRows : undefined,
+    });
+    if (!res.ok) {
+      return { ok: false, status: "confirmation_required", code: res.code, reason: res.error };
+    }
+    return { ok: true, status: "executed", code: "OK", data: res as unknown as Record<string, unknown> };
+  }
+
+  if (input.tool === "create_doc") {
+    const args = input.args ?? {};
+    const res = createWorkspaceDoc(store, {
+      title: typeof args.title === "string" ? args.title : "",
+      kind: typeof args.kind === "string" ? (args.kind as DocKind) : undefined,
+      category: typeof args.category === "string" ? args.category : undefined,
+      projectId: typeof args.projectId === "string" ? args.projectId : undefined,
+      content: typeof args.content === "string" ? args.content : undefined,
+      sheets: Array.isArray(args.sheets) ? (args.sheets as SheetTabInput[]) : undefined,
+      visibility: args.visibility === "shared" ? "shared" : args.visibility === "private" ? "private" : undefined,
+      createdByBotId: input.botId ?? null,
+    });
+    if (!res.ok) {
+      return { ok: false, status: "confirmation_required", code: res.code, reason: res.error };
+    }
+    return { ok: true, status: "executed", code: "OK", data: res.payload as unknown as Record<string, unknown> };
+  }
+
+  if (input.tool === "update_doc") {
+    const args = input.args ?? {};
+    const hasCategory = Object.prototype.hasOwnProperty.call(args, "category");
+    const res = updateWorkspaceDoc(store, {
+      docId: typeof args.docId === "string" ? args.docId : undefined,
+      docTitle: typeof args.docTitle === "string" ? args.docTitle : undefined,
+      newTitle: typeof args.newTitle === "string" ? args.newTitle : undefined,
+      ...(hasCategory
+        ? { category: typeof args.category === "string" ? args.category : null }
+        : {}),
+      content: typeof args.content === "string" ? args.content : undefined,
+      appendContent: typeof args.appendContent === "string" ? args.appendContent : undefined,
+      upsertSheetTab:
+        args.upsertSheetTab && typeof args.upsertSheetTab === "object" && !Array.isArray(args.upsertSheetTab)
+          ? (args.upsertSheetTab as SheetTabInput)
+          : undefined,
+      updateSheetCells:
+        args.updateSheetCells && typeof args.updateSheetCells === "object" && !Array.isArray(args.updateSheetCells)
+          ? (args.updateSheetCells as UpdateSheetCellsInput)
+          : undefined,
+      deleteSheetTab: typeof args.deleteSheetTab === "string" ? args.deleteSheetTab : undefined,
+      sheets: Array.isArray(args.sheets) ? (args.sheets as SheetTabInput[]) : undefined,
+    });
+    if (!res.ok) {
+      return { ok: false, status: "confirmation_required", code: res.code, reason: res.error };
+    }
+    return { ok: true, status: "executed", code: "OK", data: res.payload as unknown as Record<string, unknown> };
   }
 
   if (input.tool === "request_login_card") {
@@ -2671,5 +2751,533 @@ export function importLocalFilesToDocs(
     importedCount,
     skippedCount,
     docs: createdSummaries,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Native 3pace Doc / Sheet MCP tools (list_docs, read_doc, create_doc, update_doc)
+// ---------------------------------------------------------------------------
+
+export type SheetCellInput = string | number | boolean | Partial<SheetCell>;
+
+export interface SheetTabInput {
+  id?: string;
+  title: string;
+  rows: Array<Array<SheetCellInput>>;
+  frozenRows?: number;
+  frozenCols?: number;
+  colWidths?: Record<number, number>;
+}
+
+export interface UpdateSheetCellsInput {
+  tabTitle: string;
+  updates: Array<{ row: number; col: number; value: string }>;
+}
+
+const ALLOWED_CREATE_DOC_KINDS = new Set<DocKind>(["doc", "sheet", "pdf_template", "board", "slide", "pdf"]);
+
+function normalizeSheetCellInput(cell: unknown): SheetCell {
+  if (typeof cell === "string") return { raw: cell };
+  if (typeof cell === "number" || typeof cell === "boolean") return { raw: String(cell) };
+  if (cell && typeof cell === "object" && !Array.isArray(cell)) {
+    const obj = cell as Record<string, unknown>;
+    const rawVal =
+      typeof obj.raw === "string"
+        ? obj.raw
+        : obj.raw !== undefined && obj.raw !== null
+          ? String(obj.raw)
+          : typeof obj.value === "string"
+            ? obj.value
+            : obj.value !== undefined && obj.value !== null
+              ? String(obj.value)
+              : "";
+    const out: SheetCell = { raw: rawVal };
+    if (obj.align === "left" || obj.align === "center" || obj.align === "right") out.align = obj.align;
+    if (typeof obj.bold === "boolean") out.bold = obj.bold;
+    if (obj.format === "plain" || obj.format === "number" || obj.format === "currency_usd" || obj.format === "percent") {
+      out.format = obj.format;
+    }
+    if (obj.tone === "default" || obj.tone === "muted" || obj.tone === "subtle") out.tone = obj.tone;
+    return out;
+  }
+  return { raw: "" };
+}
+
+function normalizeSheetTabInput(raw: SheetTabInput, fallbackIndex = 0, existing?: SheetTab): SheetTab {
+  const id =
+    typeof raw.id === "string" && raw.id.trim()
+      ? raw.id.trim()
+      : existing?.id ?? makeId("tab");
+  const title =
+    typeof raw.title === "string" && raw.title.trim()
+      ? raw.title.trim()
+      : existing?.title ?? `Sheet${fallbackIndex + 1}`;
+  const frozenRows =
+    typeof raw.frozenRows === "number" && Number.isFinite(raw.frozenRows)
+      ? Math.max(0, Math.floor(raw.frozenRows))
+      : existing?.frozenRows ?? 1;
+  const frozenCols =
+    typeof raw.frozenCols === "number" && Number.isFinite(raw.frozenCols)
+      ? Math.max(0, Math.floor(raw.frozenCols))
+      : existing?.frozenCols ?? 0;
+  const colWidths =
+    raw.colWidths && typeof raw.colWidths === "object" && !Array.isArray(raw.colWidths)
+      ? { ...raw.colWidths }
+      : existing?.colWidths
+        ? { ...existing.colWidths }
+        : {};
+  const rows: SheetCell[][] = Array.isArray(raw.rows)
+    ? raw.rows.map((r) => (Array.isArray(r) ? r.map(normalizeSheetCellInput) : []))
+    : existing?.rows
+      ? structuredClone(existing.rows)
+      : [];
+  return { id, title, frozenRows, frozenCols, colWidths, rows };
+}
+
+function findWorkspaceDocByIdOrTitle(docs: DocItem[], docId?: string, docTitle?: string): DocItem | undefined {
+  const id = docId?.trim();
+  if (id) {
+    return docs.find((d) => d.id === id);
+  }
+  const title = docTitle?.trim();
+  if (!title) return undefined;
+  const q = title.toLowerCase();
+
+  // 1. Exact case-insensitive match
+  const exact = docs.find((d) => (d.title ?? "").trim().toLowerCase() === q);
+  if (exact) return exact;
+
+  // 2. Substring match (prefer smallest title length diff, then most recently updated)
+  const substrMatches = docs.filter((d) => {
+    const t = (d.title ?? "").trim().toLowerCase();
+    return Boolean(t) && (t.includes(q) || q.includes(t));
+  });
+  if (substrMatches.length > 0) {
+    substrMatches.sort((a, b) => {
+      const diffA = Math.abs((a.title ?? "").length - title.length);
+      const diffB = Math.abs((b.title ?? "").length - title.length);
+      if (diffA !== diffB) return diffA - diffB;
+      return (b.updatedAt ?? 0) - (a.updatedAt ?? 0);
+    });
+    return substrMatches[0];
+  }
+
+  // 3. Token overlap fuzzy match
+  const tokens = q.split(/[\s\-_/·,.，。]+/).filter((tok) => tok.length >= 2);
+  if (tokens.length > 0) {
+    let best: DocItem | undefined;
+    let bestScore = 0;
+    for (const d of docs) {
+      const t = (d.title ?? "").toLowerCase();
+      let score = 0;
+      for (const tok of tokens) {
+        if (t.includes(tok)) score += tok.length;
+      }
+      if (score > bestScore || (score > 0 && score === bestScore && (d.updatedAt ?? 0) > (best?.updatedAt ?? 0))) {
+        best = d;
+        bestScore = score;
+      }
+    }
+    if (best) return best;
+  }
+
+  return undefined;
+}
+
+export function listWorkspaceDocs(
+  store: ThreePaceStore,
+  input: { projectId?: string; category?: string; kind?: string; query?: string; limit?: number },
+) {
+  const snap = store.getSnapshotReadOnly();
+  const projectId = input.projectId?.trim() || "";
+  const category = input.category?.trim().toLowerCase() || "";
+  const kind = input.kind?.trim() || "";
+  const query = input.query?.trim().toLowerCase() || "";
+  const limit =
+    typeof input.limit === "number" && Number.isFinite(input.limit)
+      ? Math.max(1, Math.min(200, Math.round(input.limit)))
+      : 50;
+
+  const filtered = (snap.docs ?? [])
+    .filter((d) => {
+      if (projectId && (d.projectId ?? "") !== projectId) return false;
+      if (category && (d.category ?? "").trim().toLowerCase() !== category) return false;
+      if (kind && d.kind !== kind) return false;
+      if (query) {
+        const hay = [
+          d.title ?? "",
+          d.category ?? "",
+          d.pdfFileName ?? "",
+          ...(d.sheets ?? []).map((s) => s.title ?? ""),
+        ]
+          .join(" ")
+          .toLowerCase();
+        if (!hay.includes(query)) return false;
+      }
+      return true;
+    })
+    .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+
+  const docs = filtered.slice(0, limit).map((d) => ({
+    id: d.id,
+    title: d.title,
+    kind: d.kind,
+    ...(d.category ? { category: d.category } : {}),
+    projectId: d.projectId ?? null,
+    visibility: d.visibility,
+    updatedAt: d.updatedAt,
+    ...(d.sheets && d.sheets.length > 0 ? { sheetTabs: d.sheets.map((s) => s.title) } : {}),
+    ...(d.pdfFileName ? { pdfFileName: d.pdfFileName } : {}),
+  }));
+
+  return { ok: true as const, total: filtered.length, docs };
+}
+
+export function readWorkspaceDoc(
+  store: ThreePaceStore,
+  input: { docId?: string; docTitle?: string; sheetTab?: string; maxRows?: number },
+):
+  | { ok: true; doc: Record<string, unknown> }
+  | { ok: false; code: string; error: string } {
+  if (!input.docId?.trim() && !input.docTitle?.trim()) {
+    return { ok: false, code: "INVALID_ARGS", error: "docId or docTitle is required" };
+  }
+  const snap = store.getSnapshotReadOnly();
+  const doc = findWorkspaceDocByIdOrTitle(snap.docs ?? [], input.docId, input.docTitle);
+  if (!doc) {
+    return {
+      ok: false,
+      code: "NOT_FOUND",
+      error: `Document not found (${input.docId ? `docId=${input.docId}` : `docTitle=${input.docTitle}`})`,
+    };
+  }
+
+  const maxRows =
+    typeof input.maxRows === "number" && Number.isFinite(input.maxRows)
+      ? Math.max(1, Math.min(2000, Math.round(input.maxRows)))
+      : 200;
+
+  let formattedSheets:
+    | Array<{
+        id: string;
+        title: string;
+        frozenRows: number;
+        frozenCols: number;
+        totalRows: number;
+        rows: SheetCell[][];
+      }>
+    | undefined;
+
+  if (doc.sheets && doc.sheets.length > 0) {
+    const requestedTab = input.sheetTab?.trim();
+    if (requestedTab) {
+      const q = requestedTab.toLowerCase();
+      const tab =
+        doc.sheets.find((s) => s.title.trim().toLowerCase() === q) ??
+        doc.sheets.find((s) => s.title.trim().toLowerCase().includes(q));
+      if (!tab) {
+        return {
+          ok: false,
+          code: "SHEET_TAB_NOT_FOUND",
+          error: `Sheet tab "${requestedTab}" not found. Available tabs: ${doc.sheets.map((s) => s.title).join(", ")}`,
+        };
+      }
+      formattedSheets = [
+        {
+          id: tab.id,
+          title: tab.title,
+          frozenRows: tab.frozenRows,
+          frozenCols: tab.frozenCols,
+          totalRows: tab.rows.length,
+          rows: tab.rows.slice(0, maxRows),
+        },
+      ];
+    } else {
+      formattedSheets = doc.sheets.map((tab) => ({
+        id: tab.id,
+        title: tab.title,
+        frozenRows: tab.frozenRows,
+        frozenCols: tab.frozenCols,
+        totalRows: tab.rows.length,
+        rows: tab.rows.slice(0, maxRows),
+      }));
+    }
+  }
+
+  return {
+    ok: true,
+    doc: {
+      id: doc.id,
+      title: doc.title,
+      kind: doc.kind,
+      ...(doc.category ? { category: doc.category } : {}),
+      projectId: doc.projectId ?? null,
+      content: doc.content ?? "",
+      ...(formattedSheets ? { sheets: formattedSheets } : {}),
+      ...(doc.pdfUrl ? { pdfUrl: doc.pdfUrl } : {}),
+      ...(doc.pdfFileName ? { pdfFileName: doc.pdfFileName } : {}),
+      updatedAt: doc.updatedAt,
+    },
+  };
+}
+
+export function createWorkspaceDoc(
+  store: ThreePaceStore,
+  input: {
+    title: string;
+    kind?: DocKind;
+    category?: string;
+    projectId?: string;
+    content?: string;
+    sheets?: SheetTabInput[];
+    visibility?: "private" | "shared";
+    createdByBotId?: string | null;
+  },
+):
+  | { ok: true; fullDoc: DocItem; payload: { ok: true; doc: { id: string; title: string; kind: DocKind; category?: string; sheetTabs?: string[] } } }
+  | { ok: false; code: string; error: string } {
+  const title = input.title?.trim() ?? "";
+  if (!title) {
+    return { ok: false, code: "INVALID_ARGS", error: "title is required" };
+  }
+  const normalizedKind: DocKind =
+    input.kind && ALLOWED_CREATE_DOC_KINDS.has(input.kind)
+      ? input.kind
+      : Array.isArray(input.sheets) && input.sheets.length > 0
+        ? "sheet"
+        : "doc";
+  const category = input.category?.trim() || undefined;
+  const projectId = input.projectId?.trim() || null;
+  const visibility: "private" | "shared" = input.visibility === "shared" ? "shared" : "private";
+  const normalizedSheets: SheetTab[] | undefined =
+    Array.isArray(input.sheets) && input.sheets.length > 0
+      ? input.sheets.map((tab, idx) => normalizeSheetTabInput(tab, idx))
+      : normalizedKind === "sheet"
+        ? [
+            {
+              id: makeId("tab"),
+              title: "Sheet1",
+              frozenRows: 1,
+              frozenCols: 0,
+              colWidths: {},
+              rows: [[{ raw: "A1" }, { raw: "B1" }], [{ raw: "" }, { raw: "" }]],
+            },
+          ]
+        : undefined;
+
+  const created = store.mutate("doc_created", (snap) => {
+    const now = Date.now();
+    const doc: DocItem = {
+      id: makeId("doc"),
+      title,
+      kind: normalizedKind,
+      ownerId: snap.me.id,
+      ownerName: snap.me.name,
+      ...(snap.me.irohNodeId ? { ownerNodeId: snap.me.irohNodeId } : {}),
+      projectId,
+      groupId: null,
+      ...(category ? { category } : {}),
+      visibility,
+      grants: [],
+      content: input.content ?? "",
+      ...(normalizedSheets ? { sheets: normalizedSheets } : {}),
+      ...(normalizedKind === "board" ? { boardNodes: [] } : {}),
+      ...(normalizedKind === "slide" ? { slides: [{ id: makeId("sl"), title, bullets: ["核心议题"] }] } : {}),
+      createdBy: input.createdByBotId ? "bot" : "person",
+      createdByBotId: input.createdByBotId ?? null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    snap.docs.unshift(doc);
+    if (category) {
+      const cats = (snap.docCategories ??= []);
+      if (!cats.includes(category)) {
+        cats.push(category);
+      }
+    }
+    return structuredClone(doc);
+  });
+
+  void getP2pSyncCoordinator(store).pushDocUpdate(created).catch(() => {});
+
+  return {
+    ok: true,
+    fullDoc: created,
+    payload: {
+      ok: true,
+      doc: {
+        id: created.id,
+        title: created.title,
+        kind: created.kind,
+        ...(created.category ? { category: created.category } : {}),
+        ...(created.sheets && created.sheets.length > 0 ? { sheetTabs: created.sheets.map((s) => s.title) } : {}),
+      },
+    },
+  };
+}
+
+export function updateWorkspaceDoc(
+  store: ThreePaceStore,
+  input: {
+    docId?: string;
+    docTitle?: string;
+    newTitle?: string;
+    category?: string | null;
+    content?: string;
+    appendContent?: string;
+    upsertSheetTab?: SheetTabInput;
+    updateSheetCells?: UpdateSheetCellsInput;
+    deleteSheetTab?: string;
+    sheets?: SheetTabInput[];
+  },
+):
+  | { ok: true; fullDoc: DocItem; payload: { ok: true; doc: { id: string; title: string; kind: DocKind; category?: string; sheetTabs?: string[] } } }
+  | { ok: false; code: string; error: string } {
+  if (!input.docId?.trim() && !input.docTitle?.trim()) {
+    return { ok: false, code: "INVALID_ARGS", error: "docId or docTitle is required" };
+  }
+
+  let mutationError: { code: string; error: string } | null = null;
+  let updatedDoc: DocItem | null = null;
+  const abortMutation = (code: string, error: string): never => {
+    mutationError = { code, error };
+    throw new Error(`__ABORT_DOC_UPDATE__:${code}`);
+  };
+
+  try {
+    store.mutate("doc_patched", (snap) => {
+      const doc = findWorkspaceDocByIdOrTitle(snap.docs ?? [], input.docId, input.docTitle);
+      if (!doc) {
+        return abortMutation(
+          "NOT_FOUND",
+          `Document not found (${input.docId ? `docId=${input.docId}` : `docTitle=${input.docTitle}`})`,
+        );
+      }
+
+      if (typeof input.newTitle === "string" && input.newTitle.trim()) {
+        doc.title = input.newTitle.trim();
+      }
+
+      if (Object.prototype.hasOwnProperty.call(input, "category")) {
+        const trimmedCat = typeof input.category === "string" ? input.category.trim() : "";
+        if (trimmedCat) {
+          doc.category = trimmedCat;
+          const cats = (snap.docCategories ??= []);
+          if (!cats.includes(trimmedCat)) {
+            cats.push(trimmedCat);
+          }
+        } else {
+          delete doc.category;
+        }
+      }
+
+      if (typeof input.content === "string") {
+        doc.content = input.content;
+      }
+
+      if (typeof input.appendContent === "string" && input.appendContent.length > 0) {
+        const existing = doc.content ?? "";
+        doc.content = existing.trim() ? `${existing.trimEnd()}\n\n${input.appendContent}` : input.appendContent;
+      }
+
+      if (Array.isArray(input.sheets)) {
+        doc.sheets = input.sheets.map((tab, idx) => normalizeSheetTabInput(tab, idx));
+      }
+
+      if (input.upsertSheetTab && typeof input.upsertSheetTab === "object") {
+        const rawTab = input.upsertSheetTab;
+        const tabTitle = typeof rawTab.title === "string" ? rawTab.title.trim() : "";
+        if (!tabTitle) {
+          abortMutation("INVALID_ARGS", "upsertSheetTab.title is required");
+        }
+        doc.sheets ??= [];
+        const existingIdx = doc.sheets.findIndex(
+          (s) =>
+            (rawTab.id && s.id === rawTab.id) ||
+            s.title.trim().toLowerCase() === tabTitle.toLowerCase(),
+        );
+        if (existingIdx >= 0) {
+          doc.sheets[existingIdx] = normalizeSheetTabInput(rawTab, existingIdx, doc.sheets[existingIdx]);
+        } else {
+          doc.sheets.push(normalizeSheetTabInput(rawTab, doc.sheets.length));
+        }
+      }
+
+      if (input.updateSheetCells && typeof input.updateSheetCells === "object") {
+        const { tabTitle, updates } = input.updateSheetCells;
+        const q = typeof tabTitle === "string" ? tabTitle.trim().toLowerCase() : "";
+        if (!q) {
+          abortMutation("INVALID_ARGS", "updateSheetCells.tabTitle is required");
+        }
+        const tabs = doc.sheets ?? [];
+        const tab =
+          tabs.find((s) => s.title.trim().toLowerCase() === q) ??
+          tabs.find((s) => s.title.trim().toLowerCase().includes(q));
+        if (!tab) {
+          return abortMutation(
+            "SHEET_TAB_NOT_FOUND",
+            `Sheet tab "${tabTitle}" not found. Available tabs: ${tabs.map((s) => s.title).join(", ")}`,
+          );
+        }
+        if (Array.isArray(updates)) {
+          for (const u of updates) {
+            if (!u || typeof u !== "object") continue;
+            const rowIdx = typeof u.row === "number" && Number.isFinite(u.row) ? Math.floor(u.row) : -1;
+            const colIdx = typeof u.col === "number" && Number.isFinite(u.col) ? Math.floor(u.col) : -1;
+            if (rowIdx < 0 || colIdx < 0) continue;
+            while (tab.rows.length <= rowIdx) {
+              tab.rows.push([]);
+            }
+            const targetRow = tab.rows[rowIdx]!;
+            while (targetRow.length <= colIdx) {
+              targetRow.push({ raw: "" });
+            }
+            const prevCell = targetRow[colIdx] ?? { raw: "" };
+            targetRow[colIdx] = {
+              ...prevCell,
+              raw: u.value !== undefined && u.value !== null ? String(u.value) : "",
+            };
+          }
+        }
+      }
+
+      if (typeof input.deleteSheetTab === "string" && input.deleteSheetTab.trim()) {
+        const q = input.deleteSheetTab.trim().toLowerCase();
+        doc.sheets = (doc.sheets ?? []).filter((s) => s.title.trim().toLowerCase() !== q);
+      }
+
+      doc.updatedAt = Date.now();
+      updatedDoc = structuredClone(doc);
+    });
+  } catch (err) {
+    if (mutationError !== null) {
+      return { ok: false, ...(mutationError as { code: string; error: string }) };
+    }
+    throw err;
+  }
+
+  if (mutationError !== null) {
+    return { ok: false, ...(mutationError as { code: string; error: string }) };
+  }
+  if (!updatedDoc) {
+    return { ok: false, code: "NOT_FOUND", error: "Document not found" };
+  }
+
+  const finalDoc = updatedDoc as DocItem;
+  void getP2pSyncCoordinator(store).pushDocUpdate(finalDoc).catch(() => {});
+
+  return {
+    ok: true,
+    fullDoc: finalDoc,
+    payload: {
+      ok: true,
+      doc: {
+        id: finalDoc.id,
+        title: finalDoc.title,
+        kind: finalDoc.kind,
+        ...(finalDoc.category ? { category: finalDoc.category } : {}),
+        ...(finalDoc.sheets && finalDoc.sheets.length > 0 ? { sheetTabs: finalDoc.sheets.map((s) => s.title) } : {}),
+      },
+    },
   };
 }

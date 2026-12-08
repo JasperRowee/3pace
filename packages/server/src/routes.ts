@@ -2011,6 +2011,28 @@ export function createRequestHandler(
           sendJson(res, 200, { ...out, ...(out.data ?? {}) });
           return;
         }
+        if (
+          toolInput?.tool === "list_docs" ||
+          toolInput?.tool === "read_doc" ||
+          toolInput?.tool === "create_doc" ||
+          toolInput?.tool === "update_doc"
+        ) {
+          const out = invokeRegisteredTool(store, toolInput);
+          if (
+            out.ok &&
+            (toolInput.tool === "create_doc" || toolInput.tool === "update_doc") &&
+            out.data &&
+            typeof (out.data as { doc?: { id?: unknown } }).doc?.id === "string"
+          ) {
+            const targetId = (out.data as { doc: { id: string } }).doc.id;
+            const fullDoc = store.getSnapshotReadOnly().docs.find((d) => d.id === targetId);
+            if (fullDoc) {
+              void p2pMiniApp.sync.pushDocUpdate(fullDoc).catch(() => {});
+            }
+          }
+          sendJson(res, 200, { ...out, ...(out.data ?? {}) });
+          return;
+        }
         sendJson(res, 200, invokeRegisteredTool(store, toolInput));
         return;
       }

@@ -153,25 +153,30 @@ export function SiteFooter({ lang }: { lang: Lang }) {
             <ThreePaceWordmark height={16} />
             <span className="sf-tagline">
               {zh
-                ? "本地优先的多模型 AI 协同空间 · © 2026"
-                : "Local-first multi-model AI workspace · © 2026"}
+                ? "本地文件托管与多模型 AI 团队工作台 · © 2026"
+                : "Local file vault & multi-model AI workspace · © 2026"}
             </span>
           </div>
 
           <div className="footer-links sf-footer-links">
-            <a href="./privacy.html">{zh ? "隐私政策" : "Privacy Policy"}</a>
-            <a href="./terms.html">{zh ? "使用条款" : "Terms"}</a>
-            <a href="./support.html">{zh ? "支持与反馈" : "Support"}</a>
+            <a href="./editors.html">{zh ? "编辑器矩阵" : "Editors"}</a>
+            <a
+              href={`${SITE_CONFIG.githubUrl}/releases`}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              {zh ? "更新日志" : "Changelog"}
+            </a>
             <a
               href={SITE_CONFIG.githubUrl}
               target="_blank"
               rel="noopener noreferrer"
             >
-              GitHub
+              {zh ? "GitHub 参与贡献" : "Contribute on GitHub"}
             </a>
-            <a href={`mailto:${SITE_CONFIG.contactEmail}`}>
-              {SITE_CONFIG.contactEmail}
-            </a>
+            <a href="./privacy.html">{zh ? "隐私政策" : "Privacy"}</a>
+            <a href="./terms.html">{zh ? "使用条款" : "Terms"}</a>
+            <a href="./support.html">{zh ? "支持" : "Support"}</a>
           </div>
         </div>
       </div>

@@ -197,15 +197,15 @@ export function FramelessCompanion({ lang }: { lang: Lang }) {
 
   const specs = [
     {
-      title: zh ? "零明文 APNs + 14 种神经语音" : "Zero-Plaintext APNs + 14 Neural Voices",
+      title: zh ? "手机看托管文件、审 Diff、单手放行" : "Read Hosted Files, Review Diffs & Sign Off",
       desc: zh
-        ? "推送通知仅发密文唤醒信号，打开后直连本机拉取摘要，并支持 14 种拟真音色随行播报关键进展。"
-        : "APNs delivers wake pings only—your phone pulls summaries directly over P2P with 14 natural TTS voices.",
+        ? "元数据秒级同步、大文件按需流式拉取；离开工位也能直接在 iPhone 浏览变更片段、听 14 种拟真语音播报并一键审批。"
+        : "Instant metadata sync with on-demand chunk streaming—inspect diffs, listen to 14 neural voices, and sign off from iPhone.",
     },
     {
-      title: zh ? "Iroh P2P 60fps 远程触控" : "Iroh P2P 60fps Remote Trackpad",
+      title: zh ? "Iroh P2P 60fps 远程触控 Mac" : "Iroh P2P 60fps Remote Mac Trackpad",
       desc: zh
-        ? "无需云端中转或远程桌面软件，局域网与公网自动打洞直连，指尖滑动即可精准操控 Mac 光标与点击。"
+        ? "无需云端中转或远程桌面软件，局域网与公网自动打洞直连，指尖滑动即可精准接管本机 Mac 光标与点击。"
         : "No cloud relay or VNC setup—hole-punched Iroh P2P lets your thumb steer and click your Mac at 60fps.",
     },
   ];
@@ -241,19 +241,19 @@ export function FramelessCompanion({ lang }: { lang: Lang }) {
             <div className="fc-mobile-stage">
               <div className="fc-m-head st-1">
                 <p className="fb-eyebrow">
-                  <span className="fb-eyebrow-num">03</span>
+                  <span className="fb-eyebrow-num">05</span>
                   <span aria-hidden="true">·</span>
-                  <span>{zh ? "随身接管" : "Pocket Control"}</span>
+                  <span>{zh ? "随身闭环" : "Pocket Loop"}</span>
                 </p>
 
                 <h2 className="fb-title">
-                  {zh ? "离开工位，手机即控制台。" : "Your phone is the Mac console."}
+                  {zh ? "离开工位，手机也能审 Diff 与接管。" : "Review diffs and steer Mac from your pocket."}
                 </h2>
 
                 <p className="fc-m-sub">
                   {zh
-                    ? "指尖直控本机光标，抬手秒批高危命令。"
-                    : "Steer your Mac cursor and approve commands in one tap."}
+                    ? "零明文推送唤醒，看文件、批权限、远程滑光标一次搞定。"
+                    : "Zero-plaintext wake pings, inline approvals, and 60fps remote cursor."}
                 </p>
               </div>
 
@@ -357,23 +357,23 @@ export function FramelessCompanion({ lang }: { lang: Lang }) {
               {/* ── Left Column: Editorial Headline + 2 Hairline Specs ── */}
               <div className="fc-left">
                 <p className="fb-eyebrow st-1">
-                  <span className="fb-eyebrow-num">03</span>
+                  <span className="fb-eyebrow-num">05</span>
                   <span aria-hidden="true">·</span>
-                  <span>{zh ? "随身接管与零明文推送" : "Pocket Control & Zero-Plaintext Push"}</span>
+                  <span>{zh ? "随身闭环与零明文推送" : "Pocket Loop & Zero-Plaintext Push"}</span>
                 </p>
 
                 <h2 className="fb-title st-2">
                   {zh ? (
                     <>
-                      离开工位，
+                      桌面重编辑，
                       <br />
-                      手机就是本机控制台。
+                      手机随时审阅与接管。
                     </>
                   ) : (
                     <>
-                      Step away from your desk.
+                      Edit deeply on Mac.
                       <br />
-                      Your phone is the console.
+                      Review & steer on iPhone.
                     </>
                   )}
                 </h2>

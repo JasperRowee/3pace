@@ -678,8 +678,8 @@
 .rh-m-peekers {
   position: relative;
   width: 100%;
-  height: 54px;
-  margin-bottom: 12px;
+  height: 46px;
+  margin-bottom: 10px;
   overflow: visible;
 }
 
@@ -719,10 +719,16 @@
 
 .rh-m-subtitle {
   margin: 12px 0 0;
-  font-size: 15.5px;
-  line-height: 1.56;
+  font-size: 16px;
+  line-height: 1.58;
   font-weight: 430;
   color: var(--ink-2, #4b505c);
+}
+
+/* Mobile performance discipline: non-focal bots stay calm until tapped */
+.rh-mobile .rock-bot-btn.is-mobile-calm .rock-bot-mover,
+.rh-mobile .rock-bot-btn.is-mobile-calm .rock-bot-shadow {
+  animation: none !important;
 }
 
 /* Mobile-First CTA Stack: Full-Width Primary + Whisper-Quiet Secondary Row */

@@ -9,11 +9,11 @@ import { useLang } from "../i18n/useLang.ts";
 import { MockDmgModal, TestFlightModal } from "../components/DownloadModals.tsx";
 import { FramelessCompanion } from "../components/FramelessCompanion.tsx";
 import { FramelessDownload } from "../components/FramelessDownload.tsx";
-import { FramelessFlows } from "../components/FramelessFlows.tsx";
 import { FramelessObsidian } from "../components/FramelessObsidian.tsx";
 import { HeroRockStage } from "../components/HeroRockStage.tsx";
 import { SiteFooter } from "../components/SiteFooter.tsx";
 import { SiteHeader } from "../components/SiteHeader.tsx";
+import { WorkspaceFlowStage } from "../components/WorkspaceFlowStage.tsx";
 
 export function HomePage() {
   const [lang, setLang] = useLang();
@@ -25,7 +25,9 @@ export function HomePage() {
   const { darkZoneRef, isDarkNav } = useAtmosphere();
 
   useEffect(() => {
-    document.title = zh ? "3pace — 多模型与真人团队的本地协作空间" : "3pace — Local-first workspace for humans & AI teams";
+    document.title = zh
+      ? "3pace — 你的文件与 AI 团队，住在一起"
+      : "3pace — Your files and AI team, living together locally";
   }, [zh]);
 
   useEffect(() => {
@@ -67,13 +69,13 @@ export function HomePage() {
           onOpenTestFlight={() => setTfOpen(true)}
         />
 
-        {/* Act 2 · Frameless Collaboration & Mobile Segmented Showcase */}
-        <FramelessFlows lang={lang} />
+        {/* Act 2 & 3 · Local File Vault Flow + Unified Editor Matrix */}
+        <WorkspaceFlowStage lang={lang} />
 
-        {/* Act 3 · Seamless Obsidian Dark Zone (Mobile Swipe Arena + 3-Col Metrics + Accordion) */}
+        {/* Act 4 · Seamless Obsidian Dark Zone (BYO Models, Blind Arena + 6 Core Systems) */}
         <FramelessObsidian lang={lang} atmosphereRef={darkZoneRef} />
 
-        {/* Act 4 · Frameless Companion & Mobile Thumb Trackpad */}
+        {/* Act 5 · Frameless Mobile Companion & Remote Mac Trackpad */}
         <FramelessCompanion lang={lang} />
 
         {/* Act 5 · Featherlight Download (Mobile Defaults to iOS TestFlight) */}

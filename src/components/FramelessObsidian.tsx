@@ -184,81 +184,79 @@ export function FramelessObsidian({
 
   const metrics = [
     {
-      figure: "95%+",
-      label: zh ? "前缀缓存命中" : "Prefix Cache",
-      desktopLabel: zh ? "前缀缓存命中" : "Prefix Cache Hit",
-      desc: zh
-        ? "自动分离静态系统提示与实时上下文，长会话与多模型群聊大幅降低 Token 消耗。"
-        : "Splits static prompts from live context so long sessions and group threads stay fast and economical.",
-    },
-    {
       figure: "0B",
       label: zh ? "云端明文经过" : "Cloud Plaintext",
       desktopLabel: zh ? "云端明文经过" : "Cloud Plaintext",
       desc: zh
-        ? "会话、密钥与审批全部本机落盘，Iroh 端到端加密直连，APNs 仅发送零明文唤醒信号。"
-        : "Chats, keys, and approvals stay local with Iroh E2EE sync and zero-plaintext APNs wake pings.",
+        ? "项目文件、版本快照、会话与密钥全部本机落盘，Iroh 端到端加密直连，APNs 仅发零明文唤醒信号。"
+        : "Files, snapshots, chats, and keys stay local with Iroh E2EE sync and zero-plaintext APNs wake pings.",
+    },
+    {
+      figure: "95%+",
+      label: zh ? "前缀缓存命中" : "Prefix Cache",
+      desktopLabel: zh ? "前缀缓存命中" : "Prefix Cache Hit",
+      desc: zh
+        ? "自动分离静态规范与实时上下文胶囊，让长项目与多模型并行审阅保持高速低成本。"
+        : "Splits static project norms from live selection pills so long projects and multi-model reviews stay fast.",
     },
     {
       figure: "MIT",
       label: zh ? "本地开源免费" : "Open Source",
-      desktopLabel: zh ? "完全本地开源" : "Local Open Source",
+      desktopLabel: zh ? "纯净开源内核" : "Open-Source Core",
       desc: zh
-        ? "源码完全透明可审计，零厂商绑定、零中间商抽成，自带原生订阅或本机模型即可运行。"
-        : "Transparent, auditable source with zero vendor lock-in and zero markup—bring your own subscriptions.",
+        ? "客户端与全部编辑器选型坚持 MIT / Apache-2.0，零商业收费墙，自带原生订阅即可运行。"
+        : "Client and editor cores stay MIT / Apache-2.0 with zero paywalls—bring your own model subscriptions.",
     },
   ];
 
   const indexRows = [
     {
       num: "01",
-      title: zh ? "全渠道 9 平台心跳降噪" : "9-Platform Heartbeat Triage",
-      tag: zh ? "9 渠道聚合" : "9 Channels",
+      title: zh ? "内容寻址托管仓 + 写前快照" : "Content-Addressed Vault & Snapshots",
+      tag: "~/.3pace/objects",
       desc: zh
-        ? "聚合微信、飞书、Slack、Discord、Telegram、邮件等 9 大平台，定时心跳巡检滤除冗余噪音，只把需要你拍板的事项置顶呈现。"
-        : "Unifies 9 channels—WeChat, Feishu, Slack, Discord, Telegram, Mail & more—running scheduled heartbeats that filter noise and surface only decisions.",
+        ? "SQLite FTS5 元数据与 ~/.3pace/objects/<sha256> 冷热分离，每次人工保存或 AI 落盘前自动拍照留底并配 30 天回收站。"
+        : "Separates SQLite FTS5 metadata from deduplicated ~/.3pace/objects blobs with automatic pre-write snapshots and 30-day trash.",
     },
     {
       num: "02",
-      title: zh ? "技能 AST 静态安全审计" : "Skill AST Static Audit",
-      tag: "AST Guard",
+      title: zh ? "3 层零死锁写前权限护栏" : "3-Tier Zero-Deadlock Guardrails",
+      tag: zh ? "操作旁拍板" : "3-Tier Guard",
       desc: zh
-        ? "安装第三方 Skill 前自动执行 AST 抽象语法树静态扫描，提前拦截隐蔽外传、越权文件读写与危险 Shell 拼接。"
-        : "Runs static AST analysis before any third-party Skill installs—catching covert exfiltration, unsafe file access, and shell injection upfront.",
+        ? "覆盖 Bot 调用策略、项目共享策略与文件 ACL；只读默认放行，受限写操作直接弹出可交互 ActionCard，绝不静默卡死。"
+        : "Enforces bot, project, and file ACLs—reads flow freely while restricted mutations pause with an interactive ActionCard.",
     },
     {
       num: "03",
-      title: zh
-        ? "Docs / Sheet / Board / Code IDE 一体化"
-        : "Unified Docs, Sheet, Board & Code IDE",
-      tag: zh ? "原生工作区" : "All-in-One",
+      title: zh ? "原生多模型直连与零加价" : "Direct Native Multi-Model Engines",
+      tag: "BYO-Model",
       desc: zh
-        ? "告别在聊天框与外部工具间反复粘贴——人与 Agent 在同一张桌面直接协作文档、数据表、看板与代码库。"
-        : "Stop copy-pasting across tabs—humans and agents collaborate natively inside Docs, Sheets, Boards, and a live Code IDE in one workspace.",
+        ? `直接编排你本机已有的 ${models.claude}、${models.openai}、${models.gemini}、${models.grok} CLI 与 API，零厂商锁死、零代理抽成。`
+        : `Orchestrates your existing ${models.claude}, ${models.openai}, ${models.gemini}, and ${models.grok} native CLIs and APIs with zero markup.`,
     },
     {
       num: "04",
-      title: zh ? "本地 SQLite WAL + Iroh P2P" : "Local SQLite WAL + Iroh P2P",
-      tag: "~/.3pace",
+      title: zh ? "团队小程序 MiniApps + AST 安全审计" : "Team MiniApps & Skill AST Audit",
+      tag: "P2P State",
       desc: zh
-        ? "全部会话、知识与审计日志持久化于本地 SQLite WAL，配合 Iroh 端到端加密 P2P 直连，实现零中心服务器的跨端与团队同步。"
-        : "Every session, doc, and audit log lives in local SQLite WAL, synced across devices and teammates over end-to-end encrypted Iroh P2P.",
+        ? "在项目里直接构建共享交互式 HTML 小程序，状态经 Iroh P2P 实时同步；安装任何第三方技能前自动做 AST 静态安全扫描。"
+        : "Build shared interactive HTML MiniApps with Iroh P2P synced state, protected by static AST security scans on every installed skill.",
     },
     {
       num: "05",
-      title: zh ? "3 层零死锁权限护栏" : "3-Tier Zero-Deadlock Guardrails",
-      tag: zh ? "多签审批" : "3-Tier Guard",
+      title: zh ? "全渠道心跳降噪与定时任务" : "Omnichannel Triage & Routines",
+      tag: zh ? "定时巡检" : "Routines",
       desc: zh
-        ? "只读放行、沙箱执行、高危多签三层解耦，支持 >= N 多人签批与超时安全回滚，既不越权一步，也绝不卡死工作流。"
-        : "Decouples read-only, sandboxed, and privileged execution with >= N multi-sig approvals and timeout rollback—zero overreach, zero stalls.",
+        ? "支持 Cron 定时驱动 AI 巡检文件、聚合外部消息渠道噪音，并只把真正需要人拍板的事项置顶提醒。"
+        : "Cron-driven routines inspect projects and filter noisy channels, surfacing only items that need human decisions.",
     },
     {
       num: "06",
-      title: zh ? "原生 CLI 多引擎直连" : "Direct Native CLI Engines",
-      tag: "BYO-Model",
+      title: zh ? "Iroh E2EE 端到端团队直连" : "Iroh E2EE Peer-to-Peer Sync",
+      tag: "Iroh P2P",
       desc: zh
-        ? `直接编排 ${models.claude}、${models.openai}、${models.gemini}、${models.grok} 原生 CLI 与本机模型，保留完整工具能力且零代理抽成。`
-        : `Directly orchestrates ${models.claude}, ${models.openai}, ${models.gemini}, ${models.grok} native CLIs and local models with zero proxy markup.`,
+        ? "消息、项目文档、小程序状态与审批卡片经 Iroh QUIC 加密直连队友和手机，不依赖中心云服务器中转明文。"
+        : "Messages, hosted docs, MiniApp state, and approvals sync directly over encrypted Iroh QUIC without central plaintext servers.",
     },
   ];
 
@@ -386,12 +384,12 @@ export function FramelessObsidian({
           <div className="fo-head">
             <div className="fo-head-copy">
               <div className="fo-kicker st-1">
-                {zh ? "02 · 无限盲测实验室" : "02 · BLIND ARENA LAB"}
+                {zh ? "03 · 自带多模型与盲测实验室" : "03 · BYO MODELS & BLIND ARENA"}
               </div>
               <h2 className="fo-title st-2">
                 {zh
-                  ? "不迷信跑分，用自己的真实任务盲选。"
-                  : "Skip the benchmarks. Blind-test on your real tasks."}
+                  ? "自带你的模型订阅，在真实文件里盲选。"
+                  : "Bring your own models. Blind-test on real work."}
               </h2>
             </div>
 
@@ -573,7 +571,7 @@ export function FramelessObsidian({
               <div className="fo-index-title-wrap">
                 <div className="fo-kicker-row st-1">
                   <span className="fo-kicker">
-                    {zh ? "03 · 系统能力索引" : "03 · CAPABILITY INDEX"}
+                    {zh ? "04 · 本地底座与平台能力" : "04 · LOCAL FOUNDATION"}
                   </span>
                   <button
                     type="button"

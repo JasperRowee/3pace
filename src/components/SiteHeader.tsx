@@ -5,14 +5,14 @@ import type { Lang } from "../i18n/useLang.ts";
 import { GitHubLogo, ThreePaceWordmark } from "./BrandIcons.tsx";
 
 export interface SiteHeaderProps {
-  activePage: "home" | "privacy" | "terms" | "support";
+  activePage: "home" | "editors" | "privacy" | "terms" | "support";
   lang: Lang;
   onToggleLang: () => void;
   siteData: LiveSiteData;
   isDark?: boolean;
 }
 
-const SECTION_IDS = ["collab", "arena", "workflows", "mobile", "download"] as const;
+const SECTION_IDS = ["workspace", "editors", "arena", "mobile", "download"] as const;
 
 export function SiteHeader({ activePage, lang, onToggleLang, siteData, isDark = false }: SiteHeaderProps) {
   const zh = lang === "zh";
@@ -52,12 +52,12 @@ export function SiteHeader({ activePage, lang, onToggleLang, siteData, isDark = 
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [drawerOpen]);
 
-  const navItems = [
-    { id: "collab", num: "01", label: zh ? "协作护栏" : "Collab" },
-    { id: "arena", num: "02", label: zh ? "盲测榜单" : "Arena" },
-    { id: "workflows", num: "03", label: zh ? "全栈能力" : "Platform" },
-    { id: "mobile", num: "04", label: zh ? "随身接管" : "Mobile" },
-    { id: "download", num: "05", label: zh ? "下载" : "Download" },
+  const navItems: readonly { id: string; num: string; label: string; href: string }[] = [
+    { id: "workspace", num: "01", label: zh ? "文件与协作" : "Workspace", href: "./index.html#workspace" },
+    { id: "editors", num: "02", label: zh ? "编辑器" : "Editors", href: "./editors.html" },
+    { id: "arena", num: "03", label: zh ? "盲测与底座" : "Models", href: "./index.html#arena" },
+    { id: "mobile", num: "04", label: zh ? "随身接管" : "Mobile", href: "./index.html#mobile" },
+    { id: "download", num: "05", label: zh ? "下载" : "Download", href: "./index.html#download" },
   ];
 
   return (
@@ -69,15 +69,20 @@ export function SiteHeader({ activePage, lang, onToggleLang, siteData, isDark = 
         </a>
 
         <nav className="header-nav" aria-label="Primary">
-          {navItems.map((item) => (
-            <a
-              key={item.id}
-              href={`./index.html#${item.id}`}
-              className={activePage === "home" && activeSection === item.id ? "is-active" : undefined}
-            >
-              {item.label}
-            </a>
-          ))}
+          {navItems.map((item) => {
+            const isActive =
+              (activePage === "editors" && item.id === "editors") ||
+              (activePage === "home" && activeSection === item.id);
+            return (
+              <a
+                key={item.id}
+                href={item.href}
+                className={isActive ? "is-active" : undefined}
+              >
+                {item.label}
+              </a>
+            );
+          })}
         </nav>
 
         <div className="header-actions">
@@ -126,17 +131,22 @@ export function SiteHeader({ activePage, lang, onToggleLang, siteData, isDark = 
           <div className="mobile-drawer-backdrop" onClick={() => setDrawerOpen(false)} aria-hidden="true" />
           <nav className={`mobile-drawer ${isDark ? "is-dark" : ""}`} aria-label={zh ? "移动导航" : "Mobile Navigation"}>
             <div className="mobile-drawer-links">
-              {navItems.map((item) => (
-                <a
-                  key={item.id}
-                  href={`./index.html#${item.id}`}
-                  onClick={() => setDrawerOpen(false)}
-                  className={activePage === "home" && activeSection === item.id ? "is-active" : undefined}
-                >
-                  <span className="mobile-drawer-num tabular">{item.num}</span>
-                  <span>{item.label}</span>
-                </a>
-              ))}
+              {navItems.map((item) => {
+                const isActive =
+                  (activePage === "editors" && item.id === "editors") ||
+                  (activePage === "home" && activeSection === item.id);
+                return (
+                  <a
+                    key={item.id}
+                    href={item.href}
+                    onClick={() => setDrawerOpen(false)}
+                    className={isActive ? "is-active" : undefined}
+                  >
+                    <span className="mobile-drawer-num tabular">{item.num}</span>
+                    <span>{item.label}</span>
+                  </a>
+                );
+              })}
             </div>
 
             <div className="mobile-drawer-divider" />

@@ -9,7 +9,7 @@ import {
   type CSSProperties,
   type PointerEvent,
 } from "react";
-import { Smartphone, Star } from "lucide-react";
+import { ArrowUpRight, Smartphone, Star } from "lucide-react";
 import {
   AppleLogo,
   ClaudeLogo,
@@ -95,7 +95,7 @@ function fromRoster(
   };
 }
 
-/* ── 14 Authentic V4 3D Members ─────────────────────────────────── */
+/* ── 14 Authentic V4 3D Members (Workspace & File Hosting Story) ── */
 const HERO_BOTS = {
   // 4 Title-flanking peekers (desktop wide margins; top 3 also peek on mobile)
   star: fromRoster("star", {
@@ -103,28 +103,28 @@ const HERO_BOTS = {
     brand: "gemini",
     modelKey: "gemini",
     focusState: "searching",
-    lineZh: "刚完成 1,240 场盲测对战的匿名胜率统计",
-    lineEn: "Benchmarked 1,240 Blind Arena head-to-head runs",
+    lineZh: "已在真实项目里对比 3 个模型，筛出最稳的文档改写方案",
+    lineEn: "Blind-tested 3 models on your real files to pick the cleanest edit",
     rockDelayMs: -120,
     rockDir: 1,
   }),
   birdie: fromRoster("birdie", {
-    name: "Triage",
-    brand: "claude",
-    modelKey: "claudeFast",
+    name: "Reviewer",
+    brand: "openai",
+    modelKey: "openai",
     focusState: "searching",
-    lineZh: "已过滤 148 条群聊噪音，仅置顶 2 条要事",
-    lineEn: "Filtered 148 noisy pings — surfaced 2 urgent items",
+    lineZh: "在 v0.5-release-plan.md 标出 2 处原位 Diff，等你逐块确认",
+    lineEn: "Proposed 2 inline hunk diffs in v0.5-release-plan.md for review",
     rockDelayMs: -410,
     rockDir: -1,
   }),
   clover: fromRoster("clover", {
-    name: "Security",
+    name: "Vault",
     brand: "claude",
     modelKey: "claude",
     focusState: "approval",
-    lineZh: "端到端 Iroh 密钥轮换完成，零明文落盘",
-    lineEn: "Rotated E2E Iroh keys with zero plaintext stored",
+    lineZh: "已为写前操作拍下 v12 快照，文件落盘 ~/.3pace/objects",
+    lineEn: "Captured pre-write snapshot v12 under ~/.3pace/objects",
     rockDelayMs: -680,
     rockDir: 1,
   }),
@@ -133,8 +133,8 @@ const HERO_BOTS = {
     brand: "openai",
     modelKey: "openai",
     focusState: "working",
-    lineZh: "macOS arm64 公证签名已就绪，随时发布",
-    lineEn: "macOS arm64 notarization signed — ready to ship",
+    lineZh: "发布计划与变更日志已核对一致，等待本人放行同步",
+    lineEn: "Release notes verified against hosted specs—ready for sign-off",
     rockDelayMs: -260,
     rockDir: -1,
   }),
@@ -145,8 +145,8 @@ const HERO_BOTS = {
     brand: "claude",
     modelKey: "claude",
     focusState: "working",
-    lineZh: "正在给登录态加幂等锁，防止重放竞态",
-    lineEn: "Adding an idempotency lock to auth refresh",
+    lineZh: "刚在代码 Worktree 补齐按块写入与单测，原位 Diff 已就绪",
+    lineEn: "Prepared atomic blob-store patch & tests in an isolated worktree",
     rockDelayMs: -80,
     rockDir: 1,
   }),
@@ -156,18 +156,18 @@ const HERO_BOTS = {
     brand: "gemini",
     modelKey: "gemini",
     focusState: "working",
-    lineZh: "桌面端与 iPhone 伴侣端已完成端到端增量同步",
-    lineEn: "Delta-synced desktop state to iPhone companion",
+    lineZh: "已把变更块经 Iroh P2P 加密直传给队友和 iPhone，0B 经云端",
+    lineEn: "Delta-synced encrypted file chunks over Iroh P2P with 0B cloud transit",
     rockDelayMs: -540,
     rockDir: -1,
   }),
   penguin: fromRoster("penguin", {
-    name: "Reviewer",
+    name: "Sheet Ops",
     brand: "openai",
     modelKey: "openai",
     focusState: "working",
-    lineZh: "42/42 并发边界单测通过，等你点一下合并 PR",
-    lineEn: "42/42 concurrency edge tests passed — ready to merge",
+    lineZh: "核对完预算表 18 条跨表公式，已标出单元格幽灵 Diff",
+    lineEn: "Audited 18 cross-sheet formulas with cell-level ghost diffs",
     rockDelayMs: -330,
     rockDir: 1,
   }),
@@ -176,20 +176,20 @@ const HERO_BOTS = {
     brand: "claude",
     modelKey: "claudeFast",
     focusState: "approval",
-    lineZh: "拦下高危 git push --force，等待本人确认放行",
-    lineEn: "Paused git push --force — awaiting your sign-off",
+    lineZh: "共享项目写入已触发写前护栏，明确标出改动范围等你拍板",
+    lineEn: "Paused shared-project write—exact scope shown for your sign-off",
     rockDelayMs: -760,
     rockDir: -1,
   }),
 
   // 5 Midground Musicians (56–66px desktop)
   puffer: fromRoster("puffer", {
-    name: "Researcher",
+    name: "PDF Reader",
     brand: "gemini",
     modelKey: "gemini",
     focusState: "searching",
-    lineZh: "读完 12 份架构 RFC，提炼出 3 个关键权衡",
-    lineEn: "Read 12 architecture RFCs, distilled 3 trade-offs",
+    lineZh: "读完 18 页合同 PDF，带精确页码引用抽出报价表",
+    lineEn: "Parsed 18-page contract PDF with page-cited table extraction",
     rockDelayMs: -200,
     rockDir: -1,
   }),
@@ -198,8 +198,8 @@ const HERO_BOTS = {
     brand: "openai",
     modelKey: "openai",
     focusState: "writing",
-    lineZh: "已按最新 PR 自动同步中英双语 API 手册",
-    lineEn: "Synced bilingual API docs from the latest PR",
+    lineZh: "紧跟你的手动修改，按块补齐中英双语发布说明",
+    lineEn: "Followed your manual edit with block-level bilingual release notes",
     rockDelayMs: -610,
     rockDir: 1,
   }),
@@ -208,8 +208,8 @@ const HERO_BOTS = {
     brand: "claude",
     modelKey: "claude",
     focusState: "writing",
-    lineZh: "刚调完纯白画布的微距投影与弹簧曲线",
-    lineEn: "Tuned studio floor shadows and spring motion curves",
+    lineZh: "在矢量画布生成 375px 手机对照画板，每个图层均可手调",
+    lineEn: "Generated a live-editable 375px vector artboard side by side",
     rockDelayMs: -470,
     rockDir: -1,
   }),
@@ -218,30 +218,30 @@ const HERO_BOTS = {
     brand: "grok",
     modelKey: "grok",
     focusState: "thinking",
-    lineZh: "定位到 WebSocket 断线重连的内存泄漏点",
-    lineEn: "Traced a memory leak in WebSocket reconnects",
+    lineZh: "把终端报错行直接装进上下文胶囊，定位到竞态锁缺口",
+    lineEn: "Attached terminal stack trace pill and isolated the race condition",
     rockDelayMs: -840,
     rockDir: 1,
   }),
   crown: fromRoster("crown", {
-    name: "Lead PM",
+    name: "Slides",
     brand: "openai",
     modelKey: "openai",
     focusState: "thinking",
-    lineZh: "把本周 9 条用户反馈收敛成 2 个清晰里程碑",
-    lineEn: "Distilled 9 user notes into 2 crisp milestones",
+    lineZh: "从托管文档生成 12 页矢量幻灯片，支持逐页勾选采纳",
+    lineEn: "Turned hosted docs into 12 vector slides with per-slide diff review",
     rockDelayMs: -150,
     rockDir: -1,
   }),
 
   // 1 Background Edge (46–50px desktop)
   onigiri: fromRoster("onigiri", {
-    name: "Perf Ops",
+    name: "Director",
     brand: "grok",
     modelKey: "grok",
     focusState: "working",
-    lineZh: "把首屏渲染帧耗时从 24ms 压到 6.8ms",
-    lineEn: "Cut first-paint frame time from 24ms to 6.8ms",
+    lineZh: "通过 Whisper 逐字稿裁掉 6 处停顿气口并生成双语字幕",
+    lineEn: "Trimmed 6 pauses via Whisper transcript and synced bilingual captions",
     rockDelayMs: -390,
     rockDir: 1,
   }),
@@ -268,20 +268,21 @@ const DESKTOP_STAGE_BOTS: readonly PlacedDesktopBot[] = [
   { member: HERO_BOTS.bear, size: 78, xPct: 91, yCss: "60%", tiltDeg: 4, zIndex: 4, waveOrderX: 91 },
 ];
 
-/* ── Dedicated Mobile Choreography (3 Top Peekers + 6 Freeform) ─── */
+const MOBILE_LIVE_IDS = new Set<string>([HERO_BOTS.rocket.id, HERO_BOTS.planet.id]);
+
+/* ── Dedicated Mobile Choreography (2 Edge Peekers + 6 Freeform) ─── */
 const MOBILE_TOP_PEEKERS: readonly PlacedMobileBot[] = [
-  { member: HERO_BOTS.star, size: 38, xCss: "22px", yCss: "30px", tiltDeg: -8, zIndex: 2, waveOrderX: 10 },
-  { member: HERO_BOTS.birdie, size: 44, xCss: "92px", yCss: "22px", tiltDeg: 6, zIndex: 3, waveOrderX: 36 },
-  { member: HERO_BOTS.clover, size: 36, xCss: "160px", yCss: "33px", tiltDeg: -5, zIndex: 2, waveOrderX: 62 },
+  { member: HERO_BOTS.birdie, size: 42, xCss: "24px", yCss: "24px", tiltDeg: -7, zIndex: 2, waveOrderX: 10 },
+  { member: HERO_BOTS.clover, size: 36, xCss: "88px", yCss: "30px", tiltDeg: 6, zIndex: 2, waveOrderX: 34 },
 ];
 
 const MOBILE_STAGE_BOTS: readonly PlacedMobileBot[] = [
-  { member: HERO_BOTS.puffer, size: 54, xCss: "15%", yCss: "34%", tiltDeg: -7, zIndex: 2, waveOrderX: 15 },
-  { member: HERO_BOTS.planet, size: 66, xCss: "24%", yCss: "74%", tiltDeg: 5, zIndex: 3, waveOrderX: 24 },
-  { member: HERO_BOTS.bunny, size: 48, xCss: "41%", yCss: "19%", tiltDeg: 8, zIndex: 1, waveOrderX: 41 },
-  { member: HERO_BOTS.rocket, size: 72, xCss: "57%", yCss: "63%", tiltDeg: -4, zIndex: 4, waveOrderX: 57 },
-  { member: HERO_BOTS.mochi, size: 52, xCss: "78%", yCss: "26%", tiltDeg: -6, zIndex: 2, waveOrderX: 78 },
-  { member: HERO_BOTS.penguin, size: 62, xCss: "85%", yCss: "76%", tiltDeg: 6, zIndex: 3, waveOrderX: 85 },
+  { member: HERO_BOTS.mochi, size: 52, xCss: "12%", yCss: "36%", tiltDeg: -7, zIndex: 2, waveOrderX: 12 },
+  { member: HERO_BOTS.planet, size: 68, xCss: "26%", yCss: "72%", tiltDeg: 5, zIndex: 3, waveOrderX: 26 },
+  { member: HERO_BOTS.bunny, size: 46, xCss: "43%", yCss: "20%", tiltDeg: 8, zIndex: 1, waveOrderX: 43 },
+  { member: HERO_BOTS.rocket, size: 74, xCss: "58%", yCss: "62%", tiltDeg: -4, zIndex: 4, waveOrderX: 58 },
+  { member: HERO_BOTS.crown, size: 50, xCss: "78%", yCss: "26%", tiltDeg: -6, zIndex: 2, waveOrderX: 78 },
+  { member: HERO_BOTS.bear, size: 60, xCss: "88%", yCss: "74%", tiltDeg: 6, zIndex: 3, waveOrderX: 88 },
 ];
 
 const ROCK_POKE_KINDS: readonly PokeKind[] = ["bounce", "nod", "bounce", "spin", "nod"];
@@ -572,6 +573,10 @@ export function HeroRockStage({
     const shadowW = Math.max(22, Math.round(size * 0.58));
     const shadowH = Math.max(6, Math.round(size * 0.12));
 
+    const isMobileHeroLive =
+      !isMobile || MOBILE_LIVE_IDS.has(member.id) || isActive || isWaveHit || isCelebrating;
+    const avatarPlaying = isPlaying && !hidden && isMobileHeroLive;
+
     const btnStyle = {
       ...slotStyle,
       "--rock-delay": `${member.rockDelayMs}ms`,
@@ -585,7 +590,7 @@ export function HeroRockStage({
       <button
         key={member.id}
         type="button"
-        className={`rock-bot-btn ${slotClassName}${isPeeker ? " rock-bot-btn--peeker" : ""}${isActive ? " is-active" : ""}${isWaveHit ? " is-wave-hit" : ""}`}
+        className={`rock-bot-btn ${slotClassName}${isPeeker ? " rock-bot-btn--peeker" : ""}${isActive ? " is-active" : ""}${isWaveHit ? " is-wave-hit" : ""}${!isMobileHeroLive ? " is-mobile-calm" : ""}`}
         style={btnStyle}
         tabIndex={hidden ? -1 : 0}
         aria-hidden={hidden || undefined}
@@ -602,9 +607,9 @@ export function HeroRockStage({
                 bot={member}
                 size={size}
                 state={botState}
-                followPointer={isPlaying && !hidden}
+                followPointer={avatarPlaying && !isMobile}
                 interactive={false}
-                playing={isPlaying && !hidden}
+                playing={avatarPlaying}
                 pokeKey={poke?.key}
                 pokeKind={poke?.kind ?? "spin"}
               />
@@ -653,19 +658,29 @@ export function HeroRockStage({
           {/* Left-Aligned Minimalist Editorial Copy */}
           <div className="rh-m-eyebrow">
             <span className="rh-version-tag">{siteData.release.version}</span>
-            <span>{zh ? "macOS + iOS · 本地优先" : "macOS + iOS · Local-First"}</span>
+            <span>{zh ? "本地文件托管 · 多模型 AI 团队" : "Local File Vault · Multi-Model Team"}</span>
           </div>
 
           <h1 className="rh-m-title">
-            {zh
-              ? "让真人团队，与各自的 Agent 在同一张桌面并肩工作。"
-              : "Humans and their AI agents, working side by side locally."}
+            {zh ? (
+              <>
+                你的文件与 AI 团队，
+                <br />
+                住在一起。
+              </>
+            ) : (
+              <>
+                Your files and AI team,
+                <br />
+                living together locally.
+              </>
+            )}
           </h1>
 
           <p className="rh-m-subtitle">
             {zh
-              ? "把队友与 Claude、GPT、Gemini、Grok 放进同一个加密本地工作台。"
-              : "Teammates and their Claude, GPT, Gemini & Grok agents in one encrypted local workspace."}
+              ? "把文件托管在本机，自己直接编辑，或选中片段让多模型 AI 原位给出 Diff，审阅后加密同步。"
+              : "Host files locally, edit them yourself, or ask your multi-model AI team for inline diffs you review and sync over P2P."}
           </p>
 
           {/* Mobile-First CTA: 1 Full-Width Primary + Ultra-Light Secondary Links */}
@@ -678,8 +693,17 @@ export function HeroRockStage({
             <div className="rh-m-sub-links">
               <button type="button" className="rh-m-text-link" onClick={onDownloadMac}>
                 <AppleLogo size={14} />
-                <span>{zh ? "下载 macOS 版 (.dmg)" : "Download macOS (.dmg)"}</span>
+                <span>{zh ? "macOS (.dmg)" : "macOS (.dmg)"}</span>
               </button>
+
+              <span className="rh-m-link-sep" aria-hidden="true">
+                ·
+              </span>
+
+              <a href="./editors.html" className="rh-m-text-link">
+                <span>{zh ? "9 大编辑器" : "9 Editors"}</span>
+                <ArrowUpRight size={13} aria-hidden="true" />
+              </a>
 
               <span className="rh-m-link-sep" aria-hidden="true">
                 ·
@@ -692,7 +716,7 @@ export function HeroRockStage({
                 className="rh-m-text-link"
               >
                 <GitHubLogo size={14} />
-                <span>GitHub {siteData.stars.toLocaleString()}</span>
+                <span>{siteData.stars.toLocaleString()}</span>
               </a>
             </div>
           </div>
@@ -807,31 +831,31 @@ export function HeroRockStage({
                 <span className="rh-version-tag">{siteData.release.version}</span>
                 <span>
                   {zh
-                    ? "macOS 桌面端 + iOS 伴侣端 · 本地优先"
-                    : "macOS Desktop + iOS Companion · Local-First"}
+                    ? "本地文件托管 · 专业编辑器 · 多模型 AI 团队"
+                    : "Local File Vault · Pro Editors · Multi-Model AI Team"}
                 </span>
               </div>
 
               <h1 className="rh-title">
                 {zh ? (
                   <>
-                    让真人团队，与各自的 Agent{" "}
+                    你的文件与 AI 团队，
                     <br />
-                    在同一张桌面并肩工作。
+                    住在一起。
                   </>
                 ) : (
                   <>
-                    Humans and their AI agents,{" "}
+                    Your files and AI team,
                     <br />
-                    working side by side locally.
+                    living together locally.
                   </>
                 )}
               </h1>
 
               <p className="rh-subtitle">
                 {zh
-                  ? "把你、队友以及各自的 Claude、GPT、Gemini、Grok 放进同一个加密本地工作台，没有云端中间商。"
-                  : "Bring teammates and their own Claude, GPT, Gemini, and Grok agents into one encrypted local workspace—zero cloud relays."}
+                  ? "文件默认托管在本机，自己直接编辑，或框选片段交给不同模型的 AI 成员原位给出 Diff——由你逐块确认，经 Iroh P2P 加密同步。"
+                  : "Keep files hosted locally on your Mac. Edit them directly or let Claude, GPT, Gemini & Grok propose inline diffs—reviewed hunk by hunk and synced over encrypted P2P."}
               </p>
 
               <div className="rh-cta-row">
@@ -850,8 +874,13 @@ export function HeroRockStage({
                   onClick={onOpenTestFlight}
                 >
                   <Smartphone size={16} aria-hidden="true" />
-                  <span>{zh ? "加入 iOS TestFlight" : "Join iOS TestFlight"}</span>
+                  <span>{zh ? "iOS TestFlight" : "iOS TestFlight"}</span>
                 </button>
+
+                <a href="./editors.html" className="rh-cta rh-cta--secondary">
+                  <span>{zh ? "探索 9 大编辑器" : "Explore 9 Editors"}</span>
+                  <ArrowUpRight size={15} aria-hidden="true" />
+                </a>
 
                 <a
                   href={SITE_CONFIG.githubUrl}

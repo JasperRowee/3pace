@@ -31,7 +31,7 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import { memo, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
+import { Fragment, memo, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import { createPortal } from "react-dom";
 import { desktopApi } from "../../lib/api.ts";
 import { Markdown } from "../../lib/markdown.tsx";
@@ -271,6 +271,14 @@ export function stripMarkdownFileLinks(text?: string | null): string {
     .trim();
 }
 
+function parseWaveStepTitle(title: string): { waveLabel: string | null; cleanTitle: string } {
+  const m = /^\[\s*(Wave\s*\d+[^\]]*)\s*\]\s*(.*)$/i.exec(title.trim());
+  if (!m) return { waveLabel: null, cleanTitle: title };
+  const waveLabel = m[1]!.replace(/\s+/g, " ").trim();
+  const rest = m[2]!.trim();
+  return { waveLabel, cleanTitle: rest || title };
+}
+
 function formatElapsed(ms: number): string {
   const totalSec = Math.max(0, Math.floor(ms / 1000));
   const hrs = Math.floor(totalSec / 3600);
@@ -380,59 +388,91 @@ function computeProgressRatio(card: LiveTaskCardPayload): {
   pct: number;
   label: string;
 } {
-  if (card.phase === "completed") {
-    if (card.mode === "solo") {
-      const total = card.steps?.length ?? 0;
-      return { done: total, total, pct: 100, label: total > 0 ? `${total}/${total}` : "已完成" };
-    }
-    if (card.mode === "self_claim") {
-      const total = card.claimPool?.tasks.length ?? 0;
-      return { done: total, total, pct: 100, label: total > 0 ? `${total}/${total}` : "已完成" };
-    }
-    const total = card.workers?.length ?? 0;
-    return { done: total, total, pct: 100, label: total > 0 ? `${total}/${total}` : "已完成" };
-  }
+  const isTerminal = card.phase === "completed" || card.phase === "cancelled";
 
   if (card.mode === "solo") {
     const steps = card.steps ?? [];
     const done = steps.filter((s) => s.status === "done").length;
     const running = steps.filter((s) => s.status === "running").length;
     const pct =
-      steps.length > 0 ? Math.min(96, Math.round(((done + running * 0.35) / steps.length) * 100)) : 12;
+      steps.length > 0
+        ? isTerminal
+          ? Math.round((done / steps.length) * 100)
+          : Math.max(8, Math.min(96, Math.round(((done + running * 0.35) / steps.length) * 100)))
+        : card.phase === "completed"
+          ? 100
+          : card.phase === "cancelled"
+            ? 0
+            : 12;
     return {
       done,
       total: steps.length,
-      pct: Math.max(8, pct),
-      label: steps.length > 0 ? `${done}/${steps.length}` : "执行中",
+      pct,
+      label:
+        steps.length > 0
+          ? `${done}/${steps.length}`
+          : card.phase === "cancelled"
+            ? "已中断"
+            : card.phase === "completed"
+              ? "已完成"
+              : "执行中",
     };
   }
 
   if (card.mode === "self_claim") {
     const tasks = card.claimPool?.tasks ?? [];
-    const done = tasks.filter((t) => t.status === "done" || t.status === "failed").length;
+    const done = tasks.filter((t) => t.status === "done").length;
     const claimed = tasks.filter((t) => t.status === "claimed").length;
     const pct =
-      tasks.length > 0 ? Math.min(96, Math.round(((done + claimed * 0.35) / tasks.length) * 100)) : 12;
+      tasks.length > 0
+        ? isTerminal
+          ? Math.round((done / tasks.length) * 100)
+          : Math.max(8, Math.min(96, Math.round(((done + claimed * 0.35) / tasks.length) * 100)))
+        : card.phase === "completed"
+          ? 100
+          : card.phase === "cancelled"
+            ? 0
+            : 12;
     return {
       done,
       total: tasks.length,
-      pct: Math.max(8, pct),
-      label: tasks.length > 0 ? `${done}/${tasks.length}` : "准备中",
+      pct,
+      label:
+        tasks.length > 0
+          ? `${done}/${tasks.length}`
+          : card.phase === "cancelled"
+            ? "已中断"
+            : card.phase === "completed"
+              ? "已完成"
+              : "准备中",
     };
   }
 
   const workers = card.workers ?? [];
-  const done = workers.filter((w) => w.status === "done" || w.status === "failed").length;
+  const done = workers.filter((w) => w.status === "done").length;
   const running = workers.filter((w) => w.status === "running").length;
   const pct =
     workers.length > 0
-      ? Math.min(96, Math.round(((done + running * 0.35) / workers.length) * 100))
-      : 12;
+      ? isTerminal
+        ? Math.round((done / workers.length) * 100)
+        : Math.max(8, Math.min(96, Math.round(((done + running * 0.35) / workers.length) * 100)))
+      : card.phase === "completed"
+        ? 100
+        : card.phase === "cancelled"
+          ? 0
+          : 12;
   return {
     done,
     total: workers.length,
-    pct: Math.max(8, pct),
-    label: workers.length > 0 ? `${done}/${workers.length}` : "派单中",
+    pct,
+    label:
+      workers.length > 0
+        ? `${done}/${workers.length}`
+        : card.phase === "cancelled"
+          ? "已中断"
+          : card.phase === "completed"
+            ? "已完成"
+            : "派单中",
   };
 }
 
@@ -1196,7 +1236,10 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
   }, [card.toolCallCount, card.steps, card.workers]);
 
   const elapsedMs = useMemo(() => {
-    const end = card.phase === "completed" ? (card.updatedAt || nowMs) : nowMs;
+    const end =
+      card.phase === "completed" || card.phase === "cancelled"
+        ? (card.updatedAt || nowMs)
+        : nowMs;
     return Math.max(0, end - (card.startedAt || end));
   }, [card.phase, card.startedAt, card.updatedAt, nowMs]);
 
@@ -1357,18 +1400,21 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
   };
 
   const modeLabel = MODE_LABELS[card.mode] ?? "执行方案";
+  const isInterrupted =
+    card.phase === "cancelled" ||
+    (card.phase === "completed" && progress.total > 0 && progress.done < progress.total);
   const stageLabel =
     card.phase === "awaiting_approval"
       ? "待你审批"
-      : card.phase === "cancelled"
-        ? "已取消"
+      : isInterrupted
+        ? "已中断"
         : card.phase === "completed"
-        ? card.mode === "blind" && card.blindResult
-          ? "盲选对比"
-          : "已完成"
-        : card.phase === "summarizing"
-          ? "汇总中"
-          : "执行中";
+          ? card.mode === "blind" && card.blindResult
+            ? "盲选对比"
+            : "已完成"
+          : card.phase === "summarizing"
+            ? "汇总中"
+            : "执行中";
 
   /* ======================================================================== */
   /* APPROVAL EDITOR MODE (phase === "awaiting_approval")                     */
@@ -2238,7 +2284,7 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
             className="flex min-w-0 flex-1 items-center gap-2 border-0 bg-transparent p-0 text-left cursor-pointer"
           >
             <StatusDot
-              tone={card.phase === "completed" ? "done" : "active"}
+              tone={isInterrupted ? "muted" : card.phase === "completed" ? "done" : "active"}
               pulse={isActiveExecution}
             />
             <span className="min-w-0 truncate text-[13px] font-medium text-[var(--ink-primary)]">
@@ -2431,7 +2477,10 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
                 {(card.steps ?? []).length === 0 ? (
                   <div className="px-3.5 py-2.5 text-[12px] text-[var(--ink-muted)]">暂无步骤记录</div>
                 ) : (
-                  (card.steps ?? []).map((st) => {
+                  (card.steps ?? []).map((st, idx, arr) => {
+                    const parsed = parseWaveStepTitle(st.title);
+                    const prevWave = idx > 0 ? parseWaveStepTitle(arr[idx - 1]!.title).waveLabel : null;
+                    const showWaveDivider = Boolean(parsed.waveLabel && parsed.waveLabel !== prevWave);
                     const stepElapsed =
                       st.startedAt != null
                         ? Math.max(0, (st.completedAt ?? nowMs) - st.startedAt)
@@ -2439,74 +2488,106 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
                     const tools = st.toolCalls ?? [];
                     const toolsOpen = Boolean(expandedToolStepIds[st.id]);
                     return (
-                      <div
-                        key={st.id}
-                        className="flex flex-col gap-1.5 px-3.5 py-2"
-                        style={{ borderColor: "var(--edge-hairline)" }}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex min-w-0 flex-1 items-center gap-2">
-                            <StatusGlyph status={st.status} />
-                            <span
-                              className={cn(
-                                "truncate text-[12.5px]",
-                                st.status === "running"
-                                  ? "font-medium text-[var(--ink-primary)]"
-                                  : st.status === "done"
-                                    ? "text-[var(--ink-secondary)]"
-                                    : "text-[var(--ink-tertiary)]",
-                              )}
-                            >
-                              {st.title}
-                            </span>
-                          </div>
-                          <div className="flex shrink-0 items-center gap-2 text-[11px] text-[var(--ink-muted)]">
-                            {tools.length > 0 ? (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setExpandedToolStepIds((prev) => ({
-                                    ...prev,
-                                    [st.id]: !prev[st.id],
-                                  }))
-                                }
-                                className="inline-flex items-center gap-0.5 border-0 bg-transparent px-1 py-0.5 text-[10.5px] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] cursor-pointer"
-                              >
-                                <Wrench size={10} />
-                                <span className="tp-tabular">{tools.length}</span>
-                                {toolsOpen ? <ChevronDown size={10} /> : <ChevronRight size={10} />}
-                              </button>
-                            ) : null}
-                            {stepElapsed !== null ? (
-                              <span className="tp-tabular">{formatElapsed(stepElapsed)}</span>
-                            ) : null}
-                          </div>
-                        </div>
-
-                        {toolsOpen && tools.length > 0 ? (
+                      <Fragment key={st.id}>
+                        {showWaveDivider ? (
                           <div
-                            className="ml-5 flex flex-col gap-1 rounded-[8px] px-2.5 py-1.5 text-[11px]"
+                            className="flex items-center gap-2 px-3.5 py-1.5 select-none"
                             style={{
-                              background: "var(--bg-subtle)",
-                              border: "0.5px solid var(--edge-hairline)",
+                              background: "color-mix(in srgb, var(--bg-subtle) 65%, transparent)",
+                              borderColor: "var(--edge-hairline)",
                             }}
                           >
-                            {tools.map((tc) => (
-                              <div key={tc.id} className="flex items-center gap-1.5">
-                                <StatusGlyph status={tc.status} />
-                                <span className="font-mono-code font-medium text-[var(--ink-primary)]">
-                                  {tc.name}
-                                </span>
-                                {tc.summary ? (
-                                  <span className="min-w-0 flex-1 truncate text-[var(--ink-tertiary)]">
-                                    {stripMarkdownFileLinks(tc.summary)}
-                                  </span>
-                                ) : null}
-                              </div>
-                            ))}
+                            <span
+                              className="inline-flex items-center rounded-full px-2 py-[1px] text-[10.5px] font-medium tracking-[0.01em] text-[var(--ink-secondary)]"
+                              style={{
+                                background: "var(--bg-elevated)",
+                                border: "0.5px solid var(--edge-hairline)",
+                              }}
+                            >
+                              {parsed.waveLabel}
+                            </span>
+                            <span
+                              aria-hidden="true"
+                              className="h-[0.5px] flex-1"
+                              style={{ background: "var(--edge-hairline)" }}
+                            />
                           </div>
                         ) : null}
-                      </div>
+                        <div
+                          className="flex flex-col gap-1.5 px-3.5 py-2"
+                          style={{ borderColor: "var(--edge-hairline)" }}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex min-w-0 flex-1 items-center gap-2">
+                              <StatusGlyph
+                                status={
+                                  (card.phase === "cancelled" || card.phase === "completed") &&
+                                  st.status === "running"
+                                    ? "blocked"
+                                    : st.status
+                                }
+                              />
+                              <span
+                                className={cn(
+                                  "truncate text-[12.5px]",
+                                  st.status === "running"
+                                    ? "font-medium text-[var(--ink-primary)]"
+                                    : st.status === "done"
+                                      ? "text-[var(--ink-secondary)]"
+                                      : "text-[var(--ink-tertiary)]",
+                                )}
+                              >
+                                {parsed.cleanTitle}
+                              </span>
+                            </div>
+                            <div className="flex shrink-0 items-center gap-2 text-[11px] text-[var(--ink-muted)]">
+                              {tools.length > 0 ? (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedToolStepIds((prev) => ({
+                                      ...prev,
+                                      [st.id]: !prev[st.id],
+                                    }))
+                                  }
+                                  className="inline-flex items-center gap-0.5 border-0 bg-transparent px-1 py-0.5 text-[10.5px] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] cursor-pointer"
+                                >
+                                  <Wrench size={10} />
+                                  <span className="tp-tabular">{tools.length}</span>
+                                  {toolsOpen ? <ChevronDown size={10} /> : <ChevronRight size={10} />}
+                                </button>
+                              ) : null}
+                              {stepElapsed !== null ? (
+                                <span className="tp-tabular">{formatElapsed(stepElapsed)}</span>
+                              ) : null}
+                            </div>
+                          </div>
+
+                          {toolsOpen && tools.length > 0 ? (
+                            <div
+                              className="ml-5 flex flex-col gap-1 rounded-[8px] px-2.5 py-1.5 text-[11px]"
+                              style={{
+                                background: "var(--bg-subtle)",
+                                border: "0.5px solid var(--edge-hairline)",
+                              }}
+                            >
+                              {tools.map((tc) => (
+                                <div key={tc.id} className="flex items-center gap-1.5">
+                                  <StatusGlyph status={tc.status} />
+                                  <span className="font-mono-code font-medium text-[var(--ink-primary)]">
+                                    {tc.name}
+                                  </span>
+                                  {tc.summary ? (
+                                    <span className="min-w-0 flex-1 truncate text-[var(--ink-tertiary)]">
+                                      {stripMarkdownFileLinks(tc.summary)}
+                                    </span>
+                                  ) : null}
+                                </div>
+                              ))}
+                            </div>
+                          ) : null}
+                        </div>
+                      </Fragment>
                     );
                   })
                 )}
@@ -2519,9 +2600,12 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
                 {(card.workers ?? []).map((w) => {
                   const isOpen = Boolean(expandedOutputIds[w.id]);
                   const effectiveStatus =
-                    card.phase === "completed" && (w.status === "running" || w.status === "pending")
-                      ? "done"
-                      : card.phase === "cancelled" && (w.status === "running" || w.status === "pending")
+                    (card.phase === "cancelled" || isInterrupted) &&
+                    (w.status === "running" || w.status === "pending")
+                      ? w.status === "running"
+                        ? "failed"
+                        : "idle"
+                      : card.phase === "completed" && w.status === "running"
                         ? "failed"
                         : w.status;
                   const wEndMs =

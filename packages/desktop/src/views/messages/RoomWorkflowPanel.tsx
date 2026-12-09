@@ -46,7 +46,7 @@ export function setCachedThreadDiscussion(
 function runStatusMeta(status: WorkflowNetRun["status"]): { label: string; color: string } {
   switch (status) {
     case "running":
-      return { label: "运行中", color: "#3b82f6" };
+      return { label: "运行中", color: "var(--ink-primary)" };
     case "waiting_gate":
       return { label: "待拍板", color: "#f43f5e" };
     case "completed":

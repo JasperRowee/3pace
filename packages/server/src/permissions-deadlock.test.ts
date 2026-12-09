@@ -654,10 +654,12 @@ describe("Zero-Deadlock Permissions, Empty-Workspace Safety & Anti-Hang Watchdog
       expect(snap.bots.find((b) => b.id === "bot_simon")?.busy).toBe(false);
       expect(snap.bots.find((b) => b.id === "bot_simon")?.currentActivity).toBeNull();
       const stoppedMsg = snap.messagesByThread.thr_bot_simon?.find((m) => m.id === placeholderStop.id);
-      expect(stoppedMsg?.text).toContain("已手动停止生成");
+      // v0.6.0 stop note format: "> ⏹ 已手动停止（已完成 N 项操作 · 耗时 Xs）"
+      expect(stoppedMsg?.text).toMatch(/⏹ 已手动停止（已完成 0 项操作 · 耗时 \d+s）/);
 
       // (B) Soft-Steer mid-stream -> steers first run, merges prompt for second run, ends with bot.busy === false
       let releaseFirst = () => {};
+      let firstRunStreaming = false;
       const placeholder1 = startThreadAiRun(srv.store, {
         threadId: "thr_bot_iris",
         bot: snap.bots.find((b) => b.id === "bot_iris")!,
@@ -666,9 +668,16 @@ describe("Zero-Deadlock Permissions, Empty-Workspace Safety & Anti-Hang Watchdog
         customRunner: ({ onDelta }) =>
           new Promise((resolve) => {
             onDelta("方案 A 初稿第一段");
+            firstRunStreaming = true;
             releaseFirst = () => resolve("方案 A 完整版");
           }),
       });
+      // The model is invoked asynchronously (after pre-run checks such as the live-email capability probe),
+      // so wait until the first run is actually mid-stream before steering it.
+      for (let i = 0; i < 200 && !firstRunStreaming; i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(firstRunStreaming).toBe(true);
 
       let capturedMergedPrompt = "";
       const placeholder2 = startThreadAiRun(srv.store, {

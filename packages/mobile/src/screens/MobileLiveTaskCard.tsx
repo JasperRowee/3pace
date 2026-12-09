@@ -29,8 +29,16 @@ const PHASE_LABELS: Record<LiveTaskCardPayload["phase"], string> = {
   running: "执行中",
   summarizing: "汇总结果中",
   completed: "已完成",
-  cancelled: "已取消",
+  cancelled: "已中断",
 };
+
+export function parseWaveStepTitle(title: string): { waveLabel: string | null; cleanTitle: string } {
+  const m = /^\[\s*(Wave\s*\d+[^\]]*)\s*\]\s*(.*)$/i.exec((title ?? "").trim());
+  if (!m) return { waveLabel: null, cleanTitle: title };
+  const waveLabel = m[1]!.replace(/\s+/g, " ").trim();
+  const rest = m[2]!.trim();
+  return { waveLabel, cleanTitle: rest || title };
+}
 
 export function isTaskCardConfirmed(card?: LiveTaskCardPayload | null, bodyText?: string): boolean {
   if (!card) return false;
@@ -156,15 +164,18 @@ export function MobileLiveTaskCard({
   const isSavedReference = localSavedRef || Boolean(card.blindResult?.savedAsReference);
   const isRevealed = Boolean(effectiveWinnerId);
 
-  const doneCount =
-    card.phase === "completed"
-      ? steps.length || workers.length || claimTasks.length
-      : steps.length > 0
-        ? steps.filter((s) => s.status === "done").length
-        : workers.length > 0
-          ? workers.filter((w) => w.status === "done").length
-          : claimTasks.filter((t) => t.status === "done").length;
   const totalCount = steps.length || workers.length || claimTasks.length;
+  const doneCount =
+    steps.length > 0
+      ? steps.filter((s) => s.status === "done").length
+      : workers.length > 0
+        ? workers.filter((w) => w.status === "done").length
+        : claimTasks.filter((t) => t.status === "done").length;
+  const isInterrupted =
+    localResolved === "cancelled" ||
+    localResolved === "stopped" ||
+    card.phase === "cancelled" ||
+    (card.phase === "completed" && totalCount > 0 && doneCount < totalCount);
 
   const isAwaiting = card.phase === "awaiting_approval" && localResolved === null;
   const isActive =
@@ -279,14 +290,11 @@ export function MobileLiveTaskCard({
     }
   };
 
-  const phaseText =
-    localResolved === "cancelled"
-      ? "已取消"
-      : localResolved === "stopped"
-        ? "已停止"
-        : localResolved === "approved" && card.phase === "awaiting_approval"
-          ? "已确认，准备执行"
-          : PHASE_LABELS[card.phase];
+  const phaseText = isInterrupted
+    ? "已中断"
+    : localResolved === "approved" && card.phase === "awaiting_approval"
+      ? "已确认，准备执行"
+      : PHASE_LABELS[card.phase];
 
   const activeContender = blindContenders[activeContenderIdx] ?? blindContenders[0] ?? null;
 
@@ -323,7 +331,17 @@ export function MobileLiveTaskCard({
               cursor: "pointer",
             }}
           >
-            {card.phase === "completed" ? (
+            {isInterrupted ? (
+              <span
+                style={{
+                  width: 7,
+                  height: 7,
+                  borderRadius: 999,
+                  background: "var(--m-ink-3)",
+                  flexShrink: 0,
+                }}
+              />
+            ) : card.phase === "completed" ? (
               <CheckCircle2 size={14} strokeWidth={1.9} style={{ color: "var(--status-online, #16A34A)", flexShrink: 0 }} />
             ) : isActive ? (
               <Loader2 size={14} strokeWidth={2} className="animate-spin" style={{ color: "var(--m-ink)", flexShrink: 0 }} />
@@ -409,7 +427,11 @@ export function MobileLiveTaskCard({
                   color: isAwaiting ? "var(--m-ink)" : "var(--m-ink-3)",
                 }}
               >
-                {totalCount > 0 ? `${doneCount}/${totalCount}` : phaseText}
+                {totalCount > 0
+                  ? isInterrupted
+                    ? `已中断 · ${doneCount}/${totalCount}`
+                    : `${doneCount}/${totalCount}`
+                  : phaseText}
               </span>
               {expanded ? (
                 <ChevronDown size={13} style={{ color: "var(--m-ink-3)" }} />
@@ -456,48 +478,92 @@ export function MobileLiveTaskCard({
                   overflow: "hidden",
                 }}
               >
-                {steps.map((step, idx) => (
-                  <div
-                    key={step.id || `${idx}`}
-                    className={idx > 0 ? "tp-hairline-t" : undefined}
-                    style={{
-                      padding: "7px 10px",
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 8,
-                      fontSize: 12.5,
-                      color: step.status === "done" ? "var(--m-ink-2)" : "var(--m-ink)",
-                    }}
-                  >
-                    <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0, flex: 1 }}>
-                      <StatusGlyph
-                        status={
-                          card.phase === "completed" && (step.status === "running" || step.status === "pending")
-                            ? "done"
-                            : card.phase === "cancelled" && (step.status === "running" || step.status === "pending")
-                              ? "blocked"
-                              : step.status
-                        }
-                      />
-                      <span
+                {steps.map((step, idx) => {
+                  const parsed = parseWaveStepTitle(step.title);
+                  const prevWave = idx > 0 ? parseWaveStepTitle(steps[idx - 1]!.title).waveLabel : null;
+                  const showWaveDivider = Boolean(parsed.waveLabel && parsed.waveLabel !== prevWave);
+                  return (
+                    <React.Fragment key={step.id || `${idx}`}>
+                      {showWaveDivider && (
+                        <div
+                          className={idx > 0 ? "tp-hairline-t" : undefined}
+                          style={{
+                            padding: "5px 10px",
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 8,
+                            background: "color-mix(in srgb, var(--m-subtle) 65%, transparent)",
+                            userSelect: "none",
+                          }}
+                        >
+                          <span
+                            style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              padding: "1px 7px",
+                              borderRadius: 999,
+                              fontSize: 10.5,
+                              fontWeight: 550,
+                              letterSpacing: "0.01em",
+                              color: "var(--m-ink-2)",
+                              background: "var(--m-surface)",
+                              border: "0.5px solid var(--m-hairline)",
+                              flexShrink: 0,
+                            }}
+                          >
+                            {parsed.waveLabel}
+                          </span>
+                          <span
+                            aria-hidden="true"
+                            style={{
+                              flex: 1,
+                              height: 0.5,
+                              background: "var(--m-hairline)",
+                            }}
+                          />
+                        </div>
+                      )}
+                      <div
+                        className={idx > 0 || showWaveDivider ? "tp-hairline-t" : undefined}
                         style={{
-                          fontWeight: step.status === "running" ? 500 : 400,
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
+                          padding: "7px 10px",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                          fontSize: 12.5,
+                          color: step.status === "done" ? "var(--m-ink-2)" : "var(--m-ink)",
                         }}
                       >
-                        {step.title}
-                      </span>
-                    </div>
-                    {step.toolCalls && step.toolCalls.length > 0 && (
-                      <span className="tp-tabular" style={{ fontSize: 10.5, color: "var(--m-ink-3)", flexShrink: 0 }}>
-                        {step.toolCalls.length} 次工具
-                      </span>
-                    )}
-                  </div>
-                ))}
+                        <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0, flex: 1 }}>
+                          <StatusGlyph
+                            status={
+                              (card.phase === "cancelled" || card.phase === "completed") &&
+                              step.status === "running"
+                                ? "blocked"
+                                : step.status
+                            }
+                          />
+                          <span
+                            style={{
+                              fontWeight: step.status === "running" ? 500 : 400,
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {parsed.cleanTitle}
+                          </span>
+                        </div>
+                        {step.toolCalls && step.toolCalls.length > 0 && (
+                          <span className="tp-tabular" style={{ fontSize: 10.5, color: "var(--m-ink-3)", flexShrink: 0 }}>
+                            {step.toolCalls.length} 次工具
+                          </span>
+                        )}
+                      </div>
+                    </React.Fragment>
+                  );
+                })}
               </div>
             )}
 
@@ -527,11 +593,10 @@ export function MobileLiveTaskCard({
                     <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
                       <StatusGlyph
                         status={
-                          card.phase === "completed" && (w.status === "running" || w.status === "pending")
-                            ? "done"
-                            : card.phase === "cancelled" && (w.status === "running" || w.status === "pending")
-                              ? "failed"
-                              : w.status
+                          (card.phase === "cancelled" || card.phase === "completed") &&
+                          w.status === "running"
+                            ? "failed"
+                            : w.status
                         }
                       />
                       <span

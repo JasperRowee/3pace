@@ -1,13 +1,13 @@
 import type { AppBootstrapSnapshot, NeedsYouItem } from "@3pace/shared";
 import { Button, PersonAvatar, cn } from "@3pace/ui";
 import {
-  ArrowRight,
+  ArrowUpRight,
   Bell,
   BellOff,
   Check,
-  CheckCheck,
   ChevronDown,
   ChevronUp,
+  Inbox,
   Mail,
   Monitor,
   RefreshCw,
@@ -21,17 +21,16 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { EmptyState, PageHeader } from "../components/Page.tsx";
 import { desktopApi, type InboxItemClient } from "../lib/api.ts";
 import { Markdown } from "../lib/markdown.tsx";
 import { useAppState } from "../state/AppStateContext.tsx";
 import { useI18n } from "../state/I18nContext.tsx";
 
 export type InboxCategory =
-  | "program_push"
-  | "invite"
   | "approval"
+  | "invite"
   | "email"
+  | "program_push"
   | "proactive_push";
 
 type InboxFilterTab = "all" | InboxCategory;
@@ -45,7 +44,7 @@ type ExtendedInboxKind =
 
 type ExtendedInboxItem = Omit<InboxItemClient, "kind" | "sourceChannel" | "status"> & {
   kind: ExtendedInboxKind;
-  status?: InboxItemClient["status"] | "info";
+  status?: InboxItemClient["status"] | "info" | "replied";
   sourceChannel?: InboxItemClient["sourceChannel"] | "email" | "mail" | "outlook" | "imap";
   projectId?: string;
   title?: string;
@@ -86,6 +85,8 @@ type UnifiedFeedEntry =
       item: ExtendedInboxItem;
     };
 
+type SectionKey = "pending" | "today" | "earlier";
+
 const EMAIL_SOURCE_CHANNELS = new Set([
   "gmail",
   "email",
@@ -113,25 +114,28 @@ const SOURCE_CHANNEL_LABELS: Record<string, string> = {
   internal: "站内",
 };
 
-const CATEGORY_META: Record<
-  InboxCategory,
-  { label: string; shortLabel: string }
-> = {
-  program_push: { label: "程序推送", shortLabel: "程序推送" },
-  invite: { label: "邀请", shortLabel: "邀请" },
+const CATEGORY_META: Record<InboxCategory, { label: string; shortLabel: string }> = {
   approval: { label: "审批", shortLabel: "审批" },
+  invite: { label: "邀请", shortLabel: "邀请" },
   email: { label: "邮件", shortLabel: "邮件" },
+  program_push: { label: "程序推送", shortLabel: "程序推送" },
   proactive_push: { label: "主动推送", shortLabel: "主动推送" },
 };
 
 const FILTER_TABS: Array<{ id: InboxFilterTab; label: string }> = [
   { id: "all", label: "全部" },
-  { id: "program_push", label: "程序推送" },
-  { id: "invite", label: "邀请" },
   { id: "approval", label: "审批" },
+  { id: "invite", label: "邀请" },
   { id: "email", label: "邮件" },
+  { id: "program_push", label: "程序推送" },
   { id: "proactive_push", label: "主动推送" },
 ];
+
+const SECTION_LABELS: Record<SectionKey, string> = {
+  pending: "待处理",
+  today: "今日",
+  earlier: "更早",
+};
 
 function isProjectInviteItem(item: ExtendedInboxItem): boolean {
   if (item.kind === "project_invite") return true;
@@ -147,17 +151,16 @@ function isProjectInviteItem(item: ExtendedInboxItem): boolean {
 
 function resolveInboxCategory(item: ExtendedInboxItem): InboxCategory {
   const raw = typeof item.category === "string" ? item.category.trim().toLowerCase() : "";
+  if (raw === "approval" || raw === "审批") return "approval";
+  if (raw === "invite" || raw === "邀请") return "invite";
+  if (raw === "email" || raw === "mail" || raw === "邮件") return "email";
   if (raw === "program_push" || raw === "程序推送" || raw === "script" || raw === "routine") {
     return "program_push";
   }
-  if (raw === "invite" || raw === "邀请") return "invite";
-  if (raw === "approval" || raw === "审批") return "approval";
-  if (raw === "email" || raw === "mail" || raw === "邮件") return "email";
   if (raw === "proactive_push" || raw === "主动推送" || raw === "proactive") {
     return "proactive_push";
   }
 
-  // Fallback client-side mapping from kind / sourceChannel / bucket
   if (item.kind === "script_routine_alert") return "program_push";
   if (
     item.kind === "friend_request" ||
@@ -182,16 +185,37 @@ function formatSourceChannel(channel?: string): string {
   return SOURCE_CHANNEL_LABELS[channel.toLowerCase()] ?? channel;
 }
 
-function formatRelativeTime(ts: number): string {
+function formatCompactTime(ts: number): string {
   if (!ts) return "";
-  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
-  if (diffSec < 60) return "刚刚";
-  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
-  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
+  const now = new Date();
   const d = new Date(ts);
+  const diffSec = Math.max(0, Math.floor((now.getTime() - ts) / 1000));
+  if (diffSec < 60) return "刚刚";
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m`;
+  const isSameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  if (isSameDay) {
+    return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  }
+  return `${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+function formatExactTimestamp(ts: number): string {
+  if (!ts) return "";
+  const d = new Date(ts);
+  const yyyy = d.getFullYear();
   const mm = String(d.getMonth() + 1).padStart(2, "0");
   const dd = String(d.getDate()).padStart(2, "0");
-  return `${mm}-${dd}`;
+  const hh = String(d.getHours()).padStart(2, "0");
+  const min = String(d.getMinutes()).padStart(2, "0");
+  return `${yyyy}-${mm}-${dd} ${hh}:${min}`;
+}
+
+function getStartOfTodayMs(): number {
+  const now = new Date();
+  return new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
 }
 
 function getRepeatCount(item: ExtendedInboxItem): number {
@@ -210,12 +234,20 @@ function getFullItemBody(item: ExtendedInboxItem): string {
   return body || metaBody || summary || message || greeting || syncedSummary || "";
 }
 
+function stripPreviewMarkdown(text: string): string {
+  return text
+    .replace(/[#>*`_~\[\]()]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 function getEmailMetadata(item: ExtendedInboxItem): {
   sender: string;
   senderEmail: string;
   subject: string;
   draftReply: string;
   channel: string;
+  replied: boolean;
 } {
   const meta = item.metadata ?? {};
   const fromEmail =
@@ -234,21 +266,100 @@ function getEmailMetadata(item: ExtendedInboxItem): {
     item.draftReply ||
     (typeof meta.draftReply === "string" ? meta.draftReply : "") ||
     "";
+  const replied =
+    item.status === "replied" ||
+    meta.replied === true ||
+    typeof meta.repliedAt === "number";
   return {
     sender,
     senderEmail: fromEmail || item.emailTo || "",
     subject,
     draftReply,
     channel: formatSourceChannel(item.sourceChannel),
+    replied,
   };
 }
 
-function CategoryGlyph({ category, size = 15 }: { category: InboxCategory; size?: number }) {
+function getEntryTitle(entry: UnifiedFeedEntry): string {
+  if (entry.entryType === "needs_you") {
+    const ny = entry.needsYou;
+    return ny.threadTitle || (ny.remoteSessionId ? "远程屏幕控制请求" : "待审批操作");
+  }
+  const item = entry.item;
+  if (entry.category === "email") {
+    return getEmailMetadata(item).subject;
+  }
+  if (entry.category === "invite") {
+    if (item.kind === "friend_request") {
+      return `${item.fromName || "有人"} 请求添加你为好友`;
+    }
+    if (isProjectInviteItem(item)) {
+      return `${item.fromName || "团队成员"} 邀请加入「${item.projectName || item.resourceTitle || "未命名项目"}」`;
+    }
+    return `${item.fromName || "有人"} 邀请加入「${item.groupName || "群聊"}」`;
+  }
+  return (
+    item.title ||
+    (entry.category === "program_push"
+      ? (typeof item.metadata?.routineName === "string" && item.metadata.routineName) ||
+        item.fromName ||
+        "程序定时推送"
+      : item.fromName || item.resourceTitle || CATEGORY_META[entry.category].label)
+  );
+}
+
+function getEntryPreview(entry: UnifiedFeedEntry): string {
+  if (entry.entryType === "needs_you") {
+    return stripPreviewMarkdown(entry.needsYou.summary || "等待你的审批确认");
+  }
+  const item = entry.item;
+  const full = stripPreviewMarkdown(getFullItemBody(item));
+  if (entry.category === "email") {
+    const meta = getEmailMetadata(item);
+    return full ? `${meta.sender} · ${full}` : meta.sender;
+  }
+  return full || item.fromName || CATEGORY_META[entry.category].label;
+}
+
+function getEntrySourceLabel(entry: UnifiedFeedEntry): string {
+  if (entry.entryType === "needs_you") {
+    return entry.needsYou.remoteSessionId ? "远程控制请求" : entry.needsYou.threadTitle || "会话审批";
+  }
+  const item = entry.item;
+  if (entry.category === "email") {
+    const meta = getEmailMetadata(item);
+    return `${meta.sender} · ${meta.channel}`;
+  }
+  if (entry.category === "program_push") {
+    const routineName = typeof item.metadata?.routineName === "string" ? item.metadata.routineName : "";
+    return routineName || item.fromName || "自动化程序";
+  }
+  return item.fromName || item.groupName || item.projectName || "3pace 助理";
+}
+
+function CategoryGlyph({
+  category,
+  size = 14,
+  isRemote = false,
+  isGroupInvite = false,
+}: {
+  category: InboxCategory;
+  size?: number;
+  isRemote?: boolean;
+  isGroupInvite?: boolean;
+}) {
+  if (category === "approval" && isRemote) {
+    return <Monitor size={size} strokeWidth={1.65} />;
+  }
   switch (category) {
     case "program_push":
       return <Terminal size={size} strokeWidth={1.65} />;
     case "invite":
-      return <UserPlus size={size} strokeWidth={1.65} />;
+      return isGroupInvite ? (
+        <Users size={size} strokeWidth={1.65} />
+      ) : (
+        <UserPlus size={size} strokeWidth={1.65} />
+      );
     case "approval":
       return <ShieldCheck size={size} strokeWidth={1.65} />;
     case "email":
@@ -263,7 +374,7 @@ function MonochromeTag({ children }: { children: React.ReactNode }) {
     <span
       className="inline-flex shrink-0 items-center rounded-md px-1.5 py-0.5"
       style={{
-        fontSize: 10.5,
+        fontSize: 11,
         fontWeight: 500,
         background: "var(--bg-subtle)",
         color: "var(--ink-secondary)",
@@ -275,59 +386,38 @@ function MonochromeTag({ children }: { children: React.ReactNode }) {
   );
 }
 
-function RepeatCountPill({ count }: { count: number }) {
-  if (count <= 1) return null;
-  return (
-    <span
-      className="tp-tabular inline-flex shrink-0 items-center rounded-full px-1.5 py-0.5"
-      title={`已合并 ${count} 次重复提醒`}
-      style={{
-        fontSize: 10.5,
-        fontWeight: 600,
-        background: "var(--bg-subtle)",
-        border: "0.5px solid var(--edge-hairline)",
-        color: "var(--ink-secondary)",
-      }}
-    >
-      ×{count}
-    </span>
-  );
-}
-
 export function InboxView() {
   const { snapshot, refreshSnapshot, openThread, setActiveSection } = useAppState();
   const { locale, t } = useI18n();
   const isZh = locale === "zh-CN";
 
   const [activeFilter, setActiveFilter] = useState<InboxFilterTab>("all");
+  const [selectedEntryId, setSelectedEntryId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [markingAll, setMarkingAll] = useState(false);
   const [clearingRead, setClearingRead] = useState(false);
   const [deletingIds, setDeletingIds] = useState<Record<string, boolean>>({});
   const [optimisticDeletedIds, setOptimisticDeletedIds] = useState<Record<string, boolean>>({});
   const [scanning, setScanning] = useState(false);
-  const [scanNotice, setScanNotice] = useState<string | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
+  const [noticeBanner, setNoticeBanner] = useState<{ kind: "info" | "error"; text: string } | null>(
+    null,
+  );
   const [dismissedNeedsYouIds, setDismissedNeedsYouIds] = useState<Record<string, boolean>>({});
-  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const [optimisticReadIds, setOptimisticReadIds] = useState<Record<string, boolean>>({});
   const [feedbackBusyId, setFeedbackBusyId] = useState<string | null>(null);
   const [optimisticFeedback, setOptimisticFeedback] = useState<Record<string, "always" | "less">>({});
   const [showMutedDrawer, setShowMutedDrawer] = useState(false);
 
   // Direct email reply state per item
-  const [replyOpenIds, setReplyOpenIds] = useState<Record<string, boolean>>({});
   const [replyBodies, setReplyBodies] = useState<Record<string, string>>({});
   const [replySubjects, setReplySubjects] = useState<Record<string, string>>({});
   const [replyRecipients, setReplyRecipients] = useState<Record<string, string>>({});
   const [replyBusyId, setReplyBusyId] = useState<string | null>(null);
+  const [sentEmailIds, setSentEmailIds] = useState<Record<string, boolean>>({});
   const [replyFeedback, setReplyFeedback] = useState<
     Record<string, { ok: boolean; message: string }>
   >({});
 
-  const didInitialAutoMarkRef = useRef(false);
-  const autoMarkedIdsRef = useRef<Set<string>>(new Set());
-  const autoMarkingRef = useRef(false);
+  const didInitialSyncRef = useRef(false);
 
   const rawInbox = useMemo<ExtendedInboxItem[]>(() => {
     const list = (snapshot as SnapshotWithInbox).inbox ?? [];
@@ -336,44 +426,11 @@ export function InboxView() {
       .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
   }, [snapshot, optimisticDeletedIds]);
 
-  // Auto-mark unread non-pending items as read on entering Inbox
   useEffect(() => {
-    const unreadNonPendingIds = rawInbox
-      .filter(
-        (item) =>
-          !item.read &&
-          item.status !== "pending" &&
-          !autoMarkedIdsRef.current.has(item.id),
-      )
-      .map((item) => item.id);
-
-    const shouldInitialMark = !didInitialAutoMarkRef.current;
-    if (!shouldInitialMark && unreadNonPendingIds.length === 0) return;
-    if (autoMarkingRef.current) return;
-
-    didInitialAutoMarkRef.current = true;
-    autoMarkingRef.current = true;
-    for (const id of unreadNonPendingIds) {
-      autoMarkedIdsRef.current.add(id);
-    }
-
-    if (unreadNonPendingIds.length > 0) {
-      setOptimisticReadIds((prev) => {
-        const next = { ...prev };
-        for (const id of unreadNonPendingIds) next[id] = true;
-        return next;
-      });
-    }
-
-    void desktopApi
-      .markInboxRead({ bucket: "all" })
-      .then((ok) => {
-        if (ok) void refreshSnapshot();
-      })
-      .finally(() => {
-        autoMarkingRef.current = false;
-      });
-  }, [rawInbox, refreshSnapshot]);
+    if (didInitialSyncRef.current) return;
+    didInitialSyncRef.current = true;
+    void refreshSnapshot();
+  }, [refreshSnapshot]);
 
   const allNeedsYou = useMemo<ExtendedNeedsYouItem[]>(() => {
     return ([...(snapshot.needsYou ?? [])] as ExtendedNeedsYouItem[])
@@ -432,10 +489,10 @@ export function InboxView() {
   const categoryCounts = useMemo(() => {
     const counts: Record<InboxFilterTab, number> = {
       all: unifiedEntries.length,
-      program_push: 0,
-      invite: 0,
       approval: 0,
+      invite: 0,
       email: 0,
+      program_push: 0,
       proactive_push: 0,
     };
     for (const entry of unifiedEntries) {
@@ -444,14 +501,71 @@ export function InboxView() {
     return counts;
   }, [unifiedEntries]);
 
+  const unreadTotalCount = useMemo(
+    () => unifiedEntries.filter((e) => e.unread).length,
+    [unifiedEntries],
+  );
+
   const visibleEntries = useMemo(() => {
     if (activeFilter === "all") return unifiedEntries;
     return unifiedEntries.filter((entry) => entry.category === activeFilter);
   }, [unifiedEntries, activeFilter]);
 
-  const markableUnreadCount = useMemo(
-    () => activeInboxItems.filter((item) => !item.read && !optimisticReadIds[item.id]).length,
-    [activeInboxItems, optimisticReadIds],
+  const isEntryPending = (entry: UnifiedFeedEntry): boolean => {
+    if (entry.entryType === "needs_you") return true;
+    const { item, category } = entry;
+    if (category === "approval") return item.status === "pending" || !item.status;
+    if (category === "invite") return item.status === "pending";
+    if (category === "email") {
+      if (sentEmailIds[item.id]) return false;
+      return !getEmailMetadata(item).replied;
+    }
+    return false;
+  };
+
+  const sectionedEntries = useMemo(() => {
+    const startOfToday = getStartOfTodayMs();
+    const groups: Record<SectionKey, UnifiedFeedEntry[]> = {
+      pending: [],
+      today: [],
+      earlier: [],
+    };
+    for (const entry of visibleEntries) {
+      if (isEntryPending(entry)) {
+        groups.pending.push(entry);
+      } else if (entry.createdAt >= startOfToday) {
+        groups.today.push(entry);
+      } else {
+        groups.earlier.push(entry);
+      }
+    }
+    return (["pending", "today", "earlier"] as SectionKey[])
+      .map((key) => ({ key, label: SECTION_LABELS[key], items: groups[key] }))
+      .filter((sec) => sec.items.length > 0);
+  }, [visibleEntries, sentEmailIds]);
+
+  const orderedVisibleEntries = useMemo(
+    () => sectionedEntries.flatMap((s) => s.items),
+    [sectionedEntries],
+  );
+
+  // Auto-select first unread or first visible entry cleanly
+  useEffect(() => {
+    if (orderedVisibleEntries.length === 0) {
+      if (selectedEntryId !== null) setSelectedEntryId(null);
+      return;
+    }
+    const stillExists =
+      selectedEntryId !== null && orderedVisibleEntries.some((e) => e.id === selectedEntryId);
+    if (!stillExists) {
+      const firstUnread = orderedVisibleEntries.find((e) => e.unread);
+      setSelectedEntryId((firstUnread ?? orderedVisibleEntries[0]!).id);
+    }
+  }, [orderedVisibleEntries, selectedEntryId]);
+
+  const selectedEntry = useMemo(
+    () => orderedVisibleEntries.find((e) => e.id === selectedEntryId) ?? null,
+    [orderedVisibleEntries, selectedEntryId],
   );
 
   const clearableReadCount = useMemo(
@@ -471,150 +585,20 @@ export function InboxView() {
     });
   };
 
-  const toggleExpandAndRead = (item: ExtendedInboxItem) => {
-    setExpandedIds((prev) => ({ ...prev, [item.id]: !prev[item.id] }));
-    autoMarkItemRead(item);
-  };
-
-  const handleMarkAllRead = async () => {
-    if (markableUnreadCount === 0 || markingAll) return;
-    setMarkingAll(true);
-    try {
-      const ids = activeInboxItems
-        .filter((item) => !item.read && !optimisticReadIds[item.id])
-        .map((item) => item.id);
-      setOptimisticReadIds((prev) => {
-        const next = { ...prev };
-        for (const id of ids) next[id] = true;
-        return next;
-      });
-      const ok = await desktopApi.markInboxRead({ bucket: "all" });
-      if (ok) await refreshSnapshot();
-    } finally {
-      setMarkingAll(false);
+  const handleSelectEntry = (entry: UnifiedFeedEntry) => {
+    setSelectedEntryId(entry.id);
+    if (entry.entryType === "inbox") {
+      autoMarkItemRead(entry.item);
     }
   };
 
-  const handleDeleteInboxItem = async (itemId: string) => {
-    if (deletingIds[itemId]) return;
-    setDeletingIds((prev) => ({ ...prev, [itemId]: true }));
-    setOptimisticDeletedIds((prev) => ({ ...prev, [itemId]: true }));
-    setActionError(null);
-    try {
-      const ok = await desktopApi.deleteInboxItem(itemId);
-      if (ok) {
-        await refreshSnapshot();
-      } else {
-        setOptimisticDeletedIds((prev) => {
-          const next = { ...prev };
-          delete next[itemId];
-          return next;
-        });
-        setActionError("删除消息失败，请稍后重试");
-      }
-    } catch {
-      setOptimisticDeletedIds((prev) => {
-        const next = { ...prev };
-        delete next[itemId];
-        return next;
-      });
-      setActionError("删除消息失败，请检查网络连接");
-    } finally {
-      setDeletingIds((prev) => {
-        const next = { ...prev };
-        delete next[itemId];
-        return next;
-      });
+  // Prefill email composer fields when an email entry is selected
+  useEffect(() => {
+    if (!selectedEntry || selectedEntry.entryType !== "inbox" || selectedEntry.category !== "email") {
+      return;
     }
-  };
-
-  const handleClearReadInbox = async () => {
-    if (clearingRead || clearableReadCount === 0) return;
-    setClearingRead(true);
-    setActionError(null);
-    try {
-      const res = await desktopApi.clearReadInbox();
-      if (res.ok) {
-        await refreshSnapshot();
-        setScanNotice(
-          typeof res.deletedCount === "number"
-            ? `已清空 ${res.deletedCount} 条已读消息`
-            : "已清空所有已读消息",
-        );
-      } else {
-        setActionError("清空已读失败，请稍后重试");
-      }
-    } catch {
-      setActionError("清空已读失败，请检查网络连接");
-    } finally {
-      setClearingRead(false);
-    }
-  };
-
-  const handleRunHeartbeatScan = async () => {
-    if (scanning) return;
-    setScanning(true);
-    setScanNotice(null);
-    try {
-      const res = await desktopApi.runAssistantHeartbeatNow();
-      await refreshSnapshot();
-      if (res.ok) {
-        if (res.summary) {
-          setScanNotice(res.summary);
-        } else if (typeof res.createdCount === "number" && res.createdCount > 0) {
-          setScanNotice(`巡检完成，新增 ${res.createdCount} 条高价值摘要`);
-        } else {
-          setScanNotice("巡检完成，当前暂无新的高价值消息");
-        }
-      } else {
-        setScanNotice("巡检未能完成，请检查已连接的邮箱或消息渠道");
-      }
-    } finally {
-      setScanning(false);
-    }
-  };
-
-  const handleSubmitFeedback = async (item: ExtendedInboxItem, feedback: "always" | "less") => {
-    if (feedbackBusyId === item.id) return;
-    setFeedbackBusyId(item.id);
-    setActionError(null);
-    const prevVal = optimisticFeedback[item.id];
-    setOptimisticFeedback((prev) => ({ ...prev, [item.id]: feedback }));
-    autoMarkItemRead(item);
-    try {
-      const res = await desktopApi.submitInboxFeedback(item.id, feedback);
-      if (res.ok) {
-        await refreshSnapshot();
-      } else {
-        setOptimisticFeedback((prev) => {
-          const next = { ...prev };
-          if (prevVal === undefined) delete next[item.id];
-          else next[item.id] = prevVal;
-          return next;
-        });
-        setActionError(
-          feedback === "less"
-            ? "设置「不再推送」失败，请稍后重试"
-            : "设置「以后必推」失败，请稍后重试",
-        );
-      }
-    } catch {
-      setOptimisticFeedback((prev) => {
-        const next = { ...prev };
-        if (prevVal === undefined) delete next[item.id];
-        else next[item.id] = prevVal;
-        return next;
-      });
-      setActionError("更新推送偏好失败，请检查网络连接");
-    } finally {
-      setFeedbackBusyId(null);
-    }
-  };
-
-  const openEmailReplyComposer = (item: ExtendedInboxItem) => {
+    const item = selectedEntry.item;
     const meta = getEmailMetadata(item);
-    setReplyOpenIds((prev) => ({ ...prev, [item.id]: true }));
-    setExpandedIds((prev) => ({ ...prev, [item.id]: true }));
     setReplyBodies((prev) =>
       prev[item.id] !== undefined ? prev : { ...prev, [item.id]: meta.draftReply },
     );
@@ -631,7 +615,122 @@ export function InboxView() {
     setReplyRecipients((prev) =>
       prev[item.id] !== undefined ? prev : { ...prev, [item.id]: meta.senderEmail || meta.sender },
     );
+  }, [selectedEntry]);
+
+  const handleDeleteInboxItem = async (itemId: string) => {
+    if (deletingIds[itemId]) return;
+    setDeletingIds((prev) => ({ ...prev, [itemId]: true }));
+    setOptimisticDeletedIds((prev) => ({ ...prev, [itemId]: true }));
+    setNoticeBanner(null);
+    try {
+      const ok = await desktopApi.deleteInboxItem(itemId);
+      if (ok) {
+        await refreshSnapshot();
+      } else {
+        setOptimisticDeletedIds((prev) => {
+          const next = { ...prev };
+          delete next[itemId];
+          return next;
+        });
+        setNoticeBanner({ kind: "error", text: "删除消息失败，请稍后重试" });
+      }
+    } catch {
+      setOptimisticDeletedIds((prev) => {
+        const next = { ...prev };
+        delete next[itemId];
+        return next;
+      });
+      setNoticeBanner({ kind: "error", text: "删除消息失败，请检查网络连接" });
+    } finally {
+      setDeletingIds((prev) => {
+        const next = { ...prev };
+        delete next[itemId];
+        return next;
+      });
+    }
+  };
+
+  const handleClearReadInbox = async () => {
+    if (clearingRead || clearableReadCount === 0) return;
+    setClearingRead(true);
+    setNoticeBanner(null);
+    try {
+      const res = await desktopApi.clearReadInbox();
+      if (res.ok) {
+        await refreshSnapshot();
+        setNoticeBanner({
+          kind: "info",
+          text:
+            typeof res.deletedCount === "number"
+              ? `已清空 ${res.deletedCount} 条已读消息`
+              : "已清空所有已读消息",
+        });
+      } else {
+        setNoticeBanner({ kind: "error", text: "清空已读失败，请稍后重试" });
+      }
+    } catch {
+      setNoticeBanner({ kind: "error", text: "清空已读失败，请检查网络连接" });
+    } finally {
+      setClearingRead(false);
+    }
+  };
+
+  const handleRunHeartbeatScan = async () => {
+    if (scanning) return;
+    setScanning(true);
+    setNoticeBanner(null);
+    try {
+      const res = await desktopApi.runAssistantHeartbeatNow();
+      await refreshSnapshot();
+      if (res.ok) {
+        const text =
+          res.summary ||
+          (typeof res.createdCount === "number" && res.createdCount > 0
+            ? `巡检完成，新增 ${res.createdCount} 条高价值摘要`
+            : "巡检完成，当前暂无新的高价值消息");
+        setNoticeBanner({ kind: "info", text });
+      } else {
+        setNoticeBanner({ kind: "error", text: "巡检未能完成，请检查已连接的邮箱或消息渠道" });
+      }
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  const handleSubmitFeedback = async (item: ExtendedInboxItem, feedback: "always" | "less") => {
+    if (feedbackBusyId === item.id) return;
+    setFeedbackBusyId(item.id);
+    setNoticeBanner(null);
+    const prevVal = optimisticFeedback[item.id];
+    setOptimisticFeedback((prev) => ({ ...prev, [item.id]: feedback }));
     autoMarkItemRead(item);
+    try {
+      const res = await desktopApi.submitInboxFeedback(item.id, feedback);
+      if (res.ok) {
+        await refreshSnapshot();
+      } else {
+        setOptimisticFeedback((prev) => {
+          const next = { ...prev };
+          if (prevVal === undefined) delete next[item.id];
+          else next[item.id] = prevVal;
+          return next;
+        });
+        setNoticeBanner({
+          kind: "error",
+          text: feedback === "less" ? "设置「不再推送」失败" : "设置「以后必推」失败",
+        });
+      }
+    } catch {
+      setOptimisticFeedback((prev) => {
+        const next = { ...prev };
+        if (prevVal === undefined) delete next[item.id];
+        else next[item.id] = prevVal;
+        return next;
+      });
+      setNoticeBanner({ kind: "error", text: "更新推送偏好失败，请检查网络连接" });
+    } finally {
+      setFeedbackBusyId(null);
+    }
   };
 
   const handleSendDirectEmailReply = async (item: ExtendedInboxItem) => {
@@ -667,11 +766,14 @@ export function InboxView() {
         to: to || undefined,
       });
       if (res.ok) {
+        setSentEmailIds((prev) => ({ ...prev, [item.id]: true }));
         setReplyFeedback((prev) => ({
           ...prev,
-          [item.id]: { ok: true, message: "邮件已发送" },
+          [item.id]: {
+            ok: true,
+            message: res.messageId ? `邮件已发送（ID: ${res.messageId.slice(0, 12)}）` : "邮件已发送",
+          },
         }));
-        setReplyOpenIds((prev) => ({ ...prev, [item.id]: false }));
         await refreshSnapshot();
       } else {
         setReplyFeedback((prev) => ({
@@ -698,13 +800,16 @@ export function InboxView() {
   const handleRespondRemoteControl = async (item: NeedsYouItem, action: "approve" | "deny") => {
     if (!item.remoteSessionId) return;
     setBusyId(item.id);
-    setActionError(null);
+    setNoticeBanner(null);
     try {
       const res = await desktopApi.respondIncomingRemoteSession(item.remoteSessionId, action);
       if (res.ok) {
         await refreshSnapshot();
       } else {
-        setActionError(res.error || (action === "approve" ? "同意远程控制失败" : "拒绝远程控制失败"));
+        setNoticeBanner({
+          kind: "error",
+          text: res.error || (action === "approve" ? "批准远程控制失败" : "拒绝远程控制失败"),
+        });
       }
     } finally {
       setBusyId(null);
@@ -713,7 +818,7 @@ export function InboxView() {
 
   const handleResolveApproval = async (item: NeedsYouItem, approve: boolean) => {
     setBusyId(item.id);
-    setActionError(null);
+    setNoticeBanner(null);
     try {
       let ok = false;
       let errMsg: string | undefined;
@@ -732,8 +837,10 @@ export function InboxView() {
       if (ok) {
         await refreshSnapshot();
       } else {
-        setActionError(errMsg || (approve ? "审批同意失败，可前往会话中处理" : "拒绝操作失败"));
-        if (item.threadId) openThread(item.threadId);
+        setNoticeBanner({
+          kind: "error",
+          text: errMsg || (approve ? "批准操作失败，可前往原会话处理" : "拒绝操作失败"),
+        });
       }
     } finally {
       setBusyId(null);
@@ -742,7 +849,7 @@ export function InboxView() {
 
   const handleDismissNeedsYou = async (item: NeedsYouItem) => {
     setBusyId(item.id);
-    setActionError(null);
+    setNoticeBanner(null);
     try {
       let ok = false;
       if (item.remoteSessionId) {
@@ -770,13 +877,16 @@ export function InboxView() {
     action: "accept" | "ignore" | "read",
   ) => {
     setBusyId(item.id);
-    setActionError(null);
+    setNoticeBanner(null);
     try {
       const res = await desktopApi.respondInboxItem(item.id, action);
       if (res.ok) {
         await refreshSnapshot();
       } else {
-        setActionError(res.error || (action === "accept" ? "同意请求失败" : "忽略请求失败"));
+        setNoticeBanner({
+          kind: "error",
+          text: res.error || (action === "accept" ? "接受邀请失败" : "拒绝邀请失败"),
+        });
       }
     } finally {
       setBusyId(null);
@@ -812,351 +922,404 @@ export function InboxView() {
     setActiveSection("contacts");
   };
 
-  const renderDeleteButton = (itemId: string) => {
-    const isDeleting = Boolean(deletingIds[itemId]);
-    return (
-      <button
-        type="button"
-        disabled={isDeleting}
-        aria-label="删除此条消息"
-        title="删除"
-        onClick={(e) => {
-          e.stopPropagation();
-          void handleDeleteInboxItem(itemId);
-        }}
-        className="tp-press inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent text-[var(--ink-muted)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--status-danger)] disabled:opacity-40"
-      >
-        <Trash2 size={13} strokeWidth={1.65} />
-      </button>
-    );
-  };
+  /* ------------------------------------------------------------------------ */
+  /* Right Pane Detail Renderer                                               */
+  /* ------------------------------------------------------------------------ */
 
-  const renderNeedsYouCard = (ny: ExtendedNeedsYouItem) => {
-    const isBusy = busyId === ny.id;
-    const isRemote = Boolean(ny.remoteSessionId);
-    const approvalsLabel =
-      typeof ny.requiredApprovals === "number" && ny.requiredApprovals > 1
-        ? `已批 ${ny.approvedCount ?? 0}/${ny.requiredApprovals}`
-        : null;
-
-    return (
-      <div
-        key={`ny:${ny.id}`}
-        className="rounded-xl px-4 py-3.5 transition-colors"
-        style={{
-          background: "var(--bg-elevated)",
-          border: "0.5px solid var(--edge-hairline)",
-        }}
-      >
-        <div className="flex items-start gap-3">
+  const renderDetailPane = () => {
+    if (!selectedEntry) {
+      return (
+        <div className="flex h-full flex-col items-center justify-center px-8 text-center">
           <div
-            className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg"
+            className="mb-3 flex h-11 w-11 items-center justify-center rounded-full"
             style={{
               background: "var(--bg-subtle)",
-              color: "var(--ink-secondary)",
               border: "0.5px solid var(--edge-hairline)",
+              color: "var(--ink-muted)",
             }}
           >
-            {isRemote ? <Monitor size={15} strokeWidth={1.65} /> : <ShieldCheck size={15} strokeWidth={1.65} />}
+            <Inbox size={18} strokeWidth={1.6} />
           </div>
-          <div className="min-w-0 flex-1">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex min-w-0 items-center gap-2">
-                <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ background: "var(--ink-primary)" }} />
-                <span
-                  className="truncate"
-                  style={{ fontSize: 13.5, fontWeight: 550, color: "var(--ink-primary)" }}
-                >
-                  {ny.threadTitle || (isRemote ? "远程屏幕控制请求" : "待审批操作")}
+          <p className="text-[14px] font-medium text-[var(--ink-primary)]">
+            {orderedVisibleEntries.length === 0 ? "收件箱很干净" : "选择一条消息查看详情"}
+          </p>
+          <p className="mt-1 max-w-[300px] text-[12.5px] leading-[1.6] text-[var(--ink-muted)]">
+            审批请求、团队邀请、外部邮件、程序推送与主动推送都会分区汇总在这里。
+          </p>
+        </div>
+      );
+    }
+
+    const isNeedsYou = selectedEntry.entryType === "needs_you";
+    const title = getEntryTitle(selectedEntry);
+    const sourceLabel = getEntrySourceLabel(selectedEntry);
+    const threadId = isNeedsYou ? selectedEntry.needsYou.threadId : selectedEntry.item.threadId;
+    const timestampText = formatExactTimestamp(selectedEntry.createdAt);
+
+    if (isNeedsYou) {
+      const ny = selectedEntry.needsYou;
+      const isBusy = busyId === ny.id;
+      const isRemote = Boolean(ny.remoteSessionId);
+      const approvalsLabel =
+        typeof ny.requiredApprovals === "number" && ny.requiredApprovals > 1
+          ? `已批 ${ny.approvedCount ?? 0}/${ny.requiredApprovals}`
+          : null;
+
+      return (
+        <div className="flex h-full flex-col overflow-hidden bg-white [.dark_&]:bg-[var(--bg-canvas)]">
+          {/* Header */}
+          <div
+            className="flex shrink-0 items-center justify-between gap-4 px-8 py-4"
+            style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+          >
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <MonochromeTag>{isRemote ? "远程控制" : "审批"}</MonochromeTag>
+              {approvalsLabel ? <MonochromeTag>{approvalsLabel}</MonochromeTag> : null}
+              <span className="truncate text-[12.5px] text-[var(--ink-secondary)]">
+                {sourceLabel}
+              </span>
+              {timestampText ? (
+                <span className="tp-tabular text-[12px] text-[var(--ink-muted)]">
+                  · {timestampText}
                 </span>
-                <MonochromeTag>{isRemote ? "远程控制" : "审批"}</MonochromeTag>
-                {approvalsLabel ? <MonochromeTag>{approvalsLabel}</MonochromeTag> : null}
-              </div>
-              <div className="flex shrink-0 items-center gap-1.5">
-                <span className="tp-tabular" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                  {formatRelativeTime(ny.createdAt)}
-                </span>
+              ) : null}
+            </div>
+            <div className="flex shrink-0 items-center gap-1">
+              {threadId ? (
                 <button
                   type="button"
-                  disabled={isBusy}
-                  aria-label="关闭此审批"
-                  title="忽略"
-                  onClick={() => void handleDismissNeedsYou(ny)}
-                  className="tp-press inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent text-[var(--ink-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+                  title="跳转原会话"
+                  onClick={() => openThread(threadId)}
+                  className="tp-press inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border-0 bg-transparent px-2 text-[12px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
                 >
-                  <X size={13} strokeWidth={1.65} />
+                  <span>原会话</span>
+                  <ArrowUpRight size={13} strokeWidth={1.75} />
                 </button>
-              </div>
-            </div>
-
-            {ny.summary ? (
-              <p
-                className="mt-1.5 whitespace-pre-wrap"
-                style={{ fontSize: 13, lineHeight: 1.55, color: "var(--ink-secondary)" }}
-              >
-                {ny.summary}
-              </p>
-            ) : null}
-
-            <div className="mt-3 flex flex-wrap items-center gap-2">
-              {isRemote ? (
-                <>
-                  <Button
-                    variant="primary"
-                    size="sm"
-                    disabled={isBusy}
-                    onClick={() => void handleRespondRemoteControl(ny, "approve")}
-                  >
-                    <Check size={13} />
-                    <span>同意控制</span>
-                  </Button>
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    disabled={isBusy}
-                    onClick={() => void handleRespondRemoteControl(ny, "deny")}
-                  >
-                    <X size={13} />
-                    <span>拒绝</span>
-                  </Button>
-                </>
-              ) : (
-                <>
-                  <Button
-                    variant="primary"
-                    size="sm"
-                    disabled={isBusy}
-                    onClick={() => void handleResolveApproval(ny, true)}
-                  >
-                    <Check size={13} />
-                    <span>同意</span>
-                  </Button>
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    disabled={isBusy}
-                    onClick={() => void handleResolveApproval(ny, false)}
-                  >
-                    <X size={13} />
-                    <span>拒绝</span>
-                  </Button>
-                </>
-              )}
-              {ny.threadId ? (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => openThread(ny.threadId!)}
-                >
-                  <span>查看会话</span>
-                  <ArrowRight size={12.5} />
-                </Button>
               ) : null}
+              <button
+                type="button"
+                disabled={isBusy}
+                title="拒绝并关闭"
+                aria-label="拒绝并关闭"
+                onClick={() => void handleDismissNeedsYou(ny)}
+                className="tp-press inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent text-[var(--ink-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--status-danger)] disabled:opacity-40"
+              >
+                <Trash2 size={14} strokeWidth={1.65} />
+              </button>
+            </div>
+          </div>
+
+          {/* Reading canvas */}
+          <div className="flex-1 overflow-y-auto px-8 py-7">
+            <div className="max-w-[680px]">
+              <h1 className="text-[19px] font-semibold leading-[1.35] tracking-[-0.01em] text-[var(--ink-primary)]">
+                {title}
+              </h1>
+
+              <div
+                className="mt-5 text-[14px] leading-[1.7] text-[var(--ink-primary)]"
+              >
+                {ny.summary ? (
+                  <Markdown text={ny.summary} />
+                ) : (
+                  <p className="text-[var(--ink-muted)]">该操作正在等待你的审批确认。</p>
+                )}
+              </div>
+
+              {/* Inline Approval Action Bar */}
+              <div
+                className="mt-8 flex flex-wrap items-center gap-2.5 pt-5"
+                style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+              >
+                {isRemote ? (
+                  <>
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      disabled={isBusy}
+                      onClick={() => void handleRespondRemoteControl(ny, "approve")}
+                    >
+                      <Check size={13.5} />
+                      <span>批准控制</span>
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={isBusy}
+                      onClick={() => void handleRespondRemoteControl(ny, "deny")}
+                    >
+                      <X size={13.5} />
+                      <span>拒绝</span>
+                    </Button>
+                  </>
+                ) : (
+                  <>
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      disabled={isBusy}
+                      onClick={() => void handleResolveApproval(ny, true)}
+                    >
+                      <Check size={13.5} />
+                      <span>批准</span>
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={isBusy}
+                      onClick={() => void handleResolveApproval(ny, false)}
+                    >
+                      <X size={13.5} />
+                      <span>拒绝</span>
+                    </Button>
+                  </>
+                )}
+                {threadId ? (
+                  <Button variant="ghost" size="sm" onClick={() => openThread(threadId)}>
+                    <span>跳转原会话</span>
+                    <ArrowUpRight size={13} />
+                  </Button>
+                ) : null}
+              </div>
             </div>
           </div>
         </div>
-      </div>
-    );
-  };
+      );
+    }
 
-  const renderInboxItemCard = (item: ExtendedInboxItem, category: InboxCategory) => {
-    const unread = isItemUnread(item);
-    const expanded = Boolean(expandedIds[item.id]);
-    const isBusy = busyId === item.id;
+    const item = selectedEntry.item;
+    const category = selectedEntry.category;
     const fullBody = getFullItemBody(item);
     const repeatCount = getRepeatCount(item);
+    const isBusy = busyId === item.id;
+    const isDeleting = Boolean(deletingIds[item.id]);
     const currentFeedback = optimisticFeedback[item.id] ?? item.feedback ?? null;
+    const isEmail = category === "email";
+    const isInvite = category === "invite";
+    const isFriendReq = item.kind === "friend_request";
+    const isProjectInvite = isProjectInviteItem(item);
+    const emailMeta = isEmail ? getEmailMetadata(item) : null;
+    const isEmailReplied = Boolean(isEmail && (sentEmailIds[item.id] || emailMeta?.replied));
+    const draftBody = isEmail ? (replyBodies[item.id] ?? emailMeta?.draftReply ?? "") : "";
+    const draftSubject = isEmail
+      ? (replySubjects[item.id] ??
+        (emailMeta!.subject.toLowerCase().startsWith("re:")
+          ? emailMeta!.subject
+          : `Re: ${emailMeta!.subject}`))
+      : "";
+    const draftTo = isEmail ? (replyRecipients[item.id] ?? emailMeta?.senderEmail ?? "") : "";
+    const isSendingReply = replyBusyId === item.id;
+    const emailFeedback = replyFeedback[item.id];
 
-    if (category === "email") {
-      const emailMeta = getEmailMetadata(item);
-      const replyOpen = Boolean(replyOpenIds[item.id]);
-      const draftBody = replyBodies[item.id] ?? emailMeta.draftReply;
-      const draftSubject =
-        replySubjects[item.id] ??
-        (emailMeta.subject.toLowerCase().startsWith("re:")
-          ? emailMeta.subject
-          : `Re: ${emailMeta.subject}`);
-      const draftTo = replyRecipients[item.id] ?? emailMeta.senderEmail ?? "";
-      const isSendingReply = replyBusyId === item.id;
-      const feedbackState = replyFeedback[item.id];
-
-      return (
+    return (
+      <div className="flex h-full flex-col overflow-hidden bg-white [.dark_&]:bg-[var(--bg-canvas)]">
+        {/* Right Pane Header */}
         <div
-          key={`inbox:${item.id}`}
-          className="rounded-xl px-4 py-3.5 transition-colors"
-          style={{
-            background: "var(--bg-elevated)",
-            border: "0.5px solid var(--edge-hairline)",
-          }}
+          className="flex shrink-0 items-center justify-between gap-4 px-8 py-4"
+          style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
         >
-          <div className="flex items-start gap-3">
-            <div
-              className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg"
-              style={{
-                background: "var(--bg-subtle)",
-                color: "var(--ink-secondary)",
-                border: "0.5px solid var(--edge-hairline)",
-              }}
-            >
-              <Mail size={15} strokeWidth={1.65} />
-            </div>
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <MonochromeTag>
+              {isEmail
+                ? emailMeta!.channel
+                : isInvite
+                  ? isFriendReq
+                    ? "好友申请"
+                    : isProjectInvite
+                      ? "项目邀请"
+                      : "群聊邀请"
+                  : CATEGORY_META[category].shortLabel}
+            </MonochromeTag>
+            {repeatCount > 1 ? <MonochromeTag>×{repeatCount}</MonochromeTag> : null}
+            {isInvite && item.status === "accepted" ? <MonochromeTag>已接受</MonochromeTag> : null}
+            {isInvite && item.status === "ignored" ? <MonochromeTag>已拒绝</MonochromeTag> : null}
+            {isEmailReplied ? <MonochromeTag>已回复</MonochromeTag> : null}
+            <span className="truncate text-[12.5px] text-[var(--ink-secondary)]">
+              {sourceLabel}
+            </span>
+            {timestampText ? (
+              <span className="tp-tabular text-[12px] text-[var(--ink-muted)]">
+                · {timestampText}
+              </span>
+            ) : null}
+          </div>
 
-            <div className="min-w-0 flex-1">
-              <div
-                role="button"
-                tabIndex={0}
-                onClick={() => toggleExpandAndRead(item)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    toggleExpandAndRead(item);
-                  }
+          <div className="flex shrink-0 items-center gap-1">
+            {threadId ? (
+              <button
+                type="button"
+                title="跳转原会话"
+                onClick={() => {
+                  autoMarkItemRead(item);
+                  openThread(threadId);
                 }}
-                className="cursor-pointer"
+                className="tp-press inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border-0 bg-transparent px-2 text-[12px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
               >
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex min-w-0 items-center gap-2">
-                    {unread ? (
-                      <span
-                        className="h-1.5 w-1.5 shrink-0 rounded-full"
-                        style={{ background: "var(--ink-primary)" }}
-                      />
-                    ) : null}
-                    <span
-                      className="truncate"
-                      style={{
-                        fontSize: 13.5,
-                        fontWeight: unread ? 600 : 500,
-                        color: "var(--ink-primary)",
-                      }}
-                    >
-                      {emailMeta.subject}
-                    </span>
-                    <MonochromeTag>{emailMeta.channel}</MonochromeTag>
-                    {emailMeta.draftReply ? <MonochromeTag>已草拟回复</MonochromeTag> : null}
-                  </div>
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    <span className="tp-tabular" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                      {formatRelativeTime(item.createdAt)}
-                    </span>
-                    {renderDeleteButton(item.id)}
-                    <span className="text-[var(--ink-muted)]">
-                      {expanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-                    </span>
-                  </div>
-                </div>
+                <span>跳转原会话</span>
+                <ArrowUpRight size={13} strokeWidth={1.75} />
+              </button>
+            ) : null}
+            <button
+              type="button"
+              disabled={isDeleting}
+              title="删除"
+              aria-label="删除此条消息"
+              onClick={() => void handleDeleteInboxItem(item.id)}
+              className="tp-press inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent text-[var(--ink-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--status-danger)] disabled:opacity-40"
+            >
+              <Trash2 size={14} strokeWidth={1.65} />
+            </button>
+          </div>
+        </div>
 
-                {/* Real email metadata line */}
-                <div
-                  className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5"
-                  style={{ fontSize: 12, color: "var(--ink-tertiary)" }}
-                >
-                  <span>
-                    发件人：<strong style={{ fontWeight: 500, color: "var(--ink-secondary)" }}>{emailMeta.sender}</strong>
-                    {emailMeta.senderEmail && emailMeta.senderEmail !== emailMeta.sender
-                      ? ` <${emailMeta.senderEmail}>`
-                      : ""}
-                  </span>
-                  <span>主题：{emailMeta.subject}</span>
-                </div>
-
-                {!expanded && fullBody ? (
-                  <p
-                    className="mt-1.5 line-clamp-2"
-                    style={{ fontSize: 12.5, lineHeight: 1.55, color: "var(--ink-secondary)" }}
-                  >
-                    {fullBody}
-                  </p>
+        {/* Reading & Action Body */}
+        <div className="flex-1 overflow-y-auto px-8 py-7">
+          <div className="max-w-[680px]">
+            <div className="flex items-start gap-3">
+              {isInvite && item.fromName ? (
+                <PersonAvatar name={item.fromName} avatarUrl={item.fromAvatarUrl} size={36} />
+              ) : null}
+              <div className="min-w-0 flex-1">
+                <h1 className="text-[19px] font-semibold leading-[1.35] tracking-[-0.01em] text-[var(--ink-primary)]">
+                  {title}
+                </h1>
+                {isEmail && emailMeta ? (
+                  <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-[12.5px] text-[var(--ink-tertiary)]">
+                    <span>
+                      发件人：
+                      <span className="font-medium text-[var(--ink-secondary)]">
+                        {emailMeta.sender}
+                      </span>
+                      {emailMeta.senderEmail && emailMeta.senderEmail !== emailMeta.sender
+                        ? ` <${emailMeta.senderEmail}>`
+                        : ""}
+                    </span>
+                    {item.emailTo ? <span>收件人：{item.emailTo}</span> : null}
+                  </div>
                 ) : null}
               </div>
+            </div>
 
-              {expanded ? (
-                <div
-                  className="mt-3 rounded-lg px-3.5 py-3"
-                  style={{
-                    background: "var(--bg-canvas)",
-                    border: "0.5px solid var(--edge-hairline)",
-                    fontSize: 13,
-                    lineHeight: 1.65,
-                    color: "var(--ink-primary)",
-                  }}
+            {/* Full body content */}
+            <div className="mt-6 text-[14px] leading-[1.7] text-[var(--ink-primary)]">
+              {fullBody ? (
+                <Markdown text={fullBody} />
+              ) : (
+                <p className="text-[var(--ink-muted)]">暂无更多正文内容。</p>
+              )}
+            </div>
+
+            {/* Inline Invite Action Bar */}
+            {isInvite ? (
+              <div
+                className="mt-8 flex flex-wrap items-center gap-2.5 pt-5"
+                style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+              >
+                {item.status === "pending" ? (
+                  <>
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      disabled={isBusy}
+                      onClick={() => void handleRespondInvite(item, "accept")}
+                    >
+                      <Check size={13.5} />
+                      <span>接受</span>
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={isBusy}
+                      onClick={() => void handleRespondInvite(item, "ignore")}
+                    >
+                      <X size={13.5} />
+                      <span>拒绝</span>
+                    </Button>
+                  </>
+                ) : isProjectInvite ? (
+                  <Button variant="secondary" size="sm" onClick={() => handleGoToTeam(item)}>
+                    <span>前往项目</span>
+                    <ArrowUpRight size={13} />
+                  </Button>
+                ) : !isFriendReq ? (
+                  <Button variant="secondary" size="sm" onClick={() => handleGoToGroup(item)}>
+                    <span>进入群聊</span>
+                    <ArrowUpRight size={13} />
+                  </Button>
+                ) : null}
+              </div>
+            ) : null}
+
+            {/* Inline Inbox-stored Approval Action Bar */}
+            {category === "approval" && item.status === "pending" ? (
+              <div
+                className="mt-8 flex flex-wrap items-center gap-2.5 pt-5"
+                style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+              >
+                <Button
+                  variant="primary"
+                  size="sm"
+                  disabled={isBusy}
+                  onClick={() => void handleRespondInvite(item, "accept")}
                 >
-                  {fullBody ? (
-                    <Markdown text={fullBody} />
-                  ) : (
-                    <span style={{ color: "var(--ink-muted)" }}>暂无邮件正文内容</span>
-                  )}
-                </div>
-              ) : null}
+                  <Check size={13.5} />
+                  <span>批准</span>
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={isBusy}
+                  onClick={() => void handleRespondInvite(item, "ignore")}
+                >
+                  <X size={13.5} />
+                  <span>拒绝</span>
+                </Button>
+              </div>
+            ) : null}
 
-              {/* Action row */}
-              <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <Button
-                    variant={replyOpen ? "primary" : "secondary"}
-                    size="sm"
-                    onClick={() => {
-                      if (replyOpen) {
-                        setReplyOpenIds((prev) => ({ ...prev, [item.id]: false }));
-                      } else {
-                        openEmailReplyComposer(item);
-                      }
+            {/* Clean Real Email Reply Composer */}
+            {isEmail ? (
+              <div
+                className="mt-8 pt-6"
+                style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+              >
+                <div className="mb-3 flex items-center justify-between gap-2">
+                  <span className="text-[12.5px] font-medium text-[var(--ink-primary)]">
+                    回复邮件
+                  </span>
+                  {emailMeta?.draftReply ? (
+                    <span className="text-[11.5px] text-[var(--ink-muted)]">
+                      已预填草稿，可直接编辑发送
+                    </span>
+                  ) : null}
+                </div>
+
+                {emailFeedback ? (
+                  <div
+                    className="mb-3 flex items-center gap-2 rounded-lg px-3 py-2 text-[12.5px]"
+                    style={{
+                      background: emailFeedback.ok
+                        ? "var(--bg-subtle)"
+                        : "color-mix(in srgb, var(--status-danger) 8%, transparent)",
+                      color: emailFeedback.ok ? "var(--ink-primary)" : "var(--status-danger)",
+                      border: "0.5px solid var(--edge-hairline)",
                     }}
                   >
-                    <Send size={12.5} />
-                    <span>{replyOpen ? "收起回复" : emailMeta.draftReply ? "编辑并发送回复" : "回复邮件"}</span>
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => toggleExpandAndRead(item)}
-                  >
-                    <span>{expanded ? "收起正文" : "查看全文"}</span>
-                  </Button>
-                </div>
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    disabled={feedbackBusyId === item.id}
-                    onClick={() => void handleSubmitFeedback(item, "less")}
-                    className="tp-press inline-flex cursor-pointer items-center gap-1 rounded-md border-0 bg-transparent px-2 py-1 text-[var(--ink-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
-                    style={{ fontSize: 11.5 }}
-                  >
-                    <BellOff size={12} />
-                    <span>不再推送</span>
-                  </button>
-                </div>
-              </div>
+                    {emailFeedback.ok ? <Check size={13.5} /> : <X size={13.5} />}
+                    <span>{emailFeedback.message}</span>
+                  </div>
+                ) : null}
 
-              {feedbackState ? (
                 <div
-                  className="mt-2.5 flex items-center gap-1.5 rounded-lg px-3 py-1.5"
-                  style={{
-                    fontSize: 12,
-                    background: feedbackState.ok
-                      ? "var(--bg-subtle)"
-                      : "color-mix(in srgb, var(--status-danger) 10%, transparent)",
-                    color: feedbackState.ok ? "var(--ink-primary)" : "var(--status-danger)",
-                    border: "0.5px solid var(--edge-hairline)",
-                  }}
+                  className="overflow-hidden rounded-[12px] bg-white [.dark_&]:bg-[var(--bg-elevated)]"
+                  style={{ border: "0.5px solid var(--edge-strong)" }}
                 >
-                  {feedbackState.ok ? <Check size={13} /> : <X size={13} />}
-                  <span>{feedbackState.message}</span>
-                </div>
-              ) : null}
-
-              {/* Real direct email reply composer */}
-              {replyOpen ? (
-                <div
-                  className="mt-3 flex flex-col gap-2 rounded-xl p-3"
-                  style={{
-                    background: "var(--bg-canvas)",
-                    border: "0.5px solid var(--edge-strong)",
-                  }}
-                >
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                    <label className="flex items-center gap-2 rounded-lg px-2.5 py-1.5" style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}>
-                      <span className="shrink-0" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>收件人</span>
+                  <div
+                    className="grid grid-cols-1 sm:grid-cols-2"
+                    style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+                  >
+                    <label className="flex items-center gap-2 px-3 py-2">
+                      <span className="shrink-0 text-[11.5px] text-[var(--ink-muted)]">收件人</span>
                       <input
                         type="text"
                         value={draftTo}
@@ -1164,12 +1327,14 @@ export function InboxView() {
                           setReplyRecipients((prev) => ({ ...prev, [item.id]: e.target.value }))
                         }
                         placeholder="recipient@example.com"
-                        className="min-w-0 flex-1 bg-transparent outline-none"
-                        style={{ fontSize: 12.5, color: "var(--ink-primary)" }}
+                        className="min-w-0 flex-1 border-0 bg-transparent text-[12.5px] text-[var(--ink-primary)] outline-none"
                       />
                     </label>
-                    <label className="flex items-center gap-2 rounded-lg px-2.5 py-1.5" style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}>
-                      <span className="shrink-0" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>主题</span>
+                    <label
+                      className="flex items-center gap-2 px-3 py-2"
+                      style={{ borderLeft: "0.5px solid var(--edge-hairline)" }}
+                    >
+                      <span className="shrink-0 text-[11.5px] text-[var(--ink-muted)]">主题</span>
                       <input
                         type="text"
                         value={draftSubject}
@@ -1177,8 +1342,7 @@ export function InboxView() {
                           setReplySubjects((prev) => ({ ...prev, [item.id]: e.target.value }))
                         }
                         placeholder="邮件主题"
-                        className="min-w-0 flex-1 bg-transparent outline-none"
-                        style={{ fontSize: 12.5, color: "var(--ink-primary)" }}
+                        className="min-w-0 flex-1 border-0 bg-transparent text-[12.5px] text-[var(--ink-primary)] outline-none"
                       />
                     </label>
                   </div>
@@ -1189,528 +1353,334 @@ export function InboxView() {
                     onChange={(e) =>
                       setReplyBodies((prev) => ({ ...prev, [item.id]: e.target.value }))
                     }
-                    placeholder="输入要直接发送的邮件正文…"
-                    className="w-full resize-y rounded-lg px-3 py-2 outline-none"
-                    style={{
-                      background: "var(--bg-elevated)",
-                      border: "0.5px solid var(--edge-hairline)",
-                      fontSize: 13,
-                      lineHeight: 1.6,
-                      color: "var(--ink-primary)",
-                    }}
+                    placeholder="输入回复正文…"
+                    className="block w-full resize-y border-0 bg-transparent px-3.5 py-3 text-[13.5px] leading-[1.65] text-[var(--ink-primary)] outline-none"
                   />
 
-                  <div className="flex items-center justify-between gap-2">
-                    <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                      {emailMeta.draftReply
-                        ? "已预填 AI 草稿，可直接修改并发送真实邮件。"
-                        : "将通过已连接的邮箱直接发送邮件。"}
-                    </span>
-                    <div className="flex items-center gap-2">
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        disabled={isSendingReply}
-                        onClick={() => setReplyOpenIds((prev) => ({ ...prev, [item.id]: false }))}
-                      >
-                        取消
-                      </Button>
-                      <Button
-                        variant="primary"
-                        size="sm"
-                        disabled={isSendingReply || !draftBody.trim()}
-                        onClick={() => void handleSendDirectEmailReply(item)}
-                      >
-                        <Send size={12.5} />
-                        <span>{isSendingReply ? "发送中…" : "发送邮件"}</span>
-                      </Button>
-                    </div>
-                  </div>
-                </div>
-              ) : null}
-            </div>
-          </div>
-        </div>
-      );
-    }
-
-    if (category === "invite") {
-      const isFriendReq = item.kind === "friend_request";
-      const isProjectInvite = isProjectInviteItem(item);
-      const isPending = item.status === "pending";
-      const isAccepted = item.status === "accepted";
-      const inviteTitle = isFriendReq
-        ? `${item.fromName || "有人"} 请求添加你为好友`
-        : isProjectInvite
-          ? `${item.fromName || "团队成员"} 邀请你加入项目「${item.projectName || item.resourceTitle || "未命名项目"}」`
-          : `${item.fromName || "有人"} 邀请你加入群聊「${item.groupName || "群聊"}」`;
-
-      return (
-        <div
-          key={`inbox:${item.id}`}
-          className="rounded-xl px-4 py-3.5 transition-colors"
-          style={{
-            background: "var(--bg-elevated)",
-            border: "0.5px solid var(--edge-hairline)",
-          }}
-        >
-          <div className="flex items-start gap-3">
-            {item.fromName ? (
-              <PersonAvatar name={item.fromName} avatarUrl={item.fromAvatarUrl} size={32} />
-            ) : (
-              <div
-                className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg"
-                style={{
-                  background: "var(--bg-subtle)",
-                  color: "var(--ink-secondary)",
-                  border: "0.5px solid var(--edge-hairline)",
-                }}
-              >
-                {isFriendReq ? <UserPlus size={15} strokeWidth={1.65} /> : <Users size={15} strokeWidth={1.65} />}
-              </div>
-            )}
-
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex min-w-0 items-center gap-2">
-                  {unread ? (
-                    <span
-                      className="h-1.5 w-1.5 shrink-0 rounded-full"
-                      style={{ background: "var(--ink-primary)" }}
-                    />
-                  ) : null}
-                  <span
-                    className="truncate"
-                    style={{
-                      fontSize: 13.5,
-                      fontWeight: unread ? 600 : 500,
-                      color: "var(--ink-primary)",
-                    }}
+                  <div
+                    className="flex items-center justify-between gap-2 px-3.5 py-2.5"
+                    style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
                   >
-                    {inviteTitle}
-                  </span>
-                  <MonochromeTag>
-                    {isFriendReq ? "好友申请" : isProjectInvite ? "项目邀请" : "群聊邀请"}
-                  </MonochromeTag>
-                  {isAccepted ? <MonochromeTag>已同意</MonochromeTag> : null}
-                  {item.status === "ignored" ? <MonochromeTag>已忽略</MonochromeTag> : null}
-                </div>
-                <div className="flex shrink-0 items-center gap-1.5">
-                  <span className="tp-tabular" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                    {formatRelativeTime(item.createdAt)}
-                  </span>
-                  {renderDeleteButton(item.id)}
-                </div>
-              </div>
-
-              {fullBody ? (
-                <p
-                  className="mt-1.5 whitespace-pre-wrap"
-                  style={{ fontSize: 13, lineHeight: 1.55, color: "var(--ink-secondary)" }}
-                >
-                  {fullBody}
-                </p>
-              ) : null}
-
-              <div className="mt-3 flex flex-wrap items-center gap-2">
-                {isPending ? (
-                  <>
+                    <span className="text-[11.5px] text-[var(--ink-muted)]">
+                      {isEmailReplied ? "已通过已连接邮箱发送回复" : "将通过已连接的邮箱直接发送"}
+                    </span>
                     <Button
                       variant="primary"
                       size="sm"
-                      disabled={isBusy}
-                      onClick={() => void handleRespondInvite(item, "accept")}
+                      disabled={isSendingReply || !draftBody.trim()}
+                      onClick={() => void handleSendDirectEmailReply(item)}
                     >
-                      <Check size={13} />
-                      <span>同意</span>
+                      <Send size={12.5} />
+                      <span>{isSendingReply ? "发送中…" : isEmailReplied ? "再次发送" : "发送邮件"}</span>
                     </Button>
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      disabled={isBusy}
-                      onClick={() => void handleRespondInvite(item, "ignore")}
-                    >
-                      <X size={13} />
-                      <span>忽略</span>
-                    </Button>
-                  </>
-                ) : isProjectInvite ? (
-                  <Button variant="secondary" size="sm" onClick={() => handleGoToTeam(item)}>
-                    <span>前往项目</span>
-                    <ArrowRight size={12.5} />
-                  </Button>
-                ) : !isFriendReq ? (
-                  <Button variant="secondary" size="sm" onClick={() => handleGoToGroup(item)}>
-                    <span>进入群聊</span>
-                    <ArrowRight size={12.5} />
-                  </Button>
-                ) : null}
-              </div>
-            </div>
-          </div>
-        </div>
-      );
-    }
-
-    // program_push, proactive_push, or inbox-stored approval
-    const title =
-      item.title ||
-      (category === "program_push"
-        ? (typeof item.metadata?.routineName === "string" && item.metadata.routineName) ||
-          item.fromName ||
-          "程序定时推送"
-        : item.fromName || item.resourceTitle || CATEGORY_META[category].label);
-
-    return (
-      <div
-        key={`inbox:${item.id}`}
-        className="rounded-xl px-4 py-3.5 transition-colors"
-        style={{
-          background: "var(--bg-elevated)",
-          border: "0.5px solid var(--edge-hairline)",
-        }}
-      >
-        <div className="flex items-start gap-3">
-          <div
-            className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg"
-            style={{
-              background: "var(--bg-subtle)",
-              color: "var(--ink-secondary)",
-              border: "0.5px solid var(--edge-hairline)",
-            }}
-          >
-            <CategoryGlyph category={category} size={15} />
-          </div>
-
-          <div className="min-w-0 flex-1">
-            <div
-              role="button"
-              tabIndex={0}
-              onClick={() => toggleExpandAndRead(item)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" || e.key === " ") {
-                  e.preventDefault();
-                  toggleExpandAndRead(item);
-                }
-              }}
-              className="cursor-pointer"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex min-w-0 items-center gap-2">
-                  {unread ? (
-                    <span
-                      className="h-1.5 w-1.5 shrink-0 rounded-full"
-                      style={{ background: "var(--ink-primary)" }}
-                    />
-                  ) : null}
-                  <span
-                    className="truncate"
-                    style={{
-                      fontSize: 13.5,
-                      fontWeight: unread ? 600 : 500,
-                      color: "var(--ink-primary)",
-                    }}
-                  >
-                    {title}
-                  </span>
-                  <MonochromeTag>{CATEGORY_META[category].shortLabel}</MonochromeTag>
-                  <RepeatCountPill count={repeatCount} />
+                  </div>
                 </div>
-                <div className="flex shrink-0 items-center gap-1.5">
-                  <span className="tp-tabular" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                    {formatRelativeTime(item.createdAt)}
-                  </span>
-                  {renderDeleteButton(item.id)}
-                  <span className="text-[var(--ink-muted)]">
-                    {expanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-                  </span>
-                </div>
-              </div>
-
-              {!expanded && fullBody ? (
-                <p
-                  className="mt-1.5 line-clamp-2"
-                  style={{ fontSize: 12.5, lineHeight: 1.55, color: "var(--ink-secondary)" }}
-                >
-                  {fullBody}
-                </p>
-              ) : null}
-            </div>
-
-            {expanded ? (
-              <div
-                className="mt-3 rounded-lg px-3.5 py-3"
-                style={{
-                  background: "var(--bg-canvas)",
-                  border: "0.5px solid var(--edge-hairline)",
-                  fontSize: 13,
-                  lineHeight: 1.65,
-                  color: "var(--ink-primary)",
-                }}
-              >
-                {fullBody ? (
-                  <Markdown text={fullBody} />
-                ) : (
-                  <span style={{ color: "var(--ink-muted)" }}>暂无详细正文</span>
-                )}
               </div>
             ) : null}
 
-            <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5">
-                {fullBody ? (
+            {/* Quiet preference controls for push & email items */}
+            {!isInvite && category !== "approval" ? (
+              <div
+                className="mt-8 flex items-center justify-between gap-2 pt-4"
+                style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+              >
+                <span className="text-[11.5px] text-[var(--ink-muted)]">推送偏好</span>
+                <div className="flex items-center gap-1">
                   <button
                     type="button"
-                    onClick={() => toggleExpandAndRead(item)}
-                    className="tp-press inline-flex cursor-pointer items-center gap-1 rounded-md border-0 bg-transparent px-1.5 py-1 text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
-                    style={{ fontSize: 12 }}
+                    disabled={feedbackBusyId === item.id}
+                    onClick={() => void handleSubmitFeedback(item, "always")}
+                    className={cn(
+                      "tp-press inline-flex cursor-pointer items-center gap-1 rounded-md border-0 px-2 py-1 text-[11.5px] transition-colors",
+                      currentFeedback === "always"
+                        ? "bg-[var(--bg-subtle)] text-[var(--ink-primary)]"
+                        : "bg-transparent text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
+                    )}
                   >
-                    <span>{expanded ? "收起内容" : "展开全文"}</span>
-                    {expanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                    <Bell size={11.5} />
+                    <span>{currentFeedback === "always" ? "已设为必推" : "以后必推"}</span>
                   </button>
-                ) : null}
-                {item.threadId ? (
                   <button
                     type="button"
-                    onClick={() => {
-                      autoMarkItemRead(item);
-                      openThread(item.threadId!);
-                    }}
-                    className="tp-press inline-flex cursor-pointer items-center gap-1 rounded-md border-0 bg-transparent px-1.5 py-1 text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
-                    style={{ fontSize: 12 }}
+                    disabled={feedbackBusyId === item.id}
+                    onClick={() => void handleSubmitFeedback(item, "less")}
+                    className="tp-press inline-flex cursor-pointer items-center gap-1 rounded-md border-0 bg-transparent px-2 py-1 text-[11.5px] text-[var(--ink-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
                   >
-                    <span>前往会话</span>
-                    <ArrowRight size={12} />
+                    <BellOff size={11.5} />
+                    <span>不再推送</span>
                   </button>
-                ) : null}
+                </div>
               </div>
-
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  disabled={feedbackBusyId === item.id}
-                  onClick={() => void handleSubmitFeedback(item, "always")}
-                  className={cn(
-                    "tp-press inline-flex cursor-pointer items-center gap-1 rounded-md border-0 px-2 py-1 transition-colors",
-                    currentFeedback === "always"
-                      ? "bg-[var(--bg-subtle)] text-[var(--ink-primary)]"
-                      : "bg-transparent text-[var(--ink-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]",
-                  )}
-                  style={{ fontSize: 11.5 }}
-                >
-                  <Bell size={11.5} />
-                  <span>{currentFeedback === "always" ? "已设为必推" : "以后必推"}</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={feedbackBusyId === item.id}
-                  onClick={() => void handleSubmitFeedback(item, "less")}
-                  className="tp-press inline-flex cursor-pointer items-center gap-1 rounded-md border-0 bg-transparent px-2 py-1 text-[var(--ink-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
-                  style={{ fontSize: 11.5 }}
-                >
-                  <BellOff size={11.5} />
-                  <span>不再推送</span>
-                </button>
-              </div>
-            </div>
+            ) : null}
           </div>
         </div>
       </div>
     );
   };
 
-  const heartbeatLastRun = snapshot.assistantHeartbeat?.lastRunAt ?? null;
+  /* ------------------------------------------------------------------------ */
+  /* Main 2-Pane Layout                                                       */
+  /* ------------------------------------------------------------------------ */
 
   return (
-    <div
-      className="flex h-full w-full flex-col overflow-hidden"
-      style={{ background: "var(--bg-canvas)" }}
-    >
-      <PageHeader
-        title={t("inbox.title", "收件箱")}
-        subtitle="统一汇总程序推送、邀请、待审批操作、外部邮件与助理主动推送。"
-        actions={
-          <div className="flex items-center gap-2">
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={scanning}
-              onClick={() => void handleRunHeartbeatScan()}
-            >
-              <RefreshCw size={13.5} className={scanning ? "animate-spin" : ""} />
-              <span>{scanning ? "巡检中…" : isZh ? "立即巡检" : t("inbox.run_scan", "Scan Now")}</span>
-            </Button>
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={markableUnreadCount === 0 || markingAll}
-              onClick={() => void handleMarkAllRead()}
-            >
-              <CheckCheck size={14} />
-              <span>{markingAll ? "处理中…" : isZh ? "全部已读" : t("inbox.mark_all_read", "Mark All Read")}</span>
-            </Button>
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={clearableReadCount === 0 || clearingRead}
-              onClick={() => void handleClearReadInbox()}
-              title="清除所有已读且非待处理的消息"
-            >
-              <Trash2 size={13.5} />
-              <span>{clearingRead ? "清空中…" : isZh ? "清空已读" : "Clear Read"}</span>
-            </Button>
-          </div>
-        }
+    <div className="flex h-full w-full overflow-hidden bg-white [.dark_&]:bg-[var(--bg-canvas)]">
+      {/* Left Pane: Sectioned Message List */}
+      <aside
+        className="flex h-full w-[340px] shrink-0 flex-col overflow-hidden bg-white [.dark_&]:bg-[var(--bg-canvas)]"
+        style={{ borderRight: "0.5px solid var(--edge-hairline)" }}
       >
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          {/* Restrained monochrome filter pills */}
-          <div className="flex flex-wrap items-center gap-1.5">
-            {FILTER_TABS.map((tab) => {
-              const active = activeFilter === tab.id;
-              const count = categoryCounts[tab.id];
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => setActiveFilter(tab.id)}
-                  className="tp-press inline-flex cursor-pointer items-center gap-1.5 rounded-full px-3 py-1.5 transition-colors"
-                  style={{
-                    fontSize: 12.5,
-                    fontWeight: active ? 550 : 400,
-                    background: active ? "var(--ink-primary)" : "var(--bg-panel)",
-                    color: active ? "var(--bg-canvas)" : "var(--ink-secondary)",
-                    border: active
-                      ? "0.5px solid var(--ink-primary)"
-                      : "0.5px solid var(--edge-hairline)",
-                  }}
-                >
-                  <span>{tab.label}</span>
-                  {count > 0 ? (
-                    <span
-                      className="tp-tabular"
-                      style={{ fontSize: 11, opacity: active ? 0.85 : 0.65 }}
-                    >
-                      {count}
-                    </span>
-                  ) : null}
-                </button>
-              );
-            })}
+        {/* Clean Header */}
+        <div className="flex shrink-0 items-center justify-between gap-2 px-4 pt-4 pb-2.5">
+          <div className="flex items-baseline gap-2">
+            <h1 className="text-[16px] font-semibold tracking-[-0.01em] text-[var(--ink-primary)]">
+              {t("inbox.title", "收件箱")}
+            </h1>
+            {unreadTotalCount > 0 ? (
+              <span className="tp-tabular text-[12px] text-[var(--ink-muted)]">
+                {unreadTotalCount} 未读
+              </span>
+            ) : null}
           </div>
 
-          {heartbeatLastRun ? (
-            <span
-              className="tp-tabular"
-              style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-muted)" }}
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              disabled={scanning}
+              title={isZh ? "立即巡检新消息" : t("inbox.run_scan", "Scan Now")}
+              aria-label="立即巡检"
+              onClick={() => void handleRunHeartbeatScan()}
+              className="tp-press inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent text-[var(--ink-tertiary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] disabled:opacity-40"
             >
-              上次巡检：{formatRelativeTime(heartbeatLastRun)}
-            </span>
-          ) : null}
+              <RefreshCw size={13} strokeWidth={1.75} className={scanning ? "animate-spin" : ""} />
+            </button>
+            <button
+              type="button"
+              disabled={clearableReadCount === 0 || clearingRead}
+              title="清空所有已读且非待处理的消息"
+              onClick={() => void handleClearReadInbox()}
+              className="tp-press inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border-0 bg-transparent px-2 text-[11.5px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] disabled:cursor-default disabled:opacity-40"
+            >
+              <span>{clearingRead ? "清空中…" : isZh ? "清空已读" : "Clear Read"}</span>
+            </button>
+          </div>
         </div>
-      </PageHeader>
 
-      <div className="flex-1 overflow-y-auto px-8 pb-12">
-        <div className="mx-auto flex max-w-[820px] flex-col gap-3">
-          {actionError ? (
-            <div
-              className="flex items-center justify-between gap-3 rounded-xl px-4 py-2.5"
-              style={{
-                background: "color-mix(in srgb, var(--status-danger) 8%, transparent)",
-                border: "0.5px solid color-mix(in srgb, var(--status-danger) 28%, transparent)",
-                color: "var(--status-danger)",
-                fontSize: 12.5,
-              }}
-            >
-              <span>{actionError}</span>
+        {/* Monochrome Filter Tabs */}
+        <div
+          className="flex shrink-0 items-center gap-1 overflow-x-auto px-3 pb-2.5"
+          style={{
+            borderBottom: "0.5px solid var(--edge-hairline)",
+            scrollbarWidth: "none",
+          }}
+        >
+          {FILTER_TABS.map((tab) => {
+            const active = activeFilter === tab.id;
+            const count = categoryCounts[tab.id];
+            return (
               <button
+                key={tab.id}
                 type="button"
-                onClick={() => setActionError(null)}
-                className="cursor-pointer border-0 bg-transparent text-inherit"
+                onClick={() => setActiveFilter(tab.id)}
+                className={cn(
+                  "tp-press inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full px-2.5 py-1 text-[11.5px] transition-colors outline-none",
+                  active
+                    ? "bg-[#111111] font-medium text-white [.dark_&]:bg-[var(--ink-primary)] [.dark_&]:text-[var(--bg-canvas)]"
+                    : "bg-transparent font-normal text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
+                )}
+                style={{
+                  border: active
+                    ? "0.5px solid transparent"
+                    : "0.5px solid var(--edge-hairline)",
+                }}
               >
-                <X size={14} />
+                <span>{tab.label}</span>
+                {count > 0 ? (
+                  <span className="tp-tabular text-[10.5px] opacity-75">{count}</span>
+                ) : null}
               </button>
-            </div>
-          ) : null}
+            );
+          })}
+        </div>
 
-          {scanNotice ? (
-            <div
-              className="flex items-center justify-between gap-3 rounded-xl px-4 py-2.5"
-              style={{
-                background: "var(--bg-elevated)",
-                border: "0.5px solid var(--edge-hairline)",
-                color: "var(--ink-secondary)",
-                fontSize: 12.5,
-              }}
+        {/* Inline Notice / Error Banner */}
+        {noticeBanner ? (
+          <div
+            className="flex shrink-0 items-center justify-between gap-2 px-4 py-2 text-[11.5px]"
+            style={{
+              borderBottom: "0.5px solid var(--edge-hairline)",
+              background:
+                noticeBanner.kind === "error"
+                  ? "color-mix(in srgb, var(--status-danger) 7%, transparent)"
+                  : "var(--bg-subtle)",
+              color:
+                noticeBanner.kind === "error"
+                  ? "var(--status-danger)"
+                  : "var(--ink-secondary)",
+            }}
+          >
+            <span className="truncate">{noticeBanner.text}</span>
+            <button
+              type="button"
+              onClick={() => setNoticeBanner(null)}
+              className="shrink-0 cursor-pointer border-0 bg-transparent text-inherit opacity-70 hover:opacity-100"
             >
-              <span>{scanNotice}</span>
-              <button
-                type="button"
-                onClick={() => setScanNotice(null)}
-                className="cursor-pointer border-0 bg-transparent text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
-              >
-                <X size={14} />
-              </button>
-            </div>
-          ) : null}
+              <X size={12.5} />
+            </button>
+          </div>
+        ) : null}
 
-          {visibleEntries.length === 0 ? (
-            <EmptyState
-              title={
-                activeFilter === "all"
-                  ? "收件箱很干净"
-                  : `暂无「${FILTER_TABS.find((f) => f.id === activeFilter)?.label ?? ""}」消息`
-              }
-              body="新的程序推送、邀请、审批、外部邮件和助理主动推送都会统一出现在这里。"
-            />
+        {/* Sectioned Scroll List */}
+        <div className="flex-1 overflow-y-auto">
+          {sectionedEntries.length === 0 ? (
+            <div className="flex flex-col items-center justify-center px-6 py-16 text-center">
+              <p className="text-[13px] font-medium text-[var(--ink-secondary)]">
+                {activeFilter === "all"
+                  ? "暂无消息"
+                  : `暂无「${FILTER_TABS.find((f) => f.id === activeFilter)?.label ?? ""}」消息`}
+              </p>
+              <p className="mt-1 text-[11.5px] text-[var(--ink-muted)]">
+                新的审批、邀请、邮件和推送会出现在这里
+              </p>
+            </div>
           ) : (
-            visibleEntries.map((entry) =>
-              entry.entryType === "needs_you"
-                ? renderNeedsYouCard(entry.needsYou)
-                : renderInboxItemCard(entry.item, entry.category),
-            )
+            sectionedEntries.map((section) => (
+              <div key={section.key}>
+                {/* Section Header */}
+                <div
+                  className="sticky top-0 z-10 flex items-center justify-between bg-white/95 px-4 py-1.5 backdrop-blur-xs [.dark_&]:bg-[var(--bg-canvas)]/95"
+                  style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+                >
+                  <span className="text-[11px] font-medium tracking-wide text-[var(--ink-muted)]">
+                    {section.label}
+                  </span>
+                  <span className="tp-tabular text-[10.5px] text-[var(--ink-muted)]">
+                    {section.items.length}
+                  </span>
+                </div>
+
+                {/* Section Rows */}
+                <div>
+                  {section.items.map((entry) => {
+                    const selected = entry.id === selectedEntryId;
+                    const title = getEntryTitle(entry);
+                    const preview = getEntryPreview(entry);
+                    const isRemote =
+                      entry.entryType === "needs_you" && Boolean(entry.needsYou.remoteSessionId);
+                    const isGroupInvite =
+                      entry.entryType === "inbox" &&
+                      entry.category === "invite" &&
+                      entry.item.kind !== "friend_request";
+
+                    return (
+                      <button
+                        key={entry.id}
+                        type="button"
+                        onClick={() => handleSelectEntry(entry)}
+                        className={cn(
+                          "relative flex w-full cursor-pointer items-start gap-2.5 border-0 px-4 py-3 text-left outline-none transition-colors",
+                          selected
+                            ? "bg-[#F5F6F8] [.dark_&]:bg-[var(--bg-raised)]"
+                            : "bg-transparent hover:bg-[#FAFAFB] [.dark_&]:hover:bg-[var(--bg-hover)]",
+                        )}
+                        style={{
+                          borderBottom: "0.5px solid var(--edge-hairline)",
+                        }}
+                      >
+                        {/* Active left 2px indicator */}
+                        {selected ? (
+                          <span
+                            aria-hidden="true"
+                            className="absolute top-0 bottom-0 left-0 w-[2px] bg-[#111111] [.dark_&]:bg-[var(--ink-primary)]"
+                          />
+                        ) : null}
+
+                        {/* Monochrome hairline category icon */}
+                        <span
+                          className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg"
+                          style={{
+                            background: selected ? "var(--bg-canvas)" : "var(--bg-subtle)",
+                            border: "0.5px solid var(--edge-hairline)",
+                            color: "var(--ink-secondary)",
+                          }}
+                        >
+                          <CategoryGlyph
+                            category={entry.category}
+                            size={13.5}
+                            isRemote={isRemote}
+                            isGroupInvite={isGroupInvite}
+                          />
+                        </span>
+
+                        {/* 2-line scannable content */}
+                        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                          <span className="flex items-center justify-between gap-2">
+                            <span
+                              className={cn(
+                                "truncate text-[13px] leading-[1.35]",
+                                entry.unread
+                                  ? "font-semibold text-[var(--ink-primary)]"
+                                  : "font-medium text-[var(--ink-primary)]",
+                              )}
+                            >
+                              {title}
+                            </span>
+                            <span className="flex shrink-0 items-center gap-1.5">
+                              <span className="tp-tabular text-[11px] text-[var(--ink-muted)]">
+                                {formatCompactTime(entry.createdAt)}
+                              </span>
+                              {entry.unread ? (
+                                <span
+                                  aria-label="未读"
+                                  className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#111111] [.dark_&]:bg-[var(--ink-primary)]"
+                                />
+                              ) : null}
+                            </span>
+                          </span>
+
+                          <span className="truncate text-[12px] leading-[1.45] text-[var(--ink-tertiary)]">
+                            {preview}
+                          </span>
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ))
           )}
 
+          {/* Muted items footer drawer */}
           {mutedInboxItems.length > 0 ? (
-            <div className="mt-4">
+            <div className="px-3 py-2.5">
               <button
                 type="button"
                 onClick={() => setShowMutedDrawer((v) => !v)}
-                className="tp-press inline-flex cursor-pointer items-center gap-1.5 rounded-lg border-0 bg-transparent px-2 py-1 text-[var(--ink-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-secondary)]"
-                style={{ fontSize: 12 }}
+                className="tp-press flex w-full cursor-pointer items-center justify-between rounded-md border-0 bg-transparent px-2 py-1.5 text-[11.5px] text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-secondary)]"
               >
-                <BellOff size={12.5} />
-                <span>已折叠「不再推送」的消息（{mutedInboxItems.length}）</span>
-                {showMutedDrawer ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                <span className="inline-flex items-center gap-1.5">
+                  <BellOff size={12} />
+                  <span>已静音（{mutedInboxItems.length}）</span>
+                </span>
+                {showMutedDrawer ? <ChevronUp size={12.5} /> : <ChevronDown size={12.5} />}
               </button>
               {showMutedDrawer ? (
-                <div className="mt-2 flex flex-col gap-2 opacity-75">
+                <div className="mt-1 flex flex-col gap-1">
                   {mutedInboxItems.map((item) => (
                     <div
                       key={`muted:${item.id}`}
-                      className="flex items-center justify-between gap-3 rounded-xl px-3.5 py-2.5"
-                      style={{
-                        background: "var(--bg-elevated)",
-                        border: "0.5px solid var(--edge-hairline)",
-                      }}
+                      className="flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5"
+                      style={{ border: "0.5px solid var(--edge-hairline)" }}
                     >
-                      <div className="min-w-0 flex-1">
-                        <div
-                          className="truncate"
-                          style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-secondary)" }}
-                        >
-                          {item.title || item.fromName || item.summary || "已静音消息"}
-                        </div>
-                      </div>
-                      <div className="flex shrink-0 items-center gap-2">
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => void handleSubmitFeedback(item, "always")}
-                        >
-                          恢复推送
-                        </Button>
-                        {renderDeleteButton(item.id)}
-                      </div>
+                      <span className="truncate text-[12px] text-[var(--ink-secondary)]">
+                        {item.title || item.fromName || item.summary || "已静音消息"}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void handleSubmitFeedback(item, "always")}
+                        className="shrink-0 cursor-pointer border-0 bg-transparent text-[11px] font-medium text-[var(--ink-primary)] hover:underline"
+                      >
+                        恢复
+                      </button>
                     </div>
                   ))}
                 </div>
@@ -1718,7 +1688,12 @@ export function InboxView() {
             </div>
           ) : null}
         </div>
-      </div>
+      </aside>
+
+      {/* Right Pane: Pure White Reading & Action Canvas */}
+      <main className="min-w-0 flex-1 overflow-hidden bg-white [.dark_&]:bg-[var(--bg-canvas)]">
+        {renderDetailPane()}
+      </main>
     </div>
   );
 }

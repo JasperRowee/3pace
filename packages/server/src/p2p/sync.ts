@@ -53,7 +53,7 @@ import {
   type P2pRemoteWakeupPayload,
   unlockThreadOneShotGreenlight,
 } from "../chat-engine.ts";
-import type { ThreePaceStore } from "../db.ts";
+import { type ThreePaceStore, settleStaleRunningLiveTaskCard } from "../db.ts";
 import {
   localizeTeamPermissionsFromP2p,
   makeId,
@@ -1930,6 +1930,14 @@ export class P2pSyncCoordinator {
       this.docTombstones[cleanId] = ts;
       this.atomicWriteJson(this.getDocTombstonesPath(), this.docTombstones);
     }
+  }
+
+  /** Track 0: a doc restored from the local trash is alive again — drop its delete tombstone. */
+  public clearDocTombstone(docId: string): void {
+    const cleanId = docId.trim();
+    if (!cleanId || !(cleanId in this.docTombstones)) return;
+    delete this.docTombstones[cleanId];
+    this.atomicWriteJson(this.getDocTombstonesPath(), this.docTombstones);
   }
 
   public getDocTombstones(): Record<string, number> {
@@ -6669,19 +6677,9 @@ export class P2pSyncCoordinator {
                 (tl.cardMessageId === m.id || (m.liveTaskCard?.taskLineId && tl.id === m.liveTaskCard.taskLineId)),
             );
             if (hasRunningTaskLine) continue;
-            const isStopped = (m.text || "").includes("已手动停止");
-            const nextPhase = isStopped ? ("cancelled" as const) : ("completed" as const);
-            const stepFinalStatus = isStopped ? ("failed" as const) : ("done" as const);
-            m.liveTaskCard = {
-              ...m.liveTaskCard,
-              phase: nextPhase,
-              updatedAt: isStopped ? (m.liveTaskCard.updatedAt ?? m.createdAt ?? nowMs) : nowMs,
-              steps: (m.liveTaskCard.steps ?? []).map((st) =>
-                st.status === "running"
-                  ? { ...st, status: stepFinalStatus, completedAt: st.completedAt ?? nowMs }
-                  : st,
-              ),
-            };
+            const settledCard = settleStaleRunningLiveTaskCard(m, nowMs);
+            if (!settledCard) continue;
+            m.liveTaskCard = settledCard;
             helpers.emitMessage(m);
           }
         }

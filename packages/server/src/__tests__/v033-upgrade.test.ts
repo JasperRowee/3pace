@@ -4,7 +4,7 @@ import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import type { ActionCardPayload, Bot, Group } from "@3pace/shared";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   THREEPACE_PLATFORM_HANDBOOK,
   buildSplitPromptContext,
@@ -25,6 +25,35 @@ import { TOOL_DESCRIPTORS, invokeRegisteredTool } from "../tool-registry.ts";
 const tempDirs: string[] = [];
 const runningServers: RunningThreePaceServer[] = [];
 const extraHttpServers: http.Server[] = [];
+
+// Hermetic live-browser isolation: when the suite is launched from inside a running 3pace
+// desktop app, THREE_PACE_ELECTRON_BRIDGE_URL/TOKEN are inherited and launch/stop calls would be
+// proxied to that real app's Electron browser instead of a test-owned Chrome. Likewise the
+// profile registry defaults to ~/.3pace/browser-profiles.json. Strip/redirect both for every test.
+const origBridgeUrl = process.env.THREE_PACE_ELECTRON_BRIDGE_URL;
+const origBridgeToken = process.env.THREE_PACE_ELECTRON_BRIDGE_TOKEN;
+const origProfilesPath = process.env.THREE_PACE_BROWSER_PROFILES_PATH;
+const browserRegistryDir = fs.mkdtempSync(path.join(os.tmpdir(), "3pace-v033-browser-registry-"));
+
+// Real Chrome is an external prerequisite: resolved once so the live E2E is skipped (visibly) only
+// when no Chrome/Chromium binary exists, and runs fully asserting whenever one is available.
+const chromePath = resolveChromeExecutablePath();
+
+beforeEach(() => {
+  delete process.env.THREE_PACE_ELECTRON_BRIDGE_URL;
+  delete process.env.THREE_PACE_ELECTRON_BRIDGE_TOKEN;
+  process.env.THREE_PACE_BROWSER_PROFILES_PATH = path.join(browserRegistryDir, "browser-profiles.json");
+});
+
+afterAll(() => {
+  if (origBridgeUrl === undefined) delete process.env.THREE_PACE_ELECTRON_BRIDGE_URL;
+  else process.env.THREE_PACE_ELECTRON_BRIDGE_URL = origBridgeUrl;
+  if (origBridgeToken === undefined) delete process.env.THREE_PACE_ELECTRON_BRIDGE_TOKEN;
+  else process.env.THREE_PACE_ELECTRON_BRIDGE_TOKEN = origBridgeToken;
+  if (origProfilesPath === undefined) delete process.env.THREE_PACE_BROWSER_PROFILES_PATH;
+  else process.env.THREE_PACE_BROWSER_PROFILES_PATH = origProfilesPath;
+  fs.rmSync(browserRegistryDir, { recursive: true, force: true });
+});
 
 function makeTempDir(prefix: string): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -355,7 +384,7 @@ describe("3pace v0.3.3 Server Upgrade: Read/Write Framing, Approval Friction Rel
     expect(httpDispatch.body.handoffWorkflowMode).toBe("discuss");
   });
 
-  it("4. Real Chrome + CDP Live Browser E2E: launch -> navigate -> screenshot (>1KB) -> click & type -> verify DOM/title updated -> stop cleanly", async () => {
+  it("4a. Live Browser tools are registered and the URL validator blocks dangerous protocols", () => {
     // Verify browser tools are registered in TOOL_DESCRIPTORS
     const toolNames = TOOL_DESCRIPTORS.map((t) => t.name);
     expect(toolNames).toContain("browser_navigate");
@@ -367,13 +396,9 @@ describe("3pace v0.3.3 Server Upgrade: Read/Write Framing, Approval Friction Rel
     expect(validateBrowserUrl("file:///etc/passwd").ok).toBe(false);
     expect(validateBrowserUrl("javascript:alert(1)").ok).toBe(false);
     expect(validateBrowserUrl("http://127.0.0.1:19300").ok).toBe(true);
+  });
 
-    const chromePath = resolveChromeExecutablePath();
-    if (!chromePath) {
-      // Skip live Chrome spawn only if Chrome is genuinely unavailable in CI
-      return;
-    }
-
+  it.skipIf(!chromePath)("4. Real Chrome + CDP Live Browser E2E: launch -> navigate -> screenshot (>1KB) -> click & type -> verify DOM/title updated -> stop cleanly", async () => {
     // Start local ephemeral HTTP test page with clickable button & input that updates document.title
     const htmlPage = `<!doctype html>
 <html>

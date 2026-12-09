@@ -5,23 +5,19 @@ import {
   normalizeFileAccessLevel,
   type DocItem,
   type DocKind,
+  type EditorKind,
+  type EditorSaveState,
+  type EditorShellMoreAction,
   type LocalFileNode,
   type MountedFolder,
   type Project,
   type UserProfile,
 } from "@3pace/shared";
-import { Button, IconButton, SplitPane, cn } from "@3pace/ui";
+import { Button, SplitPane } from "@3pace/ui";
 import {
-  ArrowLeft,
-  Check,
-  Copy,
   ExternalLink,
   FileText,
   Globe,
-  Lock,
-  MessageSquareShare,
-  PanelLeft,
-  Trash2,
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -43,6 +39,12 @@ import { PdfFileViewer } from "./docs/PdfFileViewer.tsx";
 import { PdfTemplateEditor } from "./docs/PdfTemplateEditor.tsx";
 import { SheetEditor } from "./docs/SheetEditor.tsx";
 import { UiDesignCanvas } from "./docs/UiDesignCanvas.tsx";
+import { EditorShell } from "./docs/shell/EditorShell.tsx";
+import { InlineDiffGutter } from "./docs/shell/InlineDiffGutter.tsx";
+import { VersionsPopover } from "./docs/shell/VersionsPopover.tsx";
+import { useEditorShellHistoryHost } from "./docs/shell/editorShellBridge.tsx";
+import { useHeadVersionId } from "./docs/shell/headVersion.ts";
+import { countPendingHunks } from "../lib/docVaultApi.ts";
 import { DOC_KIND_LABEL, getDefaultDocCreatePayload, isFileDoc, isFolderDoc } from "./docs/docTemplates.ts";
 
 const API_ORIGIN =
@@ -172,8 +174,6 @@ export function DocsWorkspaceView() {
   const [aiWidth, setAiWidth] = useState(344);
   const [shareOpen, setShareOpen] = useState(false);
   const [deletingDoc, setDeletingDoc] = useState(false);
-  const [confirmDeleteDoc, setConfirmDeleteDoc] = useState(false);
-  const [copiedActiveDoc, setCopiedActiveDoc] = useState(false);
   const [workspaceNotice, setWorkspaceNotice] = useState<{ tone: "err" | "info"; text: string } | null>(null);
 
   const prevDocIdRef = useRef<string | null>(activeDocId);
@@ -270,7 +270,6 @@ export function DocsWorkspaceView() {
 
   useEffect(() => {
     flushTitleEdit();
-    setConfirmDeleteDoc(false);
     setTitleDraft(activeDoc?.title ?? "");
   }, [activeDoc?.id, flushTitleEdit]);
 
@@ -447,9 +446,31 @@ export function DocsWorkspaceView() {
     [activeDoc, snapshot.me, snapshot.projects],
   );
 
+  const [versionsOpen, setVersionsOpen] = useState(false);
+  useEffect(() => setVersionsOpen(false), [activeDoc?.id]);
+  const { history: shellHistory, Provider: ShellHistoryProvider } = useEditorShellHistoryHost();
+  const activeDocDraft = draft;
+  const shellDocId = isCodeMode ? (activeLocalFile?.node.absolutePath ?? activeFolder?.id ?? "") : (activeDoc?.id ?? "");
+  const shellEditorKind: EditorKind = isCodeMode ? "code" : activeDoc && isFileDoc(activeDoc) ? "file" : ((activeDoc?.kind ?? "doc") as EditorKind);
+  const shellSave: EditorSaveState =
+    isCodeMode
+      ? { status: "saved" }
+      : activeDocDraft?.status === "failed"
+        ? { status: "error", error: "保存失败" }
+        : activeDocDraft?.status === "saving" || shellHistory.saving
+          ? { status: "saving" }
+          : { status: "saved" };
+  const activeDocReviews = useMemo(
+    () =>
+      activeDoc
+        ? (snapshot.reviewDiffs ?? []).filter((r) => r.docId === activeDoc.id && (r.status === "pending" || r.status === "partial"))
+        : [],
+    [snapshot.reviewDiffs, activeDoc?.id],
+  );
+  const pendingReviewCount = activeDoc ? countPendingHunks(snapshot.reviewDiffs, activeDoc.id) : 0;
+
   const handleDeleteActiveDoc = async () => {
     if (!activeDoc || activeDocIsRemote || deletingDoc) return;
-    setConfirmDeleteDoc(false);
     setDeletingDoc(true);
     try {
       const res = await fetch(`${API_ORIGIN}/api/docs/${encodeURIComponent(activeDoc.id)}`, {
@@ -467,6 +488,26 @@ export function DocsWorkspaceView() {
       setDeletingDoc(false);
     }
   };
+  const handleCopyActiveDoc = async () => {
+    if (!activeDoc) return;
+    const res = await copyItemsToSystemClipboard({
+      docIds: [activeDoc.id],
+      fallbackText: activeDoc.content || activeDoc.title,
+    });
+    showWorkspaceNotice(res.ok ? "info" : "err", res.ok ? "已复制 1 个文件，可直接 ⌘V 粘贴" : res.error || "复制失败");
+  };
+  const headVersionId = useHeadVersionId(!isCodeMode && activeDoc ? activeDoc.id : null);
+
+  const shellMoreActions: EditorShellMoreAction[] =
+    isCodeMode || !activeDoc
+      ? []
+      : [
+          { id: "copy", label: "复制文件", onSelect: () => void handleCopyActiveDoc() },
+          ...(!activeDocIsRemote
+            ? [{ id: "delete" as const, label: deletingDoc ? "删除中…" : "移入回收站", danger: true, onSelect: () => void handleDeleteActiveDoc() }]
+            : []),
+        ];
+
   const sharedWithMeDocs = useMemo(() => {
     const q = sharedQuery.trim().toLowerCase();
     return snapshot.docs
@@ -682,232 +723,67 @@ export function DocsWorkspaceView() {
         className="flex flex-1 min-w-0 flex-col h-full overflow-hidden"
         style={{ background: "var(--bg-canvas)" }}
       >
-        <header
-          className="app-drag-region flex h-[48px] shrink-0 items-center justify-between gap-3 pr-3 pl-3.5"
-          style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
-        >
-          <div className="app-no-drag flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
-            <IconButton
-              label={leftTreeVisible ? "收起导航栏" : "展开导航栏"}
-              size="sm"
-              active={leftTreeVisible}
-              onClick={() => setLeftTreeVisible((v) => !v)}
-            >
-              <PanelLeft size={14.5} />
-            </IconButton>
-
-            <button
-              type="button"
-              title={activeDocParentFolder ? `返回「${activeDocParentFolder.title}」(⌘[)` : "返回全部文档 (⌘[)"}
-              className="tp-press inline-flex h-7 max-w-[180px] shrink-0 items-center gap-1 rounded-[7px] px-2 transition-colors hover:bg-[var(--bg-subtle)] whitespace-nowrap cursor-pointer"
-              style={{ fontSize: 12.5, fontWeight: 480, color: "var(--ink-secondary)" }}
-              onClick={handleReturnToWall}
-            >
-              <ArrowLeft size={13} strokeWidth={1.8} className="shrink-0" />
-              <span className="truncate">{activeDocParentFolder ? activeDocParentFolder.title : "全部文档"}</span>
-            </button>
-
-            <span className="mx-0.5 h-3.5 w-[0.5px] shrink-0" style={{ background: "var(--edge-hairline)" }} />
-
-            {isCodeMode ? (
-              <>
-                <span
-                  className="min-w-0 truncate"
-                  style={{ fontSize: 14, fontWeight: 550, letterSpacing: "-0.01em" }}
-                >
-                  {activeLocalFile ? activeLocalFile.node.name : (activeFolder?.name ?? "代码工作区")}
-                </span>
-                <span className="shrink-0" style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-muted)" }}>
-                  代码 IDE · {activeLocalFile?.folderName ?? activeFolder?.name ?? ""}
-                </span>
-              </>
-            ) : activeDoc ? (
-              <>
-                <input
-                  type="text"
-                  aria-label="标题"
-                  value={titleDraft}
-                  readOnly={activeDocReadOnly}
-                  onChange={(e) => handleTitleChange(e.target.value)}
-                  onBlur={flushTitleEdit}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-                      flushTitleEdit();
-                      e.currentTarget.blur();
-                    }
-                  }}
-                  size={Math.max(4, Math.min(28, titleDraft.length + 2))}
-                  className="min-w-0 shrink truncate rounded-[7px] border-0 bg-transparent px-1.5 py-0.5 outline-none transition-colors hover:bg-[var(--bg-subtle)] focus:bg-[var(--bg-subtle)]"
-                  style={{
-                    fontSize: 14,
-                    fontWeight: 550,
-                    letterSpacing: "-0.01em",
-                    color: "var(--ink-primary)",
-                    maxWidth: 320,
-                  }}
-                />
-                <span className="shrink-0" style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-muted)" }}>
-                  {KIND_LABEL[activeDoc.kind] ?? activeDoc.kind}
-                </span>
-                {activeDocMeta ? (
-                  <span
-                    className="hidden shrink-0 items-center gap-1.5 sm:inline-flex"
-                    style={{ fontSize: 11.5, color: "var(--ink-muted)" }}
-                  >
-                    <span>·</span>
-                    <span>{activeDocMeta.badgeText}</span>
-                    {activeDocMeta.roleLabel ? (
-                      <span
-                        className="rounded-full px-1.5 py-[1px]"
-                        style={{
-                          fontSize: 10.5,
-                          fontWeight: 500,
-                          background: "var(--bg-subtle)",
-                          color: "var(--ink-secondary)",
-                        }}
-                      >
-                        {activeDocMeta.roleLabel}
-                      </span>
-                    ) : null}
-                  </span>
-                ) : null}
-              </>
-            ) : null}
-          </div>
-
-          <div className="app-no-drag flex shrink-0 items-center gap-1">
-            {activeLocalFile ? (
+        <EditorShell
+          docId={shellDocId}
+          editorKind={shellEditorKind}
+          title={isCodeMode ? (activeLocalFile ? activeLocalFile.node.name : (activeFolder?.name ?? "代码工作区")) : activeDoc ? titleDraft : "文档"}
+          titleEditable={!isCodeMode && Boolean(activeDoc)}
+          readOnly={!isCodeMode && activeDocReadOnly}
+          readOnlyReason={activeDocIsRemote ? "remote" : activeDocReadOnly ? "shared_viewer" : null}
+          save={shellSave}
+          history={shellHistory}
+          headVersionId={headVersionId}
+          pendingReviewCount={isCodeMode ? 0 : pendingReviewCount}
+          aiPanelOpen={docsAiPanelOpen}
+          treeOpen={leftTreeVisible}
+          kindLabel={isCodeMode ? "代码 IDE" : activeDoc ? (KIND_LABEL[activeDoc.kind] ?? activeDoc.kind) : undefined}
+          metaText={
+            isCodeMode
+              ? (activeLocalFile?.folderName ?? activeFolder?.name ?? null)
+              : activeDocMeta
+                ? [activeDocMeta.badgeText, activeDocMeta.roleLabel].filter(Boolean).join(" · ")
+                : null
+          }
+          backLabel={activeDocParentFolder?.title}
+          onTitleInput={handleTitleChange}
+          onTitleCommit={(next) => {
+            handleTitleChange(next);
+            flushTitleEdit();
+          }}
+          onToggleTree={() => setLeftTreeVisible((v) => !v)}
+          onBack={handleReturnToWall}
+          onToggleAi={() => setDocsAiPanelOpen(!docsAiPanelOpen)}
+          onOpenVersions={() => {
+            if (!isCodeMode && activeDoc) setVersionsOpen((v) => !v);
+          }}
+          onOpenShare={!isCodeMode && activeDoc && !activeDocReadOnly ? () => setShareOpen(true) : undefined}
+          onRetrySave={activeDoc && activeDocDraft?.status === "failed" ? () => void updateDocOptimistic(activeDoc.id, activeDocDraft.patch) : undefined}
+          moreActions={shellMoreActions}
+          toolbar={
+            activeLocalFile ? (
               <button
                 type="button"
-                className="tp-press inline-flex h-7 items-center gap-1.5 rounded-[7px] px-2.5 transition-colors hover:bg-[var(--bg-subtle)]"
+                className="tp-press inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[7px] border-0 bg-transparent px-2.5 transition-colors hover:bg-[var(--bg-subtle)]"
                 style={{ fontSize: 12.5, fontWeight: 450, color: "var(--ink-secondary)" }}
                 onClick={() => void handleOpenExternalLocalFile(activeLocalFile.node.absolutePath)}
               >
                 <ExternalLink size={13.5} strokeWidth={1.65} />
                 <span>外部打开</span>
               </button>
-            ) : !isCodeMode && activeDoc ? (
-              <>
-                <button
-                  type="button"
-                  title={copiedActiveDoc ? "已复制，可直接 ⌘V 粘贴" : "复制当前文件（可直接 ⌘V 粘贴）"}
-                  className="tp-press inline-flex h-7 items-center gap-1 rounded-[7px] px-2.5 transition-colors hover:bg-[var(--bg-subtle)] cursor-pointer"
-                  style={{
-                    fontSize: 12.5,
-                    fontWeight: 450,
-                    color: copiedActiveDoc ? "var(--status-online)" : "var(--ink-secondary)",
-                    background: copiedActiveDoc ? "rgba(22, 163, 74, 0.08)" : undefined,
-                  }}
-                  onClick={async () => {
-                    const res = await copyItemsToSystemClipboard({
-                      docIds: [activeDoc.id],
-                      fallbackText: activeDoc.content || activeDoc.title,
-                    });
-                    if (res.ok) {
-                      setCopiedActiveDoc(true);
-                      showWorkspaceNotice("info", "已复制 1 个文件，可直接 ⌘V 粘贴");
-                      window.setTimeout(() => setCopiedActiveDoc(false), 1800);
-                    } else {
-                      showWorkspaceNotice("err", res.error || "复制失败");
-                    }
-                  }}
-                >
-                  {copiedActiveDoc ? <Check size={13} strokeWidth={2.2} /> : <Copy size={13} strokeWidth={1.65} />}
-                  <span>{copiedActiveDoc ? "已复制" : "复制"}</span>
-                </button>
-                {activeDocReadOnly ? (
-                  <span
-                    className="inline-flex h-7 items-center gap-1.5 rounded-[7px] px-2.5"
-                    style={{
-                      fontSize: 12,
-                      fontWeight: 450,
-                      color: "var(--ink-muted)",
-                      background: "var(--bg-subtle)",
-                    }}
-                  >
-                    <Lock size={12.5} strokeWidth={1.65} />
-                    <span>只读共享</span>
-                  </span>
-                ) : (
-                  <button
-                    type="button"
-                    className="tp-press inline-flex h-7 items-center gap-1.5 rounded-[7px] px-2.5 transition-colors hover:bg-[var(--bg-subtle)]"
-                    style={{ fontSize: 12.5, fontWeight: 450, color: "var(--ink-secondary)" }}
-                    onClick={() => setShareOpen(true)}
-                  >
-                    {activeDoc.visibility === "shared" ? (
-                      <Globe size={13.5} strokeWidth={1.65} />
-                    ) : (
-                      <Lock size={13.5} strokeWidth={1.65} />
-                    )}
-                    <span>
-                      {activeDoc.visibility === "shared" && activeDoc.grants.length > 0
-                        ? `分享 / 权限 · ${activeDoc.grants.length}`
-                        : "分享 / 权限"}
-                    </span>
-                  </button>
-                )}
-                {!activeDocIsRemote ? (
-                  confirmDeleteDoc ? (
-                    <div className="inline-flex h-7 items-center gap-1 rounded-[7px] px-1.5" style={{ background: "var(--bg-subtle)" }}>
-                      <span className="px-1 text-[11.5px]" style={{ color: "var(--ink-secondary)" }}>
-                        确认删除？
-                      </span>
-                      <button
-                        type="button"
-                        disabled={deletingDoc}
-                        onClick={() => void handleDeleteActiveDoc()}
-                        className="rounded px-2 py-0.5 text-[11px] font-medium text-white cursor-pointer border-0"
-                        style={{ background: "var(--status-danger)" }}
-                      >
-                        {deletingDoc ? "删除中…" : "确认"}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={deletingDoc}
-                        onClick={() => setConfirmDeleteDoc(false)}
-                        className="rounded px-1.5 py-0.5 text-[11px] cursor-pointer border-0 bg-transparent hover:bg-black/5"
-                        style={{ color: "var(--ink-secondary)" }}
-                      >
-                        取消
-                      </button>
-                    </div>
-                  ) : (
-                    <button
-                      type="button"
-                      disabled={deletingDoc}
-                      title="删除文档"
-                      className="tp-press inline-flex h-7 items-center gap-1 rounded-[7px] px-2 transition-colors hover:bg-[var(--bg-subtle)]"
-                      style={{ fontSize: 12, fontWeight: 450, color: "var(--ink-tertiary)" }}
-                      onClick={() => setConfirmDeleteDoc(true)}
-                    >
-                      <Trash2 size={13} strokeWidth={1.65} />
-                      <span>删除</span>
-                    </button>
-                  )
-                ) : null}
-              </>
-            ) : null}
-            {isCodeMode || activeDoc ? (
-              <button
-                type="button"
-                className={cn(
-                  "tp-press inline-flex h-7 items-center gap-1.5 rounded-[7px] px-2.5 transition-colors",
-                  docsAiPanelOpen ? "bg-[var(--bg-raised)]" : "hover:bg-[var(--bg-subtle)]",
-                )}
-                style={{
-                  fontSize: 12.5,
-                  fontWeight: docsAiPanelOpen ? 500 : 450,
-                  color: docsAiPanelOpen ? "var(--ink-primary)" : "var(--ink-secondary)",
-                }}
-                onClick={() => setDocsAiPanelOpen(!docsAiPanelOpen)}
-              >
-                <MessageSquareShare size={13.5} strokeWidth={1.65} />
-                <span>问 AI</span>
-              </button>
-            ) : null}
-          </div>
-        </header>
+            ) : null
+          }
+        >
+        <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+        {versionsOpen && !isCodeMode && activeDoc ? (
+          <VersionsPopover
+            docId={activeDoc.id}
+            headVersionId={headVersionId}
+            readOnly={activeDocReadOnly}
+            onClose={() => setVersionsOpen(false)}
+            onRestored={() => void refreshSnapshot()}
+          />
+        ) : null}
+        {!isCodeMode && activeDoc && !activeDocReadOnly ? <InlineDiffGutter reviews={activeDocReviews} /> : null}
 
         {workspaceNotice ? (
           <div
@@ -930,6 +806,7 @@ export function DocsWorkspaceView() {
           </div>
         ) : null}
 
+        <ShellHistoryProvider>
         {isCodeMode ? (
           <CodeIdeEditor
             selected={activeLocalFile}
@@ -944,21 +821,12 @@ export function DocsWorkspaceView() {
           activeDoc.kind === "sheet" ? (
             <SheetEditor key={activeDoc.id} doc={activeDoc} readOnly={activeDocReadOnly} />
           ) : activeDoc.kind === "pdf" ? (
-            <PdfFileViewer
-              doc={activeDoc}
-              readOnly={activeDocReadOnly}
-              onOpenShare={!activeDocReadOnly ? () => setShareOpen(true) : undefined}
-            />
+            <PdfFileViewer doc={activeDoc} readOnly={activeDocReadOnly} />
           ) : isFileDoc(activeDoc) ? (
             <ArchiveFileViewer
               key={activeDoc.id}
               doc={activeDoc}
               readOnly={activeDocReadOnly}
-              onOpenShare={!activeDocReadOnly ? () => setShareOpen(true) : undefined}
-              onRenameTitle={async (nextTitle) => {
-                setTitleDraft(nextTitle);
-                await updateDocOptimistic(activeDoc.id, { title: nextTitle });
-              }}
             />
           ) : activeDoc.kind === "pdf_template" ? (
             <PdfTemplateEditor doc={activeDoc} readOnly={activeDocReadOnly} />
@@ -997,6 +865,9 @@ export function DocsWorkspaceView() {
             />
           </div>
         )}
+        </ShellHistoryProvider>
+        </div>
+        </EditorShell>
       </div>
 
       {/* Right Side AI Panel (Directly Summon ANY Group or Bot DM!) */}

@@ -1,5 +1,5 @@
-import { DocSaveStatus } from "./DocSaveStatus";
 import type { CellAlign, DocItem, SheetTab } from "@3pace/shared";
+import { useEditorShellHistory } from "./shell/editorShellBridge.tsx";
 import { cn } from "@3pace/ui";
 import { GripVertical, Plus, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -646,6 +646,12 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
     setFormulaEdit(null);
     void updateDocOptimistic(doc.id, { sheets: nextSheets });
   }, [doc.id, maxUndoEntries, readOnly, sheets, updateDocOptimistic]);
+  useEditorShellHistory({
+    canUndo: !readOnly && undoStack.length > 0,
+    canRedo: !readOnly && redoStack.length > 0,
+    onUndo: handleUndo,
+    onRedo: handleRedo,
+  });
 
   const commitActiveEdit = useCallback(
     (edit: ActiveCellEdit | null, move?: "down" | "right" | "left") => {
@@ -1437,8 +1443,8 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
 
   const gridLineColor = isDark ? "rgba(255,255,255,0.07)" : "rgba(0,0,0,0.06)";
   const headerBg = isDark ? "#1A1B1E" : "#FAFAFA";
-  const headerActiveBg = isDark ? "rgba(26,115,232,0.22)" : "#E8F0FE";
-  const headerActiveInk = isDark ? "#93C5FD" : "#1A73E8";
+  const headerActiveBg = isDark ? "color-mix(in srgb, var(--ink-primary) 22%, transparent)" : "var(--bg-raised)";
+  const headerActiveInk = "var(--ink-primary)";
 
   return (
     <div
@@ -1458,8 +1464,6 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
         primaryCell={primaryCell}
         formulaValue={formulaBarValue}
         frozenFirstRow={activeTab.frozenRows > 0}
-        canUndo={undoStack.length > 0}
-        canRedo={redoStack.length > 0}
         canDeleteRow={activeTab.rows.length - (maxR - minR + 1) >= 1}
         canDeleteCol={colCount - (maxC - minC + 1) >= 1}
         importing={importingXlsx}
@@ -1469,8 +1473,6 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
         onCopySheet={() => void handleCopySheet()}
         onForwardSheet={handleForwardSheet}
         onExportPdf={() => void handleExportPdf()}
-        onUndo={handleUndo}
-        onRedo={handleRedo}
         onFormulaFocus={() => {
           if (editingCell) {
             formulaEditRef.current = editingCell;
@@ -1543,13 +1545,13 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
         <div
           className="flex shrink-0 items-center justify-between gap-3 px-4 py-1.5"
           style={{
-            background: isDark ? "rgba(26,115,232,0.14)" : "#EDF2FA",
-            borderBottom: isDark ? "1px solid rgba(96,165,250,0.25)" : "1px solid #D3E3FD",
+            background: isDark ? "color-mix(in srgb, var(--ink-primary) 14%, transparent)" : "var(--bg-raised)",
+            borderBottom: "0.5px solid var(--edge-strong)",
             fontSize: 12,
           }}
         >
           <div className="flex min-w-0 items-center gap-2">
-            <span className="font-semibold" style={{ color: isDark ? "#93C5FD" : "#1A73E8" }}>
+            <span className="font-semibold" style={{ color: "var(--ink-primary)" }}>
               AI 待确认表格改动
             </span>
             <span className="truncate" style={{ color: "var(--ink-secondary)" }}>
@@ -1560,8 +1562,8 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
             <button
               type="button"
               onClick={() => void resolveReview(pendingReview.id, "accepted")}
-              className="rounded-full px-2.5 py-0.5 text-[11.5px] font-medium text-white cursor-pointer"
-              style={{ background: "#1A73E8" }}
+              className="rounded-full px-2.5 py-0.5 text-[11.5px] font-medium text-[var(--accent-ink)] cursor-pointer"
+              style={{ background: "var(--accent)" }}
             >
               接受
             </button>
@@ -1643,7 +1645,7 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
                   className="flex h-full w-[284px] shrink-0 flex-col rounded-[14px] transition-colors"
                   style={{
                     background: isDropTarget ? "var(--bg-hover)" : "var(--bg-panel)",
-                    border: isDropTarget ? "1.5px solid #1A73E8" : "0.5px solid var(--edge-hairline)",
+                    border: isDropTarget ? "1.5px solid var(--ink-primary)" : "0.5px solid var(--edge-hairline)",
                   }}
                 >
                   {/* Lane Header */}
@@ -1866,9 +1868,9 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
                           });
                         }}
                         onClick={(e) => e.stopPropagation()}
-                        className="absolute right-0 top-0 bottom-0 w-[6px] cursor-col-resize hover:bg-[#1A73E8]/50"
+                        className="absolute right-0 top-0 bottom-0 w-[6px] cursor-col-resize hover:bg-[var(--ink-tertiary)]"
                         style={{
-                          background: resizingCol?.col === c ? "#1A73E8" : undefined,
+                          background: resizingCol?.col === c ? "var(--accent)" : undefined,
                         }}
                       />
                     </div>
@@ -2042,24 +2044,24 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
                             cursor: isEditing ? "text" : "cell",
                           }}
                         >
-                          {/* Selection Fill & Crisp #1A73E8 Perimeter Overlay */}
+                          {/* Selection Fill & Crisp var(--ink-primary) Perimeter Overlay */}
                           {inSel && !isEditing ? (
                             <div
                               className="pointer-events-none absolute inset-0"
                               style={{
                                 background:
                                   minR !== maxR || minC !== maxC
-                                    ? "rgba(26, 115, 232, 0.08)"
+                                    ? "var(--selection-bg)"
                                     : isPrimary
-                                      ? "rgba(26, 115, 232, 0.04)"
-                                      : "rgba(26, 115, 232, 0.08)",
-                                borderTop: isTopEdge ? "1.5px solid #1A73E8" : undefined,
-                                borderBottom: isBottomEdge ? "1.5px solid #1A73E8" : undefined,
-                                borderLeft: isLeftEdge ? "1.5px solid #1A73E8" : undefined,
-                                borderRight: isRightEdge ? "1.5px solid #1A73E8" : undefined,
+                                      ? "var(--selection-bg)"
+                                      : "var(--selection-bg)",
+                                borderTop: isTopEdge ? "1.5px solid var(--ink-primary)" : undefined,
+                                borderBottom: isBottomEdge ? "1.5px solid var(--ink-primary)" : undefined,
+                                borderLeft: isLeftEdge ? "1.5px solid var(--ink-primary)" : undefined,
+                                borderRight: isRightEdge ? "1.5px solid var(--ink-primary)" : undefined,
                                 boxShadow:
                                   isPrimary && (minR !== maxR || minC !== maxC)
-                                    ? "inset 0 0 0 1.5px #1A73E8"
+                                    ? "inset 0 0 0 1.5px var(--ink-primary)"
                                     : undefined,
                               }}
                             >
@@ -2082,7 +2084,7 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
                                   }}
                                   className="pointer-events-auto absolute -right-[4px] -bottom-[4px] h-[8px] w-[8px] rounded-[1px] cursor-crosshair"
                                   style={{
-                                    background: "#1A73E8",
+                                    background: "var(--accent)",
                                     border: "1px solid #FFFFFF",
                                     zIndex: 6,
                                   }}
@@ -2095,8 +2097,8 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
                             <div
                               className="pointer-events-none absolute inset-0"
                               style={{
-                                background: "rgba(26, 115, 232, 0.08)",
-                                border: "1px dashed #1A73E8",
+                                background: "var(--selection-bg)",
+                                border: "1px dashed var(--ink-primary)",
                                 zIndex: 3,
                               }}
                             />
@@ -2140,7 +2142,7 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
                                 textAlign: align,
                                 background: isDark ? "#1E2025" : "#FFFFFF",
                                 color: isDark ? "#F9FAFB" : "#1F1F1F",
-                                boxShadow: "inset 0 0 0 2px #1A73E8",
+                                boxShadow: "inset 0 0 0 2px var(--ink-primary)",
                                 fontWeight: cell.bold ? 600 : 400,
                                 fontStyle: cell.italic ? "italic" : "normal",
                               }}
@@ -2244,13 +2246,13 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
                   fontSize: 12,
                   fontWeight: active ? 600 : 450,
                   background: active ? (isDark ? "#1C1D21" : "#FFFFFF") : "transparent",
-                  color: active ? (isDark ? "#93C5FD" : "#1A73E8") : isDark ? "#9CA3AF" : "#5F6368",
+                  color: active ? ("var(--ink-primary)") : isDark ? "#9CA3AF" : "#5F6368",
                   border: active
                     ? isDark
                       ? "1px solid rgba(255,255,255,0.1)"
                       : "1px solid #DADCE0"
                     : "1px solid transparent",
-                  borderBottom: active ? "2px solid #1A73E8" : undefined,
+                  borderBottom: active ? "2px solid var(--ink-primary)" : undefined,
                 }}
               >
                 {isRenaming ? (
@@ -2318,7 +2320,6 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
             </span>
           </div>
 
-          <DocSaveStatus id={doc.id} readOnly={readOnly} />
 
           {!readOnly ? (
             <button

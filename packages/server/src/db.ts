@@ -8,6 +8,7 @@ import {
   type AppBootstrapSnapshot,
   type CoreWorkflowRhythm,
   type Friend,
+  type LiveTaskCardPayload,
   type Message,
   type MiniAppAutomation,
   type MiniAppItem,
@@ -25,6 +26,8 @@ import {
 import { buildBundledAaModels, hasLegacyFakeAaScores, sanitizeModelDomainPrefs } from "./ai/aa-sync.ts";
 import { externalizeInlineAvatar } from "./attachments.ts";
 import { createBuiltInMcpPresets, createInitialSeed } from "./seed.ts";
+import { DocVault, isVaultPlanEmpty, type ProvenanceRow, type TrashStage, type VaultPlan, type VaultWriteContext, type VersionMeta } from "./vault/doc-vault.ts";
+import { migrateVault } from "./vault/schema-v1.ts";
 
 export { externalizeInlineAvatar } from "./attachments.ts";
 import {
@@ -609,6 +612,23 @@ export interface StoreHelpers {
   getReviewSheets: (reviewId: string) => SheetTab[] | null;
   saveCardOp: (cardId: string, op: PendingCardOp) => void;
   popCardOp: (cardId: string) => PendingCardOp | null;
+  /** Track 0: attaches actor/force/review metadata to the version written for `docId` (or all docs when omitted). */
+  setVersionMeta: (meta: VersionMeta, docId?: string) => void;
+  /** Track 0: pre-allocates the id of the version that will be written for `docId` in this mutate (forces a version). */
+  allocateVersionId: (docId: string, meta?: Omit<VersionMeta, "versionId">) => string;
+  /** Track 0: stages docs (already removed from snap.docs by the caller) into the 30-day trash in the same transaction. */
+  trashDocs: (entries: TrashStage[]) => void;
+  /** Track 0: stages trash rows to delete (docs restored into snap.docs by the caller). */
+  untrashDocs: (docIds: string[]) => void;
+  /** Track 0: stages legacy-archive provenance rows; written in the same transaction as the docs. */
+  recordProvenance: (rows: ProvenanceRow[]) => void;
+  /** Track 0: true when the vault (versions/trash) is available. */
+  vaultEnabled: boolean;
+  /**
+   * Track 0: writes a version for the doc's last COMMITTED body (i.e. before this mutate's edits) if it is not
+   * versioned yet, and returns that version id (null when the vault is unavailable or the doc is new).
+   */
+  checkpointDoc: (docId: string, reason?: string) => string | null;
 }
 
 export function resolveDataDir(explicitDir?: string): string {
@@ -650,6 +670,57 @@ function sweepRunningToolCallsOnMessage(msg: Message, now: number): boolean {
     }
   }
   return changed;
+}
+
+/**
+ * Settle a stale `liveTaskCard` whose `phase === "running"` on boot or idle sweep.
+ *
+ * - Never stamp an interrupted/unfinished task (any step !== "done") or a card lacking real
+ *   final output text (`!text.trim()` or `text.trim() === card.title.trim()`) as `"completed"`.
+ * - Instead mark it `"cancelled"`, preserve its original `updatedAt`, and revert any `"running"`
+ *   step to `"pending"` (or `"failed"` when explicitly marked `"已手动停止"`), leaving `"done"`
+ *   steps intact.
+ * - Only mark `"completed"` when ALL steps are already `"done"` AND real final output exists.
+ */
+export function settleStaleRunningLiveTaskCard(
+  msg: Message,
+  now: number,
+): LiveTaskCardPayload | null {
+  const card = msg.liveTaskCard;
+  if (!card || card.phase !== "running") return null;
+  const trimmedText = (msg.text ?? "").trim();
+  const isStopped = trimmedText.includes("已手动停止");
+  const hasUnfinishedSteps =
+    Array.isArray(card.steps) &&
+    card.steps.length > 0 &&
+    card.steps.some((s) => s.status !== "done");
+  const lacksRealOutput = !trimmedText || trimmedText === (card.title ?? "").trim();
+
+  if (isStopped || hasUnfinishedSteps || lacksRealOutput) {
+    const nextUpdatedAt = card.updatedAt ?? msg.createdAt ?? now;
+    const runningStepNextStatus = isStopped ? ("failed" as const) : ("pending" as const);
+    return {
+      ...card,
+      phase: "cancelled",
+      updatedAt: nextUpdatedAt,
+      steps: (card.steps ?? []).map((s) =>
+        s.status === "running"
+          ? {
+              ...s,
+              status: runningStepNextStatus,
+              ...(isStopped ? { completedAt: s.completedAt ?? nextUpdatedAt } : {}),
+            }
+          : s,
+      ),
+    };
+  }
+
+  return {
+    ...card,
+    phase: "completed",
+    updatedAt: now,
+    steps: card.steps ?? [],
+  };
 }
 
 /**
@@ -695,13 +766,9 @@ export function cleanupStaleP2pLiveMessages(snap: AppBootstrapSnapshot): boolean
 
       if (isStreaming || m.liveTaskCard?.phase === "running") {
         m.streaming = false;
-        if (m.liveTaskCard?.phase === "running") {
-          const isStopped = (m.text || "").includes("已手动停止");
-          m.liveTaskCard = {
-            ...m.liveTaskCard,
-            phase: isStopped ? "cancelled" : "completed",
-            updatedAt: isStopped ? (m.liveTaskCard.updatedAt ?? m.createdAt ?? now) : now,
-          };
+        const settledCard = settleStaleRunningLiveTaskCard(m, now);
+        if (settledCard) {
+          m.liveTaskCard = settledCard;
         }
         changed = true;
       }
@@ -739,21 +806,11 @@ export function cleanupHistoricalMessagesOnBoot(snap: AppBootstrapSnapshot): boo
       if (!m || typeof m.id !== "string") continue;
 
       if (m.streaming !== true && m.liveTaskCard?.phase === "running") {
-        const isStopped = (m.text || "").includes("已手动停止");
-        const nextPhase = isStopped ? ("cancelled" as const) : ("completed" as const);
-        const nextUpdatedAt = isStopped ? (m.liveTaskCard.updatedAt ?? m.createdAt ?? now) : now;
-        const stepFinalStatus = isStopped ? ("failed" as const) : ("done" as const);
-        m.liveTaskCard = {
-          ...m.liveTaskCard,
-          phase: nextPhase,
-          updatedAt: nextUpdatedAt,
-          steps: (m.liveTaskCard.steps ?? []).map((s) =>
-            s.status === "running"
-              ? { ...s, status: stepFinalStatus, completedAt: s.completedAt ?? nextUpdatedAt }
-              : s,
-          ),
-        };
-        changed = true;
+        const settledCard = settleStaleRunningLiveTaskCard(m, now);
+        if (settledCard) {
+          m.liveTaskCard = settledCard;
+          changed = true;
+        }
       }
       if (m.streaming !== true && sweepRunningToolCallsOnMessage(m, now)) {
         changed = true;
@@ -799,6 +856,11 @@ export class ThreePaceStore {
   >();
   private persistCacheValid = false;
   private closed = false;
+  /** Track 0 doc vault (null when the v1 migration was aborted, e.g. backup failed). */
+  public readonly vault: DocVault | null = null;
+  private schemaVersion = 0;
+  private vaultTimers: Array<ReturnType<typeof setTimeout>> = [];
+  private pendingVaultEvents: ServerEvent[] = [];
   private persistenceStats: StorePersistenceStats = {
     lastEntitiesWritten: 0,
     lastEntitiesDeleted: 0,
@@ -828,6 +890,23 @@ export class ThreePaceStore {
     `);
 
     const seededRow = this.db.prepare("SELECT value_json FROM kv_state WHERE key = 'seeded_v1'").get() as { value_json: string } | undefined;
+
+    // Track 0: additive schema v1 (versions / trash / objects / FTS). Existing user DBs are backed up first.
+    const migration = migrateVault(this.db, this.dataDir, { backupExisting: Boolean(seededRow) });
+    this.schemaVersion = migration.version;
+    if (migration.version >= 1) {
+      this.vault = new DocVault(this.db, this.dataDir, {
+        ftsAvailable: migration.ftsAvailable,
+        getDocs: () => this.snapshot?.docs ?? [],
+      });
+      if (!migration.ftsAvailable) {
+        try {
+          this.setKv("vault_fts_unavailable", { at: Date.now() });
+        } catch {
+          // non-fatal
+        }
+      }
+    }
     if (!seededRow) {
       const initial = createInitialSeed(this.dataDir);
       normalizeSnapshotEntities(initial.snapshot, this.dataDir);
@@ -860,6 +939,10 @@ export class ThreePaceStore {
       }
     }
 
+    this.vault?.primeSignatures(this.snapshot.docs ?? []);
+    this.pendingVaultEvents = [];
+    this.scheduleVaultMaintenance();
+
     // Boot maintenance: truncate WAL and asynchronously VACUUM if DB file is bloated (> 16 MB)
     try {
       this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
@@ -882,6 +965,85 @@ export class ThreePaceStore {
     } catch {
       // ignore stat error
     }
+  }
+
+  public getSchemaVersion(): number {
+    return this.schemaVersion;
+  }
+
+  /** Baseline backfill (batched, async) + periodic trash purge / object GC. Timers never keep the process alive. */
+  private scheduleVaultMaintenance(): void {
+    const vault = this.vault;
+    if (!vault) return;
+    const backfillBatch = () => {
+      if (this.closed) return;
+      try {
+        const written = vault.runBaselineBackfill(50);
+        if (written > 0) {
+          const t = setTimeout(backfillBatch, 0);
+          t.unref?.();
+          this.vaultTimers.push(t);
+          return;
+        }
+      } catch (err) {
+        console.error("[vault] baseline backfill failed:", err);
+        return;
+      }
+      try {
+        this.reconcileVault();
+      } catch (err) {
+        console.error("[vault] reconcile failed:", err);
+      }
+    };
+    const first = setTimeout(backfillBatch, 0);
+    first.unref?.();
+    this.vaultTimers.push(first);
+    const maintain = () => {
+      if (this.closed) return;
+      try {
+        this.purgeExpiredTrash(Date.now());
+      } catch (err) {
+        console.error("[vault] trash purge failed:", err);
+      }
+    };
+    const boot = setTimeout(maintain, 30_000);
+    boot.unref?.();
+    const interval = setInterval(maintain, 6 * 60 * 60 * 1000);
+    interval.unref?.();
+    this.vaultTimers.push(boot, interval);
+  }
+
+  /** Versions bodies changed outside the vault and rebuilds stale / missing FTS rows (see DocVault.reconcile). */
+  public reconcileVault(): { versioned: string[]; reindexed: string[]; removed: string[] } {
+    if (!this.vault) return { versioned: [], reindexed: [], removed: [] };
+    const out = this.vault.reconcile(this.snapshot.docs ?? []);
+    for (const event of out.events) this.broadcast(event);
+    return { versioned: out.versioned, reindexed: out.reindexed, removed: out.removed };
+  }
+
+  /** Permanently purges expired trash rows, unreferenced cold objects and attachment files nothing uses any more. */
+  public purgeExpiredTrash(now = Date.now()): { purged: string[]; objectsRemoved: number; attachmentsRemoved: string[] } {
+    if (!this.vault) return { purged: [], objectsRemoved: 0, attachmentsRemoved: [] };
+    const live = new Set((this.snapshot.docs ?? []).map((d) => d.id));
+    return this.vault.purgeExpired(now, live, (candidates) => this.reclaimAttachments(candidates));
+  }
+
+  /** Owner-confirmed immediate purge of one trash group (attachments reclaimed by reference). */
+  public purgeTrashGroup(docId: string): { purged: string[]; attachmentsRemoved: string[] } {
+    if (!this.vault) return { purged: [], attachmentsRemoved: [] };
+    const group = this.vault.getTrashGroup(docId);
+    if (group.length === 0) return { purged: [], attachmentsRemoved: [] };
+    const live = new Set((this.snapshot.docs ?? []).map((d) => d.id));
+    const out = this.vault.purgeDocs(
+      group.map((g) => g.doc.id),
+      live,
+    );
+    return { purged: out.purged, attachmentsRemoved: this.reclaimAttachments(out.candidates) };
+  }
+
+  private reclaimAttachments(candidates: { ids: Set<string>; files: Set<string> }): string[] {
+    if (!this.vault) return [];
+    return this.vault.reclaimAttachments(candidates, JSON.stringify(this.snapshot), path.join(this.dataDir, "attachments"));
   }
 
   public getPersistenceStats(): StorePersistenceStats {
@@ -981,8 +1143,46 @@ export class ThreePaceStore {
     const stagedReviewSheets = new Map<string, SheetTab[]>();
     const stagedCardOps = new Map<string, PendingCardOp>();
     const poppedCardIds = new Set<string>();
+    const vaultCtx: VaultWriteContext = { reason, metaByDoc: new Map(), trash: [], untrash: [] };
+    const vaultEnabled = this.vault !== null;
+    const checkpointEvents: ServerEvent[] = [];
 
     const helpers: StoreHelpers = {
+      vaultEnabled,
+      setVersionMeta: (meta, docId) => {
+        if (docId) {
+          const prev = vaultCtx.metaByDoc.get(docId);
+          vaultCtx.metaByDoc.set(docId, { ...meta, versionId: meta.versionId ?? prev?.versionId });
+        } else {
+          vaultCtx.defaultMeta = { ...meta };
+        }
+      },
+      allocateVersionId: (docId, meta) => {
+        const prev = vaultCtx.metaByDoc.get(docId);
+        const versionId = prev?.versionId ?? `dv_${Date.now().toString(36)}${Math.random().toString(16).slice(2, 14)}`;
+        const base = meta ?? prev ?? vaultCtx.defaultMeta ?? { actorKind: "person" as const };
+        vaultCtx.metaByDoc.set(docId, { ...base, force: true, forceNew: true, versionId });
+        return versionId;
+      },
+      trashDocs: (entries) => {
+        if (!vaultEnabled) return;
+        for (const e of entries) vaultCtx.trash.push(structuredClone(e));
+      },
+      recordProvenance: (rows) => {
+        (vaultCtx.provenance ??= []).push(...rows.map((r) => ({ ...r })));
+      },
+      untrashDocs: (docIds) => {
+        if (!vaultEnabled) return;
+        vaultCtx.untrash.push(...docIds);
+      },
+      checkpointDoc: (docId, checkpointReason = "pre_ai_checkpoint") => {
+        if (!this.vault) return null;
+        const committed = (this.snapshot.docs ?? []).find((d) => d.id === docId);
+        if (!committed) return null;
+        const out = this.vault.checkpoint(structuredClone(committed), checkpointReason, { kind: "system", id: null });
+        if (out.event) checkpointEvents.push(out.event);
+        return out.versionId || null;
+      },
       emitMessage: (msg) => createdMessages.push(structuredClone(msg)),
       saveReviewSheets: (reviewId, sheets) => stagedReviewSheets.set(reviewId, structuredClone(sheets)),
       getReviewSheets: (reviewId) => {
@@ -1016,8 +1216,11 @@ export class ThreePaceStore {
       Object.fromEntries(stagedReviewSheets),
       stagedCardOps,
       poppedCardIds,
+      vaultCtx,
     );
     this.snapshot = draft;
+    const vaultEvents = this.pendingVaultEvents;
+    this.pendingVaultEvents = [];
 
     const now = Date.now();
     for (const message of createdMessages) {
@@ -1025,6 +1228,9 @@ export class ThreePaceStore {
     }
     if (didPersistChanges || createdMessages.length > 0 || !reason.startsWith("p2p_reconcile")) {
       this.broadcast({ type: "snapshot_updated", reason, at: now });
+    }
+    for (const event of [...checkpointEvents, ...vaultEvents]) {
+      this.broadcast(event);
     }
     return result;
   }
@@ -1034,9 +1240,11 @@ export class ThreePaceStore {
     reviewSheets: Record<string, SheetTab[]> = {},
     cardOps: Map<string, PendingCardOp> = new Map(),
     poppedCardIds: Set<string> = new Set(),
+    vaultCtx: VaultWriteContext = { reason: "seed", metaByDoc: new Map(), trash: [], untrash: [] },
   ): boolean {
     const now = Date.now();
     const useDifferential = this.persistCacheValid;
+    this.pendingVaultEvents = [];
 
     const nextKvMap = new Map<string, string>([
       ["me", JSON.stringify(snap.me)],
@@ -1164,8 +1372,25 @@ export class ThreePaceStore {
       }
     }
 
+    // Track 0: plan vault writes (cold objects are written here, before the transaction; idempotent).
+    let vaultPlan: VaultPlan | null = null;
+    if (this.vault) {
+      const upsertedDocIds = useDifferential
+        ? new Set(entitiesToUpsert.filter((e) => e.col === "docs").map((e) => e.id))
+        : null;
+      try {
+        vaultPlan = this.vault.plan(snap.docs ?? [], upsertedDocIds, vaultCtx, now);
+      } catch (err) {
+        // Hot body, version rows, FTS and doc events are one unit: a failed cold write aborts the whole save
+        // (the in-memory snapshot is only adopted after persist succeeds), so nothing can drift apart.
+        console.error("[vault] plan failed; save aborted:", err);
+        throw err;
+      }
+    }
+
     const hasAnyDbChange =
       !useDifferential ||
+      (vaultPlan !== null && !isVaultPlanEmpty(vaultPlan)) ||
       kvToUpsert.length > 0 ||
       entitiesToUpsert.length > 0 ||
       entitiesToDelete.length > 0 ||
@@ -1234,7 +1459,9 @@ export class ThreePaceStore {
       for (const [revId, sheets] of Object.entries(reviewSheets)) upsertReviewSnap.run(revId, JSON.stringify(sheets), now);
       for (const [cardId, op] of cardOps.entries()) upsertCardOp.run(cardId, JSON.stringify(op), now);
       for (const cardId of poppedCardIds) deleteCardOp.run(cardId);
+      if (vaultPlan && this.vault) this.vault.apply(vaultPlan, now);
       this.db.exec("COMMIT");
+      if (vaultPlan && this.vault) this.pendingVaultEvents = this.vault.commit(vaultPlan);
 
       // Update caches ONLY AFTER COMMIT succeeds
       this.lastKvJsonByKey = nextKvMap;
@@ -1540,6 +1767,8 @@ export class ThreePaceStore {
 
   public close(): void {
     this.closed = true;
+    for (const t of this.vaultTimers) clearTimeout(t);
+    this.vaultTimers = [];
     this.db.close();
   }
 }

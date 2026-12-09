@@ -36,6 +36,7 @@ import {
 } from "./ai/aa-sync.ts";
 import {
   type TurnCompleteInfo,
+  type TurnPermissionMode,
   type TurnWorkflowSnapshot,
   clearBotCliSessionsForThread,
   getActiveAiRunCount,
@@ -1586,6 +1587,8 @@ export interface PostThreadExecOptions {
     systemContext: string;
     dynamicContext?: string;
     readOnly?: boolean;
+    autoApprove?: boolean;
+    permissionMode?: TurnPermissionMode;
     sessionRole?: "worker" | "front";
   }) => Promise<string>;
 }
@@ -2522,6 +2525,8 @@ function scheduleBotTurnWithHandoff(
     promptText?: string;
     workflowSnapshot?: TurnWorkflowSnapshot;
     readOnly?: boolean;
+    permissionMode?: TurnPermissionMode;
+    autoApprove?: boolean;
     sessionRole?: "worker" | "front";
     needsStartApproval?: boolean;
     triggeredByUserId?: string;
@@ -2541,6 +2546,8 @@ function scheduleBotTurnWithHandoff(
         systemContext: string;
         dynamicContext?: string;
         readOnly?: boolean;
+        autoApprove?: boolean;
+        permissionMode?: TurnPermissionMode;
         sessionRole?: "worker" | "front";
       }) => chain.customRunner!({ ...ctx, bot, threadId })
     : undefined;
@@ -2565,6 +2572,8 @@ function scheduleBotTurnWithHandoff(
           taskStepId: runOpts.taskStepId ?? null,
           workflowSnapshot: runOpts.workflowSnapshot,
           readOnly: runOpts.readOnly,
+          permissionMode: runOpts.permissionMode,
+          autoApprove: runOpts.autoApprove,
           sessionRole: runOpts.sessionRole,
           needsStartApproval: runOpts.needsStartApproval,
           triggeredByUserId: runOpts.triggeredByUserId,
@@ -3387,6 +3396,7 @@ export function postThreadMessage(
     designFirst?: RhythmDesignFirst;
     recipientRouting?: GroupRecipientRouting;
     discussion?: DiscussionChannelState | null;
+    permissionMode?: TurnPermissionMode;
     rhythmId?: string | null;
     loopEnabled?: boolean;
     loopMaxRounds?: number | null;
@@ -3465,20 +3475,40 @@ export function postThreadMessage(
         ? snap.groups.find((g) => g.id === thread.targetId || g.threadId === threadId)
         : undefined;
 
+    const explicitPermissionMode: TurnPermissionMode | undefined =
+      body.permissionMode === "discuss" ||
+      body.permissionMode === "approval" ||
+      body.permissionMode === "full_auto"
+        ? body.permissionMode
+        : undefined;
+
     if (group) {
       const prevDisc = group.discussionState as ScopedDiscussionChannelState | null | undefined;
       const prevOneShotUnlocked = Boolean(prevDisc?.oneShotWriteUnlocked);
       const prevUnlockedAt = prevDisc?.unlockedAt ?? null;
       const prevUnlockedBotIds = Array.isArray(prevDisc?.unlockedBotIds) ? prevDisc.unlockedBotIds : [];
       if (body.recipientRouting) group.recipientRouting = body.recipientRouting;
-      if (body.discussion !== undefined) {
-        if (body.discussion) {
+      const resolvedGroupDiscussion: DiscussionChannelState | null | undefined =
+        explicitPermissionMode === "discuss"
+          ? {
+              ...(body.discussion ?? { style: prevDisc?.style ?? "free" }),
+              enabled: true,
+            }
+          : explicitPermissionMode === "approval" || explicitPermissionMode === "full_auto"
+            ? body.discussion
+              ? { ...body.discussion, enabled: false }
+              : prevDisc
+                ? { ...prevDisc, enabled: false }
+                : null
+            : body.discussion;
+      if (resolvedGroupDiscussion !== undefined) {
+        if (resolvedGroupDiscussion) {
           const nextDisc: ScopedDiscussionChannelState = {
-            ...body.discussion,
+            ...resolvedGroupDiscussion,
             // Never trust client-supplied oneShotWriteUnlocked / unlockedBotIds; only preserve server-persisted unlock
-            oneShotWriteUnlocked: body.discussion.enabled ? prevOneShotUnlocked : false,
-            unlockedAt: body.discussion.enabled && prevOneShotUnlocked ? prevUnlockedAt : null,
-            ...(body.discussion.enabled && prevUnlockedBotIds.length > 0
+            oneShotWriteUnlocked: resolvedGroupDiscussion.enabled ? prevOneShotUnlocked : false,
+            unlockedAt: resolvedGroupDiscussion.enabled && prevOneShotUnlocked ? prevUnlockedAt : null,
+            ...(resolvedGroupDiscussion.enabled && prevUnlockedBotIds.length > 0
               ? { unlockedBotIds: prevUnlockedBotIds }
               : { unlockedBotIds: [] }),
           };
@@ -3510,7 +3540,20 @@ export function postThreadMessage(
 
     const kvDiscussion = !group ? (getThreadKvDiscussionState(store, threadId) as ScopedDiscussionChannelState | null) : null;
     const dmBaseDiscussion = !group
-      ? (body.discussion !== undefined ? body.discussion : kvDiscussion)
+      ? explicitPermissionMode === "discuss"
+        ? {
+            ...(body.discussion ?? { style: kvDiscussion?.style ?? "free" }),
+            enabled: true,
+          }
+        : explicitPermissionMode === "approval" || explicitPermissionMode === "full_auto"
+          ? body.discussion
+            ? { ...body.discussion, enabled: false }
+            : kvDiscussion
+              ? { ...kvDiscussion, enabled: false }
+              : null
+          : body.discussion !== undefined
+            ? body.discussion
+            : kvDiscussion
       : null;
     const dmEffectiveDiscussion: ScopedDiscussionChannelState | null = dmBaseDiscussion
       ? {
@@ -3546,6 +3589,7 @@ export function postThreadMessage(
     const explicitGreenlightPhrase = isExplicitExecutionGreenlight(body.text);
     const serverPersistedOneShotUnlocked = isBotGreenlightUnlocked(effectiveDiscussion);
     const oneShotGreenlightGranted =
+      explicitPermissionMode !== "discuss" &&
       isDiscussionApprovalMode &&
       (serverPersistedOneShotUnlocked || explicitGreenlightPhrase);
 
@@ -3592,9 +3636,21 @@ export function postThreadMessage(
           workflowMode: body.workflowMode,
           designFirst: explicitDesignFirst,
           rhythm: body.rhythmId !== undefined ? (activeRhythm ?? null) : undefined,
+          permissionMode: explicitPermissionMode,
         });
     const isReadOnlyDiscussion = oneShotGreenlightGranted ? false : effectiveTopMode === "discuss";
-    const turnReadOnly: boolean = isReadOnlyDiscussion;
+    const turnReadOnly: boolean =
+      explicitPermissionMode === "discuss"
+        ? true
+        : explicitPermissionMode === "approval" || explicitPermissionMode === "full_auto"
+          ? false
+          : isReadOnlyDiscussion;
+    const turnAutoApprove: boolean | undefined =
+      explicitPermissionMode === "full_auto"
+        ? true
+        : explicitPermissionMode === "discuss" || explicitPermissionMode === "approval"
+          ? false
+          : undefined;
     const isWorkflowNone = effectiveTopMode === "none";
     const suggestedSingleTurnUpgrade: "execute" | undefined =
       isReadOnlyDiscussion && detectWriteIntentInDiscussMode(body.text) ? "execute" : undefined;
@@ -3785,6 +3841,7 @@ export function postThreadMessage(
           rhythm: isWorkflowNone ? null : activeRhythm,
           workflow: isWorkflowNone ? undefined : activeWorkflow,
           domain: detectPromptScoreboardDomain(body.text),
+          permissionMode: explicitPermissionMode,
         });
         return {
           response: { ok: true, message: userMsg, botMessages, thread, reviewDiff: null },
@@ -3981,6 +4038,7 @@ export function postThreadMessage(
       rhythm: isWorkflowNone ? null : activeRhythm,
       workflow: isWorkflowNone ? undefined : activeWorkflow,
       domain: detectPromptScoreboardDomain(body.text),
+      permissionMode: explicitPermissionMode,
     });
 
     const isWorkflowOrchestrated =
@@ -4146,7 +4204,11 @@ export function postThreadMessage(
       // Compute per-bot readOnly BEFORE consuming scoped greenlight so Bot A's unlock never leaks to Bot B.
       const perBotReadOnly = new Map<string, boolean>();
       for (const rb of respondingBots) {
-        if (!isDiscussionApprovalMode) {
+        if (explicitPermissionMode === "discuss") {
+          perBotReadOnly.set(rb.id, true);
+        } else if (explicitPermissionMode === "approval" || explicitPermissionMode === "full_auto") {
+          perBotReadOnly.set(rb.id, false);
+        } else if (!isDiscussionApprovalMode) {
           perBotReadOnly.set(rb.id, turnReadOnly);
         } else {
           const rbUnlocked = explicitGreenlightPhrase || isBotGreenlightUnlocked(effectiveDiscussion, rb.id);
@@ -4199,6 +4261,8 @@ export function postThreadMessage(
             initialVisitedIds,
             workflowSnapshot: turnWorkflowSnapshot,
             readOnly: rbReadOnly,
+            permissionMode: explicitPermissionMode,
+            autoApprove: turnAutoApprove,
             needsStartApproval: rbReadOnly ? true : undefined,
             triggeredByUserId: rbReadOnly ? senderUserId : undefined,
             relockGreenlightAfterTurn: false,
@@ -4420,6 +4484,8 @@ export function postThreadMessage(
         promptText: runPrompt,
         workflowSnapshot: deferred.workflowSnapshot,
         readOnly: deferred.readOnly,
+        permissionMode: deferred.permissionMode,
+        autoApprove: deferred.autoApprove,
         needsStartApproval: deferred.needsStartApproval,
         triggeredByUserId: deferred.triggeredByUserId,
         relockGreenlightAfterTurn: deferred.relockGreenlightAfterTurn,
@@ -4976,7 +5042,16 @@ export function resolveReviewDiff(store: ThreePaceStore, reviewId: string, actio
     if (!review) throw new Error(`ReviewDiff not found: ${reviewId}`);
 
     review.status = action === "accept" ? "accepted" : "reverted";
+    if (Array.isArray(review.hunks)) {
+      for (const hunk of review.hunks) {
+        if (action === "revert") hunk.status = "rejected";
+        else if (hunk.status === "pending") hunk.status = "accepted";
+      }
+    }
     const updatedDoc = review.docId ? snap.docs.find((d) => d.id === review.docId) ?? null : null;
+    if (updatedDoc && helpers.vaultEnabled) {
+      helpers.setVersionMeta({ actorKind: "person", actorId: snap.me.id, reviewId: review.id }, updatedDoc.id);
+    }
 
     if (action === "revert") {
       if (review.kind === "sheet" && updatedDoc) {

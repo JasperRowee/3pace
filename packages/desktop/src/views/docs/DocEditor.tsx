@@ -1,5 +1,5 @@
-import { DocSaveStatus } from "./DocSaveStatus";
 import type { DocItem } from "@3pace/shared";
+import { useEditorShellHistory, EditorShellPopover, EditorShellToolbar } from "./shell/editorShellBridge.tsx";
 import { cn } from "@3pace/ui";
 import {
   Bold,
@@ -25,12 +25,10 @@ import {
   Minus,
   Pilcrow,
   Quote,
-  Redo2,
   Replace,
   Search,
   Strikethrough,
   Table,
-  Undo2,
   X,
 } from "lucide-react";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -268,7 +266,7 @@ function renderInlineMarkdown(text: string, keyBase: string, isDark: boolean): R
           href={href}
           target="_blank"
           rel="noopener noreferrer"
-          style={{ color: isDark ? "#60A5FA" : "#1A73E8", textDecoration: "underline", textUnderlineOffset: 3 }}
+          style={{ color: "var(--ink-primary)", textDecoration: "underline", textUnderlineOffset: 3 }}
         >
           {m[10]}
         </a>,
@@ -533,7 +531,7 @@ function RichDocMarkdown({
           className="my-3 rounded-r-[4px] px-4 py-2.5"
           style={{
             background: isDark ? "rgba(255,255,255,0.03)" : "#F8F9FA",
-            borderLeft: isDark ? "3px solid #60A5FA" : "3px solid #1A73E8",
+            borderLeft: "3px solid var(--ink-primary)",
             color: isDark ? "#D1D5DB" : "#4B5563",
             fontSize: 14,
             lineHeight: 1.7,
@@ -577,7 +575,7 @@ function RichDocMarkdown({
                 disabled={!onToggleChecklistLine}
                 onChange={() => onToggleChecklistLine?.(item.lineIdx)}
                 className={cn(
-                  "mt-1.5 h-3.5 w-3.5 shrink-0 accent-[#1A73E8]",
+                  "mt-1.5 h-3.5 w-3.5 shrink-0 accent-[var(--ink-primary)]",
                   onToggleChecklistLine ? "cursor-pointer" : "cursor-default",
                 )}
               />
@@ -682,6 +680,9 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
   const findInputRef = useRef<HTMLInputElement | null>(null);
   const blockMenuRef = useRef<HTMLDivElement | null>(null);
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
+  // Menus render in the shell popover layer (outside the scrolling toolbar), so outside-click checks both.
+  const blockPopoverRef = useRef<HTMLDivElement | null>(null);
+  const exportPopoverRef = useRef<HTMLDivElement | null>(null);
   const selectionRef = useRef<{ start: number; end: number }>({ start: 0, end: 0 });
   const textRef = useRef(text);
   textRef.current = text;
@@ -788,7 +789,8 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
   useEffect(() => {
     if (!blockMenuOpen) return;
     const onPointerDown = (e: PointerEvent) => {
-      if (blockMenuRef.current?.contains(e.target as Node | null)) return;
+      const t = e.target as Node | null;
+      if (blockMenuRef.current?.contains(t) || blockPopoverRef.current?.contains(t)) return;
       setBlockMenuOpen(false);
     };
     window.addEventListener("pointerdown", onPointerDown, true);
@@ -889,6 +891,13 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
     scheduleSave(next.text);
     restoreSelection(next.selStart, next.selEnd);
   }, [readOnly, restoreSelection, scheduleSave]);
+  useEditorShellHistory({
+    canUndo: !readOnly && past.length > 0,
+    canRedo: !readOnly && future.length > 0,
+    onUndo: handleUndo,
+    onRedo: handleRedo,
+    saving: saveState === "saving",
+  });
 
   const getSelectionRange = (): { start: number; end: number } => {
     const el = taRef.current;
@@ -1429,7 +1438,8 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
   useEffect(() => {
     if (!exportMenuOpen) return;
     const onPointerDown = (e: MouseEvent) => {
-      if (exportMenuRef.current?.contains(e.target as Node | null)) return;
+      const t = e.target as Node | null;
+      if (exportMenuRef.current?.contains(t) || exportPopoverRef.current?.contains(t)) return;
       setExportMenuOpen(false);
     };
     const onKeyDown = (e: KeyboardEvent) => {
@@ -1535,8 +1545,8 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
         }
       `}</style>
 
-      {/* Clean Paper Airy Header & Compact Toolbar */}
-      <div
+      {/* Formatting tools — portaled into the 44px EditorShell bar when hosted by the shell */}
+      <EditorShellToolbar
         className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-4 py-2"
         style={{
           background: isDark ? "var(--bg-panel)" : "#FFFFFF",
@@ -1562,27 +1572,6 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
             border: isDark ? "0.5px solid rgba(255,255,255,0.08)" : "0.5px solid rgba(0,0,0,0.06)",
           }}
         >
-          {/* Undo / Redo */}
-          <button
-            type="button"
-            title="撤销 (⌘Z)"
-            disabled={past.length === 0}
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={handleUndo}
-            className={toolBtnClass}
-          >
-            <Undo2 size={14} />
-          </button>
-          <button
-            type="button"
-            title="重做 (⇧⌘Z)"
-            disabled={future.length === 0}
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={handleRedo}
-            className={toolBtnClass}
-          >
-            <Redo2 size={14} />
-          </button>
 
           {divider}
 
@@ -1597,7 +1586,7 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
                 "inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-[12px] font-medium transition-colors cursor-pointer",
                 isDark
                   ? "text-[#E5E7EB] hover:bg-white/10"
-                  : "text-[#1F1F1F] hover:bg-[#D3E3FD]/60",
+                  : "text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]",
               )}
               style={{ minWidth: 78 }}
             >
@@ -1605,8 +1594,10 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
               <ChevronDown size={12} className="shrink-0 opacity-70" />
             </button>
             {blockMenuOpen ? (
-              <div
-                className="tp-popover absolute left-0 top-full z-50 mt-1.5 w-44 py-1"
+              <EditorShellPopover
+                align="left"
+                popoverRef={blockPopoverRef}
+                className="tp-popover w-44 py-1"
                 style={{ borderRadius: 10 }}
               >
                 {BLOCK_STYLE_OPTIONS.map((opt) => {
@@ -1627,18 +1618,18 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
                       onClick={() => applyBlockStyle(opt.value)}
                       className="tp-menu-item"
                       style={{
-                        background: active ? (isDark ? "rgba(255,255,255,0.08)" : "#EDF2FA") : undefined,
+                        background: active ? (isDark ? "rgba(255,255,255,0.08)" : "var(--bg-raised)") : undefined,
                       }}
                     >
                       <span className="flex items-center gap-2">
                         <Icon size={13} className="opacity-65" />
                         <span style={{ fontSize: opt.previewSize * 0.85, fontWeight: opt.weight }}>{opt.label}</span>
                       </span>
-                      {active ? <Check size={12} style={{ color: "#1A73E8" }} /> : null}
+                      {active ? <Check size={12} style={{ color: "var(--ink-primary)" }} /> : null}
                     </button>
                   );
                 })}
-              </div>
+              </EditorShellPopover>
             ) : null}
           </div>
 
@@ -1650,7 +1641,7 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
             title="一级标题 (H1)"
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => applyBlockStyle(currentBlockStyle === "h1" ? "p" : "h1")}
-            className={cn(toolBtnClass, currentBlockStyle === "h1" && (isDark ? "bg-white/15 text-white" : "bg-[#D3E3FD] text-[#041E49]"))}
+            className={cn(toolBtnClass, currentBlockStyle === "h1" && (isDark ? "bg-white/15 text-white" : "bg-[var(--bg-raised)] text-[var(--ink-primary)]"))}
           >
             <Heading1 size={14} />
           </button>
@@ -1659,7 +1650,7 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
             title="二级标题 (H2)"
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => applyBlockStyle(currentBlockStyle === "h2" ? "p" : "h2")}
-            className={cn(toolBtnClass, currentBlockStyle === "h2" && (isDark ? "bg-white/15 text-white" : "bg-[#D3E3FD] text-[#041E49]"))}
+            className={cn(toolBtnClass, currentBlockStyle === "h2" && (isDark ? "bg-white/15 text-white" : "bg-[var(--bg-raised)] text-[var(--ink-primary)]"))}
           >
             <Heading2 size={14} />
           </button>
@@ -1668,7 +1659,7 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
             title="三级标题 (H3)"
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => applyBlockStyle(currentBlockStyle === "h3" ? "p" : "h3")}
-            className={cn(toolBtnClass, currentBlockStyle === "h3" && (isDark ? "bg-white/15 text-white" : "bg-[#D3E3FD] text-[#041E49]"))}
+            className={cn(toolBtnClass, currentBlockStyle === "h3" && (isDark ? "bg-white/15 text-white" : "bg-[var(--bg-raised)] text-[var(--ink-primary)]"))}
           >
             <Heading3 size={14} />
           </button>
@@ -1826,7 +1817,7 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
               findOpen
                 ? isDark
                   ? "bg-white/12 text-white"
-                  : "bg-[#D3E3FD] text-[#041E49]"
+                  : "bg-[var(--bg-raised)] text-[var(--ink-primary)]"
                 : isDark
                   ? "text-[#9CA3AF] hover:bg-white/8 hover:text-white"
                   : "text-[#444746] hover:bg-[#F1F3F4]",
@@ -1843,7 +1834,7 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
               outlineOpen
                 ? isDark
                   ? "bg-white/12 text-white"
-                  : "bg-[#D3E3FD] text-[#041E49]"
+                  : "bg-[var(--bg-raised)] text-[var(--ink-primary)]"
                 : isDark
                   ? "text-[#9CA3AF] hover:bg-white/8 hover:text-white"
                   : "text-[#444746] hover:bg-[#F1F3F4]",
@@ -1913,9 +1904,11 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
               <ChevronDown size={11.5} className="opacity-70" />
             </button>
             {exportMenuOpen ? (
-              <div
+              <EditorShellPopover
+                align="right"
+                popoverRef={exportPopoverRef}
                 role="menu"
-                className="tp-popover absolute right-0 top-full z-50 mt-1.5 w-44 rounded-[11px] p-1"
+                className="tp-popover w-44 rounded-[11px] p-1"
                 style={{
                   background: "var(--bg-elevated)",
                   border: isDark ? "0.5px solid rgba(255,255,255,0.10)" : "0.5px solid rgba(0,0,0,0.08)",
@@ -1959,11 +1952,11 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
                   <Forward size={13} className="opacity-75" />
                   <span>转发到聊天</span>
                 </button>
-              </div>
+              </EditorShellPopover>
             ) : null}
           </div>
         </div>
-      </div>
+      </EditorShellToolbar>
 
       {/* Inline Find & Replace Bar (⌘F) */}
       {findOpen ? (
@@ -2016,7 +2009,7 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
               className={cn(
                 "inline-flex h-7 items-center justify-center rounded-[7px] px-2 font-mono-code text-[11px] font-semibold cursor-pointer border-0",
                 findCaseSensitive
-                  ? "bg-[#1A73E8] text-white"
+                  ? "bg-[var(--accent)] text-[var(--accent-ink)]"
                   : isDark
                     ? "bg-white/5 text-[#9CA3AF] hover:bg-white/10"
                     : "bg-white text-[#4B5563] hover:bg-black/5",
@@ -2118,13 +2111,13 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
         <div
           className="flex shrink-0 items-center justify-between gap-3 px-4 py-2"
           style={{
-            background: isDark ? "rgba(26,115,232,0.14)" : "#EDF2FA",
-            borderBottom: isDark ? "1px solid rgba(96,165,250,0.25)" : "1px solid #D3E3FD",
+            background: isDark ? "color-mix(in srgb, var(--ink-primary) 14%, transparent)" : "var(--bg-raised)",
+            borderBottom: "0.5px solid var(--edge-strong)",
             fontSize: 12,
           }}
         >
           <div className="flex min-w-0 items-center gap-2">
-            <span className="font-semibold" style={{ color: isDark ? "#93C5FD" : "#1A73E8" }}>
+            <span className="font-semibold" style={{ color: "var(--ink-primary)" }}>
               AI 待确认改动
             </span>
             <span className="truncate" style={{ color: "var(--ink-secondary)" }}>
@@ -2139,8 +2132,8 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
             <button
               type="button"
               onClick={() => void resolveReview(pendingReview.id, "accepted")}
-              className="rounded-full px-2.5 py-0.5 text-[11.5px] font-medium text-white cursor-pointer"
-              style={{ background: "#1A73E8" }}
+              className="rounded-full px-2.5 py-0.5 text-[11.5px] font-medium text-[var(--accent-ink)] cursor-pointer"
+              style={{ background: "var(--accent)" }}
             >
               接受改动
             </button>
@@ -2378,7 +2371,6 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
           {stats.readMins > 0 ? <span>约 {stats.readMins} 分钟阅读</span> : null}
         </div>
         <div className="flex items-center gap-1.5">
-          <DocSaveStatus id={doc.id} pending={saveState === "saving"} readOnly={readOnly} />
         </div>
       </div>
 

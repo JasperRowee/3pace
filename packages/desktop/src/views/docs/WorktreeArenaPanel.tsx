@@ -35,8 +35,8 @@ function renderMiniDiff(diffText: string, isDark: boolean) {
     let color = isDark ? "#D1D5DB" : "#1F2937";
     let background = "transparent";
     if (isHunk) {
-      color = isDark ? "#93C5FD" : "#1A73E8";
-      background = isDark ? "rgba(26,115,232,0.14)" : "#EDF2FA";
+      color = "var(--ink-primary)";
+      background = isDark ? "color-mix(in srgb, var(--ink-primary) 14%, transparent)" : "var(--bg-raised)";
     } else if (isMeta) {
       color = "var(--ink-muted)";
     } else if (isAdd) {
@@ -229,7 +229,7 @@ export function WorktreeArenaPanel({
         style={{ background: panelBg, borderBottom: borderHairline }}
       >
         <div className="flex items-center gap-2">
-          <GitBranch size={14} style={{ color: "#2563EB" }} />
+          <GitBranch size={14} style={{ color: "var(--ink-primary)" }} />
           <span className="text-[12.5px] font-semibold" style={{ color: "var(--ink-primary)" }}>
             Worktree 隔离分支竞技场
           </span>
@@ -261,8 +261,8 @@ export function WorktreeArenaPanel({
             type="button"
             disabled={allocating || !normalizedRepo}
             onClick={() => setCreatingOpen((v) => !v)}
-            className="inline-flex h-7 items-center gap-1 rounded-[7px] px-2.5 text-[11.5px] font-medium text-white cursor-pointer disabled:opacity-45 border-0"
-            style={{ background: "#2563EB" }}
+            className="inline-flex h-7 items-center gap-1 rounded-[7px] px-2.5 text-[11.5px] font-medium text-[var(--accent-ink)] cursor-pointer disabled:opacity-45 border-0"
+            style={{ background: "var(--accent)" }}
           >
             <Plus size={12} />
             <span>新建隔离分支 Worktree</span>
@@ -295,7 +295,7 @@ export function WorktreeArenaPanel({
         <div
           className="flex shrink-0 flex-wrap items-center gap-2 px-4 py-2.5"
           style={{
-            background: isDark ? "rgba(37,99,235,0.1)" : "#EFF6FF",
+            background: isDark ? "var(--selection-bg)" : "var(--bg-raised)",
             borderBottom: borderHairline,
           }}
         >
@@ -319,7 +319,7 @@ export function WorktreeArenaPanel({
             className="font-mono-code h-7 min-w-[220px] flex-1 rounded-[7px] px-2.5 text-[12px] outline-none"
             style={{
               background: cardBg,
-              border: "1px solid #2563EB",
+              border: "1px solid var(--ink-primary)",
               color: "var(--ink-primary)",
             }}
           />
@@ -422,7 +422,7 @@ export function WorktreeArenaPanel({
                   style={{
                     background: active ? cardBg : "transparent",
                     border: active
-                      ? "1px solid #2563EB"
+                      ? "1px solid var(--ink-primary)"
                       : borderHairline,
                   }}
                 >
@@ -452,8 +452,8 @@ export function WorktreeArenaPanel({
                       <span
                         className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium"
                         style={{
-                          background: isDark ? "rgba(59,130,246,0.18)" : "#EFF6FF",
-                          color: isDark ? "#93C5FD" : "#2563EB",
+                          background: isDark ? "color-mix(in srgb, var(--ink-primary) 18%, transparent)" : "var(--bg-raised)",
+                          color: "var(--ink-primary)",
                         }}
                       >
                         {wt.label}

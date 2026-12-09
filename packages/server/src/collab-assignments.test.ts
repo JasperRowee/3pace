@@ -368,6 +368,7 @@ describe("3-Primitive Chorus3 Collaboration & Workflow Core", () => {
       "create_doc",
       "update_doc",
       "send_notifier_message",
+      "search_emails",
       "push_inbox_item",
       "upload_local_file_to_docs",
       "compile_and_dispatch_workflow",

@@ -33,6 +33,7 @@ import {
   getActiveTurnWorkflowSnapshot,
   resolveThreadExecutionWorkspace,
   runSinglePrompt,
+  settleLinkedLiveTaskCardMessagesInDraft,
   startThreadAiRun,
   stopAiRunByTaskLineId,
   stopThreadAiRun,
@@ -703,6 +704,18 @@ export interface SpawnClaimTaskInput {
   prompt: string;
 }
 
+export interface WorkerBatchOutcome {
+  id: string;
+  role: string;
+  model: string;
+  effortLevel?: Bot["effortLevel"];
+  status: "done" | "failed";
+  summary: string;
+  output: string;
+  durationMs: number;
+  workerSessionId?: string;
+}
+
 export interface SpawnWorkersInput {
   parentThreadId: string;
   fromBotId: string;
@@ -721,6 +734,8 @@ export interface SpawnWorkersInput {
   triggerAsync?: boolean;
   customWorkerRunner?: WorkerCustomRunner;
   leadCustomRunner?: LeadDeliveryCustomRunner;
+  suppressLeadResume?: boolean;
+  onBatchComplete?: (outcomes: WorkerBatchOutcome[]) => void;
 }
 
 export interface SpawnWorkerReceipt {
@@ -1016,7 +1031,7 @@ function finalizeLiveTaskCardOnLeadComplete(
   },
 ): void {
   const completedAt = Date.now();
-  const p2pToPush = store.mutate("live_task_card_completed", (draft) => {
+  const p2pToPush = store.mutate("live_task_card_completed", (draft, helpers) => {
     const out: Message[] = [];
     // Always clear any stale approval/task needsYou for this taskLine before adding blind_pick (if any)
     removeTaskNeedsYouInDraft(draft, params.taskLineId);
@@ -1063,6 +1078,17 @@ function finalizeLiveTaskCardOnLeadComplete(
       out.push(finalizedCardMsg);
     }
     removeLiveTaskCardMessageInDraft(draft, params.parentThreadId, params.taskLineId);
+    const settledLinked = settleLinkedLiveTaskCardMessagesInDraft(
+      draft,
+      params.parentThreadId,
+      params.taskLineId,
+      params.aborted ? "cancelled" : "completed",
+      completedAt,
+      helpers.emitMessage,
+    );
+    for (const settledMsg of settledLinked) {
+      out.push(structuredClone(settledMsg));
+    }
     if (params.blindResult) {
       const msgs = draft.messagesByThread[params.parentThreadId] ?? [];
       const targetMsg =
@@ -1462,6 +1488,8 @@ function launchWorkersExecutionAsync(
     }>;
     customWorkerRunner?: WorkerCustomRunner;
     leadCustomRunner?: LeadDeliveryCustomRunner;
+    suppressLeadResume?: boolean;
+    onBatchComplete?: (outcomes: WorkerBatchOutcome[]) => void;
   },
 ): void {
   const {
@@ -1478,6 +1506,8 @@ function launchWorkersExecutionAsync(
     workerDescriptors,
     customWorkerRunner,
     leadCustomRunner,
+    suppressLeadResume,
+    onBatchComplete,
   } = params;
 
   setImmediate(() => {
@@ -1815,14 +1845,24 @@ function launchWorkersExecutionAsync(
               "\n请基于以上临时执行代理的交付结果，直接向用户输出清晰完整的最终整合答复（不要重复派发已完成任务；如需某代理返工，可调用 `spawn_workers` 并传入其 `resumeSessionId`）。",
             ].join("\n\n");
 
-      silentlyResumeLeadForTaskCard(store, {
-        taskLineId,
-        parentThreadId,
-        leadBotId: effectiveFromBotId,
-        resumePrompt,
-        blindResult,
-        customRunner: leadCustomRunner,
-      });
+      if (onBatchComplete) {
+        try {
+          onBatchComplete(settledOutcomes);
+        } catch (cbErr) {
+          console.error("[3pace assignments] onBatchComplete failed:", cbErr);
+        }
+      }
+
+      if (!suppressLeadResume) {
+        silentlyResumeLeadForTaskCard(store, {
+          taskLineId,
+          parentThreadId,
+          leadBotId: effectiveFromBotId,
+          resumePrompt,
+          blindResult,
+          customRunner: leadCustomRunner,
+        });
+      }
       } catch (unexpectedErr) {
         const errNow = Date.now();
         console.error("[3pace assignments] launchWorkersExecutionAsync failed:", unexpectedErr);
@@ -2322,6 +2362,8 @@ export function spawnWorkers(
       workerDescriptors,
       customWorkerRunner: input.customWorkerRunner,
       leadCustomRunner: input.leadCustomRunner,
+      suppressLeadResume: input.suppressLeadResume,
+      onBatchComplete: input.onBatchComplete,
     });
   }
 

@@ -1,4 +1,5 @@
 import type { DocItem } from "@3pace/shared";
+import { useEditorShellHistory, EditorShellToolbar } from "./shell/editorShellBridge.tsx";
 import { cn } from "@3pace/ui";
 import {
   Check,
@@ -8,14 +9,12 @@ import {
   Eye,
   Monitor,
   Play,
-  Redo2,
   RotateCcw,
   Smartphone,
   Sparkles,
   Terminal,
   Trash2,
-  Undo2,
-} from "lucide-react";
+  } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAppState } from "../../state/AppStateContext.tsx";
 
@@ -62,7 +61,7 @@ export const CODE_DEMO_TEMPLATES: DemoTemplate[] = [
   .sub { font-size: 12px; color: #94A3B8; margin-top: 3px; }
   .tabs { display: inline-flex; background: #131823; border: 1px solid rgba(255,255,255,0.08); border-radius: 10px; padding: 3px; gap: 2px; }
   .tab { border: 0; background: transparent; color: #94A3B8; font-size: 12px; padding: 6px 12px; border-radius: 7px; cursor: pointer; transition: all .15s; }
-  .tab.active { background: #2563EB; color: #fff; font-weight: 600; }
+  .tab.active { background: #F8FAFC; color: #090C12; font-weight: 600; }
   .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
   .card {
     background: linear-gradient(180deg, rgba(255,255,255,0.045), rgba(255,255,255,0.02));
@@ -113,7 +112,7 @@ export const CODE_DEMO_TEMPLATES: DemoTemplate[] = [
           <div style="font-size:14px;font-weight:600;">协同任务完成趋势</div>
           <div style="font-size:11.5px;color:#94A3B8;margin-top:2px;">Canvas 实时曲线渲染 · 悬停或点击顶部切换</div>
         </div>
-        <span id="liveBadge" style="font-size:11px;color:#60A5FA;">● Live 60fps</span>
+        <span id="liveBadge" style="font-size:11px;color:#CBD5E1;">● Live 60fps</span>
       </div>
       <canvas id="trendCanvas" width="960" height="240"></canvas>
     </div>
@@ -155,8 +154,8 @@ export const CODE_DEMO_TEMPLATES: DemoTemplate[] = [
     }));
 
     const grad = ctx.createLinearGradient(0, 0, 0, h);
-    grad.addColorStop(0, "rgba(59,130,246,0.36)");
-    grad.addColorStop(1, "rgba(59,130,246,0.0)");
+    grad.addColorStop(0, "rgba(248,250,252,0.30)");
+    grad.addColorStop(1, "rgba(248,250,252,0.0)");
     ctx.beginPath();
     coords.forEach((c, i) => i === 0 ? ctx.moveTo(c.x, c.y) : ctx.lineTo(c.x, c.y));
     ctx.lineTo(coords[coords.length - 1].x, h - padY);
@@ -167,14 +166,14 @@ export const CODE_DEMO_TEMPLATES: DemoTemplate[] = [
 
     ctx.beginPath();
     coords.forEach((c, i) => i === 0 ? ctx.moveTo(c.x, c.y) : ctx.lineTo(c.x, c.y));
-    ctx.strokeStyle = "#60A5FA";
+    ctx.strokeStyle = "#F8FAFC";
     ctx.lineWidth = 3;
     ctx.stroke();
 
     coords.forEach((c, i) => {
       ctx.beginPath();
       ctx.arc(c.x, c.y, 4.5, 0, Math.PI * 2);
-      ctx.fillStyle = "#EFF6FF";
+      ctx.fillStyle = "#FFFFFF";
       ctx.fill();
       ctx.fillStyle = "#94A3B8";
       ctx.font = "11px -apple-system, sans-serif";
@@ -229,7 +228,7 @@ export const CODE_DEMO_TEMPLATES: DemoTemplate[] = [
   .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 12px; color: #CBD5E1; }
   .pills { display: flex; gap: 6px; }
   .pill { border: 1px solid rgba(255,255,255,0.14); background: rgba(255,255,255,0.06); color: #E2E8F0; border-radius: 999px; padding: 4px 10px; font-size: 11px; cursor: pointer; }
-  .pill.active { background: #3B82F6; border-color: #3B82F6; color: #fff; }
+  .pill.active { background: #F8FAFC; border-color: #F8FAFC; color: #090C12; }
 </style>
 </head>
 <body>
@@ -249,7 +248,7 @@ export const CODE_DEMO_TEMPLATES: DemoTemplate[] = [
   <canvas id="stage"></canvas>
 <script>
   const PALETTES = {
-    aurora: ["#60A5FA", "#818CF8", "#34D399"],
+    aurora: ["#A78BFA", "#818CF8", "#34D399"], // demo particle palette (no product blue)
     amber: ["#FBBF24", "#FB7185", "#F97316"],
     mono: ["#FFFFFF", "#CBD5E1", "#94A3B8"]
   };
@@ -376,14 +375,14 @@ export const CODE_DEMO_TEMPLATES: DemoTemplate[] = [
     width: 20px; height: 20px; border-radius: 6px; border: 1.5px solid #C7C7CC;
     display: inline-flex; align-items: center; justify-content: center; cursor: pointer; background: #fff;
   }
-  .task.done .check { background: #0071E3; border-color: #0071E3; color: #fff; }
+  .task.done .check { background: #1D1D1F; border-color: #1D1D1F; color: #fff; }
   .cta {
     border: 0; background: #1D1D1F; color: #fff; padding: 9px 16px;
     border-radius: 10px; font-size: 13px; font-weight: 600; cursor: pointer;
   }
   .cta:hover { background: #3A3A3C; }
   .input { flex: 1; border: 1px solid #DCDCE2; border-radius: 10px; padding: 9px 12px; font-size: 13px; outline: none; }
-  .input:focus { border-color: #0071E3; }
+  .input:focus { border-color: #1D1D1F; }
   .toast {
     position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
     background: #1D1D1F; color: #fff; padding: 8px 16px; border-radius: 999px;
@@ -567,7 +566,7 @@ ${bridge}
   * { box-sizing: border-box; }
   body { margin: 0; padding: 24px; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; background: #F8FAFC; color: #0F172A; }
   .card { background: #fff; border: 1px solid #E2E8F0; border-radius: 14px; padding: 18px 20px; max-width: 680px; margin: 0 auto; box-shadow: 0 4px 16px rgba(15,23,42,0.04); }
-  .badge { display: inline-block; font-size: 11px; padding: 2px 8px; border-radius: 999px; background: #EFF6FF; color: #2563EB; font-weight: 600; margin-bottom: 10px; }
+  .badge { display: inline-block; font-size: 11px; padding: 2px 8px; border-radius: 999px; background: #F1F5F9; color: #0F172A; font-weight: 600; margin-bottom: 10px; }
   #root { margin-top: 8px; font-size: 13.5px; line-height: 1.6; }
   pre { margin: 10px 0 0; padding: 10px 12px; border-radius: 8px; background: #F1F5F9; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; overflow-x: auto; }
 </style>
@@ -757,6 +756,13 @@ export function CodeInteractiveEditor({ doc, readOnly = false }: { doc: DocItem;
       return { past: [...h.past.slice(-49), cur], future: h.future.slice(1) };
     });
   }, [readOnly, commitCode]);
+  useEditorShellHistory({
+    canUndo: !readOnly && historyState.past.length > 0,
+    canRedo: !readOnly && historyState.future.length > 0,
+    onUndo: handleUndo,
+    onRedo: handleRedo,
+    saving: saveStatus === "saving",
+  });
 
   const handleManualRun = () => {
     setConsoleLogs([]);
@@ -846,8 +852,8 @@ export function CodeInteractiveEditor({ doc, readOnly = false }: { doc: DocItem;
 
   return (
     <div className="flex flex-1 min-h-0 flex-col overflow-hidden" style={{ background: "var(--bg-canvas)" }}>
-      {/* Top Toolbar */}
-      <div
+      {/* Top tools — portaled into the 44px EditorShell bar when hosted by the shell */}
+      <EditorShellToolbar
         className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-4 py-2"
         style={{ background: "var(--bg-panel)", borderBottom: "0.5px solid var(--edge-hairline)" }}
       >
@@ -923,39 +929,6 @@ export function CodeInteractiveEditor({ doc, readOnly = false }: { doc: DocItem;
             </div>
           ) : null}
 
-          {!readOnly ? (
-            <div className="flex items-center gap-1">
-              <button
-                type="button"
-                title="撤销"
-                disabled={historyState.past.length === 0}
-                onClick={handleUndo}
-                className="inline-flex h-7 w-7 items-center justify-center rounded-[7px] border-0 bg-transparent cursor-pointer disabled:opacity-35 hover:bg-[var(--bg-subtle)]"
-                style={{ color: "var(--ink-secondary)" }}
-              >
-                <Undo2 size={13} />
-              </button>
-              <button
-                type="button"
-                title="重做"
-                disabled={historyState.future.length === 0}
-                onClick={handleRedo}
-                className="inline-flex h-7 w-7 items-center justify-center rounded-[7px] border-0 bg-transparent cursor-pointer disabled:opacity-35 hover:bg-[var(--bg-subtle)]"
-                style={{ color: "var(--ink-secondary)" }}
-              >
-                <Redo2 size={13} />
-              </button>
-              <span
-                className="rounded-full px-2 py-0.5 text-[10.5px] font-medium"
-                style={{
-                  background: saveStatus === "saving" ? "rgba(37,99,235,0.12)" : "var(--bg-subtle)",
-                  color: saveStatus === "saving" ? "#2563EB" : "var(--ink-muted)",
-                }}
-              >
-                {saveStatus === "saving" ? "保存中…" : "已保存"}
-              </span>
-            </div>
-          ) : null}
         </div>
 
         {/* Starter Templates + Run Controls */}
@@ -1028,7 +1001,7 @@ export function CodeInteractiveEditor({ doc, readOnly = false }: { doc: DocItem;
             <span>{copied ? "已复制" : "复制"}</span>
           </button>
         </div>
-      </div>
+      </EditorShellToolbar>
 
       {/* Inline Template Overwrite Confirmation */}
       {pendingTemplate ? (

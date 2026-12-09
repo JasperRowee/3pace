@@ -535,6 +535,24 @@ export function extractValidRequestToken(
   return null;
 }
 
+export type RequestOrigin = "loopback" | "paired" | "lan_unpaired" | "external";
+
+/**
+ * Who is really on the other end of an HTTP request, independent of `requireLanAuth`:
+ *  - loopback: direct 127.0.0.1 / ::1 without proxy headers (desktop app, local tools)
+ *  - paired:   any address presenting the valid pair token (mobile)
+ *  - lan_unpaired: private LAN without a valid token (passes the outer gate when requireLanAuth=false)
+ *  - external: proxied / tunnelled / public without a valid token
+ */
+export function classifyRequestOrigin(req: IncomingMessage, url: URL, config: RemoteAccessConfig): RequestOrigin {
+  const remoteIp = req.socket?.remoteAddress ?? "";
+  const viaProxy = hasProxyForwardHeaders(req);
+  if (isLoopbackIp(remoteIp) && !viaProxy) return "loopback";
+  const token = extractRequestToken(req, url);
+  if (token && tokensEqual(token, config.pairToken)) return "paired";
+  return !viaProxy && isPrivateLanIp(remoteIp) ? "lan_unpaired" : "external";
+}
+
 export function checkApiBearerAuth(
   req: IncomingMessage,
   url: URL,

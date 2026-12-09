@@ -810,7 +810,10 @@ describe("3pace v0.3.2 Server Architecture & Root-Cause Fixes", () => {
     expect(appBackToMe?.ownerId).toBe(srv.store.getSnapshot().me.id);
     expect(appBackToMe?.ownerFriendId).toBeNull();
     expect(appBackToMe?.ownerName).toBe(srv.store.getSnapshot().me.name);
-    expect(appBackToMe?.sharedByName).toBeNull();
-    expect(appBackToMe?.sharedByFriendId).toBeNull();
+    // Since the "P2P owner echo" fix (ce8c6cf), sharedBy* fields are removed outright (not
+    // nulled) once the item is owned locally, so no "shared by Bob" badge can linger.
+    expect(appBackToMe).toBeDefined();
+    expect(Object.prototype.hasOwnProperty.call(appBackToMe, "sharedByName")).toBe(false);
+    expect(Object.prototype.hasOwnProperty.call(appBackToMe, "sharedByFriendId")).toBe(false);
   });
 });

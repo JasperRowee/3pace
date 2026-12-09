@@ -1,5 +1,6 @@
 import { docSaves } from "./docSaves";
 import type { AppBootstrapSnapshot, Bot, DocItem, Group, Message, MiniAppItem, Project, RoutineItem, ServerEvent } from "@3pace/shared";
+import { DOC_EVENT_WINDOW_EVENT, DocSeqTracker, routeDocEvent } from "../lib/docEventSeq.ts";
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { desktopApi } from "../lib/api.ts";
 import { applyTtsPrefs } from "../lib/tts.ts";
@@ -99,6 +100,10 @@ function mergeStreamDelta(existingText: string, delta: string): string {
   return existingText + delta;
 }
 
+function isWorkflowCardMessage(m: Message): boolean {
+  return m.id.startsWith("msg_wfcard_") || m.kind === "task_card" || Boolean(m.liveTaskCard);
+}
+
 function upsertMessageInThread(existing: Message[], incoming: Message): Message[] {
   const idx = existing.findIndex((m) => m.id === incoming.id);
   if (idx < 0) return [...existing, incoming];
@@ -113,6 +118,14 @@ function upsertMessageInThread(existing: Message[], incoming: Message): Message[
       }
     } else {
       merged.streaming = incomingStreaming === false ? false : undefined;
+    }
+    // Never let a partial or out-of-order update strip or regress a workflow card's liveTaskCard
+    if (m.liveTaskCard) {
+      if (!incoming.liveTaskCard) {
+        merged.liveTaskCard = m.liveTaskCard;
+      } else if ((m.liveTaskCard.updatedAt ?? 0) > (incoming.liveTaskCard.updatedAt ?? 0)) {
+        merged.liveTaskCard = m.liveTaskCard;
+      }
     }
     return merged;
   });
@@ -241,31 +254,64 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     const data = await desktopApi.fetchBootstrap();
     if (data) {
       setSnapshot((prev) => {
-        // 1. Preserve in-flight streaming text so mid-stream bootstrap refreshes never wipe live deltas back to ""
+        // 1. Preserve in-flight streaming text and concurrent workflow cards (msg_wfcard_*)
+        //    so mid-stream bootstrap refreshes from Bot B never wipe Bot A's live deltas or workflow card
         let mergedMessagesByThread: typeof data.messagesByThread | null = null;
+        const snapshotNow = Date.now();
         for (const [tid, prevList] of Object.entries(prev.messagesByThread)) {
           if (!prevList || prevList.length === 0) continue;
           const streamingPrev = new Map<string, Message & { streaming?: boolean }>();
+          const wfCardPrev = new Map<string, Message>();
           for (const pm of prevList) {
             const pmExt = pm as Message & { streaming?: boolean };
             if (pmExt.streaming === true && (pmExt.text ?? "").length > 0) {
               streamingPrev.set(pm.id, pmExt);
             }
+            if (isWorkflowCardMessage(pm)) {
+              wfCardPrev.set(pm.id, pm);
+            }
           }
-          if (streamingPrev.size === 0) continue;
+          if (streamingPrev.size === 0 && wfCardPrev.size === 0) continue;
           const nextList = data.messagesByThread[tid];
           if (!nextList) continue;
           let changed = false;
+          const seenNextIds = new Set<string>();
           const patched = nextList.map((nm) => {
-            const pm = streamingPrev.get(nm.id);
-            if (!pm) return nm;
-            const nextText = nm.text ?? "";
-            if (pm.text.length > nextText.length) {
+            seenNextIds.add(nm.id);
+            let cur = nm;
+            const pmStream = streamingPrev.get(nm.id);
+            if (pmStream && pmStream.text.length > (cur.text ?? "").length) {
               changed = true;
-              return { ...nm, text: pm.text, streaming: true } as Message & { streaming?: boolean };
+              cur = { ...cur, text: pmStream.text, streaming: true } as Message & { streaming?: boolean };
             }
-            return nm;
+            const pmWf = wfCardPrev.get(nm.id);
+            if (pmWf?.liveTaskCard) {
+              if (
+                !cur.liveTaskCard ||
+                (pmWf.liveTaskCard.updatedAt ?? 0) > (cur.liveTaskCard.updatedAt ?? 0)
+              ) {
+                changed = true;
+                cur = { ...cur, liveTaskCard: pmWf.liveTaskCard };
+              }
+            }
+            return cur;
           });
+          // Re-attach any active or recently created msg_wfcard_* missing from a stale concurrent bootstrap snapshot
+          const missingWfCards: Message[] = [];
+          for (const [wfId, pmWf] of wfCardPrev.entries()) {
+            if (seenNextIds.has(wfId)) continue;
+            const phase = pmWf.liveTaskCard?.phase;
+            const isTerminal = phase === "completed" || phase === "cancelled";
+            const lastTouch = pmWf.liveTaskCard?.updatedAt ?? pmWf.createdAt ?? 0;
+            if (!isTerminal || snapshotNow - lastTouch < 15_000) {
+              missingWfCards.push(pmWf);
+            }
+          }
+          if (missingWfCards.length > 0) {
+            changed = true;
+            patched.push(...missingWfCards);
+            patched.sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0));
+          }
           if (changed) {
             if (!mergedMessagesByThread) mergedMessagesByThread = { ...data.messagesByThread };
             mergedMessagesByThread[tid] = patched;
@@ -298,9 +344,21 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     void refreshSnapshot();
+    const docSeq = new DocSeqTracker();
+    let sawDisconnect = false;
     return desktopApi.subscribeEvents(
       (ev) => {
         if (ev.type === "ready") return;
+
+        // Track 0 incremental doc events: a docSeq gap means we missed events → full refresh.
+        if (
+          routeDocEvent(ev, docSeq, {
+            refresh: () => void refreshSnapshot(),
+            forward: (docEv) => window.dispatchEvent(new CustomEvent(DOC_EVENT_WINDOW_EVENT, { detail: docEv })),
+          })
+        ) {
+          return;
+        }
 
         if (ev.type === "updater_status") {
           window.dispatchEvent(new CustomEvent("3pace:updater-status", { detail: ev }));
@@ -594,7 +652,17 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
 
         void refreshSnapshot();
       },
-      (connected) => setServerConnected(connected),
+      (connected) => {
+        // Reconnect: the snapshot refresh covers whatever was missed, restart seq tracking.
+        if (connected) {
+          docSeq.reset();
+          if (sawDisconnect) void refreshSnapshot();
+          sawDisconnect = false;
+        } else {
+          sawDisconnect = true;
+        }
+        setServerConnected(connected);
+      },
     );
   }, [refreshSnapshot]);
 
@@ -736,6 +804,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       targetBotId: opts?.targetBotId,
       recipientRouting: opts?.recipientRouting,
       discussion: opts?.discussion,
+      permissionMode: opts?.permissionMode,
       rhythmId: opts?.rhythmId,
       loopEnabled: opts?.loopEnabled,
       loopMaxRounds: opts?.loopMaxRounds,

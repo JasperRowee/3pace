@@ -1,7 +1,7 @@
-import { DocSaveStatus } from "./DocSaveStatus";
 import type { BoardNode, DocItem } from "@3pace/shared";
+import { EditorShellToolbar, useEditorShellHistory } from "./shell/editorShellBridge.tsx";
 import { Badge, Button } from "@3pace/ui";
-import { Link2, Plus, Redo2, Trash2, Undo2, ZoomIn, ZoomOut } from "lucide-react";
+import { Link2, Plus, Trash2, ZoomIn, ZoomOut } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAppState } from "../../state/AppStateContext.tsx";
 
@@ -157,6 +157,13 @@ export function BoardEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
       return { past: [...h.past.slice(-39), cur], future: h.future.slice(1) };
     });
   }, [readOnly, scheduleCommitNodes]);
+  useEditorShellHistory({
+    canUndo: !readOnly && historyState.past.length > 0,
+    canRedo: !readOnly && historyState.future.length > 0,
+    onUndo: handleUndo,
+    onRedo: handleRedo,
+    saving: saveStatus === "saving",
+  });
 
   const handleDeleteNode = useCallback(
     (nodeId: string) => {
@@ -178,7 +185,8 @@ export function BoardEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
   // Keyboard shortcuts: Delete/Backspace to remove selected node, ⌘Z / ⇧⌘Z for Undo/Redo
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (readOnly) return;
+      // EditorShell may have already applied this ⌘Z (listener order flips after remount)
+      if (readOnly || e.defaultPrevented) return;
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -259,8 +267,8 @@ export function BoardEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
       className="flex flex-1 min-h-0 flex-col overflow-hidden outline-none"
       style={{ background: "var(--bg-canvas)" }}
     >
-      {/* Top Toolbar */}
-      <div
+      {/* Top Toolbar — portaled into the 44px EditorShell bar when hosted by the shell */}
+      <EditorShellToolbar
         className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-3 py-1.5"
         style={{ background: "var(--bg-panel)", borderBottom: "0.5px solid var(--edge-hairline)" }}
       >
@@ -289,37 +297,6 @@ export function BoardEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
                 <Plus size={12} /> 添加节点
               </Button>
 
-              <div className="flex items-center gap-0.5">
-                <button
-                  type="button"
-                  title="撤销 (⌘Z)"
-                  disabled={historyState.past.length === 0}
-                  onClick={handleUndo}
-                  className="inline-flex h-6 w-6 items-center justify-center rounded-[6px] border-0 bg-transparent cursor-pointer disabled:opacity-35 hover:bg-[var(--bg-subtle)]"
-                  style={{ color: "var(--ink-secondary)" }}
-                >
-                  <Undo2 size={12.5} />
-                </button>
-                <button
-                  type="button"
-                  title="重做 (⇧⌘Z)"
-                  disabled={historyState.future.length === 0}
-                  onClick={handleRedo}
-                  className="inline-flex h-6 w-6 items-center justify-center rounded-[6px] border-0 bg-transparent cursor-pointer disabled:opacity-35 hover:bg-[var(--bg-subtle)]"
-                  style={{ color: "var(--ink-secondary)" }}
-                >
-                  <Redo2 size={12.5} />
-                </button>
-                <span
-                  className="ml-0.5 rounded-full px-2 py-0.5 text-[10px] font-medium"
-                  style={{
-                    background: saveStatus === "saving" ? "rgba(37,99,235,0.12)" : "var(--bg-subtle)",
-                    color: saveStatus === "saving" ? "#2563EB" : "var(--ink-muted)",
-                  }}
-                >
-                  <DocSaveStatus id={doc.id} pending={saveStatus === "saving"} readOnly={readOnly} />
-                </span>
-              </div>
             </>
           ) : null}
 
@@ -447,7 +424,7 @@ export function BoardEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
           </div>
           <Badge>{readOnly ? "只读共享白板" : "拖拽 · 双击编辑 · Del 删除"}</Badge>
         </div>
-      </div>
+      </EditorShellToolbar>
 
       {/* Multi-Connection Toggle Strip for Selected Node */}
       {selectedNode && !readOnly && nodes.length > 1 ? (
@@ -470,9 +447,9 @@ export function BoardEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
                   onClick={() => toggleConnection(selectedNode.id, target.id)}
                   className="inline-flex h-6 items-center gap-1 rounded-full px-2.5 text-[11px] cursor-pointer transition-colors"
                   style={{
-                    background: connected ? "#2563EB" : "var(--bg-elevated)",
-                    color: connected ? "#FFFFFF" : "var(--ink-secondary)",
-                    border: connected ? "0.5px solid #2563EB" : "0.5px solid var(--edge-hairline)",
+                    background: connected ? "var(--accent)" : "var(--bg-elevated)",
+                    color: connected ? "var(--accent-ink)" : "var(--ink-secondary)",
+                    border: connected ? "0.5px solid var(--ink-primary)" : "0.5px solid var(--edge-hairline)",
                     fontWeight: connected ? 600 : 450,
                   }}
                 >
@@ -499,7 +476,7 @@ export function BoardEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
               空白白板画布
             </div>
             <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>
-              {readOnly ? "该共享白板暂无节点。" : "点击左上角「添加节点」开始绘制流程或架构图。"}
+              {readOnly ? "该共享白板暂无节点。" : "点击顶部栏「添加节点」开始绘制流程或架构图。"}
             </div>
           </div>
         ) : (

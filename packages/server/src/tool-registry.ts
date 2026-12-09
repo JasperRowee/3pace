@@ -80,6 +80,7 @@ import {
   startWorkflowNetRunAsync,
 } from "./runtime/workflow-net.ts";
 import { applyBoardOrSlideOp, applyDocEdit, applyLocalRepoDiff, applySheetCenterAndOps } from "./tool-doc-ops.ts";
+import { isLegacyWorkbenchPath } from "./legacy-paths.ts";
 import {
   type MiniAppDomCommand,
   emitMiniAppDomCommandSync,
@@ -1738,7 +1739,7 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
         }
         const fa = checkFileAccess({ doc, userId: callerUserId, userProjectIds, requiredAccess: "write" });
         if (!fa.allowed && !approvedCard) return recordCardResult(fa, doc.title);
-        const review = applyDocEdit(snap, doc, bot, threadId, args);
+        const review = applyDocEdit(snap, doc, bot, threadId, args, helpers);
         consumeApprovedOnceIfNeeded();
         sideEffects.updatedDocToPush = structuredClone(doc);
         return { ok: true, status: "executed", code: "OK", data: { doc, reviewDiff: review } };
@@ -2627,6 +2628,11 @@ export function importLocalFilesToDocs(
       const now = Date.now();
       for (const rawPath of input.paths) {
         const resolved = resolveUserLocalPath(rawPath);
+        if (isLegacyWorkbenchPath(resolved)) {
+          // Track 0 G7: ~/.harness3 can only be imported via the explicit archive flow.
+          skippedCount += 1;
+          continue;
+        }
         let targetDir = resolved;
         try {
           const st = fs.statSync(resolved);
@@ -2743,6 +2749,10 @@ export function importLocalFilesToDocs(
   };
 
   for (const { filePath, subDirSegments } of collectedFiles) {
+    if (isLegacyWorkbenchPath(filePath)) {
+      skippedCount += 1;
+      continue;
+    }
     const ext = path.extname(filePath).toLowerCase();
     const baseName = path.basename(filePath);
     const stemTitle = baseName.slice(0, baseName.length - ext.length).trim() || baseName;

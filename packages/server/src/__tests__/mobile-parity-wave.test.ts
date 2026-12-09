@@ -205,13 +205,28 @@ describe("Mobile Parity Wave — Server Fixes", () => {
       expect(lastMsg.id).toBe("msg_bulk_59");
       expect(lastMsg.docRefs).toHaveLength(1);
 
-      // docs: >8KB content stripped, small doc + sheets intact
+      // docs (v0.6.5 Slim Docs): slim bootstrap strips ALL doc bodies (content/sheets) and keeps metadata;
+      // full bodies are fetched lazily via GET /api/docs/:docId
       const largeDoc = data.docs.find((d) => d.id === "doc_large");
       expect(largeDoc).toBeDefined();
       expect(largeDoc?.content).toBe("");
-      const smallSheet = data.docs.find((d) => d.id === "doc_small_sheet");
-      expect(smallSheet?.content).toBe("short summary");
-      expect(smallSheet?.sheets).toHaveLength(1);
+      const smallSheet = data.docs.find((d) => d.id === "doc_small_sheet") as
+        | { id: string; title?: string; kind?: string; content: string; sheets?: unknown[] }
+        | undefined;
+      expect(smallSheet).toBeDefined();
+      expect(smallSheet?.title).toBe("Small Sheet");
+      expect(smallSheet?.kind).toBe("sheet");
+      expect(smallSheet?.content).toBe("");
+      expect(smallSheet?.sheets).toBeUndefined();
+      const fullSheetRes = await fetch(`${srv.baseUrl}/api/docs/doc_small_sheet`);
+      expect(fullSheetRes.status).toBe(200);
+      const fullSheet = (await fullSheetRes.json()) as { doc: { content: string; sheets?: unknown[] } };
+      expect(fullSheet.doc.content).toBe("short summary");
+      expect(fullSheet.doc.sheets).toHaveLength(1);
+      const fullLargeRes = await fetch(`${srv.baseUrl}/api/docs/doc_large`);
+      expect(fullLargeRes.status).toBe(200);
+      const fullLarge = (await fullLargeRes.json()) as { doc: { content: string } };
+      expect(fullLarge.doc.content.length).toBe(12_000);
     });
   });
 

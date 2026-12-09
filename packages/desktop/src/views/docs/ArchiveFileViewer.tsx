@@ -15,17 +15,13 @@ import {
   FileText,
   Folder,
   FolderOpen,
-  Globe,
   Loader2,
-  Pencil,
   RefreshCw,
   Search,
-  Share2,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { desktopApi, type DocArchiveEntry } from "../../lib/api.ts";
-import { useAppState } from "../../state/AppStateContext.tsx";
 import {
   formatPdfBytes,
   getDocFileExtension,
@@ -207,17 +203,12 @@ function triggerBrowserDownload(url: string, filename: string) {
 export interface ArchiveFileViewerProps {
   doc: DocItem;
   readOnly?: boolean;
-  onOpenShare?: () => void;
-  onRenameTitle?: (nextTitle: string) => Promise<void> | void;
 }
 
 export function ArchiveFileViewer({
   doc,
   readOnly = false,
-  onOpenShare,
-  onRenameTitle,
 }: ArchiveFileViewerProps) {
-  const { refreshSnapshot } = useAppState();
   const fileDoc = doc as DocItemWithFile;
   const isZip = isZipFileDoc(doc);
   const rawFileUrl = resolveDocAssetUrl(fileDoc.fileUrl);
@@ -225,44 +216,6 @@ export function ArchiveFileViewer({
   const fileExt = getDocFileExtension(fileName);
   const fileSizeLabel = formatPdfBytes(fileDoc.fileSizeBytes);
   const HeaderIcon = getFileIconComponent(fileName);
-
-  // Inline title rename state
-  const [editingTitle, setEditingTitle] = useState(false);
-  const [titleInput, setTitleInput] = useState(doc.title);
-  const [savingTitle, setSavingTitle] = useState(false);
-  const titleInputRef = useRef<HTMLInputElement | null>(null);
-
-  useEffect(() => {
-    setTitleInput(doc.title);
-    setEditingTitle(false);
-  }, [doc.id, doc.title]);
-
-  useEffect(() => {
-    if (editingTitle) {
-      titleInputRef.current?.focus();
-      titleInputRef.current?.select();
-    }
-  }, [editingTitle]);
-
-  const commitTitleRename = async () => {
-    const trimmed = titleInput.trim();
-    setEditingTitle(false);
-    if (!trimmed || trimmed === doc.title || readOnly || savingTitle) {
-      setTitleInput(doc.title);
-      return;
-    }
-    setSavingTitle(true);
-    try {
-      if (onRenameTitle) {
-        await onRenameTitle(trimmed);
-      } else {
-        const ok = await desktopApi.patchDoc(doc.id, { title: trimmed });
-        if (ok) await refreshSnapshot();
-      }
-    } finally {
-      setSavingTitle(false);
-    }
-  };
 
   // Zip archive listing state
   const [archiveLoading, setArchiveLoading] = useState(false);
@@ -594,60 +547,9 @@ export function ArchiveFileViewer({
             <span>{fileExt ? `.${fileExt}` : "FILE"}</span>
           </span>
 
-          {editingTitle && !readOnly ? (
-            <input
-              ref={titleInputRef}
-              value={titleInput}
-              onChange={(e) => setTitleInput(e.target.value)}
-              onBlur={() => void commitTitleRename()}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-                  e.preventDefault();
-                  void commitTitleRename();
-                } else if (e.key === "Escape") {
-                  e.preventDefault();
-                  setTitleInput(doc.title);
-                  setEditingTitle(false);
-                }
-              }}
-              className="h-6 min-w-[120px] max-w-[300px] rounded-[6px] px-2 outline-none"
-              style={{
-                fontSize: 13,
-                fontWeight: 550,
-                color: "var(--ink-primary)",
-                background: "var(--bg-subtle)",
-                border: "0.5px solid var(--edge-strong)",
-              }}
-            />
-          ) : (
-            <div className="group/title flex min-w-0 items-center gap-1">
-              <span
-                className={cn(
-                  "truncate rounded-[5px] px-1 py-0.5",
-                  !readOnly && "cursor-text hover:bg-[var(--bg-subtle)]",
-                )}
-                style={{ fontSize: 13, fontWeight: 550, color: "var(--ink-primary)" }}
-                title={!readOnly ? `${doc.title}（双击重命名）` : doc.title}
-                onDoubleClick={() => {
-                  if (!readOnly) setEditingTitle(true);
-                }}
-              >
-                {doc.title}
-              </span>
-              {!readOnly ? (
-                <button
-                  type="button"
-                  title="重命名"
-                  aria-label="重命名文档"
-                  onClick={() => setEditingTitle(true)}
-                  className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] border-0 bg-transparent opacity-0 transition-opacity group-hover/title:opacity-100 hover:bg-[var(--bg-subtle)] cursor-pointer"
-                  style={{ color: "var(--ink-tertiary)" }}
-                >
-                  <Pencil size={11} strokeWidth={1.7} />
-                </button>
-              ) : null}
-            </div>
-          )}
+          <span className="min-w-0 truncate" style={{ fontSize: 12.5, color: "var(--ink-secondary)" }} title={fileName}>
+            {fileName}
+          </span>
 
           {fileSizeLabel ? (
             <span
@@ -696,26 +598,6 @@ export function ArchiveFileViewer({
             <span>下载原文件</span>
           </button>
 
-          {onOpenShare && !readOnly ? (
-            <button
-              type="button"
-              onClick={onOpenShare}
-              className="tp-press inline-flex h-[28px] cursor-pointer items-center gap-1.5 rounded-[7px] bg-transparent px-2.5 transition-colors hover:bg-[var(--bg-subtle)]"
-              style={{
-                border: "0.5px solid var(--edge-hairline)",
-                fontSize: 12,
-                fontWeight: 450,
-                color: "var(--ink-secondary)",
-              }}
-            >
-              {doc.visibility === "shared" ? (
-                <Globe size={13} strokeWidth={1.7} />
-              ) : (
-                <Share2 size={13} strokeWidth={1.7} />
-              )}
-              <span>共享</span>
-            </button>
-          ) : null}
         </div>
       </div>
 

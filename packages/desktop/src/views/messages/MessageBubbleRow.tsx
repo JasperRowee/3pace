@@ -298,6 +298,20 @@ function detectStoppedMarker(trimmed: string): { isStopped: boolean; cleaned: st
   return { isStopped: false, cleaned: trimmed };
 }
 
+function areAllTaskCardItemsDone(card: LiveTaskCardPayload | null | undefined): boolean {
+  if (!card) return false;
+  if (card.steps && card.steps.length > 0) {
+    return card.steps.every((s) => s.status === "done");
+  }
+  if (card.workers && card.workers.length > 0) {
+    return card.workers.every((w) => w.status === "done");
+  }
+  if (card.claimPool?.tasks && card.claimPool.tasks.length > 0) {
+    return card.claimPool.tasks.every((t) => t.status === "done");
+  }
+  return false;
+}
+
 export function isBotMessageHot(
   msg: Message,
   isStreaming: boolean,
@@ -333,7 +347,15 @@ export function isBotMessageHot(
     const isStaleZombie =
       !isTerminal &&
       Date.now() - (card.updatedAt || card.startedAt || 0) > 30 * 60_000;
-    if (!isTerminal && !isStaleZombie) return true;
+    const hasFinalText = Boolean((msg.text ?? "").trim());
+    const isAllStepsDoneTerminal =
+      !isTerminal &&
+      hasFinalText &&
+      !isStreaming &&
+      !raw.streaming &&
+      !botBusy &&
+      areAllTaskCardItemsDone(card);
+    if (!isTerminal && !isStaleZombie && !isAllStepsDoneTerminal) return true;
 
     const loopState = card.loopState;
     if (
@@ -346,7 +368,12 @@ export function isBotMessageHot(
       return true;
     }
 
-    if (activeTaskLineIds && card.taskLineId && activeTaskLineIds.has(card.taskLineId)) {
+    if (
+      !isAllStepsDoneTerminal &&
+      activeTaskLineIds &&
+      card.taskLineId &&
+      activeTaskLineIds.has(card.taskLineId)
+    ) {
       return true;
     }
   }
@@ -1222,7 +1249,7 @@ function DocRefKindIcon({ kind }: { kind: DocKind }) {
     case "sheet":
       return <Table2 size={12.5} strokeWidth={1.85} className="shrink-0 text-emerald-600/85 dark:text-emerald-400/85" />;
     case "folder":
-      return <Folder size={12.5} strokeWidth={1.85} className="shrink-0 text-sky-600/85 dark:text-sky-400/85" />;
+      return <Folder size={12.5} strokeWidth={1.85} className="shrink-0" style={{ color: "var(--ink-tertiary)" }} />;
     case "file":
       return <FileArchive size={12.5} strokeWidth={1.85} className="shrink-0 text-indigo-600/85 dark:text-indigo-400/85" />;
     case "code":
@@ -2566,7 +2593,7 @@ const ACTION_STATUS_META: Record<
   { label: string; tone: "neutral" | "online" | "warning" | "danger" }
 > = {
   pending: { label: "等你确认", tone: "warning" },
-  approved_once: { label: "已批准", tone: "online" },
+  approved_once: { label: "已批准", tone: "neutral" },
   approved_session: { label: "本会话已允许", tone: "online" },
   approved_always: { label: "已一直允许", tone: "online" },
   signed_in: { label: "已登录", tone: "online" },
@@ -4216,6 +4243,9 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
         loopState.status === "waiting_process" ||
         loopState.status === "paused"),
   );
+  const effectiveBot = resolvedBot ?? bot;
+  const msgRawStreaming = Boolean((msg as Message & { streaming?: boolean }).streaming);
+  const isMessageLiveGenerating = !isRemoteHuman && (isStreaming || msgRawStreaming);
   const liveTaskPhase = (msg.liveTaskCard?.phase as string | undefined) ?? undefined;
   const isStaleZombieLiveTask = Boolean(
     msg.liveTaskCard &&
@@ -4225,17 +4255,30 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
       liveTaskPhase !== "proposed" &&
       Date.now() - (msg.liveTaskCard.updatedAt || msg.liveTaskCard.startedAt || 0) > 30 * 60_000,
   );
+  const isAllDoneTerminalLiveTask = Boolean(
+    msg.liveTaskCard &&
+      liveTaskPhase !== "completed" &&
+      liveTaskPhase !== "cancelled" &&
+      liveTaskPhase !== "awaiting_approval" &&
+      liveTaskPhase !== "proposed" &&
+      hasTextBody &&
+      !isMessageLiveGenerating &&
+      !effectiveBot?.busy &&
+      areAllTaskCardItemsDone(msg.liveTaskCard),
+  );
+  const effectiveLiveTaskCard: LiveTaskCardPayload | null | undefined =
+    msg.liveTaskCard && isAllDoneTerminalLiveTask
+      ? { ...msg.liveTaskCard, phase: "completed" }
+      : msg.liveTaskCard;
   const hasActiveLiveTask = Boolean(
     msg.liveTaskCard &&
       !isStaleZombieLiveTask &&
+      !isAllDoneTerminalLiveTask &&
       liveTaskPhase !== "completed" &&
       liveTaskPhase !== "cancelled" &&
       liveTaskPhase !== "awaiting_approval" &&
       liveTaskPhase !== "proposed",
   );
-  const effectiveBot = resolvedBot ?? bot;
-  const msgRawStreaming = Boolean((msg as Message & { streaming?: boolean }).streaming);
-  const isMessageLiveGenerating = !isRemoteHuman && (isStreaming || msgRawStreaming);
   const activeBotTurnPhase: BotTurnPhase | null = isMessageLiveGenerating
     ? effectiveBot && isActiveBotTurnPhase(effectiveBot.turnPhase)
       ? effectiveBot.turnPhase!
@@ -4255,7 +4298,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
         : activeBotTurnPhase === "testing"
           ? "#10b981"
           : activeBotTurnPhase === "editing"
-            ? "#3b82f6"
+            ? "var(--ink-secondary)"
             : "var(--ink-primary)";
 
   const msgTaskLineId =
@@ -4276,8 +4319,12 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
         (msgTaskLineId && tl.id === msgTaskLineId),
     );
     if (byMsg) return byMsg;
+    const msgCreatedAt = msg.createdAt || 0;
     const activeCandidates = threadLines.filter(
-      (tl) => tl.status === "running" || tl.status === "waiting_user",
+      (tl) =>
+        (tl.status === "running" || tl.status === "waiting_user") &&
+        !(tl.cardMessageId && tl.cardMessageId !== msg.id) &&
+        (tl.createdAt ?? 0) >= msgCreatedAt - 10_000,
     );
     if (activeCandidates.length === 0) return null;
     if (effectiveBot?.id) {
@@ -4629,10 +4676,10 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
         </div>
       ) : null}
 
-      {msg.liveTaskCard && !shouldFoldLiveTaskCard ? (
+      {effectiveLiveTaskCard && !shouldFoldLiveTaskCard ? (
         <LiveTaskCard
-          key={msg.liveTaskCard.taskLineId || msg.id}
-          card={msg.liveTaskCard}
+          key={effectiveLiveTaskCard.taskLineId || msg.id}
+          card={effectiveLiveTaskCard}
           modelOptions={modelOptions ?? []}
           onRefresh={onRefresh}
           canApprove={canApproveLiveTask}
@@ -4641,15 +4688,25 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
       ) : null}
 
       {hasTextBody ? (
-        <StreamingMarkdown
-          text={bodyText}
-          isStreaming={isLiveDraft ? isStreaming : false}
-          inlineMembers={effectiveInlineMembers}
-          onMentionBot={onMentionBot}
-          onPreviewLocalFile={handlePreviewLocalFile}
-          onForwardLocalFile={handleForwardLocalFile}
-          onSendToTerminal={onSendToTerminal}
-        />
+        !isStopped && isMessageLiveGenerating ? (
+          <div className="flex items-center gap-1.5 py-0.5 text-[12px] text-[var(--ink-tertiary)]">
+            <span
+              aria-hidden="true"
+              className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--ink-tertiary)] animate-pulse"
+            />
+            <span>撰写回复中…</span>
+          </div>
+        ) : (
+          <StreamingMarkdown
+            text={bodyText}
+            isStreaming={false}
+            inlineMembers={effectiveInlineMembers}
+            onMentionBot={onMentionBot}
+            onPreviewLocalFile={handlePreviewLocalFile}
+            onForwardLocalFile={handleForwardLocalFile}
+            onSendToTerminal={onSendToTerminal}
+          />
+        )
       ) : null}
 
       {hasPendingActionCard && msg.actionCard ? (
@@ -4668,34 +4725,63 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
         )
       ) : null}
 
-      {hasResolvedActionCard && msg.actionCard ? (
-        <div
-          className="inline-flex max-w-full items-center gap-1.5 self-start rounded-[8px] px-2.5 py-1 text-[11.5px] text-[var(--ink-secondary)]"
-          style={{
-            background: "color-mix(in srgb, var(--bg-subtle) 82%, transparent)",
-            border: "0.5px solid var(--edge-hairline)",
-          }}
-        >
-          {msg.actionCard.status === "denied" ? (
-            <ShieldAlert size={11} className="shrink-0 text-[var(--status-danger)]" />
-          ) : (
-            <Check size={11} className="shrink-0 text-[var(--status-online)]" />
-          )}
-          <span className="shrink-0 font-medium text-[var(--ink-primary)]">
-            {ACTION_STATUS_META[msg.actionCard.status]?.label ?? "已处理"}
-          </span>
-          {msg.actionCard.targetName ? (
-            <>
-              <span className="shrink-0 text-[var(--ink-muted)]">·</span>
-              <span className="truncate">{msg.actionCard.targetName}</span>
-            </>
-          ) : null}
-          {msg.actionCard.actionSummary && msg.actionCard.actionSummary !== msg.actionCard.targetName ? (
-            <span className="truncate text-[var(--ink-tertiary)]">
-              {msg.actionCard.actionSummary}
+      {hasResolvedActionCard &&
+      msg.actionCard &&
+      !(msg.actionCard.status === "approved_once" && (hasTextBody || Boolean(msg.liveTaskCard))) ? (
+        msg.actionCard.status === "approved_once" ? (
+          <div className="inline-flex max-w-full items-center gap-1.5 self-start text-[11.5px] text-[var(--ink-tertiary)]">
+            {msg.actionCard.targetName ? (
+              <span className="truncate font-medium text-[var(--ink-secondary)]">
+                {msg.actionCard.targetName}
+              </span>
+            ) : null}
+            {msg.actionCard.actionSummary && msg.actionCard.actionSummary !== msg.actionCard.targetName ? (
+              <>
+                {msg.actionCard.targetName ? <span className="shrink-0 text-[var(--ink-muted)]">·</span> : null}
+                <span className="truncate">{msg.actionCard.actionSummary}</span>
+              </>
+            ) : null}
+            {!msg.actionCard.targetName && !msg.actionCard.actionSummary ? (
+              <span>{ACTION_STATUS_META.approved_once.label}</span>
+            ) : null}
+          </div>
+        ) : (
+          <div
+            className="inline-flex max-w-full items-center gap-1.5 self-start rounded-[8px] px-2.5 py-1 text-[11.5px] text-[var(--ink-secondary)]"
+            style={{
+              background: "color-mix(in srgb, var(--bg-subtle) 82%, transparent)",
+              border: "0.5px solid var(--edge-hairline)",
+            }}
+          >
+            {msg.actionCard.status === "denied" ? (
+              <ShieldAlert size={11} className="shrink-0 text-[var(--status-danger)]" />
+            ) : (
+              <Check
+                size={11}
+                className={cn(
+                  "shrink-0",
+                  ACTION_STATUS_META[msg.actionCard.status]?.tone === "neutral"
+                    ? "text-[var(--ink-tertiary)]"
+                    : "text-[var(--status-online)]",
+                )}
+              />
+            )}
+            <span className="shrink-0 font-medium text-[var(--ink-primary)]">
+              {ACTION_STATUS_META[msg.actionCard.status]?.label ?? "已处理"}
             </span>
-          ) : null}
-        </div>
+            {msg.actionCard.targetName ? (
+              <>
+                <span className="shrink-0 text-[var(--ink-muted)]">·</span>
+                <span className="truncate">{msg.actionCard.targetName}</span>
+              </>
+            ) : null}
+            {msg.actionCard.actionSummary && msg.actionCard.actionSummary !== msg.actionCard.targetName ? (
+              <span className="truncate text-[var(--ink-tertiary)]">
+                {msg.actionCard.actionSummary}
+              </span>
+            ) : null}
+          </div>
+        )
       ) : null}
 
       {matchedDiffs.length > 0 ? (
@@ -4728,10 +4814,10 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
           foldedWorkflowNode={
             shouldFoldLiveTaskCard || shouldFoldWorkflowSteps || shouldFoldTaskLineSteps ? (
               <>
-                {shouldFoldLiveTaskCard && msg.liveTaskCard ? (
+                {shouldFoldLiveTaskCard && effectiveLiveTaskCard ? (
                   <LiveTaskCard
-                    key={`folded-${msg.liveTaskCard.taskLineId || msg.id}`}
-                    card={msg.liveTaskCard}
+                    key={`folded-${effectiveLiveTaskCard.taskLineId || msg.id}`}
+                    card={effectiveLiveTaskCard}
                     modelOptions={modelOptions ?? []}
                     onRefresh={onRefresh}
                     canApprove={canApproveLiveTask}
@@ -4953,9 +5039,9 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
             <span
               className="inline-flex h-[18px] shrink-0 items-center rounded-full px-2 text-[10.5px] font-medium"
               style={{
-                background: "rgba(10, 132, 255, 0.09)",
-                color: "#0A84FF",
-                border: "0.5px solid rgba(10, 132, 255, 0.18)",
+                background: "var(--bg-subtle)",
+                color: "var(--ink-secondary)",
+                border: "0.5px solid var(--edge-hairline)",
               }}
             >
               {notifierBadgeText}
@@ -4968,9 +5054,9 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
               <div
                 className="flex h-[28px] w-[28px] items-center justify-center rounded-full"
                 style={{
-                  background: "rgba(10, 132, 255, 0.10)",
-                  border: "0.5px solid rgba(10, 132, 255, 0.18)",
-                  color: "#0A84FF",
+                  background: "var(--bg-subtle)",
+                  border: "0.5px solid var(--edge-hairline)",
+                  color: "var(--ink-secondary)",
                 }}
               >
                 <Bell size={13.5} strokeWidth={1.85} />

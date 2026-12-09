@@ -1,8 +1,10 @@
 import { BOT_TURN_PHASE_LABELS, isActiveBotTurnPhase, type Bot } from "@3pace/shared";
 
-/** True when a local or remote P2P bot is in any active turn phase or marked busy. */
+/** True when a local or remote P2P bot is in any active turn phase or marked busy.
+ *  `waiting_approval` with `busy === false` is NOT treated as busy/occupied. */
 export function isBotTurnActive(bot?: Pick<Bot, "busy" | "turnPhase"> | null): boolean {
   if (!bot) return false;
+  if (bot.turnPhase === "waiting_approval" && !bot.busy) return false;
   return Boolean(bot.busy || isActiveBotTurnPhase(bot.turnPhase));
 }
 

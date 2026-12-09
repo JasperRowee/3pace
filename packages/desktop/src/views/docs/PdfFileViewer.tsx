@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import type { DocItem } from "@3pace/shared";
-import { Download, ExternalLink, FileText, Globe, Share2 } from "lucide-react";
+import { Download, ExternalLink, FileText } from "lucide-react";
 import { formatPdfBytes } from "./docTemplates.ts";
 
 const API_ORIGIN =
@@ -27,10 +27,9 @@ function resolvePdfUrl(raw?: string | null): string {
 export interface PdfFileViewerProps {
   doc: DocItem;
   readOnly?: boolean;
-  onOpenShare?: () => void;
 }
 
-export function PdfFileViewer({ doc, readOnly = false, onOpenShare }: PdfFileViewerProps) {
+export function PdfFileViewer({ doc, readOnly = false }: PdfFileViewerProps) {
   const pdfUrl = resolvePdfUrl(doc.pdfUrl);
   const fileName = doc.pdfFileName?.trim() || `${doc.title || "未命名文档"}.pdf`;
   const sizeLabel = formatPdfBytes(doc.pdfSizeBytes);
@@ -155,26 +154,6 @@ export function PdfFileViewer({ doc, readOnly = false, onOpenShare }: PdfFileVie
             <span>新窗口打开</span>
           </button>
 
-          {onOpenShare && !readOnly ? (
-            <button
-              type="button"
-              onClick={onOpenShare}
-              className="tp-press inline-flex h-[28px] cursor-pointer items-center gap-1.5 rounded-[7px] bg-transparent px-2.5 transition-colors hover:bg-[var(--bg-subtle)]"
-              style={{
-                border: "0.5px solid var(--edge-hairline)",
-                fontSize: 12,
-                fontWeight: 450,
-                color: "var(--ink-secondary)",
-              }}
-            >
-              {doc.visibility === "shared" ? (
-                <Globe size={13} strokeWidth={1.7} />
-              ) : (
-                <Share2 size={13} strokeWidth={1.7} />
-              )}
-              <span>共享</span>
-            </button>
-          ) : null}
         </div>
       </div>
 

@@ -38,6 +38,7 @@ import {
 import { runOpenAiCompatEngineStream } from "./ai/stream-exec.ts";
 import { parseBlindJudgeScores } from "./ai/model-lab-arena.ts";
 import { clearLiveQuotaCache, parseAgyUsageCommandJson, parseClaudeOauthUsage, parseCodexWhamUsage } from "./ai/quota-live.ts";
+import { CONTEXT_COMPACT_DIVIDER_TEXT } from "./chat-engine.ts";
 import { ThreePaceStore } from "./db.ts";
 import { startThreePaceServer, type RunningThreePaceServer } from "./index.ts";
 
@@ -125,9 +126,20 @@ describe("Attachments, Engine Quotas, Message Retry/Compact, and AA Routing", ()
       body: "{}",
     });
     expect(compactRes.status).toBe(200);
+    const compactJson = (await compactRes.json()) as { ok: boolean; compacted?: boolean; compactedCount?: number };
+    expect(compactJson.ok).toBe(true);
+    expect(compactJson.compacted).toBe(true);
+    expect(compactJson.compactedCount).toBe(beforeCompact - 6);
+    // Compaction is non-destructive (v0.6.8): full visible history is kept and a single
+    // system divider is appended; older turns are folded into thread.contextSummary.
     const afterCompact = srv.store.getSnapshot().messagesByThread[threadId] ?? [];
-    expect(afterCompact.length).toBe(7); // 1 system summary + 6 recent messages
-    expect(afterCompact[0]!.role).toBe("system");
+    expect(afterCompact.length).toBe(beforeCompact + 1);
+    const divider = afterCompact[afterCompact.length - 1]!;
+    expect(divider.role).toBe("system");
+    expect(divider.text).toBe(CONTEXT_COMPACT_DIVIDER_TEXT);
+    const compactedThread = srv.store.getSnapshot().threads.find((t) => t.id === threadId)!;
+    expect(compactedThread.contextSummary).toBeTruthy();
+    expect(typeof compactedThread.compactedAt).toBe("number");
 
     const lastUser = [...afterCompact].reverse().find((m) => m.role === "user")!;
     const retryRes = await fetch(

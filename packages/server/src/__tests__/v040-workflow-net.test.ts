@@ -65,10 +65,17 @@ describe("v0.4.0 Unified Workflow Net Engine, AI Generator, Scheduler & Bot Tool
     expect(Array.isArray(boot.body.workflowNets)).toBe(true);
     expect(Array.isArray(boot.body.workflowNetRuns)).toBe(true);
     const ids = (boot.body.workflowNets ?? []).map((n) => n.id);
-    expect(ids).toContain("tpl_design_parallel_gate");
-    expect(ids).toContain("tpl_email_triage_gate");
-    expect(ids).toContain("tpl_script_watchdog");
-    expect(ids).toContain("tpl_research_loop");
+    // v0.5.0 replaced the original v0.4.0 presets with 8 curated built-in workflows
+    expect((boot.body.workflowNets ?? []).filter((n) => n.builtIn).map((n) => n.id)).toEqual([
+      "tpl_design_direct",
+      "tpl_design_approve_parallel_tdd_review",
+      "tpl_blind_design_direct",
+      "tpl_design_parallel_tdd_verify_loop",
+      "tpl_parallel_direct_cross_review",
+      "tpl_diagnose_fix_verify",
+      "tpl_multi_client_parallel_verify",
+      "tpl_script_watchdog",
+    ]);
 
     // GET /api/workflow-nets
     const listRes = await api<{ ok: boolean; workflowNets: WorkflowNetDefinition[] }>(

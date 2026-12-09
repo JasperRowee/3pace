@@ -21,8 +21,9 @@ import { cn } from "@3pace/ui";
 import {
   Check,
   ChevronDown,
-  Lock,
-  Unlock,
+  MessageSquare,
+  ShieldCheck,
+  Zap,
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -1227,6 +1228,202 @@ export function GroupRoutingSegmentedControl({
 }
 
 /* -------------------------------------------------------------------------- */
+/* Thread Permission Mode (3-Mode Selector: 讨论模式 / 执行审批 / 完全放行)     */
+/* -------------------------------------------------------------------------- */
+
+export type ThreadPermissionMode = "discuss" | "approval" | "full_auto";
+
+const PERMISSION_MODE_STORAGE_PREFIX = "3pace.thread.permissionMode.";
+
+export function readThreadPermissionMode(
+  threadId: string | undefined,
+  fallbackDiscussionEnabled: boolean,
+): ThreadPermissionMode {
+  if (typeof window !== "undefined" && threadId) {
+    try {
+      const stored = window.localStorage.getItem(`${PERMISSION_MODE_STORAGE_PREFIX}${threadId}`);
+      if (stored === "discuss" || stored === "approval" || stored === "full_auto") {
+        return stored;
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+  return fallbackDiscussionEnabled ? "discuss" : "approval";
+}
+
+export function writeThreadPermissionMode(
+  threadId: string | undefined,
+  mode: ThreadPermissionMode,
+): void {
+  if (typeof window === "undefined" || !threadId) return;
+  try {
+    window.localStorage.setItem(`${PERMISSION_MODE_STORAGE_PREFIX}${threadId}`, mode);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+const PERMISSION_MODE_OPTIONS: ReadonlyArray<{
+  value: ThreadPermissionMode;
+  label: string;
+  description: string;
+}> = [
+  {
+    value: "discuss",
+    label: "讨论模式",
+    description: "只读聊方案，不改文件，聊清后点开工",
+  },
+  {
+    value: "approval",
+    label: "执行审批",
+    description: "改文件或高风险操作前先发审批卡",
+  },
+  {
+    value: "full_auto",
+    label: "完全放行",
+    description: "直接动手执行，不弹审批确认",
+  },
+];
+
+function PermissionModeIcon({
+  mode,
+  size = 12,
+  className,
+}: {
+  mode: ThreadPermissionMode;
+  size?: number;
+  className?: string;
+}) {
+  if (mode === "discuss") {
+    return <MessageSquare size={size} strokeWidth={1.85} className={cn("shrink-0", className)} />;
+  }
+  if (mode === "full_auto") {
+    return <Zap size={size} strokeWidth={1.85} className={cn("shrink-0", className)} />;
+  }
+  return <ShieldCheck size={size} strokeWidth={1.85} className={cn("shrink-0", className)} />;
+}
+
+function PermissionModePopover({
+  open,
+  anchor,
+  value,
+  onSelect,
+  onClose,
+}: {
+  open: boolean;
+  anchor: { x: number; y: number } | null;
+  value: ThreadPermissionMode;
+  onSelect: (next: ThreadPermissionMode) => void;
+  onClose: () => void;
+}) {
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const [coords, setCoords] = useState<{ left: number; top: number }>({ left: 0, top: 0 });
+
+  useLayoutEffect(() => {
+    if (!open || !anchor) return;
+    const el = panelRef.current;
+    const w = el?.offsetWidth ?? 276;
+    const h = el?.offsetHeight ?? 172;
+    const next = clampFloatingCoords(anchor.x, anchor.y, w, h, true);
+    setCoords((prev) => (prev.left === next.left && prev.top === next.top ? prev : next));
+  }, [open, anchor?.x, anchor?.y]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (panelRef.current?.contains(e.target as Node | null)) return;
+      onClose();
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("resize", onClose);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("resize", onClose);
+    };
+  }, [open, onClose]);
+
+  if (!open || !anchor || typeof document === "undefined") return null;
+
+  return createPortal(
+    <div
+      ref={panelRef}
+      role="radiogroup"
+      aria-label="权限模式"
+      onContextMenu={(e) => e.preventDefault()}
+      className="flex w-[276px] flex-col gap-0.5 overflow-hidden rounded-[12px] bg-white p-1.5 select-none [.dark_&]:bg-[var(--bg-elevated)]"
+      style={{
+        position: "fixed",
+        left: coords.left,
+        top: coords.top,
+        zIndex: 9600,
+        border: "0.5px solid var(--edge-hairline)",
+        boxShadow: "0 10px 30px -8px rgba(15, 23, 42, 0.14), 0 2px 8px -2px rgba(15, 23, 42, 0.06)",
+      }}
+    >
+      <div className="px-2 pt-1 pb-1 text-[10.5px] font-medium tracking-wide text-[var(--ink-muted)]">
+        权限
+      </div>
+      {PERMISSION_MODE_OPTIONS.map((opt) => {
+        const selected = value === opt.value;
+        return (
+          <button
+            key={opt.value}
+            type="button"
+            role="radio"
+            aria-checked={selected}
+            onClick={() => {
+              onSelect(opt.value);
+              onClose();
+            }}
+            className={cn(
+              "flex w-full cursor-pointer items-start gap-2.5 rounded-[8px] border-0 px-2.5 py-2 text-left outline-none transition-colors",
+              selected
+                ? "bg-[#F5F6F8] [.dark_&]:bg-[var(--bg-raised)]"
+                : "bg-transparent hover:bg-[var(--bg-hover)]",
+            )}
+          >
+            <span
+              className="mt-[3px] flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full"
+              style={{
+                border: selected
+                  ? "1.5px solid var(--ink-primary)"
+                  : "1px solid var(--edge-strong)",
+              }}
+            >
+              {selected ? (
+                <span
+                  className="h-1.5 w-1.5 rounded-full"
+                  style={{ background: "var(--ink-primary)" }}
+                />
+              ) : null}
+            </span>
+            <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+              <span className="flex items-center gap-1.5 text-[12.5px] font-medium leading-[1.3] text-[var(--ink-primary)]">
+                <PermissionModeIcon mode={opt.value} size={12.5} className="text-[var(--ink-secondary)]" />
+                <span>{opt.label}</span>
+              </span>
+              <span className="text-[11px] leading-[1.4] text-[var(--ink-tertiary)]">
+                {opt.description}
+              </span>
+            </span>
+          </button>
+        );
+      })}
+    </div>,
+    document.body,
+  );
+}
+
+/* -------------------------------------------------------------------------- */
 /* ComposerControls                                                           */
 /* -------------------------------------------------------------------------- */
 
@@ -1244,12 +1441,14 @@ export interface ComposerControlsProps {
   loopMaxRounds?: number | null;
   workflowTopMode?: WorkflowTopMode;
   discussion: DiscussionChannelState;
+  permissionMode?: ThreadPermissionMode;
   thinkingPresets?: ThinkingModulePreset[];
   activeThinkingPreset?: ThinkingModulePreset | undefined;
   onChangeWorkflowTopMode?: (next: WorkflowTopMode) => void;
   onChangeArmedRhythm?: (rhythmId: string | null, rhythm?: CoreWorkflowRhythm) => void;
   onChangeLoop?: (next: { loopEnabled: boolean; loopMaxRounds: number | null }) => void;
   onChangeDiscussion: (next: DiscussionChannelState) => void;
+  onChangePermissionMode?: (next: ThreadPermissionMode) => void;
   onUpdateBot: (botId: string, patch: Partial<Bot>) => Promise<void>;
   onUpdateGroup?: (groupId: string, patch: Partial<Group>) => Promise<void>;
   onSelectThinkingPreset?: (presetId: string | null) => Promise<void>;
@@ -1261,20 +1460,28 @@ export interface ComposerControlsProps {
 }
 
 export function ComposerControls({
+  threadId,
   threadKind,
   group,
   dmBot,
   modelOptions,
   liveEngines,
   discussion,
+  permissionMode,
   onChangeWorkflowTopMode,
   onChangeDiscussion,
+  onChangePermissionMode,
   onUpdateBot,
 }: ComposerControlsProps) {
   const [dmModelAnchor, setDmModelAnchor] = useState<{ x: number; y: number } | null>(null);
+  const [permAnchor, setPermAnchor] = useState<{ x: number; y: number } | null>(null);
 
-  const isLockedMode = Boolean(discussion.enabled);
-  const isOneShotUnlocked = Boolean(isLockedMode && discussion.oneShotWriteUnlocked);
+  const effectivePermissionMode: ThreadPermissionMode =
+    permissionMode ?? readThreadPermissionMode(threadId, Boolean(discussion.enabled));
+
+  const currentPermOption =
+    PERMISSION_MODE_OPTIONS.find((o) => o.value === effectivePermissionMode) ??
+    PERMISSION_MODE_OPTIONS[1]!;
 
   const dmModelLabel = useMemo(() => {
     if (!dmBot) return "";
@@ -1284,17 +1491,13 @@ export function ComposerControls({
 
   if (threadKind === "friend_dm" || (!group && !dmBot)) return null;
 
-  const handleToggleApprovalLock = () => {
-    if (isLockedMode) {
-      onChangeWorkflowTopMode?.("none");
-      onChangeDiscussion({
-        ...discussion,
-        enabled: false,
-        style: "free",
-        oneShotWriteUnlocked: false,
-        unlockedAt: null,
-      });
-    } else {
+  const handleSelectPermissionMode = (nextMode: ThreadPermissionMode) => {
+    writeThreadPermissionMode(threadId, nextMode);
+    if (onChangePermissionMode) {
+      onChangePermissionMode(nextMode);
+      return;
+    }
+    if (nextMode === "discuss") {
       onChangeWorkflowTopMode?.("discuss");
       onChangeDiscussion({
         ...discussion,
@@ -1303,56 +1506,59 @@ export function ComposerControls({
         oneShotWriteUnlocked: false,
         unlockedAt: null,
       });
+    } else {
+      onChangeWorkflowTopMode?.("none");
+      onChangeDiscussion({
+        ...discussion,
+        enabled: false,
+        style: "free",
+        oneShotWriteUnlocked: false,
+        unlockedAt: null,
+      });
     }
   };
 
-  const renderApprovalLockControls = () => (
+  const renderPermissionSelector = () => (
     <div className="inline-flex items-center gap-1.5">
       <button
         type="button"
-        onClick={handleToggleApprovalLock}
-        aria-pressed={isLockedMode}
-        title={
-          !isLockedMode
-            ? "当前为自由模式（可直接执行）· 点击开启「获准再动手」"
-            : isOneShotUnlocked
-              ? "已放行本次执行（发送后自动恢复锁定）· 点击切回自由模式"
-              : "获准再动手：先讨论出方案，不直接改动文件 · 点击切回自由模式"
-        }
+        aria-haspopup="true"
+        aria-expanded={Boolean(permAnchor)}
+        title={`权限：${currentPermOption.label} — ${currentPermOption.description}`}
+        onClick={(e) => {
+          const r = e.currentTarget.getBoundingClientRect();
+          setPermAnchor((curr) => (curr ? null : { x: r.left, y: r.top }));
+        }}
         className={cn(
           "tp-press inline-flex h-[26px] cursor-pointer items-center gap-1.5 rounded-full px-2.5 text-[12px] outline-none select-none whitespace-nowrap transition-colors",
-          !isLockedMode
-            ? "border-0 bg-transparent font-normal text-[var(--ink-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
-            : "font-medium text-[var(--ink-primary)]",
+          effectivePermissionMode === "discuss"
+            ? "font-medium text-[var(--ink-primary)]"
+            : "font-normal text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
         )}
         style={
-          !isLockedMode
-            ? undefined
-            : isOneShotUnlocked
-              ? {
-                  background: "color-mix(in srgb, var(--status-online) 12%, transparent)",
-                  border: "0.5px solid color-mix(in srgb, var(--status-online) 34%, transparent)",
-                }
-              : {
-                  background: "color-mix(in srgb, var(--status-warning) 10%, transparent)",
-                  border: "0.5px solid color-mix(in srgb, var(--status-warning) 30%, transparent)",
-                }
+          effectivePermissionMode === "discuss"
+            ? {
+                background: "var(--bg-subtle)",
+                border: "0.5px solid var(--edge-hairline)",
+              }
+            : {
+                background: "transparent",
+                border: "0.5px solid var(--edge-hairline)",
+              }
         }
       >
-        {!isLockedMode ? (
-          <span>自由</span>
-        ) : isOneShotUnlocked ? (
-          <>
-            <Unlock size={11.5} strokeWidth={2} className="shrink-0 text-[var(--status-online)]" />
-            <span>已放行本次执行</span>
-          </>
-        ) : (
-          <>
-            <Lock size={11.5} strokeWidth={2} className="shrink-0 opacity-85" />
-            <span>获准再动手</span>
-          </>
-        )}
+        <PermissionModeIcon mode={effectivePermissionMode} size={11.5} className="opacity-85" />
+        <span>{currentPermOption.label}</span>
+        <ChevronDown size={11} className="opacity-60" />
       </button>
+
+      <PermissionModePopover
+        open={Boolean(permAnchor)}
+        anchor={permAnchor}
+        value={effectivePermissionMode}
+        onSelect={handleSelectPermissionMode}
+        onClose={() => setPermAnchor(null)}
+      />
     </div>
   );
 
@@ -1423,7 +1629,7 @@ export function ComposerControls({
           </button>
         )}
 
-        {renderApprovalLockControls()}
+        {renderPermissionSelector()}
 
         <SimpleModelMenu
           open={Boolean(dmModelAnchor)}
@@ -1443,7 +1649,7 @@ export function ComposerControls({
   /* GROUP CHAT COMPOSER CONTROLS (Ultra-clean: binary lock + greenlight)     */
   /* ======================================================================== */
   if (group) {
-    return renderApprovalLockControls();
+    return renderPermissionSelector();
   }
 
   return null;

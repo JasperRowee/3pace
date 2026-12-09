@@ -10,6 +10,8 @@ import {
   detectExplicitWorkflowDirective,
   pickMessageForBot,
   registerP2pMessagePusher,
+  registerP2pWakeupPusher,
+  type P2pRemoteWakeupPayload,
 } from "../chat-engine.ts";
 import { ThreePaceStore } from "../db.ts";
 import { startThreePaceServer, type RunningThreePaceServer } from "../index.ts";
@@ -266,11 +268,15 @@ describe("v0.4.5 P2P streaming bubble, ephemeral workflow task card, remote wake
     // Clean 8 built-in presets (no duplicate tpl_blind_2way_design_direct)
     expect(beforeNets.filter((n) => n.builtIn)).toHaveLength(8);
     expect(beforeNets.some((n) => n.id === "tpl_blind_2way_design_direct")).toBe(false);
-    const interviewTpl = beforeNets.find((n) => n.id === "tpl_interview_then_execute")!;
-    expect(interviewTpl.nodes.find((n) => n.id === "n_interview")?.config.blockKind).toBe("interview");
-    expect(interviewTpl.nodes.find((n) => n.id === "n_interview")?.config.requireApproval).toBe(true);
-    expect(interviewTpl.nodes.find((n) => n.id === "n_execute")?.config.blockKind).toBe("execute");
-    expect(interviewTpl.nodes.find((n) => n.id === "n_execute")?.config.executeMode).toBe("direct");
+    // v0.5.0 replaced the old presets (incl. tpl_interview_then_execute) with 8 curated workflows;
+    // the curated blind preset carries the structural block schema (dispatch → gate → direct execute).
+    const blindTpl = beforeNets.find((n) => n.id === "tpl_blind_design_direct")!;
+    expect(blindTpl).toBeDefined();
+    expect(blindTpl.nodes.find((n) => n.id === "n_blind")?.config.blockKind).toBe("dispatch");
+    expect(blindTpl.nodes.find((n) => n.id === "n_blind")?.config.dispatchCategory).toBe("blind");
+    expect(blindTpl.nodes.find((n) => n.id === "n_gate")?.type).toBe("gate");
+    expect(blindTpl.nodes.find((n) => n.id === "n_execute")?.config.blockKind).toBe("execute");
+    expect(blindTpl.nodes.find((n) => n.id === "n_execute")?.config.executeMode).toBe("direct");
 
     // Ensure a local bot + DM thread exist when demo seed is off
     let threadId = srv.store.getSnapshot().threads[0]?.id ?? "";
@@ -358,14 +364,14 @@ describe("v0.4.5 P2P streaming bubble, ephemeral workflow task card, remote wake
     expect(cardMsg!.liveTaskCard?.taskLineId).toBe(`tl_wf_${runObj.id}`);
     expect(cardMsg!.liveTaskCard?.phase).toBe("completed");
 
-    // 3) Completion summary is posted as role:"bot" (NOT role:"system") without raw ✅ emoji
-    const summaryMsg = msgs.find(
-      (m) => m.kind === "text" && m.text.includes("工作流「临时两路盲选测试」已全部完成"),
-    );
-    expect(summaryMsg).toBeDefined();
-    expect(summaryMsg!.role).toBe("bot");
-    expect(summaryMsg!.senderBotId).toBeTruthy();
-    expect(summaryMsg!.text).not.toContain("✅");
+    // 3) Completion summary is folded into the role:"bot" task card (Unified Hot Bubble invariant, AGENTS.md §2)
+    //    — NOT role:"system", no duplicate standalone text bubble, no raw ✅ emoji
+    expect(msgs.filter((m) => m.kind === "text" && m.text.includes("已全部完成"))).toHaveLength(0);
+    const summaryMsg = cardMsg!;
+    expect(summaryMsg.text).toContain("工作流「临时两路盲选测试」已全部完成");
+    expect(summaryMsg.role).toBe("bot");
+    expect(summaryMsg.senderBotId).toBeTruthy();
+    expect(summaryMsg.text).not.toContain("✅");
 
     // Bonus: verify truncateCleanMarkdown never splits Markdown links mid-URL
     const mdSample = "第一句完成。详见 [完整规范文档](https://example.com/very-long-design-spec-path/v045) 与补充说明。";
@@ -386,7 +392,7 @@ describe("v0.4.5 P2P streaming bubble, ephemeral workflow task card, remote wake
     expect(listWorkflowNets(srv.store).length).toBe(beforeNets.length);
   });
 
-  it("3. pickMessageForBot for a remote friend Bot creates & pushes a P2P wakeup message quoting messageId", () => {
+  it("3. pickMessageForBot for a remote friend Bot pushes a silent P2P wakeup quoting messageId (no visible wakeup message)", () => {
     process.env.THREE_PACE_TEST_MODE = "1";
     process.env.THREE_PACE_DEMO_SEED = "0";
     const store = new ThreePaceStore(makeTempDir("3pace-v045-wakeup-"));
@@ -465,23 +471,35 @@ describe("v0.4.5 P2P streaming bubble, ephemeral workflow task card, remote wake
     registerP2pMessagePusher(store, async (tid, msg) => {
       pushed.push({ threadId: tid, msg });
     });
+    // v0.5.0 Silent Remote Wakeup: picking a remote friend Bot no longer inserts a visible
+    // `@Bot 请处理上面这条消息` user message; it pushes a silent wakeup payload quoting messageId.
+    const pushedWakeups: P2pRemoteWakeupPayload[] = [];
+    registerP2pWakeupPusher(store, async (payload) => {
+      pushedWakeups.push(payload);
+    });
+    const msgCountBefore = (store.getSnapshot().messagesByThread[threadId] ?? []).length;
 
     const res = pickMessageForBot(store, threadId, targetMsgId, remoteBotId);
     expect(res.ok).toBe(true);
+    expect((res as { silentRemoteWakeup?: boolean }).silentRemoteWakeup).toBe(true);
 
-    // Wakeup user message appended to thread and pushed via P2P
+    // No visible wakeup user message appended, and no P2P chat message pushed
     const threadMsgs = store.getSnapshot().messagesByThread[threadId] ?? [];
-    const wakeupMsg = threadMsgs.find((m) => m.replyToId === targetMsgId);
-    expect(wakeupMsg).toBeDefined();
-    expect(wakeupMsg!.role).toBe("user");
-    expect(wakeupMsg!.text).toContain("@TaffyRemote");
-    expect(wakeupMsg!.text).toContain("请处理上面这条消息");
-    expect(wakeupMsg!.senderUserId).toBe(store.getSnapshot().me.id);
+    expect(threadMsgs.length).toBe(msgCountBefore);
+    expect(threadMsgs.some((m) => m.text.includes("请处理上面这条消息"))).toBe(false);
+    expect(pushed.length).toBe(0);
 
-    expect(pushed.length).toBe(1);
-    expect(pushed[0]!.threadId).toBe(threadId);
-    expect(pushed[0]!.msg.id).toBe(wakeupMsg!.id);
-    expect(pushed[0]!.msg.replyToId).toBe(targetMsgId);
+    // Silent wakeup pushed via P2P quoting the target messageId
+    expect(pushedWakeups.length).toBe(1);
+    expect(pushedWakeups[0]).toMatchObject({
+      threadId,
+      groupId: "grp_wakeup_1",
+      messageId: targetMsgId,
+      botId: remoteBotId,
+      botName: "TaffyRemote",
+      requestedBy: store.getSnapshot().me.id,
+      targetOwnerNodeId: "iroh://peer-wakeup-001",
+    });
   });
 
   it("4. buildSplitPromptContext injects thinking modules in isReadOnlyDiscussion mode, keeps deterministic order <=6, and stream-exec parses token/cache usage", () => {

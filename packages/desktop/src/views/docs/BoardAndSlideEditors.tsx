@@ -1,5 +1,5 @@
-import { DocSaveStatus } from "./DocSaveStatus";
 import { slideContent } from "./slideSource";
+import { EditorShellToolbar, useEditorShellHistory } from "./shell/editorShellBridge.tsx";
 import type { DocItem, SlidePage } from "@3pace/shared";
 import { Button, cn } from "@3pace/ui";
 import {
@@ -14,10 +14,8 @@ import {
   Loader2,
   Play,
   Plus,
-  Redo2,
   StickyNote,
   Trash2,
-  Undo2,
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -252,6 +250,13 @@ export function SlideEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
       return { past: [...h.past.slice(-39), cur], future: h.future.slice(1) };
     });
   }, [readOnly, scheduleSaveSlides]);
+  useEditorShellHistory({
+    canUndo: !readOnly && historyState.past.length > 0,
+    canRedo: !readOnly && historyState.future.length > 0,
+    onUndo: handleUndo,
+    onRedo: handleRedo,
+    saving: saveStatus === "saving",
+  });
 
   const patchSlide = (patch: Partial<SlidePage>) => {
     if (readOnly) return;
@@ -379,8 +384,8 @@ export function SlideEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
 
   return (
     <div className="flex flex-1 min-h-0 flex-col overflow-hidden" style={{ background: "var(--bg-canvas)" }}>
-      {/* Top Toolbar */}
-      <div
+      {/* Top Toolbar — portaled into the 44px EditorShell bar when hosted by the shell */}
+      <EditorShellToolbar
         className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-4 py-2"
         style={{ background: "var(--bg-panel)", borderBottom: "0.5px solid var(--edge-hairline)" }}
       >
@@ -388,45 +393,12 @@ export function SlideEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
           <span className="tp-tabular text-[12px] font-medium" style={{ color: "var(--ink-secondary)" }}>
             共 {slides.length} 页 · 16:9
           </span>
-          {!readOnly ? (
-            <div className="flex items-center gap-1">
-              <button
-                type="button"
-                title="撤销"
-                disabled={historyState.past.length === 0}
-                onClick={handleUndo}
-                className="inline-flex h-7 w-7 items-center justify-center rounded-[7px] border-0 bg-transparent cursor-pointer disabled:opacity-35 hover:bg-[var(--bg-subtle)]"
-                style={{ color: "var(--ink-secondary)" }}
-              >
-                <Undo2 size={13} />
-              </button>
-              <button
-                type="button"
-                title="重做"
-                disabled={historyState.future.length === 0}
-                onClick={handleRedo}
-                className="inline-flex h-7 w-7 items-center justify-center rounded-[7px] border-0 bg-transparent cursor-pointer disabled:opacity-35 hover:bg-[var(--bg-subtle)]"
-                style={{ color: "var(--ink-secondary)" }}
-              >
-                <Redo2 size={13} />
-              </button>
-              <span
-                className="rounded-full px-2 py-0.5 text-[10.5px] font-medium"
-                style={{
-                  background: saveStatus === "saving" ? "rgba(37,99,235,0.12)" : "var(--bg-subtle)",
-                  color: saveStatus === "saving" ? "#2563EB" : "var(--ink-muted)",
-                }}
-              >
-                <DocSaveStatus id={doc.id} pending={saveStatus === "saving"} readOnly={readOnly} />
-              </span>
-            </div>
-          ) : null}
           {exportNotice ? (
             <span
               className="rounded-full px-2.5 py-0.5 text-[11px] font-medium"
               style={{
-                background: exportNotice.tone === "ok" ? "rgba(16,185,129,0.14)" : "rgba(239,68,68,0.14)",
-                color: exportNotice.tone === "ok" ? "#059669" : "#DC2626",
+                background: `color-mix(in srgb, ${exportNotice.tone === "ok" ? "var(--status-online)" : "var(--status-danger)"} 12%, transparent)`,
+                color: exportNotice.tone === "ok" ? "var(--status-online)" : "var(--status-danger)",
               }}
             >
               {exportNotice.text}
@@ -510,7 +482,7 @@ export function SlideEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
             <span>全屏放映</span>
           </Button>
         </div>
-      </div>
+      </EditorShellToolbar>
 
       {/* Main Content: Left Filmstrip + Center Stage / Dual View */}
       <div className="flex flex-1 min-h-0 overflow-hidden">

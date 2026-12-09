@@ -10,6 +10,7 @@ import {
   listWorkflowNets,
   resolveWorkflowNetGate,
   startWorkflowNetRun,
+  type WorkflowNetAgentExecutor,
 } from "../runtime/workflow-net.ts";
 
 describe("v0.4.3 P2P envelope bloat fix, 8-state bot status, shared specs & workflow completion summary", () => {
@@ -336,42 +337,53 @@ describe("v0.4.3 P2P envelope bloat fix, 8-state bot status, shared specs & work
     const presets = listWorkflowNets(store);
     expect(presets.filter((n) => n.builtIn)).toHaveLength(8);
     expect(presets.find((n) => n.id === "tpl_blind_2way_design_direct")).toBeUndefined();
-    const blindPreset = presets.find((n) => n.id === "tpl_multi_model_blind_arena");
+    // v0.5.0 curated blind preset: blind dispatch → human pick gate → direct execute
+    const blindPreset = presets.find((n) => n.id === "tpl_blind_design_direct");
     expect(blindPreset).toBeDefined();
     const dispatchNode = blindPreset!.nodes.find((n) => n.config.blockKind === "dispatch");
-    const convergeNode = blindPreset!.nodes.find((n) => n.config.blockKind === "converge");
+    const executeNode = blindPreset!.nodes.find((n) => n.config.blockKind === "execute");
     expect(dispatchNode?.config.dispatchCategory).toBe("blind");
-    expect(convergeNode?.config.convergeMode).toBe("blind_judge");
+    expect(executeNode?.config.executeMode).toBe("direct");
 
-    // Run tpl_design_parallel_gate (which pauses at final gate n_gate)
-    const startRes = await startWorkflowNetRun(store, "tpl_design_parallel_gate", {
+    // Run tpl_design_approve_parallel_tdd_review (pauses at approval gate n_gate after design)
+    const executeAgentNode: WorkflowNetAgentExecutor = async (ctx) => ({
+      output: `真实执行结果(${ctx.node.label})`,
+      botName: "LocalBot",
+    });
+    const startRes = await startWorkflowNetRun(store, "tpl_design_approve_parallel_tdd_review", {
       threadId,
       triggerInput: "实现 v0.4.3 状态同步",
       dryRun: false,
-      executeAgentNode: async (ctx) => ({
-        output: `真实执行结果(${ctx.node.label})`,
-        botName: "LocalBot",
-      }),
+      executeAgentNode,
     });
     expect(startRes.ok).toBe(true);
     expect(startRes.run?.status).toBe("waiting_gate");
 
     const beforeMsgsCount = (store.getSnapshot().messagesByThread[threadId] ?? []).length;
 
-    // Approve the final gate -> transitions to completed & posts summary message
+    // Approve the gate -> downstream TDD + review run, transitions to completed & posts summary
     const approveRes = await resolveWorkflowNetGate(store, startRes.run!.id, {
       decision: "approve",
       comment: "通过上线",
       dryRun: false,
+      executeAgentNode,
     });
     expect(approveRes.ok).toBe(true);
     expect(approveRes.run?.status).toBe("completed");
 
+    // Unified Hot Bubble invariant (AGENTS.md §2): the completion summary is folded into the existing
+    // msg_wfcard_<runId> task card instead of posting a duplicate standalone 已全部完成 bubble.
     const afterMsgs = store.getSnapshot().messagesByThread[threadId] ?? [];
-    expect(afterMsgs.length).toBeGreaterThan(beforeMsgsCount);
-    const summaryMsg = afterMsgs[afterMsgs.length - 1]!;
-    expect(summaryMsg.text).toContain("工作流「设计 → 并行派单 → 派单人审批」已全部完成");
-    expect(summaryMsg.text).toContain("架构与规则设计");
-    expect(summaryMsg.text).toContain("并行派单执行");
+    expect(afterMsgs.length).toBe(beforeMsgsCount);
+    expect(afterMsgs.filter((m) => m.kind === "text" && m.text.includes("已全部完成"))).toHaveLength(0);
+    const summaryMsg = afterMsgs.find((m) => m.id === `msg_wfcard_${startRes.run!.id}`)!;
+    expect(summaryMsg).toBeDefined();
+    expect(summaryMsg.role).toBe("bot");
+    expect(summaryMsg.liveTaskCard?.phase).toBe("completed");
+    expect(summaryMsg.text).toContain("工作流「设计 → 审批 → 并行 TDD → 验收」已全部完成");
+    expect(summaryMsg.text).toContain("方案设计");
+    expect(summaryMsg.text).toContain("人工审批");
+    expect(summaryMsg.text).toContain("多路并行全程 TDD");
+    expect(summaryMsg.text).toContain("终审验收");
   });
 });

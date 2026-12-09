@@ -1666,7 +1666,7 @@ const TOOLS = [
   {
     name: "compile_and_dispatch_workflow",
     description:
-      "Compile a free workflow specification (solo, parallel, self_claim, pipeline, blind_arena, multi_bot) into a live Hot Bubble task card and hand off 100% execution to the background Worker session. Blocked in Discuss Mode (use propose_workflow instead).",
+      "Compile a free workflow specification (solo, parallel, self_claim, pipeline, blind_arena, multi_bot, or multi-wave `waves`) into a single unified live Hot Bubble task card and hand off 100% execution to the background Worker session. Blocked in Discuss Mode (use propose_workflow instead).",
     annotations: SAFE_COLLAB_ANNOTATIONS,
     inputSchema: {
       type: "object",
@@ -1682,7 +1682,7 @@ const TOOLS = [
         summary: { type: "string", description: "Optional short summary of the workflow." },
         steps: {
           type: "array",
-          description: "Ordered or parallel workflow steps.",
+          description: "Ordered or parallel workflow steps (optional when `waves` is provided).",
           items: {
             type: "object",
             properties: {
@@ -1702,6 +1702,73 @@ const TOOLS = [
             required: ["title", "instruction"],
           },
         },
+        waves: {
+          type: "array",
+          description:
+            "Optional multi-wave plan. Waves run sequentially (Wave 1 -> Wave 2 -> ... -> Final QA), while workers/steps inside each wave run in parallel unless wave.mode is 'sequential'. Flattened into one unified Hot Bubble card.",
+          items: {
+            type: "object",
+            properties: {
+              name: { type: "string", description: "Wave name (e.g. 'Research', 'Implementation', 'Final QA')." },
+              title: { type: "string", description: "Alias for wave name." },
+              mode: {
+                type: "string",
+                enum: ["parallel", "sequential"],
+                description: "Execution mode within this wave ('parallel' default, or 'sequential').",
+              },
+              workers: {
+                type: "array",
+                description: "Workers to run in this wave.",
+                items: {
+                  type: "object",
+                  properties: {
+                    id: { type: "string" },
+                    title: { type: "string" },
+                    role: { type: "string" },
+                    instruction: { type: "string" },
+                    task: { type: "string" },
+                    prompt: { type: "string" },
+                    engine: { type: "string" },
+                    model: { type: "string" },
+                    effort: { type: "string" },
+                    effortLevel: { type: "string" },
+                    thinkingModules: { type: "array", items: { type: "string" } },
+                    targetBotName: { type: "string" },
+                    nodeKind: {
+                      type: "string",
+                      enum: ["ai", "approval_gate", "notify", "script", "miniapp", "emit_doc"],
+                    },
+                  },
+                },
+              },
+              steps: {
+                type: "array",
+                description: "Steps to run in this wave (alias for workers).",
+                items: {
+                  type: "object",
+                  properties: {
+                    id: { type: "string" },
+                    title: { type: "string" },
+                    role: { type: "string" },
+                    instruction: { type: "string" },
+                    task: { type: "string" },
+                    prompt: { type: "string" },
+                    engine: { type: "string" },
+                    model: { type: "string" },
+                    effort: { type: "string" },
+                    effortLevel: { type: "string" },
+                    thinkingModules: { type: "array", items: { type: "string" } },
+                    targetBotName: { type: "string" },
+                    nodeKind: {
+                      type: "string",
+                      enum: ["ai", "approval_gate", "notify", "script", "miniapp", "emit_doc"],
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
         notifyOnComplete: {
           type: "object",
           properties: {
@@ -1715,7 +1782,7 @@ const TOOLS = [
           description: "Set true only when user explicitly confirmed execution.",
         },
       },
-      required: ["title", "steps"],
+      required: ["title"],
     },
   },
   {
@@ -2327,10 +2394,11 @@ async function handleToolCall(name, args = {}) {
     return await callServer("POST", "/api/internal/workflow/compile-and-dispatch", {
       threadId: safeArgs.threadId || DEFAULT_THREAD_ID,
       botId: safeArgs.botId || DEFAULT_BOT_ID,
-      mode: typeof safeArgs.mode === "string" ? safeArgs.mode : "solo",
+      ...(typeof safeArgs.mode === "string" ? { mode: safeArgs.mode } : {}),
       title: typeof safeArgs.title === "string" ? safeArgs.title : "未命名工作流",
       ...(typeof safeArgs.summary === "string" ? { summary: safeArgs.summary } : {}),
-      steps: Array.isArray(safeArgs.steps) ? safeArgs.steps : [],
+      ...(Array.isArray(safeArgs.steps) ? { steps: safeArgs.steps } : {}),
+      ...(Array.isArray(safeArgs.waves) ? { waves: safeArgs.waves } : {}),
       ...(safeArgs.notifyOnComplete && typeof safeArgs.notifyOnComplete === "object"
         ? { notifyOnComplete: safeArgs.notifyOnComplete }
         : {}),
@@ -2342,10 +2410,11 @@ async function handleToolCall(name, args = {}) {
     return await callServer("POST", "/api/internal/workflow/propose", {
       threadId: safeArgs.threadId || DEFAULT_THREAD_ID,
       botId: safeArgs.botId || DEFAULT_BOT_ID,
-      mode: typeof safeArgs.mode === "string" ? safeArgs.mode : "solo",
+      ...(typeof safeArgs.mode === "string" ? { mode: safeArgs.mode } : {}),
       title: typeof safeArgs.title === "string" ? safeArgs.title : "待开工工作流",
       ...(typeof safeArgs.summary === "string" ? { summary: safeArgs.summary } : {}),
-      steps: Array.isArray(safeArgs.steps) ? safeArgs.steps : [],
+      ...(Array.isArray(safeArgs.steps) ? { steps: safeArgs.steps } : {}),
+      ...(Array.isArray(safeArgs.waves) ? { waves: safeArgs.waves } : {}),
       ...(safeArgs.notifyOnComplete && typeof safeArgs.notifyOnComplete === "object"
         ? { notifyOnComplete: safeArgs.notifyOnComplete }
         : {}),

@@ -92,7 +92,7 @@ function renderAnsiLine(text: string, isDark: boolean): ReactNode[] {
         31: "#F87171",
         32: "#4ADE80",
         33: "#FACC15",
-        34: "#60A5FA",
+        34: "#60A5FA", // tp-allow-color: ANSI blue
         35: "#C084FC",
         36: "#22D3EE",
         37: "#E5E7EB",
@@ -100,7 +100,7 @@ function renderAnsiLine(text: string, isDark: boolean): ReactNode[] {
         91: "#FCA5A5",
         92: "#86EFAC",
         93: "#FDE047",
-        94: "#93C5FD",
+        94: "#93C5FD", // tp-allow-color: ANSI bright blue
         95: "#D8B4FE",
         96: "#67E8F9",
         97: "#FFFFFF",
@@ -110,7 +110,7 @@ function renderAnsiLine(text: string, isDark: boolean): ReactNode[] {
         31: "#DC2626",
         32: "#16A34A",
         33: "#CA8A04",
-        34: "#2563EB",
+        34: "#2563EB", // tp-allow-color: ANSI blue
         35: "#9333EA",
         36: "#0891B2",
         37: "#4B5563",
@@ -118,7 +118,7 @@ function renderAnsiLine(text: string, isDark: boolean): ReactNode[] {
         91: "#EF4444",
         92: "#22C55E",
         93: "#EAB308",
-        94: "#3B82F6",
+        94: "#3B82F6", // tp-allow-color: ANSI bright blue
         95: "#A855F7",
         96: "#06B6D4",
         97: "#1F2937",
@@ -247,7 +247,7 @@ function detectLanguageLabel(name: string): string {
 
 function FileTypeIcon({ name, size = 13 }: { name: string; size?: number }) {
   const ext = getFileExt(name);
-  if (ext === "ts" || ext === "tsx") return <FileCode2 size={size} style={{ color: "#2563EB" }} className="shrink-0" />;
+  if (ext === "ts" || ext === "tsx") return <FileCode2 size={size} style={{ color: "var(--ink-secondary)" }} className="shrink-0" />;
   if (ext === "js" || ext === "jsx" || ext === "mjs" || ext === "cjs")
     return <FileCode2 size={size} style={{ color: "#CA8A04" }} className="shrink-0" />;
   if (ext === "json") return <FileJson size={size} style={{ color: "#D97706" }} className="shrink-0" />;
@@ -308,7 +308,7 @@ function highlightCodeText(code: string, ext: string, isDark: boolean): ReactNod
     keyword: isDark ? "#C084FC" : "#7C3AED",
     literal: isDark ? "#FB923C" : "#C2410C",
     type: isDark ? "#38BDF8" : "#0369A1",
-    prop: isDark ? "#93C5FD" : "#1D4ED8",
+    prop: isDark ? "#93C5FD" : "#1D4ED8", // tp-allow-color: syntax highlight palette
   };
 
   const isHashComment = ext === "py" || ext === "sh" || ext === "zsh" || ext === "yml" || ext === "yaml" || ext === "toml";
@@ -472,8 +472,8 @@ function renderUnifiedDiffLines(
     let gutterBg = isDark ? "rgba(255,255,255,0.02)" : "#F8F9FA";
 
     if (isHunk) {
-      color = isDark ? "#93C5FD" : "#1A73E8";
-      background = isDark ? "rgba(26,115,232,0.14)" : "#EDF2FA";
+      color = "var(--ink-primary)";
+      background = isDark ? "color-mix(in srgb, var(--ink-primary) 14%, transparent)" : "var(--bg-raised)";
       gutterBg = background;
     } else if (isMeta) {
       color = "var(--ink-muted)";
@@ -534,7 +534,7 @@ function renderUnifiedDiffLines(
                 "shrink-0 items-center gap-1 px-2 text-[10px]",
                 existing ? "inline-flex opacity-100" : "hidden group-hover:inline-flex opacity-75",
               )}
-              style={{ color: "#2563EB" }}
+              style={{ color: "var(--ink-primary)" }}
             >
               <MessageSquarePlus size={11} />
               <span>{existing ? "已批注" : "批注"}</span>
@@ -546,14 +546,14 @@ function renderUnifiedDiffLines(
           <div
             className="flex flex-wrap items-center gap-2 px-3 py-2"
             style={{
-              background: isDark ? "#171923" : "#EFF6FF",
-              borderTop: isDark ? "1px solid rgba(59,130,246,0.28)" : "1px solid #BFDBFE",
-              borderBottom: isDark ? "1px solid rgba(59,130,246,0.28)" : "1px solid #BFDBFE",
+              background: isDark ? "#171923" : "var(--bg-raised)",
+              borderTop: isDark ? "1px solid color-mix(in srgb, var(--ink-primary) 28%, transparent)" : "1px solid var(--edge-strong)",
+              borderBottom: isDark ? "1px solid color-mix(in srgb, var(--ink-primary) 28%, transparent)" : "1px solid var(--edge-strong)",
             }}
           >
             <span
               className="rounded px-1.5 py-0.5 text-[10.5px] font-semibold"
-              style={{ background: "rgba(37,99,235,0.16)", color: isDark ? "#93C5FD" : "#1D4ED8" }}
+              style={{ background: "color-mix(in srgb, var(--ink-primary) 16%, transparent)", color: "var(--ink-primary)" }}
             >
               {lineLabel}
             </span>
@@ -575,7 +575,7 @@ function renderUnifiedDiffLines(
               className="min-w-[200px] flex-1 rounded-[6px] px-2.5 py-1 text-[12px] outline-none"
               style={{
                 background: isDark ? "#0F1117" : "#FFFFFF",
-                border: "1px solid #2563EB",
+                border: "1px solid var(--ink-primary)",
                 color: "var(--ink-primary)",
                 fontFamily: "var(--font-sans, -apple-system, sans-serif)",
               }}
@@ -583,8 +583,8 @@ function renderUnifiedDiffLines(
             <button
               type="button"
               onClick={() => options.onSaveComment(commentKey, options.filePath, lineLabel, line)}
-              className="inline-flex h-7 items-center gap-1 rounded-[6px] px-2.5 text-[11.5px] font-medium text-white cursor-pointer border-0"
-              style={{ background: "#2563EB" }}
+              className="inline-flex h-7 items-center gap-1 rounded-[6px] px-2.5 text-[11.5px] font-medium text-[var(--accent-ink)] cursor-pointer border-0"
+              style={{ background: "var(--accent)" }}
             >
               <Check size={11.5} /> 保存批注
             </button>
@@ -601,15 +601,15 @@ function renderUnifiedDiffLines(
           <div
             className="flex items-center justify-between gap-2 px-4 py-1.5"
             style={{
-              background: isDark ? "rgba(37,99,235,0.14)" : "#EFF6FF",
-              borderBottom: isDark ? "1px solid rgba(59,130,246,0.22)" : "1px solid #DBEAFE",
+              background: isDark ? "color-mix(in srgb, var(--ink-primary) 14%, transparent)" : "var(--bg-raised)",
+              borderBottom: isDark ? "1px solid color-mix(in srgb, var(--ink-primary) 22%, transparent)" : "1px solid var(--edge-strong)",
               fontFamily: "var(--font-sans, -apple-system, sans-serif)",
             }}
           >
             <div className="flex min-w-0 items-center gap-2 text-[12px]">
               <span
                 className="font-mono-code shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold"
-                style={{ background: "rgba(37,99,235,0.18)", color: isDark ? "#93C5FD" : "#1D4ED8" }}
+                style={{ background: "color-mix(in srgb, var(--ink-primary) 18%, transparent)", color: "var(--ink-primary)" }}
               >
                 批注 {existing.lineLabel}
               </span>
@@ -1637,7 +1637,7 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
               className="font-mono-code h-6 min-w-0 flex-1 rounded px-1.5 text-[12px] outline-none"
               style={{
                 background: isDark ? "#101114" : "#FFFFFF",
-                border: "1px solid #2563EB",
+                border: "1px solid var(--ink-primary)",
                 color: "var(--ink-primary)",
               }}
             />
@@ -1691,7 +1691,7 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
               </span>
             ) : null}
             {isDirty ? (
-              <span className="h-1.5 w-1.5 rounded-full" style={{ background: "#2563EB" }} title="未保存" />
+              <span className="h-1.5 w-1.5 rounded-full" style={{ background: "var(--accent)" }} title="未保存" />
             ) : null}
             {node.gitStatus ? (
               <span
@@ -1853,7 +1853,7 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
             <div
               className="px-2 py-2"
               style={{
-                background: isDark ? "rgba(37,99,235,0.1)" : "#EFF6FF",
+                background: isDark ? "var(--selection-bg)" : "var(--bg-raised)",
                 borderBottom: borderHairline,
               }}
             >
@@ -1891,7 +1891,7 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
                   className="font-mono-code h-7 min-w-0 flex-1 rounded-[6px] px-2 text-[11.5px] outline-none"
                   style={{
                     background: isDark ? "#101114" : "#FFFFFF",
-                    border: "1px solid #2563EB",
+                    border: "1px solid var(--ink-primary)",
                     color: "var(--ink-primary)",
                   }}
                 />
@@ -1992,7 +1992,7 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
                   {isDirty ? (
                     <span
                       className="h-1.5 w-1.5 shrink-0 rounded-full"
-                      style={{ background: "#2563EB" }}
+                      style={{ background: "var(--accent)" }}
                       title="有未保存修改"
                     />
                   ) : null}
@@ -2125,7 +2125,7 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
               className={cn(
                 "inline-flex h-6 items-center gap-1 rounded-[6px] px-2 text-[11.5px] font-medium transition-colors cursor-pointer",
                 viewMode === "worktrees"
-                  ? "bg-[#2563EB] text-white border-0"
+                  ? "bg-[var(--accent)] text-[var(--accent-ink)] border-0"
                   : isDark
                     ? "border border-white/12 bg-white/5 text-[#D1D5DB] hover:bg-white/10"
                     : "border border-[#E5E7EB] bg-white text-[#374151] hover:bg-[#F3F4F6]",
@@ -2173,7 +2173,7 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
             ) : ideToast ? (
               <span
                 className="max-w-[220px] truncate rounded px-2 py-0.5 text-[11px] font-medium"
-                style={{ background: "rgba(37,99,235,0.14)", color: "#2563EB" }}
+                style={{ background: "color-mix(in srgb, var(--ink-primary) 14%, transparent)", color: "var(--ink-primary)" }}
                 title={ideToast}
               >
                 {ideToast}
@@ -2209,15 +2209,15 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
             className="shrink-0 px-3 py-2"
             style={{
               background: isDark ? "#171923" : "#F8FAFC",
-              borderBottom: isDark ? "1px solid rgba(96,165,250,0.25)" : "1px solid #CBD5E1",
+              borderBottom: "0.5px solid var(--edge-strong)",
             }}
           >
             <div className="flex flex-wrap items-center gap-2">
               <span
                 className="font-mono-code inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-semibold"
                 style={{
-                  background: isDark ? "rgba(59,130,246,0.2)" : "#E0E7FF",
-                  color: isDark ? "#93C5FD" : "#3730A3",
+                  background: isDark ? "color-mix(in srgb, var(--ink-primary) 20%, transparent)" : "var(--bg-raised)",
+                  color: isDark ? "var(--ink-primary)" : "#3730A3",
                 }}
               >
                 <Sparkles size={11} />
@@ -2351,8 +2351,8 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
                   ? "rgba(220,38,38,0.14)"
                   : "#FEF2F2"
                 : isDark
-                  ? "rgba(37,99,235,0.14)"
-                  : "#EFF6FF",
+                  ? "color-mix(in srgb, var(--ink-primary) 14%, transparent)"
+                  : "var(--bg-raised)",
               borderBottom: borderHairline,
             }}
           >
@@ -2362,7 +2362,7 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
                 type="button"
                 onClick={() => void inlineConfirm.onConfirm()}
                 className="rounded-md px-2.5 py-1 text-[11.5px] font-medium text-white cursor-pointer border-0"
-                style={{ background: inlineConfirm.danger ? "#DC2626" : "#2563EB" }}
+                style={{ background: inlineConfirm.danger ? "#DC2626" : "var(--ink-primary)" }}
               >
                 {inlineConfirm.confirmLabel}
               </button>
@@ -2548,8 +2548,8 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
                     <span
                       className="rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
                       style={{
-                        background: "rgba(37,99,235,0.14)",
-                        color: isDark ? "#93C5FD" : "#1D4ED8",
+                        background: "color-mix(in srgb, var(--ink-primary) 14%, transparent)",
+                        color: "var(--ink-primary)",
                       }}
                     >
                       含未保存本地改动
@@ -2578,7 +2578,7 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
 
               {unsavedDiff ? (
                 <div className="space-y-1.5">
-                  <div className="text-[11px] font-semibold" style={{ color: isDark ? "#93C5FD" : "#1D4ED8" }}>
+                  <div className="text-[11px] font-semibold" style={{ color: "var(--ink-primary)" }}>
                     未保存本地改动（尚未写入磁盘）
                   </div>
                   <div
@@ -2717,8 +2717,8 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
                   type="button"
                   disabled={sendingDiffComments}
                   onClick={() => void handleSendDiffCommentsToAi()}
-                  className="inline-flex h-7 items-center gap-1.5 rounded-full px-3 text-[12px] font-semibold text-white cursor-pointer border-0 disabled:opacity-50"
-                  style={{ background: "#2563EB" }}
+                  className="inline-flex h-7 items-center gap-1.5 rounded-full px-3 text-[12px] font-semibold text-[var(--accent-ink)] cursor-pointer border-0 disabled:opacity-50"
+                  style={{ background: "var(--accent)" }}
                 >
                   <Send size={11.5} />
                   <span>{sendingDiffComments ? "发送中…" : "一键发给 AI 修改"}</span>
@@ -2777,7 +2777,7 @@ export function CodeIdeEditor({ selected, folder, onSelectFile, onSummonAi }: Co
                   </span>
                 ) : null}
                 {ptyConnecting ? (
-                  <span className="text-[11px] animate-pulse" style={{ color: "#2563EB" }}>
+                  <span className="text-[11px] animate-pulse" style={{ color: "var(--ink-primary)" }}>
                     连接中…
                   </span>
                 ) : !ptyAlive && ptyExitCode !== null ? (

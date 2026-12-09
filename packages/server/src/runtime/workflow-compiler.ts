@@ -1,4 +1,5 @@
 import type {
+  AiEngineId,
   Bot,
   InboxItem,
   LiveTaskCardPayload,
@@ -24,6 +25,8 @@ import {
   createAssignments,
   spawnWorkers,
   stopTaskLineById,
+  type LeadDeliveryCustomRunner,
+  type WorkerCustomRunner,
 } from "./assignments.ts";
 import { pushMessageToP2pIfRegistered } from "../chat-engine.ts";
 import { notifyPairedMobiles } from "./push-notify.ts";
@@ -62,16 +65,95 @@ export function mapProposedModeToCardMode(mode: ProposedWorkflowMode): WorkflowE
   }
 }
 
+export interface NormalizedWorkflowWaveStep extends ProposedWorkflowStepSpec {
+  id: string;
+  engine?: AiEngineId;
+  waveIndex: number;
+  waveName: string;
+}
+
+export interface NormalizedWorkflowWave {
+  index: number;
+  name: string;
+  mode: "parallel" | "sequential";
+  steps: NormalizedWorkflowWaveStep[];
+}
+
+function parseSingleWorkflowStep(
+  rawItem: unknown,
+  fallbackIndex: number,
+  waveMeta?: { index: number; name: string },
+): NormalizedWorkflowWaveStep | null {
+  if (!rawItem || typeof rawItem !== "object") return null;
+  const s = rawItem as Record<string, unknown>;
+  const baseTitle =
+    typeof s.title === "string" && s.title.trim()
+      ? s.title.trim()
+      : typeof s.role === "string" && s.role.trim()
+        ? s.role.trim()
+        : `步骤 ${fallbackIndex + 1}`;
+  const stepTitle = waveMeta
+    ? baseTitle.startsWith(`[Wave ${waveMeta.index}`)
+      ? baseTitle
+      : `[Wave ${waveMeta.index} · ${waveMeta.name}] ${baseTitle}`
+    : baseTitle;
+  const instruction =
+    typeof s.instruction === "string" && s.instruction.trim()
+      ? s.instruction.trim()
+      : typeof s.task === "string" && s.task.trim()
+        ? s.task.trim()
+        : typeof s.prompt === "string" && s.prompt.trim()
+          ? s.prompt.trim()
+          : baseTitle;
+  const rawKind = typeof s.nodeKind === "string" ? s.nodeKind.trim().toLowerCase() : "";
+  const nodeKind = VALID_NODE_KINDS.has(rawKind as ProposedWorkflowNodeKind)
+    ? (rawKind as ProposedWorkflowNodeKind)
+    : undefined;
+  const thinkingModules = Array.isArray(s.thinkingModules)
+    ? s.thinkingModules
+        .map((m) => String(m ?? "").trim())
+        .filter(Boolean)
+    : undefined;
+  const rawEffort =
+    typeof s.effort === "string" && s.effort.trim()
+      ? s.effort.trim()
+      : typeof s.effortLevel === "string" && s.effortLevel.trim()
+        ? s.effortLevel.trim()
+        : undefined;
+  const rawEngine =
+    typeof s.engine === "string" && s.engine.trim() ? (s.engine.trim() as AiEngineId) : undefined;
+
+  return {
+    id: typeof s.id === "string" && s.id.trim() ? s.id.trim() : makeId("st"),
+    title: stepTitle,
+    ...(typeof s.role === "string" && s.role.trim() ? { role: s.role.trim() } : {}),
+    instruction,
+    ...(thinkingModules && thinkingModules.length > 0 ? { thinkingModules } : {}),
+    ...(rawEngine ? { engine: rawEngine } : {}),
+    ...(typeof s.model === "string" && s.model.trim() ? { model: s.model.trim() } : {}),
+    ...(rawEffort ? { effort: rawEffort } : {}),
+    ...(typeof s.targetBotName === "string" && s.targetBotName.trim()
+      ? { targetBotName: s.targetBotName.trim() }
+      : {}),
+    ...(nodeKind ? { nodeKind } : {}),
+    waveIndex: waveMeta?.index ?? 1,
+    waveName: waveMeta?.name ?? "",
+  };
+}
+
 export function normalizeProposedWorkflowSpec(
   raw: unknown,
-): { ok: true; spec: ProposedWorkflowSpec } | { ok: false; error: string } {
+):
+  | { ok: true; spec: ProposedWorkflowSpec; waves?: NormalizedWorkflowWave[] }
+  | { ok: false; error: string } {
   if (!raw || typeof raw !== "object") {
     return { ok: false, error: "工作流定义不能为空" };
   }
   const obj = raw as Record<string, unknown>;
-  const rawMode = typeof obj.mode === "string" ? obj.mode.trim().toLowerCase() : "solo";
+  const hasExplicitMode = typeof obj.mode === "string" && obj.mode.trim().length > 0;
+  const rawMode = hasExplicitMode ? String(obj.mode).trim().toLowerCase() : "solo";
   const mappedMode = rawMode === "blind" ? "blind_arena" : rawMode;
-  const mode: ProposedWorkflowMode = VALID_MODES.has(mappedMode as ProposedWorkflowMode)
+  let mode: ProposedWorkflowMode = VALID_MODES.has(mappedMode as ProposedWorkflowMode)
     ? (mappedMode as ProposedWorkflowMode)
     : "solo";
 
@@ -80,47 +162,68 @@ export function normalizeProposedWorkflowSpec(
   const summary =
     typeof obj.summary === "string" && obj.summary.trim() ? obj.summary.trim() : undefined;
 
-  const rawSteps = Array.isArray(obj.steps) ? obj.steps : [];
   const steps: ProposedWorkflowStepSpec[] = [];
-  for (let i = 0; i < rawSteps.length; i += 1) {
-    const item = rawSteps[i];
-    if (!item || typeof item !== "object") continue;
-    const s = item as Record<string, unknown>;
-    const stepTitle =
-      typeof s.title === "string" && s.title.trim()
-        ? s.title.trim()
-        : typeof s.role === "string" && s.role.trim()
-          ? s.role.trim()
-          : `步骤 ${i + 1}`;
-    const instruction =
-      typeof s.instruction === "string" && s.instruction.trim()
-        ? s.instruction.trim()
-        : typeof s.prompt === "string" && s.prompt.trim()
-          ? s.prompt.trim()
-          : stepTitle;
-    const rawKind = typeof s.nodeKind === "string" ? s.nodeKind.trim().toLowerCase() : "";
-    const nodeKind = VALID_NODE_KINDS.has(rawKind as ProposedWorkflowNodeKind)
-      ? (rawKind as ProposedWorkflowNodeKind)
-      : undefined;
-    const thinkingModules = Array.isArray(s.thinkingModules)
-      ? s.thinkingModules
-          .map((m) => String(m ?? "").trim())
-          .filter(Boolean)
-      : undefined;
+  let normalizedWaves: NormalizedWorkflowWave[] | undefined;
 
-    steps.push({
-      id: typeof s.id === "string" && s.id.trim() ? s.id.trim() : makeId("st"),
-      title: stepTitle,
-      ...(typeof s.role === "string" && s.role.trim() ? { role: s.role.trim() } : {}),
-      instruction,
-      ...(thinkingModules && thinkingModules.length > 0 ? { thinkingModules } : {}),
-      ...(typeof s.model === "string" && s.model.trim() ? { model: s.model.trim() } : {}),
-      ...(typeof s.effort === "string" && s.effort.trim() ? { effort: s.effort.trim() } : {}),
-      ...(typeof s.targetBotName === "string" && s.targetBotName.trim()
-        ? { targetBotName: s.targetBotName.trim() }
-        : {}),
-      ...(nodeKind ? { nodeKind } : {}),
-    });
+  if (Array.isArray(obj.waves) && obj.waves.length > 0) {
+    const parsedWaves: NormalizedWorkflowWave[] = [];
+    for (let wi = 0; wi < obj.waves.length; wi += 1) {
+      const rawWave = obj.waves[wi];
+      if (!rawWave || typeof rawWave !== "object") continue;
+      const w = rawWave as Record<string, unknown>;
+      const waveIndex = parsedWaves.length + 1;
+      const waveName =
+        (typeof w.name === "string" && w.name.trim()) ||
+        (typeof w.title === "string" && w.title.trim()) ||
+        `Wave ${waveIndex}`;
+      const waveMode: "parallel" | "sequential" =
+        typeof w.mode === "string" && w.mode.trim().toLowerCase() === "sequential"
+          ? "sequential"
+          : "parallel";
+      const rawItems =
+        Array.isArray(w.steps) && w.steps.length > 0
+          ? w.steps
+          : Array.isArray(w.workers)
+            ? w.workers
+            : [];
+      const waveSteps: NormalizedWorkflowWaveStep[] = [];
+      for (let si = 0; si < rawItems.length; si += 1) {
+        const parsedStep = parseSingleWorkflowStep(rawItems[si], si, {
+          index: waveIndex,
+          name: waveName,
+        });
+        if (parsedStep) {
+          waveSteps.push(parsedStep);
+          const { engine: _e, waveIndex: _wi, waveName: _wn, ...specStep } = parsedStep;
+          steps.push(specStep);
+        }
+      }
+      if (waveSteps.length > 0) {
+        parsedWaves.push({
+          index: waveIndex,
+          name: waveName,
+          mode: waveMode,
+          steps: waveSteps,
+        });
+      }
+    }
+    if (parsedWaves.length > 0) {
+      normalizedWaves = parsedWaves;
+      if (!hasExplicitMode) {
+        mode = parsedWaves.some((w) => w.mode === "parallel") ? "parallel" : "pipeline";
+      }
+    }
+  }
+
+  if (steps.length === 0) {
+    const rawSteps = Array.isArray(obj.steps) ? obj.steps : [];
+    for (let i = 0; i < rawSteps.length; i += 1) {
+      const parsedStep = parseSingleWorkflowStep(rawSteps[i], i);
+      if (parsedStep) {
+        const { engine: _e, waveIndex: _wi, waveName: _wn, ...specStep } = parsedStep;
+        steps.push(specStep);
+      }
+    }
   }
 
   if (steps.length === 0) {
@@ -149,6 +252,7 @@ export function normalizeProposedWorkflowSpec(
       steps,
       ...(notifyOnComplete ? { notifyOnComplete } : {}),
     },
+    ...(normalizedWaves ? { waves: normalizedWaves } : {}),
   };
 }
 
@@ -521,6 +625,221 @@ export interface CompileAndDispatchInput {
   forceExecute?: boolean;
   existingTaskLineId?: string;
   triggerAsync?: boolean;
+  customWorkerRunner?: WorkerCustomRunner;
+  leadCustomRunner?: LeadDeliveryCustomRunner;
+}
+
+function updateWaveStepsInTaskCard(
+  store: ThreePaceStore,
+  threadId: string,
+  taskLineId: string,
+  stepStatuses: Map<string, "pending" | "running" | "done" | "blocked">,
+): void {
+  const now = Date.now();
+  const updatedCardMsg = store.mutate("workflow_wave_steps_updated", (draft) => {
+    const tl = (draft.taskLines ?? []).find((t) => t.id === taskLineId);
+    if (!tl) return null;
+    for (const s of tl.steps ?? []) {
+      const next = stepStatuses.get(s.id);
+      if (next) s.status = next;
+    }
+    if (tl.liveTaskCard?.steps) {
+      for (const cs of tl.liveTaskCard.steps) {
+        const next = stepStatuses.get(cs.id);
+        if (next) {
+          cs.status = next;
+          if (next === "running" && !cs.startedAt) cs.startedAt = now;
+          if ((next === "done" || next === "blocked") && !cs.completedAt) cs.completedAt = now;
+        }
+      }
+      tl.liveTaskCard.updatedAt = now;
+    }
+    const total = tl.steps?.length ?? 0;
+    if (total > 0) {
+      const finished = tl.steps.filter((s) => s.status === "done" || s.status === "blocked").length;
+      tl.progressPct = Math.round((finished / total) * 100);
+    }
+    tl.updatedAt = now;
+    const msgs = draft.messagesByThread[threadId] ?? [];
+    const cardMsg =
+      (tl.cardMessageId ? msgs.find((m) => m.id === tl.cardMessageId) : undefined) ??
+      msgs.find((m) => m.liveTaskCard?.taskLineId === taskLineId);
+    if (cardMsg && tl.liveTaskCard) {
+      cardMsg.liveTaskCard = structuredClone(tl.liveTaskCard);
+      return structuredClone(cardMsg);
+    }
+    return null;
+  });
+  if (updatedCardMsg) {
+    pushMessageToP2pIfRegistered(store, threadId, updatedCardMsg);
+  }
+}
+
+function dispatchWorkflowWavesSequentially(
+  store: ThreePaceStore,
+  params: {
+    threadId: string;
+    leadBot: Bot;
+    taskLineId: string;
+    spec: ProposedWorkflowSpec;
+    waves: NormalizedWorkflowWave[];
+    triggerAsync?: boolean;
+    customWorkerRunner?: WorkerCustomRunner;
+    leadCustomRunner?: LeadDeliveryCustomRunner;
+  },
+): void {
+  const {
+    threadId,
+    leadBot,
+    taskLineId,
+    spec,
+    waves,
+    triggerAsync,
+    customWorkerRunner,
+    leadCustomRunner,
+  } = params;
+
+  const accumulatedWaveSummaries: string[] = [];
+
+  const isTaskCancelledOrDone = (): boolean => {
+    const tl = (store.getSnapshot().taskLines ?? []).find((t) => t.id === taskLineId);
+    if (!tl) return true;
+    return (
+      tl.status === "failed" ||
+      tl.status === "done" ||
+      tl.liveTaskCard?.phase === "completed" ||
+      tl.liveTaskCard?.phase === "cancelled"
+    );
+  };
+
+  const buildStepTaskPrompt = (step: NormalizedWorkflowWaveStep): string => {
+    const parts: string[] = [];
+    if (step.thinkingModules?.length) {
+      parts.push(`[Thinking Modules: ${step.thinkingModules.join(", ")}]`);
+    }
+    if (accumulatedWaveSummaries.length > 0) {
+      parts.push(`[Previous Wave Outputs]\n${accumulatedWaveSummaries.join("\n\n").slice(0, 6000)}`);
+    }
+    parts.push(step.instruction);
+    return parts.join("\n\n");
+  };
+
+  const runUnit = (waveIdx: number, seqStepIdx: number): void => {
+    if (waveIdx >= waves.length || isTaskCancelledOrDone()) return;
+    const wave = waves[waveIdx]!;
+    const isFinalWave = waveIdx === waves.length - 1;
+
+    if (wave.mode === "sequential") {
+      const step = wave.steps[seqStepIdx];
+      if (!step) {
+        runUnit(waveIdx + 1, 0);
+        return;
+      }
+      const isVeryLastUnit = isFinalWave && seqStepIdx === wave.steps.length - 1;
+      updateWaveStepsInTaskCard(store, threadId, taskLineId, new Map([[step.id, "running"]]));
+      spawnWorkers(store, {
+        parentThreadId: threadId,
+        fromBotId: leadBot.id,
+        mode: "parallel",
+        title: spec.title,
+        taskLineId,
+        approved: true,
+        approvalRequired: false,
+        workers: [
+          {
+            role: step.role || step.title,
+            ...(step.engine ? { engine: step.engine } : {}),
+            model: step.model,
+            effortLevel: step.effort as Bot["effortLevel"],
+            task: buildStepTaskPrompt(step),
+          },
+        ],
+        triggerAsync,
+        customWorkerRunner,
+        leadCustomRunner,
+        suppressLeadResume: !isVeryLastUnit,
+        onBatchComplete: (outcomes) => {
+          const outcome = outcomes[0];
+          const nextStatus = outcome?.status === "failed" ? "blocked" : "done";
+          updateWaveStepsInTaskCard(store, threadId, taskLineId, new Map([[step.id, nextStatus]]));
+          if (outcome) {
+            accumulatedWaveSummaries.push(
+              `[Wave ${wave.index} · ${wave.name} · ${step.role || step.title}] (${outcome.status})\n${outcome.output.slice(0, 1500)}`,
+            );
+          }
+          if (isVeryLastUnit) {
+            emitWorkflowCompletionNotifications(
+              store,
+              spec,
+              threadId,
+              leadBot,
+              accumulatedWaveSummaries.join("\n").slice(0, 400),
+            );
+          } else if (seqStepIdx + 1 < wave.steps.length) {
+            runUnit(waveIdx, seqStepIdx + 1);
+          } else {
+            runUnit(waveIdx + 1, 0);
+          }
+        },
+      });
+      return;
+    }
+
+    // Parallel wave: run all steps in this wave concurrently, then advance to next wave
+    const startMap = new Map<string, "running">();
+    for (const s of wave.steps) {
+      startMap.set(s.id, "running");
+    }
+    updateWaveStepsInTaskCard(store, threadId, taskLineId, startMap);
+
+    spawnWorkers(store, {
+      parentThreadId: threadId,
+      fromBotId: leadBot.id,
+      mode: "parallel",
+      title: spec.title,
+      taskLineId,
+      approved: true,
+      approvalRequired: false,
+      workers: wave.steps.map((s) => ({
+        role: s.role || s.title,
+        ...(s.engine ? { engine: s.engine } : {}),
+        model: s.model,
+        effortLevel: s.effort as Bot["effortLevel"],
+        task: buildStepTaskPrompt(s),
+      })),
+      triggerAsync,
+      customWorkerRunner,
+      leadCustomRunner,
+      suppressLeadResume: !isFinalWave,
+      onBatchComplete: (outcomes) => {
+        const doneMap = new Map<string, "done" | "blocked">();
+        for (let i = 0; i < wave.steps.length; i += 1) {
+          const st = wave.steps[i]!;
+          const out = outcomes[i];
+          doneMap.set(st.id, out?.status === "failed" ? "blocked" : "done");
+          if (out) {
+            accumulatedWaveSummaries.push(
+              `[Wave ${wave.index} · ${wave.name} · ${st.role || st.title}] (${out.status})\n${out.output.slice(0, 1500)}`,
+            );
+          }
+        }
+        updateWaveStepsInTaskCard(store, threadId, taskLineId, doneMap);
+        if (isFinalWave) {
+          emitWorkflowCompletionNotifications(
+            store,
+            spec,
+            threadId,
+            leadBot,
+            accumulatedWaveSummaries.join("\n").slice(0, 400),
+          );
+        } else {
+          runUnit(waveIdx + 1, 0);
+        }
+      },
+    });
+  };
+
+  runUnit(0, 0);
 }
 
 export interface CompileAndDispatchResult {
@@ -565,15 +884,30 @@ export function compileAndDispatchWorkflow(
     return { ok: false, status: 400, error: normalized.error };
   }
   const spec = normalized.spec;
+  const waves = normalized.waves;
   const leadBot = resolveLeadBot(store, threadId, input.botId);
   if (!leadBot) {
     return { ok: false, status: 400, error: "未找到可用的执行 Bot" };
   }
 
   const now = Date.now();
-  const cardMode = mapProposedModeToCardMode(spec.mode);
+  const cardMode = waves && waves.length > 0 ? "parallel" : mapProposedModeToCardMode(spec.mode);
   const hasApprovalGate = spec.steps.some((s) => s.nodeKind === "approval_gate");
   const taskLineId = input.existingTaskLineId?.trim() || makeId("tl");
+
+  const initialRunningStepIds = new Set<string>();
+  if (waves && waves.length > 0) {
+    const firstWave = waves[0]!;
+    if (firstWave.mode === "sequential") {
+      if (firstWave.steps[0]) initialRunningStepIds.add(firstWave.steps[0].id);
+    } else {
+      for (const st of firstWave.steps) {
+        initialRunningStepIds.add(st.id);
+      }
+    }
+  } else if (spec.steps[0]?.id) {
+    initialRunningStepIds.add(spec.steps[0].id);
+  }
 
   let cardMessageId = "";
   let createdCardMsg: Message | undefined;
@@ -585,13 +919,18 @@ export function compileAndDispatchWorkflow(
       ? draft.taskLines.find((t) => t.id === taskLineId)
       : undefined;
 
-    const cardSteps: NonNullable<LiveTaskCardPayload["steps"]> = spec.steps.map((s, idx) => ({
-      id: s.id ?? makeId("st"),
-      title: s.title,
-      prompt: s.instruction,
-      status: idx === 0 ? "running" : "pending",
-      ...(idx === 0 ? { startedAt: now } : {}),
-    }));
+    const cardSteps: NonNullable<LiveTaskCardPayload["steps"]> = spec.steps.map((s, idx) => {
+      const stepId = s.id ?? makeId("st");
+      const isInitialRunning =
+        initialRunningStepIds.size > 0 ? initialRunningStepIds.has(stepId) : idx === 0;
+      return {
+        id: stepId,
+        title: s.title,
+        prompt: s.instruction,
+        status: isInitialRunning ? "running" : "pending",
+        ...(isInitialRunning ? { startedAt: now } : {}),
+      };
+    });
 
     const liveTaskCard: LiveTaskCardPayload = {
       taskLineId,
@@ -691,7 +1030,18 @@ export function compileAndDispatchWorkflow(
     const compiledPrompt = buildCompiledWorkflowPrompt(spec);
     const isGroup = thread.kind === "group";
 
-    if (spec.mode === "parallel" || spec.mode === "self_claim" || spec.mode === "blind_arena") {
+    if (waves && waves.length > 0) {
+      dispatchWorkflowWavesSequentially(store, {
+        threadId,
+        leadBot,
+        taskLineId,
+        spec,
+        waves,
+        triggerAsync: input.triggerAsync,
+        customWorkerRunner: input.customWorkerRunner,
+        leadCustomRunner: input.leadCustomRunner,
+      });
+    } else if (spec.mode === "parallel" || spec.mode === "self_claim" || spec.mode === "blind_arena") {
       spawnWorkers(store, {
         parentThreadId: threadId,
         fromBotId: leadBot.id,

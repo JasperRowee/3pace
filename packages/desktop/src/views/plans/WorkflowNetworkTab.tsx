@@ -298,7 +298,7 @@ export function WorkflowNetworkTab({
       node.kind === "script"
         ? "#059669"
         : node.kind === "trigger_email"
-          ? "#2563EB"
+          ? "var(--ink-primary)"
           : node.kind === "trigger_cron"
             ? "var(--accent)"
             : "var(--ink-secondary)";

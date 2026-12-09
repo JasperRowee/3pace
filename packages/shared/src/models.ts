@@ -1,4 +1,5 @@
 import type { BotAvatarCrop, MausState } from "./avatar.ts";
+import type { DocActorRef, DocVersionSnapshot, InlineDiffHunk, TrashMetadata } from "./editor/contracts.ts";
 
 export const SERVER_PORT = 19300;
 export const DESKTOP_VITE_PORT = 15300;
@@ -1046,7 +1047,14 @@ export interface ReviewDiffItem {
   existedBefore?: boolean;
   /** Workspace root / cwd where the edit was executed (used to validate revert path boundary) */
   workspaceRoot?: string | null;
-  status: "pending" | "accepted" | "reverted";
+  /** "partial" = some hunks accepted, some rejected (Track 0 per-hunk review) */
+  status: "pending" | "accepted" | "reverted" | "partial";
+  /** Track 0 unified AI diff: per-hunk breakdown (optional, back-compatible) */
+  hunks?: InlineDiffHunk[];
+  /** Doc version before the AI write */
+  baseVersionId?: string | null;
+  /** Doc version produced by the AI write */
+  afterVersionId?: string | null;
   createdAt: number;
 }
 
@@ -2025,7 +2033,24 @@ export type ServerEvent =
       threadId: string;
       receipt: ThreadReadReceipt;
       at: number;
-    };
+    }
+  /** Track 0 incremental doc events (bodies are never included; fetch GET /api/docs/:id) */
+  | {
+      type: "doc_changed";
+      docSeq: number;
+      docId: string;
+      headVersionId: string | null;
+      bodySha: string;
+      title: string;
+      kind: DocKind;
+      updatedAt: number;
+      changed: Array<"meta" | "body">;
+      actor: DocActorRef;
+      at: number;
+    }
+  | { type: "doc_version_created"; docSeq: number; docId: string; version: DocVersionSnapshot; at: number }
+  | { type: "doc_trashed"; docSeq: number; docIds: string[]; trash: TrashMetadata; at: number }
+  | { type: "doc_restored"; docSeq: number; docIds: string[]; at: number };
 
 /** 6. i18n, Language Pack Plugins, Assistant Heartbeat, IM Plugins, Prompt Bank & Terminal Activity */
 export type BuiltinLocale = "zh-CN" | "en-US";

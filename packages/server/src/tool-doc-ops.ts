@@ -10,8 +10,10 @@ import type {
   ReviewDiffItem,
   SlidePage,
 } from "@3pace/shared";
+import { diffLines, diffSheetCells } from "@3pace/shared";
 import type { StoreHelpers } from "./db.ts";
 import { PROTECTED_APP_BUNDLE_ERROR, isProtectedAppBundlePath } from "./fs-ops.ts";
+import { LEGACY_WORKBENCH_BLOCKED, LEGACY_WORKBENCH_HINT, isLegacyWorkbenchPath } from "./legacy-paths.ts";
 import { makeId } from "./permissions.ts";
 import { serializeSheetSummary } from "./seed-sheets.ts";
 
@@ -74,9 +76,24 @@ export function applySheetCenterAndOps(
     createdAt: Date.now(),
   };
 
+  // Track 0 unified AI diff: cell hunks + base/after version links.
+  review.hunks = diffSheetCells(beforeSheets, nextSheets, review.id);
+  attachReviewVersions(review, opts.doc.id, opts.bot, helpers);
+
   helpers.saveReviewSheets(review.id, beforeSheets);
   snap.reviewDiffs.unshift(review);
   return review;
+}
+
+/** Links an AI review to the doc version before the write and the (forced) version the write produces. */
+function attachReviewVersions(review: ReviewDiffItem, docId: string, bot: Bot, helpers?: StoreHelpers): void {
+  if (!helpers?.vaultEnabled) return;
+  review.baseVersionId = helpers.checkpointDoc(docId);
+  review.afterVersionId = helpers.allocateVersionId(docId, {
+    actorKind: "bot",
+    actorId: bot.id,
+    reviewId: review.id,
+  });
 }
 
 export function applyDocEdit(
@@ -85,6 +102,7 @@ export function applyDocEdit(
   bot: Bot,
   threadId: string,
   args: Record<string, unknown>,
+  helpers?: StoreHelpers,
 ): ReviewDiffItem {
   const beforeText = doc.content;
   const nextContent = typeof args.append === "string" ? `${doc.content}\n${args.append}` : String(args.content ?? doc.content);
@@ -106,6 +124,8 @@ export function applyDocEdit(
     status: "pending",
     createdAt: Date.now(),
   };
+  review.hunks = diffLines(beforeText, nextContent, review.id);
+  attachReviewVersions(review, doc.id, bot, helpers);
   snap.reviewDiffs.unshift(review);
   return review;
 }
@@ -168,6 +188,8 @@ export function resolveCanonicalPathForBoundary(targetPath: string): string {
 
 export function isPathInsideAnyRoot(targetPath: string, roots: string[]): boolean {
   if (roots.length === 0) return false;
+  // Track 0 G4: ~/.harness3 is never an allowed boundary (covers runner / review revert callers).
+  if (isLegacyWorkbenchPath(targetPath)) return false;
   const canonicalTarget = resolveCanonicalPathForBoundary(targetPath);
   for (const rawRoot of roots) {
     if (!rawRoot) continue;
@@ -185,14 +207,19 @@ export function applyLocalRepoDiff(
   bot: Bot,
   threadId: string,
   args: Record<string, unknown>,
-): { ok: true; review: ReviewDiffItem } | { ok: false; reason: string } {
+): { ok: true; review: ReviewDiffItem } | { ok: false; reason: string; code?: typeof LEGACY_WORKBENCH_BLOCKED } {
   const rawFilePath = typeof args.filePath === "string" ? args.filePath.trim() : "";
   if (!rawFilePath) {
     return { ok: false, reason: "缺少目标文件路径 (filePath)" };
   }
+  // Track 0 G5: never write into the sealed legacy workspace, even when an old snapshot still mounts it.
+  const workspaceRoot = typeof args.workspaceRoot === "string" ? args.workspaceRoot : "";
+  if (isLegacyWorkbenchPath(rawFilePath) || (workspaceRoot && isLegacyWorkbenchPath(workspaceRoot))) {
+    return { ok: false, reason: LEGACY_WORKBENCH_HINT, code: LEGACY_WORKBENCH_BLOCKED };
+  }
   const allowedRoots = (snap.mountedFolders ?? [])
     .map((f) => f.rootPath)
-    .filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+    .filter((p): p is string => typeof p === "string" && p.trim().length > 0 && !isLegacyWorkbenchPath(p))
     .map((p) => path.resolve(p));
   const targetPath = path.isAbsolute(rawFilePath)
     ? path.resolve(rawFilePath)
@@ -201,6 +228,9 @@ export function applyLocalRepoDiff(
       : path.resolve(rawFilePath);
   if (isProtectedAppBundlePath(rawFilePath) || isProtectedAppBundlePath(targetPath)) {
     return { ok: false, reason: PROTECTED_APP_BUNDLE_ERROR };
+  }
+  if (isLegacyWorkbenchPath(targetPath)) {
+    return { ok: false, reason: LEGACY_WORKBENCH_HINT, code: LEGACY_WORKBENCH_BLOCKED };
   }
   if (!isPathInsideAnyRoot(targetPath, allowedRoots)) {
     return { ok: false, reason: "目标文件不在已挂载目录内" };

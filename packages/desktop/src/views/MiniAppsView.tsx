@@ -634,11 +634,11 @@ const SingleMiniAppSurface = memo(
           const overlay = doc.createElement("div");
           overlay.id = "__tp-orca-picker-overlay";
           overlay.style.cssText =
-            "position:fixed;pointer-events:none;z-index:2147483647;border:2px solid #2563EB;background:rgba(37,99,235,0.10);border-radius:4px;display:none;box-sizing:border-box;transition:all 40ms ease;";
+            "position:fixed;pointer-events:none;z-index:2147483647;border:2px solid #0D0D0D;background:rgba(13,13,13,0.08);border-radius:4px;display:none;box-sizing:border-box;transition:all 40ms ease;";
 
           const tagLabel = doc.createElement("div");
           tagLabel.style.cssText =
-            "position:absolute;top:-22px;left:-2px;background:#2563EB;color:#fff;font-family:-apple-system,BlinkMacSystemFont,ui-monospace,monospace;font-size:10px;font-weight:600;padding:2px 6px;border-radius:4px;white-space:nowrap;line-height:1.3;box-shadow:0 2px 6px rgba(0,0,0,0.2);";
+            "position:absolute;top:-22px;left:-2px;background:#0D0D0D;color:#fff;font-family:-apple-system,BlinkMacSystemFont,ui-monospace,monospace;font-size:10px;font-weight:600;padding:2px 6px;border-radius:4px;white-space:nowrap;line-height:1.3;box-shadow:0 2px 6px rgba(0,0,0,0.2);";
           overlay.appendChild(tagLabel);
           doc.body.appendChild(overlay);
 
@@ -4188,9 +4188,9 @@ export function MiniAppsView() {
           <div
             className="flex flex-wrap items-center justify-between gap-2 px-4 py-1.5 text-[12px]"
             style={{
-              background: designError ? "rgba(220,38,38,0.10)" : "rgba(37,99,235,0.10)",
+              background: designError ? "rgba(220,38,38,0.10)" : "var(--selection-bg)",
               borderBottom: "0.5px solid var(--edge-hairline)",
-              color: designError ? "var(--status-danger)" : "#2563EB",
+              color: designError ? "var(--status-danger)" : "var(--ink-primary)",
             }}
           >
             <div className="flex min-w-0 items-center gap-2">
@@ -4368,7 +4368,7 @@ export function MiniAppsView() {
               className="absolute right-4 bottom-4 left-4 z-30 mx-auto max-w-[560px] rounded-[14px] p-3.5 shadow-2xl"
               style={{
                 background: "var(--bg-elevated)",
-                border: "1px solid #2563EB",
+                border: "1px solid var(--ink-primary)",
               }}
             >
               <div className="flex items-start justify-between gap-2">
@@ -4376,7 +4376,7 @@ export function MiniAppsView() {
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span
                       className="font-mono-code rounded px-1.5 py-0.5 text-[11px] font-semibold"
-                      style={{ background: "rgba(37,99,235,0.14)", color: "#2563EB" }}
+                      style={{ background: "var(--bg-raised)", color: "var(--ink-primary)" }}
                     >
                       &lt;{pickedElement.tag}&gt;
                     </span>

@@ -25,7 +25,8 @@ import {
   normalizeDesignFirstMode,
   normalizeFileAccessLevel,
 } from "@3pace/shared";
-import type { ThreePaceStore } from "./db.ts";
+import type { StoreHelpers, ThreePaceStore } from "./db.ts";
+import { isLegacyWorkbenchPath } from "./legacy-paths.ts";
 import { redactSecrets, redactSecretsInText } from "./fs-ops.ts";
 import {
   checkFileAccess,
@@ -95,7 +96,7 @@ function sanitizeWorkflowSteps(raw: unknown): WorkflowStepDef[] {
   return out;
 }
 
-function resolveSafeBot(snap: AppBootstrapSnapshot, botId?: string | null): Bot {
+export function resolveSafeBot(snap: AppBootstrapSnapshot, botId?: string | null): Bot {
   const found = (botId ? snap.bots.find((b) => b.id === botId) : undefined) ?? snap.bots[0];
   if (found) return found;
   const fallbackId = botId || snap.me.assistantBotId || "bot_system";
@@ -198,6 +199,34 @@ function wouldCreateFolderCycle(docs: DocItem[], docId: string, candidateParentI
     curr = byId.get(curr)?.parentId ?? null;
   }
   return false;
+}
+
+/**
+ * Track 0: stages docs that are about to be removed from snap.docs into the 30-day trash
+ * (same transaction as the removal). Must be called BEFORE the caller filters snap.docs / snap.artifacts.
+ */
+function stageDocsIntoTrash(
+  snap: AppBootstrapSnapshot,
+  helpers: StoreHelpers,
+  removeIds: Set<string>,
+  rootOf: (docId: string) => string,
+  deletedBy: { kind: "person" | "bot" | "system" | "p2p"; id?: string | null },
+): void {
+  if (!helpers.vaultEnabled || removeIds.size === 0) return;
+  const entries = [];
+  for (let idx = 0; idx < snap.docs.length; idx += 1) {
+    const doc = snap.docs[idx]!;
+    if (!removeIds.has(doc.id)) continue;
+    entries.push({
+      doc,
+      rootDocId: rootOf(doc.id),
+      originalParentId: doc.parentId ?? null,
+      originalPosition: idx,
+      artifacts: snap.artifacts.filter((a) => a.docId === doc.id),
+      deletedBy,
+    });
+  }
+  helpers.trashDocs(entries);
 }
 
 function collectDescendantDocIds(docs: DocItem[], rootIds: Iterable<string>): Set<string> {
@@ -673,7 +702,7 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
     },
 
     deleteDoc(docId: string, opts?: { deleteChildren?: boolean }) {
-      return store.mutate("doc_deleted", (snap) => {
+      return store.mutate("doc_deleted", (snap, helpers) => {
         const deletedDoc = snap.docs.find((d) => d.id === docId) ?? null;
         if (!deletedDoc) {
           return { ok: true, deletedId: docId, deletedIds: [] as string[], deletedDoc: null, deletedDocs: [] as DocItem[], reparentedDocs: [] as DocItem[] };
@@ -683,6 +712,7 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
         if (deletedDoc.kind === "folder") {
           if (deleteChildren) {
             const deleteIdSet = collectDescendantDocIds(snap.docs, [docId]);
+            stageDocsIntoTrash(snap, helpers, deleteIdSet, () => docId, { kind: "person", id: snap.me.id });
             const deletedDocs = snap.docs.filter((d) => deleteIdSet.has(d.id)).map((d) => structuredClone(d));
             const deletedIds = deletedDocs.map((d) => d.id);
             snap.docs = snap.docs.filter((d) => !deleteIdSet.has(d.id));
@@ -698,6 +728,7 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
               reparentedDocs.push(structuredClone(child));
             }
           }
+          stageDocsIntoTrash(snap, helpers, new Set([docId]), () => docId, { kind: "person", id: snap.me.id });
           snap.docs = snap.docs.filter((d) => d.id !== docId);
           snap.artifacts = snap.artifacts.filter((a) => a.docId !== docId);
           return {
@@ -709,6 +740,7 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
             reparentedDocs,
           };
         }
+        stageDocsIntoTrash(snap, helpers, new Set([docId]), () => docId, { kind: "person", id: snap.me.id });
         snap.docs = snap.docs.filter((d) => d.id !== docId);
         snap.artifacts = snap.artifacts.filter((a) => a.docId !== docId);
         return {
@@ -919,7 +951,7 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
 
       if (body.action === "delete") {
         const deleteChildren = body.deleteChildren === true;
-        return store.mutate("docs_batch_deleted", (snap) => {
+        return store.mutate("docs_batch_deleted", (snap, helpers) => {
           const now = Date.now();
           const initialSet = new Set(uniqueIds);
           const deleteIdSet = deleteChildren
@@ -949,6 +981,23 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
           const deletedDocs = snap.docs.filter((d) => deleteIdSet.has(d.id));
           const deletedIds = deletedDocs.map((d) => d.id);
           const actualDeletedSet = new Set(deletedIds);
+          {
+            const byId = new Map(snap.docs.map((d) => [d.id, d]));
+            const rootOf = (id: string): string => {
+              let curr = id;
+              const seen = new Set<string>();
+              while (!seen.has(curr)) {
+                seen.add(curr);
+                const parent = byId.get(curr)?.parentId;
+                if (!parent || !actualDeletedSet.has(parent) || !deleteChildren) break;
+                curr = parent;
+              }
+              return curr;
+            };
+            const actorId =
+              typeof body.actorUserId === "string" && body.actorUserId.trim() ? body.actorUserId.trim() : snap.me.id;
+            stageDocsIntoTrash(snap, helpers, actualDeletedSet, rootOf, { kind: "person", id: actorId });
+          }
           snap.docs = snap.docs.filter((d) => !actualDeletedSet.has(d.id));
           snap.artifacts = snap.artifacts.filter((a) => !a.docId || !actualDeletedSet.has(a.docId));
           return {
@@ -966,6 +1015,15 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
     },
 
     createFolder(body: Partial<MountedFolder>) {
+      if (typeof body.rootPath === "string" && isLegacyWorkbenchPath(body.rootPath)) {
+        const err = new Error(`LEGACY_WORKBENCH_BLOCKED: ~/.harness3 cannot be mounted (${body.rootPath})`) as Error & {
+          status?: number;
+          code?: string;
+        };
+        err.status = 422;
+        err.code = "LEGACY_WORKBENCH_BLOCKED";
+        throw err;
+      }
       return store.mutate("folder_mounted", (snap) => {
         const folder: MountedFolder = {
           id: body.id ?? makeId("fld"),

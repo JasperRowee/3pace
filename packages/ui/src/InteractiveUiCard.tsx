@@ -107,7 +107,7 @@ export interface InteractiveUiCardProps {
 }
 
 const CHART_PALETTE = [
-  "#2563EB",
+  "#2563EB", // tp-allow-color: categorical chart series
   "#189A8D",
   "#7C5CFF",
   "#DF6D3B",

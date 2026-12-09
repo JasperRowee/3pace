@@ -88,6 +88,7 @@ import {
   isTaskCardConfirmed,
   MobileBlindResultCard,
   MobileLiveTaskCard,
+  parseWaveStepTitle,
   type TaskCardActionResult,
 } from "./MobileLiveTaskCard.tsx";
 
@@ -325,6 +326,20 @@ function CompletedSubtaskStatusIcon({
   return <Circle size={12} strokeWidth={1.7} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />;
 }
 
+function areAllTaskCardItemsDone(card: LiveTaskCardPayload | null | undefined): boolean {
+  if (!card) return false;
+  if (card.steps && card.steps.length > 0) {
+    return card.steps.every((s) => s.status === "done");
+  }
+  if (card.workers && card.workers.length > 0) {
+    return card.workers.every((w) => w.status === "done");
+  }
+  if (card.claimPool?.tasks && card.claimPool.tasks.length > 0) {
+    return card.claimPool.tasks.every((t) => t.status === "done");
+  }
+  return false;
+}
+
 /**
  * Always-expanded completed workflow & subtasks card inside the Unified Hot Bubble.
  * Unlike MobileLiveTaskCard (which auto-collapses when phase === "completed"),
@@ -351,20 +366,20 @@ function ExpandedCompletedWorkflowCard({
   const workers = card.workers ?? [];
   const claimTasks = card.claimPool?.tasks ?? [];
   const phaseStr = String(card.phase ?? "");
-  const isCancelled = phaseStr === "cancelled" || phaseStr === "stopped";
-  const isFailed = phaseStr === "failed";
-  const isCompleted = !isCancelled && !isFailed;
-
   const totalCount = steps.length || workers.length || claimTasks.length;
-  const doneCount = isCompleted
-    ? totalCount
-    : steps.length > 0
+  const doneCount =
+    steps.length > 0
       ? steps.filter((s) => s.status === "done").length
       : workers.length > 0
         ? workers.filter((w) => w.status === "done").length
         : claimTasks.filter((t) => t.status === "done").length;
+  const isCancelled = phaseStr === "cancelled" || phaseStr === "stopped";
+  const isFailed = phaseStr === "failed";
+  const isInterrupted =
+    isCancelled || (!isFailed && totalCount > 0 && doneCount < totalCount);
+  const isCompleted = !isInterrupted && !isFailed;
 
-  const phaseText = isCancelled ? "已取消" : isFailed ? "执行失败" : "已完成";
+  const phaseText = isInterrupted ? "已中断" : isFailed ? "执行失败" : "已完成";
 
   return (
     <div
@@ -459,7 +474,11 @@ function ExpandedCompletedWorkflowCard({
             }}
           >
             <span className="tp-tabular" style={{ fontSize: 11, fontWeight: 500, color: "var(--m-ink-3)" }}>
-              {totalCount > 0 ? `${doneCount}/${totalCount}` : phaseText}
+              {totalCount > 0
+                ? isInterrupted
+                  ? `已中断 · ${doneCount}/${totalCount}`
+                  : `${doneCount}/${totalCount}`
+                : phaseText}
             </span>
             {expanded ? (
               <ChevronDown size={13} style={{ color: "var(--m-ink-3)" }} />
@@ -503,41 +522,84 @@ function ExpandedCompletedWorkflowCard({
                 overflow: "hidden",
               }}
             >
-              {steps.map((step, idx) => (
-                <div
-                  key={step.id || `${idx}`}
-                  className={idx > 0 ? "tp-hairline-t" : undefined}
-                  style={{
-                    padding: "6px 9px",
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 8,
-                    fontSize: 12,
-                    color: "var(--m-ink-2)",
-                  }}
-                >
-                  <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0, flex: 1 }}>
-                    <CompletedSubtaskStatusIcon
-                      status={
-                        isCompleted && (step.status === "running" || step.status === "pending")
-                          ? "done"
-                          : isCancelled && (step.status === "running" || step.status === "pending")
-                            ? "blocked"
-                            : step.status
-                      }
-                    />
-                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {step.title}
-                    </span>
-                  </div>
-                  {step.toolCalls && step.toolCalls.length > 0 && (
-                    <span className="tp-tabular" style={{ fontSize: 10.5, color: "var(--m-ink-3)", flexShrink: 0 }}>
-                      {step.toolCalls.length} 次工具
-                    </span>
-                  )}
-                </div>
-              ))}
+              {steps.map((step, idx) => {
+                const parsed = parseWaveStepTitle(step.title);
+                const prevWave = idx > 0 ? parseWaveStepTitle(steps[idx - 1]!.title).waveLabel : null;
+                const showWaveDivider = Boolean(parsed.waveLabel && parsed.waveLabel !== prevWave);
+                return (
+                  <React.Fragment key={step.id || `${idx}`}>
+                    {showWaveDivider && (
+                      <div
+                        className={idx > 0 ? "tp-hairline-t" : undefined}
+                        style={{
+                          padding: "4px 9px",
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 8,
+                          background: "color-mix(in srgb, var(--m-subtle) 65%, transparent)",
+                          userSelect: "none",
+                        }}
+                      >
+                        <span
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            padding: "1px 7px",
+                            borderRadius: 999,
+                            fontSize: 10.5,
+                            fontWeight: 550,
+                            letterSpacing: "0.01em",
+                            color: "var(--m-ink-2)",
+                            background: "var(--m-surface)",
+                            border: "0.5px solid var(--m-hairline)",
+                            flexShrink: 0,
+                          }}
+                        >
+                          {parsed.waveLabel}
+                        </span>
+                        <span
+                          aria-hidden="true"
+                          style={{
+                            flex: 1,
+                            height: 0.5,
+                            background: "var(--m-hairline)",
+                          }}
+                        />
+                      </div>
+                    )}
+                    <div
+                      className={idx > 0 || showWaveDivider ? "tp-hairline-t" : undefined}
+                      style={{
+                        padding: "6px 9px",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        fontSize: 12,
+                        color: "var(--m-ink-2)",
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0, flex: 1 }}>
+                        <CompletedSubtaskStatusIcon
+                          status={
+                            (isCompleted || isInterrupted) && step.status === "running"
+                              ? "blocked"
+                              : step.status
+                          }
+                        />
+                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {parsed.cleanTitle}
+                        </span>
+                      </div>
+                      {step.toolCalls && step.toolCalls.length > 0 && (
+                        <span className="tp-tabular" style={{ fontSize: 10.5, color: "var(--m-ink-3)", flexShrink: 0 }}>
+                          {step.toolCalls.length} 次工具
+                        </span>
+                      )}
+                    </div>
+                  </React.Fragment>
+                );
+              })}
             </div>
           )}
 
@@ -567,11 +629,9 @@ function ExpandedCompletedWorkflowCard({
                   <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
                     <CompletedSubtaskStatusIcon
                       status={
-                        isCompleted && (w.status === "running" || w.status === "pending")
-                          ? "done"
-                          : isCancelled && (w.status === "running" || w.status === "pending")
-                            ? "failed"
-                            : w.status
+                        (isCompleted || isInterrupted) && w.status === "running"
+                          ? "failed"
+                          : w.status
                       }
                     />
                     <span
@@ -643,8 +703,8 @@ function ExpandedCompletedWorkflowCard({
                   <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
                     <CompletedSubtaskStatusIcon
                       status={
-                        isCompleted && (ct.status === "claimed" || ct.status === "pending")
-                          ? "done"
+                        (isCompleted || isInterrupted) && ct.status === "claimed"
+                          ? "blocked"
                           : ct.status
                       }
                     />
@@ -2185,7 +2245,10 @@ export function MobileLiveStepsChecklist({
         width: "100%",
       }}
     >
-      {steps.map((step) => {
+      {steps.map((step, idx) => {
+        const parsed = parseWaveStepTitle(step.title);
+        const prevWave = idx > 0 ? parseWaveStepTitle(steps[idx - 1]!.title).waveLabel : null;
+        const showWaveDivider = Boolean(parsed.waveLabel && parsed.waveLabel !== prevWave);
         const isDone = step.status === "done";
         const isRunning = step.status === "running";
         const isBlocked = step.status === "blocked";
@@ -2198,52 +2261,92 @@ export function MobileLiveStepsChecklist({
               ? "var(--status-warning, #D97706)"
               : "var(--m-ink-3)";
         return (
-          <div
-            key={step.id}
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 8,
-              fontSize: 11.5,
-              lineHeight: 1.35,
-            }}
-          >
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-              <span
-                aria-hidden="true"
-                className={isRunning ? "tp-m-live-dot-glyph" : undefined}
+          <React.Fragment key={step.id}>
+            {showWaveDivider && (
+              <div
                 style={{
-                  width: 12,
-                  flexShrink: 0,
-                  display: "inline-flex",
+                  marginTop: idx > 0 ? 3 : 0,
+                  paddingTop: idx > 0 ? 4 : 0,
+                  borderTop: idx > 0 ? "0.5px solid var(--m-hairline)" : "none",
+                  display: "flex",
                   alignItems: "center",
-                  justifyContent: "center",
-                  fontSize: 11,
-                  fontWeight: 650,
-                  color: glyphColor,
+                  gap: 6,
+                  userSelect: "none",
                 }}
               >
-                {glyph}
-              </span>
-              <span
-                style={{
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                  whiteSpace: "nowrap",
-                  fontWeight: isRunning ? 560 : 450,
-                  color: isRunning ? "var(--m-ink)" : "var(--m-ink-2)",
-                }}
-              >
-                {step.title}
-              </span>
-            </span>
-            {step.assigneeName && (
-              <span style={{ flexShrink: 0, fontSize: 10.5, color: "var(--m-ink-3)" }}>
-                {step.assigneeName}
-              </span>
+                <span
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    padding: "1px 6.5px",
+                    borderRadius: 999,
+                    fontSize: 10,
+                    fontWeight: 550,
+                    letterSpacing: "0.01em",
+                    color: "var(--m-ink-2)",
+                    background: "var(--m-surface)",
+                    border: "0.5px solid var(--m-hairline)",
+                    flexShrink: 0,
+                  }}
+                >
+                  {parsed.waveLabel}
+                </span>
+                <span
+                  aria-hidden="true"
+                  style={{
+                    flex: 1,
+                    height: 0.5,
+                    background: "var(--m-hairline)",
+                  }}
+                />
+              </div>
             )}
-          </div>
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+                fontSize: 11.5,
+                lineHeight: 1.35,
+              }}
+            >
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                <span
+                  aria-hidden="true"
+                  className={isRunning ? "tp-m-live-dot-glyph" : undefined}
+                  style={{
+                    width: 12,
+                    flexShrink: 0,
+                    display: "inline-flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    fontSize: 11,
+                    fontWeight: 650,
+                    color: glyphColor,
+                  }}
+                >
+                  {glyph}
+                </span>
+                <span
+                  style={{
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                    fontWeight: isRunning ? 560 : 450,
+                    color: isRunning ? "var(--m-ink)" : "var(--m-ink-2)",
+                  }}
+                >
+                  {parsed.cleanTitle}
+                </span>
+              </span>
+              {step.assigneeName && (
+                <span style={{ flexShrink: 0, fontSize: 10.5, color: "var(--m-ink-3)" }}>
+                  {step.assigneeName}
+                </span>
+              )}
+            </div>
+          </React.Fragment>
         );
       })}
     </div>
@@ -2326,6 +2429,7 @@ export interface ChatMessageItemProps {
   precedingUserMsgIsMe?: boolean;
   activeTaskLineSteps?: LiveStepItem[];
   onStopGeneration?: () => void;
+  onContinueBotMessage?: (messageId: string, botId?: string) => Promise<boolean> | void;
   stopping?: boolean;
   liveNow?: number;
 }
@@ -3114,10 +3218,12 @@ export function ChatMessageItem({
   precedingUserMsgIsMe = false,
   activeTaskLineSteps,
   onStopGeneration,
+  onContinueBotMessage,
   stopping = false,
   liveNow,
 }: ChatMessageItemProps) {
   const [copied, setCopied] = useState(false);
+  const [continuingBot, setContinuingBot] = useState(false);
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
   const [pickOpen, setPickOpen] = useState(false);
   const [readReceiptOpen, setReadReceiptOpen] = useState(false);
@@ -4361,6 +4467,17 @@ export function ChatMessageItem({
     return [];
   }, [chainMessages]);
 
+  const anyChainStreaming =
+    isStreaming ||
+    chainMessages.some((cm) => Boolean((cm as Message & { streaming?: boolean }).streaming));
+  const isRedundantTaskCardTitle = Boolean(
+    msg.kind === "task_card" &&
+      msg.liveTaskCard &&
+      presentation.bodyText.trim() === (msg.liveTaskCard.title ?? "").trim(),
+  );
+  const currentBodyText = isRedundantTaskCardTitle ? "" : presentation.bodyText;
+  const hasNonEmptyFinalBody = Boolean(currentBodyText.trim());
+
   // Aggregate ALL workflow liveTaskCards across the consecutive same-Bot chain (deduped by taskLineId keeping latest)
   const chainTaskCards = useMemo(() => {
     const order: string[] = [];
@@ -4391,17 +4508,28 @@ export function ChatMessageItem({
       const isZombie = Boolean(
         !isTerm && !isAwait && now - (tc.updatedAt || tc.startedAt || 0) > 30 * 60_000,
       );
+      const isAllDoneTerminal = Boolean(
+        !isTerm &&
+          !isAwait &&
+          hasNonEmptyFinalBody &&
+          !anyChainStreaming &&
+          !rawSenderBot?.busy &&
+          areAllTaskCardItemsDone(tc),
+      );
+      const effectiveCard: LiveTaskCardPayload = isAllDoneTerminal
+        ? { ...tc, phase: "completed" }
+        : tc;
       const lead = resolveBotById(tc.leadBotId);
       const hideRemote = Boolean(lead?.isRemoteFriendBot === true && !precedingUserMsgIsMe);
       byKey.set(key, {
         key,
         messageId: cm.id,
-        card: tc,
-        isTerminal: isTerm || isZombie,
+        card: effectiveCard,
+        isTerminal: isTerm || isZombie || isAllDoneTerminal,
         isStaleZombie: isZombie,
         isAwaitingApproval: isAwait,
         isProposed,
-        isActive: !isTerm && !isAwait && !isZombie,
+        isActive: !isTerm && !isAwait && !isZombie && !isAllDoneTerminal,
         hideRemoteApproval: hideRemote,
         leadBot: lead,
       });
@@ -4412,7 +4540,16 @@ export function ChatMessageItem({
         if (entry.isTerminal || entry.isAwaitingApproval || entry.isProposed) return true;
         return isTaskCardConfirmed(entry.card, entry.messageId === msg.id ? presentation.bodyText : "");
       });
-  }, [chainMessages, msg.id, presentation.bodyText, botMap, rawSenderBot, precedingUserMsgIsMe]);
+  }, [
+    chainMessages,
+    msg.id,
+    presentation.bodyText,
+    hasNonEmptyFinalBody,
+    anyChainStreaming,
+    botMap,
+    rawSenderBot,
+    precedingUserMsgIsMe,
+  ]);
 
   // Aggregate ALL workflowSteps across the chain (deduped by step id keeping latest status)
   const chainWorkflowSteps = useMemo(() => {
@@ -4472,15 +4609,18 @@ export function ChatMessageItem({
     return null;
   }, [chainMessages]);
 
-  const isRedundantTaskCardTitle = Boolean(
-    msg.kind === "task_card" &&
-      msg.liveTaskCard &&
-      presentation.bodyText.trim() === (msg.liveTaskCard.title ?? "").trim(),
-  );
-  const currentBodyText = isRedundantTaskCardTitle ? "" : presentation.bodyText;
-
   const taskPhase = String(msg.liveTaskCard?.phase ?? "");
-  const isTerminalTaskCard = isTerminalPhase(taskPhase);
+  const isAllDoneMsgTaskCard = Boolean(
+    msg.liveTaskCard &&
+      !isTerminalPhase(taskPhase) &&
+      taskPhase !== "awaiting_approval" &&
+      taskPhase !== "proposed" &&
+      hasNonEmptyFinalBody &&
+      !anyChainStreaming &&
+      !rawSenderBot?.busy &&
+      areAllTaskCardItemsDone(msg.liveTaskCard),
+  );
+  const isTerminalTaskCard = isTerminalPhase(taskPhase) || isAllDoneMsgTaskCard;
   const isProposedTaskCard = taskPhase === "proposed";
   const isUnconfirmedTaskCard =
     msg.kind === "task_card" &&
@@ -4518,9 +4658,6 @@ export function ChatMessageItem({
         rawSenderBot.activeThreadId === msg.threadId ||
         isChainBotActive),
   );
-  const anyChainStreaming =
-    isStreaming ||
-    chainMessages.some((cm) => Boolean((cm as Message & { streaming?: boolean }).streaming));
   const hasRunningToolLive =
     Boolean(runningTool) && !presentation.isStopped && anyChainStreaming;
   const isEmptyPendingBotBubble =
@@ -4888,7 +5025,7 @@ export function ChatMessageItem({
                   flexShrink: 0,
                   fontSize: 10.5,
                   fontWeight: 550,
-                  color: item.denied ? "#DC2626" : "#16A34A",
+                  color: item.denied ? "#DC2626" : "var(--m-ink-3)",
                 }}
               >
                 {item.statusLabel}
@@ -5727,10 +5864,35 @@ export function ChatMessageItem({
               )}
 
               {!isConfirmBeforeRender && currentBodyText && !(hasPendingActionCard && msg.actionCard?.status === "pending") && (
-                <div className="tp-msg-prose-bot">
-                  {renderBotProse(currentBodyText, handleOpenFileLink, memberMatcher, anyChainStreaming)}
-                  {anyChainStreaming && <span style={{ marginLeft: 3, color: "var(--m-ink-3)" }}>▍</span>}
-                </div>
+                anyChainStreaming && !presentation.isStopped ? (
+                  <div
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 6,
+                      padding: "2px 0",
+                      fontSize: 12,
+                      color: "var(--m-ink-3)",
+                    }}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className="tp-m-live-dot"
+                      style={{
+                        width: 6,
+                        height: 6,
+                        borderRadius: 999,
+                        background: "var(--m-ink-3)",
+                        flexShrink: 0,
+                      }}
+                    />
+                    <span>撰写回复中…</span>
+                  </div>
+                ) : (
+                  <div className="tp-msg-prose-bot">
+                    {renderBotProse(currentBodyText, handleOpenFileLink, memberMatcher, false)}
+                  </div>
+                )
               )}
 
               {!isConfirmBeforeRender && renderDocRefPills()}
@@ -5826,18 +5988,68 @@ export function ChatMessageItem({
                     style={{
                       display: "inline-flex",
                       alignItems: "center",
-                      gap: 5,
-                      padding: "3px 9px",
-                      borderRadius: 999,
-                      background: "var(--m-subtle)",
-                      color: "var(--m-ink-3)",
-                      fontSize: 11,
-                      fontWeight: 500,
+                      gap: 6,
                       alignSelf: "flex-start",
+                      flexWrap: "wrap",
                     }}
                   >
-                    <Square size={9} fill="currentColor" />
-                    <span>已手动停止生成</span>
+                    <div
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 5,
+                        padding: "3px 9px",
+                        borderRadius: 999,
+                        background: "var(--m-subtle)",
+                        color: "var(--m-ink-3)",
+                        fontSize: 11,
+                        fontWeight: 500,
+                      }}
+                    >
+                      <Square size={9} fill="currentColor" />
+                      <span>已手动停止生成</span>
+                    </div>
+                    {onContinueBotMessage && (
+                      <button
+                        type="button"
+                        disabled={continuingBot}
+                        onClick={async (e) => {
+                          e.stopPropagation();
+                          if (continuingBot) return;
+                          setContinuingBot(true);
+                          try {
+                            await onContinueBotMessage(
+                              msg.id,
+                              rawSenderBot?.id ?? msg.senderBotId ?? undefined,
+                            );
+                          } finally {
+                            setContinuingBot(false);
+                          }
+                        }}
+                        className="tp-tap"
+                        style={{
+                          height: 24,
+                          minHeight: 24,
+                          minWidth: 0,
+                          padding: "0 9px",
+                          borderRadius: 999,
+                          border: "0.5px solid var(--m-border)",
+                          background: "var(--m-surface)",
+                          color: "var(--m-ink)",
+                          fontSize: 11,
+                          fontWeight: 550,
+                          gap: 4,
+                          opacity: continuingBot ? 0.6 : 1,
+                        }}
+                      >
+                        {continuingBot ? (
+                          <Loader2 size={10} className="animate-spin" />
+                        ) : (
+                          <Play size={9.5} fill="currentColor" />
+                        )}
+                        <span>{continuingBot ? "继续中…" : "继续"}</span>
+                      </button>
+                    )}
                   </div>
                 )}
 
@@ -5864,8 +6076,8 @@ export function ChatMessageItem({
                           fontWeight: 550,
                           padding: "1.5px 7px",
                           borderRadius: 999,
-                          background: resolvedCard.status === "denied" ? "rgba(220,38,38,0.09)" : "rgba(22,163,74,0.10)",
-                          color: resolvedCard.status === "denied" ? "#DC2626" : "#16A34A",
+                          background: resolvedCard.status === "denied" ? "rgba(220,38,38,0.09)" : "var(--m-card-soft)",
+                          color: resolvedCard.status === "denied" ? "#DC2626" : "var(--m-ink-3)",
                           flexShrink: 0,
                         }}
                       >

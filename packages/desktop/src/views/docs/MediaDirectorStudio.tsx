@@ -1,5 +1,5 @@
-import { DocSaveStatus } from "./DocSaveStatus";
 import type { DocItem } from "@3pace/shared";
+import { useEditorShellHistory, EditorShellToolbar } from "./shell/editorShellBridge.tsx";
 import { Button, cn } from "@3pace/ui";
 import {
   ArrowDown,
@@ -13,11 +13,9 @@ import {
   Pause,
   Play,
   Plus,
-  Redo2,
   RotateCcw,
   Sparkles,
   Trash2,
-  Undo2,
   Upload,
   UserPlus,
   Users,
@@ -67,7 +65,8 @@ interface RenderVideoResponse {
 }
 
 const THEME_SWATCHES = ["#0F172A", "#1E3A8A", "#312E81", "#134E4A", "#4C1D95", "#7C2D12", "#3F1D2B", "#27272A"];
-const CHAR_SWATCHES = ["#2563EB", "#7C3AED", "#059669", "#D97706", "#E11D48", "#0891B2"];
+// Character identity swatches (like Bot avatar colors) — no product blue.
+const CHAR_SWATCHES = ["#4F46E5", "#7C3AED", "#059669", "#D97706", "#E11D48", "#0891B2"];
 
 const SHOT_TYPE_OPTIONS: Array<{ value: string; label: string }> = [
   { value: "Close-Up", label: "特写" },
@@ -280,10 +279,18 @@ export function MediaDirectorStudio({ doc, readOnly = false }: { doc: DocItem; r
       return { past: [...h.past.slice(-39), cur], future: h.future.slice(1) };
     });
   }, [readOnly, commitBoard]);
+  useEditorShellHistory({
+    canUndo: !readOnly && historyState.past.length > 0,
+    canRedo: !readOnly && historyState.future.length > 0,
+    onUndo: handleUndo,
+    onRedo: handleRedo,
+    saving: saveStatus === "saving",
+  });
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (readOnly) return;
+      // EditorShell may have already applied this ⌘Z (listener order flips after remount)
+      if (readOnly || e.defaultPrevented) return;
       const mod = e.metaKey || e.ctrlKey;
       if (!mod || e.key.toLowerCase() !== "z") return;
       const target = e.target as HTMLElement | null;
@@ -669,8 +676,8 @@ export function MediaDirectorStudio({ doc, readOnly = false }: { doc: DocItem; r
 
   return (
     <div ref={containerRef} className="flex flex-1 min-h-0 flex-col overflow-hidden" style={{ background: "var(--bg-canvas)" }}>
-      {/* Top Director Studio Bar */}
-      <div
+      {/* Top tools — portaled into the 44px EditorShell bar when hosted by the shell */}
+      <EditorShellToolbar
         className="flex shrink-0 flex-wrap items-center justify-between gap-2.5 px-4 py-2"
         style={{ background: "var(--bg-panel)", borderBottom: "0.5px solid var(--edge-hairline)" }}
       >
@@ -682,39 +689,6 @@ export function MediaDirectorStudio({ doc, readOnly = false }: { doc: DocItem; r
             </span>
           </div>
 
-          {!readOnly ? (
-            <div className="flex items-center gap-0.5">
-              <button
-                type="button"
-                title="撤销 (⌘Z)"
-                disabled={historyState.past.length === 0}
-                onClick={handleUndo}
-                className="inline-flex h-7 w-7 items-center justify-center rounded-[7px] border-0 bg-transparent cursor-pointer disabled:opacity-35 hover:bg-[var(--bg-subtle)]"
-                style={{ color: "var(--ink-secondary)" }}
-              >
-                <Undo2 size={13} />
-              </button>
-              <button
-                type="button"
-                title="重做 (⇧⌘Z)"
-                disabled={historyState.future.length === 0}
-                onClick={handleRedo}
-                className="inline-flex h-7 w-7 items-center justify-center rounded-[7px] border-0 bg-transparent cursor-pointer disabled:opacity-35 hover:bg-[var(--bg-subtle)]"
-                style={{ color: "var(--ink-secondary)" }}
-              >
-                <Redo2 size={13} />
-              </button>
-              <span
-                className="rounded-full px-2 py-0.5 text-[10.5px] font-medium"
-                style={{
-                  background: saveStatus === "saving" ? "rgba(37,99,235,0.12)" : "var(--bg-subtle)",
-                  color: saveStatus === "saving" ? "#2563EB" : "var(--ink-muted)",
-                }}
-              >
-                <DocSaveStatus id={doc.id} pending={saveStatus === "saving"} readOnly={readOnly} />
-              </span>
-            </div>
-          ) : null}
 
           {/* Live FFmpeg Encoder Badge */}
           <span
@@ -734,8 +708,8 @@ export function MediaDirectorStudio({ doc, readOnly = false }: { doc: DocItem; r
             <span
               className="rounded-full px-2.5 py-0.5 text-[11px] font-medium"
               style={{
-                background: studioNotice.tone === "ok" ? "rgba(37,99,235,0.12)" : "rgba(239,68,68,0.12)",
-                color: studioNotice.tone === "ok" ? "#2563EB" : "#DC2626",
+                background: studioNotice.tone === "ok" ? "var(--selection-bg)" : "rgba(239,68,68,0.12)",
+                color: studioNotice.tone === "ok" ? "var(--ink-primary)" : "#DC2626",
               }}
             >
               {studioNotice.text}
@@ -825,7 +799,7 @@ export function MediaDirectorStudio({ doc, readOnly = false }: { doc: DocItem; r
             </Button>
           </span>
         </div>
-      </div>
+      </EditorShellToolbar>
 
       {/* Main Scrollable Studio Canvas */}
       <div className="flex-1 overflow-y-auto px-5 py-4">
@@ -1142,7 +1116,7 @@ export function MediaDirectorStudio({ doc, readOnly = false }: { doc: DocItem; r
                     setPlayheadSec(Number(e.target.value));
                   }}
                   aria-label="时间轴进度条"
-                  className="w-full cursor-pointer accent-sky-400"
+                  className="w-full cursor-pointer accent-[var(--ink-primary)]"
                   style={{ height: 4 }}
                 />
               </div>

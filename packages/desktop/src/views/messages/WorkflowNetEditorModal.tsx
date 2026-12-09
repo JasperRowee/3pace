@@ -992,7 +992,7 @@ function runStateLabel(status?: WorkflowNetNodeRunState["status"]): {
 } | null {
   switch (status) {
     case "running":
-      return { label: "运行中", color: "#3b82f6" };
+      return { label: "运行中", color: "var(--ink-primary)" };
     case "waiting_gate":
       return { label: "待拍板", color: "#f43f5e" };
     case "done":
@@ -1851,7 +1851,7 @@ export function WorkflowNetEditorModal({
                         ? "#f43f5e"
                         : effectiveRun.status === "failed"
                           ? "#ef4444"
-                          : "#3b82f6",
+                          : "var(--ink-primary)",
                 }}
               />
               <span className="font-medium text-[var(--ink-primary)]">

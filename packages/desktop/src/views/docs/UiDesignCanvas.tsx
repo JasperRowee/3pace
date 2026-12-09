@@ -1,4 +1,5 @@
 import type { DocItem } from "@3pace/shared";
+import { useEditorShellHistory, EditorShellToolbar } from "./shell/editorShellBridge.tsx";
 import { cn } from "@3pace/ui";
 import {
   Check,
@@ -10,12 +11,10 @@ import {
   Monitor,
   MousePointerClick,
   PanelRight,
-  Redo2,
   Smartphone,
   Sparkles,
   Tablet,
-  Undo2,
-} from "lucide-react";
+  } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAppState } from "../../state/AppStateContext.tsx";
 
@@ -106,7 +105,7 @@ export const UI_DESIGN_TEMPLATES: Array<{
     margin-top: 32px; display: flex; justify-content: center; gap: 14px;
   }
   .btn-primary {
-    background: #0071E3; color: #FFFFFF; border: 0; border-radius: 12px;
+    background: #111111; color: #FFFFFF; border: 0; border-radius: 12px;
     padding: 13px 26px; font-size: 15px; font-weight: 600;
   }
   .btn-secondary {
@@ -203,7 +202,7 @@ export const UI_DESIGN_TEMPLATES: Array<{
   }
   .item-name { font-size: 14px; font-weight: 600; }
   .item-sub { font-size: 11.5px; color: #8E8E93; margin-top: 2px; }
-  .item-val { font-size: 14px; font-weight: 700; color: #0071E3; }
+  .item-val { font-size: 14px; font-weight: 700; color: #111111; }
 </style>
 </head>
 <body>
@@ -281,7 +280,7 @@ export const UI_DESIGN_TEMPLATES: Array<{
   .main { flex: 1; padding: 28px 32px; display: flex; flex-direction: column; gap: 20px; }
   .head { display: flex; justify-content: space-between; align-items: center; }
   .page-title { font-size: 22px; font-weight: 700; letter-spacing: -0.02em; }
-  .badge { background: #EFF6FF; color: #2563EB; padding: 6px 12px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+  .badge { background: #F2F2F2; color: #111111; padding: 6px 12px; border-radius: 999px; font-size: 12px; font-weight: 600; }
   .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; }
   .kpi { background: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 14px; padding: 18px; }
   .kpi-label { font-size: 12px; color: #64748B; }
@@ -290,7 +289,7 @@ export const UI_DESIGN_TEMPLATES: Array<{
   .panel { background: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 16px; padding: 22px; }
   .bars { display: grid; grid-template-columns: repeat(7, 1fr); gap: 16px; align-items: end; height: 180px; margin-top: 20px; }
   .bar-col { display: flex; flex-direction: column; align-items: center; gap: 8px; height: 100%; justify-content: flex-end; }
-  .bar { width: 100%; max-width: 44px; border-radius: 10px 10px 4px 4px; background: linear-gradient(180deg, #2563EB 0%, #60A5FA 100%); }
+  .bar { width: 100%; max-width: 44px; border-radius: 10px 10px 4px 4px; background: linear-gradient(180deg, #111111 0%, #6B6B6B 100%); }
   .bar-lbl { font-size: 11px; color: #64748B; }
 </style>
 </head>
@@ -354,14 +353,14 @@ function buildInspectorScript(channelId: string, initialMode: "inspect" | "inter
   var mode = ${safeMode};
   var hoverBox = document.createElement("div");
   hoverBox.id = "__tp-design-hover";
-  hoverBox.style.cssText = "position:fixed;pointer-events:none;z-index:2147483645;border:1px dashed rgba(10,132,255,0.75);border-radius:3px;display:none;transition:all 40ms ease;";
+  hoverBox.style.cssText = "position:fixed;pointer-events:none;z-index:2147483645;border:1px dashed rgba(13,13,13,0.75);border-radius:3px;display:none;transition:all 40ms ease;";
 
   var selectBox = document.createElement("div");
   selectBox.id = "__tp-design-select";
-  selectBox.style.cssText = "position:fixed;pointer-events:none;z-index:2147483646;border:2px solid #0A84FF;box-shadow:0 0 0 1px rgba(255,255,255,0.85);border-radius:3px;display:none;";
+  selectBox.style.cssText = "position:fixed;pointer-events:none;z-index:2147483646;border:2px solid #0D0D0D;box-shadow:0 0 0 1px rgba(255,255,255,0.85);border-radius:3px;display:none;";
 
   var badge = document.createElement("div");
-  badge.style.cssText = "position:absolute;top:-22px;left:-2px;background:#0A84FF;color:#fff;font-family:-apple-system,BlinkMacSystemFont,monospace;font-size:10px;font-weight:600;padding:2px 6px;border-radius:4px;white-space:nowrap;line-height:1.3;";
+  badge.style.cssText = "position:absolute;top:-22px;left:-2px;background:#0D0D0D;color:#fff;font-family:-apple-system,BlinkMacSystemFont,monospace;font-size:10px;font-weight:600;padding:2px 6px;border-radius:4px;white-space:nowrap;line-height:1.3;";
   selectBox.appendChild(badge);
 
   function mountOverlays() {
@@ -752,11 +751,19 @@ export function UiDesignCanvas({ doc, readOnly = false }: { doc: DocItem; readOn
       return { past: [...h.past.slice(-49), cur], future: h.future.slice(1) };
     });
   }, [readOnly, schedulePersistHtml]);
+  useEditorShellHistory({
+    canUndo: !readOnly && historyState.past.length > 0,
+    canRedo: !readOnly && historyState.future.length > 0,
+    onUndo: handleUndo,
+    onRedo: handleRedo,
+    saving: saveStatus === "saving",
+  });
 
   // Scoped ⌘Z / ⇧⌘Z Undo/Redo inside UiDesignCanvas
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (readOnly) return;
+      // EditorShell may have already applied this ⌘Z (listener order flips after remount)
+      if (readOnly || e.defaultPrevented) return;
       const mod = e.metaKey || e.ctrlKey;
       if (!mod || e.key.toLowerCase() !== "z") return;
       const target = e.target as HTMLElement | null;
@@ -842,8 +849,8 @@ export function UiDesignCanvas({ doc, readOnly = false }: { doc: DocItem; readOn
 
   return (
     <div ref={containerRef} className="flex flex-1 min-h-0 flex-col overflow-hidden" style={{ background: "var(--bg-canvas)" }}>
-      {/* Top Toolbar */}
-      <div
+      {/* Top tools — portaled into the 44px EditorShell bar when hosted by the shell */}
+      <EditorShellToolbar
         className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-4 py-2"
         style={{ background: "var(--bg-panel)", borderBottom: "0.5px solid var(--edge-hairline)" }}
       >
@@ -974,40 +981,6 @@ export function UiDesignCanvas({ doc, readOnly = false }: { doc: DocItem; readOn
             </>
           ) : null}
 
-          {/* Undo / Redo + Save Status Badge */}
-          {!readOnly ? (
-            <div className="flex items-center gap-1">
-              <button
-                type="button"
-                title="撤销 (⌘Z)"
-                disabled={historyState.past.length === 0}
-                onClick={handleUndo}
-                className="inline-flex h-7 w-7 items-center justify-center rounded-[7px] border-0 bg-transparent cursor-pointer disabled:opacity-35 hover:bg-[var(--bg-subtle)]"
-                style={{ color: "var(--ink-secondary)" }}
-              >
-                <Undo2 size={13} />
-              </button>
-              <button
-                type="button"
-                title="重做 (⇧⌘Z)"
-                disabled={historyState.future.length === 0}
-                onClick={handleRedo}
-                className="inline-flex h-7 w-7 items-center justify-center rounded-[7px] border-0 bg-transparent cursor-pointer disabled:opacity-35 hover:bg-[var(--bg-subtle)]"
-                style={{ color: "var(--ink-secondary)" }}
-              >
-                <Redo2 size={13} />
-              </button>
-              <span
-                className="rounded-full px-2 py-0.5 text-[10.5px] font-medium"
-                style={{
-                  background: saveStatus === "saving" ? "rgba(37,99,235,0.12)" : "var(--bg-subtle)",
-                  color: saveStatus === "saving" ? "#2563EB" : "var(--ink-muted)",
-                }}
-              >
-                {saveStatus === "saving" ? "保存中…" : "已保存"}
-              </span>
-            </div>
-          ) : null}
         </div>
 
         {/* Templates + Copy Clean HTML + Inspector Toggle */}
@@ -1065,7 +1038,7 @@ export function UiDesignCanvas({ doc, readOnly = false }: { doc: DocItem; readOn
             </button>
           ) : null}
         </div>
-      </div>
+      </EditorShellToolbar>
 
       {/* Inline Template Overwrite Confirmation */}
       {pendingTemplate ? (
@@ -1210,7 +1183,7 @@ export function UiDesignCanvas({ doc, readOnly = false }: { doc: DocItem; readOn
               {selected ? (
                 <span
                   className="font-mono-code rounded px-1.5 py-0.5 text-[10.5px] font-semibold"
-                  style={{ background: "rgba(10,132,255,0.14)", color: "#0A84FF" }}
+                  style={{ background: "color-mix(in srgb, var(--ink-primary) 14%, transparent)", color: "var(--ink-primary)" }}
                 >
                   &lt;{selected.tagName}&gt;
                 </span>

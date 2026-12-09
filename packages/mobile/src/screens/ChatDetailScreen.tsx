@@ -34,16 +34,25 @@ import {
   GitBranch,
   Globe,
   Layers,
+  MessageSquare,
   Repeat,
   Search,
   Send,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   Terminal,
   Trash2,
   X,
+  Zap,
 } from "lucide-react";
-import { appendAuthTokenToUrl, getAuthHeaders, resolveAuthedMediaUrl, type MobileApiClient } from "../api.ts";
+import {
+  appendAuthTokenToUrl,
+  getAuthHeaders,
+  resolveAuthedMediaUrl,
+  type MobileApiClient,
+  type MobilePermissionMode,
+} from "../api.ts";
 import { SwipeBackScreen } from "../components/SwipeBackScreen.tsx";
 import { formatShortTime } from "../format.ts";
 import {
@@ -137,6 +146,54 @@ function writeSavedGroupRouting(groupId: string, value: GroupRecipientRouting): 
   }
 }
 
+const PERMISSION_MODE_OPTIONS: ReadonlyArray<{
+  value: MobilePermissionMode;
+  label: string;
+  description: string;
+  Icon: React.ComponentType<{ size?: number; strokeWidth?: number }>;
+}> = [
+  {
+    value: "discuss",
+    label: "讨论模式",
+    description: "只读聊方案，不改文件，聊清后点开工",
+    Icon: MessageSquare,
+  },
+  {
+    value: "approval",
+    label: "执行审批",
+    description: "改文件或高风险操作前先发审批卡",
+    Icon: ShieldCheck,
+  },
+  {
+    value: "full_auto",
+    label: "完全放行",
+    description: "直接动手执行，不弹审批确认",
+    Icon: Zap,
+  },
+];
+
+function readSavedPermissionMode(threadId: string): MobilePermissionMode | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(`3pace.thread.permissionMode.${threadId}`);
+    if (raw === "discuss" || raw === "approval" || raw === "full_auto") {
+      return raw;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function writeSavedPermissionMode(threadId: string, mode: MobilePermissionMode): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(`3pace.thread.permissionMode.${threadId}`, mode);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 function resolveAuthedAvatarUrl(raw: string | null | undefined, base: string): string | null {
   return resolveAuthedMediaUrl(raw, base);
 }
@@ -216,7 +273,7 @@ export function ChatDetailScreen({
   const hydratedThreadIdRef = useRef<string | null>(null);
   const [localEngines, setLocalEngines] = useState<EngineAccountStatus[]>([]);
   const engines = cachedEngines && cachedEngines.length > 0 ? cachedEngines : localEngines;
-  const [modeSheet, setModeSheet] = useState<"routing" | "workflow" | "mention" | "preset" | "slash" | null>(null);
+  const [modeSheet, setModeSheet] = useState<"workflow" | "mention" | "preset" | "slash" | null>(null);
   const [slashQuery, setSlashQuery] = useState<string | null>(null);
   const [clearDraftSignal, setClearDraftSignal] = useState(0);
   const [activePresetOverride, setActivePresetOverride] = useState<string | null>(null);
@@ -230,6 +287,10 @@ export function ChatDetailScreen({
   const [greenlighting, setGreenlighting] = useState(false);
   const [localApprovalPolicy, setLocalApprovalPolicy] = useState<"auto_internal" | "strict" | null>(null);
   const [localDiscussionOverride, setLocalDiscussionOverride] = useState<DiscussionChannelState | null>(null);
+  const [permissionMode, setPermissionMode] = useState<MobilePermissionMode>(
+    () => readSavedPermissionMode(thread.id) ?? "approval",
+  );
+  const [permissionSheetOpen, setPermissionSheetOpen] = useState(false);
   const [executionEffort, setExecutionEffort] = useState<AbstractExecutionEffort>("auto");
   const [designFirstMode, setDesignFirstMode] = useState<RhythmDesignFirst>("auto");
   const lastSentGuardRef = useRef<{ sig: string; at: number } | null>(null);
@@ -377,23 +438,32 @@ export function ChatDetailScreen({
     return targetGroup.recipientRouting ?? "by_member";
   }, [targetGroup, localGroupRouting]);
 
+  useEffect(() => {
+    const saved = readSavedPermissionMode(thread.id);
+    if (saved) {
+      setPermissionMode(saved);
+    } else if (targetGroup?.discussionState?.enabled === true || targetGroup?.workflowTopMode === "discuss") {
+      setPermissionMode("discuss");
+    } else {
+      setPermissionMode("approval");
+    }
+  }, [thread.id, targetGroup?.id]);
+
   const effectiveDiscussionState = useMemo<DiscussionChannelState>(() => {
     const raw = localDiscussionOverride ?? targetGroup?.discussionState;
-    const enabled =
-      localDiscussionOverride !== null
-        ? Boolean(localDiscussionOverride.enabled)
-        : targetGroup
-          ? workflowTab === "discuss" || targetGroup.discussionState?.enabled === true
-          : false;
+    const enabled = permissionMode === "discuss";
     return {
       enabled,
       style: "free",
       oneShotWriteUnlocked: enabled ? Boolean(raw?.oneShotWriteUnlocked) : false,
       unlockedAt: enabled ? (raw?.unlockedAt ?? null) : null,
     };
-  }, [localDiscussionOverride, targetGroup, workflowTab]);
+  }, [localDiscussionOverride, targetGroup, permissionMode]);
 
-  const handleToggleApprovalGatedMode = (enabled: boolean) => {
+  const handleSelectPermissionMode = (nextMode: MobilePermissionMode) => {
+    setPermissionMode(nextMode);
+    writeSavedPermissionMode(thread.id, nextMode);
+    const enabled = nextMode === "discuss";
     const nextState: DiscussionChannelState = {
       enabled,
       style: "free",
@@ -408,9 +478,12 @@ export function ChatDetailScreen({
     setWorkflowTab(nextTopMode);
     setLocalDiscussionOverride(nextState);
     if (targetGroup) {
+      const nextPolicy: "auto_internal" | "strict" = nextMode === "full_auto" ? "auto_internal" : "strict";
+      setLocalApprovalPolicy(nextPolicy);
       void api.updateGroupMembers(targetGroup.id, {
         workflowTopMode: nextTopMode,
         discussionState: nextState,
+        approvalPolicy: nextPolicy,
       });
     }
   };
@@ -448,6 +521,7 @@ export function ChatDetailScreen({
           await api.sendMessage(thread.id, promptText, null, undefined, {
             clientMsgId,
             workMode,
+            permissionMode,
             ...(targetGroup ? { recipientRouting: effectiveGroupRouting, workflowTopMode: workflowTab } : {}),
             discussion: unlockedState,
             ...(loopEnabled ? { loopEnabled: true, loopMaxRounds } : { loopEnabled: false }),
@@ -578,6 +652,7 @@ export function ChatDetailScreen({
     setProfileFriendId(null);
     setRemoteDebugBot(null);
     setLocalDiscussionOverride(null);
+    setPermissionSheetOpen(false);
     setReplyingTo(null);
     setClearedAfterTs(0);
     setHydratedMessages([]);
@@ -874,7 +949,15 @@ export function ChatDetailScreen({
       }
     }
     for (const m of snapMsgs) {
-      serverById.set(m.id, m);
+      const existing = serverById.get(m.id);
+      if (
+        existing?.liveTaskCard &&
+        (!m.liveTaskCard || (existing.liveTaskCard.updatedAt ?? 0) > (m.liveTaskCard.updatedAt ?? 0))
+      ) {
+        serverById.set(m.id, { ...m, liveTaskCard: existing.liveTaskCard });
+      } else {
+        serverById.set(m.id, m);
+      }
     }
     const serverMsgs = Array.from(serverById.values());
     const seen = new Set<string>();
@@ -992,9 +1075,8 @@ export function ChatDetailScreen({
     return () => window.clearInterval(timer);
   }, [isBotBusy]);
 
-  const activeTaskLineByBotId = useMemo(() => {
-    const map = new Map<string, { startedAt: number; steps: LiveStepItem[] }>();
-    const candidates = snapshot.taskLines
+  const activeTaskLineCandidates = useMemo(() => {
+    return snapshot.taskLines
       .filter(
         (tl) =>
           tl.threadId === thread.id &&
@@ -1003,7 +1085,11 @@ export function ChatDetailScreen({
           tl.steps.length > 0,
       )
       .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
-    for (const tl of candidates) {
+  }, [snapshot.taskLines, thread.id]);
+
+  const activeTaskLineByBotId = useMemo(() => {
+    const map = new Map<string, { startedAt: number; steps: LiveStepItem[] }>();
+    for (const tl of activeTaskLineCandidates) {
       const steps: LiveStepItem[] = tl.steps.map((s) => ({
         id: s.id,
         title: s.title,
@@ -1019,7 +1105,24 @@ export function ChatDetailScreen({
       }
     }
     return map;
-  }, [snapshot.taskLines, thread.id]);
+  }, [activeTaskLineCandidates]);
+
+  const matchActiveTaskLineStepsForMsg = (msg: Message): LiveStepItem[] | undefined => {
+    if (!msg.senderBotId) return undefined;
+    const msgCreatedAt = msg.createdAt || 0;
+    for (const tl of activeTaskLineCandidates) {
+      if (tl.leadBotId && tl.leadBotId !== msg.senderBotId) continue;
+      if (tl.cardMessageId && tl.cardMessageId !== msg.id) continue;
+      if ((tl.createdAt ?? 0) < msgCreatedAt - 10_000) continue;
+      return tl.steps.map((s) => ({
+        id: s.id,
+        title: s.title,
+        status: s.status,
+        assigneeName: s.assigneeName,
+      }));
+    }
+    return undefined;
+  };
 
   const messageById = useMemo(() => new Map<string, Message>(messages.map((m) => [m.id, m])), [messages]);
 
@@ -1447,10 +1550,16 @@ export function ChatDetailScreen({
       clientMsgId,
       ...(replyToId ? { replyToId } : {}),
       workMode: effectiveMode,
+      permissionMode,
       ...(targetGroup ? { recipientRouting: effectiveGroupRouting, workflowTopMode: workflowTab } : {}),
-      ...(effectiveDiscussionState.enabled ? { discussion: effectiveDiscussionState } : {}),
-      ...(!effectiveDiscussionState.enabled && executionEffort !== "auto" ? { dispatchEffort: executionEffort } : {}),
-      ...(!effectiveDiscussionState.enabled ? { designFirst: designFirstMode } : {}),
+      discussion: {
+        enabled: permissionMode === "discuss",
+        style: "free",
+        oneShotWriteUnlocked: effectiveDiscussionState.oneShotWriteUnlocked,
+        unlockedAt: effectiveDiscussionState.unlockedAt,
+      },
+      ...(permissionMode !== "discuss" && executionEffort !== "auto" ? { dispatchEffort: executionEffort } : {}),
+      ...(permissionMode !== "discuss" ? { designFirst: designFirstMode } : {}),
       ...(effectiveLoopEnabled
         ? { loopEnabled: true, loopMaxRounds: effectiveLoopMaxRounds }
         : { loopEnabled: false }),
@@ -2783,12 +2892,17 @@ export function ChatDetailScreen({
                 precedingUserMsgIsMe={precedingUserMsgIsMeByMsgId.get(msg.id) ?? false}
                 activeTaskLineSteps={
                   isChainBotActive || isChainStreaming || (msg as Message & { streaming?: boolean }).streaming
-                    ? (msg.senderBotId ? activeTaskLineByBotId.get(msg.senderBotId)?.steps : undefined)
+                    ? matchActiveTaskLineStepsForMsg(msg)
                     : undefined
                 }
                 onStopGeneration={
                   isChainBotActive || isChainStreaming || (msg as Message & { streaming?: boolean }).streaming
                     ? () => void handleStopGeneration(msg.senderBotId ?? undefined)
+                    : undefined
+                }
+                onContinueBotMessage={
+                  !isRemovedByPeer && !isOffline && msg.role === "bot"
+                    ? async (messageId, botId) => api.continueBotMessage(thread.id, messageId, botId)
                     : undefined
                 }
                 stopping={stopping}
@@ -3017,13 +3131,11 @@ export function ChatDetailScreen({
               <span style={{ fontSize: 11.5, fontWeight: 680, color: "var(--m-ink-3)" }}>
                 {modeSheet === "mention"
                   ? "@ 提及成员"
-                  : modeSheet === "routing"
-                    ? "回复路由"
-                    : modeSheet === "workflow"
-                      ? "工作流节奏"
-                      : modeSheet === "preset"
-                        ? "切换方案"
-                        : "斜杠命令"}
+                  : modeSheet === "workflow"
+                    ? "工作流节奏"
+                    : modeSheet === "preset"
+                      ? "切换方案"
+                      : "斜杠命令"}
               </span>
               <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                 {modeSheet === "workflow" && (() => {
@@ -3181,57 +3293,6 @@ export function ChatDetailScreen({
                   );
                 })}
 
-              {modeSheet === "routing" && targetGroup && (() => {
-                const cur = effectiveGroupRouting;
-                const uniqueModels = Array.from(
-                  new Set(groupBots.map((b) => b.model).filter((m): m is string => Boolean(m && m.trim()))),
-                );
-                const options: Array<{ value: GroupRecipientRouting; title: string; desc: string }> = [
-                  { value: "mention_only", title: "仅 @ 触发", desc: "仅在显式 @ 提及成员时回复（多人协作群安全默认）" },
-                  { value: "by_member", title: "按成员匹配", desc: "按 @提及、回复目标或默认主理人路由" },
-                  { value: "auto", title: "自动匹配", desc: "根据问题自动挑选最合适的空闲 Bot" },
-                  ...uniqueModels.map((m) => ({
-                    value: `model:${m}` as GroupRecipientRouting,
-                    title: `指定模型 · ${m}`,
-                    desc: "优先交给运行该模型的群内成员",
-                  })),
-                ];
-                return options.map((opt, idx) => {
-                  const active = cur === opt.value;
-                  return (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      onClick={() => {
-                        setLocalGroupRouting(opt.value);
-                        writeSavedGroupRouting(targetGroup.id, opt.value);
-                        void api.updateGroupMembers(targetGroup.id, { recipientRouting: opt.value });
-                        setModeSheet(null);
-                      }}
-                      className={idx > 0 ? "tp-hairline-t tp-tap" : "tp-tap"}
-                      style={{
-                        width: "100%",
-                        padding: "7px 8px",
-                        border: "none",
-                        background: "transparent",
-                        color: "var(--m-ink)",
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 8,
-                        textAlign: "left",
-                      }}
-                    >
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ fontSize: 13, fontWeight: active ? 680 : 560 }}>{opt.title}</div>
-                        <div style={{ fontSize: 11, color: "var(--m-ink-3)", marginTop: 1 }}>{opt.desc}</div>
-                      </div>
-                      {active && <Check size={14} strokeWidth={2.2} style={{ flexShrink: 0 }} />}
-                    </button>
-                  );
-                });
-              })()}
-
               {modeSheet === "workflow" && (targetGroup || targetBot) && (() => {
                 const roundOptions: Array<{ value: number | null; label: string }> = [
                   { value: 5, label: "5 轮" },
@@ -3290,11 +3351,11 @@ export function ChatDetailScreen({
 
                 return (
                   <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                    {/* Binary Mode Switcher: 自由 vs 获准再动手 */}
+                    {/* 3-Mode Permission Switcher: 讨论模式 | 执行审批 | 完全放行 */}
                     <div
                       style={{
                         display: "grid",
-                        gridTemplateColumns: "1fr 1fr",
+                        gridTemplateColumns: "1fr 1fr 1fr",
                         gap: 4,
                         padding: 3,
                         borderRadius: 11,
@@ -3302,18 +3363,13 @@ export function ChatDetailScreen({
                         marginBottom: 2,
                       }}
                     >
-                      {(
-                        [
-                          { enabled: false, label: "自由" },
-                          { enabled: true, label: "获准再动手" },
-                        ] as const
-                      ).map((opt) => {
-                        const active = effectiveDiscussionState.enabled === opt.enabled;
+                      {PERMISSION_MODE_OPTIONS.map((opt) => {
+                        const active = permissionMode === opt.value;
                         return (
                           <button
-                            key={opt.label}
+                            key={opt.value}
                             type="button"
-                            onClick={() => handleToggleApprovalGatedMode(opt.enabled)}
+                            onClick={() => handleSelectPermissionMode(opt.value)}
                             className="tp-tap"
                             style={{
                               height: 30,
@@ -3323,7 +3379,7 @@ export function ChatDetailScreen({
                               background: active ? "var(--m-surface)" : "transparent",
                               boxShadow: active ? "0 1px 4px rgba(0,0,0,0.08)" : "none",
                               color: active ? "var(--m-ink)" : "var(--m-ink-3)",
-                              fontSize: 12.5,
+                              fontSize: 12,
                               fontWeight: active ? 650 : 500,
                             }}
                           >
@@ -3351,9 +3407,9 @@ export function ChatDetailScreen({
                         <div style={{ display: "flex", justifyContent: "flex-end" }}>
                           <button
                             type="button"
-                            disabled={greenlighting || Boolean(effectiveDiscussionState.oneShotWriteUnlocked)}
+                            disabled={greenlighting}
                             onClick={() => {
-                              void handleGreenlight();
+                              void handleGreenlight(true);
                               setModeSheet(null);
                             }}
                             className="tp-tap"
@@ -3363,21 +3419,14 @@ export function ChatDetailScreen({
                               padding: "0 12px",
                               borderRadius: 999,
                               border: "none",
-                              background: effectiveDiscussionState.oneShotWriteUnlocked
-                                ? "rgba(22, 163, 74, 0.12)"
-                                : "var(--m-capsule-bg)",
-                              color: effectiveDiscussionState.oneShotWriteUnlocked
-                                ? "#15803D"
-                                : "var(--m-capsule-ink)",
+                              background: "var(--m-capsule-bg)",
+                              color: "var(--m-capsule-ink)",
                               fontSize: 12,
                               fontWeight: 600,
+                              opacity: greenlighting ? 0.6 : 1,
                             }}
                           >
-                            {effectiveDiscussionState.oneShotWriteUnlocked
-                              ? "本轮已放行"
-                              : greenlighting
-                                ? "放行中…"
-                                : "确认开工"}
+                            {greenlighting ? "开工中…" : "确认开工"}
                           </button>
                         </div>
                       </div>
@@ -4095,10 +4144,10 @@ export function ChatDetailScreen({
           onCancelReply={() => setReplyingTo(null)}
           workMode={workMode}
           onWorkModeChange={setWorkMode}
-          approvalGatedMode={effectiveDiscussionState.enabled}
-          onToggleApprovalGatedMode={
+          permissionMode={permissionMode}
+          onOpenPermissionSheet={
             thread.kind !== "friend_dm" && (targetGroup || targetBot)
-              ? handleToggleApprovalGatedMode
+              ? () => setPermissionSheetOpen(true)
               : undefined
           }
           loopEnabled={loopEnabled}
@@ -4112,6 +4161,134 @@ export function ChatDetailScreen({
           </>
         )}
       </div>
+
+      {permissionSheetOpen && (
+        <div
+          className="tp-sheet-backdrop"
+          onClick={() => setPermissionSheetOpen(false)}
+          style={{ zIndex: 120 }}
+        >
+          <div
+            className="tp-sheet-panel tp-safe-bottom"
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              background: "#FFFFFF",
+              borderTopLeftRadius: 20,
+              borderTopRightRadius: 20,
+              padding: "0 0 14px",
+            }}
+          >
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                padding: "16px 16px 12px",
+                borderBottom: "0.5px solid rgba(15, 23, 42, 0.08)",
+              }}
+            >
+              <div>
+                <div style={{ fontSize: 16, fontWeight: 700, color: "#0F172A", letterSpacing: "-0.015em" }}>
+                  权限
+                </div>
+                <div style={{ fontSize: 12, color: "#64748B", marginTop: 2 }}>
+                  控制当前会话中 AI 的执行边界
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label="关闭权限选择"
+                onClick={() => setPermissionSheetOpen(false)}
+                className="tp-tap"
+                style={{
+                  width: 30,
+                  minWidth: 30,
+                  height: 30,
+                  minHeight: 30,
+                  borderRadius: 999,
+                  border: "none",
+                  background: "#F1F5F9",
+                  color: "#0F172A",
+                }}
+              >
+                <X size={15} strokeWidth={2} />
+              </button>
+            </div>
+
+            <div style={{ display: "flex", flexDirection: "column" }}>
+              {PERMISSION_MODE_OPTIONS.map((opt, idx) => {
+                const active = permissionMode === opt.value;
+                const Icon = opt.Icon;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() => {
+                      handleSelectPermissionMode(opt.value);
+                      setPermissionSheetOpen(false);
+                    }}
+                    className="tp-tap"
+                    style={{
+                      width: "100%",
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 12,
+                      padding: "14px 16px",
+                      border: "none",
+                      borderTop: idx > 0 ? "0.5px solid rgba(15, 23, 42, 0.08)" : "none",
+                      background: "#FFFFFF",
+                      textAlign: "left",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <div
+                      style={{
+                        width: 36,
+                        height: 36,
+                        borderRadius: 10,
+                        background: active ? "#0F172A" : "#F8FAFC",
+                        border: active ? "0.5px solid #0F172A" : "0.5px solid rgba(15, 23, 42, 0.08)",
+                        color: active ? "#FFFFFF" : "#0F172A",
+                        display: "inline-flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        flexShrink: 0,
+                      }}
+                    >
+                      <Icon size={17} strokeWidth={1.85} />
+                    </div>
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div
+                        style={{
+                          fontSize: 14.5,
+                          fontWeight: active ? 700 : 600,
+                          color: "#0F172A",
+                          lineHeight: 1.3,
+                        }}
+                      >
+                        {opt.label}
+                      </div>
+                      <div
+                        style={{
+                          fontSize: 12.5,
+                          color: "#64748B",
+                          lineHeight: 1.4,
+                          marginTop: 2,
+                        }}
+                      >
+                        {opt.description}
+                      </div>
+                    </div>
+                    {active && (
+                      <Check size={17} strokeWidth={2.4} style={{ color: "#0F172A", flexShrink: 0 }} />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
 
       {inspectorOpen && (
         <ChatInspectorSheet
@@ -4146,7 +4323,7 @@ export function ChatDetailScreen({
           discussionEnabled={effectiveDiscussionState.enabled}
           onToggleDiscussion={
             thread.kind !== "friend_dm" && (targetGroup || targetBot)
-              ? handleToggleApprovalGatedMode
+              ? (enabled) => handleSelectPermissionMode(enabled ? "discuss" : "approval")
               : undefined
           }
           onThreadCleared={() => {

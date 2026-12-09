@@ -221,7 +221,8 @@ describe("Multi-Bot Collaboration, CLI Execution, Skill Invocation & P2P Project
       ),
     ).toEqual([
       { kind: "session", sessionId: "conv-123" },
-      { kind: "text", text: "已核对报价表" },
+      // Final result.response is the complete reply (flagged so the stream merger dedupes it against deltas)
+      { kind: "text", text: "已核对报价表", isFullMessage: true },
     ]);
 
     // Enriched agy parseCliEvent status updates (without leaking thought text into visible reply)
@@ -263,7 +264,7 @@ describe("Multi-Bot Collaboration, CLI Execution, Skill Invocation & P2P Project
     expect(msgEvents).toContainEqual({ kind: "status", statusText: "正在汇总表格" });
     expect(msgEvents).toContainEqual({ kind: "status", statusText: "正在思考…" });
     expect(msgEvents).toContainEqual({ kind: "status", statusText: "正在调用工具: inspect_sheet" });
-    expect(msgEvents).toContainEqual({ kind: "text", text: "最终答案" });
+    expect(msgEvents).toContainEqual({ kind: "text", text: "最终答案", isFullMessage: true });
     expect(msgEvents.filter((e) => e.kind === "text").map((e) => e.text).join("")).toBe("最终答案");
 
     // Workspace & callPolicy resolution in runner.ts
@@ -774,8 +775,12 @@ describe("Multi-Bot Collaboration, CLI Execution, Skill Invocation & P2P Project
     expect(capturedPromptClaude).toContain("【SQL审计规则】必须检查全表扫描");
     expect(capturedPromptClaude).toContain("Claude 输出要求：按 P0/P1/P2 表格列出整改 SQL。");
     expect(capturedPromptClaude).not.toContain("GPT 输出要求");
-    expect(capturedSysClaude).toContain("[Active Thinking Modules");
-    expect(capturedSysClaude).toContain("【思维模块指令】动手前先列明 3 步最小验收清单。");
+    // Progressive disclosure (v0.5.0): system prompt carries only a 1-line module index + read_skill hint,
+    // the full playbook is loaded on demand via `read_skill`.
+    expect(capturedSysClaude).toContain("[Active Thinking Modules Index — Progressive Disclosure]");
+    expect(capturedSysClaude).toContain("- [计划] (sk_thinking_plan): 自动思维模块");
+    expect(capturedSysClaude).toContain("read_skill({ skillId })");
+    expect(capturedSysClaude).not.toContain("【思维模块指令】动手前先列明 3 步最小验收清单。");
 
     // End-to-end @Adioo /skill:sql-audit compiles GPT-specific rule!
     let capturedPromptGpt = "";
@@ -797,7 +802,8 @@ describe("Multi-Bot Collaboration, CLI Execution, Skill Invocation & P2P Project
 
     // Sanity check buildSystemContext also includes thinking module directly
     const directSys = buildSystemContext(store.getSnapshot(), threadId, claudeBot, true, null, store);
-    expect(directSys).toContain("【思维模块指令】");
+    expect(directSys).toContain("- [计划] (sk_thinking_plan): 自动思维模块");
+    expect(directSys).not.toContain("【思维模块指令】");
   });
 
   it("5. syncs Project + Groups + Docs + MiniApps + Inbox on handleIncomingProjectInvite & marks removed on handleIncomingProjectRemove (plus live PATCH /api/projects/:id)", async () => {

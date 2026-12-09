@@ -1,8 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { Bot, ChatAttachment, DocItem, FileContextCapsule, Message } from "@3pace/shared";
 import { BotAvatar, PersonAvatar } from "@3pace/ui";
-import { ArrowUp, FileCode2, FileSpreadsheet, FileText, ImagePlus, Loader2, Mic, Paperclip, Plus, Square, X } from "lucide-react";
-import { getAuthHeaders, getNativeConfig } from "../api.ts";
+import { ArrowUp, ChevronDown, FileCode2, FileSpreadsheet, FileText, ImagePlus, Loader2, Mic, Paperclip, Plus, Shield, Square, X } from "lucide-react";
+import { getAuthHeaders, getNativeConfig, type MobilePermissionMode } from "../api.ts";
 
 interface ThreePaceNativeVoiceBridge {
   available: boolean;
@@ -77,9 +77,9 @@ export interface ChatComposerBarProps {
   onCancelReply?: () => void;
   workMode?: MobileComposerWorkMode;
   onWorkModeChange?: (mode: MobileComposerWorkMode) => void;
-  /** Simplified binary mode: false = 自由, true = 获准再动手 */
-  approvalGatedMode?: boolean;
-  onToggleApprovalGatedMode?: (enabled: boolean) => void;
+  /** 3-mode permission selector: discuss (讨论模式) | approval (执行审批) | full_auto (完全放行) */
+  permissionMode?: MobilePermissionMode;
+  onOpenPermissionSheet?: () => void;
   loopEnabled?: boolean;
   loopMaxRounds?: number | null;
   onUploadAttachment?: (file: File) => Promise<ChatAttachment | null>;
@@ -129,8 +129,8 @@ export function ChatComposerBar({
   onCancelReply,
   workMode: controlledWorkMode,
   onWorkModeChange,
-  approvalGatedMode = false,
-  onToggleApprovalGatedMode,
+  permissionMode = "approval",
+  onOpenPermissionSheet,
   loopEnabled = false,
   loopMaxRounds = 10,
   onUploadAttachment,
@@ -1014,63 +1014,54 @@ export function ChatComposerBar({
                 {voiceHint ?? (voiceTranscribing ? "正在转文字…" : "正在聆听…")}
               </span>
             )}
-            {!voiceActive && !voiceTranscribing && !voiceHint && !disabled && threadKind !== "friend_dm" && onToggleApprovalGatedMode && (
-              <div
-                role="group"
-                aria-label="执行权限模式"
+            {!voiceActive && !voiceTranscribing && !voiceHint && !disabled && threadKind !== "friend_dm" && onOpenPermissionSheet && (
+              <button
+                type="button"
+                aria-label="切换执行权限模式"
+                onClick={onOpenPermissionSheet}
+                className="tp-tap"
                 style={{
                   display: "inline-flex",
                   alignItems: "center",
-                  padding: 2,
+                  gap: 4,
+                  height: 26,
+                  minHeight: 26,
+                  padding: "0 9px",
                   borderRadius: 999,
-                  background: "var(--m-subtle)",
-                  border: "0.5px solid var(--m-border)",
+                  border:
+                    permissionMode === "discuss"
+                      ? "0.5px solid var(--m-capsule-bg)"
+                      : "0.5px solid var(--m-border)",
+                  background:
+                    permissionMode === "discuss"
+                      ? "var(--m-capsule-bg)"
+                      : permissionMode === "full_auto"
+                        ? "var(--m-surface)"
+                        : "var(--m-subtle)",
+                  color:
+                    permissionMode === "discuss"
+                      ? "var(--m-capsule-ink)"
+                      : "var(--m-ink)",
+                  fontSize: 11.5,
+                  fontWeight: 600,
+                  whiteSpace: "nowrap",
                   flexShrink: 0,
                   marginLeft: 2,
+                  cursor: "pointer",
                 }}
               >
-                <button
-                  type="button"
-                  aria-pressed={!approvalGatedMode}
-                  onClick={() => onToggleApprovalGatedMode(false)}
-                  style={{
-                    height: 22,
-                    padding: "0 8px",
-                    borderRadius: 999,
-                    border: "none",
-                    background: !approvalGatedMode ? "var(--m-surface)" : "transparent",
-                    boxShadow: !approvalGatedMode ? "0 1px 2px rgba(0, 0, 0, 0.08)" : "none",
-                    color: !approvalGatedMode ? "var(--m-ink)" : "var(--m-ink-3)",
-                    fontSize: 11,
-                    fontWeight: !approvalGatedMode ? 650 : 500,
-                    whiteSpace: "nowrap",
-                    cursor: "pointer",
-                  }}
-                >
-                  自由
-                </button>
-                <button
-                  type="button"
-                  aria-pressed={approvalGatedMode}
-                  onClick={() => onToggleApprovalGatedMode(true)}
-                  style={{
-                    height: 22,
-                    padding: "0 8px",
-                    borderRadius: 999,
-                    border: "none",
-                    background: approvalGatedMode ? "var(--m-capsule-bg)" : "transparent",
-                    color: approvalGatedMode ? "var(--m-capsule-ink)" : "var(--m-ink-3)",
-                    fontSize: 11,
-                    fontWeight: approvalGatedMode ? 650 : 500,
-                    whiteSpace: "nowrap",
-                    cursor: "pointer",
-                  }}
-                >
-                  获准再动手
-                </button>
-              </div>
+                <Shield size={11.5} strokeWidth={1.9} />
+                <span>
+                  {permissionMode === "discuss"
+                    ? "讨论模式"
+                    : permissionMode === "full_auto"
+                      ? "完全放行"
+                      : "执行审批"}
+                </span>
+                <ChevronDown size={11} strokeWidth={2} style={{ opacity: 0.7 }} />
+              </button>
             )}
-            {!voiceActive && !voiceTranscribing && !voiceHint && (threadKind === "friend_dm" || !onToggleApprovalGatedMode) && contextHint && (
+            {!voiceActive && !voiceTranscribing && !voiceHint && (threadKind === "friend_dm" || !onOpenPermissionSheet) && contextHint && (
               <span
                 style={{
                   fontSize: 11,

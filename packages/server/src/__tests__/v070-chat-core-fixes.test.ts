@@ -234,8 +234,10 @@ describe("v070 chat-core server fixes", () => {
     const healedMsg = (srv.store.getSnapshot().messagesByThread[group.threadId] ?? []).find(
       (m) => m.id === zombieMsgId,
     );
-    expect(healedMsg?.liveTaskCard?.phase).toBe("completed");
-    expect(healedMsg?.liveTaskCard?.steps?.[0]?.status).toBe("done");
+    // v073 state-integrity rule: zombie cards with unfinished steps are settled as
+    // "cancelled" (reverting "running" steps to "pending"), never falsely stamped "completed".
+    expect(healedMsg?.liveTaskCard?.phase).toBe("cancelled");
+    expect(healedMsg?.liveTaskCard?.steps?.[0]?.status).toBe("pending");
   });
 
   it("2. POST /api/threads/:threadId/continue silently resumes original user instruction without creating a fake user message", async () => {

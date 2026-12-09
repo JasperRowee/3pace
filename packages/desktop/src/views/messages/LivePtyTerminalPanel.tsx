@@ -15,7 +15,7 @@ const ANSI_FG_COLORS: Record<number, string> = {
   31: "#ef4444",
   32: "#22c55e",
   33: "#eab308",
-  34: "#3b82f6",
+  34: "#3b82f6", // tp-allow-color: ANSI terminal palette (content color)
   35: "#a855f7",
   36: "#06b6d4",
   37: "var(--ink-primary)",
@@ -23,7 +23,7 @@ const ANSI_FG_COLORS: Record<number, string> = {
   91: "#f87171",
   92: "#4ade80",
   93: "#facc15",
-  94: "#60a5fa",
+  94: "#60a5fa", // tp-allow-color: ANSI terminal palette (content color)
   95: "#c084fc",
   96: "#22d3ee",
   97: "var(--ink-primary)",

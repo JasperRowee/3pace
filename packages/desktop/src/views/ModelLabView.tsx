@@ -928,7 +928,7 @@ function ModelBrandLogo({
     >
       <svg width={iconPx} height={iconPx} viewBox="0 0 24 24" fill="none" aria-hidden="true">
         <rect x="4" y="14" width="4.5" height="6" rx="1.2" fill="#6366F1" />
-        <rect x="9.75" y="9.5" width="4.5" height="10.5" rx="1.2" fill="#3B82F6" />
+        <rect x="9.75" y="9.5" width="4.5" height="10.5" rx="1.2" fill="#3B82F6" /* tp-allow-color: Artificial Analysis brand mark */ />
         <rect x="15.5" y="4.5" width="4.5" height="15.5" rx="1.2" fill="#06B6D4" />
       </svg>
     </span>

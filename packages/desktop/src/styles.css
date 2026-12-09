@@ -325,13 +325,13 @@ html[data-chat-width="wide"] .max-w-\[43rem\] {
   0%,
   100% {
     box-shadow:
-      0 0 0 0.5px color-mix(in srgb, var(--tp-bot-accent, #60a5fa) 22%, transparent),
-      0 2px 12px -4px color-mix(in srgb, var(--tp-bot-accent, #60a5fa) 20%, transparent);
+      0 0 0 0.5px color-mix(in srgb, var(--tp-bot-accent, var(--ink-muted)) 22%, transparent),
+      0 2px 12px -4px color-mix(in srgb, var(--tp-bot-accent, var(--ink-muted)) 20%, transparent);
   }
   50% {
     box-shadow:
-      0 0 0 1px color-mix(in srgb, var(--tp-bot-accent, #60a5fa) 34%, transparent),
-      0 3px 16px -3px color-mix(in srgb, var(--tp-bot-accent, #60a5fa) 32%, transparent);
+      0 0 0 1px color-mix(in srgb, var(--tp-bot-accent, var(--ink-muted)) 34%, transparent),
+      0 3px 16px -3px color-mix(in srgb, var(--tp-bot-accent, var(--ink-muted)) 32%, transparent);
   }
 }
 
@@ -349,10 +349,10 @@ html[data-chat-width="wide"] .max-w-\[43rem\] {
     linear-gradient(#ffffff, #ffffff) padding-box,
     linear-gradient(
       118deg,
-      color-mix(in srgb, var(--tp-bot-accent, #60a5fa) 28%, var(--edge-hairline)) 0%,
-      color-mix(in srgb, var(--tp-bot-accent, #60a5fa) 62%, transparent) 38%,
-      color-mix(in srgb, var(--tp-bot-accent, #60a5fa) 20%, #ffffff) 58%,
-      color-mix(in srgb, var(--tp-bot-accent, #60a5fa) 32%, var(--edge-hairline)) 100%
+      color-mix(in srgb, var(--tp-bot-accent, var(--ink-muted)) 28%, var(--edge-hairline)) 0%,
+      color-mix(in srgb, var(--tp-bot-accent, var(--ink-muted)) 62%, transparent) 38%,
+      color-mix(in srgb, var(--tp-bot-accent, var(--ink-muted)) 20%, #ffffff) 58%,
+      color-mix(in srgb, var(--tp-bot-accent, var(--ink-muted)) 32%, var(--edge-hairline)) 100%
     ) border-box;
   background-size: 100% 100%, 240% 240%;
   animation:
@@ -370,10 +370,10 @@ html[data-chat-width="wide"] .max-w-\[43rem\] {
     linear-gradient(#1c1e23, #1c1e23) padding-box,
     linear-gradient(
       118deg,
-      color-mix(in srgb, var(--tp-bot-accent, #93c5fd) 24%, var(--edge-hairline)) 0%,
-      color-mix(in srgb, var(--tp-bot-accent, #93c5fd) 54%, transparent) 38%,
-      color-mix(in srgb, var(--tp-bot-accent, #93c5fd) 18%, #1c1e23) 58%,
-      color-mix(in srgb, var(--tp-bot-accent, #93c5fd) 28%, var(--edge-hairline)) 100%
+      color-mix(in srgb, var(--tp-bot-accent, var(--ink-muted)) 24%, var(--edge-hairline)) 0%,
+      color-mix(in srgb, var(--tp-bot-accent, var(--ink-muted)) 54%, transparent) 38%,
+      color-mix(in srgb, var(--tp-bot-accent, var(--ink-muted)) 18%, #1c1e23) 58%,
+      color-mix(in srgb, var(--tp-bot-accent, var(--ink-muted)) 28%, var(--edge-hairline)) 100%
     ) border-box;
   background-size: 100% 100%, 240% 240%;
 }

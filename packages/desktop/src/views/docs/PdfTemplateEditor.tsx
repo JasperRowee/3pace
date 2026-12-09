@@ -1,4 +1,5 @@
 import type { DocItem } from "@3pace/shared";
+import { useEditorShellHistory, EditorShellToolbar } from "./shell/editorShellBridge.tsx";
 import { Button, cn } from "@3pace/ui";
 import {
   Check,
@@ -13,9 +14,7 @@ import {
   Plus,
   RectangleHorizontal,
   RectangleVertical,
-  Redo2,
   Trash2,
-  Undo2,
   Upload,
   X,
 } from "lucide-react";
@@ -117,12 +116,12 @@ body[data-tp-inline-edit="1"] {
   cursor: text;
 }
 body[data-tp-inline-edit="1"] *:hover {
-  outline: 1px dashed rgba(37, 99, 235, 0.35);
+  outline: 1px dashed rgba(13, 13, 13, 0.35);
   outline-offset: 1px;
 }
 body[data-tp-inline-edit="1"]:focus,
 body[data-tp-inline-edit="1"] *:focus {
-  outline: 1.5px solid rgba(37, 99, 235, 0.65);
+  outline: 1.5px solid rgba(13, 13, 13, 0.65);
   outline-offset: 1px;
 }
 `;
@@ -222,6 +221,7 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
     readOnly,
     onCommit: handlePersist,
   });
+  useEditorShellHistory({ canUndo: !readOnly && canUndo, canRedo: !readOnly && canRedo, onUndo: undo, onRedo: redo, saving: saveStatus === "saving" });
 
   const dataRef = useRef(data);
   dataRef.current = data;
@@ -791,8 +791,8 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
         onChange={handleImportHtmlFile}
       />
 
-      {/* Top Studio Bar: Mode Switcher + Template/HTML Tools + Orientation + Export Vector PDF */}
-      <div
+      {/* Top tools — portaled into the 44px EditorShell bar when hosted by the shell */}
+      <EditorShellToolbar
         className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-3.5 py-2"
         style={{
           background: "var(--bg-canvas)",
@@ -954,31 +954,6 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
               <span>横向 A4</span>
             </button>
           </div>
-          {/* Undo / Redo */}
-          {!readOnly ? (
-            <div className="ml-1 inline-flex items-center gap-0.5">
-              <button
-                type="button"
-                title="撤销 (⌘Z)"
-                disabled={!canUndo}
-                onClick={undo}
-                className="inline-flex h-7 w-7 items-center justify-center rounded-[7px] transition-colors hover:bg-[var(--bg-subtle)] cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
-                style={{ color: "var(--ink-secondary)" }}
-              >
-                <Undo2 size={13.5} />
-              </button>
-              <button
-                type="button"
-                title="重做 (⇧⌘Z)"
-                disabled={!canRedo}
-                onClick={redo}
-                className="inline-flex h-7 w-7 items-center justify-center rounded-[7px] transition-colors hover:bg-[var(--bg-subtle)] cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
-                style={{ color: "var(--ink-secondary)" }}
-              >
-                <Redo2 size={13.5} />
-              </button>
-            </div>
-          ) : null}
         </div>
 
         {/* Right: Save state + Export Vector PDF */}
@@ -1005,15 +980,7 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
                 </button>
               ) : null}
             </span>
-          ) : (
-            <span className="inline-flex items-center gap-1.5 text-[11.5px]" style={{ color: "var(--ink-muted)" }}>
-              <span
-                className={cn("inline-block h-1.5 w-1.5 rounded-full", saveStatus === "saving" && "animate-pulse")}
-                style={{ background: saveStatus === "saving" ? "#1A73E8" : "var(--status-online)" }}
-              />
-              {saveStatus === "saving" ? "保存中…" : "已保存"}
-            </span>
-          )}
+          ) : null}
 
           <Button
             size="sm"
@@ -1036,7 +1003,7 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
             </Button>
           ) : null}
         </div>
-      </div>
+      </EditorShellToolbar>
 
       {/* Multi-Page Sheet-Style Tab Bar */}
       <div
@@ -1292,9 +1259,9 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
                 <span
                   className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium"
                   style={{
-                    background: isDark ? "rgba(37,99,235,0.22)" : "#EFF6FF",
-                    color: isDark ? "#93C5FD" : "#1D4ED8",
-                    border: "0.5px solid rgba(37,99,235,0.3)",
+                    background: isDark ? "color-mix(in srgb, var(--ink-primary) 22%, transparent)" : "var(--bg-raised)",
+                    color: "var(--ink-primary)",
+                    border: "0.5px solid color-mix(in srgb, var(--ink-primary) 30%, transparent)",
                   }}
                 >
                   <PenLine size={10.5} /> 直接点选改字已开启 · 点击画布文字即可编辑
@@ -1328,14 +1295,14 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
                     className="pointer-events-none absolute inset-x-0 z-20 flex items-center justify-center"
                     style={{
                       top: topPx,
-                      borderTop: "1.5px dashed rgba(26, 115, 232, 0.55)",
+                      borderTop: "1.5px dashed color-mix(in srgb, var(--ink-primary) 55%, transparent)",
                     }}
                   >
                     <span
                       className="-translate-y-1/2 rounded-full px-2.5 py-0.5 text-[10px] font-medium"
                       style={{
-                        background: "#EFF6FF",
-                        color: "#1D4ED8",
+                        background: "var(--bg-raised)",
+                        color: "var(--ink-primary)",
                         border: "0.5px solid rgba(29, 78, 216, 0.25)",
                       }}
                     >
@@ -1753,14 +1720,14 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
                 className="pointer-events-none absolute inset-x-0 z-20 flex items-center justify-center"
                 style={{
                   top: topPx,
-                  borderTop: "1.5px dashed rgba(26, 115, 232, 0.55)",
+                  borderTop: "1.5px dashed color-mix(in srgb, var(--ink-primary) 55%, transparent)",
                 }}
               >
                 <span
                   className="-translate-y-1/2 rounded-full px-2.5 py-0.5 text-[10px] font-medium"
                   style={{
-                    background: "#EFF6FF",
-                    color: "#1D4ED8",
+                    background: "var(--bg-raised)",
+                    color: "var(--ink-primary)",
                     border: "0.5px solid rgba(29, 78, 216, 0.25)",
                   }}
                 >

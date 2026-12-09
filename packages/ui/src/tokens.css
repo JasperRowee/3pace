@@ -33,6 +33,14 @@
   --status-warning: #c27a12;
   --status-danger: #d93a3a;
 
+  /* Track 0 editor chrome: selection / focus / AI diff (diff hues reuse semantic status colors) */
+  --selection-bg: rgba(13, 13, 13, 0.08);
+  --focus-ring: var(--ink-primary);
+  --diff-add-bg: rgba(31, 157, 85, 0.1);
+  --diff-add-edge: var(--status-online);
+  --diff-del-bg: rgba(217, 58, 58, 0.08);
+  --diff-del-edge: var(--status-danger);
+
   --font-sans: "Geist Variable", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
   --font-mono: "Geist Mono Variable", "SF Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
@@ -75,6 +83,13 @@
   --status-online: #3fcf7f;
   --status-warning: #e6b85c;
   --status-danger: #ff6b6b;
+
+  --selection-bg: rgba(242, 242, 242, 0.12);
+  --focus-ring: var(--ink-primary);
+  --diff-add-bg: rgba(63, 207, 127, 0.14);
+  --diff-add-edge: var(--status-online);
+  --diff-del-bg: rgba(255, 107, 107, 0.12);
+  --diff-del-edge: var(--status-danger);
 
   --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.4);
   --shadow-float: 0 1px 1px rgba(0, 0, 0, 0.3), 0 10px 28px -10px rgba(0, 0, 0, 0.6);

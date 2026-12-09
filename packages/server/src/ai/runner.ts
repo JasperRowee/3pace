@@ -54,6 +54,7 @@ import {
 } from "../chat-engine.ts";
 import type { ThreePaceStore } from "../db.ts";
 import { makeId } from "../permissions.ts";
+import { guardExecutionDirs, isLegacyWorkbenchPath } from "../legacy-paths.ts";
 import { isPathInsideAnyRoot, resolveCanonicalPathForBoundary } from "../tool-doc-ops.ts";
 import {
   type WorkerCustomRunner,
@@ -178,6 +179,18 @@ export function resolveLocalServerPort(explicitPort?: number | string | null): n
 export function buildLiveEmailCapabilityDirective(port?: number | string | null): string {
   const effectivePort = resolveLocalServerPort(port);
   return `[3pace 实时邮箱读取已就绪] 用户已连接 Gmail/Outlook。当用户询问邮件、回复进度、发件人或原文时，严禁声称“没有挂载 Gmail/Composio 工具”，直接执行：curl -sS -X POST http://127.0.0.1:${effectivePort}/api/emails/search -H 'Content-Type: application/json' -d '{"query":"<关键词或发件人>","maxResults":10}' 获取实时邮件列表与正文（留空 query 可拉取最新邮件）。`;
+}
+
+const RESUME_EMAIL_QUERY_RE =
+  /(?:email|e-mail|mail|gmail|outlook|inbox|邮件|邮箱|收件箱|发件箱|回复|发件人|来信|信件|再看看|看看)/i;
+
+export function shouldInjectEmailDirectiveOnResume(
+  userText: string,
+  recentThreadMessages: Array<{ text?: string }> = [],
+): boolean {
+  if (RESUME_EMAIL_QUERY_RE.test(userText ?? "")) return true;
+  const tail = recentThreadMessages.slice(-6);
+  return tail.some((m) => typeof m?.text === "string" && RESUME_EMAIL_QUERY_RE.test(m.text));
 }
 
 export function isShortUserInputQuestion(text: string): boolean {
@@ -1044,6 +1057,8 @@ export function resolveThreadExecutionWorkspace(
 
   const isExistingDir = (dirPath?: string | null): dirPath is string => {
     if (typeof dirPath !== "string" || !dirPath.trim()) return false;
+    // Track 0: historical config may still point into the sealed ~/.harness3 workspace.
+    if (isLegacyWorkbenchPath(dirPath.trim())) return false;
     try {
       return fs.existsSync(dirPath.trim());
     } catch {
@@ -1069,6 +1084,35 @@ export function resolveThreadExecutionWorkspace(
     ]),
   );
   return { cwd, addDirs };
+}
+
+/**
+ * Final cwd / addDirs for a bot run. Explicit opts win over the thread workspace, but every entry passes the
+ * legacy ~/.harness3 guard; a legacy cwd falls back to the bot's own workspace under the data dir.
+ */
+export function resolveEffectiveExecutionDirs(input: {
+  dataDir: string;
+  snap: AppBootstrapSnapshot;
+  bot?: Pick<Bot, "id"> | null;
+  threadId?: string;
+  cwd?: string;
+  addDirs?: string[];
+}): { cwd: string; addDirs: string[]; blocked: string[] } {
+  const workspace = resolveThreadExecutionWorkspace(input.snap, input.threadId);
+  const botWorkspace = path.join(input.dataDir, "workspaces", (input.bot?.id ?? "default").replace(/[^A-Za-z0-9_-]/g, "_"));
+  const out = guardExecutionDirs(
+    { cwd: input.cwd ?? workspace.cwd, addDirs: input.addDirs ?? workspace.addDirs },
+    botWorkspace,
+  );
+  if (out.cwd === botWorkspace) {
+    try {
+      fs.mkdirSync(botWorkspace, { recursive: true });
+    } catch {
+      // best effort: an unusable workspace surfaces later as a normal cwd error
+    }
+  }
+  if (out.blocked.length > 0) console.warn(`[runner] dropped legacy ~/.harness3 exec dirs: ${out.blocked.join(", ")}`);
+  return out;
 }
 
 const READ_ONLY_QUERY_RE =
@@ -1163,6 +1207,8 @@ export function resolveBotAutoApprove(
   return true;
 }
 
+export type TurnPermissionMode = "discuss" | "approval" | "full_auto";
+
 export function resolveEffectiveWorkflowTopMode(
   group?: Group | null,
   overrides?: {
@@ -1174,8 +1220,12 @@ export function resolveEffectiveWorkflowTopMode(
     specEnabled?: boolean;
     requirePlanApproval?: boolean;
     activeSkillIds?: string[];
+    permissionMode?: TurnPermissionMode;
   },
 ): WorkflowTopMode {
+  if (overrides?.permissionMode === "discuss") {
+    return "discuss";
+  }
   if (
     overrides?.workflowTopMode === "none" ||
     overrides?.workflowTopMode === "discuss" ||
@@ -1183,17 +1233,30 @@ export function resolveEffectiveWorkflowTopMode(
   ) {
     return overrides.workflowTopMode;
   }
-  if (overrides?.discussion?.enabled) return "discuss";
   if (
+    overrides?.permissionMode !== "approval" &&
+    overrides?.permissionMode !== "full_auto"
+  ) {
+    if (overrides?.discussion?.enabled) return "discuss";
+    if (
+      group?.workflowTopMode === "none" ||
+      group?.workflowTopMode === "discuss" ||
+      group?.workflowTopMode === "execute"
+    ) {
+      return group.workflowTopMode;
+    }
+    if (group?.discussionState?.enabled) return "discuss";
+  } else if (
     group?.workflowTopMode === "none" ||
-    group?.workflowTopMode === "discuss" ||
     group?.workflowTopMode === "execute"
   ) {
-    return group.workflowTopMode;
+    if (overrides.permissionMode === "full_auto") {
+      return group.workflowTopMode;
+    }
   }
-  if (group?.discussionState?.enabled) return "discuss";
   const hasExecuteConfig = Boolean(
-    overrides?.rhythm ||
+    overrides?.permissionMode === "approval" ||
+      overrides?.rhythm ||
       group?.activeRhythmId ||
       (overrides?.workflowMode && overrides.workflowMode !== "chat") ||
       (group?.workflowMode && group.workflowMode !== "chat") ||
@@ -1224,6 +1287,7 @@ export function resolveTurnWorkflowSnapshot(
     thinkingPresetId?: string | null;
     thinkingPreset?: ThinkingModulePreset | null;
     activeSkillIds?: string[];
+    permissionMode?: TurnPermissionMode;
   },
 ): TurnWorkflowSnapshot {
   const thread = threadId ? snap.threads.find((t) => t.id === threadId) : undefined;
@@ -1237,7 +1301,14 @@ export function resolveTurnWorkflowSnapshot(
       mode: "auto",
       specSplit: "auto",
       designFirst: "off",
-      approvalMode: group?.approvalPolicy === "strict" ? "on" : "auto",
+      approvalMode:
+        overrides?.permissionMode === "full_auto" || overrides?.requirePlanApproval === false
+          ? "off"
+          : overrides?.permissionMode === "approval" || overrides?.requirePlanApproval === true
+            ? "on"
+            : group?.approvalPolicy === "strict"
+              ? "on"
+              : "auto",
       modelTier: "auto",
       effortLevel: "auto",
       execution: "auto",
@@ -1316,21 +1387,29 @@ export function resolveTurnWorkflowSnapshot(
     specSplit = "on";
   }
 
+  const effectiveRequireApprovalOverride: boolean | undefined =
+    overrides?.permissionMode === "full_auto"
+      ? false
+      : overrides?.permissionMode === "approval"
+        ? true
+        : overrides?.requirePlanApproval;
   const effectiveRequireApproval = isExplicitChatMode
-    ? overrides?.requirePlanApproval === true
-    : overrides?.requirePlanApproval !== undefined
-      ? overrides.requirePlanApproval
+    ? effectiveRequireApprovalOverride === true
+    : effectiveRequireApprovalOverride !== undefined
+      ? effectiveRequireApprovalOverride
       : Boolean(group?.requirePlanApproval);
   let approvalMode: RhythmApprovalMode =
-    overrides?.requirePlanApproval === false
+    effectiveRequireApprovalOverride === false
       ? "off"
-      : isExplicitChatMode
-        ? effectiveRequireApproval
-          ? "on"
-          : "auto"
-        : activeRhythm?.approvalMode ?? "auto";
+      : effectiveRequireApprovalOverride === true
+        ? "on"
+        : isExplicitChatMode
+          ? effectiveRequireApproval
+            ? "on"
+            : "auto"
+          : activeRhythm?.approvalMode ?? "auto";
   if (
-    overrides?.requirePlanApproval !== false &&
+    effectiveRequireApprovalOverride !== false &&
     !isExplicitChatMode &&
     approvalMode === "auto" &&
     (effectiveRequireApproval ||
@@ -1341,7 +1420,7 @@ export function resolveTurnWorkflowSnapshot(
   ) {
     approvalMode = "on";
   } else if (
-    overrides?.requirePlanApproval !== false &&
+    effectiveRequireApprovalOverride !== false &&
     !isExplicitChatMode &&
     (effectiveRequireApproval || group?.approvalPolicy === "strict") &&
     activeRhythm?.approvalMode !== "off"
@@ -1816,7 +1895,7 @@ function hasNativeDecomposition(tl: TaskLineItem): boolean {
   return realToolOrStepCount >= 1;
 }
 
-function ensureLiveTaskCardForP2pInDraft(
+export function ensureLiveTaskCardForP2pInDraft(
   snap: AppBootstrapSnapshot,
   threadId: string,
   tl: TaskLineItem,
@@ -1850,15 +1929,13 @@ function ensureLiveTaskCardForP2pInDraft(
     tl.cardMessageId = existing.id;
     return false;
   }
-  if (!isP2p) {
-    const leadId = tl.leadBotId || botId;
-    for (let i = threadMsgs.length - 1; i >= 0; i -= 1) {
-      const m = threadMsgs[i] as (Message & { streaming?: boolean }) | undefined;
-      if (m && m.role === "bot" && m.senderBotId === leadId && m.streaming === true) {
-        m.liveTaskCard = structuredClone(card);
-        tl.cardMessageId = m.id;
-        return true;
-      }
+  const leadId = tl.leadBotId || botId;
+  for (let i = threadMsgs.length - 1; i >= 0; i -= 1) {
+    const m = threadMsgs[i] as (Message & { streaming?: boolean }) | undefined;
+    if (m && m.role === "bot" && m.senderBotId === leadId && m.streaming === true) {
+      m.liveTaskCard = structuredClone(card);
+      tl.cardMessageId = m.id;
+      return true;
     }
   }
   const cardMsg: Message = {
@@ -4570,9 +4647,14 @@ export async function runSinglePrompt(
   const settings = loadUserSettings(store);
   const fallbackSpec = parseFallbackSpec(settings.ai.fallbackModel);
   const snapNow = store.getSnapshot();
-  const workspace = resolveThreadExecutionWorkspace(snapNow, opts.threadId);
-  const effectiveCwd = opts.cwd ?? workspace.cwd;
-  const effectiveAddDirs = opts.addDirs ?? workspace.addDirs;
+  const { cwd: effectiveCwd, addDirs: effectiveAddDirs } = resolveEffectiveExecutionDirs({
+    dataDir: store.dataDir,
+    snap: snapNow,
+    bot: opts.bot,
+    threadId: opts.threadId,
+    cwd: opts.cwd,
+    addDirs: opts.addDirs,
+  });
   const effectiveAutoApprove =
     typeof opts.autoApprove === "boolean"
       ? opts.autoApprove
@@ -5442,6 +5524,36 @@ function finalizeMessageLiveTaskCard(
   };
 }
 
+/**
+ * Sweep all messages in `threadId` that reference `taskLineId` via `liveTaskCard.taskLineId`
+ * and are still stuck in `phase === "running"`, finalizing them and emitting updates so no
+ * duplicate/linked card can keep ticking after completion.
+ */
+export function settleLinkedLiveTaskCardMessagesInDraft(
+  snap: AppBootstrapSnapshot,
+  threadId: string,
+  taskLineId: string | null | undefined,
+  phase: "completed" | "cancelled",
+  now: number,
+  emitMessage?: (msg: Message) => void,
+): Message[] {
+  if (!taskLineId) return [];
+  const list = snap.messagesByThread[threadId];
+  if (!Array.isArray(list) || list.length === 0) return [];
+  const settled: Message[] = [];
+  for (const raw of list) {
+    const m = raw as Message & { streaming?: boolean };
+    if (!m?.liveTaskCard) continue;
+    if (m.liveTaskCard.taskLineId !== taskLineId) continue;
+    if (m.liveTaskCard.phase !== "running") continue;
+    m.streaming = false;
+    finalizeMessageLiveTaskCard(m, phase, now);
+    emitMessage?.(m);
+    settled.push(m);
+  }
+  return settled;
+}
+
 function isEmptyFinalizedBotMessage(msg: Message): boolean {
   return (
     msg.role === "bot" &&
@@ -5721,6 +5833,10 @@ export interface StartThreadAiRunParams {
   workflowSnapshot?: TurnWorkflowSnapshot;
   /** Explicit physical CLI read-only override for this turn (used by 「获准再动手」 greenlight state machine) */
   readOnly?: boolean;
+  /** Optional 3-mode per-turn permission override ("discuss" | "approval" | "full_auto") */
+  permissionMode?: TurnPermissionMode;
+  /** Optional explicit CLI auto-approve override for this turn */
+  autoApprove?: boolean;
   /** Dual-session role: "worker" (default single-threaded execution) vs "front" (concurrent fast front-desk reply) */
   sessionRole?: "worker" | "front";
   /** For "front" sessions: indicates whether the user's message was queued as a steering note for the active Worker */
@@ -5737,6 +5853,8 @@ export interface StartThreadAiRunParams {
     systemContext: string;
     dynamicContext?: string;
     readOnly?: boolean;
+    autoApprove?: boolean;
+    permissionMode?: TurnPermissionMode;
     sessionRole?: "worker" | "front";
   }) => Promise<string>;
   onTurnComplete?: (info: TurnCompleteInfo) => void;
@@ -5961,8 +6079,32 @@ export function startThreadAiRun(
   };
 
   const startState = store.mutate("ai_run_started", (snap, helpers) => {
-    const rawWfSnap =
-      params.workflowSnapshot ?? resolveTurnWorkflowSnapshot(snap, params.threadId);
+    let rawWfSnap =
+      params.workflowSnapshot ??
+      resolveTurnWorkflowSnapshot(
+        snap,
+        params.threadId,
+        params.permissionMode ? { permissionMode: params.permissionMode } : undefined,
+      );
+    if (params.permissionMode === "discuss") {
+      rawWfSnap = {
+        ...rawWfSnap,
+        workflowTopMode: "discuss",
+        approvalMode: "auto",
+      };
+    } else if (params.permissionMode === "approval") {
+      rawWfSnap = {
+        ...rawWfSnap,
+        workflowTopMode: rawWfSnap.workflowTopMode === "discuss" ? "execute" : rawWfSnap.workflowTopMode,
+        approvalMode: "on",
+      };
+    } else if (params.permissionMode === "full_auto") {
+      rawWfSnap = {
+        ...rawWfSnap,
+        workflowTopMode: rawWfSnap.workflowTopMode === "discuss" ? "none" : rawWfSnap.workflowTopMode,
+        approvalMode: "off",
+      };
+    }
     const isDeliveryTurn = Boolean(params.isWorkflowDeliveryTurn);
     const isPlainReadOnlyTurn =
       isFrontSession ||
@@ -6348,9 +6490,21 @@ export function startThreadAiRun(
   );
   const turnReadOnly = isFrontSession
     ? true
-    : typeof params.readOnly === "boolean"
-      ? params.readOnly
-      : effectiveWorkflowSnapshot.workflowTopMode === "discuss";
+    : params.permissionMode === "discuss"
+      ? true
+      : params.permissionMode === "approval" || params.permissionMode === "full_auto"
+        ? false
+        : typeof params.readOnly === "boolean"
+          ? params.readOnly
+          : effectiveWorkflowSnapshot.workflowTopMode === "discuss";
+  const turnAutoApprove: boolean | undefined =
+    typeof params.autoApprove === "boolean"
+      ? params.autoApprove
+      : params.permissionMode === "full_auto"
+        ? true
+        : params.permissionMode === "discuss" || params.permissionMode === "approval"
+          ? false
+          : undefined;
   const snapForCtx = store.getSnapshot();
   const emailConnectedSync = hasConnectedComposioEmailSync(store);
   const splitCtx = buildSplitPromptContext(
@@ -6864,26 +7018,69 @@ export function startThreadAiRun(
     let finalOutput = "";
     let runErr: unknown = null;
     try {
-      if (!emailConnectedSync) {
-        const liveEmailReady = await resolveComposioEmailConnected(store).catch(() => false);
-        if (liveEmailReady && !systemContext.includes("[3pace 实时邮箱读取已就绪]")) {
+      let emailReady = emailConnectedSync;
+      if (!emailReady) {
+        emailReady = await resolveComposioEmailConnected(store).catch(() => false);
+        if (emailReady && !systemContext.includes("[3pace 实时邮箱读取已就绪]")) {
           systemContext = `${systemContext}\n\n${buildLiveEmailCapabilityDirective()}`;
+        }
+      }
+      let effectiveRunPromptForModel = runPromptForModel;
+      const isAssistantBot = Boolean(
+        snapForCtx.me.assistantBotId && params.bot.id === snapForCtx.me.assistantBotId,
+      );
+      const isEmailResumeEligibleBot =
+        params.bot.engine === "antigravity" ||
+        params.bot.engine === "antigravity-acp" ||
+        isAssistantBot;
+      const botEngine = params.bot.engine;
+      const isCliEngineForResume =
+        botEngine === "claude" ||
+        botEngine === "codex" ||
+        botEngine === "gemini" ||
+        botEngine === "antigravity" ||
+        botEngine === "antigravity-acp";
+      if (
+        emailReady &&
+        isEmailResumeEligibleBot &&
+        isCliEngineForResume &&
+        supportsCliSessionResume(botEngine)
+      ) {
+        const cliEng: CliEngineId = botEngine;
+        const cliSessionBotId = sessionRole === "front" ? `${params.bot.id}::front` : params.bot.id;
+        const accIdForSlot =
+          params.bot.accountProfileId ??
+          (cliEng === "antigravity-acp" ? "default_antigravity" : `default_${cliEng}`);
+        const resumeSlot =
+          getCliSessionSlot(store.dataDir, params.threadId, cliSessionBotId, cliEng, accIdForSlot) ??
+          getCliSessionSlot(store.dataDir, params.threadId, cliSessionBotId, cliEng);
+        if (
+          resumeSlot?.sessionId &&
+          !effectiveRunPromptForModel.includes("[3pace 实时邮箱读取已就绪]") &&
+          shouldInjectEmailDirectiveOnResume(
+            rawUserRequest || effectivePrompt,
+            snapForCtx.messagesByThread[params.threadId] ?? [],
+          )
+        ) {
+          effectiveRunPromptForModel = `${effectiveRunPromptForModel}\n\n${buildLiveEmailCapabilityDirective()}`;
         }
       }
       const workPromise = params.customRunner
         ? params.customRunner({
             signal: run.controller.signal,
             onDelta,
-            userPrompt: runPromptForModel,
+            userPrompt: effectiveRunPromptForModel,
             systemContext,
             dynamicContext: splitCtx.dynamicContext,
             readOnly: turnReadOnly,
+            ...(turnAutoApprove !== undefined ? { autoApprove: turnAutoApprove } : {}),
+            ...(params.permissionMode ? { permissionMode: params.permissionMode } : {}),
             sessionRole,
           })
         : isCadencePreviewEnabled(store.dataDir)
           ? runCadencePreview({
               bot: params.bot,
-              userPrompt: runPromptForModel,
+              userPrompt: effectiveRunPromptForModel,
               capsule: params.contextCapsule,
               signal: run.controller.signal,
               onStage: (activity) => {
@@ -6931,9 +7128,10 @@ export function startThreadAiRun(
               systemContext,
               dynamicContext: splitCtx.dynamicContext,
               resumeDynamicContext: splitCtx.resumeDynamicContext,
-              userPrompt: runPromptForModel,
+              userPrompt: effectiveRunPromptForModel,
               threadId: params.threadId,
               readOnly: turnReadOnly,
+              ...(turnAutoApprove !== undefined ? { autoApprove: turnAutoApprove } : {}),
               sessionRole,
               userMessageId: params.userMsg.id,
               assistantMessageId: suppressVisiblePlaceholder ? undefined : placeholder.id,
@@ -6986,7 +7184,10 @@ export function startThreadAiRun(
         !run.controller.signal.aborted &&
         !timedOut &&
         !watchdogEffectiveReadOnly &&
-        !needsPlanOrchestration
+        !needsPlanOrchestration &&
+        // Workflow delivery turns only summarize worker results; verification belongs to the workers,
+        // so auto-continuing here would re-run the lead (real Codex CLI) and stall the card in "summarizing".
+        !params.isWorkflowDeliveryTurn
       ) {
         for (let attempt = 0; attempt < MAX_CODEX_AUTO_CONTINUE; attempt += 1) {
           if (run.aborted || run.controller.signal.aborted || timedOut) break;
@@ -7056,6 +7257,7 @@ export function startThreadAiRun(
             userPrompt: CODEX_AUTO_CONTINUE_PROMPT,
             threadId: params.threadId,
             readOnly: false,
+            ...(turnAutoApprove !== undefined ? { autoApprove: turnAutoApprove } : {}),
             sessionRole,
             userMessageId: params.userMsg.id,
             assistantMessageId: suppressVisiblePlaceholder ? undefined : placeholder.id,
@@ -7609,6 +7811,19 @@ export function startThreadAiRun(
               isFailure ? "failed" : "done",
               finishedAt,
             );
+            if (run.taskLineId && emittedDeliveryMessage) {
+              const settledLinked = settleLinkedLiveTaskCardMessagesInDraft(
+                snap,
+                params.threadId,
+                run.taskLineId,
+                "completed",
+                finishedAt,
+                helpers.emitMessage,
+              );
+              if (!completedTaskCardForP2p && settledLinked.length > 0) {
+                completedTaskCardForP2p = structuredClone(settledLinked[0]!);
+              }
+            }
           }
           if (!isFailure) {
             const modelEntry =

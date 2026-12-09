@@ -88,7 +88,10 @@ import {
 import {
   ComposerControls,
   buildGroupPatchForRhythm,
+  readThreadPermissionMode,
   resolveEffectiveRhythms,
+  writeThreadPermissionMode,
+  type ThreadPermissionMode,
 } from "./ComposerControls.tsx";
 import { ForwardMessageModal, type ForwardMessageTarget } from "./ForwardMessageModal.tsx";
 import {
@@ -106,7 +109,6 @@ import {
   resolveAutoMatchedBot,
   resolveEffectiveGroupRouting,
 } from "./modelHelpers.ts";
-import { NeedsYouStack } from "./NeedsYouStack.tsx";
 import {
   ATTACH_WORKFLOW_EVENT,
   getCachedThreadDiscussion,
@@ -249,6 +251,7 @@ interface QueuedChatItem {
   targetBotIds: string[];
   recipientRouting?: GroupRecipientRouting;
   discussion?: DiscussionChannelState | null;
+  permissionMode?: ThreadPermissionMode;
   rhythmId?: string | null;
   loopEnabled?: boolean;
   loopMaxRounds?: number | null;
@@ -1002,6 +1005,56 @@ export function ChatStream({
     [group, currentThreadId, activeWorkflowTopMode, updateGroup],
   );
 
+  const [permissionModeByThread, setPermissionModeByThread] = useState<
+    Record<string, ThreadPermissionMode>
+  >({});
+
+  const activePermissionMode = useMemo<ThreadPermissionMode>(() => {
+    if (currentThreadId && permissionModeByThread[currentThreadId]) {
+      return permissionModeByThread[currentThreadId]!;
+    }
+    return readThreadPermissionMode(currentThreadId, Boolean(activeDiscussion.enabled));
+  }, [currentThreadId, permissionModeByThread, activeDiscussion.enabled]);
+
+  const handleChangePermissionMode = useCallback(
+    (nextMode: ThreadPermissionMode) => {
+      if (currentThreadId) {
+        writeThreadPermissionMode(currentThreadId, nextMode);
+        setPermissionModeByThread((prev) => ({ ...prev, [currentThreadId]: nextMode }));
+      }
+      if (nextMode === "discuss") {
+        handleChangeWorkflowTopMode("discuss");
+        handleChangeDiscussion({
+          ...activeDiscussion,
+          enabled: true,
+          style: "free",
+          oneShotWriteUnlocked: false,
+          unlockedAt: null,
+        });
+      } else {
+        if (activeWorkflowTopMode === "discuss") {
+          handleChangeWorkflowTopMode("none");
+        }
+        if (activeDiscussion.enabled) {
+          handleChangeDiscussion({
+            ...activeDiscussion,
+            enabled: false,
+            style: "free",
+            oneShotWriteUnlocked: false,
+            unlockedAt: null,
+          });
+        }
+      }
+    },
+    [
+      currentThreadId,
+      activeDiscussion,
+      activeWorkflowTopMode,
+      handleChangeWorkflowTopMode,
+      handleChangeDiscussion,
+    ],
+  );
+
   const [attachedWorkflowByThread, setAttachedWorkflowByThread] = useState<
     Record<
       string,
@@ -1217,7 +1270,8 @@ export function ChatStream({
       void sendMessage(currentThreadId, promptText, {
         workflowMode: workflowMode === "chat" ? "solo" : workflowMode,
         workflowTopMode: "execute",
-        discussion: null,
+        discussion: { ...activeDiscussion, enabled: false },
+        permissionMode: activePermissionMode === "discuss" ? "approval" : activePermissionMode,
         rhythmId: armedRhythmId,
         loopEnabled: activeLoopEnabled,
         loopMaxRounds: activeLoopMaxRounds,
@@ -1228,6 +1282,8 @@ export function ChatStream({
       currentThreadId,
       sendMessage,
       workflowMode,
+      activeDiscussion,
+      activePermissionMode,
       armedRhythmId,
       activeLoopEnabled,
       activeLoopMaxRounds,
@@ -1252,13 +1308,20 @@ export function ChatStream({
     return resolveEffectiveGroupRouting(group);
   }, [group, groupRoutingTick]);
 
-  const isAssistant = Boolean(dmBot && dmBot.id === snapshot.me.assistantBotId);
-
-  const isBotActiveInThread = useCallback((b: Bot | undefined, tid: string | undefined): boolean => {
+  const isBotBusyForInput = useCallback((b: Bot | undefined): boolean => {
     if (!b) return false;
-    if (b.activeThreadId && tid && b.activeThreadId !== tid) return false;
+    if (b.turnPhase === "waiting_approval" && !b.busy) return false;
     return Boolean(b.busy || isActiveBotTurnPhase(b.turnPhase));
   }, []);
+
+  const isBotActiveInThread = useCallback(
+    (b: Bot | undefined, tid: string | undefined): boolean => {
+      if (!b) return false;
+      if (b.activeThreadId && tid && b.activeThreadId !== tid) return false;
+      return isBotBusyForInput(b);
+    },
+    [isBotBusyForInput],
+  );
 
   const isThreadBusy = useMemo(() => {
     if (dmBot) {
@@ -1346,7 +1409,7 @@ export function ChatStream({
       return [];
     }
 
-    const isBotIdle = (b: Bot) => !b.busy && !isActiveBotTurnPhase(b.turnPhase);
+    const isBotIdle = (b: Bot) => !isBotBusyForInput(b);
 
     if (effectiveGroupRouting.startsWith("model:")) {
       const targetModel = effectiveGroupRouting.slice(6).trim().toLowerCase();
@@ -1417,9 +1480,8 @@ export function ChatStream({
   }, [threadQueuedMessages]);
 
   const isBotOccupied = useCallback(
-    (bot: Bot): boolean =>
-      Boolean(bot.busy || isActiveBotTurnPhase(bot.turnPhase) || queuedBotIds.has(bot.id)),
-    [queuedBotIds],
+    (bot: Bot): boolean => Boolean(isBotBusyForInput(bot) || queuedBotIds.has(bot.id)),
+    [isBotBusyForInput, queuedBotIds],
   );
 
   const currentRecipientBots = recipientBots;
@@ -1434,14 +1496,11 @@ export function ChatStream({
   const isQueuedItemBlocked = useCallback(
     (item: QueuedChatItem): boolean => {
       if (item.targetBotIds.length > 0) {
-        return item.targetBotIds.some((id) => {
-          const b = botMap.get(id);
-          return Boolean(b && (b.busy || isActiveBotTurnPhase(b.turnPhase)));
-        });
+        return item.targetBotIds.some((id) => isBotBusyForInput(botMap.get(id)));
       }
       return isSpecificThreadBusy(item.threadId);
     },
-    [botMap, isSpecificThreadBusy],
+    [botMap, isBotBusyForInput, isSpecificThreadBusy],
   );
 
   // Auto-flush next queued message strictly ONE AT A TIME serially when its target bots (or thread) become idle
@@ -1462,6 +1521,7 @@ export function ChatStream({
       targetBotId: readyItem.targetBotIds.length === 1 ? readyItem.targetBotIds[0] : undefined,
       recipientRouting: readyItem.recipientRouting,
       discussion: readyItem.discussion,
+      permissionMode: readyItem.permissionMode,
       rhythmId: readyItem.rhythmId,
       loopEnabled: readyItem.loopEnabled,
       loopMaxRounds: readyItem.loopMaxRounds,
@@ -1480,8 +1540,8 @@ export function ChatStream({
   }, [queuedMessages, queueFlushTick, isQueuedItemBlocked, sendMessage]);
 
   const anyGroupBotActiveOrQueued = useMemo(
-    () => memberBots.some((b) => b.busy || isActiveBotTurnPhase(b.turnPhase)),
-    [memberBots],
+    () => memberBots.some((b) => isBotBusyForInput(b)),
+    [memberBots, isBotBusyForInput],
   );
 
   const wakeMemberMessageIds = useMemo(() => {
@@ -2568,10 +2628,14 @@ export function ChatStream({
       activeWorkflowTopMode === "discuss" && singleTurnExecuteOverride
         ? "execute"
         : activeWorkflowTopMode;
-    const discussionToSend =
-      effectiveTurnTopMode === "discuss"
-        ? { ...activeDiscussion, enabled: true }
-        : null;
+    const permissionModeToSend: ThreadPermissionMode =
+      activePermissionMode === "discuss" && singleTurnExecuteOverride
+        ? "approval"
+        : activePermissionMode;
+    const discussionToSend: DiscussionChannelState = {
+      ...activeDiscussion,
+      enabled: permissionModeToSend === "discuss",
+    };
     const rhythmToSend = effectiveTurnTopMode === "execute" ? armedRhythmId : null;
     const modeToSend = effectiveTurnTopMode === "execute" ? workflowMode : "chat";
     const loopEnabledToSend = effectiveTurnTopMode === "execute" ? activeLoopEnabled : false;
@@ -2621,6 +2685,7 @@ export function ChatStream({
           targetBotIds: targetIds,
           recipientRouting: routingToSend,
           discussion: discussionToSend,
+          permissionMode: permissionModeToSend,
           rhythmId: rhythmToSend,
           loopEnabled: loopEnabledToSend,
           loopMaxRounds: loopMaxRoundsToSend,
@@ -2668,6 +2733,7 @@ export function ChatStream({
         targetBotId: singleRoutedBotId,
         recipientRouting: routingToSend,
         discussion: discussionToSend,
+        permissionMode: permissionModeToSend,
         rhythmId: rhythmToSend,
         loopEnabled: loopEnabledToSend,
         loopMaxRounds: loopMaxRoundsToSend,
@@ -2737,6 +2803,7 @@ export function ChatStream({
         targetBotId: item.targetBotIds.length === 1 ? item.targetBotIds[0] : undefined,
         recipientRouting: item.recipientRouting,
         discussion: item.discussion,
+        permissionMode: item.permissionMode,
         rhythmId: item.rhythmId,
         loopEnabled: item.loopEnabled,
         loopMaxRounds: item.loopMaxRounds,
@@ -3122,7 +3189,7 @@ export function ChatStream({
         : instantLivePhase === "testing"
           ? "#10b981"
           : instantLivePhase === "editing"
-            ? "#3b82f6"
+            ? "var(--ink-secondary)"
             : "var(--ink-primary)");
 
   const instantLiveTaskLine = (() => {
@@ -3844,8 +3911,6 @@ export function ChatStream({
             </div>
           ) : (
             <>
-              {isAssistant ? <NeedsYouStack /> : null}
-
               {/* Queued Messages Strip */}
           {threadQueuedMessages.length > 0 ? (
             <div className="mb-2 flex flex-col gap-1.5">
@@ -4119,13 +4184,13 @@ export function ChatStream({
               <div
                 className="mx-0.5 flex items-center justify-between gap-2 rounded-[10px] px-2.5 py-1.5 text-[11.5px]"
                 style={{
-                  background: "color-mix(in srgb, rgba(37, 99, 235, 0.08) 100%, var(--bg-subtle))",
-                  border: "0.5px solid color-mix(in srgb, rgba(37, 99, 235, 0.34) 100%, transparent)",
+                  background: "var(--bg-subtle)",
+                  border: "0.5px solid var(--edge-strong)",
                   color: "var(--ink-primary)",
                 }}
               >
                 <span className="inline-flex min-w-0 items-center gap-1.5">
-                  <Play size={11.5} strokeWidth={2.2} className="shrink-0 text-blue-600 dark:text-blue-400" />
+                  <Play size={11.5} strokeWidth={2.2} className="shrink-0" style={{ color: "var(--ink-primary)" }} />
                   <span className="truncate font-medium">
                     仅本轮已切换为「执行」模式
                   </span>
@@ -4403,9 +4468,9 @@ export function ChatStream({
                   isRecipientBusy
                     ? `${occupiedRecipients.map((b) => b.name).join("、")} 正在回复…现在发送将排队或可立即插话`
                     : singleTurnExecuteOverride || (activeDiscussion.enabled && activeDiscussion.oneShotWriteUnlocked)
-                      ? "已放行本次执行：输入指令后发送，完成后自动恢复「获准再动手」…"
-                      : activeDiscussion.enabled
-                        ? "获准再动手模式：先讨论出方案不改文件，点最新回复下方「开工」放行执行…"
+                      ? "已放行本次执行：输入指令后发送，完成后自动恢复「讨论模式」…"
+                      : activePermissionMode === "discuss"
+                        ? "讨论模式：只读聊方案不改文件，聊清后点最新回复下方「开工」放行执行…"
                         : group
                           ? `给 ${thread.title} 发消息——用 @ 点名成员，输入 / 调用技能，或粘贴截图`
                           : `给 ${thread.title} 发消息（支持拖入文件或 ⌘V 粘贴图片）`
@@ -4446,12 +4511,14 @@ export function ChatStream({
                 loopMaxRounds={activeLoopMaxRounds}
                 workflowTopMode={activeWorkflowTopMode}
                 discussion={activeDiscussion}
+                permissionMode={activePermissionMode}
                 thinkingPresets={thinkingPresets}
                 activeThinkingPreset={activeThinkingPreset}
                 onChangeWorkflowTopMode={handleChangeWorkflowTopMode}
                 onChangeArmedRhythm={handleChangeArmedRhythm}
                 onChangeLoop={handleChangeLoop}
                 onChangeDiscussion={handleChangeDiscussion}
+                onChangePermissionMode={handleChangePermissionMode}
                 onUpdateBot={updateBot}
                 onUpdateGroup={updateGroup}
                 onSelectThinkingPreset={handleSelectThinkingPreset}

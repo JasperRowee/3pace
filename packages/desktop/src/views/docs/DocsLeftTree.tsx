@@ -7,12 +7,14 @@ import {
   Layers,
   Lock,
   Plus,
+  Trash2,
   X,
 } from "lucide-react";
 import { useRef, useState, type ChangeEvent } from "react";
 import { ProjectLogo } from "../../components/ProjectLogo.tsx";
 import { desktopApi, normalizeNodeId } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
+import { TrashPanel } from "./shell/TrashPanel.tsx";
 import {
   getDefaultDocCreatePayload,
   isDocVisibleInCategory,
@@ -118,6 +120,7 @@ export function DocsLeftTree({
 
   const [newDocMenu, setNewDocMenu] = useState<{ x: number; y: number } | null>(null);
   const [mountModal, setMountModal] = useState(false);
+  const [trashOpen, setTrashOpen] = useState(false);
   const [mountName, setMountName] = useState("");
   const [mountPath, setMountPath] = useState("");
   const [mountError, setMountError] = useState<string | null>(null);
@@ -448,7 +451,24 @@ export function DocsLeftTree({
             </button>
           </div>
         )}
+        <button
+          type="button"
+          onClick={() => setTrashOpen(true)}
+          className="tp-list-item mt-1 gap-2 py-2"
+          style={{ color: "var(--ink-tertiary)", fontSize: 12.5, fontWeight: 450 }}
+        >
+          <Trash2 size={14} strokeWidth={1.6} />
+          <span>回收站</span>
+        </button>
       </div>
+
+      <TrashPanel
+        open={trashOpen}
+        onClose={() => {
+          setTrashOpen(false);
+          void refreshSnapshot();
+        }}
+      />
 
       <input
         ref={pdfInputRef}

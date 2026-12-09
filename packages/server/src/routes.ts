@@ -55,6 +55,9 @@ import { renderBotAvatarSvg } from "./avatar-svg.ts";
 import { handleEntityMutations } from "./crud-handlers.ts";
 import { makeId } from "./permissions.ts";
 import type { ThreePaceStore } from "./db.ts";
+import { handleVaultRoute } from "./routes-vault.ts";
+import { isLegacyWorkbenchPath, legacyBlockedPayload } from "./legacy-paths.ts";
+import { isSensitivePathSegment } from "./sensitive-paths.ts";
 import {
   type ExportSelectionOptions,
   assertNotProtectedAppBundle,
@@ -1332,6 +1335,34 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
             })
           : filtered;
         sendJson(res, 200, { ok: true, slim: isSlim, docs });
+        return;
+      }
+      if (
+        (pathname.startsWith("/api/docs/") ||
+          pathname.startsWith("/api/trash") ||
+          pathname.startsWith("/api/reviews/") ||
+          pathname === "/api/legacy/workbench/archive") &&
+        (await handleVaultRoute({
+          method,
+          pathname,
+          url,
+          req,
+          res,
+          store,
+          remoteAccess: remoteAccessCfg,
+          readBody: () => readJsonBody(req),
+          sendJson,
+          matchPath,
+          onDocsRestored: (docs) => {
+            for (const d of docs) {
+              // Restored docs are alive again locally; peers accept the upsert because restore bumps updatedAt
+              // past the delete time recorded in their tombstones.
+              p2pMiniApp.sync.clearDocTombstone(d.id);
+              void p2pMiniApp.sync.pushDocUpdate(d).catch(() => {});
+            }
+          },
+        }))
+      ) {
         return;
       }
       if (method === "GET" && (params = matchPath(pathname, "/api/docs/:docId"))) {
@@ -3556,7 +3587,11 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
         });
         return sendJson(res, 200, { ok: true, path: resolved });
       }
-      if (method === "POST" && pathname === "/api/folders") return sendJson(res, 200, crud.createFolder(body));
+      if (method === "POST" && pathname === "/api/folders") {
+        const rootPath = typeof body.rootPath === "string" ? body.rootPath : "";
+        if (rootPath && isLegacyWorkbenchPath(rootPath)) return sendJson(res, 422, legacyBlockedPayload(rootPath));
+        return sendJson(res, 200, crud.createFolder(body));
+      }
       if (method === "PUT" && (params = matchPath(pathname, "/api/folders/:folderId/file"))) {
         const folder = store.getSnapshot().mountedFolders.find((f) => f.id === params!.folderId);
         if (!folder) return sendJson(res, 404, { ok: false, error: "Folder not found" });
@@ -3898,6 +3933,10 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
           ? path.join(os.homedir(), rawFilePath.slice(2))
           : rawFilePath;
         const resolvedPath = path.resolve(expandedPath);
+        if (isLegacyWorkbenchPath(resolvedPath)) {
+          sendJson(res, 422, legacyBlockedPayload(resolvedPath));
+          return;
+        }
         if (!fs.existsSync(resolvedPath) || !fs.statSync(resolvedPath).isFile()) {
           sendJson(res, 404, { ok: false, error: `Local file not found: ${resolvedPath}` });
           return;
@@ -4133,10 +4172,17 @@ function normalizeMessagePostBody(body: Record<string, unknown>): Parameters<typ
     typeof body.clientMsgId === "string" && body.clientMsgId.trim()
       ? body.clientMsgId.trim()
       : undefined;
+  const permissionMode =
+    body.permissionMode === "discuss" ||
+    body.permissionMode === "approval" ||
+    body.permissionMode === "full_auto"
+      ? body.permissionMode
+      : undefined;
   return {
     ...(body as unknown as Parameters<typeof postThreadMessage>[2]),
     replyToId,
     clientMsgId,
+    permissionMode,
   };
 }
 
@@ -4239,25 +4285,6 @@ function safeRealpath(p: string): string {
   }
 }
 
-const BLOCKED_SENSITIVE_SEGMENTS = new Set([
-  ".ssh",
-  ".aws",
-  ".gnupg",
-  ".gpg",
-  ".kube",
-  ".docker",
-  ".npmrc",
-  ".netrc",
-  ".git-credentials",
-  ".pgpass",
-  ".env",
-  "keychains",
-  "id_rsa",
-  "id_ed25519",
-  "id_ecdsa",
-  "id_dsa",
-]);
-
 function getUserCommonFileRoots(): string[] {
   const home = os.homedir();
   const roots = new Set<string>();
@@ -4290,9 +4317,10 @@ function getAllowedFileRoots(store: ThreePaceStore, options?: { includeUserCommo
     }
   };
   addRoot(store.dataDir);
-  addRoot(path.join(os.homedir(), ".harness3", "workbench"));
+  // Track 0 G1/G2: ~/.harness3/workbench is sealed — never an allowed root, even via an old mounted folder.
   const snap = store.getSnapshot();
   for (const folder of snap.mountedFolders) {
+    if (isLegacyWorkbenchPath(folder.rootPath)) continue;
     addRoot(folder.rootPath);
   }
   if (options?.includeUserCommonDirs) {
@@ -4329,8 +4357,7 @@ function isBlockedSensitiveFilePath(
   if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return true;
   const segments = rel.split(path.sep).filter(Boolean);
   for (const seg of segments) {
-    const lower = seg.toLowerCase();
-    if (BLOCKED_SENSITIVE_SEGMENTS.has(lower) || lower.startsWith(".env.")) {
+    if (isSensitivePathSegment(seg)) {
       return true;
     }
     if (isUserCommonRoot && seg.startsWith(".")) {
@@ -4432,6 +4459,10 @@ function resolveSafeFileTarget(
     }
     candidatePath = existingCandidate || insideCandidate;
     displayName = path.basename(candidatePath);
+  }
+
+  if (isLegacyWorkbenchPath(candidatePath)) {
+    return { ok: false, status: 410, error: `LEGACY_WORKBENCH_BLOCKED: ${legacyBlockedPayload().message}` };
   }
 
   if (!fs.existsSync(candidatePath)) {

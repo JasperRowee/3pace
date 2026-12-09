@@ -3169,51 +3169,196 @@ export async function handleExtendedMutationRoute(
       };
     }
 
-    const extractMessages = (raw: unknown): Array<Record<string, unknown>> => {
-      const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : null;
-      const nested = rec?.data && typeof rec.data === "object" ? (rec.data as Record<string, unknown>) : rec;
-      const list =
-        (Array.isArray(nested?.messages) ? nested.messages : null) ??
-        (Array.isArray(nested?.value) ? nested.value : null) ??
-        (Array.isArray(rec?.messages) ? rec.messages : null) ??
-        (Array.isArray(raw) ? raw : []);
-      return list
-        .filter((m): m is Record<string, unknown> => Boolean(m && typeof m === "object"))
-        .slice(0, maxResults)
-        .map((m) => ({
-          id: m.messageId ?? m.id ?? "",
-          threadId: m.threadId ?? m.conversationId ?? "",
-          from: m.sender ?? m.from ?? (m.from as Record<string, unknown> | undefined)?.emailAddress ?? "",
-          to: m.to ?? m.toRecipients ?? "",
-          subject: m.subject ?? "",
-          date: m.messageTimestamp ?? m.date ?? m.receivedDateTime ?? "",
-          snippet:
-            typeof m.preview === "object" && m.preview
-              ? ((m.preview as Record<string, unknown>).body ?? "")
-              : (m.snippet ?? m.bodyPreview ?? ""),
-          body: String(m.messageText ?? m.body ?? "").slice(0, 2000),
-        }));
+    const extractHeaderVal = (headers: unknown, name: string): string => {
+      if (!Array.isArray(headers)) return "";
+      const lower = name.toLowerCase();
+      for (const h of headers) {
+        if (!h || typeof h !== "object") continue;
+        const rec = h as Record<string, unknown>;
+        if (typeof rec.name === "string" && rec.name.toLowerCase() === lower && typeof rec.value === "string") {
+          return rec.value.trim();
+        }
+      }
+      return "";
+    };
+
+    const unwrapMessages = (payload: unknown): Array<Record<string, unknown>> => {
+      if (!payload) return [];
+      if (Array.isArray(payload)) {
+        return payload.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === "object"));
+      }
+      if (typeof payload === "string") {
+        const trimmed = payload.trim();
+        if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+          try {
+            return unwrapMessages(JSON.parse(trimmed));
+          } catch {
+            return [];
+          }
+        }
+        return [];
+      }
+      if (typeof payload !== "object") return [];
+      const obj = payload as Record<string, unknown>;
+      if (Array.isArray(obj.messages)) return unwrapMessages(obj.messages);
+      if (Array.isArray(obj.emails)) return unwrapMessages(obj.emails);
+      if (Array.isArray(obj.items)) return unwrapMessages(obj.items);
+      if (Array.isArray(obj.value)) return unwrapMessages(obj.value);
+      if (obj.data !== undefined) {
+        const nested = unwrapMessages(obj.data);
+        if (nested.length > 0) return nested;
+      }
+      if (obj.result !== undefined) {
+        const nested = unwrapMessages(obj.result);
+        if (nested.length > 0) return nested;
+      }
+      if (Array.isArray(obj.content)) {
+        for (const part of obj.content) {
+          if (part && typeof part === "object" && typeof (part as Record<string, unknown>).text === "string") {
+            const nested = unwrapMessages((part as Record<string, unknown>).text);
+            if (nested.length > 0) return nested;
+          }
+        }
+      }
+      return [];
+    };
+
+    const normalizeMessage = (m: Record<string, unknown>, accountLabel: string): Record<string, unknown> => {
+      const payloadObj =
+        m.payload && typeof m.payload === "object" ? (m.payload as Record<string, unknown>) : null;
+      const headers = payloadObj?.headers ?? m.headers;
+      const previewObj =
+        m.preview && typeof m.preview === "object" ? (m.preview as Record<string, unknown>) : null;
+      const fromObj = m.from && typeof m.from === "object" ? (m.from as Record<string, unknown>) : null;
+      const fromEmailAddr =
+        fromObj?.emailAddress && typeof fromObj.emailAddress === "object"
+          ? ((fromObj.emailAddress as Record<string, unknown>).address ??
+            (fromObj.emailAddress as Record<string, unknown>).name ??
+            "")
+          : (fromObj?.emailAddress ?? "");
+      const fromVal = String(
+        m.sender ??
+          (typeof m.from === "string" ? m.from : fromEmailAddr) ??
+          extractHeaderVal(headers, "from") ??
+          "",
+      ).trim();
+      const toVal = m.to ?? m.toRecipients ?? extractHeaderVal(headers, "to") ?? "";
+      const subjectVal = String(
+        m.subject ?? m.title ?? extractHeaderVal(headers, "subject") ?? "",
+      ).trim();
+      const dateVal = String(
+        m.messageTimestamp ??
+          m.internalDate ??
+          m.date ??
+          m.receivedDateTime ??
+          extractHeaderVal(headers, "date") ??
+          "",
+      ).trim();
+      const snippetVal = String(
+        previewObj?.body ?? m.snippet ?? m.bodyPreview ?? "",
+      ).trim();
+      const bodyRaw = m.messageText ?? m.body ?? m.text ?? snippetVal ?? "";
+      const bodyStr =
+        typeof bodyRaw === "object" && bodyRaw !== null
+          ? String((bodyRaw as Record<string, unknown>).content ?? JSON.stringify(bodyRaw))
+          : String(bodyRaw);
+      return {
+        id: String(m.messageId ?? m.id ?? ""),
+        threadId: String(m.threadId ?? m.conversationId ?? ""),
+        from: fromVal,
+        to: toVal,
+        subject: subjectVal,
+        date: dateVal,
+        snippet: snippetVal,
+        body: bodyStr.slice(0, 2000),
+        accountLabel,
+      };
     };
 
     if (gmailApp) {
-      const res = await executeComposioAppTool(
-        store,
-        "gmail",
-        "GMAIL_FETCH_EMAILS",
-        {
-          ...(query ? { query } : {}),
-          max_results: maxResults,
-          include_payload: true,
-        },
-        preferredAccountId,
+      const connectedAccounts = gmailApp.accounts.filter((a) => a.status === "connected");
+      const matchedPreferred = preferredAccountId
+        ? gmailApp.accounts.find((a) => {
+            const ext = a as { email?: string; label?: string };
+            return (
+              a.id === preferredAccountId ||
+              a.connectedAccountId === preferredAccountId ||
+              ext.email === preferredAccountId ||
+              ext.label === preferredAccountId
+            );
+          })
+        : undefined;
+      const accountsToQuery = preferredAccountId
+        ? [matchedPreferred]
+        : connectedAccounts.length > 0
+          ? connectedAccounts
+          : gmailApp.accounts[0]
+            ? [gmailApp.accounts[0]]
+            : [undefined];
+
+      const toolArgs = {
+        ...(query ? { query } : {}),
+        max_results: maxResults,
+        include_payload: true,
+      };
+
+      const accountResults = await Promise.all(
+        accountsToQuery.map(async (acc) => {
+          const targetAccountId = acc?.connectedAccountId || acc?.id || preferredAccountId;
+          const ext = acc as { email?: string; label?: string } | undefined;
+          const accountLabel =
+            ext?.email || ext?.label || acc?.connectedAccountId || acc?.userId || "";
+          const res = await executeComposioAppTool(
+            store,
+            "gmail",
+            "GMAIL_FETCH_EMAILS",
+            toolArgs,
+            targetAccountId,
+          );
+          return { res, accountLabel };
+        }),
       );
-      if (!res.ok) {
-        return { handled: true, status: 502, payload: { ok: false, error: res.error || "Gmail 查询失败" } };
+
+      let anyOk = false;
+      let lastError = "";
+      const seenIds = new Set<string>();
+      const collected: Array<Record<string, unknown>> = [];
+
+      for (const { res, accountLabel } of accountResults) {
+        if (!res.ok) {
+          lastError = res.error || lastError || "Gmail 查询失败";
+          continue;
+        }
+        anyOk = true;
+        const rawList = unwrapMessages(res.data);
+        for (const rawMsg of rawList) {
+          const normalized = normalizeMessage(rawMsg, accountLabel);
+          const dedupeKey =
+            String(normalized.id || "").trim() ||
+            `${normalized.threadId ?? ""}:${normalized.subject ?? ""}:${normalized.date ?? ""}`;
+          if (dedupeKey && seenIds.has(dedupeKey)) continue;
+          if (dedupeKey) seenIds.add(dedupeKey);
+          collected.push(normalized);
+        }
       }
+
+      if (!anyOk) {
+        return {
+          handled: true,
+          status: 502,
+          payload: { ok: false, error: lastError || "Gmail 查询失败" },
+        };
+      }
+
       return {
         handled: true,
         status: 200,
-        payload: { ok: true, provider: "composio:gmail", query, messages: extractMessages(res.data) },
+        payload: {
+          ok: true,
+          provider: "composio:gmail",
+          query,
+          messages: collected.slice(0, maxResults),
+        },
       };
     }
 
@@ -3230,10 +3375,21 @@ export async function handleExtendedMutationRoute(
     if (!outRes.ok) {
       return { handled: true, status: 502, payload: { ok: false, error: outRes.error || "Outlook 查询失败" } };
     }
+    const activeOutlookAcc = outlookApp?.accounts.find(
+      (a) =>
+        (preferredAccountId && (a.id === preferredAccountId || a.connectedAccountId === preferredAccountId)) ||
+        a.status === "connected",
+    ) ?? outlookApp?.accounts[0];
+    const outlookExt = activeOutlookAcc as { email?: string; label?: string } | undefined;
+    const outlookLabel =
+      outlookExt?.email || outlookExt?.label || activeOutlookAcc?.connectedAccountId || activeOutlookAcc?.userId || "";
+    const outMessages = unwrapMessages(outRes.data)
+      .slice(0, maxResults)
+      .map((m) => normalizeMessage(m, outlookLabel));
     return {
       handled: true,
       status: 200,
-      payload: { ok: true, provider: "composio:outlook", query, messages: extractMessages(outRes.data) },
+      payload: { ok: true, provider: "composio:outlook", query, messages: outMessages },
     };
   }
 

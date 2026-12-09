@@ -355,6 +355,10 @@ function deriveMessagePreview(msg: Message): string {
   return "";
 }
 
+function isWorkflowCardMessage(m: Message): boolean {
+  return m.id.startsWith("msg_wfcard_") || m.kind === "task_card" || Boolean(m.liveTaskCard);
+}
+
 function applyIncrementalMessage(
   prev: AppBootstrapSnapshot,
   threadId: string,
@@ -377,11 +381,19 @@ function applyIncrementalMessage(
       prevMsg.streaming === true &&
       incoming.streaming !== false &&
       (prevMsg.text ?? "").length > (incoming.text ?? "").length;
+    const mergedLiveTaskCard =
+      prevMsg.liveTaskCard &&
+      (!incoming.liveTaskCard ||
+        (prevMsg.liveTaskCard.updatedAt ?? 0) > (incoming.liveTaskCard.updatedAt ?? 0))
+        ? prevMsg.liveTaskCard
+        : incoming.liveTaskCard !== undefined
+          ? incoming.liveTaskCard
+          : prevMsg.liveTaskCard;
     const mergedMsg: ExtendedMessage = {
       ...prevMsg,
       ...incoming,
       text: keepLongerStreamText ? prevMsg.text : incoming.text,
-      liveTaskCard: incoming.liveTaskCard !== undefined ? incoming.liveTaskCard : prevMsg.liveTaskCard,
+      liveTaskCard: mergedLiveTaskCard,
       docRefs: incoming.docRefs !== undefined ? incoming.docRefs : prevMsg.docRefs,
       toolCalls: incoming.toolCalls !== undefined ? incoming.toolCalls : prevMsg.toolCalls,
       streaming: incoming.streaming !== undefined ? incoming.streaming : prevMsg.streaming,
@@ -456,26 +468,61 @@ function mergeBootstrapPreservingStreams(
   const prevByThread = prev.messagesByThread;
   if (!prevByThread) return next;
   let anyChanged = false;
+  const snapshotNow = Date.now();
   const mergedByThread: Record<string, Message[]> = { ...next.messagesByThread };
-  for (const [tid, nextList] of Object.entries(next.messagesByThread)) {
-    const prevList = prevByThread[tid];
-    if (!prevList || prevList.length === 0 || !nextList || nextList.length === 0) continue;
+  for (const [tid, prevList] of Object.entries(prevByThread)) {
+    if (!prevList || prevList.length === 0) continue;
+    const nextList = next.messagesByThread[tid];
+    if (!nextList) continue;
     const streamingPrevById = new Map<string, Message & { streaming?: boolean }>();
+    const wfCardPrevById = new Map<string, Message>();
     for (const pm of prevList) {
       if ((pm as Message & { streaming?: boolean }).streaming === true) {
         streamingPrevById.set(pm.id, pm as Message & { streaming?: boolean });
       }
-    }
-    if (streamingPrevById.size === 0) continue;
-    let threadChanged = false;
-    const mergedList = nextList.map((nm) => {
-      const pm = streamingPrevById.get(nm.id);
-      if (pm && (pm.text ?? "").length > (nm.text ?? "").length) {
-        threadChanged = true;
-        return { ...nm, text: pm.text, streaming: true } as Message;
+      if (isWorkflowCardMessage(pm)) {
+        wfCardPrevById.set(pm.id, pm);
       }
-      return nm;
+    }
+    if (streamingPrevById.size === 0 && wfCardPrevById.size === 0) continue;
+    let threadChanged = false;
+    const seenNextIds = new Set<string>();
+    const mergedList = nextList.map((nm) => {
+      seenNextIds.add(nm.id);
+      let cur = nm;
+      const pmStream = streamingPrevById.get(nm.id);
+      if (pmStream && (pmStream.text ?? "").length > (cur.text ?? "").length) {
+        threadChanged = true;
+        cur = { ...cur, text: pmStream.text, streaming: true } as Message;
+      }
+      const pmWf = wfCardPrevById.get(nm.id);
+      if (pmWf?.liveTaskCard) {
+        if (
+          !cur.liveTaskCard ||
+          (pmWf.liveTaskCard.updatedAt ?? 0) > (cur.liveTaskCard.updatedAt ?? 0)
+        ) {
+          threadChanged = true;
+          cur = { ...cur, liveTaskCard: pmWf.liveTaskCard };
+        }
+      }
+      return cur;
     });
+    // Re-attach any active or recently created msg_wfcard_* missing from a stale concurrent bootstrap snapshot
+    const missingWfCards: Message[] = [];
+    for (const [wfId, pmWf] of wfCardPrevById.entries()) {
+      if (seenNextIds.has(wfId)) continue;
+      const phase = pmWf.liveTaskCard?.phase;
+      const isTerminal = phase === "completed" || phase === "cancelled";
+      const lastTouch = pmWf.liveTaskCard?.updatedAt ?? pmWf.createdAt ?? 0;
+      if (!isTerminal || snapshotNow - lastTouch < 15_000) {
+        missingWfCards.push(pmWf);
+      }
+    }
+    if (missingWfCards.length > 0) {
+      threadChanged = true;
+      mergedList.push(...missingWfCards);
+      mergedList.sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0));
+    }
     if (threadChanged) {
       mergedByThread[tid] = mergedList;
       anyChanged = true;

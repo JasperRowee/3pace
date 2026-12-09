@@ -1,6 +1,7 @@
 export * from "./avatar.ts";
 export * from "./models.ts";
 export * from "./i18n.ts";
+export * from "./editor/index.ts";
 
 import type { MiniAppItem } from "./models.ts";
 

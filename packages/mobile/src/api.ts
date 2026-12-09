@@ -50,6 +50,8 @@ import type {
 
 export type { FileAccessLevel, RhythmDesignFirst };
 
+export type MobilePermissionMode = "discuss" | "approval" | "full_auto";
+
 export interface MobileModelLabResultItem {
   id: string;
   slot?: string;
@@ -245,6 +247,7 @@ export interface MobileApiClient {
       workflowTopMode?: WorkflowTopMode;
       dispatchStrategy?: string;
       recipientRouting?: GroupRecipientRouting;
+      permissionMode?: MobilePermissionMode;
       discussion?: DiscussionChannelState | null;
       rhythmId?: string | null;
       dispatchEffort?: string;
@@ -255,6 +258,7 @@ export interface MobileApiClient {
     },
   ) => Promise<boolean>;
   stopThread: (threadId: string, botId?: string) => Promise<boolean>;
+  continueBotMessage: (threadId: string, messageId: string, botId?: string) => Promise<boolean>;
   fetchBotRemoteDebug: (
     botId: string,
   ) => Promise<{ ok: boolean; runtime?: RemoteBotRuntimeSnapshot; error?: string; code?: string }>;
@@ -1244,6 +1248,7 @@ export function createMobileApi(
           ...(options?.workflowTopMode ? { workflowTopMode: options.workflowTopMode } : {}),
           ...(options?.dispatchStrategy ? { dispatchStrategy: options.dispatchStrategy } : {}),
           ...(options?.recipientRouting ? { recipientRouting: options.recipientRouting } : {}),
+          ...(options?.permissionMode ? { permissionMode: options.permissionMode } : {}),
           ...(options && "discussion" in options ? { discussion: options.discussion } : {}),
           ...(options && "rhythmId" in options ? { rhythmId: options.rhythmId } : {}),
           ...(options?.dispatchEffort ? { dispatchEffort: options.dispatchEffort } : {}),
@@ -1261,6 +1266,15 @@ export function createMobileApi(
       const res = await requestJson(`${base}/api/threads/${encodeURIComponent(threadId)}/stop`, {
         method: "POST",
         body: JSON.stringify(botId ? { botId } : {}),
+      });
+      await refresh();
+      return res.ok;
+    },
+
+    async continueBotMessage(threadId, messageId, botId) {
+      const res = await requestJson(`${base}/api/threads/${encodeURIComponent(threadId)}/continue`, {
+        method: "POST",
+        body: JSON.stringify({ messageId, ...(botId ? { botId } : {}) }),
       });
       await refresh();
       return res.ok;

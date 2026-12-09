@@ -13,6 +13,10 @@ import { createActionCardAndNeedsYou, makeId } from "../permissions.ts";
 import { notifyPairedMobiles } from "./push-notify.ts";
 
 export const SCRIPT_ROUTINES_KV_KEY = "script_routines";
+const SCRIPT_ROUTINE_RUNS_KV_KEY = "script_routine_runs";
+const SCRIPT_ROUTINE_RUNS_LIMIT = 200;
+
+type ScriptRoutineRun = { routineId: string; startedAt: number; finishedAt: number; exitCode: number };
 export const EVENT_TRIGGERS_KV_KEY = "event_triggers";
 export const DEFAULT_SCRIPT_ROUTINE_TIMEOUT_MS = 180_000;
 
@@ -230,20 +234,27 @@ export async function runScriptRoutine(
   alertMessage?: Message | null;
   inboxItem?: InboxItem | null;
 }> {
-  const items = listScriptRoutines(store);
-  const idx = items.findIndex((r) => r.id === id);
-  if (idx === -1) return { ok: false, status: 404, error: `Script routine not found: ${id}` };
-  const routine = items[idx]!;
+  const initial = listScriptRoutines(store).find((item) => item.id === id);
+  if (!initial) return { ok: false, status: 404, error: `Script routine not found: ${id}` };
+  const startedAt = Date.now();
 
   const effectiveTimeoutMs =
-    typeof routine.timeoutMs === "number" && Number.isFinite(routine.timeoutMs) && routine.timeoutMs > 0
-      ? routine.timeoutMs
+    typeof initial.timeoutMs === "number" && Number.isFinite(initial.timeoutMs) && initial.timeoutMs > 0
+      ? initial.timeoutMs
       : DEFAULT_SCRIPT_ROUTINE_TIMEOUT_MS;
-  const { exitCode, outputSnippet } = await execShellCommandZeroAi(routine.command, routine.cwd, effectiveTimeoutMs);
+  const { exitCode, outputSnippet } = await execShellCommandZeroAi(initial.command, initial.cwd, effectiveTimeoutMs);
   const now = Date.now();
-  routine.lastRunAt = now;
-  routine.lastExitCode = exitCode;
-  routine.lastOutputSnippet = outputSnippet;
+  const runs = store.getKv<ScriptRoutineRun[]>(SCRIPT_ROUTINE_RUNS_KV_KEY);
+  store.setKv(SCRIPT_ROUTINE_RUNS_KV_KEY, [
+    { routineId: id, startedAt, finishedAt: now, exitCode },
+    ...(Array.isArray(runs) ? runs : []),
+  ].slice(0, SCRIPT_ROUTINE_RUNS_LIMIT));
+
+  const items = listScriptRoutines(store);
+  const idx = items.findIndex((item) => item.id === id && item.createdAt === initial.createdAt);
+  if (idx === -1) return { ok: true, exitCode, outputSnippet, aiTokensUsed: 0 };
+
+  const routine = { ...items[idx]!, lastRunAt: now, lastExitCode: exitCode, lastOutputSnippet: outputSnippet };
   items[idx] = routine;
   saveScriptRoutines(store, items);
 
@@ -262,7 +273,7 @@ export async function runScriptRoutine(
       : `脚本退出码 ${exitCode}`;
     const bodyText = [
       `脚本巡检失败：**${routine.name}**（exitCode=${exitCode}）`,
-      `命令：\`${routine.command}\``,
+      `命令：\`${initial.command}\``,
       outputSnippet ? `输出摘要：\n${outputSnippet.slice(0, 500)}` : "",
     ]
       .filter(Boolean)
@@ -295,7 +306,7 @@ export async function runScriptRoutine(
           routineId: routine.id,
           routineName: routine.name,
           exitCode,
-          command: routine.command,
+          command: initial.command,
           outputSnippet: outputSnippet.slice(0, 500),
           onFailureThreadId: routine.onFailureThreadId ?? null,
           onFailureWakeBotId: routine.onFailureWakeBotId ?? null,
@@ -327,7 +338,7 @@ export async function runScriptRoutine(
           routineId: routine.id,
           routineName: routine.name,
           exitCode,
-          command: routine.command,
+          command: initial.command,
           outputSnippet: outputSnippet.slice(0, 500),
           onFailureThreadId: routine.onFailureThreadId ?? null,
           onFailureWakeBotId: routine.onFailureWakeBotId ?? null,
@@ -364,7 +375,7 @@ export async function runScriptRoutine(
       const botMention = bot ? `@${bot.name} ` : "";
       const alertText = [
         `${botMention}⚠️ 零 Token 脚本巡检失败：**${routine.name}**（exitCode=${exitCode}）`,
-        `命令：\`${routine.command}\``,
+        `命令：\`${initial.command}\``,
         outputSnippet ? `输出摘要：\n\`\`\`\n${outputSnippet.slice(0, 500)}\n\`\`\`` : "",
         "请排查原因并给出修复建议。",
       ]

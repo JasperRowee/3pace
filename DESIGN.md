@@ -151,7 +151,7 @@ Source: `packages/shared/src/avatar.ts`, `packages/ui/src/threePaceBotEngine.ts`
 - **Color-Coded File-Type Icons**: Documents, spreadsheets, code, PDFs, and media use distinct semantic hues rather than uniform grey glyphs.
 - **Real Image Thumbnails**: Image assets render actual cropped thumbnails with subtle hairline borders instead of generic placeholder icons.
 - **Navigation Clarity**: Clean breadcrumb trail + explicit back navigation at the top of nested folder views.
-- **Slim 2-Row Editor Toolbar**: Document editors keep chrome compact (title/meta row + formatting/actions row); never stack redundant toolbars or duplicate buttons.
+- **Single-Row 44px Editor Shell**: All 9 editors share one `EditorShell` bar (`packages/desktop/src/views/docs/shell/EditorShell.tsx`, height `44px`, `0.5px` hairline bottom). Layout `[tree][back] │ title · kind │ {editor tools} │ save · undo/redo · versions · share · AI(n) · more`. Editor-specific tools are portaled into the center slot via `<EditorShellToolbar>` (overflow scrolls horizontally — wheel and focus scroll the clipped tool into view — never wraps to a second row; the title column is capped at `min(360px, 32vw)`). Tool dropdowns use `<EditorShellPopover>`, which renders in the shell popover layer outside the scrolling slot, and outside-click handlers must also check its `popoverRef`; undo/redo is published via `useEditorShellHistory` and rendered only by the shell. Never stack a second toolbar row or duplicate shell actions inside an editor.
 
 ---
 

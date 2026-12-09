@@ -357,30 +357,31 @@ describe("3pace v0.4.1 Server Upgrade", () => {
     const srv = await startThreePaceServer({ port: 0, dataDir: tmpDir });
     runningServers.push(srv);
 
-    // 4a. All new v0.4.1 presets + existing presets exist
+    // 4a. Curated presets (v0.5.0 replaced the v0.4.1 preset set with 8 curated workflows)
     const allNets = listWorkflowNets(srv.store);
     const ids = allNets.map((n) => n.id);
-    expect(ids).toContain("tpl_design_tdd_parallel_review");
-    expect(ids).toContain("tpl_interview_then_execute");
-    expect(ids).toContain("tpl_multi_model_blind_arena");
-    expect(ids).toContain("tpl_loop_converge");
-    expect(ids).toContain("tpl_email_triage_gate");
+    expect(ids).toContain("tpl_design_direct");
+    expect(ids).toContain("tpl_design_approve_parallel_tdd_review");
+    expect(ids).toContain("tpl_blind_design_direct");
+    expect(ids).toContain("tpl_design_parallel_tdd_verify_loop");
     expect(ids).toContain("tpl_script_watchdog");
 
-    const tddPreset = allNets.find((n) => n.id === "tpl_design_tdd_parallel_review")!;
-    expect(tddPreset.nodes.map((n) => n.type)).toEqual(["trigger", "agent", "parallel", "agent", "gate"]);
+    const tddPreset = allNets.find((n) => n.id === "tpl_design_approve_parallel_tdd_review")!;
+    expect(tddPreset.nodes.map((n) => n.type)).toEqual(["trigger", "agent", "gate", "parallel", "agent"]);
     const tddParallel = tddPreset.nodes.find((n) => n.id === "n_parallel")!;
     expect(tddParallel.config.tddMode).toBe(true);
     expect(tddParallel.config.branches?.[0]?.instruction).toContain("{{n_design.output}}");
 
-    const interviewPreset = allNets.find((n) => n.id === "tpl_interview_then_execute")!;
-    expect(interviewPreset.nodes.find((n) => n.id === "n_interview")?.config.interviewFirst).toBe(true);
-    expect(interviewPreset.nodes.find((n) => n.id === "n_execute")?.config.instruction).toContain(
-      "{{n_interview.output}}",
+    const directPreset = allNets.find((n) => n.id === "tpl_design_direct")!;
+    expect(directPreset.nodes.find((n) => n.id === "n_execute")?.config.instruction).toContain(
+      "{{n_design.output}}",
     );
 
-    const blindPreset = allNets.find((n) => n.id === "tpl_multi_model_blind_arena")!;
+    const blindPreset = allNets.find((n) => n.id === "tpl_blind_design_direct")!;
     expect(blindPreset.nodes.find((n) => n.id === "n_blind")?.config.blindMode).toBe(true);
+
+    const loopPreset = allNets.find((n) => n.id === "tpl_design_parallel_tdd_verify_loop")!;
+    expect(loopPreset.nodes.find((n) => n.id === "n_loop")?.type).toBe("loop");
 
     // 4b. interpolateWorkflowTemplate unit check
     expect(
@@ -1019,9 +1020,19 @@ describe("3pace v0.4.1 Server Upgrade", () => {
     expect(observed[0]?.readOnly).toBe(false);
     expect(observed[1]?.readOnly).toBe(true);
 
+    // Let the group turns fully settle so the DM turn runs on the worker session (not the
+    // busy-elsewhere Front-Desk path, which is always read-only and would mask the assertion).
+    await waitFor(() => {
+      const b = srv.store.getSnapshot().bots.find((x) => x.id === bot.id);
+      return Boolean(b && !b.busy);
+    });
+
     // DM thread: client-spoofed discussion.oneShotWriteUnlocked === true MUST be ignored!
     const dmThreadId = bot.dmThreadId;
+    // Worker turns only; since v0.6.1 a message arriving while the DM Bot's worker is busy also spawns a
+    // read-only Front-Desk fast reply (sessionRole: "front"), tracked separately below.
     const dmObserved: Array<{ readOnly?: boolean }> = [];
+    const dmFrontObserved: Array<{ readOnly?: boolean }> = [];
     const dmRunner = async (ctx: {
       bot: Bot;
       threadId: string;
@@ -1030,8 +1041,13 @@ describe("3pace v0.4.1 Server Upgrade", () => {
       userPrompt: string;
       systemContext: string;
       readOnly?: boolean;
+      sessionRole?: "worker" | "front";
     }) => {
-      dmObserved.push({ readOnly: ctx.readOnly });
+      if (ctx.sessionRole === "front") {
+        dmFrontObserved.push({ readOnly: ctx.readOnly });
+      } else {
+        dmObserved.push({ readOnly: ctx.readOnly });
+      }
       return "dm-ack";
     };
 
@@ -1071,6 +1087,8 @@ describe("3pace v0.4.1 Server Upgrade", () => {
     await waitFor(() => dmObserved.length === 3);
     expect(dmObserved[1]?.readOnly).toBe(false);
     expect(dmObserved[2]?.readOnly).toBe(true);
+    // Any Front-Desk fast replies are always read-only and never consume/leak the greenlight
+    expect(dmFrontObserved.every((o) => o.readOnly === true)).toBe(true);
   });
 
   it("8. Workflow Net loop node with maxRounds === 1 executes agent repair and passes on re-verify", async () => {

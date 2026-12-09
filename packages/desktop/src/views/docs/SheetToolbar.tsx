@@ -1,5 +1,6 @@
 import type { CellFormat, SheetCell } from "@3pace/shared";
 import { cn } from "@3pace/ui";
+import { EditorShellPopover, EditorShellToolbar } from "./shell/editorShellBridge.tsx";
 import {
   AlignCenter,
   AlignLeft,
@@ -19,12 +20,10 @@ import {
   Loader2,
   PaintBucket,
   Plus,
-  Redo2,
   Rows3,
   Snowflake,
   Table2,
   Trash2,
-  Undo2,
   Upload,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
@@ -45,7 +44,6 @@ const TEXT_COLOR_SWATCHES: Array<{ label: string; value: string | undefined }> =
   { label: "橙", value: "#E37400" },
   { label: "绿", value: "#1E8E3E" },
   { label: "青", value: "#007B83" },
-  { label: "蓝", value: "#1A73E8" },
   { label: "靛蓝", value: "#3F51B5" },
   { label: "紫", value: "#9334E6" },
   { label: "玫红", value: "#D01884" },
@@ -59,7 +57,6 @@ const FILL_COLOR_SWATCHES: Array<{ label: string; value: string | undefined }> =
   { label: "淡黄", value: "#FEF7E0" },
   { label: "淡绿", value: "#E6F4EA" },
   { label: "淡青", value: "#E4F7FB" },
-  { label: "淡蓝", value: "#E8F0FE" },
   { label: "淡紫", value: "#F3E8FD" },
   { label: "淡粉", value: "#FDE7F3" },
 ];
@@ -88,16 +85,12 @@ export interface SheetToolbarProps {
   primaryCell: RichSheetCell;
   formulaValue: string;
   frozenFirstRow: boolean;
-  canUndo: boolean;
-  canRedo: boolean;
   canDeleteRow: boolean;
   canDeleteCol: boolean;
   importing?: boolean;
   exporting?: boolean;
   exportingPdf?: boolean;
   copied?: boolean;
-  onUndo: () => void;
-  onRedo: () => void;
   onFormulaFocus: () => void;
   onFormulaChange: (raw: string) => void;
   onFormulaCommit: (moveDown?: boolean) => void;
@@ -134,16 +127,12 @@ export function SheetToolbar({
   primaryCell,
   formulaValue,
   frozenFirstRow,
-  canUndo,
-  canRedo,
   canDeleteRow,
   canDeleteCol,
   importing = false,
   exporting = false,
   exportingPdf = false,
   copied = false,
-  onUndo,
-  onRedo,
   onFormulaFocus,
   onFormulaChange,
   onFormulaCommit,
@@ -167,11 +156,14 @@ export function SheetToolbar({
   const formulaHandledRef = useRef(false);
   const [openMenu, setOpenMenu] = useState<"format" | "textColor" | "bgColor" | "export" | null>(null);
   const popoverContainerRef = useRef<HTMLDivElement | null>(null);
+  // The open menu renders in the shell popover layer (outside the scrolling toolbar); one menu at a time.
+  const menuPopoverRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!openMenu) return;
     const onPointerDown = (e: PointerEvent) => {
-      if (popoverContainerRef.current?.contains(e.target as Node | null)) return;
+      const t = e.target as Node | null;
+      if (popoverContainerRef.current?.contains(t) || menuPopoverRef.current?.contains(t)) return;
       setOpenMenu(null);
     };
     const onKeyDown = (e: KeyboardEvent) => {
@@ -216,9 +208,10 @@ export function SheetToolbar({
   );
 
   return (
-    <div ref={popoverContainerRef} className="shrink-0">
-      {/* Unified Frameless Swiss Toolbar */}
-      <div
+    <div className="shrink-0">
+      {/* Tools — portaled into the 44px EditorShell bar when hosted by the shell (single row, no wrap) */}
+      <EditorShellToolbar
+        containerRef={popoverContainerRef}
         className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5"
         style={{
           background: "var(--bg-canvas)",
@@ -270,25 +263,6 @@ export function SheetToolbar({
             </button>
           </div>
 
-          {/* Undo / Redo */}
-          <button
-            type="button"
-            title="撤销 (⌘Z)"
-            disabled={readOnly || !canUndo}
-            onClick={onUndo}
-            className={iconBtnClass()}
-          >
-            <Undo2 size={14} />
-          </button>
-          <button
-            type="button"
-            title="重做 (⇧⌘Z)"
-            disabled={readOnly || !canRedo}
-            onClick={onRedo}
-            className={iconBtnClass()}
-          >
-            <Redo2 size={14} />
-          </button>
 
           {divider}
 
@@ -328,7 +302,7 @@ export function SheetToolbar({
               />
             </button>
             {openMenu === "textColor" ? (
-              <div className="tp-popover absolute left-0 top-full z-50 mt-1.5 w-[196px] p-2.5" style={{ borderRadius: 12 }}>
+              <EditorShellPopover align="left" popoverRef={menuPopoverRef} className="tp-popover w-[196px] p-2.5" style={{ borderRadius: 12 }}>
                 <div className="mb-2 flex items-center justify-between text-[11px] font-medium" style={{ color: "var(--ink-tertiary)" }}>
                   <span>文字颜色</span>
                   <button
@@ -338,7 +312,7 @@ export function SheetToolbar({
                       setOpenMenu(null);
                     }}
                     className="text-[11px] hover:underline cursor-pointer"
-                    style={{ color: "#1A73E8" }}
+                    style={{ color: "var(--ink-primary)" }}
                   >
                     重置
                   </button>
@@ -358,8 +332,8 @@ export function SheetToolbar({
                         className="flex h-7 w-7 items-center justify-center rounded-full border transition-transform hover:scale-110 cursor-pointer"
                         style={{
                           background: sw.value ?? (isDark ? "#F3F4F6" : "#1F1F1F"),
-                          borderColor: active ? "#1A73E8" : "rgba(0,0,0,0.14)",
-                          boxShadow: active ? "0 0 0 2px rgba(26,115,232,0.3)" : undefined,
+                          borderColor: active ? "var(--ink-primary)" : "rgba(0,0,0,0.14)",
+                          boxShadow: active ? "0 0 0 2px color-mix(in srgb, var(--ink-primary) 30%, transparent)" : undefined,
                         }}
                       >
                         {active ? <Check size={12} color={sw.value ? "#FFFFFF" : isDark ? "#111111" : "#FFFFFF"} strokeWidth={2.5} /> : null}
@@ -367,7 +341,7 @@ export function SheetToolbar({
                     );
                   })}
                 </div>
-              </div>
+              </EditorShellPopover>
             ) : null}
           </div>
 
@@ -389,7 +363,7 @@ export function SheetToolbar({
               />
             </button>
             {openMenu === "bgColor" ? (
-              <div className="tp-popover absolute left-0 top-full z-50 mt-1.5 w-[196px] p-2.5" style={{ borderRadius: 12 }}>
+              <EditorShellPopover align="left" popoverRef={menuPopoverRef} className="tp-popover w-[196px] p-2.5" style={{ borderRadius: 12 }}>
                 <div className="mb-2 flex items-center justify-between text-[11px] font-medium" style={{ color: "var(--ink-tertiary)" }}>
                   <span>单元格填充色</span>
                   <button
@@ -399,7 +373,7 @@ export function SheetToolbar({
                       setOpenMenu(null);
                     }}
                     className="text-[11px] hover:underline cursor-pointer"
-                    style={{ color: "#1A73E8" }}
+                    style={{ color: "var(--ink-primary)" }}
                   >
                     无填充
                   </button>
@@ -419,12 +393,12 @@ export function SheetToolbar({
                         className="flex h-7 w-7 items-center justify-center rounded-full border transition-transform hover:scale-110 cursor-pointer"
                         style={{
                           background: sw.value ?? "#FFFFFF",
-                          borderColor: active ? "#1A73E8" : "rgba(0,0,0,0.16)",
-                          boxShadow: active ? "0 0 0 2px rgba(26,115,232,0.3)" : undefined,
+                          borderColor: active ? "var(--ink-primary)" : "rgba(0,0,0,0.16)",
+                          boxShadow: active ? "0 0 0 2px color-mix(in srgb, var(--ink-primary) 30%, transparent)" : undefined,
                         }}
                       >
                         {active ? (
-                          <Check size={12} color="#1A73E8" strokeWidth={2.5} />
+                          <Check size={12} color="var(--ink-primary)" strokeWidth={2.5} />
                         ) : !sw.value ? (
                           <span className="h-[1px] w-4 rotate-45 bg-[#D93025]/70" />
                         ) : null}
@@ -432,7 +406,7 @@ export function SheetToolbar({
                     );
                   })}
                 </div>
-              </div>
+              </EditorShellPopover>
             ) : null}
           </div>
 
@@ -482,7 +456,7 @@ export function SheetToolbar({
               <ChevronDown size={11.5} className="opacity-70" />
             </button>
             {openMenu === "format" ? (
-              <div className="tp-popover absolute left-0 top-full z-50 mt-1.5 w-48 py-1" style={{ borderRadius: 10 }}>
+              <EditorShellPopover align="left" popoverRef={menuPopoverRef} className="tp-popover w-48 py-1" style={{ borderRadius: 10 }}>
                 {NUMBER_FORMAT_OPTIONS.map((opt) => {
                   const active = currentFormat === opt.value;
                   return (
@@ -495,7 +469,7 @@ export function SheetToolbar({
                       }}
                       className="tp-menu-item"
                       style={{
-                        background: active ? (isDark ? "rgba(255,255,255,0.08)" : "#EDF2FA") : undefined,
+                        background: active ? (isDark ? "rgba(255,255,255,0.08)" : "var(--bg-raised)") : undefined,
                       }}
                     >
                       <span className="text-[12.5px] font-medium">{opt.label}</span>
@@ -505,7 +479,7 @@ export function SheetToolbar({
                     </button>
                   );
                 })}
-              </div>
+              </EditorShellPopover>
             ) : null}
           </div>
 
@@ -618,9 +592,11 @@ export function SheetToolbar({
           </button>
 
           {openMenu === "export" ? (
-            <div
+            <EditorShellPopover
+              align="right"
+              popoverRef={menuPopoverRef}
               role="menu"
-              className="tp-popover absolute right-0 top-full z-50 mt-1.5 w-48 rounded-[11px] p-1"
+              className="tp-popover w-48 rounded-[11px] p-1"
               style={{
                 background: "var(--bg-elevated)",
                 border: isDark ? "0.5px solid rgba(255,255,255,0.10)" : "0.5px solid var(--edge-hairline)",
@@ -695,12 +671,12 @@ export function SheetToolbar({
                   <span>转发到聊天</span>
                 </button>
               ) : null}
-            </div>
+            </EditorShellPopover>
           ) : null}
         </div>
-      </div>
+      </EditorShellToolbar>
 
-      {/* Crisp Swiss fx Formula Bar (shown in table mode) */}
+      {/* fx formula bar: the cell input of the grid (editing surface, not a toolbar) */}
       {viewMode === "table" ? (
       <div
         className="flex h-8 items-center"

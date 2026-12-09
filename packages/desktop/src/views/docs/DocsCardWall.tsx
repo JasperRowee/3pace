@@ -303,9 +303,9 @@ function getFileTypeVisual(doc: DocItem): {
     if (DOC_FILE_EXTS.has(ext)) {
       return {
         Icon: FileText,
-        color: "#2563EB",
-        bg: "rgba(37, 99, 235, 0.09)",
-        border: "rgba(37, 99, 235, 0.22)",
+        color: "var(--ink-primary)",
+        bg: "var(--selection-bg)",
+        border: "color-mix(in srgb, var(--ink-primary) 22%, transparent)",
       };
     }
     if (CODE_FILE_EXTS.has(ext)) {
@@ -333,9 +333,9 @@ function getFileTypeVisual(doc: DocItem): {
   }
   return {
     Icon: FileText,
-    color: "#2563EB",
-    bg: "rgba(37, 99, 235, 0.09)",
-    border: "rgba(37, 99, 235, 0.22)",
+    color: "var(--ink-primary)",
+    bg: "var(--selection-bg)",
+    border: "color-mix(in srgb, var(--ink-primary) 22%, transparent)",
   };
 }
 
@@ -803,8 +803,8 @@ function DocThumbnail({ doc }: { doc: DocItem }) {
               {summary.subcopy}
             </div>
             <span
-              className="mt-0.5 inline-block max-w-[100px] truncate rounded-[5px] px-2 py-0.5 text-[8px] font-medium text-white"
-              style={{ background: "#0071E3" }}
+              className="mt-0.5 inline-block max-w-[100px] truncate rounded-[5px] px-2 py-0.5 text-[8px] font-medium text-[var(--accent-ink)]"
+              style={{ background: "var(--accent)" }}
             >
               {summary.cta}
             </span>
@@ -1137,10 +1137,10 @@ function DocFolderThumbnail({
         className="ml-1.5 h-[9px] w-[54px] shrink-0 rounded-t-[6px] transition-colors"
         style={{
           background: isDropTarget
-            ? "rgba(0, 113, 227, 0.20)"
+            ? "color-mix(in srgb, var(--ink-primary) 20%, transparent)"
             : "var(--bg-subtle)",
           border: isDropTarget
-            ? "0.5px solid rgba(0, 113, 227, 0.48)"
+            ? "0.5px solid color-mix(in srgb, var(--ink-primary) 48%, transparent)"
             : "0.5px solid var(--edge-hairline)",
           borderBottom: 0,
         }}
@@ -1150,10 +1150,10 @@ function DocFolderThumbnail({
         className="relative flex flex-1 flex-col justify-center overflow-hidden rounded-[10px] rounded-tl-[4px] p-2 transition-colors"
         style={{
           background: isDropTarget
-            ? "color-mix(in srgb, rgba(0, 113, 227, 0.10) 70%, var(--bg-elevated))"
+            ? "color-mix(in srgb, var(--selection-bg) 70%, var(--bg-elevated))"
             : "var(--bg-elevated)",
           border: isDropTarget
-            ? "1px solid rgba(0, 113, 227, 0.55)"
+            ? "1px solid color-mix(in srgb, var(--ink-primary) 55%, transparent)"
             : "0.5px solid var(--edge-hairline)",
           boxShadow: "0 1px 2px rgba(15, 23, 42, 0.04)",
         }}
@@ -1193,13 +1193,13 @@ function DocFolderThumbnail({
             <div
               className="flex h-9 w-9 items-center justify-center rounded-[10px]"
               style={{
-                background: isDropTarget ? "rgba(0, 113, 227, 0.12)" : "var(--bg-subtle)",
-                color: isDropTarget ? "#0071E3" : "var(--ink-secondary)",
+                background: isDropTarget ? "var(--selection-bg)" : "var(--bg-subtle)",
+                color: isDropTarget ? "var(--ink-primary)" : "var(--ink-secondary)",
               }}
             >
               {isDropTarget ? <FolderOpen size={18} strokeWidth={1.7} /> : <Folder size={18} strokeWidth={1.7} />}
             </div>
-            <span style={{ fontSize: 10, color: isDropTarget ? "#0071E3" : "var(--ink-muted)" }}>
+            <span style={{ fontSize: 10, color: isDropTarget ? "var(--ink-primary)" : "var(--ink-muted)" }}>
               {isDropTarget ? "松开移入此文件夹" : "空文件夹"}
             </span>
           </div>
@@ -1209,13 +1209,13 @@ function DocFolderThumbnail({
           <div
             className="pointer-events-none absolute inset-0 flex items-center justify-center"
             style={{
-              background: "rgba(0, 113, 227, 0.12)",
+              background: "var(--selection-bg)",
               backdropFilter: "blur(1px)",
             }}
           >
             <span
-              className="rounded-full px-2.5 py-1 text-[10.5px] font-medium text-white shadow-sm"
-              style={{ background: "#0071E3" }}
+              className="rounded-full px-2.5 py-1 text-[10.5px] font-medium text-[var(--accent-ink)] shadow-sm"
+              style={{ background: "var(--accent)" }}
             >
               松开移入此文件夹
             </span>
@@ -2489,9 +2489,9 @@ export function DocsCardWall({
                       title={draggingDocIds ? "松开以移动到根目录" : "返回全部文件"}
                       className="tp-press inline-flex h-[24px] items-center gap-1 rounded-full px-2 font-medium transition-all hover:bg-[var(--bg-hover)] cursor-pointer"
                       style={{
-                        background: dragOverFolderId === "__root__" ? "rgba(0, 113, 227, 0.14)" : "transparent",
-                        color: dragOverFolderId === "__root__" ? "#0071E3" : "var(--ink-tertiary)",
-                        border: dragOverFolderId === "__root__" ? "1px solid #0071E3" : "0.5px solid transparent",
+                        background: dragOverFolderId === "__root__" ? "color-mix(in srgb, var(--ink-primary) 14%, transparent)" : "transparent",
+                        color: dragOverFolderId === "__root__" ? "var(--ink-primary)" : "var(--ink-tertiary)",
+                        border: dragOverFolderId === "__root__" ? "1px solid var(--ink-primary)" : "0.5px solid transparent",
                       }}
                     >
                       <Home size={11.5} strokeWidth={1.8} />
@@ -2524,9 +2524,9 @@ export function DocsCardWall({
                               title={draggingDocIds ? `松开以移动到「${crumb.title}」` : `进入「${crumb.title}」`}
                               className="tp-press inline-flex h-[24px] max-w-[180px] items-center gap-1 rounded-full px-2 font-medium transition-all hover:bg-[var(--bg-hover)] cursor-pointer"
                               style={{
-                                background: isDropTarget ? "rgba(0, 113, 227, 0.14)" : "transparent",
-                                color: isDropTarget ? "#0071E3" : "var(--ink-tertiary)",
-                                border: isDropTarget ? "1px solid #0071E3" : "0.5px solid transparent",
+                                background: isDropTarget ? "color-mix(in srgb, var(--ink-primary) 14%, transparent)" : "transparent",
+                                color: isDropTarget ? "var(--ink-primary)" : "var(--ink-tertiary)",
+                                border: isDropTarget ? "1px solid var(--ink-primary)" : "0.5px solid transparent",
                               }}
                             >
                               <span className="truncate">{crumb.title}</span>
@@ -2718,13 +2718,13 @@ export function DocsCardWall({
                 color: selectedCategory === null ? "var(--bg-canvas)" : "var(--ink-secondary)",
                 border:
                   dragOverCategory === "__all__"
-                    ? "1px solid #0071E3"
+                    ? "1px solid var(--ink-primary)"
                     : selectedCategory === null
                       ? "0.5px solid var(--ink-primary)"
                       : "0.5px solid var(--edge-hairline)",
                 boxShadow:
                   dragOverCategory === "__all__"
-                    ? "0 0 0 2px rgba(0, 113, 227, 0.35), 0 4px 12px rgba(0, 113, 227, 0.16)"
+                    ? "0 0 0 2px color-mix(in srgb, var(--ink-primary) 35%, transparent), 0 4px 12px color-mix(in srgb, var(--ink-primary) 16%, transparent)"
                     : selectedCategory === null
                       ? "var(--shadow-xs)"
                       : "none",
@@ -2748,22 +2748,22 @@ export function DocsCardWall({
                   className="group/cat inline-flex h-[30px] shrink-0 items-center rounded-full transition-all duration-150"
                   style={{
                     background: isDropTarget
-                      ? "rgba(0, 113, 227, 0.12)"
+                      ? "var(--selection-bg)"
                       : active
                         ? "var(--ink-primary)"
                         : palette.bg,
                     color: isDropTarget
-                      ? "#0071E3"
+                      ? "var(--ink-primary)"
                       : active
                         ? "var(--bg-canvas)"
                         : palette.text,
                     border: isDropTarget
-                      ? "1px solid #0071E3"
+                      ? "1px solid var(--ink-primary)"
                       : active
                         ? "0.5px solid var(--ink-primary)"
                         : `0.5px solid ${palette.border}`,
                     boxShadow: isDropTarget
-                      ? "0 0 0 2px rgba(0, 113, 227, 0.35), 0 4px 12px rgba(0, 113, 227, 0.18)"
+                      ? "0 0 0 2px color-mix(in srgb, var(--ink-primary) 35%, transparent), 0 4px 12px color-mix(in srgb, var(--ink-primary) 18%, transparent)"
                       : active
                         ? "var(--shadow-xs)"
                         : "none",
@@ -2987,14 +2987,14 @@ export function DocsCardWall({
                   style={{
                     background: "var(--bg-elevated)",
                     border: isFolderDropTarget
-                      ? "1.5px solid #0071E3"
+                      ? "1.5px solid var(--ink-primary)"
                       : isSelected
-                        ? "1.5px solid #0071E3"
+                        ? "1.5px solid var(--ink-primary)"
                         : "0.5px solid var(--edge-hairline)",
                     boxShadow: isFolderDropTarget
-                      ? "0 0 0 3px rgba(0, 113, 227, 0.24), var(--shadow-float)"
+                      ? "0 0 0 3px color-mix(in srgb, var(--ink-primary) 24%, transparent), var(--shadow-float)"
                       : isSelected
-                        ? "0 0 0 2px rgba(0, 113, 227, 0.16)"
+                        ? "0 0 0 2px color-mix(in srgb, var(--ink-primary) 16%, transparent)"
                         : "0 1px 2px rgba(15, 23, 42, 0.04)",
                     transform: isFolderDropTarget ? "scale(1.02)" : undefined,
                   }}
@@ -3014,9 +3014,9 @@ export function DocsCardWall({
                         : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100",
                     )}
                     style={{
-                      background: isSelected ? "#0071E3" : "var(--bg-elevated)",
-                      border: isSelected ? "1px solid #0071E3" : "1px solid var(--edge-strong)",
-                      color: "#FFFFFF",
+                      background: isSelected ? "var(--accent)" : "var(--bg-elevated)",
+                      border: isSelected ? "1px solid var(--ink-primary)" : "1px solid var(--edge-strong)",
+                      color: "var(--accent-ink)",
                       boxShadow: "var(--shadow-xs)",
                     }}
                   >
@@ -3173,7 +3173,7 @@ export function DocsCardWall({
                             fontWeight: 600,
                             color: "var(--ink-primary)",
                             background: "var(--bg-subtle)",
-                            border: "0.5px solid #0071E3",
+                            border: "0.5px solid var(--ink-primary)",
                           }}
                         />
                       ) : (

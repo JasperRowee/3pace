@@ -543,7 +543,7 @@ export function createDefaultMediaStoryboard(title = "未命名媒体分镜"): M
         id: "char-1",
         name: "林汐",
         traits: "短发、银框眼镜、极简深灰针织衫、冷静自信的产品设计师",
-        color: "#2563EB",
+        color: "#4F46E5", // character identity (indigo, not product blue)
       },
       {
         id: "char-2",
@@ -772,7 +772,7 @@ export function getDefaultDocCreatePayload(
   .eyebrow { display: inline-block; padding: 5px 14px; border-radius: 999px; background: #F1F5F9; color: #334155; font-size: 12px; font-weight: 600; margin-bottom: 18px; }
   h1 { font-size: 46px; font-weight: 750; letter-spacing: -0.03em; line-height: 1.12; }
   p { max-width: 560px; margin: 16px auto 0; font-size: 17px; color: #64748B; line-height: 1.6; }
-  .cta { margin-top: 28px; display: inline-block; background: #0071E3; color: #FFFFFF; border: 0; border-radius: 12px; padding: 12px 26px; font-size: 15px; font-weight: 600; }
+  .cta { margin-top: 28px; display: inline-block; background: #111111; color: #FFFFFF; border: 0; border-radius: 12px; padding: 12px 26px; font-size: 15px; font-weight: 600; }
 </style>
 </head>
 <body>
@@ -1392,7 +1392,7 @@ export function buildMarkdownPrintHtml(title: string, markdown: string): string 
   blockquote {
     margin: 10px 0;
     padding: 8px 14px;
-    border-left: 3px solid #1A73E8;
+    border-left: 3px solid #111111;
     background: #F8F9FA;
     color: #4B5563;
   }

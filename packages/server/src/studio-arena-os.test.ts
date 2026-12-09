@@ -18,6 +18,7 @@ import type {
   ThinkingModulePreset,
   WorkflowDefinition,
 } from "@3pace/shared";
+import { compileSkillForModel } from "@3pace/shared";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { resolveAccountExecutionContext } from "./ai/engines.ts";
 import { buildSystemContext } from "./ai/runner.ts";
@@ -25,6 +26,7 @@ import { redactSecrets } from "./crud-studio.ts";
 import { redactSecretsInText } from "./fs-ops.ts";
 import { type RunningThreePaceServer, startThreePaceServer } from "./index.ts";
 import { loadUserSettings, saveUserSettings } from "./runtime/settings-store.ts";
+import { MCP_SESSION_HEADER, issueMcpSessionToken } from "./runtime/mcp-session.ts";
 
 describe("Studio Skills, Thinking Modules, Workflows, Multi-Account CLI, OS Control & Model Lab Arena", () => {
   let tmpDir: string;
@@ -196,13 +198,22 @@ describe("Studio Skills, Thinking Modules, Workflows, Multi-Account CLI, OS Cont
     const irisClaude = snap.bots.find((b) => b.id === "bot_iris")!;
     const simonGpt = snap.bots.find((b) => b.id === "bot_simon")!;
 
+    // Thinking modules use progressive disclosure (v0.5.0): only a 1-line index lands in the system prompt,
+    // the full (model-compiled) playbook is fetched on demand via `read_skill`.
+    const thinkingIndexLine = `- [架构评审] (${skillId}): 更新后的模型自适应评审技能`;
     const claudeCtx = buildSystemContext(snap, "thr_grp_3pace_dev", irisClaude, true, null, srv.store);
-    expect(claudeCtx).toContain("[Active Thinking Modules — Auto-invoke when situation matches]");
-    expect(claudeCtx).toContain("Claude 专属指令：使用紧凑 Markdown 表格列出风险等级。");
+    expect(claudeCtx).toContain("[Active Thinking Modules Index — Progressive Disclosure]");
+    expect(claudeCtx).toContain(thinkingIndexLine);
+    expect(claudeCtx).not.toContain("Claude 专属指令");
     expect(claudeCtx).not.toContain("GPT 专属指令");
+    const createdSkill = snap.skills.find((s) => s.id === skillId)!;
+    const claudeCompiled = compileSkillForModel(createdSkill, irisClaude.model, irisClaude.engine);
+    expect(claudeCompiled).toContain("Claude 专属指令：使用紧凑 Markdown 表格列出风险等级。");
+    expect(claudeCompiled).not.toContain("GPT 专属指令");
 
     const gptCtx = buildSystemContext(snap, "thr_bot_simon", simonGpt, false, null, srv.store);
-    expect(gptCtx).toContain("[Active Thinking Modules — Auto-invoke when situation matches]");
+    expect(gptCtx).toContain("[Active Thinking Modules Index — Progressive Disclosure]");
+    expect(gptCtx).toContain(thinkingIndexLine);
     expect(gptCtx).toContain("[Equipped Bot Skills]");
     expect(gptCtx).toContain("GPT 专属指令：禁止输出客套寒暄");
 
@@ -215,7 +226,8 @@ describe("Studio Skills, Thinking Modules, Workflows, Multi-Account CLI, OS Cont
 
     snap = (await api<AppBootstrapSnapshot>("/api/bootstrap")).body;
     const disabledGroupCtx = buildSystemContext(snap, "thr_grp_3pace_dev", irisClaude, true, null, srv.store);
-    expect(disabledGroupCtx).not.toContain("[Active Thinking Modules — Auto-invoke when situation matches]");
+    expect(disabledGroupCtx).not.toContain("[Active Thinking Modules Index — Progressive Disclosure]");
+    expect(disabledGroupCtx).not.toContain(thinkingIndexLine);
 
     // Custom Workflow + Orchestrated Group creates TaskLineItem and triggers first step's assigned Bot
     await api("/api/workflows", {
@@ -359,6 +371,16 @@ describe("Studio Skills, Thinking Modules, Workflows, Multi-Account CLI, OS Cont
     expect(fs.existsSync(shotRes.body.data.filePath)).toBe(true);
     expect(shotRes.body.data.bytes).toBeGreaterThan(0);
 
+    // os_open_app & os_applescript are session-bound: over HTTP they require a server-signed MCP session token
+    // (x-3pace-mcp-session) so a caller cannot pick another bot's os_control policy by rewriting botId.
+    const unsignedOpen = await api<{ ok: boolean; code: string }>("/api/tools/invoke", {
+      method: "POST",
+      body: JSON.stringify({ tool: "os_open_app", botId: "bot_iris", args: { appName: "Calculator" } }),
+    });
+    expect(unsignedOpen.status).toBe(401);
+    expect(unsignedOpen.body.code).toBe("MCP_SESSION_REQUIRED");
+    const irisSessionHeaders = { [MCP_SESSION_HEADER]: issueMcpSessionToken("bot_iris", "thr_bot_iris") };
+
     // Mutating os_open_app & os_applescript emit ActionCard (surface: "os_control") when allowOsControl is not approved_always
     const blockedOpen = await api<{
       ok: boolean;
@@ -366,6 +388,7 @@ describe("Studio Skills, Thinking Modules, Workflows, Multi-Account CLI, OS Cont
       actionCard: ActionCardPayload;
     }>("/api/tools/invoke", {
       method: "POST",
+      headers: irisSessionHeaders,
       body: JSON.stringify({
         tool: "os_open_app",
         botId: "bot_iris",
@@ -392,6 +415,7 @@ describe("Studio Skills, Thinking Modules, Workflows, Multi-Account CLI, OS Cont
       "/api/tools/invoke",
       {
         method: "POST",
+        headers: irisSessionHeaders,
         body: JSON.stringify({
           tool: "os_open_app",
           botId: "bot_iris",
@@ -405,6 +429,7 @@ describe("Studio Skills, Thinking Modules, Workflows, Multi-Account CLI, OS Cont
 
     const scriptOk = await api<{ ok: boolean; status: string; data: { executed: boolean } }>("/api/tools/invoke", {
       method: "POST",
+      headers: irisSessionHeaders,
       body: JSON.stringify({
         tool: "os_applescript",
         botId: "bot_iris",

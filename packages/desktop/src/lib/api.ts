@@ -451,6 +451,7 @@ export const desktopApi = {
     targetBotId?: string;
     recipientRouting?: GroupRecipientRouting;
     discussion?: DiscussionChannelState | null;
+    permissionMode?: "discuss" | "approval" | "full_auto";
     rhythmId?: string | null;
     designFirst?: RhythmDesignFirst;
     loopEnabled?: boolean;

@@ -1,6 +1,6 @@
 {
   "name": "@3pace/desktop",
-  "version": "0.6.7",
+  "version": "0.6.8",
   "private": true,
   "type": "module",
   "main": "electron/main.mjs",
@@ -27,6 +27,7 @@
     "@types/react-dom": "^19.1.4",
     "@vitejs/plugin-react": "^4.4.1",
     "electron": "^35.2.1",
+    "happy-dom": "^21.0.4",
     "tailwindcss": "^4.1.7",
     "vite": "^6.3.5"
   }

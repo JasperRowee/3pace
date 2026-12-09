@@ -185,6 +185,8 @@ export function ChatInspectorSheet({
   const [clearedHint, setClearedHint] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [confirmDeleteBot, setConfirmDeleteBot] = useState(false);
+  const [deletingBot, setDeletingBot] = useState(false);
 
   // Ultra-simple workflow toggles (几条线 / 先设计吗 / 要确认吗 / 要验收吗)
   const [wfParallel, setWfParallel] = useState<boolean>(() => group?.workflowMode === "parallel");
@@ -600,6 +602,33 @@ export function ChatInspectorSheet({
       }
     } finally {
       setDeleting(false);
+    }
+  };
+
+  const canDeleteDmBot = Boolean(
+    !group &&
+      targetDmBot &&
+      !isPersonalAssistantDm &&
+      targetDmBot.isRemoteFriendBot !== true,
+  );
+
+  const handleDeleteDmBot = async () => {
+    if (!targetDmBot || !canDeleteDmBot || deletingBot) return;
+    setDeletingBot(true);
+    try {
+      const ok = await api.deleteBot(targetDmBot.id);
+      if (ok) {
+        setConfirmDeleteBot(false);
+        if (onGroupDeleted) {
+          onGroupDeleted();
+        } else if (onThreadHidden) {
+          onThreadHidden();
+        } else {
+          onClose();
+        }
+      }
+    } finally {
+      setDeletingBot(false);
     }
   };
 
@@ -2687,6 +2716,92 @@ export function ChatInspectorSheet({
                   </div>
                 )}
               </div>
+
+              {/* Delete Bot (Bot DM only, protects Personal Assistant & remote friend bots, 2-step inline confirmation) */}
+              {canDeleteDmBot && targetDmBot && (
+                <div
+                  style={{
+                    borderRadius: 13,
+                    border: "1px solid #FECACA",
+                    background: "#FEF2F2",
+                    overflow: "hidden",
+                  }}
+                >
+                  {!confirmDeleteBot ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConfirmClear(false);
+                        setConfirmDelete(false);
+                        setConfirmDeleteBot(true);
+                      }}
+                      style={{
+                        width: "100%",
+                        padding: "11px 12px",
+                        border: "none",
+                        background: "transparent",
+                        color: "#DC2626",
+                        fontSize: 13.5,
+                        fontWeight: 550,
+                        display: "inline-flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        gap: 6,
+                        cursor: "pointer",
+                      }}
+                    >
+                      <Trash2 size={14.5} />
+                      <span>删除机器人</span>
+                    </button>
+                  ) : (
+                    <div style={{ padding: "11px 12px", display: "flex", flexDirection: "column", gap: 9 }}>
+                      <div style={{ fontSize: 12.5, fontWeight: 500, color: "#DC2626", lineHeight: 1.45 }}>
+                        确认删除机器人「{targetDmBot.name}」？此操作不可撤销。
+                      </div>
+                      <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteBot(false)}
+                          className="tp-tap"
+                          style={{
+                            height: 30,
+                            minHeight: 30,
+                            padding: "0 12px",
+                            borderRadius: 999,
+                            border: "1px solid #FECACA",
+                            background: "#FFFFFF",
+                            color: "#4A4F57",
+                            fontSize: 12,
+                            fontWeight: 500,
+                          }}
+                        >
+                          取消
+                        </button>
+                        <button
+                          type="button"
+                          disabled={deletingBot}
+                          onClick={() => void handleDeleteDmBot()}
+                          className="tp-tap"
+                          style={{
+                            height: 30,
+                            minHeight: 30,
+                            padding: "0 12px",
+                            borderRadius: 999,
+                            border: "none",
+                            background: "#DC2626",
+                            color: "#FFFFFF",
+                            fontSize: 12,
+                            fontWeight: 550,
+                            opacity: deletingBot ? 0.6 : 1,
+                          }}
+                        >
+                          {deletingBot ? "删除中…" : "确认删除"}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* Dissolve Group (Owner only, Inline 2-step confirmation) */}
               {group && isGroupOwner && (

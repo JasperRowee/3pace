@@ -79,6 +79,8 @@ import {
   resolveOrCreateDynamicWorkflowNet,
   startWorkflowNetRunAsync,
 } from "./runtime/workflow-net.ts";
+import { buildRealWorkflowAgentExecutorForStore } from "./routes-ext.ts";
+import { resolveThreadExecutionWorkspace } from "./ai/runner.ts";
 import { applyBoardOrSlideOp, applyDocEdit, applyLocalRepoDiff, applySheetCenterAndOps } from "./tool-doc-ops.ts";
 import { isLegacyWorkbenchPath } from "./legacy-paths.ts";
 import {
@@ -943,11 +945,15 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
         reason: resolved.error || "无法定位或构建 Workflow Net",
       };
     }
+    const ws = resolveThreadExecutionWorkspace(snapNow, resolvedThreadId ?? undefined);
+    const executor = buildRealWorkflowAgentExecutorForStore(store, args.dryRun === true);
     const runRes = startWorkflowNetRunAsync(store, resolved.net.id, {
       threadId: resolvedThreadId,
       initiatorBotId: input.botId ?? null,
       triggerInput: typeof args.triggerInput === "string" ? args.triggerInput : undefined,
       dryRun: args.dryRun === true,
+      ...(ws.cwd ? { cwd: ws.cwd } : {}),
+      ...(executor ? { executeAgentNode: executor } : {}),
     });
     if (!runRes.ok || !runRes.run) {
       return {
@@ -1530,11 +1536,14 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
         const threadMatches = !input.threadId || foundMsg.threadId === threadId;
         const surfaceMatches = isApprovedCardSurfaceCompatible(candidate.surface, descriptor.surface);
         // One-time os_control approvals authorize exactly the reviewed operation (same tool + same args).
+        // Any other card bound to a specific operation (e.g. the legacy workbench archive) only releases
+        // that operation, never a different tool on a compatible surface.
         const operationMatches =
-          descriptor.surface !== "os_control" ||
-          candidate.status !== "approved_once" ||
-          (candidate.boundOperation?.tool === input.tool &&
-            candidate.boundOperation.fingerprint === boundOperation?.fingerprint);
+          descriptor.surface !== "os_control"
+            ? !candidate.boundOperation || candidate.boundOperation.tool === input.tool
+            : candidate.status !== "approved_once" ||
+              (candidate.boundOperation?.tool === input.tool &&
+                candidate.boundOperation.fingerprint === boundOperation?.fingerprint);
         if (statusOk && notConsumed && botMatches && threadMatches && surfaceMatches && operationMatches) {
           approvedCard = candidate;
         }

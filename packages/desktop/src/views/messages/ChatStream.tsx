@@ -1271,7 +1271,7 @@ export function ChatStream({
         workflowMode: workflowMode === "chat" ? "solo" : workflowMode,
         workflowTopMode: "execute",
         discussion: { ...activeDiscussion, enabled: false },
-        permissionMode: activePermissionMode === "discuss" ? "approval" : activePermissionMode,
+        permissionMode: activePermissionMode === "discuss" ? "default" : activePermissionMode,
         rhythmId: armedRhythmId,
         loopEnabled: activeLoopEnabled,
         loopMaxRounds: activeLoopMaxRounds,
@@ -2630,7 +2630,7 @@ export function ChatStream({
         : activeWorkflowTopMode;
     const permissionModeToSend: ThreadPermissionMode =
       activePermissionMode === "discuss" && singleTurnExecuteOverride
-        ? "approval"
+        ? "default"
         : activePermissionMode;
     const discussionToSend: DiscussionChannelState = {
       ...activeDiscussion,

@@ -1164,9 +1164,9 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
   const [addingTask, setAddingTask] = useState(false);
   const [addTaskError, setAddTaskError] = useState<string | null>(null);
 
-  // ALL hooks declared unconditionally at top — completed workflows always stay expanded
+  // ALL hooks declared unconditionally at top — auto-collapse on completed/cancelled
   const [expanded, setExpanded] = useState<boolean>(
-    isApproval || card.phase === "running" || card.phase === "summarizing" || card.phase === "completed",
+    isApproval || card.phase === "running" || card.phase === "summarizing",
   );
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [expandedOutputIds, setExpandedOutputIds] = useState<Record<string, boolean>>({});
@@ -1203,10 +1203,12 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
     return () => window.clearInterval(timer);
   }, [isActiveExecution]);
 
-  // Expand cleanly on awaiting_approval and keep completed workflows expanded
+  // Expand on awaiting_approval; auto-collapse cleanly when completed or cancelled
   useEffect(() => {
-    if (card.phase === "awaiting_approval" || card.phase === "completed") {
+    if (card.phase === "awaiting_approval") {
       setExpanded(true);
+    } else if (card.phase === "completed" || card.phase === "cancelled") {
+      setExpanded(false);
     }
   }, [card.phase]);
 
@@ -2266,17 +2268,34 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
   /* ======================================================================== */
   /* EXECUTION & COMPLETED MODE                                               */
   /* ======================================================================== */
+  const isTerminalPhase = card.phase === "completed" || card.phase === "cancelled";
+  const terminalStepCount =
+    progress.total > 0
+      ? progress.total
+      : card.mode === "solo"
+        ? (card.steps?.length ?? 0)
+        : card.mode === "self_claim"
+          ? (card.claimPool?.tasks?.length ?? 0)
+          : (card.workers?.length ?? 0);
+  const terminalSummaryLabel = [
+    isInterrupted ? "已中断" : "已完成",
+    terminalStepCount > 0 ? `${terminalStepCount} 步` : null,
+    `耗时 ${formatElapsed(elapsedMs)}`,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
   return (
     <div className="flex w-full max-w-[560px] flex-col gap-2">
       <div
-        className="flex w-full flex-col overflow-hidden rounded-[13px]"
+        className="flex w-full flex-col overflow-hidden rounded-[12px]"
         style={{
           background: "var(--bg-elevated)",
           border: "0.5px solid var(--edge-hairline)",
         }}
       >
-        {/* Clean Single-Line Header */}
-        <div className="flex w-full items-center justify-between gap-2 px-3.5 py-2.5 transition-colors hover:bg-[var(--bg-hover)]/45">
+        {/* Slim Single-Line Top Bar: Collapsed Terminal Summary OR Active Title + Progress/Elapsed + Stop */}
+        <div className="flex w-full items-center justify-between gap-2 px-3.5 py-2 transition-colors hover:bg-[var(--bg-hover)]/40">
           <button
             type="button"
             onClick={() => setExpanded((v) => !v)}
@@ -2287,62 +2306,42 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
               tone={isInterrupted ? "muted" : card.phase === "completed" ? "done" : "active"}
               pulse={isActiveExecution}
             />
-            <span className="min-w-0 truncate text-[13px] font-medium text-[var(--ink-primary)]">
-              {card.title || modeLabel}
-            </span>
-            <span className="shrink-0 text-[11.5px] text-[var(--ink-muted)]">·</span>
-            <span className="shrink-0 text-[11.5px] text-[var(--ink-tertiary)]">
-              {stageLabel}
-            </span>
+            {isTerminalPhase && !expanded ? (
+              <span className="min-w-0 truncate text-[12px] text-[var(--ink-secondary)]">
+                {terminalSummaryLabel}
+              </span>
+            ) : (
+              <span className="min-w-0 truncate text-[13px] font-medium text-[var(--ink-primary)]">
+                {card.title || modeLabel}
+              </span>
+            )}
           </button>
 
           <div className="flex shrink-0 items-center gap-2 text-[11px] text-[var(--ink-muted)]">
-            <span className="tp-tabular text-[var(--ink-secondary)]">{progress.label}</span>
-            {totalToolCalls > 0 ? (
-              <span className="tp-tabular inline-flex items-center gap-0.5">
-                <Wrench size={10} />
-                {totalToolCalls}
+            {!(isTerminalPhase && !expanded) ? (
+              <span className="tp-tabular text-[var(--ink-tertiary)]">
+                {progress.label ? `${progress.label} · ${formatElapsed(elapsedMs)}` : formatElapsed(elapsedMs)}
               </span>
             ) : null}
-            <span className="tp-tabular">{formatElapsed(elapsedMs)}</span>
             {isActiveExecution ? (
-              <>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setAddTaskOpen((v) => !v);
-                    setExpanded(true);
-                  }}
-                  title="向当前运行中的任务线追加子任务"
-                  className="tp-press inline-flex h-[22px] shrink-0 items-center gap-0.5 rounded-full px-2 text-[11px] font-medium text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
-                  style={{
-                    background: addTaskOpen ? "var(--bg-raised)" : "var(--bg-subtle)",
-                    border: "0.5px solid var(--edge-hairline)",
-                  }}
-                >
-                  <Plus size={10.5} strokeWidth={2.2} className="shrink-0" />
-                  <span>追加任务</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={stoppingTask}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    void handleStopTask();
-                  }}
-                  title="停止此任务"
-                  className="tp-press inline-flex h-[22px] shrink-0 items-center gap-1 rounded-full px-2 text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-50"
-                  style={{
-                    background: "color-mix(in srgb, var(--status-danger) 10%, transparent)",
-                    border: "0.5px solid color-mix(in srgb, var(--status-danger) 28%, transparent)",
-                    color: "var(--status-danger)",
-                  }}
-                >
-                  <Square size={8} fill="currentColor" className="shrink-0" />
-                  <span>{stoppingTask ? "停止中" : "停止"}</span>
-                </button>
-              </>
+              <button
+                type="button"
+                disabled={stoppingTask}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void handleStopTask();
+                }}
+                title="停止此任务"
+                className="tp-press inline-flex h-[22px] shrink-0 items-center gap-1 rounded-full px-2 text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-50"
+                style={{
+                  background: "transparent",
+                  border: "0.5px solid var(--edge-hairline)",
+                  color: "var(--ink-secondary)",
+                }}
+              >
+                <Square size={7.5} fill="currentColor" className="shrink-0" />
+                <span>{stoppingTask ? "停止中" : "停止"}</span>
+              </button>
             ) : null}
             <button
               type="button"
@@ -2356,10 +2355,10 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
           </div>
         </div>
 
-        {/* Compact 2px Hairline Progress Bar */}
+        {/* Compact 1.5px Hairline Progress Bar */}
         {isActiveExecution ? (
           <div
-            className="h-[2px] w-full overflow-hidden"
+            className="h-[1.5px] w-full overflow-hidden"
             style={{ background: "var(--edge-hairline)" }}
           >
             <div
@@ -2377,7 +2376,7 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
           <div
             className="flex flex-col gap-2 px-3.5 py-2.5"
             style={{
-              background: "var(--bg-subtle)",
+              background: "var(--bg-elevated)",
               borderTop: "0.5px solid var(--edge-hairline)",
               borderBottom: "0.5px solid var(--edge-hairline)",
             }}
@@ -2594,7 +2593,7 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
               </div>
             ) : null}
 
-            {/* PARALLEL & BLIND WORKERS */}
+            {/* PARALLEL & BLIND WORKERS (Adaptive 1-line structure rows; click to expand sub-plan & output) */}
             {card.mode === "parallel" || card.mode === "blind" ? (
               <div className="flex flex-col divide-y" style={{ borderColor: "var(--edge-hairline)" }}>
                 {(card.workers ?? []).map((w) => {
@@ -2619,14 +2618,17 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
                       : null;
                   const cleanSummary = stripMarkdownFileLinks(w.summary);
                   const cleanOutput = stripMarkdownFileLinks(w.output);
+                  const workerTools = w.toolCalls ?? [];
                   const expandableText = cleanOutput || cleanSummary;
-                  const hasExpandable = Boolean(expandableText);
-                  const family = detectModelFamily(w.model, w.engine);
+                  const hasExpandable = Boolean(expandableText || workerTools.length > 0 || w.task?.trim());
+                  const branchTitle = w.role?.trim() || formatModelLabel(w.model);
+                  const modelLabel = formatModelLabel(w.model);
+                  const showSeparateModel = w.role?.trim() && w.role.trim().toLowerCase() !== modelLabel.toLowerCase();
 
                   return (
                     <div
                       key={w.id}
-                      className="flex flex-col gap-1 px-3.5 py-2 transition-colors hover:bg-[var(--bg-hover)]/40"
+                      className="flex flex-col gap-1 px-3.5 py-2 transition-colors hover:bg-[var(--bg-hover)]/35"
                       style={{ borderColor: "var(--edge-hairline)" }}
                     >
                       <button
@@ -2635,6 +2637,7 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
                           if (!hasExpandable) return;
                           setExpandedOutputIds((prev) => ({ ...prev, [w.id]: !prev[w.id] }));
                         }}
+                        aria-expanded={isOpen}
                         className={cn(
                           "flex w-full items-center justify-between gap-2 border-0 bg-transparent p-0 text-left",
                           hasExpandable ? "cursor-pointer" : "cursor-default",
@@ -2642,61 +2645,60 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
                       >
                         <div className="flex min-w-0 flex-1 items-center gap-2">
                           <StatusGlyph status={effectiveStatus} />
-                          <ModelFamilyIcon family={family} size={11.5} />
-                          <span className="shrink-0 text-[12px] font-medium text-[var(--ink-primary)]">
-                            {formatModelLabel(w.model)}
+                          <span className="min-w-0 truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
+                            {branchTitle}
                           </span>
-                          {w.role ? (
-                            <span className="min-w-0 truncate text-[11.5px] text-[var(--ink-tertiary)]">
-                              · {w.role}
+                          {showSeparateModel ? (
+                            <span className="shrink-0 text-[11px] text-[var(--ink-tertiary)]">
+                              {modelLabel}
                             </span>
                           ) : null}
                         </div>
 
-                        <div className="flex shrink-0 items-center gap-2 text-[11px]">
-                          {wElapsed !== null ? (
-                            <span className="tp-tabular text-[var(--ink-muted)]">
-                              {formatElapsed(wElapsed)}
+                        <div className="flex shrink-0 items-center gap-2 text-[11px] text-[var(--ink-muted)]">
+                          {workerTools.length > 0 ? (
+                            <span className="tp-tabular text-[var(--ink-tertiary)]">
+                              {workerTools.filter((t) => t.status === "done").length}/{workerTools.length} 步
                             </span>
                           ) : null}
-                          <span
-                            style={{
-                              color:
-                                effectiveStatus === "done"
-                                  ? "var(--status-online)"
-                                  : effectiveStatus === "failed"
-                                    ? "var(--status-danger)"
-                                    : "var(--ink-tertiary)",
-                            }}
-                          >
-                            {effectiveStatus === "running"
-                              ? card.mode === "blind"
-                                ? "作答中"
-                                : "执行中"
-                              : effectiveStatus === "done"
-                                ? "已完成"
-                                : effectiveStatus === "failed"
-                                  ? "失败"
-                                  : "等待"}
-                          </span>
+                          {wElapsed !== null ? (
+                            <span className="tp-tabular">{formatElapsed(wElapsed)}</span>
+                          ) : null}
+                          {hasExpandable ? (
+                            isOpen ? <ChevronDown size={11.5} /> : <ChevronRight size={11.5} />
+                          ) : null}
                         </div>
                       </button>
 
-                      {cleanSummary && !isOpen ? (
-                        <div className="truncate pl-5 text-[11.5px] text-[var(--ink-tertiary)]">
-                          {cleanSummary}
-                        </div>
-                      ) : null}
-
-                      {isOpen && expandableText ? (
+                      {isOpen && hasExpandable ? (
                         <div
-                          className="mt-1 ml-5 max-h-[200px] overflow-y-auto rounded-[8px] px-2.5 py-2 text-[11.5px] leading-[1.55] whitespace-pre-wrap text-[var(--ink-secondary)]"
-                          style={{
-                            background: "var(--bg-subtle)",
-                            border: "0.5px solid var(--edge-hairline)",
-                          }}
+                          className="mt-1 ml-5 flex flex-col gap-1.5 pl-2.5 text-[11.5px] leading-[1.55] text-[var(--ink-secondary)]"
+                          style={{ borderLeft: "1.5px solid var(--edge-hairline)" }}
                         >
-                          {expandableText}
+                          {workerTools.length > 0 ? (
+                            <div className="flex flex-col gap-1">
+                              {workerTools.map((tc) => (
+                                <div key={tc.id} className="flex items-center gap-1.5 text-[11px]">
+                                  <StatusGlyph status={tc.status} />
+                                  <span className="font-mono-code font-medium text-[var(--ink-primary)]">
+                                    {tc.name}
+                                  </span>
+                                  {tc.summary ? (
+                                    <span className="min-w-0 flex-1 truncate text-[var(--ink-tertiary)]">
+                                      {stripMarkdownFileLinks(tc.summary)}
+                                    </span>
+                                  ) : null}
+                                </div>
+                              ))}
+                            </div>
+                          ) : null}
+                          {expandableText ? (
+                            <div className="max-h-[200px] overflow-y-auto whitespace-pre-wrap">
+                              {expandableText}
+                            </div>
+                          ) : w.task?.trim() ? (
+                            <div className="text-[var(--ink-tertiary)]">{w.task.trim()}</div>
+                          ) : null}
                         </div>
                       ) : null}
                     </div>
@@ -2794,6 +2796,23 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
                     },
                   )}
                 </div>
+              </div>
+            ) : null}
+
+            {/* Subtle bottom action to add mid-flight subtask when expanded & active */}
+            {isActiveExecution && !addTaskOpen ? (
+              <div
+                className="flex items-center justify-end px-3.5 py-1.5"
+                style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+              >
+                <button
+                  type="button"
+                  onClick={() => setAddTaskOpen(true)}
+                  className="inline-flex cursor-pointer items-center gap-1 border-0 bg-transparent px-1.5 py-0.5 text-[11px] text-[var(--ink-tertiary)] transition-colors hover:text-[var(--ink-primary)]"
+                >
+                  <Plus size={10.5} />
+                  <span>追加子任务</span>
+                </button>
               </div>
             ) : null}
           </div>

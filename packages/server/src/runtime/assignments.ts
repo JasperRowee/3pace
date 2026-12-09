@@ -1060,6 +1060,13 @@ function finalizeLiveTaskCardOnLeadComplete(
       tl.progressPct = 100;
       tl.completedAt = completedAt;
       tl.updatedAt = completedAt;
+      if (tl.steps) {
+        for (const st of tl.steps) {
+          if (st.status === "running" || st.status === "pending") {
+            st.status = params.aborted ? "blocked" : "done";
+          }
+        }
+      }
       if (tl.liveTaskCard) {
         tl.liveTaskCard.phase = "completed";
         tl.liveTaskCard.updatedAt = completedAt;
@@ -2680,9 +2687,16 @@ export function approveLiveTaskCard(
       if (!targetTl?.liveTaskCard || targetTl.liveTaskCard.phase !== "awaiting_approval") return null;
       targetTl.status = "running";
       targetTl.updatedAt = now;
+      if (targetTl.steps?.[0] && targetTl.steps[0].status === "pending") {
+        targetTl.steps[0].status = "running";
+      }
       targetTl.liveTaskCard.approvalRequired = false;
       targetTl.liveTaskCard.phase = "running";
       targetTl.liveTaskCard.updatedAt = now;
+      if (targetTl.liveTaskCard.steps?.[0] && targetTl.liveTaskCard.steps[0].status === "pending") {
+        targetTl.liveTaskCard.steps[0].status = "running";
+        targetTl.liveTaskCard.steps[0].startedAt = targetTl.liveTaskCard.steps[0].startedAt ?? now;
+      }
       const cardMsg = upsertLiveTaskCardMessage(draft, helpers, targetTl.threadId, leadBotId, leadBotName, targetTl.liveTaskCard);
       removeTaskNeedsYouInDraft(draft, taskLineId);
       setLeadOccupiedInDraft(draft, leadBotId, 0, Math.max(1, targetTl.liveTaskCard.steps?.length ?? 1));

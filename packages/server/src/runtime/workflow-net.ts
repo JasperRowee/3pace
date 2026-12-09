@@ -964,6 +964,23 @@ function syncWorkflowNetRunToTaskLine(
 
     if (!isDryRun && run.threadId) {
       const msgList = (draft.messagesByThread[run.threadId] ??= []);
+      // Sweep orphaned empty shell bot bubbles (TEXT: "", kind: "text") left behind when a bot dispatches a workflow net
+      for (let i = msgList.length - 1; i >= 0; i -= 1) {
+        const m = msgList[i]!;
+        if (
+          m.id !== cardMsgId &&
+          m.role === "bot" &&
+          m.kind === "text" &&
+          m.senderBotId === leadBotId &&
+          !(m.text || "").trim() &&
+          !m.liveTaskCard &&
+          !m.actionCard &&
+          !(m.attachments && m.attachments.length > 0) &&
+          Math.abs(m.createdAt - run.startedAt) <= 120_000
+        ) {
+          msgList.splice(i, 1);
+        }
+      }
       const existingCard = msgList.find((m) => m.id === cardMsgId);
       const completionSummary = run.outputs?.["__completion_summary"]?.trim();
       const cardText = completionSummary || run.netName || net.name;
@@ -2074,7 +2091,7 @@ async function executeDagFromQueueInner(
       run.currentNodeId = null;
       run.finishedAt = Date.now();
       run.contextSummary = `Workflow Net exceeded MAX_STEPS (${MAX_WORKFLOW_NET_STEPS}) guard`;
-      upsertWorkflowNetRun(store, run);
+      upsertWorkflowNetRun(store, run, net);
       return run;
     }
 
@@ -2086,7 +2103,7 @@ async function executeDagFromQueueInner(
     const startedAt = Date.now();
     run.currentNodeId = node.id;
     run.nodeStates[node.id] = { status: "running", startedAt };
-    upsertWorkflowNetRun(store, run);
+    upsertWorkflowNetRun(store, run, net);
 
     let scriptExitCode: number | null = null;
 
@@ -2298,7 +2315,26 @@ async function executeDagFromQueueInner(
         if (parallelOwnerBot?.name ?? node.config.botName) {
           runOutputs[`__botName:${node.id}`] = (parallelOwnerBot?.name ?? node.config.botName)!;
         }
-        const branchOutputs = await Promise.all(
+        if (branches.length === 0) {
+          const emptyErr = "并行节点未配置任何可执行分支，无法完成";
+          run.outputs[node.id] = emptyErr;
+          ctx.prevOutput = emptyErr;
+          run.nodeStates[node.id] = {
+            status: "failed",
+            output: emptyErr,
+            error: emptyErr,
+            startedAt,
+            finishedAt: Date.now(),
+          };
+          run.status = "failed";
+          run.currentNodeId = null;
+          run.finishedAt = Date.now();
+          run.contextSummary = emptyErr;
+          upsertWorkflowNetRun(store, run, net);
+          return run;
+        }
+
+        const branchSettled = await Promise.allSettled(
           branches.map(async (br, idx) => {
             const bot = resolveTargetBot(store, run.threadId, br.botId, br.botName, [
               run.initiatorBotId,
@@ -2362,24 +2398,36 @@ async function executeDagFromQueueInner(
 
             if (ctx.executeAgentNode) {
               runOutputs[`__branchStatus:${node.id}:${br.id}`] = "running";
-              const execRes = await ctx.executeAgentNode({
-                threadId: run.threadId,
-                botId: bot?.id ?? br.botId ?? null,
-                botName: bot?.name ?? br.botName ?? null,
-                model: brModel,
-                role: brRole,
-                access,
-                prompt: branchPrompt,
-                run,
-                node,
-                branch: br,
-              });
-              const resolvedName = execRes.botName || botLabel;
-              runOutputs[`__branchOut:${node.id}:${br.id}`] = execRes.output;
-              runOutputs[`__branchBot:${node.id}:${br.id}`] = resolvedName;
               if (bot?.id ?? br.botId) runOutputs[`__branchBotId:${node.id}:${br.id}`] = (bot?.id ?? br.botId)!;
-              runOutputs[`__branchStatus:${node.id}:${br.id}`] = "done";
-              return `- [${resolvedName} · ${access}] ${br.label}: ${execRes.output}`;
+              runOutputs[`__branchBot:${node.id}:${br.id}`] = botLabel;
+              upsertWorkflowNetRun(store, run, net);
+              try {
+                const execRes = await ctx.executeAgentNode({
+                  threadId: run.threadId,
+                  botId: bot?.id ?? br.botId ?? null,
+                  botName: bot?.name ?? br.botName ?? null,
+                  model: brModel,
+                  role: brRole,
+                  access,
+                  prompt: branchPrompt,
+                  run,
+                  node,
+                  branch: br,
+                });
+                const resolvedName = execRes.botName || botLabel;
+                runOutputs[`__branchOut:${node.id}:${br.id}`] = execRes.output;
+                runOutputs[`__branchBot:${node.id}:${br.id}`] = resolvedName;
+                if (bot?.id ?? br.botId) runOutputs[`__branchBotId:${node.id}:${br.id}`] = (bot?.id ?? br.botId)!;
+                runOutputs[`__branchStatus:${node.id}:${br.id}`] = "done";
+                upsertWorkflowNetRun(store, run, net);
+                return `- [${resolvedName} · ${access}] ${br.label}: ${execRes.output}`;
+              } catch (brErr) {
+                const errText = brErr instanceof Error ? brErr.message : String(brErr);
+                runOutputs[`__branchOut:${node.id}:${br.id}`] = `执行失败：${errText}`;
+                runOutputs[`__branchStatus:${node.id}:${br.id}`] = "failed";
+                upsertWorkflowNetRun(store, run, net);
+                throw brErr;
+              }
             }
             const dryOut = interpolated.slice(0, 120);
             runOutputs[`__branchOut:${node.id}:${br.id}`] = dryOut;
@@ -2389,6 +2437,39 @@ async function executeDagFromQueueInner(
             return `- [${botLabel} · ${access}] ${br.label}: ${dryOut}`;
           }),
         );
+        const branchOutputs: string[] = [];
+        let succeededBranchCount = 0;
+        const failedBranchErrors: string[] = [];
+        for (let i = 0; i < branchSettled.length; i += 1) {
+          const item = branchSettled[i]!;
+          if (item.status === "fulfilled") {
+            succeededBranchCount += 1;
+            branchOutputs.push(item.value);
+          } else {
+            const br = branches[i];
+            const errMsg = item.reason instanceof Error ? item.reason.message : String(item.reason);
+            failedBranchErrors.push(`${br?.label ?? `分支 ${i + 1}`}: ${errMsg}`);
+            branchOutputs.push(`- [${br?.label ?? `分支 ${i + 1}`}] 失败: ${errMsg}`);
+          }
+        }
+        if (succeededBranchCount === 0) {
+          const failSummary = `并行节点所有分支均执行失败（0/${branches.length} 成功）：${failedBranchErrors.join("；")}`;
+          run.outputs[node.id] = failSummary;
+          ctx.prevOutput = failSummary;
+          run.nodeStates[node.id] = {
+            status: "failed",
+            output: failSummary,
+            error: failSummary,
+            startedAt,
+            finishedAt: Date.now(),
+          };
+          run.status = "failed";
+          run.currentNodeId = null;
+          run.finishedAt = Date.now();
+          run.contextSummary = failSummary;
+          upsertWorkflowNetRun(store, run, net);
+          return run;
+        }
         if (!runOutputs[`__botId:${node.id}`]) {
           for (const br of branches) {
             const brBid = runOutputs[`__branchBotId:${node.id}:${br.id}`] || br.botId;
@@ -2445,7 +2526,7 @@ async function executeDagFromQueueInner(
             run.currentNodeId = null;
             run.finishedAt = Date.now();
             run.contextSummary = verified.error;
-            upsertWorkflowNetRun(store, run);
+            upsertWorkflowNetRun(store, run, net);
             return run;
           }
         }
@@ -2741,7 +2822,7 @@ async function executeDagFromQueueInner(
       run.currentNodeId = null;
       run.finishedAt = Date.now();
       run.contextSummary = msg;
-      upsertWorkflowNetRun(store, run);
+      upsertWorkflowNetRun(store, run, net);
       return run;
     }
 
@@ -2801,6 +2882,18 @@ async function executeDagFromQueueInner(
   }
 
   if (run.status === "running") {
+    const nonTriggerNodes = net.nodes.filter((n) => n.type !== "trigger");
+    const completedNonTriggerCount = nonTriggerNodes.filter(
+      (n) => run.nodeStates[n.id]?.status === "done",
+    ).length;
+    if (nonTriggerNodes.length > 0 && completedNonTriggerCount === 0) {
+      run.status = "failed";
+      run.currentNodeId = null;
+      run.finishedAt = Date.now();
+      run.contextSummary = "工作流未能执行任何有效步骤（所有节点均未完成）";
+      upsertWorkflowNetRun(store, run, net);
+      return run;
+    }
     run.status = "completed";
     run.currentNodeId = null;
     run.finishedAt = Date.now();
@@ -3178,10 +3271,22 @@ export function startWorkflowNetRunAsync(
 
   const incomingTargets = new Set(net.edges.map((e) => e.to));
   const triggerNodes = net.nodes.filter((n) => n.type === "trigger").map((n) => n.id);
+  const triggerSet = new Set(triggerNodes);
+  const triggerHasOutgoing = net.edges.some((e) => triggerSet.has(e.from));
+  const nonTriggerRoots = net.nodes
+    .filter((n) => n.type !== "trigger" && !incomingTargets.has(n.id))
+    .map((n) => n.id);
   const rootNodes = net.nodes.filter((n) => !incomingTargets.has(n.id)).map((n) => n.id);
   const startNodeIds =
     triggerNodes.length > 0
-      ? triggerNodes
+      ? triggerHasOutgoing
+        ? triggerNodes
+        : [
+            ...triggerNodes,
+            ...(nonTriggerRoots.length > 0
+              ? nonTriggerRoots
+              : net.nodes.filter((n) => n.type !== "trigger").slice(0, 1).map((n) => n.id)),
+          ]
       : rootNodes.length > 0
         ? rootNodes
         : net.nodes[0]
@@ -3261,10 +3366,22 @@ export async function startWorkflowNetRun(
 
   const incomingTargets = new Set(net.edges.map((e) => e.to));
   const triggerNodes = net.nodes.filter((n) => n.type === "trigger").map((n) => n.id);
+  const triggerSet = new Set(triggerNodes);
+  const triggerHasOutgoing = net.edges.some((e) => triggerSet.has(e.from));
+  const nonTriggerRoots = net.nodes
+    .filter((n) => n.type !== "trigger" && !incomingTargets.has(n.id))
+    .map((n) => n.id);
   const rootNodes = net.nodes.filter((n) => !incomingTargets.has(n.id)).map((n) => n.id);
   const startNodeIds =
     triggerNodes.length > 0
-      ? triggerNodes
+      ? triggerHasOutgoing
+        ? triggerNodes
+        : [
+            ...triggerNodes,
+            ...(nonTriggerRoots.length > 0
+              ? nonTriggerRoots
+              : net.nodes.filter((n) => n.type !== "trigger").slice(0, 1).map((n) => n.id)),
+          ]
       : rootNodes.length > 0
         ? rootNodes
         : net.nodes[0]
@@ -3324,7 +3441,8 @@ export async function startEphemeralWorkflowNetRun(
   if (sanitizedNodes.length === 0) {
     return { ok: false, status: 400, error: "Ephemeral Workflow Net requires at least one node" };
   }
-  const nodes: WorkflowNetNode[] = sanitizedNodes.some((n) => n.type === "trigger")
+  const hadTrigger = sanitizedNodes.some((n) => n.type === "trigger");
+  const nodes: WorkflowNetNode[] = hadTrigger
     ? sanitizedNodes
     : [
         {
@@ -3342,6 +3460,17 @@ export async function startEphemeralWorkflowNetRun(
     edges = [];
     for (let i = 1; i < nodes.length; i += 1) {
       edges.push({ id: `e_${i}`, from: nodes[i - 1]!.id, to: nodes[i]!.id });
+    }
+  } else if (!hadTrigger && edges.length > 0) {
+    // Auto-connect prepended n_trigger to all non-trigger root nodes so they never stay pending!
+    const hasTriggerEdge = edges.some((e) => e.from === "n_trigger");
+    if (!hasTriggerEdge) {
+      const incoming = new Set(edges.map((e) => e.to));
+      const rootNonTriggers = sanitizedNodes.filter((n) => !incoming.has(n.id));
+      const targets = rootNonTriggers.length > 0 ? rootNonTriggers : sanitizedNodes.slice(0, 1);
+      for (let i = 0; i < targets.length; i += 1) {
+        edges.unshift({ id: `e_trig_${i + 1}`, from: "n_trigger", to: targets[i]!.id });
+      }
     }
   }
   const now = Date.now();

@@ -1,16 +1,22 @@
-import type {
-  AiEngineId,
-  Bot,
-  InboxItem,
-  LiveTaskCardPayload,
-  Message,
-  ProposedWorkflowMode,
-  ProposedWorkflowNodeKind,
-  ProposedWorkflowNotifySpec,
-  ProposedWorkflowSpec,
-  ProposedWorkflowStepSpec,
-  TaskLineItem,
-  WorkflowExecutionMode,
+import {
+  compileSkillForModel,
+  type AiEngineId,
+  type Bot,
+  type InboxItem,
+  type LiveTaskCardPayload,
+  type Message,
+  type ProposedWorkflowBlindDecisionMode,
+  type ProposedWorkflowExecuteMode,
+  type ProposedWorkflowMode,
+  type ProposedWorkflowNodeKind,
+  type ProposedWorkflowNotifySpec,
+  type ProposedWorkflowPlanMode,
+  type ProposedWorkflowSpec,
+  type ProposedWorkflowStepSpec,
+  type ProposedWorkflowVerifyMode,
+  type ProposedWorkflowWaveSpec,
+  type TaskLineItem,
+  type WorkflowExecutionMode,
 } from "@3pace/shared";
 import type { ThreePaceStore } from "../db.ts";
 import { makeId } from "../permissions.ts";
@@ -79,6 +85,35 @@ export interface NormalizedWorkflowWave {
   steps: NormalizedWorkflowWaveStep[];
 }
 
+function parseBlindDecisionMode(v: unknown): ProposedWorkflowBlindDecisionMode | undefined {
+  return v === "user_pick" || v === "ai_auto" ? v : undefined;
+}
+
+function parsePlanMode(v: unknown): ProposedWorkflowPlanMode | undefined {
+  return v === "skip" || v === "light" || v === "design" ? v : undefined;
+}
+
+function parseExecuteMode(v: unknown): ProposedWorkflowExecuteMode | undefined {
+  return v === "direct" || v === "tdd" || v === "readonly" ? v : undefined;
+}
+
+function parseVerifyMode(v: unknown): ProposedWorkflowVerifyMode | undefined {
+  return v === "self" || v === "independent" ? v : undefined;
+}
+
+function parseMaxRetries(v: unknown): number | undefined {
+  if (typeof v === "number" && Number.isFinite(v)) {
+    return Math.max(0, Math.min(20, Math.floor(v)));
+  }
+  return undefined;
+}
+
+function parseStringList(v: unknown): string[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  const list = v.map((item) => String(item ?? "").trim()).filter(Boolean);
+  return list.length > 0 ? list : undefined;
+}
+
 function parseSingleWorkflowStep(
   rawItem: unknown,
   fallbackIndex: number,
@@ -109,11 +144,8 @@ function parseSingleWorkflowStep(
   const nodeKind = VALID_NODE_KINDS.has(rawKind as ProposedWorkflowNodeKind)
     ? (rawKind as ProposedWorkflowNodeKind)
     : undefined;
-  const thinkingModules = Array.isArray(s.thinkingModules)
-    ? s.thinkingModules
-        .map((m) => String(m ?? "").trim())
-        .filter(Boolean)
-    : undefined;
+  const thinkingModules = parseStringList(s.thinkingModules);
+  const skills = parseStringList(s.skills);
   const rawEffort =
     typeof s.effort === "string" && s.effort.trim()
       ? s.effort.trim()
@@ -122,13 +154,23 @@ function parseSingleWorkflowStep(
         : undefined;
   const rawEngine =
     typeof s.engine === "string" && s.engine.trim() ? (s.engine.trim() as AiEngineId) : undefined;
+  const blindDecisionMode = parseBlindDecisionMode(s.blindDecisionMode);
+  const planMode = parsePlanMode(s.planMode);
+  const executeMode = parseExecuteMode(s.executeMode);
+  const verifyMode = parseVerifyMode(s.verifyMode);
+  const verifyModel =
+    typeof s.verifyModel === "string" && s.verifyModel.trim() ? s.verifyModel.trim() : undefined;
+  const verifyBotName =
+    typeof s.verifyBotName === "string" && s.verifyBotName.trim() ? s.verifyBotName.trim() : undefined;
+  const maxRetries = parseMaxRetries(s.maxRetries);
 
   return {
     id: typeof s.id === "string" && s.id.trim() ? s.id.trim() : makeId("st"),
     title: stepTitle,
     ...(typeof s.role === "string" && s.role.trim() ? { role: s.role.trim() } : {}),
     instruction,
-    ...(thinkingModules && thinkingModules.length > 0 ? { thinkingModules } : {}),
+    ...(thinkingModules ? { thinkingModules } : {}),
+    ...(skills ? { skills } : {}),
     ...(rawEngine ? { engine: rawEngine } : {}),
     ...(typeof s.model === "string" && s.model.trim() ? { model: s.model.trim() } : {}),
     ...(rawEffort ? { effort: rawEffort } : {}),
@@ -136,6 +178,13 @@ function parseSingleWorkflowStep(
       ? { targetBotName: s.targetBotName.trim() }
       : {}),
     ...(nodeKind ? { nodeKind } : {}),
+    ...(blindDecisionMode ? { blindDecisionMode } : {}),
+    ...(planMode ? { planMode } : {}),
+    ...(executeMode ? { executeMode } : {}),
+    ...(verifyMode ? { verifyMode } : {}),
+    ...(verifyModel ? { verifyModel } : {}),
+    ...(verifyBotName ? { verifyBotName } : {}),
+    ...(maxRetries !== undefined ? { maxRetries } : {}),
     waveIndex: waveMeta?.index ?? 1,
     waveName: waveMeta?.name ?? "",
   };
@@ -243,6 +292,27 @@ export function normalizeProposedWorkflowSpec(
     }
   }
 
+  const blindDecisionMode = parseBlindDecisionMode(obj.blindDecisionMode);
+  const planMode = parsePlanMode(obj.planMode);
+  const executeMode = parseExecuteMode(obj.executeMode);
+  const verifyMode = parseVerifyMode(obj.verifyMode);
+  const verifyModel =
+    typeof obj.verifyModel === "string" && obj.verifyModel.trim() ? obj.verifyModel.trim() : undefined;
+  const verifyBotName =
+    typeof obj.verifyBotName === "string" && obj.verifyBotName.trim()
+      ? obj.verifyBotName.trim()
+      : undefined;
+  const maxRetries = parseMaxRetries(obj.maxRetries);
+  const skills = parseStringList(obj.skills);
+  const thinkingModules = parseStringList(obj.thinkingModules);
+  const preservedWaves: ProposedWorkflowWaveSpec[] | undefined = normalizedWaves
+    ? normalizedWaves.map((w) => ({
+        name: w.name,
+        mode: w.mode,
+        steps: w.steps.map(({ engine: _e, waveIndex: _wi, waveName: _wn, ...specStep }) => specStep),
+      }))
+    : undefined;
+
   return {
     ok: true,
     spec: {
@@ -250,7 +320,17 @@ export function normalizeProposedWorkflowSpec(
       title,
       ...(summary ? { summary } : {}),
       steps,
+      ...(preservedWaves ? { waves: preservedWaves } : {}),
       ...(notifyOnComplete ? { notifyOnComplete } : {}),
+      ...(blindDecisionMode ? { blindDecisionMode } : {}),
+      ...(planMode ? { planMode } : {}),
+      ...(executeMode ? { executeMode } : {}),
+      ...(verifyMode ? { verifyMode } : {}),
+      ...(verifyModel ? { verifyModel } : {}),
+      ...(verifyBotName ? { verifyBotName } : {}),
+      ...(maxRetries !== undefined ? { maxRetries } : {}),
+      ...(skills ? { skills } : {}),
+      ...(thinkingModules ? { thinkingModules } : {}),
     },
     ...(normalizedWaves ? { waves: normalizedWaves } : {}),
   };
@@ -289,7 +369,148 @@ function resolveLeadBot(store: ThreePaceStore, threadId: string, botId?: string)
   return snap.bots[0];
 }
 
-function buildCompiledWorkflowPrompt(spec: ProposedWorkflowSpec): string {
+const MAX_INJECTED_SKILL_CHARS = 4000;
+
+function collectStepSkillKeys(
+  spec: ProposedWorkflowSpec,
+  step?: ProposedWorkflowStepSpec,
+): string[] {
+  const keys: string[] = [];
+  const pushAll = (arr?: string[]) => {
+    if (!Array.isArray(arr)) return;
+    for (const item of arr) {
+      const k = String(item ?? "").trim();
+      if (k && !keys.includes(k)) keys.push(k);
+    }
+  };
+  pushAll(spec.skills);
+  pushAll(spec.thinkingModules);
+  if (step) {
+    pushAll(step.skills);
+    pushAll(step.thinkingModules);
+  }
+  return keys;
+}
+
+export function resolveSkillPromptBlocks(
+  store: ThreePaceStore | undefined,
+  skillKeys: string[],
+  model?: string | null,
+  engine?: AiEngineId | null,
+): string {
+  if (!skillKeys.length) return "";
+  const allSkills = store ? (store.getSnapshot().skills ?? []) : [];
+  const matchedBlocks: string[] = [];
+  const seenSkillIds = new Set<string>();
+  const unresolved: string[] = [];
+
+  for (const rawKey of skillKeys) {
+    const needle = rawKey.trim().toLowerCase();
+    if (!needle) continue;
+    const found = allSkills.find(
+      (sk) =>
+        sk.id.trim().toLowerCase() === needle ||
+        sk.slug.trim().toLowerCase() === needle ||
+        sk.name.trim().toLowerCase() === needle,
+    );
+    if (!found) {
+      unresolved.push(rawKey);
+      continue;
+    }
+    if (seenSkillIds.has(found.id)) continue;
+    seenSkillIds.add(found.id);
+    const compiled = compileSkillForModel(found, model, engine).trim();
+    if (!compiled) continue;
+    const bounded =
+      compiled.length > MAX_INJECTED_SKILL_CHARS
+        ? `${compiled.slice(0, MAX_INJECTED_SKILL_CHARS).trimEnd()}\n... (truncated)`
+        : compiled;
+    matchedBlocks.push(`[Injected Skill: ${found.name} (${found.slug || found.id})]\n${bounded}`);
+  }
+
+  if (unresolved.length > 0 && matchedBlocks.length === 0) {
+    return `[Thinking Modules / Skills: ${unresolved.join(", ")}]`;
+  }
+  if (unresolved.length > 0) {
+    matchedBlocks.push(`[Additional Skills: ${unresolved.join(", ")}]`);
+  }
+  return matchedBlocks.join("\n\n");
+}
+
+function buildExecutionLifecycleDirectives(
+  spec: ProposedWorkflowSpec,
+  step?: ProposedWorkflowStepSpec,
+): string[] {
+  const directives: string[] = [];
+  const planMode = step?.planMode ?? spec.planMode;
+  const executeMode = step?.executeMode ?? spec.executeMode;
+  const verifyMode = step?.verifyMode ?? spec.verifyMode;
+  const verifyModel = step?.verifyModel ?? spec.verifyModel;
+  const verifyBotName = step?.verifyBotName ?? spec.verifyBotName;
+  const blindDecisionMode = step?.blindDecisionMode ?? spec.blindDecisionMode;
+  const maxRetries = step?.maxRetries ?? spec.maxRetries;
+
+  if (planMode === "design") {
+    directives.push(
+      "[Plan Mode: design] First perform a thorough read-only architecture/design pass covering module boundaries, contracts, and edge cases before writing code.",
+    );
+  } else if (planMode === "light") {
+    directives.push(
+      "[Plan Mode: light] Draft a concise implementation checklist before editing files.",
+    );
+  } else if (planMode === "skip") {
+    directives.push("[Plan Mode: skip] Skip upfront design ceremony and proceed directly to execution.");
+  }
+
+  if (executeMode === "tdd") {
+    directives.push(
+      "[Execute Mode: tdd] Follow strict Red-Green-Refactor TDD: write failing tests first, implement the minimal passing solution, then refactor while keeping tests green.",
+    );
+  } else if (executeMode === "readonly") {
+    directives.push(
+      "[Execute Mode: readonly] Read-only analysis only: inspect, audit, and report findings without modifying workspace files.",
+    );
+  } else if (executeMode === "direct") {
+    directives.push("[Execute Mode: direct] Implement changes directly and verify cleanly.");
+  }
+
+  if (verifyMode === "independent") {
+    const verifier = [verifyBotName ? `bot=${verifyBotName}` : null, verifyModel ? `model=${verifyModel}` : null]
+      .filter(Boolean)
+      .join(", ");
+    directives.push(
+      `[Verify Mode: independent${verifier ? ` (${verifier})` : ""}] Prepare clear verification evidence and diff summary for independent review/verification.`,
+    );
+  } else if (verifyMode === "self") {
+    directives.push(
+      "[Verify Mode: self] Run self-verification (typecheck/tests/sanity checks) before finishing and report concrete results.",
+    );
+  }
+
+  if (blindDecisionMode === "user_pick") {
+    directives.push(
+      "[Blind Decision Mode: user_pick] Present candidate outputs neutrally so the user can pick the winner.",
+    );
+  } else if (blindDecisionMode === "ai_auto") {
+    directives.push(
+      "[Blind Decision Mode: ai_auto] Evaluate candidate outputs objectively and select the strongest solution automatically.",
+    );
+  }
+
+  if (typeof maxRetries === "number" && maxRetries > 0) {
+    directives.push(
+      `[Max Retries: ${maxRetries}] If verification fails, diagnose root cause and retry up to ${maxRetries} times before escalating.`,
+    );
+  }
+
+  return directives;
+}
+
+export function buildCompiledWorkflowPrompt(
+  spec: ProposedWorkflowSpec,
+  store?: ThreePaceStore,
+  leadBot?: Bot,
+): string {
   const lines: string[] = [
     `[Compiled Workflow Execution · mode=${spec.mode}]`,
     `Title: ${spec.title}`,
@@ -297,6 +518,31 @@ function buildCompiledWorkflowPrompt(spec: ProposedWorkflowSpec): string {
   if (spec.summary) {
     lines.push(`Summary: ${spec.summary}`);
   }
+
+  const topDirectives = buildExecutionLifecycleDirectives(spec);
+  if (topDirectives.length > 0) {
+    lines.push("", "Execution Lifecycle:", ...topDirectives);
+  }
+
+  const allSkillKeys: string[] = [];
+  for (const k of collectStepSkillKeys(spec)) {
+    if (!allSkillKeys.includes(k)) allSkillKeys.push(k);
+  }
+  for (const s of spec.steps) {
+    for (const k of collectStepSkillKeys({ ...spec, skills: undefined, thinkingModules: undefined }, s)) {
+      if (!allSkillKeys.includes(k)) allSkillKeys.push(k);
+    }
+  }
+  const injectedSkillsBlock = resolveSkillPromptBlocks(
+    store,
+    allSkillKeys,
+    leadBot?.model,
+    leadBot?.engine,
+  );
+  if (injectedSkillsBlock) {
+    lines.push("", injectedSkillsBlock);
+  }
+
   lines.push("", "Steps:");
   for (let i = 0; i < spec.steps.length; i += 1) {
     const s = spec.steps[i]!;
@@ -306,7 +552,10 @@ function buildCompiledWorkflowPrompt(spec: ProposedWorkflowSpec): string {
     if (s.model) meta.push(`model=${s.model}`);
     if (s.effort) meta.push(`effort=${s.effort}`);
     if (s.targetBotName) meta.push(`targetBot=${s.targetBotName}`);
-    if (s.thinkingModules?.length) meta.push(`thinking=${s.thinkingModules.join(",")}`);
+    if (s.executeMode) meta.push(`execute=${s.executeMode}`);
+    if (s.verifyMode) meta.push(`verify=${s.verifyMode}`);
+    const stepSkills = [...(s.skills ?? []), ...(s.thinkingModules ?? [])];
+    if (stepSkills.length) meta.push(`skills=${Array.from(new Set(stepSkills)).join(",")}`);
     const metaSuffix = meta.length > 0 ? ` (${meta.join(" · ")})` : "";
     lines.push(`${i + 1}. ${s.title}${metaSuffix}`);
     lines.push(`   ${s.instruction}`);
@@ -414,7 +663,7 @@ export function proposeWorkflow(
 
   const now = Date.now();
   const taskLineId = makeId("tl");
-  const cardMessageId = makeId("msg");
+  let cardMessageId = makeId("msg");
   const cardMode = mapProposedModeToCardMode(spec.mode);
 
   const liveTaskCard: LiveTaskCardPayload = {
@@ -436,51 +685,87 @@ export function proposeWorkflow(
     proposedWorkflow: spec,
   };
 
-  const cardMsg: Message = {
-    id: cardMessageId,
-    threadId,
-    role: "bot",
-    senderBotId: leadBotId,
-    senderName: leadBotName,
-    kind: "task_card",
-    text: spec.summary ? `${spec.title} — ${spec.summary}` : `待开工工作流：${spec.title}`,
-    liveTaskCard,
-    createdAt: now,
-  };
+  const fallbackProposalText = spec.summary
+    ? `${spec.title} — ${spec.summary}`
+    : `待开工工作流：${spec.title}`;
 
-  const taskLine: TaskLineItem = {
-    id: taskLineId,
-    threadId,
-    title: spec.title,
-    status: "waiting_user",
-    leadBotId,
-    steps: liveTaskCard.steps!.map((s) => ({
-      id: s.id,
-      title: s.title,
-      status: "pending",
-      assigneeName: leadBotName,
-    })),
-    subagents: [],
-    liveTaskCard,
-    cardMessageId,
-    createdAt: now,
-    updatedAt: now,
-  };
+  let emittedMsg: Message | undefined;
 
   store.mutate("workflow_proposed", (draft, helpers) => {
     draft.taskLines ??= [];
-    draft.taskLines.unshift(taskLine);
-    (draft.messagesByThread[threadId] ??= []).push(cardMsg);
-    const t = draft.threads.find((th) => th.id === threadId);
-    if (t) {
-      t.hidden = false;
-      t.lastMessagePreview = cardMsg.text.slice(0, 120);
-      t.lastMessageAt = now;
+    const threadMsgs = (draft.messagesByThread[threadId] ??= []);
+
+    // Single-Bubble Discussion Proposal: attach liveTaskCard onto lead bot's just-created reply bubble (within 90s)
+    let attachTarget: Message | undefined;
+    for (let i = threadMsgs.length - 1; i >= 0; i -= 1) {
+      const m = threadMsgs[i]!;
+      if (now - m.createdAt > 90_000) break;
+      if (
+        m.role === "bot" &&
+        m.senderBotId === leadBotId &&
+        !m.liveTaskCard &&
+        !m.actionCard
+      ) {
+        attachTarget = m;
+        break;
+      }
     }
-    helpers.emitMessage(cardMsg);
+
+    if (attachTarget) {
+      cardMessageId = attachTarget.id;
+      attachTarget.liveTaskCard = structuredClone(liveTaskCard);
+      if (!attachTarget.text.trim()) {
+        attachTarget.text = fallbackProposalText;
+      }
+      helpers.emitMessage(attachTarget);
+      emittedMsg = structuredClone(attachTarget);
+    } else {
+      const cardMsg: Message = {
+        id: cardMessageId,
+        threadId,
+        role: "bot",
+        senderBotId: leadBotId,
+        senderName: leadBotName,
+        kind: "task_card",
+        text: fallbackProposalText,
+        liveTaskCard: structuredClone(liveTaskCard),
+        createdAt: now,
+      };
+      threadMsgs.push(cardMsg);
+      const t = draft.threads.find((th) => th.id === threadId);
+      if (t) {
+        t.hidden = false;
+        t.lastMessagePreview = cardMsg.text.slice(0, 120);
+        t.lastMessageAt = now;
+      }
+      helpers.emitMessage(cardMsg);
+      emittedMsg = structuredClone(cardMsg);
+    }
+
+    const taskLine: TaskLineItem = {
+      id: taskLineId,
+      threadId,
+      title: spec.title,
+      status: "waiting_user",
+      leadBotId,
+      steps: liveTaskCard.steps!.map((s) => ({
+        id: s.id,
+        title: s.title,
+        status: "pending",
+        assigneeName: leadBotName,
+      })),
+      subagents: [],
+      liveTaskCard,
+      cardMessageId,
+      createdAt: now,
+      updatedAt: now,
+    };
+    draft.taskLines.unshift(taskLine);
   });
 
-  pushMessageToP2pIfRegistered(store, threadId, cardMsg);
+  if (emittedMsg) {
+    pushMessageToP2pIfRegistered(store, threadId, emittedMsg);
+  }
 
   return {
     ok: true,
@@ -542,10 +827,27 @@ export function patchProposedWorkflow(
     title: sourceObj.title ?? baseSpec.title,
     summary: sourceObj.summary !== undefined ? sourceObj.summary : baseSpec.summary,
     steps: Array.isArray(sourceObj.steps) ? sourceObj.steps : baseSpec.steps,
+    waves: Array.isArray(sourceObj.waves) ? sourceObj.waves : baseSpec.waves,
     notifyOnComplete:
       sourceObj.notifyOnComplete !== undefined
         ? sourceObj.notifyOnComplete
         : baseSpec.notifyOnComplete,
+    blindDecisionMode:
+      sourceObj.blindDecisionMode !== undefined
+        ? sourceObj.blindDecisionMode
+        : baseSpec.blindDecisionMode,
+    planMode: sourceObj.planMode !== undefined ? sourceObj.planMode : baseSpec.planMode,
+    executeMode: sourceObj.executeMode !== undefined ? sourceObj.executeMode : baseSpec.executeMode,
+    verifyMode: sourceObj.verifyMode !== undefined ? sourceObj.verifyMode : baseSpec.verifyMode,
+    verifyModel: sourceObj.verifyModel !== undefined ? sourceObj.verifyModel : baseSpec.verifyModel,
+    verifyBotName:
+      sourceObj.verifyBotName !== undefined ? sourceObj.verifyBotName : baseSpec.verifyBotName,
+    maxRetries: sourceObj.maxRetries !== undefined ? sourceObj.maxRetries : baseSpec.maxRetries,
+    skills: sourceObj.skills !== undefined ? sourceObj.skills : baseSpec.skills,
+    thinkingModules:
+      sourceObj.thinkingModules !== undefined
+        ? sourceObj.thinkingModules
+        : baseSpec.thinkingModules,
   };
 
   const normalized = normalizeProposedWorkflowSpec(mergedRaw);
@@ -595,9 +897,11 @@ export function patchProposedWorkflow(
       (tl.cardMessageId ? msgs.find((m) => m.id === tl.cardMessageId) : undefined) ??
       msgs.find((m) => m.liveTaskCard?.taskLineId === taskLineId);
     if (cardMsg) {
-      cardMsg.text = nextSpec.summary
-        ? `${nextSpec.title} — ${nextSpec.summary}`
-        : `待开工工作流：${nextSpec.title}`;
+      if (cardMsg.kind === "task_card" || !cardMsg.text.trim()) {
+        cardMsg.text = nextSpec.summary
+          ? `${nextSpec.title} — ${nextSpec.summary}`
+          : `待开工工作流：${nextSpec.title}`;
+      }
       cardMsg.liveTaskCard = structuredClone(tl.liveTaskCard);
       helpers.emitMessage(cardMsg);
       updatedMsg = structuredClone(cardMsg);
@@ -714,8 +1018,18 @@ function dispatchWorkflowWavesSequentially(
 
   const buildStepTaskPrompt = (step: NormalizedWorkflowWaveStep): string => {
     const parts: string[] = [];
-    if (step.thinkingModules?.length) {
-      parts.push(`[Thinking Modules: ${step.thinkingModules.join(", ")}]`);
+    const lifecycleDirectives = buildExecutionLifecycleDirectives(spec, step);
+    if (lifecycleDirectives.length > 0) {
+      parts.push(lifecycleDirectives.join("\n"));
+    }
+    const skillBlock = resolveSkillPromptBlocks(
+      store,
+      collectStepSkillKeys(spec, step),
+      step.model ?? leadBot.model,
+      step.engine ?? leadBot.engine,
+    );
+    if (skillBlock) {
+      parts.push(skillBlock);
     }
     if (accumulatedWaveSummaries.length > 0) {
       parts.push(`[Previous Wave Outputs]\n${accumulatedWaveSummaries.join("\n\n").slice(0, 6000)}`);
@@ -967,7 +1281,9 @@ export function compileAndDispatchWorkflow(
         (existingTl.cardMessageId ? msgs.find((m) => m.id === existingTl.cardMessageId) : undefined) ??
         msgs.find((m) => m.liveTaskCard?.taskLineId === taskLineId);
       if (existingMsg) {
-        existingMsg.text = spec.summary ? `${spec.title} — ${spec.summary}` : spec.title;
+        if (existingMsg.kind === "task_card" || !existingMsg.text.trim()) {
+          existingMsg.text = spec.summary ? `${spec.title} — ${spec.summary}` : spec.title;
+        }
         existingMsg.liveTaskCard = structuredClone(liveTaskCard);
         helpers.emitMessage(existingMsg);
         cardMessageId = existingMsg.id;
@@ -1026,8 +1342,52 @@ export function compileAndDispatchWorkflow(
     input.triggerAsync === true ||
     (input.triggerAsync !== false && process.env.THREE_PACE_TEST_MODE !== "1" && !process.env.VITEST);
 
+  const settleCompiledSoloCompletion = (
+    aborted: boolean,
+    finalText: string,
+  ): void => {
+    const doneAt = Date.now();
+    const isErr = aborted || /^\s*\[(error|failed)\]/i.test(finalText);
+    const updatedMsg = store.mutate("workflow_compiled_completed", (draft, helpers) => {
+      const tl = (draft.taskLines ?? []).find((t) => t.id === taskLineId);
+      if (!tl) return null;
+      tl.status = isErr ? "failed" : "done";
+      tl.progressPct = 100;
+      tl.completedAt = doneAt;
+      tl.updatedAt = doneAt;
+      for (const st of tl.steps ?? []) {
+        if (st.status === "pending" || st.status === "running") {
+          st.status = isErr ? "blocked" : "done";
+        }
+      }
+      if (tl.liveTaskCard) {
+        tl.liveTaskCard.phase = aborted ? "cancelled" : "completed";
+        tl.liveTaskCard.updatedAt = doneAt;
+        for (const cs of tl.liveTaskCard.steps ?? []) {
+          if (cs.status === "pending" || cs.status === "running") {
+            cs.status = isErr ? "failed" : "done";
+            cs.completedAt = cs.completedAt ?? doneAt;
+          }
+        }
+      }
+      const msgs = draft.messagesByThread[threadId] ?? [];
+      const cardMsg =
+        (tl.cardMessageId ? msgs.find((m) => m.id === tl.cardMessageId) : undefined) ??
+        msgs.find((m) => m.liveTaskCard?.taskLineId === taskLineId);
+      if (cardMsg && tl.liveTaskCard) {
+        cardMsg.liveTaskCard = structuredClone(tl.liveTaskCard);
+        helpers.emitMessage(cardMsg);
+        return structuredClone(cardMsg);
+      }
+      return null;
+    });
+    if (updatedMsg) {
+      pushMessageToP2pIfRegistered(store, threadId, updatedMsg);
+    }
+  };
+
   if (shouldRunAsync && createdCardMsg) {
-    const compiledPrompt = buildCompiledWorkflowPrompt(spec);
+    const compiledPrompt = buildCompiledWorkflowPrompt(spec, store, leadBot);
     const isGroup = thread.kind === "group";
 
     if (waves && waves.length > 0) {
@@ -1050,14 +1410,25 @@ export function compileAndDispatchWorkflow(
         taskLineId,
         approved: true,
         approvalRequired: false,
-        workers: spec.steps.map((s) => ({
-          role: s.role || s.title,
-          model: s.model,
-          effortLevel: s.effort as Bot["effortLevel"],
-          task: s.thinkingModules?.length
-            ? `[Thinking Modules: ${s.thinkingModules.join(", ")}]\n${s.instruction}`
-            : s.instruction,
-        })),
+        workers: spec.steps.map((s) => {
+          const workerParts: string[] = [];
+          const directives = buildExecutionLifecycleDirectives(spec, s);
+          if (directives.length > 0) workerParts.push(directives.join("\n"));
+          const skillBlock = resolveSkillPromptBlocks(
+            store,
+            collectStepSkillKeys(spec, s),
+            s.model ?? leadBot.model,
+            leadBot.engine,
+          );
+          if (skillBlock) workerParts.push(skillBlock);
+          workerParts.push(s.instruction);
+          return {
+            role: s.role || s.title,
+            model: s.model,
+            effortLevel: s.effort as Bot["effortLevel"],
+            task: workerParts.join("\n\n"),
+          };
+        }),
         ...(spec.mode === "self_claim"
           ? {
               claimTasks: spec.steps.map((s) => ({
@@ -1067,6 +1438,8 @@ export function compileAndDispatchWorkflow(
             }
           : {}),
         triggerAsync: input.triggerAsync,
+        customWorkerRunner: input.customWorkerRunner,
+        leadCustomRunner: input.leadCustomRunner,
       });
     } else if (spec.mode === "multi_bot") {
       const targetBotNames = spec.steps
@@ -1091,7 +1464,9 @@ export function compileAndDispatchWorkflow(
           allowConcurrentInThread: true,
           sessionRole: "worker",
           taskLineId,
+          customRunner: input.leadCustomRunner,
           onTurnComplete: (info) => {
+            settleCompiledSoloCompletion(info.aborted, info.finalText);
             if (!info.aborted) {
               emitWorkflowCompletionNotifications(store, spec, threadId, leadBot, info.finalText);
             }
@@ -1108,7 +1483,9 @@ export function compileAndDispatchWorkflow(
         allowConcurrentInThread: true,
         sessionRole: "worker",
         taskLineId,
+        customRunner: input.leadCustomRunner,
         onTurnComplete: (info) => {
+          settleCompiledSoloCompletion(info.aborted, info.finalText);
           if (!info.aborted) {
             emitWorkflowCompletionNotifications(store, spec, threadId, leadBot, info.finalText);
           }
@@ -1130,7 +1507,11 @@ export function compileAndDispatchWorkflow(
 export function startProposedWorkflow(
   store: ThreePaceStore,
   taskLineId: string,
-  opts?: { triggerAsync?: boolean },
+  opts?: {
+    triggerAsync?: boolean;
+    customWorkerRunner?: WorkerCustomRunner;
+    leadCustomRunner?: LeadDeliveryCustomRunner;
+  },
 ): CompileAndDispatchResult {
   const snap = store.getSnapshot();
   const tl = (snap.taskLines ?? []).find((t) => t.id === taskLineId);
@@ -1162,6 +1543,8 @@ export function startProposedWorkflow(
     forceExecute: true,
     existingTaskLineId: taskLineId,
     triggerAsync: opts?.triggerAsync,
+    customWorkerRunner: opts?.customWorkerRunner,
+    leadCustomRunner: opts?.leadCustomRunner,
   });
 }
 

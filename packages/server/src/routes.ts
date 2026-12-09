@@ -4194,7 +4194,7 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
   };
 }
 
-function normalizeMessagePostBody(body: Record<string, unknown>): Parameters<typeof postThreadMessage>[2] {
+export function normalizeMessagePostBody(body: Record<string, unknown>): Parameters<typeof postThreadMessage>[2] {
   const rawReplyToId = body.replyToId ?? body.replyToMessageId;
   const replyToId =
     typeof rawReplyToId === "string" && rawReplyToId.trim().length > 0
@@ -4206,6 +4206,8 @@ function normalizeMessagePostBody(body: Record<string, unknown>): Parameters<typ
       : undefined;
   const permissionMode =
     body.permissionMode === "discuss" ||
+    body.permissionMode === "review_each" ||
+    body.permissionMode === "default" ||
     body.permissionMode === "approval" ||
     body.permissionMode === "full_auto"
       ? body.permissionMode

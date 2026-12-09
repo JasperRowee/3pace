@@ -558,16 +558,39 @@ export type ProposedWorkflowNodeKind =
   | "miniapp"
   | "emit_doc";
 
+export type PermissionMode = "discuss" | "review_each" | "default" | "full_auto" | "approval";
+
+export type ProposedWorkflowBlindDecisionMode = "user_pick" | "ai_auto";
+export type ProposedWorkflowPlanMode = "skip" | "light" | "design";
+export type ProposedWorkflowExecuteMode = "direct" | "tdd" | "readonly";
+export type ProposedWorkflowVerifyMode = "self" | "independent";
+
 export interface ProposedWorkflowStepSpec {
   id?: string;
   title: string;
   role?: string;
   instruction: string;
   thinkingModules?: string[];
+  skills?: string[];
   model?: string;
   effort?: string;
   targetBotName?: string;
   nodeKind?: ProposedWorkflowNodeKind;
+  blindDecisionMode?: ProposedWorkflowBlindDecisionMode;
+  planMode?: ProposedWorkflowPlanMode;
+  executeMode?: ProposedWorkflowExecuteMode;
+  verifyMode?: ProposedWorkflowVerifyMode;
+  verifyModel?: string;
+  verifyBotName?: string;
+  maxRetries?: number;
+}
+
+export interface ProposedWorkflowWaveSpec {
+  name?: string;
+  title?: string;
+  mode?: "parallel" | "sequential";
+  steps?: ProposedWorkflowStepSpec[];
+  workers?: ProposedWorkflowStepSpec[];
 }
 
 export interface ProposedWorkflowNotifySpec {
@@ -581,7 +604,17 @@ export interface ProposedWorkflowSpec {
   title: string;
   summary?: string;
   steps: ProposedWorkflowStepSpec[];
+  waves?: ProposedWorkflowWaveSpec[];
   notifyOnComplete?: ProposedWorkflowNotifySpec;
+  blindDecisionMode?: ProposedWorkflowBlindDecisionMode;
+  planMode?: ProposedWorkflowPlanMode;
+  executeMode?: ProposedWorkflowExecuteMode;
+  verifyMode?: ProposedWorkflowVerifyMode;
+  verifyModel?: string;
+  verifyBotName?: string;
+  maxRetries?: number;
+  skills?: string[];
+  thinkingModules?: string[];
 }
 
 export interface LiveTaskWorkerSlot {
@@ -833,6 +866,7 @@ export interface ThreadSummary {
   compactedAt?: number | null;
   /** Message ID up to which older messages were summarized into contextSummary */
   compactedUpToMessageId?: string | null;
+  permissionMode?: PermissionMode;
 }
 
 export interface FileContextCapsule {
@@ -984,6 +1018,7 @@ export interface Message {
   notifierBadge?: string | null;
   /** Optional accent color for a notifier badge/avatar */
   notifierColor?: string | null;
+  permissionMode?: PermissionMode;
   createdAt: number;
 }
 

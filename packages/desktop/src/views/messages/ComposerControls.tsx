@@ -22,6 +22,7 @@ import {
   Check,
   ChevronDown,
   MessageSquare,
+  Shield,
   ShieldCheck,
   Zap,
 } from "lucide-react";
@@ -1228,10 +1229,23 @@ export function GroupRoutingSegmentedControl({
 }
 
 /* -------------------------------------------------------------------------- */
-/* Thread Permission Mode (3-Mode Selector: 讨论模式 / 执行审批 / 完全放行)     */
+/* Thread Permission Mode (4-Tier Selector: 讨论模式 / 每步必审 / 默认 / 完全放行) */
 /* -------------------------------------------------------------------------- */
 
-export type ThreadPermissionMode = "discuss" | "approval" | "full_auto";
+export type ThreadPermissionMode = "discuss" | "review_each" | "default" | "full_auto" | "approval";
+
+type DisplayPermissionMode = "discuss" | "review_each" | "default" | "full_auto";
+
+export function normalizeThreadPermissionMode(
+  raw: string | null | undefined,
+  fallbackDiscussionEnabled = false,
+): DisplayPermissionMode {
+  if (raw === "discuss") return "discuss";
+  if (raw === "review_each") return "review_each";
+  if (raw === "default" || raw === "approval") return "default";
+  if (raw === "full_auto") return "full_auto";
+  return fallbackDiscussionEnabled ? "discuss" : "default";
+}
 
 const PERMISSION_MODE_STORAGE_PREFIX = "3pace.thread.permissionMode.";
 
@@ -1242,14 +1256,20 @@ export function readThreadPermissionMode(
   if (typeof window !== "undefined" && threadId) {
     try {
       const stored = window.localStorage.getItem(`${PERMISSION_MODE_STORAGE_PREFIX}${threadId}`);
-      if (stored === "discuss" || stored === "approval" || stored === "full_auto") {
-        return stored;
+      if (
+        stored === "discuss" ||
+        stored === "review_each" ||
+        stored === "default" ||
+        stored === "approval" ||
+        stored === "full_auto"
+      ) {
+        return normalizeThreadPermissionMode(stored, fallbackDiscussionEnabled);
       }
     } catch {
       // ignore storage errors
     }
   }
-  return fallbackDiscussionEnabled ? "discuss" : "approval";
+  return fallbackDiscussionEnabled ? "discuss" : "default";
 }
 
 export function writeThreadPermissionMode(
@@ -1258,31 +1278,39 @@ export function writeThreadPermissionMode(
 ): void {
   if (typeof window === "undefined" || !threadId) return;
   try {
-    window.localStorage.setItem(`${PERMISSION_MODE_STORAGE_PREFIX}${threadId}`, mode);
+    window.localStorage.setItem(
+      `${PERMISSION_MODE_STORAGE_PREFIX}${threadId}`,
+      normalizeThreadPermissionMode(mode),
+    );
   } catch {
     // ignore storage errors
   }
 }
 
 const PERMISSION_MODE_OPTIONS: ReadonlyArray<{
-  value: ThreadPermissionMode;
+  value: DisplayPermissionMode;
   label: string;
   description: string;
 }> = [
   {
     value: "discuss",
     label: "讨论模式",
-    description: "只读聊方案，不改文件，聊清后点开工",
+    description: "只读聊需求，方案对齐后出工作流卡（说「开始」或点按钮开工）",
   },
   {
-    value: "approval",
-    label: "执行审批",
-    description: "改文件或高风险操作前先发审批卡",
+    value: "review_each",
+    label: "每步必审",
+    description: "每次非只读工具调用均需你批准",
+  },
+  {
+    value: "default",
+    label: "默认",
+    description: "常规操作自动跑，敏感操作停下来问",
   },
   {
     value: "full_auto",
     label: "完全放行",
-    description: "直接动手执行，不弹审批确认",
+    description: "全部操作直接放行",
   },
 ];
 
@@ -1295,10 +1323,14 @@ function PermissionModeIcon({
   size?: number;
   className?: string;
 }) {
-  if (mode === "discuss") {
+  const norm = normalizeThreadPermissionMode(mode);
+  if (norm === "discuss") {
     return <MessageSquare size={size} strokeWidth={1.85} className={cn("shrink-0", className)} />;
   }
-  if (mode === "full_auto") {
+  if (norm === "review_each") {
+    return <Shield size={size} strokeWidth={1.85} className={cn("shrink-0", className)} />;
+  }
+  if (norm === "full_auto") {
     return <Zap size={size} strokeWidth={1.85} className={cn("shrink-0", className)} />;
   }
   return <ShieldCheck size={size} strokeWidth={1.85} className={cn("shrink-0", className)} />;
@@ -1373,7 +1405,7 @@ function PermissionModePopover({
         权限
       </div>
       {PERMISSION_MODE_OPTIONS.map((opt) => {
-        const selected = value === opt.value;
+        const selected = normalizeThreadPermissionMode(value) === opt.value;
         return (
           <button
             key={opt.value}
@@ -1476,12 +1508,14 @@ export function ComposerControls({
   const [dmModelAnchor, setDmModelAnchor] = useState<{ x: number; y: number } | null>(null);
   const [permAnchor, setPermAnchor] = useState<{ x: number; y: number } | null>(null);
 
-  const effectivePermissionMode: ThreadPermissionMode =
-    permissionMode ?? readThreadPermissionMode(threadId, Boolean(discussion.enabled));
+  const effectivePermissionMode: DisplayPermissionMode = normalizeThreadPermissionMode(
+    permissionMode ?? readThreadPermissionMode(threadId, Boolean(discussion.enabled)),
+    Boolean(discussion.enabled),
+  );
 
   const currentPermOption =
     PERMISSION_MODE_OPTIONS.find((o) => o.value === effectivePermissionMode) ??
-    PERMISSION_MODE_OPTIONS[1]!;
+    PERMISSION_MODE_OPTIONS[2]!;
 
   const dmModelLabel = useMemo(() => {
     if (!dmBot) return "";

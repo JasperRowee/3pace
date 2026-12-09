@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { LiveTaskBlindResult, LiveTaskCardPayload, WorkflowExecutionMode } from "@3pace/shared";
 import {
   AlertCircle,
@@ -119,6 +119,13 @@ export function MobileLiveTaskCard({
   const [localWinnerId, setLocalWinnerId] = useState<string | null>(null);
   const [localSavedRef, setLocalSavedRef] = useState<boolean>(false);
   const [expanded, setExpanded] = useState(card.phase !== "completed");
+  const prevPhaseRef = useRef(card.phase);
+  useEffect(() => {
+    if (prevPhaseRef.current !== "completed" && card.phase === "completed") {
+      setExpanded(false);
+    }
+    prevPhaseRef.current = card.phase;
+  }, [card.phase]);
   const [blindSheetOpen, setBlindSheetOpen] = useState(false);
   const [activeContenderIdx, setActiveContenderIdx] = useState(0);
   const [addTaskOpen, setAddTaskOpen] = useState(false);
@@ -442,8 +449,8 @@ export function MobileLiveTaskCard({
           </div>
         </div>
 
-        {/* Progress Hairline */}
-        {totalCount > 0 && (
+        {/* Progress Hairline (hidden when completed & collapsed into a single summary row) */}
+        {totalCount > 0 && (expanded || card.phase !== "completed") && (
           <div
             style={{
               height: 2,

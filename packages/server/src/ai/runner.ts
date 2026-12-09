@@ -1207,7 +1207,15 @@ export function resolveBotAutoApprove(
   return true;
 }
 
-export type TurnPermissionMode = "discuss" | "approval" | "full_auto";
+export type TurnPermissionMode = "discuss" | "review_each" | "default" | "approval" | "full_auto";
+
+function isApprovalTierPermissionMode(mode?: TurnPermissionMode): boolean {
+  return mode === "review_each" || mode === "default" || mode === "approval";
+}
+
+function isNonDiscussPermissionMode(mode?: TurnPermissionMode): boolean {
+  return mode === "review_each" || mode === "default" || mode === "approval" || mode === "full_auto";
+}
 
 export function resolveEffectiveWorkflowTopMode(
   group?: Group | null,
@@ -1233,10 +1241,7 @@ export function resolveEffectiveWorkflowTopMode(
   ) {
     return overrides.workflowTopMode;
   }
-  if (
-    overrides?.permissionMode !== "approval" &&
-    overrides?.permissionMode !== "full_auto"
-  ) {
+  if (!isNonDiscussPermissionMode(overrides?.permissionMode)) {
     if (overrides?.discussion?.enabled) return "discuss";
     if (
       group?.workflowTopMode === "none" ||
@@ -1250,12 +1255,12 @@ export function resolveEffectiveWorkflowTopMode(
     group?.workflowTopMode === "none" ||
     group?.workflowTopMode === "execute"
   ) {
-    if (overrides.permissionMode === "full_auto") {
+    if (overrides?.permissionMode === "full_auto") {
       return group.workflowTopMode;
     }
   }
   const hasExecuteConfig = Boolean(
-    overrides?.permissionMode === "approval" ||
+    isApprovalTierPermissionMode(overrides?.permissionMode) ||
       overrides?.rhythm ||
       group?.activeRhythmId ||
       (overrides?.workflowMode && overrides.workflowMode !== "chat") ||
@@ -1304,7 +1309,7 @@ export function resolveTurnWorkflowSnapshot(
       approvalMode:
         overrides?.permissionMode === "full_auto" || overrides?.requirePlanApproval === false
           ? "off"
-          : overrides?.permissionMode === "approval" || overrides?.requirePlanApproval === true
+          : isApprovalTierPermissionMode(overrides?.permissionMode) || overrides?.requirePlanApproval === true
             ? "on"
             : group?.approvalPolicy === "strict"
               ? "on"
@@ -1390,7 +1395,7 @@ export function resolveTurnWorkflowSnapshot(
   const effectiveRequireApprovalOverride: boolean | undefined =
     overrides?.permissionMode === "full_auto"
       ? false
-      : overrides?.permissionMode === "approval"
+      : isApprovalTierPermissionMode(overrides?.permissionMode)
         ? true
         : overrides?.requirePlanApproval;
   const effectiveRequireApproval = isExplicitChatMode
@@ -6101,7 +6106,7 @@ export function startThreadAiRun(
         workflowTopMode: "discuss",
         approvalMode: "auto",
       };
-    } else if (params.permissionMode === "approval") {
+    } else if (isApprovalTierPermissionMode(params.permissionMode)) {
       rawWfSnap = {
         ...rawWfSnap,
         workflowTopMode: rawWfSnap.workflowTopMode === "discuss" ? "execute" : rawWfSnap.workflowTopMode,
@@ -6118,6 +6123,7 @@ export function startThreadAiRun(
     const isPlainReadOnlyTurn =
       isFrontSession ||
       (!isDeliveryTurn &&
+        params.permissionMode !== "review_each" &&
         isReadOnlyQueryPrompt(rawUserRequest) &&
         (rawWfSnap.mode === "solo" || rawWfSnap.mode === "auto"));
     const wfSnap: TurnWorkflowSnapshot =
@@ -6501,7 +6507,7 @@ export function startThreadAiRun(
     ? true
     : params.permissionMode === "discuss"
       ? true
-      : params.permissionMode === "approval" || params.permissionMode === "full_auto"
+      : isNonDiscussPermissionMode(params.permissionMode)
         ? false
         : typeof params.readOnly === "boolean"
           ? params.readOnly
@@ -6511,7 +6517,7 @@ export function startThreadAiRun(
       ? params.autoApprove
       : params.permissionMode === "full_auto"
         ? true
-        : params.permissionMode === "discuss" || params.permissionMode === "approval"
+        : params.permissionMode === "discuss" || isApprovalTierPermissionMode(params.permissionMode)
           ? false
           : undefined;
   const snapForCtx = store.getSnapshot();
@@ -6533,6 +6539,9 @@ export function startThreadAiRun(
     },
   );
   let systemContext = splitCtx.systemPrompt;
+  if (params.permissionMode === "review_each") {
+    systemContext = `${systemContext}\n\n[SECURITY POLICY · STRICT STEP-BY-STEP APPROVAL (review_each)]\nYou are running in strict step-by-step approval mode (review_each). Before EVERY non-readonly execution, file write, shell command, or worker/tool dispatch, you MUST present the exact planned action and obtain explicit user approval first. Never auto-execute mutating steps without approval.`;
+  }
 
   const configuredTurnTimeoutSec = loadUserSettings(store).ai.turnTimeoutSec;
   const idleTimeoutMs =
@@ -7365,6 +7374,13 @@ export function startThreadAiRun(
           if (alreadyDispatchedOrGatedByMcp) {
             const keepBusy = hasActiveLiveWorkers(ownTlNow) || hasOtherActiveRunsForBot;
             store.mutate("plan_turn_mcp_honored", (draft) => {
+              const threadMsgs = draft.messagesByThread[params.threadId];
+              if (threadMsgs) {
+                const ph = threadMsgs.find((m) => m.id === placeholder.id);
+                if (ph && isEmptyFinalizedBotMessage(ph)) {
+                  draft.messagesByThread[params.threadId] = threadMsgs.filter((m) => m.id !== placeholder.id);
+                }
+              }
               const b = draft.bots.find((item) => item.id === params.bot.id);
               if (b && !keepBusy) {
                 b.busy = false;
@@ -7481,6 +7497,13 @@ export function startThreadAiRun(
 
           // Solo with approvalMode === "on": FORCE awaiting_approval & STOP (zero bypass!)
           store.mutate("solo_plan_awaiting_approval", (draft, helpers) => {
+            const existingMsgs = draft.messagesByThread[params.threadId];
+            if (existingMsgs) {
+              const ph = existingMsgs.find((m) => m.id === placeholder.id);
+              if (ph && isEmptyFinalizedBotMessage(ph)) {
+                draft.messagesByThread[params.threadId] = existingMsgs.filter((m) => m.id !== placeholder.id);
+              }
+            }
             const tl = run.taskLineId
               ? (draft.taskLines ?? []).find((t) => t.id === run.taskLineId)
               : undefined;

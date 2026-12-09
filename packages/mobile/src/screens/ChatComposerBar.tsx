@@ -2,7 +2,12 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { Bot, ChatAttachment, DocItem, FileContextCapsule, Message } from "@3pace/shared";
 import { BotAvatar, PersonAvatar } from "@3pace/ui";
 import { ArrowUp, ChevronDown, FileCode2, FileSpreadsheet, FileText, ImagePlus, Loader2, Mic, Paperclip, Plus, Shield, Square, X } from "lucide-react";
-import { getAuthHeaders, getNativeConfig, type MobilePermissionMode } from "../api.ts";
+import {
+  getAuthHeaders,
+  getNativeConfig,
+  normalizeMobilePermissionMode,
+  type MobilePermissionMode,
+} from "../api.ts";
 
 interface ThreePaceNativeVoiceBridge {
   available: boolean;
@@ -77,7 +82,7 @@ export interface ChatComposerBarProps {
   onCancelReply?: () => void;
   workMode?: MobileComposerWorkMode;
   onWorkModeChange?: (mode: MobileComposerWorkMode) => void;
-  /** 3-mode permission selector: discuss (讨论模式) | approval (执行审批) | full_auto (完全放行) */
+  /** 4-tier permission selector: discuss (讨论模式) | review_each (每步必审) | default (默认) | full_auto (完全放行) */
   permissionMode?: MobilePermissionMode;
   onOpenPermissionSheet?: () => void;
   loopEnabled?: boolean;
@@ -129,7 +134,7 @@ export function ChatComposerBar({
   onCancelReply,
   workMode: controlledWorkMode,
   onWorkModeChange,
-  permissionMode = "approval",
+  permissionMode = "default",
   onOpenPermissionSheet,
   loopEnabled = false,
   loopMaxRounds = 10,
@@ -1014,7 +1019,17 @@ export function ChatComposerBar({
                 {voiceHint ?? (voiceTranscribing ? "正在转文字…" : "正在聆听…")}
               </span>
             )}
-            {!voiceActive && !voiceTranscribing && !voiceHint && !disabled && threadKind !== "friend_dm" && onOpenPermissionSheet && (
+            {!voiceActive && !voiceTranscribing && !voiceHint && !disabled && threadKind !== "friend_dm" && onOpenPermissionSheet && (() => {
+              const effPerm = normalizeMobilePermissionMode(permissionMode);
+              const permLabel =
+                effPerm === "discuss"
+                  ? "讨论模式"
+                  : effPerm === "review_each"
+                    ? "每步必审"
+                    : effPerm === "full_auto"
+                      ? "完全放行"
+                      : "默认";
+              return (
               <button
                 type="button"
                 aria-label="切换执行权限模式"
@@ -1029,17 +1044,17 @@ export function ChatComposerBar({
                   padding: "0 9px",
                   borderRadius: 999,
                   border:
-                    permissionMode === "discuss"
+                    effPerm === "discuss" || effPerm === "review_each"
                       ? "0.5px solid var(--m-capsule-bg)"
                       : "0.5px solid var(--m-border)",
                   background:
-                    permissionMode === "discuss"
+                    effPerm === "discuss"
                       ? "var(--m-capsule-bg)"
-                      : permissionMode === "full_auto"
+                      : effPerm === "full_auto"
                         ? "var(--m-surface)"
                         : "var(--m-subtle)",
                   color:
-                    permissionMode === "discuss"
+                    effPerm === "discuss"
                       ? "var(--m-capsule-ink)"
                       : "var(--m-ink)",
                   fontSize: 11.5,
@@ -1051,16 +1066,11 @@ export function ChatComposerBar({
                 }}
               >
                 <Shield size={11.5} strokeWidth={1.9} />
-                <span>
-                  {permissionMode === "discuss"
-                    ? "讨论模式"
-                    : permissionMode === "full_auto"
-                      ? "完全放行"
-                      : "执行审批"}
-                </span>
+                <span>{permLabel}</span>
                 <ChevronDown size={11} strokeWidth={2} style={{ opacity: 0.7 }} />
               </button>
-            )}
+              );
+            })()}
             {!voiceActive && !voiceTranscribing && !voiceHint && (threadKind === "friend_dm" || !onOpenPermissionSheet) && contextHint && (
               <span
                 style={{

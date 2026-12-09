@@ -76,7 +76,7 @@ export interface AppStateValue {
       targetBotId?: string;
       recipientRouting?: GroupRecipientRouting;
       discussion?: DiscussionChannelState | null;
-      permissionMode?: "discuss" | "approval" | "full_auto";
+      permissionMode?: "discuss" | "review_each" | "default" | "full_auto" | "approval";
       rhythmId?: string | null;
       loopEnabled?: boolean;
       loopMaxRounds?: number | null;

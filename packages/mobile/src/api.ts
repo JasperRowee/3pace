@@ -50,7 +50,17 @@ import type {
 
 export type { FileAccessLevel, RhythmDesignFirst };
 
-export type MobilePermissionMode = "discuss" | "approval" | "full_auto";
+export type MobilePermissionMode = "discuss" | "review_each" | "default" | "full_auto";
+
+export function normalizeMobilePermissionMode(raw: unknown): MobilePermissionMode {
+  if (raw === "discuss" || raw === "review_each" || raw === "default" || raw === "full_auto") {
+    return raw;
+  }
+  if (raw === "approval") {
+    return "default";
+  }
+  return "default";
+}
 
 export interface MobileModelLabResultItem {
   id: string;

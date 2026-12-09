@@ -1,4 +1,5 @@
 import type {
+  Bot,
   WorkflowBlockKind,
   WorkflowConvergeMode,
   WorkflowDispatchCategory,
@@ -38,6 +39,12 @@ import { type DragEvent, useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import { desktopApi } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
+import {
+  UnifiedWorkflowEditor,
+  unifiedDraftToWorkflowNetGraph,
+  workflowNetToUnifiedDraft,
+  type UnifiedWorkflowDraft,
+} from "./UnifiedWorkflowEditor.tsx";
 
 type TriggerKind = NonNullable<WorkflowNetNode["config"]["triggerKind"]>;
 type ActionKind = NonNullable<WorkflowNetNode["config"]["actionKind"]>;
@@ -1029,6 +1036,8 @@ export interface WorkflowNetEditorModalProps {
   defaultKind?: WorkflowNetKind;
   activeRun?: WorkflowNetRun | null;
   ephemeralMode?: boolean;
+  initialDraft?: UnifiedWorkflowDraft | null;
+  roomBots?: Bot[];
   threadId: string;
   projectId?: string | null;
   onClose: () => void;
@@ -1042,6 +1051,8 @@ export function WorkflowNetEditorModal({
   defaultKind = "run",
   activeRun,
   ephemeralMode = false,
+  initialDraft = null,
+  roomBots,
   threadId,
   projectId,
   onClose,
@@ -1051,6 +1062,12 @@ export function WorkflowNetEditorModal({
   const { snapshot, refreshSnapshot } = useAppState();
   const [editor, setEditor] = useState(() =>
     parseNetToEditorState(net, defaultKind, threadId, projectId, ephemeralMode),
+  );
+  const [simpleDraft, setSimpleDraft] = useState<UnifiedWorkflowDraft>(() =>
+    initialDraft ?? workflowNetToUnifiedDraft(net),
+  );
+  const [showAdvancedGraph, setShowAdvancedGraph] = useState<boolean>(
+    () => (net?.kind ?? defaultKind) === "standing",
   );
   const [selectedStepId, setSelectedStepId] = useState<string | null>(null);
   const [focusedBranchId, setFocusedBranchId] = useState<string | null>(null);
@@ -1069,7 +1086,10 @@ export function WorkflowNetEditorModal({
 
   useEffect(() => {
     if (!open) return;
-    setEditor(parseNetToEditorState(net, defaultKind, threadId, projectId, ephemeralMode));
+    const nextEditor = parseNetToEditorState(net, defaultKind, threadId, projectId, ephemeralMode);
+    setEditor(nextEditor);
+    setSimpleDraft(initialDraft ?? workflowNetToUnifiedDraft(net));
+    setShowAdvancedGraph((net?.kind ?? defaultKind) === "standing");
     setSelectedStepId(null);
     setFocusedBranchId(null);
     setSlotMenuIndex(null);
@@ -1080,7 +1100,10 @@ export function WorkflowNetEditorModal({
     setExpandedInstructionIds({});
     setFeedback(null);
     setLocalRun(activeRun ?? null);
-  }, [open, net, defaultKind, threadId, projectId, activeRun, ephemeralMode]);
+  }, [open, net, defaultKind, threadId, projectId, activeRun, ephemeralMode, initialDraft]);
+
+  const isStandingNet = editor.kind === "standing";
+  const isSimpleView = !isStandingNet || !showAdvancedGraph;
 
   const effectiveRun = useMemo(() => {
     const targetId = localRun?.id ?? activeRun?.id;
@@ -1273,15 +1296,34 @@ export function WorkflowNetEditorModal({
     }
   };
 
+  const buildCurrentPayload = () => {
+    if (isSimpleView) {
+      const existingTrigger = net?.nodes.find((n) => n.type === "trigger") ?? null;
+      const { nodes, edges } = unifiedDraftToWorkflowNetGraph(simpleDraft, existingTrigger);
+      return {
+        name: simpleDraft.title.trim() || editor.name.trim() || "新工作流",
+        description: editor.description,
+        kind: editor.kind,
+        enabled: editor.enabled,
+        threadId: editor.threadId,
+        projectId: editor.projectId,
+        nodes,
+        edges,
+      };
+    }
+    return serializeEditorStateToPayload(editor);
+  };
+
   const handleRunOnceEphemeral = () => {
-    if (editor.steps.length === 0) {
-      setFeedback({ kind: "error", text: "请至少添加一个流程步骤" });
+    const hasSteps = isSimpleView ? simpleDraft.branches.length > 0 : editor.steps.length > 0;
+    if (!hasSteps) {
+      setFeedback({ kind: "error", text: "请至少添加一个支线或步骤" });
       return;
     }
-    const payload = serializeEditorStateToPayload(editor);
+    const payload = buildCurrentPayload();
     const nodes = payload.nodes ?? [];
     const edges = payload.edges ?? [];
-    const netName = (payload.name || editor.name || "临时工作流").trim();
+    const netName = (payload.name || simpleDraft.title || editor.name || "临时工作流").trim();
     window.dispatchEvent(
       new CustomEvent("3pace:attach-workflow", {
         detail: {
@@ -1297,7 +1339,7 @@ export function WorkflowNetEditorModal({
   };
 
   const persistDraft = async (): Promise<WorkflowNetDefinition | null> => {
-    const payload = serializeEditorStateToPayload(editor);
+    const payload = buildCurrentPayload();
     const res = editor.id
       ? await desktopApi.updateWorkflowNet(editor.id, payload)
       : await desktopApi.createWorkflowNet(payload);
@@ -1307,6 +1349,7 @@ export function WorkflowNetEditorModal({
       return null;
     }
     setEditor(parseNetToEditorState(res.net, res.net.kind, threadId, projectId));
+    setSimpleDraft(workflowNetToUnifiedDraft(res.net));
     onSaved?.(res.net);
     await refreshSnapshot();
     return res.net;
@@ -1609,72 +1652,62 @@ export function WorkflowNetEditorModal({
       onClick={onClose}
     >
       <div
-        className="flex h-[min(86vh,720px)] w-[min(94vw,1060px)] flex-col overflow-hidden rounded-[14px]"
+        className={cn(
+          "flex flex-col overflow-hidden rounded-[14px]",
+          isSimpleView
+            ? "max-h-[86vh] w-[min(92vw,680px)]"
+            : "h-[min(86vh,720px)] w-[min(94vw,1060px)]",
+        )}
         style={{
-          background: "var(--bg-canvas)",
+          background: isSimpleView ? "var(--bg-elevated)" : "var(--bg-canvas)",
           border: "0.5px solid var(--edge-hairline)",
-          boxShadow: "0 24px 64px rgba(0, 0, 0, 0.22)",
+          boxShadow: "0 24px 64px rgba(0, 0, 0, 0.18)",
         }}
         onClick={(e) => e.stopPropagation()}
       >
         {/* Top Bar */}
         <div
-          className="flex h-[52px] shrink-0 items-center justify-between gap-2.5 px-4"
+          className="flex h-[50px] shrink-0 items-center justify-between gap-2.5 px-4"
           style={{
-            background: "var(--bg-surface)",
+            background: isSimpleView ? "var(--bg-elevated)" : "var(--bg-surface)",
             borderBottom: "0.5px solid var(--edge-hairline)",
           }}
         >
           <div className="flex min-w-0 flex-1 items-center gap-2.5">
             <input
-              value={editor.name}
-              onChange={(e) => setEditor((prev) => ({ ...prev, name: e.target.value }))}
+              value={isSimpleView ? simpleDraft.title : editor.name}
+              onChange={(e) => {
+                const nextTitle = e.target.value;
+                setSimpleDraft((prev) => ({ ...prev, title: nextTitle }));
+                setEditor((prev) => ({ ...prev, name: nextTitle }));
+              }}
               placeholder="输入工作流名称…"
-              className="h-[30px] w-[200px] min-w-[120px] max-w-[260px] flex-1 rounded-[7px] bg-transparent px-2 text-[13.5px] font-medium text-[var(--ink-primary)] outline-none transition-colors hover:bg-[var(--bg-subtle)] focus:bg-[var(--bg-canvas)]"
+              className="h-[30px] w-[200px] min-w-[120px] max-w-[280px] flex-1 rounded-[7px] bg-transparent px-2 text-[13.5px] font-medium text-[var(--ink-primary)] outline-none transition-colors hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-elevated)]"
               style={{ border: "0.5px solid var(--edge-hairline)" }}
             />
 
-            {/* Segmented Toggle: 单次 / 常驻 */}
-            <div
-              className="flex shrink-0 items-center gap-0.5 rounded-[8px] p-0.5"
-              style={{ border: "0.5px solid var(--edge-hairline)" }}
-            >
-              {(
-                [
-                  { value: "run" as const, label: "单次" },
-                  { value: "standing" as const, label: "常驻" },
-                ] as const
-              ).map((opt) => {
-                const active = editor.kind === opt.value;
-                return (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    onClick={() => setEditor((prev) => ({ ...prev, kind: opt.value }))}
-                    className={cn(
-                      "tp-press h-[24px] cursor-pointer rounded-[6px] border-0 px-2.5 text-[11.5px] outline-none transition-colors",
-                      active
-                        ? "bg-[var(--ink-primary)] font-medium text-[var(--bg-canvas)]"
-                        : "bg-transparent text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
-                    )}
-                  >
-                    {opt.label}
-                  </button>
-                );
-              })}
-            </div>
-
-            {editor.kind === "standing" ? (
-              <div className="flex shrink-0 items-center gap-1.5">
-                <Switch
-                  checked={editor.enabled}
-                  onChange={(checked) => setEditor((prev) => ({ ...prev, enabled: checked }))}
-                  ariaLabel="启用或暂停常驻触发"
-                />
-                <span className="text-[11px] text-[var(--ink-secondary)]">
-                  {editor.enabled ? "监听中" : "已暂停"}
-                </span>
-              </div>
+            {/* Optional collapsible 高级图谱 toggle ONLY for legacy standing automation nets */}
+            {isStandingNet ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setShowAdvancedGraph((v) => !v)}
+                  className="tp-press inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1 rounded-[6px] bg-transparent px-2 text-[11.5px] text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+                  style={{ border: "0.5px solid var(--edge-hairline)" }}
+                >
+                  <span>{showAdvancedGraph ? "极简编辑" : "高级图谱"}</span>
+                </button>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <Switch
+                    checked={editor.enabled}
+                    onChange={(checked) => setEditor((prev) => ({ ...prev, enabled: checked }))}
+                    ariaLabel="启用或暂停常驻触发"
+                  />
+                  <span className="text-[11px] text-[var(--ink-secondary)]">
+                    {editor.enabled ? "监听中" : "已暂停"}
+                  </span>
+                </div>
+              </>
             ) : null}
 
             {feedback ? (
@@ -1683,7 +1716,7 @@ export function WorkflowNetEditorModal({
                 style={{
                   color:
                     feedback.kind === "ok"
-                      ? "var(--status-online, #10b981)"
+                      ? "var(--ink-secondary)"
                       : "var(--status-danger, #ef4444)",
                 }}
               >
@@ -1708,7 +1741,11 @@ export function WorkflowNetEditorModal({
             {!ephemeralMode ? (
               <button
                 type="button"
-                disabled={saving || running || editor.steps.length === 0}
+                disabled={
+                  saving ||
+                  running ||
+                  (isSimpleView ? simpleDraft.branches.length === 0 : editor.steps.length === 0)
+                }
                 onClick={handleRunOnceEphemeral}
                 title="不保存到预设，直接挂载到当前会话输入框执行一次"
                 className="tp-press inline-flex h-[28px] cursor-pointer items-center gap-1 rounded-[7px] bg-transparent px-2.5 text-[12px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-45"
@@ -1749,7 +1786,11 @@ export function WorkflowNetEditorModal({
             {ephemeralMode ? (
               <button
                 type="button"
-                disabled={saving || running || editor.steps.length === 0}
+                disabled={
+                  saving ||
+                  running ||
+                  (isSimpleView ? simpleDraft.branches.length === 0 : editor.steps.length === 0)
+                }
                 onClick={handleRunOnceEphemeral}
                 title="不保存到预设，直接挂载到当前会话输入框执行一次"
                 className="tp-press inline-flex h-[28px] cursor-pointer items-center gap-1 rounded-[7px] border-0 bg-[var(--ink-primary)] px-2.5 text-[12px] font-medium text-[var(--bg-canvas)] disabled:opacity-45"
@@ -1770,8 +1811,8 @@ export function WorkflowNetEditorModal({
           </div>
         </div>
 
-        {/* Standing Trigger Selector Row (only when 常驻) */}
-        {editor.kind === "standing" ? (
+        {/* Standing Trigger Selector Row (only when 常驻 & 高级图谱) */}
+        {isStandingNet && showAdvancedGraph ? (
           <div
             className="flex shrink-0 flex-wrap items-center gap-2 px-4 py-2"
             style={{
@@ -1896,7 +1937,20 @@ export function WorkflowNetEditorModal({
           </div>
         ) : null}
 
-        {/* Workspace Body: Flow Canvas + Slide-Over Inspector */}
+        {/* Workspace Body: Minimalist Unified Editor (default for run) OR Legacy Graph Canvas */}
+        {isSimpleView ? (
+          <div className="min-h-0 flex-1 overflow-y-auto">
+            <UnifiedWorkflowEditor
+              value={simpleDraft}
+              onChange={(next) => {
+                setSimpleDraft(next);
+                setEditor((prev) => ({ ...prev, name: next.title }));
+              }}
+              showTitleInput={false}
+              roomBots={roomBots}
+            />
+          </div>
+        ) : (
         <div className="flex min-h-0 flex-1 overflow-hidden">
           {/* Left/Center Column: Quick-start strip + Airy Flow Canvas + Bottom Palette */}
           <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
@@ -3243,6 +3297,7 @@ export function WorkflowNetEditorModal({
             </aside>
           ) : null}
         </div>
+        )}
       </div>
     </div>,
     document.body,

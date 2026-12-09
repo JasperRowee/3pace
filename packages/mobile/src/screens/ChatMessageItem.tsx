@@ -55,6 +55,7 @@ import {
   Reply,
   Send,
   Shield,
+  SlidersHorizontal,
   SmilePlus,
   Sparkles,
   Square,
@@ -341,9 +342,9 @@ function areAllTaskCardItemsDone(card: LiveTaskCardPayload | null | undefined): 
 }
 
 /**
- * Always-expanded completed workflow & subtasks card inside the Unified Hot Bubble.
- * Unlike MobileLiveTaskCard (which auto-collapses when phase === "completed"),
- * this keeps completed workflows and every completed subtask visibly expanded at a glance.
+ * Completed workflow & subtasks card inside the bot bubble.
+ * Auto-collapses by default into a single crisp summary row (expandable on tap)
+ * so only the final output dominates the bubble.
  */
 function ExpandedCompletedWorkflowCard({
   card: rawCard,
@@ -360,7 +361,7 @@ function ExpandedCompletedWorkflowCard({
     rawCard.phase !== "awaiting_approval" &&
     Date.now() - (rawCard.updatedAt || rawCard.startedAt || 0) > 30 * 60_000;
   const card: LiveTaskCardPayload = isStaleZombie ? { ...rawCard, phase: "completed" } : rawCard;
-  const [expanded, setExpanded] = useState(true);
+  const [expanded, setExpanded] = useState(false);
 
   const steps = card.steps ?? [];
   const workers = card.workers ?? [];
@@ -489,7 +490,7 @@ function ExpandedCompletedWorkflowCard({
         </div>
       </div>
 
-      {totalCount > 0 && (
+      {totalCount > 0 && (expanded || !isCompleted) && (
         <div
           style={{
             height: 2,
@@ -2908,6 +2909,7 @@ function MobileProposedWorkflowCard({
         borderRadius: 13,
         border: "0.5px solid var(--m-border)",
         background: "var(--m-surface)",
+        boxShadow: "0 1px 2px rgba(15, 23, 42, 0.03)",
         display: "flex",
         flexDirection: "column",
         gap: 7,
@@ -2954,17 +2956,18 @@ function MobileProposedWorkflowCard({
                 padding: "0 9px",
                 borderRadius: 999,
                 border: "0.5px solid var(--m-border)",
-                background: editing ? "var(--m-subtle)" : "var(--m-canvas)",
+                background: editing ? "var(--m-subtle)" : "var(--m-surface)",
                 color: "var(--m-ink-2)",
                 fontSize: 11.5,
                 fontWeight: 550,
                 display: "inline-flex",
                 alignItems: "center",
-                gap: 3,
+                gap: 4,
                 cursor: "pointer",
               }}
             >
-              <span>{editing ? "收起" : "✎ 编辑"}</span>
+              {!editing && <SlidersHorizontal size={11} strokeWidth={1.9} />}
+              <span>{editing ? "收起" : "编辑"}</span>
             </button>
           )}
           <button
@@ -3001,7 +3004,10 @@ function MobileProposedWorkflowCard({
                 <span>已开工</span>
               </>
             ) : (
-              <span>▶ 开工</span>
+              <>
+                <Play size={10.5} fill="currentColor" strokeWidth={2} />
+                <span>开工</span>
+              </>
             )}
           </button>
         </div>
@@ -4504,7 +4510,7 @@ export function ChatMessageItem({
       if (!byKey.has(key)) order.push(key);
       const isTerm = isTerminalPhase(tc.phase);
       const isProposed = (tc.phase as string) === "proposed";
-      const isAwait = tc.phase === "awaiting_approval" || isProposed;
+      const isAwait = tc.phase === "awaiting_approval";
       const isZombie = Boolean(
         !isTerm && !isAwait && now - (tc.updatedAt || tc.startedAt || 0) > 30 * 60_000,
       );
@@ -4661,6 +4667,7 @@ export function ChatMessageItem({
   const hasRunningToolLive =
     Boolean(runningTool) && !presentation.isStopped && anyChainStreaming;
   const isEmptyPendingBotBubble =
+    (anyChainStreaming || isChainBotActive) &&
     !isApprovalState &&
     coalescedPriorMessages.length === 0 &&
     !msg.text.trim() &&
@@ -4948,7 +4955,8 @@ export function ChatMessageItem({
     (resolvedCard ? 1 : 0);
 
   const hasFinalOutputText = Boolean(currentBodyText.trim());
-  const collapseWorkflowsInTerminal = !isUnifiedHot && !isApprovalState && hasFinalOutputText;
+  const hasProposedTaskCard = chainTaskCards.some((t) => t.isProposed);
+  const collapseWorkflowsInTerminal = !isUnifiedHot && !isApprovalState && !hasProposedTaskCard && hasFinalOutputText;
   const collapsedWorkflowStepsCount = chainTaskCards.reduce(
     (sum, t) =>
       sum +
@@ -5626,6 +5634,28 @@ export function ChatMessageItem({
       /(^|\n)\s*(#{1,3}\s+|[-*•]\s+)/.test(currentBodyText),
   );
   const botInlineTrailingTime = Boolean(currentBodyText && !botHasRichBlocks && !hasReactions);
+
+  const isOrphanedEmptyBotBubble =
+    !anyChainStreaming &&
+    !isChainBotActive &&
+    coalescedPriorMessages.length === 0 &&
+    !msg.text.trim() &&
+    !currentBodyText.trim() &&
+    chainAttachments.length === 0 &&
+    chainDocRefs.length === 0 &&
+    !msg.liveTaskCard &&
+    !card &&
+    !msg.actionCard &&
+    !msg.blindResult &&
+    !skill &&
+    !chainInterviewSession &&
+    chainTaskCards.length === 0 &&
+    chainWorkflowSteps.length === 0 &&
+    chainPendingActionCards.length === 0 &&
+    !presentation.isStopped;
+  if (isOrphanedEmptyBotBubble) {
+    return null;
+  }
 
   return renderSelectableRow(
     <div className="tp-msg-row-bot">

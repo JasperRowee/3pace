@@ -79,6 +79,7 @@ import {
 } from "./runtime/push-notify.ts";
 import { loadUserSettings } from "./runtime/settings-store.ts";
 import { listWorkflowNetRuns, startEphemeralWorkflowNetRun } from "./runtime/workflow-net.ts";
+import { startProposedWorkflow } from "./runtime/workflow-compiler.ts";
 import { buildRealWorkflowAgentExecutorForStore } from "./routes-ext.ts";
 import {
   notifyBotCompletedForWakeups,
@@ -3477,10 +3478,21 @@ export function postThreadMessage(
 
     const explicitPermissionMode: TurnPermissionMode | undefined =
       body.permissionMode === "discuss" ||
+      body.permissionMode === "review_each" ||
+      body.permissionMode === "default" ||
       body.permissionMode === "approval" ||
       body.permissionMode === "full_auto"
         ? body.permissionMode
         : undefined;
+    const isExplicitNonDiscuss =
+      explicitPermissionMode === "review_each" ||
+      explicitPermissionMode === "default" ||
+      explicitPermissionMode === "approval" ||
+      explicitPermissionMode === "full_auto";
+    const isExplicitApprovalTier =
+      explicitPermissionMode === "review_each" ||
+      explicitPermissionMode === "default" ||
+      explicitPermissionMode === "approval";
 
     if (group) {
       const prevDisc = group.discussionState as ScopedDiscussionChannelState | null | undefined;
@@ -3494,7 +3506,7 @@ export function postThreadMessage(
               ...(body.discussion ?? { style: prevDisc?.style ?? "free" }),
               enabled: true,
             }
-          : explicitPermissionMode === "approval" || explicitPermissionMode === "full_auto"
+          : isExplicitNonDiscuss
             ? body.discussion
               ? { ...body.discussion, enabled: false }
               : prevDisc
@@ -3545,7 +3557,7 @@ export function postThreadMessage(
             ...(body.discussion ?? { style: kvDiscussion?.style ?? "free" }),
             enabled: true,
           }
-        : explicitPermissionMode === "approval" || explicitPermissionMode === "full_auto"
+        : isExplicitNonDiscuss
           ? body.discussion
             ? { ...body.discussion, enabled: false }
             : kvDiscussion
@@ -3642,13 +3654,13 @@ export function postThreadMessage(
     const turnReadOnly: boolean =
       explicitPermissionMode === "discuss"
         ? true
-        : explicitPermissionMode === "approval" || explicitPermissionMode === "full_auto"
+        : isExplicitNonDiscuss
           ? false
           : isReadOnlyDiscussion;
     const turnAutoApprove: boolean | undefined =
       explicitPermissionMode === "full_auto"
         ? true
-        : explicitPermissionMode === "discuss" || explicitPermissionMode === "approval"
+        : explicitPermissionMode === "discuss" || isExplicitApprovalTier
           ? false
           : undefined;
     const isWorkflowNone = effectiveTopMode === "none";
@@ -3779,6 +3791,25 @@ export function postThreadMessage(
     };
     (snap.messagesByThread[threadId] ??= []).push(userMsg);
     helpers.emitMessage(userMsg);
+
+    // Natural-language greenlight for pending proposed workflow cards (e.g. "开工" / "开始" / "按这个执行")
+    const cleanedStartIntent = body.text.trim().replace(/[！!。.~～]+$/g, "").trim();
+    const isNaturalProposedStart =
+      /^(开始|开工|确认开工|按这个执行|按这个开工|就按这个来|执行吧|可以[，,、\s]*(开始|开工|执行))$/i.test(
+        cleanedStartIntent,
+      );
+    if (isNaturalProposedStart) {
+      const pendingProposedTl = (snap.taskLines ?? []).find(
+        (tl) => tl.threadId === threadId && tl.liveTaskCard?.phase === "proposed",
+      );
+      if (pendingProposedTl) {
+        return {
+          response: { ok: true, message: userMsg, botMessages: [] as Message[], thread, reviewDiff: null },
+          deferredAiList: [],
+          deferredProposedStartTaskLineId: pendingProposedTl.id,
+        };
+      }
+    }
 
     const matchedSlash = slashInv && bot && slashInv.bot?.id === bot.id ? slashInv.matchedCommand : null;
     let effectivePrompt = matchedSlash && slashInv ? slashInv.expandedPrompt : body.text;
@@ -4206,7 +4237,7 @@ export function postThreadMessage(
       for (const rb of respondingBots) {
         if (explicitPermissionMode === "discuss") {
           perBotReadOnly.set(rb.id, true);
-        } else if (explicitPermissionMode === "approval" || explicitPermissionMode === "full_auto") {
+        } else if (isExplicitNonDiscuss) {
           perBotReadOnly.set(rb.id, false);
         } else if (!isDiscussionApprovalMode) {
           perBotReadOnly.set(rb.id, turnReadOnly);
@@ -4375,6 +4406,11 @@ export function postThreadMessage(
         ).catch(() => {});
       }
     }
+  }
+
+  if ("deferredProposedStartTaskLineId" in tx && tx.deferredProposedStartTaskLineId) {
+    startProposedWorkflow(store, tx.deferredProposedStartTaskLineId);
+    return tx.response;
   }
 
   if ("deferredEphemeralWorkflow" in tx && tx.deferredEphemeralWorkflow) {

@@ -38,6 +38,8 @@ import {
   Repeat,
   Search,
   Send,
+  Shield,
+  ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
@@ -155,19 +157,25 @@ const PERMISSION_MODE_OPTIONS: ReadonlyArray<{
   {
     value: "discuss",
     label: "讨论模式",
-    description: "只读聊方案，不改文件，聊清后点开工",
+    description: "只读聊方案，成熟后出工作流卡",
     Icon: MessageSquare,
   },
   {
-    value: "approval",
-    label: "执行审批",
-    description: "改文件或高风险操作前先发审批卡",
-    Icon: ShieldCheck,
+    value: "review_each",
+    label: "每步必审",
+    description: "每次非只读操作都需批准",
+    Icon: ShieldAlert,
+  },
+  {
+    value: "default",
+    label: "默认",
+    description: "常规自动跑，敏感操作询问",
+    Icon: Shield,
   },
   {
     value: "full_auto",
     label: "完全放行",
-    description: "直接动手执行，不弹审批确认",
+    description: "全部操作直接放行",
     Icon: Zap,
   },
 ];
@@ -176,8 +184,11 @@ function readSavedPermissionMode(threadId: string): MobilePermissionMode | null 
   if (typeof window === "undefined") return null;
   try {
     const raw = window.localStorage.getItem(`3pace.thread.permissionMode.${threadId}`);
-    if (raw === "discuss" || raw === "approval" || raw === "full_auto") {
+    if (raw === "discuss" || raw === "review_each" || raw === "default" || raw === "full_auto") {
       return raw;
+    }
+    if (raw === "approval") {
+      return "default";
     }
     return null;
   } catch {
@@ -288,7 +299,7 @@ export function ChatDetailScreen({
   const [localApprovalPolicy, setLocalApprovalPolicy] = useState<"auto_internal" | "strict" | null>(null);
   const [localDiscussionOverride, setLocalDiscussionOverride] = useState<DiscussionChannelState | null>(null);
   const [permissionMode, setPermissionMode] = useState<MobilePermissionMode>(
-    () => readSavedPermissionMode(thread.id) ?? "approval",
+    () => readSavedPermissionMode(thread.id) ?? "default",
   );
   const [permissionSheetOpen, setPermissionSheetOpen] = useState(false);
   const [executionEffort, setExecutionEffort] = useState<AbstractExecutionEffort>("auto");
@@ -445,7 +456,7 @@ export function ChatDetailScreen({
     } else if (targetGroup?.discussionState?.enabled === true || targetGroup?.workflowTopMode === "discuss") {
       setPermissionMode("discuss");
     } else {
-      setPermissionMode("approval");
+      setPermissionMode("default");
     }
   }, [thread.id, targetGroup?.id]);
 
@@ -478,7 +489,8 @@ export function ChatDetailScreen({
     setWorkflowTab(nextTopMode);
     setLocalDiscussionOverride(nextState);
     if (targetGroup) {
-      const nextPolicy: "auto_internal" | "strict" = nextMode === "full_auto" ? "auto_internal" : "strict";
+      const nextPolicy: "auto_internal" | "strict" =
+        nextMode === "full_auto" || nextMode === "default" ? "auto_internal" : "strict";
       setLocalApprovalPolicy(nextPolicy);
       void api.updateGroupMembers(targetGroup.id, {
         workflowTopMode: nextTopMode,
@@ -2803,6 +2815,23 @@ export function ChatDetailScreen({
                 absorbedThinkingBotId &&
                 botChainKey === `bot:${absorbedThinkingBotId}`,
             );
+            const isOrphanedEmptyBotMessage =
+              msg.role === "bot" &&
+              priorMessages.length === 0 &&
+              !isChainStreaming &&
+              !isChainBotActive &&
+              !(msg as Message & { streaming?: boolean }).streaming &&
+              !msg.text?.trim() &&
+              !(msg.attachments && msg.attachments.length > 0) &&
+              !msg.liveTaskCard &&
+              !msg.actionCard &&
+              !msg.blindResult &&
+              !msg.skillShare &&
+              !msg.interviewSession &&
+              !(msg.docRefs && msg.docRefs.length > 0);
+            if (isOrphanedEmptyBotMessage) {
+              return null;
+            }
             const explicitNeedsStart = (msg as Message & { needsStartApproval?: boolean }).needsStartApproval;
             const needsStartApproval =
               explicitNeedsStart !== undefined
@@ -3362,11 +3391,11 @@ export function ChatDetailScreen({
 
                 return (
                   <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                    {/* 3-Mode Permission Switcher: 讨论模式 | 执行审批 | 完全放行 */}
+                    {/* 4-Tier Permission Switcher: 讨论模式 | 每步必审 | 默认 | 完全放行 */}
                     <div
                       style={{
                         display: "grid",
-                        gridTemplateColumns: "1fr 1fr 1fr",
+                        gridTemplateColumns: "repeat(4, 1fr)",
                         gap: 4,
                         padding: 3,
                         borderRadius: 11,
@@ -3385,13 +3414,15 @@ export function ChatDetailScreen({
                             style={{
                               height: 30,
                               minHeight: 30,
+                              padding: "0 4px",
                               borderRadius: 8.5,
                               border: "none",
                               background: active ? "var(--m-surface)" : "transparent",
                               boxShadow: active ? "0 1px 4px rgba(0,0,0,0.08)" : "none",
                               color: active ? "var(--m-ink)" : "var(--m-ink-3)",
-                              fontSize: 12,
+                              fontSize: 11.5,
                               fontWeight: active ? 650 : 500,
+                              whiteSpace: "nowrap",
                             }}
                           >
                             {opt.label}
@@ -4334,7 +4365,7 @@ export function ChatDetailScreen({
           discussionEnabled={effectiveDiscussionState.enabled}
           onToggleDiscussion={
             thread.kind !== "friend_dm" && (targetGroup || targetBot)
-              ? (enabled) => handleSelectPermissionMode(enabled ? "discuss" : "approval")
+              ? (enabled) => handleSelectPermissionMode(enabled ? "discuss" : "default")
               : undefined
           }
           onThreadCleared={() => {

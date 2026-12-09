@@ -3616,7 +3616,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
 
   const canWakeMember = Boolean(showWakeMember && groupBots && groupBots.length > 0 && onPickBot);
   const isBotMsg = msg.role === "bot" && !isRemoteHuman;
-  const menuAlignClass = msg.role === "user" || unifiedChainMode ? "right-0" : "left-0";
+  const menuAlignClass = "right-0";
 
   const tools = (
     <>
@@ -4166,8 +4166,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
           {!editing && !multiSelectMode ? (
             <div
               className={cn(
-                "pointer-events-none absolute z-20 max-w-full transition-opacity",
-                nearBottomEdge ? "bottom-1.5 right-1.5" : "top-full right-0 pt-1",
+                "pointer-events-none absolute -top-3 right-2 z-20 max-w-full transition-opacity",
                 keepToolsVisible
                   ? "pointer-events-auto opacity-100"
                   : "opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100",
@@ -4337,16 +4336,26 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
   })();
 
   const hasRunningToolLive = Boolean(runningTool) && !isStopped && isMessageLiveGenerating;
-  const isEmptyPendingBotBubble =
+  const isCompletelyEmptyBotBubble =
     !isRemoteHuman &&
-    !isAwaitingApproval &&
-    !msg.text.trim() &&
+    !msg.text?.trim() &&
     !(msg.attachments && msg.attachments.length > 0) &&
+    !msg.liveTaskCard &&
     !msg.actionCard &&
     !msg.blindResult &&
-    !msg.liveTaskCard &&
     !msg.skillShare &&
-    !isStopped;
+    !msg.interviewSession &&
+    !(msg.workflowSteps && msg.workflowSteps.length > 0) &&
+    toolCalls.length === 0 &&
+    narrationSegments.length === 0 &&
+    matchedDiffs.length === 0 &&
+    !msgRawStreaming &&
+    !isStreaming;
+  const isEmptyPendingBotBubble =
+    isCompletelyEmptyBotBubble &&
+    !isAwaitingApproval &&
+    !isStopped &&
+    Boolean(effectiveBot?.busy);
   const isLiveDraft =
     !isRemoteHuman &&
     !isAwaitingApproval &&
@@ -4479,6 +4488,16 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
       hasResolvedActionCard ||
       Boolean(msg.liveTaskCard) ||
       Boolean(loopState));
+
+  // Hide orphaned completely-empty bot bubbles (no text, attachments, cards, or active stream)
+  if (
+    isCompletelyEmptyBotBubble &&
+    !isLiveDraft &&
+    !hasVisibleTaskLineSteps &&
+    !hasResolvedActionCard
+  ) {
+    return null;
+  }
 
   const botAccentColor = !isRemoteHuman
     ? botInk(
@@ -5712,13 +5731,8 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
             </div>
           ) : (
             <div
-              style={{
-                left: nearBottomEdge ? rowGutter + 6 : rowGutter,
-                maxWidth: `calc(100% - ${nearBottomEdge ? rowGutter + 6 : rowGutter}px)`,
-              }}
               className={cn(
-                "pointer-events-none absolute z-20 transition-opacity",
-                nearBottomEdge ? "bottom-1.5" : "top-full pt-1",
+                "pointer-events-none absolute -top-3 right-2 z-20 max-w-full transition-opacity",
                 keepToolsVisible
                   ? "pointer-events-auto opacity-100"
                   : "opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100",

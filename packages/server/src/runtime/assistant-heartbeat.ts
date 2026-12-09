@@ -906,9 +906,19 @@ function appendEmailWorkflowTriggerEvents(dataDir: string, events: EmailWorkflow
   }
 }
 
-/** Collapse control chars/newlines and bound length for email-author-controlled fields. */
+/** Strip raw HTML/style/script tags, decode basic entities, collapse control chars/newlines and bound length. */
 function sanitizeUntrustedEmailField(raw: unknown, maxLen: number): string {
   return String(raw ?? "")
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
     .replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, " ")
     .replace(/\s+/g, " ")
     .trim()

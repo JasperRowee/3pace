@@ -736,6 +736,8 @@ export interface SpawnWorkersInput {
   leadCustomRunner?: LeadDeliveryCustomRunner;
   suppressLeadResume?: boolean;
   onBatchComplete?: (outcomes: WorkerBatchOutcome[]) => void;
+  /** Optional per-worker timeout in ms. Omit or pass <= 0 for no hard timeout (default). */
+  timeoutMs?: number;
 }
 
 export interface SpawnWorkerReceipt {
@@ -759,7 +761,22 @@ export interface SpawnWorkersResult {
 }
 
 const MAX_SPAWN_WORKERS_PER_BATCH = 12;
-const WORKER_TIMEOUT_MS = 10 * 60_000;
+
+/**
+ * Resolve optional background worker timeout in ms.
+ * Default is 0 (no hard timeout) so long-running dev/audit workers are never forcibly killed at 10m.
+ * Callers can override per-batch via `timeoutMs` or globally via `THREE_PACE_WORKER_TIMEOUT_MS`.
+ */
+export function resolveWorkerTimeoutMs(overrideMs?: number): number {
+  if (typeof overrideMs === "number" && Number.isFinite(overrideMs)) {
+    return overrideMs > 0 ? Math.round(overrideMs) : 0;
+  }
+  const envRaw = Number(process.env.THREE_PACE_WORKER_TIMEOUT_MS ?? "");
+  if (Number.isFinite(envRaw) && envRaw > 0) {
+    return Math.round(envRaw);
+  }
+  return 0;
+}
 
 function isWorkflowExecutionMode(v: unknown): v is WorkflowExecutionMode {
   return v === "solo" || v === "parallel" || v === "self_claim" || v === "blind";
@@ -945,19 +962,20 @@ function setLeadOccupiedInDraft(
 ): void {
   const bot = draft.bots.find((b) => b.id === leadBotId);
   if (!bot) return;
-  bot.busy = true;
-  bot.turnPhase = "thinking";
-  bot.currentActivity = `统筹执行中 · 已完成 ${doneCount}/${totalCount}`;
+  // Background workers run independently with their own LiveTaskCard ("协作中 · N 项执行中").
+  // Never lock bot.busy = true on the foreground lead bot while background workers run,
+  // otherwise user messages in DM/group get trapped in "排队待发" instead of chatting/steering freely.
+  if (!bot.busy) {
+    bot.currentActivity = `统筹执行中 · 已完成 ${doneCount}/${totalCount}`;
+  }
 }
 
 function releaseLeadInDraft(draft: AppBootstrapSnapshot, leadBotId: string): void {
   const bot = draft.bots.find((b) => b.id === leadBotId);
   if (!bot) return;
-  bot.busy = false;
-  bot.turnPhase = "idle";
-  bot.activeThreadId = null;
-  bot.activeSurface = null;
-  bot.currentActivity = null;
+  if (!bot.busy || bot.currentActivity?.startsWith("统筹执行中")) {
+    bot.currentActivity = null;
+  }
 }
 
 export function upsertTaskNeedsYouInDraft(
@@ -1233,6 +1251,7 @@ async function runSingleWorkerExecution(
     executionDigest: string;
     createdAt: number;
     customWorkerRunner?: WorkerCustomRunner;
+    timeoutMs?: number;
   },
 ): Promise<{
   id: string;
@@ -1295,14 +1314,18 @@ async function runSingleWorkerExecution(
   const startedAt = Date.now();
 
   try {
-    const timeoutPromise = new Promise<never>((_resolve, reject) => {
-      timer = setTimeout(() => {
-        runHandle.controller.abort();
-        reject(new Error(`Worker timed out after ${WORKER_TIMEOUT_MS}ms`));
-      }, WORKER_TIMEOUT_MS);
-      timer.unref?.();
-    });
-    timeoutPromise.catch(() => {});
+    const effectiveTimeoutMs = resolveWorkerTimeoutMs(params.timeoutMs);
+    let timeoutPromise: Promise<never> | null = null;
+    if (effectiveTimeoutMs > 0) {
+      timeoutPromise = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          runHandle.controller.abort();
+          reject(new Error(`Worker timed out after ${effectiveTimeoutMs}ms`));
+        }, effectiveTimeoutMs);
+        timer.unref?.();
+      });
+      timeoutPromise.catch(() => {});
+    }
 
     const workPromise = params.customWorkerRunner
       ? params.customWorkerRunner({
@@ -1325,7 +1348,9 @@ async function runSingleWorkerExecution(
         });
     workPromise.catch(() => {});
 
-    const rawOut = (await Promise.race([workPromise, timeoutPromise])).trim();
+    const rawOut = (
+      timeoutPromise ? await Promise.race([workPromise, timeoutPromise]) : await workPromise
+    ).trim();
     const durationMs = Math.max(1, Date.now() - startedAt);
     const fullOutput = (rawOut || "（已完成，无文本输出）").slice(0, MAX_WORKER_OUTPUT_CHARS_FOR_LEAD);
     const cleanSummary = stripFileMarkdownLinks(fullOutput).replace(/\s+/g, " ").trim().slice(0, 200);
@@ -1490,6 +1515,7 @@ function launchWorkersExecutionAsync(
     leadCustomRunner?: LeadDeliveryCustomRunner;
     suppressLeadResume?: boolean;
     onBatchComplete?: (outcomes: WorkerBatchOutcome[]) => void;
+    timeoutMs?: number;
   },
 ): void {
   const {
@@ -1508,6 +1534,7 @@ function launchWorkersExecutionAsync(
     leadCustomRunner,
     suppressLeadResume,
     onBatchComplete,
+    timeoutMs,
   } = params;
 
   setImmediate(() => {
@@ -1605,6 +1632,7 @@ function launchWorkersExecutionAsync(
                 executionDigest,
                 createdAt: claimedAt,
                 customWorkerRunner,
+                timeoutMs,
               });
 
               completedCount += 1;
@@ -1747,6 +1775,7 @@ function launchWorkersExecutionAsync(
             executionDigest,
             createdAt: desc.record.createdAt,
             customWorkerRunner,
+            timeoutMs,
           });
 
           completedCount += 1;
@@ -2364,6 +2393,7 @@ export function spawnWorkers(
       leadCustomRunner: input.leadCustomRunner,
       suppressLeadResume: input.suppressLeadResume,
       onBatchComplete: input.onBatchComplete,
+      timeoutMs: input.timeoutMs,
     });
   }
 

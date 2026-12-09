@@ -459,7 +459,7 @@ export function DocsTab({
         flexDirection: "column",
         flex: 1,
         minHeight: 0,
-        background: "var(--m-canvas)",
+        background: "var(--m-cool-canvas, #F8F9FA)",
       }}
     >
       <MobileRootHeader
@@ -847,7 +847,7 @@ export function DocsTab({
                       minWidth: 0,
                     }}
                   >
-                    <Folder size={15} style={{ color: "#D97706", flexShrink: 0 }} />
+                    <Folder size={15} style={{ color: "var(--m-ink-2)", flexShrink: 0 }} />
                     <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
                       {currentFolder?.title ?? folderBreadcrumbs[folderBreadcrumbs.length - 1]?.title ?? "文件夹"}
                     </span>
@@ -958,7 +958,7 @@ export function DocsTab({
             </div>
           )}
 
-          {/* Warm Amber Folder Cards (Anti-Gray Renovation) */}
+          {/* Clean Cool-White / Silver Folder Cards */}
           {foldersList.length > 0 && (
             <div
               style={{
@@ -980,8 +980,9 @@ export function DocsTab({
                     style={{
                       padding: "11px 12px",
                       borderRadius: 14,
-                      border: "1px solid rgba(245, 158, 11, 0.28)",
-                      background: "linear-gradient(135deg, rgba(251, 191, 36, 0.13), rgba(245, 158, 11, 0.06))",
+                      border: "0.5px solid var(--m-border)",
+                      background: "var(--m-surface)",
+                      boxShadow: "0 1px 3px rgba(15, 23, 42, 0.04)",
                       color: "var(--m-ink)",
                       display: "flex",
                       flexDirection: "column",
@@ -997,15 +998,16 @@ export function DocsTab({
                           width: 30,
                           height: 30,
                           borderRadius: 9,
-                          background: "rgba(245, 158, 11, 0.18)",
-                          color: "#D97706",
+                          border: "0.5px solid var(--m-border)",
+                          background: "var(--m-subtle)",
+                          color: "var(--m-ink-2)",
                           display: "inline-flex",
                           alignItems: "center",
                           justifyContent: "center",
                           flexShrink: 0,
                         }}
                       >
-                        <Folder size={16} strokeWidth={2} />
+                        <Folder size={16} strokeWidth={1.85} />
                       </span>
                       <span
                         className="tp-tabular"
@@ -1014,8 +1016,8 @@ export function DocsTab({
                           fontWeight: 600,
                           padding: "2px 7px",
                           borderRadius: 999,
-                          background: "rgba(217, 119, 6, 0.14)",
-                          color: "#B45309",
+                          background: "var(--m-subtle)",
+                          color: "var(--m-ink-2)",
                         }}
                       >
                         {childCount} 项
@@ -1071,7 +1073,7 @@ export function DocsTab({
                     borderLeft: "none",
                     borderRight: "none",
                     borderTop: "none",
-                    background: isSelected ? "var(--m-subtle)" : "var(--m-canvas)",
+                    background: isSelected ? "var(--m-subtle)" : "var(--m-surface)",
                     color: "var(--m-ink)",
                     display: "flex",
                     alignItems: "center",
@@ -1117,41 +1119,29 @@ export function DocsTab({
                             height: 38,
                             borderRadius: 10,
                             objectFit: "cover",
-                            border: "0.5px solid rgba(124, 58, 237, 0.25)",
-                            background: "rgba(124, 58, 237, 0.08)",
+                            border: "0.5px solid var(--m-border)",
+                            background: "var(--m-subtle)",
                             flexShrink: 0,
                           }}
                         />
                       );
                     }
-                    const isPdf = doc.kind === "pdf";
-                    const iconBg = isPdf
-                      ? "rgba(225, 29, 72, 0.10)"
-                      : imgDoc
-                        ? "rgba(124, 58, 237, 0.10)"
-                        : "rgba(37, 99, 235, 0.10)";
-                    const iconColor = isPdf ? "#E11D48" : imgDoc ? "#7C3AED" : "#2563EB";
-                    const iconBorder = isPdf
-                      ? "0.5px solid rgba(225, 29, 72, 0.22)"
-                      : imgDoc
-                        ? "0.5px solid rgba(124, 58, 237, 0.22)"
-                        : "0.5px solid rgba(37, 99, 235, 0.20)";
                     return (
                       <span
                         style={{
                           width: 38,
                           height: 38,
                           borderRadius: 11,
-                          border: iconBorder,
-                          background: iconBg,
-                          color: iconColor,
+                          border: "0.5px solid var(--m-border)",
+                          background: "var(--m-subtle)",
+                          color: "var(--m-ink-2)",
                           display: "inline-flex",
                           alignItems: "center",
                           justifyContent: "center",
                           flexShrink: 0,
                         }}
                       >
-                        {imgDoc ? <ImageIcon size={17} strokeWidth={1.85} /> : renderDocIcon(doc)}
+                        {imgDoc ? <ImageIcon size={17} strokeWidth={1.8} /> : renderDocIcon(doc)}
                       </span>
                     );
                   })()}
@@ -1177,8 +1167,9 @@ export function DocsTab({
                             letterSpacing: "0.04em",
                             padding: "1px 6px",
                             borderRadius: 999,
-                            background: "rgba(239, 68, 68, 0.12)",
-                            color: "#DC2626",
+                            background: "var(--m-subtle)",
+                            color: "var(--m-ink-2)",
+                            border: "0.5px solid var(--m-border)",
                             flexShrink: 0,
                           }}
                         >
@@ -1192,8 +1183,8 @@ export function DocsTab({
                             fontWeight: 500,
                             padding: "1px 6px",
                             borderRadius: 999,
-                            background: "rgba(37, 99, 235, 0.10)",
-                            color: "#2563EB",
+                            background: "var(--m-subtle)",
+                            color: "var(--m-ink-2)",
                             flexShrink: 0,
                           }}
                         >
@@ -1344,7 +1335,7 @@ export function DocsTab({
                     borderLeft: "none",
                     borderRight: "none",
                     borderTop: "none",
-                    background: isSelected ? "var(--m-subtle)" : "var(--m-canvas)",
+                    background: isSelected ? "var(--m-subtle)" : "var(--m-surface)",
                     color: "var(--m-ink)",
                     display: "flex",
                     alignItems: "center",
@@ -1378,16 +1369,16 @@ export function DocsTab({
                       width: 38,
                       height: 38,
                       borderRadius: 11,
-                      border: "0.5px solid rgba(5, 150, 105, 0.22)",
-                      background: "rgba(5, 150, 105, 0.10)",
-                      color: "#059669",
+                      border: "0.5px solid var(--m-border)",
+                      background: "var(--m-subtle)",
+                      color: "var(--m-ink-2)",
                       display: "inline-flex",
                       alignItems: "center",
                       justifyContent: "center",
                       flexShrink: 0,
                     }}
                   >
-                    <FileSpreadsheet size={17} strokeWidth={1.85} />
+                    <FileSpreadsheet size={17} strokeWidth={1.8} />
                   </span>
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
@@ -1422,8 +1413,8 @@ export function DocsTab({
                             fontWeight: 500,
                             padding: "1px 6px",
                             borderRadius: 999,
-                            background: "rgba(37, 99, 235, 0.10)",
-                            color: "#2563EB",
+                            background: "var(--m-subtle)",
+                            color: "var(--m-ink-2)",
                             flexShrink: 0,
                           }}
                         >
@@ -1605,8 +1596,8 @@ export function DocsTab({
                               fontWeight: 500,
                               padding: "1px 6px",
                               borderRadius: 999,
-                              background: "rgba(37, 99, 235, 0.10)",
-                              color: "#2563EB",
+                              background: "var(--m-subtle)",
+                              color: "var(--m-ink-2)",
                               flexShrink: 0,
                             }}
                           >

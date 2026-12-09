@@ -81,11 +81,15 @@ import {
 } from "./docTemplates.ts";
 
 const DOC_DRAG_MIME = "application/x-3pace-doc-ids";
-const ACCEPTED_UPLOAD_ATTR = ".pdf,.zip,.docx,.xlsx,.pptx,.csv,.md,.txt,.png,.jpg,.jpeg";
+const ACCEPTED_UPLOAD_ATTR =
+  ".pdf,.zip,.docx,.doc,.rtf,.odt,.xlsx,.pptx,.csv,.md,.txt,.png,.jpg,.jpeg,.webp,.gif,.mp4,.mov,.webm,.mp3,.wav,.m4a,.ogg";
 const SUPPORTED_UPLOAD_EXTS = new Set([
   "pdf",
   "zip",
   "docx",
+  "doc",
+  "rtf",
+  "odt",
   "xlsx",
   "pptx",
   "csv",
@@ -94,6 +98,15 @@ const SUPPORTED_UPLOAD_EXTS = new Set([
   "png",
   "jpg",
   "jpeg",
+  "webp",
+  "gif",
+  "mp4",
+  "mov",
+  "webm",
+  "mp3",
+  "wav",
+  "m4a",
+  "ogg",
 ]);
 
 function inferUploadMime(file: File): string {
@@ -136,21 +149,28 @@ function stripFileExtension(fileName: string): string {
 const API_ORIGIN =
   typeof window !== "undefined" && window.location.protocol === "file:" ? "http://127.0.0.1:19300" : "";
 
-const CREATE_DROPDOWN_ITEMS: ReadonlyArray<{
+const PRIMARY_CREATE_ITEMS: ReadonlyArray<{
   kind: DocKind;
   label: string;
   desc: string;
   Icon: typeof FileText;
 }> = [
-  { kind: "folder", label: "文件夹", desc: "多层嵌套整理文档、表格与附件", Icon: Folder },
   { kind: "doc", label: "文档", desc: "Markdown / 富文本双视图文档", Icon: FileText },
   { kind: "sheet", label: "表格", desc: "万行虚拟化电子表格 + 看板视图", Icon: Table2 },
   { kind: "pdf_template", label: "PDF 模板", desc: "A4 矢量发票 / 报价单 / 协议 / 周报", Icon: FileCheck2 },
-  { kind: "code", label: "代码片段", desc: "实时 HTML/JS 交互沙箱与代码笔记", Icon: FileCode2 },
-  { kind: "slide", label: "演示文稿", desc: "多页幻灯片与讲稿", Icon: Presentation },
+  { kind: "folder", label: "文件夹", desc: "多层嵌套整理文档、表格与附件", Icon: Folder },
+];
+
+const EXPERIMENTAL_CREATE_ITEMS: ReadonlyArray<{
+  kind: DocKind;
+  label: string;
+  desc: string;
+  Icon: typeof FileText;
+}> = [
   { kind: "board", label: "白板", desc: "自由流程图与架构节点白板", Icon: Workflow },
+  { kind: "slide", label: "幻灯片", desc: "多页幻灯片与讲稿", Icon: Presentation },
   { kind: "design", label: "UI 画布", desc: "响应式界面原型与样式检查器", Icon: PenTool },
-  { kind: "media", label: "媒体导演", desc: "多镜头分镜脚本与视频导演台", Icon: Clapperboard },
+  { kind: "media", label: "媒体分镜", desc: "多镜头分镜脚本与视频导演台", Icon: Clapperboard },
 ];
 
 const KIND_ICON: Record<string, typeof FileText> = {
@@ -192,9 +212,9 @@ function getFileTypeVisual(doc: DocItem): {
   if (isFolderDoc(doc)) {
     return {
       Icon: Folder,
-      color: "#D97706",
-      bg: "rgba(245, 158, 11, 0.12)",
-      border: "rgba(245, 158, 11, 0.28)",
+      color: "#64748B",
+      bg: "rgba(100, 116, 139, 0.08)",
+      border: "rgba(100, 116, 139, 0.18)",
     };
   }
   if (doc.kind === "pdf" || doc.kind === "pdf_template") {
@@ -319,28 +339,15 @@ function getFileTypeVisual(doc: DocItem): {
   };
 }
 
-const CATEGORY_PALETTE: ReadonlyArray<{
-  dot: string;
-  bg: string;
-  border: string;
-  text: string;
-}> = [
-  { dot: "#2563EB", bg: "color-mix(in srgb, #3B82F6 10%, var(--bg-elevated))", border: "rgba(59, 130, 246, 0.24)", text: "color-mix(in srgb, #1D4ED8 78%, var(--ink-primary))" },
-  { dot: "#059669", bg: "color-mix(in srgb, #10B981 10%, var(--bg-elevated))", border: "rgba(16, 185, 129, 0.24)", text: "color-mix(in srgb, #047857 78%, var(--ink-primary))" },
-  { dot: "#D97706", bg: "color-mix(in srgb, #F59E0B 11%, var(--bg-elevated))", border: "rgba(245, 158, 11, 0.26)", text: "color-mix(in srgb, #B45309 78%, var(--ink-primary))" },
-  { dot: "#7C3AED", bg: "color-mix(in srgb, #8B5CF6 10%, var(--bg-elevated))", border: "rgba(139, 92, 246, 0.24)", text: "color-mix(in srgb, #6D28D9 78%, var(--ink-primary))" },
-  { dot: "#E11D48", bg: "color-mix(in srgb, #F43F5E 10%, var(--bg-elevated))", border: "rgba(244, 63, 94, 0.24)", text: "color-mix(in srgb, #BE123C 78%, var(--ink-primary))" },
-  { dot: "#0D9488", bg: "color-mix(in srgb, #14B8A6 10%, var(--bg-elevated))", border: "rgba(20, 184, 166, 0.24)", text: "color-mix(in srgb, #0F766E 78%, var(--ink-primary))" },
-  { dot: "#4F46E5", bg: "color-mix(in srgb, #6366F1 10%, var(--bg-elevated))", border: "rgba(99, 102, 241, 0.24)", text: "color-mix(in srgb, #4338CA 78%, var(--ink-primary))" },
-  { dot: "#EA580C", bg: "color-mix(in srgb, #F97316 10%, var(--bg-elevated))", border: "rgba(249, 115, 22, 0.24)", text: "color-mix(in srgb, #C2410C 78%, var(--ink-primary))" },
-];
+const MONOCHROME_CATEGORY_PALETTE = {
+  dot: "var(--ink-tertiary)",
+  bg: "var(--bg-elevated)",
+  border: "var(--edge-hairline)",
+  text: "var(--ink-secondary)",
+};
 
-function getCategoryPalette(category: string) {
-  let hash = 0;
-  for (let i = 0; i < category.length; i++) {
-    hash = (hash * 31 + category.charCodeAt(i)) >>> 0;
-  }
-  return CATEGORY_PALETTE[hash % CATEGORY_PALETTE.length]!;
+function getCategoryPalette(_category: string) {
+  return MONOCHROME_CATEGORY_PALETTE;
 }
 
 function ImageFileThumbnail({ doc }: { doc: DocItem }) {
@@ -1125,30 +1132,30 @@ function DocFolderThumbnail({
 
   return (
     <div className="flex h-full w-full flex-col px-3 pt-2.5 pb-2">
-      {/* Warm amber macOS folder tab */}
+      {/* Clean cool-white / silver folder tab */}
       <div
         className="ml-1.5 h-[9px] w-[54px] shrink-0 rounded-t-[6px] transition-colors"
         style={{
           background: isDropTarget
-            ? "rgba(0, 113, 227, 0.24)"
-            : "color-mix(in srgb, #F59E0B 24%, var(--bg-elevated))",
+            ? "rgba(0, 113, 227, 0.20)"
+            : "var(--bg-subtle)",
           border: isDropTarget
             ? "0.5px solid rgba(0, 113, 227, 0.48)"
-            : "0.5px solid rgba(217, 119, 6, 0.28)",
+            : "0.5px solid var(--edge-hairline)",
           borderBottom: 0,
         }}
       />
-      {/* Main warm-tinted folder body */}
+      {/* Clean cool-white / alabaster folder body */}
       <div
         className="relative flex flex-1 flex-col justify-center overflow-hidden rounded-[10px] rounded-tl-[4px] p-2 transition-colors"
         style={{
           background: isDropTarget
-            ? "color-mix(in srgb, rgba(0, 113, 227, 0.12) 70%, var(--bg-elevated))"
-            : "color-mix(in srgb, #F59E0B 7%, var(--bg-elevated))",
+            ? "color-mix(in srgb, rgba(0, 113, 227, 0.10) 70%, var(--bg-elevated))"
+            : "var(--bg-elevated)",
           border: isDropTarget
             ? "1px solid rgba(0, 113, 227, 0.55)"
-            : "0.5px solid rgba(217, 119, 6, 0.24)",
-          boxShadow: "0 1px 2px rgba(217, 119, 6, 0.06)",
+            : "0.5px solid var(--edge-hairline)",
+          boxShadow: "0 1px 2px rgba(15, 23, 42, 0.04)",
         }}
       >
         {previewChildren.length > 0 ? (
@@ -1161,9 +1168,8 @@ function DocFolderThumbnail({
                   key={child.id}
                   className="flex min-w-0 items-center gap-1.5 rounded-[7px] px-1.5 py-1"
                   style={{
-                    background: "var(--bg-elevated)",
+                    background: "var(--bg-subtle)",
                     border: "0.5px solid var(--edge-hairline)",
-                    boxShadow: "0 1px 2px rgba(15, 23, 42, 0.04)",
                   }}
                 >
                   <ChildIcon
@@ -1187,8 +1193,8 @@ function DocFolderThumbnail({
             <div
               className="flex h-9 w-9 items-center justify-center rounded-[10px]"
               style={{
-                background: isDropTarget ? "rgba(0, 113, 227, 0.14)" : "rgba(245, 158, 11, 0.14)",
-                color: isDropTarget ? "#0071E3" : "#D97706",
+                background: isDropTarget ? "rgba(0, 113, 227, 0.12)" : "var(--bg-subtle)",
+                color: isDropTarget ? "#0071E3" : "var(--ink-secondary)",
               }}
             >
               {isDropTarget ? <FolderOpen size={18} strokeWidth={1.7} /> : <Folder size={18} strokeWidth={1.7} />}
@@ -1219,11 +1225,11 @@ function DocFolderThumbnail({
         <span
           className="tp-tabular pointer-events-none absolute right-2 bottom-1.5 rounded-full px-1.5 py-[1px]"
           style={{
-            background: "color-mix(in srgb, var(--bg-elevated) 95%, transparent)",
-            border: "0.5px solid rgba(217, 119, 6, 0.22)",
+            background: "var(--bg-subtle)",
+            border: "0.5px solid var(--edge-hairline)",
             fontSize: 9.5,
             fontWeight: 550,
-            color: "#B45309",
+            color: "var(--ink-secondary)",
           }}
         >
           {count > 0 ? `${count} 项` : "空"}
@@ -1297,6 +1303,7 @@ export function DocsCardWall({
   );
   const [creatingFolder, setCreatingFolder] = useState(false);
   const [createMenuOpen, setCreateMenuOpen] = useState(false);
+  const [experimentalMenuOpen, setExperimentalMenuOpen] = useState(false);
   const createMenuRef = useRef<HTMLDivElement | null>(null);
   const [mountModal, setMountModal] = useState(false);
   const [mountName, setMountName] = useState("");
@@ -1542,7 +1549,10 @@ export function DocsCardWall({
   };
 
   useEffect(() => {
-    if (!createMenuOpen) return;
+    if (!createMenuOpen) {
+      setExperimentalMenuOpen(false);
+      return;
+    }
     const onPointerDown = (e: PointerEvent) => {
       if (createMenuRef.current?.contains(e.target as Node | null)) return;
       setCreateMenuOpen(false);
@@ -2438,9 +2448,9 @@ export function DocsCardWall({
                   <span
                     className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px]"
                     style={{
-                      background: "rgba(245, 158, 11, 0.13)",
-                      border: "0.5px solid rgba(217, 119, 6, 0.24)",
-                      color: "#D97706",
+                      background: "var(--bg-subtle)",
+                      border: "0.5px solid var(--edge-hairline)",
+                      color: "var(--ink-secondary)",
                     }}
                   >
                     <FolderOpen size={15} strokeWidth={1.85} />
@@ -2598,7 +2608,7 @@ export function DocsCardWall({
                     className="tp-popover absolute right-0 top-full z-50 mt-1.5 w-[248px] p-1.5"
                     style={{ borderRadius: 14 }}
                   >
-                    {CREATE_DROPDOWN_ITEMS.map(({ kind, label, desc, Icon }) => (
+                    {PRIMARY_CREATE_ITEMS.map(({ kind, label, desc, Icon }) => (
                       <button
                         key={kind}
                         type="button"
@@ -2645,6 +2655,47 @@ export function DocsCardWall({
                         </span>
                       </span>
                     </button>
+                    <div className="my-1" style={{ borderTop: "0.5px solid var(--edge-hairline)" }} />
+                    <button
+                      type="button"
+                      aria-expanded={experimentalMenuOpen}
+                      onClick={() => setExperimentalMenuOpen((v) => !v)}
+                      className="flex w-full items-center justify-between gap-2 rounded-[9px] px-2.5 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)] cursor-pointer border-0 bg-transparent"
+                    >
+                      <span className="text-[11.5px] font-medium" style={{ color: "var(--ink-tertiary)" }}>
+                        更多实验工具
+                      </span>
+                      <span style={{ color: "var(--ink-muted)" }}>
+                        {experimentalMenuOpen ? <ChevronDown size={12.5} /> : <ChevronRight size={12.5} />}
+                      </span>
+                    </button>
+                    {experimentalMenuOpen ? (
+                      <div className="mt-0.5 flex flex-col gap-0.5 pl-1">
+                        {EXPERIMENTAL_CREATE_ITEMS.map(({ kind, label, desc, Icon }) => (
+                          <button
+                            key={kind}
+                            type="button"
+                            onClick={() => void handleQuickCreate(kind)}
+                            className="flex w-full items-center gap-2.5 rounded-[9px] px-2 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)] cursor-pointer border-0 bg-transparent"
+                          >
+                            <span
+                              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px]"
+                              style={{ background: "var(--bg-subtle)", color: "var(--ink-secondary)" }}
+                            >
+                              <Icon size={13} strokeWidth={1.7} />
+                            </span>
+                            <span className="min-w-0 flex-1">
+                              <span className="block truncate text-[12px] font-medium" style={{ color: "var(--ink-primary)" }}>
+                                {label}
+                              </span>
+                              <span className="block truncate text-[10px]" style={{ color: "var(--ink-tertiary)" }}>
+                                {desc}
+                              </span>
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    ) : null}
                   </div>
                 ) : null}
               </div>
@@ -2835,7 +2886,7 @@ export function DocsCardWall({
               {creatingFolder ? (
                 <Loader2 size={13} className="animate-spin" />
               ) : (
-                <FolderPlus size={13.5} strokeWidth={1.75} style={{ color: "#D97706" }} />
+                <FolderPlus size={13.5} strokeWidth={1.75} style={{ color: "var(--ink-secondary)" }} />
               )}
               <span>新建文件夹</span>
             </button>
@@ -2939,9 +2990,7 @@ export function DocsCardWall({
                       ? "1.5px solid #0071E3"
                       : isSelected
                         ? "1.5px solid #0071E3"
-                        : isFolder
-                          ? "0.5px solid rgba(217, 119, 6, 0.24)"
-                          : "0.5px solid var(--edge-hairline)",
+                        : "0.5px solid var(--edge-hairline)",
                     boxShadow: isFolderDropTarget
                       ? "0 0 0 3px rgba(0, 113, 227, 0.24), var(--shadow-float)"
                       : isSelected
@@ -3068,12 +3117,8 @@ export function DocsCardWall({
                   <div
                     className="relative flex h-[144px] w-full overflow-hidden rounded-t-[18px]"
                     style={{
-                      background: isFolder
-                        ? "color-mix(in srgb, #F59E0B 8%, var(--bg-subtle))"
-                        : "var(--bg-subtle)",
-                      borderBottom: isFolder
-                        ? "0.5px solid rgba(217, 119, 6, 0.16)"
-                        : "0.5px solid var(--edge-hairline)",
+                      background: "var(--bg-subtle)",
+                      borderBottom: "0.5px solid var(--edge-hairline)",
                     }}
                   >
                     {isFolder ? (

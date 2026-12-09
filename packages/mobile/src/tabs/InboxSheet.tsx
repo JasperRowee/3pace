@@ -5,26 +5,24 @@ import type {
   InboxItem,
   NeedsYouItem,
 } from "@3pace/shared";
-import { PersonAvatar } from "@3pace/ui";
 import {
-  AlertTriangle,
   ArrowRight,
-  Bell,
   Check,
-  CheckCheck,
   ChevronDown,
-  ChevronRight,
+  ChevronUp,
   Inbox,
   Loader2,
   Mail,
   RefreshCw,
-  Reply,
-  ThumbsDown,
-  ThumbsUp,
-  Users,
+  Send,
+  ShieldCheck,
+  Sparkles,
+  Terminal,
+  Trash2,
+  UserPlus,
   X,
 } from "lucide-react";
-import { resolveAuthedMediaUrl, type MobileApiClient } from "../api.ts";
+import type { MobileApiClient } from "../api.ts";
 import { formatShortTime } from "../format.ts";
 import { useMobileI18n } from "../lib/i18n.tsx";
 
@@ -43,35 +41,22 @@ export interface InboxSheetProps {
 }
 
 type InboxBucket = "reminders" | "mailbox";
+type UnifiedCategory = "all" | "program" | "invite" | "approval" | "email" | "proactive";
 
 type InboxItemExt = InboxItem & {
   threadId?: string | null;
   groupName?: string | null;
+  draftReply?: string | null;
+  fromEmail?: string | null;
+  subject?: string | null;
 };
 
 type ApiWithOptionalRefresh = MobileApiClient & {
   refresh?: () => Promise<void>;
 };
 
-const ACTIONABLE_REMINDER_KINDS = new Set<string>([
-  "approval",
-  "action_card",
-  "friend_request",
-  "group_invite",
-  "project_invite",
-  "script_routine_alert",
-]);
-
-const EMAIL_MAILBOX_CHANNELS = new Set<string>([
-  "gmail",
-  "email",
-  "mail",
-  "imap",
-  "outlook",
-]);
-
-const NON_EMAIL_CHANNELS = new Set<string>([
-  "internal",
+const EMAIL_CHANNELS = new Set<string>(["gmail", "email", "mail", "imap", "outlook", "feishu", "lark"]);
+const NON_INBOX_EXTERNAL_CHANNELS = new Set<string>([
   "wechat",
   "whatsapp",
   "telegram",
@@ -80,49 +65,112 @@ const NON_EMAIL_CHANNELS = new Set<string>([
   "discord",
 ]);
 
-export function resolveMobileInboxBucket(item: InboxItemExt): InboxBucket | null {
-  const kindStr = String(item.kind ?? "").toLowerCase();
-  if (ACTIONABLE_REMINDER_KINDS.has(kindStr)) return "reminders";
-
+export function resolveUnifiedInboxCategory(
+  item: InboxItemExt,
+): Exclude<UnifiedCategory, "all"> | null {
+  const kind = String(item.kind ?? "").toLowerCase();
   const ch = String(item.sourceChannel ?? "").toLowerCase();
-  if (EMAIL_MAILBOX_CHANNELS.has(ch)) return "mailbox";
-  if (NON_EMAIL_CHANNELS.has(ch)) return null;
+
   if (
+    kind === "script_routine_alert" ||
+    kind === "script_push" ||
+    kind === "program_push" ||
+    kind === "routine_alert" ||
+    kind === "automation"
+  ) {
+    return "program";
+  }
+  if (kind === "friend_request" || kind === "group_invite" || kind === "project_invite") {
+    return "invite";
+  }
+  if (kind === "approval" || kind === "action_card") {
+    return "approval";
+  }
+  if (
+    EMAIL_CHANNELS.has(ch) ||
+    kind === "email" ||
+    item.id.startsWith("hb_mail_") ||
+    item.id.startsWith("mail_") ||
+    item.id.startsWith("email_") ||
+    item.bucket === "mailbox"
+  ) {
+    return "email";
+  }
+  if (
+    NON_INBOX_EXTERNAL_CHANNELS.has(ch) ||
     item.id.startsWith("hb_grp_") ||
     item.id.startsWith("hb_imsg_") ||
     item.id.startsWith("hb_ext_")
   ) {
     return null;
   }
-  if (
-    item.id.startsWith("hb_mail_") ||
-    item.id.startsWith("mail_") ||
-    item.id.startsWith("email_")
-  ) {
-    return "mailbox";
-  }
-  if (item.bucket === "mailbox") return "mailbox";
-  return null;
+  return "proactive";
 }
 
-function formatSourceChannelLabel(channel?: InboxItem["sourceChannel"]): string {
-  switch (String(channel ?? "").toLowerCase()) {
-    case "gmail":
-      return "Gmail";
-    case "outlook":
-      return "Outlook";
-    case "feishu":
-      return "飞书邮件";
-    case "lark":
-      return "Lark 邮件";
-    case "email":
-    case "mail":
-    case "imap":
-      return "邮件";
-    default:
-      return "邮件摘要";
-  }
+export function resolveMobileInboxBucket(item: InboxItemExt): InboxBucket | null {
+  const cat = resolveUnifiedInboxCategory(item);
+  if (!cat) return null;
+  return cat === "email" ? "mailbox" : "reminders";
 }
+
+function getMetadataString(item: InboxItemExt, ...keys: string[]): string {
+  const meta = (item.metadata ?? {}) as Record<string, unknown>;
+  for (const k of keys) {
+    const val = meta[k];
+    if (typeof val === "string" && val.trim()) return val.trim();
+  }
+  return "";
+}
+
+function extractEmailMeta(item: InboxItemExt): {
+  fromAddress: string;
+  fromDisplay: string;
+  subject: string;
+  draftReply: string;
+  channelLabel: string;
+} {
+  const fromAddress =
+    (typeof item.fromEmail === "string" && item.fromEmail.trim()) ||
+    getMetadataString(item, "fromEmail", "replyTo", "fromAddress", "senderEmail", "email", "from");
+  const fromDisplay = item.fromName?.trim() || fromAddress || "未知发件人";
+  const subject =
+    (typeof item.subject === "string" && item.subject.trim()) ||
+    getMetadataString(item, "subject", "emailSubject") ||
+    item.title ||
+    "(无主题)";
+  const draftReply =
+    (typeof item.draftReply === "string" && item.draftReply.trim()) ||
+    getMetadataString(item, "draftReply", "suggestedReply", "replyDraft");
+  const ch = String(item.sourceChannel ?? "").toLowerCase();
+  const channelLabel =
+    ch === "gmail"
+      ? "Gmail"
+      : ch === "outlook"
+        ? "Outlook"
+        : ch === "feishu"
+          ? "飞书邮件"
+          : ch === "lark"
+            ? "Lark 邮件"
+            : "邮件";
+  return { fromAddress, fromDisplay, subject, draftReply, channelLabel };
+}
+
+type UnifiedFeedEntry =
+  | { kind: "approval_card"; id: string; createdAt: number; approval: NeedsYouItem }
+  | { kind: "inbox_item"; id: string; createdAt: number; category: Exclude<UnifiedCategory, "all">; item: InboxItemExt };
+
+const CATEGORY_PILLS: Array<{
+  id: UnifiedCategory;
+  label: string;
+  Icon?: React.ComponentType<{ size?: number; strokeWidth?: number }>;
+}> = [
+  { id: "all", label: "全部" },
+  { id: "program", label: "程序推送", Icon: Terminal },
+  { id: "invite", label: "邀请", Icon: UserPlus },
+  { id: "approval", label: "审批", Icon: ShieldCheck },
+  { id: "email", label: "邮件", Icon: Mail },
+  { id: "proactive", label: "主动推送", Icon: Sparkles },
+];
 
 export function InboxSheet({
   snapshot,
@@ -134,23 +182,24 @@ export function InboxSheet({
   onClose,
   onRefresh,
 }: InboxSheetProps) {
-  const { locale, t } = useMobileI18n();
-  const isZhCn = locale.toLowerCase() === "zh-cn";
-
-  const [activeBucket, setActiveBucket] = useState<InboxBucket>("reminders");
+  const { t } = useMobileI18n();
+  const [activeCategory, setActiveCategory] = useState<UnifiedCategory>("all");
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [feedbackBusyKey, setFeedbackBusyKey] = useState<string | null>(null);
-  const [markingAll, setMarkingAll] = useState(false);
+  const [clearingRead, setClearingRead] = useState(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+  const [deletedIds, setDeletedIds] = useState<Record<string, boolean>>({});
   const [scanningHeartbeat, setScanningHeartbeat] = useState(false);
   const [scanBanner, setScanBanner] = useState<string | null>(null);
   const [localStatus, setLocalStatus] = useState<Record<string, InboxItem["status"]>>({});
   const [localRead, setLocalRead] = useState<Record<string, boolean>>({});
-  const [localFeedback, setLocalFeedback] = useState<Record<string, "always" | "less">>({});
   const [localResolvedNeedsYou, setLocalResolvedNeedsYou] = useState<Record<string, boolean>>({});
-  const [showMutedMailbox, setShowMutedMailbox] = useState(false);
   const [replyOpenId, setReplyOpenId] = useState<string | null>(null);
-  const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
+  const [replyBodies, setReplyBodies] = useState<Record<string, string>>({});
+  const [replySubjects, setReplySubjects] = useState<Record<string, string>>({});
+  const [replyTos, setReplyTos] = useState<Record<string, string>>({});
   const [replySubmittingId, setReplySubmittingId] = useState<string | null>(null);
+  const [replySentIds, setReplySentIds] = useState<Record<string, boolean>>({});
   const [replyErrors, setReplyErrors] = useState<Record<string, string>>({});
   const autoReadFiredRef = useRef(false);
 
@@ -159,12 +208,10 @@ export function InboxSheet({
       await onRefresh?.();
       await (api as ApiWithOptionalRefresh).refresh?.();
     } catch {
-      // Ignore refresh errors; SSE will sync
+      // SSE will reconcile
     }
   };
 
-  // Auto-mark all read as soon as Inbox opens so the unread badge clears immediately
-  // (pending approvals and pending invites stay visible)
   useEffect(() => {
     if (autoReadFiredRef.current) return;
     autoReadFiredRef.current = true;
@@ -181,33 +228,12 @@ export function InboxSheet({
     void api
       .markInboxReadBatch({ bucket: "all" })
       .then(() => triggerRefresh())
-      .catch(() => {
-        // Ignore transient errors
-      });
+      .catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const allItems = useMemo<InboxItemExt[]>(() => {
-    const raw = (snapshot.inbox ?? []) as InboxItemExt[];
-    return [...raw].sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
-  }, [snapshot.inbox]);
-
   const getStatus = (item: InboxItemExt): InboxItem["status"] => localStatus[item.id] ?? item.status;
   const isRead = (item: InboxItemExt): boolean => localRead[item.id] === true || item.read;
-  const getFeedback = (item: InboxItemExt): "always" | "less" | null =>
-    localFeedback[item.id] ?? item.feedback ?? null;
-
-  const actionCardById = useMemo(() => {
-    const map = new Map<string, ActionCardPayload>();
-    for (const msgs of Object.values(snapshot.messagesByThread ?? {})) {
-      for (const m of msgs) {
-        if (m.actionCard?.id) {
-          map.set(m.actionCard.id, m.actionCard);
-        }
-      }
-    }
-    return map;
-  }, [snapshot.messagesByThread]);
 
   const pendingApprovals = useMemo<NeedsYouItem[]>(() => {
     return (snapshot.needsYou ?? []).filter((n) => {
@@ -227,71 +253,75 @@ export function InboxSheet({
     [pendingApprovals],
   );
 
-  const reminderItems = useMemo(() => {
-    return allItems.filter((item) => {
-      if (resolveMobileInboxBucket(item) !== "reminders") return false;
-      // Avoid duplicating action cards already rendered in the actionable approvals section
+  const inboxItems = useMemo<InboxItemExt[]>(() => {
+    const raw = (snapshot.inbox ?? []) as InboxItemExt[];
+    return raw.filter((item) => {
+      if (deletedIds[item.id]) return false;
+      if (resolveUnifiedInboxCategory(item) === null) return false;
       if (item.id.startsWith("hb_rem_card_")) {
         const cardId = item.id.slice("hb_rem_card_".length);
         if (activeApprovalCardIds.has(cardId)) return false;
       }
       return true;
     });
-  }, [allItems, activeApprovalCardIds]);
+  }, [snapshot.inbox, deletedIds, activeApprovalCardIds]);
 
-  const mailboxItems = useMemo(
-    () => allItems.filter((item) => resolveMobileInboxBucket(item) === "mailbox"),
-    [allItems],
-  );
-
-  const activeMailboxItems = useMemo(
-    () => mailboxItems.filter((item) => getFeedback(item) !== "less"),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [mailboxItems, localFeedback],
-  );
-
-  const mutedMailboxItems = useMemo(
-    () => mailboxItems.filter((item) => getFeedback(item) === "less"),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [mailboxItems, localFeedback],
-  );
-
-  const unreadRemindersCount = useMemo(() => {
-    const inboxPendingOrUnread = reminderItems.filter((i) => !isRead(i) || getStatus(i) === "pending").length;
-    return pendingApprovals.length + inboxPendingOrUnread;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [reminderItems, pendingApprovals.length, localStatus, localRead]);
-
-  const unreadMailboxCount = useMemo(
-    () => activeMailboxItems.filter((i) => !isRead(i)).length,
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [activeMailboxItems, localRead],
-  );
-
-  const totalBadgeCount = unreadRemindersCount + unreadMailboxCount;
-
-  const markableUnreadInBucket = useMemo(() => {
-    if (activeBucket === "reminders") {
-      return reminderItems.filter((i) => !isRead(i) && getStatus(i) !== "pending").length;
+  const unifiedFeed = useMemo<UnifiedFeedEntry[]>(() => {
+    const list: UnifiedFeedEntry[] = [];
+    for (const approval of pendingApprovals) {
+      list.push({
+        kind: "approval_card",
+        id: `ny_${approval.id}`,
+        createdAt: approval.createdAt ?? Date.now(),
+        approval,
+      });
     }
-    return unreadMailboxCount;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeBucket, reminderItems, unreadMailboxCount, localRead, localStatus]);
+    for (const item of inboxItems) {
+      const cat = resolveUnifiedInboxCategory(item);
+      if (!cat) continue;
+      list.push({
+        kind: "inbox_item",
+        id: item.id,
+        createdAt: item.createdAt ?? 0,
+        category: cat,
+        item,
+      });
+    }
+    list.sort((a, b) => b.createdAt - a.createdAt);
+    return list;
+  }, [pendingApprovals, inboxItems]);
 
-  const resolveGroupThreadId = (item: InboxItemExt): string | null => {
-    if (item.threadId) return item.threadId;
-    if (item.groupId) {
-      const grp = snapshot.groups.find((g) => g.id === item.groupId);
-      if (grp?.threadId) return grp.threadId;
-      const thr = snapshot.threads.find((t) => t.kind === "group" && t.targetId === item.groupId);
-      if (thr) return thr.id;
+  const countsByCategory = useMemo(() => {
+    const counts: Record<UnifiedCategory, number> = {
+      all: unifiedFeed.length,
+      program: 0,
+      invite: 0,
+      approval: 0,
+      email: 0,
+      proactive: 0,
+    };
+    for (const entry of unifiedFeed) {
+      if (entry.kind === "approval_card") {
+        counts.approval += 1;
+      } else {
+        counts[entry.category] += 1;
+      }
     }
-    if (item.groupName) {
-      const thr = snapshot.threads.find((t) => t.kind === "group" && t.title === item.groupName);
-      if (thr) return thr.id;
-    }
-    return null;
-  };
+    return counts;
+  }, [unifiedFeed]);
+
+  const visibleFeed = useMemo(() => {
+    if (activeCategory === "all") return unifiedFeed;
+    return unifiedFeed.filter((entry) =>
+      entry.kind === "approval_card" ? activeCategory === "approval" : entry.category === activeCategory,
+    );
+  }, [unifiedFeed, activeCategory]);
+
+  const clearableReadCount = useMemo(
+    () => inboxItems.filter((i) => isRead(i) && getStatus(i) !== "pending").length,
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [inboxItems, localRead, localStatus],
+  );
 
   const markSingleRead = async (item: InboxItemExt) => {
     if (isRead(item)) return;
@@ -299,7 +329,58 @@ export function InboxSheet({
     try {
       await api.markInboxReadBatch({ ids: [item.id] });
     } catch {
-      // SSE/refresh will reconcile
+      // ignore
+    }
+  };
+
+  const toggleExpandItem = (item: InboxItemExt) => {
+    setExpandedIds((prev) => ({ ...prev, [item.id]: !prev[item.id] }));
+    if (!isRead(item) && getStatus(item) !== "pending") {
+      void markSingleRead(item);
+    }
+  };
+
+  const handleDeleteItem = async (item: InboxItemExt) => {
+    if (deletingId === item.id) return;
+    setDeletingId(item.id);
+    setDeletedIds((prev) => ({ ...prev, [item.id]: true }));
+    try {
+      await api.deleteInboxItem(item.id);
+      await triggerRefresh();
+    } finally {
+      setDeletingId((cur) => (cur === item.id ? null : cur));
+    }
+  };
+
+  const handleClearRead = async () => {
+    if (clearingRead || clearableReadCount === 0) return;
+    setClearingRead(true);
+    const toRemove: Record<string, boolean> = {};
+    for (const item of inboxItems) {
+      if (isRead(item) && getStatus(item) !== "pending") {
+        toRemove[item.id] = true;
+      }
+    }
+    setDeletedIds((prev) => ({ ...prev, ...toRemove }));
+    try {
+      await api.clearReadInbox();
+      await triggerRefresh();
+    } finally {
+      setClearingRead(false);
+    }
+  };
+
+  const handleRunHeartbeatScan = async () => {
+    if (scanningHeartbeat) return;
+    setScanningHeartbeat(true);
+    setScanBanner(null);
+    try {
+      const res = await api.runAssistantHeartbeat();
+      if (res.summary) setScanBanner(res.summary);
+      else if (res.ok) setScanBanner("巡检完成");
+      await triggerRefresh();
+    } finally {
+      setScanningHeartbeat(false);
     }
   };
 
@@ -315,8 +396,6 @@ export function InboxSheet({
         }));
         await triggerRefresh();
       }
-    } catch {
-      // Ignore network errors
     } finally {
       setBusyId(null);
     }
@@ -347,9 +426,7 @@ export function InboxSheet({
         ok = await api.runRoutine(item.routineId);
       }
       if (ok) {
-        if (item.actionCardId) {
-          onResolveCardLocal?.(item.actionCardId, decision);
-        }
+        if (item.actionCardId) onResolveCardLocal?.(item.actionCardId, decision);
         setLocalResolvedNeedsYou((prev) => ({ ...prev, [item.id]: true }));
         await triggerRefresh();
       }
@@ -358,1706 +435,848 @@ export function InboxSheet({
     }
   };
 
-  const handleFeedback = async (item: InboxItemExt, feedback: "always" | "less") => {
-    const key = `${item.id}:${feedback}`;
-    if (feedbackBusyKey === key) return;
-    setFeedbackBusyKey(key);
-
-    const normalizeMatchKey = (value?: string | null): string =>
-      String(value ?? "").trim().toLowerCase();
-
-    if (feedback === "less") {
-      const targetFrom = normalizeMatchKey(item.fromName);
-      const targetTitle = normalizeMatchKey(item.title);
-      const matchedIds = new Set<string>([item.id]);
-      for (const candidate of mailboxItems) {
-        const candidateFrom = normalizeMatchKey(candidate.fromName);
-        const candidateTitle = normalizeMatchKey(candidate.title);
-        if (
-          (targetFrom && candidateFrom === targetFrom) ||
-          (targetTitle && candidateTitle === targetTitle)
-        ) {
-          matchedIds.add(candidate.id);
-        }
-      }
-      setLocalFeedback((prev) => {
-        const next = { ...prev };
-        for (const id of matchedIds) {
-          next[id] = "less";
-        }
-        return next;
-      });
-      const unreadMatchedIds = Array.from(matchedIds).filter((id) => {
-        const target = mailboxItems.find((m) => m.id === id) ?? (id === item.id ? item : undefined);
-        return target ? !isRead(target) : false;
-      });
-      if (unreadMatchedIds.length > 0) {
-        setLocalRead((prev) => {
-          const next = { ...prev };
-          for (const id of unreadMatchedIds) {
-            next[id] = true;
-          }
-          return next;
-        });
-        void api.markInboxReadBatch({ ids: unreadMatchedIds });
-      }
-    } else {
-      setLocalFeedback((prev) => ({ ...prev, [item.id]: feedback }));
-      if (!isRead(item)) {
-        setLocalRead((prev) => ({ ...prev, [item.id]: true }));
-        void api.markInboxReadBatch({ ids: [item.id] });
-      }
-    }
-
-    try {
-      await api.submitInboxFeedback(item.id, feedback);
-      await triggerRefresh();
-    } catch {
-      // Keep optimistic state; SSE/refresh will reconcile
-    } finally {
-      setFeedbackBusyKey(null);
-    }
+  const openEmailReplyBox = (item: InboxItemExt) => {
+    const meta = extractEmailMeta(item);
+    setReplyOpenId((cur) => (cur === item.id ? null : item.id));
+    setReplyBodies((prev) => (prev[item.id] !== undefined ? prev : { ...prev, [item.id]: meta.draftReply }));
+    setReplySubjects((prev) =>
+      prev[item.id] !== undefined
+        ? prev
+        : {
+            ...prev,
+            [item.id]: meta.subject.toLowerCase().startsWith("re:") ? meta.subject : `Re: ${meta.subject}`,
+          },
+    );
+    setReplyTos((prev) => (prev[item.id] !== undefined ? prev : { ...prev, [item.id]: meta.fromAddress }));
   };
 
-  const handleRunHeartbeatScan = async () => {
-    if (scanningHeartbeat) return;
-    setScanningHeartbeat(true);
-    setScanBanner(null);
-    try {
-      const res = await api.runAssistantHeartbeat();
-      if (res.summary) {
-        setScanBanner(res.summary);
-      } else if (res.ok) {
-        setScanBanner("巡检完成");
-      }
-      await triggerRefresh();
-    } finally {
-      setScanningHeartbeat(false);
-    }
-  };
-
-  const handleMarkBucketRead = async () => {
-    if (markingAll || markableUnreadInBucket === 0) return;
-    setMarkingAll(true);
-    try {
-      const targetItems = activeBucket === "reminders" ? reminderItems : mailboxItems;
-      const nextRead: Record<string, boolean> = {};
-      for (const item of targetItems) {
-        if (getStatus(item) !== "pending") {
-          nextRead[item.id] = true;
-        }
-      }
-      setLocalRead((prev) => ({ ...prev, ...nextRead }));
-      const ok = await api.markInboxReadBatch({ bucket: activeBucket });
-      if (ok) {
-        await triggerRefresh();
-      }
-    } finally {
-      setMarkingAll(false);
-    }
-  };
-
-  const handleEnterThread = (item: InboxItemExt, threadId: string) => {
-    if (!isRead(item) && getStatus(item) !== "pending") {
-      void markSingleRead(item);
-    }
-    onClose();
-    onOpenThread(threadId);
-  };
-
-  const handleSubmitEmailReply = async (item: InboxItemExt) => {
-    const text = (replyDrafts[item.id] ?? "").trim();
-    if (!text || replySubmittingId === item.id) return;
+  const handleSendDirectEmailReply = async (item: InboxItemExt) => {
+    const body = (replyBodies[item.id] ?? "").trim();
+    const subject = (replySubjects[item.id] ?? "").trim();
+    const to = (replyTos[item.id] ?? "").trim();
+    if (!body || replySubmittingId === item.id) return;
     setReplySubmittingId(item.id);
     setReplyErrors((prev) => {
-      if (!prev[item.id]) return prev;
       const next = { ...prev };
       delete next[item.id];
       return next;
     });
     try {
-      const res = await api.replyToInboxEmail(item.id, text);
+      const res = await api.sendInboxEmailReply(item.id, {
+        body,
+        ...(subject ? { subject } : {}),
+        ...(to ? { to } : {}),
+      });
       if (res.ok) {
-        setReplyDrafts((prev) => ({ ...prev, [item.id]: "" }));
+        setReplySentIds((prev) => ({ ...prev, [item.id]: true }));
         setReplyOpenId((cur) => (cur === item.id ? null : cur));
-        if (!isRead(item)) {
-          void markSingleRead(item);
-        }
-        if (res.threadId) {
-          onClose();
-          onOpenThread(res.threadId);
-        } else {
-          await triggerRefresh();
-        }
+        if (!isRead(item)) void markSingleRead(item);
+        await triggerRefresh();
       } else {
-        setReplyErrors((prev) => ({
-          ...prev,
-          [item.id]: res.error || (isZhCn ? "起草回复失败" : "Failed to draft reply"),
-        }));
+        setReplyErrors((prev) => ({ ...prev, [item.id]: res.error || "发送邮件失败" }));
       }
     } catch {
-      setReplyErrors((prev) => ({
-        ...prev,
-        [item.id]: isZhCn ? "网络错误，请重试" : "Network error",
-      }));
+      setReplyErrors((prev) => ({ ...prev, [item.id]: "网络错误，请重试" }));
     } finally {
       setReplySubmittingId((cur) => (cur === item.id ? null : cur));
     }
   };
 
-  const renderEmailReplyComposer = (item: InboxItemExt) => {
-    if (replyOpenId !== item.id) return null;
-    const draft = replyDrafts[item.id] ?? "";
-    const isSubmitting = replySubmittingId === item.id;
-    const errMsg = replyErrors[item.id];
+  const resolveGroupThreadId = (item: InboxItemExt): string | null => {
+    if (item.threadId) return item.threadId;
+    if (item.groupId) {
+      const grp = snapshot.groups.find((g) => g.id === item.groupId);
+      if (grp?.threadId) return grp.threadId;
+      const thr = snapshot.threads.find((th) => th.kind === "group" && th.targetId === item.groupId);
+      if (thr) return thr.id;
+    }
+    return null;
+  };
+
+  const renderCategoryBadge = (cat: Exclude<UnifiedCategory, "all">) => {
+    const labelMap: Record<Exclude<UnifiedCategory, "all">, string> = {
+      program: "程序推送",
+      invite: "邀请",
+      approval: "审批",
+      email: "邮件",
+      proactive: "主动推送",
+    };
+    const IconMap: Record<Exclude<UnifiedCategory, "all">, React.ComponentType<{ size?: number; strokeWidth?: number }>> = {
+      program: Terminal,
+      invite: UserPlus,
+      approval: ShieldCheck,
+      email: Mail,
+      proactive: Sparkles,
+    };
+    const Icon = IconMap[cat];
     return (
-      <div
-        onClick={(e) => e.stopPropagation()}
+      <span
         style={{
-          marginTop: 6,
-          display: "flex",
-          flexDirection: "column",
-          gap: 6,
+          display: "inline-flex",
+          alignItems: "center",
+          gap: 4,
+          fontSize: 10.5,
+          fontWeight: 550,
+          padding: "2px 7px",
+          borderRadius: 999,
+          border: "0.5px solid var(--m-border)",
+          background: "var(--m-subtle)",
+          color: "var(--m-ink-2)",
+          flexShrink: 0,
         }}
       >
-        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-          <input
-            type="text"
-            value={draft}
-            disabled={isSubmitting}
-            placeholder={isZhCn ? "输入回复要点…" : "Enter reply points…"}
-            onChange={(e) => {
-              const val = e.target.value;
-              setReplyDrafts((prev) => ({ ...prev, [item.id]: val }));
-            }}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-                e.preventDefault();
-                void handleSubmitEmailReply(item);
-              }
-            }}
-            style={{
-              flex: 1,
-              minWidth: 0,
-              height: 32,
-              padding: "0 10px",
-              borderRadius: 10,
-              border: "1px solid var(--m-border)",
-              background: "var(--m-card-soft)",
-              color: "var(--m-ink)",
-              fontSize: 12.5,
-              outline: "none",
-            }}
-          />
-          <button
-            type="button"
-            disabled={isSubmitting || !draft.trim()}
-            onClick={() => void handleSubmitEmailReply(item)}
-            className="tp-tap"
-            style={{
-              height: 32,
-              minHeight: 32,
-              padding: "0 11px",
-              borderRadius: 10,
-              border: "none",
-              background: "var(--m-capsule-bg)",
-              color: "var(--m-capsule-ink)",
-              fontSize: 12,
-              fontWeight: 500,
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 4,
-              flexShrink: 0,
-              opacity: isSubmitting || !draft.trim() ? 0.5 : 1,
-            }}
-          >
-            {isSubmitting && <Loader2 size={11.5} className="animate-spin" />}
-            <span>{isZhCn ? "发给 Celine 起草" : "Draft with Celine"}</span>
-          </button>
-        </div>
-        {errMsg && (
-          <div style={{ fontSize: 11.5, color: "#DC2626" }}>
-            {errMsg}
-          </div>
-        )}
-      </div>
+        <Icon size={10.5} strokeWidth={1.8} />
+        <span>{labelMap[cat]}</span>
+      </span>
     );
   };
 
-  const remindersTabLabel = isZhCn ? "提醒" : t("inbox.reminders", "Reminders");
-  const mailboxTabLabel = isZhCn ? "邮箱" : t("inbox.mailbox", "Mailbox");
-  const feedbackAlwaysLabel = isZhCn ? "以后必推" : t("inbox.feedback_always", "Always Notify");
-  const feedbackLessLabel = isZhCn ? "不再推送" : t("inbox.feedback_less", "Stop Pushing");
-  const runScanLabel = isZhCn ? "立即巡检" : t("inbox.run_scan", "Scan Now");
-  const heartbeatSummary = scanBanner ?? snapshot.assistantHeartbeat?.lastSummary ?? null;
-
   return (
-    <div className="tp-sheet-backdrop" onClick={onClose}>
-      <div className="tp-sheet-panel tp-safe-bottom" onClick={(e) => e.stopPropagation()}>
-        {/* Header */}
+    <div
+      style={{
+        position: "fixed",
+        inset: 0,
+        zIndex: 120,
+        display: "flex",
+        flexDirection: "column",
+        background: "var(--m-cool-canvas, var(--m-canvas))",
+      }}
+    >
+      {/* Header */}
+      <div className="tp-safe-top tp-hairline-b" style={{ background: "var(--m-surface)" }}>
         <div
-          className="tp-hairline-b"
           style={{
+            height: 52,
+            padding: "0 12px 0 16px",
             display: "flex",
             alignItems: "center",
             justifyContent: "space-between",
-            padding: "14px 14px 12px 16px",
             gap: 8,
           }}
         >
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <span style={{ fontSize: 16, fontWeight: 500, letterSpacing: "-0.015em", color: "var(--m-ink)" }}>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+            <Inbox size={18} strokeWidth={1.85} style={{ color: "var(--m-ink)" }} />
+            <span style={{ fontSize: 16.5, fontWeight: 700, letterSpacing: "-0.015em", color: "var(--m-ink)" }}>
               {t("inbox.title", "收件箱")}
             </span>
-            {totalBadgeCount > 0 && (
+            {unifiedFeed.length > 0 && (
               <span
                 className="tp-tabular"
                 style={{
-                  minWidth: 19,
-                  height: 19,
-                  padding: "0 6px",
-                  borderRadius: 999,
-                  background: "var(--m-capsule-bg)",
-                  color: "var(--m-capsule-ink)",
                   fontSize: 11,
-                  fontWeight: 500,
-                  display: "inline-flex",
-                  alignItems: "center",
-                  justifyContent: "center",
+                  fontWeight: 600,
+                  padding: "1px 7px",
+                  borderRadius: 999,
+                  background: "var(--m-subtle)",
+                  color: "var(--m-ink-2)",
                 }}
               >
-                {totalBadgeCount}
+                {unifiedFeed.length}
               </span>
             )}
           </div>
 
-          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
             <button
               type="button"
-              disabled={markableUnreadInBucket === 0 || markingAll}
-              onClick={() => void handleMarkBucketRead()}
-              className="tp-tap"
-              style={{
-                height: 30,
-                minHeight: 30,
-                padding: "0 10px",
-                borderRadius: 999,
-                border: "1px solid var(--m-border)",
-                background: "var(--m-surface)",
-                color: markableUnreadInBucket > 0 ? "var(--m-ink)" : "var(--m-ink-3)",
-                fontSize: 12,
-                fontWeight: 500,
-                gap: 4,
-                opacity: markableUnreadInBucket === 0 || markingAll ? 0.45 : 1,
-              }}
-            >
-              <CheckCheck size={13} />
-              <span>{markingAll ? t("common.loading", "处理中") : t("inbox.mark_all_read", "全部已读")}</span>
-            </button>
-
-            <button
-              type="button"
-              aria-label={t("screen.close", "关闭")}
-              onClick={onClose}
+              disabled={scanningHeartbeat}
+              onClick={() => void handleRunHeartbeatScan()}
+              aria-label="刷新巡检"
               className="tp-tap"
               style={{
                 width: 32,
                 minWidth: 32,
                 height: 32,
                 minHeight: 32,
-                border: "none",
-                background: "transparent",
-                color: "var(--m-ink-3)",
+                borderRadius: 999,
+                border: "0.5px solid var(--m-border)",
+                background: "var(--m-surface)",
+                color: "var(--m-ink-2)",
               }}
             >
-              <X size={18} />
+              <RefreshCw size={13.5} className={scanningHeartbeat ? "animate-spin" : undefined} />
+            </button>
+
+            {clearableReadCount > 0 && (
+              <button
+                type="button"
+                disabled={clearingRead}
+                onClick={() => void handleClearRead()}
+                className="tp-tap"
+                style={{
+                  height: 30,
+                  minHeight: 30,
+                  padding: "0 10px",
+                  borderRadius: 999,
+                  border: "0.5px solid var(--m-border)",
+                  background: "var(--m-surface)",
+                  color: "var(--m-ink-2)",
+                  fontSize: 11.5,
+                  fontWeight: 550,
+                  gap: 4,
+                }}
+              >
+                {clearingRead ? <Loader2 size={11.5} className="animate-spin" /> : <Trash2 size={11.5} />}
+                <span>清空已读</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="关闭收件箱"
+              className="tp-tap"
+              style={{
+                width: 32,
+                minWidth: 32,
+                height: 32,
+                minHeight: 32,
+                borderRadius: 999,
+                border: "none",
+                background: "var(--m-subtle)",
+                color: "var(--m-ink)",
+              }}
+            >
+              <X size={16} strokeWidth={2} />
             </button>
           </div>
         </div>
 
-        {/* Split Segment Bar: 提醒 & 邮箱 */}
+        {/* Monochrome 5-Category Filter Pills */}
+        <div
+          className="tp-hide-scrollbar"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 6,
+            padding: "4px 16px 11px",
+            overflowX: "auto",
+            WebkitOverflowScrolling: "touch",
+          }}
+        >
+          {CATEGORY_PILLS.map(({ id, label, Icon }) => {
+            const active = activeCategory === id;
+            const count = countsByCategory[id];
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setActiveCategory(id)}
+                className="tp-tap"
+                style={{
+                  height: 29,
+                  minHeight: 29,
+                  padding: "0 11px",
+                  borderRadius: 999,
+                  border: active ? "1px solid var(--m-capsule-bg)" : "0.5px solid var(--m-border)",
+                  background: active ? "var(--m-capsule-bg)" : "var(--m-surface)",
+                  color: active ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
+                  fontSize: 12,
+                  fontWeight: active ? 600 : 500,
+                  gap: 5,
+                  flexShrink: 0,
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {Icon && <Icon size={12} strokeWidth={1.85} />}
+                <span>{label}</span>
+                {count > 0 && (
+                  <span
+                    className="tp-tabular"
+                    style={{
+                      fontSize: 10.5,
+                      opacity: active ? 0.85 : 0.65,
+                    }}
+                  >
+                    {count}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {scanBanner && (
         <div
           className="tp-hairline-b"
           style={{
-            padding: "9px 16px",
+            padding: "8px 16px",
+            background: "var(--m-surface)",
+            fontSize: 12,
+            color: "var(--m-ink-2)",
             display: "flex",
             alignItems: "center",
             justifyContent: "space-between",
             gap: 8,
           }}
         >
-          <div className="tp-capsule-strip" style={{ display: "flex", alignItems: "center", gap: 6 }}>
-            <button
-              type="button"
-              onClick={() => setActiveBucket("reminders")}
-              className={`tp-capsule-pill ${activeBucket === "reminders" ? "is-active" : ""}`}
-              style={{ display: "inline-flex", alignItems: "center", gap: 5, fontWeight: activeBucket === "reminders" ? 500 : 400 }}
-            >
-              <Bell size={12.5} strokeWidth={1.8} />
-              <span>{remindersTabLabel}</span>
-              {unreadRemindersCount > 0 && (
-                <span className="tp-tabular" style={{ opacity: 0.8 }}>
-                  · {unreadRemindersCount}
-                </span>
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveBucket("mailbox")}
-              className={`tp-capsule-pill ${activeBucket === "mailbox" ? "is-active" : ""}`}
-              style={{ display: "inline-flex", alignItems: "center", gap: 5, fontWeight: activeBucket === "mailbox" ? 500 : 400 }}
-            >
-              <Mail size={12.5} strokeWidth={1.8} />
-              <span>{mailboxTabLabel}</span>
-              {unreadMailboxCount > 0 && (
-                <span className="tp-tabular" style={{ opacity: 0.8 }}>
-                  · {unreadMailboxCount}
-                </span>
-              )}
-            </button>
-          </div>
-
-          {activeBucket === "mailbox" && (
-            <button
-              type="button"
-              disabled={scanningHeartbeat}
-              onClick={() => void handleRunHeartbeatScan()}
-              className="tp-tap"
-              style={{
-                height: 29,
-                minHeight: 29,
-                padding: "0 11px",
-                borderRadius: 999,
-                border: "1px solid var(--m-border)",
-                background: "var(--m-surface)",
-                color: "var(--m-ink)",
-                fontSize: 12,
-                fontWeight: 500,
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 5,
-                flexShrink: 0,
-                opacity: scanningHeartbeat ? 0.6 : 1,
-              }}
-            >
-              {scanningHeartbeat ? (
-                <Loader2 size={12} className="animate-spin" />
-              ) : (
-                <RefreshCw size={12} strokeWidth={1.8} />
-              )}
-              <span>{runScanLabel}</span>
-            </button>
-          )}
+          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{scanBanner}</span>
+          <button
+            type="button"
+            onClick={() => setScanBanner(null)}
+            style={{ border: "none", background: "transparent", color: "var(--m-ink-3)", cursor: "pointer", padding: 2 }}
+          >
+            <X size={13} />
+          </button>
         </div>
+      )}
 
-        {/* Body */}
-        <div className="tp-scroll-y" style={{ padding: "4px 0 14px" }}>
-          {/* TAB 1: REMINDERS (Approvals + Invites & Alerts) */}
-          {activeBucket === "reminders" && (
-            <>
-              {/* Pending Approvals Summary & Actionable Cards */}
-              {pendingApprovals.length > 0 && (
-                <div className="tp-hairline-b" style={{ padding: "12px 16px 14px", display: "flex", flexDirection: "column", gap: 10 }}>
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                    <span style={{ fontSize: 12, fontWeight: 500, color: "var(--m-ink-2)" }}>
-                      {t("inbox.approvals_count", "待处理审批")}
-                    </span>
-                    <span
-                      className="tp-tabular"
-                      style={{
-                        fontSize: 11,
-                        fontWeight: 500,
-                        padding: "1px 8px",
-                        borderRadius: 999,
-                        background: "var(--m-capsule-bg)",
-                        color: "var(--m-capsule-ink)",
-                      }}
-                    >
-                      {pendingApprovals.length}
-                    </span>
-                  </div>
-
-                  {pendingApprovals.map((item) => {
-                    const isBusy = busyId === item.id;
-                    const linkedCard = item.actionCardId ? actionCardById.get(item.actionCardId) : undefined;
-                    const requiredApprovals = linkedCard?.requiredApprovals ?? 1;
-                    const approvedCount = linkedCard?.approvals?.length ?? 0;
-                    const showMultisig = requiredApprovals > 1;
-                    const localActorIds = new Set(
-                      [snapshot.me.id, snapshot.me.irohNodeId].filter((v): v is string => Boolean(v)),
-                    );
-                    const isEligibleApprover =
-                      !linkedCard?.eligibleApproverIds ||
-                      linkedCard.eligibleApproverIds.length === 0 ||
-                      linkedCard.eligibleApproverIds.some((id) => localActorIds.has(id));
-                    const hasLocalApproved = Boolean(
-                      linkedCard?.approvals?.some((a) => localActorIds.has(a.actorId)),
-                    );
-                    return (
-                      <div
-                        key={item.id}
+      {/* Unified Feed */}
+      <div className="tp-scroll-y tp-safe-bottom" style={{ flex: 1, minHeight: 0, padding: "12px 14px 28px" }}>
+        {visibleFeed.length === 0 ? (
+          <div
+            style={{
+              padding: "64px 20px",
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              gap: 10,
+              color: "var(--m-ink-3)",
+              textAlign: "center",
+            }}
+          >
+            <Inbox size={30} strokeWidth={1.4} />
+            <div style={{ fontSize: 13.5 }}>暂无相关收件箱条目</div>
+          </div>
+        ) : (
+          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            {visibleFeed.map((entry) => {
+              if (entry.kind === "approval_card") {
+                const a = entry.approval;
+                const isBusy = busyId === a.id;
+                return (
+                  <div
+                    key={entry.id}
+                    style={{
+                      borderRadius: 15,
+                      border: "0.5px solid var(--m-border)",
+                      background: "var(--m-surface)",
+                      padding: "12px 14px",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 8,
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                      <div style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                        {renderCategoryBadge("approval")}
+                        <span style={{ fontSize: 13.5, fontWeight: 650, color: "var(--m-ink)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {a.botName || a.threadTitle || "待审批"}
+                        </span>
+                      </div>
+                      <span className="tp-tabular" style={{ fontSize: 11, color: "var(--m-ink-3)", flexShrink: 0 }}>
+                        {formatShortTime(a.createdAt)}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: 13, color: "var(--m-ink-2)", lineHeight: 1.5, wordBreak: "break-word" }}>
+                      {a.summary}
+                    </div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap", marginTop: 2 }}>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void handleResolveApproval(a, "approved_once")}
+                        className="tp-tap"
                         style={{
-                          padding: "11px 12px",
-                          borderRadius: 13,
-                          border: "0.5px solid var(--edge-hairline)",
-                          background: "var(--bg-elevated)",
-                          display: "flex",
-                          flexDirection: "column",
-                          gap: 8,
+                          height: 30,
+                          minHeight: 30,
+                          padding: "0 12px",
+                          borderRadius: 999,
+                          border: "none",
+                          background: "var(--m-capsule-bg)",
+                          color: "var(--m-capsule-ink)",
+                          fontSize: 12,
+                          fontWeight: 600,
+                          gap: 4,
                         }}
                       >
-                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                          <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                            <span style={{ fontSize: 11.5, fontWeight: 500, color: "var(--m-ink)" }}>
-                              {item.kind === "permission"
-                                ? "权限审批"
-                                : item.kind === "approval"
-                                  ? "团队审批"
-                                  : item.kind === "remote_control"
-                                    ? "远程控制审批"
-                                    : "登录授权"}
-                            </span>
-                            {showMultisig && (
-                              <span
-                                className="tp-tabular"
-                                style={{
-                                  fontSize: 10.5,
-                                  fontWeight: 500,
-                                  padding: "1px 7px",
-                                  borderRadius: 999,
-                                  border: "1px solid var(--m-border)",
-                                  background: "var(--m-surface)",
-                                  color: "var(--m-ink-2)",
-                                  flexShrink: 0,
-                                }}
-                              >
-                                已同意 {approvedCount} / {requiredApprovals}
-                              </span>
-                            )}
-                          </div>
-                          <span style={{ fontSize: 11, fontWeight: 400, color: "var(--m-ink-3)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                            {item.threadTitle}
-                          </span>
+                        {isBusy ? <Loader2 size={12} className="animate-spin" /> : <Check size={12} />}
+                        <span>批准</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void handleResolveApproval(a, "denied")}
+                        className="tp-tap"
+                        style={{
+                          height: 30,
+                          minHeight: 30,
+                          padding: "0 12px",
+                          borderRadius: 999,
+                          border: "0.5px solid var(--m-border)",
+                          background: "var(--m-surface)",
+                          color: "var(--m-ink-2)",
+                          fontSize: 12,
+                          fontWeight: 550,
+                        }}
+                      >
+                        拒绝
+                      </button>
+                      {a.threadId && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onClose();
+                            onOpenThread(a.threadId);
+                          }}
+                          className="tp-tap"
+                          style={{
+                            marginLeft: "auto",
+                            height: 28,
+                            minHeight: 28,
+                            padding: "0 9px",
+                            borderRadius: 999,
+                            border: "none",
+                            background: "transparent",
+                            color: "var(--m-ink-3)",
+                            fontSize: 11.5,
+                            gap: 3,
+                          }}
+                        >
+                          <span>进入会话</span>
+                          <ArrowRight size={11.5} />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              }
+
+              const { item, category } = entry;
+              const status = getStatus(item);
+              const expanded = Boolean(expandedIds[item.id]);
+              const isBusy = busyId === item.id;
+              const isDel = deletingId === item.id;
+              const bodyText = (item.body || "").trim();
+              const summaryText = (item.summary || item.syncedSummary || item.greeting || "").trim();
+              const fullText = bodyText && bodyText !== summaryText ? bodyText : summaryText;
+              const emailMeta = category === "email" ? extractEmailMeta(item) : null;
+              const replyOpen = replyOpenId === item.id;
+              const replySent = Boolean(replySentIds[item.id]);
+              const isReplySubmitting = replySubmittingId === item.id;
+
+              return (
+                <div
+                  key={entry.id}
+                  onClick={() => toggleExpandItem(item)}
+                  style={{
+                    borderRadius: 15,
+                    border: "0.5px solid var(--m-border)",
+                    background: "var(--m-surface)",
+                    padding: "12px 14px",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 6,
+                    cursor: "pointer",
+                  }}
+                >
+                  {/* Top Row: Category Badge + Title + Time + Delete */}
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
+                      {renderCategoryBadge(category)}
+                      {!isRead(item) && (
+                        <span
+                          style={{
+                            width: 6,
+                            height: 6,
+                            borderRadius: 999,
+                            background: "var(--m-ink)",
+                            flexShrink: 0,
+                          }}
+                        />
+                      )}
+                      <span
+                        style={{
+                          fontSize: 14,
+                          fontWeight: 650,
+                          color: "var(--m-ink)",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {emailMeta ? emailMeta.subject : item.title || item.fromName || "通知"}
+                      </span>
+                    </div>
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                      <span className="tp-tabular" style={{ fontSize: 11, color: "var(--m-ink-3)" }}>
+                        {formatShortTime(item.createdAt)}
+                      </span>
+                      <button
+                        type="button"
+                        aria-label="删除"
+                        disabled={isDel}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleDeleteItem(item);
+                        }}
+                        className="tp-tap"
+                        style={{
+                          width: 26,
+                          minWidth: 26,
+                          height: 26,
+                          minHeight: 26,
+                          borderRadius: 999,
+                          border: "none",
+                          background: "transparent",
+                          color: "var(--m-ink-3)",
+                        }}
+                      >
+                        {isDel ? <Loader2 size={12} className="animate-spin" /> : <Trash2 size={12.5} strokeWidth={1.8} />}
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Real Email Metadata */}
+                  {emailMeta && (
+                    <div
+                      style={{
+                        fontSize: 11.5,
+                        color: "var(--m-ink-3)",
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 6,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <span style={{ fontWeight: 550, color: "var(--m-ink-2)" }}>{emailMeta.fromDisplay}</span>
+                      {emailMeta.fromAddress && emailMeta.fromAddress !== emailMeta.fromDisplay && (
+                        <span style={{ fontFamily: "var(--font-mono)", fontSize: 11 }}>&lt;{emailMeta.fromAddress}&gt;</span>
+                      )}
+                      <span>· {emailMeta.channelLabel}</span>
+                    </div>
+                  )}
+
+                  {/* Preview / Expandable Full Body (critical for 程序推送 & 主动推送 & 邮件) */}
+                  {(summaryText || fullText) && (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                      <div
+                        style={{
+                          fontSize: 13,
+                          color: "var(--m-ink-2)",
+                          lineHeight: 1.55,
+                          whiteSpace: expanded ? "pre-wrap" : "normal",
+                          wordBreak: "break-word",
+                          ...(expanded
+                            ? {}
+                            : {
+                                display: "-webkit-box",
+                                WebkitLineClamp: 2,
+                                WebkitBoxOrient: "vertical" as const,
+                                overflow: "hidden",
+                              }),
+                        }}
+                      >
+                        {expanded ? fullText || summaryText : summaryText || fullText}
+                      </div>
+                      {expanded && bodyText && summaryText && bodyText !== summaryText && !bodyText.includes(summaryText) && (
+                        <div
+                          style={{
+                            padding: "9px 11px",
+                            borderRadius: 10,
+                            background: "var(--m-card-soft)",
+                            border: "0.5px solid var(--m-border)",
+                            fontSize: 12.5,
+                            color: "var(--m-ink-2)",
+                            lineHeight: 1.55,
+                            whiteSpace: "pre-wrap",
+                            wordBreak: "break-word",
+                          }}
+                        >
+                          {bodyText}
                         </div>
-
-                        <div style={{ fontSize: 13, fontWeight: 400, color: "var(--m-ink)", lineHeight: 1.45 }}>
-                          {item.botName ? <span style={{ fontWeight: 500 }}>{item.botName}：</span> : null}
-                          {item.summary}
+                      )}
+                      {(fullText.length > 64 || Boolean(bodyText && bodyText !== summaryText)) && (
+                        <div
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 3,
+                            fontSize: 11,
+                            color: "var(--m-ink-3)",
+                            fontWeight: 500,
+                          }}
+                        >
+                          {expanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                          <span>{expanded ? "收起全文" : "点击查看全文"}</span>
                         </div>
+                      )}
+                    </div>
+                  )}
 
-                        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
-                          {!isEligibleApprover ? (
-                            <span style={{ fontSize: 12, fontWeight: 400, color: "var(--m-ink-3)" }}>
-                              等待有权限成员审批
-                            </span>
-                          ) : showMultisig && hasLocalApproved ? (
-                            <span className="tp-tabular" style={{ fontSize: 12, fontWeight: 400, color: "var(--m-ink-3)" }}>
-                              你已同意（{approvedCount} / {requiredApprovals}），等待其他有权限成员审批
-                            </span>
-                          ) : (item.kind === "permission" || item.kind === "approval" || item.kind === "remote_control") && (
-                            <>
-                              <button
-                                type="button"
-                                disabled={isBusy}
-                                onClick={() => void handleResolveApproval(item, "approved_once")}
-                                className="tp-tap"
-                                style={{
-                                  height: 29,
-                                  minHeight: 29,
-                                  padding: "0 12px",
-                                  borderRadius: 999,
-                                  border: "none",
-                                  background: "var(--m-capsule-bg)",
-                                  color: "var(--m-capsule-ink)",
-                                  fontSize: 12,
-                                  fontWeight: 500,
-                                  opacity: isBusy ? 0.55 : 1,
-                                }}
-                              >
-                                {item.kind === "approval" || item.kind === "remote_control" ? "同意" : "允许本次"}
-                              </button>
-                              {item.kind === "permission" && (
-                                <button
-                                  type="button"
-                                  disabled={isBusy}
-                                  onClick={() => void handleResolveApproval(item, "approved_always")}
-                                  className="tp-tap"
-                                  style={{
-                                    height: 29,
-                                    minHeight: 29,
-                                    padding: "0 11px",
-                                    borderRadius: 999,
-                                    border: "1px solid var(--m-border)",
-                                    background: "var(--m-surface)",
-                                    color: "var(--m-ink-2)",
-                                    fontSize: 12,
-                                    fontWeight: 400,
-                                    opacity: isBusy ? 0.55 : 1,
-                                  }}
-                                >
-                                  始终允许
-                                </button>
-                              )}
-                              <button
-                                type="button"
-                                disabled={isBusy}
-                                onClick={() => void handleResolveApproval(item, "denied")}
-                                className="tp-tap"
-                                style={{
-                                  height: 29,
-                                  minHeight: 29,
-                                  padding: "0 10px",
-                                  borderRadius: 999,
-                                  border: "none",
-                                  background: "transparent",
-                                  color: "var(--m-ink-3)",
-                                  fontSize: 12,
-                                  fontWeight: 400,
-                                  opacity: isBusy ? 0.55 : 1,
-                                }}
-                              >
-                                拒绝
-                              </button>
-                            </>
-                          )}
-
-                          {isEligibleApprover && !(showMultisig && hasLocalApproved) && item.kind === "login" && (
+                  {/* Invite Actions */}
+                  {category === "invite" && (
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      style={{ display: "flex", alignItems: "center", gap: 7, marginTop: 3 }}
+                    >
+                      {status === "pending" ? (
+                        <>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void respondItem(item, "accept")}
+                            className="tp-tap"
+                            style={{
+                              height: 30,
+                              minHeight: 30,
+                              padding: "0 12px",
+                              borderRadius: 999,
+                              border: "none",
+                              background: "var(--m-capsule-bg)",
+                              color: "var(--m-capsule-ink)",
+                              fontSize: 12,
+                              fontWeight: 600,
+                              gap: 4,
+                            }}
+                          >
+                            {isBusy ? <Loader2 size={12} className="animate-spin" /> : <Check size={12} />}
+                            <span>接受</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void respondItem(item, "ignore")}
+                            className="tp-tap"
+                            style={{
+                              height: 30,
+                              minHeight: 30,
+                              padding: "0 12px",
+                              borderRadius: 999,
+                              border: "0.5px solid var(--m-border)",
+                              background: "var(--m-surface)",
+                              color: "var(--m-ink-2)",
+                              fontSize: 12,
+                              fontWeight: 550,
+                            }}
+                          >
+                            忽略
+                          </button>
+                        </>
+                      ) : (
+                        <span style={{ fontSize: 11.5, color: "var(--m-ink-3)" }}>
+                          {status === "accepted" ? "已接受" : status === "ignored" ? "已忽略" : "已处理"}
+                        </span>
+                      )}
+                      {status === "accepted" && (() => {
+                        const grpThread = resolveGroupThreadId(item);
+                        if (grpThread) {
+                          return (
                             <button
                               type="button"
-                              disabled={isBusy}
-                              onClick={() => void handleResolveApproval(item, "signed_in")}
+                              onClick={() => {
+                                onClose();
+                                onOpenThread(grpThread);
+                              }}
                               className="tp-tap"
                               style={{
-                                height: 29,
-                                minHeight: 29,
-                                padding: "0 12px",
+                                marginLeft: "auto",
+                                height: 28,
+                                minHeight: 28,
+                                padding: "0 10px",
+                                borderRadius: 999,
+                                border: "0.5px solid var(--m-border)",
+                                background: "var(--m-surface)",
+                                color: "var(--m-ink)",
+                                fontSize: 11.5,
+                                gap: 3,
+                              }}
+                            >
+                              <span>打开群聊</span>
+                              <ArrowRight size={11.5} />
+                            </button>
+                          );
+                        }
+                        if (item.projectId && onOpenTeam) {
+                          return (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onClose();
+                                onOpenTeam(item.projectId);
+                              }}
+                              className="tp-tap"
+                              style={{
+                                marginLeft: "auto",
+                                height: 28,
+                                minHeight: 28,
+                                padding: "0 10px",
+                                borderRadius: 999,
+                                border: "0.5px solid var(--m-border)",
+                                background: "var(--m-surface)",
+                                color: "var(--m-ink)",
+                                fontSize: 11.5,
+                                gap: 3,
+                              }}
+                            >
+                              <span>查看项目</span>
+                              <ArrowRight size={11.5} />
+                            </button>
+                          );
+                        }
+                        return null;
+                      })()}
+                    </div>
+                  )}
+
+                  {/* Direct Email Reply Box */}
+                  {category === "email" && (
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 4 }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                        <button
+                          type="button"
+                          onClick={() => openEmailReplyBox(item)}
+                          className="tp-tap"
+                          style={{
+                            height: 29,
+                            minHeight: 29,
+                            padding: "0 11px",
+                            borderRadius: 999,
+                            border: "0.5px solid var(--m-border)",
+                            background: replyOpen ? "var(--m-capsule-bg)" : "var(--m-subtle)",
+                            color: replyOpen ? "var(--m-capsule-ink)" : "var(--m-ink)",
+                            fontSize: 12,
+                            fontWeight: 550,
+                            gap: 5,
+                          }}
+                        >
+                          <Send size={11.5} />
+                          <span>{replyOpen ? "收起回复" : emailMeta?.draftReply ? "编辑草稿并回复" : "直接回复邮件"}</span>
+                        </button>
+                        {replySent && (
+                          <span style={{ fontSize: 11.5, color: "#059669", fontWeight: 550 }}>
+                            已发送回复
+                          </span>
+                        )}
+                      </div>
+
+                      {replyOpen && (
+                        <div
+                          style={{
+                            padding: 10,
+                            borderRadius: 12,
+                            border: "0.5px solid var(--m-border)",
+                            background: "var(--m-card-soft)",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 7,
+                          }}
+                        >
+                          <div style={{ display: "flex", gap: 6 }}>
+                            <input
+                              type="email"
+                              value={replyTos[item.id] ?? ""}
+                              onChange={(e) => setReplyTos((prev) => ({ ...prev, [item.id]: e.target.value }))}
+                              placeholder="收件人邮箱 (to)"
+                              style={{
+                                flex: 1,
+                                minWidth: 0,
+                                height: 30,
+                                padding: "0 9px",
+                                borderRadius: 8,
+                                border: "0.5px solid var(--m-border)",
+                                background: "var(--m-surface)",
+                                color: "var(--m-ink)",
+                                fontSize: 12,
+                                outline: "none",
+                              }}
+                            />
+                            <input
+                              type="text"
+                              value={replySubjects[item.id] ?? ""}
+                              onChange={(e) => setReplySubjects((prev) => ({ ...prev, [item.id]: e.target.value }))}
+                              placeholder="主题 (subject)"
+                              style={{
+                                flex: 1,
+                                minWidth: 0,
+                                height: 30,
+                                padding: "0 9px",
+                                borderRadius: 8,
+                                border: "0.5px solid var(--m-border)",
+                                background: "var(--m-surface)",
+                                color: "var(--m-ink)",
+                                fontSize: 12,
+                                outline: "none",
+                              }}
+                            />
+                          </div>
+                          <textarea
+                            rows={4}
+                            value={replyBodies[item.id] ?? ""}
+                            disabled={isReplySubmitting}
+                            onChange={(e) => setReplyBodies((prev) => ({ ...prev, [item.id]: e.target.value }))}
+                            placeholder="输入邮件回复正文…"
+                            style={{
+                              width: "100%",
+                              padding: "8px 10px",
+                              borderRadius: 9,
+                              border: "0.5px solid var(--m-border)",
+                              background: "var(--m-surface)",
+                              color: "var(--m-ink)",
+                              fontSize: 12.5,
+                              lineHeight: 1.5,
+                              resize: "vertical",
+                              outline: "none",
+                              boxSizing: "border-box",
+                            }}
+                          />
+                          {replyErrors[item.id] && (
+                            <div style={{ fontSize: 11.5, color: "#DC2626" }}>{replyErrors[item.id]}</div>
+                          )}
+                          <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
+                            <button
+                              type="button"
+                              onClick={() => setReplyOpenId(null)}
+                              className="tp-tap"
+                              style={{
+                                height: 30,
+                                minHeight: 30,
+                                padding: "0 11px",
+                                borderRadius: 999,
+                                border: "0.5px solid var(--m-border)",
+                                background: "var(--m-surface)",
+                                color: "var(--m-ink-2)",
+                                fontSize: 12,
+                              }}
+                            >
+                              取消
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isReplySubmitting || !(replyBodies[item.id] ?? "").trim()}
+                              onClick={() => void handleSendDirectEmailReply(item)}
+                              className="tp-tap"
+                              style={{
+                                height: 30,
+                                minHeight: 30,
+                                padding: "0 13px",
                                 borderRadius: 999,
                                 border: "none",
                                 background: "var(--m-capsule-bg)",
                                 color: "var(--m-capsule-ink)",
                                 fontSize: 12,
-                                fontWeight: 500,
-                              }}
-                            >
-                              已登录，继续
-                            </button>
-                          )}
-
-                          <button
-                            type="button"
-                            onClick={() => {
-                              onClose();
-                              onOpenThread(item.threadId);
-                            }}
-                            className="tp-tap"
-                            style={{
-                              marginLeft: "auto",
-                              height: 29,
-                              minHeight: 29,
-                              padding: "0 10px",
-                              borderRadius: 999,
-                              border: "1px solid var(--m-border)",
-                              background: "var(--m-surface)",
-                              color: "var(--m-ink)",
-                              fontSize: 11.5,
-                              fontWeight: 500,
-                              gap: 4,
-                            }}
-                          >
-                            <span>会话</span>
-                            <ArrowRight size={11} />
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-
-              {pendingApprovals.length === 0 && reminderItems.length === 0 ? (
-                <div
-                  style={{
-                    padding: "48px 24px",
-                    display: "flex",
-                    flexDirection: "column",
-                    alignItems: "center",
-                    gap: 10,
-                    color: "var(--m-ink-3)",
-                    textAlign: "center",
-                  }}
-                >
-                  <Inbox size={24} strokeWidth={1.6} />
-                  <div style={{ fontSize: 13.5, fontWeight: 400 }}>{t("inbox.empty", "暂无待处理消息")}</div>
-                </div>
-              ) : (
-                reminderItems.map((item) => {
-                  const status = getStatus(item);
-                  const unread = !isRead(item) || status === "pending";
-                  const isBusy = busyId === item.id;
-
-                  if (item.kind === "friend_request") {
-                    return (
-                      <div
-                        key={item.id}
-                        className="tp-hairline-b"
-                        style={{
-                          padding: "14px 16px",
-                          display: "flex",
-                          alignItems: "flex-start",
-                          gap: 11,
-                          background: "var(--m-surface)",
-                        }}
-                      >
-                        <PersonAvatar name={item.fromName} avatarUrl={resolveAuthedMediaUrl(item.fromAvatarUrl, api.baseUrl)} size={36} />
-                        <div style={{ flex: 1, minWidth: 0 }}>
-                          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                            {unread && (
-                              <span
-                                style={{
-                                  width: 6,
-                                  height: 6,
-                                  borderRadius: 999,
-                                  background: "var(--m-ink)",
-                                  flexShrink: 0,
-                                }}
-                              />
-                            )}
-                            <span
-                              style={{
-                                fontSize: 14,
-                                fontWeight: 500,
-                                color: "var(--m-ink)",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                            >
-                              {item.fromName}
-                            </span>
-                            <span
-                              style={{
-                                fontSize: 11,
-                                fontWeight: 400,
-                                color: "var(--m-ink-3)",
-                                border: "1px solid var(--m-border)",
-                                borderRadius: 999,
-                                padding: "1px 7px",
-                                flexShrink: 0,
-                              }}
-                            >
-                              好友申请
-                            </span>
-                            <span
-                              className="tp-tabular"
-                              style={{ marginLeft: "auto", fontSize: 11, color: "var(--m-ink-3)", flexShrink: 0 }}
-                            >
-                              {formatShortTime(item.createdAt)}
-                            </span>
-                          </div>
-
-                          <div style={{ fontSize: 13, fontWeight: 400, color: "var(--m-ink-2)", marginTop: 4, lineHeight: 1.45 }}>
-                            {item.greeting || item.body || "请求添加你为 P2P 好友"}
-                          </div>
-
-                          <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 10 }}>
-                            {status === "pending" ? (
-                              <>
-                                <button
-                                  type="button"
-                                  disabled={isBusy}
-                                  onClick={() => void respondItem(item, "accept")}
-                                  className="tp-tap"
-                                  style={{
-                                    height: 30,
-                                    minHeight: 30,
-                                    padding: "0 14px",
-                                    borderRadius: 999,
-                                    border: "none",
-                                    background: "var(--m-capsule-bg)",
-                                    color: "var(--m-capsule-ink)",
-                                    fontSize: 12,
-                                    fontWeight: 500,
-                                    opacity: isBusy ? 0.6 : 1,
-                                  }}
-                                >
-                                  {isBusy ? "处理中…" : "接受"}
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={isBusy}
-                                  onClick={() => void respondItem(item, "ignore")}
-                                  className="tp-tap"
-                                  style={{
-                                    height: 30,
-                                    minHeight: 30,
-                                    padding: "0 14px",
-                                    borderRadius: 999,
-                                    border: "1px solid var(--m-border)",
-                                    background: "var(--m-surface)",
-                                    color: "var(--m-ink-2)",
-                                    fontSize: 12,
-                                    fontWeight: 400,
-                                    opacity: isBusy ? 0.6 : 1,
-                                  }}
-                                >
-                                  忽略
-                                </button>
-                              </>
-                            ) : (
-                              <span
-                                style={{
-                                  display: "inline-flex",
-                                  alignItems: "center",
-                                  gap: 4,
-                                  fontSize: 12,
-                                  fontWeight: 400,
-                                  color: "var(--m-ink-3)",
-                                }}
-                              >
-                                {status === "accepted" && <Check size={12} />}
-                                <span>{status === "accepted" ? "已接受" : status === "ignored" ? "已忽略" : "已处理"}</span>
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  }
-
-                  if (item.kind === "script_routine_alert") {
-                    const alertThreadId =
-                      item.threadId ||
-                      (typeof item.metadata?.threadId === "string" && item.metadata.threadId.trim()
-                        ? item.metadata.threadId.trim()
-                        : null);
-                    const detailText = item.summary || item.syncedSummary || item.body;
-                    const isAlertLessBusy = feedbackBusyKey === `${item.id}:less`;
-                    const isAlertMuted = getFeedback(item) === "less";
-                    return (
-                      <div
-                        key={item.id}
-                        className="tp-hairline-b"
-                        onClick={() => {
-                          if (!isRead(item)) void markSingleRead(item);
-                        }}
-                        style={{
-                          padding: "14px 16px",
-                          display: "flex",
-                          alignItems: "flex-start",
-                          gap: 11,
-                          background: "var(--m-surface)",
-                          cursor: !isRead(item) ? "pointer" : "default",
-                        }}
-                      >
-                        <div
-                          style={{
-                            width: 36,
-                            height: 36,
-                            borderRadius: 999,
-                            border: "1px solid var(--m-border)",
-                            background: "var(--m-subtle)",
-                            color: "var(--m-ink)",
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "center",
-                            flexShrink: 0,
-                          }}
-                        >
-                          <AlertTriangle size={16} strokeWidth={1.8} />
-                        </div>
-                        <div style={{ flex: 1, minWidth: 0 }}>
-                          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                            {unread && (
-                              <span
-                                style={{
-                                  width: 6,
-                                  height: 6,
-                                  borderRadius: 999,
-                                  background: "var(--m-ink)",
-                                  flexShrink: 0,
-                                }}
-                              />
-                            )}
-                            <span
-                              style={{
-                                fontSize: 13.5,
-                                fontWeight: 500,
-                                color: "var(--m-ink)",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                            >
-                              {item.fromName || (isZhCn ? "脚本例程" : "Script Routine")}
-                            </span>
-                            <span
-                              style={{
-                                fontSize: 11,
-                                fontWeight: 400,
-                                color: "var(--m-ink-3)",
-                                border: "1px solid var(--m-border)",
-                                borderRadius: 999,
-                                padding: "1px 7px",
-                                flexShrink: 0,
-                              }}
-                            >
-                              {isZhCn ? "脚本告警" : "Routine Alert"}
-                            </span>
-                            <span
-                              className="tp-tabular"
-                              style={{ marginLeft: "auto", fontSize: 11, color: "var(--m-ink-3)", flexShrink: 0 }}
-                            >
-                              {formatShortTime(item.createdAt)}
-                            </span>
-                          </div>
-
-                          <div
-                            style={{
-                              fontSize: 13.5,
-                              fontWeight: 500,
-                              color: "var(--m-ink)",
-                              marginTop: 4,
-                              lineHeight: 1.4,
-                            }}
-                          >
-                            {item.title}
-                          </div>
-
-                          {detailText && (
-                            <div
-                              style={{
-                                fontSize: 12.5,
-                                fontWeight: 400,
-                                color: "var(--m-ink-2)",
-                                marginTop: 3,
-                                lineHeight: 1.48,
-                                whiteSpace: "pre-wrap",
-                              }}
-                            >
-                              {detailText}
-                            </div>
-                          )}
-
-                          <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8, marginTop: 10 }}>
-                            {alertThreadId && (
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  handleEnterThread(item, alertThreadId);
-                                }}
-                                className="tp-tap"
-                                style={{
-                                  height: 29,
-                                  minHeight: 29,
-                                  padding: "0 12px",
-                                  borderRadius: 999,
-                                  border: "1px solid var(--m-border)",
-                                  background: "var(--m-surface)",
-                                  color: "var(--m-ink)",
-                                  fontSize: 12,
-                                  fontWeight: 500,
-                                  display: "inline-flex",
-                                  alignItems: "center",
-                                  gap: 5,
-                                }}
-                              >
-                                <span>{isZhCn ? "查看会话" : "View Thread"}</span>
-                                <ArrowRight size={12} />
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              disabled={isAlertLessBusy || isAlertMuted}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void handleFeedback(item, "less");
-                              }}
-                              className="tp-tap"
-                              style={{
-                                height: 29,
-                                minHeight: 29,
-                                padding: "0 11px",
-                                borderRadius: 999,
-                                border: "1px solid var(--m-border)",
-                                background: isAlertMuted ? "var(--m-subtle)" : "var(--m-surface)",
-                                color: isAlertMuted ? "var(--m-ink-3)" : "var(--m-ink-2)",
-                                fontSize: 12,
-                                fontWeight: 400,
-                                display: "inline-flex",
-                                alignItems: "center",
-                                gap: 4,
-                                opacity: isAlertLessBusy || isAlertMuted ? 0.6 : 1,
-                              }}
-                            >
-                              <ThumbsDown size={11.5} strokeWidth={1.8} />
-                              <span>{isAlertMuted ? (isZhCn ? "已设不再推送" : "Muted") : feedbackLessLabel}</span>
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  }
-
-                  // project_invite / group_invite / actionable approvals
-                  const kindStr = String(item.kind ?? "").toLowerCase();
-                  const isProjectInvite = kindStr === "project_invite";
-                  const isGroupInvite = kindStr === "group_invite";
-                  const matchedThreadId = isGroupInvite ? resolveGroupThreadId(item) : null;
-                  const badgeLabel = isProjectInvite
-                    ? "团队邀请"
-                    : isGroupInvite
-                      ? "群聊邀请"
-                      : "待审批";
-
-                  return (
-                    <div
-                      key={item.id}
-                      className="tp-hairline-b"
-                      onClick={() => {
-                        if (!isRead(item) && status !== "pending") {
-                          void markSingleRead(item);
-                        }
-                      }}
-                      style={{
-                        padding: "14px 16px",
-                        display: "flex",
-                        alignItems: "flex-start",
-                        gap: 11,
-                        background: "var(--m-surface)",
-                        cursor: !isRead(item) && status !== "pending" ? "pointer" : "default",
-                      }}
-                    >
-                      <PersonAvatar name={item.fromName} avatarUrl={resolveAuthedMediaUrl(item.fromAvatarUrl, api.baseUrl)} size={36} />
-                      <div style={{ flex: 1, minWidth: 0 }}>
-                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                          {unread && (
-                            <span
-                              style={{
-                                width: 6,
-                                height: 6,
-                                borderRadius: 999,
-                                background: "var(--m-ink)",
-                                flexShrink: 0,
-                              }}
-                            />
-                          )}
-                          <span
-                            style={{
-                              fontSize: 13.5,
-                              fontWeight: 500,
-                              color: "var(--m-ink)",
-                              overflow: "hidden",
-                              textOverflow: "ellipsis",
-                              whiteSpace: "nowrap",
-                            }}
-                          >
-                            {item.fromName}
-                          </span>
-                          <span
-                            style={{
-                              fontSize: 11,
-                              fontWeight: 400,
-                              color: "var(--m-ink-3)",
-                              border: "1px solid var(--m-border)",
-                              borderRadius: 999,
-                              padding: "1px 7px",
-                              flexShrink: 0,
-                            }}
-                          >
-                            {badgeLabel}
-                          </span>
-                          <span
-                            className="tp-tabular"
-                            style={{ marginLeft: "auto", fontSize: 11, color: "var(--m-ink-3)", flexShrink: 0 }}
-                          >
-                            {formatShortTime(item.createdAt)}
-                          </span>
-                        </div>
-
-                        <div style={{ fontSize: 13.5, fontWeight: 500, color: "var(--m-ink)", marginTop: 4 }}>
-                          {item.title}
-                        </div>
-                        {(item.summary || item.syncedSummary || item.body) && (
-                          <div style={{ fontSize: 12.5, fontWeight: 400, color: "var(--m-ink-2)", marginTop: 2, lineHeight: 1.45 }}>
-                            {item.summary || item.syncedSummary || item.body}
-                          </div>
-                        )}
-
-                        <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8, marginTop: 10 }}>
-                          {status === "pending" ? (
-                            <>
-                              <button
-                                type="button"
-                                disabled={isBusy}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  void respondItem(item, "accept");
-                                }}
-                                className="tp-tap"
-                                style={{
-                                  height: 30,
-                                  minHeight: 30,
-                                  padding: "0 14px",
-                                  borderRadius: 999,
-                                  border: "none",
-                                  background: "var(--m-capsule-bg)",
-                                  color: "var(--m-capsule-ink)",
-                                  fontSize: 12,
-                                  fontWeight: 500,
-                                  opacity: isBusy ? 0.6 : 1,
-                                }}
-                              >
-                                {isBusy ? "处理中…" : "接受"}
-                              </button>
-                              <button
-                                type="button"
-                                disabled={isBusy}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  void respondItem(item, "ignore");
-                                }}
-                                className="tp-tap"
-                                style={{
-                                  height: 30,
-                                  minHeight: 30,
-                                  padding: "0 14px",
-                                  borderRadius: 999,
-                                  border: "1px solid var(--m-border)",
-                                  background: "var(--m-surface)",
-                                  color: "var(--m-ink-2)",
-                                  fontSize: 12,
-                                  fontWeight: 400,
-                                  opacity: isBusy ? 0.6 : 1,
-                                }}
-                              >
-                                忽略
-                              </button>
-                            </>
-                          ) : status === "accepted" ? (
-                            <>
-                              <span
-                                style={{
-                                  display: "inline-flex",
-                                  alignItems: "center",
-                                  gap: 4,
-                                  fontSize: 12,
-                                  fontWeight: 400,
-                                  color: "var(--m-ink-3)",
-                                }}
-                              >
-                                <Check size={12} />
-                                <span>已接受</span>
-                              </span>
-                              {isProjectInvite ? (
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    if (!isRead(item)) void markSingleRead(item);
-                                    onClose();
-                                    onOpenTeam?.(item.projectId ?? null);
-                                  }}
-                                  className="tp-tap"
-                                  style={{
-                                    height: 29,
-                                    minHeight: 29,
-                                    padding: "0 12px",
-                                    borderRadius: 999,
-                                    border: "1px solid var(--m-border)",
-                                    background: "var(--m-surface)",
-                                    color: "var(--m-ink)",
-                                    fontSize: 12,
-                                    fontWeight: 500,
-                                    gap: 5,
-                                  }}
-                                >
-                                  <Users size={12} />
-                                  <span>查看团队</span>
-                                  <ArrowRight size={11.5} />
-                                </button>
-                              ) : matchedThreadId ? (
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    handleEnterThread(item, matchedThreadId);
-                                  }}
-                                  className="tp-tap"
-                                  style={{
-                                    height: 29,
-                                    minHeight: 29,
-                                    padding: "0 12px",
-                                    borderRadius: 999,
-                                    border: "1px solid var(--m-border)",
-                                    background: "var(--m-surface)",
-                                    color: "var(--m-ink)",
-                                    fontSize: 12,
-                                    fontWeight: 500,
-                                    gap: 5,
-                                  }}
-                                >
-                                  <span>进入群聊</span>
-                                  <ArrowRight size={12} />
-                                </button>
-                              ) : null}
-                            </>
-                          ) : (
-                            <span
-                              style={{
-                                display: "inline-flex",
-                                alignItems: "center",
-                                gap: 4,
-                                fontSize: 12,
-                                fontWeight: 400,
-                                color: "var(--m-ink-3)",
-                              }}
-                            >
-                              <span>{status === "ignored" ? "已忽略" : "已处理"}</span>
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })
-              )}
-            </>
-          )}
-
-          {/* TAB 2: MAILBOX (Assistant-curated Emails & Cross-Channel Digests) */}
-          {activeBucket === "mailbox" && (
-            <>
-              {heartbeatSummary && (
-                <div
-                  className="tp-hairline-b"
-                  style={{
-                    padding: "10px 16px",
-                    background: "var(--m-card-soft)",
-                    fontSize: 12,
-                    fontWeight: 400,
-                    color: "var(--m-ink-2)",
-                    lineHeight: 1.45,
-                  }}
-                >
-                  {heartbeatSummary}
-                </div>
-              )}
-
-              {mailboxItems.length === 0 ? (
-                <div
-                  style={{
-                    padding: "48px 24px",
-                    display: "flex",
-                    flexDirection: "column",
-                    alignItems: "center",
-                    gap: 10,
-                    color: "var(--m-ink-3)",
-                    textAlign: "center",
-                  }}
-                >
-                  <Mail size={24} strokeWidth={1.6} />
-                  <div style={{ fontSize: 13.5, fontWeight: 400 }}>
-                    {t("inbox.mailbox_empty", "暂无邮件与摘要")}
-                  </div>
-                  <button
-                    type="button"
-                    disabled={scanningHeartbeat}
-                    onClick={() => void handleRunHeartbeatScan()}
-                    className="tp-tap"
-                    style={{
-                      marginTop: 4,
-                      height: 32,
-                      minHeight: 32,
-                      padding: "0 14px",
-                      borderRadius: 999,
-                      border: "1px solid var(--m-border)",
-                      background: "var(--m-surface)",
-                      color: "var(--m-ink)",
-                      fontSize: 12.5,
-                      fontWeight: 500,
-                      gap: 6,
-                    }}
-                  >
-                    {scanningHeartbeat ? (
-                      <Loader2 size={12.5} className="animate-spin" />
-                    ) : (
-                      <RefreshCw size={12.5} strokeWidth={1.8} />
-                    )}
-                    <span>{runScanLabel}</span>
-                  </button>
-                </div>
-              ) : (
-                <>
-                  {activeMailboxItems.length === 0 ? (
-                    <div
-                      className="tp-hairline-b"
-                      style={{
-                        padding: "32px 24px",
-                        display: "flex",
-                        flexDirection: "column",
-                        alignItems: "center",
-                        gap: 8,
-                        color: "var(--m-ink-3)",
-                        textAlign: "center",
-                      }}
-                    >
-                      <Mail size={20} strokeWidth={1.6} />
-                      <div style={{ fontSize: 13, fontWeight: 400 }}>
-                        {isZhCn ? "暂无待看邮件" : "No active emails"}
-                      </div>
-                    </div>
-                  ) : (
-                    activeMailboxItems.map((item) => {
-                      const unread = !isRead(item);
-                      const currentFeedback = getFeedback(item);
-                      const matchedThreadId = resolveGroupThreadId(item);
-                      const channelLabel = formatSourceChannelLabel(item.sourceChannel);
-                      const isAlwaysBusy = feedbackBusyKey === `${item.id}:always`;
-                      const isLessBusy = feedbackBusyKey === `${item.id}:less`;
-
-                      return (
-                        <div
-                          key={item.id}
-                          className="tp-hairline-b"
-                          onClick={() => {
-                            if (unread) void markSingleRead(item);
-                          }}
-                          style={{
-                            padding: "14px 16px",
-                            display: "flex",
-                            flexDirection: "column",
-                            gap: 6,
-                            background: "var(--m-surface)",
-                            cursor: unread ? "pointer" : "default",
-                          }}
-                        >
-                          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                            {unread && (
-                              <span
-                                style={{
-                                  width: 6,
-                                  height: 6,
-                                  borderRadius: 999,
-                                  background: "var(--m-ink)",
-                                  flexShrink: 0,
-                                }}
-                              />
-                            )}
-                            <span
-                              style={{
-                                fontSize: 11,
-                                fontWeight: 500,
-                                color: "var(--m-ink-2)",
-                                border: "1px solid var(--m-border)",
-                                background: "var(--m-subtle)",
-                                borderRadius: 999,
-                                padding: "1px 7px",
-                                flexShrink: 0,
-                              }}
-                            >
-                              {channelLabel}
-                            </span>
-                            <span
-                              style={{
-                                fontSize: 12.5,
-                                fontWeight: 400,
-                                color: "var(--m-ink-2)",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                            >
-                              {item.fromName}
-                            </span>
-                            <span
-                              className="tp-tabular"
-                              style={{ marginLeft: "auto", fontSize: 11, color: "var(--m-ink-3)", flexShrink: 0 }}
-                            >
-                              {formatShortTime(item.createdAt)}
-                            </span>
-                          </div>
-
-                          <div
-                            style={{
-                              fontSize: 13.5,
-                              fontWeight: unread ? 500 : 400,
-                              color: "var(--m-ink)",
-                              lineHeight: 1.4,
-                            }}
-                          >
-                            {item.title}
-                          </div>
-
-                          {(item.summary || item.body) && (
-                            <div
-                              style={{
-                                fontSize: 12.5,
-                                fontWeight: 400,
-                                color: "var(--m-ink-2)",
-                                lineHeight: 1.48,
-                              }}
-                            >
-                              {item.summary || item.body}
-                            </div>
-                          )}
-
-                          <div
-                            style={{
-                              display: "flex",
-                              alignItems: "center",
-                              flexWrap: "wrap",
-                              gap: 6,
-                              marginTop: 4,
-                            }}
-                          >
-                            <button
-                              type="button"
-                              disabled={isAlwaysBusy}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void handleFeedback(item, "always");
-                              }}
-                              className="tp-tap"
-                              style={{
-                                height: 27,
-                                minHeight: 27,
-                                padding: "0 10px",
-                                borderRadius: 999,
-                                border:
-                                  currentFeedback === "always"
-                                    ? "1px solid var(--m-ink)"
-                                    : "1px solid var(--m-border)",
-                                background:
-                                  currentFeedback === "always" ? "var(--m-capsule-bg)" : "var(--m-surface)",
-                                color:
-                                  currentFeedback === "always" ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
-                                fontSize: 11.5,
-                                fontWeight: currentFeedback === "always" ? 500 : 400,
-                                display: "inline-flex",
-                                alignItems: "center",
-                                gap: 4,
-                                opacity: isAlwaysBusy ? 0.6 : 1,
-                              }}
-                            >
-                              <ThumbsUp size={11} strokeWidth={1.8} />
-                              <span>{feedbackAlwaysLabel}</span>
-                            </button>
-
-                            <button
-                              type="button"
-                              disabled={isLessBusy}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void handleFeedback(item, "less");
-                              }}
-                              className="tp-tap"
-                              style={{
-                                height: 27,
-                                minHeight: 27,
-                                padding: "0 10px",
-                                borderRadius: 999,
-                                border: "1px solid var(--m-border)",
-                                background: "var(--m-surface)",
-                                color: "var(--m-ink-2)",
-                                fontSize: 11.5,
-                                fontWeight: 400,
-                                display: "inline-flex",
-                                alignItems: "center",
-                                gap: 4,
-                                opacity: isLessBusy ? 0.6 : 1,
-                              }}
-                            >
-                              <ThumbsDown size={11} strokeWidth={1.8} />
-                              <span>{feedbackLessLabel}</span>
-                            </button>
-
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setReplyOpenId((cur) => (cur === item.id ? null : item.id));
-                              }}
-                              className="tp-tap"
-                              style={{
-                                height: 27,
-                                minHeight: 27,
-                                padding: "0 10px",
-                                borderRadius: 999,
-                                border:
-                                  replyOpenId === item.id
-                                    ? "1px solid var(--m-ink)"
-                                    : "1px solid var(--m-border)",
-                                background:
-                                  replyOpenId === item.id ? "var(--m-capsule-bg)" : "var(--m-surface)",
-                                color:
-                                  replyOpenId === item.id ? "var(--m-capsule-ink)" : "var(--m-ink)",
-                                fontSize: 11.5,
-                                fontWeight: 500,
-                                display: "inline-flex",
-                                alignItems: "center",
-                                gap: 4,
-                              }}
-                            >
-                              <Reply size={11} strokeWidth={1.8} />
-                              <span>{isZhCn ? "回复" : "Reply"}</span>
-                            </button>
-
-                            {matchedThreadId && (
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  handleEnterThread(item, matchedThreadId);
-                                }}
-                                className="tp-tap"
-                                style={{
-                                  marginLeft: "auto",
-                                  height: 27,
-                                  minHeight: 27,
-                                  padding: "0 10px",
-                                  borderRadius: 999,
-                                  border: "1px solid var(--m-border)",
-                                  background: "var(--m-surface)",
-                                  color: "var(--m-ink)",
-                                  fontSize: 11.5,
-                                  fontWeight: 500,
-                                  gap: 4,
-                                }}
-                              >
-                                <span>会话</span>
-                                <ArrowRight size={11} />
-                              </button>
-                            )}
-                          </div>
-                          {renderEmailReplyComposer(item)}
-                        </div>
-                      );
-                    })
-                  )}
-
-                  {mutedMailboxItems.length > 0 && (
-                    <div style={{ marginTop: 4 }}>
-                      <button
-                        type="button"
-                        onClick={() => setShowMutedMailbox((prev) => !prev)}
-                        className="tp-hairline-b"
-                        style={{
-                          width: "100%",
-                          padding: "11px 16px",
-                          borderTop: "none",
-                          borderLeft: "none",
-                          borderRight: "none",
-                          background: "var(--m-card-soft)",
-                          color: "var(--m-ink-3)",
-                          fontSize: 12,
-                          fontWeight: 500,
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 8,
-                          cursor: "pointer",
-                          textAlign: "left",
-                        }}
-                      >
-                        <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                          {showMutedMailbox ? (
-                            <ChevronDown size={14} strokeWidth={1.8} />
-                          ) : (
-                            <ChevronRight size={14} strokeWidth={1.8} />
-                          )}
-                          <span>
-                            {isZhCn
-                              ? `已设为不再推送（${mutedMailboxItems.length}）`
-                              : `Muted (${mutedMailboxItems.length})`}
-                          </span>
-                        </span>
-                      </button>
-
-                      {showMutedMailbox &&
-                        mutedMailboxItems.map((item) => {
-                          const matchedThreadId = resolveGroupThreadId(item);
-                          const channelLabel = formatSourceChannelLabel(item.sourceChannel);
-                          const isAlwaysBusy = feedbackBusyKey === `${item.id}:always`;
-
-                          return (
-                            <div
-                              key={item.id}
-                              className="tp-hairline-b"
-                              style={{
-                                padding: "12px 16px",
-                                display: "flex",
-                                flexDirection: "column",
+                                fontWeight: 600,
                                 gap: 5,
-                                background: "var(--m-card-soft)",
-                                opacity: 0.85,
+                                opacity: isReplySubmitting || !(replyBodies[item.id] ?? "").trim() ? 0.5 : 1,
                               }}
                             >
-                              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                                <span
-                                  style={{
-                                    fontSize: 11,
-                                    fontWeight: 500,
-                                    color: "var(--m-ink-3)",
-                                    border: "1px solid var(--m-border)",
-                                    background: "var(--m-surface)",
-                                    borderRadius: 999,
-                                    padding: "1px 7px",
-                                    flexShrink: 0,
-                                  }}
-                                >
-                                  {channelLabel}
-                                </span>
-                                <span
-                                  style={{
-                                    fontSize: 12,
-                                    fontWeight: 400,
-                                    color: "var(--m-ink-3)",
-                                    overflow: "hidden",
-                                    textOverflow: "ellipsis",
-                                    whiteSpace: "nowrap",
-                                  }}
-                                >
-                                  {item.fromName}
-                                </span>
-                                <span
-                                  className="tp-tabular"
-                                  style={{ marginLeft: "auto", fontSize: 11, color: "var(--m-ink-3)", flexShrink: 0 }}
-                                >
-                                  {formatShortTime(item.createdAt)}
-                                </span>
-                              </div>
-
-                              <div
-                                style={{
-                                  fontSize: 13,
-                                  fontWeight: 400,
-                                  color: "var(--m-ink-2)",
-                                  lineHeight: 1.4,
-                                }}
-                              >
-                                {item.title}
-                              </div>
-
-                              {(item.summary || item.body) && (
-                                <div
-                                  style={{
-                                    fontSize: 12,
-                                    fontWeight: 400,
-                                    color: "var(--m-ink-3)",
-                                    lineHeight: 1.45,
-                                  }}
-                                >
-                                  {item.summary || item.body}
-                                </div>
-                              )}
-
-                              <div
-                                style={{
-                                  display: "flex",
-                                  alignItems: "center",
-                                  flexWrap: "wrap",
-                                  gap: 6,
-                                  marginTop: 4,
-                                }}
-                              >
-                                <button
-                                  type="button"
-                                  disabled={isAlwaysBusy}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    void handleFeedback(item, "always");
-                                  }}
-                                  className="tp-tap"
-                                  style={{
-                                    height: 27,
-                                    minHeight: 27,
-                                    padding: "0 10px",
-                                    borderRadius: 999,
-                                    border: "1px solid var(--m-border)",
-                                    background: "var(--m-surface)",
-                                    color: "var(--m-ink)",
-                                    fontSize: 11.5,
-                                    fontWeight: 500,
-                                    display: "inline-flex",
-                                    alignItems: "center",
-                                    gap: 4,
-                                    opacity: isAlwaysBusy ? 0.6 : 1,
-                                  }}
-                                >
-                                  <ThumbsUp size={11} strokeWidth={1.8} />
-                                  <span>{feedbackAlwaysLabel}</span>
-                                </button>
-
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setReplyOpenId((cur) => (cur === item.id ? null : item.id));
-                                  }}
-                                  className="tp-tap"
-                                  style={{
-                                    height: 27,
-                                    minHeight: 27,
-                                    padding: "0 10px",
-                                    borderRadius: 999,
-                                    border:
-                                      replyOpenId === item.id
-                                        ? "1px solid var(--m-ink)"
-                                        : "1px solid var(--m-border)",
-                                    background:
-                                      replyOpenId === item.id ? "var(--m-capsule-bg)" : "var(--m-surface)",
-                                    color:
-                                      replyOpenId === item.id ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
-                                    fontSize: 11.5,
-                                    fontWeight: 500,
-                                    display: "inline-flex",
-                                    alignItems: "center",
-                                    gap: 4,
-                                  }}
-                                >
-                                  <Reply size={11} strokeWidth={1.8} />
-                                  <span>{isZhCn ? "回复" : "Reply"}</span>
-                                </button>
-
-                                {matchedThreadId && (
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      handleEnterThread(item, matchedThreadId);
-                                    }}
-                                    className="tp-tap"
-                                    style={{
-                                      marginLeft: "auto",
-                                      height: 27,
-                                      minHeight: 27,
-                                      padding: "0 10px",
-                                      borderRadius: 999,
-                                      border: "1px solid var(--m-border)",
-                                      background: "var(--m-surface)",
-                                      color: "var(--m-ink-2)",
-                                      fontSize: 11.5,
-                                      fontWeight: 500,
-                                      gap: 4,
-                                    }}
-                                  >
-                                    <span>会话</span>
-                                    <ArrowRight size={11} />
-                                  </button>
-                                )}
-                              </div>
-                              {renderEmailReplyComposer(item)}
-                            </div>
-                          );
-                        })}
+                              {isReplySubmitting ? <Loader2 size={12} className="animate-spin" /> : <Send size={12} />}
+                              <span>发送邮件</span>
+                            </button>
+                          </div>
+                        </div>
+                      )}
                     </div>
                   )}
-                </>
-              )}
-            </>
-          )}
-        </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
     </div>
   );

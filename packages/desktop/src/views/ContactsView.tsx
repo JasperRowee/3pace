@@ -18,6 +18,8 @@ import { QuickCreateModal, type QuickCreateMode } from "../components/QuickCreat
 import { useAppState } from "../state/AppStateContext.tsx";
 import { openBotProfile } from "./contacts/BotProfileModal.tsx";
 
+type ContactsTab = "bots" | "projects" | "friends";
+
 function formatFriendLastSeen(ts?: number | null): string | null {
   if (!ts || !Number.isFinite(ts) || ts <= 0) return null;
   const now = new Date();
@@ -37,6 +39,7 @@ function formatFriendLastSeen(ts?: number | null): string | null {
 
 export function ContactsView() {
   const { snapshot, openThread } = useAppState();
+  const [activeTab, setActiveTab] = useState<ContactsTab>("bots");
   const [query, setQuery] = useState("");
   const [createMode, setCreateMode] = useState<QuickCreateMode | null>(null);
   const [highlightedProjectId, setHighlightedProjectId] = useState<string | null>(null);
@@ -46,8 +49,12 @@ export function ContactsView() {
       const target = projectId || window.sessionStorage.getItem("3pace.contacts.focusProjectId");
       if (!target) return;
       window.sessionStorage.removeItem("3pace.contacts.focusProjectId");
+      setActiveTab("projects");
       setHighlightedProjectId(target);
-      window.setTimeout(() => setHighlightedProjectId((cur) => (cur === target ? null : cur)), 2400);
+      window.setTimeout(
+        () => setHighlightedProjectId((cur) => (cur === target ? null : cur)),
+        2400,
+      );
     };
     consumeFocus();
     const onFocusProject = (e: Event) => {
@@ -73,9 +80,26 @@ export function ContactsView() {
     [snapshot.projects],
   );
 
-  const ownBots = useMemo(
-    () => snapshot.bots.filter((b) => !b.isRemoteFriendBot),
-    [snapshot.bots],
+  const ownBots = useMemo(() => {
+    const list = snapshot.bots.filter((b) => !b.isRemoteFriendBot);
+    // Put Personal Assistant first
+    return [...list].sort((a, b) => {
+      const aIsAssistant = a.id === snapshot.me.assistantBotId ? 1 : 0;
+      const bIsAssistant = b.id === snapshot.me.assistantBotId ? 1 : 0;
+      return bIsAssistant - aIsAssistant;
+    });
+  }, [snapshot.bots, snapshot.me.assistantBotId]);
+
+  const filteredBots = useMemo(
+    () =>
+      ownBots.filter(
+        (b) =>
+          !q ||
+          (b.name ?? "").toLowerCase().includes(q) ||
+          (b.title ?? "").toLowerCase().includes(q) ||
+          (b.model ?? "").toLowerCase().includes(q),
+      ),
+    [ownBots, q],
   );
 
   const filteredProjects = useMemo(
@@ -119,18 +143,6 @@ export function ContactsView() {
     [snapshot.friends, q],
   );
 
-  const filteredBots = useMemo(
-    () =>
-      ownBots.filter(
-        (b) =>
-          !q ||
-          (b.name ?? "").toLowerCase().includes(q) ||
-          (b.title ?? "").toLowerCase().includes(q) ||
-          (b.model ?? "").toLowerCase().includes(q),
-      ),
-    [ownBots, q],
-  );
-
   const groupsByProjectId = useMemo(() => {
     const map = new Map<string, Group[]>();
     for (const g of filteredGroups) {
@@ -147,6 +159,17 @@ export function ContactsView() {
     [filteredGroups, projectsById],
   );
 
+  const tabs: Array<{ id: ContactsTab; label: string; count: number; Icon: typeof BotIcon }> = [
+    { id: "bots", label: "我的机器人", count: ownBots.length, Icon: BotIcon },
+    {
+      id: "projects",
+      label: "项目与群组",
+      count: snapshot.projects.length + snapshot.groups.length,
+      Icon: FolderKanban,
+    },
+    { id: "friends", label: "好友", count: snapshot.friends.length, Icon: Users },
+  ];
+
   const renderGroupCard = (g: Group, compact = false) => {
     const members = (g.memberBotIds ?? [])
       .map((id) => botsById.get(id))
@@ -158,45 +181,53 @@ export function ContactsView() {
         key={g.id}
         type="button"
         onClick={() => openThread(g.threadId)}
-        className="tp-press group flex w-full cursor-pointer items-center gap-3 rounded-[12px] px-3 py-2.5 text-left transition-colors hover:bg-[var(--bg-hover)]"
+        className="tp-press group flex w-full cursor-pointer items-center gap-3 rounded-[14px] px-3.5 py-3 text-left transition-all hover:bg-[var(--bg-hover)]"
         style={{
-          background: compact ? "var(--bg-elevated)" : "var(--bg-panel)",
+          background: compact ? "var(--bg-elevated)" : "var(--bg-elevated)",
           border: "0.5px solid var(--edge-hairline)",
         }}
       >
         {members.length > 0 ? (
-          <GroupAvatar members={members} size={compact ? 32 : 36} label={g.name} />
+          <GroupAvatar members={members} size={compact ? 36 : 40} label={g.name} />
         ) : (
           <span
-            className="flex shrink-0 items-center justify-center rounded-[10px]"
+            className="flex shrink-0 items-center justify-center rounded-[12px]"
             style={{
-              width: compact ? 32 : 36,
-              height: compact ? 32 : 36,
+              width: compact ? 36 : 40,
+              height: compact ? 36 : 40,
               background: "var(--bg-subtle)",
               color: "var(--ink-secondary)",
+              border: "0.5px solid var(--edge-hairline)",
             }}
           >
-            <Hash size={15} strokeWidth={1.8} />
+            <Hash size={16} strokeWidth={1.75} />
           </span>
         )}
         <div className="min-w-0 flex-1">
-          <div className="truncate" style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+          <div className="truncate" style={{ fontSize: 13.5, fontWeight: 550, color: "var(--ink-primary)" }}>
             {g.name}
           </div>
-          <div className="tp-tabular mt-0.5 truncate" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
+          <div className="tp-tabular mt-0.5 truncate" style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>
             {totalMembers} 位成员
           </div>
         </div>
-        <MessageSquare
-          size={13.5}
-          className="shrink-0 opacity-0 transition-opacity group-hover:opacity-100"
-          style={{ color: "var(--ink-tertiary)" }}
-        />
+        <span
+          className="inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 opacity-0 transition-opacity group-hover:opacity-100"
+          style={{
+            background: "var(--bg-subtle)",
+            color: "var(--ink-secondary)",
+            fontSize: 11.5,
+            fontWeight: 500,
+          }}
+        >
+          <MessageSquare size={12} />
+          <span>进入聊天</span>
+        </span>
       </button>
     );
   };
 
-  const renderTeamBlock = (project: Project) => {
+  const renderProjectBlock = (project: Project) => {
     const teamGroups = groupsByProjectId.get(project.id) ?? [];
     const primaryGroup = teamGroups[0] ?? snapshot.groups.find((g) => g.projectId === project.id) ?? null;
     const isHighlighted = highlightedProjectId === project.id;
@@ -204,44 +235,54 @@ export function ContactsView() {
     return (
       <div
         key={project.id}
-        className="flex flex-col gap-2 rounded-[14px] p-3"
+        className="flex flex-col gap-3 rounded-[16px] p-4"
         style={{
           background: "var(--bg-panel)",
           border: isHighlighted
-            ? "1px solid var(--ink-primary)"
+            ? "1.5px solid var(--ink-primary)"
             : "0.5px solid var(--edge-hairline)",
         }}
       >
-        <div className="flex items-center justify-between gap-2.5">
+        <div className="flex items-center justify-between gap-3">
           <button
             type="button"
             onClick={() => {
               if (primaryGroup) openThread(primaryGroup.threadId);
             }}
-            className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 border-0 bg-transparent p-0 text-left outline-none"
+            className="flex min-w-0 flex-1 cursor-pointer items-center gap-3 border-0 bg-transparent p-0 text-left outline-none"
           >
-            <ProjectLogo project={project} size={34} />
+            <ProjectLogo project={project} size={38} />
             <div className="min-w-0 flex-1">
-              <div className="truncate" style={{ fontSize: 13.5, fontWeight: 550, color: "var(--ink-primary)" }}>
+              <div className="truncate" style={{ fontSize: 14.5, fontWeight: 600, color: "var(--ink-primary)" }}>
                 {project.name}
               </div>
               {project.description ? (
-                <div className="mt-0.5 truncate" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
+                <div className="mt-0.5 truncate" style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>
                   {project.description}
                 </div>
               ) : null}
             </div>
           </button>
-          <span className="tp-tabular shrink-0" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+          <span
+            className="tp-tabular shrink-0 rounded-full px-2.5 py-0.5"
+            style={{
+              fontSize: 11.5,
+              color: "var(--ink-secondary)",
+              background: "var(--bg-subtle)",
+              border: "0.5px solid var(--edge-hairline)",
+            }}
+          >
             {teamGroups.length} 个群聊
           </span>
         </div>
 
         {teamGroups.length > 0 ? (
-          <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             {teamGroups.map((g) => renderGroupCard(g, true))}
           </div>
-        ) : null}
+        ) : (
+          <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>该项目下暂无关联群聊</div>
+        )}
       </div>
     );
   };
@@ -271,18 +312,18 @@ export function ContactsView() {
             openProfileModal({ mode: "friend", friendId: f.id });
           }
         }}
-        className="tp-press group flex cursor-pointer items-center gap-3 rounded-[12px] px-3 py-2.5 transition-colors hover:bg-[var(--bg-hover)]"
+        className="tp-press group flex cursor-pointer items-center gap-3 rounded-[14px] px-3.5 py-3 transition-colors hover:bg-[var(--bg-hover)]"
         style={{
-          background: "var(--bg-panel)",
+          background: "var(--bg-elevated)",
           border: "0.5px solid var(--edge-hairline)",
         }}
       >
-        <PersonAvatar name={f.name} avatarUrl={f.avatarUrl} size={36} online={isOnline} />
+        <PersonAvatar name={f.name} avatarUrl={f.avatarUrl} size={40} online={isOnline} />
         <div className="min-w-0 flex-1">
-          <div className="truncate" style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+          <div className="truncate" style={{ fontSize: 14, fontWeight: 550, color: "var(--ink-primary)" }}>
             {f.name}
           </div>
-          <div className="tp-tabular mt-0.5 truncate" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
+          <div className="tp-tabular mt-0.5 truncate" style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>
             {subLabel}
             {f.note ? ` · ${f.note}` : ""}
           </div>
@@ -304,271 +345,288 @@ export function ContactsView() {
     );
   };
 
-  const renderBotCard = (b: Bot) => {
-    const roleLabel = b.id === snapshot.me.assistantBotId ? "我的助理" : b.title || "AI 成员";
-
-    return (
-      <div
-        key={b.id}
-        role="button"
-        tabIndex={0}
-        onClick={() => openBotProfile(b.id)}
-        onKeyDown={(e) => {
-          if (e.key === "Enter" || e.key === " ") {
-            e.preventDefault();
-            openBotProfile(b.id);
-          }
-        }}
-        className="tp-press group flex cursor-pointer items-center gap-3 rounded-[12px] px-3 py-2.5 transition-colors hover:bg-[var(--bg-hover)]"
-        style={{
-          background: "var(--bg-panel)",
-          border: "0.5px solid var(--edge-hairline)",
-        }}
-      >
-        <BotAvatar bot={b} size={38} />
-        <div className="min-w-0 flex-1">
-          <div className="truncate" style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>
-            {b.name}
-          </div>
-          <div className="mt-0.5 truncate" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
-            {roleLabel}
-            {b.model ? ` · ${b.model}` : ""}
-          </div>
-        </div>
-        {b.dmThreadId ? (
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              openThread(b.dmThreadId);
-            }}
-            className="tp-btn tp-btn-secondary tp-btn-xs shrink-0 opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100"
-            title={`给 ${b.name} 发消息`}
-          >
-            发消息
-          </button>
-        ) : null}
-      </div>
-    );
-  };
-
-  const totalTeamsAndGroups = filteredProjects.length + standaloneGroups.length;
-  const nothingFound =
-    Boolean(q) &&
-    totalTeamsAndGroups === 0 &&
-    filteredFriends.length === 0 &&
-    filteredBots.length === 0;
-
   return (
-    <div className="flex h-full w-full flex-col overflow-hidden" style={{ background: "var(--bg-canvas)" }}>
-      {/* Clean Single-Page Header + Search */}
+    <div
+      className="flex h-full w-full flex-col overflow-hidden"
+      style={{ background: "var(--bg-canvas)" }}
+    >
+      {/* Header with 3 top-level tabs, search, and quick-create */}
       <header
         className="app-drag-region shrink-0 px-8 pt-6 pb-4"
         style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
       >
-        <div className="mx-auto flex w-full max-w-[820px] flex-col gap-3.5">
+        <div className="mx-auto flex w-full max-w-[1120px] flex-col gap-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <h1
-              className="tp-title m-0"
-              style={{ fontSize: 20, fontWeight: 550, letterSpacing: "-0.015em", color: "var(--ink-primary)" }}
-            >
-              通讯录
-            </h1>
+            <div>
+              <h1
+                className="tp-title m-0"
+                style={{ fontSize: 21, fontWeight: 600, letterSpacing: "-0.02em", color: "var(--ink-primary)" }}
+              >
+                通讯录
+              </h1>
+            </div>
 
-            <div className="app-no-drag flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => setCreateMode("group")}
-                className="tp-btn tp-btn-secondary tp-btn-xs"
+            <div className="app-no-drag flex flex-wrap items-center gap-2">
+              <div
+                className="flex h-[32px] w-[210px] items-center gap-1.5 rounded-full px-3"
+                style={{
+                  background: "var(--bg-elevated)",
+                  border: "0.5px solid var(--edge-hairline)",
+                }}
               >
-                <Plus size={12} />
-                新建群聊
-              </button>
-              <button
-                type="button"
-                onClick={() => setCreateMode("project")}
-                className="tp-btn tp-btn-secondary tp-btn-xs"
-              >
-                <FolderKanban size={12} />
-                新建团队
-              </button>
-              <button
-                type="button"
-                onClick={() => setCreateMode("friend")}
-                className="tp-btn tp-btn-secondary tp-btn-xs"
-              >
-                <UserPlus size={12} />
-                添加好友
-              </button>
-              <button
-                type="button"
-                onClick={() => setCreateMode("bot")}
-                className="tp-btn tp-btn-secondary tp-btn-xs"
-              >
-                <BotIcon size={12} />
-                新建 Bot
-              </button>
+                <Search size={13.5} style={{ color: "var(--ink-muted)" }} className="shrink-0" />
+                <input
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder="搜索机器人、群组或好友…"
+                  className="min-w-0 flex-1 bg-transparent outline-none"
+                  style={{ fontSize: 12.5, color: "var(--ink-primary)" }}
+                />
+                {query ? (
+                  <button
+                    type="button"
+                    onClick={() => setQuery("")}
+                    className="inline-flex cursor-pointer items-center justify-center border-0 bg-transparent p-0 text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                  >
+                    <X size={12.5} />
+                  </button>
+                ) : null}
+              </div>
+
+              {activeTab === "bots" ? (
+                <button
+                  type="button"
+                  onClick={() => setCreateMode("bot")}
+                  className="tp-btn tp-btn-primary tp-btn-sm"
+                >
+                  <Plus size={14} />
+                  <span>新建机器人</span>
+                </button>
+              ) : activeTab === "projects" ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setCreateMode("project")}
+                    className="tp-btn tp-btn-secondary tp-btn-sm"
+                  >
+                    <Plus size={14} />
+                    <span>新建项目</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCreateMode("group")}
+                    className="tp-btn tp-btn-primary tp-btn-sm"
+                  >
+                    <Plus size={14} />
+                    <span>新建群聊</span>
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setCreateMode("friend")}
+                  className="tp-btn tp-btn-primary tp-btn-sm"
+                >
+                  <UserPlus size={14} />
+                  <span>添加好友</span>
+                </button>
+              )}
             </div>
           </div>
 
-          <div
-            className="app-no-drag flex h-[34px] items-center gap-2 rounded-full px-3.5"
-            style={{ background: "var(--bg-panel)", border: "0.5px solid var(--edge-hairline)" }}
-          >
-            <Search size={13.5} style={{ color: "var(--ink-tertiary)", flexShrink: 0 }} />
-            <input
-              type="text"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="搜索团队、群聊、好友或 Bot…"
-              className="min-w-0 flex-1 bg-transparent outline-none"
-              style={{ fontSize: 13, color: "var(--ink-primary)" }}
-            />
-            {query ? (
-              <button
-                type="button"
-                aria-label="清空搜索"
-                onClick={() => setQuery("")}
-                className="flex h-4 w-4 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent hover:bg-[var(--bg-hover)]"
-                style={{ color: "var(--ink-muted)" }}
-              >
-                <X size={11} />
-              </button>
-            ) : null}
+          {/* 3 crisp top-level tabs */}
+          <div className="app-no-drag flex flex-wrap items-center gap-1.5">
+            {tabs.map((tab) => {
+              const active = activeTab === tab.id;
+              const TabIcon = tab.Icon;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setActiveTab(tab.id)}
+                  className="tp-press inline-flex cursor-pointer items-center gap-1.5 rounded-full px-3.5 py-1.5 transition-colors"
+                  style={{
+                    fontSize: 12.5,
+                    fontWeight: active ? 550 : 450,
+                    background: active ? "var(--ink-primary)" : "var(--bg-elevated)",
+                    color: active ? "var(--bg-canvas)" : "var(--ink-secondary)",
+                    border: active
+                      ? "0.5px solid var(--ink-primary)"
+                      : "0.5px solid var(--edge-hairline)",
+                  }}
+                >
+                  <TabIcon size={13.5} strokeWidth={1.7} />
+                  <span>{tab.label}</span>
+                  <span className="tp-tabular" style={{ fontSize: 11, opacity: active ? 0.85 : 0.65 }}>
+                    {tab.count}
+                  </span>
+                </button>
+              );
+            })}
           </div>
         </div>
       </header>
 
-      {/* Single Uncluttered Scrollable Directory */}
-      <div className="flex-1 overflow-y-auto px-8 pt-6 pb-12">
-        <div className="mx-auto flex w-full max-w-[820px] flex-col gap-7">
-          {nothingFound ? (
-            <div className="py-16 text-center" style={{ fontSize: 13, color: "var(--ink-muted)" }}>
-              没有找到与「{query}」匹配的团队、群聊、好友或 Bot
+      {/* Main Content */}
+      <div className="flex-1 overflow-y-auto px-8 py-6">
+        <div className="mx-auto w-full max-w-[1120px]">
+          {activeTab === "bots" ? (
+            filteredBots.length === 0 ? (
+              <div className="flex flex-col items-center justify-center py-20 text-center">
+                <BotIcon size={32} strokeWidth={1.5} style={{ color: "var(--ink-muted)" }} />
+                <div className="mt-3" style={{ fontSize: 14.5, fontWeight: 550, color: "var(--ink-primary)" }}>
+                  {q ? "没有匹配的机器人" : "还没有创建机器人"}
+                </div>
+                <div className="mt-1" style={{ fontSize: 12.5, color: "var(--ink-tertiary)" }}>
+                  点击右上角「新建机器人」打造你的专属 AI 伙伴。
+                </div>
+              </div>
+            ) : (
+              /* Full-screen Living Shapes gallery */
+              <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+                {filteredBots.map((bot) => {
+                  const isAssistant = bot.id === snapshot.me.assistantBotId;
+                  const subtitle = bot.model || bot.title || (isAssistant ? "个人助理" : "AI 成员");
+                  return (
+                    <div
+                      key={bot.id}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => openBotProfile(bot.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          openBotProfile(bot.id);
+                        }
+                      }}
+                      className="tp-press group relative flex cursor-pointer flex-col items-center rounded-[20px] px-4 pt-7 pb-5 text-center transition-all duration-150 hover:-translate-y-0.5 hover:shadow-[var(--shadow-sm)]"
+                      style={{
+                        background: "var(--bg-elevated)",
+                        border: "0.5px solid var(--edge-hairline)",
+                      }}
+                    >
+                      {isAssistant ? (
+                        <span
+                          className="absolute top-3 left-3 rounded-full px-2 py-0.5"
+                          style={{
+                            fontSize: 10,
+                            fontWeight: 550,
+                            background: "var(--bg-subtle)",
+                            color: "var(--ink-secondary)",
+                            border: "0.5px solid var(--edge-hairline)",
+                          }}
+                        >
+                          助理
+                        </span>
+                      ) : null}
+
+                      {bot.dmThreadId ? (
+                        <button
+                          type="button"
+                          title={`给 ${bot.name} 发消息`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            openThread(bot.dmThreadId);
+                          }}
+                          className="tp-press absolute top-3 right-3 inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100"
+                          style={{
+                            background: "var(--bg-subtle)",
+                            border: "0.5px solid var(--edge-hairline)",
+                            color: "var(--ink-secondary)",
+                          }}
+                        >
+                          <MessageSquare size={12.5} />
+                        </button>
+                      ) : null}
+
+                      <div className="my-1 transition-transform duration-200 group-hover:scale-[1.04]">
+                        <BotAvatar bot={bot} size={88} />
+                      </div>
+
+                      <div
+                        className="mt-4 w-full truncate"
+                        style={{
+                          fontSize: 14.5,
+                          fontWeight: 600,
+                          letterSpacing: "-0.01em",
+                          color: "var(--ink-primary)",
+                        }}
+                      >
+                        {bot.name}
+                      </div>
+                      <div
+                        className="mt-1 w-full truncate"
+                        style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}
+                        title={subtitle}
+                      >
+                        {subtitle}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )
+          ) : activeTab === "projects" ? (
+            filteredProjects.length === 0 && standaloneGroups.length === 0 ? (
+              <div className="flex flex-col items-center justify-center py-20 text-center">
+                <FolderKanban size={32} strokeWidth={1.5} style={{ color: "var(--ink-muted)" }} />
+                <div className="mt-3" style={{ fontSize: 14.5, fontWeight: 550, color: "var(--ink-primary)" }}>
+                  {q ? "没有匹配的项目或群组" : "还没有项目或群聊"}
+                </div>
+                <div className="mt-1" style={{ fontSize: 12.5, color: "var(--ink-tertiary)" }}>
+                  新建项目或群聊，与好友和机器人协同工作。
+                </div>
+              </div>
+            ) : (
+              <div className="flex flex-col gap-6">
+                {filteredProjects.length > 0 ? (
+                  <section className="flex flex-col gap-3">
+                    <div
+                      className="flex items-center justify-between"
+                      style={{ fontSize: 12, fontWeight: 550, color: "var(--ink-tertiary)" }}
+                    >
+                      <span>项目（{filteredProjects.length}）</span>
+                    </div>
+                    <div className="flex flex-col gap-3">
+                      {filteredProjects.map(renderProjectBlock)}
+                    </div>
+                  </section>
+                ) : null}
+
+                {standaloneGroups.length > 0 ? (
+                  <section className="flex flex-col gap-3">
+                    <div
+                      className="flex items-center justify-between"
+                      style={{ fontSize: 12, fontWeight: 550, color: "var(--ink-tertiary)" }}
+                    >
+                      <span>独立群聊（{standaloneGroups.length}）</span>
+                    </div>
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                      {standaloneGroups.map((g) => renderGroupCard(g, false))}
+                    </div>
+                  </section>
+                ) : null}
+              </div>
+            )
+          ) : filteredFriends.length === 0 ? (
+            <div className="flex flex-col items-center justify-center py-20 text-center">
+              <Users size={32} strokeWidth={1.5} style={{ color: "var(--ink-muted)" }} />
+              <div className="mt-3" style={{ fontSize: 14.5, fontWeight: 550, color: "var(--ink-primary)" }}>
+                {q ? "没有匹配的好友" : "还没有添加好友"}
+              </div>
+              <div className="mt-1" style={{ fontSize: 12.5, color: "var(--ink-tertiary)" }}>
+                点击右上角「添加好友」通过节点 ID 建立点对点连接。
+              </div>
             </div>
           ) : (
-            <>
-              {/* Section 1: 团队 / 群聊 */}
-              <section className="flex flex-col gap-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5">
-                    <Users size={13.5} style={{ color: "var(--ink-tertiary)" }} />
-                    <h2
-                      className="m-0"
-                      style={{ fontSize: 13, fontWeight: 550, color: "var(--ink-secondary)" }}
-                    >
-                      团队 / 群聊
-                    </h2>
-                    <span className="tp-tabular" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                      {filteredProjects.length + filteredGroups.length}
-                    </span>
-                  </div>
-                </div>
-
-                {filteredProjects.length === 0 && standaloneGroups.length === 0 ? (
-                  <div
-                    className="rounded-[12px] px-4 py-5 text-center"
-                    style={{
-                      background: "var(--bg-panel)",
-                      border: "0.5px solid var(--edge-hairline)",
-                      fontSize: 12.5,
-                      color: "var(--ink-muted)",
-                    }}
-                  >
-                    暂无团队或群聊
-                  </div>
-                ) : (
-                  <div className="flex flex-col gap-2.5">
-                    {filteredProjects.map(renderTeamBlock)}
-                    {standaloneGroups.length > 0 ? (
-                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                        {standaloneGroups.map((g) => renderGroupCard(g, false))}
-                      </div>
-                    ) : null}
-                  </div>
-                )}
-              </section>
-
-              {/* Section 2: 好友 */}
-              <section className="flex flex-col gap-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5">
-                    <UserPlus size={13.5} style={{ color: "var(--ink-tertiary)" }} />
-                    <h2
-                      className="m-0"
-                      style={{ fontSize: 13, fontWeight: 550, color: "var(--ink-secondary)" }}
-                    >
-                      好友
-                    </h2>
-                    <span className="tp-tabular" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                      {filteredFriends.length}
-                    </span>
-                  </div>
-                </div>
-
-                {filteredFriends.length === 0 ? (
-                  <div
-                    className="rounded-[12px] px-4 py-5 text-center"
-                    style={{
-                      background: "var(--bg-panel)",
-                      border: "0.5px solid var(--edge-hairline)",
-                      fontSize: 12.5,
-                      color: "var(--ink-muted)",
-                    }}
-                  >
-                    {q ? "没有匹配的好友" : "暂无好友，点击上方「添加好友」通过节点名片直连"}
-                  </div>
-                ) : (
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                    {filteredFriends.map(renderFriendCard)}
-                  </div>
-                )}
-              </section>
-
-              {/* Section 3: Bot */}
-              <section className="flex flex-col gap-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5">
-                    <BotIcon size={13.5} style={{ color: "var(--ink-tertiary)" }} />
-                    <h2
-                      className="m-0"
-                      style={{ fontSize: 13, fontWeight: 550, color: "var(--ink-secondary)" }}
-                    >
-                      Bot
-                    </h2>
-                    <span className="tp-tabular" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                      {filteredBots.length}
-                    </span>
-                  </div>
-                </div>
-
-                {filteredBots.length === 0 ? (
-                  <div
-                    className="rounded-[12px] px-4 py-5 text-center"
-                    style={{
-                      background: "var(--bg-panel)",
-                      border: "0.5px solid var(--edge-hairline)",
-                      fontSize: 12.5,
-                      color: "var(--ink-muted)",
-                    }}
-                  >
-                    {q ? "没有匹配的 Bot" : "暂无本地 Bot"}
-                  </div>
-                ) : (
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                    {filteredBots.map(renderBotCard)}
-                  </div>
-                )}
-              </section>
-            </>
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+              {filteredFriends.map(renderFriendCard)}
+            </div>
           )}
         </div>
       </div>
 
-      <QuickCreateModal
-        mode={createMode}
-        onClose={() => setCreateMode(null)}
-      />
+      <QuickCreateModal mode={createMode} onClose={() => setCreateMode(null)} />
     </div>
   );
 }

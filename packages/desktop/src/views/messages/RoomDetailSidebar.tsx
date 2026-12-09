@@ -30,6 +30,7 @@ import {
   Folder,
   Lock,
   Minimize2,
+  Minus,
   Pencil,
   Plus,
   Save,
@@ -45,7 +46,6 @@ import { BotAppearanceModal } from "../contacts/BotAppearanceModal.tsx";
 import { desktopApi } from "../../lib/api.ts";
 import { Markdown } from "../../lib/markdown.tsx";
 import { useAppState } from "../../state/AppStateContext.tsx";
-import { GroupRoutingSegmentedControl } from "./ComposerControls.tsx";
 import { formatModelLabel } from "./modelHelpers.ts";
 import type { ThreadInfoTab } from "./ThreadInfoModal.tsx";
 
@@ -1272,12 +1272,6 @@ export function RoomDetailSidebar({
                         className="w-full"
                       />
                     )}
-                    <div className="mt-2 flex flex-col gap-1">
-                      <span style={{ fontSize: 11, fontWeight: 500, color: "var(--ink-tertiary)" }}>
-                        本机群内发送路由
-                      </span>
-                      <GroupRoutingSegmentedControl group={group} compact />
-                    </div>
                   </div>
 
                   {/* AI Bot Members */}
@@ -1705,73 +1699,151 @@ export function RoomDetailSidebar({
                 </div>
               ) : null}
 
-              {/* Pin & Visibility */}
-              <div
-                className="flex flex-col divide-y overflow-hidden rounded-[13px]"
-                style={{
-                  background: "var(--bg-elevated)",
-                  border: "0.5px solid var(--edge-hairline)",
-                  borderColor: "var(--edge-hairline)",
-                }}
-              >
-                <div className="flex items-center justify-between gap-2 px-3 py-2.5">
-                  <div>
-                    <div style={{ fontSize: 12.5, fontWeight: 550 }}>置顶聊天</div>
-                    <div style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
-                      固定在左侧消息列表顶部
+              {/* Pin & Visibility (Hidden for Personal Assistant DM) */}
+              {!(dmBot && !dmBot.isRemoteFriendBot && dmBot.id === snapshot.me.assistantBotId) ? (
+                <div
+                  className="flex flex-col divide-y overflow-hidden rounded-[13px]"
+                  style={{
+                    background: "var(--bg-elevated)",
+                    border: "0.5px solid var(--edge-hairline)",
+                    borderColor: "var(--edge-hairline)",
+                  }}
+                >
+                  <div className="flex items-center justify-between gap-2 px-3 py-2.5">
+                    <div>
+                      <div style={{ fontSize: 12.5, fontWeight: 550 }}>置顶聊天</div>
+                      <div style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
+                        固定在左侧消息列表顶部
+                      </div>
                     </div>
+                    <Switch
+                      checked={thread.pinned}
+                      onChange={(next) => void updateThreadFlags(thread.id, { pinned: next })}
+                    />
                   </div>
-                  <Switch
-                    checked={thread.pinned}
-                    onChange={(next) => void updateThreadFlags(thread.id, { pinned: next })}
-                  />
-                </div>
 
-                {group ? (
+                  {group ? (
+                    <div
+                      className="flex items-center justify-between gap-2 px-3 py-2.5"
+                      style={{ borderColor: "var(--edge-hairline)" }}
+                    >
+                      <div>
+                        <div style={{ fontSize: 12.5, fontWeight: 550 }}>群免打扰</div>
+                        <div style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
+                          开启后不再弹出新消息提醒，左侧显示静音图标
+                        </div>
+                      </div>
+                      <Switch
+                        checked={Boolean((group as typeof group & { muted?: boolean }).muted)}
+                        onChange={(next) =>
+                          void updateGroup(group.id, { muted: next } as Parameters<typeof updateGroup>[1])
+                        }
+                      />
+                    </div>
+                  ) : null}
+
                   <div
                     className="flex items-center justify-between gap-2 px-3 py-2.5"
                     style={{ borderColor: "var(--edge-hairline)" }}
                   >
                     <div>
-                      <div style={{ fontSize: 12.5, fontWeight: 550 }}>群免打扰</div>
+                      <div style={{ fontSize: 12.5, fontWeight: 550 }}>不显示该聊天</div>
                       <div style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
-                        开启后不再弹出新消息提醒，左侧显示静音图标
+                        暂时折叠隐藏，收到新消息或搜索时自动恢复
                       </div>
                     </div>
-                    <Switch
-                      checked={Boolean((group as typeof group & { muted?: boolean }).muted)}
-                      onChange={(next) =>
-                        void updateGroup(group.id, { muted: next } as Parameters<typeof updateGroup>[1])
-                      }
-                    />
+                    <Button
+                      size="xs"
+                      variant="secondary"
+                      onClick={async () => {
+                        await updateThreadFlags(thread.id, { hidden: true });
+                        const fallback = snapshot.threads.find(
+                          (t) => t.id !== thread.id && !t.hidden,
+                        );
+                        if (fallback) openThread(fallback.id);
+                      }}
+                    >
+                      <EyeOff size={11} /> 隐藏
+                    </Button>
                   </div>
-                ) : null}
+                </div>
+              ) : null}
 
-                <div
-                  className="flex items-center justify-between gap-2 px-3 py-2.5"
-                  style={{ borderColor: "var(--edge-hairline)" }}
-                >
-                  <div>
-                    <div style={{ fontSize: 12.5, fontWeight: 550 }}>不显示该聊天</div>
-                    <div style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
-                      暂时折叠隐藏，收到新消息或搜索时自动恢复
-                    </div>
-                  </div>
-                  <Button
-                    size="xs"
-                    variant="secondary"
-                    onClick={async () => {
-                      await updateThreadFlags(thread.id, { hidden: true });
-                      const fallback = snapshot.threads.find(
-                        (t) => t.id !== thread.id && !t.hidden,
-                      );
-                      if (fallback) openThread(fallback.id);
+              {/* Regular Bot DM: 自动巡检 & 线程上限 */}
+              {dmBot && !dmBot.isRemoteFriendBot && dmBot.id !== snapshot.me.assistantBotId ? (() => {
+                const ext = dmBot as Bot & { autoPatrolEnabled?: boolean; maxConcurrency?: number };
+                const patrolOn = Boolean(ext.autoPatrolEnabled);
+                const maxConc = Math.max(1, Math.min(6, Number(ext.maxConcurrency) || 1));
+                return (
+                  <div
+                    className="flex flex-col divide-y overflow-hidden rounded-[13px]"
+                    style={{
+                      background: "var(--bg-elevated)",
+                      border: "0.5px solid var(--edge-hairline)",
+                      borderColor: "var(--edge-hairline)",
                     }}
                   >
-                    <EyeOff size={11} /> 隐藏
-                  </Button>
-                </div>
-              </div>
+                    <div className="flex items-center justify-between gap-2 px-3 py-2.5">
+                      <div>
+                        <div style={{ fontSize: 12.5, fontWeight: 550 }}>自动巡检</div>
+                        <div style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
+                          允许该机器人按定时计划后台巡检并主动汇报
+                        </div>
+                      </div>
+                      <Switch
+                        checked={patrolOn}
+                        onChange={(next) =>
+                          void updateBot(dmBot.id, { autoPatrolEnabled: next } as Partial<Bot>)
+                        }
+                      />
+                    </div>
+                    <div
+                      className="flex items-center justify-between gap-2 px-3 py-2.5"
+                      style={{ borderColor: "var(--edge-hairline)" }}
+                    >
+                      <div>
+                        <div style={{ fontSize: 12.5, fontWeight: 550 }}>线程上限</div>
+                        <div style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
+                          同时并行处理的最大任务线程数（1–6）
+                        </div>
+                      </div>
+                      <div
+                        className="inline-flex shrink-0 items-center gap-1 rounded-[8px] p-0.5"
+                        style={{
+                          background: "var(--bg-subtle)",
+                          border: "0.5px solid var(--edge-hairline)",
+                        }}
+                      >
+                        <button
+                          type="button"
+                          aria-label="减少线程上限"
+                          disabled={maxConc <= 1}
+                          onClick={() =>
+                            void updateBot(dmBot.id, { maxConcurrency: Math.max(1, maxConc - 1) } as Partial<Bot>)
+                          }
+                          className="tp-press inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-primary)] hover:bg-[var(--bg-elevated)] disabled:cursor-not-allowed disabled:opacity-35"
+                        >
+                          <Minus size={11} />
+                        </button>
+                        <span className="tp-tabular min-w-[20px] text-center text-[12px] font-medium">
+                          {maxConc}
+                        </span>
+                        <button
+                          type="button"
+                          aria-label="增加线程上限"
+                          disabled={maxConc >= 6}
+                          onClick={() =>
+                            void updateBot(dmBot.id, { maxConcurrency: Math.min(6, maxConc + 1) } as Partial<Bot>)
+                          }
+                          className="tp-press inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-primary)] hover:bg-[var(--bg-elevated)] disabled:cursor-not-allowed disabled:opacity-35"
+                        >
+                          <Plus size={11} />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })() : null}
 
               {/* Context Maintenance */}
               <div
@@ -1785,8 +1857,8 @@ export function RoomDetailSidebar({
                 <div className="flex items-center justify-between gap-2 px-3 py-2.5">
                   <div>
                     <div style={{ fontSize: 12.5, fontWeight: 550 }}>压缩对话上下文</div>
-                    <div style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
-                      提炼历史摘要以释放上下文窗口并降低推理耗时
+                    <div style={{ fontSize: 11, color: "var(--ink-tertiary)", lineHeight: 1.45 }}>
+                      超过 75% 上下文窗口时自动静默压缩；手动压缩仅提炼 AI 摘要，不会删除聊天历史
                     </div>
                   </div>
                   <Button

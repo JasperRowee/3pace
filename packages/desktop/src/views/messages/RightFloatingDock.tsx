@@ -1,8 +1,6 @@
 import type {
   ArtifactItem,
-  AssistantHeartbeatConfig,
   Bot,
-  DefaultResponderMode,
   DocItem,
   Group,
   GroupSharedScreenState,
@@ -21,7 +19,6 @@ import {
   Button,
   GroupAvatar,
   PersonAvatar,
-  SelectMenu,
   Switch,
   cn,
 } from "@3pace/ui";
@@ -53,6 +50,7 @@ import {
   Lock,
   Maximize2,
   Minimize2,
+  Minus,
   Monitor,
   MoreHorizontal,
   Pencil,
@@ -80,7 +78,6 @@ import { desktopApi, normalizeNodeId } from "../../lib/api.ts";
 import { Markdown } from "../../lib/markdown.tsx";
 import { useAppState } from "../../state/AppStateContext.tsx";
 import { stripMarkdownFileLinks } from "./LiveTaskCard.tsx";
-import { GroupRoutingSegmentedControl } from "./ComposerControls.tsx";
 import { LiveBrowserPanel } from "./LiveBrowserPanel.tsx";
 import { LivePtyTerminalPanel } from "./LivePtyTerminalPanel.tsx";
 import { RoomSkillsPanel } from "./RoomSkillsPanel.tsx";
@@ -100,7 +97,6 @@ import {
   RemoteScreenControlModal,
   type RemoteScreenControlTarget,
 } from "../RemoteScreenControlModal.tsx";
-import { RemoteBotDebugModal } from "./RemoteBotDebugModal.tsx";
 
 const API_ORIGIN =
   typeof window !== "undefined" && window.location.protocol === "file:"
@@ -2956,10 +2952,15 @@ function DockMembersTab({
   threadId: string;
   onMentionBot?: (botName: string) => void;
 }) {
-  const { snapshot, updateGroup, updateProject, refreshSnapshot, openThread } = useAppState();
+  const { snapshot, updateGroup, updateProject, updateBot, refreshSnapshot, openThread } = useAppState();
   const [showAddExisting, setShowAddExisting] = useState(false);
   const [quickCreateBotOpen, setQuickCreateBotOpen] = useState(false);
-  const [remoteDebugBot, setRemoteDebugBot] = useState<Bot | null>(null);
+
+  // Inline Identity Rename & Bot Appearance Modal
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleDraft, setTitleDraft] = useState("");
+  const [savingTitle, setSavingTitle] = useState(false);
+  const [appearanceModalOpen, setAppearanceModalOpen] = useState(false);
 
   // DM -> Auto-Create Group picker state
   const [dmPickerOpen, setDmPickerOpen] = useState(false);
@@ -2974,7 +2975,8 @@ function DockMembersTab({
     setDmSelectedFriendIds([]);
     setDmSelectedBotIds([]);
     setDmGroupNameDraft("");
-    setRemoteDebugBot(null);
+    setEditingTitle(false);
+    setAppearanceModalOpen(false);
   }, [threadId]);
 
   const thread = useMemo(
@@ -3164,6 +3166,28 @@ function DockMembersTab({
     }
   };
 
+  const canRename = Boolean(group || (dmBot && !dmBot.isRemoteFriendBot));
+  const displayTitle = group ? group.name : dmBot ? dmBot.name : thread?.title ?? "";
+
+  const commitRename = async () => {
+    const trimmed = titleDraft.trim();
+    if (!trimmed || trimmed === displayTitle) {
+      setEditingTitle(false);
+      return;
+    }
+    setSavingTitle(true);
+    try {
+      if (group) {
+        await updateGroup(group.id, { name: trimmed });
+      } else if (dmBot && !dmBot.isRemoteFriendBot) {
+        await updateBot(dmBot.id, { name: trimmed });
+      }
+      setEditingTitle(false);
+    } finally {
+      setSavingTitle(false);
+    }
+  };
+
   if (!group) {
     const dmTotalPicked = dmSelectedFriendIds.length + dmSelectedBotIds.length;
 
@@ -3175,27 +3199,83 @@ function DockMembersTab({
             style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
           >
             <div className="flex items-center justify-between gap-2">
-              <div className="flex min-w-0 items-center gap-2.5">
-                <BotAvatar bot={dmBot} size={36} />
-                <div className="min-w-0">
-                  <div className="flex items-center gap-1.5">
-                    <span className="truncate text-[13.5px] font-medium text-[var(--ink-primary)]">
-                      {dmBot.name}
-                    </span>
-                    {dmBot.isRemoteFriendBot ? (
-                      <span
-                        className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-normal text-[var(--ink-secondary)]"
-                        style={{
-                          background: "var(--bg-subtle)",
-                          border: "0.5px solid var(--edge-hairline)",
+              <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                {!dmBot.isRemoteFriendBot ? (
+                  <button
+                    type="button"
+                    title="点击更换机器人形象"
+                    aria-label={`更换 ${dmBot.name} 形象`}
+                    onClick={() => setAppearanceModalOpen(true)}
+                    className="tp-press shrink-0 cursor-pointer rounded-full border-0 bg-transparent p-0 transition-transform hover:scale-105"
+                  >
+                    <BotAvatar bot={dmBot} size={40} />
+                  </button>
+                ) : (
+                  <BotAvatar bot={dmBot} size={40} />
+                )}
+                <div className="min-w-0 flex-1">
+                  {editingTitle ? (
+                    <div
+                      className="flex items-center gap-1 rounded-[8px] px-2 py-0.5"
+                      style={{
+                        background: "var(--bg-canvas)",
+                        border: "0.5px solid var(--edge-strong)",
+                      }}
+                    >
+                      <input
+                        autoFocus
+                        value={titleDraft}
+                        onChange={(e) => setTitleDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") void commitRename();
+                          if (e.key === "Escape") setEditingTitle(false);
                         }}
+                        disabled={savingTitle}
+                        className="min-w-0 flex-1 bg-transparent text-[13px] font-medium text-[var(--ink-primary)] outline-none"
+                      />
+                      <button
+                        type="button"
+                        aria-label="保存名称"
+                        onClick={() => void commitRename()}
+                        className="tp-icon-btn tp-icon-btn-sm"
                       >
-                        来自 {dmBot.ownerName || "好友"}
+                        <Check size={12.5} />
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="flex items-center gap-1.5">
+                      <span className="truncate text-[13.5px] font-medium text-[var(--ink-primary)]">
+                        {dmBot.name}
                       </span>
-                    ) : null}
-                  </div>
+                      {canRename ? (
+                        <button
+                          type="button"
+                          aria-label="修改名称"
+                          title="修改名称"
+                          onClick={() => {
+                            setTitleDraft(displayTitle);
+                            setEditingTitle(true);
+                          }}
+                          className="tp-icon-btn tp-icon-btn-sm shrink-0"
+                        >
+                          <Pencil size={11.5} />
+                        </button>
+                      ) : null}
+                      {dmBot.isRemoteFriendBot ? (
+                        <span
+                          className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-normal text-[var(--ink-secondary)]"
+                          style={{
+                            background: "var(--bg-subtle)",
+                            border: "0.5px solid var(--edge-hairline)",
+                          }}
+                        >
+                          来自 {dmBot.ownerName || "好友"}
+                        </span>
+                      ) : null}
+                    </div>
+                  )}
                   <div className="truncate text-[11px] text-[var(--ink-tertiary)]">
-                    {dmBot.title} · {formatModelLabel(dmBot.model)}
+                    {dmBot.title || "AI 成员"} · {formatModelLabel(dmBot.model)}
                   </div>
                 </div>
               </div>
@@ -3203,75 +3283,88 @@ function DockMembersTab({
                 {dmBot.busy ? "思考中" : "在线"}
               </Badge>
             </div>
-            <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--ink-tertiary)]">
-              <span className="truncate">
-                宿主设备：{dmBot.ownerDeviceName} ({dmBot.ownerName})
-              </span>
-              {dmBot.isRemoteFriendBot ? (
+
+            <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+              {!dmBot.isRemoteFriendBot ? (
                 <Button
                   size="xs"
                   variant="secondary"
-                  onClick={() => setRemoteDebugBot(dmBot)}
-                  title={`查看 ${dmBot.name} 的远程终端日志或远程停止任务`}
+                  onClick={() => setAppearanceModalOpen(true)}
                 >
-                  <Terminal size={11} /> 远程终端
+                  <Sparkles size={11} />
+                  <span>更换形象</span>
                 </Button>
               ) : null}
+              <Button
+                size="xs"
+                variant={dmPickerOpen ? "primary" : "secondary"}
+                onClick={() => setDmPickerOpen((v) => !v)}
+                className="flex-1"
+              >
+                <UserPlus size={11.5} />
+                <span>{dmPickerOpen ? "收起添加成员" : "+ 添加成员发起群聊"}</span>
+              </Button>
             </div>
-            <RemoteBotDebugModal
-              bot={remoteDebugBot}
-              open={Boolean(remoteDebugBot)}
-              onClose={() => setRemoteDebugBot(null)}
-            />
+
+            {!dmBot.isRemoteFriendBot ? (
+              <BotAppearanceModal
+                open={appearanceModalOpen}
+                bot={dmBot}
+                onClose={() => setAppearanceModalOpen(false)}
+                onSave={async (patch) => {
+                  await updateBot(dmBot.id, patch);
+                }}
+              />
+            ) : null}
           </div>
         ) : dmFriend ? (
           <div
-            className="flex items-center justify-between gap-3 rounded-[13px] p-3"
+            className="flex flex-col gap-2.5 rounded-[13px] p-3"
             style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
           >
-            <div className="flex min-w-0 items-center gap-2.5">
-              <PersonAvatar
-                name={dmFriend.name}
-                avatarUrl={dmFriend.avatarUrl}
-                size={36}
-                online={dmFriend.status === "online"}
-              />
-              <div className="min-w-0">
-                <div className="text-[13.5px] font-medium text-[var(--ink-primary)]">
-                  {dmFriend.name}
-                </div>
-                <div className="font-mono-code truncate text-[10.5px] text-[var(--ink-tertiary)]">
-                  {dmFriend.irohNodeId}
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex min-w-0 items-center gap-2.5">
+                <PersonAvatar
+                  name={dmFriend.name}
+                  avatarUrl={dmFriend.avatarUrl}
+                  size={36}
+                  online={dmFriend.status === "online"}
+                />
+                <div className="min-w-0">
+                  <div className="text-[13.5px] font-medium text-[var(--ink-primary)]">
+                    {dmFriend.name}
+                  </div>
+                  <div className="font-mono-code truncate text-[10.5px] text-[var(--ink-tertiary)]">
+                    {dmFriend.irohNodeId}
+                  </div>
                 </div>
               </div>
+              <Badge tone={dmFriend.status === "online" ? "online" : "neutral"}>
+                {dmFriend.status === "online" ? "在线" : "离线"}
+              </Badge>
             </div>
-            <Badge tone={dmFriend.status === "online" ? "online" : "neutral"}>
-              {dmFriend.status === "online" ? "在线" : "离线"}
-            </Badge>
-          </div>
-        ) : null}
-
-        {/* DM Add Member -> Auto-Create Group */}
-        {dmBot || dmFriend ? (
-          <div className="flex flex-col gap-2">
             <Button
-              size="sm"
+              size="xs"
               variant={dmPickerOpen ? "primary" : "secondary"}
               onClick={() => setDmPickerOpen((v) => !v)}
               className="w-full"
             >
-              <UserPlus size={12.5} />
-              <span>{dmPickerOpen ? "收起添加成员" : "+ 添加成员（发起群聊）"}</span>
+              <UserPlus size={11.5} />
+              <span>{dmPickerOpen ? "收起添加成员" : "+ 添加成员发起群聊"}</span>
             </Button>
+          </div>
+        ) : null}
 
-            {dmPickerOpen ? (
-              <div
-                className="flex flex-col gap-3 rounded-[12px] p-2.5"
-                style={{
-                  background: "var(--bg-canvas)",
-                  border: "0.5px solid var(--edge-hairline)",
-                }}
-              >
+        {/* DM Add Member -> Auto-Create Group Picker */}
+        {(dmBot || dmFriend) && dmPickerOpen ? (
+          <div className="flex flex-col gap-2">
+            <div
+              className="flex flex-col gap-3 rounded-[12px] p-2.5"
+              style={{
+                background: "var(--bg-canvas)",
+                border: "0.5px solid var(--edge-hairline)",
+              }}
+            >
                 <div className="text-[11px] leading-[1.45] text-[var(--ink-tertiary)]">
                   选择好友或机器人后将自动包含「{dmFriend?.name ?? dmBot?.name}」创建新群聊
                 </div>
@@ -3431,7 +3524,6 @@ function DockMembersTab({
                   </div>
                 ) : null}
               </div>
-            ) : null}
           </div>
         ) : null}
       </div>
@@ -3440,6 +3532,67 @@ function DockMembersTab({
 
   return (
     <div className="flex flex-col gap-4">
+      {/* Group Name Card at the VERY TOP of Group Settings */}
+      <div
+        className="flex items-center gap-3 rounded-[13px] p-3"
+        style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+      >
+        <GroupAvatar members={memberBots} size={40} label={group.name} />
+        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+          {editingTitle ? (
+            <div
+              className="flex items-center gap-1 rounded-[8px] px-2 py-0.5"
+              style={{
+                background: "var(--bg-canvas)",
+                border: "0.5px solid var(--edge-strong)",
+              }}
+            >
+              <input
+                autoFocus
+                value={titleDraft}
+                onChange={(e) => setTitleDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") void commitRename();
+                  if (e.key === "Escape") setEditingTitle(false);
+                }}
+                disabled={savingTitle}
+                className="min-w-0 flex-1 bg-transparent text-[13px] font-medium text-[var(--ink-primary)] outline-none"
+              />
+              <button
+                type="button"
+                aria-label="保存群名称"
+                onClick={() => void commitRename()}
+                className="tp-icon-btn tp-icon-btn-sm"
+              >
+                <Check size={12.5} />
+              </button>
+            </div>
+          ) : (
+            <div className="flex items-center gap-1.5">
+              <span className="truncate text-[13.5px] font-medium text-[var(--ink-primary)]">
+                {group.name}
+              </span>
+              <button
+                type="button"
+                aria-label="修改群名称"
+                title="修改群名称"
+                onClick={() => {
+                  setTitleDraft(group.name);
+                  setEditingTitle(true);
+                }}
+                className="tp-icon-btn tp-icon-btn-sm shrink-0"
+              >
+                <Pencil size={11.5} />
+              </button>
+            </div>
+          )}
+          <span className="truncate text-[11px] text-[var(--ink-tertiary)]">
+            {group.memberFriendIds.length > 0 ? `${group.memberFriendIds.length} 位好友 · ` : ""}
+            {memberBots.length} 位机器人
+          </span>
+        </div>
+      </div>
+
       {/* Primary Action Strip: + 添加已有成员 & + 快捷新建机器人 */}
       <div className="grid grid-cols-2 gap-1.5">
         <Button
@@ -3731,15 +3884,15 @@ function DockMembersTab({
                 className="flex items-center justify-between gap-2 px-3 py-2.5"
                 style={{ borderColor: "var(--edge-hairline)" }}
               >
-                <div className="flex min-w-0 items-center gap-2.5">
+                <div className="flex min-w-0 flex-1 items-center gap-2.5">
                   <BotAvatar bot={bot} size={28} />
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       <span className="truncate text-[13px] font-medium text-[var(--ink-primary)]">
                         {bot.name}
                       </span>
                       <span
-                        className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-normal text-[var(--ink-secondary)]"
+                        className="max-w-full shrink-0 truncate rounded-full px-1.5 py-0.5 text-[10px] font-normal text-[var(--ink-secondary)]"
                         style={{
                           background: "var(--bg-subtle)",
                           border: "0.5px solid var(--edge-hairline)",
@@ -3755,14 +3908,6 @@ function DockMembersTab({
                 </div>
 
                 <div className="flex shrink-0 items-center gap-1">
-                  <Button
-                    size="xs"
-                    variant="secondary"
-                    onClick={() => setRemoteDebugBot(bot)}
-                    title={`查看 ${bot.name} 的远程终端日志或远程停止任务`}
-                  >
-                    <Terminal size={11} /> 远程终端
-                  </Button>
                   {onMentionBot ? (
                     <Button size="xs" variant="ghost" onClick={() => onMentionBot(bot.name)}>
                       <AtSign size={11} /> TA
@@ -3802,31 +3947,17 @@ function DockMembersTab({
           }
         }}
       />
-
-      <RemoteBotDebugModal
-        bot={remoteDebugBot}
-        open={Boolean(remoteDebugBot)}
-        onClose={() => setRemoteDebugBot(null)}
-      />
     </div>
   );
 }
 
 /* -------------------------------------------------------------------------- */
-/* DockSettingsTab (Pin Chat for All Threads + Assistant Proactive Heartbeat) */
+/* DockSettingsTab (Clean DM & Group Settings)                                */
 /* -------------------------------------------------------------------------- */
 
-const HEARTBEAT_INTERVALS = [15, 30, 60, 120] as const;
-
-const DEFAULT_HEARTBEAT_CONFIG: AssistantHeartbeatConfig = {
-  enabled: false,
-  intervalMinutes: 30,
-  quietHoursStart: "23:00",
-  quietHoursEnd: "08:00",
-  includeRules: [],
-  excludeRules: [],
-  lastRunAt: null,
-  lastSummary: null,
+type BotWithPatrolFields = Bot & {
+  autoPatrolEnabled?: boolean;
+  maxConcurrency?: number;
 };
 
 function DockSettingsTab({
@@ -3845,10 +3976,6 @@ function DockSettingsTab({
     refreshSnapshot,
   } = useAppState();
 
-  const [editingTitle, setEditingTitle] = useState(false);
-  const [titleDraft, setTitleDraft] = useState("");
-  const [savingTitle, setSavingTitle] = useState(false);
-
   const [compacting, setCompacting] = useState(false);
   const [compactDone, setCompactDone] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
@@ -3857,22 +3984,10 @@ function DockSettingsTab({
   const [deletingGroup, setDeletingGroup] = useState(false);
   const [groupActionError, setGroupActionError] = useState<string | null>(null);
 
-  // Personal Assistant Proactive Heartbeat state
-  const [heartbeat, setHeartbeat] = useState<AssistantHeartbeatConfig>(
-    () => snapshot.assistantHeartbeat ?? DEFAULT_HEARTBEAT_CONFIG,
-  );
-  const [savingHeartbeat, setSavingHeartbeat] = useState(false);
-  const [runningHeartbeat, setRunningHeartbeat] = useState(false);
-  const [heartbeatExpanded, setHeartbeatExpanded] = useState(false);
-  const [appearanceModalOpen, setAppearanceModalOpen] = useState(false);
-
   useEffect(() => {
-    setEditingTitle(false);
     setConfirmClear(false);
     setConfirmDeleteGroup(false);
     setGroupActionError(null);
-    setHeartbeatExpanded(false);
-    setAppearanceModalOpen(false);
   }, [threadId]);
 
   const thread = useMemo(
@@ -3888,34 +4003,12 @@ function DockSettingsTab({
     [thread, snapshot.bots],
   );
 
-  const personalAssistantBot = useMemo(
-    () =>
-      snapshot.bots.find((b) => b.id === snapshot.me.assistantBotId) ??
-      snapshot.bots.find((b) => !b.isRemoteFriendBot) ??
-      snapshot.bots[0],
-    [snapshot.bots, snapshot.me.assistantBotId],
-  );
-
   const isPersonalAssistantDm = Boolean(
-    dmBot && !dmBot.isRemoteFriendBot && personalAssistantBot && dmBot.id === personalAssistantBot.id,
+    dmBot && !dmBot.isRemoteFriendBot && dmBot.id === snapshot.me.assistantBotId,
   );
-
-  useEffect(() => {
-    if (snapshot.assistantHeartbeat) {
-      setHeartbeat(snapshot.assistantHeartbeat);
-    }
-  }, [snapshot.assistantHeartbeat]);
-
-  useEffect(() => {
-    if (!isPersonalAssistantDm) return;
-    let cancelled = false;
-    void desktopApi.fetchAssistantHeartbeat().then((cfg) => {
-      if (!cancelled && cfg) setHeartbeat(cfg);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [isPersonalAssistantDm]);
+  const isRegularBotDm = Boolean(
+    dmBot && !dmBot.isRemoteFriendBot && dmBot.id !== snapshot.me.assistantBotId,
+  );
 
   if (!thread) return null;
 
@@ -3924,424 +4017,158 @@ function DockSettingsTab({
     ? snapshot.projects.find((p) => p.id === resolvedProjectId)
     : undefined;
   const isGroupOwner = resolveIsGroupOwner(group, project, snapshot.me);
-  const memberBots = group
-    ? group.memberBotIds
-        .map((id) => snapshot.bots.find((b) => b.id === id))
-        .filter((b): b is Bot => Boolean(b))
-    : dmBot
-      ? [dmBot]
-      : [];
 
-  const canRename = Boolean(group || (dmBot && !dmBot.isRemoteFriendBot));
-  const displayTitle = group ? group.name : dmBot ? dmBot.name : thread.title;
-
-  const commitRename = async () => {
-    const trimmed = titleDraft.trim();
-    if (!trimmed || trimmed === displayTitle) {
-      setEditingTitle(false);
-      return;
-    }
-    setSavingTitle(true);
-    try {
-      if (group) {
-        await updateGroup(group.id, { name: trimmed });
-      } else if (dmBot && !dmBot.isRemoteFriendBot) {
-        await updateBot(dmBot.id, { name: trimmed });
-      }
-      setEditingTitle(false);
-    } finally {
-      setSavingTitle(false);
-    }
-  };
-
-  const patchHeartbeat = async (patch: Partial<AssistantHeartbeatConfig>) => {
-    setHeartbeat((prev) => ({ ...prev, ...patch }));
-    setSavingHeartbeat(true);
-    try {
-      const res = await desktopApi.updateAssistantHeartbeat(patch);
-      if (res.config) setHeartbeat(res.config);
-      await refreshSnapshot();
-    } finally {
-      setSavingHeartbeat(false);
-    }
-  };
-
-  const handleRunHeartbeatNow = async () => {
-    if (runningHeartbeat) return;
-    setRunningHeartbeat(true);
-    try {
-      const res = await desktopApi.runAssistantHeartbeatNow();
-      if (res.config) {
-        setHeartbeat(res.config);
-      } else if (res.summary) {
-        setHeartbeat((prev) => ({
-          ...prev,
-          lastRunAt: Date.now(),
-          lastSummary: res.summary ?? prev.lastSummary,
-        }));
-      }
-      await refreshSnapshot();
-    } finally {
-      setRunningHeartbeat(false);
-    }
-  };
-
-  const responderValue = group
-    ? group.defaultResponder.kind === "bot"
-      ? `bot:${group.defaultResponder.botId}`
-      : group.defaultResponder.kind
-    : "auto";
-
-  const responderOptions = [
-    { value: "auto", label: "按模型匹配（智能分配响应）" },
-    { value: "mention_only", label: "仅 @ 响应（点名时发言）" },
-    ...(memberBots.length > 0 ? memberBots : snapshot.bots).map((b) => ({
-      value: `bot:${b.id}`,
-      label: `指定主理 Bot · ${b.name}`,
-      description: formatModelLabel(b.model),
-    })),
-  ];
-
-  const handleResponderChange = (val: string) => {
-    if (!group) return;
-    let next: DefaultResponderMode;
-    if (val.startsWith("bot:")) {
-      next = { kind: "bot", botId: val.slice(4) };
-    } else if (val === "mention_only") {
-      next = { kind: "mention_only" };
-    } else {
-      next = { kind: "auto" };
-    }
-    void updateGroup(group.id, { defaultResponder: next });
-  };
+  const dmBotExt = dmBot as BotWithPatrolFields | undefined;
+  const botAutoPatrolEnabled = Boolean(dmBotExt?.autoPatrolEnabled);
+  const botMaxConcurrency = Math.max(1, Math.min(6, Number(dmBotExt?.maxConcurrency) || 1));
 
   return (
     <div className="flex flex-col gap-3">
-      {/* Identity & Name Editor */}
-      <div
-        className="flex items-center gap-3 rounded-[13px] p-3"
-        style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
-      >
-        {group ? (
-          <GroupAvatar members={memberBots} size={40} label={group.name} />
-        ) : dmBot && !dmBot.isRemoteFriendBot ? (
-          <button
-            type="button"
-            title="点击更换机器人形象"
-            aria-label={`更换 ${dmBot.name} 形象`}
-            onClick={() => setAppearanceModalOpen(true)}
-            className="tp-press shrink-0 cursor-pointer rounded-full border-0 bg-transparent p-0 transition-transform hover:scale-105"
-          >
-            <BotAvatar bot={dmBot} size={40} />
-          </button>
-        ) : (
-          <ThreadFace thread={thread} snapshot={snapshot} size={40} showOnline />
-        )}
-
-        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-          {editingTitle ? (
-            <div
-              className="flex items-center gap-1 rounded-[8px] px-2 py-0.5"
-              style={{
-                background: "var(--bg-canvas)",
-                border: "0.5px solid var(--edge-strong)",
-              }}
-            >
-              <input
-                autoFocus
-                value={titleDraft}
-                onChange={(e) => setTitleDraft(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") void commitRename();
-                  if (e.key === "Escape") setEditingTitle(false);
-                }}
-                disabled={savingTitle}
-                className="min-w-0 flex-1 bg-transparent text-[13px] font-medium text-[var(--ink-primary)] outline-none"
-              />
-              <button
-                type="button"
-                aria-label="保存名称"
-                onClick={() => void commitRename()}
-                className="tp-icon-btn tp-icon-btn-sm"
-              >
-                <Check size={12.5} />
-              </button>
+      {/* Pin Chat & Visibility (Hidden for Personal Assistant DM; shown for Regular Bot DM, Friend DM, and Groups) */}
+      {!isPersonalAssistantDm ? (
+        <div
+          className="flex flex-col divide-y overflow-hidden rounded-[13px]"
+          style={{
+            background: "var(--bg-elevated)",
+            border: "0.5px solid var(--edge-hairline)",
+            borderColor: "var(--edge-hairline)",
+          }}
+        >
+          <div className="flex items-center justify-between gap-2 px-3 py-2.5">
+            <div>
+              <div className="text-[12.5px] font-medium text-[var(--ink-primary)]">置顶聊天</div>
+              <div className="text-[11px] text-[var(--ink-tertiary)]">固定在左侧消息列表顶部</div>
             </div>
-          ) : (
-            <div className="flex items-center gap-1.5">
-              <span className="truncate text-[13.5px] font-medium text-[var(--ink-primary)]">
-                {displayTitle}
-              </span>
-              {canRename ? (
-                <button
-                  type="button"
-                  aria-label="修改名称"
-                  title="修改名称"
-                  onClick={() => {
-                    setTitleDraft(displayTitle);
-                    setEditingTitle(true);
-                  }}
-                  className="tp-icon-btn tp-icon-btn-sm shrink-0"
-                >
-                  <Pencil size={11.5} />
-                </button>
-              ) : null}
-            </div>
-          )}
-          <span className="truncate text-[11px] text-[var(--ink-tertiary)]">
-            {group
-              ? `${group.memberFriendIds.length > 0 ? `${group.memberFriendIds.length} 位好友 · ` : ""}${memberBots.length} 位机器人`
-              : dmBot
-                ? `${dmBot.title || "AI 成员"} · ${formatModelLabel(dmBot.model)}`
-                : "协作会话"}
-          </span>
-        </div>
-        {!group && dmBot && !dmBot.isRemoteFriendBot ? (
-          <Button
-            size="xs"
-            variant="secondary"
-            onClick={() => setAppearanceModalOpen(true)}
-          >
-            <Sparkles size={11} />
-            <span>更换形象</span>
-          </Button>
-        ) : null}
-      </div>
-
-      {/* Pin Chat & Visibility (Available for BOTH DMs including Personal Assistant AND Groups) */}
-      <div
-        className="flex flex-col divide-y overflow-hidden rounded-[13px]"
-        style={{
-          background: "var(--bg-elevated)",
-          border: "0.5px solid var(--edge-hairline)",
-          borderColor: "var(--edge-hairline)",
-        }}
-      >
-        <div className="flex items-center justify-between gap-2 px-3 py-2.5">
-          <div>
-            <div className="text-[12.5px] font-medium text-[var(--ink-primary)]">置顶聊天</div>
-            <div className="text-[11px] text-[var(--ink-tertiary)]">固定在左侧消息列表顶部</div>
+            <Switch
+              checked={Boolean(thread.pinned)}
+              onChange={(next) => void updateThreadFlags(thread.id, { pinned: next })}
+            />
           </div>
-          <Switch
-            checked={Boolean(thread.pinned)}
-            onChange={(next) => void updateThreadFlags(thread.id, { pinned: next })}
-          />
-        </div>
 
-        {group ? (
+          {group ? (
+            <div
+              className="flex items-center justify-between gap-2 px-3 py-2.5"
+              style={{ borderColor: "var(--edge-hairline)" }}
+            >
+              <div>
+                <div className="text-[12.5px] font-medium text-[var(--ink-primary)]">群免打扰</div>
+                <div className="text-[11px] text-[var(--ink-tertiary)]">
+                  开启后不再弹出新消息提醒，左侧显示静音图标
+                </div>
+              </div>
+              <Switch
+                checked={Boolean((group as Group & { muted?: boolean }).muted)}
+                onChange={(next) => void updateGroup(group.id, { muted: next } as Partial<Group>)}
+              />
+            </div>
+          ) : null}
+
           <div
             className="flex items-center justify-between gap-2 px-3 py-2.5"
             style={{ borderColor: "var(--edge-hairline)" }}
           >
             <div>
-              <div className="text-[12.5px] font-medium text-[var(--ink-primary)]">群免打扰</div>
+              <div className="text-[12.5px] font-medium text-[var(--ink-primary)]">不显示该聊天</div>
               <div className="text-[11px] text-[var(--ink-tertiary)]">
-                开启后不再弹出新消息提醒，左侧显示静音图标
+                暂时折叠隐藏，收到新消息或搜索时恢复
               </div>
             </div>
-            <Switch
-              checked={Boolean((group as Group & { muted?: boolean }).muted)}
-              onChange={(next) => void updateGroup(group.id, { muted: next } as Partial<Group>)}
-            />
-          </div>
-        ) : null}
-
-        <div
-          className="flex items-center justify-between gap-2 px-3 py-2.5"
-          style={{ borderColor: "var(--edge-hairline)" }}
-        >
-          <div>
-            <div className="text-[12.5px] font-medium text-[var(--ink-primary)]">不显示该聊天</div>
-            <div className="text-[11px] text-[var(--ink-tertiary)]">
-              暂时折叠隐藏，收到新消息或搜索时恢复
-            </div>
-          </div>
-          <Button
-            size="xs"
-            variant="secondary"
-            onClick={async () => {
-              await updateThreadFlags(thread.id, { hidden: true });
-              const fallback = snapshot.threads.find((t) => t.id !== thread.id && !t.hidden);
-              if (fallback) openThread(fallback.id);
-            }}
-          >
-            <EyeOff size={11} /> 隐藏
-          </Button>
-        </div>
-      </div>
-
-      {/* Personal Assistant Proactive Heartbeat Controls (Collapsed by Default) */}
-      {isPersonalAssistantDm ? (
-        <div
-          className="flex flex-col overflow-hidden rounded-[13px]"
-          style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
-        >
-          <button
-            type="button"
-            aria-expanded={heartbeatExpanded}
-            onClick={() => setHeartbeatExpanded((v) => !v)}
-            className="flex w-full cursor-pointer items-center justify-between gap-2 border-0 bg-transparent px-3 py-2.5 text-left transition-colors hover:bg-[var(--bg-hover)]"
-          >
-            <div className="flex min-w-0 items-center gap-1.5">
-              <Activity size={12.5} strokeWidth={1.8} className="shrink-0 text-[var(--ink-secondary)]" />
-              <span className="text-[12px] font-medium text-[var(--ink-primary)]">主动心跳</span>
-              <span className="text-[11px] text-[var(--ink-muted)]">·</span>
-              <span
-                className="text-[11px]"
-                style={{
-                  color: heartbeat.enabled ? "var(--status-online)" : "var(--ink-tertiary)",
-                }}
-              >
-                {savingHeartbeat ? "保存中…" : heartbeat.enabled ? "运行中" : "已关闭"}
-              </span>
-            </div>
-            <ChevronDown
-              size={13}
-              className={cn(
-                "shrink-0 text-[var(--ink-tertiary)] transition-transform duration-150",
-                heartbeatExpanded && "rotate-180",
-              )}
-            />
-          </button>
-
-          {heartbeatExpanded ? (
-            <div
-              className="flex flex-col gap-2.5 px-3 pt-2.5 pb-3"
-              style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+            <Button
+              size="xs"
+              variant="secondary"
+              onClick={async () => {
+                await updateThreadFlags(thread.id, { hidden: true });
+                const fallback = snapshot.threads.find((t) => t.id !== thread.id && !t.hidden);
+                if (fallback) openThread(fallback.id);
+              }}
             >
-              <div className="flex items-center justify-between gap-2">
-                <div>
-                  <div className="text-[12px] font-medium text-[var(--ink-primary)]">开启主动心跳</div>
-                  <div className="text-[10.5px] text-[var(--ink-tertiary)]">
-                    定时巡检动态并汇总重要事项至收件箱
-                  </div>
-                </div>
-                <Switch
-                  checked={heartbeat.enabled}
-                  onChange={(next) => void patchHeartbeat({ enabled: next })}
-                />
-              </div>
-
-              {/* Interval Selector */}
-              <div className="flex flex-col gap-1.5 pt-0.5">
-                <span className="text-[11px] font-medium text-[var(--ink-secondary)]">巡检间隔</span>
-                <div
-                  className="grid grid-cols-4 gap-0.5 rounded-[8px] p-0.5"
-                  style={{
-                    background: "var(--bg-subtle)",
-                    border: "0.5px solid var(--edge-hairline)",
-                  }}
-                >
-                  {HEARTBEAT_INTERVALS.map((mins) => {
-                    const active = heartbeat.intervalMinutes === mins;
-                    return (
-                      <button
-                        key={mins}
-                        type="button"
-                        onClick={() => void patchHeartbeat({ intervalMinutes: mins })}
-                        className={cn(
-                          "h-[22px] cursor-pointer rounded-[6px] border-0 px-1 text-[10.5px] outline-none transition-colors",
-                          active
-                            ? "bg-[var(--bg-elevated)] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
-                            : "bg-transparent font-normal text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
-                        )}
-                      >
-                        {mins} 分钟
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Quiet Hours */}
-              <div className="flex items-center justify-between gap-2 pt-0.5">
-                <span className="text-[11px] font-medium text-[var(--ink-secondary)]">免打扰时段</span>
-                <div className="flex items-center gap-1">
-                  <input
-                    type="time"
-                    aria-label="免打扰开始时间"
-                    value={heartbeat.quietHoursStart || "23:00"}
-                    onChange={(e) => void patchHeartbeat({ quietHoursStart: e.target.value })}
-                    className="font-mono-code h-[24px] rounded-[6px] px-1.5 text-[10.5px] text-[var(--ink-primary)] outline-none"
-                    style={{
-                      background: "var(--bg-canvas)",
-                      border: "0.5px solid var(--edge-hairline)",
-                    }}
-                  />
-                  <span className="text-[10.5px] text-[var(--ink-muted)]">-</span>
-                  <input
-                    type="time"
-                    aria-label="免打扰结束时间"
-                    value={heartbeat.quietHoursEnd || "08:00"}
-                    onChange={(e) => void patchHeartbeat({ quietHoursEnd: e.target.value })}
-                    className="font-mono-code h-[24px] rounded-[6px] px-1.5 text-[10.5px] text-[var(--ink-primary)] outline-none"
-                    style={{
-                      background: "var(--bg-canvas)",
-                      border: "0.5px solid var(--edge-hairline)",
-                    }}
-                  />
-                </div>
-              </div>
-
-              {/* 立即巡检 + 1-line 最近巡检时间 + quiet hint */}
-              <div
-                className="flex flex-col gap-1.5 pt-2"
-                style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="tp-tabular truncate text-[10.5px] text-[var(--ink-muted)]">
-                    最近巡检：{heartbeat.lastRunAt ? formatRelativeTime(heartbeat.lastRunAt) : "尚未巡检"}
-                  </span>
-                  <Button
-                    size="xs"
-                    variant="secondary"
-                    disabled={runningHeartbeat}
-                    onClick={() => void handleRunHeartbeatNow()}
-                  >
-                    <RefreshCw size={10.5} className={runningHeartbeat ? "animate-spin" : ""} />
-                    <span>{runningHeartbeat ? "巡检中…" : "立即巡检"}</span>
-                  </Button>
-                </div>
-                <p className="m-0 text-[10.5px] leading-[1.45] text-[var(--ink-muted)]">
-                  日常在对话里告诉助理关注什么，它会自动记住
-                </p>
-              </div>
-            </div>
-          ) : null}
+              <EyeOff size={11} /> 隐藏
+            </Button>
+          </div>
         </div>
       ) : null}
 
-      {/* Group Default Responder & Routing */}
-      {group ? (
+      {/* Regular Bot DM: 自动巡检 & 线程上限 (1..6) */}
+      {isRegularBotDm && dmBot ? (
         <div
-          className="flex flex-col gap-2.5 rounded-[13px] p-3"
-          style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+          className="flex flex-col divide-y overflow-hidden rounded-[13px]"
+          style={{
+            background: "var(--bg-elevated)",
+            border: "0.5px solid var(--edge-hairline)",
+            borderColor: "var(--edge-hairline)",
+          }}
         >
-          <span className="text-[11.5px] font-medium text-[var(--ink-secondary)]">
-            默认响应与路由机制
-          </span>
-          {group.memberFriendIds.length > 0 ? (
+          <div className="flex items-center justify-between gap-2 px-3 py-2.5">
+            <div>
+              <div className="text-[12.5px] font-medium text-[var(--ink-primary)]">自动巡检</div>
+              <div className="text-[11px] text-[var(--ink-tertiary)]">
+                允许该机器人按定时计划后台巡检并主动汇报
+              </div>
+            </div>
+            <Switch
+              checked={botAutoPatrolEnabled}
+              onChange={(next) =>
+                void updateBot(
+                  dmBot.id,
+                  { autoPatrolEnabled: next } as Partial<BotWithPatrolFields> as Partial<Bot>,
+                )
+              }
+            />
+          </div>
+
+          <div
+            className="flex items-center justify-between gap-2 px-3 py-2.5"
+            style={{ borderColor: "var(--edge-hairline)" }}
+          >
+            <div>
+              <div className="text-[12.5px] font-medium text-[var(--ink-primary)]">线程上限</div>
+              <div className="text-[11px] text-[var(--ink-tertiary)]">
+                同时并行处理的最大任务线程数（1–6）
+              </div>
+            </div>
             <div
-              className="rounded-[9px] px-2.5 py-2 text-[11.5px] leading-[1.5] text-[var(--ink-tertiary)]"
+              className="inline-flex shrink-0 items-center gap-1 rounded-[8px] p-0.5"
               style={{
                 background: "var(--bg-subtle)",
                 border: "0.5px solid var(--edge-hairline)",
               }}
             >
-              多人共享群已关闭默认回复人 · 需要 AI 协助时请 @指定成员 或点击消息「唤醒成员」
+              <button
+                type="button"
+                aria-label="减少线程上限"
+                disabled={botMaxConcurrency <= 1}
+                onClick={() =>
+                  void updateBot(
+                    dmBot.id,
+                    {
+                      maxConcurrency: Math.max(1, botMaxConcurrency - 1),
+                    } as Partial<BotWithPatrolFields> as Partial<Bot>,
+                  )
+                }
+                className="tp-press inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-elevated)] disabled:cursor-not-allowed disabled:opacity-35"
+              >
+                <Minus size={11} />
+              </button>
+              <span className="tp-tabular min-w-[20px] text-center text-[12px] font-medium text-[var(--ink-primary)]">
+                {botMaxConcurrency}
+              </span>
+              <button
+                type="button"
+                aria-label="增加线程上限"
+                disabled={botMaxConcurrency >= 6}
+                onClick={() =>
+                  void updateBot(
+                    dmBot.id,
+                    {
+                      maxConcurrency: Math.min(6, botMaxConcurrency + 1),
+                    } as Partial<BotWithPatrolFields> as Partial<Bot>,
+                  )
+                }
+                className="tp-press inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-elevated)] disabled:cursor-not-allowed disabled:opacity-35"
+              >
+                <Plus size={11} />
+              </button>
             </div>
-          ) : (
-            <SelectMenu
-              value={responderValue}
-              onChange={handleResponderChange}
-              options={responderOptions}
-              className="w-full"
-            />
-          )}
-
-          <div className="flex flex-col gap-1.5 pt-1">
-            <span className="text-[12px] text-[var(--ink-secondary)]">群内路由模式</span>
-            <GroupRoutingSegmentedControl group={group} compact />
           </div>
         </div>
       ) : null}
@@ -4358,8 +4185,8 @@ function DockSettingsTab({
         <div className="flex items-center justify-between gap-2 px-3 py-2.5">
           <div>
             <div className="text-[12.5px] font-medium text-[var(--ink-primary)]">压缩对话上下文</div>
-            <div className="text-[11px] text-[var(--ink-tertiary)]">
-              提炼历史摘要以释放上下文窗口
+            <div className="text-[11px] leading-[1.45] text-[var(--ink-tertiary)]">
+              超过 75% 上下文窗口时自动静默压缩；手动压缩仅提炼 AI 摘要，不会删除聊天历史
             </div>
           </div>
           <Button
@@ -4508,17 +4335,6 @@ function DockSettingsTab({
             </div>
           ) : null}
         </div>
-      ) : null}
-
-      {!group && dmBot && !dmBot.isRemoteFriendBot ? (
-        <BotAppearanceModal
-          open={appearanceModalOpen}
-          bot={dmBot}
-          onClose={() => setAppearanceModalOpen(false)}
-          onSave={async (patch) => {
-            await updateBot(dmBot.id, patch);
-          }}
-        />
       ) : null}
     </div>
   );

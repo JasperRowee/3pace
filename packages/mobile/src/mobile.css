@@ -3,6 +3,7 @@
 .tp-mobile-root,
 .tp-mobile-root[data-theme="light"] {
   --m-canvas: #ffffff;
+  --m-cool-canvas: #f8f9fa;
   --m-surface: #ffffff;
   --m-subtle: #f3f4f6;
   --m-subtle-hover: #eaecf0;
@@ -57,6 +58,7 @@
 
 .tp-mobile-root[data-theme="dark"] {
   --m-canvas: #0b0d0e;
+  --m-cool-canvas: #0b0d0e;
   --m-surface: #121518;
   --m-subtle: #1a1d22;
   --m-subtle-hover: #22262d;

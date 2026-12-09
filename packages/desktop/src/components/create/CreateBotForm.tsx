@@ -8,8 +8,8 @@ import {
   type EngineAccountStatus,
 } from "@3pace/shared";
 import { Button, LivingAvatarEditor, cn } from "@3pace/ui";
-import { AlertCircle, Check, Dices } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { AlertCircle, Check, ChevronDown, Dices } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { desktopApi } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
 import { checkNameConflict, pickUniqueBotName } from "../../views/contacts/nameRegistry.ts";
@@ -116,9 +116,31 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
   const [enginesLoaded, setEnginesLoaded] = useState(false);
   const [activeBrandId, setActiveBrandId] = useState<string>("");
   const [selectedModelKey, setSelectedModelKey] = useState<string>("");
+  const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
+  const modelPopoverRef = useRef<HTMLDivElement | null>(null);
 
   const [busy, setBusy] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!modelPopoverOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (modelPopoverRef.current?.contains(e.target as Node | null)) return;
+      setModelPopoverOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setModelPopoverOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [modelPopoverOpen]);
 
   useEffect(() => {
     let active = true;
@@ -316,11 +338,15 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
     }
   };
 
+  const currentBrandSlug = currentChoice
+    ? getBrandMeta(resolveBrandId(currentChoice.engine, currentChoice.model)).slug
+    : null;
+
   return (
-    <form id={formId} onSubmit={(e) => void handleSubmit(e)} className="flex flex-col gap-4">
-      {/* Top: Name (collision-free) & Role */}
-      <div className="flex flex-col gap-2">
-        <div className="flex flex-col gap-1">
+    <form id={formId} onSubmit={(e) => void handleSubmit(e)} className="flex flex-col gap-3">
+      {/* Top Compact Header Row: Left = Name + Role + 随机名; Right = Compact Model Pill + Popover */}
+      <div className="flex items-start justify-between gap-2.5">
+        <div className="flex min-w-0 flex-1 flex-col gap-1.5">
           <div className="flex items-center gap-1.5">
             <input
               autoFocus
@@ -333,19 +359,29 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
               placeholder="输入名称"
               className={cn(
                 CRISP_INPUT_CLS,
-                "h-9 min-w-0 flex-1 text-[14px]",
+                "h-8 min-w-0 flex-1 text-[13.5px]",
                 nameConflict && "border-[#dc2626] focus:border-[#dc2626]",
               )}
             />
             <Button
-              size="sm"
+              size="xs"
               variant="secondary"
               onClick={() => setName((prev) => pickUniqueBotName(snapshot, undefined, prev))}
               title="随机换一个不重名的英文名"
+              className="h-8 shrink-0 px-2.5"
             >
-              <Dices size={13.5} /> 随机名
+              <Dices size={13} /> 随机名
             </Button>
           </div>
+
+          <input
+            value={title}
+            maxLength={48}
+            onChange={(e) => setTitle(e.target.value)}
+            placeholder="简短描述职责（选填，例如：架构师 / 产品助理）"
+            className={cn(CRISP_INPUT_CLS, "h-[30px] text-[12.5px]")}
+          />
+
           {nameConflict ? (
             <div
               className="flex items-center gap-1 px-0.5"
@@ -357,91 +393,116 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
           ) : null}
         </div>
 
-        <input
-          value={title}
-          maxLength={48}
-          onChange={(e) => setTitle(e.target.value)}
-          placeholder="简短描述职责（选填，例如：架构师 / 产品助理）"
-          className={cn(CRISP_INPUT_CLS, "h-[34px] text-[13px]")}
-        />
-      </div>
+        {/* Right: Compact Selected Model Pill + Anchored Provider/Model Popover */}
+        <div ref={modelPopoverRef} className="relative shrink-0">
+          <button
+            type="button"
+            aria-haspopup="listbox"
+            aria-expanded={modelPopoverOpen}
+            onClick={() => setModelPopoverOpen((v) => !v)}
+            title={currentChoice ? `${currentChoice.label} · 点击切换模型` : "选择模型"}
+            className={cn(
+              "tp-press inline-flex h-8 max-w-[188px] cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-[12px] font-medium transition-colors outline-none",
+              modelPopoverOpen
+                ? "border-[#111315] bg-[#FAFAFB] text-[var(--ink-primary)] [.dark_&]:border-[var(--ink-primary)] [.dark_&]:bg-[var(--bg-hover)]"
+                : "border-[#E5E7EB] bg-white text-[var(--ink-primary)] hover:border-[#C5C8CE] hover:bg-[#FAFAFB] [.dark_&]:border-[var(--edge-strong)] [.dark_&]:bg-[var(--bg-elevated)]",
+            )}
+          >
+            {currentChoice && currentBrandSlug ? (
+              <>
+                <span
+                  className="h-1.5 w-1.5 shrink-0 rounded-full"
+                  style={{
+                    background: currentChoice.available ? "var(--status-online)" : "var(--ink-muted)",
+                  }}
+                />
+                <BrandLogo slug={currentBrandSlug} iconSize={12.5} bare />
+                <span className="truncate">{currentChoice.label}</span>
+              </>
+            ) : (
+              <span className="truncate text-[var(--ink-tertiary)]">
+                {noEnginesConnected ? "暂未连接模型" : "读取模型…"}
+              </span>
+            )}
+            <ChevronDown
+              size={12}
+              className={cn(
+                "shrink-0 text-[var(--ink-tertiary)] transition-transform duration-150",
+                modelPopoverOpen && "rotate-180",
+              )}
+            />
+          </button>
 
-      {/* Model Selector: Dynamic Connected-Only Pure-White Panel */}
-      <div className="flex flex-col gap-2">
-        <div className="flex items-center justify-between gap-2">
-          <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>模型</span>
-          {currentChoice ? (
-            <span className="inline-flex items-center gap-1.5" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
-              <span
-                className="h-1.5 w-1.5 shrink-0 rounded-full"
-                style={{ background: currentChoice.available ? "var(--status-online)" : "var(--ink-muted)" }}
-              />
-              <BrandLogo slug={getBrandMeta(resolveBrandId(currentChoice.engine, currentChoice.model)).slug} iconSize={11.5} bare />
-              <span>{currentChoice.label}</span>
-              <span>· {currentChoice.available ? "已就绪" : "未连接"}</span>
-            </span>
-          ) : (
-            <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>创建后可随时切换</span>
-          )}
-        </div>
+          {modelPopoverOpen ? (
+            <div
+              className="absolute right-0 top-full z-50 mt-1.5 flex w-[316px] flex-col overflow-hidden rounded-[14px] border border-[#E5E7EB] bg-white [.dark_&]:border-[var(--edge-strong)] [.dark_&]:bg-[var(--bg-elevated)]"
+              style={{ boxShadow: "var(--shadow-float, 0 12px 32px rgba(0,0,0,0.14))" }}
+            >
+              {/* Provider Tabs (Claude / GPT / Gemini / Grok / ...) */}
+              {showTabBar ? (
+                <div className="flex items-center gap-0.5 overflow-x-auto border-b border-[#EBECEF] px-2 [.dark_&]:border-[var(--edge-hairline)] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                  {connectedBrandTabs.map((tab) => {
+                    const active = effectiveBrandTab?.id === tab.id;
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => handleSelectBrand(tab.id)}
+                        className={cn(
+                          "inline-flex h-9 shrink-0 cursor-pointer items-center justify-center gap-1.5 border-0 border-b-2 bg-transparent px-2.5 text-[12px] outline-none transition-colors -mb-[1px]",
+                          active
+                            ? "border-[#111315] font-medium text-[#111315] [.dark_&]:border-[var(--ink-primary)] [.dark_&]:text-[var(--ink-primary)]"
+                            : "border-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
+                        )}
+                      >
+                        <BrandLogo slug={tab.slug} iconSize={12.5} bare />
+                        <span className="whitespace-nowrap">{tab.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : null}
 
-        <div className="flex flex-col rounded-[12px] border border-[#EBECEF] bg-white [.dark_&]:border-[var(--edge-hairline)] [.dark_&]:bg-[var(--bg-elevated)]">
-          {/* Dynamic Brand Tab Bar — hidden altogether when 0 or 1 brand is connected */}
-          {showTabBar ? (
-            <div className="flex items-center gap-0.5 overflow-x-auto border-b border-[#EBECEF] px-2 [.dark_&]:border-[var(--edge-hairline)] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-              {connectedBrandTabs.map((tab) => {
-                const active = effectiveBrandTab?.id === tab.id;
-                return (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    onClick={() => handleSelectBrand(tab.id)}
-                    className={cn(
-                      "inline-flex h-9 shrink-0 items-center justify-center gap-1.5 border-0 border-b-2 bg-transparent px-2.5 text-[12px] cursor-pointer outline-none transition-colors -mb-[1px]",
-                      active
-                        ? "border-[#111315] font-medium text-[#111315] [.dark_&]:border-[var(--ink-primary)] [.dark_&]:text-[var(--ink-primary)]"
-                        : "border-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
-                    )}
-                  >
-                    <BrandLogo slug={tab.slug} iconSize={12.5} bare />
-                    <span className="whitespace-nowrap">{tab.label}</span>
-                  </button>
-                );
-              })}
+              {noEnginesConnected ? (
+                <div className="px-3.5 py-3 text-[12px] leading-[1.55] text-[var(--ink-tertiary)]">
+                  暂未连接模型账号，创建后可随时在顶部切换模型
+                </div>
+              ) : activeBrandModels.length === 0 ? (
+                <div className="px-3.5 py-3 text-[12px] text-[var(--ink-tertiary)]">
+                  正在读取已连接引擎…
+                </div>
+              ) : (
+                <div className="flex max-h-[210px] flex-col gap-0.5 overflow-y-auto p-1.5">
+                  {activeBrandModels.map((opt) => {
+                    const selected = currentChoice?.key === opt.key;
+                    const optSlug = getBrandMeta(resolveBrandId(opt.engine, opt.model)).slug;
+                    return (
+                      <button
+                        key={opt.key}
+                        type="button"
+                        onClick={() => {
+                          setSelectedModelKey(opt.key);
+                          setModelPopoverOpen(false);
+                        }}
+                        className={cn(
+                          "tp-press flex w-full cursor-pointer items-center justify-between gap-2 rounded-[9px] border-0 px-2.5 py-2 text-left text-[12.5px] transition-colors outline-none",
+                          selected
+                            ? "bg-[#111315] font-medium text-white [.dark_&]:bg-[var(--accent)] [.dark_&]:text-[var(--accent-ink)]"
+                            : "bg-transparent text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]",
+                        )}
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <BrandLogo slug={optSlug} iconSize={13} bare />
+                          <span className="truncate">{opt.label}</span>
+                        </span>
+                        {selected ? <Check size={12.5} strokeWidth={2.4} className="shrink-0" /> : null}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           ) : null}
-
-          {noEnginesConnected ? (
-            <div className="px-3.5 py-3 text-[12px] leading-[1.55] text-[var(--ink-tertiary)]">
-              暂未连接模型账号，创建后可随时在顶部切换模型
-            </div>
-          ) : activeBrandModels.length === 0 ? (
-            <div className="px-3.5 py-3 text-[12px] text-[var(--ink-tertiary)]">
-              正在读取已连接引擎…
-            </div>
-          ) : (
-            <div className="flex max-h-[112px] flex-wrap gap-1.5 overflow-y-auto p-3">
-              {activeBrandModels.map((opt) => {
-                const selected = currentChoice?.key === opt.key;
-                return (
-                  <button
-                    key={opt.key}
-                    type="button"
-                    onClick={() => setSelectedModelKey(opt.key)}
-                    className={cn(
-                      "tp-press inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[12px] transition-colors cursor-pointer",
-                      selected
-                        ? "border-[#111315] bg-[#111315] font-medium text-white [.dark_&]:border-[var(--accent)] [.dark_&]:bg-[var(--accent)] [.dark_&]:text-[var(--accent-ink)]"
-                        : "border-[#E5E7EB] bg-white text-[var(--ink-primary)] hover:border-[#C5C8CE] hover:bg-[#FAFAFB] [.dark_&]:border-[var(--edge-hairline)] [.dark_&]:bg-transparent [.dark_&]:hover:bg-[var(--bg-hover)]",
-                    )}
-                  >
-                    <span className="truncate">{opt.label}</span>
-                    {selected ? <Check size={11.5} strokeWidth={2.5} /> : null}
-                  </button>
-                );
-              })}
-            </div>
-          )}
         </div>
       </div>
 
@@ -459,9 +520,10 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
         </div>
       ) : null}
 
-      {/* Living Shapes Compact Avatar Editor */}
+      {/* Living Shapes 4-Tab Avatar Editor (形状 | 纹路 | 颜色 | 配饰) */}
       <LivingAvatarEditor
         compact
+        tabbed
         seed="create-bot-preview"
         name={name.trim() || "Bot"}
         shape={shape}

@@ -72,6 +72,7 @@ export interface BotAvatarSource {
 export interface BotLook {
   shape: ThreePaceShape;
   pattern: LivingPattern;
+  accessories: LivingAccessory[];
   accessory: LivingAccessory;
   glasses: boolean;
   color: LivingPaletteId;
@@ -86,6 +87,7 @@ export function botLook(bot?: BotAvatarSource | string | null): BotLook {
     return {
       shape: spec.shape,
       pattern: spec.pattern,
+      accessories: spec.accessories,
       accessory: spec.accessory,
       glasses: spec.glasses,
       color: spec.paletteId,
@@ -98,6 +100,7 @@ export function botLook(bot?: BotAvatarSource | string | null): BotLook {
   return {
     shape: spec.shape,
     pattern: spec.pattern,
+    accessories: spec.accessories,
     accessory: spec.accessory,
     glasses: spec.glasses,
     color: spec.paletteId,
@@ -203,6 +206,8 @@ export function GrokAvatar({
     [agentId],
   );
 
+  const accessoriesKey = spec.accessories.join("+");
+
   // Fast zero-timer static SVG when staticOnly or paused
   const staticSvg = useMemo(() => {
     if (!isStatic) return "";
@@ -210,6 +215,7 @@ export function GrokAvatar({
       seed: agentId,
       shape: spec.shape,
       pattern: spec.pattern,
+      accessories: spec.accessories,
       accessory: spec.accessory,
       glasses: spec.glasses,
       color: spec.paletteId,
@@ -217,7 +223,7 @@ export function GrokAvatar({
       size,
       fill,
     });
-  }, [isStatic, agentId, spec.shape, spec.pattern, spec.accessory, spec.glasses, spec.paletteId, effectiveCoreState, size, fill]);
+  }, [isStatic, agentId, spec.shape, spec.pattern, accessoriesKey, spec.accessory, spec.glasses, spec.paletteId, effectiveCoreState, size, fill]);
 
   useEffect(() => {
     if (isStatic) return;
@@ -228,6 +234,7 @@ export function GrokAvatar({
       shape: spec.shape,
       pattern: spec.pattern,
       palette: spec.palette,
+      accessories: spec.accessories,
       accessory: spec.accessory,
       glasses: spec.glasses,
       ink: spec.palette.c1,
@@ -243,7 +250,7 @@ export function GrokAvatar({
       ctrlRef.current = null;
       ctrl.destroy();
     };
-    // Shape, pattern, palette, accessory, state, and size flow through live setters below
+    // Shape, pattern, palette, accessories, state, and size flow through live setters below
     // so switching shapes performs a smooth 60fps liquid morph without recreating the SVG!
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isStatic, agentId, followPointer]);
@@ -254,10 +261,11 @@ export function GrokAvatar({
       shape: spec.shape,
       pattern: spec.pattern,
       palette: spec.palette,
+      accessories: spec.accessories,
       accessory: spec.accessory,
       glasses: spec.glasses,
     });
-  }, [isStatic, spec.shape, spec.pattern, spec.palette, spec.accessory, spec.glasses]);
+  }, [isStatic, spec.shape, spec.pattern, spec.palette, accessoriesKey, spec.accessory, spec.glasses]);
 
   useEffect(() => {
     if (isStatic) return;

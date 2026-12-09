@@ -211,17 +211,35 @@ function isLocalFileHref(rawHref: string): boolean {
   return LOCAL_FILE_EXT_RE.test(withoutHash);
 }
 
+function safeDecodeUriPath(raw: string): string {
+  let current = raw;
+  for (let pass = 0; pass < 2; pass += 1) {
+    if (!/%[0-9A-Fa-f]{2}/.test(current)) break;
+    try {
+      const decoded = decodeURIComponent(current);
+      if (decoded === current) break;
+      current = decoded;
+    } catch {
+      const decoded = current.replace(/(?:%[0-9A-Fa-f]{2})+/g, (seq) => {
+        try {
+          return decodeURIComponent(seq);
+        } catch {
+          return seq;
+        }
+      });
+      if (decoded === current) break;
+      current = decoded;
+    }
+  }
+  return current;
+}
+
 function normalizeLocalFilePath(rawHref: string): string {
   let cleaned = rawHref.trim().replace(/#L?\d+.*$/i, "");
   if (/^file:\/\//i.test(cleaned)) {
-    cleaned = cleaned.replace(/^file:\/\//i, "");
-    try {
-      cleaned = decodeURIComponent(cleaned);
-    } catch {
-      // keep raw path if malformed percent-encoding
-    }
+    cleaned = cleaned.replace(/^file:\/\/localhost/i, "").replace(/^file:\/\//i, "");
   }
-  return cleaned;
+  return safeDecodeUriPath(cleaned);
 }
 
 function basenameFromPath(filePath: string): string {

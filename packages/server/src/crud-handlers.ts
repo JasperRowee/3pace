@@ -1293,6 +1293,12 @@ export function handleEntityMutations(store: ThreePaceStore) {
           callPolicy: body.callPolicy ? { ...defaultCallPolicy, ...body.callPolicy } : defaultCallPolicy,
           skillIds: Array.isArray(body.skillIds) ? [...new Set(body.skillIds)] : [],
           slashCommands: sanitizeSlashCommands(body.slashCommands),
+          ...(typeof body.maxConcurrency === "number" && Number.isFinite(body.maxConcurrency)
+            ? { maxConcurrency: Math.max(1, Math.min(10, Math.round(body.maxConcurrency))) }
+            : {}),
+          ...(typeof body.autoPatrolEnabled === "boolean"
+            ? { autoPatrolEnabled: body.autoPatrolEnabled }
+            : {}),
           busy: false,
           currentActivity: null,
           dmThreadId,
@@ -1381,6 +1387,8 @@ export function handleEntityMutations(store: ThreePaceStore) {
         const nextSlashCommands =
           body.slashCommands !== undefined ? sanitizeSlashCommands(body.slashCommands) : bot.slashCommands;
         const nextSkillIds = Array.isArray(body.skillIds) ? [...new Set(body.skillIds)] : bot.skillIds;
+        const prevMaxConcurrency = bot.maxConcurrency;
+        const prevAutoPatrolEnabled = bot.autoPatrolEnabled;
         const { customGuardrails: _topGuardrails, ...cleanBotBody } = body as Partial<Bot> & {
           customGuardrails?: BotGuardrailRule[];
         };
@@ -1390,6 +1398,21 @@ export function handleEntityMutations(store: ThreePaceStore) {
           skillIds: nextSkillIds,
           ...(nextSlashCommands !== undefined ? { slashCommands: nextSlashCommands } : {}),
         });
+        if ("maxConcurrency" in body) {
+          const rawConc = Number(body.maxConcurrency);
+          if (Number.isFinite(rawConc)) {
+            bot.maxConcurrency = Math.max(1, Math.min(10, Math.round(rawConc)));
+          } else {
+            bot.maxConcurrency = prevMaxConcurrency;
+          }
+        }
+        if ("autoPatrolEnabled" in body) {
+          if (typeof body.autoPatrolEnabled === "boolean") {
+            bot.autoPatrolEnabled = body.autoPatrolEnabled;
+          } else {
+            bot.autoPatrolEnabled = prevAutoPatrolEnabled;
+          }
+        }
         if ("accountProfileId" in body) {
           bot.accountProfileId = body.accountProfileId ?? null;
         }

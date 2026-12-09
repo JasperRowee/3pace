@@ -246,7 +246,7 @@ export function ChatThreadRow({
           willChange: "transform",
         }}
       >
-        <div style={{ flexShrink: 0, display: "inline-flex" }}>{renderAvatar()}</div>
+        <div style={{ flexShrink: 0, display: "inline-flex", pointerEvents: "none" }}>{renderAvatar()}</div>
 
         <div style={{ flex: 1, minWidth: 0 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>

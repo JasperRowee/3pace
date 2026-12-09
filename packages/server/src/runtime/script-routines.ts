@@ -269,10 +269,50 @@ export async function runScriptRoutine(
       .join("\n");
 
     inboxItem = store.mutate("script_routine_inbox_alert", (snap) => {
+      const inbox = (snap.inbox ??= []);
+      const nextTitle = `脚本巡检异常：${routine.name}（exit ${exitCode}）`;
+      const existingIdx = inbox.findIndex(
+        (entry) =>
+          entry.kind === "script_routine_alert" &&
+          (entry.metadata as Record<string, unknown> | undefined)?.routineId === routine.id,
+      );
+      if (existingIdx >= 0) {
+        const existing = inbox[existingIdx]!;
+        const prevMeta = (existing.metadata ?? {}) as Record<string, unknown>;
+        const prevRepeat =
+          typeof prevMeta.repeatCount === "number" && Number.isFinite(prevMeta.repeatCount) && prevMeta.repeatCount >= 1
+            ? Math.floor(prevMeta.repeatCount)
+            : 1;
+        existing.title = nextTitle;
+        existing.body = bodyText;
+        existing.summary = summaryText;
+        existing.createdAt = now;
+        existing.read = false;
+        existing.status = "info";
+        existing.miniAppId = routine.miniAppId ?? null;
+        existing.metadata = {
+          ...prevMeta,
+          routineId: routine.id,
+          routineName: routine.name,
+          exitCode,
+          command: routine.command,
+          outputSnippet: outputSnippet.slice(0, 500),
+          onFailureThreadId: routine.onFailureThreadId ?? null,
+          onFailureWakeBotId: routine.onFailureWakeBotId ?? null,
+          miniAppId: routine.miniAppId ?? null,
+          repeatCount: prevRepeat + 1,
+        };
+        if (existingIdx > 0) {
+          inbox.splice(existingIdx, 1);
+          inbox.unshift(existing);
+        }
+        return structuredClone(existing);
+      }
+
       const item: InboxItem = {
         id: makeId("inb"),
         kind: "script_routine_alert",
-        title: `脚本巡检异常：${routine.name}（exit ${exitCode}）`,
+        title: nextTitle,
         body: bodyText,
         summary: summaryText,
         fromNodeId: "local_script_engine",
@@ -292,11 +332,12 @@ export async function runScriptRoutine(
           onFailureThreadId: routine.onFailureThreadId ?? null,
           onFailureWakeBotId: routine.onFailureWakeBotId ?? null,
           miniAppId: routine.miniAppId ?? null,
+          repeatCount: 1,
         },
       };
-      (snap.inbox ??= []).unshift(item);
-      if (snap.inbox.length > 200) {
-        snap.inbox.length = 200;
+      inbox.unshift(item);
+      if (inbox.length > 200) {
+        inbox.length = 200;
       }
       return structuredClone(item);
     });

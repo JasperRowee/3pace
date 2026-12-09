@@ -1692,16 +1692,20 @@ export function ChatStream({
         ...memberBots.map(mapBotCandidate),
       ];
     }
-    return [
-      ...snapshot.friends.map((f) => ({
-        id: f.id,
-        name: f.name,
-        subtitle: f.note || "好友",
-        friend: f,
-      })),
-      ...snapshot.bots.map(mapBotCandidate),
-    ];
-  }, [group, memberBots, snapshot.bots, snapshot.friends, snapshot.threads, snapshot.me.assistantBotId, currentThreadId]);
+    const list: MentionCandidateItem[] = [];
+    if (dmFriend) {
+      list.push({
+        id: dmFriend.id,
+        name: dmFriend.name,
+        subtitle: dmFriend.note || "好友",
+        friend: dmFriend,
+      });
+    }
+    if (dmBot) {
+      list.push(mapBotCandidate(dmBot));
+    }
+    return list;
+  }, [group, memberBots, dmBot, dmFriend, snapshot.friends, snapshot.threads, snapshot.me.assistantBotId, currentThreadId]);
 
   // Current room member entities for inline [Avatar] Name chips in message bubbles
   const roomInlineMembers = useMemo<InlineMemberEntity[]>(() => {
@@ -4231,7 +4235,8 @@ export function ChatStream({
               <div
                 ref={composerMirrorRef}
                 aria-hidden="true"
-                className="tp-mention-editor-mirror"
+                className="tp-mention-editor-mirror px-1.5"
+                style={{ fontSize: 14.5, lineHeight: "24px" }}
               >
                 {composerMirrorNodes}
                 {"\n"}

@@ -107,8 +107,8 @@ export function GroupAvatar({ members, size, label, className }: GroupAvatarProp
         if (shown.length === 1) {
           return (
             renderLivingBgSvg(look.pattern, pal) +
-            renderLivingNeckSvg(pal, look.accessory) +
-            renderLivingFaceSvg(pal, "idle", look.accessory)
+            renderLivingNeckSvg(pal, look.accessories) +
+            renderLivingFaceSvg(pal, "idle", look.accessories)
           );
         }
 
@@ -129,24 +129,27 @@ export function GroupAvatar({ members, size, label, className }: GroupAvatarProp
         const rp = +(5.0 * t.s).toFixed(2);
         const gap = +(12.0 * t.s).toFixed(2);
         const stroke = pal.dark ? "#F5C451" : pal.ink;
+        const accSet = new Set(look.accessories);
 
         let faceAccessoryMarkup = "";
-        if (look.accessory === "blush") {
+        if (accSet.has("blush")) {
           const bxOff = gap + re * 0.65;
           const by = +(t.cy + re * 1.05).toFixed(2);
           const brx = +(re * 0.62).toFixed(2);
           const bry = +(re * 0.36).toFixed(2);
-          faceAccessoryMarkup =
+          faceAccessoryMarkup +=
             `<ellipse cx="${(t.cx - bxOff).toFixed(2)}" cy="${by}" rx="${brx}" ry="${bry}" fill="#FF7B9C" opacity="0.56"/>` +
             `<ellipse cx="${(t.cx + bxOff).toFixed(2)}" cy="${by}" rx="${brx}" ry="${bry}" fill="#FF7B9C" opacity="0.56"/>`;
-        } else if (look.accessory === "glasses" || look.glasses) {
-          faceAccessoryMarkup =
+        }
+        if (accSet.has("glasses") || look.glasses) {
+          faceAccessoryMarkup +=
             `<g fill="none" stroke="${stroke}" stroke-width="${(2.8 * t.s).toFixed(2)}">` +
             `<circle cx="${(t.cx - gap).toFixed(2)}" cy="${t.cy}" r="${(re * 1.18).toFixed(2)}"/>` +
             `<circle cx="${(t.cx + gap).toFixed(2)}" cy="${t.cy}" r="${(re * 1.18).toFixed(2)}"/>` +
             `<line x1="${(t.cx - gap + re * 1.18).toFixed(2)}" y1="${t.cy}" x2="${(t.cx + gap - re * 1.18).toFixed(2)}" y2="${t.cy}"/>` +
             `</g>`;
-        } else if (look.accessory === "shades") {
+        }
+        if (accSet.has("shades")) {
           const lw = +(re * 2.3).toFixed(2);
           const lh = +(re * 1.62).toFixed(2);
           const lrx = +(re * 0.5).toFixed(2);
@@ -156,7 +159,7 @@ export function GroupAvatar({ members, size, label, className }: GroupAvatarProp
           const lensFill = pal.dark ? "#0B0D12" : pal.ink;
           const sw = (2.1 * t.s).toFixed(2);
           const hlSw = (2.0 * t.s).toFixed(2);
-          faceAccessoryMarkup =
+          faceAccessoryMarkup +=
             `<g>` +
             `<rect x="${lx1}" y="${ly}" width="${lw}" height="${lh}" rx="${lrx}" fill="${lensFill}" stroke="${stroke}" stroke-width="${sw}"/>` +
             `<rect x="${lx2}" y="${ly}" width="${lw}" height="${lh}" rx="${lrx}" fill="${lensFill}" stroke="${stroke}" stroke-width="${sw}"/>` +
@@ -164,6 +167,11 @@ export function GroupAvatar({ members, size, label, className }: GroupAvatarProp
             `<line x1="${(lx1 + lw * 0.2).toFixed(2)}" y1="${(ly + lh * 0.76).toFixed(2)}" x2="${(lx1 + lw * 0.52).toFixed(2)}" y2="${(ly + lh * 0.22).toFixed(2)}" stroke="#FFFFFF" stroke-width="${hlSw}" stroke-linecap="round" opacity="0.34"/>` +
             `<line x1="${(lx2 + lw * 0.2).toFixed(2)}" y1="${(ly + lh * 0.76).toFixed(2)}" x2="${(lx2 + lw * 0.52).toFixed(2)}" y2="${(ly + lh * 0.22).toFixed(2)}" stroke="#FFFFFF" stroke-width="${hlSw}" stroke-linecap="round" opacity="0.34"/>` +
             `</g>`;
+        }
+        if (accSet.has("monocle")) {
+          const metal = pal.dark ? "#FDE047" : "#D97706";
+          faceAccessoryMarkup +=
+            `<circle cx="${(t.cx + gap).toFixed(2)}" cy="${t.cy}" r="${(re * 1.18).toFixed(2)}" fill="none" stroke="${metal}" stroke-width="${(2.6 * t.s).toFixed(2)}"/>`;
         }
 
         return (

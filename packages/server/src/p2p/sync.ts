@@ -6880,13 +6880,17 @@ export class P2pSyncCoordinator {
             }
           }
         }
-        const isLocalOwnedBotMsg =
-          Boolean(target) &&
-          target!.role === "bot" &&
-          Boolean(target!.senderBotId) &&
-          snap.bots.some((b) => b.id === target!.senderBotId && b.isRemoteFriendBot !== true);
+        const isLocalOwnedBotMsg = Boolean(
+          (matchedBot && matchedBot.isRemoteFriendBot !== true) ||
+            (incomingBotId &&
+              snap.bots.some((b) => b.id === incomingBotId && b.isRemoteFriendBot !== true)) ||
+            (target &&
+              target.role === "bot" &&
+              Boolean(target.senderBotId) &&
+              snap.bots.some((b) => b.id === target!.senderBotId && b.isRemoteFriendBot !== true)),
+        );
 
-        if (!alreadyHasFinalReply && !target) {
+        if (!alreadyHasFinalReply && !target && !isLocalOwnedBotMsg) {
           const liveId = messageId || makeId("p2p_live");
           target = {
             id: liveId,
@@ -6923,19 +6927,29 @@ export class P2pSyncCoordinator {
           }
           if (sanitizedSteps.length > 0 || sanitizedToolCalls.length > 0) {
             const existingCard = target.liveTaskCard;
+            const linkedTaskLine = (snap.taskLines ?? []).find((t) => t.cardMessageId === target!.id);
             const nowMs = Date.now();
+            const isGenericCardTitle =
+              !existingCard?.title ||
+              existingCard.title === "已接单" ||
+              existingCard.title.endsWith(" 执行中") ||
+              existingCard.title.startsWith("运行 ");
+            const resolvedTitle =
+              !isGenericCardTitle && existingCard?.title
+                ? existingCard.title
+                : linkedTaskLine?.title ||
+                  currentActivity ||
+                  matchedBot?.currentActivity ||
+                  existingCard?.title ||
+                  `${matchedBot?.name || incomingBotName || "Remote Bot"} 执行中`;
             target.liveTaskCard = {
-              taskLineId: existingCard?.taskLineId || `remote_tl_${target.id}`,
+              taskLineId: linkedTaskLine?.id || existingCard?.taskLineId || `remote_tl_${target.id}`,
               mode: "solo",
               specEnabled: existingCard?.specEnabled ?? false,
               approvalRequired: existingCard?.approvalRequired ?? false,
               phase: "running",
               leadBotId: matchedBot?.id || incomingBotId || existingCard?.leadBotId || "",
-              title:
-                currentActivity ||
-                matchedBot?.currentActivity ||
-                existingCard?.title ||
-                `${matchedBot?.name || incomingBotName || "Remote Bot"} 执行中`,
+              title: resolvedTitle,
               startedAt: startedAt ?? existingCard?.startedAt ?? target.createdAt ?? nowMs,
               updatedAt: nowMs,
               toolCallCount:

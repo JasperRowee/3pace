@@ -4,6 +4,7 @@ import {
   LIVING_PALETTE_IDS,
   THREE_PACE_SHAPES,
   extraAvatarColorValue,
+  normalizeLivingAccessories,
   parseLivingAvatarSpec,
   type LivingAccessory,
   type LivingAvatarSpec,
@@ -502,169 +503,521 @@ function stateToFaceMode(state: ThreePaceCoreState | "poke"): LivingFaceMode {
   }
 }
 
-export function isHatAccessory(accessory: LivingAccessory): boolean {
-  return (
-    accessory === "beanie" ||
-    accessory === "cap" ||
-    accessory === "beret" ||
-    accessory === "tophat" ||
-    accessory === "crown"
-  );
+export type LivingAccessoriesInput =
+  | LivingAccessory
+  | readonly LivingAccessory[]
+  | null
+  | undefined;
+
+function toAccessoryList(
+  input?: LivingAccessoriesInput,
+  glasses?: boolean,
+): LivingAccessory[] {
+  return normalizeLivingAccessories(input ?? null, glasses);
 }
 
-export function isOuterAccessory(accessory: LivingAccessory): boolean {
-  return isHatAccessory(accessory) || accessory === "headphones";
-}
-
-export function getBodyTransformForAccessory(accessory: LivingAccessory): string {
-  if (isHatAccessory(accessory)) {
-    return "translate(50 55) scale(0.88) translate(-50 -50)";
+function resolveAccessoriesFromOptions(opts: {
+  accessories?: readonly LivingAccessory[] | null;
+  accessory?: LivingAccessory | null;
+  glasses?: boolean;
+}, fallback: readonly LivingAccessory[]): LivingAccessory[] {
+  if (opts.accessories !== undefined && opts.accessories !== null) {
+    return normalizeLivingAccessories(opts.accessories, opts.glasses);
   }
-  if (accessory === "headphones") {
-    return "translate(50 52) scale(0.88) translate(-50 -50)";
+  if (opts.accessory !== undefined) {
+    return normalizeLivingAccessories(opts.accessory, opts.glasses);
+  }
+  if (opts.glasses !== undefined) {
+    return opts.glasses ? ["glasses"] : [];
+  }
+  return normalizeLivingAccessories(fallback);
+}
+
+const HEADWEAR_SET = new Set<LivingAccessory>(["beanie", "cap", "beret", "tophat", "crown"]);
+const TOP_AURA_SET = new Set<LivingAccessory>(["antenna", "halo"]);
+
+export function isHatAccessory(accessory: LivingAccessoriesInput): boolean {
+  const list = toAccessoryList(accessory);
+  return list.some((a) => HEADWEAR_SET.has(a));
+}
+
+export function isAuraAccessory(accessory: LivingAccessoriesInput): boolean {
+  const list = toAccessoryList(accessory);
+  return list.some((a) => TOP_AURA_SET.has(a));
+}
+
+export function isOuterAccessory(accessory: LivingAccessoriesInput): boolean {
+  const list = toAccessoryList(accessory);
+  return list.some((a) => HEADWEAR_SET.has(a) || TOP_AURA_SET.has(a) || a === "headphones");
+}
+
+export function getBodyTransformForAccessory(accessory: LivingAccessoriesInput): string {
+  const list = toAccessoryList(accessory);
+  const hasHat = list.some((a) => HEADWEAR_SET.has(a));
+  const hasTopAura = list.some((a) => TOP_AURA_SET.has(a));
+  const hasHeadphones = list.includes("headphones");
+  if (hasHat && hasTopAura) {
+    return "translate(50 58) scale(0.82) translate(-50 -50)";
+  }
+  if (hasHat || hasTopAura) {
+    return "translate(50 56) scale(0.86) translate(-50 -50)";
+  }
+  if (hasHeadphones) {
+    return "translate(50 53) scale(0.86) translate(-50 -50)";
   }
   return "";
 }
 
-function resolveAccessoryArg(
-  accessory?: LivingAccessory | null,
-  glasses?: boolean,
-): LivingAccessory {
-  if (accessory && accessory !== "none") return accessory;
-  return glasses ? "glasses" : "none";
-}
-
-/** Neck accessories rendered cleanly at the lower edge inside clip-path (y=76..99). */
-export function renderLivingNeckSvg(palette: LivingPalette, accessory: LivingAccessory): string {
+/** Back/top outer aura accessories (`antenna`, `halo`) rendered on an UNCLIPPED `.aura-g` layer behind the body. */
+export function renderLivingAuraSvg(
+  palette: LivingPalette,
+  accessoriesInput: LivingAccessoriesInput,
+): string {
+  const list = toAccessoryList(accessoriesInput);
+  if (list.length === 0) return "";
+  const set = new Set<LivingAccessory>(list);
+  const hasHat = list.some((a) => HEADWEAR_SET.has(a));
   const main = palette.dark ? palette.c3 : palette.ink;
-  const sub = palette.dark ? palette.c1 : palette.eyeBg;
-  switch (accessory) {
-    case "tie":
-      return (
-        `<polygon points="37,76 50,84 42,88" fill="${sub}" opacity="0.92"/>` +
-        `<polygon points="63,76 50,84 58,88" fill="${sub}" opacity="0.92"/>` +
-        `<polygon points="45,76 55,76 53.5,83 46.5,83" fill="${main}"/>` +
-        `<polygon points="46.5,83 53.5,83 57.5,99 42.5,99" fill="${main}"/>`
-      );
-    case "bowtie":
-      return (
-        `<polygon points="50,84 32,76.5 32,91.5" fill="${main}"/>` +
-        `<polygon points="50,84 68,76.5 68,91.5" fill="${main}"/>` +
-        `<rect x="46.2" y="79.5" width="7.6" height="9" rx="2.8" fill="${palette.dark ? palette.c2 : main}" stroke="${sub}" stroke-width="1.2"/>`
-      );
-    case "scarf":
-      return (
-        `<rect x="2" y="77" width="96" height="13.5" rx="6.5" fill="${main}"/>` +
-        `<line x1="8" y1="83.75" x2="92" y2="83.75" stroke="${palette.c2}" stroke-width="2.4" opacity="0.78"/>` +
-        `<path d="M62 84 L75 84 L77 101 L60 101 Z" fill="${main}"/>` +
-        `<line x1="63" y1="93" x2="75" y2="93" stroke="${palette.c2}" stroke-width="2.2" opacity="0.8"/>`
-      );
-    default:
-      return "";
+  const trim = palette.c2;
+  const accent = palette.dark ? "#38BDF8" : palette.c1;
+
+  let out = "";
+
+  // 1. Signal Antenna (sleek dual-segment stalk + glowing orb + signal halo)
+  if (set.has("antenna")) {
+    const tf = hasHat ? ` transform="translate(17 3) rotate(22 50 18)"` : "";
+    out +=
+      `<g class="acc-antenna"${tf}>` +
+      // Base mount collar
+      `<ellipse cx="50" cy="18.2" rx="4.6" ry="2" fill="${main}"/>` +
+      `<ellipse cx="50" cy="17.7" rx="3" ry="1" fill="${trim}" opacity="0.7"/>` +
+      // Dual-segment tapered stalk
+      `<line x1="50" y1="17.8" x2="50" y2="11.2" stroke="${main}" stroke-width="2.8" stroke-linecap="round"/>` +
+      `<line x1="50" y1="11.5" x2="50" y2="6.6" stroke="${trim}" stroke-width="1.9" stroke-linecap="round"/>` +
+      `<circle cx="50" cy="11.4" r="1.7" fill="${main}"/>` +
+      // Signal halo rings
+      `<circle cx="50" cy="5.4" r="6.4" fill="none" stroke="${accent}" stroke-width="1.2" opacity="0.38"/>` +
+      `<path d="M42.8 3.2 A8 8 0 0 1 57.2 3.2" fill="none" stroke="${accent}" stroke-width="1.1" stroke-linecap="round" opacity="0.5"/>` +
+      // Glowing orb tip + specular
+      `<circle cx="50" cy="5.4" r="3.6" fill="${accent}" stroke="${main}" stroke-width="0.9"/>` +
+      `<circle cx="48.8" cy="4.2" r="1.25" fill="#FFFFFF" opacity="0.88"/>` +
+      `</g>`;
   }
+
+  // 2. Floating Halo (tilted luminous double-ring above the head)
+  if (set.has("halo")) {
+    const cy = hasHat ? 2.2 : 6.2;
+    out +=
+      `<g class="acc-halo" transform="rotate(-4 50 ${cy})">` +
+      // Soft luminous outer aura
+      `<ellipse cx="50" cy="${cy}" rx="23" ry="5.4" fill="none" stroke="#FDE047" stroke-width="5.2" opacity="0.28"/>` +
+      // Main golden ring
+      `<ellipse cx="50" cy="${cy}" rx="22" ry="4.7" fill="none" stroke="#F59E0B" stroke-width="3.0"/>` +
+      `<ellipse cx="50" cy="${(cy - 0.3).toFixed(1)}" rx="22" ry="4.7" fill="none" stroke="#FDE047" stroke-width="1.7"/>` +
+      // Crisp specular arc
+      `<path d="M32 ${(cy - 1.2).toFixed(1)} Q50 ${(cy - 5.2).toFixed(1)} 68 ${(cy - 1.2).toFixed(1)}" fill="none" stroke="#FFFBEB" stroke-width="1.15" stroke-linecap="round" opacity="0.9"/>` +
+      // 4-point star sparkle glint
+      `<path d="M72.5 ${(cy - 3.6).toFixed(1)} L73.4 ${(cy - 1.3).toFixed(1)} L75.7 ${(cy - 0.4).toFixed(1)} L73.4 ${(cy + 0.5).toFixed(1)} L72.5 ${(cy + 2.8).toFixed(1)} L71.6 ${(cy + 0.5).toFixed(1)} L69.3 ${(cy - 0.4).toFixed(1)} L71.6 ${(cy - 1.3).toFixed(1)} Z" fill="#FFFBEB"/>` +
+      `</g>`;
+  }
+
+  return out;
 }
 
-/** Hat & outer accessories rendered on an UNCLIPPED `.hat-g` layer at the top of the SVG. */
-export function renderLivingHatSvg(palette: LivingPalette, accessory: LivingAccessory): string {
+/** Neck accessories (`scarf`, `tie`, `bowtie`, `badge`) rendered cleanly at the lower edge inside clip-path. */
+export function renderLivingNeckSvg(
+  palette: LivingPalette,
+  accessoriesInput: LivingAccessoriesInput,
+): string {
+  const list = toAccessoryList(accessoriesInput);
+  if (list.length === 0) return "";
+  const set = new Set<LivingAccessory>(list);
+
   const main = palette.dark ? palette.c3 : palette.ink;
-  const trim = palette.dark ? palette.c2 : palette.c2;
+  const deep = palette.dark ? "#0B0D12" : palette.ink;
+  const trim = palette.c2;
+  const accent = palette.dark ? palette.c2 : palette.c1;
   const light = palette.dark ? palette.c1 : palette.eyeBg;
-  switch (accessory) {
-    case "beanie":
-      return (
-        `<circle cx="50" cy="6.5" r="4.6" fill="${trim}"/>` +
-        `<path d="M26 21 C26 7 74 7 74 21 Z" fill="${main}"/>` +
-        `<rect x="23" y="16.5" width="54" height="8" rx="4" fill="${trim}"/>` +
-        `<line x1="33" y1="17.5" x2="33" y2="23.5" stroke="${main}" stroke-width="1.6" stroke-linecap="round" opacity="0.45"/>` +
-        `<line x1="44" y1="17.5" x2="44" y2="23.5" stroke="${main}" stroke-width="1.6" stroke-linecap="round" opacity="0.45"/>` +
-        `<line x1="56" y1="17.5" x2="56" y2="23.5" stroke="${main}" stroke-width="1.6" stroke-linecap="round" opacity="0.45"/>` +
-        `<line x1="67" y1="17.5" x2="67" y2="23.5" stroke="${main}" stroke-width="1.6" stroke-linecap="round" opacity="0.45"/>`
-      );
-    case "cap":
-      return (
-        `<circle cx="48" cy="9" r="2.4" fill="${trim}"/>` +
-        `<path d="M24 21.5 C24 8 72 8 72 21.5 Z" fill="${main}"/>` +
-        `<path d="M48 17.5 Q76 15.5 87 21.5 Q74 24.5 46 22 Z" fill="${trim}"/>` +
-        `<path d="M24 20.5 Q48 18.5 72 20.5" fill="none" stroke="${light}" stroke-width="1.3" opacity="0.4"/>`
-      );
-    case "beret":
-      return (
-        `<g transform="rotate(-9 50 17)">` +
-        `<path d="M50 9 L51.5 3.5" fill="none" stroke="${main}" stroke-width="2.6" stroke-linecap="round"/>` +
-        `<path d="M21 20 C22 7.5 78 7 80 19 Q50 24.5 21 20 Z" fill="${main}"/>` +
-        `<path d="M27 19.5 Q50 22.5 73 19" fill="none" stroke="${trim}" stroke-width="2.4" stroke-linecap="round"/>` +
-        `</g>`
-      );
-    case "tophat":
-      return (
-        `<rect x="32" y="3.5" width="36" height="16.5" rx="3" fill="${main}"/>` +
-        `<rect x="32" y="14" width="36" height="4.2" fill="${palette.dark ? palette.c2 : palette.c1}"/>` +
-        `<rect x="21" y="18.2" width="58" height="4.8" rx="2.4" fill="${main}"/>`
-      );
-    case "crown":
-      return (
-        `<polygon points="28,22.5 25,8.5 39,15 50,5.5 61,15 75,8.5 72,22.5" fill="#F5C451" stroke="#D97706" stroke-width="1.4" stroke-linejoin="round"/>` +
-        `<rect x="27.5" y="19.2" width="45" height="3.8" rx="1.6" fill="#D97706"/>` +
-        `<circle cx="25" cy="8" r="2.2" fill="#FDE047"/>` +
-        `<circle cx="50" cy="4.8" r="2.5" fill="#FDE047"/>` +
-        `<circle cx="75" cy="8" r="2.2" fill="#FDE047"/>`
-      );
-    case "headphones":
-      return (
-        `<path d="M10 52 C10 8 90 8 90 52" fill="none" stroke="${main}" stroke-width="5.6" stroke-linecap="round"/>` +
-        `<path d="M24 16 C38 8 62 8 76 16" fill="none" stroke="${trim}" stroke-width="2.6" stroke-linecap="round"/>` +
-        `<rect x="2.5" y="39" width="11.5" height="25" rx="5.5" fill="${main}"/>` +
-        `<rect x="11" y="42.5" width="3.8" height="18" rx="1.9" fill="${trim}"/>` +
-        `<rect x="86" y="39" width="11.5" height="25" rx="5.5" fill="${main}"/>` +
-        `<rect x="85.2" y="42.5" width="3.8" height="18" rx="1.9" fill="${trim}"/>`
-      );
-    default:
-      return "";
+
+  let out = "";
+
+  // Z-order: scarf -> tie -> bowtie -> badge
+  if (set.has("scarf")) {
+    out +=
+      `<g class="acc-scarf">` +
+      // Soft drop shadow beneath wrap
+      `<path d="M2 81.5 Q50 88.5 98 81.5 L98 94.5 Q50 100.5 2 94.5 Z" fill="${deep}" opacity="0.22"/>` +
+      // Cozy wrapped neck band
+      `<path d="M1 78.5 Q50 85.5 99 78.5 L99 91.5 Q50 97.5 1 91.5 Z" fill="${main}"/>` +
+      // Soft top fold highlight
+      `<path d="M4 80.5 Q50 87 96 80.5" fill="none" stroke="#FFFFFF" stroke-width="1.3" opacity="0.26"/>` +
+      // Woven knit stripe along wrap
+      `<path d="M3 85.2 Q50 91.8 97 85.2" fill="none" stroke="${trim}" stroke-width="2.8" opacity="0.88"/>` +
+      `<path d="M3 88.6 Q50 95 97 88.6" fill="none" stroke="${deep}" stroke-width="1.1" opacity="0.25"/>` +
+      // Hanging tail drop shadow
+      `<path d="M60.2 84.5 L59 101 L63.5 101 L64.2 84.5 Z" fill="${deep}" opacity="0.26"/>` +
+      // Overlapping hanging scarf tail
+      `<path d="M61.5 83.2 Q70 84.5 77.5 82.8 L80 100.5 L75.8 98.2 L73.2 100.8 L70.2 98.2 L67.2 100.8 L64.5 98.2 L60.8 100.5 Z" fill="${main}"/>` +
+      // Tail knit stripe + fold crease
+      `<path d="M61.8 91.2 L78.8 91.2" stroke="${trim}" stroke-width="2.6" opacity="0.88"/>` +
+      `<path d="M61.5 94.8 L79.2 94.8" stroke="${trim}" stroke-width="1.2" opacity="0.55"/>` +
+      `<path d="M69.5 84 L70.5 97.5" stroke="#FFFFFF" stroke-width="1" opacity="0.16"/>` +
+      `</g>`;
   }
+
+  if (set.has("tie")) {
+    out +=
+      `<g class="acc-tie">` +
+      // Crisp V-shaped collar flaps with subtle shadow
+      `<polygon points="34,76.5 50,85.5 40.5,90.5" fill="${deep}" opacity="0.16"/>` +
+      `<polygon points="66,76.5 50,85.5 59.5,90.5" fill="${deep}" opacity="0.16"/>` +
+      `<polygon points="35,75.5 50,84.2 41,89" fill="${light}" opacity="0.96"/>` +
+      `<polygon points="65,75.5 50,84.2 59,89" fill="${light}" opacity="0.96"/>` +
+      // Tie shadow
+      `<polygon points="46.2,84.5 53.8,84.5 59.2,100 41.8,100" fill="${deep}" opacity="0.2"/>` +
+      // Tapered silk blade
+      `<polygon points="46.6,83.5 53.4,83.5 58,100 42,100" fill="${main}"/>` +
+      // Diagonal silk stripe creases & sheen
+      `<line x1="47.2" y1="87.5" x2="54.2" y2="90.8" stroke="${trim}" stroke-width="1.9" stroke-linecap="round" opacity="0.72"/>` +
+      `<line x1="45.2" y1="93.2" x2="55.8" y2="98" stroke="${trim}" stroke-width="1.9" stroke-linecap="round" opacity="0.72"/>` +
+      `<polygon points="46.6,83.5 49.4,83.5 46.8,100 42,100" fill="#FFFFFF" opacity="0.12"/>` +
+      // Sculpted Windsor knot
+      `<path d="M44.6 76.8 Q50 75.5 55.4 76.8 L53.4 84.4 Q50 85.4 46.6 84.4 Z" fill="${main}" stroke="${deep}" stroke-width="0.6" opacity="0.98"/>` +
+      `<path d="M46.5 78.2 Q50 77.4 53.5 78.2" fill="none" stroke="#FFFFFF" stroke-width="1.1" stroke-linecap="round" opacity="0.28"/>` +
+      `</g>`;
+  }
+
+  if (set.has("bowtie")) {
+    out +=
+      `<g class="acc-bowtie">` +
+      // Subtle contact shadow
+      `<ellipse cx="50" cy="87.2" rx="19" ry="5.2" fill="${deep}" opacity="0.18"/>` +
+      // Left & right pleated wings
+      `<path d="M48 84 L31 75.8 Q27.5 84 31 92.2 Z" fill="${main}"/>` +
+      `<path d="M52 84 L69 75.8 Q72.5 84 69 92.2 Z" fill="${main}"/>` +
+      // Top wing bevel highlights
+      `<path d="M46.5 83 L32.2 77.2 Q30.8 80.5 31.2 83.2 Z" fill="#FFFFFF" opacity="0.16"/>` +
+      `<path d="M53.5 83 L67.8 77.2 Q69.2 80.5 68.8 83.2 Z" fill="#FFFFFF" opacity="0.16"/>` +
+      // Pleat fold shading
+      `<line x1="44.5" y1="83.4" x2="35" y2="80.8" stroke="${deep}" stroke-width="1.3" stroke-linecap="round" opacity="0.35"/>` +
+      `<line x1="44.5" y1="84.8" x2="35" y2="87.4" stroke="${deep}" stroke-width="1.3" stroke-linecap="round" opacity="0.35"/>` +
+      `<line x1="55.5" y1="83.4" x2="65" y2="80.8" stroke="${deep}" stroke-width="1.3" stroke-linecap="round" opacity="0.35"/>` +
+      `<line x1="55.5" y1="84.8" x2="65" y2="87.4" stroke="${deep}" stroke-width="1.3" stroke-linecap="round" opacity="0.35"/>` +
+      // Central wrapped knot
+      `<rect x="45.6" y="79" width="8.8" height="10" rx="3.2" fill="${accent}" stroke="${light}" stroke-width="1.1"/>` +
+      `<line x1="48.5" y1="80.6" x2="48.5" y2="87.4" stroke="#FFFFFF" stroke-width="1.1" stroke-linecap="round" opacity="0.35"/>` +
+      `</g>`;
+  }
+
+  if (set.has("badge")) {
+    out +=
+      `<g class="acc-badge" transform="translate(26.5 82)">` +
+      // Drop shadow
+      `<path d="M0.6 -6.6 L6.8 -4.2 L6.2 2.6 Q4 6.8 0.6 8.4 Q-2.8 6.8 -5 2.6 L-5.6 -4.2 Z" fill="${deep}" opacity="0.22"/>` +
+      // Metallic gold shield frame
+      `<path d="M0 -7.2 L6.4 -4.8 L5.8 2.2 Q3.6 6.4 0 8 Q-3.6 6.4 -5.8 2.2 L-6.4 -4.8 Z" fill="#F5C451" stroke="#B45309" stroke-width="0.9" stroke-linejoin="round"/>` +
+      // Enamel inner shield
+      `<path d="M0 -5.4 L4.7 -3.6 L4.2 1.7 Q2.6 4.8 0 6.1 Q-2.6 4.8 -4.2 1.7 L-4.7 -3.6 Z" fill="${accent}"/>` +
+      // Crisp 4-point star emblem
+      `<path d="M0 -3.2 L1 -0.8 L3.4 0.1 L1 1 L0 3.4 L-1 1 L-3.4 0.1 L-1 -0.8 Z" fill="#FFFFFF"/>` +
+      // Diagonal enamel gloss
+      `<path d="M-4.2 -3.4 L0.8 -5 L-3.6 0.6 Z" fill="#FFFFFF" opacity="0.26"/>` +
+      `</g>`;
+  }
+
+  return out;
+}
+
+/** Headwear & headphones rendered on an UNCLIPPED `.hat-g` layer at the front-top of the SVG. */
+export function renderLivingHatSvg(
+  palette: LivingPalette,
+  accessoriesInput: LivingAccessoriesInput,
+): string {
+  const list = toAccessoryList(accessoriesInput);
+  if (list.length === 0) return "";
+  const set = new Set<LivingAccessory>(list);
+
+  const main = palette.dark ? palette.c3 : palette.ink;
+  const deep = palette.dark ? "#0B0D12" : palette.ink;
+  const trim = palette.c2;
+  const accent = palette.dark ? palette.c2 : palette.c1;
+  const light = palette.dark ? "#FFF7D6" : "#FFFFFF";
+
+  let out = "";
+
+  // Render headwear first, then headphones arching cleanly over/around
+  if (set.has("beanie")) {
+    out +=
+      `<g class="acc-beanie">` +
+      // Contact shadow under cuff
+      `<path d="M23 23.8 Q50 27 77 23.8" fill="none" stroke="${deep}" stroke-width="2.6" stroke-linecap="round" opacity="0.22"/>` +
+      // Fluffy top pom-pom
+      `<circle cx="50" cy="5.8" r="4.8" fill="${trim}"/>` +
+      `<path d="M47.2 3.8 A3.2 3.2 0 0 1 52.2 3.4" fill="none" stroke="#FFFFFF" stroke-width="1.3" stroke-linecap="round" opacity="0.65"/>` +
+      // Curved knit dome
+      `<path d="M24.5 20.5 C24.5 6.5 75.5 6.5 75.5 20.5 Z" fill="${main}"/>` +
+      // Subtle vertical knit texture curves
+      `<path d="M37 19.5 Q39 11.5 45 9.2" fill="none" stroke="#FFFFFF" stroke-width="1.1" stroke-linecap="round" opacity="0.16"/>` +
+      `<path d="M50 19.5 L50 8.8" fill="none" stroke="#FFFFFF" stroke-width="1.1" stroke-linecap="round" opacity="0.14"/>` +
+      `<path d="M63 19.5 Q61 11.5 55 9.2" fill="none" stroke="#FFFFFF" stroke-width="1.1" stroke-linecap="round" opacity="0.16"/>` +
+      // Top-left specular highlight arc
+      `<path d="M31 15.5 Q37 9.5 46 9.5" fill="none" stroke="#FFFFFF" stroke-width="1.6" stroke-linecap="round" opacity="0.28"/>` +
+      // Ribbed folded cuff
+      `<rect x="21.5" y="15.8" width="57" height="8.8" rx="4.4" fill="${trim}"/>` +
+      `<path d="M25 17.2 L75 17.2" stroke="#FFFFFF" stroke-width="1" stroke-linecap="round" opacity="0.4"/>` +
+      `<line x1="29.5" y1="17.2" x2="29.5" y2="23.2" stroke="${main}" stroke-width="1.4" stroke-linecap="round" opacity="0.38"/>` +
+      `<line x1="37.5" y1="17.2" x2="37.5" y2="23.2" stroke="${main}" stroke-width="1.4" stroke-linecap="round" opacity="0.38"/>` +
+      `<line x1="45.5" y1="17.2" x2="45.5" y2="23.2" stroke="${main}" stroke-width="1.4" stroke-linecap="round" opacity="0.38"/>` +
+      `<line x1="53.5" y1="17.2" x2="53.5" y2="23.2" stroke="${main}" stroke-width="1.4" stroke-linecap="round" opacity="0.38"/>` +
+      `<line x1="69.5" y1="17.2" x2="69.5" y2="23.2" stroke="${main}" stroke-width="1.4" stroke-linecap="round" opacity="0.38"/>` +
+      // Woven brand label tab on cuff
+      `<rect x="59" y="17.6" width="6.8" height="5.2" rx="1.2" fill="${accent}"/>` +
+      `<line x1="60.8" y1="20.2" x2="64" y2="20.2" stroke="#FFFFFF" stroke-width="1.1" stroke-linecap="round" opacity="0.85"/>` +
+      `</g>`;
+  }
+
+  if (set.has("cap")) {
+    out +=
+      `<g class="acc-cap">` +
+      // Visor underside shadow
+      `<path d="M44 21.2 Q73 18.2 89.5 23.2 Q74 26.8 43.5 23.8 Z" fill="${deep}" opacity="0.32"/>` +
+      // Top squatchee button
+      `<circle cx="48" cy="7.8" r="2.6" fill="${trim}"/>` +
+      `<circle cx="47.2" cy="7.1" r="0.85" fill="#FFFFFF" opacity="0.7"/>` +
+      // Structured 6-panel crown
+      `<path d="M22.5 22.2 C22.5 7.5 73.5 7.5 73.5 22.2 Z" fill="${main}"/>` +
+      // Panel seam arcs
+      `<path d="M48 8.8 Q41 14.5 40 21.4" fill="none" stroke="#FFFFFF" stroke-width="1.1" opacity="0.22"/>` +
+      `<path d="M48 8.8 Q56 14.5 58 21.4" fill="none" stroke="#FFFFFF" stroke-width="1.1" opacity="0.22"/>` +
+      `<path d="M30 15.5 Q37 10 45 9.8" fill="none" stroke="#FFFFFF" stroke-width="1.5" stroke-linecap="round" opacity="0.24"/>` +
+      // Curved visor
+      `<path d="M42.5 17.6 Q72 14.6 90 21.4 Q74 24.6 42 22.6 Z" fill="${trim}"/>` +
+      // Visor curved top stitch + rim highlight
+      `<path d="M46.5 19.3 Q70 17.2 84.8 21.1" fill="none" stroke="${light}" stroke-width="1.1" stroke-dasharray="2.4 1.6" stroke-linecap="round" opacity="0.65"/>` +
+      `<path d="M23.5 21.2 Q48 19.4 72 21.2" fill="none" stroke="${light}" stroke-width="1.2" opacity="0.35"/>` +
+      `</g>`;
+  }
+
+  if (set.has("beret")) {
+    out +=
+      `<g class="acc-beret" transform="rotate(-8 50 18)">` +
+      // Soft inner rim shadow
+      `<ellipse cx="50" cy="21.5" rx="26.5" ry="3.4" fill="${deep}" opacity="0.26"/>` +
+      // Sculpted top stem
+      `<path d="M49 9.5 Q50.5 5 52.6 3.5" fill="none" stroke="${main}" stroke-width="2.8" stroke-linecap="round"/>` +
+      // Plump pleated silhouette
+      `<path d="M18.5 19.8 C19 6.8 45 5.6 64 8.6 C78.5 11 83.2 16 80 20.4 C68 24.6 31.5 24.6 18.5 19.8 Z" fill="${main}"/>` +
+      // Soft pleat shadow & velvet sheen
+      `<path d="M24 18.8 Q49 22.2 76.5 19.4" fill="none" stroke="${deep}" stroke-width="2.2" stroke-linecap="round" opacity="0.24"/>` +
+      `<path d="M28 12.6 Q46 8.2 66.5 11.2" fill="none" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round" opacity="0.26"/>` +
+      // Crisp contrast band rim
+      `<path d="M26 21 Q50 23.8 74 20.4" fill="none" stroke="${trim}" stroke-width="2.5" stroke-linecap="round"/>` +
+      `</g>`;
+  }
+
+  if (set.has("tophat")) {
+    out +=
+      `<g class="acc-tophat">` +
+      // Brim underside shadow
+      `<ellipse cx="50" cy="22.8" rx="31.5" ry="4" fill="${deep}" opacity="0.28"/>` +
+      // Tapered cylinder crown
+      `<path d="M33.2 4.2 Q50 1.8 66.8 4.2 L69.2 20.5 L30.8 20.5 Z" fill="${main}"/>` +
+      // Vertical silk sheen on left side
+      `<path d="M37 5.2 L42.5 4.8 L41.5 19 L36 19 Z" fill="#FFFFFF" opacity="0.16"/>` +
+      // Satin contrast ribbon band
+      `<path d="M31.4 14.5 Q50 16.8 68.6 14.5 L69.2 19.2 Q50 21.4 30.8 19.2 Z" fill="${accent}"/>` +
+      `<path d="M37 15.2 L42 15.6 L41.8 19.6 L36.8 19.2 Z" fill="#FFFFFF" opacity="0.22"/>` +
+      // Curved brim
+      `<path d="M18.2 19.8 Q50 24.8 81.8 19.8 Q82.8 22.8 79.2 23.6 Q50 27.2 20.8 23.6 Q17.2 22.8 18.2 19.8 Z" fill="${main}"/>` +
+      // Crisp brim top highlight
+      `<path d="M22.5 20.8 Q50 24.4 77.5 20.8" fill="none" stroke="#FFFFFF" stroke-width="1.2" stroke-linecap="round" opacity="0.32"/>` +
+      `</g>`;
+  }
+
+  if (set.has("crown")) {
+    out +=
+      `<g class="acc-crown">` +
+      // Base contact shadow
+      `<ellipse cx="50" cy="23.4" rx="23.5" ry="2.4" fill="${deep}" opacity="0.22"/>` +
+      // Back inner points for 3D depth
+      `<polygon points="32,21.5 36.2,10.5 44,16 56,16 63.8,10.5 68,21.5" fill="#B45309"/>` +
+      // 5-point royal crown body
+      `<polygon points="26.5,22.5 22.8,8.8 37.5,15.2 50,4.6 62.5,15.2 77.2,8.8 73.5,22.5" fill="#F5C451" stroke="#B45309" stroke-width="1.1" stroke-linejoin="round"/>` +
+      // Left golden bevel highlight
+      `<polygon points="28.2,20.5 25.2,11.6 37.5,16.8 50,7 50,20.5" fill="#FDE68A" opacity="0.46"/>` +
+      // Base band + upper gold rim highlight
+      `<rect x="26" y="19" width="48" height="4.4" rx="2" fill="#D97706"/>` +
+      `<line x1="28.5" y1="20" x2="71.5" y2="20" stroke="#FEF08A" stroke-width="1" stroke-linecap="round" opacity="0.72"/>` +
+      // Tip pearls with specular dots
+      `<circle cx="22.8" cy="8.2" r="2.3" fill="#FDE047" stroke="#B45309" stroke-width="0.7"/>` +
+      `<circle cx="50" cy="4" r="2.6" fill="#FDE047" stroke="#B45309" stroke-width="0.7"/>` +
+      `<circle cx="77.2" cy="8.2" r="2.3" fill="#FDE047" stroke="#B45309" stroke-width="0.7"/>` +
+      `<circle cx="49.2" cy="3.2" r="0.85" fill="#FFFFFF" opacity="0.9"/>` +
+      // Faceted jewel accents on base band
+      `<polygon points="50,19.4 52.2,21.2 50,23 47.8,21.2" fill="#EF4444"/>` +
+      `<circle cx="49.5" cy="20.7" r="0.6" fill="#FFFFFF" opacity="0.85"/>` +
+      `<circle cx="37.5" cy="21.2" r="1.4" fill="#38BDF8"/>` +
+      `<circle cx="62.5" cy="21.2" r="1.4" fill="#34D399"/>` +
+      `</g>`;
+  }
+
+  if (set.has("headphones")) {
+    out +=
+      `<g class="acc-headphones">` +
+      // Padded arching headband
+      `<path d="M9.5 52 C9.5 5.5 90.5 5.5 90.5 52" fill="none" stroke="${main}" stroke-width="5.8" stroke-linecap="round"/>` +
+      `<path d="M25 14.5 C38 6.8 62 6.8 75 14.5" fill="none" stroke="${trim}" stroke-width="3.2" stroke-linecap="round"/>` +
+      `<path d="M31 11.4 C42 7.4 58 7.4 69 11.4" fill="none" stroke="#FFFFFF" stroke-width="1.2" stroke-linecap="round" opacity="0.45"/>` +
+      // Left earcup assembly (outer shell + metallic plate + soft cushion)
+      `<rect x="1.5" y="38.5" width="11.5" height="25.5" rx="5.6" fill="${main}"/>` +
+      `<rect x="9.8" y="41.2" width="4.4" height="20" rx="2.2" fill="${trim}"/>` +
+      `<rect x="3.2" y="43.2" width="5.2" height="16" rx="2.6" fill="${accent}"/>` +
+      `<line x1="4.8" y1="45.8" x2="4.8" y2="56.6" stroke="#FFFFFF" stroke-width="1.2" stroke-linecap="round" opacity="0.5"/>` +
+      // Right earcup assembly
+      `<rect x="87" y="38.5" width="11.5" height="25.5" rx="5.6" fill="${main}"/>` +
+      `<rect x="85.8" y="41.2" width="4.4" height="20" rx="2.2" fill="${trim}"/>` +
+      `<rect x="91.6" y="43.2" width="5.2" height="16" rx="2.6" fill="${accent}"/>` +
+      `<line x1="95.2" y1="45.8" x2="95.2" y2="56.6" stroke="#FFFFFF" stroke-width="1.2" stroke-linecap="round" opacity="0.5"/>` +
+      `</g>`;
+  }
+
+  return out;
+}
+
+function renderFaceAccessoriesSvg(
+  palette: LivingPalette,
+  accessories: readonly LivingAccessory[],
+): string {
+  if (accessories.length === 0) return "";
+  const set = new Set<LivingAccessory>(accessories);
+  const stroke = palette.dark ? "#F5C451" : palette.ink;
+  const deep = palette.dark ? "#0B0D12" : palette.ink;
+  const metal = palette.dark ? "#FDE047" : "#D97706";
+
+  let out = "";
+
+  // Z-order inside face: blush -> bandaid -> star -> glasses -> shades -> monocle
+  if (set.has("blush")) {
+    out +=
+      `<g class="acc-blush">` +
+      // Outer soft dual-layer cheek glow
+      `<ellipse cx="20.5" cy="61.5" rx="9.2" ry="5.1" fill="#FF7B9C" opacity="0.26"/>` +
+      `<ellipse cx="79.5" cy="61.5" rx="9.2" ry="5.1" fill="#FF7B9C" opacity="0.26"/>` +
+      `<ellipse cx="20.5" cy="61.5" rx="6.2" ry="3.3" fill="#FF5C8A" opacity="0.44"/>` +
+      `<ellipse cx="79.5" cy="61.5" rx="6.2" ry="3.3" fill="#FF5C8A" opacity="0.44"/>` +
+      // Cute subtle diagonal shimmer/hash strokes
+      `<line x1="17.2" y1="62.8" x2="19.2" y2="59.8" stroke="#FF4D7D" stroke-width="1.15" stroke-linecap="round" opacity="0.5"/>` +
+      `<line x1="20.4" y1="63.1" x2="22.4" y2="60.1" stroke="#FF4D7D" stroke-width="1.15" stroke-linecap="round" opacity="0.5"/>` +
+      `<line x1="77.6" y1="63.1" x2="79.6" y2="60.1" stroke="#FF4D7D" stroke-width="1.15" stroke-linecap="round" opacity="0.5"/>` +
+      `<line x1="80.8" y1="62.8" x2="82.8" y2="59.8" stroke="#FF4D7D" stroke-width="1.15" stroke-linecap="round" opacity="0.5"/>` +
+      `</g>`;
+  }
+
+  if (set.has("bandaid")) {
+    out +=
+      `<g class="acc-bandaid" transform="translate(76.5 62.5) rotate(-18)">` +
+      `<rect x="-9.5" y="-3.2" width="19" height="7.6" rx="3.8" fill="${deep}" opacity="0.16"/>` +
+      `<rect x="-9.5" y="-3.8" width="19" height="7.6" rx="3.8" fill="#F4C9A0" stroke="#D49B6A" stroke-width="0.85"/>` +
+      `<rect x="-3.6" y="-2.9" width="7.2" height="5.8" rx="1.2" fill="#FFF7EE" stroke="#E2B58A" stroke-width="0.6"/>` +
+      `<circle cx="-6.8" cy="-1.2" r="0.65" fill="#B87D4B" opacity="0.75"/>` +
+      `<circle cx="-5.4" cy="1.2" r="0.65" fill="#B87D4B" opacity="0.75"/>` +
+      `<circle cx="5.4" cy="-1.2" r="0.65" fill="#B87D4B" opacity="0.75"/>` +
+      `<circle cx="6.8" cy="1.2" r="0.65" fill="#B87D4B" opacity="0.75"/>` +
+      `</g>`;
+  }
+
+  if (set.has("star")) {
+    out +=
+      `<g class="acc-star" transform="translate(21.5 61.5) rotate(-12)">` +
+      // Glossy white die-cut sticker backing + shadow
+      `<path d="M0 -7.2 L2.1 -2.3 L7.4 -1.8 L3.4 1.7 L4.6 6.9 L0 4.1 L-4.6 6.9 L-3.4 1.7 L-7.4 -1.8 L-2.1 -2.3 Z" fill="${deep}" opacity="0.14" transform="translate(0.4 0.8)"/>` +
+      `<path d="M0 -7.2 L2.1 -2.3 L7.4 -1.8 L3.4 1.7 L4.6 6.9 L0 4.1 L-4.6 6.9 L-3.4 1.7 L-7.4 -1.8 L-2.1 -2.3 Z" fill="#FACC15" stroke="#FFFFFF" stroke-width="2.1" stroke-linejoin="round"/>` +
+      `<path d="M0 -7.2 L2.1 -2.3 L7.4 -1.8 L3.4 1.7 L4.6 6.9 L0 4.1 L-4.6 6.9 L-3.4 1.7 L-7.4 -1.8 L-2.1 -2.3 Z" fill="#FACC15"/>` +
+      // Glossy inner highlight
+      `<path d="M0 -5.2 L1.3 -2.2 L-1.5 -1.4 L-4.2 -1.2 L-1.8 -2.1 Z" fill="#FEF9C3" opacity="0.88"/>` +
+      `<circle cx="-1.8" cy="-1.4" r="0.9" fill="#FFFFFF" opacity="0.9"/>` +
+      `</g>`;
+  }
+
+  if (set.has("glasses")) {
+    out +=
+      `<g class="acc-glasses">` +
+      // Subtle lens tint
+      `<circle cx="34" cy="48" r="13.8" fill="#FFFFFF" opacity="0.14"/>` +
+      `<circle cx="66" cy="48" r="13.8" fill="#FFFFFF" opacity="0.14"/>` +
+      // Crisp diagonal lens specular reflection
+      `<line x1="25.5" y1="43.5" x2="31.5" y2="37.5" stroke="#FFFFFF" stroke-width="2.1" stroke-linecap="round" opacity="0.52"/>` +
+      `<line x1="29.5" y1="45.2" x2="33.2" y2="41.5" stroke="#FFFFFF" stroke-width="1.2" stroke-linecap="round" opacity="0.34"/>` +
+      `<line x1="57.5" y1="43.5" x2="63.5" y2="37.5" stroke="#FFFFFF" stroke-width="2.1" stroke-linecap="round" opacity="0.52"/>` +
+      `<line x1="61.5" y1="45.2" x2="65.2" y2="41.5" stroke="#FFFFFF" stroke-width="1.2" stroke-linecap="round" opacity="0.34"/>` +
+      // Dual-frame rims + arched bridge + temple hints
+      `<g fill="none" stroke="${stroke}" stroke-width="3.0" stroke-linecap="round">` +
+      `<circle cx="34" cy="48" r="14.2"/>` +
+      `<circle cx="66" cy="48" r="14.2"/>` +
+      `<path d="M48.2 47.2 Q50 44.6 51.8 47.2"/>` +
+      `<line x1="19.8" y1="46.5" x2="14.5" y2="45.2" stroke-width="2.6"/>` +
+      `<line x1="80.2" y1="46.5" x2="85.5" y2="45.2" stroke-width="2.6"/>` +
+      `</g>` +
+      `<circle cx="20.4" cy="46.5" r="1.2" fill="${palette.eyeBg}" opacity="0.85"/>` +
+      `<circle cx="79.6" cy="46.5" r="1.2" fill="${palette.eyeBg}" opacity="0.85"/>` +
+      `</g>`;
+  }
+
+  if (set.has("shades")) {
+    const lensFill = palette.dark ? "#0B0D12" : palette.ink;
+    const frameStroke = palette.dark ? "#F5C451" : palette.ink;
+    out +=
+      `<g class="acc-shades">` +
+      // Sculpted wayfarer/aviator dark tinted lenses
+      `<path d="M16.5 40.5 Q17 37.5 21 37.5 L44.5 37.5 Q47.5 37.5 47.2 41 L45.6 53.2 Q44.6 58.2 38.5 58.2 L24 58.2 Q18.5 58.2 17.6 52.8 Z" fill="${lensFill}" stroke="${frameStroke}" stroke-width="2.2" stroke-linejoin="round"/>` +
+      `<path d="M52.8 41 Q52.5 37.5 55.5 37.5 L79 37.5 Q83 37.5 83.5 40.5 L82.4 52.8 Q81.5 58.2 76 58.2 L61.5 58.2 Q55.4 58.2 54.4 53.2 Z" fill="${lensFill}" stroke="${frameStroke}" stroke-width="2.2" stroke-linejoin="round"/>` +
+      // Metallic brow bar & sculpted bridge
+      `<path d="M46.4 40.8 Q50 38.8 53.6 40.8" fill="none" stroke="${frameStroke}" stroke-width="3.0" stroke-linecap="round"/>` +
+      `<path d="M47 41.2 Q50 39.6 53 41.2" fill="none" stroke="#FFFFFF" stroke-width="0.9" stroke-linecap="round" opacity="0.55"/>` +
+      // Twin diagonal glare streaks per lens
+      `<line x1="22" y1="53.5" x2="31.5" y2="41.2" stroke="#FFFFFF" stroke-width="2.6" stroke-linecap="round" opacity="0.38"/>` +
+      `<line x1="28.5" y1="53.8" x2="35.5" y2="44.8" stroke="#FFFFFF" stroke-width="1.3" stroke-linecap="round" opacity="0.22"/>` +
+      `<line x1="58" y1="53.5" x2="67.5" y2="41.2" stroke="#FFFFFF" stroke-width="2.6" stroke-linecap="round" opacity="0.38"/>` +
+      `<line x1="64.5" y1="53.8" x2="71.5" y2="44.8" stroke="#FFFFFF" stroke-width="1.3" stroke-linecap="round" opacity="0.22"/>` +
+      // Metallic corner hinge studs
+      `<rect x="18.8" y="40" width="2.4" height="1.3" rx="0.6" fill="#E2E8F0" opacity="0.85"/>` +
+      `<rect x="78.8" y="40" width="2.4" height="1.3" rx="0.6" fill="#E2E8F0" opacity="0.85"/>` +
+      `</g>`;
+  }
+
+  if (set.has("monocle")) {
+    out +=
+      `<g class="acc-monocle">` +
+      // Delicate curved gold chain draping down right cheek
+      `<path d="M80.8 49.5 Q86.8 63 81.2 79.5" fill="none" stroke="${metal}" stroke-width="1.6" stroke-dasharray="2.1 1.7" stroke-linecap="round"/>` +
+      `<circle cx="80.6" cy="49.2" r="1.8" fill="none" stroke="${metal}" stroke-width="1.3"/>` +
+      // Subtle glass tint + specular highlight on right eye
+      `<circle cx="66" cy="48" r="14.2" fill="#E0F2FE" opacity="0.2"/>` +
+      `<path d="M56.8 42.8 A11 11 0 0 1 67.2 37.2" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" opacity="0.62"/>` +
+      // Ornate gold rim
+      `<circle cx="66" cy="48" r="14.4" fill="none" stroke="${metal}" stroke-width="3.0"/>` +
+      `<circle cx="66" cy="48" r="14.4" fill="none" stroke="#FEF08A" stroke-width="1.0" opacity="0.72"/>` +
+      `</g>`;
+  }
+
+  return out;
 }
 
 export function renderLivingFaceSvg(
   palette: LivingPalette,
   state: ThreePaceCoreState | "poke" = "idle",
-  glassesOrAccessory: boolean | LivingAccessory = false,
+  glassesOrAccessory: boolean | LivingAccessoriesInput = false,
 ): string {
   const mode = stateToFaceMode(state);
   const stroke = palette.dark ? "#F5C451" : palette.ink;
-  const accessory: LivingAccessory =
+  const accessories: LivingAccessory[] =
     typeof glassesOrAccessory === "boolean"
       ? glassesOrAccessory
-        ? "glasses"
-        : "none"
-      : glassesOrAccessory;
+        ? ["glasses"]
+        : []
+      : toAccessoryList(glassesOrAccessory);
 
-  const blushMarkup =
-    accessory === "blush"
-      ? `<ellipse cx="21.5" cy="61.5" rx="7.8" ry="4.4" fill="#FF7B9C" opacity="0.56"/>` +
-        `<ellipse cx="78.5" cy="61.5" rx="7.8" ry="4.4" fill="#FF7B9C" opacity="0.56"/>`
-      : "";
-
-  let eyeOverlay = "";
-  if (accessory === "glasses") {
-    eyeOverlay =
-      `<g fill="none" stroke="${stroke}" stroke-width="3.2">` +
-      `<circle cx="34" cy="48" r="14.5"/>` +
-      `<circle cx="66" cy="48" r="14.5"/>` +
-      `<line x1="48.5" y1="48" x2="51.5" y2="48"/>` +
-      `</g>`;
-  } else if (accessory === "shades") {
-    const lensFill = palette.dark ? "#0B0D12" : palette.ink;
-    const frameStroke = palette.dark ? "#F5C451" : palette.ink;
-    eyeOverlay =
-      `<g>` +
-      `<rect x="18.5" y="38.5" width="29" height="19.5" rx="6" fill="${lensFill}" stroke="${frameStroke}" stroke-width="2.4"/>` +
-      `<rect x="52.5" y="38.5" width="29" height="19.5" rx="6" fill="${lensFill}" stroke="${frameStroke}" stroke-width="2.4"/>` +
-      `<line x1="47.5" y1="44" x2="52.5" y2="44" stroke="${frameStroke}" stroke-width="3.2" stroke-linecap="round"/>` +
-      `<line x1="23.5" y1="53" x2="32.5" y2="42.5" stroke="#FFFFFF" stroke-width="2.4" stroke-linecap="round" opacity="0.34"/>` +
-      `<line x1="57.5" y1="53" x2="66.5" y2="42.5" stroke="#FFFFFF" stroke-width="2.4" stroke-linecap="round" opacity="0.34"/>` +
-      `</g>`;
-  }
-
-  const gl = blushMarkup + eyeOverlay;
+  const gl = renderFaceAccessoriesSvg(palette, accessories);
 
   if (mode === "celebrate") {
     return (
@@ -762,6 +1115,7 @@ export interface StaticBotSvgOptions {
   shape?: string | null;
   color?: string | null;
   pattern?: LivingPattern | null;
+  accessories?: readonly LivingAccessory[] | null;
   accessory?: LivingAccessory | null;
   glasses?: boolean;
   state?: string | null;
@@ -785,19 +1139,13 @@ export function renderThreePaceBotSvg(opts: StaticBotSvgOptions): string {
   const parsed = parseLivingAvatarSpec(opts.shape, opts.color, seed);
   const shape = parsed.shape;
   const pattern = opts.pattern ?? parsed.pattern;
-  const accessory: LivingAccessory =
-    opts.accessory !== undefined
-      ? resolveAccessoryArg(opts.accessory, opts.glasses)
-      : opts.glasses !== undefined
-        ? opts.glasses
-          ? "glasses"
-          : "none"
-        : parsed.accessory;
+  const accessories = resolveAccessoriesFromOptions(opts, parsed.accessories);
   const palette = parsed.palette;
   const state = normalizeBotState(opts.state);
   const size = opts.size ?? 32;
 
-  const cacheKey = `${shape}|${pattern}|${palette.id}|${accessory}|${state}|${size}|${opts.id ?? ""}`;
+  const accKey = accessories.join("+");
+  const cacheKey = `${shape}|${pattern}|${palette.id}|${accKey}|${state}|${size}|${opts.id ?? ""}`;
   if (opts.id) {
     const cached = STATIC_SVG_CACHE.get(cacheKey);
     if (cached) {
@@ -809,18 +1157,20 @@ export function renderThreePaceBotSvg(opts: StaticBotSvgOptions): string {
 
   const clipId = nextClipId("tp_ls_clip", opts.id);
   const d = radiiToPath(getShapeRadii(shape));
-  const bodyTransform = getBodyTransformForAccessory(accessory);
-  const neckSvg = renderLivingNeckSvg(palette, accessory);
-  const hatSvg = renderLivingHatSvg(palette, accessory);
+  const bodyTransform = getBodyTransformForAccessory(accessories);
+  const auraSvg = renderLivingAuraSvg(palette, accessories);
+  const neckSvg = renderLivingNeckSvg(palette, accessories);
+  const hatSvg = renderLivingHatSvg(palette, accessories);
   const bodyOpen = bodyTransform ? `<g class="body-scale-g" transform="${bodyTransform}">` : `<g class="body-scale-g">`;
   const svg =
     `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 100 100" shape-rendering="geometricPrecision" style="display:block;overflow:visible;">` +
     `<defs><clipPath id="${clipId}"><path class="morph-clip-path" d="${d}"/></clipPath></defs>` +
+    `<g class="aura-g">${auraSvg}</g>` +
     bodyOpen +
     `<g clip-path="url(#${clipId})">` +
     `<g class="bg-g">${renderLivingBgSvg(pattern, palette)}</g>` +
     `<g class="neck-g">${neckSvg}</g>` +
-    `<g class="face-g">${renderLivingFaceSvg(palette, state, accessory)}</g>` +
+    `<g class="face-g">${renderLivingFaceSvg(palette, state, accessories)}</g>` +
     `</g>` +
     `</g>` +
     `<g class="hat-g">${hatSvg}</g>` +
@@ -855,6 +1205,7 @@ export interface LivingBotSpecInput {
   shape: ThreePaceShape;
   pattern: LivingPattern;
   palette: LivingPalette;
+  accessories?: readonly LivingAccessory[] | null;
   accessory?: LivingAccessory;
   glasses?: boolean;
 }
@@ -864,6 +1215,7 @@ export interface ThreePaceBotControllerOptions {
   shape: ThreePaceShape;
   pattern?: LivingPattern;
   palette?: LivingPalette;
+  accessories?: readonly LivingAccessory[] | null;
   accessory?: LivingAccessory;
   glasses?: boolean;
   ink?: string;
@@ -947,6 +1299,7 @@ class LiveLivingBotActor implements ThreePaceBotController {
   private container: HTMLElement;
   private svgEl: SVGSVGElement;
   private clipPathEl: SVGPathElement;
+  private auraGroupEl: SVGGElement;
   private bodyScaleGroupEl: SVGGElement;
   private bgGroupEl: SVGGElement;
   private neckGroupEl: SVGGElement;
@@ -958,7 +1311,8 @@ class LiveLivingBotActor implements ThreePaceBotController {
   private shape: ThreePaceShape;
   private pattern: LivingPattern;
   private palette: LivingPalette;
-  private accessory: LivingAccessory;
+  private accessories: LivingAccessory[];
+  private accessoriesKey: string;
   private state: ThreePaceCoreState;
   private followPointer: boolean;
   private hovered = false;
@@ -983,14 +1337,8 @@ class LiveLivingBotActor implements ThreePaceBotController {
     this.shape = opts.shape ?? fallbackSpec.shape;
     this.pattern = opts.pattern ?? fallbackSpec.pattern;
     this.palette = opts.palette ?? fallbackSpec.palette;
-    this.accessory =
-      opts.accessory !== undefined
-        ? resolveAccessoryArg(opts.accessory, opts.glasses)
-        : opts.glasses !== undefined
-          ? opts.glasses
-            ? "glasses"
-            : "none"
-          : fallbackSpec.accessory;
+    this.accessories = resolveAccessoriesFromOptions(opts, fallbackSpec.accessories);
+    this.accessoriesKey = this.accessories.join("+");
     this.state = opts.state;
     this.followPointer = Boolean(opts.followPointer);
     this.phase = ((hashSeed(opts.seed) % 628) / 100);
@@ -1020,9 +1368,13 @@ class LiveLivingBotActor implements ThreePaceBotController {
     defs.appendChild(clipPath);
     svg.appendChild(defs);
 
+    const auraG = document.createElementNS(SVG_NS, "g");
+    auraG.setAttribute("class", "aura-g");
+    auraG.innerHTML = renderLivingAuraSvg(this.palette, this.accessories);
+
     const bodyScaleG = document.createElementNS(SVG_NS, "g");
     bodyScaleG.setAttribute("class", "body-scale-g");
-    const initBodyTf = getBodyTransformForAccessory(this.accessory);
+    const initBodyTf = getBodyTransformForAccessory(this.accessories);
     if (initBodyTf) bodyScaleG.setAttribute("transform", initBodyTf);
 
     const contentG = document.createElementNS(SVG_NS, "g");
@@ -1034,24 +1386,26 @@ class LiveLivingBotActor implements ThreePaceBotController {
 
     const neckG = document.createElementNS(SVG_NS, "g");
     neckG.setAttribute("class", "neck-g");
-    neckG.innerHTML = renderLivingNeckSvg(this.palette, this.accessory);
+    neckG.innerHTML = renderLivingNeckSvg(this.palette, this.accessories);
 
     const faceG = document.createElementNS(SVG_NS, "g");
     faceG.setAttribute("class", "face-g");
 
     const hatG = document.createElementNS(SVG_NS, "g");
     hatG.setAttribute("class", "hat-g");
-    hatG.innerHTML = renderLivingHatSvg(this.palette, this.accessory);
+    hatG.innerHTML = renderLivingHatSvg(this.palette, this.accessories);
 
     contentG.appendChild(bgG);
     contentG.appendChild(neckG);
     contentG.appendChild(faceG);
     bodyScaleG.appendChild(contentG);
+    svg.appendChild(auraG);
     svg.appendChild(bodyScaleG);
     svg.appendChild(hatG);
 
     this.svgEl = svg;
     this.clipPathEl = pathEl;
+    this.auraGroupEl = auraG;
     this.bodyScaleGroupEl = bodyScaleG;
     this.bgGroupEl = bgG;
     this.neckGroupEl = neckG;
@@ -1090,21 +1444,22 @@ class LiveLivingBotActor implements ThreePaceBotController {
     const mode = stateToFaceMode(state);
     if (this.lastFaceMode === mode) return;
     this.lastFaceMode = mode;
-    this.faceGroupEl.innerHTML = renderLivingFaceSvg(this.palette, state, this.accessory);
+    this.faceGroupEl.innerHTML = renderLivingFaceSvg(this.palette, state, this.accessories);
     this.eyesGroupEl = this.faceGroupEl.querySelector(".eyes-g");
     this.pupilsGroupEl = this.faceGroupEl.querySelector(".pupils-g");
   }
 
   private forceRebuildVisuals() {
+    this.auraGroupEl.innerHTML = renderLivingAuraSvg(this.palette, this.accessories);
     this.bgGroupEl.innerHTML = renderLivingBgSvg(this.pattern, this.palette);
-    const bodyTf = getBodyTransformForAccessory(this.accessory);
+    const bodyTf = getBodyTransformForAccessory(this.accessories);
     if (bodyTf) {
       this.bodyScaleGroupEl.setAttribute("transform", bodyTf);
     } else {
       this.bodyScaleGroupEl.removeAttribute("transform");
     }
-    this.neckGroupEl.innerHTML = renderLivingNeckSvg(this.palette, this.accessory);
-    this.hatGroupEl.innerHTML = renderLivingHatSvg(this.palette, this.accessory);
+    this.neckGroupEl.innerHTML = renderLivingNeckSvg(this.palette, this.accessories);
+    this.hatGroupEl.innerHTML = renderLivingHatSvg(this.palette, this.accessories);
     this.lastFaceMode = null;
     const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
     const isPoking = nowMs < this.pokeUntilMs;
@@ -1124,25 +1479,20 @@ class LiveLivingBotActor implements ThreePaceBotController {
 
   setSpec(spec: LivingBotSpecInput) {
     if (this.destroyed) return;
-    const nextAccessory: LivingAccessory =
-      spec.accessory !== undefined
-        ? resolveAccessoryArg(spec.accessory, spec.glasses)
-        : spec.glasses !== undefined
-          ? spec.glasses
-            ? "glasses"
-            : "none"
-          : "none";
+    const nextAccessories = resolveAccessoriesFromOptions(spec, []);
+    const nextAccKey = nextAccessories.join("+");
     const shapeChanged = this.shape !== spec.shape;
     const bgChanged =
       this.pattern !== spec.pattern ||
       this.palette.id !== spec.palette.id ||
       this.palette.c1 !== spec.palette.c1;
-    const accessoryChanged = this.accessory !== nextAccessory;
+    const accessoryChanged = this.accessoriesKey !== nextAccKey;
 
     this.shape = spec.shape;
     this.pattern = spec.pattern;
     this.palette = spec.palette;
-    this.accessory = nextAccessory;
+    this.accessories = nextAccessories;
+    this.accessoriesKey = nextAccKey;
 
     if (shapeChanged) {
       this.settled = false;
@@ -1282,11 +1632,17 @@ class LiveLivingBotActor implements ThreePaceBotController {
       faceY = 2.4 + Math.sin(t * 1.6 + this.phase) * 0.5;
     }
     this.faceGroupEl.setAttribute("transform", `translate(0, ${faceY.toFixed(2)})`);
-    if (isOuterAccessory(this.accessory)) {
-      const hatBob = isHatAccessory(this.accessory) ? faceY * 0.6 : faceY * 0.3;
+    if (isHatAccessory(this.accessories) || this.accessories.includes("headphones")) {
+      const hatBob = isHatAccessory(this.accessories) ? faceY * 0.6 : faceY * 0.3;
       this.hatGroupEl.setAttribute("transform", `translate(0, ${hatBob.toFixed(2)})`);
     } else if (this.hatGroupEl.hasAttribute("transform")) {
       this.hatGroupEl.removeAttribute("transform");
+    }
+    if (isAuraAccessory(this.accessories)) {
+      const auraBob = faceY * 0.45 + Math.sin(t * 2.6 + this.phase) * 0.5;
+      this.auraGroupEl.setAttribute("transform", `translate(0, ${auraBob.toFixed(2)})`);
+    } else if (this.auraGroupEl.hasAttribute("transform")) {
+      this.auraGroupEl.removeAttribute("transform");
     }
 
     if (this.eyesGroupEl) {

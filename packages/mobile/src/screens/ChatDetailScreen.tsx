@@ -1490,20 +1490,15 @@ export function ChatDetailScreen({
     }
 
     if (thread.kind === "friend_dm") {
-      const friends = targetFriend ? [toFriendCandidate(targetFriend)] : [];
-      const bots = snapshot.bots.map(toBotCandidate);
-      return [...friends, ...bots];
+      return targetFriend ? [toFriendCandidate(targetFriend)] : [];
     }
 
     if (thread.kind === "bot_dm") {
-      const orderedBots = targetBot
-        ? [targetBot, ...snapshot.bots.filter((b) => b.id !== targetBot.id)]
-        : snapshot.bots;
-      return orderedBots.map(toBotCandidate);
+      return targetBot ? [toBotCandidate(targetBot)] : [];
     }
 
     return [];
-  }, [targetGroup, groupBots, thread.kind, targetBot, snapshot.bots, snapshot.friends, targetFriend, isBusyElsewhere]);
+  }, [targetGroup, groupBots, thread.kind, targetBot, snapshot.friends, targetFriend, isBusyElsewhere, normalizedApiBase]);
 
   const conversationMembers = useMemo<InlineMentionMember[]>(() => {
     const resolveAvatar = (raw?: string | null) => resolveAuthedAvatarUrl(raw, normalizedApiBase);
@@ -2315,33 +2310,6 @@ export function ChatDetailScreen({
                     </div>
 
                     <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-                      {selectedHeaderBot.isRemoteFriendBot && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const target = selectedHeaderBot;
-                            setSelectedHeaderBotId(null);
-                            setRemoteDebugBot(target);
-                          }}
-                          className="tp-tap"
-                          style={{
-                            height: 28,
-                            minHeight: 28,
-                            padding: "0 10px",
-                            borderRadius: 999,
-                            border: "0.5px solid var(--m-border)",
-                            background: "var(--m-subtle)",
-                            color: "var(--m-ink)",
-                            fontSize: 11.5,
-                            fontWeight: 600,
-                            gap: 4,
-                            flexShrink: 0,
-                          }}
-                        >
-                          <Terminal size={11.5} />
-                          <span>远程终端</span>
-                        </button>
-                      )}
                       {!isRemovedByPeer && (() => {
                         const selectedBusyElsewhere = isBusyElsewhere(selectedHeaderBot);
                         return (
@@ -3744,7 +3712,7 @@ export function ChatDetailScreen({
                   {
                     cmd: "/compact",
                     title: "压缩上下文",
-                    desc: "整理并压缩当前会话历史",
+                    desc: "达到 75% 窗口自动压缩摘要，不删除聊天记录",
                     run: () => {
                       setClearDraftSignal((s) => s + 1);
                       void api.compactThread(thread.id);
@@ -4142,6 +4110,10 @@ export function ChatDetailScreen({
           onThreadCleared={() => {
             setClearedAfterTs(Date.now());
             setStreamsByMsgId({});
+          }}
+          onThreadHidden={() => {
+            setInspectorOpen(false);
+            onBack();
           }}
           onGroupDeleted={() => {
             setInspectorOpen(false);

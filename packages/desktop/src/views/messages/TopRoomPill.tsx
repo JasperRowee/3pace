@@ -498,6 +498,10 @@ export function TopRoomPill({
     e.preventDefault();
     e.stopPropagation();
     closeHoverCardImmediately();
+    if (group) {
+      onMentionBot(bot.name);
+      return;
+    }
     openBotProfile(bot.id);
   };
 
@@ -648,7 +652,9 @@ export function TopRoomPill({
           aria-label={
             busyElsewhereTitle
               ? `${bot.name} (${busyElsewhereTitle})`
-              : `${bot.name} (${phaseStatusLabel(phase)}) — 点击提及 @${bot.name}`
+              : group
+                ? `${bot.name} (${phaseStatusLabel(phase)}) — 点击提及 @${bot.name}`
+                : `${bot.name} (${phaseStatusLabel(phase)}) — 点击查看详情`
           }
           style={busyElsewhere ? { opacity: 0.42 } : undefined}
           className={cn(

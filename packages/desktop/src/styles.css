@@ -71,6 +71,9 @@ body,
   pointer-events: none;
   position: absolute;
   inset: 0;
+  padding-inline: 6px;
+  font-size: 14.5px;
+  line-height: 24px;
   overflow: hidden;
   unicode-bidi: plaintext;
   white-space: pre-wrap;
@@ -125,8 +128,8 @@ body,
 }
 
 .tp-mention-editor textarea::selection {
-  color: var(--ink-primary);
-  -webkit-text-fill-color: var(--ink-primary);
+  color: transparent;
+  -webkit-text-fill-color: transparent;
   background: var(--bg-hover);
 }
 

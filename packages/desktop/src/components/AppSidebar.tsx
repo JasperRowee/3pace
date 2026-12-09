@@ -6,7 +6,6 @@ import { desktopApi } from "../lib/api.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
 import { QuickCreateModal, type QuickCreateMode } from "./QuickCreateModal.tsx";
 import { ThreadFace } from "./ThreadFace.tsx";
-import { openBotProfile } from "../views/contacts/BotProfileModal.tsx";
 
 type DeleteTarget =
   | { kind: "bot"; id: string; name: string }
@@ -349,7 +348,7 @@ export function AppSidebar() {
       ) : null}
 
       <div className="flex-1 overflow-y-auto px-3 pb-3 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-        {/* Top Assistant Hero Card */}
+        {/* Top Assistant Hero Card (centered; clicking always enters the assistant chat) */}
         {assistant && assistantThread ? (
           <div className="flex justify-center pt-1 pb-4">
             <Row
@@ -359,38 +358,32 @@ export function AppSidebar() {
               wide={false}
               className="w-[104px] flex-col gap-2 rounded-2xl px-2 pt-4 pb-3"
             >
-              <span
-                role="button"
-                tabIndex={0}
-                title={`查看 ${assistant.name} 的 Bot 名片`}
-                aria-label={`查看 ${assistant.name} 的 Bot 名片`}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  openBotProfile(assistant.id);
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    openBotProfile(assistant.id);
-                  }
-                }}
-                className="tp-press relative cursor-pointer"
-              >
+              <span className="relative">
                 <BotAvatar bot={assistant} size={46} />
                 {waiting > 0 ? (
                   <span
-                    className="tp-tabular absolute -top-1 -right-2 flex h-[18px] min-w-[18px] items-center justify-center rounded-full px-1"
+                    className="tp-tabular pointer-events-none absolute -top-1 -right-2 flex h-[18px] min-w-[18px] items-center justify-center rounded-full px-1"
                     title={`${waiting} 件事等你拍板`}
-                    style={{ background: "var(--status-danger)", color: "#fff", fontSize: 10.5, fontWeight: 600, border: "2px solid var(--bg-panel)" }}
+                    style={{
+                      background: "var(--status-danger)",
+                      color: "#fff",
+                      fontSize: 10.5,
+                      fontWeight: 600,
+                      border: "2px solid var(--bg-panel)",
+                    }}
                   >
                     {waiting}
                   </span>
                 ) : assistantThread.unreadCount > 0 ? (
-                  <span className="absolute -top-0.5 -right-0.5 h-2.5 w-2.5 rounded-full" style={{ background: "var(--status-danger)", border: "2px solid var(--bg-panel)" }} />
+                  <span
+                    className="pointer-events-none absolute -top-0.5 -right-0.5 h-2.5 w-2.5 rounded-full"
+                    style={{ background: "var(--status-danger)", border: "2px solid var(--bg-panel)" }}
+                  />
                 ) : null}
               </span>
-              <span style={{ fontSize: 13, fontWeight: 550, letterSpacing: "-0.01em" }}>{assistant.name}</span>
+              <span style={{ fontSize: 13, fontWeight: 550, letterSpacing: "-0.01em", color: "var(--ink-primary)" }}>
+                {assistant.name}
+              </span>
             </Row>
           </div>
         ) : null}

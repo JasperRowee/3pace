@@ -3098,7 +3098,16 @@ export function stopTaskLineById(
   taskLineId: string,
 ): { ok: boolean; error?: string; taskLineId?: string; stopped?: boolean } {
   const preSnap = store.getSnapshot();
-  const exists = (preSnap.taskLines ?? []).find((t) => t.id === taskLineId);
+  const remoteMsgId = taskLineId.startsWith("remote_tl_") ? taskLineId.slice("remote_tl_".length) : null;
+  const exists = (preSnap.taskLines ?? []).find(
+    (t) =>
+      t.id === taskLineId ||
+      t.liveTaskCard?.taskLineId === taskLineId ||
+      (remoteMsgId !== null && t.cardMessageId === remoteMsgId),
+  );
+  if (exists && exists.id !== taskLineId) {
+    return stopTaskLineById(store, exists.id);
+  }
   if (!exists) {
     let matchedThreadId: string | null = null;
     let matchedMsgId: string | null = null;

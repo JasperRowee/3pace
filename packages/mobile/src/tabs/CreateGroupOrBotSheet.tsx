@@ -11,7 +11,7 @@ import {
   type EngineAccountStatus,
 } from "@3pace/shared";
 import { BotAvatar, LivingAvatarEditor, PersonAvatar } from "@3pace/ui";
-import { Check, Copy, Loader2, QrCode, X } from "lucide-react";
+import { Check, ChevronDown, Copy, Loader2, QrCode, X } from "lucide-react";
 import { getAuthHeaders, resolveAuthedMediaUrl, type MobileApiClient } from "../api.ts";
 import { BrandLogoIcon, brandDisplayName, engineToBrand } from "../lib/brandModels.tsx";
 
@@ -129,6 +129,7 @@ export function CreateGroupOrBotSheet({
   const [enginesLoading, setEnginesLoading] = useState(false);
   const [selectedEngineId, setSelectedEngineId] = useState<AiEngineId | "">("");
   const [selectedModelId, setSelectedModelId] = useState<string>("");
+  const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [submittingBot, setSubmittingBot] = useState(false);
 
   // --- Mode: Friend ---
@@ -936,33 +937,112 @@ export function CreateGroupOrBotSheet({
             </>
           )}
 
-          {/* BOT MODE */}
-          {mode === "bot" && (
-            <>
-              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                <label style={{ fontSize: 12, fontWeight: 600, color: "var(--m-ink-2)" }}>机器人名称</label>
-                <input
-                  value={botName}
-                  onChange={(e) => setBotName(e.target.value)}
-                  placeholder="例如：Nova"
-                  style={inputStyle}
-                />
-              </div>
+          {/* BOT MODE — 1-Page 4-Tab Creation */}
+          {mode === "bot" && (() => {
+            const activeBrand = activeEngine ? engineToBrand(activeEngine.engine) : null;
+            const activeModelOption =
+              activeEngineModels.find((m) => m.id === selectedModelId) ?? activeEngineModels[0] ?? null;
+            const engineBrandLabel = activeBrand ? brandDisplayName(activeBrand) : (activeEngine?.label ?? "");
 
-              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                <label style={{ fontSize: 12, fontWeight: 600, color: "var(--m-ink-2)" }}>角色与职责</label>
-                <input
-                  value={botRole}
-                  onChange={(e) => setBotRole(e.target.value)}
-                  placeholder="例如：代码审查与前端架构顾问"
-                  style={inputStyle}
-                />
-              </div>
+            return (
+              <>
+                {/* Compact Top Row: Name + Role + Clickable Model Pill */}
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 0.92fr) minmax(0, 1.08fr)", gap: 7 }}>
+                    <input
+                      value={botName}
+                      onChange={(e) => setBotName(e.target.value)}
+                      placeholder="名称，如 Nova"
+                      aria-label="机器人名称"
+                      style={{ ...inputStyle, height: 38, fontSize: 13.5, padding: "0 11px" }}
+                    />
+                    <input
+                      value={botRole}
+                      onChange={(e) => setBotRole(e.target.value)}
+                      placeholder="角色职责（选填）"
+                      aria-label="角色与职责"
+                      style={{ ...inputStyle, height: 38, fontSize: 13.5, padding: "0 11px" }}
+                    />
+                  </div>
 
-              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                <label style={{ fontSize: 12, fontWeight: 600, color: "var(--m-ink-2)" }}>活色块形象</label>
+                  {/* Clickable Model Pill -> opens clean modal selector */}
+                  <button
+                    type="button"
+                    disabled={enginesLoading || connectedEngines.length === 0}
+                    onClick={() => setModelPickerOpen(true)}
+                    className="tp-tap"
+                    style={{
+                      width: "100%",
+                      height: 38,
+                      minHeight: 38,
+                      padding: "0 12px",
+                      borderRadius: 999,
+                      border: "1px solid var(--m-border)",
+                      background: "var(--m-surface)",
+                      color: "var(--m-ink)",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      opacity: enginesLoading || connectedEngines.length === 0 ? 0.65 : 1,
+                    }}
+                  >
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 7, minWidth: 0 }}>
+                      {enginesLoading ? (
+                        <Loader2 size={13.5} className="animate-spin" style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />
+                      ) : activeBrand ? (
+                        <BrandLogoIcon brand={activeBrand} size={14} />
+                      ) : (
+                        <span
+                          style={{
+                            width: 7,
+                            height: 7,
+                            borderRadius: 999,
+                            background: connectedEngines.length > 0 ? "#16A34A" : "var(--m-ink-3)",
+                            flexShrink: 0,
+                          }}
+                        />
+                      )}
+                      <span
+                        style={{
+                          fontSize: 13,
+                          fontWeight: 550,
+                          color: "var(--m-ink)",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {enginesLoading
+                          ? "正在检测已连接引擎…"
+                          : connectedEngines.length === 0
+                            ? "未检测到已连接引擎（请先在桌面端登录）"
+                            : activeModelOption?.label || selectedModelId || activeEngine?.label || "选择模型"}
+                      </span>
+                      {!enginesLoading && engineBrandLabel && (
+                        <span
+                          style={{
+                            fontSize: 10.5,
+                            fontWeight: 500,
+                            padding: "1.5px 7px",
+                            borderRadius: 999,
+                            background: "var(--m-subtle)",
+                            color: "var(--m-ink-3)",
+                            flexShrink: 0,
+                          }}
+                        >
+                          {engineBrandLabel}
+                        </span>
+                      )}
+                    </div>
+                    <ChevronDown size={14} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />
+                  </button>
+                </div>
+
+                {/* 4-Tab Compact Living Avatar Editor (形状 | 纹路 | 颜色 | 配饰) */}
                 <LivingAvatarEditor
                   compact
+                  tabbed
                   seed="mobile-create-bot"
                   name={botName.trim() || "Bot"}
                   shape={botShape}
@@ -970,172 +1050,175 @@ export function CreateGroupOrBotSheet({
                   onChangeShape={setBotShape}
                   onChangeColor={setBotColor}
                 />
-              </div>
 
-              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                <div style={{ fontSize: 12, fontWeight: 600, color: "var(--m-ink-2)" }}>
-                  本地已连接引擎与模型
-                </div>
+                <button
+                  type="button"
+                  disabled={!botName.trim() || !activeEngine || !selectedModelId || submittingBot}
+                  onClick={() => void handleCreateBot()}
+                  className="tp-tap"
+                  style={{
+                    marginTop: 2,
+                    height: 44,
+                    borderRadius: 999,
+                    border: "none",
+                    background: "var(--m-capsule-bg)",
+                    color: "var(--m-capsule-ink)",
+                    fontSize: 14.5,
+                    fontWeight: 650,
+                    opacity: botName.trim() && activeEngine && selectedModelId && !submittingBot ? 1 : 0.4,
+                  }}
+                >
+                  {submittingBot ? "正在创建…" : "创建机器人"}
+                </button>
 
-                {enginesLoading ? (
+                {/* Clean Modal Model Selector */}
+                {modelPickerOpen && (
                   <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 8,
-                      padding: "14px 12px",
-                      borderRadius: 12,
-                      border: "1px solid var(--m-border)",
-                      color: "var(--m-ink-3)",
-                      fontSize: 13,
-                    }}
+                    className="tp-sheet-backdrop"
+                    onClick={() => setModelPickerOpen(false)}
+                    style={{ zIndex: 140 }}
                   >
-                    <Loader2 size={15} className="animate-spin" />
-                    <span>正在检测本机已连接引擎…</span>
-                  </div>
-                ) : connectedEngines.length === 0 ? (
-                  <div
-                    style={{
-                      padding: "14px 13px",
-                      borderRadius: 12,
-                      border: "1px solid var(--m-border)",
-                      color: "var(--m-ink-2)",
-                      fontSize: 13,
-                      lineHeight: 1.5,
-                    }}
-                  >
-                    未绑定模型：暂未检测到本地已连接的 AI 引擎。请先在桌面端登录或配置 ChatGPT / Claude / Gemini / Grok 后再新建机器人。
-                  </div>
-                ) : (
-                  <>
-                    <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-                      {connectedEngines.map((eng) => {
-                        const isSelected = activeEngine?.engine === eng.engine;
-                        const engBrand = engineToBrand(eng.engine);
-                        const displayLabel = engBrand ? brandDisplayName(engBrand) : eng.label;
-                        const isAntigravity = eng.engine === "antigravity" || eng.engine === "antigravity-acp";
-                        return (
-                          <button
-                            key={eng.engine}
-                            type="button"
-                            onClick={() => {
-                              setSelectedEngineId(eng.engine);
-                              setSelectedModelId(eng.defaultModel || eng.models?.[0]?.id || "");
-                            }}
-                            className="tp-tap"
-                            style={{
-                              height: 32,
-                              minHeight: 32,
-                              padding: "0 12px",
-                              borderRadius: 999,
-                              border: isSelected ? "1px solid var(--m-ink)" : "1px solid var(--m-border)",
-                              background: isSelected ? "var(--m-capsule-bg)" : "var(--m-surface)",
-                              color: isSelected ? "var(--m-capsule-ink)" : "var(--m-ink)",
-                              fontSize: 12.5,
-                              fontWeight: isSelected ? 500 : 400,
-                              gap: 5,
-                            }}
-                          >
-                            {engBrand ? (
-                              <BrandLogoIcon brand={engBrand} size={13} />
-                            ) : (
-                              <span
-                                style={{
-                                  width: 6,
-                                  height: 6,
-                                  borderRadius: 999,
-                                  background: isSelected ? "#4ADE80" : "#16A34A",
-                                }}
-                              />
-                            )}
-                            <span>{displayLabel}</span>
-                            {isAntigravity && (
-                              <span
-                                style={{
-                                  fontSize: 10,
-                                  fontWeight: 400,
-                                  opacity: 0.72,
-                                }}
-                              >
-                                Antigravity
-                              </span>
-                            )}
-                          </button>
-                        );
-                      })}
-                    </div>
+                    <div
+                      className="tp-sheet-panel tp-safe-bottom"
+                      onClick={(e) => e.stopPropagation()}
+                      style={{ maxHeight: "74vh" }}
+                    >
+                      <div
+                        className="tp-hairline-b"
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          padding: "13px 14px 11px 16px",
+                        }}
+                      >
+                        <span style={{ fontSize: 15, fontWeight: 650, color: "var(--m-ink)" }}>
+                          选择 AI 引擎与模型
+                        </span>
+                        <button
+                          type="button"
+                          aria-label="关闭模型选择"
+                          onClick={() => setModelPickerOpen(false)}
+                          className="tp-tap"
+                          style={{
+                            width: 30,
+                            minWidth: 30,
+                            height: 30,
+                            minHeight: 30,
+                            border: "none",
+                            background: "transparent",
+                            color: "var(--m-ink-3)",
+                          }}
+                        >
+                          <X size={17} />
+                        </button>
+                      </div>
 
-                    {activeEngineModels.length > 0 && (
-                      <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 2 }}>
-                        <div style={{ fontSize: 11.5, color: "var(--m-ink-3)" }}>
-                          选择 {activeEngine?.label} 模型
-                        </div>
-                        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                          {activeEngineModels.map((m) => {
-                            const selected = selectedModelId === m.id;
+                      <div className="tp-scroll-y" style={{ padding: 16, display: "flex", flexDirection: "column", gap: 12 }}>
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                          {connectedEngines.map((eng) => {
+                            const isSelected = activeEngine?.engine === eng.engine;
+                            const engBrand = engineToBrand(eng.engine);
+                            const displayLabel = engBrand ? brandDisplayName(engBrand) : eng.label;
+                            const isAntigravity = eng.engine === "antigravity" || eng.engine === "antigravity-acp";
                             return (
                               <button
-                                key={m.id}
+                                key={eng.engine}
                                 type="button"
-                                onClick={() => setSelectedModelId(m.id)}
+                                onClick={() => {
+                                  setSelectedEngineId(eng.engine);
+                                  setSelectedModelId(eng.defaultModel || eng.models?.[0]?.id || "");
+                                }}
+                                className="tp-tap"
                                 style={{
-                                  display: "flex",
-                                  alignItems: "center",
-                                  justifyContent: "space-between",
-                                  padding: "10px 12px",
-                                  borderRadius: 12,
-                                  border: selected ? "1px solid var(--m-ink)" : "1px solid var(--m-border)",
-                                  background: "var(--m-surface)",
-                                  color: "var(--m-ink)",
-                                  cursor: "pointer",
-                                  textAlign: "left",
+                                  height: 32,
+                                  minHeight: 32,
+                                  padding: "0 12px",
+                                  borderRadius: 999,
+                                  border: isSelected ? "1px solid var(--m-ink)" : "1px solid var(--m-border)",
+                                  background: isSelected ? "var(--m-capsule-bg)" : "var(--m-surface)",
+                                  color: isSelected ? "var(--m-capsule-ink)" : "var(--m-ink)",
+                                  fontSize: 12.5,
+                                  fontWeight: isSelected ? 550 : 450,
+                                  gap: 5,
                                 }}
                               >
-                                <div style={{ minWidth: 0 }}>
-                                  <div style={{ fontSize: 13.5, fontWeight: selected ? 650 : 500 }}>{m.label}</div>
-                                  <div
+                                {engBrand ? (
+                                  <BrandLogoIcon brand={engBrand} size={13} />
+                                ) : (
+                                  <span
                                     style={{
-                                      fontSize: 11,
-                                      fontFamily: "var(--font-mono)",
-                                      color: "var(--m-ink-3)",
-                                      marginTop: 1,
+                                      width: 6,
+                                      height: 6,
+                                      borderRadius: 999,
+                                      background: isSelected ? "#4ADE80" : "#16A34A",
                                     }}
-                                  >
-                                    {m.id}
-                                  </div>
-                                </div>
-                                {selected && <Check size={15} strokeWidth={2.3} style={{ flexShrink: 0 }} />}
+                                  />
+                                )}
+                                <span>{displayLabel}</span>
+                                {isAntigravity && (
+                                  <span style={{ fontSize: 10, fontWeight: 400, opacity: 0.72 }}>
+                                    Antigravity
+                                  </span>
+                                )}
                               </button>
                             );
                           })}
                         </div>
-                      </div>
-                    )}
-                  </>
-                )}
-              </div>
 
-              <button
-                type="button"
-                disabled={!botName.trim() || !activeEngine || !selectedModelId || submittingBot}
-                onClick={() => void handleCreateBot()}
-                className="tp-tap"
-                style={{
-                  marginTop: 4,
-                  height: 44,
-                  borderRadius: 999,
-                  border: "none",
-                  background: "var(--m-capsule-bg)",
-                  color: "var(--m-capsule-ink)",
-                  fontSize: 14.5,
-                  fontWeight: 650,
-                  opacity: botName.trim() && activeEngine && selectedModelId && !submittingBot ? 1 : 0.4,
-                }}
-              >
-                {submittingBot ? "正在创建…" : "创建机器人"}
-              </button>
-            </>
-          )}
+                        {activeEngineModels.length > 0 && (
+                          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                            {activeEngineModels.map((m) => {
+                              const selected = selectedModelId === m.id;
+                              return (
+                                <button
+                                  key={m.id}
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedModelId(m.id);
+                                    setModelPickerOpen(false);
+                                  }}
+                                  style={{
+                                    display: "flex",
+                                    alignItems: "center",
+                                    justifyContent: "space-between",
+                                    padding: "10px 12px",
+                                    borderRadius: 12,
+                                    border: selected ? "1px solid var(--m-ink)" : "1px solid var(--m-border)",
+                                    background: "var(--m-surface)",
+                                    color: "var(--m-ink)",
+                                    cursor: "pointer",
+                                    textAlign: "left",
+                                  }}
+                                >
+                                  <div style={{ minWidth: 0 }}>
+                                    <div style={{ fontSize: 13.5, fontWeight: selected ? 650 : 500 }}>
+                                      {m.label}
+                                    </div>
+                                    <div
+                                      style={{
+                                        fontSize: 11,
+                                        fontFamily: "var(--font-mono)",
+                                        color: "var(--m-ink-3)",
+                                        marginTop: 1,
+                                      }}
+                                    >
+                                      {m.id}
+                                    </div>
+                                  </div>
+                                  {selected && <Check size={15} strokeWidth={2.3} style={{ flexShrink: 0 }} />}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </>
+            );
+          })()}
 
           {/* FRIEND MODE */}
           {mode === "friend" && (

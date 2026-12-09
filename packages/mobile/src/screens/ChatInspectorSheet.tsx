@@ -3,8 +3,7 @@ import type {
   AgentWakeup,
   AppBootstrapSnapshot,
   ArtifactItem,
-  AssistantHeartbeatConfig,
-  DefaultResponderMode,
+  Bot,
   Group,
   GroupRecipientRouting,
   Project,
@@ -13,18 +12,20 @@ import type {
   TeamCustomPermission,
   ThreadSummary,
 } from "@3pace/shared";
-import { Badge, BotAvatar, PersonAvatar, SelectMenu, Switch } from "@3pace/ui";
+import { Badge, BotAvatar, PersonAvatar, Switch } from "@3pace/ui";
 import {
   Activity,
   ArrowUpRight,
   Bell,
   BellOff,
   Check,
+  EyeOff,
+  Layers,
   Loader2,
   Minimize2,
+  Minus,
   Pin,
   Plus,
-  RefreshCw,
   Repeat,
   Shield,
   Square,
@@ -58,19 +59,14 @@ export interface ChatInspectorSheetProps {
   discussionEnabled?: boolean;
   onToggleDiscussion?: (enabled: boolean) => void;
   onThreadCleared?: () => void;
+  onThreadHidden?: () => void;
   onGroupDeleted?: () => void;
   onClose: () => void;
 }
 
-const DEFAULT_HEARTBEAT_FALLBACK: AssistantHeartbeatConfig = {
-  enabled: false,
-  intervalMinutes: 30,
-  quietHoursStart: "23:00",
-  quietHoursEnd: "08:00",
-  includeRules: [],
-  excludeRules: [],
-  lastRunAt: null,
-  lastSummary: null,
+type BotWithRuntimeSettings = Bot & {
+  autoPatrolEnabled?: boolean;
+  maxConcurrency?: number;
 };
 
 function describeWakeupTrigger(w: AgentWakeup): string {
@@ -111,16 +107,14 @@ export function ChatInspectorSheet({
   onOpenThread,
   onJumpToMessage,
   onPreviewArtifact,
-  groupRouting,
-  onChangeGroupRouting,
   discussionEnabled = false,
   onToggleDiscussion,
   onThreadCleared,
+  onThreadHidden,
   onGroupDeleted,
   onClose,
 }: ChatInspectorSheetProps) {
-  const { locale, t } = useMobileI18n();
-  const isZhCn = locale.toLowerCase() === "zh-cn";
+  const { t } = useMobileI18n();
 
   const group: Group | undefined =
     thread.kind === "group"
@@ -138,11 +132,12 @@ export function ChatInspectorSheet({
     isFriendDm
       ? snapshot.friends.find((f) => f.id === thread.targetId || f.dmThreadId === thread.id)
       : undefined;
-  const assistantBotId = snapshot.me.assistantBotId ?? snapshot.bots[0]?.id;
+  const assistantBotId = snapshot.me.assistantBotId ?? null;
   const isPersonalAssistantDm =
     thread.kind === "bot_dm" &&
     Boolean(assistantBotId) &&
     (thread.targetId === assistantBotId || targetDmBot?.id === assistantBotId);
+  const targetDmBotExt = targetDmBot as BotWithRuntimeSettings | undefined;
 
   const [tab, setTab] = useState<"members" | "project" | "tasks" | "settings">("members");
   const [friendIds, setFriendIds] = useState<string[]>(group?.memberFriendIds ?? []);
@@ -238,30 +233,23 @@ export function ChatInspectorSheet({
   const [dismissedWakeupIds, setDismissedWakeupIds] = useState<Record<string, boolean>>({});
   const [stoppingTaskIds, setStoppingTaskIds] = useState<Record<string, boolean>>({});
 
-  // Personal Assistant Heartbeat state
-  const [heartbeat, setHeartbeat] = useState<AssistantHeartbeatConfig>(
-    () => snapshot.assistantHeartbeat ?? DEFAULT_HEARTBEAT_FALLBACK,
+  // Normal Bot DM: Auto-Patrol & Thread Concurrency Cap (default 1)
+  const [autoPatrolLocal, setAutoPatrolLocal] = useState<boolean>(
+    () => Boolean(targetDmBotExt?.autoPatrolEnabled),
   );
-  const [heartbeatSaving, setHeartbeatSaving] = useState(false);
-  const [heartbeatRunning, setHeartbeatRunning] = useState(false);
-  const [heartbeatRunNotice, setHeartbeatRunNotice] = useState<string | null>(null);
+  const [autoPatrolSaving, setAutoPatrolSaving] = useState(false);
+  const [maxConcurrencyLocal, setMaxConcurrencyLocal] = useState<number>(() => {
+    const raw = Number(targetDmBotExt?.maxConcurrency);
+    return Number.isFinite(raw) && raw >= 1 ? Math.min(8, Math.round(raw)) : 1;
+  });
+  const [maxConcurrencySaving, setMaxConcurrencySaving] = useState(false);
+  const [hidingThread, setHidingThread] = useState(false);
 
   useEffect(() => {
-    if (snapshot.assistantHeartbeat) {
-      setHeartbeat(snapshot.assistantHeartbeat);
-    }
-  }, [snapshot.assistantHeartbeat]);
-
-  useEffect(() => {
-    if (!isPersonalAssistantDm || tab !== "settings") return;
-    let active = true;
-    void api.fetchAssistantHeartbeat().then((cfg) => {
-      if (active && cfg) setHeartbeat(cfg);
-    });
-    return () => {
-      active = false;
-    };
-  }, [isPersonalAssistantDm, tab, api]);
+    setAutoPatrolLocal(Boolean(targetDmBotExt?.autoPatrolEnabled));
+    const raw = Number(targetDmBotExt?.maxConcurrency);
+    setMaxConcurrencyLocal(Number.isFinite(raw) && raw >= 1 ? Math.min(8, Math.round(raw)) : 1);
+  }, [targetDmBotExt?.id, targetDmBotExt?.autoPatrolEnabled, targetDmBotExt?.maxConcurrency]);
 
   useEffect(() => {
     setFriendIds(group?.memberFriendIds ?? []);
@@ -407,17 +395,6 @@ export function ChatInspectorSheet({
     await api.updateGroupMembers(group.id, { memberBotIds: next });
   };
 
-  const handleResponderChange = async (val: string) => {
-    if (!group) return;
-    const mode: DefaultResponderMode =
-      val === "auto"
-        ? { kind: "auto" }
-        : val === "mention_only"
-          ? { kind: "mention_only" }
-          : { kind: "bot", botId: val };
-    await api.updateGroupMembers(group.id, { defaultResponder: mode });
-  };
-
   const handleSaveGroupName = async () => {
     if (!group || nameSaving) return;
     const trimmed = groupNameDraft.trim();
@@ -471,62 +448,50 @@ export function ChatInspectorSheet({
     }
   };
 
-  const handleToggleHeartbeat = async () => {
-    if (heartbeatSaving) return;
-    const nextEnabled = !heartbeat.enabled;
-    setHeartbeat((prev) => ({ ...prev, enabled: nextEnabled }));
-    setHeartbeatSaving(true);
+  const handleToggleAutoPatrol = async () => {
+    if (!targetDmBot || targetDmBot.isRemoteFriendBot || autoPatrolSaving) return;
+    const next = !autoPatrolLocal;
+    setAutoPatrolLocal(next);
+    setAutoPatrolSaving(true);
     try {
-      const updated = await api.updateAssistantHeartbeat({ enabled: nextEnabled });
-      if (updated) setHeartbeat(updated);
+      const ok = await api.updateBot(targetDmBot.id, { autoPatrolEnabled: next });
+      if (!ok) setAutoPatrolLocal(!next);
     } finally {
-      setHeartbeatSaving(false);
+      setAutoPatrolSaving(false);
     }
   };
 
-  const handleHeartbeatInterval = async (intervalMinutes: number) => {
-    if (heartbeatSaving || heartbeat.intervalMinutes === intervalMinutes) return;
-    setHeartbeat((prev) => ({ ...prev, intervalMinutes }));
-    setHeartbeatSaving(true);
+  const handleStepMaxConcurrency = async (delta: number) => {
+    if (!targetDmBot || targetDmBot.isRemoteFriendBot || maxConcurrencySaving) return;
+    const next = Math.max(1, Math.min(8, maxConcurrencyLocal + delta));
+    if (next === maxConcurrencyLocal) return;
+    const prev = maxConcurrencyLocal;
+    setMaxConcurrencyLocal(next);
+    setMaxConcurrencySaving(true);
     try {
-      const updated = await api.updateAssistantHeartbeat({ intervalMinutes });
-      if (updated) setHeartbeat(updated);
+      const ok = await api.updateBot(targetDmBot.id, { maxConcurrency: next });
+      if (!ok) setMaxConcurrencyLocal(prev);
     } finally {
-      setHeartbeatSaving(false);
+      setMaxConcurrencySaving(false);
     }
   };
 
-  const handleHeartbeatQuietHours = async (patch: { quietHoursStart?: string; quietHoursEnd?: string }) => {
-    if (heartbeatSaving) return;
-    const nextStart = patch.quietHoursStart ?? heartbeat.quietHoursStart ?? "23:00";
-    const nextEnd = patch.quietHoursEnd ?? heartbeat.quietHoursEnd ?? "08:00";
-    setHeartbeat((prev) => ({ ...prev, quietHoursStart: nextStart, quietHoursEnd: nextEnd }));
-    setHeartbeatSaving(true);
+  const handleHideThread = async () => {
+    if (hidingThread || isPersonalAssistantDm) return;
+    setHidingThread(true);
     try {
-      const updated = await api.updateAssistantHeartbeat({
-        quietHoursStart: nextStart,
-        quietHoursEnd: nextEnd,
-      });
-      if (updated) setHeartbeat(updated);
-    } finally {
-      setHeartbeatSaving(false);
-    }
-  };
-
-  const handleRunHeartbeatNow = async () => {
-    if (heartbeatRunning) return;
-    setHeartbeatRunning(true);
-    setHeartbeatRunNotice(null);
-    try {
-      const res = await api.runAssistantHeartbeat();
-      if (res.config) setHeartbeat(res.config);
-      if (res.summary) {
-        setHeartbeatRunNotice(res.summary);
-      } else if (res.ok) {
-        setHeartbeatRunNotice("巡检已完成");
+      const ok = await api.updateThreadFlags(thread.id, { hidden: true });
+      if (ok) {
+        if (onThreadHidden) {
+          onThreadHidden();
+        } else if (onGroupDeleted) {
+          onGroupDeleted();
+        } else {
+          onClose();
+        }
       }
     } finally {
-      setHeartbeatRunning(false);
+      setHidingThread(false);
     }
   };
 
@@ -650,11 +615,6 @@ export function ChatInspectorSheet({
     await api.revertReviewDiff(diffId, decision);
   };
 
-  const responderValue =
-    group?.defaultResponder.kind === "bot"
-      ? group.defaultResponder.botId
-      : (group?.defaultResponder.kind ?? "auto");
-
   const isGroupOwner = Boolean(
     group && (!group.ownerNodeId || !snapshot.me.irohNodeId || group.ownerNodeId === snapshot.me.irohNodeId),
   );
@@ -697,6 +657,133 @@ export function ChatInspectorSheet({
             </button>
           </div>
         </div>
+
+        {/* Group Name at the VERY TOP of Group Sheet */}
+        {group && (
+          <div
+            className="tp-hairline-b"
+            style={{
+              padding: "10px 16px",
+              background: "var(--m-surface)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 6,
+            }}
+          >
+            <label style={{ fontSize: 11.5, fontWeight: 600, color: "var(--m-ink-3)" }}>群聊名称</label>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <input
+                value={groupNameDraft}
+                onChange={(e) => setGroupNameDraft(e.target.value)}
+                placeholder="输入群聊名称"
+                style={{
+                  flex: 1,
+                  minWidth: 0,
+                  height: 36,
+                  borderRadius: 11,
+                  padding: "0 11px",
+                  border: "1px solid var(--m-border)",
+                  background: "var(--m-canvas)",
+                  color: "var(--m-ink)",
+                  fontSize: 13.5,
+                  outline: "none",
+                }}
+              />
+              <button
+                type="button"
+                disabled={!groupNameDraft.trim() || nameSaving || groupNameDraft.trim() === group.name}
+                onClick={() => void handleSaveGroupName()}
+                className="tp-tap"
+                style={{
+                  height: 36,
+                  minHeight: 36,
+                  padding: "0 13px",
+                  borderRadius: 11,
+                  border: "none",
+                  background: "var(--m-capsule-bg)",
+                  color: "var(--m-capsule-ink)",
+                  fontSize: 12.5,
+                  fontWeight: 600,
+                  gap: 4,
+                  flexShrink: 0,
+                  opacity:
+                    !groupNameDraft.trim() || nameSaving || groupNameDraft.trim() === group.name
+                      ? 0.45
+                      : 1,
+                }}
+              >
+                {nameSaved && <Check size={12.5} />}
+                <span>{nameSaved ? "已保存" : nameSaving ? "保存中" : "保存"}</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Single Clean Bot Header Card for Bot DM (no duplicate bot card anywhere below!) */}
+        {!group && targetDmBot && (
+          <div
+            className="tp-hairline-b"
+            style={{
+              padding: "11px 16px",
+              background: "var(--m-surface)",
+              display: "flex",
+              alignItems: "center",
+              gap: 11,
+            }}
+          >
+            <BotAvatar bot={targetDmBot} size={38} showBusyDot />
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                <span style={{ fontSize: 14.5, fontWeight: 650, color: "var(--m-ink)" }}>
+                  {targetDmBot.name}
+                </span>
+                {isPersonalAssistantDm && (
+                  <span
+                    style={{
+                      fontSize: 10.5,
+                      fontWeight: 550,
+                      padding: "1.5px 7px",
+                      borderRadius: 999,
+                      background: "var(--m-subtle)",
+                      color: "var(--m-ink-2)",
+                      border: "0.5px solid var(--m-border)",
+                    }}
+                  >
+                    个人助理
+                  </span>
+                )}
+                {targetDmBot.isRemoteFriendBot === true && (
+                  <span
+                    style={{
+                      fontSize: 10.5,
+                      fontWeight: 500,
+                      padding: "1.5px 7px",
+                      borderRadius: 999,
+                      border: "0.5px solid var(--m-border)",
+                      background: "var(--m-subtle)",
+                      color: "var(--m-ink-2)",
+                    }}
+                  >
+                    来自 {targetDmBot.ownerName || "好友"}
+                  </span>
+                )}
+              </div>
+              <div
+                style={{
+                  fontSize: 11.5,
+                  color: "var(--m-ink-3)",
+                  marginTop: 2,
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {targetDmBot.title ? `${targetDmBot.title} · ` : ""}
+                {targetDmBot.model || targetDmBot.engine}
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* 4 Clean Tabs: 成员 · 规范 · 任务 · 设置 */}
         <div style={{ padding: "9px 16px" }} className="tp-hairline-b">
@@ -1088,47 +1175,6 @@ export function ChatInspectorSheet({
                           </div>
                           <div style={{ fontSize: 11, fontWeight: 400, color: "var(--m-ink-3)" }}>
                             {targetDmFriend.status === "online" ? "P2P 在线" : "离线"}
-                          </div>
-                        </div>
-                      </div>
-                    )}
-
-                    {targetDmBot && (
-                      <div
-                        style={{
-                          padding: "9px 11px",
-                          borderRadius: 13,
-                          border: "1px solid var(--m-border)",
-                          background: "var(--m-surface)",
-                          display: "flex",
-                          alignItems: "center",
-                          gap: 10,
-                        }}
-                      >
-                        <BotAvatar bot={targetDmBot} size={28} showBusyDot />
-                        <div style={{ flex: 1, minWidth: 0 }}>
-                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                            <span style={{ fontSize: 13.5, fontWeight: 500, color: "var(--m-ink)" }}>
-                              {targetDmBot.name}
-                            </span>
-                            {targetDmBot.isRemoteFriendBot === true && (
-                              <span
-                                style={{
-                                  fontSize: 10,
-                                  fontWeight: 400,
-                                  padding: "1px 6px",
-                                  borderRadius: 999,
-                                  border: "0.5px solid var(--m-border)",
-                                  background: "var(--m-subtle)",
-                                  color: "var(--m-ink-2)",
-                                }}
-                              >
-                                来自 {targetDmBot.ownerName || "好友"}
-                              </span>
-                            )}
-                          </div>
-                          <div style={{ fontSize: 11.5, fontWeight: 400, color: "var(--m-ink-3)", marginTop: 1 }}>
-                            {targetDmBot.model || targetDmBot.engine} · {targetDmBot.ownerDeviceName}
                           </div>
                         </div>
                       </div>
@@ -1935,87 +1981,11 @@ export function ChatInspectorSheet({
             </div>
           )}
 
-          {/* TAB 4: SETTINGS (NEW) */}
+          {/* TAB 4: SETTINGS */}
           {tab === "settings" && (
             <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-              {/* Group Name Rename */}
-              {group && (
-                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                  <label style={{ fontSize: 12, fontWeight: 650, color: "var(--m-ink-3)" }}>群聊名称</label>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                    <input
-                      value={groupNameDraft}
-                      onChange={(e) => setGroupNameDraft(e.target.value)}
-                      placeholder="输入群聊名称"
-                      style={{
-                        flex: 1,
-                        height: 38,
-                        borderRadius: 11,
-                        padding: "0 12px",
-                        border: "1px solid var(--m-border)",
-                        background: "var(--m-surface)",
-                        color: "var(--m-ink)",
-                        fontSize: 14,
-                        outline: "none",
-                      }}
-                    />
-                    <button
-                      type="button"
-                      disabled={!groupNameDraft.trim() || nameSaving}
-                      onClick={() => void handleSaveGroupName()}
-                      className="tp-tap"
-                      style={{
-                        height: 38,
-                        minHeight: 38,
-                        padding: "0 14px",
-                        borderRadius: 11,
-                        border: "none",
-                        background: "var(--m-capsule-bg)",
-                        color: "var(--m-capsule-ink)",
-                        fontSize: 13,
-                        fontWeight: 600,
-                        gap: 4,
-                        opacity: !groupNameDraft.trim() || nameSaving ? 0.45 : 1,
-                      }}
-                    >
-                      {nameSaved && <Check size={13} />}
-                      <span>{nameSaved ? "已保存" : nameSaving ? "保存中" : "保存"}</span>
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {/* Default Responder Selector */}
-              {group && (
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 10,
-                    padding: "10px 12px",
-                    borderRadius: 13,
-                    border: "1px solid var(--m-border)",
-                    background: "var(--m-surface)",
-                  }}
-                >
-                  <span style={{ fontSize: 13.5, fontWeight: 550, color: "var(--m-ink)" }}>默认主响应方</span>
-                  <SelectMenu
-                    value={responderValue}
-                    onChange={handleResponderChange}
-                    options={[
-                      { value: "auto", label: "自动路由" },
-                      { value: "mention_only", label: "仅 @提及" },
-                      ...snapshot.bots
-                        .filter((b) => botIds.includes(b.id))
-                        .map((b) => ({ value: b.id, label: b.name })),
-                    ]}
-                  />
-                </div>
-              )}
-
-              {/* Clean Grouped Collaboration Settings (mirrors Desktop) */}
-              {!isFriendDm && (
+              {/* Clean Grouped Collaboration Settings (mirrors Desktop; Routing Rules removed) */}
+              {!isFriendDm && (onToggleDiscussion || group) && (
                 <div
                   style={{
                     borderRadius: 16,
@@ -2037,52 +2007,6 @@ export function ChatInspectorSheet({
                   >
                     协作与工作流
                   </div>
-
-                  {/* Routing Mode (Groups) */}
-                  {group && onChangeGroupRouting && (
-                    <div
-                      className="tp-hairline-t"
-                      style={{
-                        padding: "11px 13px",
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 8,
-                      }}
-                    >
-                      <div style={{ fontSize: 13, fontWeight: 550, color: "var(--m-ink)" }}>响应路由</div>
-                      <div style={{ display: "flex", gap: 6 }}>
-                        {(
-                          [
-                            { value: "by_member", label: "按成员匹配" },
-                            { value: "auto", label: "自动匹配" },
-                            { value: "mention_only", label: "仅 @ 触发" },
-                          ] as const
-                        ).map((opt) => {
-                          const active = (groupRouting ?? group.recipientRouting ?? "by_member") === opt.value;
-                          return (
-                            <button
-                              key={opt.value}
-                              type="button"
-                              onClick={() => onChangeGroupRouting(opt.value)}
-                              style={{
-                                flex: 1,
-                                height: 32,
-                                borderRadius: 10,
-                                border: active ? "1px solid var(--m-ink)" : "1px solid var(--m-border)",
-                                background: active ? "var(--m-capsule-bg)" : "var(--m-canvas)",
-                                color: active ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
-                                fontSize: 12,
-                                fontWeight: active ? 600 : 450,
-                                cursor: "pointer",
-                              }}
-                            >
-                              {opt.label}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
 
                   {/* Discuss / Execute Mode */}
                   {onToggleDiscussion && (
@@ -2262,55 +2186,267 @@ export function ChatInspectorSheet({
                 </div>
               )}
 
-              {/* Pin Conversation Toggle */}
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 12,
-                  padding: "11px 12px",
-                  borderRadius: 13,
-                  border: "1px solid var(--m-border)",
-                  background: "var(--m-surface)",
-                }}
-              >
-                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <Pin size={15} style={{ color: "var(--m-ink-2)" }} />
-                  <span style={{ fontSize: 13.5, fontWeight: 500, color: "var(--m-ink)" }}>
-                    {t("settings.pin_chat", "置顶聊天")}
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={pinnedLocal}
-                  onClick={() => void handleTogglePin()}
+              {/* Normal Bot DM: Auto-Patrol & Thread Cap (hidden for Personal Assistant) */}
+              {thread.kind === "bot_dm" && targetDmBot && !isPersonalAssistantDm && !targetDmBot.isRemoteFriendBot && (
+                <div
                   style={{
-                    width: 44,
-                    height: 26,
-                    borderRadius: 999,
-                    border: "none",
-                    padding: 3,
-                    background: pinnedLocal ? "var(--m-capsule-bg)" : "var(--m-subtle)",
-                    display: "inline-flex",
-                    alignItems: "center",
-                    justifyContent: pinnedLocal ? "flex-end" : "flex-start",
-                    cursor: "pointer",
-                    transition: "background-color 140ms ease",
+                    borderRadius: 16,
+                    border: "1px solid var(--m-border)",
+                    background: "var(--m-surface)",
+                    overflow: "hidden",
+                    display: "flex",
+                    flexDirection: "column",
                   }}
                 >
-                  <span
+                  <div
                     style={{
-                      width: 20,
-                      height: 20,
-                      borderRadius: 999,
-                      background: pinnedLocal ? "var(--m-capsule-ink)" : "var(--m-surface)",
-                      boxShadow: "0 1px 3px rgba(0, 0, 0, 0.2)",
+                      padding: "10px 13px 6px",
+                      fontSize: 11.5,
+                      fontWeight: 650,
+                      color: "var(--m-ink-3)",
+                      letterSpacing: "0.02em",
                     }}
-                  />
+                  >
+                    运行与巡检
+                  </div>
+
+                  {/* Auto-Patrol Toggle */}
+                  <div
+                    className="tp-hairline-t"
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 12,
+                      padding: "11px 13px",
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                      <Activity size={15} strokeWidth={1.85} style={{ color: "var(--m-ink-2)", flexShrink: 0 }} />
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 13.5, fontWeight: 550, color: "var(--m-ink)" }}>
+                          自动巡检
+                        </div>
+                        <div style={{ fontSize: 11, color: "var(--m-ink-3)", marginTop: 1 }}>
+                          定时检查负责的任务与项目状态并主动汇报
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={autoPatrolLocal}
+                      disabled={autoPatrolSaving}
+                      onClick={() => void handleToggleAutoPatrol()}
+                      style={{
+                        width: 44,
+                        height: 26,
+                        borderRadius: 999,
+                        border: "none",
+                        padding: 3,
+                        background: autoPatrolLocal ? "var(--m-capsule-bg)" : "var(--m-subtle)",
+                        display: "inline-flex",
+                        alignItems: "center",
+                        justifyContent: autoPatrolLocal ? "flex-end" : "flex-start",
+                        cursor: autoPatrolSaving ? "wait" : "pointer",
+                        transition: "background-color 140ms ease",
+                        opacity: autoPatrolSaving ? 0.6 : 1,
+                        flexShrink: 0,
+                      }}
+                    >
+                      <span
+                        style={{
+                          width: 20,
+                          height: 20,
+                          borderRadius: 999,
+                          background: autoPatrolLocal ? "var(--m-capsule-ink)" : "var(--m-surface)",
+                          boxShadow: "0 1px 3px rgba(0, 0, 0, 0.2)",
+                        }}
+                      />
+                    </button>
+                  </div>
+
+                  {/* Thread Concurrency Cap Stepper (default 1) */}
+                  <div
+                    className="tp-hairline-t"
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 12,
+                      padding: "11px 13px",
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                      <Layers size={15} strokeWidth={1.85} style={{ color: "var(--m-ink-2)", flexShrink: 0 }} />
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 13.5, fontWeight: 550, color: "var(--m-ink)" }}>
+                          线程上限
+                        </div>
+                        <div style={{ fontSize: 11, color: "var(--m-ink-3)", marginTop: 1 }}>
+                          同时处理的并发任务数（默认 1）
+                        </div>
+                      </div>
+                    </div>
+                    <div
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 6,
+                        padding: 3,
+                        borderRadius: 999,
+                        border: "1px solid var(--m-border)",
+                        background: "var(--m-canvas)",
+                        flexShrink: 0,
+                      }}
+                    >
+                      <button
+                        type="button"
+                        aria-label="减少线程上限"
+                        disabled={maxConcurrencySaving || maxConcurrencyLocal <= 1}
+                        onClick={() => void handleStepMaxConcurrency(-1)}
+                        className="tp-tap"
+                        style={{
+                          width: 26,
+                          minWidth: 26,
+                          height: 26,
+                          minHeight: 26,
+                          borderRadius: 999,
+                          border: "none",
+                          background: "var(--m-subtle)",
+                          color: "var(--m-ink)",
+                          opacity: maxConcurrencySaving || maxConcurrencyLocal <= 1 ? 0.35 : 1,
+                        }}
+                      >
+                        <Minus size={12.5} />
+                      </button>
+                      <span
+                        className="tp-tabular"
+                        style={{
+                          minWidth: 22,
+                          textAlign: "center",
+                          fontSize: 13,
+                          fontWeight: 650,
+                          color: "var(--m-ink)",
+                        }}
+                      >
+                        {maxConcurrencyLocal}
+                      </span>
+                      <button
+                        type="button"
+                        aria-label="增加线程上限"
+                        disabled={maxConcurrencySaving || maxConcurrencyLocal >= 8}
+                        onClick={() => void handleStepMaxConcurrency(1)}
+                        className="tp-tap"
+                        style={{
+                          width: 26,
+                          minWidth: 26,
+                          height: 26,
+                          minHeight: 26,
+                          borderRadius: 999,
+                          border: "none",
+                          background: "var(--m-subtle)",
+                          color: "var(--m-ink)",
+                          opacity: maxConcurrencySaving || maxConcurrencyLocal >= 8 ? 0.35 : 1,
+                        }}
+                      >
+                        <Plus size={12.5} />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Pin Conversation Toggle (hidden on Personal Assistant DM — built-in default) */}
+              {!isPersonalAssistantDm && (
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 12,
+                    padding: "11px 12px",
+                    borderRadius: 13,
+                    border: "1px solid var(--m-border)",
+                    background: "var(--m-surface)",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <Pin size={15} style={{ color: "var(--m-ink-2)" }} />
+                    <span style={{ fontSize: 13.5, fontWeight: 500, color: "var(--m-ink)" }}>
+                      {t("settings.pin_chat", "置顶聊天")}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={pinnedLocal}
+                    onClick={() => void handleTogglePin()}
+                    style={{
+                      width: 44,
+                      height: 26,
+                      borderRadius: 999,
+                      border: "none",
+                      padding: 3,
+                      background: pinnedLocal ? "var(--m-capsule-bg)" : "var(--m-subtle)",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      justifyContent: pinnedLocal ? "flex-end" : "flex-start",
+                      cursor: "pointer",
+                      transition: "background-color 140ms ease",
+                    }}
+                  >
+                    <span
+                      style={{
+                        width: 20,
+                        height: 20,
+                        borderRadius: 999,
+                        background: pinnedLocal ? "var(--m-capsule-ink)" : "var(--m-surface)",
+                        boxShadow: "0 1px 3px rgba(0, 0, 0, 0.2)",
+                      }}
+                    />
+                  </button>
+                </div>
+              )}
+
+              {/* Hide Conversation (不显示该聊天 — hidden on Personal Assistant DM) */}
+              {!isPersonalAssistantDm && (
+                <button
+                  type="button"
+                  disabled={hidingThread}
+                  onClick={() => void handleHideThread()}
+                  style={{
+                    width: "100%",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 12,
+                    padding: "11px 12px",
+                    borderRadius: 13,
+                    border: "1px solid var(--m-border)",
+                    background: "var(--m-surface)",
+                    color: "var(--m-ink)",
+                    cursor: hidingThread ? "wait" : "pointer",
+                    opacity: hidingThread ? 0.55 : 1,
+                    textAlign: "left",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                    <EyeOff size={15} style={{ color: "var(--m-ink-2)", flexShrink: 0 }} />
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 13.5, fontWeight: 500, color: "var(--m-ink)" }}>
+                        不显示该聊天
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--m-ink-3)", marginTop: 1 }}>
+                        从消息列表暂时隐藏，不删除历史记录
+                      </div>
+                    </div>
+                  </div>
+                  <span style={{ fontSize: 12, color: "var(--m-ink-3)", flexShrink: 0 }}>
+                    {hidingThread ? "处理中…" : "隐藏"}
+                  </span>
                 </button>
-              </div>
+              )}
 
               {/* Group Mute (群免打扰) Toggle */}
               {thread.kind === "group" && (
@@ -2367,200 +2503,6 @@ export function ChatInspectorSheet({
                       }}
                     />
                   </button>
-                </div>
-              )}
-
-              {/* Personal Assistant Proactive Heartbeat (ONLY on Personal Assistant DM) */}
-              {isPersonalAssistantDm && (
-                <div
-                  style={{
-                    borderRadius: 13,
-                    border: "1px solid var(--m-border)",
-                    background: "var(--m-surface)",
-                    padding: "12px",
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 10,
-                  }}
-                >
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-                      <Activity size={15} strokeWidth={1.85} style={{ color: "var(--m-ink-2)", flexShrink: 0 }} />
-                      <span style={{ fontSize: 13.5, fontWeight: 500, color: "var(--m-ink)" }}>
-                        {isZhCn ? "主动心跳" : t("settings.heartbeat", "Assistant Heartbeat")}
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={heartbeat.enabled}
-                      disabled={heartbeatSaving}
-                      onClick={() => void handleToggleHeartbeat()}
-                      style={{
-                        width: 44,
-                        height: 26,
-                        borderRadius: 999,
-                        border: "none",
-                        padding: 3,
-                        background: heartbeat.enabled ? "var(--m-capsule-bg)" : "var(--m-subtle)",
-                        display: "inline-flex",
-                        alignItems: "center",
-                        justifyContent: heartbeat.enabled ? "flex-end" : "flex-start",
-                        cursor: "pointer",
-                        transition: "background-color 140ms ease",
-                        opacity: heartbeatSaving ? 0.65 : 1,
-                        flexShrink: 0,
-                      }}
-                    >
-                      <span
-                        style={{
-                          width: 20,
-                          height: 20,
-                          borderRadius: 999,
-                          background: heartbeat.enabled ? "var(--m-capsule-ink)" : "var(--m-surface)",
-                          boxShadow: "0 1px 3px rgba(0, 0, 0, 0.2)",
-                        }}
-                      />
-                    </button>
-                  </div>
-
-                  <div style={{ fontSize: 12, fontWeight: 400, color: "var(--m-ink-3)", lineHeight: 1.45 }}>
-                    {t(
-                      "settings.heartbeat_desc",
-                      "按固定频率巡检收件箱与已连接渠道，仅汇总真正需要你处理的事项",
-                    )}
-                  </div>
-
-                  {/* Interval selector */}
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                    <span style={{ fontSize: 12, fontWeight: 400, color: "var(--m-ink-2)" }}>
-                      {t("settings.interval_minutes", "巡检间隔（分钟）")}
-                    </span>
-                    <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
-                      {[15, 30, 60, 120].map((min) => {
-                        const active = heartbeat.intervalMinutes === min;
-                        return (
-                          <button
-                            key={min}
-                            type="button"
-                            disabled={heartbeatSaving}
-                            onClick={() => void handleHeartbeatInterval(min)}
-                            className="tp-tap tp-tabular"
-                            style={{
-                              height: 26,
-                              minHeight: 26,
-                              padding: "0 9px",
-                              borderRadius: 999,
-                              border: active ? "1px solid var(--m-ink)" : "1px solid var(--m-border)",
-                              background: active ? "var(--m-capsule-bg)" : "var(--m-card-soft)",
-                              color: active ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
-                              fontSize: 11.5,
-                              fontWeight: active ? 500 : 400,
-                            }}
-                          >
-                            {min}m
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, fontSize: 12, color: "var(--m-ink-2)" }}>
-                    <span>{t("settings.quiet_hours", "免打扰时段")}</span>
-                    <div style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-                      <input
-                        type="time"
-                        aria-label="免打扰开始时间"
-                        disabled={heartbeatSaving}
-                        value={heartbeat.quietHoursStart || "23:00"}
-                        onChange={(e) => void handleHeartbeatQuietHours({ quietHoursStart: e.target.value })}
-                        className="tp-tabular"
-                        style={{
-                          height: 26,
-                          padding: "0 7px",
-                          borderRadius: 8,
-                          border: "1px solid var(--m-border)",
-                          background: "var(--m-card-soft)",
-                          color: "var(--m-ink)",
-                          fontSize: 11.5,
-                          fontWeight: 400,
-                          outline: "none",
-                        }}
-                      />
-                      <span style={{ color: "var(--m-ink-3)" }}>–</span>
-                      <input
-                        type="time"
-                        aria-label="免打扰结束时间"
-                        disabled={heartbeatSaving}
-                        value={heartbeat.quietHoursEnd || "08:00"}
-                        onChange={(e) => void handleHeartbeatQuietHours({ quietHoursEnd: e.target.value })}
-                        className="tp-tabular"
-                        style={{
-                          height: 26,
-                          padding: "0 7px",
-                          borderRadius: 8,
-                          border: "1px solid var(--m-border)",
-                          background: "var(--m-card-soft)",
-                          color: "var(--m-ink)",
-                          fontSize: 11.5,
-                          fontWeight: 400,
-                          outline: "none",
-                        }}
-                      />
-                    </div>
-                  </div>
-
-                  {/* Run Heartbeat Now trigger */}
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, paddingTop: 2 }}>
-                    <span className="tp-tabular" style={{ fontSize: 11.5, fontWeight: 400, color: "var(--m-ink-3)" }}>
-                      {heartbeat.lastRunAt ? `上次巡检 ${formatShortTime(heartbeat.lastRunAt)}` : "尚未运行巡检"}
-                    </span>
-                    <button
-                      type="button"
-                      disabled={heartbeatRunning}
-                      onClick={() => void handleRunHeartbeatNow()}
-                      className="tp-tap"
-                      style={{
-                        height: 30,
-                        minHeight: 30,
-                        padding: "0 12px",
-                        borderRadius: 999,
-                        border: "none",
-                        background: "var(--m-capsule-bg)",
-                        color: "var(--m-capsule-ink)",
-                        fontSize: 12,
-                        fontWeight: 500,
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: 5,
-                        opacity: heartbeatRunning ? 0.6 : 1,
-                      }}
-                    >
-                      {heartbeatRunning ? (
-                        <Loader2 size={12} className="animate-spin" />
-                      ) : (
-                        <RefreshCw size={12} strokeWidth={1.8} />
-                      )}
-                      <span>{isZhCn ? "立即巡检" : t("inbox.run_scan", "Scan Now")}</span>
-                    </button>
-                  </div>
-
-                  {(heartbeatRunNotice || heartbeat.lastSummary) && (
-                    <div
-                      style={{
-                        padding: "8px 10px",
-                        borderRadius: 10,
-                        background: "var(--m-card-soft)",
-                        border: "0.5px solid var(--m-hairline)",
-                        fontSize: 12,
-                        fontWeight: 400,
-                        color: "var(--m-ink-2)",
-                        lineHeight: 1.45,
-                      }}
-                    >
-                      {heartbeatRunNotice || heartbeat.lastSummary}
-                    </div>
-                  )}
                 </div>
               )}
 
@@ -2640,18 +2582,25 @@ export function ChatInspectorSheet({
                     display: "flex",
                     alignItems: "center",
                     justifyContent: "space-between",
-                    fontSize: 13.5,
-                    fontWeight: 550,
+                    gap: 10,
                     cursor: "pointer",
+                    textAlign: "left",
                     opacity: compacting ? 0.6 : 1,
                   }}
                 >
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                    <Minimize2 size={15} style={{ color: "var(--m-ink-2)" }} />
-                    <span>压缩上下文</span>
-                  </span>
-                  <span style={{ fontSize: 12, color: compactedHint ? "#16A34A" : "var(--m-ink-3)" }}>
-                    {compacting ? "压缩中…" : compactedHint ? "已压缩" : "整理长对话摘要"}
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                    <Minimize2 size={15} style={{ color: "var(--m-ink-2)", flexShrink: 0 }} />
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 13.5, fontWeight: 550, color: "var(--m-ink)" }}>
+                        压缩上下文
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--m-ink-3)", marginTop: 1, lineHeight: 1.35 }}>
+                        对话达到上下文窗口 75% 时自动压缩摘要，不会删除聊天记录
+                      </div>
+                    </div>
+                  </div>
+                  <span style={{ fontSize: 12, fontWeight: 500, color: compactedHint ? "#16A34A" : "var(--m-ink-3)", flexShrink: 0 }}>
+                    {compacting ? "压缩中…" : compactedHint ? "已压缩" : "立即压缩"}
                   </span>
                 </button>
               )}

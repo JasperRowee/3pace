@@ -4530,10 +4530,17 @@ export function ChatMessageItem({
     !chainInterviewSession &&
     !skill &&
     !presentation.isStopped;
+  const isAllChainTaskCardsTerminal =
+    isTerminalTaskCard ||
+    (chainTaskCards.length > 0 &&
+      chainTaskCards.every(
+        (t) => t.card.phase === "completed" || t.card.phase === "cancelled",
+      ));
   // Unified Hot Bubble stays hot while ANY item inside the chain is streaming, running a workflow/subtask,
   // running a tool/loop, awaiting approval, or the tail bot is still actively working on this turn.
   const isUnifiedHot =
     !presentation.isStopped &&
+    !(isAllChainTaskCardsTerminal && !anyChainStreaming && !hasRunningToolLive && !isApprovalState) &&
     (isConfirmBeforeRender ||
       anyChainStreaming ||
       hasRunningToolLive ||
@@ -5451,13 +5458,13 @@ export function ChatMessageItem({
         }}
         style={{
           padding: 0,
-          paddingTop: 2,
+          paddingBottom: 2,
           border: "none",
           background: "transparent",
           flexShrink: 0,
           cursor: senderBot && onOpenBotProfile ? "pointer" : "default",
           display: "inline-flex",
-          alignSelf: "flex-start",
+          alignSelf: "flex-end",
         }}
       >
         <BotAvatar bot={senderBot} size={28} showBusyDot={isUnifiedHot} />

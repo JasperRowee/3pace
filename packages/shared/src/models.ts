@@ -388,6 +388,10 @@ export interface Bot {
   /** Thinking effort level for CLI / reasoning models */
   /** Native model thinking/reasoning effort level (model-specific values) */
   effortLevel?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+  /** Max concurrent turns for this bot (default 1 for normal bots; primary assistant is unlimited) */
+  maxConcurrency?: number;
+  /** Whether proactive auto-patrol is enabled for this bot */
+  autoPatrolEnabled?: boolean;
   currentActivity?: string | null;
   dmThreadId: string;
   createdAt: number;
@@ -822,6 +826,12 @@ export interface ThreadSummary {
   loopEnabled?: boolean;
   /** Max loop rounds (default 10; null = unlimited) */
   loopMaxRounds?: number | null;
+  /** Non-destructive compacted context summary for fresh CLI sessions */
+  contextSummary?: string | null;
+  /** Timestamp when thread context was last compacted */
+  compactedAt?: number | null;
+  /** Message ID up to which older messages were summarized into contextSummary */
+  compactedUpToMessageId?: string | null;
 }
 
 export interface FileContextCapsule {

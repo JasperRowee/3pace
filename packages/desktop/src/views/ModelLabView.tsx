@@ -31,9 +31,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { type ModelLabCandidateInput, desktopApi } from "../lib/api.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
 import { ArenaV2Workspace } from "./modellab/ArenaV2Workspace.tsx";
+import { CompetitiveArenaDeck } from "./modellab/CompetitiveArenaDeck.tsx";
 import { BrandLogo } from "./studio/BrandLogo.tsx";
 
-type ModelLabTab = "domain_scoreboard" | "tier_routing" | "blind_arena";
+type ModelLabTab = "arena" | "rankings" | "history" | "domain_scoreboard" | "tier_routing" | "blind_arena";
 type ModelFamilyFilter =
   | "all"
   | "openai"
@@ -1346,7 +1347,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
 
   useEffect(() => {
     if (!pendingRun) return;
-    setTab("blind_arena");
+    setTab("arena");
     onConsumePendingRun?.();
   }, [pendingRun, onConsumePendingRun]);
 
@@ -2095,7 +2096,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
                 模型实验室
               </h1>
               <p className="mt-1.5" style={{ fontSize: 13, fontWeight: 400, color: "var(--ink-tertiary)" }}>
-                机构榜单作客观参考基准，按板块与档次配置路由顺位，在实验对比中盲测选型。
+                2D 实时盲评竞技场：同题实操对决、私人 ELO 排位与模型档次路由。
               </p>
             </div>
 
@@ -2126,7 +2127,8 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
               [
                 ["domain_scoreboard", "机构榜单"],
                 ["tier_routing", "档次路由"],
-                ["blind_arena", "实验对比"],
+                ["arena", "竞技场"],
+                ["history", "历史记录"],
               ] as const
             ).map(([val, label]) => (
               <button
@@ -2154,7 +2156,14 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
         style={{ scrollbarGutter: "stable" }}
       >
         <div className={`mx-auto flex w-full flex-col gap-5 pt-4 ${contentMaxWidthClass}`}>
-          {tab === "domain_scoreboard" ? (
+          {tab === "arena" || tab === "history" ? (
+            <CompetitiveArenaDeck
+              mode={tab}
+              models={snapshot.models}
+              onSwitchMode={(next) => setTab(next)}
+              onToast={(msg) => showToast(msg)}
+            />
+          ) : tab === "domain_scoreboard" ? (
             /* ============================================================= */
             /* TAB 1: PURE READ-ONLY LEADERBOARD                             */
             /* ============================================================= */

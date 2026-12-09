@@ -15,6 +15,8 @@ import {
   type ArenaV2Session,
   type Bot,
   type CoreWorkflowRhythm,
+  type DocItem,
+  type Message,
   type ScoreboardDomainId,
   compileSkillForModel,
 } from "@3pace/shared";
@@ -3347,4 +3349,556 @@ export function deleteArenaPromptBankItem(dataDir: string, id: string): boolean 
   if (next.length === existing.length) return false;
   writeCustomArenaPromptBank(dataDir, next);
   return true;
+}
+
+// ============================================================================
+// 2D Competitive Model Lab — Domain-Segmented ELO Leaderboard & Run Adoption
+// ============================================================================
+
+export type ModelLabLeaderboardDomain = "overall" | "coding" | "design" | "research";
+
+export interface ModelLabLeaderboardEntry {
+  modelId: string;
+  name: string;
+  engine: AiEngineId;
+  elo: number;
+  wins: number;
+  losses: number;
+  ties: number;
+  winRate: number;
+  avgLatencyMs: number;
+  matches: number;
+}
+
+export interface ModelLabLeaderboardResponse {
+  ok: true;
+  updatedAt: number;
+  totalRuns: number;
+  overall: ModelLabLeaderboardEntry[];
+  coding: ModelLabLeaderboardEntry[];
+  design: ModelLabLeaderboardEntry[];
+  research: ModelLabLeaderboardEntry[];
+  domains: Record<ModelLabLeaderboardDomain, ModelLabLeaderboardEntry[]>;
+}
+
+interface InternalEloBucket {
+  modelId: string;
+  name: string;
+  engine: AiEngineId;
+  elo: number;
+  wins: number;
+  losses: number;
+  ties: number;
+  matches: number;
+  totalLatencyMs: number;
+  latencySamples: number;
+}
+
+function classifyLeaderboardDomain(
+  domain?: string | null,
+  prompt?: string | null,
+  mediaKind?: string | null,
+): Exclude<ModelLabLeaderboardDomain, "overall"> {
+  const d = (domain ?? "").trim().toLowerCase();
+  if (
+    d === "coding" ||
+    d === "code" ||
+    d === "agent" ||
+    d === "engineering" ||
+    d === "debug" ||
+    d === "backend" ||
+    d === "mobile"
+  ) {
+    return "coding";
+  }
+  if (
+    d === "design" ||
+    d === "ui" ||
+    d === "frontend" ||
+    d === "creative" ||
+    d === "visual" ||
+    d === "image" ||
+    d === "video" ||
+    d === "media"
+  ) {
+    return "design";
+  }
+  if (
+    d === "research" ||
+    d === "reasoning" ||
+    d === "analysis" ||
+    d === "writing" ||
+    d === "docs" ||
+    d === "general"
+  ) {
+    return "research";
+  }
+  if (mediaKind === "code") return "coding";
+  if (mediaKind === "image" || mediaKind === "video") return "design";
+
+  const text = (prompt ?? "").toLowerCase();
+  if (/(ui|ux|design|css|figma|layout|poster|brand|配色|排版|界面|视觉|设计|海报|插画|落地页)/i.test(text)) {
+    return "design";
+  }
+  if (/(code|bug|refactor|typescript|python|rust|sql|api|algorithm|test|vitest|函数|代码|接口|算法|脚本|重构|调试)/i.test(text)) {
+    return "coding";
+  }
+  return "research";
+}
+
+function computeCandidateAverageScores(
+  judgeResults?: ModelLabJudgeResult[],
+): Map<string, number> {
+  const acc = new Map<string, number[]>();
+  for (const jr of judgeResults ?? []) {
+    if (!jr?.ok) continue;
+    for (const sc of jr.scores ?? []) {
+      if (typeof sc.score !== "number" || !Number.isFinite(sc.score)) continue;
+      const arr = acc.get(sc.candidateId) ?? [];
+      arr.push(sc.score);
+      acc.set(sc.candidateId, arr);
+    }
+  }
+  const avg = new Map<string, number>();
+  for (const [id, arr] of acc.entries()) {
+    if (arr.length > 0) {
+      avg.set(id, arr.reduce((s, v) => s + v, 0) / arr.length);
+    }
+  }
+  return avg;
+}
+
+export function computeModelLabLeaderboard(store: ThreePaceStore): ModelLabLeaderboardResponse {
+  const runs = listModelLabRuns(store.dataDir);
+  const arenaSessions = listArenaV2Sessions(store.dataDir);
+
+  const buckets: Record<ModelLabLeaderboardDomain, Map<string, InternalEloBucket>> = {
+    overall: new Map(),
+    coding: new Map(),
+    design: new Map(),
+    research: new Map(),
+  };
+
+  const getOrCreate = (
+    domain: ModelLabLeaderboardDomain,
+    engine: AiEngineId,
+    model: string,
+    name?: string,
+  ): InternalEloBucket => {
+    const cleanModel = (model || "").trim() || engine;
+    const key = `${engine}:${cleanModel}`;
+    const map = buckets[domain];
+    let entry = map.get(key);
+    if (!entry) {
+      entry = {
+        modelId: cleanModel,
+        name: (name || "").trim() || formatModelDisplayName(cleanModel) || cleanModel,
+        engine,
+        elo: 1200,
+        wins: 0,
+        losses: 0,
+        ties: 0,
+        matches: 0,
+        totalLatencyMs: 0,
+        latencySamples: 0,
+      };
+      map.set(key, entry);
+    } else if (name && name.trim() && entry.name === entry.modelId) {
+      entry.name = name.trim();
+    }
+    return entry;
+  };
+
+  interface NormalizedMatchContender {
+    engine: AiEngineId;
+    model: string;
+    name: string;
+    score: number | null;
+    ok: boolean;
+    latencyMs: number;
+  }
+
+  interface NormalizedMatch {
+    createdAt: number;
+    domain: Exclude<ModelLabLeaderboardDomain, "overall">;
+    contenders: NormalizedMatchContender[];
+  }
+
+  const allMatches: NormalizedMatch[] = [];
+
+  // 1. Model Lab classic arena runs
+  for (const run of runs) {
+    if (!Array.isArray(run.results) || run.results.length === 0) continue;
+    const scoreMap = computeCandidateAverageScores(run.judgeResults);
+    const domain = classifyLeaderboardDomain(run.domain, run.prompt, null);
+    const contenders: NormalizedMatchContender[] = run.results.map((r) => ({
+      engine: r.engine,
+      model: r.model,
+      name: r.label || formatModelDisplayName(r.model) || r.model,
+      score: scoreMap.has(r.id) ? scoreMap.get(r.id)! : null,
+      ok: Boolean(r.ok),
+      latencyMs: typeof r.durationMs === "number" && Number.isFinite(r.durationMs) ? Math.max(0, r.durationMs) : 0,
+    }));
+    allMatches.push({
+      createdAt: run.createdAt ?? 0,
+      domain,
+      contenders,
+    });
+  }
+
+  // 2. Arena v2 sessions (completed or scored)
+  for (const session of arenaSessions) {
+    if (!Array.isArray(session.contestants) || session.contestants.length === 0) continue;
+    const scoreAcc = new Map<string, number[]>();
+    for (const js of session.scores ?? []) {
+      if (typeof js.score !== "number" || !Number.isFinite(js.score)) continue;
+      const arr = scoreAcc.get(js.contestantId) ?? [];
+      arr.push(js.score);
+      scoreAcc.set(js.contestantId, arr);
+    }
+    const domain = classifyLeaderboardDomain(null, session.prompt, session.mediaKind);
+    const contenders: NormalizedMatchContender[] = session.contestants.map((c) => {
+      const rState = session.runs?.[c.id];
+      const scores = scoreAcc.get(c.id);
+      const avgScore =
+        scores && scores.length > 0 ? scores.reduce((a, b) => a + b, 0) / scores.length : null;
+      const durMs =
+        rState && typeof rState.durationMs === "number" && Number.isFinite(rState.durationMs) && rState.durationMs > 0
+          ? rState.durationMs
+          : rState && typeof rState.startedAt === "number" && typeof rState.completedAt === "number"
+            ? Math.max(0, rState.completedAt - rState.startedAt)
+            : 0;
+      return {
+        engine: c.engine,
+        model: c.model,
+        name: formatModelDisplayName(c.model) || c.model,
+        score: avgScore,
+        ok: rState ? rState.status === "done" : avgScore !== null,
+        latencyMs: durMs,
+      };
+    });
+    if (contenders.some((c) => c.ok || c.score !== null)) {
+      allMatches.push({
+        createdAt: session.createdAt ?? 0,
+        domain,
+        contenders,
+      });
+    }
+  }
+
+  // Process chronologically (oldest first) for stable ELO progression
+  allMatches.sort((a, b) => a.createdAt - b.createdAt);
+
+  const applyMatchToDomain = (
+    domain: ModelLabLeaderboardDomain,
+    contenders: NormalizedMatchContender[],
+  ) => {
+    for (const c of contenders) {
+      const bucket = getOrCreate(domain, c.engine, c.model, c.name);
+      if (c.latencyMs > 0) {
+        bucket.totalLatencyMs += c.latencyMs;
+        bucket.latencySamples += 1;
+      }
+    }
+    if (contenders.length < 2) return;
+    const kFactor = 32 / Math.max(1, contenders.length - 1);
+    for (let i = 0; i < contenders.length; i += 1) {
+      for (let j = i + 1; j < contenders.length; j += 1) {
+        const a = contenders[i]!;
+        const b = contenders[j]!;
+        if (`${a.engine}:${a.model}` === `${b.engine}:${b.model}`) continue;
+
+        let scoreA: number | null = null;
+        if (a.score !== null && b.score !== null) {
+          const diff = a.score - b.score;
+          scoreA = Math.abs(diff) <= 0.1 ? 0.5 : diff > 0 ? 1 : 0;
+        } else if (a.ok !== b.ok) {
+          scoreA = a.ok ? 1 : 0;
+        } else if (a.ok && b.ok) {
+          scoreA = 0.5;
+        }
+        if (scoreA === null) continue;
+
+        const bucketA = getOrCreate(domain, a.engine, a.model, a.name);
+        const bucketB = getOrCreate(domain, b.engine, b.model, b.name);
+        const expectedA = 1 / (1 + 10 ** ((bucketB.elo - bucketA.elo) / 400));
+        const expectedB = 1 - expectedA;
+        const scoreB = 1 - scoreA;
+
+        bucketA.elo += kFactor * (scoreA - expectedA);
+        bucketB.elo += kFactor * (scoreB - expectedB);
+        bucketA.matches += 1;
+        bucketB.matches += 1;
+        if (scoreA === 1) {
+          bucketA.wins += 1;
+          bucketB.losses += 1;
+        } else if (scoreA === 0) {
+          bucketA.losses += 1;
+          bucketB.wins += 1;
+        } else {
+          bucketA.ties += 1;
+          bucketB.ties += 1;
+        }
+      }
+    }
+  };
+
+  for (const m of allMatches) {
+    applyMatchToDomain("overall", m.contenders);
+    applyMatchToDomain(m.domain, m.contenders);
+  }
+
+  // Seed connected catalog models with base ELO 1200 into overall if not already present
+  const snapModels = store.getSnapshot().models ?? [];
+  for (const m of snapModels) {
+    if (!m.connected || !m.model) continue;
+    const key = `${m.engine}:${m.model}`;
+    if (!buckets.overall.has(key)) {
+      const entry = getOrCreate("overall", m.engine, m.model, m.displayName || m.model);
+      if (typeof m.avgDurationSec === "number" && m.avgDurationSec > 0) {
+        entry.totalLatencyMs = Math.round(m.avgDurationSec * 1000);
+        entry.latencySamples = 1;
+      }
+    }
+  }
+
+  const finalizeDomain = (domain: ModelLabLeaderboardDomain): ModelLabLeaderboardEntry[] =>
+    Array.from(buckets[domain].values())
+      .map((b) => {
+        const winRate =
+          b.matches > 0 ? Number(((b.wins + 0.5 * b.ties) / b.matches).toFixed(4)) : 0;
+        const avgLatencyMs =
+          b.latencySamples > 0 ? Math.round(b.totalLatencyMs / b.latencySamples) : 0;
+        return {
+          modelId: b.modelId,
+          name: b.name,
+          engine: b.engine,
+          elo: Math.round(b.elo),
+          wins: b.wins,
+          losses: b.losses,
+          ties: b.ties,
+          winRate,
+          avgLatencyMs,
+          matches: b.matches,
+        };
+      })
+      .sort((a, b) => {
+        if (b.elo !== a.elo) return b.elo - a.elo;
+        if (b.winRate !== a.winRate) return b.winRate - a.winRate;
+        if (b.matches !== a.matches) return b.matches - a.matches;
+        return a.avgLatencyMs - b.avgLatencyMs;
+      });
+
+  const overall = finalizeDomain("overall");
+  const coding = finalizeDomain("coding");
+  const design = finalizeDomain("design");
+  const research = finalizeDomain("research");
+
+  return {
+    ok: true,
+    updatedAt: Date.now(),
+    totalRuns: allMatches.length,
+    overall,
+    coding,
+    design,
+    research,
+    domains: { overall, coding, design, research },
+  };
+}
+
+export interface AdoptModelLabRunInput {
+  candidateId?: string;
+  mode?: "doc" | "thread" | "both";
+  threadId?: string | null;
+  projectId?: string | null;
+  title?: string;
+}
+
+export interface AdoptModelLabRunResult {
+  ok: boolean;
+  status: number;
+  error?: string;
+  runId?: string;
+  candidateId?: string;
+  model?: string;
+  engine?: AiEngineId;
+  docId?: string;
+  messageId?: string;
+}
+
+export function adoptModelLabRunOutput(
+  store: ThreePaceStore,
+  runId: string,
+  input: AdoptModelLabRunInput = {},
+): AdoptModelLabRunResult {
+  const cleanRunId = runId.trim();
+  if (!cleanRunId) {
+    return { ok: false, status: 400, error: "runId is required" };
+  }
+
+  let prompt = "";
+  let winnerId = "";
+  let winnerLabel = "";
+  let winnerModel = "";
+  let winnerEngine: AiEngineId = "codex";
+  let winnerOutput = "";
+
+  const classicRun = listModelLabRuns(store.dataDir).find((r) => r.id === cleanRunId);
+  if (classicRun) {
+    prompt = classicRun.prompt ?? "";
+    const scoreMap = computeCandidateAverageScores(classicRun.judgeResults);
+    let chosen: ModelLabArenaResultItem | undefined;
+    if (input.candidateId?.trim()) {
+      chosen = classicRun.results.find((r) => r.id === input.candidateId!.trim());
+    }
+    if (!chosen) {
+      const okCandidates = classicRun.results.filter((r) => r.ok && r.output?.trim());
+      if (okCandidates.length > 0) {
+        chosen = [...okCandidates].sort((a, b) => {
+          const sa = scoreMap.get(a.id) ?? -1;
+          const sb = scoreMap.get(b.id) ?? -1;
+          return sb - sa;
+        })[0];
+      } else {
+        chosen = classicRun.results.find((r) => r.output?.trim()) ?? classicRun.results[0];
+      }
+    }
+    if (!chosen || !chosen.output?.trim()) {
+      return { ok: false, status: 400, error: "No adoptable model output found in this run" };
+    }
+    winnerId = chosen.id;
+    winnerLabel = chosen.label || formatModelDisplayName(chosen.model) || chosen.model;
+    winnerModel = chosen.model;
+    winnerEngine = chosen.engine;
+    winnerOutput = chosen.output.trim();
+  } else {
+    const arenaSession = getArenaV2Session(store.dataDir, cleanRunId);
+    if (!arenaSession) {
+      return { ok: false, status: 404, error: `Model Lab run not found: ${cleanRunId}` };
+    }
+    prompt = arenaSession.prompt ?? "";
+    const scoreAcc = new Map<string, number[]>();
+    for (const js of arenaSession.scores ?? []) {
+      if (typeof js.score === "number" && Number.isFinite(js.score)) {
+        const arr = scoreAcc.get(js.contestantId) ?? [];
+        arr.push(js.score);
+        scoreAcc.set(js.contestantId, arr);
+      }
+    }
+    let chosenContestant = input.candidateId?.trim()
+      ? arenaSession.contestants.find((c) => c.id === input.candidateId!.trim())
+      : undefined;
+    if (!chosenContestant) {
+      const scored = arenaSession.contestants
+        .filter((c) => Boolean(arenaSession.runs?.[c.id]?.outputText?.trim()))
+        .sort((a, b) => {
+          const sa = scoreAcc.get(a.id);
+          const sb = scoreAcc.get(b.id);
+          const avgA = sa && sa.length > 0 ? sa.reduce((x, y) => x + y, 0) / sa.length : -1;
+          const avgB = sb && sb.length > 0 ? sb.reduce((x, y) => x + y, 0) / sb.length : -1;
+          return avgB - avgA;
+        });
+      chosenContestant = scored[0];
+    }
+    const chosenRun = chosenContestant ? arenaSession.runs?.[chosenContestant.id] : undefined;
+    if (!chosenContestant || !chosenRun?.outputText?.trim()) {
+      return { ok: false, status: 400, error: "No adoptable contestant output found in this session" };
+    }
+    winnerId = chosenContestant.id;
+    winnerLabel = formatModelDisplayName(chosenContestant.model) || chosenContestant.model;
+    winnerModel = chosenContestant.model;
+    winnerEngine = chosenContestant.engine;
+    winnerOutput = chosenRun.outputText.trim();
+  }
+
+  const targetThreadId = typeof input.threadId === "string" && input.threadId.trim() ? input.threadId.trim() : null;
+  const resolvedMode: "doc" | "thread" | "both" =
+    input.mode === "doc" || input.mode === "thread" || input.mode === "both"
+      ? input.mode
+      : targetThreadId
+        ? "thread"
+        : "doc";
+
+  if ((resolvedMode === "thread" || resolvedMode === "both") && !targetThreadId) {
+    return { ok: false, status: 400, error: "threadId is required when adopting into a thread" };
+  }
+
+  const now = Date.now();
+  const promptSnippet = prompt.replace(/\s+/g, " ").trim().slice(0, 48);
+  const docTitle =
+    (typeof input.title === "string" && input.title.trim()) ||
+    `Model Lab 采纳 · ${winnerLabel}${promptSnippet ? ` — ${promptSnippet}` : ""}`;
+  const targetProjectId =
+    typeof input.projectId === "string" && input.projectId.trim() ? input.projectId.trim() : null;
+
+  return store.mutate("model_lab_run_adopted", (snap, helpers): AdoptModelLabRunResult => {
+    let docId: string | undefined;
+    let messageId: string | undefined;
+
+    if (resolvedMode === "thread" || resolvedMode === "both") {
+      const thread = snap.threads.find((t) => t.id === targetThreadId);
+      if (!thread) {
+        return { ok: false, status: 404, error: `Thread not found: ${targetThreadId}` };
+      }
+      const msgText = `🏆 **Model Lab 优胜方案采纳**（${winnerLabel} / \`${winnerModel}\`）\n\n${winnerOutput}`;
+      const msg: Message = {
+        id: makeId("msg"),
+        threadId: thread.id,
+        role: "user",
+        senderUserId: snap.me.id,
+        senderName: snap.me.name,
+        kind: "text",
+        text: msgText,
+        createdAt: now,
+      };
+      (snap.messagesByThread[thread.id] ??= []).push(msg);
+      thread.hidden = false;
+      thread.lastMessagePreview = msgText.slice(0, 120);
+      thread.lastMessageAt = now;
+      helpers.emitMessage(msg);
+      messageId = msg.id;
+    }
+
+    if (resolvedMode === "doc" || resolvedMode === "both") {
+      const docContent = [
+        `# ${docTitle}`,
+        "",
+        `> 来源：Model Lab 盲评优胜采纳 · 模型：\`${winnerModel}\` (${winnerEngine})`,
+        ...(prompt.trim() ? ["", `**原始任务**：${prompt.trim()}`] : []),
+        "",
+        "---",
+        "",
+        winnerOutput,
+      ].join("\n");
+      const doc: DocItem = {
+        id: makeId("doc"),
+        title: docTitle,
+        kind: "doc",
+        ownerId: snap.me.id,
+        ownerName: snap.me.name,
+        ownerNodeId: snap.me.irohNodeId || null,
+        parentId: null,
+        projectId: targetProjectId,
+        visibility: targetProjectId ? "shared" : "private",
+        grants: [],
+        content: docContent,
+        createdBy: "person",
+        createdAt: now,
+        updatedAt: now,
+      };
+      snap.docs.unshift(doc);
+      docId = doc.id;
+    }
+
+    return {
+      ok: true,
+      status: 200,
+      runId: cleanRunId,
+      candidateId: winnerId,
+      model: winnerModel,
+      engine: winnerEngine,
+      ...(docId ? { docId } : {}),
+      ...(messageId ? { messageId } : {}),
+    };
+  });
 }

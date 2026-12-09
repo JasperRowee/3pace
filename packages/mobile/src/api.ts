@@ -2,6 +2,10 @@ import type {
   ActionCardPayload,
   AppBootstrapSnapshot,
   ApprovalReleasePolicy,
+  ArenaContestantSpec,
+  ArenaJudgeSpec,
+  ArenaMediaKind,
+  ArenaV2Session,
   AssistantHeartbeatConfig,
   Bot,
   BotCallPolicy,
@@ -94,8 +98,10 @@ export interface MobileModelLabLeaderboardEntry {
   model: string;
   engine?: string;
   label?: string;
+  elo?: number;
   wins?: number;
   losses?: number;
+  draws?: number;
   totalRuns?: number;
   winRate?: number;
   avgScore?: number;
@@ -103,6 +109,8 @@ export interface MobileModelLabLeaderboardEntry {
   intelligence?: number;
   coding?: number;
   speed?: number;
+  domain?: string;
+  domainScores?: Record<string, number>;
 }
 
 export interface MobileModelLabLeaderboardResponse {
@@ -515,6 +523,23 @@ export interface MobileApiClient {
   ) => Promise<{ ok: boolean; rule?: BotGuardrailRule; error?: string }>;
   deleteProjectGuardrail: (projectId: string, ruleId: string) => Promise<{ ok: boolean; error?: string }>;
   updateBotPolicy: (botId: string, callPolicy: BotCallPolicy) => Promise<boolean>;
+  updateBot: (
+    botId: string,
+    patch: {
+      name?: string;
+      title?: string;
+      autoPatrolEnabled?: boolean;
+      maxConcurrency?: number;
+      avatarShape?: string;
+      avatarColor?: string;
+      avatarUrl?: string | null;
+      avatarCrop?: Bot["avatarCrop"];
+      model?: string;
+      engine?: string;
+      effortLevel?: Bot["effortLevel"];
+      systemPrompt?: string;
+    },
+  ) => Promise<boolean>;
   updateBotAppearance: (
     botId: string,
     patch: {
@@ -535,6 +560,21 @@ export interface MobileApiClient {
   fetchDocsSlim: () => Promise<DocItem[] | null>;
   fetchModelLabRuns: () => Promise<MobileModelLabRun[]>;
   fetchModelLabLeaderboard: () => Promise<MobileModelLabLeaderboardResponse | null>;
+  fetchArenaSessions: () => Promise<ArenaV2Session[]>;
+  fetchArenaSession: (sessionId: string) => Promise<ArenaV2Session | null>;
+  createArenaSession: (payload: {
+    prompt: string;
+    mediaKind?: ArenaMediaKind | "auto";
+    contestants: ArenaContestantSpec[];
+    judges: ArenaJudgeSpec[];
+  }) => Promise<{ ok: boolean; session?: ArenaV2Session; error?: string }>;
+  submitArenaHumanScores: (
+    sessionId: string,
+    scores: Array<{ contestantId: string; score: number; comment?: string }>,
+  ) => Promise<{ ok: boolean; session?: ArenaV2Session; error?: string }>;
+  revealArenaSession: (
+    sessionId: string,
+  ) => Promise<{ ok: boolean; session?: ArenaV2Session; error?: string }>;
   addFriend: (payload: { name: string; irohNodeId: string; note?: string }) => Promise<boolean>;
   deleteFriend: (friendId: string) => Promise<boolean>;
   pickBotForMessage: (threadId: string, messageId: string, botId: string) => Promise<boolean>;
@@ -548,6 +588,8 @@ export interface MobileApiClient {
     ids?: string[];
     bucket?: "reminders" | "mailbox" | "all";
   }) => Promise<boolean>;
+  deleteInboxItem: (itemId: string) => Promise<boolean>;
+  clearReadInbox: () => Promise<{ ok: boolean; removedCount?: number }>;
   respondInboxItem: (itemId: string, action: "accept" | "ignore") => Promise<boolean>;
   submitInboxFeedback: (
     itemId: string,
@@ -558,6 +600,10 @@ export interface MobileApiClient {
     itemId: string,
     instruction: string,
   ) => Promise<{ ok: boolean; threadId?: string; error?: string }>;
+  sendInboxEmailReply: (
+    itemId: string,
+    payload: { body: string; subject?: string; to?: string },
+  ) => Promise<{ ok: boolean; messageId?: string; error?: string }>;
   fetchAssistantHeartbeat: () => Promise<AssistantHeartbeatConfig | null>;
   updateAssistantHeartbeat: (
     patch: Partial<AssistantHeartbeatConfig>,
@@ -2178,6 +2224,15 @@ export function createMobileApi(
       return res.ok;
     },
 
+    async updateBot(botId, patch) {
+      const res = await requestJson(`${base}/api/bots/${encodeURIComponent(botId)}`, {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      });
+      await refresh();
+      return res.ok;
+    },
+
     async updateBotAppearance(botId, patch) {
       const res = await requestJson(`${base}/api/bots/${encodeURIComponent(botId)}`, {
         method: "PATCH",
@@ -2248,6 +2303,65 @@ export function createMobileApi(
       );
       if (!res.ok || !res.data) return null;
       return res.data;
+    },
+
+    async fetchArenaSessions() {
+      const res = await requestJson<{ ok?: boolean; sessions?: ArenaV2Session[] }>(
+        `${base}/api/arena/sessions`,
+      );
+      return res.ok && Array.isArray(res.data?.sessions) ? res.data.sessions : [];
+    },
+
+    async fetchArenaSession(sessionId) {
+      const res = await requestJson<{ ok?: boolean; session?: ArenaV2Session }>(
+        `${base}/api/arena/sessions/${encodeURIComponent(sessionId)}`,
+      );
+      return res.ok && res.data?.session ? res.data.session : null;
+    },
+
+    async createArenaSession(payload) {
+      const res = await requestJson<{ ok?: boolean; session?: ArenaV2Session; error?: string }>(
+        `${base}/api/arena/sessions`,
+        {
+          method: "POST",
+          body: JSON.stringify(payload),
+        },
+      );
+      return {
+        ok: Boolean(res.ok && res.data?.ok !== false),
+        ...(res.data?.session ? { session: res.data.session } : {}),
+        ...(res.data?.error ? { error: res.data.error } : !res.ok ? { error: "发起盲评失败" } : {}),
+      };
+    },
+
+    async submitArenaHumanScores(sessionId, scores) {
+      const res = await requestJson<{ ok?: boolean; session?: ArenaV2Session; error?: string }>(
+        `${base}/api/arena/sessions/${encodeURIComponent(sessionId)}/human-scores`,
+        {
+          method: "POST",
+          body: JSON.stringify({ scores }),
+        },
+      );
+      return {
+        ok: Boolean(res.ok && res.data?.ok !== false),
+        ...(res.data?.session ? { session: res.data.session } : {}),
+        ...(res.data?.error ? { error: res.data.error } : !res.ok ? { error: "提交投票失败" } : {}),
+      };
+    },
+
+    async revealArenaSession(sessionId) {
+      const res = await requestJson<{ ok?: boolean; session?: ArenaV2Session; error?: string }>(
+        `${base}/api/arena/sessions/${encodeURIComponent(sessionId)}/reveal`,
+        {
+          method: "POST",
+          body: JSON.stringify({}),
+        },
+      );
+      return {
+        ok: Boolean(res.ok && res.data?.ok !== false),
+        ...(res.data?.session ? { session: res.data.session } : {}),
+        ...(res.data?.error ? { error: res.data.error } : !res.ok ? { error: "揭晓身份失败" } : {}),
+      };
     },
 
     async addFriend(payload) {
@@ -2350,6 +2464,29 @@ export function createMobileApi(
       return res.ok;
     },
 
+    async deleteInboxItem(itemId) {
+      const res = await requestJson(`${base}/api/inbox/${encodeURIComponent(itemId)}`, {
+        method: "DELETE",
+      });
+      await refresh();
+      return res.ok;
+    },
+
+    async clearReadInbox() {
+      const res = await requestJson<{ ok?: boolean; removedCount?: number }>(
+        `${base}/api/inbox/clear-read`,
+        {
+          method: "POST",
+          body: JSON.stringify({}),
+        },
+      );
+      await refresh();
+      return {
+        ok: Boolean(res.ok && res.data?.ok !== false),
+        ...(typeof res.data?.removedCount === "number" ? { removedCount: res.data.removedCount } : {}),
+      };
+    },
+
     async respondInboxItem(itemId, action) {
       const res = await requestJson(`${base}/api/inbox/${encodeURIComponent(itemId)}/respond`, {
         method: "POST",
@@ -2390,6 +2527,26 @@ export function createMobileApi(
           ? { error: res.data.error }
           : !res.ok
             ? { error: "起草回复失败" }
+            : {}),
+      };
+    },
+
+    async sendInboxEmailReply(itemId, payload) {
+      const res = await requestJson<{ ok?: boolean; messageId?: string; error?: string }>(
+        `${base}/api/inbox/${encodeURIComponent(itemId)}/reply-email`,
+        {
+          method: "POST",
+          body: JSON.stringify(payload),
+        },
+      );
+      if (res.ok) await refresh();
+      return {
+        ok: Boolean(res.ok && res.data?.ok !== false),
+        ...(res.data?.messageId ? { messageId: res.data.messageId } : {}),
+        ...(res.data?.error
+          ? { error: res.data.error }
+          : !res.ok
+            ? { error: "发送邮件失败" }
             : {}),
       };
     },

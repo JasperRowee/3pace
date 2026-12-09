@@ -37,6 +37,7 @@ import {
   type TurnCompleteInfo,
   type TurnWorkflowSnapshot,
   clearBotCliSessionsForThread,
+  getActiveAiRunCount,
   getActiveWorkerSnapshot,
   isThreadAiRunActive,
   isWorkflowOrchestratedTurn,
@@ -664,12 +665,47 @@ export function pickRespondingBot(
   return idleGroupBots[0] ?? groupBots[0] ?? snap.bots[0] ?? null;
 }
 
-// Per-Bot FIFO Turn Queue (zero cross-routing when busy)
+// Per-Bot FIFO Turn Queue (respects per-bot maxConcurrency; primary assistant is unlimited)
 const botTurnQueues = new Map<string, Array<() => Promise<void>>>();
-const activeBotTurns = new Set<string>();
+const activeBotTurnCounts = new Map<string, number>();
 const queuedTurnThreadMap = new WeakMap<() => Promise<void>, string>();
 const externalBusyWatchers = new Map<string, () => void>();
 const QUEUE_ACTIVITY_SUFFIX_RE = /\s*（排队\s*\+\d+）$/;
+
+function getActiveBotTurnCount(key: string): number {
+  return activeBotTurnCounts.get(key) ?? 0;
+}
+
+export function getBotMaxConcurrency(store: ThreePaceStore, botId: string): number {
+  if (isPrimaryAssistantBot(store, botId)) return Number.POSITIVE_INFINITY;
+  const bot = store.getSnapshot().bots.find((b) => b.id === botId);
+  const raw = bot?.maxConcurrency;
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    return Math.max(1, Math.min(10, Math.round(raw)));
+  }
+  return 1;
+}
+
+function isBotAtConcurrencyCapacity(
+  store: ThreePaceStore,
+  botId: string,
+  options?: { bypassStoreBusyCheck?: boolean; queueKey?: string },
+): boolean {
+  const effectiveQueueKey = options?.queueKey ?? botId;
+  const maxConc = effectiveQueueKey === botId ? getBotMaxConcurrency(store, botId) : 1;
+  if (!Number.isFinite(maxConc)) return false;
+  const localActive = getActiveBotTurnCount(effectiveQueueKey);
+  if (maxConc <= 1) {
+    const isRunnerActive = effectiveQueueKey === botId ? isThreadAiRunActive(undefined, botId) : false;
+    const isStoreBusy =
+      options?.bypassStoreBusyCheck || effectiveQueueKey !== botId
+        ? false
+        : Boolean(store.getSnapshot().bots.find((b) => b.id === botId)?.busy);
+    return localActive >= 1 || isRunnerActive || isStoreBusy;
+  }
+  const activeRunnerCount = effectiveQueueKey === botId ? getActiveAiRunCount(botId) : 0;
+  return Math.max(localActive, activeRunnerCount) >= maxConc;
+}
 
 function formatActivityWithQueue(current: string | null | undefined, queueLen: number): string | null {
   const base = (current ?? "").replace(QUEUE_ACTIVITY_SUFFIX_RE, "").trim();
@@ -704,44 +740,55 @@ function ensureExternalBusyWatcher(store: ThreePaceStore, botId: string): void {
       (evt.type === "stream_done" && evt.botId === botId) ||
       evt.type === "snapshot_updated";
     if (!shouldCheck) return;
-    if (activeBotTurns.has(botId) || isThreadAiRunActive(undefined, botId)) return;
-    const bot = store.getSnapshot().bots.find((b) => b.id === botId);
-    if (bot?.busy) return;
+    if (isBotAtConcurrencyCapacity(store, botId)) return;
     clearExternalBusyWatcher(botId);
     void drainBotTurnQueue(store, botId);
   });
   externalBusyWatchers.set(botId, unsub);
 }
 
-async function drainBotTurnQueue(store: ThreePaceStore, botId: string): Promise<void> {
-  if (activeBotTurns.has(botId)) return;
-  const queue = botTurnQueues.get(botId);
+async function drainBotTurnQueue(store: ThreePaceStore, queueKey: string, botIdForLimit?: string): Promise<void> {
+  const limitBotId = botIdForLimit ?? queueKey;
+  const maxConc = limitBotId === queueKey ? getBotMaxConcurrency(store, limitBotId) : 1;
+  const queue = botTurnQueues.get(queueKey);
   if (!queue || queue.length === 0) {
-    botTurnQueues.delete(botId);
-    clearExternalBusyWatcher(botId);
+    botTurnQueues.delete(queueKey);
+    clearExternalBusyWatcher(queueKey);
     return;
   }
 
-  activeBotTurns.add(botId);
-  const nextTask = queue.shift()!;
-  if (queue.length === 0) {
-    botTurnQueues.delete(botId);
-  }
-
-  try {
-    await nextTask();
-  } catch {
-    // Individual task failures must not stall subsequent FIFO turns
-  } finally {
-    activeBotTurns.delete(botId);
-    const remaining = botTurnQueues.get(botId);
-    if (remaining && remaining.length > 0) {
-      updateBotQueueActivity(store, botId);
-      void drainBotTurnQueue(store, botId);
-    } else {
-      botTurnQueues.delete(botId);
-      clearExternalBusyWatcher(botId);
+  while (getActiveBotTurnCount(queueKey) < maxConc && queue.length > 0) {
+    const nextTask = queue.shift()!;
+    if (queue.length === 0) {
+      botTurnQueues.delete(queueKey);
     }
+    const nextCount = getActiveBotTurnCount(queueKey) + 1;
+    activeBotTurnCounts.set(queueKey, nextCount);
+
+    void (async () => {
+      try {
+        await nextTask();
+      } catch {
+        // Individual task failures must not stall subsequent FIFO turns
+      } finally {
+        const after = Math.max(0, getActiveBotTurnCount(queueKey) - 1);
+        if (after === 0) {
+          activeBotTurnCounts.delete(queueKey);
+        } else {
+          activeBotTurnCounts.set(queueKey, after);
+        }
+        const remaining = botTurnQueues.get(queueKey);
+        if (remaining && remaining.length > 0) {
+          if (limitBotId === queueKey) {
+            updateBotQueueActivity(store, queueKey);
+          }
+          void drainBotTurnQueue(store, queueKey, limitBotId);
+        } else {
+          botTurnQueues.delete(queueKey);
+          clearExternalBusyWatcher(queueKey);
+        }
+      }
+    })();
   }
 }
 
@@ -768,13 +815,8 @@ export function enqueueBotTurn(
   }
 
   const effectiveQueueKey = options?.queueKey ?? botId;
-  const isLocallyActive = activeBotTurns.has(effectiveQueueKey);
-  const isRunnerActive = effectiveQueueKey === botId ? isThreadAiRunActive(undefined, botId) : false;
-  const isStoreBusy =
-    options?.bypassStoreBusyCheck || effectiveQueueKey !== botId
-      ? false
-      : Boolean(store.getSnapshot().bots.find((b) => b.id === botId)?.busy);
-  const isBusy = isLocallyActive || isRunnerActive || isStoreBusy;
+  const isLocallyActive = getActiveBotTurnCount(effectiveQueueKey) > 0;
+  const isBusy = isBotAtConcurrencyCapacity(store, botId, options);
 
   let queue = botTurnQueues.get(effectiveQueueKey);
   if (!queue) {
@@ -794,7 +836,7 @@ export function enqueueBotTurn(
     return { queued: true, queueLength: queue.length };
   }
 
-  void drainBotTurnQueue(store, effectiveQueueKey);
+  void drainBotTurnQueue(store, effectiveQueueKey, botId);
   return { queued: false, queueLength: botTurnQueues.get(effectiveQueueKey)?.length ?? 0 };
 }
 
@@ -1950,7 +1992,7 @@ export function dispatchIncomingPeerMessageToLocalBots(
   // Immediately push lightweight "accepted" (已接单) feedback back to remote peer(s)
   const acceptedAt = Date.now();
   for (const bot of availableBots) {
-    const isQueued = activeBotTurns.has(bot.id) || isThreadAiRunActive(undefined, bot.id);
+    const isQueued = isBotAtConcurrencyCapacity(store, bot.id, { bypassStoreBusyCheck: true });
     pushBotTurnStatusToP2pIfRegistered(store, {
       threadId,
       groupId: group.id,
@@ -2459,7 +2501,10 @@ function scheduleBotTurnWithHandoff(
         sessionRole?: "worker" | "front";
       }) => chain.customRunner!({ ...ctx, bot, threadId })
     : undefined;
-  const allowConcurrent = runOpts.allowConcurrentInThread || isPrimaryAssistantBot(store, bot.id);
+  const allowConcurrent =
+    runOpts.allowConcurrentInThread ||
+    isPrimaryAssistantBot(store, bot.id) ||
+    getBotMaxConcurrency(store, bot.id) > 1;
 
   enqueueBotTurn(store, bot.id, threadId, async () => {
     try {
@@ -4058,7 +4103,11 @@ export function postThreadMessage(
             userMsg,
             effectivePrompt: promptForBot,
             isGroup,
-            allowConcurrentInThread: respondingBots.length > 1 || isGroup || rb.id === snap.me.assistantBotId,
+            allowConcurrentInThread:
+              respondingBots.length > 1 ||
+              isGroup ||
+              rb.id === snap.me.assistantBotId ||
+              (typeof rb.maxConcurrency === "number" && rb.maxConcurrency > 1),
             taskLineId: createdTaskLine?.id ?? null,
             taskStepId: assignedStepId,
             senderUserId,
@@ -4265,11 +4314,19 @@ export function postThreadMessage(
       runPrompt = `${startedLoop.roundPrompt}\n\n${deferred.effectivePrompt}`;
     }
     const isAssistantBot = isPrimaryAssistantBot(store, deferred.bot.id);
+    const botMaxConcurrency = getBotMaxConcurrency(store, deferred.bot.id);
+    const canAcceptConcurrentInDm = isAssistantBot || botMaxConcurrency > 1;
+    const activeBotSlots = Math.max(
+      getActiveBotTurnCount(deferred.bot.id),
+      getActiveAiRunCount(deferred.bot.id),
+    );
     const isSpecialistBusyInSameThread =
       !isAssistantBot &&
-      (getActiveWorkerSnapshot(deferred.bot.id).active ||
-        isThreadAiRunActive(threadId, deferred.bot.id) ||
-        activeBotTurns.has(deferred.bot.id));
+      (botMaxConcurrency <= 1
+        ? getActiveWorkerSnapshot(deferred.bot.id).active ||
+          isThreadAiRunActive(threadId, deferred.bot.id) ||
+          getActiveBotTurnCount(deferred.bot.id) > 0
+        : activeBotSlots >= botMaxConcurrency);
 
     const immediatePlaceholder = scheduleBotTurnWithHandoff(
       store,
@@ -4278,7 +4335,7 @@ export function postThreadMessage(
       deferred.userMsg,
       {
         isGroup: deferred.isGroup,
-        allowConcurrentInThread: deferred.allowConcurrentInThread || deferred.isGroup || isAssistantBot,
+        allowConcurrentInThread: deferred.allowConcurrentInThread || deferred.isGroup || canAcceptConcurrentInDm,
         taskLineId: runTaskLineId,
         taskStepId: deferred.taskStepId,
         promptText: runPrompt,
@@ -5001,6 +5058,8 @@ export function retryOrEditThreadMessage(
   });
 }
 
+export const CONTEXT_COMPACT_DIVIDER_TEXT = "── 已压缩上下文以保持响应速度（历史聊天记录已完整保留）──";
+
 export function clearOrCompactThread(store: ThreePaceStore, threadId: string, mode: "clear" | "compact") {
   if (mode === "clear") {
     stopThreadAndClearQueues(store, threadId);
@@ -5014,32 +5073,70 @@ export function clearOrCompactThread(store: ThreePaceStore, threadId: string, mo
     if (mode === "clear") {
       snap.messagesByThread[threadId] = [];
       snap.needsYou = (snap.needsYou ?? []).filter((n) => n.threadId !== threadId);
+      thread.contextSummary = null;
+      thread.compactedAt = null;
+      thread.compactedUpToMessageId = null;
       thread.lastMessagePreview = "对话记录已清空";
       thread.unreadCount = 0;
       return { ok: true, mode, remaining: 0 };
     }
 
-    if (list.length <= 6) {
-      return { ok: true, mode, remaining: list.length };
+    // Non-destructive Claude Code-style compaction: NEVER delete visible chat history!
+    const nonDividerMsgs = list.filter((m) => !(m.role === "system" && m.text === CONTEXT_COMPACT_DIVIDER_TEXT));
+    if (nonDividerMsgs.length <= 6) {
+      return { ok: true, mode, remaining: list.length, compacted: false };
     }
 
-    const head = list.slice(0, -6);
-    const tail = list.slice(-6);
-    const highlights = head
+    const head = nonDividerMsgs.slice(0, -6);
+    const compactedUpTo = head[head.length - 1] ?? null;
+    const prevUpToId = thread.compactedUpToMessageId ?? null;
+    const prevIdx = prevUpToId ? head.findIndex((m) => m.id === prevUpToId) : -1;
+    const incrementalHead = prevIdx >= 0 ? head.slice(prevIdx + 1) : head;
+
+    const highlights = incrementalHead
       .filter((m) => m.role !== "system" && m.text.trim())
-      .slice(-8)
-      .map((m) => `${m.senderName || m.role}: ${m.text.replace(/\s+/g, " ").slice(0, 90)}`);
-    const summaryMsg: Message = {
+      .slice(-20)
+      .map((m) => `- ${m.senderName || m.role}: ${m.text.replace(/\s+/g, " ").trim().slice(0, 140)}`);
+
+    let nextSummary = highlights.join("\n");
+    if (prevIdx >= 0 && thread.contextSummary?.trim()) {
+      nextSummary = nextSummary
+        ? `${thread.contextSummary.trim()}\n${nextSummary}`
+        : thread.contextSummary.trim();
+    }
+    if (!nextSummary.trim()) {
+      nextSummary = `已归档前序 ${head.length} 条对话记录。`;
+    }
+    if (nextSummary.length > 2400) {
+      nextSummary = nextSummary.slice(-2400);
+    }
+
+    const now = Date.now();
+    thread.contextSummary = nextSummary;
+    thread.compactedAt = now;
+    thread.compactedUpToMessageId = compactedUpTo?.id ?? null;
+
+    const dividerMsg: Message = {
       id: makeId("msg"),
       threadId,
       role: "system",
       kind: "text",
-      text: `上下文已压缩（归档前序 ${head.length} 条消息） · 要点：${highlights.join(" ｜ ").slice(0, 320)}`,
-      createdAt: tail[0]?.createdAt ? tail[0].createdAt - 1 : Date.now(),
+      text: CONTEXT_COMPACT_DIVIDER_TEXT,
+      createdAt: now,
     };
-    snap.messagesByThread[threadId] = [summaryMsg, ...tail];
-    helpers.emitMessage(summaryMsg);
-    return { ok: true, mode, remaining: snap.messagesByThread[threadId]!.length };
+    list.push(dividerMsg);
+    snap.messagesByThread[threadId] = list;
+    helpers.emitMessage(dividerMsg);
+    return {
+      ok: true,
+      mode,
+      compacted: true,
+      remaining: list.length,
+      compactedCount: head.length,
+      contextSummary: thread.contextSummary,
+      compactedAt: thread.compactedAt,
+      compactedUpToMessageId: thread.compactedUpToMessageId,
+    };
   });
 }
 

@@ -35,6 +35,9 @@ import {
 } from "./docTemplates.ts";
 
 const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "webp", "gif", "svg", "bmp", "ico"]);
+const VIDEO_EXTS = new Set(["mp4", "mov", "webm", "m4v", "ogv"]);
+const AUDIO_EXTS = new Set(["mp3", "wav", "m4a", "ogg", "aac", "flac"]);
+const OFFICE_HTML_PREVIEW_EXTS = new Set(["docx", "doc", "rtf", "odt", "pptx"]);
 const TEXT_EXTS = new Set([
   "md",
   "markdown",
@@ -271,6 +274,86 @@ export function ArchiveFileViewer({
   const [entrySearch, setEntrySearch] = useState("");
   const [collapsedDirs, setCollapsedDirs] = useState<Set<string>>(() => new Set());
   const [selectedEntryPath, setSelectedEntryPath] = useState<string | null>(null);
+
+  // Office / rich document HTML preview state (.docx, .doc, .rtf, .odt, .pptx)
+  const fileMimeLower = (fileDoc.fileMime ?? "").toLowerCase();
+  const isOfficeHtmlPreview = !isZip && OFFICE_HTML_PREVIEW_EXTS.has(fileExt);
+  const isVideoFile = !isZip && (VIDEO_EXTS.has(fileExt) || fileMimeLower.startsWith("video/"));
+  const isAudioFile = !isZip && (AUDIO_EXTS.has(fileExt) || fileMimeLower.startsWith("audio/"));
+  const isImageFile = !isZip && (IMAGE_EXTS.has(fileExt) || fileMimeLower.startsWith("image/"));
+  const isPdfFile = !isZip && (fileExt === "pdf" || fileMimeLower === "application/pdf");
+  const isStandaloneTextFile = !isZip && TEXT_EXTS.has(fileExt);
+
+  const [officeHtmlPreview, setOfficeHtmlPreview] = useState<{
+    loading: boolean;
+    html: string | null;
+    error: string | null;
+  }>({ loading: false, html: null, error: null });
+
+  const [standaloneTextPreview, setStandaloneTextPreview] = useState<{
+    loading: boolean;
+    content: string | null;
+    error: string | null;
+  }>({ loading: false, content: null, error: null });
+
+  useEffect(() => {
+    if (!isOfficeHtmlPreview) {
+      setOfficeHtmlPreview({ loading: false, html: null, error: null });
+      return;
+    }
+    let cancelled = false;
+    setOfficeHtmlPreview({ loading: true, html: null, error: null });
+    void desktopApi
+      .fetchFilePreviewHtml({
+        docId: doc.id,
+        attachmentId: fileDoc.fileAttachmentId ?? undefined,
+      })
+      .then((res) => {
+      if (cancelled) return;
+      if (res.ok && res.html) {
+        setOfficeHtmlPreview({ loading: false, html: res.html, error: null });
+      } else {
+        setOfficeHtmlPreview({
+          loading: false,
+          html: null,
+          error: res.error ?? "暂时无法在线渲染此文档，可下载或在系统中打开查看。",
+        });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [doc.id, isOfficeHtmlPreview]);
+
+  useEffect(() => {
+    if (!isStandaloneTextFile || !rawFileUrl) {
+      setStandaloneTextPreview({ loading: false, content: null, error: null });
+      return;
+    }
+    const controller = new AbortController();
+    setStandaloneTextPreview({ loading: true, content: null, error: null });
+    void fetch(rawFileUrl, { signal: controller.signal })
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const text = await res.text();
+        if (controller.signal.aborted) return;
+        const maxChars = 250_000;
+        setStandaloneTextPreview({
+          loading: false,
+          content: text.length > maxChars ? `${text.slice(0, maxChars)}\n\n…（文件较大，已截断前 250,000 字符）` : text,
+          error: null,
+        });
+      })
+      .catch((err: unknown) => {
+        if (controller.signal.aborted) return;
+        setStandaloneTextPreview({
+          loading: false,
+          content: null,
+          error: err instanceof Error ? err.message : "读取文本内容失败",
+        });
+      });
+    return () => controller.abort();
+  }, [doc.id, isStandaloneTextFile, rawFileUrl]);
 
   // Selected entry text preview state
   const [textPreview, setTextPreview] = useState<{
@@ -951,6 +1034,154 @@ export function ArchiveFileViewer({
             </section>
           </div>
         )
+      ) : isOfficeHtmlPreview ? (
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden" style={{ background: "var(--bg-subtle)" }}>
+          {officeHtmlPreview.loading ? (
+            <div className="flex flex-1 items-center justify-center gap-2" style={{ fontSize: 13, color: "var(--ink-tertiary)" }}>
+              <Loader2 size={16} className="animate-spin" />
+              <span>正在转换并渲染文档预览…</span>
+            </div>
+          ) : officeHtmlPreview.html ? (
+            <div className="flex min-h-0 flex-1 flex-col items-center overflow-hidden p-5">
+              <div
+                className="flex h-full w-full max-w-[920px] flex-col overflow-hidden rounded-[14px] bg-white"
+                style={{
+                  border: "0.5px solid var(--edge-hairline)",
+                  boxShadow: "var(--shadow-sm)",
+                }}
+              >
+                <iframe
+                  title={fileName}
+                  sandbox="allow-same-origin"
+                  srcDoc={`<!doctype html><html><head><meta charset="utf-8"><style>body{margin:0;padding:32px 40px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Hiragino Sans GB",sans-serif;font-size:14.5px;line-height:1.7;color:#111827;background:#ffffff;word-break:break-word;}img{max-width:100%;height:auto;}table{border-collapse:collapse;width:100%;margin:12px 0;}th,td{border:1px solid #e5e7eb;padding:6px 10px;text-align:left;}h1,h2,h3,h4{color:#0f172a;margin-top:1.25em;}</style></head><body>${officeHtmlPreview.html}</body></html>`}
+                  className="h-full w-full flex-1 border-0 bg-white"
+                />
+              </div>
+            </div>
+          ) : (
+            <div className="flex flex-1 items-center justify-center p-8">
+              <div
+                className="flex w-full max-w-[420px] flex-col items-center gap-3.5 rounded-[20px] p-7 text-center"
+                style={{
+                  background: "var(--bg-elevated)",
+                  border: "0.5px solid var(--edge-hairline)",
+                  boxShadow: "var(--shadow-sm)",
+                }}
+              >
+                <HeaderIcon size={28} strokeWidth={1.55} style={{ color: "var(--ink-secondary)" }} />
+                <div style={{ fontSize: 14.5, fontWeight: 600, color: "var(--ink-primary)" }}>{fileName}</div>
+                <div style={{ fontSize: 12.5, color: "var(--ink-tertiary)", lineHeight: 1.6 }}>
+                  {officeHtmlPreview.error || "暂时无法在线预览该文档"}
+                </div>
+                <div className="mt-1 flex w-full items-center justify-center gap-2.5">
+                  <button
+                    type="button"
+                    disabled={!rawFileUrl}
+                    onClick={handleDownloadOriginal}
+                    className="tp-press inline-flex h-9 flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-[10px] border-0 px-4 disabled:opacity-45"
+                    style={{ background: "var(--ink-primary)", color: "var(--bg-canvas)", fontSize: 12.5, fontWeight: 550 }}
+                  >
+                    <Download size={14} strokeWidth={1.75} />
+                    <span>下载文件</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!rawFileUrl}
+                    onClick={handleOpenSystem}
+                    className="tp-press inline-flex h-9 flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-[10px] bg-transparent px-4 hover:bg-[var(--bg-subtle)] disabled:opacity-45"
+                    style={{ border: "0.5px solid var(--edge-hairline)", color: "var(--ink-primary)", fontSize: 12.5, fontWeight: 500 }}
+                  >
+                    <ExternalLink size={14} strokeWidth={1.7} />
+                    <span>系统打开</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      ) : isVideoFile && rawFileUrl ? (
+        <div className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-auto p-6" style={{ background: "var(--bg-subtle)" }}>
+          <video
+            controls
+            src={rawFileUrl}
+            className="max-h-full max-w-full rounded-[14px] bg-black"
+            style={{ boxShadow: "var(--shadow-sm)", border: "0.5px solid var(--edge-hairline)" }}
+          />
+        </div>
+      ) : isAudioFile && rawFileUrl ? (
+        <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-8" style={{ background: "var(--bg-subtle)" }}>
+          <div
+            className="flex w-full max-w-[460px] flex-col items-center gap-4 rounded-[20px] p-7 text-center"
+            style={{
+              background: "var(--bg-elevated)",
+              border: "0.5px solid var(--edge-hairline)",
+              boxShadow: "var(--shadow-sm)",
+            }}
+          >
+            <div
+              className="flex h-14 w-14 items-center justify-center rounded-[16px]"
+              style={{
+                background: "var(--bg-subtle)",
+                border: "0.5px solid var(--edge-hairline)",
+                color: "var(--ink-primary)",
+              }}
+            >
+              <HeaderIcon size={26} strokeWidth={1.55} />
+            </div>
+            <div className="w-full min-w-0">
+              <div className="truncate" style={{ fontSize: 15, fontWeight: 600, color: "var(--ink-primary)" }}>
+                {fileName}
+              </div>
+              <div className="tp-tabular mt-1" style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>
+                {fileSizeLabel || "音频文件"}
+              </div>
+            </div>
+            <audio controls src={rawFileUrl} className="w-full" />
+          </div>
+        </div>
+      ) : isPdfFile && rawFileUrl ? (
+        <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden" style={{ background: "var(--bg-subtle)" }}>
+          <iframe
+            src={rawFileUrl}
+            title={fileName}
+            className="h-full w-full flex-1 border-0"
+            style={{ background: "var(--bg-subtle)" }}
+          />
+        </div>
+      ) : isImageFile && rawFileUrl ? (
+        <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-6" style={{ background: "var(--bg-subtle)" }}>
+          <img
+            src={rawFileUrl}
+            alt={fileName}
+            className="max-h-full max-w-full rounded-[12px] object-contain"
+            style={{
+              background: "var(--bg-elevated)",
+              border: "0.5px solid var(--edge-hairline)",
+              boxShadow: "var(--shadow-sm)",
+            }}
+          />
+        </div>
+      ) : isStandaloneTextFile && rawFileUrl ? (
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden" style={{ background: "var(--bg-canvas)" }}>
+          {standaloneTextPreview.loading ? (
+            <div className="flex flex-1 items-center justify-center gap-2" style={{ fontSize: 12.5, color: "var(--ink-tertiary)" }}>
+              <Loader2 size={15} className="animate-spin" />
+              <span>正在读取文件内容…</span>
+            </div>
+          ) : standaloneTextPreview.error ? (
+            <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center">
+              <div style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}>无法预览文本内容</div>
+              <div style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>{standaloneTextPreview.error}</div>
+            </div>
+          ) : (
+            <pre
+              className="font-mono-code m-0 flex-1 overflow-auto p-6 whitespace-pre-wrap break-words"
+              style={{ fontSize: 12.5, lineHeight: 1.65, color: "var(--ink-primary)", tabSize: 2 }}
+            >
+              {standaloneTextPreview.content ?? ""}
+            </pre>
+          )}
+        </div>
       ) : (
         /* General non-zip file centered card */
         <div className="flex flex-1 items-center justify-center overflow-y-auto p-8" style={{ background: "var(--bg-subtle)" }}>

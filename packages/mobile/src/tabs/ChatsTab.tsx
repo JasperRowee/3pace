@@ -559,7 +559,8 @@ export function ChatsTab({
             <button
               type="button"
               onClick={() => {
-                if (assistantThread) openThreadAndMarkRead(assistantThread.id);
+                const targetThreadId = assistantThread?.id ?? assistantBot.dmThreadId;
+                if (targetThreadId) openThreadAndMarkRead(targetThreadId);
               }}
               className="tp-tap"
               style={{
@@ -583,7 +584,7 @@ export function ChatsTab({
                 textAlign: "center",
               }}
             >
-              <div style={{ position: "relative", display: "inline-flex" }}>
+              <div style={{ position: "relative", display: "inline-flex", pointerEvents: "none" }}>
                 <BotAvatar bot={assistantBot} size={52} showBusyDot />
                 {assistantThread && assistantThread.unreadCount > 0 && (
                   <span

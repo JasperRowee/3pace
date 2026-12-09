@@ -77,7 +77,8 @@ import {
 import { handlePluginsI18nGetRoute, handlePluginsI18nMutationRoute } from "./routes-plugins-i18n.ts";
 import { handleSettingsGetRoute, handleSettingsMutationRoute } from "./routes-settings.ts";
 import { handleVoiceAndUpdaterGetRoute, handleVoiceAndUpdaterMutationRoute } from "./routes-voice-updater.ts";
-import { loadAssistantHeartbeatConfig } from "./runtime/assistant-heartbeat.ts";
+import { loadAssistantHeartbeatConfig, normalizeInboxItemBucket } from "./runtime/assistant-heartbeat.ts";
+import { convertOfficeFileToHtml } from "./runtime/office-preview.ts";
 import {
   ArchiveViewerError,
   inferMimeTypeFromPath,
@@ -1640,6 +1641,11 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
 
       if ((method === "GET" || method === "HEAD") && pathname === "/api/files/raw") {
         await handleGetRawFile(store, url, req, res, p2pMiniApp.sync);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/files/preview-html") {
+        await handleGetPreviewHtml(store, url, res);
         return;
       }
 
@@ -3833,7 +3839,7 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
           const matchedApp = appSlug
             ? (snap.miniApps ?? []).find((a) => a.storeSlug === appSlug || a.id === appSlug)
             : undefined;
-          const nextItem: InboxItem = {
+          const nextItem = normalizeInboxItemBucket({
             id: makeId("inb"),
             kind: "script_routine_alert",
             title: title || summary.slice(0, 80),
@@ -3853,7 +3859,7 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
               threadId,
               attachmentPath,
             },
-          };
+          });
           (snap.inbox ??= []).unshift(nextItem);
           if (snap.inbox.length > 200) {
             snap.inbox.length = 200;
@@ -4266,6 +4272,7 @@ function getAllowedFileRoots(store: ThreePaceStore, options?: { includeUserCommo
     }
   };
   addRoot(store.dataDir);
+  addRoot(path.join(os.homedir(), ".harness3", "workbench"));
   const snap = store.getSnapshot();
   for (const folder of snap.mountedFolders) {
     addRoot(folder.rootPath);
@@ -4455,6 +4462,82 @@ function resolveSafeFileTarget(
     mimeHint,
     attachmentId: attachmentId || undefined,
   };
+}
+
+async function handleGetPreviewHtml(
+  store: ThreePaceStore,
+  url: URL,
+  res: ServerResponse,
+): Promise<void> {
+  const attachmentId = url.searchParams.get("attachmentId")?.trim() || undefined;
+  const docId = url.searchParams.get("docId")?.trim() || undefined;
+  const reqPath = url.searchParams.get("path")?.trim() || undefined;
+
+  if (!attachmentId && !docId && !reqPath) {
+    sendJson(res, 400, { ok: false, error: "attachmentId or docId is required" });
+    return;
+  }
+
+  let resolvedPath = "";
+  let displayName = "";
+
+  if (docId) {
+    const snap = store.getSnapshotReadOnly();
+    const doc = snap.docs.find((d) => d.id === docId);
+    if (!doc) {
+      sendJson(res, 404, { ok: false, error: `Document not found: ${docId}` });
+      return;
+    }
+
+    const docAttId = (doc.fileAttachmentId || doc.pdfAttachmentId || "").trim() || undefined;
+    const diskPathFromDoc = resolveDocAttachmentFilePath(store.dataDir, doc);
+    const artifactForDoc = !diskPathFromDoc
+      ? snap.artifacts.find((a) => a.docId === docId && a.localFilePath)
+      : undefined;
+
+    const candidatePath = diskPathFromDoc || artifactForDoc?.localFilePath || undefined;
+    if (!docAttId && !candidatePath) {
+      sendJson(res, 404, { ok: false, error: "Document has no previewable file on disk" });
+      return;
+    }
+
+    const safe = resolveSafeFileTarget(store, {
+      attachmentId: candidatePath ? undefined : docAttId,
+      reqPath: candidatePath,
+      includeUserCommonDirs: false,
+    });
+    if (!safe.ok) {
+      sendJson(res, safe.status, { ok: false, error: safe.error });
+      return;
+    }
+    resolvedPath = safe.realPath;
+    displayName = doc.fileName || doc.pdfFileName || doc.title || safe.displayName;
+  } else {
+    const safe = resolveSafeFileTarget(store, {
+      attachmentId,
+      reqPath,
+      includeUserCommonDirs: false,
+    });
+    if (!safe.ok) {
+      sendJson(res, safe.status, { ok: false, error: safe.error });
+      return;
+    }
+    resolvedPath = safe.realPath;
+    displayName = safe.displayName;
+  }
+
+  const converted = await convertOfficeFileToHtml(resolvedPath, displayName);
+  if (!converted.ok) {
+    sendJson(res, converted.status, { ok: false, error: converted.error });
+    return;
+  }
+
+  sendJson(res, 200, {
+    ok: true,
+    html: converted.html,
+    title: converted.title,
+    ext: converted.ext,
+  });
 }
 
 async function handleGetRawFile(

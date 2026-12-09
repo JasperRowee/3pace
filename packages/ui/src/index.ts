@@ -19,9 +19,11 @@ export {
   evalShapeRadius,
   getShapeRadii,
   getBodyTransformForAccessory,
+  isAuraAccessory,
   isHatAccessory,
   isOuterAccessory,
   radiiToPath,
+  renderLivingAuraSvg,
   renderLivingBgSvg,
   renderLivingFaceSvg,
   renderLivingHatSvg,
@@ -42,6 +44,7 @@ export {
   stepSpring,
   createThreePaceBotController,
   type BotPose,
+  type LivingAccessoriesInput,
   type LivingAccessory,
   type LivingBotSpecInput,
   type LivingFaceMode,
@@ -59,6 +62,14 @@ export {
   LivingAvatarEditor,
   type LivingAvatarEditorProps,
 } from "./LivingAvatarEditor";
+
+export {
+  ContactsNetworkGraph,
+  type ContactsNetworkGraphProps,
+  type NetworkBotNode,
+  type NetworkFriendNode,
+  type NetworkGroupCluster,
+} from "./ContactsNetworkGraph";
 
 export {
   GroupAvatar,

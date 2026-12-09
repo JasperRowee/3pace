@@ -62,6 +62,9 @@ export function deriveThreadTaskLines(
     if (t.threadId !== threadId) continue;
     merged.push(t);
     seenIds.add(t.id);
+    if (t.cardMessageId) {
+      seenIds.add(t.cardMessageId);
+    }
     if (t.liveTaskCard?.taskLineId) {
       seenIds.add(t.liveTaskCard.taskLineId);
     }

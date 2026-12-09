@@ -1,5 +1,6 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import fs from "node:fs";
+import { StringDecoder } from "node:string_decoder";
 import { type AiEngineId, type Bot, mapWorkflowEffortToNative } from "@3pace/shared";
 
 export interface StreamRunHandle {
@@ -438,6 +439,31 @@ export function dedupeRepeatedFinalText(raw: string): string {
       return normLeft;
     }
   }
+  // Anchor-based near-identical doubled reply check: catches long replies doubled when 1-2 chars
+  // differed between streamed deltas and final result (e.g. replacement char U+FFFD or punctuation).
+  if (trimmed.length >= 160) {
+    const anchorHead = trimmed.slice(0, 48).trim();
+    const anchorTail = trimmed.slice(-48).trim();
+    if (anchorHead.length >= 24 && anchorTail.length >= 24) {
+      const secondStart = trimmed.indexOf(anchorHead, Math.floor(trimmed.length * 0.35));
+      if (secondStart > 0 && secondStart <= Math.ceil(trimmed.length * 0.65)) {
+        const firstHalf = trimmed.slice(0, secondStart).trim();
+        const secondHalf = trimmed.slice(secondStart).trim();
+        const lenRatio = firstHalf.length / Math.max(1, secondHalf.length);
+        if (
+          lenRatio >= 0.9 &&
+          lenRatio <= 1.12 &&
+          firstHalf.endsWith(anchorTail) &&
+          secondHalf.endsWith(anchorTail)
+        ) {
+          const firstHasCorrupt = firstHalf.includes("\uFFFD");
+          const secondHasCorrupt = secondHalf.includes("\uFFFD");
+          if (firstHasCorrupt && !secondHasCorrupt) return secondHalf;
+          return firstHalf;
+        }
+      }
+    }
+  }
   return raw;
 }
 
@@ -485,6 +511,21 @@ export function mergeStreamTextChunk(
         const cutIdx = findNormalizedPrefixEndIndex(incoming, normAcc);
         const tail = cutIdx >= 0 ? incoming.slice(cutIdx) : "";
         return { next: incoming, delta: tail };
+      }
+      // Near-identical full-message replacement (e.g. final result.response after streamed deltas
+      // where 1-2 chars differed due to stream chunking or punctuation normalization).
+      if (isFullMessage && normAcc.length >= 80 && normInc.length >= 80) {
+        const lenRatio = normInc.length / Math.max(1, normAcc.length);
+        const headLen = Math.min(36, Math.floor(Math.min(normAcc.length, normInc.length) / 3));
+        if (
+          lenRatio >= 0.88 &&
+          lenRatio <= 1.15 &&
+          normAcc.slice(0, headLen) === normInc.slice(0, headLen) &&
+          normAcc.slice(-headLen) === normInc.slice(-headLen)
+        ) {
+          const preferIncoming = accumulated.includes("\uFFFD") && !incoming.includes("\uFFFD");
+          return { next: preferIncoming ? incoming : accumulated, delta: "" };
+        }
       }
     }
   }
@@ -1482,9 +1523,13 @@ export async function runCliEngine(
     };
     run.controller.signal.addEventListener("abort", onAbort, { once: true });
 
+    const stdoutDecoder = new StringDecoder("utf8");
+    const stderrDecoder = new StringDecoder("utf8");
+
     child.stdout.on("data", (buf: Buffer) => {
       options?.onActivity?.();
-      const text = buf.toString("utf8");
+      const text = stdoutDecoder.write(buf);
+      if (!text) return;
       if (engine === "gemini") {
         const merged = mergeStreamTextChunk(accumulated, text, engine);
         accumulated = merged.next;
@@ -1502,7 +1547,7 @@ export async function runCliEngine(
     });
     child.stderr.on("data", (buf: Buffer) => {
       options?.onActivity?.();
-      stderrText += buf.toString("utf8");
+      stderrText += stderrDecoder.write(buf);
     });
     child.on("error", (err) => {
       run.controller.signal.removeEventListener("abort", onAbort);
@@ -1510,6 +1555,18 @@ export async function runCliEngine(
     });
     child.on("close", (code) => {
       run.controller.signal.removeEventListener("abort", onAbort);
+      const tailOut = stdoutDecoder.end();
+      const tailErr = stderrDecoder.end();
+      if (tailErr) stderrText += tailErr;
+      if (tailOut) {
+        if (engine === "gemini") {
+          const merged = mergeStreamTextChunk(accumulated, tailOut, engine);
+          accumulated = merged.next;
+          if (merged.delta) onDelta(merged.delta);
+        } else {
+          stdoutBuf += tailOut;
+        }
+      }
       if (stdoutBuf.trim()) {
         handleLine(stdoutBuf);
       }

@@ -5,9 +5,6 @@ import {
   Check,
   Copy,
   Download,
-  ExternalLink,
-  FileCode2,
-  FileText,
   Forward,
   Loader2,
   Share2,
@@ -20,6 +17,8 @@ import {
 import { SwipeBackScreen } from "../components/SwipeBackScreen.tsx";
 import { buildMobileDownloadUrl, resolveMobileFileUrl, shareExternally } from "../lib/nativeShare.ts";
 import { copyMobileFilesToClipboard } from "../lib/mobileClipboard.ts";
+import { classifyUnifiedPreviewKind } from "../lib/nativeQuickLook.ts";
+import { MobileRichFileBody } from "./MobileRichFileBody.tsx";
 
 export interface MobileFilePreviewTarget {
   attachment?: ChatAttachment;
@@ -36,39 +35,11 @@ export interface MobileFilePreviewSheetProps {
   onClose: () => void;
 }
 
-const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i;
-const VIDEO_EXT_RE = /\.(mp4|mov|webm|m4v|ogv)$/i;
-const PDF_EXT_RE = /\.pdf$/i;
-const TEXT_EXT_RE =
-  /\.(md|markdown|txt|json|csv|tsv|xml|html?|css|scss|js|jsx|mjs|cjs|ts|tsx|py|rs|go|java|c|cpp|h|hpp|sh|zsh|bash|yaml|yml|toml|sql|log|ini|env)$/i;
-
 function formatBytes(bytes?: number): string {
   if (!bytes || !Number.isFinite(bytes) || bytes <= 0) return "";
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-}
-
-function classifyPreview(
-  name: string,
-  mimeType: string,
-  kindHint?: string,
-): "image" | "video" | "pdf" | "text" | "binary" {
-  const m = (mimeType || "").toLowerCase();
-  if (kindHint === "image" || m.startsWith("image/") || IMAGE_EXT_RE.test(name)) return "image";
-  if (m.startsWith("video/") || VIDEO_EXT_RE.test(name)) return "video";
-  if (m === "application/pdf" || PDF_EXT_RE.test(name)) return "pdf";
-  if (
-    m.startsWith("text/") ||
-    m.includes("json") ||
-    m.includes("xml") ||
-    m.includes("yaml") ||
-    m.includes("javascript") ||
-    TEXT_EXT_RE.test(name)
-  ) {
-    return "text";
-  }
-  return "binary";
 }
 
 export function MobileFilePreviewSheet({
@@ -122,10 +93,10 @@ export function MobileFilePreviewSheet({
 
   const previewKind = useMemo(() => {
     if (target?.localFilePath && !target.attachment && !target.artifact) {
-      const classified = classifyPreview(fileName, effectiveMime);
+      const classified = classifyUnifiedPreviewKind(fileName, effectiveMime);
       return classified === "binary" ? "text" : classified;
     }
-    return classifyPreview(fileName, effectiveMime, target?.attachment?.kind);
+    return classifyUnifiedPreviewKind(fileName, effectiveMime, target?.attachment?.kind);
   }, [fileName, effectiveMime, target?.attachment?.kind, target?.localFilePath, target?.attachment, target?.artifact]);
 
   useEffect(() => {
@@ -140,8 +111,15 @@ export function MobileFilePreviewSheet({
       try {
         // 0. Local file path (from intercepted Markdown links)
         if (target.localFilePath && !lookupId) {
-          const localKind = classifyPreview(fileName, initialMime, target.attachment?.kind);
-          if (localKind === "image" || localKind === "video" || localKind === "pdf") {
+          const localKind = classifyUnifiedPreviewKind(fileName, initialMime, target.attachment?.kind);
+          if (
+            localKind === "image" ||
+            localKind === "video" ||
+            localKind === "audio" ||
+            localKind === "pdf" ||
+            localKind === "office" ||
+            localKind === "archive"
+          ) {
             setMeta({
               ok: true,
               title: fileName,
@@ -184,7 +162,7 @@ export function MobileFilePreviewSheet({
         }
 
         // 2. If text-like and not loaded yet, fetch directly from attachment raw URL
-        const kind = classifyPreview(fileName, initialMime, target.attachment?.kind);
+        const kind = classifyUnifiedPreviewKind(fileName, initialMime, target.attachment?.kind);
         if (kind === "text") {
           if (target.attachment?.textPreview && !rawUrl) {
             setTextBody(target.attachment.textPreview);
@@ -456,100 +434,6 @@ export function MobileFilePreviewSheet({
             >
               <span>{error}</span>
             </div>
-          ) : previewKind === "image" && rawUrl ? (
-            <div
-              style={{
-                flex: 1,
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-                padding: 16,
-              }}
-            >
-              <img
-                src={rawUrl}
-                alt={fileName}
-                style={{
-                  maxWidth: "100%",
-                  maxHeight: "78vh",
-                  borderRadius: 12,
-                  border: "0.5px solid var(--m-border)",
-                  objectFit: "contain",
-                  display: "block",
-                }}
-              />
-            </div>
-          ) : previewKind === "video" && rawUrl ? (
-            <div
-              style={{
-                flex: 1,
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-                padding: 12,
-                background: "#0B0C0E",
-              }}
-            >
-              <video
-                src={rawUrl}
-                controls
-                playsInline
-                preload="metadata"
-                style={{
-                  width: "100%",
-                  maxWidth: "100%",
-                  maxHeight: "76vh",
-                  borderRadius: 12,
-                  background: "#000000",
-                  outline: "none",
-                  display: "block",
-                }}
-              />
-            </div>
-          ) : previewKind === "pdf" && rawUrl ? (
-            <div style={{ flex: 1, minHeight: 420, display: "flex", flexDirection: "column" }}>
-              <iframe
-                src={rawUrl}
-                title={fileName}
-                style={{
-                  flex: 1,
-                  width: "100%",
-                  minHeight: "74vh",
-                  border: "none",
-                  background: "#ffffff",
-                }}
-              />
-              <div
-                className="tp-hairline-t"
-                style={{
-                  padding: "10px 16px",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  background: "var(--m-surface)",
-                }}
-              >
-                <span style={{ fontSize: 12, color: "var(--m-ink-3)" }}>如 PDF 未完整渲染，可在系统浏览器打开</span>
-                <a
-                  href={downloadUrl || rawUrl}
-                  download={fileName}
-                  target="_blank"
-                  rel="noreferrer"
-                  style={{
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: 4,
-                    fontSize: 12,
-                    fontWeight: 500,
-                    color: "var(--m-ink)",
-                    textDecoration: "none",
-                  }}
-                >
-                  <span>下载原文件</span>
-                  <ExternalLink size={12} />
-                </a>
-              </div>
-            </div>
           ) : formattedText !== null ? (
             <div style={{ padding: "14px 16px 24px", display: "flex", flexDirection: "column", gap: 10 }}>
               {meta?.truncated && (
@@ -585,62 +469,17 @@ export function MobileFilePreviewSheet({
               </pre>
             </div>
           ) : (
-            <div
-              style={{
-                flex: 1,
-                padding: 28,
-                display: "flex",
-                flexDirection: "column",
-                alignItems: "center",
-                justifyContent: "center",
-                gap: 12,
-                textAlign: "center",
-              }}
-            >
-              <span
-                style={{
-                  width: 52,
-                  height: 52,
-                  borderRadius: 14,
-                  background: "var(--m-subtle)",
-                  display: "inline-flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                  color: "var(--m-ink-2)",
-                }}
-              >
-                {target.artifact ? <FileCode2 size={22} /> : <FileText size={22} />}
-              </span>
-              <div style={{ fontSize: 14.5, fontWeight: 500, color: "var(--m-ink)" }}>{fileName}</div>
-              <div style={{ fontSize: 12.5, color: "var(--m-ink-3)", maxWidth: 260, lineHeight: 1.5 }}>
-                暂不支持内嵌预览此二进制格式，你可以转发给好友或下载原文件。
-              </div>
-              {(downloadUrl || rawUrl) && (
-                <a
-                  href={downloadUrl || rawUrl}
-                  download={fileName}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="tp-tap"
-                  style={{
-                    marginTop: 4,
-                    height: 36,
-                    padding: "0 16px",
-                    borderRadius: 999,
-                    border: "0.5px solid var(--m-border)",
-                    background: "var(--m-surface)",
-                    color: "var(--m-ink)",
-                    fontSize: 13,
-                    fontWeight: 500,
-                    textDecoration: "none",
-                    gap: 6,
-                  }}
-                >
-                  <Download size={13.5} />
-                  <span>下载原文件</span>
-                </a>
-              )}
-            </div>
+            <MobileRichFileBody
+              apiBase={api.baseUrl}
+              fileName={fileName}
+              mimeType={effectiveMime}
+              kindHint={target.attachment?.kind}
+              rawUrl={rawUrl}
+              downloadUrl={downloadUrl || rawUrl}
+              attachmentId={target.attachment?.id || target.artifact?.id}
+              localFilePath={target.localFilePath}
+              sizeBytes={effectiveSize}
+            />
           )}
         </div>
 

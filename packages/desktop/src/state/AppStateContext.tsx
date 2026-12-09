@@ -369,6 +369,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
                   ];
             const cleanDonePreview = ev.text.replace(/\s+/g, " ").trim().slice(0, 120);
             const isLatestDone = nextMsgs.length > 0 && nextMsgs[nextMsgs.length - 1]!.id === ev.messageId;
+            const viewingNow = isViewingThreadNow(ev.threadId);
             const nextThreads =
               isLatestDone && cleanDonePreview
                 ? prev.threads.map((t) =>
@@ -377,6 +378,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
                           ...t,
                           lastMessagePreview: cleanDonePreview,
                           lastMessageAt: Math.max(t.lastMessageAt ?? 0, ev.at ?? Date.now()),
+                          unreadCount: viewingNow ? 0 : (t.unreadCount || 0) + 1,
                         }
                       : t,
                   )
@@ -386,7 +388,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
                 ? { ...b, busy: false, turnPhase: "idle" as const, activeThreadId: null }
                 : b,
             );
-            if (!isViewingThreadNow(ev.threadId) && ev.text.trim() && markNotifiedOnce(ev.messageId)) {
+            if (!viewingNow && ev.text.trim() && markNotifiedOnce(`${ev.messageId}:done`)) {
               const th = prev.threads.find((t) => t.id === ev.threadId);
               const senderName = bot?.name ?? "3pace AI";
               const cleanText = ev.text.replace(/\s+/g, " ").trim();
@@ -466,7 +468,11 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
               );
             } else if (incoming.kind === "task_card" || incoming.liveTaskCard) {
               const phase = String(incoming.liveTaskCard?.phase ?? "");
-              if (phase === "awaiting_approval" || phase === "failed") {
+              if (
+                phase === "awaiting_approval" ||
+                phase === "failed" ||
+                (phase === "completed" && !isViewingThreadNow(evThreadId))
+              ) {
                 if (markNotifiedOnce(`${incoming.id}:${phase}`)) {
                   const th = snapshotRef.current.threads.find((t) => t.id === evThreadId);
                   const leadBot = incoming.liveTaskCard?.leadBotId
@@ -480,11 +486,20 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
                   const title =
                     phase === "awaiting_approval"
                       ? `待你审批 · ${senderName}`
-                      : `任务执行失败 · ${senderName}`;
+                      : phase === "failed"
+                        ? `任务执行失败 · ${senderName}`
+                        : th?.kind === "group" && th.title
+                          ? th.title
+                          : senderName;
+                  const cleanCompletedText = (incoming.text ?? "").replace(/\s+/g, " ").trim();
                   const body =
                     phase === "awaiting_approval"
                       ? `${senderName} 提交了执行计划，待你审批`
-                      : incoming.liveTaskCard?.title || "任务执行失败";
+                      : phase === "failed"
+                        ? incoming.liveTaskCard?.title || "任务执行失败"
+                        : th?.kind === "group"
+                          ? `${senderName}：${cleanCompletedText || incoming.liveTaskCard?.title || "任务已完成"}`
+                          : cleanCompletedText || incoming.liveTaskCard?.title || "任务已完成";
                   fireDesktopNotification(title, body, () => {
                     setActiveSection("messages");
                     setActiveThreadId(evThreadId);
@@ -517,17 +532,35 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
             }
             setSnapshot((prev) => {
               const existing = prev.messagesByThread[evThreadId] ?? [];
+              const prevMsg = existing.find((m) => m.id === incoming.id);
+              const prevWasStreaming = Boolean((prevMsg as (Message & { streaming?: boolean }) | undefined)?.streaming);
+              const incomingStreaming = Boolean((incoming as Message & { streaming?: boolean }).streaming);
+              const prevPhase = String(prevMsg?.liveTaskCard?.phase ?? "");
+              const incomingPhase = String(incoming.liveTaskCard?.phase ?? "");
+              const justFinishedDraft =
+                incoming.role !== "user" &&
+                incoming.role !== "system" &&
+                incoming.senderUserId !== prev.me.id &&
+                ((prevWasStreaming && !incomingStreaming) ||
+                  (prevPhase !== "completed" && incomingPhase === "completed") ||
+                  (!prevMsg && !incomingStreaming));
+              const shouldBumpUnread = justFinishedDraft && !isViewingThreadNow(evThreadId);
               const nextMsgs = upsertMessageInThread(existing, incoming);
               const preview = buildThreadPreviewFromMessage(incoming);
               const isLatest = nextMsgs.length > 0 && nextMsgs[nextMsgs.length - 1]!.id === incoming.id;
               const nextThreads =
-                isLatest && preview
+                (isLatest && preview) || shouldBumpUnread
                   ? prev.threads.map((t) =>
                       t.id === evThreadId
                         ? {
                             ...t,
-                            lastMessagePreview: preview,
-                            lastMessageAt: Math.max(t.lastMessageAt ?? 0, incoming.createdAt ?? Date.now()),
+                            ...(isLatest && preview
+                              ? {
+                                  lastMessagePreview: preview,
+                                  lastMessageAt: Math.max(t.lastMessageAt ?? 0, incoming.createdAt ?? Date.now()),
+                                }
+                              : {}),
+                            ...(shouldBumpUnread ? { unreadCount: Math.max(1, (t.unreadCount || 0) + 1) } : {}),
                           }
                         : t,
                     )

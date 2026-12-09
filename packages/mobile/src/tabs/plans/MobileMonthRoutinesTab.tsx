@@ -8,9 +8,11 @@ import {
   ChevronRight,
   Clock,
   CreditCard,
+  History,
   Play,
   RefreshCw,
   Trash2,
+  X,
   XCircle,
   Zap,
 } from "lucide-react";
@@ -288,6 +290,12 @@ export function MobileMonthRoutinesTab({
     month: today.getMonth(),
   }));
   const [selectedDateKey, setSelectedDateKey] = useState<string>(() => toDateKey(startOfDay(new Date())));
+  const [automationSubTab, setAutomationSubTab] = useState<"scheduled" | "events" | "history">("scheduled");
+  const [inspectTarget, setInspectTarget] = useState<
+    | { kind: "ai"; id: string }
+    | { kind: "script"; id: string }
+    | null
+  >(null);
 
   const resolvedRoutines = useMemo(
     () =>
@@ -895,433 +903,107 @@ export function MobileMonthRoutinesTab({
         </div>
       </section>
 
-      {/* Unified Section 1: 定时任务 (All scheduled AI routines + scheduled script routines) */}
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "2px 2px 0" }}>
-        <span style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12.5, fontWeight: 600, color: "var(--m-ink-2)" }}>
-          <CalendarClock size={13} style={{ color: "var(--m-ink-3)" }} />
-          <span>定时任务</span>
-          <span className="tp-tabular" style={{ marginLeft: 2, color: "var(--m-ink-3)", fontWeight: 400 }}>
-            {totalScheduledCount}
-          </span>
-        </span>
+      {/* Unified 3-Tab Automation Switcher: 定时任务 | 事件触发 | 运行记录 */}
+      <div
+        className="tp-capsule-strip"
+        style={{ width: "100%", display: "grid", gridTemplateColumns: "repeat(3, 1fr)" }}
+      >
+        {(
+          [
+            { id: "scheduled" as const, label: "定时任务", count: totalScheduledCount, Icon: CalendarClock },
+            { id: "events" as const, label: "事件触发", count: totalAutomationCount, Icon: Zap },
+            {
+              id: "history" as const,
+              label: "运行记录",
+              count:
+                resolvedRoutines.filter((r) => Boolean(r.lastRunAt)).length +
+                scriptRoutines.filter((s) => Boolean(scriptRunOverrides[s.id]?.lastRunAt ?? s.lastRunAt)).length,
+              Icon: History,
+            },
+          ] as const
+        ).map(({ id, label, count, Icon }) => {
+          const active = automationSubTab === id;
+          return (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setAutomationSubTab(id)}
+              className={`tp-capsule-pill ${active ? "is-active" : ""}`}
+              style={{
+                justifyContent: "center",
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 4,
+                fontSize: 12,
+              }}
+            >
+              <Icon size={12} strokeWidth={1.85} />
+              <span>{label}</span>
+              {count > 0 && (
+                <span className="tp-tabular" style={{ fontSize: 10.5, opacity: active ? 0.72 : 0.65 }}>
+                  {count}
+                </span>
+              )}
+            </button>
+          );
+        })}
       </div>
 
-      {totalScheduledCount === 0 ? (
-        <div
-          style={{
-            padding: "24px 16px",
-            borderRadius: 16,
-            background: "var(--m-surface)",
-            border: "0.5px solid var(--m-border)",
-            textAlign: "center",
-            display: "flex",
-            flexDirection: "column",
-            alignItems: "center",
-            gap: 6,
-            color: "var(--m-ink-3)",
-            fontSize: 13,
-          }}
-        >
-          <CalendarClock size={18} style={{ opacity: 0.65 }} />
-          <span>暂无定时任务</span>
-        </div>
-      ) : (
-        <div
-          style={{
-            borderRadius: 18,
-            background: "var(--m-surface)",
-            border: "0.5px solid var(--m-border)",
-            overflow: "hidden",
-          }}
-        >
-          {scheduledAiRoutines.map((rt, idx) => {
-            const humanSchedule = formatCronHumanZh(rt.scheduleLabel || rt.cronExpr);
-            const timeLabel = getRoutineTimeLabel(rt) || extractTimeHHMM(rt.scheduleLabel || rt.cronExpr);
-            const showSeparateTime = Boolean(timeLabel && !humanSchedule.includes(timeLabel));
-            const isRunning = runningRoutineId === rt.id;
-
-            return (
-              <div
-                key={`ai-${rt.id}`}
-                className={idx > 0 ? "tp-hairline-t" : undefined}
-                style={{
-                  padding: "11px 14px",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 10,
-                  opacity: rt.enabled ? 1 : 0.54,
-                }}
-              >
-                <div style={{ display: "flex", alignItems: "center", gap: 9, minWidth: 0, flex: 1 }}>
-                  <span
-                    style={{
-                      width: 8,
-                      height: 8,
-                      borderRadius: 999,
-                      background: rt.color,
-                      flexShrink: 0,
-                    }}
-                  />
-                  <div style={{ minWidth: 0, flex: 1 }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                      <span
-                        style={{
-                          fontSize: 14,
-                          fontWeight: 500,
-                          color: "var(--m-ink)",
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
-                        }}
-                      >
-                        {rt.name}
-                      </span>
-                      <span
-                        style={{
-                          fontSize: 10,
-                          fontWeight: 600,
-                          padding: "1px 5.5px",
-                          borderRadius: 999,
-                          background: "var(--m-subtle)",
-                          color: "var(--m-ink-2)",
-                          flexShrink: 0,
-                        }}
-                      >
-                        AI
-                      </span>
-                    </div>
-                    <div
-                      className="tp-tabular"
-                      style={{
-                        marginTop: 2,
-                        fontSize: 11.5,
-                        color: "var(--m-ink-3)",
-                        display: "flex",
-                        alignItems: "center",
-                        gap: 6,
-                      }}
-                    >
-                      {showSeparateTime ? (
-                        <>
-                          <span style={{ fontWeight: 500, color: "var(--m-ink-2)" }}>{timeLabel}</span>
-                          <span>·</span>
-                          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                            {humanSchedule}
-                          </span>
-                        </>
-                      ) : (
-                        <span
-                          style={{
-                            fontWeight: 500,
-                            color: "var(--m-ink-2)",
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
-                          }}
-                        >
-                          {humanSchedule || timeLabel}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                </div>
-
-                <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
-                  <button
-                    type="button"
-                    aria-label="立即运行"
-                    disabled={isRunning}
-                    onClick={() => void onRunRoutine(rt.id)}
-                    className="tp-tap"
-                    style={{
-                      width: 28,
-                      minWidth: 28,
-                      height: 28,
-                      minHeight: 28,
-                      borderRadius: 999,
-                      border: "none",
-                      background: "var(--m-subtle)",
-                      color: "var(--m-ink-2)",
-                    }}
-                  >
-                    <Play size={12} />
-                  </button>
-                  <Switch checked={rt.enabled} onChange={(checked) => onToggleRoutine(rt.id, checked)} />
-                </div>
-              </div>
-            );
-          })}
-
-          {scheduledScriptRoutines.map((sr, idx) => {
-            const enabled = scriptEnabledOverrides[sr.id] ?? sr.enabled;
-            const runOv = scriptRunOverrides[sr.id];
-            const lastRunAt = runOv?.lastRunAt ?? sr.lastRunAt;
-            const lastExitCode = runOv?.lastExitCode !== undefined ? runOv.lastExitCode : sr.lastExitCode;
-            const lastOutputSnippet =
-              runOv?.lastOutputSnippet !== undefined ? runOv.lastOutputSnippet : sr.lastOutputSnippet;
-            const isRunning = runningScriptRoutineId === sr.id;
-            const runError = scriptRunErrors[sr.id];
-            const hasExit = lastExitCode !== null && lastExitCode !== undefined;
-            const exitOk = lastExitCode === 0;
-            const description = (sr as { description?: string | null }).description;
-            const showDivider = scheduledAiRoutines.length > 0 || idx > 0;
-
-            return (
-              <div
-                key={`script-${sr.id}`}
-                className={showDivider ? "tp-hairline-t" : undefined}
-                style={{
-                  padding: "12px 14px",
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: 8,
-                  opacity: enabled ? 1 : 0.56,
-                }}
-              >
+      {/* TAB 1: 定时任务 — Ultra-Simple: Title + compact schedule label + toggle switch */}
+      {automationSubTab === "scheduled" &&
+        (totalScheduledCount === 0 ? (
+          <div
+            style={{
+              padding: "28px 16px",
+              borderRadius: 16,
+              background: "var(--m-surface)",
+              border: "0.5px solid var(--m-border)",
+              textAlign: "center",
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              gap: 6,
+              color: "var(--m-ink-3)",
+              fontSize: 13,
+            }}
+          >
+            <CalendarClock size={18} style={{ opacity: 0.6 }} />
+            <span>暂无定时任务</span>
+          </div>
+        ) : (
+          <div
+            style={{
+              borderRadius: 16,
+              background: "var(--m-surface)",
+              border: "0.5px solid var(--m-border)",
+              overflow: "hidden",
+            }}
+          >
+            {scheduledAiRoutines.map((rt, idx) => {
+              const compactLabel =
+                formatCronHumanZh(rt.scheduleLabel || rt.cronExpr) ||
+                getRoutineTimeLabel(rt) ||
+                extractTimeHHMM(rt.scheduleLabel || rt.cronExpr);
+              return (
                 <div
+                  key={`ai-${rt.id}`}
+                  className={idx > 0 ? "tp-hairline-t" : undefined}
+                  onClick={() => setInspectTarget({ kind: "ai", id: rt.id })}
                   style={{
+                    padding: "12px 14px",
                     display: "flex",
                     alignItems: "center",
                     justifyContent: "space-between",
-                    gap: 10,
+                    gap: 12,
+                    cursor: "pointer",
+                    opacity: rt.enabled ? 1 : 0.52,
                   }}
                 >
                   <div style={{ minWidth: 0, flex: 1 }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                      <span
-                        style={{
-                          fontSize: 14,
-                          fontWeight: 500,
-                          color: "var(--m-ink)",
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
-                        }}
-                      >
-                        {sr.name}
-                      </span>
-                      <span
-                        style={{
-                          fontSize: 10,
-                          fontWeight: 600,
-                          padding: "1px 5.5px",
-                          borderRadius: 999,
-                          background: "rgba(16, 185, 129, 0.12)",
-                          color: "#059669",
-                          flexShrink: 0,
-                        }}
-                      >
-                        脚本
-                      </span>
-                    </div>
                     <div
-                      className="tp-tabular"
                       style={{
-                        marginTop: 3,
-                        fontSize: 11.5,
-                        color: "var(--m-ink-3)",
-                        display: "flex",
-                        flexWrap: "wrap",
-                        alignItems: "center",
-                        gap: 6,
-                      }}
-                    >
-                      <span title={sr.schedule} style={{ fontWeight: 500, color: "var(--m-ink-2)" }}>
-                        {formatCronHumanZh(sr.schedule)}
-                      </span>
-                      <span>·</span>
-                      <span>上次：{formatScriptLastRun(lastRunAt)}</span>
-                      {hasExit ? (
-                        <span
-                          style={{
-                            display: "inline-flex",
-                            alignItems: "center",
-                            gap: 3,
-                            fontFamily: "ui-monospace, monospace",
-                            fontSize: 10.5,
-                            fontWeight: 600,
-                            color: exitOk ? "#059669" : "#DC2626",
-                          }}
-                        >
-                          {exitOk ? <CheckCircle2 size={11} /> : <XCircle size={11} />}
-                          exit {lastExitCode}
-                        </span>
-                      ) : null}
-                    </div>
-                  </div>
-
-                  <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
-                    {onRunScriptRoutine ? (
-                      <button
-                        type="button"
-                        aria-label="立即运行"
-                        disabled={isRunning}
-                        onClick={() => void onRunScriptRoutine(sr.id)}
-                        className="tp-tap"
-                        style={{
-                          width: 28,
-                          minWidth: 28,
-                          height: 28,
-                          minHeight: 28,
-                          borderRadius: 999,
-                          border: "none",
-                          background: "var(--m-subtle)",
-                          color: "var(--m-ink-2)",
-                        }}
-                      >
-                        <Play size={12} />
-                      </button>
-                    ) : null}
-                    {onToggleScriptRoutine ? (
-                      <Switch
-                        checked={enabled}
-                        onChange={(checked) => onToggleScriptRoutine(sr.id, checked)}
-                      />
-                    ) : null}
-                  </div>
-                </div>
-
-                {description ? (
-                  <div style={{ fontSize: 12, color: "var(--m-ink-3)", lineHeight: 1.45 }}>
-                    {description}
-                  </div>
-                ) : null}
-
-                <div
-                  style={{
-                    fontFamily: "ui-monospace, monospace",
-                    fontSize: 11.5,
-                    color: "var(--m-ink-2)",
-                    background: "var(--m-subtle)",
-                    borderRadius: 8,
-                    padding: "6px 9px",
-                    overflow: "hidden",
-                    textOverflow: "ellipsis",
-                    whiteSpace: "nowrap",
-                  }}
-                >
-                  $ {sr.command}
-                </div>
-
-                {runError ? (
-                  <div
-                    role="alert"
-                    style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 5,
-                      fontSize: 11.5,
-                      color: "#DC2626",
-                    }}
-                  >
-                    <XCircle size={12} />
-                    运行失败：{runError}
-                  </div>
-                ) : null}
-
-                {lastOutputSnippet ? (
-                  <pre
-                    style={{
-                      margin: 0,
-                      fontFamily: "ui-monospace, monospace",
-                      fontSize: 11,
-                      lineHeight: 1.45,
-                      color: "var(--m-ink-2)",
-                      background: "var(--m-canvas)",
-                      border: "0.5px solid var(--m-border)",
-                      borderRadius: 8,
-                      padding: "6px 9px",
-                      maxHeight: 88,
-                      overflow: "auto",
-                      whiteSpace: "pre-wrap",
-                    }}
-                  >
-                    {lastOutputSnippet}
-                  </pre>
-                ) : null}
-              </div>
-            );
-          })}
-        </div>
-      )}
-
-      {/* Unified Section 2: 自动化 (All non-scheduled event/email/manual items) */}
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          padding: "6px 2px 0",
-        }}
-      >
-        <span
-          style={{
-            display: "inline-flex",
-            alignItems: "center",
-            gap: 5,
-            fontSize: 12.5,
-            fontWeight: 600,
-            color: "var(--m-ink-2)",
-          }}
-        >
-          <Zap size={13} style={{ color: "var(--m-ink-3)" }} />
-          <span>自动化</span>
-          <span className="tp-tabular" style={{ marginLeft: 2, color: "var(--m-ink-3)", fontWeight: 400 }}>
-            {totalAutomationCount}
-          </span>
-        </span>
-      </div>
-
-      {totalAutomationCount === 0 ? (
-        <div
-          style={{
-            padding: "20px 16px",
-            borderRadius: 16,
-            background: "var(--m-surface)",
-            border: "0.5px solid var(--m-border)",
-            textAlign: "center",
-            display: "flex",
-            flexDirection: "column",
-            alignItems: "center",
-            gap: 5,
-            color: "var(--m-ink-3)",
-            fontSize: 12.5,
-          }}
-        >
-          <Zap size={16} style={{ opacity: 0.6 }} />
-          <span>暂无事件、邮件或手动触发的自动化</span>
-        </div>
-      ) : (
-        <div
-          style={{
-            borderRadius: 18,
-            background: "var(--m-surface)",
-            border: "0.5px solid var(--m-border)",
-            overflow: "hidden",
-          }}
-        >
-          {automationAiRoutines.map((rt, idx) => {
-            const isRunning = runningRoutineId === rt.id;
-            return (
-              <div
-                key={`auto-ai-${rt.id}`}
-                className={idx > 0 ? "tp-hairline-t" : undefined}
-                style={{
-                  padding: "11px 14px",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 10,
-                  opacity: rt.enabled ? 1 : 0.54,
-                }}
-              >
-                <div style={{ minWidth: 0, flex: 1 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                    <span
-                      style={{
-                        fontSize: 14,
-                        fontWeight: 500,
+                        fontSize: 14.5,
+                        fontWeight: 550,
                         color: "var(--m-ink)",
                         overflow: "hidden",
                         textOverflow: "ellipsis",
@@ -1329,85 +1011,51 @@ export function MobileMonthRoutinesTab({
                       }}
                     >
                       {rt.name}
-                    </span>
-                    <span
+                    </div>
+                    <div
+                      className="tp-tabular"
                       style={{
-                        fontSize: 10,
-                        fontWeight: 600,
-                        padding: "1px 5.5px",
-                        borderRadius: 999,
-                        background: "var(--m-subtle)",
-                        color: "var(--m-ink-2)",
-                        flexShrink: 0,
+                        marginTop: 2,
+                        fontSize: 11.5,
+                        color: "var(--m-ink-3)",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
                       }}
                     >
-                      AI
-                    </span>
+                      {compactLabel}
+                    </div>
                   </div>
-                  <div
-                    style={{
-                      marginTop: 2,
-                      fontSize: 11.5,
-                      color: "var(--m-ink-3)",
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                    }}
-                  >
-                    {formatCronHumanZh(rt.scheduleLabel) || "事件 / 手动触发"}
+                  <div onClick={(e) => e.stopPropagation()} style={{ flexShrink: 0 }}>
+                    <Switch checked={rt.enabled} onChange={(checked) => onToggleRoutine(rt.id, checked)} />
                   </div>
                 </div>
-                <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
-                  <button
-                    type="button"
-                    aria-label="立即运行"
-                    disabled={isRunning}
-                    onClick={() => void onRunRoutine(rt.id)}
-                    className="tp-tap"
-                    style={{
-                      width: 28,
-                      minWidth: 28,
-                      height: 28,
-                      minHeight: 28,
-                      borderRadius: 999,
-                      border: "none",
-                      background: "var(--m-subtle)",
-                      color: "var(--m-ink-2)",
-                    }}
-                  >
-                    <Play size={12} />
-                  </button>
-                  <Switch checked={rt.enabled} onChange={(checked) => onToggleRoutine(rt.id, checked)} />
-                </div>
-              </div>
-            );
-          })}
+              );
+            })}
 
-          {automationScriptRoutines.map((sr, idx) => {
-            const enabled = scriptEnabledOverrides[sr.id] ?? sr.enabled;
-            const runOv = scriptRunOverrides[sr.id];
-            const lastRunAt = runOv?.lastRunAt ?? sr.lastRunAt;
-            const isRunning = runningScriptRoutineId === sr.id;
-            const showDivider = automationAiRoutines.length > 0 || idx > 0;
-            return (
-              <div
-                key={`auto-script-${sr.id}`}
-                className={showDivider ? "tp-hairline-t" : undefined}
-                style={{
-                  padding: "11px 14px",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 10,
-                  opacity: enabled ? 1 : 0.56,
-                }}
-              >
-                <div style={{ minWidth: 0, flex: 1 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                    <span
+            {scheduledScriptRoutines.map((sr, idx) => {
+              const enabled = scriptEnabledOverrides[sr.id] ?? sr.enabled;
+              const showDivider = scheduledAiRoutines.length > 0 || idx > 0;
+              return (
+                <div
+                  key={`script-${sr.id}`}
+                  className={showDivider ? "tp-hairline-t" : undefined}
+                  onClick={() => setInspectTarget({ kind: "script", id: sr.id })}
+                  style={{
+                    padding: "12px 14px",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 12,
+                    cursor: "pointer",
+                    opacity: enabled ? 1 : 0.52,
+                  }}
+                >
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div
                       style={{
-                        fontSize: 14,
-                        fontWeight: 500,
+                        fontSize: 14.5,
+                        fontWeight: 550,
                         color: "var(--m-ink)",
                         overflow: "hidden",
                         textOverflow: "ellipsis",
@@ -1415,23 +1063,94 @@ export function MobileMonthRoutinesTab({
                       }}
                     >
                       {sr.name}
-                    </span>
-                    <span
+                    </div>
+                    <div
+                      className="tp-tabular"
                       style={{
-                        fontSize: 10,
-                        fontWeight: 600,
-                        padding: "1px 5.5px",
-                        borderRadius: 999,
-                        background: "rgba(16, 185, 129, 0.12)",
-                        color: "#059669",
-                        flexShrink: 0,
+                        marginTop: 2,
+                        fontSize: 11.5,
+                        color: "var(--m-ink-3)",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
                       }}
                     >
-                      脚本
-                    </span>
+                      {formatCronHumanZh(sr.schedule) || "定时执行"}
+                    </div>
+                  </div>
+                  {onToggleScriptRoutine ? (
+                    <div onClick={(e) => e.stopPropagation()} style={{ flexShrink: 0 }}>
+                      <Switch
+                        checked={enabled}
+                        onChange={(checked) => onToggleScriptRoutine(sr.id, checked)}
+                      />
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })}
+          </div>
+        ))}
+
+      {/* TAB 2: 事件触发 — Ultra-Simple: Title + compact trigger label + toggle switch */}
+      {automationSubTab === "events" &&
+        (totalAutomationCount === 0 ? (
+          <div
+            style={{
+              padding: "28px 16px",
+              borderRadius: 16,
+              background: "var(--m-surface)",
+              border: "0.5px solid var(--m-border)",
+              textAlign: "center",
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              gap: 6,
+              color: "var(--m-ink-3)",
+              fontSize: 13,
+            }}
+          >
+            <Zap size={18} style={{ opacity: 0.6 }} />
+            <span>暂无事件触发任务</span>
+          </div>
+        ) : (
+          <div
+            style={{
+              borderRadius: 16,
+              background: "var(--m-surface)",
+              border: "0.5px solid var(--m-border)",
+              overflow: "hidden",
+            }}
+          >
+            {automationAiRoutines.map((rt, idx) => (
+              <div
+                key={`auto-ai-${rt.id}`}
+                className={idx > 0 ? "tp-hairline-t" : undefined}
+                onClick={() => setInspectTarget({ kind: "ai", id: rt.id })}
+                style={{
+                  padding: "12px 14px",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 12,
+                  cursor: "pointer",
+                  opacity: rt.enabled ? 1 : 0.52,
+                }}
+              >
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div
+                    style={{
+                      fontSize: 14.5,
+                      fontWeight: 550,
+                      color: "var(--m-ink)",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {rt.name}
                   </div>
                   <div
-                    className="tp-tabular"
                     style={{
                       marginTop: 2,
                       fontSize: 11.5,
@@ -1441,43 +1160,420 @@ export function MobileMonthRoutinesTab({
                       whiteSpace: "nowrap",
                     }}
                   >
-                    手动触发 · 上次：{formatScriptLastRun(lastRunAt)}
+                    {formatCronHumanZh(rt.scheduleLabel) || "事件触发"}
                   </div>
                 </div>
-                <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
-                  {onRunScriptRoutine ? (
-                    <button
-                      type="button"
-                      aria-label="立即运行"
-                      disabled={isRunning}
-                      onClick={() => void onRunScriptRoutine(sr.id)}
-                      className="tp-tap"
-                      style={{
-                        width: 28,
-                        minWidth: 28,
-                        height: 28,
-                        minHeight: 28,
-                        borderRadius: 999,
-                        border: "none",
-                        background: "var(--m-subtle)",
-                        color: "var(--m-ink-2)",
-                      }}
-                    >
-                      <Play size={12} />
-                    </button>
-                  ) : null}
-                  {onToggleScriptRoutine ? (
-                    <Switch
-                      checked={enabled}
-                      onChange={(checked) => onToggleScriptRoutine(sr.id, checked)}
-                    />
-                  ) : null}
+                <div onClick={(e) => e.stopPropagation()} style={{ flexShrink: 0 }}>
+                  <Switch checked={rt.enabled} onChange={(checked) => onToggleRoutine(rt.id, checked)} />
                 </div>
               </div>
-            );
-          })}
-        </div>
-      )}
+            ))}
+
+            {automationScriptRoutines.map((sr, idx) => {
+              const enabled = scriptEnabledOverrides[sr.id] ?? sr.enabled;
+              const showDivider = automationAiRoutines.length > 0 || idx > 0;
+              return (
+                <div
+                  key={`auto-script-${sr.id}`}
+                  className={showDivider ? "tp-hairline-t" : undefined}
+                  onClick={() => setInspectTarget({ kind: "script", id: sr.id })}
+                  style={{
+                    padding: "12px 14px",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 12,
+                    cursor: "pointer",
+                    opacity: enabled ? 1 : 0.52,
+                  }}
+                >
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div
+                      style={{
+                        fontSize: 14.5,
+                        fontWeight: 550,
+                        color: "var(--m-ink)",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {sr.name}
+                    </div>
+                    <div
+                      style={{
+                        marginTop: 2,
+                        fontSize: 11.5,
+                        color: "var(--m-ink-3)",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      手动 / 事件触发
+                    </div>
+                  </div>
+                  {onToggleScriptRoutine ? (
+                    <div onClick={(e) => e.stopPropagation()} style={{ flexShrink: 0 }}>
+                      <Switch
+                        checked={enabled}
+                        onChange={(checked) => onToggleScriptRoutine(sr.id, checked)}
+                      />
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })}
+          </div>
+        ))}
+
+      {/* TAB 3: 运行记录 — Clean chronological run log */}
+      {automationSubTab === "history" && (() => {
+        const historyEntries: Array<{
+          key: string;
+          kind: "ai" | "script";
+          id: string;
+          title: string;
+          lastRunAt: number;
+          statusOk?: boolean;
+          snippet?: string | null;
+        }> = [
+          ...resolvedRoutines
+            .filter((rt) => Boolean(rt.lastRunAt))
+            .map((rt) => ({
+              key: `hist-ai-${rt.id}`,
+              kind: "ai" as const,
+              id: rt.id,
+              title: rt.name,
+              lastRunAt: rt.lastRunAt!,
+              statusOk: true,
+              snippet: rt.scheduleLabel || null,
+            })),
+          ...scriptRoutines
+            .map((sr) => {
+              const runOv = scriptRunOverrides[sr.id];
+              const lastRunAt = runOv?.lastRunAt ?? sr.lastRunAt;
+              if (!lastRunAt) return null;
+              const exitCode = runOv?.lastExitCode !== undefined ? runOv.lastExitCode : sr.lastExitCode;
+              return {
+                key: `hist-script-${sr.id}`,
+                kind: "script" as const,
+                id: sr.id,
+                title: sr.name,
+                lastRunAt,
+                statusOk: exitCode === null || exitCode === undefined ? true : exitCode === 0,
+                snippet: runOv?.lastOutputSnippet ?? sr.lastOutputSnippet ?? null,
+              };
+            })
+            .filter((x): x is NonNullable<typeof x> => Boolean(x)),
+        ].sort((a, b) => b.lastRunAt - a.lastRunAt);
+
+        if (historyEntries.length === 0) {
+          return (
+            <div
+              style={{
+                padding: "28px 16px",
+                borderRadius: 16,
+                background: "var(--m-surface)",
+                border: "0.5px solid var(--m-border)",
+                textAlign: "center",
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "center",
+                gap: 6,
+                color: "var(--m-ink-3)",
+                fontSize: 13,
+              }}
+            >
+              <History size={18} style={{ opacity: 0.6 }} />
+              <span>暂无运行记录</span>
+            </div>
+          );
+        }
+
+        return (
+          <div
+            style={{
+              borderRadius: 16,
+              background: "var(--m-surface)",
+              border: "0.5px solid var(--m-border)",
+              overflow: "hidden",
+            }}
+          >
+            {historyEntries.map((entry, idx) => (
+              <button
+                key={entry.key}
+                type="button"
+                onClick={() => setInspectTarget({ kind: entry.kind, id: entry.id })}
+                className={idx > 0 ? "tp-hairline-t" : undefined}
+                style={{
+                  width: "100%",
+                  padding: "11px 14px",
+                  borderLeft: "none",
+                  borderRight: "none",
+                  borderBottom: "none",
+                  borderTop: idx > 0 ? undefined : "none",
+                  background: "transparent",
+                  color: "var(--m-ink)",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 10,
+                  textAlign: "left",
+                  cursor: "pointer",
+                }}
+              >
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div
+                    style={{
+                      fontSize: 14,
+                      fontWeight: 550,
+                      color: "var(--m-ink)",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {entry.title}
+                  </div>
+                  <div className="tp-tabular" style={{ marginTop: 2, fontSize: 11.5, color: "var(--m-ink-3)" }}>
+                    {formatScriptLastRun(entry.lastRunAt)}
+                  </div>
+                </div>
+                <span
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 4,
+                    fontSize: 11,
+                    fontWeight: 550,
+                    color: entry.statusOk ? "#059669" : "#DC2626",
+                    flexShrink: 0,
+                  }}
+                >
+                  {entry.statusOk ? <CheckCircle2 size={12.5} /> : <XCircle size={12.5} />}
+                  <span>{entry.statusOk ? "成功" : "异常"}</span>
+                </span>
+              </button>
+            ))}
+          </div>
+        );
+      })()}
+
+      {/* Tap-to-Inspect Detail Drawer (keeps list ultra-clean while preserving full details/logs/actions) */}
+      {inspectTarget && (() => {
+        const aiItem =
+          inspectTarget.kind === "ai"
+            ? resolvedRoutines.find((r) => r.id === inspectTarget.id) ?? null
+            : null;
+        const scriptItem =
+          inspectTarget.kind === "script"
+            ? scriptRoutines.find((s) => s.id === inspectTarget.id) ?? null
+            : null;
+        if (!aiItem && !scriptItem) return null;
+
+        const isAi = Boolean(aiItem);
+        const title = aiItem?.name ?? scriptItem?.name ?? "";
+        const enabled = aiItem
+          ? aiItem.enabled
+          : scriptEnabledOverrides[scriptItem!.id] ?? scriptItem!.enabled;
+        const scheduleHuman = aiItem
+          ? formatCronHumanZh(aiItem.scheduleLabel || aiItem.cronExpr) || "事件触发"
+          : formatCronHumanZh(scriptItem!.schedule) || "手动 / 事件触发";
+        const runOv = scriptItem ? scriptRunOverrides[scriptItem.id] : undefined;
+        const lastRunAt = aiItem ? aiItem.lastRunAt : (runOv?.lastRunAt ?? scriptItem?.lastRunAt);
+        const lastExitCode = scriptItem
+          ? (runOv?.lastExitCode !== undefined ? runOv.lastExitCode : scriptItem.lastExitCode)
+          : null;
+        const lastOutput = scriptItem
+          ? (runOv?.lastOutputSnippet !== undefined ? runOv.lastOutputSnippet : scriptItem.lastOutputSnippet)
+          : null;
+        const runError = scriptItem ? scriptRunErrors[scriptItem.id] : undefined;
+        const isRunning = aiItem
+          ? runningRoutineId === aiItem.id
+          : runningScriptRoutineId === scriptItem?.id;
+
+        return (
+          <div className="tp-sheet-backdrop" onClick={() => setInspectTarget(null)} style={{ zIndex: 130 }}>
+            <div
+              className="tp-sheet tp-safe-bottom"
+              onClick={(e) => e.stopPropagation()}
+              style={{ maxHeight: "76vh", display: "flex", flexDirection: "column" }}
+            >
+              <div className="tp-sheet-handle" />
+              <div
+                className="tp-hairline-b"
+                style={{
+                  padding: "8px 16px 12px",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 10,
+                }}
+              >
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div style={{ fontSize: 15.5, fontWeight: 650, color: "var(--m-ink)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {title}
+                  </div>
+                  <div className="tp-tabular" style={{ fontSize: 12, color: "var(--m-ink-3)", marginTop: 2 }}>
+                    {scheduleHuman} · 上次运行：{formatScriptLastRun(lastRunAt)}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setInspectTarget(null)}
+                  aria-label="关闭详情"
+                  className="tp-tap"
+                  style={{
+                    width: 30,
+                    minWidth: 30,
+                    height: 30,
+                    minHeight: 30,
+                    borderRadius: 999,
+                    border: "none",
+                    background: "var(--m-subtle)",
+                    color: "var(--m-ink-2)",
+                  }}
+                >
+                  <X size={15} />
+                </button>
+              </div>
+
+              <div className="tp-scroll-y" style={{ padding: "14px 16px 20px", display: "flex", flexDirection: "column", gap: 12 }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                  <span style={{ fontSize: 13, fontWeight: 550, color: "var(--m-ink)" }}>启用状态</span>
+                  <Switch
+                    checked={enabled}
+                    onChange={(checked) => {
+                      if (aiItem) onToggleRoutine(aiItem.id, checked);
+                      else if (scriptItem && onToggleScriptRoutine) onToggleScriptRoutine(scriptItem.id, checked);
+                    }}
+                  />
+                </div>
+
+                {aiItem?.prompt && (
+                  <div
+                    style={{
+                      padding: "10px 12px",
+                      borderRadius: 12,
+                      background: "var(--m-card-soft)",
+                      border: "0.5px solid var(--m-border)",
+                      fontSize: 12.5,
+                      color: "var(--m-ink-2)",
+                      lineHeight: 1.55,
+                      whiteSpace: "pre-wrap",
+                    }}
+                  >
+                    {aiItem.prompt}
+                  </div>
+                )}
+
+                {scriptItem?.command && (
+                  <div
+                    style={{
+                      fontFamily: "var(--font-mono)",
+                      fontSize: 12,
+                      color: "var(--m-ink-2)",
+                      background: "var(--m-subtle)",
+                      borderRadius: 10,
+                      padding: "9px 11px",
+                      wordBreak: "break-all",
+                    }}
+                  >
+                    $ {scriptItem.command}
+                  </div>
+                )}
+
+                {runError && (
+                  <div style={{ fontSize: 12, color: "#DC2626" }}>运行失败：{runError}</div>
+                )}
+
+                {lastExitCode !== null && lastExitCode !== undefined && (
+                  <div style={{ fontSize: 12, color: lastExitCode === 0 ? "#059669" : "#DC2626", fontWeight: 550 }}>
+                    上次退出码：exit {lastExitCode}
+                  </div>
+                )}
+
+                {lastOutput && (
+                  <pre
+                    style={{
+                      margin: 0,
+                      fontFamily: "var(--font-mono)",
+                      fontSize: 11.5,
+                      lineHeight: 1.5,
+                      color: "var(--m-ink-2)",
+                      background: "var(--m-card-soft)",
+                      border: "0.5px solid var(--m-border)",
+                      borderRadius: 10,
+                      padding: "9px 11px",
+                      maxHeight: 180,
+                      overflow: "auto",
+                      whiteSpace: "pre-wrap",
+                    }}
+                  >
+                    {lastOutput}
+                  </pre>
+                )}
+
+                <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 4 }}>
+                  {(isAi || onRunScriptRoutine) && (
+                    <button
+                      type="button"
+                      disabled={isRunning}
+                      onClick={() => {
+                        if (aiItem) void onRunRoutine(aiItem.id);
+                        else if (scriptItem && onRunScriptRoutine) void onRunScriptRoutine(scriptItem.id);
+                      }}
+                      className="tp-tap"
+                      style={{
+                        flex: 1,
+                        height: 38,
+                        minHeight: 38,
+                        borderRadius: 12,
+                        border: "none",
+                        background: "var(--m-capsule-bg)",
+                        color: "var(--m-capsule-ink)",
+                        fontSize: 13,
+                        fontWeight: 600,
+                        gap: 6,
+                        opacity: isRunning ? 0.6 : 1,
+                      }}
+                    >
+                      <Play size={13} />
+                      <span>{isRunning ? "运行中…" : "立即运行"}</span>
+                    </button>
+                  )}
+                  {aiItem && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onDeleteRoutine(aiItem.id);
+                        setInspectTarget(null);
+                      }}
+                      className="tp-tap"
+                      style={{
+                        height: 38,
+                        minHeight: 38,
+                        padding: "0 14px",
+                        borderRadius: 12,
+                        border: "0.5px solid var(--m-border)",
+                        background: "var(--m-surface)",
+                        color: "#DC2626",
+                        fontSize: 13,
+                        fontWeight: 550,
+                        gap: 5,
+                      }}
+                    >
+                      <Trash2 size={13} />
+                      <span>删除</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

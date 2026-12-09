@@ -1607,6 +1607,25 @@ const TOOLS = [
     },
   },
   {
+    name: "search_emails",
+    description:
+      "Search and read real-time emails from the user's connected Gmail / Outlook mailbox via 3pace (e.g. query: 'from:2022mysql@gmail.com', 'newer_than:2d', '退款'). Use this whenever the user asks about emails, replies, or inbox threads.",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: {
+          type: "string",
+          description: "Search query (Gmail syntax supported, e.g. '2022mysql@gmail.com' or 'newer_than:3d'). Omit to fetch latest emails.",
+        },
+        maxResults: {
+          type: "number",
+          description: "Maximum number of emails to return (default 10, max 25).",
+        },
+      },
+    },
+  },
+  {
     name: "push_inbox_item",
     description:
       "Push a structured reminder/notification item directly into the user's 3pace Inbox without spamming group chats or waking AI bots.",
@@ -2249,6 +2268,13 @@ async function handleToolCall(name, args = {}) {
       text: safeArgs.text,
       ...(typeof safeArgs.badge === "string" ? { badge: safeArgs.badge } : {}),
       ...(typeof safeArgs.color === "string" ? { color: safeArgs.color } : {}),
+    });
+  }
+
+  if (name === "search_emails") {
+    return await callServer("POST", "/api/emails/search", {
+      ...(typeof safeArgs.query === "string" ? { query: safeArgs.query } : {}),
+      ...(typeof safeArgs.maxResults === "number" ? { maxResults: safeArgs.maxResults } : {}),
     });
   }
 

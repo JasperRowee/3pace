@@ -8,7 +8,12 @@ import type {
   ProjectContentPolicy,
   TeamCustomPermission,
 } from "@3pace/shared";
-import { BotAvatar, GroupAvatar, PersonAvatar, Switch } from "@3pace/ui";
+import {
+  BotAvatar,
+  GroupAvatar,
+  PersonAvatar,
+  Switch,
+} from "@3pace/ui";
 import {
   Check,
   ChevronLeft,
@@ -133,8 +138,16 @@ export function ContactsTab({
   onBack,
 }: ContactsTabProps) {
   const { t } = useMobileI18n();
-  const [section, setSection] = useState<"all" | "friends" | "bots" | "groups" | "projects">(
-    initialSection ?? "all",
+  const normalizeContactsSection = (
+    raw?: "friends" | "bots" | "groups" | "projects",
+  ): "bots" | "groups" | "friends" => {
+    if (raw === "friends") return "friends";
+    if (raw === "groups" || raw === "projects") return "groups";
+    return "bots";
+  };
+
+  const [section, setSection] = useState<"bots" | "groups" | "friends">(() =>
+    normalizeContactsSection(initialSection),
   );
   const [addFriendOpen, setAddFriendOpen] = useState(false);
 
@@ -150,7 +163,7 @@ export function ContactsTab({
 
   useEffect(() => {
     if (initialSection) {
-      setSection(initialSection);
+      setSection(normalizeContactsSection(initialSection));
     }
     if (initialProjectId) {
       setSelectedProjectId(initialProjectId);
@@ -439,6 +452,24 @@ export function ContactsTab({
     [snapshot.projects],
   );
 
+  const groupedByProject = useMemo(() => {
+    const projectIds = new Set(snapshot.projects.map((p) => p.id));
+    const groupsByProjectId = new Map<string, typeof visibleGroups>();
+    const standaloneGroups: typeof visibleGroups = [];
+    for (const g of visibleGroups) {
+      const effectiveProjId = getEffectiveGroupProjectId(g.id, g.projectId);
+      if (effectiveProjId && projectIds.has(effectiveProjId)) {
+        const list = groupsByProjectId.get(effectiveProjId) ?? [];
+        list.push(g);
+        groupsByProjectId.set(effectiveProjId, list);
+      } else {
+        standaloneGroups.push(g);
+      }
+    }
+    return { groupsByProjectId, standaloneGroups };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [snapshot.projects, visibleGroups, groupProjectOverrides]);
+
   return (
     <div
       style={{
@@ -446,7 +477,7 @@ export function ContactsTab({
         flexDirection: "column",
         flex: 1,
         minHeight: 0,
-        background: "var(--m-canvas)",
+        background: "var(--m-cool-canvas, var(--m-canvas))",
       }}
     >
       {onBack ? (
@@ -489,27 +520,29 @@ export function ContactsTab({
                 {t("nav.contacts", "通讯录")}
               </span>
             </div>
-            <button
-              type="button"
-              onClick={() => setAddFriendOpen(true)}
-              className="tp-tap"
-              style={{
-                height: 30,
-                minHeight: 30,
-                padding: "0 11px",
-                borderRadius: 999,
-                border: "none",
-                background: "var(--m-capsule-bg)",
-                color: "var(--m-capsule-ink)",
-                fontSize: 12,
-                fontWeight: 600,
-                gap: 4,
-                flexShrink: 0,
-              }}
-            >
-              <UserPlus size={12.5} />
-              <span>加好友</span>
-            </button>
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+              <button
+                type="button"
+                onClick={() => setAddFriendOpen(true)}
+                className="tp-tap"
+                style={{
+                  height: 30,
+                  minHeight: 30,
+                  padding: "0 10px",
+                  borderRadius: 999,
+                  border: "none",
+                  background: "var(--m-capsule-bg)",
+                  color: "var(--m-capsule-ink)",
+                  fontSize: 12,
+                  fontWeight: 600,
+                  gap: 4,
+                  flexShrink: 0,
+                }}
+              >
+                <UserPlus size={12.5} />
+                <span>加好友</span>
+              </button>
+            </div>
           </div>
         </div>
       ) : (
@@ -527,7 +560,7 @@ export function ContactsTab({
               style={{
                 height: 30,
                 minHeight: 30,
-                padding: "0 11px",
+                padding: "0 10px",
                 borderRadius: 999,
                 border: "none",
                 background: "var(--m-capsule-bg)",
@@ -545,7 +578,7 @@ export function ContactsTab({
         />
       )}
 
-      {/* Unified Filter Strip: 全部 · 群聊 · 好友 · AI */}
+      {/* 3 Crisp Top Tabs: 我的机器人 · 项目与群组 · 好友 */}
       <div
         className="tp-hairline-b"
         style={{
@@ -557,14 +590,13 @@ export function ContactsTab({
       >
         <div
           className="tp-capsule-strip"
-          style={{ width: "100%", display: "grid", gridTemplateColumns: "repeat(4, 1fr)" }}
+          style={{ width: "100%", display: "grid", gridTemplateColumns: "repeat(3, 1fr)" }}
         >
           {(
             [
-              { id: "all", label: "全部", count: visibleGroups.length + allFriends.length + ownBots.length },
-              { id: "groups", label: "群聊", count: visibleGroups.length },
-              { id: "friends", label: "好友", count: allFriends.length },
-              { id: "bots", label: "AI", count: ownBots.length },
+              { id: "bots" as const, label: "我的机器人", count: ownBots.length },
+              { id: "groups" as const, label: "项目与群组", count: snapshot.projects.length + visibleGroups.length },
+              { id: "friends" as const, label: "好友", count: allFriends.length },
             ] as const
           ).map((seg) => (
             <button
@@ -590,21 +622,222 @@ export function ContactsTab({
         className="tp-scroll-y tp-tab-content-pad tp-duo-readable-scroll"
         style={{ paddingBottom: TAB_SCROLL_PAD }}
       >
-        {/* 1. 好友 — Compact 52px hairline rows */}
-        {(section === "all" || section === "friends") && (
-          <div>
-            {section === "all" && (
+        {/* 1. 我的机器人 — Full-Screen Living Shapes Gallery */}
+        {section === "bots" && (
+          <ContactsBotsSection
+            bots={ownBots}
+            projects={snapshot.projects}
+            api={api}
+            botPolicyOverrides={botPolicyOverrides}
+            onUpdateBotPolicyLocal={onUpdateBotPolicyLocal}
+            onOpenThread={onOpenThread}
+          />
+        )}
+
+        {/* 2. 项目与群组 — Projects grouped with chats + Standalone groups */}
+        {section === "groups" && (
+          <div style={{ padding: "12px 16px 20px", display: "flex", flexDirection: "column", gap: 12 }}>
+            {snapshot.projects.length === 0 && groupedByProject.standaloneGroups.length === 0 ? (
               <div
                 style={{
-                  padding: "10px 16px 6px",
-                  fontSize: 12,
-                  fontWeight: 650,
+                  padding: "48px 24px",
+                  textAlign: "center",
+                  fontSize: 13.5,
                   color: "var(--m-ink-3)",
                 }}
               >
-                好友 ({allFriends.length})
+                暂无项目或群组
               </div>
+            ) : (
+              <>
+                {snapshot.projects.map((proj) => {
+                  const members = getEffectiveProjectMembers(proj);
+                  const projGroups = groupedByProject.groupsByProjectId.get(proj.id) ?? [];
+                  return (
+                    <div
+                      key={proj.id}
+                      style={{
+                        borderRadius: 16,
+                        border: "0.5px solid var(--m-border)",
+                        background: "var(--m-surface)",
+                        overflow: "hidden",
+                      }}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setSelectedProjectId(proj.id)}
+                        className={projGroups.length > 0 ? "tp-hairline-b" : undefined}
+                        style={{
+                          width: "100%",
+                          minHeight: 56,
+                          padding: "11px 14px",
+                          borderLeft: "none",
+                          borderRight: "none",
+                          borderTop: "none",
+                          borderBottom: projGroups.length > 0 ? undefined : "none",
+                          background: "transparent",
+                          color: "var(--m-ink)",
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 11,
+                          textAlign: "left",
+                          cursor: "pointer",
+                        }}
+                      >
+                        <span
+                          style={{
+                            width: 36,
+                            height: 36,
+                            borderRadius: 10,
+                            background: "var(--m-subtle)",
+                            color: "var(--m-ink)",
+                            display: "inline-flex",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            flexShrink: 0,
+                          }}
+                        >
+                          <FolderKanban size={17} strokeWidth={1.75} />
+                        </span>
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div
+                            style={{
+                              fontSize: 14.5,
+                              fontWeight: 650,
+                              letterSpacing: "-0.01em",
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {proj.name}
+                          </div>
+                          <div className="tp-tabular" style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 2 }}>
+                            {members.memberFriendIds.length + 1} 人 · {members.botIds.length} AI · {projGroups.length} 个群聊
+                          </div>
+                        </div>
+                        <ChevronRight size={15} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />
+                      </button>
+
+                      {projGroups.map((group, idx) => {
+                        const groupBots = group.memberBotIds
+                          .map((id) => botById.get(id))
+                          .filter((b): b is NonNullable<typeof b> => Boolean(b));
+                        return (
+                          <button
+                            key={group.id}
+                            type="button"
+                            onClick={() => onOpenThread(group.threadId)}
+                            className={idx < projGroups.length - 1 ? "tp-hairline-b" : undefined}
+                            style={{
+                              width: "100%",
+                              minHeight: 50,
+                              padding: "8px 14px 8px 24px",
+                              border: "none",
+                              background: "var(--m-card-soft)",
+                              color: "var(--m-ink)",
+                              display: "flex",
+                              alignItems: "center",
+                              gap: 10,
+                              textAlign: "left",
+                              cursor: "pointer",
+                            }}
+                          >
+                            <GroupAvatar members={groupBots} size={32} label={group.name} />
+                            <div style={{ flex: 1, minWidth: 0 }}>
+                              <div
+                                style={{
+                                  fontSize: 13.5,
+                                  fontWeight: 550,
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
+                                {group.name}
+                              </div>
+                              <div className="tp-tabular" style={{ fontSize: 11, color: "var(--m-ink-3)", marginTop: 1 }}>
+                                {group.memberFriendIds.length + 1} 人 · {group.memberBotIds.length} AI
+                              </div>
+                            </div>
+                            <ChevronRight size={14} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />
+                          </button>
+                        );
+                      })}
+                    </div>
+                  );
+                })}
+
+                {groupedByProject.standaloneGroups.length > 0 && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    <div style={{ padding: "4px 2px 2px", fontSize: 12, fontWeight: 600, color: "var(--m-ink-3)" }}>
+                      独立群组 ({groupedByProject.standaloneGroups.length})
+                    </div>
+                    <div
+                      style={{
+                        borderRadius: 16,
+                        border: "0.5px solid var(--m-border)",
+                        background: "var(--m-surface)",
+                        overflow: "hidden",
+                      }}
+                    >
+                      {groupedByProject.standaloneGroups.map((group, idx) => {
+                        const groupBots = group.memberBotIds
+                          .map((id) => botById.get(id))
+                          .filter((b): b is NonNullable<typeof b> => Boolean(b));
+                        return (
+                          <button
+                            key={group.id}
+                            type="button"
+                            onClick={() => onOpenThread(group.threadId)}
+                            className={idx < groupedByProject.standaloneGroups.length - 1 ? "tp-hairline-b" : undefined}
+                            style={{
+                              width: "100%",
+                              minHeight: 54,
+                              padding: "9px 14px",
+                              border: "none",
+                              background: "transparent",
+                              color: "var(--m-ink)",
+                              display: "flex",
+                              alignItems: "center",
+                              gap: 11,
+                              textAlign: "left",
+                              cursor: "pointer",
+                            }}
+                          >
+                            <GroupAvatar members={groupBots} size={36} label={group.name} />
+                            <div style={{ flex: 1, minWidth: 0 }}>
+                              <div
+                                style={{
+                                  fontSize: 14.5,
+                                  fontWeight: 550,
+                                  letterSpacing: "-0.01em",
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
+                                {group.name}
+                              </div>
+                              <div className="tp-tabular" style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 2 }}>
+                                {group.memberFriendIds.length + 1} 人 · {group.memberBotIds.length} AI
+                              </div>
+                            </div>
+                            <ChevronRight size={15} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </>
             )}
+          </div>
+        )}
+
+        {/* 3. 好友 — Clean Friend List → Friend Profile */}
+        {section === "friends" && (
+          <div>
             {allFriends.length === 0 ? (
               <div
                 style={{
@@ -656,12 +889,12 @@ export function ContactsTab({
                     className="tp-hairline-b"
                     style={{
                       width: "100%",
-                      minHeight: 52,
-                      padding: "8px 16px",
+                      minHeight: 54,
+                      padding: "9px 16px",
                       borderLeft: "none",
                       borderRight: "none",
                       borderTop: "none",
-                      background: "var(--m-canvas)",
+                      background: "var(--m-surface)",
                       color: "var(--m-ink)",
                       display: "flex",
                       alignItems: "center",
@@ -673,7 +906,7 @@ export function ContactsTab({
                     <PersonAvatar
                       name={f.name}
                       avatarUrl={resolveMediaUrl(f.avatarUrl, api.baseUrl)}
-                      size={36}
+                      size={38}
                       online={statusMeta.isOnline}
                     />
                     <div
@@ -689,7 +922,7 @@ export function ContactsTab({
                         <span
                           style={{
                             fontSize: 14.5,
-                            fontWeight: 500,
+                            fontWeight: 550,
                             letterSpacing: "-0.01em",
                             overflow: "hidden",
                             textOverflow: "ellipsis",
@@ -756,231 +989,9 @@ export function ContactsTab({
             )}
           </div>
         )}
-
-        {/* 2. 机器人 — Own Bots Only (Global First, Project-Exclusive Second) */}
-        {(section === "all" || section === "bots") && (
-          <div style={{ marginTop: section === "all" ? 10 : 0 }}>
-            {section === "all" && (
-              <div
-                style={{
-                  padding: "10px 16px 4px",
-                  fontSize: 12,
-                  fontWeight: 650,
-                  color: "var(--m-ink-3)",
-                }}
-              >
-                AI 成员 ({ownBots.length})
-              </div>
-            )}
-            <ContactsBotsSection
-              bots={ownBots}
-              projects={snapshot.projects}
-              api={api}
-              botPolicyOverrides={botPolicyOverrides}
-              onUpdateBotPolicyLocal={onUpdateBotPolicyLocal}
-              onOpenThread={onOpenThread}
-            />
-          </div>
-        )}
-
-        {/* 3. 群聊 — 1-tap jump into group chats */}
-        {(section === "all" || section === "groups") && (
-          <div style={{ marginTop: section === "all" ? 10 : 0 }}>
-            {section === "all" && (
-              <div
-                style={{
-                  padding: "10px 16px 6px",
-                  fontSize: 12,
-                  fontWeight: 650,
-                  color: "var(--m-ink-3)",
-                }}
-              >
-                群聊与团队 ({visibleGroups.length + snapshot.projects.length})
-              </div>
-            )}
-            {visibleGroups.length === 0 ? (
-              <div
-                style={{
-                  padding: "48px 24px",
-                  textAlign: "center",
-                  fontSize: 13.5,
-                  fontWeight: 400,
-                  color: "var(--m-ink-3)",
-                }}
-              >
-                暂无群聊
-              </div>
-            ) : (
-              visibleGroups.map((group) => {
-                const groupBots = group.memberBotIds
-                  .map((id) => botById.get(id))
-                  .filter((b): b is NonNullable<typeof b> => Boolean(b));
-                const projName = group.projectId ? projectNameById.get(group.projectId) : null;
-                return (
-                  <button
-                    key={group.id}
-                    type="button"
-                    onClick={() => onOpenThread(group.threadId)}
-                    className="tp-hairline-b"
-                    style={{
-                      width: "100%",
-                      minHeight: 56,
-                      padding: "9px 16px",
-                      borderLeft: "none",
-                      borderRight: "none",
-                      borderTop: "none",
-                      background: "var(--m-canvas)",
-                      color: "var(--m-ink)",
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 11,
-                      textAlign: "left",
-                      cursor: "pointer",
-                    }}
-                  >
-                    <GroupAvatar members={groupBots} size={36} label={group.name} />
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                        <span
-                          style={{
-                            fontSize: 14.5,
-                            fontWeight: 500,
-                            letterSpacing: "-0.01em",
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
-                          }}
-                        >
-                          {group.name}
-                        </span>
-                        {projName && (
-                          <span
-                            style={{
-                              fontSize: 10.5,
-                              fontWeight: 400,
-                              padding: "1px 6px",
-                              borderRadius: 999,
-                              background: "var(--m-subtle)",
-                              color: "var(--m-ink-3)",
-                              flexShrink: 0,
-                              maxWidth: 100,
-                              overflow: "hidden",
-                              textOverflow: "ellipsis",
-                              whiteSpace: "nowrap",
-                            }}
-                          >
-                            {projName}
-                          </span>
-                        )}
-                      </div>
-                      <div
-                        className="tp-tabular"
-                        style={{
-                          fontSize: 12,
-                          fontWeight: 400,
-                          color: "var(--m-ink-3)",
-                          marginTop: 2,
-                        }}
-                      >
-                        {group.memberFriendIds.length + 1} 人 · {group.memberBotIds.length} AI
-                      </div>
-                    </div>
-                    <ChevronRight size={15} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />
-                  </button>
-                );
-              })
-            )}
-          </div>
-        )}
-
-        {/* 3. 项目 — Compact 56px hairline rows */}
-        {(section === "all" || section === "projects") && snapshot.projects.length > 0 && (
-          <div>
-            {snapshot.projects.length === 0 ? (
-              <div
-                style={{
-                  padding: "48px 24px",
-                  textAlign: "center",
-                  fontSize: 13.5,
-                  color: "var(--m-ink-3)",
-                }}
-              >
-                暂无协作项目
-              </div>
-            ) : (
-              snapshot.projects.map((proj) => {
-                const members = getEffectiveProjectMembers(proj);
-                return (
-                  <button
-                    key={proj.id}
-                    type="button"
-                    onClick={() => setSelectedProjectId(proj.id)}
-                    className="tp-hairline-b"
-                    style={{
-                      width: "100%",
-                      minHeight: 56,
-                      padding: "10px 16px",
-                      borderLeft: "none",
-                      borderRight: "none",
-                      borderTop: "none",
-                      background: "var(--m-canvas)",
-                      color: "var(--m-ink)",
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 11,
-                      textAlign: "left",
-                      cursor: "pointer",
-                    }}
-                  >
-                    <span
-                      style={{
-                        width: 36,
-                        height: 36,
-                        borderRadius: 10,
-                        background: "var(--m-subtle)",
-                        color: "var(--m-ink)",
-                        display: "inline-flex",
-                        alignItems: "center",
-                        justifyContent: "center",
-                        flexShrink: 0,
-                      }}
-                    >
-                      <FolderKanban size={17} strokeWidth={1.75} />
-                    </span>
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <div
-                        style={{
-                          fontSize: 14.5,
-                          fontWeight: 600,
-                          letterSpacing: "-0.01em",
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
-                        }}
-                      >
-                        {proj.name}
-                      </div>
-                      <div
-                        className="tp-tabular"
-                        style={{
-                          fontSize: 12,
-                          color: "var(--m-ink-3)",
-                          marginTop: 2,
-                        }}
-                      >
-                        {members.memberFriendIds.length + 1} 人 · {members.botIds.length} AI
-                      </div>
-                    </div>
-                    <ChevronRight size={15} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />
-                  </button>
-                );
-              })
-            )}
-          </div>
-        )}
       </div>
 
-      {/* Minimal Friend Profile Sheet (#3) */}
+      {/* Minimal Friend Profile Sheet */}
       {selectedFriend && (
         <MobileFriendProfileSheet
           friend={selectedFriend}

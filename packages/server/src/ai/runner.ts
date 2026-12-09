@@ -46,6 +46,7 @@ import {
 } from "@3pace/shared";
 import { saveUploadedAttachment } from "../attachments.ts";
 import {
+  clearOrCompactThread,
   pushBotTurnStatusToP2pIfRegistered,
   pushMessageToP2pIfRegistered,
   type P2pBotTurnStatusStep,
@@ -1759,10 +1760,14 @@ function isPlaceholderOrAutoStep(step: { id: string }): boolean {
 
 function hasNativeDecomposition(tl: TaskLineItem): boolean {
   if (Array.isArray(tl.subagents) && tl.subagents.length > 0) return true;
-  const syncedStepCount = tl.steps.filter(
-    (s) => s.id.startsWith("sync_step_") || s.id.startsWith("sync_task_") || s.id.startsWith("subagent_"),
+  const realToolOrStepCount = tl.steps.filter(
+    (s) =>
+      s.id.startsWith("sync_step_") ||
+      s.id.startsWith("sync_task_") ||
+      s.id.startsWith("subagent_") ||
+      s.id.startsWith("auto_phase_"),
   ).length;
-  return syncedStepCount >= 2;
+  return realToolOrStepCount >= 1;
 }
 
 function ensureLiveTaskCardForP2pInDraft(
@@ -2742,6 +2747,46 @@ function buildResumeTurnPrompt(
   return sections.join("\n\n");
 }
 
+export const AUTO_COMPACT_WATERMARK_RATIO = 0.75;
+
+export function getModelContextWindowTokens(model?: string | null, engine?: string | null): number {
+  const m = (model ?? "").trim().toLowerCase();
+  const e = (engine ?? "").trim().toLowerCase();
+  if (
+    m.includes("claude") ||
+    m.includes("opus") ||
+    m.includes("sonnet") ||
+    m.includes("haiku") ||
+    m.includes("fable") ||
+    m.includes("gemini")
+  ) {
+    return 1_000_000;
+  }
+  if (m.includes("gpt") || m.includes("astra") || m.includes("codex")) {
+    return 400_000;
+  }
+  if (m.includes("grok")) {
+    return 200_000;
+  }
+  if (e === "claude" || e === "gemini" || e === "antigravity" || e === "antigravity-acp") {
+    return 1_000_000;
+  }
+  if (e === "codex" || e === "openai") {
+    return 400_000;
+  }
+  return 200_000;
+}
+
+export function shouldAutoCompactContext(
+  inputTokens: number,
+  model?: string | null,
+  engine?: string | null,
+): boolean {
+  if (!Number.isFinite(inputTokens) || inputTokens <= 0) return false;
+  const windowTokens = getModelContextWindowTokens(model, engine);
+  return inputTokens >= Math.floor(windowTokens * AUTO_COMPACT_WATERMARK_RATIO);
+}
+
 export function isThreadAiRunActive(threadId?: string | null, botId?: string | null): boolean {
   if (threadId) {
     if (activeRuns.has(threadId)) return true;
@@ -2757,6 +2802,17 @@ export function isThreadAiRunActive(threadId?: string | null, botId?: string | n
     }
   }
   return false;
+}
+
+export function getActiveAiRunCount(botId?: string | null): number {
+  let count = 0;
+  for (const run of activeRuns.values()) {
+    if (run.sessionRole === "front") continue;
+    if (!botId || run.botId === botId) {
+      count += 1;
+    }
+  }
+  return count;
 }
 
 export function listActiveAiRuns(): Array<{
@@ -2963,7 +3019,16 @@ export function buildDynamicTurnContext(
 
   // 4. Recent attachments & conversation history (for fresh/stateless turns; omitted on CLI --resume)
   if (includeHistory) {
-    const history = (snap.messagesByThread[threadId] ?? []).slice(-10);
+    const compactedSummary = typeof thread?.contextSummary === "string" ? thread.contextSummary.trim() : "";
+    if (compactedSummary) {
+      parts.push(`[已自动压缩的早期对话摘要]\n${compactedSummary}`);
+    }
+    const allThreadMsgs = snap.messagesByThread[threadId] ?? [];
+    const history = compactedSummary
+      ? allThreadMsgs
+          .filter((m) => !(m.role === "system" && m.text.includes("已压缩上下文以保持响应速度")))
+          .slice(-6)
+      : allThreadMsgs.slice(-10);
     const recentAttachments = history
       .flatMap((m) => m.attachments ?? [])
       .slice(-6);
@@ -5750,6 +5815,17 @@ export function classifyToolTurnPhase(
     if (summary && TEST_CMD_RE.test(summary)) {
       return { turnPhase: "testing", currentActivity: cmdTarget ? `运行 ${cmdTarget}` : null };
     }
+    const isReadOnlyInspectionCmd =
+      Boolean(summary) &&
+      /\b(grep|rg|ripgrep|ls|find|cat|head|tail|wc|pwd|stat|file|tree|which|git\s+(status|log|diff|show|branch|rev-parse))\b/i.test(
+        summary!,
+      ) &&
+      !/[>]|(\b(rm|mv|cp|mkdir|touch|sed\s+-i|tee|chmod|chown|git\s+(add|commit|push|reset|checkout|merge|rebase))\b)/i.test(
+        summary!,
+      );
+    if (isReadOnlyInspectionCmd) {
+      return { turnPhase: "reading", currentActivity: cmdTarget ? `查看 ${cmdTarget}` : null };
+    }
     return { turnPhase: "editing", currentActivity: cmdTarget ? `运行 ${cmdTarget}` : null };
   }
   if (READ_TOOL_NAMES.has(normalized) || normalized.startsWith("read_") || normalized.startsWith("list_")) {
@@ -7404,6 +7480,7 @@ export function startThreadAiRun(
           if (thread && emittedDeliveryMessage) {
             thread.lastMessagePreview = resolvedText.slice(0, 120);
             thread.lastMessageAt = finishedAt;
+            thread.unreadCount = (thread.unreadCount || 0) + 1;
           }
 
           if (!ownAwaitingApproval && !ownHasActiveWorkers) {
@@ -7490,6 +7567,31 @@ export function startThreadAiRun(
           aborted: run.controller.signal.aborted || isFailure,
           taskLineId: run.taskLineId ?? null,
         });
+
+        // Automatic non-destructive 75% context window watermark compaction (Claude Code style)
+        const finalTurnUsage = turnUsage as LlmTokenUsage | null;
+        if (!isFailure && !run.controller.signal.aborted && sessionRole !== "front" && finalTurnUsage) {
+          const effectiveInputTokens =
+            finalTurnUsage.cacheReadTokens + finalTurnUsage.cacheCreationTokens > finalTurnUsage.inputTokens
+              ? finalTurnUsage.inputTokens + finalTurnUsage.cacheReadTokens + finalTurnUsage.cacheCreationTokens
+              : finalTurnUsage.inputTokens;
+          if (shouldAutoCompactContext(effectiveInputTokens, params.bot.model, params.bot.engine)) {
+            const threadMsgsNow = store.getSnapshot().messagesByThread[params.threadId] ?? [];
+            if (threadMsgsNow.length > 6) {
+              appendBotDebugLog(
+                params.bot.id,
+                `[auto-compact] inputTokens=${effectiveInputTokens} >= 75% watermark (${getModelContextWindowTokens(params.bot.model, params.bot.engine)}) -> compacting ${params.threadId}`,
+              );
+              queueMicrotask(() => {
+                try {
+                  clearOrCompactThread(store, params.threadId, "compact");
+                } catch {
+                  // Never throw from background auto-compaction
+                }
+              });
+            }
+          }
+        }
       }
     }
   })();

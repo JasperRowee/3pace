@@ -1,21 +1,21 @@
 import type { AppBootstrapSnapshot, NeedsYouItem } from "@3pace/shared";
 import { Button, PersonAvatar, cn } from "@3pace/ui";
 import {
-  AlertTriangle,
   ArrowRight,
   Bell,
   BellOff,
-  BellRing,
   Check,
   CheckCheck,
   ChevronDown,
   ChevronUp,
-  ClipboardCheck,
   Mail,
   Monitor,
   RefreshCw,
-  Reply,
+  Send,
   ShieldCheck,
+  Sparkles,
+  Terminal,
+  Trash2,
   UserPlus,
   Users,
   X,
@@ -23,16 +23,25 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react";
 import { EmptyState, PageHeader } from "../components/Page.tsx";
 import { desktopApi, type InboxItemClient } from "../lib/api.ts";
+import { Markdown } from "../lib/markdown.tsx";
 import { useAppState } from "../state/AppStateContext.tsx";
 import { useI18n } from "../state/I18nContext.tsx";
 
-type InboxBucketTab = "reminders" | "mailbox";
+export type InboxCategory =
+  | "program_push"
+  | "invite"
+  | "approval"
+  | "email"
+  | "proactive_push";
+
+type InboxFilterTab = "all" | InboxCategory;
 
 type ExtendedInboxKind =
   | InboxItemClient["kind"]
   | "project_invite"
   | "email"
-  | "script_routine_alert";
+  | "script_routine_alert"
+  | "approval";
 
 type ExtendedInboxItem = Omit<InboxItemClient, "kind" | "sourceChannel" | "status"> & {
   kind: ExtendedInboxKind;
@@ -41,6 +50,10 @@ type ExtendedInboxItem = Omit<InboxItemClient, "kind" | "sourceChannel" | "statu
   projectId?: string;
   title?: string;
   body?: string;
+  draftReply?: string;
+  fromEmail?: string;
+  emailSubject?: string;
+  emailTo?: string;
   syncedSummary?: string;
   metadata?: Record<string, unknown>;
 };
@@ -55,7 +68,33 @@ type SnapshotWithInbox = AppBootstrapSnapshot & {
   inbox?: ExtendedInboxItem[];
 };
 
-const EMAIL_SOURCE_CHANNELS = new Set(["gmail", "email", "mail", "outlook", "imap", "feishu", "lark"]);
+type UnifiedFeedEntry =
+  | {
+      entryType: "needs_you";
+      id: string;
+      category: "approval";
+      createdAt: number;
+      unread: boolean;
+      needsYou: ExtendedNeedsYouItem;
+    }
+  | {
+      entryType: "inbox";
+      id: string;
+      category: InboxCategory;
+      createdAt: number;
+      unread: boolean;
+      item: ExtendedInboxItem;
+    };
+
+const EMAIL_SOURCE_CHANNELS = new Set([
+  "gmail",
+  "email",
+  "mail",
+  "outlook",
+  "imap",
+  "feishu",
+  "lark",
+]);
 
 const SOURCE_CHANNEL_LABELS: Record<string, string> = {
   gmail: "Gmail",
@@ -74,6 +113,26 @@ const SOURCE_CHANNEL_LABELS: Record<string, string> = {
   internal: "站内",
 };
 
+const CATEGORY_META: Record<
+  InboxCategory,
+  { label: string; shortLabel: string }
+> = {
+  program_push: { label: "程序推送", shortLabel: "程序推送" },
+  invite: { label: "邀请", shortLabel: "邀请" },
+  approval: { label: "审批", shortLabel: "审批" },
+  email: { label: "邮件", shortLabel: "邮件" },
+  proactive_push: { label: "主动推送", shortLabel: "主动推送" },
+};
+
+const FILTER_TABS: Array<{ id: InboxFilterTab; label: string }> = [
+  { id: "all", label: "全部" },
+  { id: "program_push", label: "程序推送" },
+  { id: "invite", label: "邀请" },
+  { id: "approval", label: "审批" },
+  { id: "email", label: "邮件" },
+  { id: "proactive_push", label: "主动推送" },
+];
+
 function isProjectInviteItem(item: ExtendedInboxItem): boolean {
   if (item.kind === "project_invite") return true;
   if (
@@ -86,31 +145,36 @@ function isProjectInviteItem(item: ExtendedInboxItem): boolean {
   return false;
 }
 
-function isReminderCoreItem(item: ExtendedInboxItem): boolean {
+function resolveInboxCategory(item: ExtendedInboxItem): InboxCategory {
+  const raw = typeof item.category === "string" ? item.category.trim().toLowerCase() : "";
+  if (raw === "program_push" || raw === "程序推送" || raw === "script" || raw === "routine") {
+    return "program_push";
+  }
+  if (raw === "invite" || raw === "邀请") return "invite";
+  if (raw === "approval" || raw === "审批") return "approval";
+  if (raw === "email" || raw === "mail" || raw === "邮件") return "email";
+  if (raw === "proactive_push" || raw === "主动推送" || raw === "proactive") {
+    return "proactive_push";
+  }
+
+  // Fallback client-side mapping from kind / sourceChannel / bucket
+  if (item.kind === "script_routine_alert") return "program_push";
   if (
     item.kind === "friend_request" ||
     item.kind === "group_invite" ||
     item.kind === "project_invite" ||
-    item.kind === "script_routine_alert"
+    isProjectInviteItem(item)
   ) {
-    return true;
+    return "invite";
   }
-  if (item.kind === "resource_shared") {
-    const ch = item.sourceChannel?.toLowerCase();
-    const isMailChannel = Boolean(ch && EMAIL_SOURCE_CHANNELS.has(ch));
-    return !isMailChannel && item.bucket !== "mailbox";
+  if (item.kind === "approval" || item.metadata?.isApproval === true) {
+    return "approval";
   }
-  return false;
-}
-
-function isEmailMailboxItem(item: ExtendedInboxItem): boolean {
-  if (isReminderCoreItem(item)) return false;
-  if (item.kind === "email") return true;
-  const ch = item.sourceChannel?.toLowerCase();
-  if (ch) {
-    return EMAIL_SOURCE_CHANNELS.has(ch);
+  const ch = item.sourceChannel?.toLowerCase() ?? "";
+  if (item.kind === "email" || (ch && EMAIL_SOURCE_CHANNELS.has(ch))) {
+    return "email";
   }
-  return item.bucket === "mailbox";
+  return "proactive_push";
 }
 
 function formatSourceChannel(channel?: string): string {
@@ -130,19 +194,117 @@ function formatRelativeTime(ts: number): string {
   return `${mm}-${dd}`;
 }
 
+function getRepeatCount(item: ExtendedInboxItem): number {
+  const raw = item.metadata?.repeatCount;
+  const n = typeof raw === "number" ? raw : typeof raw === "string" ? Number(raw) : 0;
+  return Number.isFinite(n) && n > 1 ? Math.floor(n) : 0;
+}
+
+function getFullItemBody(item: ExtendedInboxItem): string {
+  const body = (item.body ?? "").trim();
+  const metaBody = typeof item.metadata?.body === "string" ? item.metadata.body.trim() : "";
+  const summary = (item.summary ?? "").trim();
+  const message = (item.message ?? "").trim();
+  const greeting = (item.greeting ?? "").trim();
+  const syncedSummary = (item.syncedSummary ?? "").trim();
+  return body || metaBody || summary || message || greeting || syncedSummary || "";
+}
+
+function getEmailMetadata(item: ExtendedInboxItem): {
+  sender: string;
+  senderEmail: string;
+  subject: string;
+  draftReply: string;
+  channel: string;
+} {
+  const meta = item.metadata ?? {};
+  const fromEmail =
+    item.fromEmail ||
+    (typeof meta.fromEmail === "string" ? meta.fromEmail : "") ||
+    (typeof meta.senderEmail === "string" ? meta.senderEmail : "") ||
+    (typeof meta.from === "string" ? meta.from : "");
+  const sender = item.fromName || fromEmail || "未知发件人";
+  const subject =
+    item.emailSubject ||
+    (typeof meta.subject === "string" ? meta.subject : "") ||
+    item.title ||
+    item.summary?.slice(0, 72) ||
+    "无主题邮件";
+  const draftReply =
+    item.draftReply ||
+    (typeof meta.draftReply === "string" ? meta.draftReply : "") ||
+    "";
+  return {
+    sender,
+    senderEmail: fromEmail || item.emailTo || "",
+    subject,
+    draftReply,
+    channel: formatSourceChannel(item.sourceChannel),
+  };
+}
+
+function CategoryGlyph({ category, size = 15 }: { category: InboxCategory; size?: number }) {
+  switch (category) {
+    case "program_push":
+      return <Terminal size={size} strokeWidth={1.65} />;
+    case "invite":
+      return <UserPlus size={size} strokeWidth={1.65} />;
+    case "approval":
+      return <ShieldCheck size={size} strokeWidth={1.65} />;
+    case "email":
+      return <Mail size={size} strokeWidth={1.65} />;
+    case "proactive_push":
+      return <Sparkles size={size} strokeWidth={1.65} />;
+  }
+}
+
+function MonochromeTag({ children }: { children: React.ReactNode }) {
+  return (
+    <span
+      className="inline-flex shrink-0 items-center rounded-md px-1.5 py-0.5"
+      style={{
+        fontSize: 10.5,
+        fontWeight: 500,
+        background: "var(--bg-subtle)",
+        color: "var(--ink-secondary)",
+        border: "0.5px solid var(--edge-hairline)",
+      }}
+    >
+      {children}
+    </span>
+  );
+}
+
+function RepeatCountPill({ count }: { count: number }) {
+  if (count <= 1) return null;
+  return (
+    <span
+      className="tp-tabular inline-flex shrink-0 items-center rounded-full px-1.5 py-0.5"
+      title={`已合并 ${count} 次重复提醒`}
+      style={{
+        fontSize: 10.5,
+        fontWeight: 600,
+        background: "var(--bg-subtle)",
+        border: "0.5px solid var(--edge-hairline)",
+        color: "var(--ink-secondary)",
+      }}
+    >
+      ×{count}
+    </span>
+  );
+}
+
 export function InboxView() {
-  const {
-    snapshot,
-    refreshSnapshot,
-    openThread,
-    setActiveSection,
-  } = useAppState();
+  const { snapshot, refreshSnapshot, openThread, setActiveSection } = useAppState();
   const { locale, t } = useI18n();
   const isZh = locale === "zh-CN";
 
-  const [activeTab, setActiveTab] = useState<InboxBucketTab>("reminders");
+  const [activeFilter, setActiveFilter] = useState<InboxFilterTab>("all");
   const [busyId, setBusyId] = useState<string | null>(null);
   const [markingAll, setMarkingAll] = useState(false);
+  const [clearingRead, setClearingRead] = useState(false);
+  const [deletingIds, setDeletingIds] = useState<Record<string, boolean>>({});
+  const [optimisticDeletedIds, setOptimisticDeletedIds] = useState<Record<string, boolean>>({});
   const [scanning, setScanning] = useState(false);
   const [scanNotice, setScanNotice] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -152,23 +314,37 @@ export function InboxView() {
   const [feedbackBusyId, setFeedbackBusyId] = useState<string | null>(null);
   const [optimisticFeedback, setOptimisticFeedback] = useState<Record<string, "always" | "less">>({});
   const [showMutedDrawer, setShowMutedDrawer] = useState(false);
-  const [replyOpenId, setReplyOpenId] = useState<string | null>(null);
-  const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
+
+  // Direct email reply state per item
+  const [replyOpenIds, setReplyOpenIds] = useState<Record<string, boolean>>({});
+  const [replyBodies, setReplyBodies] = useState<Record<string, string>>({});
+  const [replySubjects, setReplySubjects] = useState<Record<string, string>>({});
+  const [replyRecipients, setReplyRecipients] = useState<Record<string, string>>({});
   const [replyBusyId, setReplyBusyId] = useState<string | null>(null);
-  const [replyResultNotice, setReplyResultNotice] = useState<{ itemId: string; threadId?: string } | null>(null);
+  const [replyFeedback, setReplyFeedback] = useState<
+    Record<string, { ok: boolean; message: string }>
+  >({});
+
   const didInitialAutoMarkRef = useRef(false);
   const autoMarkedIdsRef = useRef<Set<string>>(new Set());
   const autoMarkingRef = useRef(false);
 
   const rawInbox = useMemo<ExtendedInboxItem[]>(() => {
     const list = (snapshot as SnapshotWithInbox).inbox ?? [];
-    return [...list].sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
-  }, [snapshot]);
+    return [...list]
+      .filter((item) => !optimisticDeletedIds[item.id])
+      .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
+  }, [snapshot, optimisticDeletedIds]);
 
-  // Auto-mark all inbox items read on entering Inbox, and whenever new unread non-pending items arrive
+  // Auto-mark unread non-pending items as read on entering Inbox
   useEffect(() => {
     const unreadNonPendingIds = rawInbox
-      .filter((item) => !item.read && item.status !== "pending" && !autoMarkedIdsRef.current.has(item.id))
+      .filter(
+        (item) =>
+          !item.read &&
+          item.status !== "pending" &&
+          !autoMarkedIdsRef.current.has(item.id),
+      )
       .map((item) => item.id);
 
     const shouldInitialMark = !didInitialAutoMarkRef.current;
@@ -199,34 +375,6 @@ export function InboxView() {
       });
   }, [rawInbox, refreshSnapshot]);
 
-  const reminderItems = useMemo(
-    () => rawInbox.filter((item) => isReminderCoreItem(item)),
-    [rawInbox],
-  );
-
-  const mailboxItems = useMemo(
-    () => rawInbox.filter((item) => isEmailMailboxItem(item)),
-    [rawInbox],
-  );
-
-  const activeMailboxItems = useMemo(
-    () =>
-      mailboxItems.filter((item) => {
-        const fb = optimisticFeedback[item.id] ?? item.feedback ?? null;
-        return fb !== "less";
-      }),
-    [mailboxItems, optimisticFeedback],
-  );
-
-  const mutedMailboxItems = useMemo(
-    () =>
-      mailboxItems.filter((item) => {
-        const fb = optimisticFeedback[item.id] ?? item.feedback ?? null;
-        return fb === "less";
-      }),
-    [mailboxItems, optimisticFeedback],
-  );
-
   const allNeedsYou = useMemo<ExtendedNeedsYouItem[]>(() => {
     return ([...(snapshot.needsYou ?? [])] as ExtendedNeedsYouItem[])
       .filter((item) => !dismissedNeedsYouIds[item.id])
@@ -238,44 +386,81 @@ export function InboxView() {
     return !item.read || item.status === "pending";
   };
 
-  const pendingApprovalsCount = allNeedsYou.length;
-
-  const pendingInvitesCount = useMemo(
+  const activeInboxItems = useMemo(
     () =>
-      reminderItems.filter(
-        (item) =>
-          (item.kind === "friend_request" ||
-            item.kind === "group_invite" ||
-            item.kind === "project_invite") &&
-          item.status === "pending",
+      rawInbox.filter((item) => {
+        const fb = optimisticFeedback[item.id] ?? item.feedback ?? null;
+        return fb !== "less";
+      }),
+    [rawInbox, optimisticFeedback],
+  );
+
+  const mutedInboxItems = useMemo(
+    () =>
+      rawInbox.filter((item) => {
+        const fb = optimisticFeedback[item.id] ?? item.feedback ?? null;
+        return fb === "less";
+      }),
+    [rawInbox, optimisticFeedback],
+  );
+
+  const unifiedEntries = useMemo<UnifiedFeedEntry[]>(() => {
+    const entries: UnifiedFeedEntry[] = [];
+    for (const ny of allNeedsYou) {
+      entries.push({
+        entryType: "needs_you",
+        id: `ny:${ny.id}`,
+        category: "approval",
+        createdAt: ny.createdAt ?? 0,
+        unread: true,
+        needsYou: ny,
+      });
+    }
+    for (const item of activeInboxItems) {
+      entries.push({
+        entryType: "inbox",
+        id: `inbox:${item.id}`,
+        category: resolveInboxCategory(item),
+        createdAt: item.createdAt ?? 0,
+        unread: isItemUnread(item),
+        item,
+      });
+    }
+    return entries.sort((a, b) => b.createdAt - a.createdAt);
+  }, [allNeedsYou, activeInboxItems, optimisticReadIds]);
+
+  const categoryCounts = useMemo(() => {
+    const counts: Record<InboxFilterTab, number> = {
+      all: unifiedEntries.length,
+      program_push: 0,
+      invite: 0,
+      approval: 0,
+      email: 0,
+      proactive_push: 0,
+    };
+    for (const entry of unifiedEntries) {
+      counts[entry.category] += 1;
+    }
+    return counts;
+  }, [unifiedEntries]);
+
+  const visibleEntries = useMemo(() => {
+    if (activeFilter === "all") return unifiedEntries;
+    return unifiedEntries.filter((entry) => entry.category === activeFilter);
+  }, [unifiedEntries, activeFilter]);
+
+  const markableUnreadCount = useMemo(
+    () => activeInboxItems.filter((item) => !item.read && !optimisticReadIds[item.id]).length,
+    [activeInboxItems, optimisticReadIds],
+  );
+
+  const clearableReadCount = useMemo(
+    () =>
+      rawInbox.filter(
+        (item) => (item.read || optimisticReadIds[item.id]) && item.status !== "pending",
       ).length,
-    [reminderItems],
+    [rawInbox, optimisticReadIds],
   );
-
-  const reminderBadgeCount = useMemo(
-    () =>
-      allNeedsYou.length +
-      reminderItems.filter((item) => isItemUnread(item)).length,
-    [allNeedsYou.length, reminderItems, optimisticReadIds],
-  );
-
-  const mailboxUnreadCount = useMemo(
-    () => activeMailboxItems.filter((item) => isItemUnread(item)).length,
-    [activeMailboxItems, optimisticReadIds],
-  );
-
-  const reminderMarkableUnreadCount = useMemo(
-    () => reminderItems.filter((item) => !item.read && !optimisticReadIds[item.id]).length,
-    [reminderItems, optimisticReadIds],
-  );
-
-  const mailboxMarkableUnreadCount = useMemo(
-    () => activeMailboxItems.filter((item) => !item.read && !optimisticReadIds[item.id]).length,
-    [activeMailboxItems, optimisticReadIds],
-  );
-
-  const activeTabMarkableUnreadCount =
-    activeTab === "reminders" ? reminderMarkableUnreadCount : mailboxMarkableUnreadCount;
 
   const autoMarkItemRead = (item: ExtendedInboxItem) => {
     if (item.read || optimisticReadIds[item.id]) return;
@@ -291,26 +476,78 @@ export function InboxView() {
     autoMarkItemRead(item);
   };
 
-  const handleMarkBucketRead = async () => {
-    const targetItems = activeTab === "reminders" ? reminderItems : mailboxItems;
-    const unreadIds = targetItems
-      .filter((item) => !item.read && !optimisticReadIds[item.id])
-      .map((item) => item.id);
-    if (unreadIds.length === 0) return;
-
+  const handleMarkAllRead = async () => {
+    if (markableUnreadCount === 0 || markingAll) return;
     setMarkingAll(true);
     try {
+      const ids = activeInboxItems
+        .filter((item) => !item.read && !optimisticReadIds[item.id])
+        .map((item) => item.id);
       setOptimisticReadIds((prev) => {
         const next = { ...prev };
-        for (const id of unreadIds) next[id] = true;
+        for (const id of ids) next[id] = true;
         return next;
       });
-      const ok = await desktopApi.markInboxRead({ bucket: activeTab });
-      if (ok) {
-        await refreshSnapshot();
-      }
+      const ok = await desktopApi.markInboxRead({ bucket: "all" });
+      if (ok) await refreshSnapshot();
     } finally {
       setMarkingAll(false);
+    }
+  };
+
+  const handleDeleteInboxItem = async (itemId: string) => {
+    if (deletingIds[itemId]) return;
+    setDeletingIds((prev) => ({ ...prev, [itemId]: true }));
+    setOptimisticDeletedIds((prev) => ({ ...prev, [itemId]: true }));
+    setActionError(null);
+    try {
+      const ok = await desktopApi.deleteInboxItem(itemId);
+      if (ok) {
+        await refreshSnapshot();
+      } else {
+        setOptimisticDeletedIds((prev) => {
+          const next = { ...prev };
+          delete next[itemId];
+          return next;
+        });
+        setActionError("删除消息失败，请稍后重试");
+      }
+    } catch {
+      setOptimisticDeletedIds((prev) => {
+        const next = { ...prev };
+        delete next[itemId];
+        return next;
+      });
+      setActionError("删除消息失败，请检查网络连接");
+    } finally {
+      setDeletingIds((prev) => {
+        const next = { ...prev };
+        delete next[itemId];
+        return next;
+      });
+    }
+  };
+
+  const handleClearReadInbox = async () => {
+    if (clearingRead || clearableReadCount === 0) return;
+    setClearingRead(true);
+    setActionError(null);
+    try {
+      const res = await desktopApi.clearReadInbox();
+      if (res.ok) {
+        await refreshSnapshot();
+        setScanNotice(
+          typeof res.deletedCount === "number"
+            ? `已清空 ${res.deletedCount} 条已读消息`
+            : "已清空所有已读消息",
+        );
+      } else {
+        setActionError("清空已读失败，请稍后重试");
+      }
+    } catch {
+      setActionError("清空已读失败，请检查网络连接");
+    } finally {
+      setClearingRead(false);
     }
   };
 
@@ -341,116 +578,118 @@ export function InboxView() {
     if (feedbackBusyId === item.id) return;
     setFeedbackBusyId(item.id);
     setActionError(null);
-
-    const affectedIds: string[] = [item.id];
-    if (feedback === "less") {
-      if (item.kind === "script_routine_alert") {
-        const meta = item.metadata ?? {};
-        const routineId = typeof meta.routineId === "string" ? meta.routineId.trim() : "";
-        const routineName = typeof meta.routineName === "string" ? meta.routineName.trim().toLowerCase() : "";
-        for (const other of reminderItems) {
-          if (other.id === item.id || other.kind !== "script_routine_alert") continue;
-          const oMeta = other.metadata ?? {};
-          const oId = typeof oMeta.routineId === "string" ? oMeta.routineId.trim() : "";
-          const oName = typeof oMeta.routineName === "string" ? oMeta.routineName.trim().toLowerCase() : "";
-          if ((routineId && oId === routineId) || (routineName && oName === routineName)) {
-            affectedIds.push(other.id);
-          }
-        }
-      } else {
-        const normFrom = (item.fromName ?? "").trim().toLowerCase();
-        const normTitle = (item.title ?? "").trim().toLowerCase();
-        for (const other of mailboxItems) {
-          if (other.id === item.id) continue;
-          const otherFrom = (other.fromName ?? "").trim().toLowerCase();
-          const otherTitle = (other.title ?? "").trim().toLowerCase();
-          if ((normFrom && otherFrom === normFrom) || (normTitle && otherTitle === normTitle)) {
-            affectedIds.push(other.id);
-          }
-        }
-      }
-    }
-
-    const prevSnapshot: Record<string, "always" | "less" | undefined> = {};
-    setOptimisticFeedback((prev) => {
-      const next = { ...prev };
-      for (const id of affectedIds) {
-        prevSnapshot[id] = prev[id];
-        next[id] = feedback;
-      }
-      return next;
-    });
+    const prevVal = optimisticFeedback[item.id];
+    setOptimisticFeedback((prev) => ({ ...prev, [item.id]: feedback }));
     autoMarkItemRead(item);
-
-    const rollbackOptimistic = () => {
-      setOptimisticFeedback((prev) => {
-        const next = { ...prev };
-        for (const id of affectedIds) {
-          const prior = prevSnapshot[id];
-          if (prior === undefined) {
-            delete next[id];
-          } else {
-            next[id] = prior;
-          }
-        }
-        return next;
-      });
-    };
-
     try {
       const res = await desktopApi.submitInboxFeedback(item.id, feedback);
       if (res.ok) {
         await refreshSnapshot();
       } else {
-        rollbackOptimistic();
+        setOptimisticFeedback((prev) => {
+          const next = { ...prev };
+          if (prevVal === undefined) delete next[item.id];
+          else next[item.id] = prevVal;
+          return next;
+        });
         setActionError(
           feedback === "less"
             ? "设置「不再推送」失败，请稍后重试"
             : "设置「以后必推」失败，请稍后重试",
         );
       }
-    } catch (err) {
-      rollbackOptimistic();
-      setActionError(
-        err instanceof Error && err.message
-          ? `更新推送偏好失败：${err.message}`
-          : "更新推送偏好失败，请检查网络连接",
-      );
+    } catch {
+      setOptimisticFeedback((prev) => {
+        const next = { ...prev };
+        if (prevVal === undefined) delete next[item.id];
+        else next[item.id] = prevVal;
+        return next;
+      });
+      setActionError("更新推送偏好失败，请检查网络连接");
     } finally {
       setFeedbackBusyId(null);
     }
   };
 
-  const handleSubmitEmailReply = async (item: ExtendedInboxItem) => {
-    const instruction = (replyDrafts[item.id] ?? "").trim();
-    if (!instruction || replyBusyId === item.id) return;
-    setReplyBusyId(item.id);
-    setActionError(null);
+  const openEmailReplyComposer = (item: ExtendedInboxItem) => {
+    const meta = getEmailMetadata(item);
+    setReplyOpenIds((prev) => ({ ...prev, [item.id]: true }));
+    setExpandedIds((prev) => ({ ...prev, [item.id]: true }));
+    setReplyBodies((prev) =>
+      prev[item.id] !== undefined ? prev : { ...prev, [item.id]: meta.draftReply },
+    );
+    setReplySubjects((prev) =>
+      prev[item.id] !== undefined
+        ? prev
+        : {
+            ...prev,
+            [item.id]: meta.subject.toLowerCase().startsWith("re:")
+              ? meta.subject
+              : `Re: ${meta.subject}`,
+          },
+    );
+    setReplyRecipients((prev) =>
+      prev[item.id] !== undefined ? prev : { ...prev, [item.id]: meta.senderEmail || meta.sender },
+    );
     autoMarkItemRead(item);
+  };
+
+  const handleSendDirectEmailReply = async (item: ExtendedInboxItem) => {
+    const meta = getEmailMetadata(item);
+    const body = (replyBodies[item.id] ?? meta.draftReply ?? "").trim();
+    const subject = (
+      replySubjects[item.id] ??
+      (meta.subject.toLowerCase().startsWith("re:") ? meta.subject : `Re: ${meta.subject}`)
+    ).trim();
+    const to = (replyRecipients[item.id] ?? meta.senderEmail ?? "").trim();
+
+    if (!body) {
+      setReplyFeedback((prev) => ({
+        ...prev,
+        [item.id]: { ok: false, message: "请输入回复正文后再发送" },
+      }));
+      return;
+    }
+    if (replyBusyId === item.id) return;
+
+    setReplyBusyId(item.id);
+    setReplyFeedback((prev) => {
+      const next = { ...prev };
+      delete next[item.id];
+      return next;
+    });
+    autoMarkItemRead(item);
+
     try {
-      const res = await desktopApi.replyToInboxEmail(item.id, instruction);
+      const res = await desktopApi.sendInboxDirectEmailReply(item.id, {
+        body,
+        subject: subject || undefined,
+        to: to || undefined,
+      });
       if (res.ok) {
-        setReplyDrafts((prev) => {
-          const next = { ...prev };
-          delete next[item.id];
-          return next;
-        });
-        setReplyOpenId(null);
-        setReplyResultNotice({ itemId: item.id, threadId: res.threadId });
-        setScanNotice("已让 Celine 开始起草回复，请在会话中查看并确认发送。");
+        setReplyFeedback((prev) => ({
+          ...prev,
+          [item.id]: { ok: true, message: "邮件已发送" },
+        }));
+        setReplyOpenIds((prev) => ({ ...prev, [item.id]: false }));
         await refreshSnapshot();
-        if (res.threadId) {
-          openThread(res.threadId);
-        }
       } else {
-        setActionError(res.error || "发起起草回复失败，请稍后重试");
+        setReplyFeedback((prev) => ({
+          ...prev,
+          [item.id]: { ok: false, message: res.error || "发送邮件失败，请稍后重试" },
+        }));
       }
     } catch (err) {
-      setActionError(
-        err instanceof Error && err.message
-          ? `发起起草回复失败：${err.message}`
-          : "发起起草回复失败，请检查网络连接",
-      );
+      setReplyFeedback((prev) => ({
+        ...prev,
+        [item.id]: {
+          ok: false,
+          message:
+            err instanceof Error && err.message
+              ? `发送邮件失败：${err.message}`
+              : "发送邮件失败，请检查网络连接",
+        },
+      }));
     } finally {
       setReplyBusyId(null);
     }
@@ -465,7 +704,7 @@ export function InboxView() {
       if (res.ok) {
         await refreshSnapshot();
       } else {
-        setActionError(res.error || (action === "approve" ? "同意远程控制失败，请稍后重试" : "拒绝远程控制失败，请稍后重试"));
+        setActionError(res.error || (action === "approve" ? "同意远程控制失败" : "拒绝远程控制失败"));
       }
     } finally {
       setBusyId(null);
@@ -479,7 +718,10 @@ export function InboxView() {
       let ok = false;
       let errMsg: string | undefined;
       if (item.actionCardId) {
-        ok = await desktopApi.resolveActionCard(item.actionCardId, approve ? "approved_once" : "denied");
+        ok = await desktopApi.resolveActionCard(
+          item.actionCardId,
+          approve ? "approved_once" : "denied",
+        );
       } else if (item.taskLineId) {
         const res = approve
           ? await desktopApi.approveTaskCard(item.taskLineId)
@@ -490,10 +732,8 @@ export function InboxView() {
       if (ok) {
         await refreshSnapshot();
       } else {
-        setActionError(errMsg || (approve ? "审批同意失败，可前往会话中处理" : "拒绝操作失败，可前往会话中处理"));
-        if (item.threadId) {
-          openThread(item.threadId);
-        }
+        setActionError(errMsg || (approve ? "审批同意失败，可前往会话中处理" : "拒绝操作失败"));
+        if (item.threadId) openThread(item.threadId);
       }
     } finally {
       setBusyId(null);
@@ -516,19 +756,19 @@ export function InboxView() {
       } else {
         ok = await desktopApi.resolveActionCard(item.id, "denied");
       }
-      if (ok) {
-        await refreshSnapshot();
-      } else {
-        // Fallback cleanup for orphaned items without backing actionCard/taskLine
+      if (!ok) {
         setDismissedNeedsYouIds((prev) => ({ ...prev, [item.id]: true }));
-        await refreshSnapshot();
       }
+      await refreshSnapshot();
     } finally {
       setBusyId(null);
     }
   };
 
-  const handleRespond = async (item: ExtendedInboxItem, action: "accept" | "ignore" | "read") => {
+  const handleRespondInvite = async (
+    item: ExtendedInboxItem,
+    action: "accept" | "ignore" | "read",
+  ) => {
     setBusyId(item.id);
     setActionError(null);
     try {
@@ -536,14 +776,14 @@ export function InboxView() {
       if (res.ok) {
         await refreshSnapshot();
       } else {
-        setActionError(res.error || (action === "accept" ? "同意请求失败，请检查网络连接" : "忽略请求失败，请稍后重试"));
+        setActionError(res.error || (action === "accept" ? "同意请求失败" : "忽略请求失败"));
       }
     } finally {
       setBusyId(null);
     }
   };
 
-  const handleGoToGroup = async (item: ExtendedInboxItem) => {
+  const handleGoToGroup = (item: ExtendedInboxItem) => {
     autoMarkItemRead(item);
     const targetThreadId =
       item.threadId ||
@@ -572,30 +812,723 @@ export function InboxView() {
     setActiveSection("contacts");
   };
 
-  const primaryTabs: Array<{ id: InboxBucketTab; label: string; count: number }> = [
-    {
-      id: "reminders",
-      label: isZh ? "提醒" : t("inbox.reminders", "Reminders"),
-      count: reminderBadgeCount,
-    },
-    {
-      id: "mailbox",
-      label: isZh ? "邮箱" : t("inbox.mailbox", "Mailbox"),
-      count: mailboxUnreadCount,
-    },
-  ];
+  const renderDeleteButton = (itemId: string) => {
+    const isDeleting = Boolean(deletingIds[itemId]);
+    return (
+      <button
+        type="button"
+        disabled={isDeleting}
+        aria-label="删除此条消息"
+        title="删除"
+        onClick={(e) => {
+          e.stopPropagation();
+          void handleDeleteInboxItem(itemId);
+        }}
+        className="tp-press inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent text-[var(--ink-muted)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--status-danger)] disabled:opacity-40"
+      >
+        <Trash2 size={13} strokeWidth={1.65} />
+      </button>
+    );
+  };
+
+  const renderNeedsYouCard = (ny: ExtendedNeedsYouItem) => {
+    const isBusy = busyId === ny.id;
+    const isRemote = Boolean(ny.remoteSessionId);
+    const approvalsLabel =
+      typeof ny.requiredApprovals === "number" && ny.requiredApprovals > 1
+        ? `已批 ${ny.approvedCount ?? 0}/${ny.requiredApprovals}`
+        : null;
+
+    return (
+      <div
+        key={`ny:${ny.id}`}
+        className="rounded-xl px-4 py-3.5 transition-colors"
+        style={{
+          background: "var(--bg-elevated)",
+          border: "0.5px solid var(--edge-hairline)",
+        }}
+      >
+        <div className="flex items-start gap-3">
+          <div
+            className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg"
+            style={{
+              background: "var(--bg-subtle)",
+              color: "var(--ink-secondary)",
+              border: "0.5px solid var(--edge-hairline)",
+            }}
+          >
+            {isRemote ? <Monitor size={15} strokeWidth={1.65} /> : <ShieldCheck size={15} strokeWidth={1.65} />}
+          </div>
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-2">
+                <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ background: "var(--ink-primary)" }} />
+                <span
+                  className="truncate"
+                  style={{ fontSize: 13.5, fontWeight: 550, color: "var(--ink-primary)" }}
+                >
+                  {ny.threadTitle || (isRemote ? "远程屏幕控制请求" : "待审批操作")}
+                </span>
+                <MonochromeTag>{isRemote ? "远程控制" : "审批"}</MonochromeTag>
+                {approvalsLabel ? <MonochromeTag>{approvalsLabel}</MonochromeTag> : null}
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <span className="tp-tabular" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                  {formatRelativeTime(ny.createdAt)}
+                </span>
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  aria-label="关闭此审批"
+                  title="忽略"
+                  onClick={() => void handleDismissNeedsYou(ny)}
+                  className="tp-press inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent text-[var(--ink-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+                >
+                  <X size={13} strokeWidth={1.65} />
+                </button>
+              </div>
+            </div>
+
+            {ny.summary ? (
+              <p
+                className="mt-1.5 whitespace-pre-wrap"
+                style={{ fontSize: 13, lineHeight: 1.55, color: "var(--ink-secondary)" }}
+              >
+                {ny.summary}
+              </p>
+            ) : null}
+
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              {isRemote ? (
+                <>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={isBusy}
+                    onClick={() => void handleRespondRemoteControl(ny, "approve")}
+                  >
+                    <Check size={13} />
+                    <span>同意控制</span>
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={isBusy}
+                    onClick={() => void handleRespondRemoteControl(ny, "deny")}
+                  >
+                    <X size={13} />
+                    <span>拒绝</span>
+                  </Button>
+                </>
+              ) : (
+                <>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={isBusy}
+                    onClick={() => void handleResolveApproval(ny, true)}
+                  >
+                    <Check size={13} />
+                    <span>同意</span>
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={isBusy}
+                    onClick={() => void handleResolveApproval(ny, false)}
+                  >
+                    <X size={13} />
+                    <span>拒绝</span>
+                  </Button>
+                </>
+              )}
+              {ny.threadId ? (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => openThread(ny.threadId!)}
+                >
+                  <span>查看会话</span>
+                  <ArrowRight size={12.5} />
+                </Button>
+              ) : null}
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  };
+
+  const renderInboxItemCard = (item: ExtendedInboxItem, category: InboxCategory) => {
+    const unread = isItemUnread(item);
+    const expanded = Boolean(expandedIds[item.id]);
+    const isBusy = busyId === item.id;
+    const fullBody = getFullItemBody(item);
+    const repeatCount = getRepeatCount(item);
+    const currentFeedback = optimisticFeedback[item.id] ?? item.feedback ?? null;
+
+    if (category === "email") {
+      const emailMeta = getEmailMetadata(item);
+      const replyOpen = Boolean(replyOpenIds[item.id]);
+      const draftBody = replyBodies[item.id] ?? emailMeta.draftReply;
+      const draftSubject =
+        replySubjects[item.id] ??
+        (emailMeta.subject.toLowerCase().startsWith("re:")
+          ? emailMeta.subject
+          : `Re: ${emailMeta.subject}`);
+      const draftTo = replyRecipients[item.id] ?? emailMeta.senderEmail ?? "";
+      const isSendingReply = replyBusyId === item.id;
+      const feedbackState = replyFeedback[item.id];
+
+      return (
+        <div
+          key={`inbox:${item.id}`}
+          className="rounded-xl px-4 py-3.5 transition-colors"
+          style={{
+            background: "var(--bg-elevated)",
+            border: "0.5px solid var(--edge-hairline)",
+          }}
+        >
+          <div className="flex items-start gap-3">
+            <div
+              className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg"
+              style={{
+                background: "var(--bg-subtle)",
+                color: "var(--ink-secondary)",
+                border: "0.5px solid var(--edge-hairline)",
+              }}
+            >
+              <Mail size={15} strokeWidth={1.65} />
+            </div>
+
+            <div className="min-w-0 flex-1">
+              <div
+                role="button"
+                tabIndex={0}
+                onClick={() => toggleExpandAndRead(item)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    toggleExpandAndRead(item);
+                  }
+                }}
+                className="cursor-pointer"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-2">
+                    {unread ? (
+                      <span
+                        className="h-1.5 w-1.5 shrink-0 rounded-full"
+                        style={{ background: "var(--ink-primary)" }}
+                      />
+                    ) : null}
+                    <span
+                      className="truncate"
+                      style={{
+                        fontSize: 13.5,
+                        fontWeight: unread ? 600 : 500,
+                        color: "var(--ink-primary)",
+                      }}
+                    >
+                      {emailMeta.subject}
+                    </span>
+                    <MonochromeTag>{emailMeta.channel}</MonochromeTag>
+                    {emailMeta.draftReply ? <MonochromeTag>已草拟回复</MonochromeTag> : null}
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <span className="tp-tabular" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                      {formatRelativeTime(item.createdAt)}
+                    </span>
+                    {renderDeleteButton(item.id)}
+                    <span className="text-[var(--ink-muted)]">
+                      {expanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Real email metadata line */}
+                <div
+                  className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5"
+                  style={{ fontSize: 12, color: "var(--ink-tertiary)" }}
+                >
+                  <span>
+                    发件人：<strong style={{ fontWeight: 500, color: "var(--ink-secondary)" }}>{emailMeta.sender}</strong>
+                    {emailMeta.senderEmail && emailMeta.senderEmail !== emailMeta.sender
+                      ? ` <${emailMeta.senderEmail}>`
+                      : ""}
+                  </span>
+                  <span>主题：{emailMeta.subject}</span>
+                </div>
+
+                {!expanded && fullBody ? (
+                  <p
+                    className="mt-1.5 line-clamp-2"
+                    style={{ fontSize: 12.5, lineHeight: 1.55, color: "var(--ink-secondary)" }}
+                  >
+                    {fullBody}
+                  </p>
+                ) : null}
+              </div>
+
+              {expanded ? (
+                <div
+                  className="mt-3 rounded-lg px-3.5 py-3"
+                  style={{
+                    background: "var(--bg-canvas)",
+                    border: "0.5px solid var(--edge-hairline)",
+                    fontSize: 13,
+                    lineHeight: 1.65,
+                    color: "var(--ink-primary)",
+                  }}
+                >
+                  {fullBody ? (
+                    <Markdown text={fullBody} />
+                  ) : (
+                    <span style={{ color: "var(--ink-muted)" }}>暂无邮件正文内容</span>
+                  )}
+                </div>
+              ) : null}
+
+              {/* Action row */}
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Button
+                    variant={replyOpen ? "primary" : "secondary"}
+                    size="sm"
+                    onClick={() => {
+                      if (replyOpen) {
+                        setReplyOpenIds((prev) => ({ ...prev, [item.id]: false }));
+                      } else {
+                        openEmailReplyComposer(item);
+                      }
+                    }}
+                  >
+                    <Send size={12.5} />
+                    <span>{replyOpen ? "收起回复" : emailMeta.draftReply ? "编辑并发送回复" : "回复邮件"}</span>
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => toggleExpandAndRead(item)}
+                  >
+                    <span>{expanded ? "收起正文" : "查看全文"}</span>
+                  </Button>
+                </div>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    disabled={feedbackBusyId === item.id}
+                    onClick={() => void handleSubmitFeedback(item, "less")}
+                    className="tp-press inline-flex cursor-pointer items-center gap-1 rounded-md border-0 bg-transparent px-2 py-1 text-[var(--ink-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+                    style={{ fontSize: 11.5 }}
+                  >
+                    <BellOff size={12} />
+                    <span>不再推送</span>
+                  </button>
+                </div>
+              </div>
+
+              {feedbackState ? (
+                <div
+                  className="mt-2.5 flex items-center gap-1.5 rounded-lg px-3 py-1.5"
+                  style={{
+                    fontSize: 12,
+                    background: feedbackState.ok
+                      ? "var(--bg-subtle)"
+                      : "color-mix(in srgb, var(--status-danger) 10%, transparent)",
+                    color: feedbackState.ok ? "var(--ink-primary)" : "var(--status-danger)",
+                    border: "0.5px solid var(--edge-hairline)",
+                  }}
+                >
+                  {feedbackState.ok ? <Check size={13} /> : <X size={13} />}
+                  <span>{feedbackState.message}</span>
+                </div>
+              ) : null}
+
+              {/* Real direct email reply composer */}
+              {replyOpen ? (
+                <div
+                  className="mt-3 flex flex-col gap-2 rounded-xl p-3"
+                  style={{
+                    background: "var(--bg-canvas)",
+                    border: "0.5px solid var(--edge-strong)",
+                  }}
+                >
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <label className="flex items-center gap-2 rounded-lg px-2.5 py-1.5" style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}>
+                      <span className="shrink-0" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>收件人</span>
+                      <input
+                        type="text"
+                        value={draftTo}
+                        onChange={(e) =>
+                          setReplyRecipients((prev) => ({ ...prev, [item.id]: e.target.value }))
+                        }
+                        placeholder="recipient@example.com"
+                        className="min-w-0 flex-1 bg-transparent outline-none"
+                        style={{ fontSize: 12.5, color: "var(--ink-primary)" }}
+                      />
+                    </label>
+                    <label className="flex items-center gap-2 rounded-lg px-2.5 py-1.5" style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}>
+                      <span className="shrink-0" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>主题</span>
+                      <input
+                        type="text"
+                        value={draftSubject}
+                        onChange={(e) =>
+                          setReplySubjects((prev) => ({ ...prev, [item.id]: e.target.value }))
+                        }
+                        placeholder="邮件主题"
+                        className="min-w-0 flex-1 bg-transparent outline-none"
+                        style={{ fontSize: 12.5, color: "var(--ink-primary)" }}
+                      />
+                    </label>
+                  </div>
+
+                  <textarea
+                    rows={5}
+                    value={draftBody}
+                    onChange={(e) =>
+                      setReplyBodies((prev) => ({ ...prev, [item.id]: e.target.value }))
+                    }
+                    placeholder="输入要直接发送的邮件正文…"
+                    className="w-full resize-y rounded-lg px-3 py-2 outline-none"
+                    style={{
+                      background: "var(--bg-elevated)",
+                      border: "0.5px solid var(--edge-hairline)",
+                      fontSize: 13,
+                      lineHeight: 1.6,
+                      color: "var(--ink-primary)",
+                    }}
+                  />
+
+                  <div className="flex items-center justify-between gap-2">
+                    <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                      {emailMeta.draftReply
+                        ? "已预填 AI 草稿，可直接修改并发送真实邮件。"
+                        : "将通过已连接的邮箱直接发送邮件。"}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        disabled={isSendingReply}
+                        onClick={() => setReplyOpenIds((prev) => ({ ...prev, [item.id]: false }))}
+                      >
+                        取消
+                      </Button>
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        disabled={isSendingReply || !draftBody.trim()}
+                        onClick={() => void handleSendDirectEmailReply(item)}
+                      >
+                        <Send size={12.5} />
+                        <span>{isSendingReply ? "发送中…" : "发送邮件"}</span>
+                      </Button>
+                    </div>
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    if (category === "invite") {
+      const isFriendReq = item.kind === "friend_request";
+      const isProjectInvite = isProjectInviteItem(item);
+      const isPending = item.status === "pending";
+      const isAccepted = item.status === "accepted";
+      const inviteTitle = isFriendReq
+        ? `${item.fromName || "有人"} 请求添加你为好友`
+        : isProjectInvite
+          ? `${item.fromName || "团队成员"} 邀请你加入项目「${item.projectName || item.resourceTitle || "未命名项目"}」`
+          : `${item.fromName || "有人"} 邀请你加入群聊「${item.groupName || "群聊"}」`;
+
+      return (
+        <div
+          key={`inbox:${item.id}`}
+          className="rounded-xl px-4 py-3.5 transition-colors"
+          style={{
+            background: "var(--bg-elevated)",
+            border: "0.5px solid var(--edge-hairline)",
+          }}
+        >
+          <div className="flex items-start gap-3">
+            {item.fromName ? (
+              <PersonAvatar name={item.fromName} avatarUrl={item.fromAvatarUrl} size={32} />
+            ) : (
+              <div
+                className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg"
+                style={{
+                  background: "var(--bg-subtle)",
+                  color: "var(--ink-secondary)",
+                  border: "0.5px solid var(--edge-hairline)",
+                }}
+              >
+                {isFriendReq ? <UserPlus size={15} strokeWidth={1.65} /> : <Users size={15} strokeWidth={1.65} />}
+              </div>
+            )}
+
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2">
+                  {unread ? (
+                    <span
+                      className="h-1.5 w-1.5 shrink-0 rounded-full"
+                      style={{ background: "var(--ink-primary)" }}
+                    />
+                  ) : null}
+                  <span
+                    className="truncate"
+                    style={{
+                      fontSize: 13.5,
+                      fontWeight: unread ? 600 : 500,
+                      color: "var(--ink-primary)",
+                    }}
+                  >
+                    {inviteTitle}
+                  </span>
+                  <MonochromeTag>
+                    {isFriendReq ? "好友申请" : isProjectInvite ? "项目邀请" : "群聊邀请"}
+                  </MonochromeTag>
+                  {isAccepted ? <MonochromeTag>已同意</MonochromeTag> : null}
+                  {item.status === "ignored" ? <MonochromeTag>已忽略</MonochromeTag> : null}
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <span className="tp-tabular" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                    {formatRelativeTime(item.createdAt)}
+                  </span>
+                  {renderDeleteButton(item.id)}
+                </div>
+              </div>
+
+              {fullBody ? (
+                <p
+                  className="mt-1.5 whitespace-pre-wrap"
+                  style={{ fontSize: 13, lineHeight: 1.55, color: "var(--ink-secondary)" }}
+                >
+                  {fullBody}
+                </p>
+              ) : null}
+
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                {isPending ? (
+                  <>
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      disabled={isBusy}
+                      onClick={() => void handleRespondInvite(item, "accept")}
+                    >
+                      <Check size={13} />
+                      <span>同意</span>
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={isBusy}
+                      onClick={() => void handleRespondInvite(item, "ignore")}
+                    >
+                      <X size={13} />
+                      <span>忽略</span>
+                    </Button>
+                  </>
+                ) : isProjectInvite ? (
+                  <Button variant="secondary" size="sm" onClick={() => handleGoToTeam(item)}>
+                    <span>前往项目</span>
+                    <ArrowRight size={12.5} />
+                  </Button>
+                ) : !isFriendReq ? (
+                  <Button variant="secondary" size="sm" onClick={() => handleGoToGroup(item)}>
+                    <span>进入群聊</span>
+                    <ArrowRight size={12.5} />
+                  </Button>
+                ) : null}
+              </div>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    // program_push, proactive_push, or inbox-stored approval
+    const title =
+      item.title ||
+      (category === "program_push"
+        ? (typeof item.metadata?.routineName === "string" && item.metadata.routineName) ||
+          item.fromName ||
+          "程序定时推送"
+        : item.fromName || item.resourceTitle || CATEGORY_META[category].label);
+
+    return (
+      <div
+        key={`inbox:${item.id}`}
+        className="rounded-xl px-4 py-3.5 transition-colors"
+        style={{
+          background: "var(--bg-elevated)",
+          border: "0.5px solid var(--edge-hairline)",
+        }}
+      >
+        <div className="flex items-start gap-3">
+          <div
+            className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg"
+            style={{
+              background: "var(--bg-subtle)",
+              color: "var(--ink-secondary)",
+              border: "0.5px solid var(--edge-hairline)",
+            }}
+          >
+            <CategoryGlyph category={category} size={15} />
+          </div>
+
+          <div className="min-w-0 flex-1">
+            <div
+              role="button"
+              tabIndex={0}
+              onClick={() => toggleExpandAndRead(item)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  toggleExpandAndRead(item);
+                }
+              }}
+              className="cursor-pointer"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2">
+                  {unread ? (
+                    <span
+                      className="h-1.5 w-1.5 shrink-0 rounded-full"
+                      style={{ background: "var(--ink-primary)" }}
+                    />
+                  ) : null}
+                  <span
+                    className="truncate"
+                    style={{
+                      fontSize: 13.5,
+                      fontWeight: unread ? 600 : 500,
+                      color: "var(--ink-primary)",
+                    }}
+                  >
+                    {title}
+                  </span>
+                  <MonochromeTag>{CATEGORY_META[category].shortLabel}</MonochromeTag>
+                  <RepeatCountPill count={repeatCount} />
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <span className="tp-tabular" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                    {formatRelativeTime(item.createdAt)}
+                  </span>
+                  {renderDeleteButton(item.id)}
+                  <span className="text-[var(--ink-muted)]">
+                    {expanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                  </span>
+                </div>
+              </div>
+
+              {!expanded && fullBody ? (
+                <p
+                  className="mt-1.5 line-clamp-2"
+                  style={{ fontSize: 12.5, lineHeight: 1.55, color: "var(--ink-secondary)" }}
+                >
+                  {fullBody}
+                </p>
+              ) : null}
+            </div>
+
+            {expanded ? (
+              <div
+                className="mt-3 rounded-lg px-3.5 py-3"
+                style={{
+                  background: "var(--bg-canvas)",
+                  border: "0.5px solid var(--edge-hairline)",
+                  fontSize: 13,
+                  lineHeight: 1.65,
+                  color: "var(--ink-primary)",
+                }}
+              >
+                {fullBody ? (
+                  <Markdown text={fullBody} />
+                ) : (
+                  <span style={{ color: "var(--ink-muted)" }}>暂无详细正文</span>
+                )}
+              </div>
+            ) : null}
+
+            <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                {fullBody ? (
+                  <button
+                    type="button"
+                    onClick={() => toggleExpandAndRead(item)}
+                    className="tp-press inline-flex cursor-pointer items-center gap-1 rounded-md border-0 bg-transparent px-1.5 py-1 text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+                    style={{ fontSize: 12 }}
+                  >
+                    <span>{expanded ? "收起内容" : "展开全文"}</span>
+                    {expanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                  </button>
+                ) : null}
+                {item.threadId ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      autoMarkItemRead(item);
+                      openThread(item.threadId!);
+                    }}
+                    className="tp-press inline-flex cursor-pointer items-center gap-1 rounded-md border-0 bg-transparent px-1.5 py-1 text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+                    style={{ fontSize: 12 }}
+                  >
+                    <span>前往会话</span>
+                    <ArrowRight size={12} />
+                  </button>
+                ) : null}
+              </div>
+
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  disabled={feedbackBusyId === item.id}
+                  onClick={() => void handleSubmitFeedback(item, "always")}
+                  className={cn(
+                    "tp-press inline-flex cursor-pointer items-center gap-1 rounded-md border-0 px-2 py-1 transition-colors",
+                    currentFeedback === "always"
+                      ? "bg-[var(--bg-subtle)] text-[var(--ink-primary)]"
+                      : "bg-transparent text-[var(--ink-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]",
+                  )}
+                  style={{ fontSize: 11.5 }}
+                >
+                  <Bell size={11.5} />
+                  <span>{currentFeedback === "always" ? "已设为必推" : "以后必推"}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={feedbackBusyId === item.id}
+                  onClick={() => void handleSubmitFeedback(item, "less")}
+                  className="tp-press inline-flex cursor-pointer items-center gap-1 rounded-md border-0 bg-transparent px-2 py-1 text-[var(--ink-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+                  style={{ fontSize: 11.5 }}
+                >
+                  <BellOff size={11.5} />
+                  <span>不再推送</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  };
 
   const heartbeatLastRun = snapshot.assistantHeartbeat?.lastRunAt ?? null;
 
   return (
-    <div className="flex h-full w-full flex-col overflow-hidden" style={{ background: "var(--bg-canvas)" }}>
+    <div
+      className="flex h-full w-full flex-col overflow-hidden"
+      style={{ background: "var(--bg-canvas)" }}
+    >
       <PageHeader
         title={t("inbox.title", "收件箱")}
-        subtitle={
-          activeTab === "reminders"
-            ? "集中处理待审批操作、好友申请与团队/群聊邀请。"
-            : "仅汇总外部邮件与个人助理主动巡检精选的邮件摘要。"
-        }
+        subtitle="统一汇总程序推送、邀请、待审批操作、外部邮件与助理主动推送。"
         actions={
           <div className="flex items-center gap-2">
             <Button
@@ -610,45 +1543,54 @@ export function InboxView() {
             <Button
               variant="secondary"
               size="sm"
-              disabled={activeTabMarkableUnreadCount === 0 || markingAll}
-              onClick={() => void handleMarkBucketRead()}
+              disabled={markableUnreadCount === 0 || markingAll}
+              onClick={() => void handleMarkAllRead()}
             >
               <CheckCheck size={14} />
               <span>{markingAll ? "处理中…" : isZh ? "全部已读" : t("inbox.mark_all_read", "Mark All Read")}</span>
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={clearableReadCount === 0 || clearingRead}
+              onClick={() => void handleClearReadInbox()}
+              title="清除所有已读且非待处理的消息"
+            >
+              <Trash2 size={13.5} />
+              <span>{clearingRead ? "清空中…" : isZh ? "清空已读" : "Clear Read"}</span>
             </Button>
           </div>
         }
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-1.5">
-            {primaryTabs.map((tab) => {
-              const active = activeTab === tab.id;
+          {/* Restrained monochrome filter pills */}
+          <div className="flex flex-wrap items-center gap-1.5">
+            {FILTER_TABS.map((tab) => {
+              const active = activeFilter === tab.id;
+              const count = categoryCounts[tab.id];
               return (
                 <button
                   key={tab.id}
                   type="button"
-                  onClick={() => setActiveTab(tab.id)}
-                  className={cn(
-                    "tp-press inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 cursor-pointer transition-colors",
-                  )}
+                  onClick={() => setActiveFilter(tab.id)}
+                  className="tp-press inline-flex cursor-pointer items-center gap-1.5 rounded-full px-3 py-1.5 transition-colors"
                   style={{
                     fontSize: 12.5,
-                    fontWeight: active ? 500 : 400,
+                    fontWeight: active ? 550 : 400,
                     background: active ? "var(--ink-primary)" : "var(--bg-panel)",
                     color: active ? "var(--bg-canvas)" : "var(--ink-secondary)",
-                    border: active ? "0.5px solid var(--ink-primary)" : "0.5px solid var(--edge-hairline)",
+                    border: active
+                      ? "0.5px solid var(--ink-primary)"
+                      : "0.5px solid var(--edge-hairline)",
                   }}
                 >
                   <span>{tab.label}</span>
-                  {tab.count > 0 ? (
+                  {count > 0 ? (
                     <span
                       className="tp-tabular"
-                      style={{
-                        fontSize: 11,
-                        opacity: active ? 0.85 : 0.7,
-                      }}
+                      style={{ fontSize: 11, opacity: active ? 0.85 : 0.65 }}
                     >
-                      {tab.count}
+                      {count}
                     </span>
                   ) : null}
                 </button>
@@ -657,7 +1599,10 @@ export function InboxView() {
           </div>
 
           {heartbeatLastRun ? (
-            <span className="tp-tabular" style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-muted)" }}>
+            <span
+              className="tp-tabular"
+              style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-muted)" }}
+            >
               上次巡检：{formatRelativeTime(heartbeatLastRun)}
             </span>
           ) : null}
@@ -665,1454 +1610,113 @@ export function InboxView() {
       </PageHeader>
 
       <div className="flex-1 overflow-y-auto px-8 pb-12">
-        <div className="mx-auto flex max-w-[780px] flex-col gap-3">
+        <div className="mx-auto flex max-w-[820px] flex-col gap-3">
           {actionError ? (
             <div
-              className="flex items-center justify-between gap-3 rounded-[12px] px-3.5 py-2.5"
+              className="flex items-center justify-between gap-3 rounded-xl px-4 py-2.5"
               style={{
-                background: "var(--bg-card)",
-                border: "0.5px solid var(--edge-hairline)",
-                fontSize: 12.5,
-                fontWeight: 400,
+                background: "color-mix(in srgb, var(--status-danger) 8%, transparent)",
+                border: "0.5px solid color-mix(in srgb, var(--status-danger) 28%, transparent)",
                 color: "var(--status-danger)",
+                fontSize: 12.5,
               }}
             >
-              <span className="min-w-0 flex-1">{actionError}</span>
+              <span>{actionError}</span>
               <button
                 type="button"
-                aria-label="关闭错误提示"
                 onClick={() => setActionError(null)}
-                className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full border-0 bg-transparent text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                className="cursor-pointer border-0 bg-transparent text-inherit"
               >
-                <X size={12} />
+                <X size={14} />
               </button>
             </div>
           ) : null}
 
           {scanNotice ? (
             <div
-              className="flex items-center justify-between gap-3 rounded-[12px] px-3.5 py-2.5"
+              className="flex items-center justify-between gap-3 rounded-xl px-4 py-2.5"
               style={{
-                background: "var(--bg-card)",
+                background: "var(--bg-elevated)",
                 border: "0.5px solid var(--edge-hairline)",
-                fontSize: 12.5,
-                fontWeight: 400,
                 color: "var(--ink-secondary)",
+                fontSize: 12.5,
               }}
             >
-              <span className="min-w-0 flex-1">{scanNotice}</span>
+              <span>{scanNotice}</span>
               <button
                 type="button"
-                aria-label="关闭提示"
                 onClick={() => setScanNotice(null)}
-                className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full border-0 bg-transparent text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                className="cursor-pointer border-0 bg-transparent text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
               >
-                <X size={12} />
+                <X size={14} />
               </button>
             </div>
           ) : null}
 
-          {activeTab === "reminders" ? (
-            <>
-              {/* Top Summary Strip: 待处理审批统计 (clean flat hairline bar) */}
-              <div
-                className="flex flex-wrap items-center justify-between gap-3 pb-3"
-                style={{
-                  borderBottom: "0.5px solid var(--edge-hairline)",
-                }}
-              >
-                <div className="flex flex-wrap items-center gap-4">
-                  <div className="flex items-center gap-2">
-                    <ClipboardCheck size={14} style={{ color: "var(--ink-secondary)" }} />
-                    <span className="tp-tabular" style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
-                      待审批 {pendingApprovalsCount} 项
-                    </span>
-                  </div>
-                  <span
-                    className="h-3.5 w-[0.5px]"
-                    style={{ background: "var(--edge-hairline)" }}
-                  />
-                  <div className="flex items-center gap-2">
-                    <UserPlus size={14} style={{ color: "var(--ink-secondary)" }} />
-                    <span className="tp-tabular" style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
-                      待处理邀请 {pendingInvitesCount} 项
-                    </span>
-                  </div>
-                </div>
-                <span style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-muted)" }}>
-                  进入收件箱后已自动标为已读，待审批与邀请保留操作
-                </span>
-              </div>
-
-              {allNeedsYou.length === 0 && reminderItems.length === 0 ? (
-                <EmptyState
-                  icon={<Bell size={24} strokeWidth={1.6} />}
-                  title={isZh ? "提醒列表很安静" : t("inbox.empty", "All caught up")}
-                  body="待审批操作、好友申请与团队/群聊邀请都会在这里汇总。"
-                />
-              ) : (
-                <>
-                  {/* Pending Approvals, Permissions, Remote Control, Blind Pick & Task/Quota Alerts */}
-                  {allNeedsYou.map((item) => {
-                    const isBusy = busyId === item.id;
-
-                    if (item.kind === "remote_control") {
-                      const requester = item.botName || item.threadTitle || "好友";
-                      const titleText = item.summary?.includes("请求控制")
-                        ? item.summary
-                        : `${requester} 请求控制你的电脑屏幕`;
-
-                      return (
-                        <div
-                          key={item.id}
-                          className="flex items-start justify-between gap-4 rounded-[14px] px-4 py-3.5"
-                          style={{
-                            background: "var(--bg-elevated)",
-                            border: "0.5px solid var(--edge-strong)",
-                          }}
-                        >
-                          <div className="flex min-w-0 items-start gap-3">
-                            <div
-                              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full"
-                              style={{
-                                background: "var(--bg-subtle)",
-                                border: "0.5px solid var(--edge-hairline)",
-                                color: "var(--ink-primary)",
-                              }}
-                            >
-                              <Monitor size={16} strokeWidth={1.7} />
-                            </div>
-                            <div className="min-w-0">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <span style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>
-                                  {titleText}
-                                </span>
-                                <span
-                                  className="inline-flex items-center rounded-full px-2 py-0.5"
-                                  style={{
-                                    fontSize: 11,
-                                    fontWeight: 500,
-                                    background: "color-mix(in srgb, var(--status-warning) 14%, transparent)",
-                                    color: "var(--status-warning)",
-                                  }}
-                                >
-                                  远程控制
-                                </span>
-                              </div>
-                              <div className="mt-1" style={{ fontSize: 12.5, fontWeight: 400, color: "var(--ink-tertiary)" }}>
-                                同意后对方可实时查看并操作你的 Mac 屏幕，可随时在顶部安全栏一键断开。
-                              </div>
-                            </div>
-                          </div>
-
-                          <div className="flex shrink-0 flex-col items-end gap-2">
-                            <span className="tp-tabular" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                              {formatRelativeTime(item.createdAt)}
-                            </span>
-                            <div className="flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                disabled={isBusy || !item.remoteSessionId}
-                                onClick={() => void handleRespondRemoteControl(item, "deny")}
-                                className="tp-btn tp-btn-ghost tp-btn-xs"
-                                style={{ color: "var(--ink-tertiary)" }}
-                              >
-                                拒绝
-                              </button>
-                              <button
-                                type="button"
-                                disabled={isBusy || !item.remoteSessionId}
-                                onClick={() => void handleRespondRemoteControl(item, "approve")}
-                                className="tp-btn tp-btn-primary tp-btn-xs"
-                              >
-                                <Check size={12} />
-                                {isBusy ? "处理中…" : "同意控制"}
-                              </button>
-                            </div>
-                          </div>
-                        </div>
-                      );
-                    }
-
-                    const canDirectApprove = Boolean(
-                      (item.kind === "approval" || item.kind === "permission") &&
-                        (item.actionCardId || item.taskLineId),
-                    );
-                    const requiredApprovals = item.requiredApprovals ?? 1;
-                    const approvedCount =
-                      typeof item.approvedCount === "number"
-                        ? item.approvedCount
-                        : (item.approvedBy?.length ?? 0);
-                    const hasMultisig = requiredApprovals >= 2;
-                    const badgeMeta =
-                      item.kind === "permission"
-                        ? { label: "权限审批", Icon: ShieldCheck, warn: true }
-                        : item.kind === "blind_pick"
-                          ? { label: "盲选裁决", Icon: ClipboardCheck, warn: false }
-                          : item.kind === "login"
-                            ? { label: "需登录授权", Icon: ShieldCheck, warn: true }
-                            : item.kind === "routine_error"
-                              ? { label: "定时任务异常", Icon: BellRing, warn: true }
-                              : (item.kind as string) === "review"
-                                ? { label: "代码待审", Icon: ClipboardCheck, warn: false }
-                                : { label: "待审批", Icon: ClipboardCheck, warn: true };
-                    const BadgeIcon = badgeMeta.Icon;
-
-                    return (
-                      <div
-                        key={item.id}
-                        className="flex items-start justify-between gap-4 rounded-[14px] px-4 py-3.5"
-                        style={{
-                          background: "var(--bg-elevated)",
-                          border: "0.5px solid var(--edge-strong)",
-                        }}
-                      >
-                        <div className="flex min-w-0 items-start gap-3">
-                          <div
-                            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full"
-                            style={{
-                              background: "var(--bg-subtle)",
-                              border: "0.5px solid var(--edge-hairline)",
-                              color: "var(--ink-primary)",
-                            }}
-                          >
-                            <BadgeIcon size={16} strokeWidth={1.7} />
-                          </div>
-                          <div className="min-w-0">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>
-                                {item.summary}
-                              </span>
-                              <span
-                                className="inline-flex items-center rounded-full px-2 py-0.5"
-                                style={{
-                                  fontSize: 11,
-                                  fontWeight: 500,
-                                  background: badgeMeta.warn
-                                    ? "color-mix(in srgb, var(--status-warning) 14%, transparent)"
-                                    : "var(--bg-subtle)",
-                                  color: badgeMeta.warn ? "var(--status-warning)" : "var(--ink-secondary)",
-                                }}
-                              >
-                                {badgeMeta.label}
-                              </span>
-                              {hasMultisig ? (
-                                <span
-                                  className="tp-tabular inline-flex items-center rounded-full px-2 py-0.5"
-                                  style={{
-                                    fontSize: 11,
-                                    fontWeight: 500,
-                                    background: "var(--bg-subtle)",
-                                    border: "0.5px solid var(--edge-hairline)",
-                                    color: "var(--ink-primary)",
-                                  }}
-                                >
-                                  多签进度 {approvedCount}/{requiredApprovals}
-                                </span>
-                              ) : null}
-                            </div>
-                            <div className="mt-1" style={{ fontSize: 12.5, fontWeight: 400, color: "var(--ink-tertiary)" }}>
-                              {item.botName ? `${item.botName} · ` : ""}
-                              {item.threadTitle || "协作会话"}
-                            </div>
-                          </div>
-                        </div>
-
-                        <div className="flex shrink-0 flex-col items-end gap-2">
-                          <span className="tp-tabular" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                            {formatRelativeTime(item.createdAt)}
-                          </span>
-                          <div className="flex items-center gap-1.5">
-                            {canDirectApprove ? (
-                              <>
-                                <button
-                                  type="button"
-                                  disabled={isBusy}
-                                  onClick={() => void handleResolveApproval(item, false)}
-                                  className="tp-btn tp-btn-ghost tp-btn-xs"
-                                  style={{ color: "var(--ink-tertiary)" }}
-                                >
-                                  拒绝
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={isBusy}
-                                  onClick={() => void handleResolveApproval(item, true)}
-                                  className="tp-btn tp-btn-primary tp-btn-xs"
-                                >
-                                  <Check size={12} />
-                                  {isBusy ? "处理中…" : "同意"}
-                                </button>
-                              </>
-                            ) : null}
-                            {item.threadId ? (
-                              <button
-                                type="button"
-                                onClick={() => openThread(item.threadId)}
-                                className={canDirectApprove ? "tp-btn tp-btn-secondary tp-btn-xs" : "tp-btn tp-btn-primary tp-btn-xs"}
-                              >
-                                <span>{canDirectApprove ? "会话" : "去处理"}</span>
-                                <ArrowRight size={12} />
-                              </button>
-                            ) : null}
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              title="忽略并清理此待办提醒"
-                              onClick={() => void handleDismissNeedsYou(item)}
-                              className="tp-btn tp-btn-ghost tp-btn-xs"
-                              style={{ color: "var(--ink-muted)" }}
-                            >
-                              忽略/清理
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })}
-
-                  {/* Reminder Bucket Inbox Items (Friend Requests, Group/Team Invites) */}
-                  {reminderItems.map((item) => {
-                    const unread = isItemUnread(item);
-                    const isBusy = busyId === item.id;
-                    const senderName = item.fromName || "好友";
-
-                    if (item.kind === "friend_request") {
-                      const isPending = item.status === "pending" || !item.status;
-                      const isAccepted = item.status === "accepted";
-                      const isIgnored = item.status === "ignored";
-
-                      return (
-                        <div
-                          key={item.id}
-                          onClick={() => {
-                            if (!isPending) toggleExpandAndRead(item);
-                          }}
-                          className={cn(
-                            "flex flex-col gap-3 rounded-[14px] px-4 py-3.5 transition-colors",
-                            !isPending && "cursor-pointer hover:bg-[var(--bg-hover)]",
-                          )}
-                          style={{
-                            background: "var(--bg-elevated)",
-                            border: unread
-                              ? "0.5px solid var(--edge-strong)"
-                              : "0.5px solid var(--edge-hairline)",
-                          }}
-                        >
-                          <div className="flex items-start justify-between gap-3">
-                            <div className="flex min-w-0 items-start gap-3">
-                              <PersonAvatar name={senderName} avatarUrl={item.fromAvatarUrl} size={38} />
-                              <div className="min-w-0">
-                                <div className="flex flex-wrap items-center gap-2">
-                                  <span style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>
-                                    {senderName}
-                                  </span>
-                                  <span
-                                    className="inline-flex items-center gap-1 rounded-full px-2 py-0.5"
-                                    style={{
-                                      fontSize: 11,
-                                      fontWeight: 500,
-                                      border: "0.5px solid var(--edge-hairline)",
-                                      color: "var(--ink-secondary)",
-                                    }}
-                                  >
-                                    <UserPlus size={11} />
-                                    好友申请
-                                  </span>
-                                  {unread ? (
-                                    <span
-                                      className="h-1.5 w-1.5 rounded-full"
-                                      style={{ background: "var(--ink-primary)" }}
-                                    />
-                                  ) : null}
-                                </div>
-                                {item.greeting ? (
-                                  <blockquote
-                                    className="mt-2 pl-3 py-0.5"
-                                    style={{
-                                      fontSize: 12.5,
-                                      lineHeight: 1.5,
-                                      color: "var(--ink-secondary)",
-                                      borderLeft: "2px solid var(--edge-strong)",
-                                    }}
-                                  >
-                                    “{item.greeting}”
-                                  </blockquote>
-                                ) : (
-                                  <div className="mt-1" style={{ fontSize: 12.5, fontWeight: 400, color: "var(--ink-tertiary)" }}>
-                                    请求添加你为好友并建立 P2P 直连协作
-                                  </div>
-                                )}
-                              </div>
-                            </div>
-
-                            <div className="flex shrink-0 flex-col items-end gap-2">
-                              <span className="tp-tabular" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                                {formatRelativeTime(item.createdAt)}
-                              </span>
-
-                              {isPending ? (
-                                <div className="flex items-center gap-1.5">
-                                  <button
-                                    type="button"
-                                    disabled={isBusy}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      void handleRespond(item, "ignore");
-                                    }}
-                                    className="tp-btn tp-btn-ghost tp-btn-xs"
-                                    style={{ color: "var(--ink-tertiary)" }}
-                                  >
-                                    忽略
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={isBusy}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      void handleRespond(item, "accept");
-                                    }}
-                                    className="tp-btn tp-btn-primary tp-btn-xs"
-                                  >
-                                    <Check size={12} />
-                                    {isBusy ? "处理中…" : "同意"}
-                                  </button>
-                                </div>
-                              ) : (
-                                <span
-                                  className="inline-flex items-center rounded-full px-2.5 py-0.5"
-                                  style={{
-                                    fontSize: 11,
-                                    fontWeight: 500,
-                                    background: isAccepted
-                                      ? "color-mix(in srgb, var(--status-online) 12%, transparent)"
-                                      : "var(--bg-subtle)",
-                                    color: isAccepted ? "var(--status-online)" : "var(--ink-muted)",
-                                  }}
-                                >
-                                  {isAccepted ? "已通过" : isIgnored ? "已忽略" : "已读"}
-                                </span>
-                              )}
-                            </div>
-                          </div>
-                        </div>
-                      );
-                    }
-
-                    if (item.kind === "group_invite" || item.kind === "project_invite") {
-                      const isTeamInvite = isProjectInviteItem(item);
-                      const isPending = item.status === "pending";
-                      const isIgnored = item.status === "ignored";
-                      const syncParts: string[] = [];
-                      if (item.projectName) syncParts.push(`团队：${item.projectName}`);
-                      if (item.syncedDocCount) syncParts.push(`${item.syncedDocCount} 篇文档`);
-                      if (item.syncedMiniAppCount) syncParts.push(`${item.syncedMiniAppCount} 个小程序`);
-                      const syncSummary =
-                        item.summary ||
-                        item.syncedSummary ||
-                        (syncParts.length > 0
-                          ? `已同步 ${syncParts.join(" · ")}`
-                          : isTeamInvite
-                            ? "团队成员与共享上下文已就绪"
-                            : "群聊上下文与成员已就绪");
-
-                      const inviteHeadline =
-                        item.title ||
-                        (isTeamInvite
-                          ? `${senderName} 邀请你加入团队「${item.projectName || item.resourceTitle || "协作团队"}」`
-                          : `${senderName} 邀请你加入群聊「${item.groupName || "协作群"}」`);
-
-                      return (
-                        <div
-                          key={item.id}
-                          onClick={() => {
-                            if (!isPending) toggleExpandAndRead(item);
-                          }}
-                          className={cn(
-                            "flex items-start justify-between gap-4 rounded-[14px] px-4 py-3.5 transition-colors",
-                            !isPending && "cursor-pointer hover:bg-[var(--bg-hover)]",
-                          )}
-                          style={{
-                            background: "var(--bg-elevated)",
-                            border: unread
-                              ? "0.5px solid var(--edge-strong)"
-                              : "0.5px solid var(--edge-hairline)",
-                          }}
-                        >
-                          <div className="flex min-w-0 items-start gap-3">
-                            <PersonAvatar name={senderName} avatarUrl={item.fromAvatarUrl} size={38} />
-                            <div className="min-w-0">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <span style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>
-                                  {inviteHeadline}
-                                </span>
-                                <span
-                                  className="inline-flex items-center gap-1 rounded-full px-2 py-0.5"
-                                  style={{
-                                    fontSize: 11,
-                                    fontWeight: 500,
-                                    background: "var(--bg-subtle)",
-                                    color: "var(--ink-secondary)",
-                                  }}
-                                >
-                                  <Users size={11} />
-                                  {isTeamInvite ? "团队邀请" : "群聊邀请"}
-                                </span>
-                                {unread ? (
-                                  <span
-                                    className="h-1.5 w-1.5 rounded-full"
-                                    style={{ background: "var(--ink-primary)" }}
-                                  />
-                                ) : null}
-                              </div>
-                              <div className="mt-1" style={{ fontSize: 12.5, fontWeight: 400, color: "var(--ink-tertiary)" }}>
-                                {syncSummary}
-                              </div>
-                            </div>
-                          </div>
-
-                          <div className="flex shrink-0 flex-col items-end gap-2">
-                            <span className="tp-tabular" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                              {formatRelativeTime(item.createdAt)}
-                            </span>
-                            {isPending ? (
-                              <div className="flex items-center gap-1.5">
-                                <button
-                                  type="button"
-                                  disabled={isBusy}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    void handleRespond(item, "ignore");
-                                  }}
-                                  className="tp-btn tp-btn-ghost tp-btn-xs"
-                                  style={{ color: "var(--ink-tertiary)" }}
-                                >
-                                  忽略
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={isBusy}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    void handleRespond(item, "accept");
-                                  }}
-                                  className="tp-btn tp-btn-primary tp-btn-xs"
-                                >
-                                  <Check size={12} />
-                                  {isBusy ? "处理中…" : "同意"}
-                                </button>
-                              </div>
-                            ) : isIgnored ? (
-                              <span
-                                className="inline-flex items-center rounded-full px-2.5 py-0.5"
-                                style={{
-                                  fontSize: 11,
-                                  fontWeight: 500,
-                                  background: "var(--bg-subtle)",
-                                  color: "var(--ink-muted)",
-                                }}
-                              >
-                                已忽略
-                              </span>
-                            ) : isTeamInvite ? (
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  handleGoToTeam(item);
-                                }}
-                                className="tp-btn tp-btn-secondary tp-btn-xs"
-                              >
-                                查看团队
-                                <ArrowRight size={12} />
-                              </button>
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  void handleGoToGroup(item);
-                                }}
-                                className="tp-btn tp-btn-secondary tp-btn-xs"
-                              >
-                                进入群聊
-                                <ArrowRight size={12} />
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    }
-
-                    if (item.kind === "resource_shared") {
-                      const headline =
-                        item.title ||
-                        item.resourceTitle ||
-                        item.docTitle ||
-                        item.miniAppName ||
-                        (item.fromName ? `${item.fromName} 分享了资源` : "助理提醒");
-                      const detailText =
-                        item.summary ||
-                        item.body ||
-                        item.message ||
-                        (item.resourceKind === "doc"
-                          ? "共享文档已同步至文档台"
-                          : item.resourceKind === "mini_app"
-                            ? "共享小程序已同步"
-                            : "点击查看详情");
-                      const isHeartbeatReminder = item.sourceChannel === "internal" || Boolean(item.bucket === "reminders");
-                      const activeFeedback = optimisticFeedback[item.id] ?? item.feedback ?? null;
-                      const isFeedbackBusy = feedbackBusyId === item.id;
-
-                      return (
-                        <div
-                          key={item.id}
-                          onClick={() => toggleExpandAndRead(item)}
-                          className="flex items-start justify-between gap-4 rounded-[14px] px-4 py-3.5 transition-colors cursor-pointer hover:bg-[var(--bg-hover)]"
-                          style={{
-                            background: "var(--bg-elevated)",
-                            border: unread
-                              ? "0.5px solid var(--edge-strong)"
-                              : "0.5px solid var(--edge-hairline)",
-                          }}
-                        >
-                          <div className="flex min-w-0 items-start gap-3">
-                            <div
-                              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full"
-                              style={{
-                                background: "var(--bg-subtle)",
-                                border: "0.5px solid var(--edge-hairline)",
-                                color: "var(--ink-primary)",
-                              }}
-                            >
-                              <Bell size={15} strokeWidth={1.7} />
-                            </div>
-                            <div className="min-w-0">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <span style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>
-                                  {headline}
-                                </span>
-                                <span
-                                  className="inline-flex items-center rounded-full px-2 py-0.5"
-                                  style={{
-                                    fontSize: 11,
-                                    fontWeight: 500,
-                                    background: "var(--bg-subtle)",
-                                    color: "var(--ink-secondary)",
-                                  }}
-                                >
-                                  {item.resourceKind === "doc"
-                                    ? "文档共享"
-                                    : item.resourceKind === "mini_app"
-                                      ? "小程序共享"
-                                      : isHeartbeatReminder
-                                        ? "助理提醒"
-                                        : "资源共享"}
-                                </span>
-                                {unread ? (
-                                  <span
-                                    className="h-1.5 w-1.5 rounded-full"
-                                    style={{ background: "var(--ink-primary)" }}
-                                  />
-                                ) : null}
-                              </div>
-                              <div
-                                className="mt-1 whitespace-pre-wrap break-words"
-                                style={{ fontSize: 12.5, fontWeight: 400, color: "var(--ink-tertiary)", lineHeight: 1.5 }}
-                              >
-                                {detailText}
-                              </div>
-                              {isHeartbeatReminder ? (
-                                <div className="mt-2 flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
-                                  <button
-                                    type="button"
-                                    disabled={isFeedbackBusy}
-                                    onClick={() => void handleSubmitFeedback(item, "always")}
-                                    className="tp-chip"
-                                    style={{
-                                      height: 22,
-                                      fontSize: 11,
-                                      background: activeFeedback === "always" ? "var(--ink-primary)" : undefined,
-                                      color: activeFeedback === "always" ? "var(--bg-canvas)" : undefined,
-                                    }}
-                                  >
-                                    <BellRing size={10.5} /> 总是提醒
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={isFeedbackBusy}
-                                    onClick={() => void handleSubmitFeedback(item, "less")}
-                                    className="tp-chip"
-                                    style={{
-                                      height: 22,
-                                      fontSize: 11,
-                                      background: activeFeedback === "less" ? "var(--ink-primary)" : undefined,
-                                      color: activeFeedback === "less" ? "var(--bg-canvas)" : undefined,
-                                    }}
-                                  >
-                                    <BellOff size={10.5} /> 少提醒此类
-                                  </button>
-                                </div>
-                              ) : null}
-                            </div>
-                          </div>
-
-                          <div className="flex shrink-0 flex-col items-end gap-2">
-                            <span className="tp-tabular" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                              {formatRelativeTime(item.createdAt)}
-                            </span>
-                            {item.docId || item.resourceKind === "doc" ? (
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  autoMarkItemRead(item);
-                                  setActiveSection("docs");
-                                }}
-                                className="tp-btn tp-btn-secondary tp-btn-xs"
-                              >
-                                查看文档
-                                <ArrowRight size={12} />
-                              </button>
-                            ) : item.miniAppId || item.resourceKind === "mini_app" ? (
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  autoMarkItemRead(item);
-                                  setActiveSection("apps");
-                                }}
-                                className="tp-btn tp-btn-secondary tp-btn-xs"
-                              >
-                                打开小程序
-                                <ArrowRight size={12} />
-                              </button>
-                            ) : item.threadId ? (
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  autoMarkItemRead(item);
-                                  openThread(item.threadId!);
-                                }}
-                                className="tp-btn tp-btn-secondary tp-btn-xs"
-                              >
-                                查看会话
-                                <ArrowRight size={12} />
-                              </button>
-                            ) : null}
-                          </div>
-                        </div>
-                      );
-                    }
-
-                    if (item.kind === "script_routine_alert") {
-                      const isExpanded = Boolean(expandedIds[item.id]);
-                      const activeFeedback = optimisticFeedback[item.id] ?? item.feedback ?? null;
-                      const isMuted = activeFeedback === "less";
-                      const isFeedbackBusy = feedbackBusyId === item.id;
-                      const meta = item.metadata ?? {};
-                      const routineName =
-                        typeof meta.routineName === "string" && meta.routineName.trim()
-                          ? meta.routineName.trim()
-                          : null;
-                      const exitCode = typeof meta.exitCode === "number" ? meta.exitCode : null;
-                      const command =
-                        typeof meta.command === "string" && meta.command.trim() ? meta.command.trim() : null;
-                      const outputSnippet =
-                        typeof meta.outputSnippet === "string" && meta.outputSnippet.trim()
-                          ? meta.outputSnippet.trim()
-                          : null;
-                      const metaThreadId =
-                        typeof meta.onFailureThreadId === "string" && meta.onFailureThreadId.trim()
-                          ? meta.onFailureThreadId.trim()
-                          : undefined;
-                      const metaGroupId =
-                        typeof meta.groupId === "string" && meta.groupId.trim()
-                          ? meta.groupId.trim()
-                          : undefined;
-                      const resolvedGroupId = item.groupId || metaGroupId;
-                      const targetThreadId =
-                        item.threadId ||
-                        metaThreadId ||
-                        (resolvedGroupId
-                          ? snapshot.groups.find((g) => g.id === resolvedGroupId)?.threadId
-                          : undefined);
-
-                      const headline =
-                        item.title ||
-                        (routineName
-                          ? `脚本巡检异常：${routineName}${exitCode !== null ? `（exit ${exitCode}）` : ""}`
-                          : "脚本巡检异常");
-                      const summaryText =
-                        item.summary || item.message || (exitCode !== null ? `脚本退出码 ${exitCode}` : "脚本巡检检测到异常");
-                      const detailOutput = outputSnippet || item.body || "";
-                      const hasExpandableDetail = Boolean(command || detailOutput);
-
-                      if (isMuted) {
-                        return (
-                          <div
-                            key={item.id}
-                            className="flex items-center justify-between gap-3 rounded-[12px] px-3.5 py-2.5"
-                            style={{
-                              background: "var(--bg-panel)",
-                              border: "0.5px solid var(--edge-hairline)",
-                              opacity: 0.62,
-                            }}
-                          >
-                            <div className="flex min-w-0 items-center gap-2">
-                              <BellOff size={13} className="shrink-0" style={{ color: "var(--ink-muted)" }} />
-                              <span
-                                className="truncate"
-                                style={{ fontSize: 12.5, fontWeight: 450, color: "var(--ink-secondary)" }}
-                              >
-                                {headline}
-                              </span>
-                              <span
-                                className="shrink-0 rounded-full px-2 py-0.5"
-                                style={{
-                                  fontSize: 10.5,
-                                  background: "var(--bg-subtle)",
-                                  color: "var(--ink-muted)",
-                                }}
-                              >
-                                已不再推送
-                              </span>
-                            </div>
-                            <span className="tp-tabular shrink-0" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
-                              {formatRelativeTime(item.createdAt)}
-                            </span>
-                          </div>
-                        );
-                      }
-
-                      return (
-                        <div
-                          key={item.id}
-                          onClick={() => toggleExpandAndRead(item)}
-                          className="flex cursor-pointer flex-col gap-2.5 rounded-[14px] px-4 py-3.5 transition-colors hover:bg-[var(--bg-hover)]"
-                          style={{
-                            background: "var(--bg-elevated)",
-                            border: unread
-                              ? "0.5px solid var(--status-warning)"
-                              : "0.5px solid var(--edge-hairline)",
-                          }}
-                        >
-                          <div className="flex items-start justify-between gap-4">
-                            <div className="flex min-w-0 items-start gap-3">
-                              <div
-                                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full"
-                                style={{
-                                  background: "color-mix(in srgb, var(--status-warning) 14%, transparent)",
-                                  border: "0.5px solid color-mix(in srgb, var(--status-warning) 35%, transparent)",
-                                  color: "var(--status-warning)",
-                                }}
-                              >
-                                <AlertTriangle size={16} strokeWidth={1.8} />
-                              </div>
-                              <div className="min-w-0">
-                                <div className="flex flex-wrap items-center gap-2">
-                                  <span style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>
-                                    {headline}
-                                  </span>
-                                  <span
-                                    className="inline-flex items-center rounded-full px-2 py-0.5"
-                                    style={{
-                                      fontSize: 11,
-                                      fontWeight: 500,
-                                      background: "color-mix(in srgb, var(--status-warning) 14%, transparent)",
-                                      color: "var(--status-warning)",
-                                    }}
-                                  >
-                                    脚本巡检异常
-                                  </span>
-                                  {exitCode !== null ? (
-                                    <span
-                                      className="tp-tabular inline-flex items-center rounded-full px-2 py-0.5"
-                                      style={{
-                                        fontSize: 11,
-                                        fontWeight: 500,
-                                        background: "var(--bg-subtle)",
-                                        border: "0.5px solid var(--edge-hairline)",
-                                        color: "var(--ink-secondary)",
-                                      }}
-                                    >
-                                      exit {exitCode}
-                                    </span>
-                                  ) : null}
-                                  {unread ? (
-                                    <span
-                                      className="h-1.5 w-1.5 rounded-full"
-                                      style={{ background: "var(--status-warning)" }}
-                                    />
-                                  ) : null}
-                                </div>
-                                <div
-                                  className={cn("mt-1 whitespace-pre-wrap break-words", !isExpanded && "line-clamp-2")}
-                                  style={{ fontSize: 12.5, fontWeight: 400, color: "var(--ink-tertiary)", lineHeight: 1.5 }}
-                                >
-                                  {summaryText}
-                                </div>
-                              </div>
-                            </div>
-
-                            <div className="flex shrink-0 flex-col items-end gap-2">
-                              <div className="flex items-center gap-1.5">
-                                <span className="tp-tabular" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                                  {formatRelativeTime(item.createdAt)}
-                                </span>
-                                {hasExpandableDetail ? (
-                                  <span style={{ color: "var(--ink-muted)" }}>
-                                    {isExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-                                  </span>
-                                ) : null}
-                              </div>
-                              <div className="flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
-                                <button
-                                  type="button"
-                                  disabled={isFeedbackBusy}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    void handleSubmitFeedback(item, "less");
-                                  }}
-                                  className="tp-press inline-flex h-[26px] items-center gap-1 rounded-full px-2.5 transition-colors hover:bg-[var(--bg-hover)] cursor-pointer disabled:opacity-50"
-                                  style={{
-                                    fontSize: 11.5,
-                                    fontWeight: 400,
-                                    background: "transparent",
-                                    color: "var(--ink-secondary)",
-                                    border: "0.5px solid var(--edge-hairline)",
-                                  }}
-                                >
-                                  <BellOff size={11} />
-                                  <span>{isZh ? "不再推送" : t("inbox.feedback_less", "Mute")}</span>
-                                </button>
-                                {targetThreadId ? (
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      autoMarkItemRead(item);
-                                      openThread(targetThreadId);
-                                    }}
-                                    className="tp-btn tp-btn-secondary tp-btn-xs"
-                                  >
-                                    <span>{resolvedGroupId ? "进入群聊" : "查看会话"}</span>
-                                    <ArrowRight size={12} />
-                                  </button>
-                                ) : null}
-                              </div>
-                            </div>
-                          </div>
-
-                          {isExpanded && hasExpandableDetail ? (
-                            <div
-                              className="flex flex-col gap-2 pt-2.5"
-                              style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
-                              onClick={(e) => e.stopPropagation()}
-                            >
-                              {command ? (
-                                <div
-                                  className="font-mono-code rounded-[8px] px-2.5 py-1.5 text-[11.5px] break-all"
-                                  style={{
-                                    background: "var(--bg-subtle)",
-                                    border: "0.5px solid var(--edge-hairline)",
-                                    color: "var(--ink-secondary)",
-                                  }}
-                                >
-                                  $ {command}
-                                </div>
-                              ) : null}
-                              {detailOutput ? (
-                                <pre
-                                  className="font-mono-code m-0 max-h-[220px] overflow-auto whitespace-pre-wrap break-words rounded-[8px] p-2.5 text-[11.5px] leading-[1.55]"
-                                  style={{
-                                    background: "var(--bg-subtle)",
-                                    border: "0.5px solid var(--edge-hairline)",
-                                    color: "var(--ink-primary)",
-                                  }}
-                                >
-                                  {detailOutput}
-                                </pre>
-                              ) : null}
-                            </div>
-                          ) : null}
-                        </div>
-                      );
-                    }
-
-                    return null;
-                  })}
-                </>
-              )}
-            </>
+          {visibleEntries.length === 0 ? (
+            <EmptyState
+              title={
+                activeFilter === "all"
+                  ? "收件箱很干净"
+                  : `暂无「${FILTER_TABS.find((f) => f.id === activeFilter)?.label ?? ""}」消息`
+              }
+              body="新的程序推送、邀请、审批、外部邮件和助理主动推送都会统一出现在这里。"
+            />
           ) : (
-            /* Mailbox Tab: Curated High-Value Emails & Cross-Platform Messages */
-            <>
-              {mailboxItems.length === 0 ? (
-                <EmptyState
-                  icon={<Mail size={24} strokeWidth={1.6} />}
-                  title="暂无新邮件"
-                  body="暂无新邮件 · 开启个人助理主动心跳或接入 Gmail / 飞书 / Lark 邮箱后将自动汇总"
-                  action={
-                    <Button
-                      variant="primary"
-                      size="sm"
-                      disabled={scanning}
-                      onClick={() => void handleRunHeartbeatScan()}
-                    >
-                      <RefreshCw size={13.5} className={scanning ? "animate-spin" : ""} />
-                      <span>{scanning ? "巡检中…" : "立即巡检"}</span>
-                    </Button>
-                  }
-                />
-              ) : (
-                <>
-                  {activeMailboxItems.length === 0 ? (
+            visibleEntries.map((entry) =>
+              entry.entryType === "needs_you"
+                ? renderNeedsYouCard(entry.needsYou)
+                : renderInboxItemCard(entry.item, entry.category),
+            )
+          )}
+
+          {mutedInboxItems.length > 0 ? (
+            <div className="mt-4">
+              <button
+                type="button"
+                onClick={() => setShowMutedDrawer((v) => !v)}
+                className="tp-press inline-flex cursor-pointer items-center gap-1.5 rounded-lg border-0 bg-transparent px-2 py-1 text-[var(--ink-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-secondary)]"
+                style={{ fontSize: 12 }}
+              >
+                <BellOff size={12.5} />
+                <span>已折叠「不再推送」的消息（{mutedInboxItems.length}）</span>
+                {showMutedDrawer ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+              </button>
+              {showMutedDrawer ? (
+                <div className="mt-2 flex flex-col gap-2 opacity-75">
+                  {mutedInboxItems.map((item) => (
                     <div
-                      className="flex flex-col items-center justify-center gap-1.5 rounded-[14px] px-5 py-8 text-center"
-                      style={{
-                        background: "var(--bg-elevated)",
-                        border: "0.5px solid var(--edge-hairline)",
-                      }}
-                    >
-                      <Mail size={20} strokeWidth={1.6} style={{ color: "var(--ink-muted)" }} />
-                      <div style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>
-                        当前暂无活跃邮件摘要
-                      </div>
-                      <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>
-                        已设为不再推送的邮件已收纳至下方折叠抽屉，可随时展开恢复
-                      </div>
-                    </div>
-                  ) : (
-                    activeMailboxItems.map((item) => {
-                      const unread = isItemUnread(item);
-                      const isExpanded = Boolean(expandedIds[item.id]);
-                      const activeFeedback = optimisticFeedback[item.id] ?? item.feedback ?? null;
-                      const isFeedbackBusy = feedbackBusyId === item.id;
-                      const channelLabel = formatSourceChannel(item.sourceChannel);
-                      const headline = item.title || item.fromName || `${channelLabel} 摘要`;
-                      const summaryText = item.summary || item.body || item.message || "点击展开查看完整内容";
-                      const fullBody = item.body || item.message || item.summary || "";
-                      const hasExtraBody = Boolean(fullBody && fullBody !== summaryText);
-
-                      return (
-                        <article
-                          key={item.id}
-                          onClick={() => toggleExpandAndRead(item)}
-                          className="flex cursor-pointer flex-col gap-2.5 rounded-[14px] px-4 py-3.5 transition-colors hover:bg-[var(--bg-hover)]"
-                          style={{
-                            background: "var(--bg-elevated)",
-                            border: unread
-                              ? "0.5px solid var(--edge-strong)"
-                              : "0.5px solid var(--edge-hairline)",
-                          }}
-                        >
-                          <div className="flex items-start justify-between gap-3">
-                            <div className="min-w-0 flex-1">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <span
-                                  className="inline-flex items-center rounded-full px-2 py-0.5"
-                                  style={{
-                                    fontSize: 11,
-                                    fontWeight: 500,
-                                    border: "0.5px solid var(--edge-hairline)",
-                                    color: "var(--ink-secondary)",
-                                  }}
-                                >
-                                  {channelLabel}
-                                </span>
-                                {item.fromName && item.title && item.fromName !== item.title ? (
-                                  <span style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-tertiary)" }}>
-                                    {item.fromName}
-                                  </span>
-                                ) : null}
-                                {unread ? (
-                                  <span
-                                    className="h-1.5 w-1.5 rounded-full"
-                                    style={{ background: "var(--ink-primary)" }}
-                                  />
-                                ) : null}
-                              </div>
-
-                              <div
-                                className="mt-1.5"
-                                style={{
-                                  fontSize: 14,
-                                  fontWeight: unread ? 500 : 400,
-                                  color: "var(--ink-primary)",
-                                  lineHeight: 1.4,
-                                }}
-                              >
-                                {headline}
-                              </div>
-
-                              <div
-                                className={cn("mt-1", !isExpanded && "line-clamp-2")}
-                                style={{
-                                  fontSize: 12.5,
-                                  fontWeight: 400,
-                                  lineHeight: 1.55,
-                                  color: "var(--ink-secondary)",
-                                }}
-                              >
-                                {summaryText}
-                              </div>
-
-                              {isExpanded && hasExtraBody ? (
-                                <div
-                                  className="mt-2.5 whitespace-pre-wrap pt-2.5"
-                                  style={{
-                                    borderTop: "0.5px solid var(--edge-hairline)",
-                                    fontSize: 12.5,
-                                    fontWeight: 400,
-                                    lineHeight: 1.55,
-                                    color: "var(--ink-secondary)",
-                                  }}
-                                >
-                                  {fullBody}
-                                </div>
-                              ) : null}
-                            </div>
-
-                            <div className="flex shrink-0 flex-col items-end gap-1.5">
-                              <span className="tp-tabular" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                                {formatRelativeTime(item.createdAt)}
-                              </span>
-                              <span
-                                className="inline-flex items-center gap-0.5"
-                                style={{ fontSize: 11, color: "var(--ink-muted)" }}
-                              >
-                                {isExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-                              </span>
-                            </div>
-                          </div>
-
-                          {/* Assistant Feedback Pills & Quick Reply: 以后必推 / 不再推送 / 回复 */}
-                          <div
-                            className="flex flex-wrap items-center justify-between gap-2 pt-2"
-                            style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
-                            onClick={(e) => e.stopPropagation()}
-                          >
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <button
-                                type="button"
-                                disabled={isFeedbackBusy}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  void handleSubmitFeedback(item, "always");
-                                }}
-                                className="tp-press inline-flex h-[26px] items-center gap-1.5 rounded-full px-2.5 transition-colors cursor-pointer disabled:opacity-50"
-                                style={{
-                                  fontSize: 11.5,
-                                  fontWeight: activeFeedback === "always" ? 500 : 400,
-                                  background:
-                                    activeFeedback === "always" ? "var(--ink-primary)" : "transparent",
-                                  color:
-                                    activeFeedback === "always" ? "var(--bg-canvas)" : "var(--ink-secondary)",
-                                  border:
-                                    activeFeedback === "always"
-                                      ? "0.5px solid var(--ink-primary)"
-                                      : "0.5px solid var(--edge-hairline)",
-                                }}
-                              >
-                                <BellRing size={11.5} />
-                                <span>{isZh ? "以后必推" : t("inbox.feedback_always", "Always Notify")}</span>
-                              </button>
-
-                              <button
-                                type="button"
-                                disabled={isFeedbackBusy}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  void handleSubmitFeedback(item, "less");
-                                }}
-                                className="tp-press inline-flex h-[26px] items-center gap-1.5 rounded-full px-2.5 transition-colors cursor-pointer disabled:opacity-50"
-                                style={{
-                                  fontSize: 11.5,
-                                  fontWeight: 400,
-                                  background: "transparent",
-                                  color: "var(--ink-secondary)",
-                                  border: "0.5px solid var(--edge-hairline)",
-                                }}
-                              >
-                                <BellOff size={11.5} />
-                                <span>{isZh ? "不再推送" : t("inbox.feedback_less", "Mute")}</span>
-                              </button>
-
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setReplyOpenId((prev) => (prev === item.id ? null : item.id));
-                                }}
-                                className="tp-press inline-flex h-[26px] items-center gap-1.5 rounded-full px-2.5 transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
-                                style={{
-                                  fontSize: 11.5,
-                                  fontWeight: replyOpenId === item.id ? 500 : 400,
-                                  background: replyOpenId === item.id ? "var(--bg-subtle)" : "transparent",
-                                  color: replyOpenId === item.id ? "var(--ink-primary)" : "var(--ink-secondary)",
-                                  border:
-                                    replyOpenId === item.id
-                                      ? "0.5px solid var(--edge-strong)"
-                                      : "0.5px solid var(--edge-hairline)",
-                                }}
-                              >
-                                <Reply size={11.5} />
-                                <span>{isZh ? "回复" : "Reply"}</span>
-                              </button>
-                            </div>
-
-                            {activeFeedback === "always" ? (
-                              <span style={{ fontSize: 11, fontWeight: 400, color: "var(--ink-muted)" }}>
-                                已记入个人助理优先关注规则
-                              </span>
-                            ) : item.threadId ? (
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  openThread(item.threadId!);
-                                }}
-                                className="tp-btn tp-btn-ghost tp-btn-xs"
-                              >
-                                <span>查看会话</span>
-                                <ArrowRight size={11.5} />
-                              </button>
-                            ) : null}
-                          </div>
-
-                          {/* Inline Email Reply Bar */}
-                          {replyOpenId === item.id ? (
-                            <div
-                              className="flex flex-wrap items-center gap-2 rounded-[10px] px-3 py-2"
-                              style={{
-                                background: "var(--bg-subtle)",
-                                border: "0.5px solid var(--edge-hairline)",
-                              }}
-                              onClick={(e) => e.stopPropagation()}
-                            >
-                              <input
-                                autoFocus
-                                value={replyDrafts[item.id] ?? ""}
-                                onChange={(e) =>
-                                  setReplyDrafts((prev) => ({ ...prev, [item.id]: e.target.value }))
-                                }
-                                onKeyDown={(e) => {
-                                  if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-                                    e.preventDefault();
-                                    void handleSubmitEmailReply(item);
-                                  } else if (e.key === "Escape") {
-                                    setReplyOpenId(null);
-                                  }
-                                }}
-                                disabled={replyBusyId === item.id}
-                                placeholder="输入回复要求，例如：用英语问他卡号后四位…"
-                                className="min-w-[180px] flex-1 border-0 bg-transparent outline-none"
-                                style={{ fontSize: 12.5, color: "var(--ink-primary)" }}
-                              />
-                              <div className="flex shrink-0 items-center gap-1.5">
-                                <button
-                                  type="button"
-                                  disabled={
-                                    replyBusyId === item.id || !(replyDrafts[item.id] ?? "").trim()
-                                  }
-                                  onClick={() => void handleSubmitEmailReply(item)}
-                                  className="tp-btn tp-btn-primary tp-btn-xs"
-                                >
-                                  {replyBusyId === item.id ? "起草中…" : "让 Celine 起草回复"}
-                                </button>
-                                <button
-                                  type="button"
-                                  aria-label="取消回复"
-                                  onClick={() => setReplyOpenId(null)}
-                                  className="inline-flex h-6 w-6 items-center justify-center rounded-full border-0 bg-transparent text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] cursor-pointer"
-                                >
-                                  <X size={12} />
-                                </button>
-                              </div>
-                            </div>
-                          ) : null}
-
-                          {replyResultNotice?.itemId === item.id ? (
-                            <div
-                              className="flex items-center justify-between gap-2 rounded-[10px] px-3 py-1.5"
-                              style={{
-                                background: "var(--bg-subtle)",
-                                border: "0.5px solid var(--edge-hairline)",
-                                fontSize: 12,
-                                color: "var(--ink-secondary)",
-                              }}
-                              onClick={(e) => e.stopPropagation()}
-                            >
-                              <span>已交给 Celine 起草回复</span>
-                              {replyResultNotice.threadId ? (
-                                <button
-                                  type="button"
-                                  onClick={() => openThread(replyResultNotice.threadId!)}
-                                  className="tp-btn tp-btn-secondary tp-btn-xs"
-                                >
-                                  <span>前往会话确认</span>
-                                  <ArrowRight size={11.5} />
-                                </button>
-                              ) : null}
-                            </div>
-                          ) : null}
-                        </article>
-                      );
-                    })
-                  )}
-
-                  {mutedMailboxItems.length > 0 ? (
-                    <section
-                      className="mt-2 flex flex-col rounded-[14px] overflow-hidden"
+                      key={`muted:${item.id}`}
+                      className="flex items-center justify-between gap-3 rounded-xl px-3.5 py-2.5"
                       style={{
                         background: "var(--bg-panel)",
                         border: "0.5px solid var(--edge-hairline)",
                       }}
                     >
-                      <button
-                        type="button"
-                        onClick={() => setShowMutedDrawer((v) => !v)}
-                        className="flex w-full items-center justify-between gap-2 px-4 py-2.5 text-left transition-colors hover:bg-[var(--bg-hover)] cursor-pointer border-0 bg-transparent"
-                        style={{ color: "var(--ink-secondary)", fontSize: 12.5, fontWeight: 500 }}
-                      >
-                        <span className="inline-flex items-center gap-2">
-                          <BellOff size={13} style={{ color: "var(--ink-muted)" }} />
-                          <span className="tp-tabular">
-                            已设为不再推送（{mutedMailboxItems.length}）
-                          </span>
-                        </span>
-                        <span className="inline-flex items-center gap-1 text-[11.5px]" style={{ color: "var(--ink-muted)" }}>
-                          <span>{showMutedDrawer ? "收起" : "展开"}</span>
-                          {showMutedDrawer ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-                        </span>
-                      </button>
-
-                      {showMutedDrawer ? (
+                      <div className="min-w-0 flex-1">
                         <div
-                          className="flex flex-col gap-2.5 p-3"
-                          style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+                          className="truncate"
+                          style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-secondary)" }}
                         >
-                          {mutedMailboxItems.map((item) => {
-                            const isExpanded = Boolean(expandedIds[item.id]);
-                            const isFeedbackBusy = feedbackBusyId === item.id;
-                            const channelLabel = formatSourceChannel(item.sourceChannel);
-                            const headline = item.title || item.fromName || `${channelLabel} 摘要`;
-                            const summaryText = item.summary || item.body || item.message || "点击展开查看完整内容";
-                            const fullBody = item.body || item.message || item.summary || "";
-                            const hasExtraBody = Boolean(fullBody && fullBody !== summaryText);
-
-                            return (
-                              <article
-                                key={item.id}
-                                onClick={() => toggleExpandAndRead(item)}
-                                className="flex cursor-pointer flex-col gap-2 rounded-[12px] px-3.5 py-3 transition-colors hover:bg-[var(--bg-hover)]"
-                                style={{
-                                  background: "var(--bg-elevated)",
-                                  border: "0.5px solid var(--edge-hairline)",
-                                  opacity: 0.82,
-                                }}
-                              >
-                                <div className="flex items-start justify-between gap-3">
-                                  <div className="min-w-0 flex-1">
-                                    <div className="flex flex-wrap items-center gap-2">
-                                      <span
-                                        className="inline-flex items-center rounded-full px-2 py-0.5"
-                                        style={{
-                                          fontSize: 10.5,
-                                          fontWeight: 500,
-                                          border: "0.5px solid var(--edge-hairline)",
-                                          color: "var(--ink-muted)",
-                                        }}
-                                      >
-                                        {channelLabel}
-                                      </span>
-                                      {item.fromName && item.title && item.fromName !== item.title ? (
-                                        <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                                          {item.fromName}
-                                        </span>
-                                      ) : null}
-                                    </div>
-                                    <div
-                                      className="mt-1"
-                                      style={{
-                                        fontSize: 13,
-                                        fontWeight: 450,
-                                        color: "var(--ink-secondary)",
-                                        lineHeight: 1.4,
-                                      }}
-                                    >
-                                      {headline}
-                                    </div>
-                                    <div
-                                      className={cn("mt-1", !isExpanded && "line-clamp-1")}
-                                      style={{
-                                        fontSize: 12,
-                                        lineHeight: 1.5,
-                                        color: "var(--ink-muted)",
-                                      }}
-                                    >
-                                      {summaryText}
-                                    </div>
-                                    {isExpanded && hasExtraBody ? (
-                                      <div
-                                        className="mt-2 whitespace-pre-wrap pt-2"
-                                        style={{
-                                          borderTop: "0.5px solid var(--edge-hairline)",
-                                          fontSize: 12,
-                                          lineHeight: 1.55,
-                                          color: "var(--ink-secondary)",
-                                        }}
-                                      >
-                                        {fullBody}
-                                      </div>
-                                    ) : null}
-                                  </div>
-                                  <span className="tp-tabular shrink-0" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
-                                    {formatRelativeTime(item.createdAt)}
-                                  </span>
-                                </div>
-
-                                <div
-                                  className="flex flex-wrap items-center justify-between gap-2 pt-2"
-                                  style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
-                                  onClick={(e) => e.stopPropagation()}
-                                >
-                                  <button
-                                    type="button"
-                                    disabled={isFeedbackBusy}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      void handleSubmitFeedback(item, "always");
-                                    }}
-                                    className="tp-press inline-flex h-[24px] items-center gap-1.5 rounded-full px-2.5 transition-colors cursor-pointer disabled:opacity-50"
-                                    style={{
-                                      fontSize: 11,
-                                      fontWeight: 500,
-                                      background: "var(--bg-subtle)",
-                                      color: "var(--ink-primary)",
-                                      border: "0.5px solid var(--edge-hairline)",
-                                    }}
-                                  >
-                                    <BellRing size={11} />
-                                    <span>{isZh ? "以后必推" : t("inbox.feedback_always", "Always Notify")}</span>
-                                  </button>
-                                  <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
-                                    已不再推送 · 点击「以后必推」恢复
-                                  </span>
-                                </div>
-                              </article>
-                            );
-                          })}
+                          {item.title || item.fromName || item.summary || "已静音消息"}
                         </div>
-                      ) : null}
-                    </section>
-                  ) : null}
-                </>
-              )}
-            </>
-          )}
+                      </div>
+                      <div className="flex shrink-0 items-center gap-2">
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => void handleSubmitFeedback(item, "always")}
+                        >
+                          恢复推送
+                        </Button>
+                        {renderDeleteButton(item.id)}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
         </div>
       </div>
     </div>

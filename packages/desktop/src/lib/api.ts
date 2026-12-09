@@ -1363,6 +1363,127 @@ export const desktopApi = {
     return res.data ?? { ok: false, results: [], error: `请求失败 (HTTP ${res.status})` };
   },
 
+  async fetchModelLabLeaderboard(domain?: string): Promise<{
+    ok: boolean;
+    entries: Array<{
+      id?: string;
+      model: string;
+      displayName?: string;
+      vendor?: string;
+      engine?: string;
+      elo: number;
+      wins?: number;
+      losses?: number;
+      ties?: number;
+      matches?: number;
+      winRate?: number;
+      avgLatencyMs?: number | null;
+      domain?: string;
+      delta?: number;
+    }>;
+  }> {
+    const qs = domain && domain !== "all" && domain !== "overall"
+      ? `?domain=${encodeURIComponent(domain)}`
+      : "";
+    const res = await reqJson<Record<string, unknown>>(`/api/model-lab/leaderboard${qs}`);
+    if (!res.ok || !res.data) {
+      return { ok: false, entries: [] };
+    }
+    const raw = res.data;
+    const rawList =
+      (Array.isArray(raw.entries) ? raw.entries : null) ??
+      (Array.isArray(raw.leaderboard) ? raw.leaderboard : null) ??
+      (Array.isArray(raw.rankings) ? raw.rankings : null) ??
+      (Array.isArray(raw.models) ? raw.models : null) ??
+      [];
+    const entries = rawList
+      .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+      .map((item) => {
+        const wins = Number(item.wins ?? 0) || 0;
+        const losses = Number(item.losses ?? 0) || 0;
+        const ties = Number(item.ties ?? 0) || 0;
+        const matches = Number(item.matches ?? item.games ?? wins + losses + ties) || 0;
+        const winRate =
+          typeof item.winRate === "number"
+            ? item.winRate
+            : matches > 0
+              ? Math.round(((wins + ties * 0.5) / matches) * 100)
+              : 0;
+        return {
+          id: typeof item.id === "string" ? item.id : undefined,
+          model: String(item.model ?? item.modelId ?? item.name ?? ""),
+          displayName: typeof item.displayName === "string" ? item.displayName : (typeof item.label === "string" ? item.label : undefined),
+          vendor: typeof item.vendor === "string" ? item.vendor : undefined,
+          engine: typeof item.engine === "string" ? item.engine : undefined,
+          elo: Number(item.elo ?? item.rating ?? item.score ?? 1500) || 1500,
+          wins,
+          losses,
+          ties,
+          matches,
+          winRate,
+          avgLatencyMs:
+            typeof item.avgLatencyMs === "number"
+              ? item.avgLatencyMs
+              : typeof item.avgDurationMs === "number"
+                ? item.avgDurationMs
+                : null,
+          domain: typeof item.domain === "string" ? item.domain : domain,
+          delta: typeof item.delta === "number" ? item.delta : undefined,
+        };
+      })
+      .filter((e) => e.model.length > 0);
+    return { ok: true, entries };
+  },
+
+  async adoptModelLabRun(
+    runId: string,
+    payload?: {
+      winnerContestantId?: string;
+      winnerModel?: string;
+      winnerEngine?: string;
+      winnerOutput?: string;
+      loserModel?: string;
+      verdict?: "a" | "b" | "tie";
+      reasons?: string[];
+      domain?: string;
+      threadId?: string | null;
+    },
+  ): Promise<{
+    ok: boolean;
+    eloDelta?: number;
+    threadId?: string;
+    docId?: string;
+    message?: string;
+    error?: string;
+  }> {
+    const res = await reqJson<{
+      ok?: boolean;
+      eloDelta?: number;
+      delta?: number;
+      threadId?: string;
+      docId?: string;
+      message?: string;
+      error?: string;
+    }>(`/api/model-lab/runs/${encodeURIComponent(runId)}/adopt`, {
+      method: "POST",
+      body: JSON.stringify(payload ?? {}),
+    });
+    if (!res.ok) {
+      return {
+        ok: false,
+        error: res.data?.error ?? `采纳失败 (HTTP ${res.status})`,
+      };
+    }
+    return {
+      ok: res.data?.ok !== false,
+      eloDelta: res.data?.eloDelta ?? res.data?.delta,
+      threadId: res.data?.threadId,
+      docId: res.data?.docId,
+      message: res.data?.message,
+      error: res.data?.error,
+    };
+  },
+
   saveModelDomainPrefs: (prefs: ModelDomainPreferences) =>
     reqJson("/api/model-lab/domain-prefs", {
       method: "POST",
@@ -2489,12 +2610,70 @@ export const desktopApi = {
     };
   },
 
+  async sendInboxDirectEmailReply(
+    itemId: string,
+    payload: { body: string; subject?: string; to?: string },
+  ): Promise<{ ok: boolean; messageId?: string; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; messageId?: string; error?: string }>(
+      `/api/inbox/${encodeURIComponent(itemId)}/reply-email`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    );
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      messageId: res.data?.messageId,
+      error: res.data?.error ?? (!res.ok ? `发送邮件失败 (HTTP ${res.status})` : undefined),
+    };
+  },
+
+  async fetchFilePreviewHtml(params: {
+    docId?: string;
+    attachmentId?: string;
+  }): Promise<{ ok: boolean; html?: string; title?: string; error?: string }> {
+    const query = new URLSearchParams();
+    if (params.docId) query.set("docId", params.docId);
+    if (params.attachmentId) query.set("attachmentId", params.attachmentId);
+    const res = await reqJson<{ ok?: boolean; html?: string; title?: string; error?: string }>(
+      `/api/files/preview-html?${query.toString()}`,
+    );
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false && typeof res.data?.html === "string"),
+      html: res.data?.html,
+      title: res.data?.title,
+      error: res.data?.error ?? (!res.ok ? `文档预览加载失败 (HTTP ${res.status})` : undefined),
+    };
+  },
+
   async markInboxRead(payload: { ids?: string[]; bucket?: "reminders" | "mailbox" | "all" }): Promise<boolean> {
     const res = await reqJson<{ ok?: boolean }>("/api/inbox/mark-read", {
       method: "POST",
       body: JSON.stringify(payload),
     });
     return res.ok;
+  },
+
+  async deleteInboxItem(itemId: string): Promise<boolean> {
+    const res = await reqJson<{ ok?: boolean }>(
+      `/api/inbox/${encodeURIComponent(itemId)}`,
+      { method: "DELETE" },
+    );
+    return res.ok && res.data?.ok !== false;
+  },
+
+  async clearReadInbox(): Promise<{ ok: boolean; deletedCount?: number }> {
+    const res = await reqJson<{ ok?: boolean; deletedCount?: number; removed?: number }>(
+      "/api/inbox/clear-read",
+      {
+        method: "POST",
+        body: "{}",
+      },
+    );
+    return {
+      ok: res.ok && res.data?.ok !== false,
+      deletedCount: res.data?.deletedCount ?? res.data?.removed,
+    };
   },
 
   async fetchImPlugins(): Promise<ImPluginStatus[]> {
@@ -4395,4 +4574,11 @@ export interface InboxItemClient {
   syncedDocCount?: number;
   syncedMiniAppCount?: number;
   message?: string;
+  category?: "program_push" | "invite" | "approval" | "email" | "proactive_push" | string;
+  title?: string;
+  body?: string;
+  draftReply?: string;
+  fromEmail?: string;
+  emailSubject?: string;
+  emailTo?: string;
 }

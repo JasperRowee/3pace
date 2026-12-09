@@ -73,37 +73,93 @@ export const LIVING_PATTERN_LABELS: Record<LivingPattern, string> = {
 
 export const LIVING_ACCESSORIES = [
   "none",
-  "tie",
-  "bowtie",
-  "scarf",
+  // headwear
   "beanie",
   "cap",
   "beret",
   "tophat",
   "crown",
+  // face
   "glasses",
   "shades",
-  "headphones",
+  "monocle",
   "blush",
+  "star",
+  "bandaid",
+  // neckwear
+  "tie",
+  "bowtie",
+  "scarf",
+  "badge",
+  // aura
+  "headphones",
+  "antenna",
+  "halo",
 ] as const;
 
 export type LivingAccessory = (typeof LIVING_ACCESSORIES)[number];
+export type WearableLivingAccessory = Exclude<LivingAccessory, "none">;
+
+export type AccessoryCategory = "headwear" | "face" | "neckwear" | "aura";
+
+export interface AccessoryCategoryMeta {
+  id: AccessoryCategory;
+  label: string;
+  items: readonly WearableLivingAccessory[];
+}
+
+export const ACCESSORY_CATEGORIES: readonly AccessoryCategoryMeta[] = [
+  {
+    id: "headwear",
+    label: "头饰",
+    items: ["beanie", "cap", "beret", "tophat", "crown"],
+  },
+  {
+    id: "face",
+    label: "眼部与面部",
+    items: ["glasses", "shades", "monocle", "blush", "star", "bandaid"],
+  },
+  {
+    id: "neckwear",
+    label: "领部",
+    items: ["tie", "bowtie", "scarf", "badge"],
+  },
+  {
+    id: "aura",
+    label: "耳饰与外围",
+    items: ["headphones", "antenna", "halo"],
+  },
+] as const;
 
 export const LIVING_ACCESSORY_LABELS: Record<LivingAccessory, string> = {
   none: "无",
-  tie: "商务领带",
-  bowtie: "几何领结",
-  scarf: "极简围巾",
-  beanie: "针织冷帽",
-  cap: "棒球鸭舌帽",
-  beret: "法式贝雷帽",
-  tophat: "迷你礼帽",
-  crown: "迷你皇冠",
+  beanie: "针织帽",
+  cap: "棒球帽",
+  beret: "贝雷帽",
+  tophat: "礼帽",
+  crown: "皇冠",
   glasses: "圆框眼镜",
-  shades: "几何墨镜",
+  shades: "墨镜",
+  monocle: "单片镜",
+  blush: "腮红",
+  star: "星形贴纸",
+  bandaid: "创可贴",
+  tie: "领带",
+  bowtie: "领结",
+  scarf: "围巾",
+  badge: "胸针徽章",
   headphones: "头戴耳机",
-  blush: "柔粉腮红",
+  antenna: "信号天线",
+  halo: "光环",
 };
+
+const ACCESSORY_CATEGORY_MAP = new Map<LivingAccessory, AccessoryCategory>(
+  ACCESSORY_CATEGORIES.flatMap((cat) => cat.items.map((item) => [item, cat.id] as const)),
+);
+
+export function getAccessoryCategory(accessory: LivingAccessory): AccessoryCategory | null {
+  return ACCESSORY_CATEGORY_MAP.get(accessory) ?? null;
+}
 
 export interface LivingPalette {
   id: LivingPaletteId;
@@ -373,6 +429,9 @@ export interface LivingAvatarSpec {
   pattern: LivingPattern;
   paletteId: LivingPaletteId;
   palette: LivingPalette;
+  /** Active layered accessories (empty array means none). */
+  accessories: LivingAccessory[];
+  /** Primary accessory (first item in `accessories`, or `"none"`), kept for backwards compatibility. */
   accessory: LivingAccessory;
   glasses: boolean;
 }
@@ -459,9 +518,44 @@ function resolvePaletteId(avatarColor?: string | null, seed = "bot-default"): Li
   return vibrantIds[hashLivingSeed(`${seed}#palette`) % vibrantIds.length]!;
 }
 
+export function normalizeLivingAccessories(
+  input?: readonly (LivingAccessory | string)[] | LivingAccessory | null,
+  glasses?: boolean,
+): LivingAccessory[] {
+  const result: LivingAccessory[] = [];
+  const seen = new Set<string>();
+  const add = (rawToken: string) => {
+    const token = rawToken.trim().toLowerCase();
+    if (!token || token === "none") return;
+    const normalized = token === "glass" || token === "g" ? "glasses" : token;
+    if (LIVING_ACCESSORY_SET.has(normalized) && !seen.has(normalized)) {
+      seen.add(normalized);
+      result.push(normalized as LivingAccessory);
+    }
+  };
+
+  if (Array.isArray(input)) {
+    for (const item of input) {
+      if (typeof item === "string") add(item);
+    }
+  } else if (typeof input === "string") {
+    for (const part of input.split("+")) {
+      add(part);
+    }
+  }
+
+  if (glasses && !seen.has("glasses")) {
+    seen.add("glasses");
+    result.push("glasses");
+  }
+
+  return result;
+}
+
 /**
- * Parses a plain shape (`"circle"`), encoded Living Shapes spec (`"squircle:horizon:glasses"`, `"circle:wave"`),
- * or legacy shape (`"bear"`, `"bunny"`, `"orb"`, etc.) into a full `LivingAvatarSpec`.
+ * Parses a plain shape (`"circle"`), encoded Living Shapes spec (`"squircle:horizon:beanie+glasses+tie"`,
+ * `"squircle:horizon:glasses"`, `"circle:wave"`, `":glasses"`), or legacy shape (`"bear"`, `"bunny"`, `"orb"`, etc.)
+ * into a full `LivingAvatarSpec`.
  */
 export function parseLivingAvatarSpec(
   avatarShape?: string | null,
@@ -469,28 +563,33 @@ export function parseLivingAvatarSpec(
   seed = "bot-default",
 ): LivingAvatarSpec {
   const raw = avatarShape?.trim() ?? "";
-  const parts = raw ? raw.split(":").map((p) => p.trim().toLowerCase()).filter(Boolean) : [];
+  const rawParts = raw ? raw.split(":").map((p) => p.trim().toLowerCase()) : [];
 
   let shape: ThreePaceShape | null = null;
   let pattern: LivingPattern | null = null;
-  let accessory: LivingAccessory = "none";
+  const accessoryTokens: string[] = [];
 
-  if (parts.length > 0) {
-    const first = parts[0]!;
-    if (LIVING_SHAPE_SET.has(first)) {
+  if (rawParts.length > 0) {
+    const first = rawParts[0]!;
+    if (first && LIVING_SHAPE_SET.has(first)) {
       shape = first as ThreePaceShape;
     }
-    for (let i = 1; i < parts.length; i++) {
-      const token = parts[i]!;
+    for (let i = 1; i < rawParts.length; i++) {
+      const token = rawParts[i]!;
+      if (!token) continue;
       if (LIVING_PATTERN_SET.has(token)) {
         pattern = token as LivingPattern;
-      } else if (LIVING_ACCESSORY_SET.has(token)) {
-        accessory = token as LivingAccessory;
-      } else if (token === "glass" || token === "g") {
-        accessory = "glasses";
+      } else {
+        for (const sub of token.split("+")) {
+          const clean = sub.trim();
+          if (clean) accessoryTokens.push(clean);
+        }
       }
     }
   }
+
+  const accessories = normalizeLivingAccessories(accessoryTokens);
+  const accessory: LivingAccessory = accessories[0] ?? "none";
 
   const hShape = hashLivingSeed(`${seed}#shape`);
   const hPat = hashLivingSeed(`${seed}#pattern`);
@@ -507,24 +606,26 @@ export function parseLivingAvatarSpec(
     pattern: resolvedPattern,
     paletteId,
     palette,
+    accessories,
     accessory,
-    glasses: accessory === "glasses",
+    glasses: accessories.includes("glasses"),
   };
 }
 
 export function encodeLivingAvatarSpec(spec: {
   shape: ThreePaceShape;
   pattern: LivingPattern;
+  accessories?: readonly LivingAccessory[] | null;
   accessory?: LivingAccessory | null;
   glasses?: boolean;
 }): string {
-  const acc: LivingAccessory =
-    spec.accessory && spec.accessory !== "none"
-      ? spec.accessory
-      : spec.glasses
-        ? "glasses"
-        : "none";
-  return acc !== "none" ? `${spec.shape}:${spec.pattern}:${acc}` : `${spec.shape}:${spec.pattern}`;
+  const accessories =
+    spec.accessories !== undefined && spec.accessories !== null
+      ? normalizeLivingAccessories(spec.accessories, spec.glasses)
+      : normalizeLivingAccessories(spec.accessory, spec.glasses);
+  return accessories.length > 0
+    ? `${spec.shape}:${spec.pattern}:${accessories.join("+")}`
+    : `${spec.shape}:${spec.pattern}`;
 }
 
 const LEGACY_GROK_SHAPES = [

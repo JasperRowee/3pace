@@ -43,7 +43,9 @@ import {
 import {
   type CreateArenaV2SessionInput,
   addArenaPromptBankItem,
+  adoptModelLabRunOutput,
   approveArenaV2Contestant,
+  computeModelLabLeaderboard,
   createAndStartArenaV2Session,
   deleteArenaPromptBankItem,
   deleteArenaV2Session,
@@ -247,8 +249,9 @@ export function waitForLoginChallenge(
 
 const CARD_GMAIL_TIMEOUT_MS = 8_000;
 
-async function executeComposioGmailTool(
+async function executeComposioAppTool(
   store: ThreePaceStore,
+  appSlug: string,
   toolSlug: string,
   toolArgs: Record<string, unknown>,
   preferredAccountId?: string,
@@ -261,23 +264,23 @@ async function executeComposioGmailTool(
     }),
   ]);
   if (!status || !status.configured) {
-    return { ok: false, connected: false, error: "Composio 未配置，无法调用 Gmail" };
+    return { ok: false, connected: false, error: `Composio 未配置，无法调用 ${appSlug}` };
   }
-  const gmailApp = status.apps.find((a) => a.slug === "gmail");
-  if (!gmailApp || !gmailApp.connected) {
-    return { ok: false, connected: false, error: "Composio Gmail 未连接，请先在「连接应用」中授权 Gmail" };
+  const targetApp = status.apps.find((a) => a.slug === appSlug);
+  if (!targetApp || !targetApp.connected) {
+    return { ok: false, connected: false, error: `Composio ${appSlug} 未连接，请先在「连接应用」中授权 ${appSlug}` };
   }
 
   const cfg = loadComposioConfig(store);
   const apiKey = cfg.apiKey?.trim() || process.env.COMPOSIO_API_KEY?.trim() || "";
   const activeAcc =
     (preferredAccountId
-      ? gmailApp.accounts.find(
+      ? targetApp.accounts.find(
           (a) => a.id === preferredAccountId || a.connectedAccountId === preferredAccountId,
         )
       : undefined) ??
-    gmailApp.accounts.find((a) => a.status === "connected") ??
-    gmailApp.accounts[0];
+    targetApp.accounts.find((a) => a.status === "connected") ??
+    targetApp.accounts[0];
   const userId = activeAcc?.userId || cfg.userId;
   const connectedAccountId = activeAcc?.connectedAccountId || undefined;
 
@@ -311,7 +314,7 @@ async function executeComposioGmailTool(
       if (res.ok) {
         const obj = parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
         if (obj?.successful === false || (typeof obj?.error === "string" && obj.error.trim())) {
-          lastError = String(obj.error ?? "Composio Gmail tool returned unsuccessful");
+          lastError = String(obj.error ?? `Composio ${appSlug} tool returned unsuccessful`);
         } else {
           return { ok: true, connected: true, data: parsed };
         }
@@ -355,6 +358,33 @@ async function executeComposioGmailTool(
     const mcpErr = err instanceof Error ? err.message : String(err);
     return { ok: false, connected: true, error: lastError || mcpErr };
   }
+}
+
+async function executeComposioGmailTool(
+  store: ThreePaceStore,
+  toolSlug: string,
+  toolArgs: Record<string, unknown>,
+  preferredAccountId?: string,
+): Promise<{ ok: boolean; connected: boolean; data?: unknown; error?: string }> {
+  return executeComposioAppTool(store, "gmail", toolSlug, toolArgs, preferredAccountId);
+}
+
+function extractSentEmailMessageId(payload: unknown): string | null {
+  if (!payload || typeof payload !== "object") return null;
+  const obj = payload as Record<string, unknown>;
+  const candidates = [
+    obj.messageId,
+    obj.message_id,
+    obj.id,
+    (obj.data as Record<string, unknown> | undefined)?.messageId,
+    (obj.data as Record<string, unknown> | undefined)?.message_id,
+    (obj.data as Record<string, unknown> | undefined)?.id,
+    (obj.result as Record<string, unknown> | undefined)?.id,
+  ];
+  for (const c of candidates) {
+    if (typeof c === "string" && c.trim()) return c.trim();
+  }
+  return null;
 }
 
 function extractSixDigitOtpFromComposioPayload(payload: unknown): string | null {
@@ -988,6 +1018,11 @@ export async function handleExtendedGetRoute(
     return { handled: true, status: 200, payload: { ok: true, runs } };
   }
 
+  if (cleanPath === "/api/model-lab/leaderboard") {
+    const leaderboard = computeModelLabLeaderboard(store);
+    return { handled: true, status: 200, payload: leaderboard };
+  }
+
   if (cleanPath === "/api/model-lab/tier-routing") {
     const config = loadModelTierRouting(store);
     return { handled: true, status: 200, payload: { ok: true, config } };
@@ -1002,10 +1037,20 @@ export async function handleExtendedGetRoute(
     const rawInbox = store.getSnapshot().inbox ?? [];
     const normalized = rawInbox.map((item) => normalizeInboxItemBucket(item));
     const bucketParam = query?.get("bucket")?.trim().toLowerCase();
-    const items =
+    const categoryParam = query?.get("category")?.trim().toLowerCase();
+    let items =
       bucketParam === "reminders" || bucketParam === "mailbox"
         ? normalized.filter((item) => item.bucket === bucketParam)
         : normalized;
+    if (
+      categoryParam === "program_push" ||
+      categoryParam === "invite" ||
+      categoryParam === "approval" ||
+      categoryParam === "email" ||
+      categoryParam === "proactive_push"
+    ) {
+      items = items.filter((item) => item.category === categoryParam);
+    }
     const reminders = normalized.filter((item) => item.bucket === "reminders");
     const mailbox = normalized.filter((item) => item.bucket === "mailbox");
     return {
@@ -1982,6 +2027,29 @@ export async function handleExtendedMutationRoute(
     const res = saveBlindReferenceToModelLab(store, saveBlindRefParams.taskLineId);
     const status = res.ok ? 200 : res.error?.includes("not found") ? 404 : 400;
     return { handled: true, status, payload: res };
+  }
+
+  const adoptModelLabRunParams =
+    method === "POST" ? matchPath(pathname, "/api/model-lab/runs/:runId/adopt") : null;
+  if (adoptModelLabRunParams?.runId) {
+    const res = adoptModelLabRunOutput(store, adoptModelLabRunParams.runId, {
+      candidateId:
+        typeof body.candidateId === "string"
+          ? body.candidateId
+          : typeof body.winnerId === "string"
+            ? body.winnerId
+            : typeof body.contestantId === "string"
+              ? body.contestantId
+              : undefined,
+      mode:
+        body.mode === "doc" || body.mode === "thread" || body.mode === "both"
+          ? body.mode
+          : undefined,
+      threadId: typeof body.threadId === "string" ? body.threadId : null,
+      projectId: typeof body.projectId === "string" ? body.projectId : null,
+      title: typeof body.title === "string" ? body.title : undefined,
+    });
+    return { handled: true, status: res.status, payload: res };
   }
 
   const delModelLabRunParams = method === "DELETE" ? matchPath(pathname, "/api/model-lab/runs/:id") : null;
@@ -3061,6 +3129,276 @@ export async function handleExtendedMutationRoute(
     };
   }
 
+  if (method === "POST" && pathname === "/api/emails/search") {
+    const query = typeof body.query === "string" ? body.query.trim() : "";
+    const maxResultsRaw = typeof body.maxResults === "number" ? body.maxResults : 10;
+    const maxResults = Math.max(1, Math.min(25, Math.floor(maxResultsRaw || 10)));
+    const preferredAccountId =
+      typeof body.accountId === "string" && body.accountId.trim() ? body.accountId.trim() : undefined;
+
+    const status = await Promise.race([
+      getComposioStatus(store),
+      new Promise<null>((resolve) => {
+        const t = setTimeout(() => resolve(null), CARD_GMAIL_TIMEOUT_MS);
+        t.unref?.();
+      }),
+    ]);
+    const gmailApp = status?.configured ? status.apps.find((a) => a.slug === "gmail" && a.connected) : undefined;
+    const outlookApp = status?.configured ? status.apps.find((a) => a.slug === "outlook" && a.connected) : undefined;
+    if (!gmailApp && !outlookApp) {
+      return {
+        handled: true,
+        status: 400,
+        payload: { ok: false, error: "未连接邮箱账号（请先在插件/集成中连接 Gmail 或 Outlook）" },
+      };
+    }
+
+    const extractMessages = (raw: unknown): Array<Record<string, unknown>> => {
+      const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : null;
+      const nested = rec?.data && typeof rec.data === "object" ? (rec.data as Record<string, unknown>) : rec;
+      const list =
+        (Array.isArray(nested?.messages) ? nested.messages : null) ??
+        (Array.isArray(nested?.value) ? nested.value : null) ??
+        (Array.isArray(rec?.messages) ? rec.messages : null) ??
+        (Array.isArray(raw) ? raw : []);
+      return list
+        .filter((m): m is Record<string, unknown> => Boolean(m && typeof m === "object"))
+        .slice(0, maxResults)
+        .map((m) => ({
+          id: m.messageId ?? m.id ?? "",
+          threadId: m.threadId ?? m.conversationId ?? "",
+          from: m.sender ?? m.from ?? (m.from as Record<string, unknown> | undefined)?.emailAddress ?? "",
+          to: m.to ?? m.toRecipients ?? "",
+          subject: m.subject ?? "",
+          date: m.messageTimestamp ?? m.date ?? m.receivedDateTime ?? "",
+          snippet:
+            typeof m.preview === "object" && m.preview
+              ? ((m.preview as Record<string, unknown>).body ?? "")
+              : (m.snippet ?? m.bodyPreview ?? ""),
+          body: String(m.messageText ?? m.body ?? "").slice(0, 2000),
+        }));
+    };
+
+    if (gmailApp) {
+      const res = await executeComposioAppTool(
+        store,
+        "gmail",
+        "GMAIL_FETCH_EMAILS",
+        {
+          ...(query ? { query } : {}),
+          max_results: maxResults,
+          include_payload: true,
+        },
+        preferredAccountId,
+      );
+      if (!res.ok) {
+        return { handled: true, status: 502, payload: { ok: false, error: res.error || "Gmail 查询失败" } };
+      }
+      return {
+        handled: true,
+        status: 200,
+        payload: { ok: true, provider: "composio:gmail", query, messages: extractMessages(res.data) },
+      };
+    }
+
+    const outRes = await executeComposioAppTool(
+      store,
+      "outlook",
+      "OUTLOOK_LIST_MESSAGES",
+      {
+        ...(query ? { search: query } : {}),
+        top: maxResults,
+      },
+      preferredAccountId,
+    );
+    if (!outRes.ok) {
+      return { handled: true, status: 502, payload: { ok: false, error: outRes.error || "Outlook 查询失败" } };
+    }
+    return {
+      handled: true,
+      status: 200,
+      payload: { ok: true, provider: "composio:outlook", query, messages: extractMessages(outRes.data) },
+    };
+  }
+
+  const inboxReplyEmailParams = method === "POST" ? matchPath(pathname, "/api/inbox/:itemId/reply-email") : null;
+  if (inboxReplyEmailParams?.itemId) {
+    const itemId = inboxReplyEmailParams.itemId;
+    const snap = store.getSnapshot();
+    const existing = (snap.inbox ?? []).find((item) => item.id === itemId);
+    if (!existing) {
+      return {
+        handled: true,
+        status: 404,
+        payload: { ok: false, error: `未找到对应的收件箱条目：${itemId}` },
+      };
+    }
+
+    const normalized = normalizeInboxItemBucket(existing);
+    const meta = (existing.metadata && typeof existing.metadata === "object" ? existing.metadata : {}) as Record<
+      string,
+      unknown
+    >;
+
+    const replyBody = typeof body.body === "string" ? body.body.trim() : "";
+    if (!replyBody) {
+      return {
+        handled: true,
+        status: 400,
+        payload: { ok: false, error: "回复正文不能为空" },
+      };
+    }
+
+    const rawTo =
+      (typeof body.to === "string" && body.to.trim() ? body.to.trim() : "") ||
+      normalized.emailTo ||
+      "";
+    if (!rawTo) {
+      return {
+        handled: true,
+        status: 400,
+        payload: { ok: false, error: "收件人邮箱 (to) 不能为空，请填写有效的邮箱地址" },
+      };
+    }
+
+    const baseSubject = (normalized.emailSubject || existing.title || "").trim();
+    const replySubject =
+      typeof body.subject === "string" && body.subject.trim()
+        ? body.subject.trim()
+        : baseSubject
+          ? /^(re|回复)\s*[:：]/i.test(baseSubject)
+            ? baseSubject
+            : `Re: ${baseSubject}`
+          : "Re: (无主题)";
+
+    const replyThreadId =
+      (typeof body.threadId === "string" && body.threadId.trim() ? body.threadId.trim() : "") ||
+      normalized.emailThreadId ||
+      undefined;
+    const replyMessageId =
+      (typeof body.messageId === "string" && body.messageId.trim() ? body.messageId.trim() : "") ||
+      normalized.emailMessageId ||
+      undefined;
+    const preferredAccountId =
+      (typeof body.accountId === "string" && body.accountId.trim() ? body.accountId.trim() : "") ||
+      (typeof meta.accountId === "string" && meta.accountId.trim() ? meta.accountId.trim() : undefined);
+
+    const status = await Promise.race([
+      getComposioStatus(store),
+      new Promise<null>((resolve) => {
+        const t = setTimeout(() => resolve(null), CARD_GMAIL_TIMEOUT_MS);
+        t.unref?.();
+      }),
+    ]);
+
+    const gmailApp = status?.configured ? status.apps.find((a) => a.slug === "gmail" && a.connected) : undefined;
+    const outlookApp = status?.configured ? status.apps.find((a) => a.slug === "outlook" && a.connected) : undefined;
+
+    if (!gmailApp && !outlookApp) {
+      return {
+        handled: true,
+        status: 400,
+        payload: {
+          ok: false,
+          error: "未连接邮箱账号（请先在插件/集成中连接 Gmail 或 Outlook）",
+        },
+      };
+    }
+
+    const preferOutlook =
+      String(existing.sourceChannel ?? "").toLowerCase() === "outlook" && Boolean(outlookApp);
+
+    let sentVia: string;
+    let sendRes: { ok: boolean; connected: boolean; data?: unknown; error?: string };
+
+    if (!preferOutlook && gmailApp) {
+      sentVia = "composio:gmail";
+      sendRes = await executeComposioAppTool(
+        store,
+        "gmail",
+        "GMAIL_SEND_EMAIL",
+        {
+          recipient_email: rawTo,
+          subject: replySubject,
+          body: replyBody,
+          ...(replyThreadId ? { thread_id: replyThreadId } : {}),
+        },
+        preferredAccountId,
+      );
+    } else {
+      sentVia = "composio:outlook";
+      sendRes = await executeComposioAppTool(
+        store,
+        "outlook",
+        "OUTLOOK_SEND_EMAIL",
+        {
+          to_email: rawTo,
+          subject: replySubject,
+          body: replyBody,
+          ...(replyMessageId ? { message_id: replyMessageId } : {}),
+        },
+        preferredAccountId,
+      );
+    }
+
+    if (!sendRes.connected) {
+      return {
+        handled: true,
+        status: 400,
+        payload: {
+          ok: false,
+          error: "未连接邮箱账号（请先在插件/集成中连接 Gmail 或 Outlook）",
+        },
+      };
+    }
+
+    if (!sendRes.ok) {
+      return {
+        handled: true,
+        status: 502,
+        payload: {
+          ok: false,
+          error: `邮件发送失败：${sendRes.error ?? "未知错误"}`,
+        },
+      };
+    }
+
+    const sentMessageId = extractSentEmailMessageId(sendRes.data);
+    const repliedAt = Date.now();
+
+    const updatedItem = store.mutate("inbox_email_replied", (draft) => {
+      const inbox = (draft.inbox ??= []);
+      const target = inbox.find((i) => i.id === itemId);
+      if (!target) return null;
+      target.read = true;
+      if (target.status === "pending") {
+        target.status = "accepted";
+      }
+      target.metadata = {
+        ...(target.metadata && typeof target.metadata === "object" ? target.metadata : {}),
+        repliedAt,
+        replyText: replyBody,
+        replyTo: rawTo,
+        replySubject,
+        replyStatus: "done",
+        sentVia,
+        ...(sentMessageId ? { replyMessageId: sentMessageId } : {}),
+      };
+      return normalizeInboxItemBucket(structuredClone(target));
+    });
+
+    return {
+      handled: true,
+      status: 200,
+      payload: {
+        ok: true,
+        sentVia,
+        messageId: sentMessageId,
+        item: updatedItem,
+      },
+    };
+  }
+
   if (method === "POST" && pathname === "/api/doc-categories") {
     const rawName = typeof body.name === "string" ? body.name.trim() : "";
     if (!rawName) {
@@ -3131,6 +3469,52 @@ export async function handleExtendedMutationRoute(
     });
 
     return { handled: true, status: 200, payload: res };
+  }
+
+  if (method === "POST" && pathname === "/api/inbox/clear-read") {
+    const rawBucket = typeof body.bucket === "string" ? body.bucket.trim().toLowerCase() : "all";
+    const bucketFilter: "reminders" | "mailbox" | "all" =
+      rawBucket === "reminders" || rawBucket === "mailbox" ? rawBucket : "all";
+    const res = store.mutate("inbox_clear_read", (snap) => {
+      const inbox = snap.inbox ?? [];
+      let removedCount = 0;
+      const kept: InboxItem[] = [];
+      for (const item of inbox) {
+        const normalized = normalizeInboxItemBucket(item);
+        const matchesBucket = bucketFilter === "all" || normalized.bucket === bucketFilter;
+        if (matchesBucket && normalized.read === true && normalized.status !== "pending") {
+          removedCount += 1;
+        } else {
+          kept.push(normalized);
+        }
+      }
+      snap.inbox = kept;
+      return { ok: true, removedCount };
+    });
+    return { handled: true, status: 200, payload: res };
+  }
+
+  const delInboxParams = method === "DELETE" ? matchPath(pathname, "/api/inbox/:itemId") : null;
+  if (delInboxParams?.itemId) {
+    let targetId = delInboxParams.itemId;
+    try {
+      targetId = decodeURIComponent(targetId);
+    } catch {
+      // keep raw
+    }
+    targetId = targetId.trim();
+    const removed = store.mutate("inbox_item_deleted", (snap) => {
+      const inbox = snap.inbox ?? [];
+      const idx = inbox.findIndex((i) => i.id === targetId);
+      if (idx === -1) return false;
+      inbox.splice(idx, 1);
+      snap.inbox = inbox;
+      return true;
+    });
+    if (!removed) {
+      return { handled: true, status: 404, payload: { ok: false, error: `Inbox item not found: ${targetId}` } };
+    }
+    return { handled: true, status: 200, payload: { ok: true, deletedId: targetId } };
   }
 
   if (method === "POST" && pathname === "/api/processes/exec") {

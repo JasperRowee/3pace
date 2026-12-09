@@ -27,6 +27,7 @@ import { computeSimpleDiff } from "../format.ts";
 import { isDocReadOnly } from "../lib/docPermissions.ts";
 import { buildMobileDownloadUrl, resolveMobileFileUrl, shareExternally } from "../lib/nativeShare.ts";
 import { buildDocClipboardItem, copyMobileFilesToClipboard, openDocExportPdf } from "../lib/mobileClipboard.ts";
+import { MobileRichFileBody } from "./MobileRichFileBody.tsx";
 import { MobileShareSheet } from "./MobileShareSheet.tsx";
 
 const KIND_BADGE_LABELS: Record<DocKind, string> = {
@@ -337,23 +338,37 @@ export function DocAndCodeViewer({
 
   const canExportPdf = Boolean(doc && doc.kind !== "pdf" && doc.kind !== "folder" && doc.kind !== "file");
   const isPdfDoc = doc?.kind === "pdf";
-  const rawPdfCandidate = isPdfDoc
-    ? doc.pdfUrl || (doc.pdfAttachmentId ? `/api/files/raw?attachmentId=${encodeURIComponent(doc.pdfAttachmentId)}` : "")
+  const isFileDoc = doc?.kind === "file";
+  const isRichFileDoc = isPdfDoc || isFileDoc;
+  const docWithFileMeta = doc as (DocItem & { mimeType?: string; fileName?: string; fileUrl?: string; attachmentId?: string }) | undefined;
+  const rawPdfCandidate = isRichFileDoc && doc
+    ? doc.pdfUrl ||
+      docWithFileMeta?.fileUrl ||
+      (doc.pdfAttachmentId
+        ? `/api/files/raw?attachmentId=${encodeURIComponent(doc.pdfAttachmentId)}`
+        : docWithFileMeta?.attachmentId
+          ? `/api/files/raw?attachmentId=${encodeURIComponent(docWithFileMeta.attachmentId)}`
+          : `/api/files/raw?docId=${encodeURIComponent(doc.id)}`)
     : "";
   const resolvedPdfUrl = rawPdfCandidate ? resolveMobileFileUrl(rawPdfCandidate, api.baseUrl) : "";
   const downloadPdfUrl = rawPdfCandidate ? buildMobileDownloadUrl(rawPdfCandidate, api.baseUrl) : "";
-  const pdfFileName = isPdfDoc ? doc.pdfFileName || `${(doc.title || "document").trim()}.pdf` : "";
-  const pdfSizeLabel = isPdfDoc ? fmtMobileBytes(doc.pdfSizeBytes ?? undefined) : "";
+  const pdfFileName = isRichFileDoc && doc
+    ? doc.pdfFileName ||
+      docWithFileMeta?.fileName ||
+      (isPdfDoc ? `${(doc.title || "document").trim()}.pdf` : (doc.title || "file").trim())
+    : "";
+  const richFileMimeType = isPdfDoc ? "application/pdf" : (docWithFileMeta?.mimeType || "");
+  const pdfSizeLabel = isRichFileDoc && doc ? fmtMobileBytes(doc.pdfSizeBytes ?? undefined) : "";
 
   const handleOpenOrSharePdf = async () => {
-    if (!isPdfDoc || !resolvedPdfUrl || sharingPdf) return;
+    if (!isRichFileDoc || !resolvedPdfUrl || sharingPdf) return;
     setSharingPdf(true);
     setPdfFeedback(null);
     try {
       const res = await shareExternally({
         title: doc?.title || pdfFileName,
         fileName: pdfFileName,
-        mimeType: "application/pdf",
+        mimeType: richFileMimeType || "application/octet-stream",
         fileUrl: rawPdfCandidate,
         apiBase: api.baseUrl,
       });
@@ -539,7 +554,7 @@ export function DocAndCodeViewer({
         </div>
       </div>
 
-      {(!isPdfDoc || Boolean(matchingDiff)) && (
+      {(!isRichFileDoc || Boolean(matchingDiff)) && (
         <div
           className="tp-hairline-b"
           style={{
@@ -559,7 +574,7 @@ export function DocAndCodeViewer({
             >
               {localFile ? "代码阅读" : "阅读"}
             </button>
-            {doc && !readOnly && !isPdfDoc && (
+            {doc && !readOnly && !isRichFileDoc && (
               <button
                 type="button"
                 onClick={() => setMode("edit")}
@@ -603,7 +618,7 @@ export function DocAndCodeViewer({
         </div>
       )}
 
-      {loadingFullDoc && !draft && mode !== "diff" && !isPdfDoc ? (
+      {loadingFullDoc && !draft && mode !== "diff" && !isRichFileDoc ? (
         <div
           className="tp-safe-bottom"
           style={{
@@ -621,7 +636,7 @@ export function DocAndCodeViewer({
           <Loader2 size={15} className="animate-spin" />
           <span>正在加载文档内容…</span>
         </div>
-      ) : isPdfDoc && mode !== "diff" ? (
+      ) : isRichFileDoc && mode !== "diff" ? (
         <div
           className="tp-safe-bottom"
           style={{
@@ -629,10 +644,10 @@ export function DocAndCodeViewer({
             minHeight: 0,
             display: "flex",
             flexDirection: "column",
-            background: "var(--m-canvas)",
+            background: "var(--m-cool-canvas, var(--m-canvas))",
           }}
         >
-          {/* PDF Top Action Strip */}
+          {/* File / PDF Top Action Strip */}
           <div
             className="tp-hairline-b"
             style={{
@@ -651,15 +666,16 @@ export function DocAndCodeViewer({
                   width: 30,
                   height: 30,
                   borderRadius: 8,
-                  background: "rgba(239, 68, 68, 0.12)",
-                  color: "#DC2626",
+                  border: "0.5px solid var(--m-border)",
+                  background: "var(--m-subtle)",
+                  color: "var(--m-ink-2)",
                   display: "inline-flex",
                   alignItems: "center",
                   justifyContent: "center",
                   flexShrink: 0,
                 }}
               >
-                <FileText size={15} strokeWidth={1.9} />
+                <FileText size={15} strokeWidth={1.85} />
               </span>
               <div style={{ minWidth: 0, flex: 1 }}>
                 <div
@@ -684,7 +700,7 @@ export function DocAndCodeViewer({
                     whiteSpace: "nowrap",
                   }}
                 >
-                  {pdfFeedback || ["PDF 文档", pdfSizeLabel].filter(Boolean).join(" · ")}
+                  {pdfFeedback || [isPdfDoc ? "PDF 文档" : "文件", pdfSizeLabel].filter(Boolean).join(" · ")}
                 </div>
               </div>
             </div>
@@ -701,9 +717,9 @@ export function DocAndCodeViewer({
                     minHeight: 30,
                     padding: "0 11px",
                     borderRadius: 999,
-                    border: "none",
-                    background: "var(--m-capsule-bg)",
-                    color: "var(--m-capsule-ink)",
+                    border: "0.5px solid var(--m-border)",
+                    background: "var(--m-surface)",
+                    color: "var(--m-ink)",
                     fontSize: 12,
                     fontWeight: 600,
                     gap: 4,
@@ -711,14 +727,14 @@ export function DocAndCodeViewer({
                   }}
                 >
                   {sharingPdf ? <Loader2 size={12} className="animate-spin" /> : <ExternalLink size={12} />}
-                  <span>打开 / 分享 PDF</span>
+                  <span>分享</span>
                 </button>
                 <a
                   href={downloadPdfUrl || resolvedPdfUrl}
                   download={pdfFileName}
                   target="_blank"
                   rel="noopener noreferrer"
-                  aria-label="下载 PDF"
+                  aria-label="下载文件"
                   style={{
                     width: 30,
                     height: 30,
@@ -739,40 +755,16 @@ export function DocAndCodeViewer({
             )}
           </div>
 
-          {/* Inline Full-Height PDF Preview */}
-          {resolvedPdfUrl ? (
-            <iframe
-              src={resolvedPdfUrl}
-              title={pdfFileName}
-              style={{
-                flex: 1,
-                width: "100%",
-                height: "100%",
-                minHeight: "72vh",
-                border: "none",
-                background: "#FFFFFF",
-                overscrollBehavior: "none",
-                display: "block",
-              }}
-            />
-          ) : (
-            <div
-              style={{
-                flex: 1,
-                display: "flex",
-                flexDirection: "column",
-                alignItems: "center",
-                justifyContent: "center",
-                gap: 8,
-                padding: 24,
-                color: "var(--m-ink-3)",
-                fontSize: 13,
-              }}
-            >
-              <FileText size={28} strokeWidth={1.5} />
-              <span>暂无可预览的 PDF 文件地址</span>
-            </div>
-          )}
+          <MobileRichFileBody
+            apiBase={api.baseUrl}
+            fileName={pdfFileName}
+            mimeType={richFileMimeType}
+            rawUrl={resolvedPdfUrl}
+            downloadUrl={downloadPdfUrl || resolvedPdfUrl}
+            docId={doc?.id}
+            attachmentId={doc?.pdfAttachmentId ?? docWithFileMeta?.attachmentId}
+            sizeBytes={doc?.pdfSizeBytes ?? undefined}
+          />
         </div>
       ) : (
       <div className="tp-scroll-y tp-safe-bottom" style={{ padding: 16 }}>

@@ -448,6 +448,7 @@ export interface MobileApiClient {
     scope: "all" | "3pace",
     days?: number,
     provider?: string | null,
+    botId?: string | null,
   ) => Promise<UsageHeatmapResponse | null>;
   revertReviewDiff: (diffId: string, decision?: "reverted" | "accepted") => Promise<boolean>;
   updateGroupMembers: (
@@ -2128,10 +2129,13 @@ export function createMobileApi(
       return res.ok;
     },
 
-    async fetchUsageHeatmap(scope, days = 140, provider) {
+    async fetchUsageHeatmap(scope, days = 140, provider, botId) {
       const qs = new URLSearchParams({ scope, days: String(days) });
       if (provider && provider.trim()) {
         qs.set("provider", provider.trim());
+      }
+      if (botId && botId.trim()) {
+        qs.set("botId", botId.trim());
       }
       const res = await requestJson<UsageHeatmapResponse>(`${base}/api/usage/heatmap?${qs.toString()}`);
       return res.ok && res.data ? res.data : null;

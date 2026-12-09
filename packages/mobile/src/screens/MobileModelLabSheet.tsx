@@ -865,6 +865,7 @@ export function MobileModelLabSheet({
           style={{
             flex: 1,
             padding: "12px 16px calc(24px + env(safe-area-inset-bottom, 0px))",
+            background: "var(--m-cool-canvas)",
             display: "flex",
             flexDirection: "column",
             gap: 12,
@@ -894,14 +895,14 @@ export function MobileModelLabSheet({
                   key={group.tier}
                   style={{
                     borderRadius: 15,
-                    border: "0.5px solid var(--m-border)",
+                    border: "0.5px solid rgba(15, 23, 42, 0.08)",
                     background: "var(--m-surface)",
                     overflow: "hidden",
                   }}
                 >
                   <div
                     className="tp-hairline-b"
-                    style={{ padding: "10px 13px", background: "var(--m-card-soft)" }}
+                    style={{ padding: "10px 13px", background: "var(--m-surface)" }}
                   >
                     <div style={{ fontSize: 13.5, fontWeight: 650, color: "var(--m-ink)" }}>{group.tier}</div>
                     <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 2 }}>{group.desc}</div>
@@ -1001,7 +1002,7 @@ export function MobileModelLabSheet({
                 <div
                   style={{
                     borderRadius: 16,
-                    border: "0.5px solid var(--m-border)",
+                    border: "0.5px solid rgba(15, 23, 42, 0.08)",
                     background: "var(--m-surface)",
                     padding: 13,
                     display: "flex",
@@ -1294,7 +1295,7 @@ export function MobileModelLabSheet({
                       alignItems: "center",
                       justifyContent: "space-between",
                       gap: 8,
-                      background: "var(--m-card-soft)",
+                      background: "var(--m-surface)",
                     }}
                   >
                     <div
@@ -1806,7 +1807,7 @@ export function MobileModelLabSheet({
                     <div
                       style={{
                         borderRadius: 16,
-                        border: "0.5px solid var(--m-border)",
+                        border: "0.5px solid rgba(15, 23, 42, 0.08)",
                         background: "var(--m-surface)",
                         overflow: "hidden",
                       }}
@@ -1945,7 +1946,7 @@ export function MobileModelLabSheet({
                         key={entry.id}
                         style={{
                           borderRadius: 15,
-                          border: "0.5px solid var(--m-border)",
+                          border: "0.5px solid rgba(15, 23, 42, 0.08)",
                           background: "var(--m-surface)",
                           overflow: "hidden",
                         }}

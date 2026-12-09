@@ -16,6 +16,7 @@ import {
 } from "@3pace/ui";
 import {
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Copy,
@@ -199,6 +200,7 @@ export function ContactsTab({
   const [newTeamPermName, setNewTeamPermName] = useState("");
   const [newTeamPermDesc, setNewTeamPermDesc] = useState("");
   const [newTeamPermPolicy, setNewTeamPermPolicy] = useState<"allow" | "confirm" | "deny">("confirm");
+  const [projectPermsExpanded, setProjectPermsExpanded] = useState(false);
 
   const allFriends = useMemo(() => {
     const merged = [
@@ -626,7 +628,9 @@ export function ContactsTab({
         {section === "bots" && (
           <ContactsBotsSection
             bots={ownBots}
+            assistantBotId={assistantBotId}
             projects={snapshot.projects}
+            groups={snapshot.groups}
             api={api}
             botPolicyOverrides={botPolicyOverrides}
             onUpdateBotPolicyLocal={onUpdateBotPolicyLocal}
@@ -636,7 +640,16 @@ export function ContactsTab({
 
         {/* 2. 项目与群组 — Projects grouped with chats + Standalone groups */}
         {section === "groups" && (
-          <div style={{ padding: "12px 16px 20px", display: "flex", flexDirection: "column", gap: 12 }}>
+          <div
+            style={{
+              padding: "12px 16px 20px",
+              display: "flex",
+              flexDirection: "column",
+              gap: 12,
+              minHeight: "100%",
+              background: "var(--m-cool-canvas)",
+            }}
+          >
             {snapshot.projects.length === 0 && groupedByProject.standaloneGroups.length === 0 ? (
               <div
                 style={{
@@ -658,14 +671,17 @@ export function ContactsTab({
                       key={proj.id}
                       style={{
                         borderRadius: 16,
-                        border: "0.5px solid var(--m-border)",
+                        border: "0.5px solid rgba(15, 23, 42, 0.08)",
                         background: "var(--m-surface)",
                         overflow: "hidden",
                       }}
                     >
                       <button
                         type="button"
-                        onClick={() => setSelectedProjectId(proj.id)}
+                        onClick={() => {
+                          setProjectPermsExpanded(false);
+                          setSelectedProjectId(proj.id);
+                        }}
                         className={projGroups.length > 0 ? "tp-hairline-b" : undefined}
                         style={{
                           width: "100%",
@@ -689,7 +705,8 @@ export function ContactsTab({
                             width: 36,
                             height: 36,
                             borderRadius: 10,
-                            background: "var(--m-subtle)",
+                            background: "var(--m-cool-canvas)",
+                            border: "0.5px solid rgba(15, 23, 42, 0.08)",
                             color: "var(--m-ink)",
                             display: "inline-flex",
                             alignItems: "center",
@@ -734,7 +751,7 @@ export function ContactsTab({
                               minHeight: 50,
                               padding: "8px 14px 8px 24px",
                               border: "none",
-                              background: "var(--m-card-soft)",
+                              background: "var(--m-surface)",
                               color: "var(--m-ink)",
                               display: "flex",
                               alignItems: "center",
@@ -776,7 +793,7 @@ export function ContactsTab({
                     <div
                       style={{
                         borderRadius: 16,
-                        border: "0.5px solid var(--m-border)",
+                        border: "0.5px solid rgba(15, 23, 42, 0.08)",
                         background: "var(--m-surface)",
                         overflow: "hidden",
                       }}
@@ -996,6 +1013,7 @@ export function ContactsTab({
         <MobileFriendProfileSheet
           friend={selectedFriend}
           api={api}
+          groups={snapshot.groups}
           onOpenThread={(tid) => {
             setSelectedFriendId(null);
             onOpenThread(tid);
@@ -1074,14 +1092,25 @@ export function ContactsTab({
                 <div
                   className="tp-scroll-y"
                   style={{
-                    padding: "16px 16px 24px",
+                    padding: "14px 16px 24px",
+                    background: "var(--m-cool-canvas)",
                     display: "flex",
                     flexDirection: "column",
-                    gap: 18,
+                    gap: 12,
                   }}
                 >
                   {/* 1. 项目成员与 AI */}
-                  <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  <div
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 10,
+                      padding: 14,
+                      borderRadius: 16,
+                      background: "var(--m-surface)",
+                      border: "0.5px solid rgba(15, 23, 42, 0.08)",
+                    }}
+                  >
                     <div
                       style={{
                         display: "flex",
@@ -1294,8 +1323,8 @@ export function ContactsTab({
                                           gap: 8,
                                           padding: "7px 10px",
                                           borderRadius: 12,
-                                          border: "0.5px solid var(--m-border)",
-                                          background: "var(--m-card-soft)",
+                                          border: "0.5px solid rgba(15, 23, 42, 0.08)",
+                                          background: "var(--m-surface)",
                                         }}
                                       >
                                         <BotAvatar bot={bot} size={24} staticOnly />
@@ -1407,7 +1436,17 @@ export function ContactsTab({
                       (g) => getEffectiveGroupProjectId(g.id, g.projectId) !== selectedProject.id,
                     );
                     return (
-                      <div className="tp-hairline-t" style={{ paddingTop: 14, display: "flex", flexDirection: "column", gap: 8 }}>
+                      <div
+                        style={{
+                          padding: 14,
+                          borderRadius: 16,
+                          background: "var(--m-surface)",
+                          border: "0.5px solid rgba(15, 23, 42, 0.08)",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 8,
+                        }}
+                      >
                         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                           <span style={{ fontSize: 12.5, fontWeight: 650 }}>
                             关联群聊（{linkedGroups.length}）
@@ -1504,8 +1543,8 @@ export function ContactsTab({
                           <div
                             style={{
                               borderRadius: 12,
-                              border: "0.5px solid var(--m-border)",
-                              background: "var(--m-card-soft)",
+                              border: "0.5px solid rgba(15, 23, 42, 0.08)",
+                              background: "var(--m-surface)",
                               padding: 6,
                               display: "flex",
                               flexDirection: "column",
@@ -1551,7 +1590,14 @@ export function ContactsTab({
                   })()}
 
                   {/* 2. 项目共享 .md 规范 */}
-                  <div className="tp-hairline-t" style={{ paddingTop: 14 }}>
+                  <div
+                    style={{
+                      padding: 14,
+                      borderRadius: 16,
+                      background: "var(--m-surface)",
+                      border: "0.5px solid rgba(15, 23, 42, 0.08)",
+                    }}
+                  >
                     <div
                       style={{
                         display: "flex",
@@ -1600,47 +1646,121 @@ export function ContactsTab({
                     />
                   </div>
 
-                  {/* 3. 项目共享内容限制 */}
-                  <div className="tp-hairline-t" style={{ paddingTop: 14 }}>
-                    <div
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        gap: 6,
-                        fontSize: 12.5,
-                        fontWeight: 650,
-                        marginBottom: 8,
-                      }}
-                    >
-                      <Lock size={13} />
-                      <span>项目共享内容限制（对成员自有 Bot 强制生效）</span>
-                    </div>
-                    <div>
-                      {PROJECT_POLICY_ITEMS.map((item, idx) => (
-                        <div
-                          key={item.key}
-                          className={idx > 0 ? "tp-hairline-t" : undefined}
+                  {/* 3. 权限与护栏（紧凑内联折叠区，无独立权限 Tab） */}
+                  {(() => {
+                    const rules =
+                      projectGuardrailsOverrides[selectedProject.id] ??
+                      selectedProject.guardrailRules ??
+                      [];
+                    const customPerms =
+                      projectCustomPermsOverrides[selectedProject.id] ??
+                      selectedProject.customPermissions ??
+                      [];
+                    const activePolicyCount = PROJECT_POLICY_ITEMS.filter((it) => policy[it.key]).length;
+                    const enabledGuardrailCount = rules.filter((r) => r.enabled !== false).length;
+
+                    return (
+                      <div
+                        style={{
+                          borderRadius: 16,
+                          background: "var(--m-surface)",
+                          border: "0.5px solid rgba(15, 23, 42, 0.08)",
+                          overflow: "hidden",
+                        }}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setProjectPermsExpanded((v) => !v)}
                           style={{
+                            width: "100%",
+                            padding: "12px 14px",
+                            border: "none",
+                            background: "transparent",
+                            color: "var(--m-ink)",
                             display: "flex",
                             alignItems: "center",
                             justifyContent: "space-between",
-                            gap: 10,
-                            padding: "10px 2px",
+                            gap: 8,
+                            cursor: "pointer",
+                            textAlign: "left",
                           }}
                         >
-                          <span style={{ fontSize: 13, color: "var(--m-ink-2)" }}>
-                            {item.label}
-                          </span>
-                          <Switch
-                            checked={policy[item.key]}
-                            onChange={(next) =>
-                              void handleToggleProjectPolicy(selectedProject, item.key, next)
-                            }
-                          />
-                        </div>
-                      ))}
-                    </div>
-                  </div>
+                          <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0 }}>
+                            <Shield size={14} style={{ color: "var(--m-ink-2)", flexShrink: 0 }} />
+                            <span style={{ fontSize: 13, fontWeight: 650 }}>权限与护栏</span>
+                            <span
+                              className="tp-tabular"
+                              style={{
+                                fontSize: 11,
+                                color: "var(--m-ink-3)",
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              {activePolicyCount}/{PROJECT_POLICY_ITEMS.length} 项协作 · {enabledGuardrailCount} 条护栏
+                              {customPerms.length > 0 ? ` · ${customPerms.length} 自定义` : ""}
+                            </span>
+                          </div>
+                          {projectPermsExpanded ? (
+                            <ChevronDown size={14} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />
+                          ) : (
+                            <ChevronRight size={14} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />
+                          )}
+                        </button>
+
+                        {projectPermsExpanded && (
+                          <div
+                            className="tp-hairline-t"
+                            style={{
+                              padding: "12px 14px 14px",
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: 14,
+                            }}
+                          >
+                            {/* 3.1 项目共享内容限制 */}
+                            <div>
+                              <div
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  gap: 6,
+                                  fontSize: 12,
+                                  fontWeight: 650,
+                                  color: "var(--m-ink-2)",
+                                  marginBottom: 6,
+                                }}
+                              >
+                                <Lock size={12.5} />
+                                <span>项目共享内容限制（对成员自有 Bot 强制生效）</span>
+                              </div>
+                              <div>
+                                {PROJECT_POLICY_ITEMS.map((item, idx) => (
+                                  <div
+                                    key={item.key}
+                                    className={idx > 0 ? "tp-hairline-t" : undefined}
+                                    style={{
+                                      display: "flex",
+                                      alignItems: "center",
+                                      justifyContent: "space-between",
+                                      gap: 10,
+                                      padding: "8px 2px",
+                                    }}
+                                  >
+                                    <span style={{ fontSize: 12.5, color: "var(--m-ink-2)" }}>
+                                      {item.label}
+                                    </span>
+                                    <Switch
+                                      checked={policy[item.key]}
+                                      onChange={(next) =>
+                                        void handleToggleProjectPolicy(selectedProject, item.key, next)
+                                      }
+                                    />
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
 
                   {/* 3.5 项目护栏与工程铁律 (Poteto Guardrails Slim Row UI) */}
                   {(() => {
@@ -2025,8 +2145,8 @@ export function ContactsTab({
                               marginBottom: 8,
                               padding: 10,
                               borderRadius: 12,
-                              border: "0.5px solid var(--m-border)",
-                              background: "var(--m-card-soft)",
+                              border: "0.5px solid rgba(15, 23, 42, 0.08)",
+                              background: "var(--m-surface)",
                               display: "flex",
                               flexDirection: "column",
                               gap: 7,
@@ -2223,6 +2343,11 @@ export function ContactsTab({
                                 </div>
                               </div>
                             ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
                           </div>
                         )}
                       </div>

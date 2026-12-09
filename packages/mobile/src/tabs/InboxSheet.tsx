@@ -519,8 +519,8 @@ export function InboxSheet({
           fontWeight: 550,
           padding: "2px 7px",
           borderRadius: 999,
-          border: "0.5px solid var(--m-border)",
-          background: "var(--m-subtle)",
+          border: "0.5px solid rgba(15, 23, 42, 0.08)",
+          background: "var(--m-surface)",
           color: "var(--m-ink-2)",
           flexShrink: 0,
         }}
@@ -750,7 +750,7 @@ export function InboxSheet({
                     key={entry.id}
                     style={{
                       borderRadius: 15,
-                      border: "0.5px solid var(--m-border)",
+                      border: "0.5px solid rgba(15, 23, 42, 0.08)",
                       background: "var(--m-surface)",
                       padding: "12px 14px",
                       display: "flex",
@@ -862,7 +862,7 @@ export function InboxSheet({
                   onClick={() => toggleExpandItem(item)}
                   style={{
                     borderRadius: 15,
-                    border: "0.5px solid var(--m-border)",
+                    border: "0.5px solid rgba(15, 23, 42, 0.08)",
                     background: "var(--m-surface)",
                     padding: "12px 14px",
                     display: "flex",
@@ -975,8 +975,8 @@ export function InboxSheet({
                           style={{
                             padding: "9px 11px",
                             borderRadius: 10,
-                            background: "var(--m-card-soft)",
-                            border: "0.5px solid var(--m-border)",
+                            background: "var(--m-surface)",
+                            border: "0.5px solid rgba(15, 23, 42, 0.08)",
                             fontSize: 12.5,
                             color: "var(--m-ink-2)",
                             lineHeight: 1.55,
@@ -1136,8 +1136,8 @@ export function InboxSheet({
                             minHeight: 29,
                             padding: "0 11px",
                             borderRadius: 999,
-                            border: "0.5px solid var(--m-border)",
-                            background: replyOpen ? "var(--m-capsule-bg)" : "var(--m-subtle)",
+                            border: "0.5px solid rgba(15, 23, 42, 0.08)",
+                            background: replyOpen ? "var(--m-capsule-bg)" : "var(--m-surface)",
                             color: replyOpen ? "var(--m-capsule-ink)" : "var(--m-ink)",
                             fontSize: 12,
                             fontWeight: 550,
@@ -1159,8 +1159,8 @@ export function InboxSheet({
                           style={{
                             padding: 10,
                             borderRadius: 12,
-                            border: "0.5px solid var(--m-border)",
-                            background: "var(--m-card-soft)",
+                            border: "0.5px solid rgba(15, 23, 42, 0.08)",
+                            background: "var(--m-surface)",
                             display: "flex",
                             flexDirection: "column",
                             gap: 7,

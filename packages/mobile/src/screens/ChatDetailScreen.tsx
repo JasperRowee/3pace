@@ -1033,9 +1033,20 @@ export function ChatDetailScreen({
 
   const coalescedMessageEntries = useMemo(() => {
     if (multiSelectMode) {
-      return messages.map((msg) => ({ msg, priorMessages: [] as Message[], botChainKey: null as string | null }));
+      return messages.map((msg) => ({
+        msg,
+        priorMessages: [] as Message[],
+        botChainKey: null as string | null,
+        taskLineId: null as string | null,
+      }));
     }
-    const entries: Array<{ msg: Message; priorMessages: Message[]; botChainKey: string | null }> = [];
+    const COALESCE_CARD_WINDOW_MS = 3 * 60_000;
+    const entries: Array<{
+      msg: Message;
+      priorMessages: Message[];
+      botChainKey: string | null;
+      taskLineId: string | null;
+    }> = [];
     const getBotKey = (m: Message): string | null => {
       const rm = m as Message & {
         isRemoteFriend?: boolean;
@@ -1048,14 +1059,45 @@ export function ChatDetailScreen({
       if (m.senderName) return `name:${m.senderName}`;
       return null;
     };
+    const getTaskLineId = (m: Message): string | null => {
+      const id = m.liveTaskCard?.taskLineId?.trim();
+      return id ? id : null;
+    };
+    const isCardMessage = (m: Message): boolean =>
+      m.kind === "action_card" || m.kind === "task_card" || Boolean(m.actionCard) || Boolean(m.liveTaskCard);
+
     for (const m of messages) {
       const botKey = getBotKey(m);
+      const curTaskLineId = getTaskLineId(m);
       const prev = entries.length > 0 ? entries[entries.length - 1] : undefined;
+
+      let shouldCoalesce = false;
       if (botKey && prev && prev.botChainKey === botKey) {
+        const prevTaskLineId = prev.taskLineId || getTaskLineId(prev.msg);
+        const sameTaskLineId = Boolean(prevTaskLineId && curTaskLineId && prevTaskLineId === curTaskLineId);
+        if (sameTaskLineId) {
+          shouldCoalesce = true;
+        } else if (
+          (isCardMessage(prev.msg) || isCardMessage(m)) &&
+          Math.abs((m.createdAt ?? 0) - (prev.msg.createdAt ?? 0)) < COALESCE_CARD_WINDOW_MS
+        ) {
+          const prevReplyToId = prev.msg.replyToId?.trim() || "";
+          const curReplyToId = m.replyToId?.trim() || "";
+          const sameReplyToId = Boolean(prevReplyToId && curReplyToId && prevReplyToId === curReplyToId);
+          if (sameReplyToId) {
+            shouldCoalesce = true;
+          }
+        }
+      }
+
+      if (shouldCoalesce && prev) {
         prev.priorMessages.push(prev.msg);
         prev.msg = m;
+        if (curTaskLineId && !prev.taskLineId) {
+          prev.taskLineId = curTaskLineId;
+        }
       } else {
-        entries.push({ msg: m, priorMessages: [], botChainKey: botKey });
+        entries.push({ msg: m, priorMessages: [], botChainKey: botKey, taskLineId: curTaskLineId });
       }
     }
     return entries;
@@ -4399,15 +4441,29 @@ export function ChatDetailScreen({
       {profileBotId && (() => {
         const resolvedBot = snapshot.bots.find((b) => b.id === profileBotId) ?? botMap.get(profileBotId) ?? null;
         if (!resolvedBot) return null;
+        const isPersonalAssistant = Boolean(
+          snapshot.me.assistantBotId && resolvedBot.id === snapshot.me.assistantBotId,
+        );
         return (
           <MobileBotProfileSheet
             bot={resolvedBot}
             api={api}
             ownerName={snapshot.me.name}
+            isPersonalAssistant={isPersonalAssistant}
+            projects={snapshot.projects}
+            groups={snapshot.groups}
             onOpenThread={(tid) => {
               setProfileBotId(null);
               onOpenThread?.(tid);
             }}
+            onDeleteBot={
+              resolvedBot.isRemoteFriendBot || isPersonalAssistant
+                ? undefined
+                : async (botId) => {
+                    await api.deleteBot(botId);
+                    setProfileBotId(null);
+                  }
+            }
             onClose={() => setProfileBotId(null)}
           />
         );
@@ -4419,6 +4475,7 @@ export function ChatDetailScreen({
           <MobileFriendProfileSheet
             friend={resolvedFriend}
             api={api}
+            groups={snapshot.groups}
             engines={engines}
             onOpenThread={(tid) => {
               setProfileFriendId(null);

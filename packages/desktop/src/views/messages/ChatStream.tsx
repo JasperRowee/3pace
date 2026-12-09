@@ -3403,46 +3403,11 @@ export function ChatStream({
           ) : null}
 
           {(() => {
-            // Exact rule for 「开工 / 编辑工作流」:
-            // Only show on the latest qualifying bot message when:
-            //  a) generated with approval mode active (`needsStartApproval === true`, or fallback ONLY when
-            //     `activeDiscussion.enabled` and the latest bot message lacks the field yet — NEVER when `false`)
-            //  b) triggered by local user (`me`): `triggeredByUserId === "me"` or traced via `triggeredByMeMsgIds`
-            // Remote friend bots ARE included if triggered by `me`.
-            let latestBotMsgId: string | null = null;
-            if (thread.kind !== "friend_dm") {
-              for (let i = visibleMessages.length - 1; i >= 0; i--) {
-                const candidate = visibleMessages[i]!;
-                const rawCand = candidate as Message & {
-                  isRemoteFriend?: boolean;
-                  senderFriendId?: string | null;
-                  needsStartApproval?: boolean;
-                  triggeredByUserId?: string | null;
-                };
-                const isBotCandidate =
-                  candidate.role === "bot" && !rawCand.isRemoteFriend && !rawCand.senderFriendId;
-                if (!isBotCandidate) continue;
+            // Only ProposedWorkflowCard renders its own inline 「▶ 开工」 & 「✎ 编辑工作流」 actions.
+            // Never attach stray 「开工」 buttons on plain non-proposed discussion messages.
+            const latestBotMsgId: string | null = null;
 
-                const liveCardPhase = (candidate.liveTaskCard?.phase as string | undefined) ?? undefined;
-                if (liveCardPhase === "proposed") {
-                  // ProposedWorkflowCard renders its own inline 「▶ 开工」 & 「✎ 编辑工作流」 actions.
-                  break;
-                }
-                if (rawCand.needsStartApproval !== true) {
-                  // Never show stray 「开工」 buttons on normal non-proposed discussion messages.
-                  break;
-                }
-                const triggeredByMe =
-                  rawCand.triggeredByUserId === "me" ||
-                  (!rawCand.triggeredByUserId && triggeredByMeMsgIds.has(candidate.id));
-                if (triggeredByMe) {
-                  latestBotMsgId = candidate.id;
-                  break;
-                }
-              }
-            }
-
-            // Group consecutive messages from the same bot into ONE unified Hot Bubble container
+            // Group consecutive messages from the same bot ONLY when they genuinely belong to the same task/turn
             const getBotChainKey = (m: Message): string | null => {
               const rm = m as Message & {
                 isRemoteFriend?: boolean;
@@ -3461,11 +3426,40 @@ export function ChatStream({
               return null;
             };
 
+            const isCardMsg = (m: Message): boolean =>
+              m.kind === "action_card" ||
+              m.kind === "task_card" ||
+              Boolean(m.actionCard) ||
+              Boolean(m.liveTaskCard);
+
+            const canMergeBotMessages = (prevMsg: Message, currMsg: Message): boolean => {
+              const prevTaskId = prevMsg.liveTaskCard?.taskLineId?.trim() || "";
+              const currTaskId = currMsg.liveTaskCard?.taskLineId?.trim() || "";
+              if (prevTaskId && currTaskId && prevTaskId === currTaskId) {
+                return true;
+              }
+              if (isCardMsg(prevMsg) || isCardMsg(currMsg)) {
+                const gapMs = Math.abs((currMsg.createdAt ?? 0) - (prevMsg.createdAt ?? 0));
+                if (gapMs < 3 * 60_000) {
+                  const prevReplyId = prevMsg.replyToId?.trim() || "";
+                  const currReplyId = currMsg.replyToId?.trim() || "";
+                  if (prevReplyId && currReplyId && prevReplyId === currReplyId) {
+                    return true;
+                  }
+                  if (prevTaskId && currTaskId && prevTaskId === currTaskId) {
+                    return true;
+                  }
+                }
+              }
+              return false;
+            };
+
             const chains: Array<{ key: string; botChainKey: string | null; items: Message[] }> = [];
             for (const msg of visibleMessages) {
               const bk = getBotChainKey(msg);
               const prev = chains[chains.length - 1];
-              if (bk && prev && prev.botChainKey === bk) {
+              const prevLast = prev ? prev.items[prev.items.length - 1] : undefined;
+              if (bk && prev && prev.botChainKey === bk && prevLast && canMergeBotMessages(prevLast, msg)) {
                 prev.items.push(msg);
               } else {
                 chains.push({ key: msg.id, botChainKey: bk, items: [msg] });
@@ -3486,11 +3480,23 @@ export function ChatStream({
               ? `bot:${instantLiveDraftBot.id}`
               : null;
             const lastChain = chains[chains.length - 1];
+            const lastChainLastMsg = lastChain?.items[lastChain.items.length - 1];
+            const lastChainIsRecentOrHot = Boolean(
+              lastChainLastMsg &&
+                (Date.now() - (lastChainLastMsg.createdAt ?? 0) < 3 * 60_000 ||
+                  isBotMessageHot(
+                    lastChainLastMsg,
+                    streamingMessageIds.has(lastChainLastMsg.id),
+                    instantLiveDraftBot?.busy,
+                    activeTaskLineIds,
+                  )),
+            );
             const mergeInstantLiveIntoLastChain = Boolean(
               showInstantLiveDraft &&
                 instantLiveBotKey &&
                 lastChain &&
-                lastChain.botChainKey === instantLiveBotKey,
+                lastChain.botChainKey === instantLiveBotKey &&
+                lastChainIsRecentOrHot,
             );
 
             const instantLiveInner = showInstantLiveDraft ? (

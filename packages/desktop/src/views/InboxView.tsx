@@ -1689,7 +1689,7 @@ export function InboxView() {
                       key={`muted:${item.id}`}
                       className="flex items-center justify-between gap-3 rounded-xl px-3.5 py-2.5"
                       style={{
-                        background: "var(--bg-panel)",
+                        background: "var(--bg-elevated)",
                         border: "0.5px solid var(--edge-hairline)",
                       }}
                     >

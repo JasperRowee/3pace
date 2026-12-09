@@ -38,6 +38,7 @@ import {
   clearOrCompactThread,
   deleteThreadMessage,
   dispatchBotToThread,
+  executeGreenlightedPlanForBot,
   pickMessageForBot,
   postThreadMessage,
   pushMessageToP2pIfRegistered,
@@ -1823,11 +1824,6 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
           sendJson(res, 403, { ok: false, error: "你已被移出该会话，无法执行开工操作" });
           return;
         }
-        const unlocked = unlockThreadOneShotGreenlight(store, threadId);
-        if (!unlocked.ok) {
-          sendJson(res, 404, unlocked);
-          return;
-        }
         const autoTrigger = body.autoTrigger === true;
         const customPrompt = typeof body.prompt === "string" && body.prompt.trim() ? body.prompt.trim() : null;
         const promptField = autoTrigger || customPrompt ? { prompt: customPrompt || "按已确认的方案开工执行吧" } : {};
@@ -1842,9 +1838,17 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
         const requestedBotId = typeof body.botId === "string" ? body.botId.trim() : "";
         const requestedMsgId = typeof body.messageId === "string" ? body.messageId.trim() : "";
 
+        const targetMsg =
+          (requestedMsgId ? threadMsgs.find((m) => m.id === requestedMsgId) : undefined) ??
+          [...threadMsgs].reverse().find((m) => m.role !== "system") ??
+          threadMsgs[threadMsgs.length - 1];
+
         let targetBot = requestedBotId
           ? snapNow.bots.find((b) => b.id === requestedBotId)
           : undefined;
+        if (!targetBot && requestedMsgId && targetMsg?.role === "bot" && targetMsg.senderBotId) {
+          targetBot = snapNow.bots.find((b) => b.id === targetMsg.senderBotId);
+        }
         if (!targetBot && thread?.kind === "bot_dm") {
           targetBot = snapNow.bots.find((b) => b.id === thread.targetId);
         }
@@ -1858,12 +1862,19 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
           }
         }
 
-        const targetMsg =
-          (requestedMsgId ? threadMsgs.find((m) => m.id === requestedMsgId) : undefined) ??
-          [...threadMsgs].reverse().find((m) => m.role !== "system") ??
-          threadMsgs[threadMsgs.length - 1];
+        // Composer-only unlock (no explicit botId/messageId) keeps unlock thread-wide
+        // so the caller's immediate follow-up postThreadMessage consumes it.
+        const isComposerOnlyUnlock = !requestedBotId && !requestedMsgId;
+        const scopedBotIdForUnlock = isComposerOnlyUnlock
+          ? undefined
+          : (requestedBotId || (requestedMsgId ? targetBot?.id : undefined));
+        const unlocked = unlockThreadOneShotGreenlight(store, threadId, scopedBotIdForUnlock);
+        if (!unlocked.ok) {
+          sendJson(res, 404, unlocked);
+          return;
+        }
 
-        if (body.wake !== false && targetBot?.isRemoteFriendBot === true) {
+        if (!isComposerOnlyUnlock && body.wake !== false && targetBot?.isRemoteFriendBot === true) {
           void p2pMiniApp.sync
             .pushSilentWakeup({
               threadId,
@@ -1890,8 +1901,14 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
           return;
         }
 
-        if (body.wake !== false && targetBot && targetMsg) {
-          const pickResult = pickMessageForBot(store, threadId, targetMsg.id, targetBot.id);
+        if (!isComposerOnlyUnlock && body.wake !== false && targetBot && targetMsg) {
+          const executionResult = executeGreenlightedPlanForBot(
+            store,
+            threadId,
+            targetMsg.id,
+            targetBot.id,
+            { customPrompt },
+          );
           sendJson(res, 200, {
             ok: true,
             threadId,
@@ -1900,7 +1917,8 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
             discussionState: unlocked.discussionState,
             ...promptField,
             woken: true,
-            pickResult,
+            executionResult,
+            pickResult: executionResult,
           });
           return;
         }

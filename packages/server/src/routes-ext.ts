@@ -69,7 +69,7 @@ import {
 } from "./runtime/workflow-compiler.ts";
 import { saveUploadedAttachment } from "./attachments.ts";
 import { dispatchMiniAppDomCommand, type MiniAppDomAction } from "./tool-miniapp-ops.ts";
-import { dispatchBotToThread, postThreadMessage, pushMessageToP2pIfRegistered, unlockThreadOneShotGreenlight } from "./chat-engine.ts";
+import { continueStoppedBotMessage, dispatchBotToThread, postThreadMessage, pushMessageToP2pIfRegistered, unlockThreadOneShotGreenlight } from "./chat-engine.ts";
 import type { ThreePaceStore } from "./db.ts";
 import { type WorkspaceImportOptions, importWorkspaceBackupReadOnly } from "./migrate.ts";
 import {
@@ -1393,10 +1393,26 @@ export async function handleExtendedMutationRoute(
     return { handled: true, status: 200, payload: res };
   }
 
+  const continueParams = method === "POST" ? matchPath(pathname, "/api/threads/:threadId/continue") : null;
+  if (continueParams?.threadId) {
+    const threadId = decodeURIComponent(continueParams.threadId);
+    const messageId = typeof body.messageId === "string" ? body.messageId.trim() : "";
+    const botId = typeof body.botId === "string" && body.botId.trim() ? body.botId.trim() : undefined;
+    if (!messageId) {
+      return { handled: true, status: 400, payload: { ok: false, error: "messageId is required" } };
+    }
+    const res = continueStoppedBotMessage(store, threadId, { messageId, botId });
+    if (!res.ok) {
+      return { handled: true, status: res.status ?? 404, payload: { ok: false, error: res.error } };
+    }
+    return { handled: true, status: 200, payload: res };
+  }
+
   const greenlightParams = method === "POST" ? matchPath(pathname, "/api/threads/:threadId/greenlight") : null;
   if (greenlightParams?.threadId) {
     const threadId = decodeURIComponent(greenlightParams.threadId);
-    const unlocked = unlockThreadOneShotGreenlight(store, threadId);
+    const requestedBotId = typeof body.botId === "string" && body.botId.trim() ? body.botId.trim() : undefined;
+    const unlocked = unlockThreadOneShotGreenlight(store, threadId, requestedBotId);
     if (!unlocked.ok) {
       return { handled: true, status: 404, payload: { ok: false, error: unlocked.error } };
     }

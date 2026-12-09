@@ -1424,15 +1424,30 @@ function CompactDiffAttachments({
   );
 }
 
+function formatElapsedCompact(ms: number): string | null {
+  if (!Number.isFinite(ms) || ms < 500) return null;
+  const totalSec = Math.max(1, Math.round(ms / 1000));
+  if (totalSec < 60) return `${totalSec}s`;
+  const min = Math.floor(totalSec / 60);
+  const sec = totalSec % 60;
+  return sec > 0 ? `${min}m${sec}s` : `${min}m`;
+}
+
 function SettledScaffoldingFooter({
   toolCalls,
   narrationSegments = [],
   isStopped,
+  stepCount = 0,
+  elapsedMs,
+  foldedWorkflowNode,
   onContinue,
 }: {
   toolCalls: RecordedToolCall[];
   narrationSegments?: string[];
   isStopped: boolean;
+  stepCount?: number;
+  elapsedMs?: number | null;
+  foldedWorkflowNode?: ReactNode;
   onContinue?: () => void | Promise<void>;
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -1440,13 +1455,37 @@ function SettledScaffoldingFooter({
 
   const narrationCount = narrationSegments.length;
   const totalToolCount = toolCalls.length;
+  const hasFoldedWorkflow = Boolean(foldedWorkflowNode);
 
-  if (totalToolCount === 0 && narrationCount === 0 && !isStopped) {
+  if (totalToolCount === 0 && narrationCount === 0 && !hasFoldedWorkflow && !isStopped) {
     return null;
   }
 
-  const itemCount = totalToolCount + narrationCount;
-  const canExpand = toolCalls.length > 0 || narrationCount > 0;
+  const canExpand = toolCalls.length > 0 || narrationCount > 0 || hasFoldedWorkflow;
+  const durationLabel = elapsedMs ? formatElapsedCompact(elapsedMs) : null;
+
+  const summaryParts: string[] = [];
+  if (!isStopped) {
+    summaryParts.push("已完成");
+  }
+  if (stepCount > 0) {
+    summaryParts.push(`${stepCount} 步`);
+  }
+  if (totalToolCount > 0) {
+    summaryParts.push(`${totalToolCount} 次操作`);
+  }
+  if (narrationCount > 0 && stepCount === 0 && totalToolCount === 0) {
+    summaryParts.push(`${narrationCount} 段草稿`);
+  } else if (narrationCount > 0 && (stepCount > 0 || totalToolCount > 0)) {
+    summaryParts.push(`${narrationCount} 段草稿`);
+  }
+  if (durationLabel) {
+    summaryParts.push(`耗时 ${durationLabel}`);
+  }
+  if (summaryParts.length === 0 && canExpand) {
+    summaryParts.push(isStopped ? "查阅过程" : "已完成 · 查阅过程");
+  }
+  const summaryLabel = summaryParts.join(" · ");
 
   const handleContinueClick = async () => {
     if (!onContinue || continuing) return;
@@ -1507,7 +1546,7 @@ function SettledScaffoldingFooter({
             aria-expanded={expanded}
             className="inline-flex items-center gap-1 border-0 bg-transparent p-0 text-[11px] text-[var(--ink-muted)] transition-colors hover:text-[var(--ink-secondary)] cursor-pointer"
           >
-            <span>{isStopped ? `查阅 ${itemCount} 项` : `已完成 · 查阅 ${itemCount} 项`}</span>
+            <span>{summaryLabel}</span>
             {expanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
           </button>
         ) : !isStopped ? (
@@ -1517,8 +1556,17 @@ function SettledScaffoldingFooter({
 
       {expanded && canExpand ? (
         <div className="mt-2 flex flex-col gap-2 text-[11.5px]">
+          {foldedWorkflowNode ? (
+            <div className="flex flex-col gap-2">{foldedWorkflowNode}</div>
+          ) : null}
           {narrationSegments.length > 0 ? (
-            <div className="flex flex-col gap-1.5 rounded-[8px] bg-[var(--bg-subtle)]/80 px-2.5 py-1.5 text-[var(--ink-secondary)]">
+            <div
+              className="flex flex-col gap-1.5 rounded-[8px] px-2.5 py-1.5 text-[var(--ink-secondary)]"
+              style={{
+                background: "var(--bg-elevated)",
+                border: "0.5px solid var(--edge-hairline)",
+              }}
+            >
               {narrationSegments.map((seg, idx) => (
                 <div
                   key={`narration-${idx}`}
@@ -1530,7 +1578,13 @@ function SettledScaffoldingFooter({
             </div>
           ) : null}
           {toolCalls.length > 0 ? (
-            <div className="flex flex-col gap-1 rounded-[8px] bg-[var(--bg-subtle)]/80 px-2.5 py-1.5">
+            <div
+              className="flex flex-col gap-1 rounded-[8px] px-2.5 py-1.5"
+              style={{
+                background: "var(--bg-elevated)",
+                border: "0.5px solid var(--edge-hairline)",
+              }}
+            >
               {toolCalls.map((step, idx) => (
                 <div
                   key={step.id || `${step.name}-${idx}`}
@@ -4284,9 +4338,23 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
     return "草稿中 · 正在思考";
   })();
 
-  const hasSettledScaffolding =
+  const isInteractiveLiveTaskCard = Boolean(
+    msg.liveTaskCard &&
+      (liveTaskPhase === "proposed" || liveTaskPhase === "awaiting_approval"),
+  );
+  const isTerminalFinishedWithBody = Boolean(
     !isRemoteHuman &&
-    (toolCalls.length > 0 || narrationSegments.length > 0 || isStopped);
+      !isLiveDraft &&
+      !isMessageLiveGenerating &&
+      !hasActiveLiveTask &&
+      hasTextBody,
+  );
+  const shouldFoldLiveTaskCard = Boolean(
+    isTerminalFinishedWithBody && msg.liveTaskCard && !isInteractiveLiveTaskCard,
+  );
+  const shouldFoldWorkflowSteps = Boolean(
+    isTerminalFinishedWithBody && msg.workflowSteps && msg.workflowSteps.length > 0,
+  );
 
   const hasWorkflowSteps = Boolean(msg.workflowSteps && msg.workflowSteps.length > 0);
   const isDirectlyLinkedTaskLine = Boolean(
@@ -4300,6 +4368,55 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
       matchedTaskLine.steps.length > 0 &&
       (isLiveDraft || isDirectlyLinkedTaskLine || matchedTaskLine.status === "done"),
   );
+  const shouldFoldTaskLineSteps = Boolean(
+    isTerminalFinishedWithBody && hasVisibleTaskLineSteps,
+  );
+
+  const hasSettledScaffolding =
+    !isRemoteHuman &&
+    (toolCalls.length > 0 ||
+      narrationSegments.length > 0 ||
+      isStopped ||
+      shouldFoldLiveTaskCard ||
+      shouldFoldWorkflowSteps ||
+      shouldFoldTaskLineSteps);
+
+  const settledStepCount = (() => {
+    if (shouldFoldLiveTaskCard && msg.liveTaskCard) {
+      const card = msg.liveTaskCard;
+      const count =
+        card.mode === "self_claim"
+          ? (card.claimPool?.tasks?.length ?? 0)
+          : card.mode === "solo"
+            ? (card.steps?.length ?? 0)
+            : (card.workers?.length ?? 0) || (card.steps?.length ?? 0);
+      if (count > 0) return count;
+    }
+    if (shouldFoldWorkflowSteps && msg.workflowSteps) {
+      return msg.workflowSteps.length;
+    }
+    if (shouldFoldTaskLineSteps && matchedTaskLine) {
+      return matchedTaskLine.steps.length;
+    }
+    return 0;
+  })();
+
+  const settledElapsedMs = (() => {
+    if (msg.liveTaskCard?.startedAt && msg.liveTaskCard?.updatedAt) {
+      const diff = msg.liveTaskCard.updatedAt - msg.liveTaskCard.startedAt;
+      if (diff >= 500) return diff;
+    }
+    let minStart = Infinity;
+    let maxEnd = 0;
+    for (const tc of toolCalls) {
+      if (typeof tc.startedAt === "number" && tc.startedAt < minStart) minStart = tc.startedAt;
+      if (typeof tc.finishedAt === "number" && tc.finishedAt > maxEnd) maxEnd = tc.finishedAt;
+    }
+    if (minStart < Infinity && maxEnd > minStart) {
+      return maxEnd - minStart;
+    }
+    return null;
+  })();
 
   const shouldRenderBotBubble =
     !isRemoteHuman &&
@@ -4444,7 +4561,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
         </div>
       ) : null}
 
-      {hasVisibleTaskLineSteps && matchedTaskLine ? (
+      {hasVisibleTaskLineSteps && !shouldFoldTaskLineSteps && matchedTaskLine ? (
         <LiveTaskStepsChecklist
           steps={matchedTaskLine.steps}
           accentColor={botAccentColor}
@@ -4461,7 +4578,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
 
       {isLiveDraft && toolCalls.length > 0 ? <LiveToolTicker toolCalls={toolCalls} /> : null}
 
-      {hasWorkflowSteps && msg.workflowSteps ? (
+      {hasWorkflowSteps && !shouldFoldWorkflowSteps && msg.workflowSteps ? (
         <div
           className="flex flex-col gap-1 rounded-[10px] px-2.5 py-1.5"
           style={{
@@ -4512,7 +4629,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
         </div>
       ) : null}
 
-      {msg.liveTaskCard ? (
+      {msg.liveTaskCard && !shouldFoldLiveTaskCard ? (
         <LiveTaskCard
           key={msg.liveTaskCard.taskLineId || msg.id}
           card={msg.liveTaskCard}
@@ -4601,26 +4718,68 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
         />
       ) : null}
 
-      {!isLiveDraft && !isMessageLiveGenerating ? (
+      {!isLiveDraft && !isMessageLiveGenerating && !hasActiveLiveTask ? (
         <SettledScaffoldingFooter
           toolCalls={toolCalls}
           narrationSegments={narrationSegments}
           isStopped={isStopped}
+          stepCount={settledStepCount}
+          elapsedMs={settledElapsedMs}
+          foldedWorkflowNode={
+            shouldFoldLiveTaskCard || shouldFoldWorkflowSteps || shouldFoldTaskLineSteps ? (
+              <>
+                {shouldFoldLiveTaskCard && msg.liveTaskCard ? (
+                  <LiveTaskCard
+                    key={`folded-${msg.liveTaskCard.taskLineId || msg.id}`}
+                    card={msg.liveTaskCard}
+                    modelOptions={modelOptions ?? []}
+                    onRefresh={onRefresh}
+                    canApprove={canApproveLiveTask}
+                    approverOwnerName={liveTaskLeadBot?.ownerName}
+                  />
+                ) : null}
+                {shouldFoldTaskLineSteps && matchedTaskLine ? (
+                  <LiveTaskStepsChecklist
+                    steps={matchedTaskLine.steps}
+                    accentColor={botAccentColor}
+                  />
+                ) : null}
+                {shouldFoldWorkflowSteps && msg.workflowSteps ? (
+                  <div
+                    className="flex flex-col gap-1 rounded-[10px] px-2.5 py-1.5"
+                    style={{
+                      background: "var(--bg-elevated)",
+                      border: "0.5px solid var(--edge-hairline)",
+                      minWidth: 220,
+                    }}
+                  >
+                    {msg.workflowSteps.map((step) => (
+                      <div
+                        key={step.id}
+                        className="flex items-center justify-between gap-3 text-[11.5px]"
+                      >
+                        <span className="flex min-w-0 items-center gap-1.5">
+                          <Check size={10.5} className="shrink-0 text-[var(--status-online)]" />
+                          <span className="truncate text-[var(--ink-secondary)]">
+                            {step.title}
+                          </span>
+                        </span>
+                        <span className="shrink-0 text-[10.5px] text-[var(--ink-muted)]">
+                          {step.botName}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+              </>
+            ) : undefined
+          }
           onContinue={
             msg.role === "bot" && !isRemoteHuman
               ? async () => {
                   const targetBot = resolvedBot ?? bot;
                   if (msg.threadId) {
-                    const continueText =
-                      threadKind === "group" && targetBot?.name
-                        ? `@${targetBot.name} 继续`
-                        : "继续";
-                    await desktopApi.sendMessage({
-                      threadId: msg.threadId,
-                      text: continueText,
-                      replyToId: msg.id,
-                      targetBotId: targetBot?.id,
-                    });
+                    await desktopApi.continueBotMessage(msg.threadId, msg.id, targetBot?.id);
                     await onRefresh();
                     return;
                   }

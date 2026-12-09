@@ -1067,6 +1067,7 @@ export async function getComposioStatus(store: ThreePaceStore): Promise<Composio
         reconciledFallback.slots,
         adoptedUserId || cfg.userId,
       );
+      recordEmailConnectedCache(store.dataDir, apps);
       return {
         ok: true,
         configured: true,
@@ -1177,6 +1178,7 @@ export async function getComposioStatus(store: ThreePaceStore): Promise<Composio
       reconciled.slots,
       effectiveUserId,
     );
+    recordEmailConnectedCache(store.dataDir, apps);
 
     return {
       ok: true,
@@ -1198,6 +1200,66 @@ export async function getComposioStatus(store: ThreePaceStore): Promise<Composio
       offline,
     };
   }
+}
+
+const COMPOSIO_EMAIL_SLUGS = new Set(["gmail", "outlook"]);
+const EMAIL_CONNECTED_CACHE_TTL_MS = 5 * 60_000;
+const emailConnectedCacheByDataDir = new Map<string, { connected: boolean; checkedAt: number }>();
+
+function recordEmailConnectedCache(dataDir: string, apps: ComposioAppStatus[]): void {
+  const connected = apps.some((a) => COMPOSIO_EMAIL_SLUGS.has(a.slug) && a.connected);
+  emailConnectedCacheByDataDir.set(dataDir, { connected, checkedAt: Date.now() });
+}
+
+export function clearComposioEmailConnectedCache(dataDir?: string): void {
+  if (dataDir) {
+    emailConnectedCacheByDataDir.delete(dataDir);
+  } else {
+    emailConnectedCacheByDataDir.clear();
+  }
+}
+
+export function hasConnectedComposioEmailSync(store: ThreePaceStore): boolean {
+  const cfg = loadComposioConfig(store);
+  const hasConnectedSlot = (cfg.accountSlots ?? []).some(
+    (slot) => COMPOSIO_EMAIL_SLUGS.has(canonicalizeToolkitSlug(slot.appSlug)) && slot.status === "connected",
+  );
+  if (hasConnectedSlot) return true;
+  const cached = emailConnectedCacheByDataDir.get(store.dataDir);
+  if (cached) return cached.connected;
+  return false;
+}
+
+export async function resolveComposioEmailConnected(
+  store: ThreePaceStore,
+  timeoutMs = 1500,
+): Promise<boolean> {
+  const cfg = loadComposioConfig(store);
+  const hasConnectedSlot = (cfg.accountSlots ?? []).some(
+    (slot) => COMPOSIO_EMAIL_SLUGS.has(canonicalizeToolkitSlug(slot.appSlug)) && slot.status === "connected",
+  );
+  if (hasConnectedSlot) {
+    emailConnectedCacheByDataDir.set(store.dataDir, { connected: true, checkedAt: Date.now() });
+    return true;
+  }
+  const cached = emailConnectedCacheByDataDir.get(store.dataDir);
+  if (cached && Date.now() - cached.checkedAt < EMAIL_CONNECTED_CACHE_TTL_MS) {
+    return cached.connected;
+  }
+  const apiKey = resolveEffectiveApiKey(cfg, store.dataDir);
+  if (!apiKey) {
+    emailConnectedCacheByDataDir.set(store.dataDir, { connected: false, checkedAt: Date.now() });
+    return false;
+  }
+  const status = await Promise.race([
+    getComposioStatus(store).catch(() => null),
+    new Promise<null>((resolve) => {
+      const t = setTimeout(() => resolve(null), Math.max(100, timeoutMs));
+      t.unref?.();
+    }),
+  ]);
+  if (!status?.configured) return cached?.connected ?? false;
+  return status.apps.some((a) => COMPOSIO_EMAIL_SLUGS.has(a.slug) && a.connected);
 }
 
 export async function saveComposioConfig(

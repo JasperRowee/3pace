@@ -5,10 +5,24 @@ import {
   type MausState,
 } from "@3pace/shared";
 import { BotAvatar, Button, LivingAvatarEditor, Modal } from "@3pace/ui";
-import { Check, FileText, MessageSquare, Palette, Sparkles, User } from "lucide-react";
+import {
+  Check,
+  FileText,
+  FolderKanban,
+  Hash,
+  MessageSquare,
+  Palette,
+  Plus,
+  Sparkles,
+  Trash2,
+  User,
+  X,
+} from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ThreePaceActivitySection } from "../../components/ThreePaceActivitySection.tsx";
+import { desktopApi } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
+import { resolveBotAffiliation } from "./botAffiliation.ts";
 
 export interface OpenBotProfileEventDetail {
   botId: string;
@@ -34,7 +48,7 @@ export interface BotProfileModalProps {
 }
 
 export function BotProfileModal({ open, botId, onClose }: BotProfileModalProps) {
-  const { snapshot, updateBot, openThread } = useAppState();
+  const { snapshot, updateBot, updateGroup, openThread, refreshSnapshot } = useAppState();
 
   const bot = useMemo<Bot | null>(() => {
     if (!botId) return null;
@@ -42,13 +56,41 @@ export function BotProfileModal({ open, botId, onClose }: BotProfileModalProps) 
   }, [botId, snapshot.bots]);
 
   const isLocalOwner = Boolean(bot && !bot.isRemoteFriendBot);
+  const isPersonalAssistant = Boolean(bot && bot.id === snapshot.me.assistantBotId);
   const ownerDisplayName = useMemo(() => {
     if (!bot) return "";
     if (!bot.isRemoteFriendBot) return snapshot.me.name || bot.ownerName || "我";
     return bot.ownerName || "好友";
   }, [bot, snapshot.me.name]);
 
+  const affiliation = useMemo(() => {
+    if (!bot) return null;
+    return resolveBotAffiliation(bot, snapshot.projects, snapshot.groups);
+  }, [bot, snapshot.projects, snapshot.groups]);
+
+  const activeGroups = useMemo(
+    () => snapshot.groups.filter((g) => !g.removedByPeer),
+    [snapshot.groups],
+  );
+  const joinedGroups = useMemo(
+    () => (bot ? activeGroups.filter((g) => (g.memberBotIds ?? []).includes(bot.id)) : []),
+    [activeGroups, bot],
+  );
+  const availableGroups = useMemo(
+    () => (bot ? activeGroups.filter((g) => !(g.memberBotIds ?? []).includes(bot.id)) : []),
+    [activeGroups, bot],
+  );
+  const projectNameById = useMemo(
+    () => new Map(snapshot.projects.map((p) => [p.id, p.name])),
+    [snapshot.projects],
+  );
+
   const [tab, setTab] = useState<BotProfileTab>("card");
+  const [groupBusyId, setGroupBusyId] = useState<string | null>(null);
+  const [joinGroupPickerOpen, setJoinGroupPickerOpen] = useState(false);
+  const [selectedJoinGroupId, setSelectedJoinGroupId] = useState("");
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
 
   // Poke interaction on the Living Avatar Hero
   const [pokeState, setPokeState] = useState<MausState>("idle");
@@ -74,6 +116,11 @@ export function BotProfileModal({ open, botId, onClose }: BotProfileModalProps) 
     setPokeState("idle");
     setPokeBump(false);
     setSavedNotice(null);
+    setGroupBusyId(null);
+    setJoinGroupPickerOpen(false);
+    setSelectedJoinGroupId("");
+    setConfirmDelete(false);
+    setDeleting(false);
 
     const spec = parseLivingAvatarSpec(bot.avatarShape, bot.avatarColor, bot.id);
     setDraftName(bot.name || "");
@@ -148,6 +195,48 @@ export function BotProfileModal({ open, botId, onClose }: BotProfileModalProps) 
     }
   };
 
+  const handleRemoveFromGroup = async (groupId: string) => {
+    if (!bot || !isLocalOwner || groupBusyId) return;
+    const grp = snapshot.groups.find((g) => g.id === groupId);
+    if (!grp) return;
+    setGroupBusyId(groupId);
+    try {
+      const nextBotIds = (grp.memberBotIds ?? []).filter((id) => id !== bot.id);
+      await updateGroup(groupId, { memberBotIds: nextBotIds });
+    } finally {
+      setGroupBusyId(null);
+    }
+  };
+
+  const handleJoinGroup = async (groupId: string) => {
+    if (!bot || !isLocalOwner || !groupId || groupBusyId) return;
+    const grp = snapshot.groups.find((g) => g.id === groupId);
+    if (!grp) return;
+    setGroupBusyId(groupId);
+    try {
+      const nextBotIds = Array.from(new Set([...(grp.memberBotIds ?? []), bot.id]));
+      await updateGroup(groupId, { memberBotIds: nextBotIds });
+      setJoinGroupPickerOpen(false);
+      setSelectedJoinGroupId("");
+    } finally {
+      setGroupBusyId(null);
+    }
+  };
+
+  const handleDeleteBot = async () => {
+    if (!bot || !isLocalOwner || isPersonalAssistant || deleting) return;
+    setDeleting(true);
+    try {
+      const ok = await desktopApi.deleteBot(bot.id);
+      if (ok) {
+        await refreshSnapshot();
+        onClose();
+      }
+    } finally {
+      setDeleting(false);
+    }
+  };
+
   const promptDirty = Boolean(bot && draftPrompt !== (bot.systemPrompt || ""));
 
   return (
@@ -195,10 +284,55 @@ export function BotProfileModal({ open, botId, onClose }: BotProfileModalProps) 
           </div>
         ) : (
           <div className="flex w-full items-center justify-between gap-2">
-            <span style={{ fontSize: 12, color: "var(--status-online)" }}>
-              {savedNotice ?? ""}
-            </span>
-            <div className="flex items-center gap-2">
+            <div className="flex min-w-0 items-center gap-2">
+              {isLocalOwner && !isPersonalAssistant ? (
+                confirmDelete ? (
+                  <div className="flex items-center gap-1.5">
+                    <span
+                      className="truncate"
+                      style={{ fontSize: 12, fontWeight: 550, color: "var(--status-danger)" }}
+                    >
+                      确认删除 {bot.name}？
+                    </span>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      disabled={deleting}
+                      onClick={() => setConfirmDelete(false)}
+                    >
+                      取消
+                    </Button>
+                    <Button
+                      variant="danger"
+                      size="sm"
+                      disabled={deleting}
+                      onClick={() => void handleDeleteBot()}
+                    >
+                      {deleting ? "删除中…" : "确认删除"}
+                    </Button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDelete(true)}
+                    className="tp-press inline-flex cursor-pointer items-center gap-1.5 rounded-[9px] px-2.5 py-1.5 text-[12px] font-medium transition-colors hover:bg-[color-mix(in_srgb,var(--status-danger)_8%,transparent)]"
+                    style={{
+                      background: "transparent",
+                      color: "var(--status-danger)",
+                      border: "0.5px solid color-mix(in srgb, var(--status-danger) 28%, transparent)",
+                    }}
+                  >
+                    <Trash2 size={12.5} />
+                    <span>删除机器人</span>
+                  </button>
+                )
+              ) : savedNotice ? (
+                <span style={{ fontSize: 12, color: "var(--status-online)" }}>
+                  {savedNotice}
+                </span>
+              ) : null}
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
               <Button variant="ghost" onClick={onClose}>
                 关闭
               </Button>
@@ -277,7 +411,7 @@ export function BotProfileModal({ open, botId, onClose }: BotProfileModalProps) 
               <div
                 className="flex flex-col items-center gap-3 rounded-[16px] px-5 py-5 text-center"
                 style={{
-                  background: "var(--bg-panel)",
+                  background: "var(--bg-elevated)",
                   border: "0.5px solid var(--edge-hairline)",
                 }}
               >
@@ -345,6 +479,160 @@ export function BotProfileModal({ open, botId, onClose }: BotProfileModalProps) 
                 activityTitle="3pace Token 活跃度"
                 modelsTitle="模型用量占比"
               />
+
+              {/* 3. Projects & Groups Affiliation */}
+              <div
+                className="flex flex-col gap-2.5 rounded-[14px] p-3.5"
+                style={{
+                  background: "var(--bg-elevated)",
+                  border: "0.5px solid var(--edge-hairline)",
+                }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <FolderKanban size={13.5} style={{ color: "var(--ink-tertiary)" }} />
+                    <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ink-primary)" }}>
+                      所在项目与群聊
+                    </span>
+                  </div>
+                  {isLocalOwner && availableGroups.length > 0 ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setJoinGroupPickerOpen((v) => !v);
+                        if (!selectedJoinGroupId && availableGroups[0]) {
+                          setSelectedJoinGroupId(availableGroups[0].id);
+                        }
+                      }}
+                      className="tp-press inline-flex cursor-pointer items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors"
+                      style={{
+                        background: "var(--bg-elevated)",
+                        color: "var(--ink-secondary)",
+                        border: "0.5px solid var(--edge-hairline)",
+                      }}
+                    >
+                      <Plus size={11.5} />
+                      <span>加入群聊</span>
+                    </button>
+                  ) : null}
+                </div>
+
+                {joinGroupPickerOpen && isLocalOwner && availableGroups.length > 0 ? (
+                  <div className="flex items-center gap-2">
+                    <select
+                      value={selectedJoinGroupId || availableGroups[0]?.id || ""}
+                      onChange={(e) => setSelectedJoinGroupId(e.target.value)}
+                      className="tp-input h-8 min-w-0 flex-1 text-[12px]"
+                    >
+                      {availableGroups.map((g) => {
+                        const projName = g.projectId ? projectNameById.get(g.projectId) : null;
+                        return (
+                          <option key={g.id} value={g.id}>
+                            {g.name}
+                            {projName ? ` (${projName})` : ""}
+                          </option>
+                        );
+                      })}
+                    </select>
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      disabled={Boolean(groupBusyId)}
+                      onClick={() =>
+                        void handleJoinGroup(selectedJoinGroupId || availableGroups[0]?.id || "")
+                      }
+                    >
+                      加入
+                    </Button>
+                    <button
+                      type="button"
+                      onClick={() => setJoinGroupPickerOpen(false)}
+                      className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                      aria-label="取消"
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+                ) : null}
+
+                {affiliation && affiliation.joinedProjects.length > 0 ? (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {affiliation.joinedProjects.map((proj) => (
+                      <span
+                        key={proj.id}
+                        className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5"
+                        style={{
+                          fontSize: 11,
+                          fontWeight: 500,
+                          background: "var(--bg-elevated)",
+                          color: "var(--ink-secondary)",
+                          border: "0.5px solid var(--edge-hairline)",
+                        }}
+                      >
+                        <FolderKanban size={10.5} style={{ color: "var(--ink-tertiary)" }} />
+                        <span>{proj.name}</span>
+                      </span>
+                    ))}
+                  </div>
+                ) : null}
+
+                {joinedGroups.length > 0 ? (
+                  <div className="flex flex-col gap-1.5">
+                    {joinedGroups.map((g) => {
+                      const projName = g.projectId ? projectNameById.get(g.projectId) : null;
+                      const busy = groupBusyId === g.id;
+                      return (
+                        <div
+                          key={g.id}
+                          className="group flex items-center gap-2 rounded-[10px] px-2.5 py-2 transition-colors hover:bg-[var(--bg-hover)]"
+                          style={{
+                            background: "var(--bg-elevated)",
+                            border: "0.5px solid var(--edge-hairline)",
+                          }}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              openThread(g.threadId);
+                              onClose();
+                            }}
+                            className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 border-0 bg-transparent p-0 text-left outline-none"
+                          >
+                            <Hash size={13} className="shrink-0" style={{ color: "var(--ink-tertiary)" }} />
+                            <div className="min-w-0 flex-1">
+                              <div
+                                className="truncate"
+                                style={{ fontSize: 12.5, fontWeight: 550, color: "var(--ink-primary)" }}
+                              >
+                                {g.name}
+                              </div>
+                              {projName ? (
+                                <div className="truncate" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                                  项目 · {projName}
+                                </div>
+                              ) : null}
+                            </div>
+                          </button>
+                          {isLocalOwner ? (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void handleRemoveFromGroup(g.id)}
+                              className="shrink-0 cursor-pointer rounded-full border-0 bg-transparent px-2 py-0.5 text-[11px] text-[var(--ink-muted)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--status-danger)]"
+                            >
+                              {busy ? "移出中…" : "移出该群"}
+                            </button>
+                          ) : null}
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>
+                    暂未加入任何群聊
+                  </div>
+                )}
+              </div>
             </>
           ) : null}
 
@@ -409,7 +697,7 @@ export function BotProfileModal({ open, botId, onClose }: BotProfileModalProps) 
                   minHeight: 240,
                   padding: "10px 12px",
                   borderRadius: 12,
-                  background: "var(--bg-panel)",
+                  background: "var(--bg-elevated)",
                 }}
               />
             </div>

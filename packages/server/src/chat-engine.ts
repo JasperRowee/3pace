@@ -12,6 +12,7 @@ import {
   type Friend,
   type Group,
   type GroupRecipientRouting,
+  type LiveTaskCardPayload,
   type Message,
   type ReviewDiffItem,
   type RhythmDesignFirst,
@@ -1329,16 +1330,36 @@ function setThreadKvDiscussionState(
   store.setKv(THREAD_DISCUSSION_KV_KEY, next);
 }
 
+export type ScopedDiscussionChannelState = DiscussionChannelState & {
+  unlockedBotIds?: string[];
+};
+
+export function isBotGreenlightUnlocked(
+  discussion: ScopedDiscussionChannelState | null | undefined,
+  botId?: string,
+): boolean {
+  if (!discussion?.enabled) return false;
+  const scoped = Array.isArray(discussion.unlockedBotIds)
+    ? discussion.unlockedBotIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+    : [];
+  if (scoped.length > 0) {
+    return botId ? scoped.includes(botId) : true;
+  }
+  return discussion.oneShotWriteUnlocked === true;
+}
+
 export function unlockThreadOneShotGreenlight(
   store: ThreePaceStore,
   threadId: string,
-): { ok: true; discussionState: DiscussionChannelState } | { ok: false; error: string } {
+  botId?: string,
+): { ok: true; discussionState: ScopedDiscussionChannelState } | { ok: false; error: string } {
   const preSnap = store.getSnapshot();
   const thread = preSnap.threads.find((t) => t.id === threadId);
   if (!thread) {
     return { ok: false, error: `Thread not found: ${threadId}` };
   }
   const now = Date.now();
+  const scopedBotId = typeof botId === "string" && botId.trim() ? botId.trim() : null;
   const existingGroup =
     thread.kind === "group"
       ? preSnap.groups.find((g) => g.id === thread.targetId || g.threadId === threadId)
@@ -1347,13 +1368,18 @@ export function unlockThreadOneShotGreenlight(
   if (existingGroup) {
     const nextState = store.mutate("thread_greenlight_unlocked", (snap) => {
       const grp = snap.groups.find((g) => g.id === existingGroup.id);
-      const base = grp?.discussionState;
-      const updated: DiscussionChannelState = {
+      const base = grp?.discussionState as ScopedDiscussionChannelState | null | undefined;
+      const prevBotIds = Array.isArray(base?.unlockedBotIds) ? base.unlockedBotIds : [];
+      const nextBotIds = scopedBotId
+        ? Array.from(new Set([...prevBotIds, scopedBotId]))
+        : prevBotIds;
+      const updated: ScopedDiscussionChannelState = {
         ...(base ?? { style: "auto" }),
         enabled: true,
         style: base?.style ?? "auto",
         oneShotWriteUnlocked: true,
         unlockedAt: now,
+        ...(nextBotIds.length > 0 ? { unlockedBotIds: nextBotIds } : {}),
       };
       if (grp) {
         grp.discussionState = updated;
@@ -1364,13 +1390,18 @@ export function unlockThreadOneShotGreenlight(
     return { ok: true, discussionState: nextState };
   }
 
-  const baseKv = getThreadKvDiscussionState(store, threadId);
-  const updatedKv: DiscussionChannelState = {
+  const baseKv = getThreadKvDiscussionState(store, threadId) as ScopedDiscussionChannelState | null;
+  const prevKvBotIds = Array.isArray(baseKv?.unlockedBotIds) ? baseKv.unlockedBotIds : [];
+  const nextKvBotIds = scopedBotId
+    ? Array.from(new Set([...prevKvBotIds, scopedBotId]))
+    : prevKvBotIds;
+  const updatedKv: ScopedDiscussionChannelState = {
     ...(baseKv ?? { style: "auto" }),
     enabled: true,
     style: baseKv?.style ?? "auto",
     oneShotWriteUnlocked: true,
     unlockedAt: now,
+    ...(nextKvBotIds.length > 0 ? { unlockedBotIds: nextKvBotIds } : {}),
   };
   setThreadKvDiscussionState(store, threadId, updatedKv);
   store.broadcast({ type: "snapshot_updated", reason: "thread_greenlight_unlocked", at: now });
@@ -1380,9 +1411,11 @@ export function unlockThreadOneShotGreenlight(
 export function relockThreadOneShotGreenlight(
   store: ThreePaceStore,
   threadId: string,
-): DiscussionChannelState | null {
+  botId?: string,
+): ScopedDiscussionChannelState | null {
   const preSnap = store.getSnapshot();
   const thread = preSnap.threads.find((t) => t.id === threadId);
+  const scopedBotId = typeof botId === "string" && botId.trim() ? botId.trim() : null;
   const existingGroup =
     thread?.kind === "group"
       ? preSnap.groups.find((g) => g.id === thread.targetId || g.threadId === threadId)
@@ -1393,24 +1426,34 @@ export function relockThreadOneShotGreenlight(
     return store.mutate("thread_greenlight_relocked", (snap) => {
       const grp = snap.groups.find((g) => g.id === existingGroup.id);
       if (!grp?.discussionState) return null;
-      grp.discussionState = {
-        ...grp.discussionState,
+      const prev = grp.discussionState as ScopedDiscussionChannelState;
+      const prevBotIds = Array.isArray(prev.unlockedBotIds) ? prev.unlockedBotIds : [];
+      const remainingBotIds = scopedBotId ? prevBotIds.filter((id) => id !== scopedBotId) : [];
+      const stillUnlocked = remainingBotIds.length > 0;
+      const next: ScopedDiscussionChannelState = {
+        ...prev,
         enabled: true,
-        oneShotWriteUnlocked: false,
-        unlockedAt: null,
+        oneShotWriteUnlocked: stillUnlocked,
+        unlockedAt: stillUnlocked ? (prev.unlockedAt ?? now) : null,
+        unlockedBotIds: remainingBotIds,
       };
+      grp.discussionState = next;
       grp.updatedAt = now;
-      return grp.discussionState;
+      return next;
     });
   }
 
-  const kvState = getThreadKvDiscussionState(store, threadId);
+  const kvState = getThreadKvDiscussionState(store, threadId) as ScopedDiscussionChannelState | null;
   if (kvState?.enabled) {
-    const updatedKv: DiscussionChannelState = {
+    const prevBotIds = Array.isArray(kvState.unlockedBotIds) ? kvState.unlockedBotIds : [];
+    const remainingBotIds = scopedBotId ? prevBotIds.filter((id) => id !== scopedBotId) : [];
+    const stillUnlocked = remainingBotIds.length > 0;
+    const updatedKv: ScopedDiscussionChannelState = {
       ...kvState,
       enabled: true,
-      oneShotWriteUnlocked: false,
-      unlockedAt: null,
+      oneShotWriteUnlocked: stillUnlocked,
+      unlockedAt: stillUnlocked ? (kvState.unlockedAt ?? Date.now()) : null,
+      unlockedBotIds: remainingBotIds,
     };
     setThreadKvDiscussionState(store, threadId, updatedKv);
     store.broadcast({ type: "snapshot_updated", reason: "thread_greenlight_relocked", at: Date.now() });
@@ -3423,18 +3466,26 @@ export function postThreadMessage(
         : undefined;
 
     if (group) {
-      const prevOneShotUnlocked = Boolean(group.discussionState?.oneShotWriteUnlocked);
-      const prevUnlockedAt = group.discussionState?.unlockedAt ?? null;
+      const prevDisc = group.discussionState as ScopedDiscussionChannelState | null | undefined;
+      const prevOneShotUnlocked = Boolean(prevDisc?.oneShotWriteUnlocked);
+      const prevUnlockedAt = prevDisc?.unlockedAt ?? null;
+      const prevUnlockedBotIds = Array.isArray(prevDisc?.unlockedBotIds) ? prevDisc.unlockedBotIds : [];
       if (body.recipientRouting) group.recipientRouting = body.recipientRouting;
       if (body.discussion !== undefined) {
-        group.discussionState = body.discussion
-          ? {
-              ...body.discussion,
-              // Never trust client-supplied oneShotWriteUnlocked; only preserve server-persisted unlock
-              oneShotWriteUnlocked: body.discussion.enabled ? prevOneShotUnlocked : false,
-              unlockedAt: body.discussion.enabled && prevOneShotUnlocked ? prevUnlockedAt : null,
-            }
-          : null;
+        if (body.discussion) {
+          const nextDisc: ScopedDiscussionChannelState = {
+            ...body.discussion,
+            // Never trust client-supplied oneShotWriteUnlocked / unlockedBotIds; only preserve server-persisted unlock
+            oneShotWriteUnlocked: body.discussion.enabled ? prevOneShotUnlocked : false,
+            unlockedAt: body.discussion.enabled && prevOneShotUnlocked ? prevUnlockedAt : null,
+            ...(body.discussion.enabled && prevUnlockedBotIds.length > 0
+              ? { unlockedBotIds: prevUnlockedBotIds }
+              : { unlockedBotIds: [] }),
+          };
+          group.discussionState = nextDisc;
+        } else {
+          group.discussionState = null;
+        }
       }
       if (body.rhythmId !== undefined) group.activeRhythmId = body.rhythmId;
       if (typeof body.loopEnabled === "boolean") group.loopEnabled = body.loopEnabled;
@@ -3457,11 +3508,11 @@ export function postThreadMessage(
             : thread.loopMaxRounds;
     }
 
-    const kvDiscussion = !group ? getThreadKvDiscussionState(store, threadId) : null;
+    const kvDiscussion = !group ? (getThreadKvDiscussionState(store, threadId) as ScopedDiscussionChannelState | null) : null;
     const dmBaseDiscussion = !group
       ? (body.discussion !== undefined ? body.discussion : kvDiscussion)
       : null;
-    const dmEffectiveDiscussion: DiscussionChannelState | null = dmBaseDiscussion
+    const dmEffectiveDiscussion: ScopedDiscussionChannelState | null = dmBaseDiscussion
       ? {
           ...dmBaseDiscussion,
           // Never trust client-supplied oneShotWriteUnlocked on DM threads; only trust server-persisted kvDiscussion
@@ -3470,10 +3521,13 @@ export function postThreadMessage(
             dmBaseDiscussion.enabled && kvDiscussion?.oneShotWriteUnlocked
               ? (kvDiscussion.unlockedAt ?? null)
               : null,
+          ...(dmBaseDiscussion.enabled && Array.isArray(kvDiscussion?.unlockedBotIds) && kvDiscussion.unlockedBotIds.length > 0
+            ? { unlockedBotIds: kvDiscussion.unlockedBotIds }
+            : {}),
         }
       : null;
-    const effectiveDiscussion: DiscussionChannelState | null =
-      group ? (group.discussionState ?? null) : dmEffectiveDiscussion;
+    const effectiveDiscussion: ScopedDiscussionChannelState | null =
+      group ? ((group.discussionState as ScopedDiscussionChannelState | null) ?? null) : dmEffectiveDiscussion;
     const effectiveRhythmId =
       body.rhythmId !== undefined ? body.rhythmId : (group?.activeRhythmId ?? null);
     const activeRhythm = effectiveRhythmId
@@ -3489,30 +3543,44 @@ export function postThreadMessage(
         : undefined;
 
     const isDiscussionApprovalMode = Boolean(effectiveDiscussion?.enabled);
-    const serverPersistedOneShotUnlocked = Boolean(
-      group ? group.discussionState?.oneShotWriteUnlocked : kvDiscussion?.oneShotWriteUnlocked,
-    );
+    const explicitGreenlightPhrase = isExplicitExecutionGreenlight(body.text);
+    const serverPersistedOneShotUnlocked = isBotGreenlightUnlocked(effectiveDiscussion);
     const oneShotGreenlightGranted =
       isDiscussionApprovalMode &&
-      (serverPersistedOneShotUnlocked || isExplicitExecutionGreenlight(body.text));
+      (serverPersistedOneShotUnlocked || explicitGreenlightPhrase);
 
-    const consumeOneShotGreenlight = () => {
+    const consumeOneShotGreenlight = (consumedBotIds?: string[]) => {
       if (!oneShotGreenlightGranted) return;
+      const consumeSet =
+        Array.isArray(consumedBotIds) && consumedBotIds.length > 0 ? new Set(consumedBotIds) : null;
       if (group?.discussionState) {
-        group.discussionState = {
-          ...group.discussionState,
+        const prev = group.discussionState as ScopedDiscussionChannelState;
+        const prevBotIds = Array.isArray(prev.unlockedBotIds) ? prev.unlockedBotIds : [];
+        const remaining =
+          consumeSet && prevBotIds.length > 0 ? prevBotIds.filter((id) => !consumeSet.has(id)) : [];
+        const stillUnlocked = remaining.length > 0;
+        const next: ScopedDiscussionChannelState = {
+          ...prev,
           enabled: true,
-          oneShotWriteUnlocked: false,
-          unlockedAt: null,
+          oneShotWriteUnlocked: stillUnlocked,
+          unlockedAt: stillUnlocked ? (prev.unlockedAt ?? now) : null,
+          unlockedBotIds: remaining,
         };
+        group.discussionState = next;
         group.updatedAt = now;
       } else if (kvDiscussion?.enabled) {
-        setThreadKvDiscussionState(store, threadId, {
+        const prevBotIds = Array.isArray(kvDiscussion.unlockedBotIds) ? kvDiscussion.unlockedBotIds : [];
+        const remaining =
+          consumeSet && prevBotIds.length > 0 ? prevBotIds.filter((id) => !consumeSet.has(id)) : [];
+        const stillUnlocked = remaining.length > 0;
+        const nextKv: ScopedDiscussionChannelState = {
           ...kvDiscussion,
           enabled: true,
-          oneShotWriteUnlocked: false,
-          unlockedAt: null,
-        });
+          oneShotWriteUnlocked: stillUnlocked,
+          unlockedAt: stillUnlocked ? (kvDiscussion.unlockedAt ?? now) : null,
+          unlockedBotIds: remaining,
+        };
+        setThreadKvDiscussionState(store, threadId, nextKv);
       }
     };
 
@@ -4075,9 +4143,19 @@ export function postThreadMessage(
     }
 
     if (useRealAsyncRun) {
+      // Compute per-bot readOnly BEFORE consuming scoped greenlight so Bot A's unlock never leaks to Bot B.
+      const perBotReadOnly = new Map<string, boolean>();
+      for (const rb of respondingBots) {
+        if (!isDiscussionApprovalMode) {
+          perBotReadOnly.set(rb.id, turnReadOnly);
+        } else {
+          const rbUnlocked = explicitGreenlightPhrase || isBotGreenlightUnlocked(effectiveDiscussion, rb.id);
+          perBotReadOnly.set(rb.id, rbUnlocked ? false : true);
+        }
+      }
       // Synchronously consume one-shot greenlight before releasing store.mutate so a concurrent
       // second message sent while this turn is running cannot also escape read-only mode.
-      consumeOneShotGreenlight();
+      consumeOneShotGreenlight(respondingBots.map((rb) => rb.id));
       const initialVisitedIds = respondingBots.map((rb) => rb.id);
       return {
         response: {
@@ -4098,6 +4176,7 @@ export function postThreadMessage(
               : createdTaskLine && idx === 0
                 ? (createdTaskLine.steps[0]?.id ?? null)
                 : null;
+          const rbReadOnly = perBotReadOnly.get(rb.id) ?? turnReadOnly;
           return {
             bot: structuredClone(rb),
             userMsg,
@@ -4119,9 +4198,9 @@ export function postThreadMessage(
             leadBotId: bot.id,
             initialVisitedIds,
             workflowSnapshot: turnWorkflowSnapshot,
-            readOnly: turnReadOnly,
-            needsStartApproval: isReadOnlyDiscussion ? true : undefined,
-            triggeredByUserId: isReadOnlyDiscussion ? senderUserId : undefined,
+            readOnly: rbReadOnly,
+            needsStartApproval: rbReadOnly ? true : undefined,
+            triggeredByUserId: rbReadOnly ? senderUserId : undefined,
             relockGreenlightAfterTurn: false,
             loopEnabled: effectiveLoopEnabled && idx === 0,
             loopMaxRounds: effectiveLoopMaxRounds,
@@ -4131,7 +4210,7 @@ export function postThreadMessage(
     }
 
     // Synchronous test-mode delivery: auto re-lock oneShotWriteUnlocked after delivery while keeping enabled=true
-    consumeOneShotGreenlight();
+    consumeOneShotGreenlight(respondingBots.map((rb) => rb.id));
 
     const projHint = project ? `（遵循《${project.name}》共享规范）` : "";
     const capsuleHint = capsuleDoc ? `已读取关联资产《${capsuleDoc.title}》。` : "";
@@ -5347,6 +5426,588 @@ export function pickMessageForBot(
     );
     if (immediatePlaceholder) {
       tx.response.botMessages.push(immediatePlaceholder);
+    }
+  }
+
+  return tx.response;
+}
+
+/**
+ * Recover the original user instruction for a stopped/interrupted bot message so the bot
+ * resumes ITS OWN task rather than drifting onto another bot's newer topic in the same group.
+ */
+export function recoverOriginalUserMessageForBotMessage(
+  threadMsgs: ReadonlyArray<Message>,
+  targetMsg: Message,
+  bot?: Pick<Bot, "id" | "name"> | null,
+): Message | null {
+  const byId = new Map<string, Message>();
+  for (const m of threadMsgs) {
+    byId.set(m.id, m);
+  }
+
+  // 1. Follow replyToId chain (up to 6 hops in case of chained retries/continuations)
+  let cursor: Message | undefined = targetMsg;
+  const visited = new Set<string>([targetMsg.id]);
+  for (let hop = 0; hop < 6 && cursor?.replyToId; hop += 1) {
+    if (visited.has(cursor.replyToId)) break;
+    visited.add(cursor.replyToId);
+    const parent = byId.get(cursor.replyToId);
+    if (!parent) break;
+    if (parent.role === "user" && (parent.text || "").trim().length > 0) {
+      return parent;
+    }
+    cursor = parent;
+  }
+
+  // 2. Walk backwards from targetMsg's position (never forward!)
+  const targetIdx = threadMsgs.findIndex((m) => m.id === targetMsg.id);
+  const startIdx = targetIdx >= 0 ? targetIdx - 1 : threadMsgs.length - 1;
+  const botNameLower = bot?.name?.trim().toLowerCase() ?? "";
+
+  if (botNameLower) {
+    for (let i = startIdx; i >= 0; i -= 1) {
+      const m = threadMsgs[i]!;
+      if (m.role !== "user") continue;
+      const textLower = (m.text || "").toLowerCase();
+      if (textLower.includes(`@${botNameLower}`) || textLower.includes(`＠${botNameLower}`)) {
+        return m;
+      }
+    }
+  }
+
+  for (let i = startIdx; i >= 0; i -= 1) {
+    const m = threadMsgs[i]!;
+    if (m.role === "user" && (m.text || "").trim().length > 0) {
+      return m;
+    }
+  }
+
+  return null;
+}
+
+export function continueStoppedBotMessage(
+  store: ThreePaceStore,
+  threadId: string,
+  opts: {
+    messageId: string;
+    botId?: string;
+    customRunner?: Parameters<typeof startThreadAiRun>[1]["customRunner"];
+  },
+):
+  | {
+      ok: true;
+      threadId: string;
+      botId: string;
+      continuedFromMessageId: string;
+      originalUserMessageId: string | null;
+      originalInstruction: string;
+      continuationPrompt: string;
+      botMessages: Message[];
+      silentRemoteWakeup?: boolean;
+      actionCard?: ActionCardPayload;
+    }
+  | { ok: false; status: number; error: string } {
+  const settings = loadUserSettings(store);
+  const messageId = opts.messageId.trim();
+
+  const tx = store.mutate("bot_message_continued", (snap, helpers) => {
+    const thread = snap.threads.find((t) => t.id === threadId);
+    if (!thread) {
+      return { error: { ok: false as const, status: 404, error: `Thread not found: ${threadId}` } };
+    }
+
+    const threadMsgs = snap.messagesByThread[threadId] ?? [];
+    const targetMsg = threadMsgs.find((m) => m.id === messageId);
+    if (!targetMsg) {
+      return { error: { ok: false as const, status: 404, error: `Message not found: ${messageId}` } };
+    }
+
+    const resolvedBotId =
+      (typeof opts.botId === "string" && opts.botId.trim()) ||
+      targetMsg.senderBotId ||
+      targetMsg.liveTaskCard?.leadBotId ||
+      (thread.kind === "bot_dm" ? thread.targetId : "");
+    const bot = resolvedBotId ? snap.bots.find((b) => b.id === resolvedBotId) : undefined;
+    if (!bot) {
+      return {
+        error: {
+          ok: false as const,
+          status: 404,
+          error: `Bot not found for message ${messageId}`,
+        },
+      };
+    }
+
+    const isGroup = thread.kind === "group";
+    const originalUserMsg = recoverOriginalUserMessageForBotMessage(threadMsgs, targetMsg, bot);
+    const callerUserId = originalUserMsg?.senderUserId || targetMsg.senderUserId || snap.me.id;
+
+    const botPerm = checkBotCallPermission({
+      bot,
+      callerUserId,
+      projectId: thread.projectId,
+      surface: "chat",
+      isMultiPersonGroup: isGroup,
+      shieldPrivateMem: settings.security.shieldPrivateMem,
+    });
+
+    const originalInstruction =
+      originalUserMsg?.text?.trim() || targetMsg.liveTaskCard?.title?.trim() || "";
+    const previousPartial = (targetMsg.text || "")
+      .replace(/（?已手动停止[^）]*）?/g, "")
+      .trim();
+    const continuationPrompt = [
+      "【系统指令：静默继续未完成的任务】",
+      "你上一次针对以下用户原始请求的执行被中途停止（或中断）了。请直接从断点继续完成该原始任务，不要偏题到群里其他成员或后续无关的新话题，也不要重复已经完成的步骤。",
+      originalInstruction ? `\n[原始用户请求]\n${originalInstruction}` : "",
+      previousPartial
+        ? `\n[上次中断前已输出的部分内容（供衔接参考）]\n${previousPartial.slice(0, 1500)}`
+        : "",
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    if (!botPerm.allowed) {
+      const cardRes = createActionCardAndNeedsYou(snap, helpers, {
+        threadId,
+        bot,
+        kind: "permission_confirm",
+        surface: botPerm.surface,
+        targetName: bot.name,
+        actionSummary: botPerm.reason,
+        pendingOp: {
+          kind: "bot_call_override",
+          botId: bot.id,
+          callerUserId,
+          projectId: thread.projectId ?? null,
+          blockedCode: "BOT_CALL_POLICY",
+          blockedSurface: "chat",
+          summary: botPerm.reason,
+        },
+      });
+      return {
+        response: {
+          ok: true as const,
+          threadId,
+          botId: bot.id,
+          continuedFromMessageId: messageId,
+          originalUserMessageId: originalUserMsg?.id ?? null,
+          originalInstruction,
+          continuationPrompt,
+          botMessages: [cardRes.message],
+          actionCard: cardRes.card,
+        },
+        deferred: null,
+      };
+    }
+
+    if (bot.isRemoteFriendBot === true) {
+      const groupForWakeup =
+        thread.kind === "group"
+          ? snap.groups.find((g) => g.id === thread.targetId || g.threadId === threadId)
+          : undefined;
+      return {
+        response: {
+          ok: true as const,
+          threadId,
+          botId: bot.id,
+          continuedFromMessageId: messageId,
+          originalUserMessageId: originalUserMsg?.id ?? null,
+          originalInstruction,
+          continuationPrompt,
+          botMessages: [] as Message[],
+          silentRemoteWakeup: true,
+        },
+        deferred: null,
+        p2pSilentWakeup: {
+          threadId,
+          groupId: groupForWakeup?.id ?? null,
+          messageId: originalUserMsg?.id ?? messageId,
+          botId: bot.id,
+          botName: bot.name,
+          requestedBy: snap.me.id,
+          requestedByName: snap.me.name,
+          targetOwnerNodeId: bot.ownerNodeId ?? null,
+        } as P2pRemoteWakeupPayload,
+      };
+    }
+
+    const useRealAsyncRun = Boolean(opts.customRunner) || process.env.THREE_PACE_TEST_MODE !== "1";
+    const anchorUserMsg = originalUserMsg ?? targetMsg;
+    if (useRealAsyncRun) {
+      return {
+        response: {
+          ok: true as const,
+          threadId,
+          botId: bot.id,
+          continuedFromMessageId: messageId,
+          originalUserMessageId: originalUserMsg?.id ?? null,
+          originalInstruction,
+          continuationPrompt,
+          botMessages: [] as Message[],
+        },
+        deferred: {
+          bot: structuredClone(bot),
+          anchorUserMsg: structuredClone(anchorUserMsg),
+          continuationPrompt,
+          isGroup,
+        },
+      };
+    }
+
+    const replyText = `${bot.name} 已从断点静默继续原任务（${(originalInstruction || targetMsg.text).slice(0, 60)}）。`;
+    const replyMsg: Message = {
+      id: makeId("msg"),
+      threadId,
+      role: "bot",
+      senderBotId: bot.id,
+      senderName: bot.name,
+      kind: "text",
+      text: replyText,
+      replyToId: originalUserMsg?.id ?? messageId,
+      contextCapsule: anchorUserMsg.contextCapsule ?? null,
+      createdAt: Date.now(),
+    };
+    (snap.messagesByThread[threadId] ??= []).push(replyMsg);
+    thread.hidden = false;
+    thread.lastMessagePreview = replyText;
+    thread.lastMessageAt = replyMsg.createdAt;
+    helpers.emitMessage(replyMsg);
+
+    return {
+      response: {
+        ok: true as const,
+        threadId,
+        botId: bot.id,
+        continuedFromMessageId: messageId,
+        originalUserMessageId: originalUserMsg?.id ?? null,
+        originalInstruction,
+        continuationPrompt,
+        botMessages: [replyMsg],
+      },
+      deferred: null,
+    };
+  });
+
+  if ("error" in tx && tx.error) {
+    return tx.error;
+  }
+
+  if ("p2pSilentWakeup" in tx && tx.p2pSilentWakeup) {
+    pushWakeupToP2pIfRegistered(store, tx.p2pSilentWakeup);
+  }
+
+  if (tx.response.botMessages.length > 0) {
+    for (const syncBotMsg of tx.response.botMessages) {
+      pushMessageToP2pIfRegistered(store, threadId, syncBotMsg);
+    }
+  }
+
+  if (tx.deferred) {
+    const { bot, anchorUserMsg, continuationPrompt, isGroup } = tx.deferred;
+    let immediatePlaceholder: Message | null = null;
+    enqueueBotTurn(store, bot.id, threadId, () =>
+      runQueuedBotAiTurn(
+        store,
+        {
+          threadId,
+          bot,
+          userMsg: { ...anchorUserMsg, id: anchorUserMsg.id },
+          promptText: continuationPrompt,
+          isGroup,
+          contextCapsule: anchorUserMsg.contextCapsule ?? null,
+          allowConcurrentInThread: true,
+          trackTaskLine: true,
+          immediateLiveTaskCard: true,
+          ...(opts.customRunner ? { customRunner: opts.customRunner } : {}),
+        },
+        (placeholder) => {
+          immediatePlaceholder = placeholder;
+        },
+      ),
+    );
+    if (immediatePlaceholder) {
+      tx.response.botMessages.push(immediatePlaceholder);
+    }
+  }
+
+  return tx.response;
+}
+
+export function buildGreenlightExecutionPrompt(
+  proposalMsg: Pick<Message, "id" | "text" | "role" | "senderName">,
+  customPrompt?: string | null,
+): string {
+  const planText = (proposalMsg.text || "").trim();
+  const isProposalFromBot = proposalMsg.role === "bot";
+  return [
+    "【系统指令：用户已点击「开工」正式批准执行】",
+    isProposalFromBot
+      ? "用户已点击「开工」正式批准你刚才提出的方案，请立即开始动手执行落地，不要再次点评或复述方案！直接调用工具执行代码修改、命令运行或交付最终结果。"
+      : "用户已点击「开工」正式批准执行以下任务，请立即开始动手执行落地，不要停留在方案讨论阶段。",
+    customPrompt?.trim() ? `\n[用户补充说明]\n${customPrompt.trim()}` : "",
+    `\n[已获批方案 / USER-APPROVED PLAN (messageId: ${proposalMsg.id})]\n${planText.slice(0, 6000)}`,
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+export function executeGreenlightedPlanForBot(
+  store: ThreePaceStore,
+  threadId: string,
+  messageId: string,
+  botId: string,
+  opts?: {
+    customPrompt?: string | null;
+    customRunner?: Parameters<typeof startThreadAiRun>[1]["customRunner"];
+  },
+) {
+  const settings = loadUserSettings(store);
+
+  const tx = store.mutate("greenlight_execution_started", (snap, helpers) => {
+    const thread = snap.threads.find((t) => t.id === threadId);
+    if (!thread) throw new Error(`Thread not found: ${threadId}`);
+
+    const targetMsg = (snap.messagesByThread[threadId] ?? []).find((m) => m.id === messageId);
+    if (!targetMsg) throw new Error(`Message not found: ${messageId}`);
+
+    const bot = snap.bots.find((b) => b.id === botId);
+    if (!bot) throw new Error(`Bot not found: ${botId}`);
+
+    const isGroup = thread.kind === "group";
+    const callerUserId = snap.me.id;
+    const botPerm = checkBotCallPermission({
+      bot,
+      callerUserId,
+      projectId: thread.projectId,
+      surface: "chat",
+      isMultiPersonGroup: isGroup,
+      shieldPrivateMem: settings.security.shieldPrivateMem,
+    });
+
+    const executionPrompt = buildGreenlightExecutionPrompt(targetMsg, opts?.customPrompt);
+
+    if (!botPerm.allowed) {
+      const cardRes = createActionCardAndNeedsYou(snap, helpers, {
+        threadId,
+        bot,
+        kind: "permission_confirm",
+        surface: botPerm.surface,
+        targetName: bot.name,
+        actionSummary: botPerm.reason,
+        pendingOp: {
+          kind: "bot_call_override",
+          botId: bot.id,
+          callerUserId,
+          projectId: thread.projectId ?? null,
+          blockedCode: "BOT_CALL_POLICY",
+          blockedSurface: "chat",
+          summary: botPerm.reason,
+        },
+      });
+      return {
+        response: {
+          ok: true,
+          botId: bot.id,
+          messageId,
+          replyToId: messageId,
+          explicitBotId: bot.id,
+          executionPrompt,
+          taskLineId: null as string | null,
+          botMessages: [cardRes.message],
+          actionCard: cardRes.card,
+        },
+        deferred: null,
+        consumeUnlockForBotId: null as string | null,
+      };
+    }
+
+    if (bot.isRemoteFriendBot === true) {
+      const groupForWakeup =
+        thread.kind === "group"
+          ? snap.groups.find((g) => g.id === thread.targetId || g.threadId === threadId)
+          : undefined;
+      return {
+        response: {
+          ok: true,
+          botId: bot.id,
+          messageId,
+          replyToId: messageId,
+          explicitBotId: bot.id,
+          executionPrompt,
+          taskLineId: null as string | null,
+          botMessages: [] as Message[],
+          silentRemoteWakeup: true,
+        },
+        deferred: null,
+        consumeUnlockForBotId: bot.id,
+        p2pSilentWakeup: {
+          threadId,
+          groupId: groupForWakeup?.id ?? null,
+          messageId,
+          botId: bot.id,
+          botName: bot.name,
+          requestedBy: snap.me.id,
+          requestedByName: snap.me.name,
+          greenlight: true,
+          targetOwnerNodeId: bot.ownerNodeId ?? null,
+        } as P2pRemoteWakeupPayload,
+      };
+    }
+
+    const useRealAsyncRun = Boolean(opts?.customRunner) || process.env.THREE_PACE_TEST_MODE !== "1";
+    if (useRealAsyncRun) {
+      return {
+        response: {
+          ok: true,
+          botId: bot.id,
+          messageId,
+          replyToId: messageId,
+          explicitBotId: bot.id,
+          executionPrompt,
+          taskLineId: null as string | null,
+          botMessages: [] as Message[],
+        },
+        deferred: {
+          bot: structuredClone(bot),
+          targetMsg: structuredClone(targetMsg),
+          executionPrompt,
+          isGroup,
+        },
+        consumeUnlockForBotId: bot.id,
+      };
+    }
+
+    // Test mode (no customRunner): still persist TaskLine + liveTaskCard and return executionPrompt
+    const now = Date.now();
+    const taskLineId = makeId("tl");
+    const stepId = makeId("st");
+    const title = `执行已批准方案：${(targetMsg.text || bot.name).replace(/\s+/g, " ").trim().slice(0, 36)}`;
+    const liveTaskCard: LiveTaskCardPayload = {
+      taskLineId,
+      mode: "solo",
+      specEnabled: false,
+      approvalRequired: false,
+      phase: "running",
+      leadBotId: bot.id,
+      title,
+      startedAt: now,
+      updatedAt: now,
+      toolCallCount: 0,
+      steps: [
+        {
+          id: stepId,
+          title: `${bot.name} · 开始执行方案`,
+          status: "running",
+          startedAt: now,
+          toolCalls: [],
+        },
+      ],
+    };
+    const replyText = `${bot.name} 已收到「开工」批准，正在按已确认方案执行落地。`;
+    const replyMsg: Message = {
+      id: makeId("msg"),
+      threadId,
+      role: "bot",
+      senderBotId: bot.id,
+      senderName: bot.name,
+      kind: "task_card",
+      text: replyText,
+      replyToId: messageId,
+      liveTaskCard: structuredClone(liveTaskCard),
+      contextCapsule: targetMsg.contextCapsule ?? null,
+      createdAt: now,
+    };
+    snap.taskLines ??= [];
+    snap.taskLines.unshift({
+      id: taskLineId,
+      threadId,
+      title,
+      status: "running",
+      leadBotId: bot.id,
+      cardMessageId: replyMsg.id,
+      liveTaskCard: structuredClone(liveTaskCard),
+      steps: [
+        {
+          id: stepId,
+          title: `${bot.name} · 开始执行方案`,
+          status: "running",
+          assigneeName: bot.name,
+        },
+      ],
+      subagents: [],
+      progressPct: 0,
+      createdAt: now,
+      completedAt: null,
+      source: "live",
+      updatedAt: now,
+    });
+    (snap.messagesByThread[threadId] ??= []).push(replyMsg);
+    thread.hidden = false;
+    thread.lastMessagePreview = replyText;
+    thread.lastMessageAt = replyMsg.createdAt;
+    helpers.emitMessage(replyMsg);
+
+    return {
+      response: {
+        ok: true,
+        botId: bot.id,
+        messageId,
+        replyToId: messageId,
+        explicitBotId: bot.id,
+        executionPrompt,
+        taskLineId,
+        botMessages: [replyMsg],
+      },
+      deferred: null,
+      consumeUnlockForBotId: bot.id,
+    };
+  });
+
+  if (tx.consumeUnlockForBotId) {
+    // Automatically clear this bot's one-shot unlock as soon as its execution run starts
+    relockThreadOneShotGreenlight(store, threadId, tx.consumeUnlockForBotId);
+  }
+
+  if ("p2pSilentWakeup" in tx && tx.p2pSilentWakeup) {
+    pushWakeupToP2pIfRegistered(store, tx.p2pSilentWakeup);
+  }
+
+  if (tx.response.botMessages.length > 0) {
+    for (const syncBotMsg of tx.response.botMessages) {
+      pushMessageToP2pIfRegistered(store, threadId, syncBotMsg);
+    }
+  }
+
+  if (tx.deferred) {
+    const { bot, targetMsg, executionPrompt, isGroup } = tx.deferred;
+    let immediatePlaceholder: Message | null = null;
+    enqueueBotTurn(store, bot.id, threadId, () =>
+      runQueuedBotAiTurn(
+        store,
+        {
+          threadId,
+          bot,
+          userMsg: { ...targetMsg, id: messageId },
+          promptText: executionPrompt,
+          isGroup,
+          contextCapsule: targetMsg.contextCapsule ?? null,
+          allowConcurrentInThread: true,
+          readOnly: false,
+          trackTaskLine: true,
+          immediateLiveTaskCard: true,
+          ...(opts?.customRunner ? { customRunner: opts.customRunner } : {}),
+        },
+        (placeholder) => {
+          immediatePlaceholder = placeholder;
+        },
+      ),
+    );
+    if (immediatePlaceholder) {
+      const ph = immediatePlaceholder as Message;
+      tx.response.botMessages.push(ph);
+      tx.response.taskLineId = ph.liveTaskCard?.taskLineId ?? tx.response.taskLineId;
     }
   }
 

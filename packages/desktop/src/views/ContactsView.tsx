@@ -1,22 +1,31 @@
 import type { Bot, Friend, Group, Project } from "@3pace/shared";
-import { BotAvatar, GroupAvatar, PersonAvatar } from "@3pace/ui";
+import { BotAvatar, GroupAvatar, Modal, PersonAvatar } from "@3pace/ui";
 import {
   Bot as BotIcon,
+  FolderInput,
   FolderKanban,
+  FolderMinus,
   Hash,
   MessageSquare,
   Plus,
   Search,
+  Settings2,
   UserPlus,
   Users,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { openProfileModal } from "../components/ProfileModal.tsx";
 import { ProjectLogo } from "../components/ProjectLogo.tsx";
 import { QuickCreateModal, type QuickCreateMode } from "../components/QuickCreateModal.tsx";
+import { desktopApi } from "../lib/api.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
 import { openBotProfile } from "./contacts/BotProfileModal.tsx";
+import {
+  FriendInspector,
+  GroupManagementModal,
+  ProjectInspector,
+} from "./contacts/ProjectAndFriendInspector.tsx";
 
 type ContactsTab = "bots" | "projects" | "friends";
 
@@ -38,11 +47,27 @@ function formatFriendLastSeen(ts?: number | null): string | null {
 }
 
 export function ContactsView() {
-  const { snapshot, openThread } = useAppState();
+  const { snapshot, openThread, refreshSnapshot } = useAppState();
   const [activeTab, setActiveTab] = useState<ContactsTab>("bots");
   const [query, setQuery] = useState("");
   const [createMode, setCreateMode] = useState<QuickCreateMode | null>(null);
   const [highlightedProjectId, setHighlightedProjectId] = useState<string | null>(null);
+  const [inspectedProjectId, setInspectedProjectId] = useState<string | null>(null);
+  const [inspectedFriendId, setInspectedFriendId] = useState<string | null>(null);
+  const [managedGroupId, setManagedGroupId] = useState<string | null>(null);
+  const [assignProjectGroupId, setAssignProjectGroupId] = useState<string | null>(null);
+  const [groupActionBusyId, setGroupActionBusyId] = useState<string | null>(null);
+  const assignPopoverRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!assignProjectGroupId) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (assignPopoverRef.current?.contains(e.target as Node | null)) return;
+      setAssignProjectGroupId(null);
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    return () => window.removeEventListener("mousedown", onPointerDown);
+  }, [assignProjectGroupId]);
 
   useEffect(() => {
     const consumeFocus = (projectId?: string | null) => {
@@ -170,18 +195,50 @@ export function ContactsView() {
     { id: "friends", label: "好友", count: snapshot.friends.length, Icon: Users },
   ];
 
+  const inspectedProject = useMemo(
+    () => (inspectedProjectId ? snapshot.projects.find((p) => p.id === inspectedProjectId) ?? null : null),
+    [inspectedProjectId, snapshot.projects],
+  );
+
+  const inspectedFriend = useMemo(
+    () => (inspectedFriendId ? snapshot.friends.find((f) => f.id === inspectedFriendId) ?? null : null),
+    [inspectedFriendId, snapshot.friends],
+  );
+
+  const handleGroupProjectChange = async (groupId: string, targetProjectId: string | null) => {
+    if (groupActionBusyId) return;
+    setGroupActionBusyId(groupId);
+    try {
+      await desktopApi.updateGroupProject(groupId, targetProjectId);
+      await refreshSnapshot();
+      setAssignProjectGroupId(null);
+    } finally {
+      setGroupActionBusyId(null);
+    }
+  };
+
   const renderGroupCard = (g: Group, compact = false) => {
     const members = (g.memberBotIds ?? [])
       .map((id) => botsById.get(id))
       .filter((b): b is Bot => Boolean(b));
     const totalMembers = 1 + (g.memberFriendIds?.length ?? 0) + (g.memberBotIds?.length ?? 0);
+    const hasLinkedProject = Boolean(g.projectId && projectsById.has(g.projectId));
+    const isBusy = groupActionBusyId === g.id;
+    const pickerOpen = assignProjectGroupId === g.id;
 
     return (
-      <button
+      <div
         key={g.id}
-        type="button"
+        role="button"
+        tabIndex={0}
         onClick={() => openThread(g.threadId)}
-        className="tp-press group flex w-full cursor-pointer items-center gap-3 rounded-[14px] px-3.5 py-3 text-left transition-all hover:bg-[var(--bg-hover)]"
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            openThread(g.threadId);
+          }
+        }}
+        className="tp-press group relative flex w-full cursor-pointer items-center gap-3 rounded-[14px] px-3.5 py-3 text-left transition-all hover:bg-[var(--bg-hover)]"
         style={{
           background: compact ? "var(--bg-elevated)" : "var(--bg-elevated)",
           border: "0.5px solid var(--edge-hairline)",
@@ -211,44 +268,129 @@ export function ContactsView() {
             {totalMembers} 位成员
           </div>
         </div>
-        <span
-          className="inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 opacity-0 transition-opacity group-hover:opacity-100"
-          style={{
-            background: "var(--bg-subtle)",
-            color: "var(--ink-secondary)",
-            fontSize: 11.5,
-            fontWeight: 500,
-          }}
+        <div
+          className="flex shrink-0 items-center gap-1"
+          onClick={(e) => e.stopPropagation()}
         >
-          <MessageSquare size={12} />
-          <span>进入聊天</span>
-        </span>
-      </button>
+          <button
+            type="button"
+            title="管理群聊"
+            onClick={() => setManagedGroupId(g.id)}
+            className="tp-press inline-flex cursor-pointer items-center gap-1 rounded-full px-2 py-1 text-[11px] font-medium opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100 hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+            style={{
+              background: "var(--bg-elevated)",
+              color: "var(--ink-secondary)",
+              border: "0.5px solid var(--edge-hairline)",
+            }}
+          >
+            <Settings2 size={11.5} />
+            <span>管理群聊</span>
+          </button>
+          {hasLinkedProject ? (
+            <button
+              type="button"
+              disabled={isBusy}
+              title="将此群聊移出当前项目"
+              onClick={() => void handleGroupProjectChange(g.id, null)}
+              className="tp-press inline-flex cursor-pointer items-center gap-1 rounded-full px-2 py-1 text-[11px] font-medium opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100 hover:text-[var(--status-danger)]"
+              style={{
+                background: "var(--bg-subtle)",
+                color: "var(--ink-secondary)",
+                border: "0.5px solid var(--edge-hairline)",
+              }}
+            >
+              <FolderMinus size={11.5} />
+              <span>{isBusy ? "处理中…" : "移出项目"}</span>
+            </button>
+          ) : snapshot.projects.length > 0 ? (
+            <div className="relative" ref={pickerOpen ? assignPopoverRef : undefined}>
+              <button
+                type="button"
+                disabled={isBusy}
+                title="将此群聊加入项目"
+                onClick={() => setAssignProjectGroupId((cur) => (cur === g.id ? null : g.id))}
+                className="tp-press inline-flex cursor-pointer items-center gap-1 rounded-full px-2 py-1 text-[11px] font-medium opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100"
+                style={{
+                  background: "var(--bg-subtle)",
+                  color: "var(--ink-secondary)",
+                  border: "0.5px solid var(--edge-hairline)",
+                  opacity: pickerOpen ? 1 : undefined,
+                }}
+              >
+                <FolderInput size={11.5} />
+                <span>{isBusy ? "处理中…" : "加入项目"}</span>
+              </button>
+              {pickerOpen ? (
+                <div
+                  className="absolute right-0 bottom-full z-30 mb-1.5 w-[200px] rounded-[12px] p-1.5"
+                  style={{
+                    background: "var(--bg-elevated)",
+                    border: "0.5px solid var(--edge-strong)",
+                    boxShadow: "var(--shadow-popover)",
+                  }}
+                >
+                  <div
+                    className="px-2 py-1"
+                    style={{ fontSize: 11, fontWeight: 550, color: "var(--ink-tertiary)" }}
+                  >
+                    选择要加入的项目
+                  </div>
+                  <div className="flex max-h-[180px] flex-col gap-0.5 overflow-y-auto">
+                    {snapshot.projects.map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void handleGroupProjectChange(g.id, p.id)}
+                        className="flex w-full cursor-pointer items-center gap-2 rounded-[8px] border-0 bg-transparent px-2 py-1.5 text-left text-[12px] text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                      >
+                        <FolderKanban size={12} className="shrink-0 text-[var(--ink-tertiary)]" />
+                        <span className="truncate">{p.name}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      </div>
     );
   };
 
   const renderProjectBlock = (project: Project) => {
     const teamGroups = groupsByProjectId.get(project.id) ?? [];
-    const primaryGroup = teamGroups[0] ?? snapshot.groups.find((g) => g.projectId === project.id) ?? null;
     const isHighlighted = highlightedProjectId === project.id;
+
+    const teamBotIds = new Set<string>([...(project.botIds ?? []), ...(project.memberBotIds ?? [])]);
+    const projectBots = snapshot.bots.filter(
+      (b) => teamBotIds.has(b.id) || b.exclusiveProjectId === project.id,
+    );
+    const projectFriends = snapshot.friends.filter((f) =>
+      (project.memberFriendIds ?? []).includes(f.id),
+    );
+    const totalPeopleAndBots = 1 + projectFriends.length + projectBots.length;
+
+    const previewFriends = projectFriends.slice(0, 3);
+    const previewBots = projectBots.slice(0, Math.max(0, 5 - previewFriends.length));
+    const shownCount = previewFriends.length + previewBots.length;
+    const overflowCount = Math.max(0, projectFriends.length + projectBots.length - shownCount);
 
     return (
       <div
         key={project.id}
         className="flex flex-col gap-3 rounded-[16px] p-4"
         style={{
-          background: "var(--bg-panel)",
+          background: "var(--bg-elevated)",
           border: isHighlighted
             ? "1.5px solid var(--ink-primary)"
             : "0.5px solid var(--edge-hairline)",
         }}
       >
-        <div className="flex items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <button
             type="button"
-            onClick={() => {
-              if (primaryGroup) openThread(primaryGroup.threadId);
-            }}
+            onClick={() => setInspectedProjectId(project.id)}
             className="flex min-w-0 flex-1 cursor-pointer items-center gap-3 border-0 bg-transparent p-0 text-left outline-none"
           >
             <ProjectLogo project={project} size={38} />
@@ -256,24 +398,78 @@ export function ContactsView() {
               <div className="truncate" style={{ fontSize: 14.5, fontWeight: 600, color: "var(--ink-primary)" }}>
                 {project.name}
               </div>
-              {project.description ? (
-                <div className="mt-0.5 truncate" style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>
-                  {project.description}
-                </div>
-              ) : null}
+              <div className="mt-0.5 truncate" style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>
+                {project.description
+                  ? project.description
+                  : `${totalPeopleAndBots} 位成员（${projectFriends.length + 1} 人 · ${projectBots.length} 机器人）`}
+              </div>
             </div>
           </button>
-          <span
-            className="tp-tabular shrink-0 rounded-full px-2.5 py-0.5"
-            style={{
-              fontSize: 11.5,
-              color: "var(--ink-secondary)",
-              background: "var(--bg-subtle)",
-              border: "0.5px solid var(--edge-hairline)",
-            }}
-          >
-            {teamGroups.length} 个群聊
-          </span>
+
+          <div className="flex shrink-0 items-center gap-2.5">
+            {/* Member avatar stack (friends + bots) */}
+            {(previewFriends.length > 0 || previewBots.length > 0) ? (
+              <button
+                type="button"
+                onClick={() => setInspectedProjectId(project.id)}
+                title={`共 ${totalPeopleAndBots} 位成员，点击查看与管理`}
+                className="flex cursor-pointer items-center border-0 bg-transparent p-0 outline-none"
+              >
+                <div className="flex items-center -space-x-1.5">
+                  {previewFriends.map((fr) => (
+                    <span
+                      key={fr.id}
+                      className="inline-flex rounded-full ring-2 ring-[var(--bg-elevated)]"
+                      title={fr.name}
+                    >
+                      <PersonAvatar name={fr.name} avatarUrl={fr.avatarUrl} size={24} />
+                    </span>
+                  ))}
+                  {previewBots.map((b) => (
+                    <span
+                      key={b.id}
+                      className="inline-flex rounded-full ring-2 ring-[var(--bg-elevated)]"
+                      title={b.name}
+                    >
+                      <BotAvatar bot={b} size={24} title={null} />
+                    </span>
+                  ))}
+                  {overflowCount > 0 ? (
+                    <span
+                      className="tp-tabular inline-flex h-6 min-w-6 items-center justify-center rounded-full px-1 text-[10px] font-medium ring-2 ring-[var(--bg-elevated)]"
+                      style={{
+                        background: "var(--bg-subtle)",
+                        color: "var(--ink-secondary)",
+                      }}
+                    >
+                      +{overflowCount}
+                    </span>
+                  ) : null}
+                </div>
+              </button>
+            ) : null}
+
+            <span
+              className="tp-tabular shrink-0 rounded-full px-2.5 py-0.5"
+              style={{
+                fontSize: 11.5,
+                color: "var(--ink-secondary)",
+                background: "var(--bg-subtle)",
+                border: "0.5px solid var(--edge-hairline)",
+              }}
+            >
+              {teamGroups.length} 个群聊
+            </span>
+
+            <button
+              type="button"
+              onClick={() => setInspectedProjectId(project.id)}
+              className="tp-btn tp-btn-secondary tp-btn-xs inline-flex items-center gap-1"
+            >
+              <Settings2 size={12} />
+              <span>管理项目</span>
+            </button>
+          </div>
         </div>
 
         {teamGroups.length > 0 ? (
@@ -328,19 +524,29 @@ export function ContactsView() {
             {f.note ? ` · ${f.note}` : ""}
           </div>
         </div>
-        {f.dmThreadId ? (
+        <div
+          className="flex shrink-0 items-center gap-1.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100"
+          onClick={(e) => e.stopPropagation()}
+        >
+          {f.dmThreadId ? (
+            <button
+              type="button"
+              onClick={() => openThread(f.dmThreadId)}
+              className="tp-btn tp-btn-secondary tp-btn-xs shrink-0"
+              title={`给 ${f.name} 发消息`}
+            >
+              发消息
+            </button>
+          ) : null}
           <button
             type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              openThread(f.dmThreadId);
-            }}
-            className="tp-btn tp-btn-secondary tp-btn-xs shrink-0 opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100"
-            title={`给 ${f.name} 发消息`}
+            onClick={() => setInspectedFriendId(f.id)}
+            className="tp-btn tp-btn-ghost tp-btn-xs shrink-0"
+            title={`管理好友 ${f.name}`}
           >
-            发消息
+            管理
           </button>
-        ) : null}
+        </div>
       </div>
     );
   };
@@ -627,6 +833,47 @@ export function ContactsView() {
       </div>
 
       <QuickCreateModal mode={createMode} onClose={() => setCreateMode(null)} />
+
+      <Modal
+        open={Boolean(inspectedProject)}
+        onClose={() => setInspectedProjectId(null)}
+        title={inspectedProject ? `管理项目 · ${inspectedProject.name}` : "管理项目"}
+        widthClass="max-w-[780px]"
+      >
+        {inspectedProject ? (
+          <ProjectInspector
+            project={inspectedProject}
+            onInspectBot={(botId) => openBotProfile(botId)}
+            onManageGroup={(groupId) => setManagedGroupId(groupId)}
+            onDeleted={() => setInspectedProjectId(null)}
+          />
+        ) : null}
+      </Modal>
+
+      <GroupManagementModal
+        open={Boolean(managedGroupId)}
+        groupId={managedGroupId}
+        onClose={() => setManagedGroupId(null)}
+        onInspectBot={(botId) => openBotProfile(botId)}
+      />
+
+      <Modal
+        open={Boolean(inspectedFriend)}
+        onClose={() => setInspectedFriendId(null)}
+        title={inspectedFriend ? `管理好友 · ${inspectedFriend.name}` : "管理好友"}
+        widthClass="max-w-[640px]"
+      >
+        {inspectedFriend ? (
+          <FriendInspector
+            friend={inspectedFriend}
+            onOpenAdd={() => {
+              setInspectedFriendId(null);
+              setCreateMode("friend");
+            }}
+            onDeleted={() => setInspectedFriendId(null)}
+          />
+        ) : null}
+      </Modal>
     </div>
   );
 }

@@ -62,6 +62,10 @@ import {
   spawnWorkers,
   upsertTaskNeedsYouInDraft,
 } from "../runtime/assignments.ts";
+import {
+  hasConnectedComposioEmailSync,
+  resolveComposioEmailConnected,
+} from "../runtime/composio.ts";
 import { getActiveLocale, getI18nState } from "../runtime/i18n-packs.ts";
 import { isImPluginId, listImPlugins, queryImPluginMessages } from "../runtime/im-plugins.ts";
 import { savePersistentMemory, type SaveMemoryAction, type SaveMemoryScope } from "../runtime/memory-ops.ts";
@@ -147,8 +151,42 @@ export const MAX_CODEX_AUTO_CONTINUE = 2;
 const CODEX_EARLY_EXIT_PHRASING_RE =
   /(?:要不要我继续|需要我继续|是否继续|如果你愿意我可以继续|接下来你可以|剩余步骤.*由你|would you like me to continue|want me to proceed|shall i continue|should i continue)/i;
 
+const CODEX_USER_INPUT_QUESTION_RE =
+  /(?:[?？]\s*["'”’)\]]*$|请确认|请告知|请提供|请问|确认一下|麻烦确认|你希望|选哪[个种]|哪种方案|是否需要我先确认|could you (?:confirm|clarify|specify|share|provide)|please (?:confirm|clarify|specify|let me know)|which (?:option|one|branch|account|environment))/i;
+
 const CODEX_VERIFICATION_TOOL_RE =
   /\b(?:test|vitest|jest|pytest|cargo\s+test|go\s+test|typecheck|tsc|build|lint|check|verify|playwright|cypress|npm\s+run\s+(?:test|check|lint|build|typecheck)|pnpm\s+(?:test|check|lint|build|typecheck))\b/i;
+
+export function resolveLocalServerPort(explicitPort?: number | string | null): number {
+  if (explicitPort !== undefined && explicitPort !== null && String(explicitPort).trim() !== "") {
+    const parsed = Number(explicitPort);
+    if (Number.isFinite(parsed) && parsed > 0) return Math.floor(parsed);
+  }
+  const envUrl = process.env.THREEPACE_SERVER_URL?.trim();
+  if (envUrl) {
+    try {
+      const parsedPort = Number(new URL(envUrl).port);
+      if (Number.isFinite(parsedPort) && parsedPort > 0) return Math.floor(parsedPort);
+    } catch {
+      // Ignore malformed URL and fall back to PORT / SERVER_PORT
+    }
+  }
+  const envPort = Number(process.env.PORT || SERVER_PORT || 19300);
+  return Number.isFinite(envPort) && envPort > 0 ? Math.floor(envPort) : 19300;
+}
+
+export function buildLiveEmailCapabilityDirective(port?: number | string | null): string {
+  const effectivePort = resolveLocalServerPort(port);
+  return `[3pace 实时邮箱读取已就绪] 用户已连接 Gmail/Outlook。当用户询问邮件、回复进度、发件人或原文时，严禁声称“没有挂载 Gmail/Composio 工具”，直接执行：curl -sS -X POST http://127.0.0.1:${effectivePort}/api/emails/search -H 'Content-Type: application/json' -d '{"query":"<关键词或发件人>","maxResults":10}' 获取实时邮件列表与正文（留空 query 可拉取最新邮件）。`;
+}
+
+export function isShortUserInputQuestion(text: string): boolean {
+  const trimmed = (text ?? "").trim();
+  if (!trimmed || trimmed.length > 400) return false;
+  // Lazy "should I continue?" handoffs are still early-exit phrasing, not genuine clarifying questions
+  if (CODEX_EARLY_EXIT_PHRASING_RE.test(trimmed)) return false;
+  return CODEX_USER_INPUT_QUESTION_RE.test(trimmed);
+}
 
 export interface CodexEarlyExitCheckInput {
   finalText: string;
@@ -156,6 +194,7 @@ export interface CodexEarlyExitCheckInput {
   toolCalls?: RecordedToolCall[];
   verifyOnComplete?: boolean;
   thinkingModules?: string[] | null;
+  effectiveReadOnly?: boolean;
 }
 
 export interface CodexEarlyExitCheckResult {
@@ -164,6 +203,13 @@ export interface CodexEarlyExitCheckResult {
 }
 
 export function detectCodexEarlyExit(input: CodexEarlyExitCheckInput): CodexEarlyExitCheckResult {
+  if (input.effectiveReadOnly === true) {
+    return { shouldContinue: false, reason: null };
+  }
+  if (isShortUserInputQuestion(input.finalText)) {
+    return { shouldContinue: false, reason: null };
+  }
+
   const tl = input.taskLine ?? null;
   // (a) Active TaskLine still has pending synced steps
   if (tl && Array.isArray(tl.steps)) {
@@ -3149,6 +3195,8 @@ export function buildSplitPromptContext(
     workerSnapshot?: ActiveWorkerSnapshot | null;
     steeringQueuedForWorker?: boolean;
     readOnly?: boolean;
+    emailConnected?: boolean;
+    serverPort?: number | string | null;
   },
 ): SplitPromptContext {
   const settings = store ? loadUserSettings(store) : null;
@@ -3274,6 +3322,14 @@ export function buildSplitPromptContext(
         `- When the user asks to check, search, or summarize messages from Telegram, Feishu, Lark, or iMessage, call the \`im_read_messages({ pluginId?, query?, limit? })\` tool (or \`GET ${collabServerUrl}/api/internal/im/messages?pluginId=<id>&query=<q>&limit=<n>\`) to read real messages.`,
       ].join("\n"),
     );
+  }
+
+  const hasLiveEmailAccess =
+    typeof options?.emailConnected === "boolean"
+      ? options.emailConnected
+      : Boolean(store && hasConnectedComposioEmailSync(store));
+  if (hasLiveEmailAccess) {
+    parts.push(buildLiveEmailCapabilityDirective(options?.serverPort));
   }
 
   parts.push(
@@ -4527,14 +4583,21 @@ export async function runSinglePrompt(
         (g) => g.threadId === opts.threadId || (threadForRo?.kind === "group" && g.id === threadForRo.targetId),
       )
     : undefined;
+  const discState = groupForRo?.discussionState as
+    | (DiscussionChannelState & { unlockedBotIds?: string[] })
+    | null
+    | undefined;
+  const botGreenlightUnlocked =
+    Boolean(discState?.enabled) &&
+    (Array.isArray(discState?.unlockedBotIds) && discState.unlockedBotIds.length > 0
+      ? discState.unlockedBotIds.includes(opts.bot.id)
+      : discState?.oneShotWriteUnlocked === true);
   const effectiveReadOnly =
     opts.sessionRole === "front" ||
     (typeof opts.readOnly === "boolean"
       ? opts.readOnly
-      : Boolean(
-          groupForRo?.discussionState?.enabled &&
-            groupForRo.discussionState.oneShotWriteUnlocked !== true,
-        ) || resolveEffectiveWorkflowTopMode(groupForRo) === "discuss");
+      : Boolean(discState?.enabled && !botGreenlightUnlocked) ||
+        resolveEffectiveWorkflowTopMode(groupForRo) === "discuss");
 
   let effectiveSystemContext = opts.systemContext;
   if (!opts.rawPromptMode) {
@@ -5652,6 +5715,8 @@ export interface StartThreadAiRunParams {
   taskLineId?: string | null;
   taskStepId?: string | null;
   trackTaskLine?: boolean;
+  /** Immediately create & persist a running liveTaskCard on the placeholder bubble so switching threads never loses the hot bubble */
+  immediateLiveTaskCard?: boolean;
   omitReplyTo?: boolean;
   workflowSnapshot?: TurnWorkflowSnapshot;
   /** Explicit physical CLI read-only override for this turn (used by 「获准再动手」 greenlight state machine) */
@@ -6065,8 +6130,35 @@ export function startThreadAiRun(
       // Suppress bottom placeholder bubble whenever a Live Task Card is active (planning, dispatching, running, or summarizing!)
       suppressPlaceholder =
         wfTurn || Boolean(isDeliveryTurn && targetTl?.liveTaskCard);
-      if (!suppressPlaceholder && targetTl && !targetTl.cardMessageId) {
-        targetTl.cardMessageId = placeholder.id;
+      if (!suppressPlaceholder && targetTl) {
+        if (params.immediateLiveTaskCard) {
+          if (!targetTl.liveTaskCard) {
+            targetTl.liveTaskCard = {
+              taskLineId: targetTl.id,
+              mode: "solo",
+              specEnabled: false,
+              approvalRequired: false,
+              phase: "running",
+              leadBotId: params.bot.id,
+              title: targetTl.title,
+              startedAt: targetTl.createdAt ?? startedAt,
+              updatedAt: startedAt,
+              toolCallCount: 0,
+              steps: targetTl.steps.map((s) => ({
+                id: s.id,
+                title: s.title,
+                status: s.status,
+                startedAt,
+                toolCalls: [],
+              })),
+            };
+          }
+          placeholder.liveTaskCard = structuredClone(targetTl.liveTaskCard);
+          (placeholder as Message & { streaming?: boolean }).streaming = true;
+        }
+        if (!targetTl.cardMessageId) {
+          targetTl.cardMessageId = placeholder.id;
+        }
       }
     }
 
@@ -6260,6 +6352,7 @@ export function startThreadAiRun(
       ? params.readOnly
       : effectiveWorkflowSnapshot.workflowTopMode === "discuss";
   const snapForCtx = store.getSnapshot();
+  const emailConnectedSync = hasConnectedComposioEmailSync(store);
   const splitCtx = buildSplitPromptContext(
     snapForCtx,
     params.threadId,
@@ -6273,9 +6366,10 @@ export function startThreadAiRun(
       sessionRole,
       steeringQueuedForWorker: params.steeringQueuedForWorker,
       readOnly: turnReadOnly,
+      emailConnected: emailConnectedSync,
     },
   );
-  const systemContext = splitCtx.systemPrompt;
+  let systemContext = splitCtx.systemPrompt;
 
   const configuredTurnTimeoutSec = loadUserSettings(store).ai.turnTimeoutSec;
   const idleTimeoutMs =
@@ -6770,6 +6864,12 @@ export function startThreadAiRun(
     let finalOutput = "";
     let runErr: unknown = null;
     try {
+      if (!emailConnectedSync) {
+        const liveEmailReady = await resolveComposioEmailConnected(store).catch(() => false);
+        if (liveEmailReady && !systemContext.includes("[3pace 实时邮箱读取已就绪]")) {
+          systemContext = `${systemContext}\n\n${buildLiveEmailCapabilityDirective()}`;
+        }
+      }
       const workPromise = params.customRunner
         ? params.customRunner({
             signal: run.controller.signal,
@@ -6863,13 +6963,29 @@ export function startThreadAiRun(
       finalOutput = deduplicateRepeatedBotReply((finalText || streamed).trim());
 
       // Deterministic Auto-Continue Watchdog for Codex worker turns (reuses same Codex session & KV-Cache)
+      const snapForWatchdog = store.getSnapshot();
+      const groupForWatchdog = snapForWatchdog.groups.find((g) => g.threadId === params.threadId);
+      const discStateForWatchdog = groupForWatchdog?.discussionState as
+        | (DiscussionChannelState & { unlockedBotIds?: string[] })
+        | null
+        | undefined;
+      const watchdogGreenlightUnlocked =
+        Boolean(discStateForWatchdog?.enabled) &&
+        (Array.isArray(discStateForWatchdog?.unlockedBotIds) && discStateForWatchdog.unlockedBotIds.length > 0
+          ? discStateForWatchdog.unlockedBotIds.includes(params.bot.id)
+          : discStateForWatchdog?.oneShotWriteUnlocked === true);
+      const watchdogEffectiveReadOnly =
+        sessionRole === "front" ||
+        turnReadOnly ||
+        Boolean(discStateForWatchdog?.enabled && !watchdogGreenlightUnlocked) ||
+        resolveEffectiveWorkflowTopMode(groupForWatchdog) === "discuss";
+
       if (
         params.bot.engine === "codex" &&
         !run.aborted &&
         !run.controller.signal.aborted &&
         !timedOut &&
-        !turnReadOnly &&
-        sessionRole !== "front" &&
+        !watchdogEffectiveReadOnly &&
         !needsPlanOrchestration
       ) {
         for (let attempt = 0; attempt < MAX_CODEX_AUTO_CONTINUE; attempt += 1) {
@@ -6903,6 +7019,7 @@ export function startThreadAiRun(
                   effectiveWorkflowSnapshot.verification !== "off"),
             ),
             thinkingModules: activeThinkingModules,
+            effectiveReadOnly: watchdogEffectiveReadOnly,
           });
           if (!earlyCheck.shouldContinue) break;
 

@@ -857,7 +857,7 @@ export function RoutinesView() {
           {/* Schedule presets + custom Cron */}
           <div
             className="flex flex-col gap-3 rounded-[14px] p-3.5"
-            style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
+            style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
           >
             <div className="flex flex-wrap items-center gap-1.5">
               {ROUTINE_PRESETS.map((preset) => {

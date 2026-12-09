@@ -172,6 +172,8 @@ export function RoomDetailSidebar({
   const [clearing, setClearing] = useState(false);
   const [confirmDeleteGroup, setConfirmDeleteGroup] = useState(false);
   const [deletingGroup, setDeletingGroup] = useState(false);
+  const [confirmDeleteBot, setConfirmDeleteBot] = useState(false);
+  const [deletingBot, setDeletingBot] = useState(false);
 
   const thread = useMemo(
     () => snapshot.threads.find((t) => t.id === activeThreadId) ?? snapshot.threads[0],
@@ -1966,6 +1968,54 @@ export function RoomDetailSidebar({
                   ) : (
                     <Button size="xs" variant="danger" onClick={() => setConfirmDeleteGroup(true)}>
                       删除群聊
+                    </Button>
+                  )}
+                </div>
+              ) : null}
+
+              {/* Danger Zone: Delete Bot (Bot DM, non-assistant, non-remote) */}
+              {dmBot && !dmBot.isRemoteFriendBot && dmBot.id !== snapshot.me.assistantBotId ? (
+                <div
+                  className="flex items-center justify-between gap-2 rounded-[13px] px-3 py-2.5"
+                  style={{
+                    background: "var(--bg-elevated)",
+                    border: "0.5px solid color-mix(in srgb, var(--status-danger) 28%, var(--edge-hairline))",
+                  }}
+                >
+                  <div>
+                    <div style={{ fontSize: 12.5, fontWeight: 550, color: "var(--status-danger)" }}>
+                      删除机器人
+                    </div>
+                    <div style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
+                      永久移除 {dmBot.name} 及单聊会话，此操作不可撤销
+                    </div>
+                  </div>
+                  {confirmDeleteBot ? (
+                    <div className="flex shrink-0 items-center gap-1">
+                      <Button size="xs" variant="ghost" onClick={() => setConfirmDeleteBot(false)}>
+                        取消
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="danger"
+                        disabled={deletingBot}
+                        onClick={async () => {
+                          setDeletingBot(true);
+                          try {
+                            await desktopApi.deleteBot(dmBot.id);
+                            await refreshSnapshot();
+                            onClose();
+                          } finally {
+                            setDeletingBot(false);
+                          }
+                        }}
+                      >
+                        {deletingBot ? "删除中…" : "确认删除"}
+                      </Button>
+                    </div>
+                  ) : (
+                    <Button size="xs" variant="danger" onClick={() => setConfirmDeleteBot(true)}>
+                      <Trash2 size={11} /> 删除机器人
                     </Button>
                   )}
                 </div>

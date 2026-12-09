@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from "react";
-import type { Bot, BotCallPolicy, Project } from "@3pace/shared";
+import type { Bot, BotCallPolicy, Group, Project } from "@3pace/shared";
 import { BotAvatar } from "@3pace/ui";
 import type { MobileApiClient } from "../api.ts";
 import { MobileBotProfileSheet } from "../components/MobileBotProfileSheet.tsx";
@@ -11,7 +11,9 @@ import {
 
 export interface ContactsBotsSectionProps {
   bots: Bot[];
+  assistantBotId?: string | null;
   projects?: Project[];
+  groups?: Group[];
   api: MobileApiClient;
   botPolicyOverrides: Record<string, BotCallPolicy>;
   onUpdateBotPolicyLocal: (botId: string, policy: BotCallPolicy) => void;
@@ -20,6 +22,9 @@ export interface ContactsBotsSectionProps {
 
 export function ContactsBotsSection({
   bots,
+  assistantBotId = null,
+  projects = [],
+  groups = [],
   api,
   onOpenThread,
 }: ContactsBotsSectionProps) {
@@ -162,8 +167,15 @@ export function ContactsBotsSection({
         <MobileBotProfileSheet
           bot={selectedBot}
           api={api}
+          isPersonalAssistant={Boolean(assistantBotId && selectedBot.id === assistantBotId)}
+          projects={projects}
+          groups={groups}
           onOpenThread={onOpenThread}
-          onDeleteBot={selectedBot.isRemoteFriendBot ? undefined : handleDeleteBot}
+          onDeleteBot={
+            selectedBot.isRemoteFriendBot || (assistantBotId && selectedBot.id === assistantBotId)
+              ? undefined
+              : handleDeleteBot
+          }
           onClose={() => setSelectedBotId(null)}
         />
       )}

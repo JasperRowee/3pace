@@ -206,6 +206,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   const snapshotRef = useRef(snapshot);
   snapshotRef.current = snapshot;
   const notifiedMsgIdsRef = useRef<Set<string>>(new Set());
+  const pendingOptimisticMsgsRef = useRef<Map<string, { threadId: string; msg: Message; sentAt: number }>>(new Map());
 
   const isViewingThreadNow = (threadId: string): boolean => {
     if (typeof document === "undefined") return false;
@@ -240,7 +241,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     const data = await desktopApi.fetchBootstrap();
     if (data) {
       setSnapshot((prev) => {
-        // Preserve in-flight streaming text so mid-stream bootstrap refreshes never wipe live deltas back to ""
+        // 1. Preserve in-flight streaming text so mid-stream bootstrap refreshes never wipe live deltas back to ""
         let mergedMessagesByThread: typeof data.messagesByThread | null = null;
         for (const [tid, prevList] of Object.entries(prev.messagesByThread)) {
           if (!prevList || prevList.length === 0) continue;
@@ -270,6 +271,20 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
             mergedMessagesByThread[tid] = patched;
           }
         }
+
+        // 2. Preserve in-flight local optimistic user messages (sent within last 5s and not yet in server snapshot)
+        const now = Date.now();
+        for (const [msgId, entry] of pendingOptimisticMsgsRef.current.entries()) {
+          const targetList = (mergedMessagesByThread ?? data.messagesByThread)[entry.threadId] ?? [];
+          const alreadyInServer = targetList.some((m) => m.id === msgId);
+          if (alreadyInServer || now - entry.sentAt > 5000) {
+            pendingOptimisticMsgsRef.current.delete(msgId);
+            continue;
+          }
+          if (!mergedMessagesByThread) mergedMessagesByThread = { ...data.messagesByThread };
+          mergedMessagesByThread[entry.threadId] = [...targetList, entry.msg];
+        }
+
         return mergedMessagesByThread ? { ...data, messagesByThread: mergedMessagesByThread } : data;
       });
       const assistantThread = data.bots.find((b) => b.id === data.me.assistantBotId)?.dmThreadId;
@@ -457,6 +472,9 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
           const incoming = rawMsgEv.message;
           const evThreadId = rawMsgEv.threadId || incoming?.threadId;
           if (incoming && evThreadId) {
+            if (pendingOptimisticMsgsRef.current.has(incoming.id)) {
+              pendingOptimisticMsgsRef.current.delete(incoming.id);
+            }
             if (incoming.kind === "action_card" && incoming.actionCard?.status === "pending") {
               fireDesktopNotification(
                 `待你确认 · ${incoming.actionCard.botName}`,
@@ -672,6 +690,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         }
       : null;
     const clientMsgId = `msg_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+    const sentAt = Date.now();
     const optimistic: Message = {
       id: clientMsgId,
       threadId,
@@ -684,10 +703,23 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       attachments: opts?.attachments,
       contextCapsule: opts?.contextCapsule ?? null,
       skillShare: skillPayload,
-      createdAt: Date.now(),
+      createdAt: sentAt,
     };
+    pendingOptimisticMsgsRef.current.set(clientMsgId, { threadId, msg: optimistic, sentAt });
+    const optimisticPreview = buildThreadPreviewFromMessage(optimistic);
     setSnapshot((prev) => ({
       ...prev,
+      threads: optimisticPreview
+        ? prev.threads.map((t) =>
+            t.id === threadId
+              ? {
+                  ...t,
+                  lastMessagePreview: optimisticPreview,
+                  lastMessageAt: Math.max(t.lastMessageAt ?? 0, sentAt),
+                }
+              : t,
+          )
+        : prev.threads,
       messagesByThread: { ...prev.messagesByThread, [threadId]: [...(prev.messagesByThread[threadId] ?? []), optimistic] },
     }));
     const ok = await desktopApi.sendMessage({
@@ -709,6 +741,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       loopMaxRounds: opts?.loopMaxRounds,
     });
     if (!ok) {
+      pendingOptimisticMsgsRef.current.delete(clientMsgId);
       setSnapshot((prev) => ({
         ...prev,
         messagesByThread: {
@@ -718,7 +751,6 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       }));
       throw new Error("发送消息失败");
     }
-    await refreshSnapshot();
   };
 
   const updateThreadFlags: AppStateValue["updateThreadFlags"] = async (threadId, patch) => {

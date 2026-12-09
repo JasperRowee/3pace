@@ -490,6 +490,15 @@ export const desktopApi = {
       body: JSON.stringify(text !== undefined ? { text } : {}),
     }).then((r) => r.ok),
 
+  continueBotMessage: (threadId: string, messageId: string, botId?: string) =>
+    reqJson<{ ok?: boolean; error?: string }>(
+      `/api/threads/${encodeURIComponent(threadId)}/continue`,
+      {
+        method: "POST",
+        body: JSON.stringify({ messageId, botId }),
+      },
+    ).then((r) => Boolean(r.ok && (r.data?.ok ?? true))),
+
   clearOrCompactThread: (threadId: string, mode: "clear" | "compact") =>
     reqJson(`/api/threads/${encodeURIComponent(threadId)}/${mode}`, {
       method: "POST",

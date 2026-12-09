@@ -161,6 +161,7 @@ type MessageWithTraceFields = Message & {
       }
   >;
   narrationSteps?: Array<string | { id?: string; text?: string; summary?: string }>;
+  narrationSegments?: Array<string | { id?: string; text?: string; summary?: string }>;
   preToolTexts?: string[];
   intermediateTexts?: string[];
   thinking?: string | null;
@@ -221,6 +222,9 @@ function extractTraceStepsFromMessage(msg: Message): RecordedTraceStep[] {
   }
   if (Array.isArray(ext.narrationSteps)) {
     ext.narrationSteps.forEach((item, i) => pushItem(item, "narration", "过程说明", out.length + i));
+  }
+  if (Array.isArray(ext.narrationSegments)) {
+    ext.narrationSegments.forEach((item, i) => pushItem(item, "narration", "过程说明", out.length + i));
   }
   if (Array.isArray(ext.preToolTexts)) {
     ext.preToolTexts.forEach((item, i) => pushItem(item, "narration", "过程说明", out.length + i));
@@ -4800,21 +4804,62 @@ export function ChatMessageItem({
   }, [quotedMsg, msg.role, msg.senderBotId, coalescedPriorMessages]);
 
   const resolvedCard = card && card.status !== "pending" ? card : null;
-  // Fold ONLY pre-tool narrations/drafts, tool calls, trace steps, and resolved approvals.
-  // Completed workflows (chainTaskCards) and subtasks (chainWorkflowSteps) stay visibly expanded and are NEVER folded!
   const settledStepCount =
     presentation.toolCalls.length +
     presentation.traceSteps.length +
     coalescedPriorItems.length +
     (resolvedCard ? 1 : 0);
 
-  const settledFooterLabel =
-    resolvedCard &&
-    presentation.toolCalls.length === 0 &&
-    presentation.traceSteps.length === 0 &&
-    coalescedPriorItems.length === 0
-      ? `${getActionCardResolvedLabel(resolvedCard)}`
-      : `已完成 · 查阅 ${settledStepCount} 项`;
+  const hasFinalOutputText = Boolean(currentBodyText.trim());
+  const collapseWorkflowsInTerminal = !isUnifiedHot && !isApprovalState && hasFinalOutputText;
+  const collapsedWorkflowStepsCount = chainTaskCards.reduce(
+    (sum, t) =>
+      sum +
+      (t.card.steps?.length || t.card.workers?.length || t.card.claimPool?.tasks?.length || 1),
+    0,
+  ) + chainWorkflowSteps.length;
+  const collapsedWorkflowCount = collapseWorkflowsInTerminal ? collapsedWorkflowStepsCount : 0;
+  const terminalCollapsedCount = settledStepCount + collapsedWorkflowCount;
+
+  const terminalSummaryLabel = useMemo(() => {
+    if (
+      !collapseWorkflowsInTerminal &&
+      resolvedCard &&
+      presentation.toolCalls.length === 0 &&
+      presentation.traceSteps.length === 0 &&
+      coalescedPriorItems.length === 0
+    ) {
+      return `${getActionCardResolvedLabel(resolvedCard)}`;
+    }
+    const parts: string[] = [];
+    if (collapsedWorkflowCount > 0) {
+      parts.push(`工作流 ${collapsedWorkflowCount} 步`);
+    }
+    const toolCount =
+      presentation.toolCalls.length +
+      coalescedPriorItems.filter((it) => it.kind === "tool").length;
+    if (toolCount > 0) {
+      parts.push(`${toolCount} 次工具`);
+    }
+    const draftCount =
+      presentation.traceSteps.length +
+      coalescedPriorItems.filter((it) => it.kind === "trace" || it.kind === "text").length;
+    if (draftCount > 0) {
+      parts.push(`${draftCount} 条过程`);
+    }
+    if (parts.length > 0) {
+      return `执行过程 · ${parts.join(" · ")}`;
+    }
+    return `已完成 · 查阅 ${terminalCollapsedCount} 项`;
+  }, [
+    collapseWorkflowsInTerminal,
+    collapsedWorkflowCount,
+    coalescedPriorItems,
+    presentation.toolCalls.length,
+    presentation.traceSteps.length,
+    resolvedCard,
+    terminalCollapsedCount,
+  ]);
 
   const renderCoalescedPriorRows = () => (
     <>
@@ -5439,7 +5484,7 @@ export function ChatMessageItem({
       hasVisibleResolvedActionCard ||
       chainInterviewSession ||
       skill ||
-      settledStepCount > 0 ||
+      terminalCollapsedCount > 0 ||
       currentBodyText.includes("```") ||
       /(^|\n)\s*(#{1,3}\s+|[-*•]\s+)/.test(currentBodyText),
   );
@@ -5754,10 +5799,9 @@ export function ChatMessageItem({
               </div>
             ) : (
               <>
-                {loopState && renderLoopControlsStrip()}
+                {!collapseWorkflowsInTerminal && loopState && renderLoopControlsStrip()}
 
-                {/* All Completed Workflows & Subtasks across the chain — NEVER auto-collapsed! */}
-                {renderChainWorkflows()}
+                {!collapseWorkflowsInTerminal && renderChainWorkflows()}
 
                 {chainAttachments.length > 0 && (
                   <MobileAttachmentsStrip
@@ -5804,7 +5848,7 @@ export function ChatMessageItem({
                       padding: "8px 10px",
                       borderRadius: 11,
                       border: "0.5px solid var(--m-border)",
-                      background: "var(--m-card-soft)",
+                      background: "var(--m-surface)",
                       display: "flex",
                       flexDirection: "column",
                       gap: 4,
@@ -5858,9 +5902,9 @@ export function ChatMessageItem({
                 {/* Skill Share Card */}
                 {skill && renderSkillShareCard()}
 
-                {/* Quiet Bottom Hairline Footer (folds ONLY pre-tool narration/drafts, tool calls, trace steps & resolved approvals) */}
-                {settledStepCount > 0 && (
-                  <div style={{ paddingTop: 5, borderTop: "0.5px solid var(--m-hairline)" }}>
+                {/* Single Compact Monochrome Collapsible Summary Row (folds workflows/steps, tools & drafts on demand) */}
+                {terminalCollapsedCount > 0 && (
+                  <div style={{ paddingTop: 6, borderTop: "0.5px solid var(--m-hairline)" }}>
                     <button
                       type="button"
                       onClick={(e) => {
@@ -5875,15 +5919,42 @@ export function ChatMessageItem({
                         display: "flex",
                         alignItems: "center",
                         justifyContent: "space-between",
+                        gap: 8,
                         color: "var(--m-ink-3)",
                         fontSize: 11.5,
+                        fontWeight: 500,
                         cursor: "pointer",
                       }}
                     >
-                      <span>{settledFooterLabel}</span>
-                      {processExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                      <span
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 5,
+                          minWidth: 0,
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        <ListChecks size={12} strokeWidth={1.8} style={{ flexShrink: 0, opacity: 0.75 }} />
+                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {terminalSummaryLabel}
+                        </span>
+                      </span>
+                      {processExpanded ? (
+                        <ChevronDown size={12} style={{ flexShrink: 0 }} />
+                      ) : (
+                        <ChevronRight size={12} style={{ flexShrink: 0 }} />
+                      )}
                     </button>
-                    {processExpanded && renderCollapsibleProcessDetails()}
+                    {processExpanded && (
+                      <div style={{ marginTop: 7, display: "flex", flexDirection: "column", gap: 7 }}>
+                        {collapseWorkflowsInTerminal && loopState && renderLoopControlsStrip()}
+                        {collapseWorkflowsInTerminal && renderChainWorkflows()}
+                        {settledStepCount > 0 && renderCollapsibleProcessDetails()}
+                      </div>
+                    )}
                   </div>
                 )}
 

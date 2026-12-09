@@ -5,17 +5,36 @@ import {
   type Bot,
   type EngineAccountStatus,
   type Friend,
+  type Group,
+  type Project,
+  type UsageHeatmapDay,
 } from "@3pace/shared";
 import { BotAvatar, LivingAvatarEditor, PersonAvatar } from "@3pace/ui";
-import { Check, Copy, FileText, MessageSquare, Palette, QrCode, Trash2, X } from "lucide-react";
+import {
+  Check,
+  ChevronRight,
+  Copy,
+  FileText,
+  FolderKanban,
+  Hash,
+  MessageSquare,
+  Palette,
+  Tag,
+  Trash2,
+  Users,
+  X,
+} from "lucide-react";
 import { resolveAuthedMediaUrl, type MobileApiClient } from "../api.ts";
-import { BrandLogoIcon, brandDisplayName, engineToBrand, isEngineLoggedIn } from "../lib/brandModels.tsx";
-import { MobileUsageHeatmapCard } from "./MobileUsageHeatmapCard.tsx";
+import { BrandLogoIcon, brandDisplayName, engineToBrand } from "../lib/brandModels.tsx";
+import { MobileThreePaceActivitySection } from "./MobileThreePaceActivitySection.tsx";
 
 export interface MobileBotProfileSheetProps {
   bot: Bot;
   api: MobileApiClient;
   ownerName?: string;
+  isPersonalAssistant?: boolean;
+  projects?: Project[];
+  groups?: Group[];
   onOpenThread?: (threadId: string) => void;
   onDeleteBot?: (botId: string) => Promise<void> | void;
   onClose: () => void;
@@ -25,11 +44,39 @@ export function MobileBotProfileSheet({
   bot,
   api,
   ownerName,
+  isPersonalAssistant = false,
+  projects = [],
+  groups = [],
   onOpenThread,
   onDeleteBot,
   onClose,
 }: MobileBotProfileSheetProps) {
   const isOwner = bot.isRemoteFriendBot !== true;
+  const botExt = bot as Bot & { kind?: string; isPersonalAssistant?: boolean };
+  const isProtectedAssistant = Boolean(
+    isPersonalAssistant || botExt.kind === "assistant" || botExt.isPersonalAssistant,
+  );
+  const canDeleteBot = isOwner && !isProtectedAssistant;
+
+  const joinedGroups = useMemo(
+    () => groups.filter((g) => !g.removedByPeer && (g.memberBotIds ?? []).includes(bot.id)),
+    [groups, bot.id],
+  );
+  const joinedProjects = useMemo(
+    () =>
+      projects.filter(
+        (p) =>
+          p.id === bot.exclusiveProjectId ||
+          (p.botIds ?? []).includes(bot.id) ||
+          (p.memberBotIds ?? []).includes(bot.id) ||
+          joinedGroups.some((g) => g.projectId === p.id),
+      ),
+    [projects, bot.id, bot.exclusiveProjectId, joinedGroups],
+  );
+  const projectNameById = useMemo(
+    () => new Map(projects.map((p) => [p.id, p.name])),
+    [projects],
+  );
 
   const initialSpec = useMemo(
     () => parseLivingAvatarSpec(bot.avatarShape, bot.avatarColor, bot.id),
@@ -114,7 +161,7 @@ export function MobileBotProfileSheet({
   };
 
   const handleConfirmDelete = async () => {
-    if (!isOwner || deleting) return;
+    if (!canDeleteBot || deleting) return;
     setDeleting(true);
     try {
       if (onDeleteBot) {
@@ -191,10 +238,11 @@ export function MobileBotProfileSheet({
         <div
           className="tp-scroll-y"
           style={{
-            padding: "4px 16px calc(20px + env(safe-area-inset-bottom, 0px))",
+            padding: "10px 16px calc(20px + env(safe-area-inset-bottom, 0px))",
+            background: "var(--m-cool-canvas)",
             display: "flex",
             flexDirection: "column",
-            gap: 14,
+            gap: 12,
           }}
         >
           {/* 1. Living Avatar Hero */}
@@ -204,10 +252,10 @@ export function MobileBotProfileSheet({
               flexDirection: "column",
               alignItems: "center",
               textAlign: "center",
-              padding: "10px 12px 14px",
-              borderRadius: 20,
+              padding: "14px 14px 16px",
+              borderRadius: 18,
               background: "var(--m-surface)",
-              border: "0.5px solid var(--m-hairline)",
+              border: "0.5px solid rgba(15, 23, 42, 0.08)",
               gap: 8,
             }}
           >
@@ -229,7 +277,8 @@ export function MobileBotProfileSheet({
                   marginTop: 2,
                   padding: "3px 9px",
                   borderRadius: 999,
-                  background: "var(--m-subtle)",
+                  background: "var(--m-surface)",
+                  border: "0.5px solid rgba(15, 23, 42, 0.08)",
                   fontSize: 11,
                   fontWeight: 500,
                   color: "var(--m-ink-2)",
@@ -240,50 +289,251 @@ export function MobileBotProfileSheet({
               </div>
             </div>
 
-            {onOpenThread && bot.dmThreadId && (
-              <button
-                type="button"
-                onClick={() => {
-                  onClose();
-                  onOpenThread(bot.dmThreadId);
-                }}
-                className="tp-tap"
+            <div
+              style={{
+                marginTop: 4,
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: 8,
+                flexWrap: "wrap",
+                width: "100%",
+              }}
+            >
+              {onOpenThread && bot.dmThreadId && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onOpenThread(bot.dmThreadId);
+                  }}
+                  className="tp-tap"
+                  style={{
+                    height: 36,
+                    minHeight: 36,
+                    padding: "0 18px",
+                    borderRadius: 999,
+                    border: "none",
+                    background: "var(--m-capsule-bg)",
+                    color: "var(--m-capsule-ink)",
+                    fontSize: 13,
+                    fontWeight: 550,
+                    gap: 6,
+                  }}
+                >
+                  <MessageSquare size={14} />
+                  <span>发消息</span>
+                </button>
+              )}
+
+              {canDeleteBot && !confirmDelete && (
+                <button
+                  type="button"
+                  onClick={() => setConfirmDelete(true)}
+                  className="tp-tap"
+                  style={{
+                    height: 36,
+                    minHeight: 36,
+                    padding: "0 14px",
+                    borderRadius: 999,
+                    border: "0.5px solid rgba(220, 38, 38, 0.28)",
+                    background: "var(--m-surface)",
+                    color: "#DC2626",
+                    fontSize: 12.5,
+                    fontWeight: 550,
+                    gap: 5,
+                  }}
+                >
+                  <Trash2 size={13} />
+                  <span>删除这个 AI</span>
+                </button>
+              )}
+            </div>
+
+            {canDeleteBot && confirmDelete && (
+              <div
                 style={{
+                  width: "100%",
                   marginTop: 4,
-                  height: 36,
-                  minHeight: 36,
-                  padding: "0 18px",
-                  borderRadius: 999,
-                  border: "none",
-                  background: "var(--m-capsule-bg)",
-                  color: "var(--m-capsule-ink)",
-                  fontSize: 13,
-                  fontWeight: 550,
-                  gap: 6,
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 8,
+                  padding: "9px 11px",
+                  borderRadius: 12,
+                  background: "rgba(220, 38, 38, 0.06)",
+                  border: "0.5px solid rgba(220, 38, 38, 0.28)",
                 }}
               >
-                <MessageSquare size={14} />
-                <span>发消息</span>
-              </button>
+                <span style={{ flex: 1, fontSize: 12.5, color: "#DC2626", fontWeight: 550, textAlign: "left" }}>
+                  确认删除 {bot.name}？
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setConfirmDelete(false)}
+                  style={{
+                    height: 28,
+                    padding: "0 11px",
+                    borderRadius: 999,
+                    border: "0.5px solid rgba(15, 23, 42, 0.08)",
+                    background: "var(--m-surface)",
+                    color: "var(--m-ink-2)",
+                    fontSize: 12,
+                    cursor: "pointer",
+                  }}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  disabled={deleting}
+                  onClick={() => void handleConfirmDelete()}
+                  style={{
+                    height: 28,
+                    padding: "0 11px",
+                    borderRadius: 999,
+                    border: "none",
+                    background: "#DC2626",
+                    color: "#FFFFFF",
+                    fontSize: 12,
+                    fontWeight: 600,
+                    cursor: deleting ? "wait" : "pointer",
+                  }}
+                >
+                  {deleting ? "删除中…" : "确认删除"}
+                </button>
+              </div>
             )}
           </div>
 
-          {/* 2. 3pace Token Squares & Model Usage Share */}
-          <MobileUsageHeatmapCard
+          {/* 2. 3pace Token Activity & Model Usage Share (per-bot) */}
+          <MobileThreePaceActivitySection
             api={api}
-            fixedScope="3pace"
-            provider={bot.engine || null}
-            providerLabel={platformLabel}
-            title="3pace Token 用量"
+            botId={bot.id}
+            activityTitle="3pace Token 活跃度"
+            modelsTitle="模型用量占比"
           />
+
+          {/* 2.5. Projects & Groups Affiliation */}
+          <section
+            style={{
+              borderRadius: 16,
+              background: "var(--m-surface)",
+              border: "0.5px solid rgba(15, 23, 42, 0.08)",
+              padding: 14,
+              display: "flex",
+              flexDirection: "column",
+              gap: 10,
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <FolderKanban size={14} style={{ color: "var(--m-ink-2)" }} />
+              <span style={{ fontSize: 13.5, fontWeight: 600, color: "var(--m-ink)" }}>
+                所在项目与群聊
+              </span>
+            </div>
+
+            {joinedProjects.length > 0 && (
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                {joinedProjects.map((proj) => (
+                  <span
+                    key={proj.id}
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 4,
+                      padding: "4px 10px",
+                      borderRadius: 999,
+                      background: "var(--m-subtle)",
+                      border: "0.5px solid var(--m-hairline)",
+                      fontSize: 11.5,
+                      fontWeight: 500,
+                      color: "var(--m-ink-2)",
+                    }}
+                  >
+                    <FolderKanban size={11} />
+                    <span>{proj.name}</span>
+                  </span>
+                ))}
+              </div>
+            )}
+
+            {joinedGroups.length > 0 ? (
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                {joinedGroups.map((grp) => {
+                  const projName = grp.projectId ? projectNameById.get(grp.projectId) : null;
+                  return (
+                    <button
+                      key={grp.id}
+                      type="button"
+                      onClick={() => {
+                        if (!onOpenThread) return;
+                        onClose();
+                        onOpenThread(grp.threadId);
+                      }}
+                      className="tp-tap"
+                      style={{
+                        width: "100%",
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 10,
+                        padding: "9px 11px",
+                        borderRadius: 12,
+                        border: "0.5px solid var(--m-hairline)",
+                        background: "var(--m-canvas)",
+                        textAlign: "left",
+                        cursor: onOpenThread ? "pointer" : "default",
+                      }}
+                    >
+                      <Hash size={14} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div
+                          style={{
+                            fontSize: 13,
+                            fontWeight: 550,
+                            color: "var(--m-ink)",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {grp.name}
+                        </div>
+                        {projName && (
+                          <div
+                            style={{
+                              fontSize: 11,
+                              color: "var(--m-ink-3)",
+                              marginTop: 1,
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            项目 · {projName}
+                          </div>
+                        )}
+                      </div>
+                      {onOpenThread && (
+                        <ChevronRight size={14} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : joinedProjects.length === 0 ? (
+              <div style={{ fontSize: 12, color: "var(--m-ink-3)" }}>
+                暂未加入任何项目或群聊
+              </div>
+            ) : null}
+          </section>
 
           {/* 3. Owner-only: AGENTS.md Editor */}
           {isOwner && (
             <section
               style={{
-                borderRadius: 18,
+                borderRadius: 16,
                 background: "var(--m-surface)",
-                border: "0.5px solid var(--m-hairline)",
+                border: "0.5px solid rgba(15, 23, 42, 0.08)",
                 padding: 14,
                 display: "flex",
                 flexDirection: "column",
@@ -345,9 +595,9 @@ export function MobileBotProfileSheet({
           {isOwner && (
             <section
               style={{
-                borderRadius: 18,
+                borderRadius: 16,
                 background: "var(--m-surface)",
-                border: "0.5px solid var(--m-hairline)",
+                border: "0.5px solid rgba(15, 23, 42, 0.08)",
                 padding: 14,
                 display: "flex",
                 flexDirection: "column",
@@ -412,153 +662,34 @@ export function MobileBotProfileSheet({
             </section>
           )}
 
-          {/* Optional Owner Delete */}
-          {isOwner && onDeleteBot && (
-            <div style={{ paddingTop: 2 }}>
-              {confirmDelete ? (
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 8,
-                    padding: "10px 12px",
-                    borderRadius: 14,
-                    background: "rgba(220, 38, 38, 0.08)",
-                    border: "1px solid rgba(220, 38, 38, 0.25)",
-                  }}
-                >
-                  <span style={{ flex: 1, fontSize: 12.5, color: "#DC2626", fontWeight: 550 }}>
-                    确认删除 {bot.name}？
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setConfirmDelete(false)}
-                    style={{
-                      height: 30,
-                      padding: "0 12px",
-                      borderRadius: 999,
-                      border: "1px solid var(--m-border)",
-                      background: "var(--m-surface)",
-                      color: "var(--m-ink-2)",
-                      fontSize: 12,
-                      cursor: "pointer",
-                    }}
-                  >
-                    取消
-                  </button>
-                  <button
-                    type="button"
-                    disabled={deleting}
-                    onClick={() => void handleConfirmDelete()}
-                    style={{
-                      height: 30,
-                      padding: "0 12px",
-                      borderRadius: 999,
-                      border: "none",
-                      background: "#DC2626",
-                      color: "#FFFFFF",
-                      fontSize: 12,
-                      fontWeight: 600,
-                      cursor: deleting ? "wait" : "pointer",
-                    }}
-                  >
-                    {deleting ? "删除中…" : "确认删除"}
-                  </button>
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => setConfirmDelete(true)}
-                  style={{
-                    width: "100%",
-                    height: 38,
-                    borderRadius: 12,
-                    border: "1px solid rgba(220, 38, 38, 0.2)",
-                    background: "transparent",
-                    color: "#DC2626",
-                    fontSize: 12.5,
-                    fontWeight: 550,
-                    display: "inline-flex",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    gap: 6,
-                    cursor: "pointer",
-                  }}
-                >
-                  <Trash2 size={13.5} />
-                  <span>删除这个 AI</span>
-                </button>
-              )}
-            </div>
-          )}
         </div>
       </div>
     </div>
   );
 }
 
-/** Deterministic decorative QR matrix for Node ID visual badge */
-function CompactNodeQr({ value, size = 56 }: { value: string; size?: number }) {
-  const cells = useMemo(() => {
-    const grid = 9;
-    let hash = 2166136261;
-    for (let i = 0; i < value.length; i++) {
-      hash ^= value.charCodeAt(i);
-      hash = Math.imul(hash, 16777619);
-    }
-    const pts: Array<{ x: number; y: number }> = [];
-    for (let y = 0; y < grid; y++) {
-      for (let x = 0; x < grid; x++) {
-        const isFinder =
-          (x < 3 && y < 3) || (x >= grid - 3 && y < 3) || (x < 3 && y >= grid - 3);
-        if (isFinder) {
-          const edge =
-            x === 0 ||
-            y === 0 ||
-            x === grid - 1 ||
-            y === grid - 1 ||
-            x === 2 ||
-            y === 2 ||
-            x === grid - 3 ||
-            y === grid - 3;
-          const center =
-            (x === 1 && y === 1) ||
-            (x === grid - 2 && y === 1) ||
-            (x === 1 && y === grid - 2);
-          if (edge || center) pts.push({ x, y });
-        } else {
-          const bit = ((hash >>> ((x * 7 + y * 13) % 24)) ^ (x * 3 + y * 5)) & 1;
-          if (bit === 1) pts.push({ x, y });
-        }
-      }
-    }
-    return pts;
-  }, [value]);
+type FriendExt = Friend & {
+  bio?: string;
+  removedByPeer?: boolean;
+  usageHeatmap?: {
+    series?: UsageHeatmapDay[];
+    activeDays?: number;
+    effectiveTokens?: number;
+    totalTokens?: number;
+    modelShares?: Array<{ model: string; pct?: number; sharePct?: number; tokens?: number; turns?: number }>;
+  } | null;
+};
 
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 9 9"
-      style={{
-        borderRadius: 8,
-        background: "#FFFFFF",
-        padding: 4,
-        border: "0.5px solid var(--m-border)",
-        flexShrink: 0,
-      }}
-      aria-label="Node QR"
-    >
-      {cells.map((c, idx) => (
-        <rect key={idx} x={c.x} y={c.y} width={0.92} height={0.92} rx={0.18} fill="#18181B" />
-      ))}
-    </svg>
-  );
+function truncateNodeId(id: string): string {
+  if (id.length <= 32) return id;
+  return `${id.slice(0, 18)}…${id.slice(-10)}`;
 }
 
 export interface MobileFriendProfileSheetProps {
   friend: Friend;
   api: MobileApiClient;
+  groups?: Group[];
+  /** @deprecated No longer displayed on friend card; kept optional for caller compatibility */
   engines?: EngineAccountStatus[];
   onOpenThread?: (threadId: string) => void;
   onClose: () => void;
@@ -567,19 +698,24 @@ export interface MobileFriendProfileSheetProps {
 export function MobileFriendProfileSheet({
   friend,
   api,
-  engines = [],
+  groups = [],
   onOpenThread,
   onClose,
 }: MobileFriendProfileSheetProps) {
   const [copied, setCopied] = useState(false);
-  const nodeId = friend.irohNodeId || friend.id;
-  const loggedInEngines = useMemo(() => engines.filter((e) => isEngineLoggedIn(e)), [engines]);
+  const friendExt = friend as FriendExt;
+  const isRemoved = Boolean(friendExt.removedByPeer || (friendExt.status as string) === "removed");
+  const sharedGroupCount = useMemo(
+    () => groups.filter((g) => (g.memberFriendIds ?? []).includes(friend.id)).length,
+    [groups, friend.id],
+  );
 
   const handleCopyNode = async () => {
+    if (!friendExt.irohNodeId) return;
     try {
-      await navigator.clipboard.writeText(nodeId);
+      await navigator.clipboard.writeText(friendExt.irohNodeId);
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1600);
+      window.setTimeout(() => setCopied(false), 1800);
     } catch {
       // ignore clipboard errors
     }
@@ -601,7 +737,7 @@ export function MobileFriendProfileSheet({
             padding: "4px 16px 8px",
           }}
         >
-          <span style={{ fontSize: 13, fontWeight: 600, color: "var(--m-ink-2)" }}>好友资料</span>
+          <span style={{ fontSize: 14, fontWeight: 600, color: "var(--m-ink)" }}>好友名片</span>
           <button
             type="button"
             aria-label="关闭"
@@ -625,168 +761,200 @@ export function MobileFriendProfileSheet({
         <div
           className="tp-scroll-y"
           style={{
-            padding: "4px 16px calc(20px + env(safe-area-inset-bottom, 0px))",
+            padding: "10px 16px calc(20px + env(safe-area-inset-bottom, 0px))",
+            background: "var(--m-cool-canvas)",
             display: "flex",
             flexDirection: "column",
-            gap: 14,
+            gap: 12,
           }}
         >
-          {/* 1. Avatar + Name + Bio */}
+          {/* 1. Identity Header (aligned with Desktop ProfileModal) */}
           <div
             style={{
               display: "flex",
-              flexDirection: "column",
               alignItems: "center",
-              textAlign: "center",
-              padding: "14px 14px 16px",
-              borderRadius: 20,
+              gap: 14,
+              padding: 16,
+              borderRadius: 16,
               background: "var(--m-surface)",
-              border: "0.5px solid var(--m-hairline)",
-              gap: 8,
+              border: "0.5px solid rgba(15, 23, 42, 0.08)",
             }}
           >
             <PersonAvatar
-              name={friend.name}
-              avatarUrl={resolveAuthedMediaUrl(friend.avatarUrl, api.baseUrl)}
-              size={68}
-              online={friend.status === "online"}
+              name={friendExt.name}
+              avatarUrl={resolveAuthedMediaUrl(friendExt.avatarUrl, api.baseUrl)}
+              size={60}
             />
-            <div>
-              <div style={{ fontSize: 18, fontWeight: 620, color: "var(--m-ink)" }}>{friend.name}</div>
-              <div style={{ fontSize: 12.5, color: "var(--m-ink-3)", marginTop: 3 }}>
-                {friend.note || (friend.status === "online" ? "当前在线" : "离线")}
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <span
+                  style={{
+                    fontSize: 17,
+                    fontWeight: 600,
+                    color: "var(--m-ink)",
+                    letterSpacing: "-0.015em",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                  }}
+                >
+                  {friendExt.name}
+                </span>
+                <span
+                  title={friendExt.status === "online" ? "在线" : "离线"}
+                  style={{
+                    width: 8,
+                    height: 8,
+                    borderRadius: 999,
+                    flexShrink: 0,
+                    background:
+                      friendExt.status === "online" ? "var(--status-online, #22C55E)" : "var(--m-border)",
+                  }}
+                />
+              </div>
+              <p
+                style={{
+                  margin: "4px 0 0",
+                  fontSize: 12.5,
+                  lineHeight: 1.5,
+                  color: friendExt.bio ? "var(--m-ink-2)" : "var(--m-ink-3)",
+                }}
+              >
+                {friendExt.bio || "对方暂未填写简介"}
+              </p>
+
+              {/* Compact Friend Meta: 备注 & 共同群聊数 */}
+              <div style={{ marginTop: 8, display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+                {friendExt.note ? (
+                  <span
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 4,
+                      borderRadius: 999,
+                      padding: "2px 8px",
+                      fontSize: 11,
+                      background: "var(--m-subtle)",
+                      border: "0.5px solid var(--m-hairline)",
+                      color: "var(--m-ink-2)",
+                    }}
+                  >
+                    <Tag size={10.5} style={{ color: "var(--m-ink-3)" }} />
+                    <span>备注：{friendExt.note}</span>
+                  </span>
+                ) : null}
+                <span
+                  className="tp-tabular"
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 4,
+                    borderRadius: 999,
+                    padding: "2px 8px",
+                    fontSize: 11,
+                    background: "var(--m-subtle)",
+                    border: "0.5px solid var(--m-hairline)",
+                    color: "var(--m-ink-2)",
+                  }}
+                >
+                  <Users size={10.5} style={{ color: "var(--m-ink-3)" }} />
+                  <span>共同群聊 {sharedGroupCount} 个</span>
+                </span>
               </div>
             </div>
-            {onOpenThread && friend.dmThreadId && (
+          </div>
+
+          {/* 2. Node ID */}
+          {friendExt.irohNodeId ? (
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 10,
+                padding: "10px 14px",
+                borderRadius: 16,
+                background: "var(--m-surface)",
+                border: "0.5px solid rgba(15, 23, 42, 0.08)",
+              }}
+            >
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ fontSize: 11, color: "var(--m-ink-3)" }}>节点 ID</div>
+                <div
+                  style={{
+                    fontSize: 12,
+                    color: "var(--m-ink)",
+                    fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                    marginTop: 2,
+                  }}
+                  title={friendExt.irohNodeId}
+                >
+                  {truncateNodeId(friendExt.irohNodeId)}
+                </div>
+              </div>
               <button
                 type="button"
-                onClick={() => {
-                  onClose();
-                  onOpenThread(friend.dmThreadId!);
-                }}
+                onClick={() => void handleCopyNode()}
                 className="tp-tap"
                 style={{
-                  marginTop: 4,
-                  height: 36,
-                  minHeight: 36,
-                  padding: "0 18px",
+                  height: 28,
+                  minHeight: 28,
+                  padding: "0 10px",
                   borderRadius: 999,
-                  border: "none",
-                  background: "var(--m-capsule-bg)",
-                  color: "var(--m-capsule-ink)",
-                  fontSize: 13,
-                  fontWeight: 550,
-                  gap: 6,
-                }}
-              >
-                <MessageSquare size={14} />
-                <span>发消息</span>
-              </button>
-            )}
-          </div>
-
-          {/* 2. Node ID & QR Code */}
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: 12,
-              padding: "12px 14px",
-              borderRadius: 18,
-              background: "var(--m-surface)",
-              border: "0.5px solid var(--m-hairline)",
-            }}
-          >
-            <CompactNodeQr value={nodeId} size={54} />
-            <div style={{ flex: 1, minWidth: 0 }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 11.5, fontWeight: 600, color: "var(--m-ink-2)" }}>
-                <QrCode size={12.5} />
-                <span>Node ID</span>
-              </div>
-              <div
-                style={{
+                  border: "0.5px solid var(--m-border)",
+                  background: "var(--m-canvas)",
+                  color: "var(--m-ink)",
                   fontSize: 11.5,
-                  color: "var(--m-ink-3)",
-                  fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                  whiteSpace: "nowrap",
-                  marginTop: 4,
+                  fontWeight: 550,
+                  gap: 4,
+                  flexShrink: 0,
                 }}
               >
-                {nodeId}
-              </div>
+                {copied ? <Check size={12} /> : <Copy size={12} />}
+                <span>{copied ? "已复制" : "复制"}</span>
+              </button>
             </div>
+          ) : null}
+
+          {/* 3 & 4. 3pace Token Activity & Model Usage Share (only if shared by peer) */}
+          {friendExt.usageHeatmap ? (
+            <MobileThreePaceActivitySection
+              skipLocalFetch
+              externalData={friendExt.usageHeatmap}
+              activityTitle="3pace Token 活跃度"
+              modelsTitle="模型用量占比"
+            />
+          ) : null}
+
+          {/* Primary Action: Send Message */}
+          {onOpenThread && friendExt.dmThreadId && !isRemoved ? (
             <button
               type="button"
-              onClick={() => void handleCopyNode()}
+              onClick={() => {
+                onClose();
+                onOpenThread(friendExt.dmThreadId!);
+              }}
               className="tp-tap"
               style={{
-                height: 32,
-                minHeight: 32,
-                padding: "0 10px",
-                borderRadius: 999,
-                border: "1px solid var(--m-border)",
-                background: "var(--m-canvas)",
-                color: copied ? "#16A34A" : "var(--m-ink-2)",
-                fontSize: 11.5,
-                fontWeight: 550,
-                gap: 4,
-                flexShrink: 0,
+                width: "100%",
+                height: 44,
+                minHeight: 44,
+                borderRadius: 16,
+                border: "none",
+                background: "var(--m-capsule-bg)",
+                color: "var(--m-capsule-ink)",
+                fontSize: 14.5,
+                fontWeight: 600,
+                gap: 7,
               }}
             >
-              {copied ? <Check size={12} /> : <Copy size={12} />}
-              <span>{copied ? "已复制" : "复制"}</span>
+              <MessageSquare size={15} />
+              <span>发消息</span>
             </button>
-          </div>
-
-          {/* 3. 3pace-only Token Heatmap squares (scope=3pace) */}
-          <MobileUsageHeatmapCard
-            api={api}
-            fixedScope="3pace"
-            title="3pace Token 用量"
-          />
-
-          {/* 4. Logged-In Models + Usage Share */}
-          {loggedInEngines.length > 0 && (
-            <section
-              style={{
-                borderRadius: 18,
-                background: "var(--m-surface)",
-                border: "0.5px solid var(--m-hairline)",
-                padding: 14,
-                display: "flex",
-                flexDirection: "column",
-                gap: 8,
-              }}
-            >
-              <div style={{ fontSize: 13, fontWeight: 600, color: "var(--m-ink)" }}>已接入模型</div>
-              <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-                {loggedInEngines.map((eng, idx) => {
-                  const brand = engineToBrand(eng.engine);
-                  return (
-                    <span
-                      key={`${eng.engine}-${idx}`}
-                      style={{
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: 5,
-                        padding: "5px 10px",
-                        borderRadius: 999,
-                        background: "var(--m-subtle)",
-                        fontSize: 12,
-                        fontWeight: 500,
-                        color: "var(--m-ink)",
-                      }}
-                    >
-                      {brand && <BrandLogoIcon brand={brand} size={13} />}
-                      <span>{eng.label || (brand ? brandDisplayName(brand) : eng.engine)}</span>
-                    </span>
-                  );
-                })}
-              </div>
-            </section>
-          )}
+          ) : null}
         </div>
       </div>
     </div>

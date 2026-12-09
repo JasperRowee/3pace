@@ -44,6 +44,7 @@ import { externalizeInlineAvatar } from "../attachments.ts";
 import { renderBotAvatarSvg } from "../avatar-svg.ts";
 import {
   dispatchIncomingPeerMessageToLocalBots,
+  executeGreenlightedPlanForBot,
   pickMessageForBot,
   type P2pBotTurnStatusPayload,
   type P2pBotTurnStatusStep,
@@ -78,6 +79,19 @@ import {
   type ScreenCaptureResult,
 } from "../runtime/remote-control.ts";
 import { type IrohP2pEngine, parsePeerCard } from "./iroh.ts";
+
+/**
+ * Local-Bot Authority Iron Rule:
+ * Returns true when `msg` is a bot message owned by a local (non-remote-friend) bot.
+ * Incoming P2P sync MUST NEVER overwrite liveTaskCard, text, toolCalls, or streaming on such messages.
+ */
+export function isLocalOwnedBotMessage(
+  snap: { bots: ReadonlyArray<Pick<Bot, "id" | "isRemoteFriendBot">> },
+  msg: Pick<Message, "role" | "senderBotId"> | null | undefined,
+): boolean {
+  if (!msg || msg.role !== "bot" || !msg.senderBotId) return false;
+  return snap.bots.some((b) => b.id === msg.senderBotId && b.isRemoteFriendBot !== true);
+}
 
 const REMOTE_CONTROL_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 const REMOTE_BOT_BUSY_TTL_MS = 5 * 60 * 1000;
@@ -6565,7 +6579,7 @@ export class P2pSyncCoordinator {
     }
 
     if (greenlight) {
-      unlockThreadOneShotGreenlight(this.store, resolvedThread.id);
+      unlockThreadOneShotGreenlight(this.store, resolvedThread.id, localBot.id);
     }
 
     const threadMsgs = snap.messagesByThread[resolvedThread.id] ?? [];
@@ -6577,7 +6591,11 @@ export class P2pSyncCoordinator {
       return { ok: false, error: `No target message found in thread ${resolvedThread.id}` };
     }
 
-    pickMessageForBot(this.store, resolvedThread.id, targetMsg.id, localBot.id);
+    if (greenlight) {
+      executeGreenlightedPlanForBot(this.store, resolvedThread.id, targetMsg.id, localBot.id);
+    } else {
+      pickMessageForBot(this.store, resolvedThread.id, targetMsg.id, localBot.id);
+    }
     return {
       ok: true,
       threadId: resolvedThread.id,
@@ -6604,18 +6622,71 @@ export class P2pSyncCoordinator {
         staleIds.push(bot.id);
       }
     }
-    if (staleIds.length === 0) return [];
-    const staleSet = new Set(staleIds);
-    this.store.mutate("p2p_remote_bot_ttl_reset", (s) => {
-      for (const b of s.bots) {
-        if (!staleSet.has(b.id)) continue;
-        b.busy = false;
-        b.turnPhase = "idle";
-        b.activeThreadId = null;
-        b.currentActivity = null;
-        this.lastRemoteStatusAt.delete(b.id);
-      }
-    });
+    if (staleIds.length > 0) {
+      const staleSet = new Set(staleIds);
+      this.store.mutate("p2p_remote_bot_ttl_reset", (s) => {
+        for (const b of s.bots) {
+          if (!staleSet.has(b.id)) continue;
+          b.busy = false;
+          b.turnPhase = "idle";
+          b.activeThreadId = null;
+          b.currentActivity = null;
+          this.lastRemoteStatusAt.delete(b.id);
+        }
+      });
+    }
+
+    // Idle sweep: heal any local bot message whose liveTaskCard is stuck in "running"
+    // while streaming !== true, the bot is not busy, and no running TaskLine exists for it.
+    const snapAfter = this.store.getSnapshot();
+    const hasStaleLocalZombieCard = Object.values(snapAfter.messagesByThread).some((list) =>
+      list.some((raw) => {
+        const m = raw as Message & { streaming?: boolean };
+        if (m.streaming === true || m.liveTaskCard?.phase !== "running") return false;
+        if (!isLocalOwnedBotMessage(snapAfter, m)) return false;
+        const ownerBot = snapAfter.bots.find((b) => b.id === m.senderBotId);
+        if (ownerBot?.busy === true) return false;
+        const hasRunningTaskLine = (snapAfter.taskLines ?? []).some(
+          (tl) =>
+            tl.status === "running" &&
+            (tl.cardMessageId === m.id || (m.liveTaskCard?.taskLineId && tl.id === m.liveTaskCard.taskLineId)),
+        );
+        return !hasRunningTaskLine;
+      }),
+    );
+    if (hasStaleLocalZombieCard) {
+      this.store.mutate("local_zombie_live_task_card_settled", (s, helpers) => {
+        for (const list of Object.values(s.messagesByThread)) {
+          for (const raw of list) {
+            const m = raw as Message & { streaming?: boolean };
+            if (m.streaming === true || m.liveTaskCard?.phase !== "running") continue;
+            if (!isLocalOwnedBotMessage(s, m)) continue;
+            const ownerBot = s.bots.find((b) => b.id === m.senderBotId);
+            if (ownerBot?.busy === true) continue;
+            const hasRunningTaskLine = (s.taskLines ?? []).some(
+              (tl) =>
+                tl.status === "running" &&
+                (tl.cardMessageId === m.id || (m.liveTaskCard?.taskLineId && tl.id === m.liveTaskCard.taskLineId)),
+            );
+            if (hasRunningTaskLine) continue;
+            const isStopped = (m.text || "").includes("已手动停止");
+            const nextPhase = isStopped ? ("cancelled" as const) : ("completed" as const);
+            const stepFinalStatus = isStopped ? ("failed" as const) : ("done" as const);
+            m.liveTaskCard = {
+              ...m.liveTaskCard,
+              phase: nextPhase,
+              updatedAt: isStopped ? (m.liveTaskCard.updatedAt ?? m.createdAt ?? nowMs) : nowMs,
+              steps: (m.liveTaskCard.steps ?? []).map((st) =>
+                st.status === "running"
+                  ? { ...st, status: stepFinalStatus, completedAt: st.completedAt ?? nowMs }
+                  : st,
+              ),
+            };
+            helpers.emitMessage(m);
+          }
+        }
+      });
+    }
     return staleIds;
   }
 
@@ -6884,10 +6955,7 @@ export class P2pSyncCoordinator {
           (matchedBot && matchedBot.isRemoteFriendBot !== true) ||
             (incomingBotId &&
               snap.bots.some((b) => b.id === incomingBotId && b.isRemoteFriendBot !== true)) ||
-            (target &&
-              target.role === "bot" &&
-              Boolean(target.senderBotId) &&
-              snap.bots.some((b) => b.id === target!.senderBotId && b.isRemoteFriendBot !== true)),
+            isLocalOwnedBotMessage(snap, target),
         );
 
         if (!alreadyHasFinalReply && !target && !isLocalOwnedBotMsg) {
@@ -7004,11 +7072,7 @@ export class P2pSyncCoordinator {
           if (matches.length === 0) continue;
           const ghostIdsToRemove = new Set<string>();
           for (const existing of matches) {
-            const isLocalOwnedBotMsg =
-              existing.role === "bot" &&
-              Boolean(existing.senderBotId) &&
-              snap.bots.some((b) => b.id === existing.senderBotId && b.isRemoteFriendBot !== true);
-            if (isLocalOwnedBotMsg) continue;
+            if (isLocalOwnedBotMessage(snap, existing)) continue;
             if (existing.id.startsWith("p2p_live_") && !(existing.text || "").trim()) {
               ghostIdsToRemove.add(existing.id);
               removedGhostIds.push({ threadId: tid, messageId: existing.id });
@@ -8824,15 +8888,17 @@ export class P2pSyncCoordinator {
         const incomingToolCalls = incomingExt.toolCalls;
         const existingToolCalls = existingExt.toolCalls;
         const incomingIsRemoteBot = msg.role === "bot" || Boolean(msg.senderBotId);
+        const existingIsLocalOwnedBot = isLocalOwnedBotMessage(currentSnap, existingAuthorizedMsg);
         const isRicherOrUpdated =
-          (msg.text || "").trim().length > (existingAuthorizedMsg.text || "").trim().length ||
-          (existingExt.streaming === true && incomingExt.streaming !== true) ||
-          (incomingIsRemoteBot && existingAuthorizedMsg.isRemoteFriend === true) ||
+          (!existingIsLocalOwnedBot &&
+            ((msg.text || "").trim().length > (existingAuthorizedMsg.text || "").trim().length ||
+              (existingExt.streaming === true && incomingExt.streaming !== true) ||
+              (incomingIsRemoteBot && existingAuthorizedMsg.isRemoteFriend === true) ||
+              (incomingToolCalls?.length ?? 0) > (existingToolCalls?.length ?? 0) ||
+              (Boolean(msg.liveTaskCard) && !existingAuthorizedMsg.liveTaskCard))) ||
           (msg.attachments?.length ?? 0) > (existingAuthorizedMsg.attachments?.length ?? 0) ||
-          (incomingToolCalls?.length ?? 0) > (existingToolCalls?.length ?? 0) ||
           (msg.docRefs?.length ?? 0) > (existingAuthorizedMsg.docRefs?.length ?? 0) ||
           (Boolean(msg.actionCard) && !existingAuthorizedMsg.actionCard) ||
-          (Boolean(msg.liveTaskCard) && !existingAuthorizedMsg.liveTaskCard) ||
           (Boolean(msg.blindResult) && !existingAuthorizedMsg.blindResult);
 
         if (isRicherOrUpdated) {
@@ -8854,10 +8920,9 @@ export class P2pSyncCoordinator {
             if (!target) return null;
 
             const targetExt = target as Message & { streaming?: boolean; toolCalls?: unknown[] };
+            const isLocalOwnedBot = isLocalOwnedBotMessage(snap, target);
             const isLocalOwnedMsg =
-              (target.role === "bot" &&
-                Boolean(target.senderBotId) &&
-                snap.bots.some((b) => b.id === target.senderBotId && b.isRemoteFriendBot !== true)) ||
+              isLocalOwnedBot ||
               (target.role === "user" &&
                 target.isRemoteFriend !== true &&
                 (!target.senderUserId || target.senderUserId === "me" || target.senderUserId === snap.me.id));
@@ -8866,18 +8931,20 @@ export class P2pSyncCoordinator {
             if (!isLocalOwnedMsg && incomingTextTrim.length > targetTextTrim.length) {
               target.text = msg.text;
             }
-            if (incomingIsRemoteBot) {
-              target.isRemoteFriend = false;
-              targetExt.streaming = false;
-            } else if (incomingExt.streaming !== undefined) {
-              targetExt.streaming = incomingExt.streaming;
-            } else if (targetExt.streaming === true) {
-              targetExt.streaming = false;
+            if (!isLocalOwnedBot) {
+              if (incomingIsRemoteBot) {
+                target.isRemoteFriend = false;
+                targetExt.streaming = false;
+              } else if (incomingExt.streaming !== undefined) {
+                targetExt.streaming = incomingExt.streaming;
+              } else if (targetExt.streaming === true) {
+                targetExt.streaming = false;
+              }
             }
             if (hydratedAttachments && hydratedAttachments.length > (target.attachments?.length ?? 0)) {
               target.attachments = hydratedAttachments;
             }
-            if (Array.isArray(incomingToolCalls) && incomingToolCalls.length >= (targetExt.toolCalls?.length ?? 0)) {
+            if (!isLocalOwnedBot && Array.isArray(incomingToolCalls) && incomingToolCalls.length >= (targetExt.toolCalls?.length ?? 0)) {
               targetExt.toolCalls = incomingToolCalls;
             }
             if (Array.isArray(msg.docRefs) && msg.docRefs.length > 0) {
@@ -8893,11 +8960,13 @@ export class P2pSyncCoordinator {
               target.docRefs = Array.from(mergedById.values()).slice(0, 20);
             }
             if (msg.actionCard) target.actionCard = mergeIncomingActionCard(target.actionCard, msg.actionCard);
-            if (msg.liveTaskCard) {
-              target.liveTaskCard = msg.liveTaskCard;
-              target.kind = "task_card";
-            } else if (msg.kind === "task_card") {
-              target.kind = "task_card";
+            if (!isLocalOwnedBot) {
+              if (msg.liveTaskCard) {
+                target.liveTaskCard = msg.liveTaskCard;
+                target.kind = "task_card";
+              } else if (msg.kind === "task_card") {
+                target.kind = "task_card";
+              }
             }
             if (msg.blindResult !== undefined) target.blindResult = msg.blindResult;
             if (Array.isArray(msg.reactions)) {
@@ -8967,15 +9036,17 @@ export class P2pSyncCoordinator {
         const incomingDocRefsChanged =
           Array.isArray(msg.docRefs) &&
           JSON.stringify(msg.docRefs) !== JSON.stringify(existingAuthorizedMsg.docRefs ?? []);
+        const existingIsLocalOwnedBot = isLocalOwnedBotMessage(currentSnap, existingAuthorizedMsg);
         const incomingCardChanged =
-          (msg.liveTaskCard && JSON.stringify(msg.liveTaskCard) !== JSON.stringify(existingAuthorizedMsg.liveTaskCard)) ||
+          (!existingIsLocalOwnedBot &&
+            ((msg.liveTaskCard && JSON.stringify(msg.liveTaskCard) !== JSON.stringify(existingAuthorizedMsg.liveTaskCard)) ||
+              (Boolean(msg.text?.trim()) && msg.text !== existingAuthorizedMsg.text) ||
+              incomingToolCallsChanged)) ||
           (msg.actionCard &&
             JSON.stringify(stripApproverOnlyActionCardFields(msg.actionCard)) !==
               JSON.stringify(stripApproverOnlyActionCardFields(existingAuthorizedMsg.actionCard))) ||
           (msg.blindResult !== undefined &&
             JSON.stringify(msg.blindResult) !== JSON.stringify(existingAuthorizedMsg.blindResult)) ||
-          (Boolean(msg.text?.trim()) && msg.text !== existingAuthorizedMsg.text) ||
-          incomingToolCallsChanged ||
           incomingDocRefsChanged ||
           incomingReactionsChanged;
         if (incomingCardChanged) {
@@ -8993,15 +9064,18 @@ export class P2pSyncCoordinator {
             const targetList = snap.messagesByThread[existingAuthorizedThreadId!];
             const target = targetList?.find((m) => m.id === msg.id);
             if (!target) return;
-            if (msg.liveTaskCard) {
-              target.liveTaskCard = msg.liveTaskCard;
-              target.kind = "task_card";
-            } else if (msg.kind === "task_card") {
-              target.kind = "task_card";
+            const isLocalOwnedBot = isLocalOwnedBotMessage(snap, target);
+            if (!isLocalOwnedBot) {
+              if (msg.liveTaskCard) {
+                target.liveTaskCard = msg.liveTaskCard;
+                target.kind = "task_card";
+              } else if (msg.kind === "task_card") {
+                target.kind = "task_card";
+              }
             }
             if (msg.actionCard) target.actionCard = mergeIncomingActionCard(target.actionCard, msg.actionCard);
             if (msg.blindResult !== undefined) target.blindResult = msg.blindResult;
-            if (Array.isArray(incomingToolCalls)) {
+            if (!isLocalOwnedBot && Array.isArray(incomingToolCalls)) {
               (target as Message & { toolCalls?: unknown[] }).toolCalls = incomingToolCalls;
             }
             if (Array.isArray(msg.docRefs) && msg.docRefs.length > 0) {
@@ -9018,9 +9092,7 @@ export class P2pSyncCoordinator {
             }
             let textUpdated = false;
             const isLocalOwnedMsg =
-              (target.role === "bot" &&
-                Boolean(target.senderBotId) &&
-                snap.bots.some((b) => b.id === target.senderBotId && b.isRemoteFriendBot !== true)) ||
+              isLocalOwnedBot ||
               (target.role === "user" &&
                 target.isRemoteFriend !== true &&
                 (!target.senderUserId || target.senderUserId === "me" || target.senderUserId === snap.me.id));

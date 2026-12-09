@@ -10,7 +10,7 @@ import {
   type LiveSiteData,
 } from "../config/site.ts";
 import { useLang } from "../i18n/useLang.ts";
-import { RealBotAvatar, V4_BOT_ROSTER } from "../components/RealAvatars.tsx";
+import { LIVING_CAST, RealBotAvatar } from "../components/RealAvatars.tsx";
 import { SiteFooter } from "../components/SiteFooter.tsx";
 import { SiteHeader } from "../components/SiteHeader.tsx";
 
@@ -135,8 +135,8 @@ export function EditorsPage() {
                 <div>
                   <div className="ep-entry-head">
                     <RealBotAvatar
-                      bot={V4_BOT_ROSTER[ed.botShape]}
-                      size={44}
+                      bot={LIVING_CAST[ed.castKey]}
+                      size={46}
                       state="idle"
                       interactive={true}
                       playing={true}

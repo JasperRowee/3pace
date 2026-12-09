@@ -1,4 +1,4 @@
-import type { ThreePaceShape } from "../lib/avatarTokens.ts";
+import type { LivingCastKey } from "../components/RealAvatars.tsx";
 
 export type EditorPhase = "phase1" | "phase2" | "phase3";
 
@@ -9,7 +9,7 @@ export interface EditorSpec {
   phase: EditorPhase;
   statusZh: string;
   statusEn: string;
-  botShape: ThreePaceShape;
+  castKey: LivingCastKey;
   titleZh: string;
   titleEn: string;
   taglineZh: string;
@@ -84,7 +84,7 @@ export const EDITOR_SPECS: readonly EditorSpec[] = [
     phase: "phase1",
     statusZh: "Phase 1 · 首批验收",
     statusEn: "Phase 1 · First Wave",
-    botShape: "mochi",
+    castKey: "docs",
     titleZh: "协作文档",
     titleEn: "Rich Docs",
     taglineZh: "居中阅读流、块级大纲与画布原位 Inline Diff",
@@ -127,7 +127,7 @@ export const EDITOR_SPECS: readonly EditorSpec[] = [
     phase: "phase1",
     statusZh: "Phase 1 · 首批验收",
     statusEn: "Phase 1 · First Wave",
-    botShape: "rocket",
+    castKey: "architect",
     titleZh: "代码 IDE 与沙盒",
     titleEn: "Code IDE & Sandbox",
     taglineZh: "轻量高帧编辑、真交互终端与多 Agent Worktree 审阅",
@@ -160,7 +160,7 @@ export const EDITOR_SPECS: readonly EditorSpec[] = [
     phase: "phase1",
     statusZh: "Phase 1 · 首批验收",
     statusEn: "Phase 1 · First Wave",
-    botShape: "clover",
+    castKey: "vault",
     titleZh: "统一文件托管中心",
     titleEn: "Unified File Vault",
     taglineZh: "托管文件仓与本机目录合一，FTS5 毫秒检索与精细权限",
@@ -193,7 +193,7 @@ export const EDITOR_SPECS: readonly EditorSpec[] = [
     phase: "phase1",
     statusZh: "Phase 1/3 · 滚动验收",
     statusEn: "Phase 1/3 · Rolling",
-    botShape: "puffer",
+    castKey: "pdf",
     titleZh: "PDF 批注与合同排版",
     titleEn: "PDF Annotation & Templates",
     taglineZh: "真实文本层多页虚拟渲染 + 独立批注层 + 变量模板出片",
@@ -225,7 +225,7 @@ export const EDITOR_SPECS: readonly EditorSpec[] = [
     phase: "phase2",
     statusZh: "Phase 2 · 验收后点亮",
     statusEn: "Phase 2 · Unlock on QA",
-    botShape: "gem",
+    castKey: "sheet",
     titleZh: "专业电子表格",
     titleEn: "Spreadsheets",
     taglineZh: "Canvas 虚拟网格、完整 Excel 公式与单元格级幽灵 Diff",
@@ -257,7 +257,7 @@ export const EDITOR_SPECS: readonly EditorSpec[] = [
     phase: "phase2",
     statusZh: "Phase 2 · 验收后点亮",
     statusEn: "Phase 2 · Unlock on QA",
-    botShape: "cloud",
+    castKey: "board",
     titleZh: "自由无限白板",
     titleEn: "Infinite Board",
     taglineZh: "60fps 无界画布、群聊收敛成图与 AI 虚线幽灵层落图",
@@ -289,7 +289,7 @@ export const EDITOR_SPECS: readonly EditorSpec[] = [
     phase: "phase2",
     statusZh: "Phase 2 · 验收后点亮",
     statusEn: "Phase 2 · Unlock on QA",
-    botShape: "bunny",
+    castKey: "designer",
     titleZh: "UI 矢量画布与图片精修",
     titleEn: "Vector Design & Image",
     taglineZh: "真实 2D 矢量场景图 + 本机字体 + 涂抹蒙版图片编辑",
@@ -321,7 +321,7 @@ export const EDITOR_SPECS: readonly EditorSpec[] = [
     phase: "phase2",
     statusZh: "Phase 2 · 验收后点亮",
     statusEn: "Phase 2 · Unlock on QA",
-    botShape: "crown",
+    castKey: "designer",
     titleZh: "矢量幻灯片 PPT",
     titleEn: "Vector Slides",
     taglineZh: "复用统一 2D 矢量内核，支持逐页缩略图 Diff 与标准 .pptx 导出",
@@ -353,7 +353,7 @@ export const EDITOR_SPECS: readonly EditorSpec[] = [
     phase: "phase3",
     statusZh: "Phase 3 · 专业出片",
     statusEn: "Phase 3 · Pro Studio",
-    botShape: "flame",
+    castKey: "media",
     titleZh: "音视频剪辑与 AI 导演台",
     titleEn: "Media & AI Director",
     taglineZh: "真音轨波形多轨剪辑 + 逐字稿删字即剪 + 脚本化 AI 导演双模式",

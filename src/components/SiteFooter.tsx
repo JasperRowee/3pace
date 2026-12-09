@@ -4,10 +4,10 @@ import { SITE_CONFIG } from "../config/site.ts";
 import { useIsMobile } from "../hooks/useIsMobile.ts";
 import type { Lang } from "../i18n/useLang.ts";
 import { ThreePaceWordmark } from "./BrandIcons.tsx";
-import { RealBotAvatar, V4_BOT_ROSTER } from "./RealAvatars.tsx";
+import { LIVING_CAST, RealBotAvatar, type LivingCastMember } from "./RealAvatars.tsx";
 
 interface FarewellMember {
-  bot: (typeof V4_BOT_ROSTER)[keyof typeof V4_BOT_ROSTER];
+  bot: LivingCastMember;
   desktopSize: number;
   mobileSize: number;
   offsetY: number;
@@ -17,41 +17,41 @@ interface FarewellMember {
 
 const FAREWELL_ROSTER: readonly FarewellMember[] = [
   {
-    bot: V4_BOT_ROSTER.snowman,
-    desktopSize: 40,
-    mobileSize: 38,
+    bot: LIVING_CAST.architect,
+    desktopSize: 44,
+    mobileSize: 40,
     offsetY: 4,
-    tiltDeg: -7,
+    tiltDeg: -6,
     showOnMobile: true,
   },
   {
-    bot: V4_BOT_ROSTER.blossom,
-    desktopSize: 46,
+    bot: LIVING_CAST.docs,
+    desktopSize: 48,
     mobileSize: 44,
     offsetY: -5,
     tiltDeg: 5,
     showOnMobile: true,
   },
   {
-    bot: V4_BOT_ROSTER.bell,
-    desktopSize: 38,
-    mobileSize: 38,
+    bot: LIVING_CAST.miniapp,
+    desktopSize: 42,
+    mobileSize: 40,
     offsetY: 6,
-    tiltDeg: -6,
+    tiltDeg: -5,
     showOnMobile: false,
   },
   {
-    bot: V4_BOT_ROSTER.heart,
-    desktopSize: 44,
-    mobileSize: 40,
+    bot: LIVING_CAST.router,
+    desktopSize: 46,
+    mobileSize: 42,
     offsetY: -3,
-    tiltDeg: 7,
+    tiltDeg: 6,
     showOnMobile: true,
   },
   {
-    bot: V4_BOT_ROSTER.onigiri,
-    desktopSize: 40,
-    mobileSize: 38,
+    bot: LIVING_CAST.remote,
+    desktopSize: 42,
+    mobileSize: 40,
     offsetY: 5,
     tiltDeg: -4,
     showOnMobile: false,

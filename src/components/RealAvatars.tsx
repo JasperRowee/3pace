@@ -1,13 +1,16 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  LIVING_PALETTES,
+  parseLivingAvatarSpec,
+  type LivingPaletteId,
+  type ThreePaceShape,
+} from "../lib/avatarTokens.ts";
 import {
   createThreePaceBotController,
   normalizeBotState,
   renderThreePaceBotSvg,
   renderThreePaceSilhouetteSvg,
-  resolveThreePaceColor,
-  resolveThreePaceShape,
   type ThreePaceBotController,
-  type ThreePaceShape,
 } from "../lib/threePaceBotEngine.ts";
 
 export interface DemoBot {
@@ -19,14 +22,252 @@ export interface DemoBot {
   model: string;
   ownerZh: string;
   ownerEn: string;
-  avatarShape: ThreePaceShape;
+  /** Encoded Living Shapes spec: "shape:pattern:acc1+acc2" */
+  avatarShape: string;
+  /** LivingPaletteId (e.g. "klein", "cyber", "aurora", "red", "matcha") */
   avatarColor: string;
 }
 
-/** Public demo bots powered by 3pace's V4 24-shape 3D quaternion+spring engine */
+export interface LivingCastMember {
+  id: string;
+  name: string;
+  labelZh: string;
+  labelEn: string;
+  roleZh: string;
+  roleEn: string;
+  avatarShape: string;
+  avatarColor: LivingPaletteId;
+  brand: "claude" | "openai" | "gemini" | "grok";
+  lineZh: string;
+  lineEn: string;
+}
+
+/**
+ * Curated 3pace Living Shapes Team Cast — powered 100% by the latest
+ * 8-shape × 14-pattern × 19-accessory × 24-palette engine from @3pace/ui.
+ */
+export const LIVING_CAST = {
+  architect: {
+    id: "living-architect",
+    name: "Architect",
+    labelZh: "架构师",
+    labelEn: "Architect",
+    roleZh: "系统架构与工作流",
+    roleEn: "Architecture & DAG",
+    avatarShape: "squircle:prism:glasses+headphones",
+    avatarColor: "klein",
+    brand: "claude",
+    lineZh: "刚把 3 路并行分支接入 Workflow Net，单测与类型检查全绿",
+    lineEn: "Wired 3 parallel branches into the Workflow Net—all checks green",
+  },
+  reviewer: {
+    id: "living-reviewer",
+    name: "Reviewer",
+    labelZh: "审校官",
+    labelEn: "Reviewer",
+    roleZh: "原位 Diff 与代码审校",
+    roleEn: "Inline Diff & Review",
+    avatarShape: "hex:diagonal:monocle+bowtie",
+    avatarColor: "cyber",
+    brand: "openai",
+    lineZh: "在 v0.5-release-plan.md 标出 2 处原位 Hunk Diff，等你逐块确认",
+    lineEn: "Proposed 2 inline hunk diffs in v0.5-release-plan.md for review",
+  },
+  docs: {
+    id: "living-docs",
+    name: "Editor",
+    labelZh: "文档主笔",
+    labelEn: "Docs",
+    roleZh: "协作文档与规范沉淀",
+    roleEn: "Docs & Specs",
+    avatarShape: "circle:wave:beret+scarf",
+    avatarColor: "red",
+    brand: "claude",
+    lineZh: "已紧跟你的手动修订补齐发布计划，并自动拍下快照 v13",
+    lineEn: "Followed your manual edit with structured specs & snapshot v13",
+  },
+  sentinel: {
+    id: "living-sentinel",
+    name: "Sentinel",
+    labelZh: "风控护栏",
+    labelEn: "Sentinel",
+    roleZh: "三层权限与写前拍板",
+    roleEn: "3-Tier Guardrails",
+    avatarShape: "arch:horizon:crown+shades",
+    avatarColor: "black",
+    brand: "claude",
+    lineZh: "拦截共享项目高危写入，已把改动范围与 P2P 对象列在审批卡",
+    lineEn: "Paused privileged write—scope & P2P audience shown in ActionCard",
+  },
+  router: {
+    id: "living-router",
+    name: "Router",
+    labelZh: "模型路由",
+    labelEn: "Model Lab",
+    roleZh: "盲测与智能派单路由",
+    roleEn: "Blind Arena & Routing",
+    avatarShape: "diamond:rings:antenna+star",
+    avatarColor: "aurora",
+    brand: "gemini",
+    lineZh: "按 6 大领域偏好路由任务，静态前缀 KV Cache 命中率 96.4%",
+    lineEn: "Routed tasks by domain win-rate with 96.4% KV prefix cache hit",
+  },
+  vault: {
+    id: "living-vault",
+    name: "Vault",
+    labelZh: "本地托管",
+    labelEn: "Vault",
+    roleZh: "内容寻址存储与 P2P",
+    roleEn: "Local Vault & Iroh",
+    avatarShape: "clover:checker:beanie+badge",
+    avatarColor: "matcha",
+    brand: "gemini",
+    lineZh: "文件落盘 ~/.3pace/objects/<sha256>，Iroh E2EE 仅同步 3 位队友",
+    lineEn: "Stored blobs in ~/.3pace/objects; Iroh E2EE synced to 3 peers",
+  },
+  miniapp: {
+    id: "living-miniapp",
+    name: "MiniApp",
+    labelZh: "小程序引擎",
+    labelEn: "MiniApps",
+    roleZh: "同源 HTML 小程序与 DOM",
+    roleEn: "Team MiniApps & DOM",
+    avatarShape: "scallop:sunrise:halo+blush",
+    avatarColor: "sakura",
+    brand: "openai",
+    lineZh: "通过 window.ThreePace.state 实时同步团队看板状态，不抢鼠标",
+    lineEn: "Synced shared MiniApp state over P2P with direct DOM control",
+  },
+  designer: {
+    id: "living-designer",
+    name: "Canvas",
+    labelZh: "矢量设计",
+    labelEn: "Vector UI",
+    avatarShape: "cloud:orb:beret+glasses",
+    roleZh: "UI 矢量画布与幻灯片",
+    roleEn: "Vector Design & Slides",
+    avatarColor: "violet",
+    brand: "claude",
+    lineZh: "在统一 2D 矢量内核生成对照画板，全部图层仍可 100% 手调",
+    lineEn: "Drafted a side-by-side vector frame—every layer stays editable",
+  },
+  sheet: {
+    id: "living-sheet",
+    name: "Ledger",
+    labelZh: "表格公式",
+    labelEn: "Sheets",
+    roleZh: "专业表格与跨表核算",
+    roleEn: "Spreadsheets & Formulas",
+    avatarShape: "squircle:quarter:tophat+tie",
+    avatarColor: "cyan",
+    brand: "openai",
+    lineZh: "核对 18 条跨表公式依赖，单元格幽灵 Diff 支持按列接受回滚",
+    lineEn: "Audited 18 cross-sheet formulas with cell-level ghost diffs",
+  },
+  inbox: {
+    id: "living-inbox",
+    name: "Triage",
+    labelZh: "收件箱降噪",
+    labelEn: "Inbox",
+    roleZh: "收件箱、邮件与全渠道",
+    roleEn: "Inbox & Mail Triage",
+    avatarShape: "circle:ribbon:headphones+blush",
+    avatarColor: "orange",
+    brand: "gemini",
+    lineZh: "过滤 148 条外部噪音，只把 2 条需拍板的邀请与邮件置顶",
+    lineEn: "Filtered 148 noisy alerts—pinned only 2 decisions in Inbox",
+  },
+  routine: {
+    id: "living-routine",
+    name: "Cron",
+    labelZh: "定时巡检",
+    labelEn: "Routines",
+    roleZh: "计划管理与定时任务",
+    roleEn: "Plans & Cron Routines",
+    avatarShape: "hex:stripes:cap+badge",
+    avatarColor: "yellow",
+    brand: "grok",
+    lineZh: "每日 09:00 本地时区自动巡检项目，0 Token 静默推送日报",
+    lineEn: "09:00 local cron audit complete—posted 0-token digest notice",
+  },
+  remote: {
+    id: "living-remote",
+    name: "Pocket",
+    labelZh: "随身接管",
+    labelEn: "Remote Mac",
+    roleZh: "iPhone 伴侣与 60fps 触控",
+    roleEn: "iPhone & 60fps Trackpad",
+    avatarShape: "diamond:split:shades+antenna",
+    avatarColor: "mint",
+    brand: "gemini",
+    lineZh: "12ms 局域网直连 Mac，手机审 Diff、听语音、指尖滑光标",
+    lineEn: "12ms LAN P2P link—review diffs, listen to voice, steer Mac cursor",
+  },
+  media: {
+    id: "living-media",
+    name: "Director",
+    labelZh: "音视频导演",
+    labelEn: "Media Studio",
+    roleZh: "多轨剪辑与逐字稿快剪",
+    roleEn: "Timeline & Transcript Cut",
+    avatarShape: "scallop:dots:headphones+star",
+    avatarColor: "lava",
+    brand: "grok",
+    lineZh: "Whisper 逐字稿删字即剪，自动裁掉 6 处停顿并烧录双语字幕",
+    lineEn: "Trimmed 6 pauses via Whisper transcript and synced captions",
+  },
+  connector: {
+    id: "living-connector",
+    name: "Bridge",
+    labelZh: "软件连接",
+    labelEn: "MCP & Apps",
+    roleZh: "MCP 与 Composio 应用连接",
+    roleEn: "MCP & External Apps",
+    avatarShape: "arch:arch:glasses+tie",
+    avatarColor: "indigo",
+    brand: "openai",
+    lineZh: "已桥接 GitHub、Linear、Mail 与自定义 MCP，全程走权限审计",
+    lineEn: "Bridged GitHub, Linear, Mail & MCP servers under ACL audit",
+  },
+  pdf: {
+    id: "living-pdf",
+    name: "Clause",
+    labelZh: "PDF 合同",
+    labelEn: "PDF & Contracts",
+    roleZh: "多页 PDF 批注与模板出片",
+    roleEn: "PDF Annotation & Output",
+    avatarShape: "clover:horizon:monocle+scarf",
+    avatarColor: "celadon",
+    brand: "claude",
+    lineZh: "解析 18 页合同 PDF，带精确页码引用抽出条款与可编辑表格",
+    lineEn: "Parsed 18-page contract PDF with page-cited table extraction",
+  },
+  board: {
+    id: "living-board",
+    name: "Sketch",
+    labelZh: "无限白板",
+    labelEn: "Board",
+    roleZh: "自由白板与幽灵层落图",
+    roleEn: "Infinite Board & Ghost Layer",
+    avatarShape: "cloud:wave:cap+bandaid",
+    avatarColor: "burgundy",
+    brand: "gemini",
+    lineZh: "把群聊架构讨论收敛成拓扑图，虚线幽灵层确认后一键落图",
+    lineEn: "Turned group architecture notes into a board ghost layer",
+  },
+} as const satisfies Record<string, LivingCastMember>;
+
+export type LivingCastKey = keyof typeof LIVING_CAST;
+
+export function getLivingPalettePrimary(paletteId: string): string {
+  const p = LIVING_PALETTES[paletteId as LivingPaletteId];
+  return p ? p.c1 : "#2563EB";
+}
+
+/* ── Backwards-compatible exports for any auxiliary legacy components ── */
 export const DEMO_BOTS: Record<"architect" | "reviewer" | "researcher" | "planner", DemoBot> = {
   architect: {
-    id: "3pace-v4-architect",
+    id: LIVING_CAST.architect.id,
     name: "Architect",
     roleZh: "系统架构",
     roleEn: "Architecture",
@@ -34,11 +275,11 @@ export const DEMO_BOTS: Record<"architect" | "reviewer" | "researcher" | "planne
     model: "Claude Fable 5.2",
     ownerZh: "Alex 的 Agent",
     ownerEn: "Alex's Agent",
-    avatarShape: "rocket",
-    avatarColor: "#6170F0",
+    avatarShape: LIVING_CAST.architect.avatarShape,
+    avatarColor: LIVING_CAST.architect.avatarColor,
   },
   reviewer: {
-    id: "3pace-v4-reviewer",
+    id: LIVING_CAST.reviewer.id,
     name: "Reviewer",
     roleZh: "代码审查",
     roleEn: "Code Review",
@@ -46,23 +287,23 @@ export const DEMO_BOTS: Record<"architect" | "reviewer" | "researcher" | "planne
     model: "GPT-6.2 Astra",
     ownerZh: "Mia 的 Agent",
     ownerEn: "Mia's Agent",
-    avatarShape: "penguin",
-    avatarColor: "#00897B",
+    avatarShape: LIVING_CAST.reviewer.avatarShape,
+    avatarColor: LIVING_CAST.reviewer.avatarColor,
   },
   researcher: {
-    id: "3pace-v4-researcher",
-    name: "Researcher",
-    roleZh: "长文档调研",
-    roleEn: "Research",
+    id: LIVING_CAST.router.id,
+    name: "Router",
+    roleZh: "模型与调研",
+    roleEn: "Routing & Research",
     brand: "gemini",
     model: "Gemini 4 Neon",
     ownerZh: "Alex 的 Agent",
     ownerEn: "Alex's Agent",
-    avatarShape: "puffer",
-    avatarColor: "#FF6700",
+    avatarShape: LIVING_CAST.router.avatarShape,
+    avatarColor: LIVING_CAST.router.avatarColor,
   },
   planner: {
-    id: "3pace-v4-sentinel",
+    id: LIVING_CAST.sentinel.id,
     name: "Sentinel",
     roleZh: "安全护栏",
     roleEn: "Guardrails",
@@ -70,78 +311,68 @@ export const DEMO_BOTS: Record<"architect" | "reviewer" | "researcher" | "planne
     model: "Claude Fable 5.2 Mini",
     ownerZh: "团队公共 Agent",
     ownerEn: "Team Agent",
-    avatarShape: "crown",
-    avatarColor: "#181A22",
+    avatarShape: LIVING_CAST.sentinel.avatarShape,
+    avatarColor: LIVING_CAST.sentinel.avatarColor,
   },
 };
 
-/** Full V4 24-shape helper palette for scattered page choreography */
 export const V4_BOT_ROSTER: Record<
-  ThreePaceShape,
-  { id: string; avatarShape: ThreePaceShape; avatarColor: string; labelZh: string; labelEn: string }
+  string,
+  { id: string; avatarShape: string; avatarColor: string; labelZh: string; labelEn: string }
 > = {
-  bear: { id: "v4-bear", avatarShape: "bear", avatarColor: "#936439", labelZh: "小熊", labelEn: "Bear" },
-  bunny: { id: "v4-bunny", avatarShape: "bunny", avatarColor: "#F06C94", labelZh: "兔子", labelEn: "Bunny" },
-  birdie: { id: "v4-birdie", avatarShape: "birdie", avatarColor: "#29B6F6", labelZh: "小鸟", labelEn: "Birdie" },
-  puffer: { id: "v4-puffer", avatarShape: "puffer", avatarColor: "#FF6700", labelZh: "河豚", labelEn: "Puffer" },
-  penguin: { id: "v4-penguin", avatarShape: "penguin", avatarColor: "#181A22", labelZh: "企鹅", labelEn: "Penguin" },
-  clover: { id: "v4-clover", avatarShape: "clover", avatarColor: "#2F9E44", labelZh: "四叶草", labelEn: "Clover" },
-  flame: { id: "v4-flame", avatarShape: "flame", avatarColor: "#FF263C", labelZh: "火焰", labelEn: "Flame" },
-  drop: { id: "v4-drop", avatarShape: "drop", avatarColor: "#1084FE", labelZh: "水滴", labelEn: "Drop" },
-  cloud: { id: "v4-cloud", avatarShape: "cloud", avatarColor: "#00BCA6", labelZh: "云朵", labelEn: "Cloud" },
-  blossom: { id: "v4-blossom", avatarShape: "blossom", avatarColor: "#FF8466", labelZh: "花朵", labelEn: "Blossom" },
-  pumpkin: { id: "v4-pumpkin", avatarShape: "pumpkin", avatarColor: "#FF6700", labelZh: "南瓜", labelEn: "Pumpkin" },
-  snowman: { id: "v4-snowman", avatarShape: "snowman", avatarColor: "#29B6F6", labelZh: "雪人", labelEn: "Snowman" },
-  ghost: { id: "v4-ghost", avatarShape: "ghost", avatarColor: "#9159FE", labelZh: "幽灵", labelEn: "Ghost" },
-  planet: { id: "v4-planet", avatarShape: "planet", avatarColor: "#6170F0", labelZh: "星球", labelEn: "Planet" },
-  star: { id: "v4-star", avatarShape: "star", avatarColor: "#D9A600", labelZh: "星星", labelEn: "Star" },
-  rocket: { id: "v4-rocket", avatarShape: "rocket", avatarColor: "#6170F0", labelZh: "火箭", labelEn: "Rocket" },
-  crown: { id: "v4-crown", avatarShape: "crown", avatarColor: "#D9A600", labelZh: "皇冠", labelEn: "Crown" },
-  orb: { id: "v4-orb", avatarShape: "orb", avatarColor: "#B08CFF", labelZh: "圆球", labelEn: "Orb" },
-  mochi: { id: "v4-mochi", avatarShape: "mochi", avatarColor: "#00897B", labelZh: "团子", labelEn: "Mochi" },
-  heart: { id: "v4-heart", avatarShape: "heart", avatarColor: "#FF309B", labelZh: "爱心", labelEn: "Heart" },
-  onigiri: { id: "v4-onigiri", avatarShape: "onigiri", avatarColor: "#181A22", labelZh: "饭团", labelEn: "Onigiri" },
-  candy: { id: "v4-candy", avatarShape: "candy", avatarColor: "#B04CD6", labelZh: "糖果", labelEn: "Candy" },
-  bell: { id: "v4-bell", avatarShape: "bell", avatarColor: "#FF9800", labelZh: "铃铛", labelEn: "Bell" },
-  gem: { id: "v4-gem", avatarShape: "gem", avatarColor: "#1084FE", labelZh: "宝石", labelEn: "Gem" },
+  bear: LIVING_CAST.sentinel,
+  bunny: LIVING_CAST.designer,
+  birdie: LIVING_CAST.reviewer,
+  puffer: LIVING_CAST.pdf,
+  penguin: LIVING_CAST.sheet,
+  clover: LIVING_CAST.vault,
+  flame: LIVING_CAST.media,
+  drop: LIVING_CAST.connector,
+  cloud: LIVING_CAST.board,
+  blossom: LIVING_CAST.miniapp,
+  pumpkin: LIVING_CAST.inbox,
+  snowman: LIVING_CAST.remote,
+  ghost: LIVING_CAST.router,
+  planet: LIVING_CAST.remote,
+  star: LIVING_CAST.router,
+  rocket: LIVING_CAST.architect,
+  crown: LIVING_CAST.sentinel,
+  orb: LIVING_CAST.miniapp,
+  mochi: LIVING_CAST.docs,
+  heart: LIVING_CAST.docs,
+  onigiri: LIVING_CAST.routine,
+  candy: LIVING_CAST.miniapp,
+  bell: LIVING_CAST.inbox,
+  gem: LIVING_CAST.sheet,
 };
 
-export const BOT_SHAPE_SHOWCASE = [
-  V4_BOT_ROSTER.planet,
-  V4_BOT_ROSTER.rocket,
-  V4_BOT_ROSTER.penguin,
-  V4_BOT_ROSTER.puffer,
-  V4_BOT_ROSTER.mochi,
-  V4_BOT_ROSTER.bunny,
-  V4_BOT_ROSTER.ghost,
-  V4_BOT_ROSTER.crown,
-].map((item) => ({
-  id: item.id,
-  shape: item.avatarShape,
-  color: item.avatarColor,
-  labelZh: item.labelZh,
-  labelEn: item.labelEn,
-}));
+export const BOT_SHAPE_SHOWCASE = Object.values(LIVING_CAST)
+  .slice(0, 8)
+  .map((item) => ({
+    id: item.id,
+    shape: item.avatarShape as ThreePaceShape,
+    color: item.avatarColor,
+    labelZh: item.labelZh,
+    labelEn: item.labelEn,
+  }));
 
-function resolveLook(bot: Pick<DemoBot, "id" | "avatarShape" | "avatarColor">) {
-  const shape = resolveThreePaceShape(bot.avatarShape, bot.id);
-  const { ink } = resolveThreePaceColor(bot.avatarColor, bot.id);
-  return { shape, ink };
-}
+const DEFAULT_FILL = 0.94;
 
 /**
- * 100% authentic 3pace V4 24-shape 3D quaternion+spring BotAvatar.
- * Built-in viewport observer pauses off-screen instances at 0% CPU automatically.
+ * 100% authentic 3pace Living Shapes BotAvatar (synced directly from @3pace/ui).
+ * - Zero-timer static SVG when paused or scrolled out of viewport (0% CPU)
+ * - Smooth 60fps liquid morphing via `setSpec` when shape/pattern/palette/accessories change
  */
 export function RealBotAvatar({
   bot,
-  size = 40,
+  size = 44,
   state = "idle",
   busy = false,
   followPointer = true,
   interactive = true,
   playing = true,
   observeViewport = true,
+  fill = DEFAULT_FILL,
   pokeKey,
   pokeKind = "bounce",
 }: {
@@ -153,6 +384,7 @@ export function RealBotAvatar({
   interactive?: boolean;
   playing?: boolean;
   observeViewport?: boolean;
+  fill?: number;
   pokeKey?: number;
   pokeKind?: "spin" | "nod" | "bounce";
 }) {
@@ -160,9 +392,13 @@ export function RealBotAvatar({
   const hostRef = useRef<HTMLDivElement | null>(null);
   const ctrlRef = useRef<ThreePaceBotController | null>(null);
   const [inView, setInView] = useState(true);
-  const look = resolveLook(bot);
-  const bleedSize = Math.round(size * 1.18);
+
+  const spec = useMemo(
+    () => parseLivingAvatarSpec(bot.avatarShape, bot.avatarColor, bot.id),
+    [bot.avatarShape, bot.avatarColor, bot.id],
+  );
   const normalizedState = normalizeBotState(state);
+  const accessoriesKey = spec.accessories.join("+");
 
   useEffect(() => {
     if (!observeViewport) {
@@ -185,21 +421,58 @@ export function RealBotAvatar({
 
   const activePlaying = playing && inView;
 
+  const staticSvg = useMemo(() => {
+    if (activePlaying) return "";
+    try {
+      return renderThreePaceBotSvg({
+        seed: bot.id,
+        shape: spec.shape,
+        pattern: spec.pattern,
+        accessories: spec.accessories,
+        accessory: spec.accessory,
+        glasses: spec.glasses,
+        color: spec.paletteId,
+        state: normalizedState,
+        size,
+        fill,
+      });
+    } catch {
+      return "";
+    }
+  }, [
+    activePlaying,
+    bot.id,
+    spec.shape,
+    spec.pattern,
+    accessoriesKey,
+    spec.accessory,
+    spec.glasses,
+    spec.paletteId,
+    normalizedState,
+    size,
+    fill,
+  ]);
+
   useEffect(() => {
     const el = hostRef.current;
-    if (!el) return;
+    if (!el || !activePlaying) return;
     el.replaceChildren();
     let ctrl: ThreePaceBotController | null = null;
     try {
       ctrl = createThreePaceBotController(el, {
         seed: bot.id,
-        shape: look.shape,
-        ink: look.ink,
+        shape: spec.shape,
+        pattern: spec.pattern,
+        palette: spec.palette,
+        accessories: spec.accessories,
+        accessory: spec.accessory,
+        glasses: spec.glasses,
+        ink: spec.palette.c1,
         state: normalizedState,
-        size: bleedSize,
-        fill: 0.62,
-        isStatic: !activePlaying,
-        followPointer: activePlaying && followPointer,
+        size,
+        fill,
+        isStatic: false,
+        followPointer,
         interactive,
       });
     } catch {
@@ -215,25 +488,52 @@ export function RealBotAvatar({
       }
       el.replaceChildren();
     };
+    // Live spec/size/state flow via setters below for 60fps liquid morphing
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bot.id, look.shape, look.ink, bleedSize, followPointer, interactive, activePlaying]);
+  }, [bot.id, activePlaying, followPointer, interactive, fill]);
 
   useEffect(() => {
+    if (!activePlaying) return;
+    try {
+      ctrlRef.current?.setSpec({
+        shape: spec.shape,
+        pattern: spec.pattern,
+        palette: spec.palette,
+        accessories: spec.accessories,
+        accessory: spec.accessory,
+        glasses: spec.glasses,
+      });
+    } catch {
+      // ignore
+    }
+  }, [activePlaying, spec.shape, spec.pattern, spec.palette, accessoriesKey, spec.accessory, spec.glasses]);
+
+  useEffect(() => {
+    if (!activePlaying) return;
+    try {
+      ctrlRef.current?.setSize(size);
+    } catch {
+      // ignore
+    }
+  }, [activePlaying, size]);
+
+  useEffect(() => {
+    if (!activePlaying) return;
     try {
       ctrlRef.current?.setState(normalizedState);
     } catch {
       // ignore
     }
-  }, [normalizedState]);
+  }, [activePlaying, normalizedState]);
 
   useEffect(() => {
-    if (!pokeKey) return;
+    if (!pokeKey || !activePlaying) return;
     try {
       ctrlRef.current?.poke(pokeKind);
     } catch {
       // ignore
     }
-  }, [pokeKey, pokeKind]);
+  }, [pokeKey, pokeKind, activePlaying]);
 
   return (
     <span
@@ -254,17 +554,31 @@ export function RealBotAvatar({
       }}
       aria-hidden="true"
     >
-      <div
-        ref={hostRef}
-        style={{
-          width: bleedSize,
-          height: bleedSize,
-          display: "inline-flex",
-          alignItems: "center",
-          justifyContent: "center",
-          pointerEvents: "none",
-        }}
-      />
+      {activePlaying ? (
+        <div
+          ref={hostRef}
+          style={{
+            width: size,
+            height: size,
+            display: "inline-flex",
+            alignItems: "center",
+            justifyContent: "center",
+            pointerEvents: "none",
+          }}
+        />
+      ) : (
+        <div
+          style={{
+            width: size,
+            height: size,
+            display: "inline-flex",
+            alignItems: "center",
+            justifyContent: "center",
+            pointerEvents: "none",
+          }}
+          dangerouslySetInnerHTML={{ __html: staticSvg }}
+        />
+      )}
       {busy && (
         <span
           className="busy-pulse-dot"
@@ -284,7 +598,7 @@ export function RealBotAvatar({
   );
 }
 
-/* ── Authentic 3pace SVG Cutout GroupAvatar (V4 Engine) ── */
+/* ── Authentic 3pace SVG Cutout GroupAvatar (Living Shapes Engine) ── */
 type Slot = { left: number; top: number; size: number };
 type Face = { slot: Slot; box: Slot; outline: string | null };
 
@@ -294,13 +608,13 @@ const PACK_SCALE: Record<2 | 3 | 4, number> = {
   3: 1 / (2 - OVERLAP),
   4: 1 / (2 - OVERLAP),
 };
-const MASCOT_FILL = 0.76;
+const MASCOT_FILL = 0.86;
 const CANON_ID = "__tp_web_ga__";
 
 function slotsFor(count: number, size: number): Slot[] {
   if (count <= 0) return [];
   if (count === 1) return [{ left: 0, top: 0, size }];
-  const pad = Math.max(2.5, Math.round(size * 0.095));
+  const pad = Math.max(2.5, Math.round(size * 0.08));
   const usable = Math.max(8, size - pad * 2);
   const shown = Math.min(count, 4) as 2 | 3 | 4;
   const face = Math.round(usable * PACK_SCALE[shown]);
@@ -324,18 +638,23 @@ const svgCache = new Map<string, string>();
 const outlineCache = new Map<string, string | null>();
 
 function getMascotSvg(bot: Pick<DemoBot, "id" | "avatarShape" | "avatarColor">, size: number, id: string): string {
-  const look = resolveLook(bot);
-  const key = JSON.stringify([bot.id, look.shape, look.ink, size]);
+  const spec = parseLivingAvatarSpec(bot.avatarShape, bot.avatarColor, bot.id);
+  const key = JSON.stringify([bot.id, spec.shape, spec.pattern, spec.paletteId, spec.accessories, size]);
   if (!svgCache.has(key)) {
     try {
       svgCache.set(
         key,
         renderThreePaceBotSvg({
           seed: bot.id,
-          shape: look.shape,
-          color: look.ink,
+          shape: spec.shape,
+          pattern: spec.pattern,
+          accessories: spec.accessories,
+          accessory: spec.accessory,
+          glasses: spec.glasses,
+          color: spec.paletteId,
           state: "idle",
           size,
+          fill: DEFAULT_FILL,
           id: CANON_ID,
         }),
       );
@@ -347,15 +666,15 @@ function getMascotSvg(bot: Pick<DemoBot, "id" | "avatarShape" | "avatarColor">, 
 }
 
 function getOutlineSvg(bot: Pick<DemoBot, "id" | "avatarShape" | "avatarColor">, size: number): string | null {
-  const look = resolveLook(bot);
-  const key = JSON.stringify([bot.id, look.shape, size]);
+  const spec = parseLivingAvatarSpec(bot.avatarShape, bot.avatarColor, bot.id);
+  const key = JSON.stringify([bot.id, spec.shape, size]);
   if (!outlineCache.has(key)) {
     try {
       outlineCache.set(
         key,
         renderThreePaceSilhouetteSvg({
           seed: bot.id,
-          shape: look.shape,
+          shape: spec.shape,
           size,
         }),
       );

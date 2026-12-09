@@ -12,7 +12,7 @@ export interface SiteHeaderProps {
   isDark?: boolean;
 }
 
-const SECTION_IDS = ["workspace", "editors", "arena", "mobile", "download"] as const;
+const SECTION_IDS = ["team-flow", "workspace", "engine-lab", "ecosystem", "security-remote", "download"] as const;
 
 export function SiteHeader({ activePage, lang, onToggleLang, siteData, isDark = false }: SiteHeaderProps) {
   const zh = lang === "zh";
@@ -53,11 +53,12 @@ export function SiteHeader({ activePage, lang, onToggleLang, siteData, isDark = 
   }, [drawerOpen]);
 
   const navItems: readonly { id: string; num: string; label: string; href: string }[] = [
-    { id: "workspace", num: "01", label: zh ? "文件与协作" : "Workspace", href: "./index.html#workspace" },
+    { id: "team-flow", num: "01", label: zh ? "团队与流程" : "Teams", href: "./index.html#team-flow" },
     { id: "editors", num: "02", label: zh ? "编辑器" : "Editors", href: "./editors.html" },
-    { id: "arena", num: "03", label: zh ? "盲测与底座" : "Models", href: "./index.html#arena" },
-    { id: "mobile", num: "04", label: zh ? "随身接管" : "Mobile", href: "./index.html#mobile" },
-    { id: "download", num: "05", label: zh ? "下载" : "Download", href: "./index.html#download" },
+    { id: "engine-lab", num: "03", label: zh ? "模型与缓存" : "Models", href: "./index.html#engine-lab" },
+    { id: "ecosystem", num: "04", label: zh ? "多元生态" : "Ecosystem", href: "./index.html#ecosystem" },
+    { id: "security-remote", num: "05", label: zh ? "安全与远程" : "Security", href: "./index.html#security-remote" },
+    { id: "download", num: "06", label: zh ? "下载" : "Download", href: "./index.html#download" },
   ];
 
   return (

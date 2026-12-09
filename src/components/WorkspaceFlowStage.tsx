@@ -7,7 +7,7 @@ import { useIsMobile } from "../hooks/useIsMobile.ts";
 import { useReveal } from "../hooks/useReveal.ts";
 import type { Lang } from "../i18n/useLang.ts";
 import { ClaudeLogo, OpenAiLogo } from "./BrandIcons.tsx";
-import { RealBotAvatar, V4_BOT_ROSTER } from "./RealAvatars.tsx";
+import { LIVING_CAST, RealBotAvatar, type LivingCastKey } from "./RealAvatars.tsx";
 
 type FlowStep = "vault" | "edit" | "diff" | "guard";
 type HunkDecision = "pending" | "accepted" | "rejected";
@@ -181,7 +181,7 @@ export function WorkspaceFlowStage({ lang }: { lang: Lang }) {
   const asideByStep: Record<
     FlowStep,
     {
-      bots: readonly ("mochi" | "rocket" | "birdie" | "crown" | "clover")[];
+      bots: readonly LivingCastKey[];
       headingZh: string;
       headingEn: string;
       copyZh: string;
@@ -191,7 +191,7 @@ export function WorkspaceFlowStage({ lang }: { lang: Lang }) {
     }
   > = {
     vault: {
-      bots: ["clover", "mochi"],
+      bots: ["vault", "docs"],
       headingZh: "文件托管在你电脑里，不是黑盒云盘。",
       headingEn: "Hosted on your Mac, not a black-box cloud.",
       copyZh:
@@ -210,7 +210,7 @@ export function WorkspaceFlowStage({ lang }: { lang: Lang }) {
       ],
     },
     edit: {
-      bots: ["mochi", "rocket"],
+      bots: ["docs", "architect"],
       headingZh: "先是一套真正好用的编辑器，再谈 AI。",
       headingEn: "Pro-grade editors first. AI second.",
       copyZh:
@@ -229,7 +229,7 @@ export function WorkspaceFlowStage({ lang }: { lang: Lang }) {
       ],
     },
     diff: {
-      bots: ["rocket", "birdie"],
+      bots: ["architect", "reviewer"],
       headingZh: "首屏的 AI 成员接力进场，改动落回原位。",
       headingEn: "Your AI team steps in with hunk-level inline diffs.",
       copyZh:
@@ -248,7 +248,7 @@ export function WorkspaceFlowStage({ lang }: { lang: Lang }) {
       ],
     },
     guard: {
-      bots: ["crown", "clover"],
+      bots: ["sentinel", "vault"],
       headingZh: "权限与同步边界，就在操作旁边说清楚。",
       headingEn: "Permissions and sync scope live right beside the action.",
       copyZh:
@@ -280,9 +280,9 @@ export function WorkspaceFlowStage({ lang }: { lang: Lang }) {
         {/* ── Act 2 · Single Project End-to-End Flow ── */}
         <div ref={headReveal.ref} className={`ws-header choreo-group ${headReveal.visible ? "is-in" : ""}`}>
           <p className="ws-eyebrow st-1">
-            <span className="ws-eyebrow-num">01</span>
+            <span className="ws-eyebrow-num">02</span>
             <span aria-hidden="true">·</span>
-            <span>{zh ? "文件托管与协同编辑" : "LOCAL FILE VAULT & COLLABORATION"}</span>
+            <span>{zh ? "集成编辑器与本地文件储存" : "INTEGRATED EDITORS & LOCAL STORAGE"}</span>
           </p>
 
           <h2 className="ws-title st-2">
@@ -554,8 +554,8 @@ export function WorkspaceFlowStage({ lang }: { lang: Lang }) {
                     <div className="ws-hunk-head">
                       <span className="ws-hunk-author">
                         <RealBotAvatar
-                          bot={V4_BOT_ROSTER.rocket}
-                          size={28}
+                          bot={LIVING_CAST.architect}
+                          size={30}
                           state={hunk1 === "accepted" ? "celebrate" : "writing"}
                           pokeKey={pokeTick}
                           pokeKind="bounce"
@@ -619,8 +619,8 @@ export function WorkspaceFlowStage({ lang }: { lang: Lang }) {
                     <div className="ws-hunk-head">
                       <span className="ws-hunk-author">
                         <RealBotAvatar
-                          bot={V4_BOT_ROSTER.birdie}
-                          size={28}
+                          bot={LIVING_CAST.reviewer}
+                          size={30}
                           state={hunk2 === "accepted" ? "celebrate" : "happy"}
                           pokeKey={pokeTick}
                           pokeKind="nod"
@@ -743,8 +743,8 @@ export function WorkspaceFlowStage({ lang }: { lang: Lang }) {
                 <div className="ws-guard-bar">
                   <div className={`ws-guard-status ${approved ? "is-approved" : ""}`}>
                     <RealBotAvatar
-                      bot={V4_BOT_ROSTER.crown}
-                      size={38}
+                      bot={LIVING_CAST.sentinel}
+                      size={40}
                       state={approved ? "celebrate" : "approval"}
                       pokeKey={pokeTick}
                       pokeKind="spin"
@@ -777,17 +777,17 @@ export function WorkspaceFlowStage({ lang }: { lang: Lang }) {
           {/* Right Companion Narrative Column */}
           <aside className="ws-aside">
             <div className="ws-aside-actors">
-              {activeAside.bots.map((shapeKey) => (
+              {activeAside.bots.map((castKey) => (
                 <button
-                  key={shapeKey}
+                  key={castKey}
                   type="button"
                   className="ws-bot-btn"
                   onClick={() => setPokeTick((n) => n + 1)}
-                  aria-label={zh ? `与 ${V4_BOT_ROSTER[shapeKey].labelZh} 互动` : `Poke ${V4_BOT_ROSTER[shapeKey].labelEn}`}
+                  aria-label={zh ? `与 ${LIVING_CAST[castKey].labelZh} 互动` : `Poke ${LIVING_CAST[castKey].labelEn}`}
                 >
                   <RealBotAvatar
-                    bot={V4_BOT_ROSTER[shapeKey]}
-                    size={isMobile ? 38 : 44}
+                    bot={LIVING_CAST[castKey]}
+                    size={isMobile ? 40 : 46}
                     state={step === "guard" && approved ? "celebrate" : "idle"}
                     pokeKey={pokeTick}
                     pokeKind="bounce"
@@ -822,7 +822,7 @@ export function WorkspaceFlowStage({ lang }: { lang: Lang }) {
           <div className="em-head">
             <div className="em-head-copy">
               <p className="ws-eyebrow st-1">
-                <span className="ws-eyebrow-num">02</span>
+                <span className="ws-eyebrow-num">02 · B</span>
                 <span aria-hidden="true">·</span>
                 <span>{zh ? "全模态编辑器矩阵" : "UNIFIED EDITOR MATRIX"}</span>
               </p>
@@ -865,8 +865,8 @@ export function WorkspaceFlowStage({ lang }: { lang: Lang }) {
             <div>
               <div className="em-detail-top">
                 <RealBotAvatar
-                  bot={V4_BOT_ROSTER[activeEditor.botShape]}
-                  size={44}
+                  bot={LIVING_CAST[activeEditor.castKey]}
+                  size={46}
                   state="idle"
                   pokeKey={activeEditor.id.length}
                   pokeKind="nod"

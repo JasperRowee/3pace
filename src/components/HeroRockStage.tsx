@@ -22,7 +22,6 @@ import { useFlagshipModels, type FlagshipLineup } from "../config/models.ts";
 import { SITE_CONFIG, type LiveSiteData } from "../config/site.ts";
 import { useIsMobile } from "../hooks/useIsMobile.ts";
 import type { Lang } from "../i18n/useLang.ts";
-import type { ThreePaceShape } from "../lib/avatarTokens.ts";
 
 export interface HeroRockStageProps {
   lang: Lang;
@@ -76,10 +75,10 @@ interface PokeEntry {
 }
 
 function fromRoster(
-  shape: ThreePaceShape,
+  shape: string,
   override: Omit<HeroBotMember, "id" | "avatarShape" | "avatarColor"> & { color?: string },
 ): HeroBotMember {
-  const base = V4_BOT_ROSTER[shape];
+  const base = V4_BOT_ROSTER[shape]!;
   return {
     id: `hero-${shape}`,
     avatarShape: base.avatarShape,

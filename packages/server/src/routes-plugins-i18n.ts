@@ -199,7 +199,14 @@ export async function handlePluginsI18nMutationRoute(
         body.pack && typeof body.pack === "object" && !Array.isArray(body.pack)
           ? (body.pack as LanguagePackPayload)
           : (body as unknown as LanguagePackPayload);
-      const state = importLanguagePack(store.dataDir, rawPayload);
+      const activate = Boolean(
+        body.activate === true ||
+          (body.pack &&
+            typeof body.pack === "object" &&
+            !Array.isArray(body.pack) &&
+            (body.pack as Record<string, unknown>).activate === true),
+      );
+      const state = importLanguagePack(store.dataDir, rawPayload, { activate });
       store.mutate("i18n_pack_imported", () => null);
       return { handled: true, status: 200, payload: { ok: true, ...state } };
     } catch (err) {

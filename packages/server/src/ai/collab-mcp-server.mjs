@@ -1876,6 +1876,70 @@ const TOOLS = [
       },
     },
   },
+  {
+    name: "create_language_pack",
+    description:
+      "Author and install a complete 3pace language pack (UI strings, localized bot systemPrompt directive, localized skill names/descriptions, and optional TTS locale). Can create a new locale (e.g. 'fr-FR', 'de-DE', 'pt-BR') or override any non-en-US pack, and optionally activate it immediately.",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        locale: {
+          type: "string",
+          description: "BCP-47 locale tag, e.g. 'fr-FR', 'de-DE', 'pt-BR'. Cannot be 'en-US'.",
+        },
+        name: {
+          type: "string",
+          description: "English display name of the language, e.g. 'French'.",
+        },
+        nativeName: {
+          type: "string",
+          description: "Native display name of the language, e.g. 'Français'.",
+        },
+        systemPrompt: {
+          type: "string",
+          description: "Localized system prompt directive instructing bots to respond, plan, and summarize in this language.",
+        },
+        skills: {
+          type: "object",
+          description:
+            "Optional map of skill id/slug (e.g. 'builtin-brainstorming', 'builtin-tdd') to { name, description, prompt? }.",
+          additionalProperties: {
+            type: "object",
+            properties: {
+              name: { type: "string" },
+              description: { type: "string" },
+              prompt: { type: "string" },
+            },
+            required: ["name", "description"],
+          },
+        },
+        strings: {
+          type: "object",
+          description:
+            "Map of 3pace UI i18n keys (e.g. 'nav.messages', 'settings.language', 'common.save') to localized strings.",
+          additionalProperties: { type: "string" },
+        },
+        ttsLang: {
+          type: "string",
+          description: "Optional TTS BCP-47 language code, e.g. 'fr-FR'.",
+        },
+        author: {
+          type: "string",
+          description: "Optional author label (defaults to bot name or 'AI').",
+        },
+        version: {
+          type: "string",
+          description: "Optional semver string (default '1.0.0').",
+        },
+        activate: {
+          type: "boolean",
+          description: "If true, immediately switch the workspace active language to this pack.",
+        },
+      },
+      required: ["locale", "name", "nativeName", "strings"],
+    },
+  },
 ];
 
 function sendJson(msg) {
@@ -2444,6 +2508,35 @@ async function handleToolCall(name, args = {}) {
       ...(typeof safeArgs.botId === "string" && safeArgs.botId.trim()
         ? { botId: safeArgs.botId.trim() }
         : {}),
+    });
+  }
+
+  if (name === "create_language_pack") {
+    return await callServer("POST", "/api/i18n/packs/import", {
+      locale: typeof safeArgs.locale === "string" ? safeArgs.locale.trim() : "",
+      name: typeof safeArgs.name === "string" ? safeArgs.name.trim() : "",
+      nativeName: typeof safeArgs.nativeName === "string" ? safeArgs.nativeName.trim() : "",
+      ...(typeof safeArgs.systemPrompt === "string" && safeArgs.systemPrompt.trim()
+        ? { systemPrompt: safeArgs.systemPrompt.trim() }
+        : {}),
+      ...(safeArgs.skills && typeof safeArgs.skills === "object" && !Array.isArray(safeArgs.skills)
+        ? { skills: safeArgs.skills }
+        : {}),
+      strings:
+        safeArgs.strings && typeof safeArgs.strings === "object" && !Array.isArray(safeArgs.strings)
+          ? safeArgs.strings
+          : {},
+      ...(typeof safeArgs.ttsLang === "string" && safeArgs.ttsLang.trim()
+        ? { ttsLang: safeArgs.ttsLang.trim() }
+        : {}),
+      author:
+        typeof safeArgs.author === "string" && safeArgs.author.trim()
+          ? safeArgs.author.trim()
+          : DEFAULT_BOT_NAME || "AI",
+      ...(typeof safeArgs.version === "string" && safeArgs.version.trim()
+        ? { version: safeArgs.version.trim() }
+        : {}),
+      ...(safeArgs.activate === true ? { activate: true } : {}),
     });
   }
 

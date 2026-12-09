@@ -119,9 +119,17 @@ function upsertMessageInThread(existing: Message[], incoming: Message): Message[
     } else {
       merged.streaming = incomingStreaming === false ? false : undefined;
     }
-    // Never let a partial or out-of-order update strip or regress a workflow card's liveTaskCard
+    // Never let a partial or out-of-order update strip or regress a workflow card's liveTaskCard.
+    // However, terminal phases ("completed" / "cancelled") ALWAYS win over "running".
     if (m.liveTaskCard) {
+      const prevTerminal = m.liveTaskCard.phase === "completed" || m.liveTaskCard.phase === "cancelled";
+      const incTerminal =
+        incoming.liveTaskCard?.phase === "completed" || incoming.liveTaskCard?.phase === "cancelled";
       if (!incoming.liveTaskCard) {
+        merged.liveTaskCard = m.liveTaskCard;
+      } else if (incTerminal && !prevTerminal) {
+        merged.liveTaskCard = incoming.liveTaskCard;
+      } else if (prevTerminal && !incTerminal) {
         merged.liveTaskCard = m.liveTaskCard;
       } else if ((m.liveTaskCard.updatedAt ?? 0) > (incoming.liveTaskCard.updatedAt ?? 0)) {
         merged.liveTaskCard = m.liveTaskCard;
@@ -280,15 +288,21 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
             seenNextIds.add(nm.id);
             let cur = nm;
             const pmStream = streamingPrev.get(nm.id);
-            if (pmStream && pmStream.text.length > (cur.text ?? "").length) {
+            const curStreaming = (cur as Message & { streaming?: boolean }).streaming;
+            if (pmStream && curStreaming !== false && pmStream.text.length > (cur.text ?? "").length) {
               changed = true;
               cur = { ...cur, text: pmStream.text, streaming: true } as Message & { streaming?: boolean };
             }
             const pmWf = wfCardPrev.get(nm.id);
             if (pmWf?.liveTaskCard) {
+              const prevTerminal = pmWf.liveTaskCard.phase === "completed" || pmWf.liveTaskCard.phase === "cancelled";
+              const curTerminal = cur.liveTaskCard?.phase === "completed" || cur.liveTaskCard?.phase === "cancelled";
               if (
                 !cur.liveTaskCard ||
-                (pmWf.liveTaskCard.updatedAt ?? 0) > (cur.liveTaskCard.updatedAt ?? 0)
+                (prevTerminal && !curTerminal) ||
+                (!curTerminal &&
+                  !prevTerminal &&
+                  (pmWf.liveTaskCard.updatedAt ?? 0) > (cur.liveTaskCard.updatedAt ?? 0))
               ) {
                 changed = true;
                 cur = { ...cur, liveTaskCard: pmWf.liveTaskCard };
@@ -424,7 +438,20 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
               idx >= 0
                 ? existing.map((m, i) =>
                     i === idx
-                      ? ({ ...m, text: ev.text, streaming: false } as Message & { streaming?: boolean })
+                      ? ({
+                          ...m,
+                          text: ev.text,
+                          streaming: false,
+                          ...(m.liveTaskCard && m.liveTaskCard.phase === "running" && ev.text.trim()
+                            ? {
+                                liveTaskCard: {
+                                  ...m.liveTaskCard,
+                                  phase: "completed" as const,
+                                  updatedAt: ev.at ?? Date.now(),
+                                },
+                              }
+                            : {}),
+                        } as Message & { streaming?: boolean })
                       : m,
                   )
                 : [

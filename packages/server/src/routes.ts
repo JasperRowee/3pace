@@ -178,7 +178,8 @@ export function applyCorsHeaders(
     res.setHeader("Access-Control-Allow-Origin", "http://127.0.0.1:15300");
   }
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, Accept");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, Accept, If-None-Match");
+  res.setHeader("Access-Control-Expose-Headers", "ETag");
   res.setHeader("Access-Control-Allow-Credentials", "true");
 }
 
@@ -237,6 +238,7 @@ async function sendJsonAsync(
   payload: unknown,
   req?: IncomingMessage,
   forceGzip?: boolean,
+  gzipLevel = 6,
 ): Promise<void> {
   res.statusCode = status;
   res.setHeader("Content-Type", "application/json; charset=utf-8");
@@ -250,7 +252,7 @@ async function sendJsonAsync(
     resAcceptsGzipMap.get(res) === true;
   const buf = Buffer.from(json, "utf8");
   if (acceptsGzip && (forceGzip || buf.byteLength > GZIP_MIN_BYTES)) {
-    const compressed = await gzipAsync(buf, { level: 6 });
+    const compressed = await gzipAsync(buf, { level: gzipLevel });
     res.setHeader("Content-Encoding", "gzip");
     appendVaryHeader(res, "Accept-Encoding");
     res.setHeader("Content-Length", String(compressed.byteLength));
@@ -693,7 +695,7 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
                   workflowNetRuns: workflowNetRunsPayload,
                 };
                 const jsonBuf = Buffer.from(JSON.stringify(payload), "utf8");
-                const gzipBuf = await gzipAsync(jsonBuf, { level: 6 });
+                const gzipBuf = await gzipAsync(jsonBuf, { level: 1 });
                 const built: SlimBootstrapCacheEntry = {
                   revision: revAtStart,
                   expiresAt: Date.now() + SLIM_BOOTSTRAP_CACHE_TTL_MS,
@@ -718,10 +720,24 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
             }
           }
 
+          const etag = `W/"slim-${entry.revision}"`;
+          const ifNoneMatch = req.headers["if-none-match"];
+          if (
+            typeof ifNoneMatch === "string" &&
+            ifNoneMatch.split(",").some((token) => token.trim() === etag)
+          ) {
+            res.statusCode = 304;
+            res.setHeader("ETag", etag);
+            res.setHeader("Cache-Control", "no-cache");
+            res.end();
+            return;
+          }
+
           res.statusCode = 200;
           res.setHeader("Content-Type", "application/json; charset=utf-8");
+          res.setHeader("ETag", etag);
           if (!res.getHeader("Cache-Control")) {
-            res.setHeader("Cache-Control", "no-store");
+            res.setHeader("Cache-Control", "no-cache");
           }
           const acceptEncoding = req.headers["accept-encoding"];
           const acceptsGzip =
@@ -1278,6 +1294,22 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
         const categoryFilter = url.searchParams.get("category")?.trim() || null;
         const parentIdParam = url.searchParams.get("parentId");
         const kindFilter = url.searchParams.get("kind")?.trim() || null;
+        if (isSlim) {
+          const docsEtag = `W/"docs-slim-${storeRevision}"`;
+          const ifNoneMatch = req.headers["if-none-match"];
+          if (
+            typeof ifNoneMatch === "string" &&
+            ifNoneMatch.split(",").some((token) => token.trim() === docsEtag)
+          ) {
+            res.statusCode = 304;
+            res.setHeader("ETag", docsEtag);
+            res.setHeader("Cache-Control", "no-cache");
+            res.end();
+            return;
+          }
+          res.setHeader("ETag", docsEtag);
+          res.setHeader("Cache-Control", "no-cache");
+        }
         const rawDocs = store.getSnapshot().docs ?? [];
         const filtered = rawDocs.filter((doc) => {
           if (projectIdFilter && doc.projectId !== projectIdFilter) return false;
@@ -1334,7 +1366,7 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
               };
             })
           : filtered;
-        sendJson(res, 200, { ok: true, slim: isSlim, docs });
+        await sendJsonAsync(res, 200, { ok: true, slim: isSlim, docs }, req, false, 1);
         return;
       }
       if (

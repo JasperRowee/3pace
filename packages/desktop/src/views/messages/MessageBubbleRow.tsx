@@ -4320,11 +4320,13 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
     );
     if (byMsg) return byMsg;
     const msgCreatedAt = msg.createdAt || 0;
+    if (msgCreatedAt <= 0) return null;
     const activeCandidates = threadLines.filter(
       (tl) =>
         (tl.status === "running" || tl.status === "waiting_user") &&
-        !(tl.cardMessageId && tl.cardMessageId !== msg.id) &&
-        (tl.createdAt ?? 0) >= msgCreatedAt - 10_000,
+        !tl.cardMessageId &&
+        !tl.id.startsWith("tl_wf_") &&
+        (tl.createdAt ?? 0) >= msgCreatedAt - 2_000,
     );
     if (activeCandidates.length === 0) return null;
     if (effectiveBot?.id) {

@@ -197,6 +197,7 @@ html[data-keyboard-open="1"] .tp-floating-tabbar {
   --tp-duo-pad-bottom: max(12px, var(--tp-safe-bottom, 0px), env(safe-area-inset-bottom, 0px));
   --tp-duo-pad-left: calc(max(var(--tp-safe-left, 0px), env(safe-area-inset-left, 0px)) + 18px);
   --tp-duo-pad-right: calc(max(var(--tp-safe-right, 0px), env(safe-area-inset-right, 0px)) + 18px);
+  box-sizing: border-box;
   padding-top: var(--tp-duo-pad-top);
   padding-bottom: var(--tp-duo-pad-bottom);
   padding-left: var(--tp-duo-pad-left);
@@ -237,11 +238,11 @@ html[data-keyboard-open="1"] .tp-floating-tabbar {
 
 .tp-mobile-root.tp-duo-wide .tp-stack-screen {
   top: var(--tp-duo-pad-top);
-  bottom: var(--tp-duo-pad-bottom);
+  bottom: auto;
   left: var(--tp-duo-pad-left);
   right: var(--tp-duo-pad-right);
-  height: auto;
-  max-height: none;
+  height: calc(var(--tp-viewport-height, 100dvh) - var(--tp-duo-pad-top) - var(--tp-duo-pad-bottom));
+  max-height: calc(var(--tp-viewport-height, 100dvh) - var(--tp-duo-pad-top) - var(--tp-duo-pad-bottom));
   border-radius: 18px;
 }
 
@@ -282,8 +283,10 @@ html[data-keyboard-open="1"] .tp-mobile-root.tp-duo-wide .tp-chat-header-row {
   display: flex;
   flex-direction: row;
   flex: 1;
+  height: 100%;
   min-height: 0;
   min-width: 0;
+  box-sizing: border-box;
   gap: 12px;
   overflow: hidden;
   background: var(--m-canvas);
@@ -296,7 +299,9 @@ html[data-keyboard-open="1"] .tp-mobile-root.tp-duo-wide .tp-chat-header-row {
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
+  height: 100%;
   min-height: 0;
+  box-sizing: border-box;
   overflow: hidden;
   border-right: 0.5px solid var(--edge-hairline);
   padding-right: 6px;
@@ -306,7 +311,9 @@ html[data-keyboard-open="1"] .tp-mobile-root.tp-duo-wide .tp-chat-header-row {
 .tp-duo-split-detail {
   flex: 1;
   min-width: 0;
+  height: 100%;
   min-height: 0;
+  box-sizing: border-box;
   display: flex;
   flex-direction: column;
   position: relative;

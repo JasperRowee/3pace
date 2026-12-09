@@ -1,6 +1,6 @@
 {
   "name": "@3pace/desktop",
-  "version": "0.6.8",
+  "version": "0.6.9",
   "private": true,
   "type": "module",
   "main": "electron/main.mjs",
@@ -8,7 +8,8 @@
     "dev": "vite --port 15300 --strictPort",
     "dev:electron": "electron .",
     "build": "vite build",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test:viewport": "node scripts/editor-shell-viewport.mjs"
   },
   "dependencies": {
     "@3pace/mobile": "workspace:*",

@@ -361,6 +361,11 @@ export function MobileApp({
     const docEl = document.documentElement;
     const isNativeKbManaged = () =>
       getComputedStyle(docEl).getPropertyValue("--tp-native-kb-managed").trim() === "1";
+    const getNativeKbHeight = () => {
+      const raw = getComputedStyle(docEl).getPropertyValue("--tp-kb-height").trim();
+      const parsed = parseFloat(raw);
+      return Number.isFinite(parsed) ? parsed : 0;
+    };
 
     let scrollResetTimer: number | null = null;
     const resetScroll = () => {
@@ -381,20 +386,40 @@ export function MobileApp({
 
     const vv = window.visualViewport;
     let managedByWeb = false;
+    let fallbackApplied = false;
     let syncViewport: (() => void) | null = null;
 
-    if (vv && !isNativeKbManaged()) {
-      managedByWeb = true;
+    if (vv) {
       let lastWidth = window.innerWidth;
       let baselineHeight = Math.max(window.innerHeight, Math.round(vv.height));
 
       syncViewport = () => {
+        const curHeight = Math.round(vv.height);
         if (isNativeKbManaged()) {
+          const nativeKb = getNativeKbHeight();
+          if (nativeKb > 40) {
+            // Native shell is actively managing keyboard height; never fight it.
+            fallbackApplied = false;
+            resetScroll();
+            return;
+          }
+          // Safety fallback: native reports 0px (or unset) while visualViewport shrank for keyboard.
+          if (curHeight < window.innerHeight - 100) {
+            docEl.style.setProperty("--tp-viewport-height", `${curHeight}px`);
+            docEl.dataset.keyboardOpen = "1";
+            fallbackApplied = true;
+          } else if (fallbackApplied) {
+            docEl.style.setProperty("--tp-viewport-height", `${Math.round(window.innerHeight)}px`);
+            delete docEl.dataset.keyboardOpen;
+            fallbackApplied = false;
+          }
           resetScroll();
           return;
         }
+
+        managedByWeb = true;
+        fallbackApplied = false;
         const curWidth = window.innerWidth;
-        const curHeight = Math.round(vv.height);
         if (Math.abs(curWidth - lastWidth) > 40) {
           lastWidth = curWidth;
           baselineHeight = Math.max(window.innerHeight, curHeight);
@@ -429,6 +454,9 @@ export function MobileApp({
       }
       if (managedByWeb && !isNativeKbManaged()) {
         docEl.style.removeProperty("--tp-viewport-height");
+        delete docEl.dataset.keyboardOpen;
+      } else if (fallbackApplied && getNativeKbHeight() <= 40) {
+        docEl.style.setProperty("--tp-viewport-height", `${Math.round(window.innerHeight)}px`);
         delete docEl.dataset.keyboardOpen;
       }
     };

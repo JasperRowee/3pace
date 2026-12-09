@@ -622,6 +622,7 @@ export interface MobileApiClient {
   fetchI18nState: () => Promise<I18nStateSnapshot | null>;
   setLocale: (locale: string) => Promise<I18nStateSnapshot | null>;
   installLanguagePack: (locale: string) => Promise<I18nStateSnapshot | null>;
+  deleteLanguagePack: (locale: string) => Promise<I18nStateSnapshot | null>;
   fetchEngines: () => Promise<EngineAccountStatus[]>;
   fetchAiEngines: () => Promise<EngineAccountStatus[]>;
   fetchPlans: () => Promise<MobilePlanItem[]>;
@@ -1173,10 +1174,140 @@ export function normalizeSnapshotMediaUrls(
   };
 }
 
+function isDemoModeActive(): boolean {
+  if (typeof window === "undefined") return false;
+  return new URLSearchParams(window.location.search).get("demo") === "1";
+}
+
+function buildDemoRequestResponse<T>(url: string): { ok: boolean; data: T | null } {
+  const path = url.replace(/^https?:\/\/[^/]+/, "").split("?")[0] ?? "";
+  if (path === "/api/usage/heatmap") {
+    const today = new Date();
+    const series: Array<{
+      date: string;
+      inputTokens: number;
+      outputTokens: number;
+      cacheReadTokens: number;
+      effectiveTokens: number;
+      totalTokens: number;
+      turns: number;
+    }> = [];
+    const activeOffsets = new Set([0, 1, 2, 4, 5, 7, 9, 12, 15, 19, 23, 28, 34, 41]);
+    let totalEffective = 0;
+    let totalCache = 0;
+    let totalTurns = 0;
+    for (let i = 139; i >= 0; i--) {
+      const d = new Date(today.getTime() - i * 86400_000);
+      const date = d.toISOString().slice(0, 10);
+      if (activeOffsets.has(i)) {
+        const eff = 8_000 + ((i * 3_137) % 19_000);
+        const cache = Math.round(eff * 0.25);
+        const turns = 3 + (i % 7);
+        totalEffective += eff;
+        totalCache += cache;
+        totalTurns += turns;
+        series.push({
+          date,
+          inputTokens: Math.round(eff * 0.65),
+          outputTokens: Math.round(eff * 0.35),
+          cacheReadTokens: cache,
+          effectiveTokens: eff,
+          totalTokens: eff + cache,
+          turns,
+        });
+      } else {
+        series.push({
+          date,
+          inputTokens: 0,
+          outputTokens: 0,
+          cacheReadTokens: 0,
+          effectiveTokens: 0,
+          totalTokens: 0,
+          turns: 0,
+        });
+      }
+    }
+    return {
+      ok: true,
+      data: {
+        scope: "3pace",
+        days: 140,
+        series,
+        summary: {
+          activeDays: activeOffsets.size,
+          effectiveTokens: totalEffective,
+          cacheReadTokens: totalCache,
+          totalTokens: totalEffective + totalCache,
+          turns: totalTurns,
+          last7dEffectiveTokens: Math.round(totalEffective * 0.45),
+          last30dEffectiveTokens: Math.round(totalEffective * 0.85),
+          cacheHitRate: 0.2,
+          modelShares: [
+            { model: "claude-sonnet-4-5", pct: 58, tokens: Math.round(totalEffective * 0.58), turns: Math.round(totalTurns * 0.58) },
+            { model: "gpt-5.4", pct: 42, tokens: Math.round(totalEffective * 0.42), turns: Math.round(totalTurns * 0.42) },
+          ],
+        },
+        byProvider: [],
+      } as unknown as T,
+    };
+  }
+  if (path === "/api/engines/status") {
+    return {
+      ok: true,
+      data: {
+        engines: [
+          {
+            engine: "claude",
+            label: "Claude Code",
+            installed: true,
+            loggedIn: true,
+            accountEmail: "演示空间 · 本地模拟",
+            plan: "Demo",
+            models: ["claude-sonnet-4-5"],
+          },
+          {
+            engine: "codex",
+            label: "Codex",
+            installed: true,
+            loggedIn: true,
+            accountEmail: "演示空间 · 本地模拟",
+            plan: "Demo",
+            models: ["gpt-5.4"],
+          },
+        ],
+      } as unknown as T,
+    };
+  }
+  if (path === "/api/me/friend-card") {
+    return {
+      ok: true,
+      data: {
+        nodeId: "iroh-demo-local-workspace-node",
+        shareCard: "iroh-demo-local-workspace-node",
+        friendQrUri: "threepace://friend?node=iroh-demo-local-workspace-node",
+        friendQrSvg: "",
+      } as unknown as T,
+    };
+  }
+  if (path === "/api/connect/mobile") {
+    return { ok: true, data: { ok: true, demo: true } as unknown as T };
+  }
+  if (path === "/api/plans") {
+    return { ok: true, data: { plans: [] } as unknown as T };
+  }
+  if (path === "/api/plugins") {
+    return { ok: true, data: { plugins: [] } as unknown as T };
+  }
+  return { ok: false, data: null };
+}
+
 async function requestJson<T = unknown>(
   url: string,
   init?: RequestInit,
 ): Promise<{ ok: boolean; data: T | null }> {
+  if (isDemoModeActive()) {
+    return buildDemoRequestResponse<T>(url);
+  }
   const ownController =
     !init?.signal && typeof AbortController !== "undefined" ? new AbortController() : null;
   const timeoutId = ownController ? setTimeout(() => ownController.abort(), 15_000) : null;
@@ -1237,6 +1368,17 @@ export function createMobileApi(
     },
 
     async sendMessage(threadId, text, contextCapsule, attachments, options) {
+      if (
+        typeof window !== "undefined" &&
+        new URLSearchParams(window.location.search).get("demo") === "1"
+      ) {
+        window.dispatchEvent(
+          new CustomEvent("3pace:demo-send-message", {
+            detail: { threadId, text, clientMsgId: options?.clientMsgId },
+          }),
+        );
+        return true;
+      }
       const res = await requestJson(`${base}/api/threads/${encodeURIComponent(threadId)}/messages`, {
         method: "POST",
         body: JSON.stringify({
@@ -2617,6 +2759,8 @@ export function createMobileApi(
             res.data.activeStrings && typeof res.data.activeStrings === "object"
               ? res.data.activeStrings
               : {},
+          ...(res.data.activeSystemPrompt ? { activeSystemPrompt: res.data.activeSystemPrompt } : {}),
+          ...(res.data.activeSkills ? { activeSkills: res.data.activeSkills } : {}),
         };
       }
       return null;
@@ -2636,6 +2780,8 @@ export function createMobileApi(
             res.data.activeStrings && typeof res.data.activeStrings === "object"
               ? res.data.activeStrings
               : {},
+          ...(res.data.activeSystemPrompt ? { activeSystemPrompt: res.data.activeSystemPrompt } : {}),
+          ...(res.data.activeSkills ? { activeSkills: res.data.activeSkills } : {}),
         };
       }
       return null;
@@ -2655,6 +2801,29 @@ export function createMobileApi(
             res.data.activeStrings && typeof res.data.activeStrings === "object"
               ? res.data.activeStrings
               : {},
+          ...(res.data.activeSystemPrompt ? { activeSystemPrompt: res.data.activeSystemPrompt } : {}),
+          ...(res.data.activeSkills ? { activeSkills: res.data.activeSkills } : {}),
+        };
+      }
+      return null;
+    },
+
+    async deleteLanguagePack(locale) {
+      const res = await requestJson<{ ok?: boolean } & I18nStateSnapshot>(
+        `${base}/api/i18n/packs/${encodeURIComponent(locale)}`,
+        { method: "DELETE" },
+      );
+      await refresh();
+      if (res.ok && res.data && typeof res.data.locale === "string") {
+        return {
+          locale: res.data.locale,
+          packs: Array.isArray(res.data.packs) ? res.data.packs : [],
+          activeStrings:
+            res.data.activeStrings && typeof res.data.activeStrings === "object"
+              ? res.data.activeStrings
+              : {},
+          ...(res.data.activeSystemPrompt ? { activeSystemPrompt: res.data.activeSystemPrompt } : {}),
+          ...(res.data.activeSkills ? { activeSkills: res.data.activeSkills } : {}),
         };
       }
       return null;

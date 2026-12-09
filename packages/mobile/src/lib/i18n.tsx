@@ -1,7 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import {
-  BUILTIN_INSTALLABLE_PACKS,
   BUILTIN_LANGUAGE_PACKS,
+  OFFICIAL_LANGUAGE_PACKS,
   translate,
   type AppBootstrapSnapshot,
   type AppLocale,
@@ -17,47 +17,35 @@ export interface MobileI18nContextValue {
   t: (key: string, fallback?: string) => string;
   setLocale: (locale: string) => Promise<boolean>;
   installPack: (locale: string) => Promise<boolean>;
+  deletePack: (locale: string) => Promise<boolean>;
   refreshI18n: () => Promise<void>;
 }
 
 function buildFallbackPacks(): LanguagePackMeta[] {
-  const out: LanguagePackMeta[] = BUILTIN_LANGUAGE_PACKS.map((p) => ({
+  return BUILTIN_LANGUAGE_PACKS.map((p) => ({
     ...p,
     builtin: true,
     installed: true,
   }));
-  for (const starter of BUILTIN_INSTALLABLE_PACKS) {
-    out.push({
-      locale: starter.locale,
-      name: starter.name,
-      nativeName: starter.nativeName,
-      builtin: false,
-      installed: false,
-      author: starter.author,
-      version: starter.version,
-      entryCount: Object.keys(starter.strings).length,
-      ttsLang: starter.ttsLang,
-    });
-  }
-  return out;
 }
 
-function resolveStarterStrings(locale: string): Record<string, string> | undefined {
+function resolveOfficialStrings(locale: string): Record<string, string> | undefined {
   const lower = locale.trim().toLowerCase();
-  const starter = BUILTIN_INSTALLABLE_PACKS.find((p) => p.locale.toLowerCase() === lower);
-  return starter?.strings;
+  const official = OFFICIAL_LANGUAGE_PACKS.find((p) => p.locale.toLowerCase() === lower);
+  return official?.strings;
 }
 
 const DEFAULT_FALLBACK_PACKS = buildFallbackPacks();
 
 const MobileI18nContext = createContext<MobileI18nContextValue>({
-  locale: "zh-CN",
+  locale: "en-US",
   packs: DEFAULT_FALLBACK_PACKS,
   activeStrings: {},
   busyLocale: null,
-  t: (key, fallback) => translate("zh-CN", key, undefined, fallback),
+  t: (key, fallback) => translate("en-US", key, undefined, fallback),
   setLocale: async () => false,
   installPack: async () => false,
+  deletePack: async () => false,
   refreshI18n: async () => {},
 });
 
@@ -68,21 +56,21 @@ export interface MobileI18nProviderProps {
 }
 
 export function MobileI18nProvider({ api, snapshot, children }: MobileI18nProviderProps) {
-  const [locale, setLocaleState] = useState<AppLocale>(() => snapshot.locale || "zh-CN");
+  const [locale, setLocaleState] = useState<AppLocale>(() => snapshot.locale || "en-US");
   const [packs, setPacks] = useState<LanguagePackMeta[]>(() =>
     snapshot.languagePacks && snapshot.languagePacks.length > 0
       ? snapshot.languagePacks
       : DEFAULT_FALLBACK_PACKS,
   );
   const [activeStrings, setActiveStrings] = useState<Record<string, string>>(() =>
-    resolveStarterStrings(snapshot.locale || "zh-CN") ?? {},
+    resolveOfficialStrings(snapshot.locale || "en-US") ?? {},
   );
   const [busyLocale, setBusyLocale] = useState<string | null>(null);
 
   const refreshI18n = useCallback(async () => {
     const state = await api.fetchI18nState();
     if (!state) return;
-    setLocaleState(state.locale || "zh-CN");
+    setLocaleState(state.locale || "en-US");
     if (state.packs.length > 0) {
       setPacks(state.packs);
     }
@@ -93,8 +81,8 @@ export function MobileI18nProvider({ api, snapshot, children }: MobileI18nProvid
   useEffect(() => {
     if (snapshot.locale && snapshot.locale !== locale) {
       setLocaleState(snapshot.locale);
-      const starter = resolveStarterStrings(snapshot.locale);
-      if (starter) setActiveStrings(starter);
+      const official = resolveOfficialStrings(snapshot.locale);
+      if (official) setActiveStrings(official);
     }
     if (snapshot.languagePacks && snapshot.languagePacks.length > 0) {
       setPacks(snapshot.languagePacks);
@@ -148,9 +136,30 @@ export function MobileI18nProvider({ api, snapshot, children }: MobileI18nProvid
     [api],
   );
 
+  const deletePack = useCallback(
+    async (packLocale: string): Promise<boolean> => {
+      const trimmed = packLocale.trim();
+      if (!trimmed || trimmed.toLowerCase() === "en-us") return false;
+      setBusyLocale(trimmed);
+      try {
+        const nextState = await api.deleteLanguagePack(trimmed);
+        if (!nextState) return false;
+        setLocaleState(nextState.locale);
+        if (nextState.packs.length > 0) {
+          setPacks(nextState.packs);
+        }
+        setActiveStrings(nextState.activeStrings ?? {});
+        return true;
+      } finally {
+        setBusyLocale(null);
+      }
+    },
+    [api],
+  );
+
   const effectiveStrings = useMemo(() => {
     if (Object.keys(activeStrings).length > 0) return activeStrings;
-    return resolveStarterStrings(locale);
+    return resolveOfficialStrings(locale);
   }, [activeStrings, locale]);
 
   const t = useCallback(
@@ -167,9 +176,10 @@ export function MobileI18nProvider({ api, snapshot, children }: MobileI18nProvid
       t,
       setLocale,
       installPack,
+      deletePack,
       refreshI18n,
     }),
-    [locale, packs, activeStrings, busyLocale, t, setLocale, installPack, refreshI18n],
+    [locale, packs, activeStrings, busyLocale, t, setLocale, installPack, deletePack, refreshI18n],
   );
 
   return <MobileI18nContext.Provider value={value}>{children}</MobileI18nContext.Provider>;

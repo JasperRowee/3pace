@@ -1248,8 +1248,12 @@ export async function renderHtmlToPdfBuffer(html: string): Promise<{ buffer: Buf
         // Throwaway profile per export: never share (and lock) the user's default Chrome profile, which made
         // concurrent exports / a running Chrome hang until the timeout and fall back to html_only.
         `--user-data-dir=${path.join(tmpDir, "profile")}`,
+        "--use-mock-keychain",
+        "--password-store=basic",
         "--no-first-run",
         "--no-default-browser-check",
+        "--use-mock-keychain",
+        "--password-store=basic",
         `--print-to-pdf=${tmpPdf}`,
         "--print-to-pdf-no-header",
         htmlUrl,

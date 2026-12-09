@@ -1,5 +1,4 @@
 import {
-  BUILTIN_INSTALLABLE_PACKS,
   BUILTIN_LANGUAGE_PACKS,
   translate,
   type AppLocale,
@@ -21,29 +20,22 @@ import { desktopApi } from "../lib/api.ts";
 const LOCALE_STORAGE_KEY = "3pace-locale";
 
 function buildFallbackPacks(): LanguagePackMeta[] {
-  const starterMetas: LanguagePackMeta[] = BUILTIN_INSTALLABLE_PACKS.map((pack) => ({
-    locale: pack.locale,
-    name: pack.name,
-    nativeName: pack.nativeName,
-    builtin: false,
-    installed: false,
-    author: pack.author,
-    version: pack.version,
-    entryCount: Object.keys(pack.strings).length,
-    ttsLang: pack.ttsLang,
+  return BUILTIN_LANGUAGE_PACKS.map((pack) => ({
+    ...pack,
+    builtin: true,
+    installed: true,
   }));
-  return [...BUILTIN_LANGUAGE_PACKS, ...starterMetas];
 }
 
 function readCachedLocale(): AppLocale {
-  if (typeof window === "undefined") return "zh-CN";
+  if (typeof window === "undefined") return "en-US";
   try {
     const stored = window.localStorage.getItem(LOCALE_STORAGE_KEY);
     if (stored && stored.trim().length > 0) return stored.trim();
   } catch {
     // ignore storage errors
   }
-  return "zh-CN";
+  return "en-US";
 }
 
 function persistLocaleToBrowser(locale: AppLocale): void {
@@ -75,11 +67,11 @@ export interface I18nContextValue {
 const DEFAULT_FALLBACK_PACKS = buildFallbackPacks();
 
 const DEFAULT_I18N_CONTEXT: I18nContextValue = {
-  locale: "zh-CN",
+  locale: "en-US",
   packs: DEFAULT_FALLBACK_PACKS,
   activeStrings: {},
   loading: false,
-  t: (key, fallback) => translate("zh-CN", key, undefined, fallback),
+  t: (key, fallback) => translate("en-US", key, undefined, fallback),
   switchLocale: async () => false,
   installPack: async () => false,
   importPack: async () => ({ ok: false, error: "I18nProvider not mounted" }),

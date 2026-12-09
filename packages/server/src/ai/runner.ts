@@ -67,7 +67,7 @@ import {
   hasConnectedComposioEmailSync,
   resolveComposioEmailConnected,
 } from "../runtime/composio.ts";
-import { getActiveLocale, getI18nState } from "../runtime/i18n-packs.ts";
+import { getActiveLanguagePack } from "../runtime/i18n-packs.ts";
 import { isImPluginId, listImPlugins, queryImPluginMessages } from "../runtime/im-plugins.ts";
 import { savePersistentMemory, type SaveMemoryAction, type SaveMemoryScope } from "../runtime/memory-ops.ts";
 import {
@@ -3277,8 +3277,16 @@ export function buildSplitPromptContext(
   },
 ): SplitPromptContext {
   const settings = store ? loadUserSettings(store) : null;
-  const activeLocale = store ? getActiveLocale(store.dataDir) : (snap.locale ?? "zh-CN");
+  const activePack = store ? getActiveLanguagePack(store.dataDir) : null;
+  const activeLocale = activePack?.locale ?? snap.locale ?? "en-US";
   const localizeSkillMeta = (skill: { id: string; slug: string; name: string; description?: string }) => {
+    const packSkill = activePack?.skills?.[skill.slug] ?? activePack?.skills?.[skill.id];
+    if (packSkill) {
+      return {
+        name: packSkill.name || skill.name,
+        description: packSkill.description || skill.description || "",
+      };
+    }
     const entry = BUILTIN_SKILL_I18N[skill.id] ?? BUILTIN_SKILL_I18N[skill.slug];
     if (activeLocale === "en-US" && entry) {
       return { name: entry.enName, description: entry.enDesc };
@@ -3292,14 +3300,15 @@ export function buildSplitPromptContext(
     bot.memoryGeneral ? `[General Memory]\n${bot.memoryGeneral}` : "",
   ];
 
-  if (activeLocale === "en-US") {
+  if (activePack?.systemPrompt) {
+    parts.push(activePack.systemPrompt);
+  } else if (activeLocale === "en-US") {
     parts.push(
-      "[Workspace Language: English (en-US) — reply, plan, and format summaries in English unless the user explicitly writes in another language.]",
+      "[Workspace Language: English (en-US) — Respond, plan, and summarize in clear, concise English unless the user explicitly writes in another language.]",
     );
-  } else if (activeLocale && activeLocale !== "zh-CN") {
-    const packs = store ? getI18nState(store.dataDir).packs : (snap.languagePacks ?? []);
-    const matchedPack = packs.find((p) => p.locale === activeLocale);
-    const nativeName = matchedPack?.nativeName || matchedPack?.name || activeLocale;
+  } else if (activeLocale) {
+    const matchedPack = (snap.languagePacks ?? []).find((p) => p.locale === activeLocale);
+    const nativeName = activePack?.nativeName || matchedPack?.nativeName || matchedPack?.name || activeLocale;
     parts.push(`[Workspace Language: ${nativeName} (${activeLocale})]`);
   }
 
@@ -6696,6 +6705,19 @@ export function startThreadAiRun(
     pendingStatusText = null;
   };
 
+  // Closing the store cancels this run first: every stream / status / watchdog callback then sees an aborted
+  // run and returns before touching the (soon closed) database; the finally block skips finalization.
+  const offStoreClose = store.onClose(() => {
+    terminateRunGracefully(run);
+    clearP2pKeepalive();
+    clearWatchdogs();
+    clearPendingStatus();
+    if (activeRuns.get(runKey) === run) activeRuns.delete(runKey);
+    if (!isFrontSession && activeBotTurnMeta.get(params.bot.id)?.activeThreadId === params.threadId) {
+      activeBotTurnMeta.delete(params.bot.id);
+    }
+  });
+
   const applyStatus = (statusText: string, explicitPhase?: { turnPhase: BotTurnPhase; currentActivity: string | null }) => {
     if (run.aborted || run.controller.signal.aborted || activeRuns.get(runKey) !== run) return;
     lastStatusText = statusText;
@@ -7297,6 +7319,12 @@ export function startThreadAiRun(
       clearP2pKeepalive();
       clearWatchdogs();
       clearPendingStatus();
+      offStoreClose();
+      if (store.isClosed) {
+        // The store went away mid-run (close() already cancelled us): nothing left to finalize or persist.
+        if (activeRuns.get(runKey) === run) activeRuns.delete(runKey);
+        return;
+      }
       if (activeRuns.get(runKey) === run) {
         activeRuns.delete(runKey);
         const hasOtherActiveRunsForBot = Array.from(activeRuns.values()).some(

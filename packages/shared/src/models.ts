@@ -2053,8 +2053,14 @@ export type ServerEvent =
   | { type: "doc_restored"; docSeq: number; docIds: string[]; at: number };
 
 /** 6. i18n, Language Pack Plugins, Assistant Heartbeat, IM Plugins, Prompt Bank & Terminal Activity */
-export type BuiltinLocale = "zh-CN" | "en-US";
+export type BuiltinLocale = "en-US" | "zh-CN" | "zh-TW" | "ja-JP" | "ko-KR" | "es-ES";
 export type AppLocale = BuiltinLocale | (string & {});
+
+export interface LanguagePackSkillMeta {
+  name: string;
+  description: string;
+  prompt?: string;
+}
 
 export interface LanguagePackMeta {
   locale: string;
@@ -2066,6 +2072,8 @@ export interface LanguagePackMeta {
   version?: string;
   entryCount: number;
   ttsLang?: string;
+  hasSystemPrompt?: boolean;
+  skillCount?: number;
   updatedAt?: number;
 }
 
@@ -2076,6 +2084,8 @@ export interface LanguagePackPayload {
   author?: string;
   version?: string;
   ttsLang?: string;
+  systemPrompt?: string;
+  skills?: Record<string, LanguagePackSkillMeta>;
   strings: Record<string, string>;
 }
 
@@ -2083,6 +2093,8 @@ export interface I18nStateSnapshot {
   locale: AppLocale;
   packs: LanguagePackMeta[];
   activeStrings: Record<string, string>;
+  activeSystemPrompt?: string;
+  activeSkills?: Record<string, LanguagePackSkillMeta>;
 }
 
 export interface AssistantHeartbeatConfig {

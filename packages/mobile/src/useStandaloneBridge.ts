@@ -784,6 +784,7 @@ export function useStandaloneBridge({
   const bootstrapInFlightRef = useRef(false);
   const bootstrapPendingRef = useRef(false);
   const bootstrapThrottleTimerRef = useRef<number | null>(null);
+  const lastSlimEtagRef = useRef<string | null>(null);
   const lastSyncAtRef = useRef<number>(deriveInitialSyncAt(null));
   const deltaPromiseRef = useRef<Promise<boolean> | null>(null);
   const deltaInFlightRef = useRef(false);
@@ -1022,17 +1023,35 @@ export function useStandaloneBridge({
       setConnectionState("offline");
       return false;
     }
-    const headers = getAuthHeaders();
+    const baseHeaders = getAuthHeaders();
+    const headers: Record<string, string> =
+      lastSlimEtagRef.current && hasReceivedServerDataRef.current
+        ? { ...baseHeaders, "If-None-Match": lastSlimEtagRef.current }
+        : baseHeaders;
     const run = (async (): Promise<boolean> => {
       bootstrapInFlightRef.current = true;
       try {
         let res = targetBase
           ? await fetch(`${targetBase}/api/bootstrap?slim=1`, { headers, cache: "no-store" })
           : await fetch("/api/bootstrap?slim=1", { headers, cache: "no-store" });
+        if (res.status === 304) {
+          lastSyncAtRef.current = Date.now();
+          setIsOffline(false);
+          setConnectionState("connected");
+          return true;
+        }
         if (!res.ok && targetBase && canUseRelativeOrigin) {
           res = await fetch("/api/bootstrap?slim=1", { headers, cache: "no-store" });
+          if (res.status === 304) {
+            lastSyncAtRef.current = Date.now();
+            setIsOffline(false);
+            setConnectionState("connected");
+            return true;
+          }
         }
         if (res.ok) {
+          const etag = res.headers.get("etag");
+          if (etag) lastSlimEtagRef.current = etag;
           const data = (await res.json()) as AppBootstrapSnapshot;
           hasReceivedServerDataRef.current = true;
           lastSyncAtRef.current = Date.now();
@@ -1050,7 +1069,15 @@ export function useStandaloneBridge({
         if (targetBase && canUseRelativeOrigin) {
           try {
             const fallback = await fetch("/api/bootstrap?slim=1", { headers, cache: "no-store" });
+            if (fallback.status === 304) {
+              lastSyncAtRef.current = Date.now();
+              setIsOffline(false);
+              setConnectionState("connected");
+              return true;
+            }
             if (fallback.ok) {
+              const etag = fallback.headers.get("etag");
+              if (etag) lastSlimEtagRef.current = etag;
               const data = (await fallback.json()) as AppBootstrapSnapshot;
               hasReceivedServerDataRef.current = true;
               lastSyncAtRef.current = Date.now();
@@ -1369,7 +1396,7 @@ export function useStandaloneBridge({
       }
     };
 
-    const scheduleThrottledDelta = (delayMs = 250) => {
+    const scheduleThrottledDelta = (delayMs = 120) => {
       if (disposed) return;
       if (deltaInFlightRef.current) {
         deltaPendingRef.current = true;
@@ -1386,13 +1413,13 @@ export function useStandaloneBridge({
         void fetchDeltaSync().finally(() => {
           if (!disposed && deltaPendingRef.current) {
             deltaPendingRef.current = false;
-            scheduleThrottledDelta(250);
+            scheduleThrottledDelta(120);
           }
         });
       }, delayMs);
     };
 
-    const scheduleThrottledBootstrap = (delayMs = 450) => {
+    const scheduleThrottledBootstrap = (delayMs = 200) => {
       if (disposed) return;
       if (bootstrapInFlightRef.current) {
         bootstrapPendingRef.current = true;
@@ -1410,7 +1437,7 @@ export function useStandaloneBridge({
         void fetchAutoBootstrap().finally(() => {
           if (!disposed && bootstrapPendingRef.current) {
             bootstrapPendingRef.current = false;
-            scheduleThrottledBootstrap(450);
+            scheduleThrottledBootstrap(200);
           }
         });
       }, delayMs);
@@ -1543,7 +1570,7 @@ export function useStandaloneBridge({
           evtType === "workflow_net_taskline_sync" ||
           evtType === "live_task_card_remote_synced"
         ) {
-          scheduleThrottledDelta(250);
+          scheduleThrottledDelta(120);
           return;
         }
 
@@ -1555,7 +1582,7 @@ export function useStandaloneBridge({
             return;
           }
           if (isChatOrAiSnapshotReason(reason)) {
-            scheduleThrottledDelta(250);
+            scheduleThrottledDelta(120);
             return;
           }
         }
@@ -1707,6 +1734,83 @@ export function useStandaloneBridge({
     fetchDeltaSync,
     syncAlternateUrls,
   ]);
+
+  useEffect(() => {
+    if (!demoMode || typeof window === "undefined") return;
+    const onDemoSend = (event: Event) => {
+      const detail = (event as CustomEvent<{ threadId?: string; text?: string; clientMsgId?: string }>).detail;
+      const threadId = detail?.threadId;
+      const text = detail?.text?.trim();
+      if (!threadId || !text) return;
+      const now = Date.now();
+      const userMsgId = detail?.clientMsgId || `demo_usr_${now}`;
+      setAutoSnapshot((prev) => {
+        const list = prev.messagesByThread[threadId] ?? [];
+        const nextUserMsg = {
+          id: userMsgId,
+          threadId,
+          role: "user" as const,
+          kind: "text" as const,
+          authorType: "user" as const,
+          authorId: prev.me.id,
+          authorName: prev.me.name,
+          text,
+          createdAt: now,
+          status: "sent" as const,
+        };
+        return {
+          ...prev,
+          threads: prev.threads.map((t) =>
+            t.id === threadId ? { ...t, lastMessagePreview: text, lastMessageAt: now } : t,
+          ),
+          messagesByThread: {
+            ...prev.messagesByThread,
+            [threadId]: [...list, nextUserMsg],
+          },
+        };
+      });
+
+      window.setTimeout(() => {
+        const replyAt = Date.now();
+        setAutoSnapshot((prev) => {
+          const thread = prev.threads.find((t) => t.id === threadId);
+          const replyBot =
+            prev.bots.find((b) => b.dmThreadId === threadId) ??
+            prev.bots.find((b) => b.id === prev.me.assistantBotId) ??
+            prev.bots[0];
+          const replyText =
+            `收到你的消息：「${text}」\n\n` +
+            `当前处于离线演示空间，你可以自由浏览 3pace 的消息、协作文档、通讯录与名片。` +
+            `前往底部「我 → 连接你的电脑工作台」扫码配对后，即可由本机 AI 实时执行任务。`;
+          const replyMsg = {
+            id: `demo_bot_${replyAt}`,
+            threadId,
+            role: "bot" as const,
+            kind: "text" as const,
+            authorType: "bot" as const,
+            authorId: replyBot?.id ?? "bot_demo",
+            authorName: replyBot?.name ?? thread?.title ?? "3pace 助理",
+            text: replyText,
+            createdAt: replyAt,
+            status: "done" as const,
+          };
+          const list = prev.messagesByThread[threadId] ?? [];
+          return {
+            ...prev,
+            threads: prev.threads.map((t) =>
+              t.id === threadId ? { ...t, lastMessagePreview: replyText, lastMessageAt: replyAt } : t,
+            ),
+            messagesByThread: {
+              ...prev.messagesByThread,
+              [threadId]: [...list, replyMsg],
+            },
+          };
+        });
+      }, 450);
+    };
+    window.addEventListener("3pace:demo-send-message", onDemoSend);
+    return () => window.removeEventListener("3pace:demo-send-message", onDemoSend);
+  }, [demoMode]);
 
   useEffect(() => {
     if (propTheme || typeof document === "undefined") return;

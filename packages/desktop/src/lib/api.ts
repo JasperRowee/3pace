@@ -2844,6 +2844,8 @@ export const desktopApi = {
       locale: res.data.locale,
       packs: res.data.packs ?? [],
       activeStrings: res.data.activeStrings ?? {},
+      ...(res.data.activeSystemPrompt ? { activeSystemPrompt: res.data.activeSystemPrompt } : {}),
+      ...(res.data.activeSkills ? { activeSkills: res.data.activeSkills } : {}),
     };
   },
 
@@ -2857,6 +2859,8 @@ export const desktopApi = {
       locale: res.data.locale,
       packs: res.data.packs ?? [],
       activeStrings: res.data.activeStrings ?? {},
+      ...(res.data.activeSystemPrompt ? { activeSystemPrompt: res.data.activeSystemPrompt } : {}),
+      ...(res.data.activeSkills ? { activeSkills: res.data.activeSkills } : {}),
     };
   },
 
@@ -2870,17 +2874,29 @@ export const desktopApi = {
       locale: res.data.locale,
       packs: res.data.packs ?? [],
       activeStrings: res.data.activeStrings ?? {},
+      ...(res.data.activeSystemPrompt ? { activeSystemPrompt: res.data.activeSystemPrompt } : {}),
+      ...(res.data.activeSkills ? { activeSkills: res.data.activeSkills } : {}),
     };
   },
 
-  async importLanguagePack(payload: LanguagePackPayload): Promise<{ ok: boolean; state?: I18nStateSnapshot; error?: string }> {
+  async importLanguagePack(
+    payload: LanguagePackPayload & { activate?: boolean },
+  ): Promise<{ ok: boolean; state?: I18nStateSnapshot; error?: string }> {
     const res = await reqJson<{ ok?: boolean; error?: string } & Partial<I18nStateSnapshot>>("/api/i18n/packs/import", {
       method: "POST",
       body: JSON.stringify(payload),
     });
     return {
       ok: res.ok && res.data?.ok !== false,
-      state: res.data?.locale ? { locale: res.data.locale, packs: res.data.packs ?? [], activeStrings: res.data.activeStrings ?? {} } : undefined,
+      state: res.data?.locale
+        ? {
+            locale: res.data.locale,
+            packs: res.data.packs ?? [],
+            activeStrings: res.data.activeStrings ?? {},
+            ...(res.data.activeSystemPrompt ? { activeSystemPrompt: res.data.activeSystemPrompt } : {}),
+            ...(res.data.activeSkills ? { activeSkills: res.data.activeSkills } : {}),
+          }
+        : undefined,
       error: res.data?.error,
     };
   },
@@ -2895,6 +2911,8 @@ export const desktopApi = {
       locale: res.data.locale,
       packs: res.data.packs ?? [],
       activeStrings: res.data.activeStrings ?? {},
+      ...(res.data.activeSystemPrompt ? { activeSystemPrompt: res.data.activeSystemPrompt } : {}),
+      ...(res.data.activeSkills ? { activeSkills: res.data.activeSkills } : {}),
     };
   },
 

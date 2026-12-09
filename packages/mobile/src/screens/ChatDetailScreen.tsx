@@ -1109,11 +1109,22 @@ export function ChatDetailScreen({
 
   const matchActiveTaskLineStepsForMsg = (msg: Message): LiveStepItem[] | undefined => {
     if (!msg.senderBotId) return undefined;
+    const msgTaskLineId =
+      msg.liveTaskCard?.taskLineId ??
+      (msg as Message & { taskLineId?: string | null }).taskLineId ??
+      null;
     const msgCreatedAt = msg.createdAt || 0;
     for (const tl of activeTaskLineCandidates) {
-      if (tl.leadBotId && tl.leadBotId !== msg.senderBotId) continue;
-      if (tl.cardMessageId && tl.cardMessageId !== msg.id) continue;
-      if ((tl.createdAt ?? 0) < msgCreatedAt - 10_000) continue;
+      const directMatch =
+        tl.cardMessageId === msg.id ||
+        Boolean(msgTaskLineId && tl.id === msgTaskLineId);
+      if (!directMatch) {
+        if (msgCreatedAt <= 0) continue;
+        if (tl.leadBotId && tl.leadBotId !== msg.senderBotId) continue;
+        if (tl.cardMessageId) continue;
+        if (tl.id.startsWith("tl_wf_")) continue;
+        if ((tl.createdAt ?? 0) < msgCreatedAt - 2_000) continue;
+      }
       return tl.steps.map((s) => ({
         id: s.id,
         title: s.title,

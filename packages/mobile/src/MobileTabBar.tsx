@@ -6,6 +6,7 @@ import {
   BarChart2,
   Bell,
   CalendarCheck2,
+  FolderOpen,
   Home,
   LayoutGrid,
   List,
@@ -16,11 +17,10 @@ import {
   Settings,
   Star,
   User,
-  Users,
 } from "lucide-react";
 import { useMobileI18n } from "./lib/i18n.tsx";
 
-export type MobileTabId = "chats" | "plans" | "hub" | "contacts" | "me";
+export type MobileTabId = "chats" | "plans" | "hub" | "docs" | "me";
 
 export type MobileTabOrientation = "bottom" | "right" | "left";
 
@@ -106,7 +106,7 @@ export function MobileTabBar({
     { id: "chats", label: t("nav.messages", "消息"), Icon: MessageSquare, badge: totalUnread },
     { id: "plans", label: t("nav.routines", "计划"), Icon: CalendarCheck2, badge: 0 },
     { id: "hub", label: t("nav.studio", "插件"), Icon: AppWindow, badge: needsYouCount },
-    { id: "contacts", label: t("nav.contacts", "通讯录"), Icon: Users, badge: 0 },
+    { id: "docs", label: t("nav.docs", "文件"), Icon: FolderOpen, badge: 0 },
     { id: "me", label: t("nav.me", "我的"), Icon: User, badge: 0 },
   ] as const;
 

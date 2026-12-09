@@ -5,7 +5,10 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { gzipSync } from "node:zlib";
+import { promisify } from "node:util";
+import { gzip as gzipCallback, gzipSync } from "node:zlib";
+
+const gzipAsync = promisify(gzipCallback);
 import type {
   ActionCardPayload,
   DocItem,
@@ -223,6 +226,36 @@ function sendJson(
   res.end(buf);
 }
 
+async function sendJsonAsync(
+  res: ServerResponse,
+  status: number,
+  payload: unknown,
+  req?: IncomingMessage,
+  forceGzip?: boolean,
+): Promise<void> {
+  res.statusCode = status;
+  res.setHeader("Content-Type", "application/json; charset=utf-8");
+  if (!res.getHeader("Cache-Control")) {
+    res.setHeader("Cache-Control", "no-store");
+  }
+  const json = JSON.stringify(payload);
+  const acceptEncoding = req?.headers["accept-encoding"];
+  const acceptsGzip =
+    (typeof acceptEncoding === "string" && /\bgzip\b/i.test(acceptEncoding)) ||
+    resAcceptsGzipMap.get(res) === true;
+  const buf = Buffer.from(json, "utf8");
+  if (acceptsGzip && (forceGzip || buf.byteLength > GZIP_MIN_BYTES)) {
+    const compressed = await gzipAsync(buf, { level: 6 });
+    res.setHeader("Content-Encoding", "gzip");
+    appendVaryHeader(res, "Accept-Encoding");
+    res.setHeader("Content-Length", String(compressed.byteLength));
+    res.end(compressed);
+    return;
+  }
+  res.setHeader("Content-Length", String(buf.byteLength));
+  res.end(buf);
+}
+
 async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   for await (const chunk of req) {
@@ -402,6 +435,21 @@ export function createRequestHandler(
   registerP2pBotStatusPusher(store, (payload) => p2pMiniApp.sync.pushBotTurnStatus(payload));
   registerP2pWakeupPusher(store, (payload) => p2pMiniApp.sync.pushSilentWakeup(payload));
 
+  interface SlimBootstrapCacheEntry {
+    revision: number;
+    expiresAt: number;
+    jsonBuf: Buffer;
+    gzipBuf: Buffer;
+  }
+  const SLIM_BOOTSTRAP_CACHE_TTL_MS = 1000;
+  let storeRevision = 0;
+  let slimBootstrapCache: SlimBootstrapCacheEntry | null = null;
+  let slimBootstrapInflight: Promise<SlimBootstrapCacheEntry> | null = null;
+  store.subscribe(() => {
+    storeRevision += 1;
+    slimBootstrapCache = null;
+  });
+
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const reqAcceptEncoding = req.headers["accept-encoding"];
     if (typeof reqAcceptEncoding === "string" && /\bgzip\b/i.test(reqAcceptEncoding)) {
@@ -469,146 +517,215 @@ export function createRequestHandler(
       }
 
       if (method === "GET" && (pathname === "/api/bootstrap" || pathname === "/api/snapshot")) {
-        const i18nState = getI18nState(store.dataDir);
-        const rawSnap = store.getSnapshot();
         const isSlim = url.searchParams.get("slim") === "1" || url.searchParams.get("slim") === "true";
 
-        let snapPayload = rawSnap;
-        const allWorkflowNetRuns = listWorkflowNetRuns(store);
-        let workflowNetRunsPayload: unknown[] = allWorkflowNetRuns;
         if (isSlim) {
-          const topThreadIds = new Set(
-            [...rawSnap.threads]
-              .sort((a, b) => (b.lastMessageAt ?? 0) - (a.lastMessageAt ?? 0))
-              .slice(0, 10)
-              .map((t) => t.id),
-          );
-          const isStreamingMsg = (m: unknown): boolean =>
-            Boolean(m && typeof m === "object" && (m as { streaming?: boolean }).streaming === true);
-          const SLIM_MAX_MESSAGES_PER_THREAD = 15;
-          const slimMessagesByThread: typeof rawSnap.messagesByThread = {};
-          for (const [threadId, msgs] of Object.entries(rawSnap.messagesByThread)) {
-            if (topThreadIds.has(threadId)) {
-              const recent = msgs.slice(-SLIM_MAX_MESSAGES_PER_THREAD);
-              const recentIds = new Set(recent.map((m) => m.id));
-              const extraStreaming = msgs.filter((m) => isStreamingMsg(m) && !recentIds.has(m.id));
-              slimMessagesByThread[threadId] = extraStreaming.length > 0 ? [...extraStreaming, ...recent] : recent;
-            } else {
-              slimMessagesByThread[threadId] = msgs.filter((m) => isStreamingMsg(m));
-            }
-          }
-          const slimSkills = (rawSnap.skills ?? []).map((sk) => ({
-            id: sk.id,
-            name: sk.name,
-            slug: sk.slug,
-            description: sk.description,
-            version: sk.version,
-            author: sk.author,
-            category: sk.category ?? null,
-            installed: sk.installed,
-            ...(sk.isSuperpowerPreset !== undefined ? { isSuperpowerPreset: sk.isSuperpowerPreset } : {}),
-            updatedAt: sk.updatedAt,
-            contentMd: "",
-          }));
-          const slimBots = (rawSnap.bots ?? []).map((b) => ({
-            ...b,
-            systemPrompt: "",
-            memoryGeneral: "",
-            memoryOwnerPrivate: "",
-          }));
-          const slimTaskLines = [...(rawSnap.taskLines ?? [])]
-            .sort((a, b) => (b.updatedAt ?? b.createdAt ?? 0) - (a.updatedAt ?? a.createdAt ?? 0))
-            .slice(0, 20);
-          const slimMiniApps = (rawSnap.miniApps ?? []).map((app) => ({
-            ...app,
-            stateData: undefined,
-            htmlContent: app.htmlContent ? "<!--slim-->" : undefined,
-          }));
-          const slimProjects = (rawSnap.projects ?? []).map((proj) => ({
-            ...proj,
-            sharedMarkdown: "",
-          }));
-          const slimDocs = (rawSnap.docs ?? []).map((doc) => ({
-            id: doc.id,
-            title: doc.title,
-            kind: doc.kind,
-            ownerId: doc.ownerId,
-            ownerName: doc.ownerName,
-            ...(doc.ownerNodeId !== undefined ? { ownerNodeId: doc.ownerNodeId } : {}),
-            ...(doc.isRemoteShared !== undefined ? { isRemoteShared: doc.isRemoteShared } : {}),
-            ...(doc.projectId !== undefined ? { projectId: doc.projectId } : {}),
-            ...(doc.groupId !== undefined ? { groupId: doc.groupId } : {}),
-            ...(doc.category !== undefined ? { category: doc.category } : {}),
-            ...(doc.parentId !== undefined ? { parentId: doc.parentId } : {}),
-            visibility: doc.visibility,
-            grants: doc.grants,
-            content: "",
-            ...(doc.pdfUrl !== undefined ? { pdfUrl: doc.pdfUrl } : {}),
-            ...(doc.pdfFileName !== undefined ? { pdfFileName: doc.pdfFileName } : {}),
-            ...(doc.pdfSizeBytes !== undefined ? { pdfSizeBytes: doc.pdfSizeBytes } : {}),
-            ...(doc.fileUrl !== undefined ? { fileUrl: doc.fileUrl } : {}),
-            ...(doc.fileName !== undefined ? { fileName: doc.fileName } : {}),
-            ...(doc.fileSizeBytes !== undefined ? { fileSizeBytes: doc.fileSizeBytes } : {}),
-            ...(doc.fileMime !== undefined ? { fileMime: doc.fileMime } : {}),
-            createdBy: doc.createdBy,
-            ...(doc.createdByBotId !== undefined ? { createdByBotId: doc.createdByBotId } : {}),
-            updatedAt: doc.updatedAt,
-            createdAt: doc.createdAt,
-          }));
-          workflowNetRunsPayload = [...allWorkflowNetRuns]
-            .sort((a, b) => (b.updatedAt ?? b.startedAt ?? 0) - (a.updatedAt ?? a.startedAt ?? 0))
-            .slice(0, 10)
-            .map((run) => {
-              const r = run as typeof run & Record<string, unknown>;
-              const compactNodeStates: Record<
-                string,
-                { status: string; error?: string; startedAt?: number; finishedAt?: number }
-              > = {};
-              if (run.nodeStates && typeof run.nodeStates === "object") {
-                for (const [nodeId, st] of Object.entries(run.nodeStates)) {
-                  if (!st) continue;
-                  compactNodeStates[nodeId] = {
-                    status: st.status,
-                    ...(st.error ? { error: String(st.error).slice(0, 300) } : {}),
-                    ...(st.startedAt !== undefined ? { startedAt: st.startedAt } : {}),
-                    ...(st.finishedAt !== undefined ? { finishedAt: st.finishedAt } : {}),
-                  };
+          const nowMs = Date.now();
+          let entry: SlimBootstrapCacheEntry;
+          if (
+            slimBootstrapCache &&
+            slimBootstrapCache.revision === storeRevision &&
+            nowMs < slimBootstrapCache.expiresAt
+          ) {
+            entry = slimBootstrapCache;
+          } else {
+            if (!slimBootstrapInflight) {
+              const revAtStart = storeRevision;
+              const buildPromise = (async (): Promise<SlimBootstrapCacheEntry> => {
+                const i18nState = getI18nState(store.dataDir);
+                const rawSnap = store.getSnapshot();
+                const allWorkflowNetRuns = listWorkflowNetRuns(store);
+                const topThreadIds = new Set(
+                  [...rawSnap.threads]
+                    .sort((a, b) => (b.lastMessageAt ?? 0) - (a.lastMessageAt ?? 0))
+                    .slice(0, 10)
+                    .map((t) => t.id),
+                );
+                const isStreamingMsg = (m: unknown): boolean =>
+                  Boolean(m && typeof m === "object" && (m as { streaming?: boolean }).streaming === true);
+                const SLIM_MAX_MESSAGES_PER_THREAD = 15;
+                const slimMessagesByThread: typeof rawSnap.messagesByThread = {};
+                for (const [threadId, msgs] of Object.entries(rawSnap.messagesByThread)) {
+                  if (topThreadIds.has(threadId)) {
+                    const recent = msgs.slice(-SLIM_MAX_MESSAGES_PER_THREAD);
+                    const recentIds = new Set(recent.map((m) => m.id));
+                    const extraStreaming = msgs.filter((m) => isStreamingMsg(m) && !recentIds.has(m.id));
+                    slimMessagesByThread[threadId] = extraStreaming.length > 0 ? [...extraStreaming, ...recent] : recent;
+                  } else {
+                    slimMessagesByThread[threadId] = msgs.filter((m) => isStreamingMsg(m));
+                  }
+                }
+                const slimSkills = (rawSnap.skills ?? []).map((sk) => ({
+                  id: sk.id,
+                  name: sk.name,
+                  slug: sk.slug,
+                  description: sk.description,
+                  version: sk.version,
+                  author: sk.author,
+                  category: sk.category ?? null,
+                  installed: sk.installed,
+                  ...(sk.isSuperpowerPreset !== undefined ? { isSuperpowerPreset: sk.isSuperpowerPreset } : {}),
+                  updatedAt: sk.updatedAt,
+                  contentMd: "",
+                }));
+                const slimBots = (rawSnap.bots ?? []).map((b) => ({
+                  ...b,
+                  systemPrompt: "",
+                  memoryGeneral: "",
+                  memoryOwnerPrivate: "",
+                }));
+                const slimTaskLines = [...(rawSnap.taskLines ?? [])]
+                  .sort((a, b) => (b.updatedAt ?? b.createdAt ?? 0) - (a.updatedAt ?? a.createdAt ?? 0))
+                  .slice(0, 20);
+                const slimMiniApps = (rawSnap.miniApps ?? []).map((app) => ({
+                  ...app,
+                  stateData: undefined,
+                  htmlContent: app.htmlContent ? "<!--slim-->" : undefined,
+                }));
+                const slimProjects = (rawSnap.projects ?? []).map((proj) => ({
+                  ...proj,
+                  sharedMarkdown: "",
+                }));
+                const slimDocs = (rawSnap.docs ?? []).map((doc) => ({
+                  id: doc.id,
+                  title: doc.title,
+                  kind: doc.kind,
+                  ownerId: doc.ownerId,
+                  ownerName: doc.ownerName,
+                  ...(doc.ownerNodeId !== undefined ? { ownerNodeId: doc.ownerNodeId } : {}),
+                  ...(doc.isRemoteShared !== undefined ? { isRemoteShared: doc.isRemoteShared } : {}),
+                  ...(doc.projectId !== undefined ? { projectId: doc.projectId } : {}),
+                  ...(doc.groupId !== undefined ? { groupId: doc.groupId } : {}),
+                  ...(doc.category !== undefined ? { category: doc.category } : {}),
+                  ...(doc.parentId !== undefined ? { parentId: doc.parentId } : {}),
+                  visibility: doc.visibility,
+                  grants: doc.grants,
+                  content: "",
+                  ...(doc.pdfUrl !== undefined ? { pdfUrl: doc.pdfUrl } : {}),
+                  ...(doc.pdfAttachmentId !== undefined ? { pdfAttachmentId: doc.pdfAttachmentId } : {}),
+                  ...(doc.pdfFileName !== undefined ? { pdfFileName: doc.pdfFileName } : {}),
+                  ...(doc.pdfSizeBytes !== undefined ? { pdfSizeBytes: doc.pdfSizeBytes } : {}),
+                  ...(doc.fileUrl !== undefined ? { fileUrl: doc.fileUrl } : {}),
+                  ...(doc.fileAttachmentId !== undefined ? { fileAttachmentId: doc.fileAttachmentId } : {}),
+                  ...(doc.fileName !== undefined ? { fileName: doc.fileName } : {}),
+                  ...(doc.fileSizeBytes !== undefined ? { fileSizeBytes: doc.fileSizeBytes } : {}),
+                  ...(doc.fileMime !== undefined ? { fileMime: doc.fileMime } : {}),
+                  createdBy: doc.createdBy,
+                  ...(doc.createdByBotId !== undefined ? { createdByBotId: doc.createdByBotId } : {}),
+                  updatedAt: doc.updatedAt,
+                  createdAt: doc.createdAt,
+                }));
+                const workflowNetRunsPayload = [...allWorkflowNetRuns]
+                  .sort((a, b) => (b.updatedAt ?? b.startedAt ?? 0) - (a.updatedAt ?? a.startedAt ?? 0))
+                  .slice(0, 10)
+                  .map((run) => {
+                    const r = run as typeof run & Record<string, unknown>;
+                    const compactNodeStates: Record<
+                      string,
+                      { status: string; error?: string; startedAt?: number; finishedAt?: number }
+                    > = {};
+                    if (run.nodeStates && typeof run.nodeStates === "object") {
+                      for (const [nodeId, st] of Object.entries(run.nodeStates)) {
+                        if (!st) continue;
+                        compactNodeStates[nodeId] = {
+                          status: st.status,
+                          ...(st.error ? { error: String(st.error).slice(0, 300) } : {}),
+                          ...(st.startedAt !== undefined ? { startedAt: st.startedAt } : {}),
+                          ...(st.finishedAt !== undefined ? { finishedAt: st.finishedAt } : {}),
+                        };
+                      }
+                    }
+                    return {
+                      id: run.id,
+                      netId: run.netId,
+                      netName: run.netName,
+                      threadId: run.threadId,
+                      kind: run.kind,
+                      status: run.status,
+                      ...(run.currentNodeId !== undefined ? { currentNodeId: run.currentNodeId } : {}),
+                      ...(r.currentNodeIds !== undefined ? { currentNodeIds: r.currentNodeIds } : {}),
+                      ...(run.pendingGateCardId !== undefined ? { pendingGateCardId: run.pendingGateCardId } : {}),
+                      ...(r.error !== undefined ? { error: r.error } : {}),
+                      nodeStates: compactNodeStates,
+                      startedAt: run.startedAt,
+                      ...(run.finishedAt !== undefined ? { finishedAt: run.finishedAt } : {}),
+                      updatedAt: run.updatedAt,
+                    };
+                  });
+                const payload = {
+                  ...rawSnap,
+                  messagesByThread: slimMessagesByThread,
+                  skills: slimSkills,
+                  bots: slimBots,
+                  taskLines: slimTaskLines,
+                  miniApps: slimMiniApps,
+                  projects: slimProjects,
+                  docs: slimDocs,
+                  locale: i18nState.locale,
+                  languagePacks: i18nState.packs,
+                  assistantHeartbeat: loadAssistantHeartbeatConfig(store.dataDir),
+                  imPlugins: listImPlugins(store.dataDir),
+                  scriptRoutines: listScriptRoutines(store),
+                  eventTriggers: listEventTriggers(store),
+                  cloudSync: getPublicCloudSyncConfig(store),
+                  workflowNets: listWorkflowNets(store),
+                  workflowNetRuns: workflowNetRunsPayload,
+                };
+                const jsonBuf = Buffer.from(JSON.stringify(payload), "utf8");
+                const gzipBuf = await gzipAsync(jsonBuf, { level: 6 });
+                const built: SlimBootstrapCacheEntry = {
+                  revision: revAtStart,
+                  expiresAt: Date.now() + SLIM_BOOTSTRAP_CACHE_TTL_MS,
+                  jsonBuf,
+                  gzipBuf,
+                };
+                if (storeRevision === revAtStart) {
+                  slimBootstrapCache = built;
+                }
+                return built;
+              })();
+              slimBootstrapInflight = buildPromise;
+              try {
+                entry = await buildPromise;
+              } finally {
+                if (slimBootstrapInflight === buildPromise) {
+                  slimBootstrapInflight = null;
                 }
               }
-              return {
-                id: run.id,
-                netId: run.netId,
-                netName: run.netName,
-                threadId: run.threadId,
-                kind: run.kind,
-                status: run.status,
-                ...(run.currentNodeId !== undefined ? { currentNodeId: run.currentNodeId } : {}),
-                ...(r.currentNodeIds !== undefined ? { currentNodeIds: r.currentNodeIds } : {}),
-                ...(run.pendingGateCardId !== undefined ? { pendingGateCardId: run.pendingGateCardId } : {}),
-                ...(r.error !== undefined ? { error: r.error } : {}),
-                nodeStates: compactNodeStates,
-                startedAt: run.startedAt,
-                ...(run.finishedAt !== undefined ? { finishedAt: run.finishedAt } : {}),
-                updatedAt: run.updatedAt,
-              };
-            });
-          snapPayload = {
-            ...rawSnap,
-            messagesByThread: slimMessagesByThread,
-            skills: slimSkills,
-            bots: slimBots,
-            taskLines: slimTaskLines,
-            miniApps: slimMiniApps,
-            projects: slimProjects,
-            docs: slimDocs,
-          };
+            } else {
+              entry = await slimBootstrapInflight;
+            }
+          }
+
+          res.statusCode = 200;
+          res.setHeader("Content-Type", "application/json; charset=utf-8");
+          if (!res.getHeader("Cache-Control")) {
+            res.setHeader("Cache-Control", "no-store");
+          }
+          const acceptEncoding = req.headers["accept-encoding"];
+          const acceptsGzip =
+            (typeof acceptEncoding === "string" && /\bgzip\b/i.test(acceptEncoding)) ||
+            resAcceptsGzipMap.get(res) === true;
+          if (acceptsGzip) {
+            res.setHeader("Content-Encoding", "gzip");
+            appendVaryHeader(res, "Accept-Encoding");
+            res.setHeader("Content-Length", String(entry.gzipBuf.byteLength));
+            res.end(entry.gzipBuf);
+          } else {
+            res.setHeader("Content-Length", String(entry.jsonBuf.byteLength));
+            res.end(entry.jsonBuf);
+          }
+          return;
         }
 
-        sendJson(
+        const i18nState = getI18nState(store.dataDir);
+        const rawSnap = store.getSnapshot();
+        const allWorkflowNetRuns = listWorkflowNetRuns(store);
+        await sendJsonAsync(
           res,
           200,
           {
-            ...snapPayload,
+            ...rawSnap,
             locale: i18nState.locale,
             languagePacks: i18nState.packs,
             assistantHeartbeat: loadAssistantHeartbeatConfig(store.dataDir),
@@ -617,7 +734,7 @@ export function createRequestHandler(
             eventTriggers: listEventTriggers(store),
             cloudSync: getPublicCloudSyncConfig(store),
             workflowNets: listWorkflowNets(store),
-            workflowNetRuns: workflowNetRunsPayload,
+            workflowNetRuns: allWorkflowNetRuns,
           },
           req,
           true,
@@ -630,8 +747,12 @@ export function createRequestHandler(
         const serverAt = Date.now();
         const rawSince = url.searchParams.get("since");
         const parsedSince = rawSince !== null ? Number(rawSince) : NaN;
-        const since = Number.isFinite(parsedSince) && parsedSince >= 0 ? parsedSince : serverAt - 60_000;
+        const since =
+          Number.isFinite(parsedSince) && parsedSince > 0
+            ? parsedSince
+            : serverAt - 24 * 3600_000;
 
+        const DELTA_MAX_MESSAGES_PER_THREAD = 30;
         const messagesByThread: Record<string, Message[]> = {};
         for (const [tid, list] of Object.entries(snap.messagesByThread ?? {})) {
           if (!Array.isArray(list) || list.length === 0) continue;
@@ -645,7 +766,7 @@ export function createRequestHandler(
             );
           });
           if (deltaMsgs.length > 0) {
-            messagesByThread[tid] = deltaMsgs;
+            messagesByThread[tid] = deltaMsgs.slice(-DELTA_MAX_MESSAGES_PER_THREAD);
           }
         }
 
@@ -666,7 +787,7 @@ export function createRequestHandler(
           pinned: t.pinned,
         }));
 
-        sendJson(
+        await sendJsonAsync(
           res,
           200,
           {
@@ -694,21 +815,50 @@ export function createRequestHandler(
         res.write(`data: ${JSON.stringify({ type: "ready", at: nowReady })}\n\n`);
         // Prompt reconnecting mobile/remote clients to backfill any messages missed during a brief cellular/Tailnet drop
         res.write(`data: ${JSON.stringify({ type: "snapshot_updated", reason: "sse_connected", at: nowReady })}\n\n`);
-        const unsubscribe = store.subscribe((evt) => {
+        let cleaned = false;
+        let heartbeat: ReturnType<typeof setInterval> | null = null;
+        let unsubscribe: (() => void) | null = null;
+        const cleanup = () => {
+          if (cleaned) return;
+          cleaned = true;
+          if (heartbeat) {
+            clearInterval(heartbeat);
+            heartbeat = null;
+          }
+          if (unsubscribe) {
+            unsubscribe();
+            unsubscribe = null;
+          }
+          try {
+            if (!res.writableEnded) res.end();
+          } catch {}
+        };
+        unsubscribe = store.subscribe((evt) => {
+          if (cleaned || res.writableEnded || res.destroyed) {
+            cleanup();
+            return;
+          }
           try {
             res.write(`data: ${JSON.stringify(evt)}\n\n`);
-          } catch {}
+          } catch {
+            cleanup();
+          }
         });
-        const heartbeat = setInterval(() => {
+        heartbeat = setInterval(() => {
+          if (cleaned || res.writableEnded || res.destroyed) {
+            cleanup();
+            return;
+          }
           try {
             res.write(`event: ping\ndata: ${JSON.stringify({ type: "ping", at: Date.now() })}\n\n`);
-          } catch {}
+          } catch {
+            cleanup();
+          }
         }, 8_000);
         heartbeat.unref?.();
-        req.on("close", () => {
-          clearInterval(heartbeat);
-          unsubscribe();
-        });
+        req.on("close", cleanup);
+        res.on("close", cleanup);
+        res.on("error", cleanup);
         return;
       }
 

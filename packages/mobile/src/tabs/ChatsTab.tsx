@@ -36,6 +36,7 @@ export interface ChatsTabProps {
   onToggleHiddenLocal: (threadId: string, hidden: boolean) => void;
   onTogglePinnedLocal: (threadId: string, pinned: boolean) => void;
   onOpenThread: (threadId: string) => void;
+  onOpenContacts?: () => void;
   onOpenTeam?: (projectId?: string | null) => void;
   onResolveCardLocal: (cardId: string, status: Exclude<ActionCardPayload["status"], "pending">) => void;
   onOpenMe?: () => void;
@@ -99,6 +100,7 @@ export function ChatsTab({
   onToggleHiddenLocal,
   onTogglePinnedLocal,
   onOpenThread,
+  onOpenContacts,
   onOpenTeam,
   onResolveCardLocal,
   onRefresh,
@@ -309,8 +311,31 @@ export function ChatsTab({
             />
           </div>
 
-          {/* Right: Inbox + Search Toggle + Plus Menu */}
+          {/* Right: Contacts + Inbox + Search Toggle + Plus Menu */}
           <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+            <button
+              type="button"
+              aria-label={t("nav.contacts", "通讯录")}
+              title={t("nav.contacts", "通讯录")}
+              onClick={() => {
+                setPlusMenuOpen(false);
+                onOpenContacts?.();
+              }}
+              className="tp-tap"
+              style={{
+                width: 36,
+                minWidth: 36,
+                height: 36,
+                minHeight: 36,
+                borderRadius: 11,
+                border: "none",
+                background: "transparent",
+                color: "var(--m-ink)",
+              }}
+            >
+              <Users size={18} strokeWidth={1.85} />
+            </button>
+
             <button
               type="button"
               aria-label={t("inbox.title", "收件箱")}

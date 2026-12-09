@@ -151,8 +151,17 @@ function sanitizeLegacySkillAndPresets(snap: AppBootstrapSnapshot, now: number):
     if (allIn && allIn.isBuiltIn) {
       const [defaultAllIn] = createDefaultThinkingPresets(now);
       allIn.slotSkillMap ??= {};
-      for (const [slot, skId] of Object.entries(defaultAllIn!.slotSkillMap)) {
-        if (!(slot in allIn.slotSkillMap) && skId && snap.skills?.some((s) => s.id === skId)) {
+      const requiredSlots: Record<string, string | null> = {
+        ...defaultAllIn!.slotSkillMap,
+        需求构思: "sk_sp_brainstorming",
+        完成验证: "sk_sp_verification",
+      };
+      for (const [slot, skId] of Object.entries(requiredSlots)) {
+        if (
+          (!(slot in allIn.slotSkillMap) || !allIn.slotSkillMap[slot]) &&
+          skId &&
+          snap.skills?.some((s) => s.id === skId)
+        ) {
           allIn.slotSkillMap[slot] = skId;
           migrated = true;
         }

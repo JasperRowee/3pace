@@ -36,6 +36,7 @@ import {
 import { SheetMobileViewer } from "./screens/SheetMobileViewer.tsx";
 import { ChatsTab } from "./tabs/ChatsTab.tsx";
 import { ContactsTab } from "./tabs/ContactsTab.tsx";
+import { DocsTab } from "./tabs/DocsTab.tsx";
 import { HubTab } from "./tabs/HubTab.tsx";
 import { MeTab } from "./tabs/MeTab.tsx";
 import { PlansTab } from "./tabs/PlansTab.tsx";
@@ -55,7 +56,13 @@ type StackScreenState =
   | { kind: "thread"; threadId: string }
   | { kind: "doc"; docId: string }
   | { kind: "local_file"; filePath: string; title: string; folderId?: string }
-  | { kind: "mini_app"; appId: string };
+  | { kind: "mini_app"; appId: string }
+  | {
+      kind: "contacts";
+      section?: "friends" | "bots" | "groups" | "projects";
+      projectId?: string | null;
+      nonce?: number;
+    };
 
 const CACHED_ENGINES_STORAGE_KEY = "3pace-mobile-cached-engines-v1";
 
@@ -99,11 +106,6 @@ export function MobileApp({
   const { isDuoWide, isSplitWide, railEdge } = useDuoLayout({ embeddedPreview });
 
   const [activeTab, setActiveTab] = useState<MobileTabId>("chats");
-  const [contactsTarget, setContactsTarget] = useState<{
-    section: "friends" | "bots" | "projects";
-    projectId?: string | null;
-    nonce: number;
-  } | null>(null);
   const [stack, setStack] = useState<StackScreenState[]>([]);
   const [selectedSplitThreadId, setSelectedSplitThreadId] = useState<string | null>(null);
 
@@ -331,10 +333,16 @@ export function MobileApp({
     setStack([]);
     setActiveTab("me");
   };
+  const openContacts = () => {
+    pushScreen({ kind: "contacts", section: "friends", nonce: Date.now() });
+  };
   const openTeam = (projectId?: string | null) => {
-    setStack([]);
-    setContactsTarget({ section: "projects", projectId: projectId ?? null, nonce: Date.now() });
-    setActiveTab("contacts");
+    pushScreen({
+      kind: "contacts",
+      section: "projects",
+      projectId: projectId ?? null,
+      nonce: Date.now(),
+    });
   };
 
   // Seamlessly promote a pushed chat screen into inline split view when unfolding on iPhone Duo
@@ -772,6 +780,7 @@ export function MobileApp({
                     onToggleHiddenLocal={(id, h) => setHiddenOverrides((p) => ({ ...p, [id]: h }))}
                     onTogglePinnedLocal={(id, pin) => setPinnedOverrides((p) => ({ ...p, [id]: pin }))}
                     onOpenThread={openThread}
+                    onOpenContacts={openContacts}
                     onOpenTeam={openTeam}
                     onResolveCardLocal={(id, st) => setCardStatusOverrides((p) => ({ ...p, [id]: st }))}
                     onOpenMe={openMeTab}
@@ -860,6 +869,7 @@ export function MobileApp({
                 onToggleHiddenLocal={(id, h) => setHiddenOverrides((p) => ({ ...p, [id]: h }))}
                 onTogglePinnedLocal={(id, pin) => setPinnedOverrides((p) => ({ ...p, [id]: pin }))}
                 onOpenThread={openThread}
+                onOpenContacts={openContacts}
                 onOpenTeam={openTeam}
                 onResolveCardLocal={(id, st) => setCardStatusOverrides((p) => ({ ...p, [id]: st }))}
                 onOpenMe={openMeTab}
@@ -879,23 +889,15 @@ export function MobileApp({
             onOpenMe={openMeTab}
           />
         )}
-        {activeTab === "contacts" && (
-          <ContactsTab
+        {activeTab === "docs" && (
+          <DocsTab
             snapshot={snapshot}
             api={api}
             connectionState={connectionState}
-            initialSection={contactsTarget?.section}
-            initialProjectId={contactsTarget?.projectId}
-            initialTargetNonce={contactsTarget?.nonce}
-            projectPolicyOverrides={projectPolicyOverrides}
-            projectMdOverrides={projectMdOverrides}
-            botPolicyOverrides={botPolicyOverrides}
-            localFriends={localFriends}
-            onUpdateProjectPolicyLocal={(id, pol) => setProjectPolicyOverrides((p) => ({ ...p, [id]: pol }))}
-            onUpdateProjectMdLocal={(id, md) => setProjectMdOverrides((p) => ({ ...p, [id]: md }))}
-            onUpdateBotPolicyLocal={(id, pol) => setBotPolicyOverrides((p) => ({ ...p, [id]: pol }))}
-            onAddLocalFriend={(f) => setLocalFriends((p) => [...p, f])}
-            onOpenThread={openThread}
+            onOpenDoc={(docId) => pushScreen({ kind: "doc", docId })}
+            onOpenLocalFile={(filePath, title, folderId) =>
+              pushScreen({ kind: "local_file", filePath, title, folderId })
+            }
             onOpenMe={openMeTab}
           />
         )}
@@ -912,10 +914,6 @@ export function MobileApp({
             onMarkRoutineRanLocal={(id) => setRoutineLastRunOverrides((p) => ({ ...p, [id]: Date.now() }))}
             onToggleMiniAppSignedInLocal={(id, s) => setMiniAppSignedInOverrides((p) => ({ ...p, [id]: s }))}
             onResolveCardLocal={(id, st) => setCardStatusOverrides((p) => ({ ...p, [id]: st }))}
-            onOpenDoc={(docId) => pushScreen({ kind: "doc", docId })}
-            onOpenLocalFile={(filePath, title, folderId) =>
-              pushScreen({ kind: "local_file", filePath, title, folderId })
-            }
             onOpenMiniApp={(appId) => pushScreen({ kind: "mini_app", appId })}
             onOpenThread={openThread}
             onOpenMe={openMeTab}
@@ -1039,6 +1037,30 @@ export function MobileApp({
           onRevertDiffLocal={(id, st) => setDiffStatusOverrides((p) => ({ ...p, [id]: st }))}
           onBack={popScreen}
         />
+      )}
+
+      {topScreen?.kind === "contacts" && (
+        <div className="tp-stack-screen">
+          <ContactsTab
+            snapshot={snapshot}
+            api={api}
+            connectionState={connectionState}
+            initialSection={topScreen.section}
+            initialProjectId={topScreen.projectId}
+            initialTargetNonce={topScreen.nonce}
+            projectPolicyOverrides={projectPolicyOverrides}
+            projectMdOverrides={projectMdOverrides}
+            botPolicyOverrides={botPolicyOverrides}
+            localFriends={localFriends}
+            onUpdateProjectPolicyLocal={(id, pol) => setProjectPolicyOverrides((p) => ({ ...p, [id]: pol }))}
+            onUpdateProjectMdLocal={(id, md) => setProjectMdOverrides((p) => ({ ...p, [id]: md }))}
+            onUpdateBotPolicyLocal={(id, pol) => setBotPolicyOverrides((p) => ({ ...p, [id]: pol }))}
+            onAddLocalFriend={(f) => setLocalFriends((p) => [...p, f])}
+            onOpenThread={openThread}
+            onOpenMe={openMeTab}
+            onBack={popScreen}
+          />
+        </div>
       )}
 
       {topScreen?.kind === "mini_app" && activeMiniApp && (

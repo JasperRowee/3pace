@@ -1,0 +1,1908 @@
+import React, { useMemo, useRef, useState } from "react";
+import type {
+  AppBootstrapSnapshot,
+  DocItem,
+  FileAccessGrant,
+  LocalFileNode,
+} from "@3pace/shared";
+import {
+  Check,
+  ChevronRight,
+  Copy,
+  FileCode2,
+  FileSpreadsheet,
+  FileText,
+  FileUp,
+  Folder,
+  FolderGit2,
+  FolderPlus,
+  Layers,
+  ListChecks,
+  Loader2,
+  Plus,
+  Search,
+  Share2,
+  X,
+} from "lucide-react";
+import type { MobileApiClient } from "../api.ts";
+import { flattenLocalTree, formatShortTime } from "../format.ts";
+import { useMobileI18n } from "../lib/i18n.tsx";
+import { buildDocClipboardItem, copyMobileFilesToClipboard } from "../lib/mobileClipboard.ts";
+import { MobileRootHeader, type CapsuleOption, type ConnectionState } from "../MobileHeader.tsx";
+import { MobileShareSheet } from "../screens/MobileShareSheet.tsx";
+
+export interface DocsTabProps {
+  snapshot: AppBootstrapSnapshot;
+  api: MobileApiClient;
+  connectionState?: ConnectionState;
+  onOpenDoc: (docId: string) => void;
+  onOpenLocalFile: (filePath: string, title: string, folderId?: string) => void;
+  onOpenMe?: () => void;
+}
+
+type DocFilter = "all" | "doc" | "sheet" | "code";
+
+const TAB_SCROLL_PAD =
+  "calc(var(--m-tabbar-h, 88px) + max(var(--tp-safe-bottom, 0px), env(safe-area-inset-bottom, 0px), 12px))";
+
+export function DocsTab({
+  snapshot,
+  api,
+  connectionState,
+  onOpenDoc,
+  onOpenLocalFile,
+  onOpenMe,
+}: DocsTabProps) {
+  const { t } = useMobileI18n();
+  const [query, setQuery] = useState("");
+  const [docFilter, setDocFilter] = useState<DocFilter>("all");
+  const [currentFolderId, setCurrentFolderId] = useState<string | null>(null);
+  const [creatingFolder, setCreatingFolder] = useState(false);
+  const [newFolderTitle, setNewFolderTitle] = useState("");
+  const [savingFolder, setSavingFolder] = useState(false);
+  const [categoryFilter, setCategoryFilter] = useState<string>("all");
+  const [localAddedCategories, setLocalAddedCategories] = useState<string[]>([]);
+  const [addingCategory, setAddingCategory] = useState(false);
+  const [newCategoryName, setNewCategoryName] = useState("");
+  const [savingCategory, setSavingCategory] = useState(false);
+  const [projectFilter, setProjectFilter] = useState<string>("all");
+  const [expandedFolderId, setExpandedFolderId] = useState<string | null>(null);
+  const [treesByFolder, setTreesByFolder] = useState<Record<string, LocalFileNode[]>>({});
+  const [uploadingPdf, setUploadingPdf] = useState(false);
+  const [pdfUploadFeedback, setPdfUploadFeedback] = useState<string | null>(null);
+  const [docSelectMode, setDocSelectMode] = useState(false);
+  const [selectedDocIds, setSelectedDocIds] = useState<Record<string, boolean>>({});
+  const [copiedDocId, setCopiedDocId] = useState<string | null>(null);
+  const [batchCopyingDocs, setBatchCopyingDocs] = useState(false);
+  const [docCopyToast, setDocCopyToast] = useState<string | null>(null);
+  const pdfInputRef = useRef<HTMLInputElement | null>(null);
+  const [shareTarget, setShareTarget] = useState<{
+    id: string;
+    title: string;
+    visibility: "private" | "shared";
+    grants: FileAccessGrant[];
+    ownerName?: string | null;
+    sharedByName?: string | null;
+    isOwner?: boolean;
+  } | null>(null);
+
+  const showDocCopyToast = (msg: string) => {
+    setDocCopyToast(msg);
+    window.setTimeout(() => setDocCopyToast((cur) => (cur === msg ? null : cur)), 2000);
+  };
+
+  const docById = useMemo(
+    () => new Map(snapshot.docs.map((d) => [d.id, d])),
+    [snapshot.docs],
+  );
+
+  const projectMap = useMemo(
+    () => new Map(snapshot.projects.map((p) => [p.id, p.name])),
+    [snapshot.projects],
+  );
+
+  const capsuleOptions = useMemo<CapsuleOption[]>(
+    () => [
+      { value: "all", label: "全部项目" },
+      ...snapshot.projects.map((p) => ({ value: p.id, label: p.name })),
+    ],
+    [snapshot.projects],
+  );
+  const activeProjectLabel =
+    projectFilter === "all" ? "全部项目" : (projectMap.get(projectFilter) ?? "全部项目");
+
+  const getDocCategory = (doc: DocItem): string | null => {
+    const raw = (doc as DocItem & { category?: string | null }).category;
+    return typeof raw === "string" && raw.trim() ? raw.trim() : null;
+  };
+
+  const docCategories = useMemo(() => {
+    const snapshotCats =
+      (snapshot as AppBootstrapSnapshot & { docCategories?: string[] }).docCategories ?? [];
+    const merged: string[] = [];
+    const seen = new Set<string>();
+    for (const c of [...snapshotCats, ...localAddedCategories]) {
+      const trimmed = String(c ?? "").trim();
+      if (!trimmed || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      merged.push(trimmed);
+    }
+    return merged;
+  }, [snapshot, localAddedCategories]);
+
+  const effectiveFolderId = currentFolderId && docById.has(currentFolderId) ? currentFolderId : null;
+
+  const folderBreadcrumbs = useMemo(() => {
+    const crumbs: DocItem[] = [];
+    const seen = new Set<string>();
+    let cur = effectiveFolderId ? docById.get(effectiveFolderId) : undefined;
+    while (cur && !seen.has(cur.id)) {
+      seen.add(cur.id);
+      crumbs.unshift(cur);
+      cur = cur.parentId ? docById.get(cur.parentId) : undefined;
+    }
+    return crumbs;
+  }, [effectiveFolderId, docById]);
+
+  const trimmedQuery = query.trim().toLowerCase();
+
+  const scopedDocs = useMemo(() => {
+    return snapshot.docs.filter((d) => {
+      if (projectFilter !== "all" && d.projectId !== projectFilter) return false;
+      if (categoryFilter !== "all" && getDocCategory(d) !== categoryFilter) return false;
+      if (trimmedQuery) {
+        const cat = getDocCategory(d) ?? "";
+        const proj = d.projectId ? (projectMap.get(d.projectId) ?? "") : "";
+        const haystack = `${d.title} ${cat} ${proj} ${d.pdfFileName ?? ""}`.toLowerCase();
+        if (!haystack.includes(trimmedQuery)) return false;
+      }
+      return true;
+    });
+  }, [snapshot.docs, projectFilter, categoryFilter, trimmedQuery, projectMap]);
+
+  const childCountByFolderId = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const d of scopedDocs) {
+      if (d.parentId) {
+        counts.set(d.parentId, (counts.get(d.parentId) ?? 0) + 1);
+      }
+    }
+    return counts;
+  }, [scopedDocs]);
+
+  const dirDocs = useMemo(
+    () => (trimmedQuery ? scopedDocs : scopedDocs.filter((d) => (d.parentId ?? null) === effectiveFolderId)),
+    [scopedDocs, effectiveFolderId, trimmedQuery],
+  );
+
+  const scopedFolders = useMemo(() => {
+    return snapshot.mountedFolders.filter((f) => {
+      if (projectFilter !== "all" && f.projectId !== projectFilter) return false;
+      if (trimmedQuery) {
+        const hay = `${f.name} ${f.rootPath}`.toLowerCase();
+        if (!hay.includes(trimmedQuery)) return false;
+      }
+      return true;
+    });
+  }, [snapshot.mountedFolders, projectFilter, trimmedQuery]);
+
+  const skillNameSet = useMemo(
+    () => new Set(snapshot.skills.map((s) => s.name.trim().toLowerCase())),
+    [snapshot.skills],
+  );
+
+  const foldersList = dirDocs.filter((d) => d.kind === "folder");
+  const docsList = dirDocs.filter((d) => {
+    if (d.kind === "folder" || d.kind === "sheet" || d.kind === "code") return false;
+    const titleLower = (d.title || "").trim().toLowerCase();
+    if (
+      titleLower === "skill.md" ||
+      titleLower.endsWith("/skill.md") ||
+      titleLower.startsWith("skill:") ||
+      skillNameSet.has(titleLower)
+    ) {
+      return false;
+    }
+    return true;
+  });
+  const sheetsList = dirDocs.filter((d) => d.kind === "sheet");
+  const codeDocsList = dirDocs.filter((d) => d.kind === "code");
+
+  const repoQuickFiles = useMemo(() => {
+    const all = [
+      ...snapshot.reviewDiffs
+        .filter((d) => Boolean(d.localFilePath))
+        .map((d) => ({
+          path: d.localFilePath!,
+          title: d.targetTitle,
+          badge: `+${d.additions}/-${d.deletions}`,
+        })),
+      ...snapshot.artifacts
+        .filter((a) => Boolean(a.localFilePath))
+        .map((a) => ({
+          path: a.localFilePath!,
+          title: a.title,
+          badge: a.kind.toUpperCase(),
+        })),
+    ];
+    if (!trimmedQuery) return all;
+    return all.filter((rf) => `${rf.title} ${rf.path}`.toLowerCase().includes(trimmedQuery));
+  }, [snapshot.reviewDiffs, snapshot.artifacts, trimmedQuery]);
+
+  const resolveClipboardItemForDoc = async (doc: DocItem) => {
+    let targetDoc = doc;
+    if (
+      doc.kind !== "pdf" &&
+      doc.kind !== "file" &&
+      doc.kind !== "folder" &&
+      !(doc.content && doc.content.trim()) &&
+      !(doc.sheets && doc.sheets.length > 0)
+    ) {
+      try {
+        const fullDoc = await api.fetchDoc(doc.id);
+        if (fullDoc) targetDoc = fullDoc;
+      } catch {
+        // Fall back to summary doc
+      }
+    }
+    return buildDocClipboardItem(targetDoc, api.baseUrl);
+  };
+
+  const handleQuickCopyDoc = async (doc: DocItem) => {
+    const item = await resolveClipboardItemForDoc(doc);
+    const res = await copyMobileFilesToClipboard([item], { apiBase: api.baseUrl });
+    if (res.ok) {
+      setCopiedDocId(doc.id);
+      showDocCopyToast(`已复制「${doc.title}」`);
+      window.setTimeout(() => setCopiedDocId((cur) => (cur === doc.id ? null : cur)), 2000);
+    } else if (res.error) {
+      showDocCopyToast(res.error);
+    }
+  };
+
+  const toggleSelectDocId = (docId: string) => {
+    setSelectedDocIds((prev) => {
+      const next = { ...prev };
+      if (next[docId]) delete next[docId];
+      else next[docId] = true;
+      return next;
+    });
+  };
+
+  const handleBatchCopySelectedDocs = async () => {
+    const ids = Object.keys(selectedDocIds).filter((id) => selectedDocIds[id]);
+    if (ids.length === 0 || batchCopyingDocs) return;
+    setBatchCopyingDocs(true);
+    try {
+      const targets = ids.map((id) => docById.get(id)).filter((d): d is DocItem => Boolean(d && d.kind !== "folder"));
+      if (targets.length === 0) return;
+      const items = await Promise.all(targets.map((d) => resolveClipboardItemForDoc(d)));
+      const res = await copyMobileFilesToClipboard(items, { apiBase: api.baseUrl });
+      if (res.ok) {
+        showDocCopyToast(`已复制 ${res.count || items.length} 项文件`);
+        setDocSelectMode(false);
+        setSelectedDocIds({});
+      } else {
+        showDocCopyToast(res.error || "批量复制失败");
+      }
+    } finally {
+      setBatchCopyingDocs(false);
+    }
+  };
+
+  const handleCreateFolder = async () => {
+    const title = newFolderTitle.trim();
+    if (!title || savingFolder) return;
+    setSavingFolder(true);
+    try {
+      const res = await api.createDoc({
+        title,
+        kind: "folder",
+        parentId: effectiveFolderId,
+        ...(categoryFilter !== "all" ? { category: categoryFilter } : {}),
+        ...(projectFilter !== "all" ? { projectId: projectFilter } : {}),
+      });
+      if (res.ok) {
+        setNewFolderTitle("");
+        setCreatingFolder(false);
+      }
+    } finally {
+      setSavingFolder(false);
+    }
+  };
+
+  const handleAddDocCategory = async () => {
+    const trimmed = newCategoryName.trim();
+    if (!trimmed || savingCategory) return;
+    setSavingCategory(true);
+    try {
+      const res = await api.addDocCategory(trimmed);
+      if (res.ok) {
+        setLocalAddedCategories((prev) => (prev.includes(trimmed) ? prev : [...prev, trimmed]));
+        setNewCategoryName("");
+        setAddingCategory(false);
+      }
+    } finally {
+      setSavingCategory(false);
+    }
+  };
+
+  const handleUploadPdfFile = async (file: File) => {
+    if (uploadingPdf) return;
+    setUploadingPdf(true);
+    setPdfUploadFeedback(null);
+    try {
+      const dataBase64 = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : "");
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(file);
+      }).catch(() => "");
+      if (!dataBase64) {
+        setPdfUploadFeedback("读取失败");
+        window.setTimeout(() => setPdfUploadFeedback(null), 2000);
+        return;
+      }
+      const cleanTitle = file.name.replace(/\.pdf$/i, "").trim() || "PDF 文档";
+      const res = await api.savePdfToDocs({
+        title: cleanTitle,
+        projectId: projectFilter !== "all" ? projectFilter : null,
+        dataBase64,
+        fileName: file.name,
+        pdfFileName: file.name,
+        pdfSizeBytes: file.size,
+      });
+      setPdfUploadFeedback(res.ok ? "已上传" : (res.error || "上传失败"));
+      window.setTimeout(() => setPdfUploadFeedback(null), 2200);
+    } finally {
+      setUploadingPdf(false);
+    }
+  };
+
+  const toggleFolder = async (folderId: string) => {
+    if (expandedFolderId === folderId) {
+      setExpandedFolderId(null);
+      return;
+    }
+    setExpandedFolderId(folderId);
+    if (!treesByFolder[folderId]) {
+      const tree = await api.fetchMountedTree(folderId);
+      setTreesByFolder((prev) => ({ ...prev, [folderId]: tree }));
+    }
+  };
+
+  const formatPdfSize = (bytes?: number | null): string => {
+    if (!bytes || !Number.isFinite(bytes) || bytes <= 0) return "";
+    if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+    if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${bytes} B`;
+  };
+
+  const renderDocIcon = (doc: DocItem) => {
+    if (doc.kind === "sheet") return <FileSpreadsheet size={16} strokeWidth={1.75} />;
+    if (doc.kind === "code") return <FileCode2 size={16} strokeWidth={1.75} />;
+    if (doc.kind === "pdf") return <FileText size={16} strokeWidth={1.9} />;
+    if (doc.kind === "board" || doc.kind === "slide") return <Layers size={16} strokeWidth={1.75} />;
+    return <FileText size={16} strokeWidth={1.75} />;
+  };
+
+  const filterPills: Array<{ id: DocFilter; label: string }> = [
+    { id: "all", label: "全部" },
+    { id: "doc", label: "文档" },
+    { id: "sheet", label: "表格" },
+    { id: "code", label: "代码" },
+  ];
+
+  const showDocs = docFilter === "all" || docFilter === "doc";
+  const showSheets = docFilter === "all" || docFilter === "sheet";
+  const showCode = docFilter === "all" || docFilter === "code";
+  const showRepoFiles = showCode && categoryFilter === "all" && !effectiveFolderId;
+
+  const visibleDocItemCount =
+    foldersList.length +
+    (showDocs ? docsList.length : 0) +
+    (showSheets ? sheetsList.length : 0) +
+    (showCode ? codeDocsList.length : 0) +
+    (showRepoFiles ? scopedFolders.length + repoQuickFiles.length : 0);
+
+  return (
+    <div
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        flex: 1,
+        minHeight: 0,
+        background: "var(--m-canvas)",
+      }}
+    >
+      <MobileRootHeader
+        title={t("nav.docs", "文件")}
+        userName={snapshot.me.name}
+        p2pOnline={snapshot.me.p2pOnline}
+        connectionState={connectionState}
+        capsuleLabel={snapshot.projects.length > 0 ? activeProjectLabel : undefined}
+        capsuleOptions={snapshot.projects.length > 0 ? capsuleOptions : undefined}
+        capsuleValue={projectFilter}
+        onSelectCapsule={setProjectFilter}
+        onPressAvatar={onOpenMe}
+      />
+
+      <div
+        className="tp-scroll-y tp-tab-content-pad tp-duo-readable-scroll"
+        style={{ paddingBottom: TAB_SCROLL_PAD }}
+      >
+        {/* Search Input */}
+        <div style={{ padding: "4px 16px 10px" }}>
+          <div
+            style={{
+              height: 36,
+              borderRadius: 12,
+              border: "0.5px solid var(--m-border)",
+              background: "var(--m-surface)",
+              padding: "0 11px",
+              display: "flex",
+              alignItems: "center",
+              gap: 8,
+            }}
+          >
+            <Search size={14} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />
+            <input
+              type="search"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="搜索文档、表格、代码或文件夹…"
+              style={{
+                flex: 1,
+                minWidth: 0,
+                border: "none",
+                outline: "none",
+                background: "transparent",
+                color: "var(--m-ink)",
+                fontSize: 13.5,
+              }}
+            />
+            {query && (
+              <button
+                type="button"
+                onClick={() => setQuery("")}
+                aria-label="清空搜索"
+                style={{
+                  border: "none",
+                  background: "transparent",
+                  color: "var(--m-ink-3)",
+                  padding: 2,
+                  display: "inline-flex",
+                  cursor: "pointer",
+                }}
+              >
+                <X size={13} />
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Action Pills + Type Filter Pills */}
+        <div
+          style={{
+            padding: "0 16px 10px",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            flexWrap: "wrap",
+          }}
+        >
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+            <input
+              ref={pdfInputRef}
+              type="file"
+              accept="application/pdf,.pdf"
+              style={{ display: "none" }}
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                e.target.value = "";
+                if (file) void handleUploadPdfFile(file);
+              }}
+            />
+            <button
+              type="button"
+              disabled={uploadingPdf}
+              onClick={() => pdfInputRef.current?.click()}
+              className="tp-tap"
+              style={{
+                height: 26,
+                minHeight: 26,
+                padding: "0 9px",
+                borderRadius: 999,
+                border: "0.5px solid var(--m-border)",
+                background: "var(--m-surface)",
+                color: "var(--m-ink-2)",
+                fontSize: 11.5,
+                fontWeight: 600,
+                gap: 4,
+                opacity: uploadingPdf ? 0.65 : 1,
+              }}
+            >
+              {uploadingPdf ? <Loader2 size={11.5} className="animate-spin" /> : <FileUp size={11.5} />}
+              <span>{pdfUploadFeedback ?? (uploadingPdf ? "上传中" : "上传 PDF")}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setCreatingFolder((v) => !v)}
+              className="tp-tap"
+              style={{
+                height: 26,
+                minHeight: 26,
+                padding: "0 9px",
+                borderRadius: 999,
+                border: "0.5px solid var(--m-border)",
+                background: creatingFolder ? "var(--m-capsule-bg)" : "var(--m-surface)",
+                color: creatingFolder ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
+                fontSize: 11.5,
+                fontWeight: 600,
+                gap: 4,
+              }}
+            >
+              <FolderPlus size={11.5} />
+              <span>+ 文件夹</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setDocSelectMode((v) => {
+                  if (v) setSelectedDocIds({});
+                  return !v;
+                });
+              }}
+              className="tp-tap"
+              style={{
+                height: 26,
+                minHeight: 26,
+                padding: "0 9px",
+                borderRadius: 999,
+                border: "0.5px solid var(--m-border)",
+                background: docSelectMode ? "var(--m-capsule-bg)" : "var(--m-surface)",
+                color: docSelectMode ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
+                fontSize: 11.5,
+                fontWeight: 600,
+                gap: 4,
+              }}
+            >
+              <ListChecks size={11.5} />
+              <span>{docSelectMode ? "取消" : "批量复制"}</span>
+            </button>
+          </div>
+          <div className="tp-capsule-strip">
+            {filterPills.map((p) => (
+              <button
+                key={p.id}
+                type="button"
+                onClick={() => setDocFilter(p.id)}
+                className={`tp-capsule-pill ${docFilter === p.id ? "is-active" : ""}`}
+                style={{ height: 26, padding: "0 10px", fontSize: 12 }}
+              >
+                {p.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Horizontal scrollable custom category filter pills */}
+        <div
+          className="tp-hide-scrollbar"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 6,
+            padding: "0 16px 10px",
+            overflowX: "auto",
+            WebkitOverflowScrolling: "touch",
+          }}
+        >
+          <button
+            type="button"
+            onClick={() => setCategoryFilter("all")}
+            className={`tp-capsule-pill ${categoryFilter === "all" ? "is-active" : ""}`}
+            style={{
+              height: 25,
+              padding: "0 10px",
+              fontSize: 11.5,
+              flexShrink: 0,
+              whiteSpace: "nowrap",
+            }}
+          >
+            全部
+          </button>
+          {docCategories.map((cat) => (
+            <button
+              key={cat}
+              type="button"
+              onClick={() => setCategoryFilter((cur) => (cur === cat ? "all" : cat))}
+              className={`tp-capsule-pill ${categoryFilter === cat ? "is-active" : ""}`}
+              style={{
+                height: 25,
+                padding: "0 10px",
+                fontSize: 11.5,
+                flexShrink: 0,
+                whiteSpace: "nowrap",
+              }}
+            >
+              {cat}
+            </button>
+          ))}
+          {addingCategory ? (
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+              <input
+                type="text"
+                autoFocus
+                value={newCategoryName}
+                disabled={savingCategory}
+                placeholder="类别名称"
+                onChange={(e) => setNewCategoryName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    void handleAddDocCategory();
+                  } else if (e.key === "Escape") {
+                    setAddingCategory(false);
+                    setNewCategoryName("");
+                  }
+                }}
+                style={{
+                  width: 96,
+                  height: 25,
+                  padding: "0 8px",
+                  borderRadius: 999,
+                  border: "1px solid var(--m-border)",
+                  background: "var(--m-surface)",
+                  color: "var(--m-ink)",
+                  fontSize: 11.5,
+                  outline: "none",
+                }}
+              />
+              <button
+                type="button"
+                disabled={savingCategory || !newCategoryName.trim()}
+                aria-label="确认新建类别"
+                onClick={() => void handleAddDocCategory()}
+                className="tp-tap"
+                style={{
+                  width: 25,
+                  minWidth: 25,
+                  height: 25,
+                  minHeight: 25,
+                  borderRadius: 999,
+                  border: "none",
+                  background: "var(--m-capsule-bg)",
+                  color: "var(--m-capsule-ink)",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  opacity: savingCategory || !newCategoryName.trim() ? 0.5 : 1,
+                }}
+              >
+                {savingCategory ? <Loader2 size={11} className="animate-spin" /> : <Check size={11.5} />}
+              </button>
+              <button
+                type="button"
+                aria-label="取消新建类别"
+                onClick={() => {
+                  setAddingCategory(false);
+                  setNewCategoryName("");
+                }}
+                className="tp-tap"
+                style={{
+                  width: 25,
+                  minWidth: 25,
+                  height: 25,
+                  minHeight: 25,
+                  borderRadius: 999,
+                  border: "0.5px solid var(--m-border)",
+                  background: "var(--m-surface)",
+                  color: "var(--m-ink-3)",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <X size={11.5} />
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setAddingCategory(true)}
+              className="tp-tap"
+              style={{
+                height: 25,
+                minHeight: 25,
+                padding: "0 9px",
+                borderRadius: 999,
+                border: "1px dashed var(--m-border)",
+                background: "transparent",
+                color: "var(--m-ink-2)",
+                fontSize: 11.5,
+                fontWeight: 500,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 3,
+                flexShrink: 0,
+                whiteSpace: "nowrap",
+              }}
+            >
+              <Plus size={11} strokeWidth={2} />
+              <span>新建类别</span>
+            </button>
+          )}
+        </div>
+
+        {/* Folder breadcrumb bar & inline folder creation */}
+        {(effectiveFolderId || creatingFolder) && (
+          <div
+            style={{
+              padding: "0 16px 10px",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              flexWrap: "wrap",
+            }}
+          >
+            {effectiveFolderId ? (
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 4,
+                  flexWrap: "wrap",
+                  fontSize: 12,
+                  color: "var(--m-ink-2)",
+                  minWidth: 0,
+                }}
+              >
+                <button
+                  type="button"
+                  onClick={() => setCurrentFolderId(null)}
+                  style={{
+                    border: "none",
+                    background: "transparent",
+                    padding: "2px 4px",
+                    color: "var(--m-ink-2)",
+                    fontSize: 12,
+                    fontWeight: 550,
+                    cursor: "pointer",
+                  }}
+                >
+                  全部文件
+                </button>
+                {folderBreadcrumbs.map((crumb, idx) => {
+                  const isLast = idx === folderBreadcrumbs.length - 1;
+                  return (
+                    <React.Fragment key={crumb.id}>
+                      <span style={{ color: "var(--m-ink-3)" }}>/</span>
+                      <button
+                        type="button"
+                        disabled={isLast}
+                        onClick={() => setCurrentFolderId(crumb.id)}
+                        style={{
+                          border: "none",
+                          background: "transparent",
+                          padding: "2px 4px",
+                          color: isLast ? "var(--m-ink)" : "var(--m-ink-2)",
+                          fontSize: 12,
+                          fontWeight: isLast ? 650 : 550,
+                          cursor: isLast ? "default" : "pointer",
+                          maxWidth: 160,
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {crumb.title}
+                      </button>
+                    </React.Fragment>
+                  );
+                })}
+              </div>
+            ) : (
+              <span style={{ fontSize: 12, color: "var(--m-ink-3)" }}>在根目录新建文件夹</span>
+            )}
+
+            {creatingFolder && (
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                <input
+                  type="text"
+                  autoFocus
+                  value={newFolderTitle}
+                  disabled={savingFolder}
+                  placeholder="文件夹名称"
+                  onChange={(e) => setNewFolderTitle(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      void handleCreateFolder();
+                    } else if (e.key === "Escape") {
+                      setCreatingFolder(false);
+                      setNewFolderTitle("");
+                    }
+                  }}
+                  style={{
+                    width: 120,
+                    height: 26,
+                    padding: "0 9px",
+                    borderRadius: 999,
+                    border: "1px solid var(--m-border)",
+                    background: "var(--m-surface)",
+                    color: "var(--m-ink)",
+                    fontSize: 12,
+                    outline: "none",
+                  }}
+                />
+                <button
+                  type="button"
+                  disabled={savingFolder || !newFolderTitle.trim()}
+                  aria-label="确认新建文件夹"
+                  onClick={() => void handleCreateFolder()}
+                  className="tp-tap"
+                  style={{
+                    width: 26,
+                    minWidth: 26,
+                    height: 26,
+                    minHeight: 26,
+                    borderRadius: 999,
+                    border: "none",
+                    background: "var(--m-capsule-bg)",
+                    color: "var(--m-capsule-ink)",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    opacity: savingFolder || !newFolderTitle.trim() ? 0.5 : 1,
+                  }}
+                >
+                  {savingFolder ? <Loader2 size={11.5} className="animate-spin" /> : <Check size={12} />}
+                </button>
+                <button
+                  type="button"
+                  aria-label="取消新建文件夹"
+                  onClick={() => {
+                    setCreatingFolder(false);
+                    setNewFolderTitle("");
+                  }}
+                  className="tp-tap"
+                  style={{
+                    width: 26,
+                    minWidth: 26,
+                    height: 26,
+                    minHeight: 26,
+                    borderRadius: 999,
+                    border: "0.5px solid var(--m-border)",
+                    background: "var(--m-surface)",
+                    color: "var(--m-ink-3)",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                  }}
+                >
+                  <X size={12} />
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        <div className="tp-hairline-t">
+          {visibleDocItemCount === 0 && (
+            <div
+              style={{
+                padding: "40px 16px",
+                textAlign: "center",
+                fontSize: 13,
+                color: "var(--m-ink-3)",
+              }}
+            >
+              {trimmedQuery
+                ? "没有匹配的文件或文件夹"
+                : effectiveFolderId
+                  ? "该文件夹暂无文档或文件"
+                  : "当前分类暂无文档或代码文件"}
+            </div>
+          )}
+
+          {/* Native Folders */}
+          {foldersList.map((folder) => {
+            const childCount = childCountByFolderId.get(folder.id) ?? 0;
+            const projName = folder.projectId ? projectMap.get(folder.projectId) : null;
+            const folderCategory = getDocCategory(folder);
+            return (
+              <button
+                key={folder.id}
+                type="button"
+                onClick={() => setCurrentFolderId(folder.id)}
+                className="tp-hairline-b"
+                style={{
+                  width: "100%",
+                  minHeight: 54,
+                  padding: "9px 16px",
+                  borderLeft: "none",
+                  borderRight: "none",
+                  borderTop: "none",
+                  background: "var(--m-canvas)",
+                  color: "var(--m-ink)",
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 11,
+                  textAlign: "left",
+                  cursor: "pointer",
+                }}
+              >
+                <span
+                  style={{
+                    width: 34,
+                    height: 34,
+                    borderRadius: 10,
+                    background: "rgba(217, 119, 6, 0.12)",
+                    color: "#D97706",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    flexShrink: 0,
+                  }}
+                >
+                  <Folder size={17} strokeWidth={1.85} />
+                </span>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <span
+                      style={{
+                        fontSize: 14,
+                        fontWeight: 600,
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {folder.title}
+                    </span>
+                    <span
+                      className="tp-tabular"
+                      style={{
+                        fontSize: 10.5,
+                        padding: "1px 6px",
+                        borderRadius: 999,
+                        background: "var(--m-subtle)",
+                        color: "var(--m-ink-3)",
+                        flexShrink: 0,
+                      }}
+                    >
+                      {childCount} 项
+                    </span>
+                    {folderCategory && (
+                      <span
+                        style={{
+                          fontSize: 10.5,
+                          fontWeight: 500,
+                          padding: "1px 6px",
+                          borderRadius: 999,
+                          background: "rgba(37, 99, 235, 0.10)",
+                          color: "#2563EB",
+                          flexShrink: 0,
+                        }}
+                      >
+                        {folderCategory}
+                      </span>
+                    )}
+                    {projName && (
+                      <span
+                        style={{
+                          fontSize: 10.5,
+                          padding: "1px 6px",
+                          borderRadius: 999,
+                          background: "var(--m-subtle)",
+                          color: "var(--m-ink-3)",
+                          flexShrink: 0,
+                        }}
+                      >
+                        {projName}
+                      </span>
+                    )}
+                  </div>
+                  <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 2 }}>
+                    文件夹 · {childCount} 项 · {formatShortTime(folder.updatedAt)}
+                  </div>
+                </div>
+                <ChevronRight size={15} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />
+              </button>
+            );
+          })}
+
+          {/* Docs */}
+          {showDocs &&
+            docsList.map((doc) => {
+              const projName = doc.projectId ? projectMap.get(doc.projectId) : null;
+              const docCategory = getDocCategory(doc);
+              const isSelected = Boolean(selectedDocIds[doc.id]);
+              const isCopied = copiedDocId === doc.id;
+              return (
+                <button
+                  key={doc.id}
+                  type="button"
+                  onClick={() => {
+                    if (docSelectMode) {
+                      toggleSelectDocId(doc.id);
+                    } else {
+                      onOpenDoc(doc.id);
+                    }
+                  }}
+                  className="tp-hairline-b"
+                  style={{
+                    width: "100%",
+                    minHeight: 60,
+                    padding: "11px 16px",
+                    borderLeft: "none",
+                    borderRight: "none",
+                    borderTop: "none",
+                    background: isSelected ? "var(--m-subtle)" : "var(--m-canvas)",
+                    color: "var(--m-ink)",
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 12,
+                    textAlign: "left",
+                    cursor: "pointer",
+                    transition: "background 120ms ease",
+                  }}
+                >
+                  {docSelectMode && (
+                    <span
+                      aria-hidden="true"
+                      style={{
+                        width: 20,
+                        height: 20,
+                        borderRadius: 999,
+                        border: isSelected ? "none" : "1.5px solid var(--m-border-strong, var(--m-border))",
+                        background: isSelected ? "var(--m-capsule-bg)" : "transparent",
+                        color: isSelected ? "var(--m-capsule-ink)" : "transparent",
+                        display: "inline-flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        flexShrink: 0,
+                      }}
+                    >
+                      {isSelected ? <Check size={12} strokeWidth={2.6} /> : null}
+                    </span>
+                  )}
+                  <span
+                    style={{
+                      width: 36,
+                      height: 36,
+                      borderRadius: 11,
+                      border: "0.5px solid var(--m-border)",
+                      background: doc.kind === "pdf" ? "rgba(239, 68, 68, 0.10)" : "var(--m-surface)",
+                      color: doc.kind === "pdf" ? "#DC2626" : "var(--m-ink)",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      flexShrink: 0,
+                    }}
+                  >
+                    {renderDocIcon(doc)}
+                  </span>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      <span
+                        style={{
+                          fontSize: 14.5,
+                          fontWeight: 600,
+                          letterSpacing: "-0.01em",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {doc.title}
+                      </span>
+                      {doc.kind === "pdf" && (
+                        <span
+                          style={{
+                            fontSize: 10,
+                            fontWeight: 700,
+                            letterSpacing: "0.04em",
+                            padding: "1px 6px",
+                            borderRadius: 999,
+                            background: "rgba(239, 68, 68, 0.12)",
+                            color: "#DC2626",
+                            flexShrink: 0,
+                          }}
+                        >
+                          PDF
+                        </span>
+                      )}
+                      {docCategory && (
+                        <span
+                          style={{
+                            fontSize: 10.5,
+                            fontWeight: 500,
+                            padding: "1px 6px",
+                            borderRadius: 999,
+                            background: "rgba(37, 99, 235, 0.10)",
+                            color: "#2563EB",
+                            flexShrink: 0,
+                          }}
+                        >
+                          {docCategory}
+                        </span>
+                      )}
+                      {projName && (
+                        <span
+                          style={{
+                            fontSize: 10.5,
+                            padding: "1px 6px",
+                            borderRadius: 999,
+                            background: "var(--m-subtle)",
+                            color: "var(--m-ink-3)",
+                            flexShrink: 0,
+                          }}
+                        >
+                          {projName}
+                        </span>
+                      )}
+                    </div>
+                    <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 3 }}>
+                      {[
+                        doc.kind === "pdf" ? "PDF" : doc.kind.toUpperCase(),
+                        doc.kind === "pdf" ? formatPdfSize(doc.pdfSizeBytes) : "",
+                        doc.isRemoteShared
+                          ? `来自 ${doc.sharedByName || doc.ownerName || "好友"}`
+                          : doc.visibility === "shared"
+                            ? `我的 · 已共享 ${doc.grants?.length ?? 0}`
+                            : "我的",
+                        formatShortTime(doc.updatedAt),
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </div>
+                  </div>
+                  {!docSelectMode && (
+                    <span
+                      role="button"
+                      tabIndex={0}
+                      aria-label={`复制 ${doc.title}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleQuickCopyDoc(doc);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          void handleQuickCopyDoc(doc);
+                        }
+                      }}
+                      style={{
+                        height: 26,
+                        padding: "0 8px",
+                        borderRadius: 999,
+                        border: "0.5px solid var(--m-border)",
+                        background: isCopied ? "rgba(16, 185, 129, 0.14)" : "var(--m-surface)",
+                        color: isCopied ? "#059669" : "var(--m-ink-2)",
+                        fontSize: 11,
+                        fontWeight: 600,
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 3,
+                        flexShrink: 0,
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {isCopied ? <Check size={11} strokeWidth={2.4} /> : <Copy size={11} />}
+                      <span>{isCopied ? "已复制" : "复制"}</span>
+                    </span>
+                  )}
+                  {!docSelectMode && !doc.isRemoteShared && (
+                    <span
+                      role="button"
+                      tabIndex={0}
+                      aria-label={`共享 ${doc.title}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setShareTarget({
+                          id: doc.id,
+                          title: doc.title,
+                          visibility: doc.visibility,
+                          grants: doc.grants ?? [],
+                          ownerName: doc.ownerName || snapshot.me.name,
+                          sharedByName: doc.sharedByName,
+                          isOwner: !doc.isRemoteShared,
+                        });
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setShareTarget({
+                            id: doc.id,
+                            title: doc.title,
+                            visibility: doc.visibility,
+                            grants: doc.grants ?? [],
+                            ownerName: doc.ownerName || snapshot.me.name,
+                            sharedByName: doc.sharedByName,
+                            isOwner: !doc.isRemoteShared,
+                          });
+                        }
+                      }}
+                      style={{
+                        width: 28,
+                        height: 28,
+                        borderRadius: 999,
+                        background: doc.visibility === "shared" ? "var(--m-capsule-bg)" : "var(--m-subtle)",
+                        color: doc.visibility === "shared" ? "var(--m-capsule-ink)" : "var(--m-ink-3)",
+                        display: "inline-flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        flexShrink: 0,
+                      }}
+                    >
+                      <Share2 size={12.5} />
+                    </span>
+                  )}
+                  {!docSelectMode && <ChevronRight size={15} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />}
+                </button>
+              );
+            })}
+
+          {/* Sheets */}
+          {showSheets &&
+            sheetsList.map((sheet) => {
+              const projName = sheet.projectId ? projectMap.get(sheet.projectId) : null;
+              const sheetCategory = getDocCategory(sheet);
+              const isSelected = Boolean(selectedDocIds[sheet.id]);
+              const isCopied = copiedDocId === sheet.id;
+              return (
+                <button
+                  key={sheet.id}
+                  type="button"
+                  onClick={() => {
+                    if (docSelectMode) {
+                      toggleSelectDocId(sheet.id);
+                    } else {
+                      onOpenDoc(sheet.id);
+                    }
+                  }}
+                  className="tp-hairline-b"
+                  style={{
+                    width: "100%",
+                    minHeight: 60,
+                    padding: "11px 16px",
+                    borderLeft: "none",
+                    borderRight: "none",
+                    borderTop: "none",
+                    background: isSelected ? "var(--m-subtle)" : "var(--m-canvas)",
+                    color: "var(--m-ink)",
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 12,
+                    textAlign: "left",
+                    cursor: "pointer",
+                    transition: "background 120ms ease",
+                  }}
+                >
+                  {docSelectMode && (
+                    <span
+                      aria-hidden="true"
+                      style={{
+                        width: 20,
+                        height: 20,
+                        borderRadius: 999,
+                        border: isSelected ? "none" : "1.5px solid var(--m-border-strong, var(--m-border))",
+                        background: isSelected ? "var(--m-capsule-bg)" : "transparent",
+                        color: isSelected ? "var(--m-capsule-ink)" : "transparent",
+                        display: "inline-flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        flexShrink: 0,
+                      }}
+                    >
+                      {isSelected ? <Check size={12} strokeWidth={2.6} /> : null}
+                    </span>
+                  )}
+                  <span
+                    style={{
+                      width: 36,
+                      height: 36,
+                      borderRadius: 11,
+                      border: "0.5px solid var(--m-border)",
+                      background: "var(--m-surface)",
+                      color: "var(--m-ink)",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      flexShrink: 0,
+                    }}
+                  >
+                    <FileSpreadsheet size={16} strokeWidth={1.75} />
+                  </span>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      <span
+                        style={{
+                          fontSize: 14.5,
+                          fontWeight: 600,
+                          letterSpacing: "-0.01em",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {sheet.title}
+                      </span>
+                      <span
+                        style={{
+                          fontSize: 10.5,
+                          padding: "1px 6px",
+                          borderRadius: 999,
+                          background: "var(--m-subtle)",
+                          color: "var(--m-ink-3)",
+                          flexShrink: 0,
+                        }}
+                      >
+                        表格
+                      </span>
+                      {sheetCategory && (
+                        <span
+                          style={{
+                            fontSize: 10.5,
+                            fontWeight: 500,
+                            padding: "1px 6px",
+                            borderRadius: 999,
+                            background: "rgba(37, 99, 235, 0.10)",
+                            color: "#2563EB",
+                            flexShrink: 0,
+                          }}
+                        >
+                          {sheetCategory}
+                        </span>
+                      )}
+                      {projName && (
+                        <span
+                          style={{
+                            fontSize: 10.5,
+                            padding: "1px 6px",
+                            borderRadius: 999,
+                            background: "var(--m-subtle)",
+                            color: "var(--m-ink-3)",
+                            flexShrink: 0,
+                          }}
+                        >
+                          {projName}
+                        </span>
+                      )}
+                    </div>
+                    <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 3 }}>
+                      表格 ·{" "}
+                      {sheet.isRemoteShared
+                        ? `来自 ${sheet.sharedByName || sheet.ownerName || "好友"}`
+                        : sheet.visibility === "shared"
+                          ? `我的 · 已共享 ${sheet.grants?.length ?? 0}`
+                          : "我的"}{" "}
+                      · {formatShortTime(sheet.updatedAt)}
+                    </div>
+                  </div>
+                  {!docSelectMode && (
+                    <span
+                      role="button"
+                      tabIndex={0}
+                      aria-label={`复制 ${sheet.title}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleQuickCopyDoc(sheet);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          void handleQuickCopyDoc(sheet);
+                        }
+                      }}
+                      style={{
+                        height: 26,
+                        padding: "0 8px",
+                        borderRadius: 999,
+                        border: "0.5px solid var(--m-border)",
+                        background: isCopied ? "rgba(16, 185, 129, 0.14)" : "var(--m-surface)",
+                        color: isCopied ? "#059669" : "var(--m-ink-2)",
+                        fontSize: 11,
+                        fontWeight: 600,
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 3,
+                        flexShrink: 0,
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {isCopied ? <Check size={11} strokeWidth={2.4} /> : <Copy size={11} />}
+                      <span>{isCopied ? "已复制" : "复制"}</span>
+                    </span>
+                  )}
+                  {!docSelectMode && !sheet.isRemoteShared && (
+                    <span
+                      role="button"
+                      tabIndex={0}
+                      aria-label={`共享 ${sheet.title}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setShareTarget({
+                          id: sheet.id,
+                          title: sheet.title,
+                          visibility: sheet.visibility,
+                          grants: sheet.grants ?? [],
+                          ownerName: sheet.ownerName || snapshot.me.name,
+                          sharedByName: sheet.sharedByName,
+                          isOwner: !sheet.isRemoteShared,
+                        });
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setShareTarget({
+                            id: sheet.id,
+                            title: sheet.title,
+                            visibility: sheet.visibility,
+                            grants: sheet.grants ?? [],
+                            ownerName: sheet.ownerName || snapshot.me.name,
+                            sharedByName: sheet.sharedByName,
+                            isOwner: !sheet.isRemoteShared,
+                          });
+                        }
+                      }}
+                      style={{
+                        width: 28,
+                        height: 28,
+                        borderRadius: 999,
+                        background: sheet.visibility === "shared" ? "var(--m-capsule-bg)" : "var(--m-subtle)",
+                        color: sheet.visibility === "shared" ? "var(--m-capsule-ink)" : "var(--m-ink-3)",
+                        display: "inline-flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        flexShrink: 0,
+                      }}
+                    >
+                      <Share2 size={12.5} />
+                    </span>
+                  )}
+                  {!docSelectMode && <ChevronRight size={15} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />}
+                </button>
+              );
+            })}
+
+          {/* Code Docs, Mounted Local Folders & Repo Quick Files */}
+          {showCode && (
+            <>
+              {codeDocsList.map((cd) => {
+                const cdCategory = getDocCategory(cd);
+                return (
+                  <button
+                    key={cd.id}
+                    type="button"
+                    onClick={() => onOpenDoc(cd.id)}
+                    className="tp-hairline-b"
+                    style={{
+                      width: "100%",
+                      minHeight: 54,
+                      padding: "9px 16px",
+                      borderLeft: "none",
+                      borderRight: "none",
+                      borderTop: "none",
+                      background: "var(--m-canvas)",
+                      color: "var(--m-ink)",
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 11,
+                      textAlign: "left",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <span
+                      style={{
+                        width: 34,
+                        height: 34,
+                        borderRadius: 10,
+                        background: "var(--m-subtle)",
+                        color: "var(--m-ink)",
+                        display: "inline-flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        flexShrink: 0,
+                      }}
+                    >
+                      <FileCode2 size={16} strokeWidth={1.75} />
+                    </span>
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                        <span
+                          style={{
+                            fontSize: 14,
+                            fontWeight: 600,
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {cd.title}
+                        </span>
+                        {cdCategory && (
+                          <span
+                            style={{
+                              fontSize: 10.5,
+                              fontWeight: 500,
+                              padding: "1px 6px",
+                              borderRadius: 999,
+                              background: "rgba(37, 99, 235, 0.10)",
+                              color: "#2563EB",
+                              flexShrink: 0,
+                            }}
+                          >
+                            {cdCategory}
+                          </span>
+                        )}
+                      </div>
+                      <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 2 }}>
+                        代码片段 · {formatShortTime(cd.updatedAt)}
+                      </div>
+                    </div>
+                    <ChevronRight size={15} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />
+                  </button>
+                );
+              })}
+
+              {showRepoFiles &&
+                scopedFolders.map((folder) => {
+                  const expanded = expandedFolderId === folder.id;
+                  const flatNodes = flattenLocalTree(treesByFolder[folder.id] ?? []).slice(0, 28);
+                  const fileNodes = flatNodes.filter((item) => item.node.kind === "file");
+                  return (
+                    <div key={folder.id} className="tp-hairline-b">
+                      <button
+                        type="button"
+                        onClick={() => void toggleFolder(folder.id)}
+                        style={{
+                          width: "100%",
+                          minHeight: 54,
+                          padding: "9px 16px",
+                          border: "none",
+                          background: "var(--m-canvas)",
+                          color: "var(--m-ink)",
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 11,
+                          textAlign: "left",
+                          cursor: "pointer",
+                        }}
+                      >
+                        <span
+                          style={{
+                            width: 34,
+                            height: 34,
+                            borderRadius: 10,
+                            background: "var(--m-subtle)",
+                            color: "var(--m-ink)",
+                            display: "inline-flex",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            flexShrink: 0,
+                          }}
+                        >
+                          <FolderGit2 size={16} strokeWidth={1.75} />
+                        </span>
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div
+                            style={{
+                              fontSize: 14,
+                              fontWeight: 600,
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {folder.name}
+                          </div>
+                          <div
+                            style={{
+                              fontSize: 11.5,
+                              fontFamily: "var(--font-mono)",
+                              color: "var(--m-ink-3)",
+                              marginTop: 2,
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {folder.rootPath}
+                          </div>
+                        </div>
+                        <span
+                          style={{
+                            fontSize: 11.5,
+                            fontWeight: 550,
+                            padding: "2px 8px",
+                            borderRadius: 999,
+                            background: "var(--m-subtle)",
+                            color: "var(--m-ink-2)",
+                            flexShrink: 0,
+                          }}
+                        >
+                          {expanded ? "收起" : "展开"}
+                        </span>
+                      </button>
+
+                      {expanded && (
+                        <div
+                          className="tp-hairline-t"
+                          style={{ background: "var(--m-canvas)", padding: "4px 12px 8px" }}
+                        >
+                          {fileNodes.length > 0 ? (
+                            fileNodes.map(({ node, depth }) => (
+                              <button
+                                key={node.absolutePath}
+                                type="button"
+                                onClick={() => onOpenLocalFile(node.absolutePath, node.name, folder.id)}
+                                style={{
+                                  width: "100%",
+                                  padding: `7px 8px 7px ${10 + depth * 12}px`,
+                                  border: "none",
+                                  background: "transparent",
+                                  color: "var(--m-ink)",
+                                  display: "flex",
+                                  alignItems: "center",
+                                  justifyContent: "space-between",
+                                  gap: 8,
+                                  fontSize: 12.5,
+                                  fontFamily: "var(--font-mono)",
+                                  cursor: "pointer",
+                                }}
+                              >
+                                <span
+                                  style={{
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                    whiteSpace: "nowrap",
+                                  }}
+                                >
+                                  {node.relativePath}
+                                </span>
+                                {node.gitStatus && (
+                                  <span style={{ fontSize: 10.5, color: "var(--m-ink-3)" }}>
+                                    {node.gitStatus}
+                                  </span>
+                                )}
+                              </button>
+                            ))
+                          ) : (
+                            <div style={{ padding: "6px 8px", fontSize: 12, color: "var(--m-ink-3)" }}>
+                              目录已挂载，暂无可展开文件。
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+
+              {showRepoFiles &&
+                repoQuickFiles.map((rf, idx) => (
+                  <button
+                    key={`${rf.path}-${idx}`}
+                    type="button"
+                    onClick={() => onOpenLocalFile(rf.path, rf.title)}
+                    className="tp-hairline-b"
+                    style={{
+                      width: "100%",
+                      minHeight: 54,
+                      padding: "9px 16px",
+                      borderLeft: "none",
+                      borderRight: "none",
+                      borderTop: "none",
+                      background: "var(--m-canvas)",
+                      color: "var(--m-ink)",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 11,
+                      textAlign: "left",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: 11, minWidth: 0 }}>
+                      <span
+                        style={{
+                          width: 34,
+                          height: 34,
+                          borderRadius: 10,
+                          background: "var(--m-subtle)",
+                          color: "var(--m-ink)",
+                          display: "inline-flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          flexShrink: 0,
+                        }}
+                      >
+                        <FileCode2 size={16} strokeWidth={1.75} />
+                      </span>
+                      <div style={{ minWidth: 0 }}>
+                        <div
+                          style={{
+                            fontSize: 14,
+                            fontWeight: 600,
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {rf.title}
+                        </div>
+                        <div
+                          style={{
+                            fontSize: 11.5,
+                            fontFamily: "var(--font-mono)",
+                            color: "var(--m-ink-3)",
+                            marginTop: 2,
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {rf.path}
+                        </div>
+                      </div>
+                    </div>
+                    <span
+                      className="tp-tabular"
+                      style={{
+                        fontSize: 11,
+                        fontFamily: "var(--font-mono)",
+                        fontWeight: 600,
+                        padding: "2px 7px",
+                        borderRadius: 999,
+                        background: "var(--m-subtle)",
+                        color: "var(--m-ink-2)",
+                        flexShrink: 0,
+                      }}
+                    >
+                      {rf.badge}
+                    </span>
+                  </button>
+                ))}
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* Floating Batch Copy Bar */}
+      {docSelectMode && (() => {
+        const selectableDocs = [
+          ...(showDocs ? docsList : []),
+          ...(showSheets ? sheetsList : []),
+        ];
+        const selectedCount = Object.keys(selectedDocIds).filter((id) => selectedDocIds[id]).length;
+        const allSelected = selectableDocs.length > 0 && selectableDocs.every((d) => selectedDocIds[d.id]);
+        return (
+          <div
+            style={{
+              position: "fixed",
+              left: 14,
+              right: 14,
+              bottom: "calc(var(--m-tabbar-h, 88px) + max(var(--tp-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)) + 8px)",
+              zIndex: 85,
+              padding: "10px 12px",
+              borderRadius: 16,
+              border: "0.5px solid var(--m-border)",
+              background: "var(--m-surface)",
+              boxShadow: "0 10px 28px rgba(0,0,0,0.14)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+            }}
+          >
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+              <button
+                type="button"
+                onClick={() => {
+                  if (allSelected) {
+                    setSelectedDocIds({});
+                  } else {
+                    const next: Record<string, boolean> = {};
+                    selectableDocs.forEach((d) => {
+                      next[d.id] = true;
+                    });
+                    setSelectedDocIds(next);
+                  }
+                }}
+                className="tp-tap"
+                style={{
+                  height: 30,
+                  minHeight: 30,
+                  padding: "0 10px",
+                  borderRadius: 999,
+                  border: "0.5px solid var(--m-border)",
+                  background: "var(--m-canvas)",
+                  color: "var(--m-ink)",
+                  fontSize: 12,
+                  fontWeight: 550,
+                }}
+              >
+                {allSelected ? "取消全选" : "全选"}
+              </button>
+              <span className="tp-tabular" style={{ fontSize: 12.5, fontWeight: 550, color: "var(--m-ink-2)" }}>
+                已选 {selectedCount} 项
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={selectedCount === 0 || batchCopyingDocs}
+              onClick={() => void handleBatchCopySelectedDocs()}
+              className="tp-tap"
+              style={{
+                height: 34,
+                minHeight: 34,
+                padding: "0 14px",
+                borderRadius: 999,
+                border: "none",
+                background: "var(--m-capsule-bg)",
+                color: "var(--m-capsule-ink)",
+                fontSize: 12.5,
+                fontWeight: 600,
+                gap: 5,
+                opacity: selectedCount === 0 || batchCopyingDocs ? 0.5 : 1,
+              }}
+            >
+              {batchCopyingDocs ? <Loader2 size={13} className="animate-spin" /> : <Copy size={13} />}
+              <span>{batchCopyingDocs ? "复制中…" : `批量复制 (${selectedCount})`}</span>
+            </button>
+          </div>
+        );
+      })()}
+
+      {docCopyToast && (
+        <div
+          role="status"
+          style={{
+            position: "fixed",
+            left: "50%",
+            bottom: "calc(var(--m-tabbar-h, 88px) + max(var(--tp-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)) + 64px)",
+            transform: "translateX(-50%)",
+            zIndex: 95,
+            padding: "8px 14px",
+            borderRadius: 999,
+            background: "var(--m-capsule-bg, #111315)",
+            color: "var(--m-capsule-ink, #FFFFFF)",
+            fontSize: 12.5,
+            fontWeight: 550,
+            boxShadow: "0 8px 22px rgba(0,0,0,0.18)",
+            whiteSpace: "nowrap",
+            pointerEvents: "none",
+          }}
+        >
+          {docCopyToast}
+        </div>
+      )}
+
+      {shareTarget && (
+        <MobileShareSheet
+          open={Boolean(shareTarget)}
+          resourceKind="doc"
+          resourceId={shareTarget.id}
+          resourceTitle={shareTarget.title}
+          initialVisibility={shareTarget.visibility}
+          initialGrants={shareTarget.grants}
+          ownerName={shareTarget.ownerName}
+          sharedByName={shareTarget.sharedByName}
+          isOwner={shareTarget.isOwner}
+          friends={snapshot.friends}
+          projects={snapshot.projects}
+          api={api}
+          onClose={() => setShareTarget(null)}
+        />
+      )}
+    </div>
+  );
+}

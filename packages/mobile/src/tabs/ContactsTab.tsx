@@ -11,6 +11,7 @@ import type {
 import { BotAvatar, GroupAvatar, PersonAvatar, Switch } from "@3pace/ui";
 import {
   Check,
+  ChevronLeft,
   ChevronRight,
   Copy,
   FolderKanban,
@@ -48,6 +49,7 @@ export interface ContactsTabProps {
   onAddLocalFriend: (friend: Friend) => void;
   onOpenThread: (threadId: string) => void;
   onOpenMe?: () => void;
+  onBack?: () => void;
 }
 
 const TAB_SCROLL_PAD =
@@ -128,6 +130,7 @@ export function ContactsTab({
   onAddLocalFriend,
   onOpenThread,
   onOpenMe,
+  onBack,
 }: ContactsTabProps) {
   const { t } = useMobileI18n();
   const [section, setSection] = useState<"friends" | "bots" | "groups" | "projects">(initialSection ?? "friends");
@@ -444,36 +447,101 @@ export function ContactsTab({
         background: "var(--m-canvas)",
       }}
     >
-      <MobileRootHeader
-        title={t("nav.contacts", "通讯录")}
-        userName={snapshot.me.name}
-        p2pOnline={snapshot.me.p2pOnline}
-        connectionState={connectionState}
-        onPressAvatar={onOpenMe}
-        rightAction={
-          <button
-            type="button"
-            onClick={() => setAddFriendOpen(true)}
-            className="tp-tap"
+      {onBack ? (
+        <div className="tp-safe-top" style={{ background: "var(--m-canvas)", position: "relative", zIndex: 20 }}>
+          <div
+            className="tp-mobile-topbar"
             style={{
-              height: 30,
-              minHeight: 30,
-              padding: "0 11px",
-              borderRadius: 999,
-              border: "none",
-              background: "var(--m-capsule-bg)",
-              color: "var(--m-capsule-ink)",
-              fontSize: 12,
-              fontWeight: 600,
-              gap: 4,
-              flexShrink: 0,
+              height: 52,
+              minHeight: 52,
+              padding: "0 14px 0 8px",
             }}
           >
-            <UserPlus size={12.5} />
-            <span>加好友</span>
-          </button>
-        }
-      />
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 4, minWidth: 0 }}>
+              <button
+                type="button"
+                onClick={onBack}
+                aria-label="返回消息"
+                className="tp-tap"
+                style={{
+                  width: 36,
+                  minWidth: 36,
+                  height: 36,
+                  minHeight: 36,
+                  borderRadius: 11,
+                  border: "none",
+                  background: "transparent",
+                  color: "var(--m-ink)",
+                }}
+              >
+                <ChevronLeft size={21} strokeWidth={2} />
+              </button>
+              <span
+                style={{
+                  fontSize: 17,
+                  fontWeight: 650,
+                  letterSpacing: "-0.015em",
+                  color: "var(--m-ink)",
+                }}
+              >
+                {t("nav.contacts", "通讯录")}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setAddFriendOpen(true)}
+              className="tp-tap"
+              style={{
+                height: 30,
+                minHeight: 30,
+                padding: "0 11px",
+                borderRadius: 999,
+                border: "none",
+                background: "var(--m-capsule-bg)",
+                color: "var(--m-capsule-ink)",
+                fontSize: 12,
+                fontWeight: 600,
+                gap: 4,
+                flexShrink: 0,
+              }}
+            >
+              <UserPlus size={12.5} />
+              <span>加好友</span>
+            </button>
+          </div>
+        </div>
+      ) : (
+        <MobileRootHeader
+          title={t("nav.contacts", "通讯录")}
+          userName={snapshot.me.name}
+          p2pOnline={snapshot.me.p2pOnline}
+          connectionState={connectionState}
+          onPressAvatar={onOpenMe}
+          rightAction={
+            <button
+              type="button"
+              onClick={() => setAddFriendOpen(true)}
+              className="tp-tap"
+              style={{
+                height: 30,
+                minHeight: 30,
+                padding: "0 11px",
+                borderRadius: 999,
+                border: "none",
+                background: "var(--m-capsule-bg)",
+                color: "var(--m-capsule-ink)",
+                fontSize: 12,
+                fontWeight: 600,
+                gap: 4,
+                flexShrink: 0,
+              }}
+            >
+              <UserPlus size={12.5} />
+              <span>加好友</span>
+            </button>
+          }
+        />
+      )}
 
       {/* 4 Segments: 好友 · 机器人 · 群聊 · 项目 */}
       <div

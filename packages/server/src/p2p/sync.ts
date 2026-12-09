@@ -9191,8 +9191,12 @@ export class P2pSyncCoordinator {
         createdAt: typeof msg.createdAt === "number" && msg.createdAt > 0 ? msg.createdAt : Date.now(),
       };
 
+      const normalizedStreaming = (normalized as Message & { streaming?: boolean }).streaming === true;
+      const incomingStreaming = (msg as Message & { streaming?: boolean }).streaming === true;
       if (
         normalized.role === "bot" &&
+        !normalizedStreaming &&
+        !incomingStreaming &&
         !(normalized.text || "").trim() &&
         !normalized.actionCard &&
         !(normalized.attachments && normalized.attachments.length > 0) &&

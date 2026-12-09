@@ -1,15 +1,12 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import type {
   ActionCardPayload,
   AppBootstrapSnapshot,
-  Bot,
-  DocItem,
   FileAccessGrant,
-  LocalFileNode,
   MiniAppItem,
   NeedsYouItem,
 } from "@3pace/shared";
-import { BotAvatar, Switch } from "@3pace/ui";
+import { Switch } from "@3pace/ui";
 import {
   BarChart2,
   Blocks,
@@ -18,36 +15,33 @@ import {
   ChevronRight,
   Clock,
   Code2,
-  Copy,
-  FileCode2,
-  FileSpreadsheet,
-  FileText,
-  FileUp,
-  Folder,
-  FolderGit2,
-  FolderPlus,
+  Download,
+  ExternalLink,
   GitBranch,
   Globe,
   Layers,
-  ListChecks,
   Loader2,
-  Play,
+  MessageSquare,
   Pin,
+  Play,
   Plug,
-  Plus,
+  RefreshCw,
+  Search,
   Share2,
   Shield,
+  Sparkles,
   Store,
   Terminal,
   X,
   Zap,
 } from "lucide-react";
-import { getAuthHeaders, type MobileApiClient } from "../api.ts";
-import { flattenLocalTree, formatShortTime } from "../format.ts";
+import {
+  getAuthHeaders,
+  type MobileApiClient,
+  type MobileStoreCatalogItem,
+} from "../api.ts";
 import { useMobileI18n } from "../lib/i18n.tsx";
-import { buildDocClipboardItem, copyMobileFilesToClipboard } from "../lib/mobileClipboard.ts";
 import { MobileRootHeader, type CapsuleOption, type ConnectionState } from "../MobileHeader.tsx";
-import { MobileMiniAppStoreSheet } from "../screens/MobileMiniAppStoreSheet.tsx";
 import { MobileShareSheet } from "../screens/MobileShareSheet.tsx";
 import { NeedsYouSheet } from "../screens/NeedsYouSheet.tsx";
 
@@ -66,17 +60,42 @@ export interface HubTabProps {
     cardId: string,
     status: Exclude<ActionCardPayload["status"], "pending">,
   ) => void;
-  onOpenDoc: (docId: string) => void;
-  onOpenLocalFile: (filePath: string, title: string, folderId?: string) => void;
   onOpenMiniApp: (appId: string) => void;
   onOpenThread?: (threadId: string) => void;
   onOpenMe?: () => void;
 }
 
-type DocFilter = "all" | "doc" | "sheet" | "code";
-
 const TAB_SCROLL_PAD =
   "calc(var(--m-tabbar-h, 88px) + max(var(--tp-safe-bottom, 0px), env(safe-area-inset-bottom, 0px), 12px))";
+
+const STORE_CATEGORIES = [
+  "全部",
+  "个人生活",
+  "学习知识",
+  "职场办公",
+  "内容创作",
+  "商业协作",
+  "开发极客",
+] as const;
+
+const FEATURED_STORE_SLUGS = [
+  "smart-support-desk",
+  "clip-organizer",
+  "expense-tracker",
+  "idea-inbox",
+] as const;
+
+function normalizeStoreCategory(raw?: string): string {
+  const key = (raw || "").trim().toLowerCase();
+  if (!key) return "个人生活";
+  if (key === "life" || key === "health" || key === "finance" || key === "个人生活") return "个人生活";
+  if (key === "learning" || key === "learn" || key === "study" || key === "学习知识") return "学习知识";
+  if (key === "work" || key === "office" || key === "productivity" || key === "职场办公") return "职场办公";
+  if (key === "creative" || key === "content" || key === "creation" || key === "内容创作") return "内容创作";
+  if (key === "business" || key === "team" || key === "collab" || key === "商业协作") return "商业协作";
+  if (key === "dev" || key === "developer" || key === "geek" || key === "code" || key === "开发极客") return "开发极客";
+  return raw!.trim();
+}
 
 function renderMiniAppIcon(app: MiniAppItem) {
   if (app.cachedIconDataUrl) {
@@ -138,40 +157,53 @@ function renderMiniAppIcon(app: MiniAppItem) {
   );
 }
 
+function renderCatalogBadge(item: MobileStoreCatalogItem, size = 36) {
+  const accent = item.accent && /^#[0-9a-f]{3,8}$/i.test(item.accent) ? item.accent : undefined;
+  const initial = item.name.trim().slice(0, 1).toUpperCase() || "A";
+  return (
+    <span
+      style={{
+        width: size,
+        height: size,
+        borderRadius: size >= 36 ? 11 : 9,
+        border: "0.5px solid var(--m-border)",
+        background: accent
+          ? `color-mix(in srgb, ${accent} 14%, var(--m-canvas))`
+          : "var(--m-canvas)",
+        color: accent ?? "var(--m-ink)",
+        fontSize: size >= 36 ? 15 : 13.5,
+        fontWeight: 700,
+        display: "inline-flex",
+        alignItems: "center",
+        justifyContent: "center",
+        flexShrink: 0,
+      }}
+    >
+      {item.icon && item.icon.length <= 2 ? item.icon : initial}
+    </span>
+  );
+}
+
 export function HubTab({
   snapshot,
   api,
   connectionState,
   routineEnabledOverrides,
-  routineLastRunOverrides,
   miniAppSignedInOverrides,
   cardStatusOverrides,
   onToggleRoutineLocal,
   onMarkRoutineRanLocal,
   onResolveCardLocal,
-  onOpenDoc,
-  onOpenLocalFile,
   onOpenMiniApp,
   onOpenThread,
   onOpenMe,
 }: HubTabProps) {
   const { t } = useMobileI18n();
-  const [docFilter, setDocFilter] = useState<DocFilter>("all");
-  const [currentFolderId, setCurrentFolderId] = useState<string | null>(null);
-  const [creatingFolder, setCreatingFolder] = useState(false);
-  const [newFolderTitle, setNewFolderTitle] = useState("");
-  const [savingFolder, setSavingFolder] = useState(false);
-  const [categoryFilter, setCategoryFilter] = useState<string>("all");
-  const [localAddedCategories, setLocalAddedCategories] = useState<string[]>([]);
-  const [addingCategory, setAddingCategory] = useState(false);
-  const [newCategoryName, setNewCategoryName] = useState("");
-  const [savingCategory, setSavingCategory] = useState(false);
   const [projectFilter, setProjectFilter] = useState<string>("all");
   const [runningRoutineId, setRunningRoutineId] = useState<string | null>(null);
   const [needsYouOpen, setNeedsYouOpen] = useState(false);
   const [routinesSheetOpen, setRoutinesSheetOpen] = useState(false);
   const [pluginsSheetOpen, setPluginsSheetOpen] = useState(false);
-  const [storeSheetOpen, setStoreSheetOpen] = useState(false);
   const [pluginsTab, setPluginsTab] = useState<"skills" | "presets" | "mcp">("skills");
   const [selectedSkillId, setSelectedSkillId] = useState<string | null>(null);
   const [sharingSkillId, setSharingSkillId] = useState<string | null>(null);
@@ -180,18 +212,20 @@ export function HubTab({
   const [installedSkillOverrides, setInstalledSkillOverrides] = useState<Record<string, boolean>>({});
   const [installingSkillId, setInstallingSkillId] = useState<string | null>(null);
   const [mcpEnabledOverrides, setMcpEnabledOverrides] = useState<Record<string, boolean>>({});
-  const [expandedFolderId, setExpandedFolderId] = useState<string | null>(null);
-  const [treesByFolder, setTreesByFolder] = useState<Record<string, LocalFileNode[]>>({});
-  const [uploadingPdf, setUploadingPdf] = useState(false);
-  const [pdfUploadFeedback, setPdfUploadFeedback] = useState<string | null>(null);
-  const [docSelectMode, setDocSelectMode] = useState(false);
-  const [selectedDocIds, setSelectedDocIds] = useState<Record<string, boolean>>({});
-  const [copiedDocId, setCopiedDocId] = useState<string | null>(null);
-  const [batchCopyingDocs, setBatchCopyingDocs] = useState(false);
-  const [docCopyToast, setDocCopyToast] = useState<string | null>(null);
-  const pdfInputRef = useRef<HTMLInputElement | null>(null);
+  const [pinnedAppOverrides, setPinnedAppOverrides] = useState<Record<string, boolean>>({});
+  const [pinningAppId, setPinningAppId] = useState<string | null>(null);
+
+  // Embedded Store Catalog state
+  const [catalogItems, setCatalogItems] = useState<MobileStoreCatalogItem[]>([]);
+  const [catalogLoading, setCatalogLoading] = useState(false);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
+  const [storeQuery, setStoreQuery] = useState("");
+  const [storeCategory, setStoreCategory] = useState<string>("全部");
+  const [installingSlug, setInstallingSlug] = useState<string | null>(null);
+  const [localInstalledMap, setLocalInstalledMap] = useState<Record<string, string>>({});
+  const [toast, setToast] = useState<string | null>(null);
+
   const [shareTarget, setShareTarget] = useState<{
-    kind: "doc" | "mini_app";
     id: string;
     title: string;
     visibility: "private" | "shared";
@@ -201,76 +235,32 @@ export function HubTab({
     isOwner?: boolean;
   } | null>(null);
 
-  const showDocCopyToast = (msg: string) => {
-    setDocCopyToast(msg);
-    window.setTimeout(() => setDocCopyToast((cur) => (cur === msg ? null : cur)), 2000);
-  };
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    window.setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 2200);
+  }, []);
 
-  const resolveClipboardItemForDoc = async (doc: DocItem) => {
-    let targetDoc = doc;
-    if (
-      doc.kind !== "pdf" &&
-      doc.kind !== "file" &&
-      doc.kind !== "folder" &&
-      !(doc.content && doc.content.trim()) &&
-      !(doc.sheets && doc.sheets.length > 0)
-    ) {
-      try {
-        const fullDoc = await api.fetchDoc(doc.id);
-        if (fullDoc) targetDoc = fullDoc;
-      } catch {
-        // Fall back to summary doc
-      }
-    }
-    return buildDocClipboardItem(targetDoc, api.baseUrl);
-  };
-
-  const handleQuickCopyDoc = async (doc: DocItem) => {
-    const item = await resolveClipboardItemForDoc(doc);
-    const res = await copyMobileFilesToClipboard([item], { apiBase: api.baseUrl });
-    if (res.ok) {
-      setCopiedDocId(doc.id);
-      showDocCopyToast(`已复制「${doc.title}」`);
-      window.setTimeout(() => setCopiedDocId((cur) => (cur === doc.id ? null : cur)), 2000);
-    } else if (res.error) {
-      showDocCopyToast(res.error);
-    }
-  };
-
-  const toggleSelectDocId = (docId: string) => {
-    setSelectedDocIds((prev) => {
-      const next = { ...prev };
-      if (next[docId]) delete next[docId];
-      else next[docId] = true;
-      return next;
-    });
-  };
-
-  const handleBatchCopySelectedDocs = async () => {
-    const ids = Object.keys(selectedDocIds).filter((id) => selectedDocIds[id]);
-    if (ids.length === 0 || batchCopyingDocs) return;
-    setBatchCopyingDocs(true);
+  const loadCatalog = useCallback(async () => {
+    setCatalogLoading(true);
+    setCatalogError(null);
     try {
-      const targets = ids.map((id) => docById.get(id)).filter((d): d is DocItem => Boolean(d && d.kind !== "folder"));
-      if (targets.length === 0) return;
-      const items = await Promise.all(targets.map((d) => resolveClipboardItemForDoc(d)));
-      const res = await copyMobileFilesToClipboard(items, { apiBase: api.baseUrl });
+      const res = await api.fetchStoreCatalog();
       if (res.ok) {
-        showDocCopyToast(`已复制 ${res.count || items.length} 项文件`);
-        setDocSelectMode(false);
-        setSelectedDocIds({});
+        setCatalogItems(res.items);
       } else {
-        showDocCopyToast(res.error || "批量复制失败");
+        setCatalogError(res.error || "加载小程序商城失败");
       }
+    } catch {
+      setCatalogError("无法连接电脑宿主机");
     } finally {
-      setBatchCopyingDocs(false);
+      setCatalogLoading(false);
     }
-  };
+  }, [api]);
 
-  const botMap = useMemo(
-    () => new Map<string, Bot>(snapshot.bots.map((b) => [b.id, b])),
-    [snapshot.bots],
-  );
+  useEffect(() => {
+    void loadCatalog();
+  }, [loadCatalog]);
+
   const projectMap = useMemo(
     () => new Map(snapshot.projects.map((p) => [p.id, p.name])),
     [snapshot.projects],
@@ -300,87 +290,80 @@ export function HubTab({
     return snapshot.miniApps.filter((a) => !a.projectId || a.projectId === projectFilter);
   }, [snapshot.miniApps, projectFilter]);
 
+  const isAppPinned = useCallback(
+    (app: MiniAppItem) =>
+      app.id in pinnedAppOverrides ? Boolean(pinnedAppOverrides[app.id]) : Boolean(app.pinnedToNav),
+    [pinnedAppOverrides],
+  );
+
   const pinnedMiniApps = useMemo(
-    () => scopedMiniApps.filter((a) => Boolean(a.pinnedToNav)),
-    [scopedMiniApps],
+    () => scopedMiniApps.filter((a) => isAppPinned(a)),
+    [scopedMiniApps, isAppPinned],
   );
 
-  const getDocCategory = (doc: DocItem): string | null => {
-    const raw = (doc as DocItem & { category?: string | null }).category;
-    return typeof raw === "string" && raw.trim() ? raw.trim() : null;
-  };
-
-  const docCategories = useMemo(() => {
-    const snapshotCats =
-      (snapshot as AppBootstrapSnapshot & { docCategories?: string[] }).docCategories ?? [];
-    const merged: string[] = [];
-    const seen = new Set<string>();
-    for (const c of [...snapshotCats, ...localAddedCategories]) {
-      const trimmed = String(c ?? "").trim();
-      if (!trimmed || seen.has(trimmed)) continue;
-      seen.add(trimmed);
-      merged.push(trimmed);
+  const installedLookup = useMemo(() => {
+    const byId = new Map<string, MiniAppItem>();
+    const bySlug = new Map<string, MiniAppItem>();
+    const byName = new Map<string, MiniAppItem>();
+    for (const app of snapshot.miniApps) {
+      byId.set(app.id, app);
+      if (app.storeSlug) bySlug.set(app.storeSlug.trim().toLowerCase(), app);
+      const cleanName = app.name.trim().toLowerCase();
+      if (cleanName) byName.set(cleanName, app);
     }
-    return merged;
-  }, [snapshot, localAddedCategories]);
+    return { byId, bySlug, byName };
+  }, [snapshot.miniApps]);
 
-  const docById = useMemo(
-    () => new Map(snapshot.docs.map((d) => [d.id, d])),
-    [snapshot.docs],
+  const resolveInstalledAppId = useCallback(
+    (item: MobileStoreCatalogItem): string | null => {
+      if (localInstalledMap[item.slug]) return localInstalledMap[item.slug]!;
+      if (item.installedAppId && installedLookup.byId.has(item.installedAppId)) {
+        return item.installedAppId;
+      }
+      const matchedBySlug = installedLookup.bySlug.get(item.slug.trim().toLowerCase());
+      if (matchedBySlug) return matchedBySlug.id;
+      const slugCandidateIds = [item.slug, `store_${item.slug}`, `miniapp_${item.slug}`];
+      for (const cid of slugCandidateIds) {
+        if (installedLookup.byId.has(cid)) return cid;
+      }
+      const matchedByName = installedLookup.byName.get(item.name.trim().toLowerCase());
+      if (matchedByName) return matchedByName.id;
+      return item.installedAppId ?? null;
+    },
+    [localInstalledMap, installedLookup],
   );
-  const effectiveFolderId = currentFolderId && docById.has(currentFolderId) ? currentFolderId : null;
 
-  const folderBreadcrumbs = useMemo(() => {
-    const crumbs: DocItem[] = [];
-    const seen = new Set<string>();
-    let cur = effectiveFolderId ? docById.get(effectiveFolderId) : undefined;
-    while (cur && !seen.has(cur.id)) {
-      seen.add(cur.id);
-      crumbs.unshift(cur);
-      cur = cur.parentId ? docById.get(cur.parentId) : undefined;
+  const featuredItems = useMemo(() => {
+    if (catalogItems.length === 0) return [];
+    const bySlug = new Map(catalogItems.map((it) => [it.slug, it]));
+    const picked: MobileStoreCatalogItem[] = [];
+    for (const slug of FEATURED_STORE_SLUGS) {
+      const hit = bySlug.get(slug);
+      if (hit) picked.push(hit);
     }
-    return crumbs;
-  }, [effectiveFolderId, docById]);
-
-  const scopedDocs = useMemo(() => {
-    return snapshot.docs.filter((d) => {
-      if (projectFilter !== "all" && d.projectId !== projectFilter) return false;
-      if (categoryFilter !== "all" && getDocCategory(d) !== categoryFilter) return false;
-      return true;
-    });
-  }, [snapshot.docs, projectFilter, categoryFilter]);
-
-  const childCountByFolderId = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const d of scopedDocs) {
-      if (d.parentId) {
-        counts.set(d.parentId, (counts.get(d.parentId) ?? 0) + 1);
+    if (picked.length < 4) {
+      const seen = new Set(picked.map((p) => p.slug));
+      for (const it of catalogItems) {
+        if (picked.length >= 4) break;
+        if (!seen.has(it.slug)) {
+          seen.add(it.slug);
+          picked.push(it);
+        }
       }
     }
-    return counts;
-  }, [scopedDocs]);
+    return picked;
+  }, [catalogItems]);
 
-  const dirDocs = useMemo(
-    () => scopedDocs.filter((d) => (d.parentId ?? null) === effectiveFolderId),
-    [scopedDocs, effectiveFolderId],
-  );
-
-  const scopedFolders = useMemo(() => {
-    return snapshot.mountedFolders.filter((f) =>
-      projectFilter === "all" ? true : f.projectId === projectFilter,
-    );
-  }, [snapshot.mountedFolders, projectFilter]);
-
-  const scopedRoutines = useMemo(() => {
-    return snapshot.routines.filter((r) =>
-      projectFilter === "all" ? true : r.projectId === projectFilter,
-    );
-  }, [snapshot.routines, projectFilter]);
-
-  const enabledRoutinesCount = useMemo(
-    () => scopedRoutines.filter((r) => routineEnabledOverrides[r.id] ?? r.enabled).length,
-    [scopedRoutines, routineEnabledOverrides],
-  );
+  const filteredStoreItems = useMemo(() => {
+    const q = storeQuery.trim().toLowerCase();
+    return catalogItems.filter((item) => {
+      const normCat = normalizeStoreCategory(item.category);
+      if (storeCategory !== "全部" && normCat !== storeCategory) return false;
+      if (!q) return true;
+      const hay = `${item.name} ${item.shortDesc ?? ""} ${item.description ?? ""} ${item.slug} ${normCat}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [catalogItems, storeCategory, storeQuery]);
 
   const visibleSkills = useMemo(
     () => snapshot.skills.filter((s) => !deletedSkillIds[s.id]),
@@ -392,78 +375,65 @@ export function HubTab({
     [visibleSkills, installedSkillOverrides],
   );
 
-  const skillNameSet = useMemo(
-    () => new Set(snapshot.skills.map((s) => s.name.trim().toLowerCase())),
-    [snapshot.skills],
+  const scopedRoutines = useMemo(
+    () =>
+      snapshot.routines.filter((r) =>
+        projectFilter === "all" ? true : r.projectId === projectFilter,
+      ),
+    [snapshot.routines, projectFilter],
   );
 
-  const foldersList = dirDocs.filter((d) => d.kind === "folder");
-  const docsList = dirDocs.filter((d) => {
-    if (d.kind === "folder" || d.kind === "sheet" || d.kind === "code") return false;
-    const titleLower = (d.title || "").trim().toLowerCase();
-    if (
-      titleLower === "skill.md" ||
-      titleLower.endsWith("/skill.md") ||
-      titleLower.startsWith("skill:") ||
-      skillNameSet.has(titleLower)
-    ) {
-      return false;
-    }
-    return true;
-  });
-  const sheetsList = dirDocs.filter((d) => d.kind === "sheet");
-  const codeDocsList = dirDocs.filter((d) => d.kind === "code");
+  const enabledRoutinesCount = useMemo(
+    () => scopedRoutines.filter((r) => routineEnabledOverrides[r.id] ?? r.enabled).length,
+    [scopedRoutines, routineEnabledOverrides],
+  );
 
-  const handleCreateFolder = async () => {
-    const title = newFolderTitle.trim();
-    if (!title || savingFolder) return;
-    setSavingFolder(true);
+  const enabledMcpCount = useMemo(
+    () => snapshot.mcpServers.filter((s) => mcpEnabledOverrides[s.id] ?? s.enabled).length,
+    [snapshot.mcpServers, mcpEnabledOverrides],
+  );
+
+  const imPlugins = useMemo(() => snapshot.imPlugins ?? [], [snapshot.imPlugins]);
+  const connectedImPluginsCount = useMemo(
+    () => imPlugins.filter((p) => p.connected).length,
+    [imPlugins],
+  );
+
+  const handleInstallStoreApp = async (item: MobileStoreCatalogItem) => {
+    if (installingSlug) return;
+    setInstallingSlug(item.slug);
     try {
-      const res = await api.createDoc({
-        title,
-        kind: "folder",
-        parentId: effectiveFolderId,
-        ...(categoryFilter !== "all" ? { category: categoryFilter } : {}),
-        ...(projectFilter !== "all" ? { projectId: projectFilter } : {}),
-      });
+      const res = await api.installStoreApp(item.slug);
       if (res.ok) {
-        setNewFolderTitle("");
-        setCreatingFolder(false);
+        const resolvedId = res.appId || res.app?.id || `store_${item.slug}`;
+        setLocalInstalledMap((prev) => ({ ...prev, [item.slug]: resolvedId }));
+        showToast(res.alreadyInstalled ? `「${item.name}」已安装` : `已安装「${item.name}」`);
+      } else {
+        showToast(res.error || "安装失败");
       }
     } finally {
-      setSavingFolder(false);
+      setInstallingSlug((cur) => (cur === item.slug ? null : cur));
     }
   };
 
-  const repoQuickFiles = useMemo(
-    () => [
-      ...snapshot.reviewDiffs
-        .filter((d) => Boolean(d.localFilePath))
-        .map((d) => ({
-          path: d.localFilePath!,
-          title: d.targetTitle,
-          badge: `+${d.additions}/-${d.deletions}`,
-        })),
-      ...snapshot.artifacts
-        .filter((a) => Boolean(a.localFilePath))
-        .map((a) => ({
-          path: a.localFilePath!,
-          title: a.title,
-          badge: a.kind.toUpperCase(),
-        })),
-    ],
-    [snapshot.reviewDiffs, snapshot.artifacts],
-  );
-
-  const toggleFolder = async (folderId: string) => {
-    if (expandedFolderId === folderId) {
-      setExpandedFolderId(null);
-      return;
-    }
-    setExpandedFolderId(folderId);
-    if (!treesByFolder[folderId]) {
-      const tree = await api.fetchMountedTree(folderId);
-      setTreesByFolder((prev) => ({ ...prev, [folderId]: tree }));
+  const handleTogglePinMiniApp = async (app: MiniAppItem) => {
+    if (pinningAppId === app.id) return;
+    const nextPinned = !isAppPinned(app);
+    setPinningAppId(app.id);
+    setPinnedAppOverrides((prev) => ({ ...prev, [app.id]: nextPinned }));
+    try {
+      const ok = await api.updateMiniApp(app.id, { pinnedToNav: nextPinned });
+      if (ok) {
+        showToast(nextPinned ? `已将「${app.name}」置顶到快捷栏` : `已取消置顶「${app.name}」`);
+      } else {
+        setPinnedAppOverrides((prev) => ({ ...prev, [app.id]: !nextPinned }));
+        showToast("更新置顶状态失败");
+      }
+    } catch {
+      setPinnedAppOverrides((prev) => ({ ...prev, [app.id]: !nextPinned }));
+      showToast("更新置顶状态失败");
+    } finally {
+      setPinningAppId((cur) => (cur === app.id ? null : cur));
     }
   };
 
@@ -531,90 +501,6 @@ export function HubTab({
     }
   };
 
-  const handleAddDocCategory = async () => {
-    const trimmed = newCategoryName.trim();
-    if (!trimmed || savingCategory) return;
-    setSavingCategory(true);
-    try {
-      const res = await api.addDocCategory(trimmed);
-      if (res.ok) {
-        setLocalAddedCategories((prev) =>
-          prev.includes(trimmed) ? prev : [...prev, trimmed],
-        );
-        setNewCategoryName("");
-        setAddingCategory(false);
-      }
-    } finally {
-      setSavingCategory(false);
-    }
-  };
-
-  const handleUploadPdfFile = async (file: File) => {
-    if (uploadingPdf) return;
-    setUploadingPdf(true);
-    setPdfUploadFeedback(null);
-    try {
-      const dataBase64 = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : "");
-        reader.onerror = () => reject(reader.error);
-        reader.readAsDataURL(file);
-      }).catch(() => "");
-      if (!dataBase64) {
-        setPdfUploadFeedback("读取失败");
-        window.setTimeout(() => setPdfUploadFeedback(null), 2000);
-        return;
-      }
-      const cleanTitle = file.name.replace(/\.pdf$/i, "").trim() || "PDF 文档";
-      const res = await api.savePdfToDocs({
-        title: cleanTitle,
-        projectId: projectFilter !== "all" ? projectFilter : null,
-        dataBase64,
-        fileName: file.name,
-        pdfFileName: file.name,
-        pdfSizeBytes: file.size,
-      });
-      setPdfUploadFeedback(res.ok ? "已上传" : (res.error || "上传失败"));
-      window.setTimeout(() => setPdfUploadFeedback(null), 2200);
-    } finally {
-      setUploadingPdf(false);
-    }
-  };
-
-  const formatPdfSize = (bytes?: number | null): string => {
-    if (!bytes || !Number.isFinite(bytes) || bytes <= 0) return "";
-    if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-    if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-    return `${bytes} B`;
-  };
-
-  const renderDocIcon = (doc: DocItem) => {
-    if (doc.kind === "sheet") return <FileSpreadsheet size={16} strokeWidth={1.75} />;
-    if (doc.kind === "code") return <FileCode2 size={16} strokeWidth={1.75} />;
-    if (doc.kind === "pdf") return <FileText size={16} strokeWidth={1.9} />;
-    if (doc.kind === "board" || doc.kind === "slide") return <Layers size={16} strokeWidth={1.75} />;
-    return <FileText size={16} strokeWidth={1.75} />;
-  };
-
-  const filterPills: Array<{ id: DocFilter; label: string }> = [
-    { id: "all", label: "全部" },
-    { id: "doc", label: "文档" },
-    { id: "sheet", label: "表格" },
-    { id: "code", label: "代码" },
-  ];
-
-  const showDocs = docFilter === "all" || docFilter === "doc";
-  const showSheets = docFilter === "all" || docFilter === "sheet";
-  const showCode = docFilter === "all" || docFilter === "code";
-  const showRepoFiles = showCode && categoryFilter === "all" && !effectiveFolderId;
-
-  const visibleDocItemCount =
-    foldersList.length +
-    (showDocs ? docsList.length : 0) +
-    (showSheets ? sheetsList.length : 0) +
-    (showCode ? codeDocsList.length : 0) +
-    (showRepoFiles ? scopedFolders.length + repoQuickFiles.length : 0);
-
   return (
     <div
       style={{
@@ -641,7 +527,7 @@ export function HubTab({
         className="tp-scroll-y tp-tab-content-pad tp-duo-readable-scroll"
         style={{ paddingBottom: TAB_SCROLL_PAD }}
       >
-        {/* Slim, quiet 待拍板 pill banner ONLY when pending items exist */}
+        {/* Slim 待拍板 pill banner ONLY when pending items exist */}
         {activeNeedsYou.length > 0 && (
           <div style={{ padding: "4px 16px 8px" }}>
             <button
@@ -734,9 +620,7 @@ export function HubTab({
               <ChevronRight size={14} style={{ color: "var(--m-ink-3)" }} />
             </div>
             <div style={{ width: "100%", minWidth: 0 }}>
-              <div style={{ fontSize: 14, fontWeight: 650, letterSpacing: "-0.01em" }}>
-                工作流
-              </div>
+              <div style={{ fontSize: 14, fontWeight: 650, letterSpacing: "-0.01em" }}>工作流</div>
               <div
                 className="tp-tabular"
                 style={{
@@ -755,7 +639,10 @@ export function HubTab({
 
           <button
             type="button"
-            onClick={() => setPluginsSheetOpen(true)}
+            onClick={() => {
+              setPluginsTab("skills");
+              setPluginsSheetOpen(true);
+            }}
             className="tp-tap"
             style={{
               padding: "12px 13px",
@@ -784,9 +671,7 @@ export function HubTab({
               <ChevronRight size={14} style={{ color: "var(--m-ink-3)" }} />
             </div>
             <div style={{ width: "100%", minWidth: 0 }}>
-              <div style={{ fontSize: 14, fontWeight: 650, letterSpacing: "-0.01em" }}>
-                插件与技能
-              </div>
+              <div style={{ fontSize: 14, fontWeight: 650, letterSpacing: "-0.01em" }}>技能与 MCP</div>
               <div
                 className="tp-tabular"
                 style={{
@@ -804,8 +689,163 @@ export function HubTab({
           </button>
         </div>
 
-        {/* Body Section 1 — 小程序 (2-Column Grid) */}
-        <div style={{ padding: "4px 16px 16px" }}>
+        {/* Section 1 — 精选推荐区 */}
+        {featuredItems.length > 0 && (
+          <div style={{ padding: "2px 0 16px" }}>
+            <div
+              style={{
+                padding: "0 16px 10px",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+              }}
+            >
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <Sparkles size={13.5} strokeWidth={2} style={{ color: "var(--m-ink)" }} />
+                <span style={{ fontSize: 13.5, fontWeight: 650, color: "var(--m-ink)" }}>
+                  精选推荐
+                </span>
+              </div>
+              <span style={{ fontSize: 11.5, color: "var(--m-ink-3)" }}>一键安装 · 本地运行</span>
+            </div>
+
+            <div
+              className="tp-scroll-x"
+              style={{
+                display: "flex",
+                gap: 10,
+                padding: "0 16px 4px",
+              }}
+            >
+              {featuredItems.map((item) => {
+                const installedId = resolveInstalledAppId(item);
+                const isInstalled = Boolean(installedId || item.installed);
+                const isInstalling = installingSlug === item.slug;
+                return (
+                  <div
+                    key={`featured-${item.slug}`}
+                    style={{
+                      width: 206,
+                      flexShrink: 0,
+                      padding: "13px",
+                      borderRadius: 16,
+                      border: "0.5px solid var(--m-border)",
+                      background: "var(--m-surface)",
+                      boxShadow: "var(--m-card-shadow)",
+                      display: "flex",
+                      flexDirection: "column",
+                      justifyContent: "space-between",
+                      gap: 10,
+                    }}
+                  >
+                    <div>
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                          marginBottom: 9,
+                        }}
+                      >
+                        {renderCatalogBadge(item, 36)}
+                        <span
+                          style={{
+                            fontSize: 10,
+                            fontWeight: 550,
+                            padding: "2px 7px",
+                            borderRadius: 999,
+                            background: "var(--m-subtle)",
+                            color: "var(--m-ink-3)",
+                          }}
+                        >
+                          {normalizeStoreCategory(item.category)}
+                        </span>
+                      </div>
+                      <div
+                        style={{
+                          fontSize: 14,
+                          fontWeight: 650,
+                          color: "var(--m-ink)",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {item.name}
+                      </div>
+                      <div
+                        style={{
+                          fontSize: 11.5,
+                          color: "var(--m-ink-3)",
+                          marginTop: 3,
+                          lineHeight: 1.4,
+                          display: "-webkit-box",
+                          WebkitLineClamp: 2,
+                          WebkitBoxOrient: "vertical",
+                          overflow: "hidden",
+                          minHeight: 32,
+                        }}
+                      >
+                        {item.shortDesc || item.description || "本地运行 · 数据留在你的设备"}
+                      </div>
+                    </div>
+
+                    {isInstalled && installedId ? (
+                      <button
+                        type="button"
+                        onClick={() => onOpenMiniApp(installedId)}
+                        className="tp-tap"
+                        style={{
+                          width: "100%",
+                          height: 30,
+                          minHeight: 30,
+                          borderRadius: 999,
+                          border: "0.5px solid var(--m-border)",
+                          background: "var(--m-subtle)",
+                          color: "var(--m-ink)",
+                          fontSize: 12,
+                          fontWeight: 600,
+                          gap: 4,
+                        }}
+                      >
+                        <ExternalLink size={12} />
+                        <span>打开</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={Boolean(installingSlug)}
+                        onClick={() => void handleInstallStoreApp(item)}
+                        className="tp-tap"
+                        style={{
+                          width: "100%",
+                          height: 30,
+                          minHeight: 30,
+                          borderRadius: 999,
+                          border: "none",
+                          background: "var(--m-capsule-bg)",
+                          color: "var(--m-capsule-ink)",
+                          fontSize: 12,
+                          fontWeight: 600,
+                          gap: 4,
+                          opacity: installingSlug && !isInstalling ? 0.55 : 1,
+                        }}
+                      >
+                        {isInstalling ? <Loader2 size={12} className="animate-spin" /> : <Download size={12} />}
+                        <span>{isInstalling ? "安装中" : "安装"}</span>
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* Section 2 — 我的小程序 */}
+        <div style={{ padding: "2px 16px 18px" }}>
           <div
             style={{
               display: "flex",
@@ -816,87 +856,19 @@ export function HubTab({
             }}
           >
             <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-              <span style={{ fontSize: 13, fontWeight: 650, color: "var(--m-ink)" }}>小程序</span>
+              <span style={{ fontSize: 13.5, fontWeight: 650, color: "var(--m-ink)" }}>
+                我的小程序
+              </span>
               <span className="tp-tabular" style={{ fontSize: 11.5, color: "var(--m-ink-3)" }}>
                 {scopedMiniApps.length}
               </span>
             </div>
-            <button
-              type="button"
-              onClick={() => setStoreSheetOpen(true)}
-              className="tp-tap"
-              style={{
-                height: 28,
-                padding: "0 10px",
-                borderRadius: 999,
-                border: "0.5px solid var(--m-border)",
-                background: "var(--m-surface)",
-                color: "var(--m-ink)",
-                fontSize: 11.5,
-                fontWeight: 600,
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 5,
-                boxShadow: "var(--m-card-shadow)",
-              }}
-            >
-              <Store size={12.5} strokeWidth={2} />
-              <span>小程序商城</span>
-            </button>
-          </div>
-
-          {pinnedMiniApps.length > 0 && (
-            <div
-              className="tp-scroll-x"
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 7,
-                marginBottom: 10,
-                paddingBottom: 2,
-              }}
-            >
-              <span
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: 3,
-                  fontSize: 11,
-                  fontWeight: 600,
-                  color: "var(--m-ink-3)",
-                  flexShrink: 0,
-                }}
-              >
-                <Pin size={11} />
-                <span>置顶</span>
+            {pinnedMiniApps.length > 0 && (
+              <span className="tp-tabular" style={{ fontSize: 11.5, color: "var(--m-ink-3)" }}>
+                已置顶 {pinnedMiniApps.length}
               </span>
-              {pinnedMiniApps.map((app) => (
-                <button
-                  key={`pinned-${app.id}`}
-                  type="button"
-                  onClick={() => onOpenMiniApp(app.id)}
-                  className="tp-tap"
-                  style={{
-                    height: 30,
-                    padding: "0 10px",
-                    borderRadius: 999,
-                    border: "0.5px solid var(--m-border)",
-                    background: "var(--m-capsule-bg)",
-                    color: "var(--m-capsule-ink)",
-                    fontSize: 12,
-                    fontWeight: 600,
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: 5,
-                    whiteSpace: "nowrap",
-                    flexShrink: 0,
-                  }}
-                >
-                  <span>{app.name}</span>
-                </button>
-              ))}
-            </div>
-          )}
+            )}
+          </div>
 
           {scopedMiniApps.length === 0 ? (
             <div
@@ -906,34 +878,11 @@ export function HubTab({
                 border: "0.5px solid var(--m-border)",
                 background: "var(--m-surface)",
                 textAlign: "center",
-                display: "flex",
-                flexDirection: "column",
-                alignItems: "center",
-                gap: 10,
+                fontSize: 12.5,
+                color: "var(--m-ink-3)",
               }}
             >
-              <span style={{ fontSize: 12.5, color: "var(--m-ink-3)" }}>暂无已接入的小程序</span>
-              <button
-                type="button"
-                onClick={() => setStoreSheetOpen(true)}
-                className="tp-tap"
-                style={{
-                  height: 32,
-                  padding: "0 14px",
-                  borderRadius: 999,
-                  border: "none",
-                  background: "var(--m-capsule-bg)",
-                  color: "var(--m-capsule-ink)",
-                  fontSize: 12,
-                  fontWeight: 600,
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: 5,
-                }}
-              >
-                <Store size={13} />
-                <span>逛逛小程序商城</span>
-              </button>
+              暂无已安装的小程序，从下方商城一键安装即可使用
             </div>
           ) : (
             <div
@@ -945,6 +894,7 @@ export function HubTab({
             >
               {scopedMiniApps.map((app) => {
                 const signedIn = miniAppSignedInOverrides[app.id] ?? app.sessionSignedIn;
+                const pinned = isAppPinned(app);
                 return (
                   <button
                     key={app.id}
@@ -976,7 +926,38 @@ export function HubTab({
                       }}
                     >
                       {renderMiniAppIcon(app)}
-                      <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      <div style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                        <span
+                          role="button"
+                          tabIndex={0}
+                          aria-label={pinned ? `取消置顶 ${app.name}` : `置顶 ${app.name}`}
+                          title={pinned ? "取消置顶" : "置顶到快捷栏"}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleTogglePinMiniApp(app);
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              void handleTogglePinMiniApp(app);
+                            }
+                          }}
+                          style={{
+                            width: 24,
+                            height: 24,
+                            borderRadius: 999,
+                            background: pinned ? "var(--m-capsule-bg)" : "var(--m-subtle)",
+                            color: pinned ? "var(--m-capsule-ink)" : "var(--m-ink-3)",
+                            display: "inline-flex",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            cursor: "pointer",
+                            opacity: pinningAppId === app.id ? 0.55 : 1,
+                          }}
+                        >
+                          <Pin size={11.5} />
+                        </span>
                         <span
                           role="button"
                           tabIndex={0}
@@ -984,7 +965,6 @@ export function HubTab({
                           onClick={(e) => {
                             e.stopPropagation();
                             setShareTarget({
-                              kind: "mini_app",
                               id: app.id,
                               title: app.name,
                               visibility: app.visibility ?? "private",
@@ -999,7 +979,6 @@ export function HubTab({
                               e.preventDefault();
                               e.stopPropagation();
                               setShareTarget({
-                                kind: "mini_app",
                                 id: app.id,
                                 title: app.name,
                                 visibility: app.visibility ?? "private",
@@ -1069,1314 +1048,699 @@ export function HubTab({
           )}
         </div>
 
-        {/* Body Section 2 — 文档 (Section Header + Filter Pills + Compact 54px Hairline Rows) */}
-        <div>
+        {/* Section 3 — 内置 36 款小程序商城（直接内嵌） */}
+        <div style={{ padding: "2px 16px 18px" }}>
           <div
             style={{
-              padding: "4px 16px 10px",
               display: "flex",
               alignItems: "center",
               justifyContent: "space-between",
+              marginBottom: 10,
               gap: 8,
             }}
           >
-            <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
-              <span style={{ fontSize: 13, fontWeight: 650, color: "var(--m-ink)" }}>
-                文档
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+              <Store size={14} strokeWidth={2} style={{ color: "var(--m-ink)" }} />
+              <span style={{ fontSize: 13.5, fontWeight: 650, color: "var(--m-ink)" }}>
+                小程序商城
               </span>
+              {catalogItems.length > 0 && (
+                <span className="tp-tabular" style={{ fontSize: 11.5, color: "var(--m-ink-3)" }}>
+                  {catalogItems.length} 款内置
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              disabled={catalogLoading}
+              onClick={() => void loadCatalog()}
+              aria-label="刷新商城"
+              className="tp-tap"
+              style={{
+                height: 26,
+                minHeight: 26,
+                padding: "0 9px",
+                borderRadius: 999,
+                border: "0.5px solid var(--m-border)",
+                background: "var(--m-surface)",
+                color: "var(--m-ink-2)",
+                fontSize: 11.5,
+                fontWeight: 550,
+                gap: 4,
+              }}
+            >
+              <RefreshCw size={11.5} className={catalogLoading ? "animate-spin" : undefined} />
+              <span>刷新</span>
+            </button>
+          </div>
+
+          {/* Embedded Search Input */}
+          <div style={{ marginBottom: 10 }}>
+            <div
+              style={{
+                height: 36,
+                borderRadius: 12,
+                border: "0.5px solid var(--m-border)",
+                background: "var(--m-surface)",
+                padding: "0 11px",
+                display: "flex",
+                alignItems: "center",
+                gap: 8,
+              }}
+            >
+              <Search size={14} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />
               <input
-                ref={pdfInputRef}
-                type="file"
-                accept="application/pdf,.pdf"
-                style={{ display: "none" }}
-                onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  e.target.value = "";
-                  if (file) void handleUploadPdfFile(file);
+                type="search"
+                value={storeQuery}
+                onChange={(e) => setStoreQuery(e.target.value)}
+                placeholder="搜索 36 款内置小程序名称、功能或分类…"
+                style={{
+                  flex: 1,
+                  minWidth: 0,
+                  border: "none",
+                  outline: "none",
+                  background: "transparent",
+                  color: "var(--m-ink)",
+                  fontSize: 13,
                 }}
               />
-              <button
-                type="button"
-                disabled={uploadingPdf}
-                onClick={() => pdfInputRef.current?.click()}
-                className="tp-tap"
-                style={{
-                  height: 24,
-                  minHeight: 24,
-                  padding: "0 8px",
-                  borderRadius: 999,
-                  border: "0.5px solid var(--m-border)",
-                  background: "var(--m-surface)",
-                  color: "var(--m-ink-2)",
-                  fontSize: 11,
-                  fontWeight: 600,
-                  gap: 4,
-                  opacity: uploadingPdf ? 0.65 : 1,
-                }}
-              >
-                {uploadingPdf ? <Loader2 size={11} className="animate-spin" /> : <FileUp size={11} />}
-                <span>{pdfUploadFeedback ?? (uploadingPdf ? "上传中" : "上传 PDF")}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setCreatingFolder((v) => !v)}
-                className="tp-tap"
-                style={{
-                  height: 24,
-                  minHeight: 24,
-                  padding: "0 8px",
-                  borderRadius: 999,
-                  border: "0.5px solid var(--m-border)",
-                  background: creatingFolder ? "var(--m-capsule-bg)" : "var(--m-surface)",
-                  color: creatingFolder ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
-                  fontSize: 11,
-                  fontWeight: 600,
-                  gap: 4,
-                }}
-              >
-                <FolderPlus size={11} />
-                <span>+ 文件夹</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setDocSelectMode((v) => {
-                    if (v) setSelectedDocIds({});
-                    return !v;
-                  });
-                }}
-                className="tp-tap"
-                style={{
-                  height: 24,
-                  minHeight: 24,
-                  padding: "0 8px",
-                  borderRadius: 999,
-                  border: "0.5px solid var(--m-border)",
-                  background: docSelectMode ? "var(--m-capsule-bg)" : "var(--m-surface)",
-                  color: docSelectMode ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
-                  fontSize: 11,
-                  fontWeight: 600,
-                  gap: 4,
-                }}
-              >
-                <ListChecks size={11} />
-                <span>{docSelectMode ? "取消" : "批量复制"}</span>
-              </button>
-            </div>
-            <div className="tp-capsule-strip">
-              {filterPills.map((p) => (
+              {storeQuery && (
                 <button
-                  key={p.id}
                   type="button"
-                  onClick={() => setDocFilter(p.id)}
-                  className={`tp-capsule-pill ${docFilter === p.id ? "is-active" : ""}`}
-                  style={{ height: 26, padding: "0 10px", fontSize: 12 }}
+                  onClick={() => setStoreQuery("")}
+                  aria-label="清空搜索"
+                  style={{
+                    border: "none",
+                    background: "transparent",
+                    color: "var(--m-ink-3)",
+                    padding: 2,
+                    display: "inline-flex",
+                    cursor: "pointer",
+                  }}
                 >
-                  {p.label}
+                  <X size={13} />
                 </button>
-              ))}
+              )}
             </div>
           </div>
 
-          {/* Horizontal scrollable custom category filter pills */}
+          {/* 6 Category Filter Pills */}
           <div
-            className="tp-hide-scrollbar"
+            className="tp-scroll-x"
             style={{
               display: "flex",
               alignItems: "center",
               gap: 6,
-              padding: "0 16px 10px",
-              overflowX: "auto",
-              WebkitOverflowScrolling: "touch",
+              marginBottom: 10,
+              paddingBottom: 2,
             }}
           >
-            <button
-              type="button"
-              onClick={() => setCategoryFilter("all")}
-              className={`tp-capsule-pill ${categoryFilter === "all" ? "is-active" : ""}`}
-              style={{
-                height: 25,
-                padding: "0 10px",
-                fontSize: 11.5,
-                flexShrink: 0,
-                whiteSpace: "nowrap",
-              }}
-            >
-              全部
-            </button>
-            {docCategories.map((cat) => (
-              <button
-                key={cat}
-                type="button"
-                onClick={() => setCategoryFilter((cur) => (cur === cat ? "all" : cat))}
-                className={`tp-capsule-pill ${categoryFilter === cat ? "is-active" : ""}`}
-                style={{
-                  height: 25,
-                  padding: "0 10px",
-                  fontSize: 11.5,
-                  flexShrink: 0,
-                  whiteSpace: "nowrap",
-                }}
-              >
-                {cat}
-              </button>
-            ))}
-            {addingCategory ? (
-              <div
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: 4,
-                  flexShrink: 0,
-                }}
-              >
-                <input
-                  type="text"
-                  autoFocus
-                  value={newCategoryName}
-                  disabled={savingCategory}
-                  placeholder="类别名称"
-                  onChange={(e) => setNewCategoryName(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-                      e.preventDefault();
-                      void handleAddDocCategory();
-                    } else if (e.key === "Escape") {
-                      setAddingCategory(false);
-                      setNewCategoryName("");
-                    }
-                  }}
-                  style={{
-                    width: 96,
-                    height: 25,
-                    padding: "0 8px",
-                    borderRadius: 999,
-                    border: "1px solid var(--m-border)",
-                    background: "var(--m-surface)",
-                    color: "var(--m-ink)",
-                    fontSize: 11.5,
-                    outline: "none",
-                  }}
-                />
+            {STORE_CATEGORIES.map((cat) => {
+              const active = storeCategory === cat;
+              return (
                 <button
+                  key={cat}
                   type="button"
-                  disabled={savingCategory || !newCategoryName.trim()}
-                  aria-label="确认新建类别"
-                  onClick={() => void handleAddDocCategory()}
+                  onClick={() => setStoreCategory(cat)}
                   className="tp-tap"
                   style={{
-                    width: 25,
-                    minWidth: 25,
-                    height: 25,
-                    minHeight: 25,
+                    height: 28,
+                    minHeight: 28,
+                    padding: "0 11px",
                     borderRadius: 999,
-                    border: "none",
-                    background: "var(--m-capsule-bg)",
-                    color: "var(--m-capsule-ink)",
-                    display: "inline-flex",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    opacity: savingCategory || !newCategoryName.trim() ? 0.5 : 1,
+                    border: active ? "none" : "0.5px solid var(--m-border)",
+                    background: active ? "var(--m-capsule-bg)" : "var(--m-surface)",
+                    color: active ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
+                    fontSize: 12,
+                    fontWeight: active ? 600 : 500,
+                    whiteSpace: "nowrap",
+                    flexShrink: 0,
                   }}
                 >
-                  {savingCategory ? <Loader2 size={11} className="animate-spin" /> : <Check size={11.5} />}
+                  {cat}
                 </button>
-                <button
-                  type="button"
-                  aria-label="取消新建类别"
-                  onClick={() => {
-                    setAddingCategory(false);
-                    setNewCategoryName("");
-                  }}
-                  className="tp-tap"
-                  style={{
-                    width: 25,
-                    minWidth: 25,
-                    height: 25,
-                    minHeight: 25,
-                    borderRadius: 999,
-                    border: "0.5px solid var(--m-border)",
-                    background: "var(--m-surface)",
-                    color: "var(--m-ink-3)",
-                    display: "inline-flex",
-                    alignItems: "center",
-                    justifyContent: "center",
-                  }}
-                >
-                  <X size={11.5} />
-                </button>
-              </div>
-            ) : (
-              <button
-                type="button"
-                onClick={() => setAddingCategory(true)}
-                className="tp-tap"
-                style={{
-                  height: 25,
-                  minHeight: 25,
-                  padding: "0 9px",
-                  borderRadius: 999,
-                  border: "1px dashed var(--m-border)",
-                  background: "transparent",
-                  color: "var(--m-ink-2)",
-                  fontSize: 11.5,
-                  fontWeight: 500,
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: 3,
-                  flexShrink: 0,
-                  whiteSpace: "nowrap",
-                }}
-              >
-                <Plus size={11} strokeWidth={2} />
-                <span>新建类别</span>
-              </button>
-            )}
+              );
+            })}
           </div>
 
-          {/* Folder breadcrumb bar & inline folder creation */}
-          {(effectiveFolderId || creatingFolder) && (
+          {/* Embedded Catalog List */}
+          {catalogLoading && catalogItems.length === 0 ? (
             <div
               style={{
-                padding: "0 16px 10px",
+                padding: "28px 16px",
+                borderRadius: 14,
+                border: "0.5px solid var(--m-border)",
+                background: "var(--m-surface)",
                 display: "flex",
+                flexDirection: "column",
                 alignItems: "center",
-                justifyContent: "space-between",
                 gap: 8,
-                flexWrap: "wrap",
+                color: "var(--m-ink-3)",
+                fontSize: 12.5,
               }}
             >
-              {effectiveFolderId ? (
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 4,
-                    flexWrap: "wrap",
-                    fontSize: 12,
-                    color: "var(--m-ink-2)",
-                    minWidth: 0,
-                  }}
-                >
-                  <button
-                    type="button"
-                    onClick={() => setCurrentFolderId(null)}
+              <Loader2 size={18} className="animate-spin" />
+              <span>正在加载内置小程序商城…</span>
+            </div>
+          ) : catalogError && catalogItems.length === 0 ? (
+            <div
+              style={{
+                padding: "24px 16px",
+                borderRadius: 14,
+                border: "0.5px solid var(--m-border)",
+                background: "var(--m-surface)",
+                textAlign: "center",
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "center",
+                gap: 10,
+              }}
+            >
+              <span style={{ fontSize: 12.5, color: "var(--m-ink-3)" }}>{catalogError}</span>
+              <button
+                type="button"
+                onClick={() => void loadCatalog()}
+                className="tp-tap"
+                style={{
+                  height: 30,
+                  padding: "0 14px",
+                  borderRadius: 999,
+                  border: "0.5px solid var(--m-border)",
+                  background: "var(--m-canvas)",
+                  color: "var(--m-ink)",
+                  fontSize: 12,
+                  fontWeight: 600,
+                }}
+              >
+                重试
+              </button>
+            </div>
+          ) : filteredStoreItems.length === 0 ? (
+            <div
+              style={{
+                padding: "24px 16px",
+                borderRadius: 14,
+                border: "0.5px solid var(--m-border)",
+                background: "var(--m-surface)",
+                textAlign: "center",
+                fontSize: 12.5,
+                color: "var(--m-ink-3)",
+              }}
+            >
+              没有匹配的小程序
+            </div>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              {filteredStoreItems.map((item) => {
+                const installedId = resolveInstalledAppId(item);
+                const isInstalled = Boolean(installedId || item.installed);
+                const isInstalling = installingSlug === item.slug;
+                return (
+                  <div
+                    key={item.slug}
                     style={{
-                      border: "none",
-                      background: "transparent",
-                      padding: "2px 4px",
-                      color: "var(--m-ink-2)",
-                      fontSize: 12,
-                      fontWeight: 550,
-                      cursor: "pointer",
+                      padding: "11px 12px",
+                      borderRadius: 14,
+                      border: "0.5px solid var(--m-border)",
+                      background: "var(--m-surface)",
+                      boxShadow: "var(--m-card-shadow)",
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 10,
                     }}
                   >
-                    全部文件
-                  </button>
-                  {folderBreadcrumbs.map((crumb, idx) => {
-                    const isLast = idx === folderBreadcrumbs.length - 1;
-                    return (
-                      <React.Fragment key={crumb.id}>
-                        <span style={{ color: "var(--m-ink-3)" }}>/</span>
-                        <button
-                          type="button"
-                          disabled={isLast}
-                          onClick={() => setCurrentFolderId(crumb.id)}
+                    {renderCatalogBadge(item, 36)}
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                        <span
                           style={{
-                            border: "none",
-                            background: "transparent",
-                            padding: "2px 4px",
-                            color: isLast ? "var(--m-ink)" : "var(--m-ink-2)",
-                            fontSize: 12,
-                            fontWeight: isLast ? 650 : 550,
-                            cursor: isLast ? "default" : "pointer",
-                            maxWidth: 160,
+                            fontSize: 13.5,
+                            fontWeight: 650,
+                            color: "var(--m-ink)",
                             overflow: "hidden",
                             textOverflow: "ellipsis",
                             whiteSpace: "nowrap",
                           }}
                         >
-                          {crumb.title}
-                        </button>
-                      </React.Fragment>
-                    );
-                  })}
-                </div>
-              ) : (
-                <span style={{ fontSize: 12, color: "var(--m-ink-3)" }}>在根目录新建文件夹</span>
-              )}
-
-              {creatingFolder && (
-                <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-                  <input
-                    type="text"
-                    autoFocus
-                    value={newFolderTitle}
-                    disabled={savingFolder}
-                    placeholder="文件夹名称"
-                    onChange={(e) => setNewFolderTitle(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-                        e.preventDefault();
-                        void handleCreateFolder();
-                      } else if (e.key === "Escape") {
-                        setCreatingFolder(false);
-                        setNewFolderTitle("");
-                      }
-                    }}
-                    style={{
-                      width: 120,
-                      height: 26,
-                      padding: "0 9px",
-                      borderRadius: 999,
-                      border: "1px solid var(--m-border)",
-                      background: "var(--m-surface)",
-                      color: "var(--m-ink)",
-                      fontSize: 12,
-                      outline: "none",
-                    }}
-                  />
-                  <button
-                    type="button"
-                    disabled={savingFolder || !newFolderTitle.trim()}
-                    aria-label="确认新建文件夹"
-                    onClick={() => void handleCreateFolder()}
-                    className="tp-tap"
-                    style={{
-                      width: 26,
-                      minWidth: 26,
-                      height: 26,
-                      minHeight: 26,
-                      borderRadius: 999,
-                      border: "none",
-                      background: "var(--m-capsule-bg)",
-                      color: "var(--m-capsule-ink)",
-                      display: "inline-flex",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      opacity: savingFolder || !newFolderTitle.trim() ? 0.5 : 1,
-                    }}
-                  >
-                    {savingFolder ? <Loader2 size={11.5} className="animate-spin" /> : <Check size={12} />}
-                  </button>
-                  <button
-                    type="button"
-                    aria-label="取消新建文件夹"
-                    onClick={() => {
-                      setCreatingFolder(false);
-                      setNewFolderTitle("");
-                    }}
-                    className="tp-tap"
-                    style={{
-                      width: 26,
-                      minWidth: 26,
-                      height: 26,
-                      minHeight: 26,
-                      borderRadius: 999,
-                      border: "0.5px solid var(--m-border)",
-                      background: "var(--m-surface)",
-                      color: "var(--m-ink-3)",
-                      display: "inline-flex",
-                      alignItems: "center",
-                      justifyContent: "center",
-                    }}
-                  >
-                    <X size={12} />
-                  </button>
-                </div>
-              )}
-            </div>
-          )}
-
-          <div className="tp-hairline-t">
-            {visibleDocItemCount === 0 && (
-              <div
-                style={{
-                  padding: "32px 16px",
-                  textAlign: "center",
-                  fontSize: 13,
-                  color: "var(--m-ink-3)",
-                }}
-              >
-                {effectiveFolderId ? "该文件夹暂无文档或文件" : "当前分类暂无文档或代码文件"}
-              </div>
-            )}
-
-            {/* Native Folders (shown first) */}
-            {foldersList.map((folder) => {
-              const childCount = childCountByFolderId.get(folder.id) ?? 0;
-              const projName = folder.projectId ? projectMap.get(folder.projectId) : null;
-              const folderCategory = getDocCategory(folder);
-              return (
-                <button
-                  key={folder.id}
-                  type="button"
-                  onClick={() => setCurrentFolderId(folder.id)}
-                  className="tp-hairline-b"
-                  style={{
-                    width: "100%",
-                    minHeight: 54,
-                    padding: "9px 16px",
-                    borderLeft: "none",
-                    borderRight: "none",
-                    borderTop: "none",
-                    background: "var(--m-canvas)",
-                    color: "var(--m-ink)",
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 11,
-                    textAlign: "left",
-                    cursor: "pointer",
-                  }}
-                >
-                  <span
-                    style={{
-                      width: 34,
-                      height: 34,
-                      borderRadius: 10,
-                      background: "rgba(217, 119, 6, 0.12)",
-                      color: "#D97706",
-                      display: "inline-flex",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      flexShrink: 0,
-                    }}
-                  >
-                    <Folder size={17} strokeWidth={1.85} />
-                  </span>
-                  <div style={{ flex: 1, minWidth: 0 }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                      <span
+                          {item.name}
+                        </span>
+                        <span
+                          style={{
+                            fontSize: 10,
+                            fontWeight: 550,
+                            padding: "1px 6px",
+                            borderRadius: 999,
+                            background: "var(--m-subtle)",
+                            color: "var(--m-ink-3)",
+                            flexShrink: 0,
+                          }}
+                        >
+                          {normalizeStoreCategory(item.category)}
+                        </span>
+                      </div>
+                      <div
                         style={{
-                          fontSize: 14,
-                          fontWeight: 600,
+                          fontSize: 11.5,
+                          color: "var(--m-ink-3)",
+                          marginTop: 2,
                           overflow: "hidden",
                           textOverflow: "ellipsis",
                           whiteSpace: "nowrap",
                         }}
                       >
-                        {folder.title}
-                      </span>
-                      <span
-                        className="tp-tabular"
+                        {item.shortDesc || item.description || "本地运行 · 数据留在你的设备"}
+                      </div>
+                    </div>
+
+                    {isInstalled && installedId ? (
+                      <button
+                        type="button"
+                        onClick={() => onOpenMiniApp(installedId)}
+                        className="tp-tap"
                         style={{
-                          fontSize: 10.5,
-                          padding: "1px 6px",
+                          height: 30,
+                          minHeight: 30,
+                          padding: "0 11px",
+                          borderRadius: 999,
+                          border: "0.5px solid var(--m-border)",
+                          background: "var(--m-subtle)",
+                          color: "var(--m-ink)",
+                          fontSize: 12,
+                          fontWeight: 600,
+                          gap: 4,
+                          flexShrink: 0,
+                        }}
+                      >
+                        <ExternalLink size={11.5} />
+                        <span>打开</span>
+                      </button>
+                    ) : isInstalled ? (
+                      <span
+                        style={{
+                          height: 30,
+                          padding: "0 10px",
                           borderRadius: 999,
                           background: "var(--m-subtle)",
                           color: "var(--m-ink-3)",
-                          flexShrink: 0,
-                        }}
-                      >
-                        {childCount} 项
-                      </span>
-                      {folderCategory && (
-                        <span
-                          style={{
-                            fontSize: 10.5,
-                            fontWeight: 500,
-                            padding: "1px 6px",
-                            borderRadius: 999,
-                            background: "rgba(37, 99, 235, 0.10)",
-                            color: "#2563EB",
-                            flexShrink: 0,
-                          }}
-                        >
-                          {folderCategory}
-                        </span>
-                      )}
-                      {projName && (
-                        <span
-                          style={{
-                            fontSize: 10.5,
-                            padding: "1px 6px",
-                            borderRadius: 999,
-                            background: "var(--m-subtle)",
-                            color: "var(--m-ink-3)",
-                            flexShrink: 0,
-                          }}
-                        >
-                          {projName}
-                        </span>
-                      )}
-                    </div>
-                    <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 2 }}>
-                      文件夹 · {childCount} 项 · {formatShortTime(folder.updatedAt)}
-                    </div>
-                  </div>
-                  <ChevronRight size={15} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />
-                </button>
-              );
-            })}
-
-            {/* Docs */}
-            {showDocs &&
-              docsList.map((doc) => {
-                const projName = doc.projectId ? projectMap.get(doc.projectId) : null;
-                const docCategory = getDocCategory(doc);
-                const isSelected = Boolean(selectedDocIds[doc.id]);
-                const isCopied = copiedDocId === doc.id;
-                return (
-                  <button
-                    key={doc.id}
-                    type="button"
-                    onClick={() => {
-                      if (docSelectMode) {
-                        toggleSelectDocId(doc.id);
-                      } else {
-                        onOpenDoc(doc.id);
-                      }
-                    }}
-                    className="tp-hairline-b"
-                    style={{
-                      width: "100%",
-                      minHeight: 60,
-                      padding: "11px 16px",
-                      borderLeft: "none",
-                      borderRight: "none",
-                      borderTop: "none",
-                      background: isSelected ? "var(--m-subtle)" : "var(--m-canvas)",
-                      color: "var(--m-ink)",
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 12,
-                      textAlign: "left",
-                      cursor: "pointer",
-                      transition: "background 120ms ease",
-                    }}
-                  >
-                    {docSelectMode && (
-                      <span
-                        aria-hidden="true"
-                        style={{
-                          width: 20,
-                          height: 20,
-                          borderRadius: 999,
-                          border: isSelected ? "none" : "1.5px solid var(--m-border-strong, var(--m-border))",
-                          background: isSelected ? "var(--m-capsule-bg)" : "transparent",
-                          color: isSelected ? "var(--m-capsule-ink)" : "transparent",
+                          fontSize: 12,
+                          fontWeight: 550,
                           display: "inline-flex",
                           alignItems: "center",
-                          justifyContent: "center",
+                          gap: 4,
                           flexShrink: 0,
                         }}
                       >
-                        {isSelected ? <Check size={12} strokeWidth={2.6} /> : null}
+                        <Check size={11.5} />
+                        <span>已安装</span>
                       </span>
-                    )}
-                    <span
-                      style={{
-                        width: 36,
-                        height: 36,
-                        borderRadius: 11,
-                        border: "0.5px solid var(--m-border)",
-                        background: doc.kind === "pdf" ? "rgba(239, 68, 68, 0.10)" : "var(--m-surface)",
-                        color: doc.kind === "pdf" ? "#DC2626" : "var(--m-ink)",
-                        display: "inline-flex",
-                        alignItems: "center",
-                        justifyContent: "center",
-                        flexShrink: 0,
-                      }}
-                    >
-                      {renderDocIcon(doc)}
-                    </span>
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                        <span
-                          style={{
-                            fontSize: 14.5,
-                            fontWeight: 600,
-                            letterSpacing: "-0.01em",
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
-                          }}
-                        >
-                          {doc.title}
-                        </span>
-                        {doc.kind === "pdf" && (
-                          <span
-                            style={{
-                              fontSize: 10,
-                              fontWeight: 700,
-                              letterSpacing: "0.04em",
-                              padding: "1px 6px",
-                              borderRadius: 999,
-                              background: "rgba(239, 68, 68, 0.12)",
-                              color: "#DC2626",
-                              flexShrink: 0,
-                            }}
-                          >
-                            PDF
-                          </span>
-                        )}
-                        {docCategory && (
-                          <span
-                            style={{
-                              fontSize: 10.5,
-                              fontWeight: 500,
-                              padding: "1px 6px",
-                              borderRadius: 999,
-                              background: "rgba(37, 99, 235, 0.10)",
-                              color: "#2563EB",
-                              flexShrink: 0,
-                            }}
-                          >
-                            {docCategory}
-                          </span>
-                        )}
-                        {projName && (
-                          <span
-                            style={{
-                              fontSize: 10.5,
-                              padding: "1px 6px",
-                              borderRadius: 999,
-                              background: "var(--m-subtle)",
-                              color: "var(--m-ink-3)",
-                              flexShrink: 0,
-                            }}
-                          >
-                            {projName}
-                          </span>
-                        )}
-                      </div>
-                      <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 3 }}>
-                        {[
-                          doc.kind === "pdf" ? "PDF" : doc.kind.toUpperCase(),
-                          doc.kind === "pdf" ? formatPdfSize(doc.pdfSizeBytes) : "",
-                          doc.isRemoteShared
-                            ? `来自 ${doc.sharedByName || doc.ownerName || "好友"}`
-                            : doc.visibility === "shared"
-                              ? `我的 · 已共享 ${doc.grants?.length ?? 0}`
-                              : "我的",
-                          formatShortTime(doc.updatedAt),
-                        ]
-                          .filter(Boolean)
-                          .join(" · ")}
-                      </div>
-                    </div>
-                    {!docSelectMode && (
-                      <span
-                        role="button"
-                        tabIndex={0}
-                        aria-label={`复制 ${doc.title}`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void handleQuickCopyDoc(doc);
-                        }}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter" || e.key === " ") {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            void handleQuickCopyDoc(doc);
-                          }
-                        }}
-                        style={{
-                          height: 26,
-                          padding: "0 8px",
-                          borderRadius: 999,
-                          border: "0.5px solid var(--m-border)",
-                          background: isCopied ? "rgba(16, 185, 129, 0.14)" : "var(--m-surface)",
-                          color: isCopied ? "#059669" : "var(--m-ink-2)",
-                          fontSize: 11,
-                          fontWeight: 600,
-                          display: "inline-flex",
-                          alignItems: "center",
-                          gap: 3,
-                          flexShrink: 0,
-                          whiteSpace: "nowrap",
-                        }}
-                      >
-                        {isCopied ? <Check size={11} strokeWidth={2.4} /> : <Copy size={11} />}
-                        <span>{isCopied ? "已复制" : "复制"}</span>
-                      </span>
-                    )}
-                    {!docSelectMode && !doc.isRemoteShared && (
-                      <span
-                        role="button"
-                        tabIndex={0}
-                        aria-label={`共享 ${doc.title}`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setShareTarget({
-                            kind: "doc",
-                            id: doc.id,
-                            title: doc.title,
-                            visibility: doc.visibility,
-                            grants: doc.grants ?? [],
-                            ownerName: doc.ownerName || snapshot.me.name,
-                            sharedByName: doc.sharedByName,
-                            isOwner: !doc.isRemoteShared,
-                          });
-                        }}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter" || e.key === " ") {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            setShareTarget({
-                              kind: "doc",
-                              id: doc.id,
-                              title: doc.title,
-                              visibility: doc.visibility,
-                              grants: doc.grants ?? [],
-                              ownerName: doc.ownerName || snapshot.me.name,
-                              sharedByName: doc.sharedByName,
-                              isOwner: !doc.isRemoteShared,
-                            });
-                          }
-                        }}
-                        style={{
-                          width: 28,
-                          height: 28,
-                          borderRadius: 999,
-                          background: doc.visibility === "shared" ? "var(--m-capsule-bg)" : "var(--m-subtle)",
-                          color: doc.visibility === "shared" ? "var(--m-capsule-ink)" : "var(--m-ink-3)",
-                          display: "inline-flex",
-                          alignItems: "center",
-                          justifyContent: "center",
-                          flexShrink: 0,
-                        }}
-                      >
-                        <Share2 size={12.5} />
-                      </span>
-                    )}
-                    {!docSelectMode && <ChevronRight size={15} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />}
-                  </button>
-                );
-              })}
-
-            {/* Sheets */}
-            {showSheets &&
-              sheetsList.map((sheet) => {
-                const projName = sheet.projectId ? projectMap.get(sheet.projectId) : null;
-                const sheetCategory = getDocCategory(sheet);
-                const isSelected = Boolean(selectedDocIds[sheet.id]);
-                const isCopied = copiedDocId === sheet.id;
-                return (
-                  <button
-                    key={sheet.id}
-                    type="button"
-                    onClick={() => {
-                      if (docSelectMode) {
-                        toggleSelectDocId(sheet.id);
-                      } else {
-                        onOpenDoc(sheet.id);
-                      }
-                    }}
-                    className="tp-hairline-b"
-                    style={{
-                      width: "100%",
-                      minHeight: 60,
-                      padding: "11px 16px",
-                      borderLeft: "none",
-                      borderRight: "none",
-                      borderTop: "none",
-                      background: isSelected ? "var(--m-subtle)" : "var(--m-canvas)",
-                      color: "var(--m-ink)",
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 12,
-                      textAlign: "left",
-                      cursor: "pointer",
-                      transition: "background 120ms ease",
-                    }}
-                  >
-                    {docSelectMode && (
-                      <span
-                        aria-hidden="true"
-                        style={{
-                          width: 20,
-                          height: 20,
-                          borderRadius: 999,
-                          border: isSelected ? "none" : "1.5px solid var(--m-border-strong, var(--m-border))",
-                          background: isSelected ? "var(--m-capsule-bg)" : "transparent",
-                          color: isSelected ? "var(--m-capsule-ink)" : "transparent",
-                          display: "inline-flex",
-                          alignItems: "center",
-                          justifyContent: "center",
-                          flexShrink: 0,
-                        }}
-                      >
-                        {isSelected ? <Check size={12} strokeWidth={2.6} /> : null}
-                      </span>
-                    )}
-                    <span
-                      style={{
-                        width: 36,
-                        height: 36,
-                        borderRadius: 11,
-                        border: "0.5px solid var(--m-border)",
-                        background: "var(--m-surface)",
-                        color: "var(--m-ink)",
-                        display: "inline-flex",
-                        alignItems: "center",
-                        justifyContent: "center",
-                        flexShrink: 0,
-                      }}
-                    >
-                      <FileSpreadsheet size={16} strokeWidth={1.75} />
-                    </span>
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                        <span
-                          style={{
-                            fontSize: 14.5,
-                            fontWeight: 600,
-                            letterSpacing: "-0.01em",
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
-                          }}
-                        >
-                          {sheet.title}
-                        </span>
-                        <span
-                          style={{
-                            fontSize: 10.5,
-                            padding: "1px 6px",
-                            borderRadius: 999,
-                            background: "var(--m-subtle)",
-                            color: "var(--m-ink-3)",
-                            flexShrink: 0,
-                          }}
-                        >
-                          表格
-                        </span>
-                        {sheetCategory && (
-                          <span
-                            style={{
-                              fontSize: 10.5,
-                              fontWeight: 500,
-                              padding: "1px 6px",
-                              borderRadius: 999,
-                              background: "rgba(37, 99, 235, 0.10)",
-                              color: "#2563EB",
-                              flexShrink: 0,
-                            }}
-                          >
-                            {sheetCategory}
-                          </span>
-                        )}
-                        {projName && (
-                          <span
-                            style={{
-                              fontSize: 10.5,
-                              padding: "1px 6px",
-                              borderRadius: 999,
-                              background: "var(--m-subtle)",
-                              color: "var(--m-ink-3)",
-                              flexShrink: 0,
-                            }}
-                          >
-                            {projName}
-                          </span>
-                        )}
-                      </div>
-                      <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 3 }}>
-                        表格 ·{" "}
-                        {sheet.isRemoteShared
-                          ? `来自 ${sheet.sharedByName || sheet.ownerName || "好友"}`
-                          : sheet.visibility === "shared"
-                            ? `我的 · 已共享 ${sheet.grants?.length ?? 0}`
-                            : "我的"}{" "}
-                        · {formatShortTime(sheet.updatedAt)}
-                      </div>
-                    </div>
-                    {!docSelectMode && (
-                      <span
-                        role="button"
-                        tabIndex={0}
-                        aria-label={`复制 ${sheet.title}`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void handleQuickCopyDoc(sheet);
-                        }}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter" || e.key === " ") {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            void handleQuickCopyDoc(sheet);
-                          }
-                        }}
-                        style={{
-                          height: 26,
-                          padding: "0 8px",
-                          borderRadius: 999,
-                          border: "0.5px solid var(--m-border)",
-                          background: isCopied ? "rgba(16, 185, 129, 0.14)" : "var(--m-surface)",
-                          color: isCopied ? "#059669" : "var(--m-ink-2)",
-                          fontSize: 11,
-                          fontWeight: 600,
-                          display: "inline-flex",
-                          alignItems: "center",
-                          gap: 3,
-                          flexShrink: 0,
-                          whiteSpace: "nowrap",
-                        }}
-                      >
-                        {isCopied ? <Check size={11} strokeWidth={2.4} /> : <Copy size={11} />}
-                        <span>{isCopied ? "已复制" : "复制"}</span>
-                      </span>
-                    )}
-                    {!docSelectMode && !sheet.isRemoteShared && (
-                      <span
-                        role="button"
-                        tabIndex={0}
-                        aria-label={`共享 ${sheet.title}`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setShareTarget({
-                            kind: "doc",
-                            id: sheet.id,
-                            title: sheet.title,
-                            visibility: sheet.visibility,
-                            grants: sheet.grants ?? [],
-                            ownerName: sheet.ownerName || snapshot.me.name,
-                            sharedByName: sheet.sharedByName,
-                            isOwner: !sheet.isRemoteShared,
-                          });
-                        }}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter" || e.key === " ") {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            setShareTarget({
-                              kind: "doc",
-                              id: sheet.id,
-                              title: sheet.title,
-                              visibility: sheet.visibility,
-                              grants: sheet.grants ?? [],
-                              ownerName: sheet.ownerName || snapshot.me.name,
-                              sharedByName: sheet.sharedByName,
-                              isOwner: !sheet.isRemoteShared,
-                            });
-                          }
-                        }}
-                        style={{
-                          width: 28,
-                          height: 28,
-                          borderRadius: 999,
-                          background: sheet.visibility === "shared" ? "var(--m-capsule-bg)" : "var(--m-subtle)",
-                          color: sheet.visibility === "shared" ? "var(--m-capsule-ink)" : "var(--m-ink-3)",
-                          display: "inline-flex",
-                          alignItems: "center",
-                          justifyContent: "center",
-                          flexShrink: 0,
-                        }}
-                      >
-                        <Share2 size={12.5} />
-                      </span>
-                    )}
-                    {!docSelectMode && <ChevronRight size={15} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />}
-                  </button>
-                );
-              })}
-
-            {/* Code Docs, Mounted Local Folders & Repo Quick Files */}
-            {showCode && (
-              <>
-                {codeDocsList.map((cd) => {
-                  const cdCategory = getDocCategory(cd);
-                  return (
-                  <button
-                    key={cd.id}
-                    type="button"
-                    onClick={() => onOpenDoc(cd.id)}
-                    className="tp-hairline-b"
-                    style={{
-                      width: "100%",
-                      minHeight: 54,
-                      padding: "9px 16px",
-                      borderLeft: "none",
-                      borderRight: "none",
-                      borderTop: "none",
-                      background: "var(--m-canvas)",
-                      color: "var(--m-ink)",
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 11,
-                      textAlign: "left",
-                      cursor: "pointer",
-                    }}
-                  >
-                    <span
-                      style={{
-                        width: 34,
-                        height: 34,
-                        borderRadius: 10,
-                        background: "var(--m-subtle)",
-                        color: "var(--m-ink)",
-                        display: "inline-flex",
-                        alignItems: "center",
-                        justifyContent: "center",
-                        flexShrink: 0,
-                      }}
-                    >
-                      <FileCode2 size={16} strokeWidth={1.75} />
-                    </span>
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                        <span
-                          style={{
-                            fontSize: 14,
-                            fontWeight: 600,
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
-                          }}
-                        >
-                          {cd.title}
-                        </span>
-                        {cdCategory && (
-                          <span
-                            style={{
-                              fontSize: 10.5,
-                              fontWeight: 500,
-                              padding: "1px 6px",
-                              borderRadius: 999,
-                              background: "rgba(37, 99, 235, 0.10)",
-                              color: "#2563EB",
-                              flexShrink: 0,
-                            }}
-                          >
-                            {cdCategory}
-                          </span>
-                        )}
-                      </div>
-                      <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 2 }}>
-                        代码片段 · {formatShortTime(cd.updatedAt)}
-                      </div>
-                    </div>
-                    <ChevronRight size={15} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />
-                  </button>
-                  );
-                })}
-
-                {showRepoFiles && scopedFolders.map((folder) => {
-                  const expanded = expandedFolderId === folder.id;
-                  const flatNodes = flattenLocalTree(treesByFolder[folder.id] ?? []).slice(0, 28);
-                  const fileNodes = flatNodes.filter((item) => item.node.kind === "file");
-                  return (
-                    <div key={folder.id} className="tp-hairline-b">
+                    ) : (
                       <button
                         type="button"
-                        onClick={() => void toggleFolder(folder.id)}
+                        disabled={Boolean(installingSlug)}
+                        onClick={() => void handleInstallStoreApp(item)}
+                        className="tp-tap"
                         style={{
-                          width: "100%",
-                          minHeight: 54,
-                          padding: "9px 16px",
+                          height: 30,
+                          minHeight: 30,
+                          padding: "0 11px",
+                          borderRadius: 999,
                           border: "none",
-                          background: "var(--m-canvas)",
-                          color: "var(--m-ink)",
-                          display: "flex",
-                          alignItems: "center",
-                          gap: 11,
-                          textAlign: "left",
-                          cursor: "pointer",
+                          background: "var(--m-capsule-bg)",
+                          color: "var(--m-capsule-ink)",
+                          fontSize: 12,
+                          fontWeight: 600,
+                          gap: 4,
+                          flexShrink: 0,
+                          opacity: installingSlug && !isInstalling ? 0.55 : 1,
                         }}
                       >
-                        <span
-                          style={{
-                            width: 34,
-                            height: 34,
-                            borderRadius: 10,
-                            background: "var(--m-subtle)",
-                            color: "var(--m-ink)",
-                            display: "inline-flex",
-                            alignItems: "center",
-                            justifyContent: "center",
-                            flexShrink: 0,
-                          }}
-                        >
-                          <FolderGit2 size={16} strokeWidth={1.75} />
-                        </span>
-                        <div style={{ flex: 1, minWidth: 0 }}>
-                          <div
-                            style={{
-                              fontSize: 14,
-                              fontWeight: 600,
-                              overflow: "hidden",
-                              textOverflow: "ellipsis",
-                              whiteSpace: "nowrap",
-                            }}
-                          >
-                            {folder.name}
-                          </div>
-                          <div
-                            style={{
-                              fontSize: 11.5,
-                              fontFamily: "var(--font-mono)",
-                              color: "var(--m-ink-3)",
-                              marginTop: 2,
-                              overflow: "hidden",
-                              textOverflow: "ellipsis",
-                              whiteSpace: "nowrap",
-                            }}
-                          >
-                            {folder.rootPath}
-                          </div>
-                        </div>
-                        <span
-                          style={{
-                            fontSize: 11.5,
-                            fontWeight: 550,
-                            padding: "2px 8px",
-                            borderRadius: 999,
-                            background: "var(--m-subtle)",
-                            color: "var(--m-ink-2)",
-                            flexShrink: 0,
-                          }}
-                        >
-                          {expanded ? "收起" : "展开"}
-                        </span>
+                        {isInstalling ? (
+                          <Loader2 size={11.5} className="animate-spin" />
+                        ) : (
+                          <Download size={11.5} />
+                        )}
+                        <span>{isInstalling ? "安装中" : "安装"}</span>
                       </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
 
-                      {expanded && (
-                        <div
-                          className="tp-hairline-t"
-                          style={{ background: "var(--m-canvas)", padding: "4px 12px 8px" }}
-                        >
-                          {fileNodes.length > 0 ? (
-                            fileNodes.map(({ node, depth }) => (
-                              <button
-                                key={node.absolutePath}
-                                type="button"
-                                onClick={() =>
-                                  onOpenLocalFile(node.absolutePath, node.name, folder.id)
-                                }
-                                style={{
-                                  width: "100%",
-                                  padding: `7px 8px 7px ${10 + depth * 12}px`,
-                                  border: "none",
-                                  background: "transparent",
-                                  color: "var(--m-ink)",
-                                  display: "flex",
-                                  alignItems: "center",
-                                  justifyContent: "space-between",
-                                  gap: 8,
-                                  fontSize: 12.5,
-                                  fontFamily: "var(--font-mono)",
-                                  cursor: "pointer",
-                                }}
-                              >
-                                <span
-                                  style={{
-                                    overflow: "hidden",
-                                    textOverflow: "ellipsis",
-                                    whiteSpace: "nowrap",
-                                  }}
-                                >
-                                  {node.relativePath}
-                                </span>
-                                {node.gitStatus && (
-                                  <span style={{ fontSize: 10.5, color: "var(--m-ink-3)" }}>
-                                    {node.gitStatus}
-                                  </span>
-                                )}
-                              </button>
-                            ))
-                          ) : (
-                            <div
-                              style={{
-                                padding: "6px 8px",
-                                fontSize: 12,
-                                color: "var(--m-ink-3)",
-                              }}
-                            >
-                              目录已挂载，暂无可展开文件。
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
+        {/* Section 4 — 已接入能力与插件概览 */}
+        <div style={{ padding: "2px 16px 16px" }}>
+          <div style={{ fontSize: 13.5, fontWeight: 650, color: "var(--m-ink)", marginBottom: 10 }}>
+            已接入能力与插件概览
+          </div>
 
-                {showRepoFiles && repoQuickFiles.map((rf, idx) => (
-                  <button
-                    key={`${rf.path}-${idx}`}
-                    type="button"
-                    onClick={() => onOpenLocalFile(rf.path, rf.title)}
-                    className="tp-hairline-b"
+          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            {/* Card 1: IM Plugins */}
+            <div
+              style={{
+                padding: "13px 14px",
+                borderRadius: 14,
+                border: "0.5px solid var(--m-border)",
+                background: "var(--m-surface)",
+                boxShadow: "var(--m-card-shadow)",
+              }}
+            >
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  marginBottom: imPlugins.length > 0 ? 9 : 0,
+                }}
+              >
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                  <span
                     style={{
-                      width: "100%",
-                      minHeight: 54,
-                      padding: "9px 16px",
-                      borderLeft: "none",
-                      borderRight: "none",
-                      borderTop: "none",
-                      background: "var(--m-canvas)",
+                      width: 28,
+                      height: 28,
+                      borderRadius: 8,
+                      background: "var(--m-subtle)",
                       color: "var(--m-ink)",
-                      display: "flex",
+                      display: "inline-flex",
                       alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 11,
-                      textAlign: "left",
-                      cursor: "pointer",
+                      justifyContent: "center",
                     }}
                   >
-                    <div style={{ display: "flex", alignItems: "center", gap: 11, minWidth: 0 }}>
-                      <span
-                        style={{
-                          width: 34,
-                          height: 34,
-                          borderRadius: 10,
-                          background: "var(--m-subtle)",
-                          color: "var(--m-ink)",
-                          display: "inline-flex",
-                          alignItems: "center",
-                          justifyContent: "center",
-                          flexShrink: 0,
-                        }}
-                      >
-                        <FileCode2 size={16} strokeWidth={1.75} />
-                      </span>
-                      <div style={{ minWidth: 0 }}>
-                        <div
-                          style={{
-                            fontSize: 14,
-                            fontWeight: 600,
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
-                          }}
-                        >
-                          {rf.title}
-                        </div>
-                        <div
-                          style={{
-                            fontSize: 11.5,
-                            fontFamily: "var(--font-mono)",
-                            color: "var(--m-ink-3)",
-                            marginTop: 2,
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
-                          }}
-                        >
-                          {rf.path}
-                        </div>
-                      </div>
+                    <MessageSquare size={14} strokeWidth={1.85} />
+                  </span>
+                  <div>
+                    <div style={{ fontSize: 13.5, fontWeight: 650, color: "var(--m-ink)" }}>
+                      外部 IM 插件
                     </div>
+                    <div className="tp-tabular" style={{ fontSize: 11.5, color: "var(--m-ink-3)" }}>
+                      {connectedImPluginsCount} / {imPlugins.length} 已连接
+                    </div>
+                  </div>
+                </div>
+                <span
+                  className="tp-tabular"
+                  style={{
+                    fontSize: 11,
+                    fontWeight: 600,
+                    padding: "2px 8px",
+                    borderRadius: 999,
+                    background:
+                      connectedImPluginsCount > 0 ? "rgba(22, 163, 74, 0.12)" : "var(--m-subtle)",
+                    color:
+                      connectedImPluginsCount > 0 ? "var(--status-online)" : "var(--m-ink-3)",
+                  }}
+                >
+                  {connectedImPluginsCount > 0 ? "运行中" : "未连接"}
+                </span>
+              </div>
+
+              {imPlugins.length > 0 ? (
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                  {imPlugins.map((plugin) => (
                     <span
-                      className="tp-tabular"
+                      key={plugin.id}
                       style={{
-                        fontSize: 11,
-                        fontFamily: "var(--font-mono)",
-                        fontWeight: 600,
-                        padding: "2px 7px",
+                        height: 25,
+                        padding: "0 9px",
                         borderRadius: 999,
-                        background: "var(--m-subtle)",
+                        border: "0.5px solid var(--m-border)",
+                        background: "var(--m-canvas)",
                         color: "var(--m-ink-2)",
-                        flexShrink: 0,
+                        fontSize: 11.5,
+                        fontWeight: 550,
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 5,
                       }}
                     >
-                      {rf.badge}
+                      <span
+                        style={{
+                          width: 6,
+                          height: 6,
+                          borderRadius: 999,
+                          background: plugin.connected
+                            ? "var(--status-online)"
+                            : plugin.enabled
+                              ? "var(--status-warning)"
+                              : "var(--m-ink-muted)",
+                        }}
+                      />
+                      <span>{plugin.name}</span>
                     </span>
-                  </button>
-                ))}
-              </>
-            )}
+                  ))}
+                </div>
+              ) : (
+                <div style={{ fontSize: 12, color: "var(--m-ink-3)", marginTop: 6 }}>
+                  可在桌面端连接 Telegram / 飞书 / iMessage 等 IM 插件
+                </div>
+              )}
+            </div>
+
+            {/* Card 2: MCP Servers */}
+            <div
+              style={{
+                padding: "13px 14px",
+                borderRadius: 14,
+                border: "0.5px solid var(--m-border)",
+                background: "var(--m-surface)",
+                boxShadow: "var(--m-card-shadow)",
+              }}
+            >
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  marginBottom: snapshot.mcpServers.length > 0 ? 9 : 0,
+                }}
+              >
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                  <span
+                    style={{
+                      width: 28,
+                      height: 28,
+                      borderRadius: 8,
+                      background: "var(--m-subtle)",
+                      color: "var(--m-ink)",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                    }}
+                  >
+                    <Plug size={14} strokeWidth={1.85} />
+                  </span>
+                  <div>
+                    <div style={{ fontSize: 13.5, fontWeight: 650, color: "var(--m-ink)" }}>
+                      MCP 工具服务
+                    </div>
+                    <div className="tp-tabular" style={{ fontSize: 11.5, color: "var(--m-ink-3)" }}>
+                      {enabledMcpCount} / {snapshot.mcpServers.length} 已启用
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPluginsTab("mcp");
+                    setPluginsSheetOpen(true);
+                  }}
+                  className="tp-tap"
+                  style={{
+                    height: 26,
+                    minHeight: 26,
+                    padding: "0 10px",
+                    borderRadius: 999,
+                    border: "0.5px solid var(--m-border)",
+                    background: "var(--m-canvas)",
+                    color: "var(--m-ink-2)",
+                    fontSize: 11.5,
+                    fontWeight: 600,
+                    gap: 2,
+                  }}
+                >
+                  <span>管理</span>
+                  <ChevronRight size={12} />
+                </button>
+              </div>
+
+              {snapshot.mcpServers.length > 0 ? (
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                  {snapshot.mcpServers.slice(0, 6).map((srv) => {
+                    const enabled = mcpEnabledOverrides[srv.id] ?? srv.enabled;
+                    return (
+                      <span
+                        key={srv.id}
+                        style={{
+                          height: 25,
+                          padding: "0 9px",
+                          borderRadius: 999,
+                          border: "0.5px solid var(--m-border)",
+                          background: "var(--m-canvas)",
+                          color: "var(--m-ink-2)",
+                          fontSize: 11.5,
+                          fontWeight: 550,
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 5,
+                        }}
+                      >
+                        <span
+                          style={{
+                            width: 6,
+                            height: 6,
+                            borderRadius: 999,
+                            background: enabled ? "var(--status-online)" : "var(--m-ink-muted)",
+                          }}
+                        />
+                        <span>{srv.name}</span>
+                        <span className="tp-tabular" style={{ fontSize: 10.5, color: "var(--m-ink-3)" }}>
+                          {srv.toolCount}
+                        </span>
+                      </span>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div style={{ fontSize: 12, color: "var(--m-ink-3)", marginTop: 6 }}>
+                  暂无已配置的 MCP 工具服务
+                </div>
+              )}
+            </div>
+
+            {/* Card 3: Active Automation Routines */}
+            <div
+              style={{
+                padding: "13px 14px",
+                borderRadius: 14,
+                border: "0.5px solid var(--m-border)",
+                background: "var(--m-surface)",
+                boxShadow: "var(--m-card-shadow)",
+              }}
+            >
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  marginBottom: scopedRoutines.length > 0 ? 9 : 0,
+                }}
+              >
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                  <span
+                    style={{
+                      width: 28,
+                      height: 28,
+                      borderRadius: 8,
+                      background: "var(--m-subtle)",
+                      color: "var(--m-ink)",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                    }}
+                  >
+                    <Clock size={14} strokeWidth={1.85} />
+                  </span>
+                  <div>
+                    <div style={{ fontSize: 13.5, fontWeight: 650, color: "var(--m-ink)" }}>
+                      自动化巡检
+                    </div>
+                    <div className="tp-tabular" style={{ fontSize: 11.5, color: "var(--m-ink-3)" }}>
+                      {enabledRoutinesCount} / {scopedRoutines.length} 运行中
+                    </div>
+                  </div>
+                </div>
+                <span
+                  className="tp-tabular"
+                  style={{
+                    fontSize: 11,
+                    fontWeight: 600,
+                    padding: "2px 8px",
+                    borderRadius: 999,
+                    background:
+                      enabledRoutinesCount > 0 ? "rgba(22, 163, 74, 0.12)" : "var(--m-subtle)",
+                    color: enabledRoutinesCount > 0 ? "var(--status-online)" : "var(--m-ink-3)",
+                  }}
+                >
+                  {enabledRoutinesCount} 活跃
+                </span>
+              </div>
+
+              {scopedRoutines.length > 0 ? (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  {scopedRoutines.slice(0, 4).map((rt) => {
+                    const enabled = routineEnabledOverrides[rt.id] ?? rt.enabled;
+                    const running = runningRoutineId === rt.id;
+                    return (
+                      <div
+                        key={rt.id}
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                          padding: "7px 9px",
+                          borderRadius: 10,
+                          background: "var(--m-canvas)",
+                          border: "0.5px solid var(--m-border)",
+                        }}
+                      >
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div
+                            style={{
+                              fontSize: 12.5,
+                              fontWeight: 600,
+                              color: "var(--m-ink)",
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {rt.name}
+                          </div>
+                          <div style={{ fontSize: 11, color: "var(--m-ink-3)", marginTop: 1 }}>
+                            {rt.scheduleLabel}
+                          </div>
+                        </div>
+                        <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                          <button
+                            type="button"
+                            disabled={running}
+                            onClick={() => void handleRunRoutine(rt.id)}
+                            aria-label={`立即运行 ${rt.name}`}
+                            className="tp-tap"
+                            style={{
+                              width: 26,
+                              minWidth: 26,
+                              height: 26,
+                              minHeight: 26,
+                              borderRadius: 999,
+                              border: "0.5px solid var(--m-border)",
+                              background: "var(--m-surface)",
+                              color: "var(--m-ink)",
+                            }}
+                          >
+                            {running ? <Loader2 size={11.5} className="animate-spin" /> : <Play size={11.5} />}
+                          </button>
+                          <Switch
+                            checked={enabled}
+                            onChange={(next) => void handleToggleRoutine(rt.id, next)}
+                            label={rt.name}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div style={{ fontSize: 12, color: "var(--m-ink-3)", marginTop: 6 }}>
+                  暂无自动化巡检任务，可在「计划」标签页创建
+                </div>
+              )}
+            </div>
           </div>
         </div>
       </div>
@@ -2395,7 +1759,7 @@ export function HubTab({
         />
       )}
 
-      {/* RoutinesSheet — 定时任务 */}
+      {/* RoutinesSheet — 工作流与方案 */}
       {routinesSheetOpen && (
         <div className="tp-sheet-backdrop" onClick={() => setRoutinesSheetOpen(false)}>
           <div className="tp-sheet-panel tp-safe-bottom" onClick={(e) => e.stopPropagation()}>
@@ -2564,7 +1928,7 @@ export function HubTab({
         </div>
       )}
 
-      {/* PluginsSheet — 插件与技能 (技能 · MCP 与插件) */}
+      {/* PluginsSheet — 技能 · 方案 · MCP */}
       {pluginsSheetOpen && (
         <div className="tp-sheet-backdrop" onClick={() => setPluginsSheetOpen(false)}>
           <div className="tp-sheet-panel tp-safe-bottom" onClick={(e) => e.stopPropagation()}>
@@ -2578,7 +1942,7 @@ export function HubTab({
               }}
             >
               <span style={{ fontSize: 16, fontWeight: 700, letterSpacing: "-0.015em" }}>
-                插件与技能
+                技能与 MCP
               </span>
               <button
                 type="button"
@@ -2724,9 +2088,7 @@ export function HubTab({
                               padding: "0 12px",
                               borderRadius: 999,
                               border: installed ? "1px solid var(--m-border)" : "none",
-                              background: installed
-                                ? "var(--m-surface)"
-                                : "var(--m-capsule-bg)",
+                              background: installed ? "var(--m-surface)" : "var(--m-capsule-bg)",
                               color: installed ? "var(--m-ink-3)" : "var(--m-capsule-ink)",
                               fontSize: 12,
                               fontWeight: 600,
@@ -2944,13 +2306,20 @@ export function HubTab({
         </div>
       )}
 
-      {/* Skill Detail Sheet: View contentMd, Share to Thread, Delete */}
+      {/* Skill Detail Sheet */}
       {selectedSkillId && (() => {
         const skill = visibleSkills.find((s) => s.id === selectedSkillId);
         if (!skill) return null;
         const shareThreads = snapshot.threads.filter((t) => !t.hidden).slice(0, 8);
         return (
-          <div className="tp-sheet-backdrop" style={{ zIndex: 70 }} onClick={() => { setSelectedSkillId(null); setSharingSkillId(null); }}>
+          <div
+            className="tp-sheet-backdrop"
+            style={{ zIndex: 70 }}
+            onClick={() => {
+              setSelectedSkillId(null);
+              setSharingSkillId(null);
+            }}
+          >
             <div className="tp-sheet-panel tp-safe-bottom" style={{ maxHeight: "82vh" }} onClick={(e) => e.stopPropagation()}>
               <div
                 className="tp-hairline-b"
@@ -2965,7 +2334,10 @@ export function HubTab({
                 <button
                   type="button"
                   className="tp-tap"
-                  onClick={() => { setSelectedSkillId(null); setSharingSkillId(null); }}
+                  onClick={() => {
+                    setSelectedSkillId(null);
+                    setSharingSkillId(null);
+                  }}
                   style={{ border: "none", background: "transparent", color: "var(--m-ink-3)", minWidth: 32, minHeight: 32 }}
                 >
                   <X size={18} />
@@ -3093,98 +2465,13 @@ export function HubTab({
         );
       })()}
 
-      {docSelectMode && (() => {
-        const selectableDocs = [
-          ...(showDocs ? docsList : []),
-          ...(showSheets ? sheetsList : []),
-        ];
-        const selectedCount = Object.keys(selectedDocIds).filter((id) => selectedDocIds[id]).length;
-        const allSelected = selectableDocs.length > 0 && selectableDocs.every((d) => selectedDocIds[d.id]);
-        return (
-          <div
-            style={{
-              position: "fixed",
-              left: 14,
-              right: 14,
-              bottom: "calc(var(--m-tabbar-h, 88px) + max(var(--tp-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)) + 8px)",
-              zIndex: 85,
-              padding: "10px 12px",
-              borderRadius: 16,
-              border: "0.5px solid var(--m-border)",
-              background: "var(--m-surface)",
-              boxShadow: "0 10px 28px rgba(0,0,0,0.14)",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 8,
-            }}
-          >
-            <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-              <button
-                type="button"
-                onClick={() => {
-                  if (allSelected) {
-                    setSelectedDocIds({});
-                  } else {
-                    const next: Record<string, boolean> = {};
-                    selectableDocs.forEach((d) => {
-                      next[d.id] = true;
-                    });
-                    setSelectedDocIds(next);
-                  }
-                }}
-                className="tp-tap"
-                style={{
-                  height: 30,
-                  minHeight: 30,
-                  padding: "0 10px",
-                  borderRadius: 999,
-                  border: "0.5px solid var(--m-border)",
-                  background: "var(--m-canvas)",
-                  color: "var(--m-ink)",
-                  fontSize: 12,
-                  fontWeight: 550,
-                }}
-              >
-                {allSelected ? "取消全选" : "全选"}
-              </button>
-              <span className="tp-tabular" style={{ fontSize: 12.5, fontWeight: 550, color: "var(--m-ink-2)" }}>
-                已选 {selectedCount} 项
-              </span>
-            </div>
-            <button
-              type="button"
-              disabled={selectedCount === 0 || batchCopyingDocs}
-              onClick={() => void handleBatchCopySelectedDocs()}
-              className="tp-tap"
-              style={{
-                height: 34,
-                minHeight: 34,
-                padding: "0 14px",
-                borderRadius: 999,
-                border: "none",
-                background: "var(--m-capsule-bg)",
-                color: "var(--m-capsule-ink)",
-                fontSize: 12.5,
-                fontWeight: 600,
-                gap: 5,
-                opacity: selectedCount === 0 || batchCopyingDocs ? 0.5 : 1,
-              }}
-            >
-              {batchCopyingDocs ? <Loader2 size={13} className="animate-spin" /> : <Copy size={13} />}
-              <span>{batchCopyingDocs ? "复制中…" : `批量复制 (${selectedCount})`}</span>
-            </button>
-          </div>
-        );
-      })()}
-
-      {docCopyToast && (
+      {toast && (
         <div
           role="status"
           style={{
             position: "fixed",
             left: "50%",
-            bottom: "calc(var(--m-tabbar-h, 88px) + max(var(--tp-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)) + 64px)",
+            bottom: "calc(var(--m-tabbar-h, 88px) + max(var(--tp-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)) + 16px)",
             transform: "translateX(-50%)",
             zIndex: 95,
             padding: "8px 14px",
@@ -3194,26 +2481,22 @@ export function HubTab({
             fontSize: 12.5,
             fontWeight: 550,
             boxShadow: "0 8px 22px rgba(0,0,0,0.18)",
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 6,
             whiteSpace: "nowrap",
             pointerEvents: "none",
           }}
         >
-          {docCopyToast}
+          <Sparkles size={13} />
+          <span>{toast}</span>
         </div>
       )}
-
-      <MobileMiniAppStoreSheet
-        open={storeSheetOpen}
-        api={api}
-        installedApps={snapshot.miniApps}
-        onOpenMiniApp={onOpenMiniApp}
-        onClose={() => setStoreSheetOpen(false)}
-      />
 
       {shareTarget && (
         <MobileShareSheet
           open={Boolean(shareTarget)}
-          resourceKind={shareTarget.kind}
+          resourceKind="mini_app"
           resourceId={shareTarget.id}
           resourceTitle={shareTarget.title}
           initialVisibility={shareTarget.visibility}

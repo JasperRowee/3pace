@@ -528,7 +528,56 @@ export type GroupRecipientRouting = "mention_only" | "auto" | "by_member" | `mod
 
 export type WorkflowExecutionMode = "solo" | "parallel" | "self_claim" | "blind";
 
-export type LiveTaskCardPhase = "awaiting_approval" | "dispatching" | "running" | "summarizing" | "completed" | "cancelled";
+export type LiveTaskCardPhase =
+  | "proposed"
+  | "awaiting_approval"
+  | "dispatching"
+  | "running"
+  | "summarizing"
+  | "completed"
+  | "cancelled";
+
+export type ProposedWorkflowMode =
+  | "solo"
+  | "parallel"
+  | "self_claim"
+  | "pipeline"
+  | "blind_arena"
+  | "multi_bot";
+
+export type ProposedWorkflowNodeKind =
+  | "ai"
+  | "approval_gate"
+  | "notify"
+  | "script"
+  | "miniapp"
+  | "emit_doc";
+
+export interface ProposedWorkflowStepSpec {
+  id?: string;
+  title: string;
+  role?: string;
+  instruction: string;
+  thinkingModules?: string[];
+  model?: string;
+  effort?: string;
+  targetBotName?: string;
+  nodeKind?: ProposedWorkflowNodeKind;
+}
+
+export interface ProposedWorkflowNotifySpec {
+  inbox?: boolean;
+  push?: boolean;
+  group?: boolean;
+}
+
+export interface ProposedWorkflowSpec {
+  mode: ProposedWorkflowMode;
+  title: string;
+  summary?: string;
+  steps: ProposedWorkflowStepSpec[];
+  notifyOnComplete?: ProposedWorkflowNotifySpec;
+}
 
 export interface LiveTaskWorkerSlot {
   id: string;
@@ -695,6 +744,7 @@ export interface LiveTaskCardPayload {
   };
   blindResult?: LiveTaskBlindResult;
   loopState?: LoopRunState | null;
+  proposedWorkflow?: ProposedWorkflowSpec;
 }
 
 export type SharedScreenKind = "cloud_computer" | "sandbox" | "host_screen" | "miniapp" | "browser";
@@ -1522,6 +1572,8 @@ export interface McpServerItem {
   transport: "stdio" | "http";
   enabled: boolean;
   toolCount: number;
+  description?: string;
+  builtInPreset?: boolean;
 }
 
 export type CapabilityModuleId =

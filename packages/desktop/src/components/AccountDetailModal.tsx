@@ -13,6 +13,7 @@ import { createPortal } from "react-dom";
 import { desktopApi, type EnginesStatusResponse } from "../lib/api.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
 import { BrandLogo } from "../views/studio/BrandLogo.tsx";
+import { openBotProfile } from "../views/contacts/BotProfileModal.tsx";
 import { UsageHeatmapCard } from "./UsageHeatmapCard.tsx";
 
 const API_ORIGIN =
@@ -1916,7 +1917,12 @@ export function AccountDetailModal({
                     className="flex items-center justify-between gap-2.5 py-2.5"
                     style={{ borderColor: "var(--edge-hairline)" }}
                   >
-                    <div className="flex min-w-0 items-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => openBotProfile(bot.id)}
+                      title={`查看 ${bot.name} 的 Bot 名片`}
+                      className="tp-press flex min-w-0 cursor-pointer items-center gap-2.5 border-0 bg-transparent p-0 text-left outline-none"
+                    >
                       <BotAvatar bot={bot} size={22} />
                       <div className="min-w-0">
                         <div className="truncate font-medium" style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
@@ -1926,7 +1932,7 @@ export function AccountDetailModal({
                           {bot.model || resolvedEngine.defaultModel || platformName}
                         </div>
                       </div>
-                    </div>
+                    </button>
                     <span
                       className="shrink-0 rounded-full px-2 py-0.5 font-medium"
                       style={{

@@ -1,0 +1,1009 @@
+import type {
+  Bot,
+  InboxItem,
+  LiveTaskCardPayload,
+  Message,
+  ProposedWorkflowMode,
+  ProposedWorkflowNodeKind,
+  ProposedWorkflowNotifySpec,
+  ProposedWorkflowSpec,
+  ProposedWorkflowStepSpec,
+  TaskLineItem,
+  WorkflowExecutionMode,
+} from "@3pace/shared";
+import type { ThreePaceStore } from "../db.ts";
+import { makeId } from "../permissions.ts";
+import {
+  resolveTurnWorkflowSnapshot,
+  startThreadAiRun,
+  steerThreadAiRun,
+  stopAiRunByTaskLineId,
+  stopThreadAiRun,
+} from "../ai/runner.ts";
+import {
+  createAssignments,
+  spawnWorkers,
+  stopTaskLineById,
+} from "./assignments.ts";
+import { pushMessageToP2pIfRegistered } from "../chat-engine.ts";
+import { notifyPairedMobiles } from "./push-notify.ts";
+
+const VALID_MODES = new Set<ProposedWorkflowMode>([
+  "solo",
+  "parallel",
+  "self_claim",
+  "pipeline",
+  "blind_arena",
+  "multi_bot",
+]);
+
+const VALID_NODE_KINDS = new Set<ProposedWorkflowNodeKind>([
+  "ai",
+  "approval_gate",
+  "notify",
+  "script",
+  "miniapp",
+  "emit_doc",
+]);
+
+export function mapProposedModeToCardMode(mode: ProposedWorkflowMode): WorkflowExecutionMode {
+  switch (mode) {
+    case "parallel":
+    case "multi_bot":
+      return "parallel";
+    case "self_claim":
+      return "self_claim";
+    case "blind_arena":
+      return "blind";
+    case "pipeline":
+    case "solo":
+    default:
+      return "solo";
+  }
+}
+
+export function normalizeProposedWorkflowSpec(
+  raw: unknown,
+): { ok: true; spec: ProposedWorkflowSpec } | { ok: false; error: string } {
+  if (!raw || typeof raw !== "object") {
+    return { ok: false, error: "工作流定义不能为空" };
+  }
+  const obj = raw as Record<string, unknown>;
+  const rawMode = typeof obj.mode === "string" ? obj.mode.trim().toLowerCase() : "solo";
+  const mappedMode = rawMode === "blind" ? "blind_arena" : rawMode;
+  const mode: ProposedWorkflowMode = VALID_MODES.has(mappedMode as ProposedWorkflowMode)
+    ? (mappedMode as ProposedWorkflowMode)
+    : "solo";
+
+  const title =
+    typeof obj.title === "string" && obj.title.trim() ? obj.title.trim() : "未命名工作流";
+  const summary =
+    typeof obj.summary === "string" && obj.summary.trim() ? obj.summary.trim() : undefined;
+
+  const rawSteps = Array.isArray(obj.steps) ? obj.steps : [];
+  const steps: ProposedWorkflowStepSpec[] = [];
+  for (let i = 0; i < rawSteps.length; i += 1) {
+    const item = rawSteps[i];
+    if (!item || typeof item !== "object") continue;
+    const s = item as Record<string, unknown>;
+    const stepTitle =
+      typeof s.title === "string" && s.title.trim()
+        ? s.title.trim()
+        : typeof s.role === "string" && s.role.trim()
+          ? s.role.trim()
+          : `步骤 ${i + 1}`;
+    const instruction =
+      typeof s.instruction === "string" && s.instruction.trim()
+        ? s.instruction.trim()
+        : typeof s.prompt === "string" && s.prompt.trim()
+          ? s.prompt.trim()
+          : stepTitle;
+    const rawKind = typeof s.nodeKind === "string" ? s.nodeKind.trim().toLowerCase() : "";
+    const nodeKind = VALID_NODE_KINDS.has(rawKind as ProposedWorkflowNodeKind)
+      ? (rawKind as ProposedWorkflowNodeKind)
+      : undefined;
+    const thinkingModules = Array.isArray(s.thinkingModules)
+      ? s.thinkingModules
+          .map((m) => String(m ?? "").trim())
+          .filter(Boolean)
+      : undefined;
+
+    steps.push({
+      id: typeof s.id === "string" && s.id.trim() ? s.id.trim() : makeId("st"),
+      title: stepTitle,
+      ...(typeof s.role === "string" && s.role.trim() ? { role: s.role.trim() } : {}),
+      instruction,
+      ...(thinkingModules && thinkingModules.length > 0 ? { thinkingModules } : {}),
+      ...(typeof s.model === "string" && s.model.trim() ? { model: s.model.trim() } : {}),
+      ...(typeof s.effort === "string" && s.effort.trim() ? { effort: s.effort.trim() } : {}),
+      ...(typeof s.targetBotName === "string" && s.targetBotName.trim()
+        ? { targetBotName: s.targetBotName.trim() }
+        : {}),
+      ...(nodeKind ? { nodeKind } : {}),
+    });
+  }
+
+  if (steps.length === 0) {
+    return { ok: false, error: "工作流至少需要包含 1 个执行步骤 (steps)" };
+  }
+
+  let notifyOnComplete: ProposedWorkflowNotifySpec | undefined;
+  if (obj.notifyOnComplete && typeof obj.notifyOnComplete === "object") {
+    const n = obj.notifyOnComplete as Record<string, unknown>;
+    const parsed: ProposedWorkflowNotifySpec = {
+      ...(typeof n.inbox === "boolean" ? { inbox: n.inbox } : {}),
+      ...(typeof n.push === "boolean" ? { push: n.push } : {}),
+      ...(typeof n.group === "boolean" ? { group: n.group } : {}),
+    };
+    if (Object.keys(parsed).length > 0) {
+      notifyOnComplete = parsed;
+    }
+  }
+
+  return {
+    ok: true,
+    spec: {
+      mode,
+      title,
+      ...(summary ? { summary } : {}),
+      steps,
+      ...(notifyOnComplete ? { notifyOnComplete } : {}),
+    },
+  };
+}
+
+function resolveLeadBot(store: ThreePaceStore, threadId: string, botId?: string): Bot | undefined {
+  const snap = store.getSnapshot();
+  if (botId?.trim()) {
+    const needle = botId.trim().toLowerCase();
+    const byId = snap.bots.find(
+      (b) => b.id === botId.trim() || b.name.trim().toLowerCase() === needle,
+    );
+    if (byId) return byId;
+  }
+  const thread = snap.threads.find((t) => t.id === threadId);
+  if (thread?.kind === "bot_dm") {
+    const dmBot = snap.bots.find((b) => b.id === thread.targetId);
+    if (dmBot) return dmBot;
+  }
+  const group = snap.groups.find(
+    (g) => g.threadId === threadId || (thread?.kind === "group" && g.id === thread.targetId),
+  );
+  if (group) {
+    if (group.defaultResponder?.kind === "bot") {
+      const defaultBotId = group.defaultResponder.botId;
+      const def = snap.bots.find((b) => b.id === defaultBotId);
+      if (def) return def;
+    }
+    const firstMember = snap.bots.find((b) => group.memberBotIds.includes(b.id));
+    if (firstMember) return firstMember;
+  }
+  if (snap.me.assistantBotId) {
+    const assistant = snap.bots.find((b) => b.id === snap.me.assistantBotId);
+    if (assistant) return assistant;
+  }
+  return snap.bots[0];
+}
+
+function buildCompiledWorkflowPrompt(spec: ProposedWorkflowSpec): string {
+  const lines: string[] = [
+    `[Compiled Workflow Execution · mode=${spec.mode}]`,
+    `Title: ${spec.title}`,
+  ];
+  if (spec.summary) {
+    lines.push(`Summary: ${spec.summary}`);
+  }
+  lines.push("", "Steps:");
+  for (let i = 0; i < spec.steps.length; i += 1) {
+    const s = spec.steps[i]!;
+    const meta: string[] = [];
+    if (s.role) meta.push(`role=${s.role}`);
+    if (s.nodeKind) meta.push(`kind=${s.nodeKind}`);
+    if (s.model) meta.push(`model=${s.model}`);
+    if (s.effort) meta.push(`effort=${s.effort}`);
+    if (s.targetBotName) meta.push(`targetBot=${s.targetBotName}`);
+    if (s.thinkingModules?.length) meta.push(`thinking=${s.thinkingModules.join(",")}`);
+    const metaSuffix = meta.length > 0 ? ` (${meta.join(" · ")})` : "";
+    lines.push(`${i + 1}. ${s.title}${metaSuffix}`);
+    lines.push(`   ${s.instruction}`);
+  }
+  if (spec.notifyOnComplete) {
+    const channels = [
+      spec.notifyOnComplete.inbox ? "inbox" : null,
+      spec.notifyOnComplete.push ? "push" : null,
+      spec.notifyOnComplete.group ? "group" : null,
+    ].filter(Boolean);
+    if (channels.length > 0) {
+      lines.push("", `Notify on complete: ${channels.join(", ")}`);
+    }
+  }
+  lines.push(
+    "",
+    "You are executing this workflow as the background Worker. Own execution end-to-end, report clear final deliverables, and respect any approval_gate steps.",
+  );
+  return lines.join("\n");
+}
+
+function emitWorkflowCompletionNotifications(
+  store: ThreePaceStore,
+  spec: ProposedWorkflowSpec,
+  threadId: string,
+  leadBot: Bot,
+  summaryText: string,
+): void {
+  const notify = spec.notifyOnComplete;
+  if (!notify) return;
+  const cleanSummary = summaryText.trim().slice(0, 400) || `工作流「${spec.title}」已完成`;
+
+  if (notify.inbox) {
+    store.mutate("workflow_inbox_notified", (draft) => {
+      draft.inbox ??= [];
+      const item: InboxItem = {
+        id: makeId("inb"),
+        kind: "script_routine_alert",
+        title: `工作流已完成：${spec.title}`,
+        body: cleanSummary,
+        fromNodeId: draft.me.irohNodeId || "local",
+        fromName: leadBot.name,
+        status: "info",
+        read: false,
+        createdAt: Date.now(),
+        bucket: "reminders",
+        sourceChannel: "internal",
+      };
+      draft.inbox.unshift(item);
+    });
+  }
+
+  if (notify.push) {
+    void notifyPairedMobiles(
+      {
+        title: `工作流完成 · ${spec.title}`,
+        body: cleanSummary.slice(0, 180),
+        threadId,
+        kind: "inbox",
+      },
+      { baseDir: store.dataDir },
+    ).catch(() => {
+      // ignore push errors
+    });
+  }
+}
+
+export interface ProposeWorkflowInput {
+  threadId: string;
+  botId?: string;
+  spec: unknown;
+}
+
+export interface ProposeWorkflowResult {
+  ok: boolean;
+  status: number;
+  error?: string;
+  taskLineId?: string;
+  cardMessageId?: string;
+  liveTaskCard?: LiveTaskCardPayload;
+}
+
+export function proposeWorkflow(
+  store: ThreePaceStore,
+  input: ProposeWorkflowInput,
+): ProposeWorkflowResult {
+  const threadId = String(input.threadId ?? "").trim();
+  if (!threadId) {
+    return { ok: false, status: 400, error: "threadId 不能为空" };
+  }
+  const snap = store.getSnapshot();
+  const thread = snap.threads.find((t) => t.id === threadId);
+  if (!thread) {
+    return { ok: false, status: 404, error: `Thread not found: ${threadId}` };
+  }
+
+  const normalized = normalizeProposedWorkflowSpec(input.spec);
+  if (!normalized.ok) {
+    return { ok: false, status: 400, error: normalized.error };
+  }
+  const spec = normalized.spec;
+  const leadBot = resolveLeadBot(store, threadId, input.botId);
+  const leadBotId = leadBot?.id ?? (input.botId?.trim() || "bot_system");
+  const leadBotName = leadBot?.name ?? "AI";
+
+  const now = Date.now();
+  const taskLineId = makeId("tl");
+  const cardMessageId = makeId("msg");
+  const cardMode = mapProposedModeToCardMode(spec.mode);
+
+  const liveTaskCard: LiveTaskCardPayload = {
+    taskLineId,
+    mode: cardMode,
+    specEnabled: true,
+    approvalRequired: false,
+    phase: "proposed",
+    leadBotId,
+    title: spec.title,
+    startedAt: now,
+    updatedAt: now,
+    steps: spec.steps.map((s) => ({
+      id: s.id ?? makeId("st"),
+      title: s.title,
+      prompt: s.instruction,
+      status: "pending",
+    })),
+    proposedWorkflow: spec,
+  };
+
+  const cardMsg: Message = {
+    id: cardMessageId,
+    threadId,
+    role: "bot",
+    senderBotId: leadBotId,
+    senderName: leadBotName,
+    kind: "task_card",
+    text: spec.summary ? `${spec.title} — ${spec.summary}` : `待开工工作流：${spec.title}`,
+    liveTaskCard,
+    createdAt: now,
+  };
+
+  const taskLine: TaskLineItem = {
+    id: taskLineId,
+    threadId,
+    title: spec.title,
+    status: "waiting_user",
+    leadBotId,
+    steps: liveTaskCard.steps!.map((s) => ({
+      id: s.id,
+      title: s.title,
+      status: "pending",
+      assigneeName: leadBotName,
+    })),
+    subagents: [],
+    liveTaskCard,
+    cardMessageId,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  store.mutate("workflow_proposed", (draft, helpers) => {
+    draft.taskLines ??= [];
+    draft.taskLines.unshift(taskLine);
+    (draft.messagesByThread[threadId] ??= []).push(cardMsg);
+    const t = draft.threads.find((th) => th.id === threadId);
+    if (t) {
+      t.hidden = false;
+      t.lastMessagePreview = cardMsg.text.slice(0, 120);
+      t.lastMessageAt = now;
+    }
+    helpers.emitMessage(cardMsg);
+  });
+
+  pushMessageToP2pIfRegistered(store, threadId, cardMsg);
+
+  return {
+    ok: true,
+    status: 200,
+    taskLineId,
+    cardMessageId,
+    liveTaskCard,
+  };
+}
+
+export interface PatchProposedWorkflowResult {
+  ok: boolean;
+  status: number;
+  error?: string;
+  taskLineId?: string;
+  cardMessageId?: string;
+  proposedWorkflow?: ProposedWorkflowSpec;
+  liveTaskCard?: LiveTaskCardPayload;
+}
+
+export function patchProposedWorkflow(
+  store: ThreePaceStore,
+  taskLineId: string,
+  patch: Record<string, unknown>,
+): PatchProposedWorkflowResult {
+  const preSnap = store.getSnapshot();
+  const existingTl = (preSnap.taskLines ?? []).find((t) => t.id === taskLineId);
+  if (!existingTl) {
+    return { ok: false, status: 404, error: `Proposed workflow not found: ${taskLineId}` };
+  }
+  const existingCard = existingTl.liveTaskCard;
+  if (!existingCard || existingCard.phase !== "proposed") {
+    return {
+      ok: false,
+      status: 400,
+      error: `工作流当前状态为 ${existingCard?.phase ?? existingTl.status}，仅支持在待开工 (proposed) 状态下编辑`,
+    };
+  }
+
+  const baseSpec: ProposedWorkflowSpec = existingCard.proposedWorkflow ?? {
+    mode: "solo",
+    title: existingCard.title,
+    steps: (existingCard.steps ?? []).map((s) => ({
+      id: s.id,
+      title: s.title,
+      instruction: s.prompt ?? s.title,
+    })),
+  };
+
+  const sourceObj =
+    patch.proposedWorkflow && typeof patch.proposedWorkflow === "object"
+      ? (patch.proposedWorkflow as Record<string, unknown>)
+      : patch.workflow && typeof patch.workflow === "object"
+        ? (patch.workflow as Record<string, unknown>)
+        : patch;
+
+  const mergedRaw = {
+    mode: sourceObj.mode ?? baseSpec.mode,
+    title: sourceObj.title ?? baseSpec.title,
+    summary: sourceObj.summary !== undefined ? sourceObj.summary : baseSpec.summary,
+    steps: Array.isArray(sourceObj.steps) ? sourceObj.steps : baseSpec.steps,
+    notifyOnComplete:
+      sourceObj.notifyOnComplete !== undefined
+        ? sourceObj.notifyOnComplete
+        : baseSpec.notifyOnComplete,
+  };
+
+  const normalized = normalizeProposedWorkflowSpec(mergedRaw);
+  if (!normalized.ok) {
+    return { ok: false, status: 400, error: normalized.error };
+  }
+  const nextSpec = normalized.spec;
+  const now = Date.now();
+  const nextCardMode = mapProposedModeToCardMode(nextSpec.mode);
+
+  let updatedCard: LiveTaskCardPayload | undefined;
+  let updatedMsg: Message | undefined;
+  let threadId = existingTl.threadId;
+
+  store.mutate("workflow_proposed_patched", (draft, helpers) => {
+    const tl = (draft.taskLines ?? []).find((t) => t.id === taskLineId);
+    if (!tl || !tl.liveTaskCard) return;
+    threadId = tl.threadId;
+    const leadBotName = draft.bots.find((b) => b.id === tl.leadBotId)?.name ?? "AI";
+    const nextCardSteps: NonNullable<LiveTaskCardPayload["steps"]> = nextSpec.steps.map((s) => ({
+      id: s.id ?? makeId("st"),
+      title: s.title,
+      prompt: s.instruction,
+      status: "pending",
+    }));
+
+    tl.title = nextSpec.title;
+    tl.updatedAt = now;
+    tl.steps = nextCardSteps.map((s) => ({
+      id: s.id,
+      title: s.title,
+      status: "pending",
+      assigneeName: leadBotName,
+    }));
+    tl.liveTaskCard = {
+      ...tl.liveTaskCard,
+      mode: nextCardMode,
+      title: nextSpec.title,
+      steps: nextCardSteps,
+      proposedWorkflow: nextSpec,
+      updatedAt: now,
+    };
+    updatedCard = structuredClone(tl.liveTaskCard);
+
+    const msgs = draft.messagesByThread[tl.threadId] ?? [];
+    const cardMsg =
+      (tl.cardMessageId ? msgs.find((m) => m.id === tl.cardMessageId) : undefined) ??
+      msgs.find((m) => m.liveTaskCard?.taskLineId === taskLineId);
+    if (cardMsg) {
+      cardMsg.text = nextSpec.summary
+        ? `${nextSpec.title} — ${nextSpec.summary}`
+        : `待开工工作流：${nextSpec.title}`;
+      cardMsg.liveTaskCard = structuredClone(tl.liveTaskCard);
+      helpers.emitMessage(cardMsg);
+      updatedMsg = structuredClone(cardMsg);
+    }
+  });
+
+  if (updatedMsg && threadId) {
+    pushMessageToP2pIfRegistered(store, threadId, updatedMsg);
+  }
+
+  return {
+    ok: true,
+    status: 200,
+    taskLineId,
+    cardMessageId: updatedMsg?.id ?? existingTl.cardMessageId ?? undefined,
+    proposedWorkflow: nextSpec,
+    liveTaskCard: updatedCard,
+  };
+}
+
+export interface CompileAndDispatchInput {
+  threadId: string;
+  botId?: string;
+  spec: unknown;
+  forceExecute?: boolean;
+  existingTaskLineId?: string;
+  triggerAsync?: boolean;
+}
+
+export interface CompileAndDispatchResult {
+  ok: boolean;
+  status: number;
+  code?: string;
+  error?: string;
+  taskLineId?: string;
+  cardMessageId?: string;
+  mode?: ProposedWorkflowMode;
+  liveTaskCard?: LiveTaskCardPayload;
+}
+
+export function compileAndDispatchWorkflow(
+  store: ThreePaceStore,
+  input: CompileAndDispatchInput,
+): CompileAndDispatchResult {
+  const threadId = String(input.threadId ?? "").trim();
+  if (!threadId) {
+    return { ok: false, status: 400, error: "threadId 不能为空" };
+  }
+  const snap = store.getSnapshot();
+  const thread = snap.threads.find((t) => t.id === threadId);
+  if (!thread) {
+    return { ok: false, status: 404, error: `Thread not found: ${threadId}` };
+  }
+
+  // Hard Discuss-Mode Guard
+  const wfSnap = resolveTurnWorkflowSnapshot(snap, threadId);
+  if (wfSnap.workflowTopMode === "discuss" && input.forceExecute !== true) {
+    return {
+      ok: false,
+      status: 409,
+      code: "DISCUSS_MODE_DISPATCH_BLOCKED",
+      error:
+        "当前处于讨论模式（禁止直接派单）。请先与用户确认需求，需求清晰后调用 propose_workflow 生成待开工工作流卡片。",
+    };
+  }
+
+  const normalized = normalizeProposedWorkflowSpec(input.spec);
+  if (!normalized.ok) {
+    return { ok: false, status: 400, error: normalized.error };
+  }
+  const spec = normalized.spec;
+  const leadBot = resolveLeadBot(store, threadId, input.botId);
+  if (!leadBot) {
+    return { ok: false, status: 400, error: "未找到可用的执行 Bot" };
+  }
+
+  const now = Date.now();
+  const cardMode = mapProposedModeToCardMode(spec.mode);
+  const hasApprovalGate = spec.steps.some((s) => s.nodeKind === "approval_gate");
+  const taskLineId = input.existingTaskLineId?.trim() || makeId("tl");
+
+  let cardMessageId = "";
+  let createdCardMsg: Message | undefined;
+  let finalCard: LiveTaskCardPayload | undefined;
+
+  store.mutate("workflow_compiled_and_dispatched", (draft, helpers) => {
+    draft.taskLines ??= [];
+    const existingTl = input.existingTaskLineId
+      ? draft.taskLines.find((t) => t.id === taskLineId)
+      : undefined;
+
+    const cardSteps: NonNullable<LiveTaskCardPayload["steps"]> = spec.steps.map((s, idx) => ({
+      id: s.id ?? makeId("st"),
+      title: s.title,
+      prompt: s.instruction,
+      status: idx === 0 ? "running" : "pending",
+      ...(idx === 0 ? { startedAt: now } : {}),
+    }));
+
+    const liveTaskCard: LiveTaskCardPayload = {
+      taskLineId,
+      mode: cardMode,
+      specEnabled: true,
+      approvalRequired: hasApprovalGate,
+      phase: "running",
+      leadBotId: leadBot.id,
+      title: spec.title,
+      startedAt: existingTl?.liveTaskCard?.startedAt ?? now,
+      updatedAt: now,
+      steps: cardSteps,
+      proposedWorkflow: spec,
+    };
+    finalCard = structuredClone(liveTaskCard);
+
+    const tlSteps = cardSteps.map((s) => ({
+      id: s.id,
+      title: s.title,
+      status: s.status === "running" ? ("running" as const) : ("pending" as const),
+      assigneeName: leadBot.name,
+    }));
+
+    if (existingTl) {
+      existingTl.title = spec.title;
+      existingTl.status = "running";
+      existingTl.leadBotId = leadBot.id;
+      existingTl.steps = tlSteps;
+      existingTl.liveTaskCard = liveTaskCard;
+      existingTl.updatedAt = now;
+
+      const msgs = draft.messagesByThread[threadId] ?? [];
+      const existingMsg =
+        (existingTl.cardMessageId ? msgs.find((m) => m.id === existingTl.cardMessageId) : undefined) ??
+        msgs.find((m) => m.liveTaskCard?.taskLineId === taskLineId);
+      if (existingMsg) {
+        existingMsg.text = spec.summary ? `${spec.title} — ${spec.summary}` : spec.title;
+        existingMsg.liveTaskCard = structuredClone(liveTaskCard);
+        helpers.emitMessage(existingMsg);
+        cardMessageId = existingMsg.id;
+        createdCardMsg = structuredClone(existingMsg);
+      }
+    }
+
+    if (!createdCardMsg) {
+      cardMessageId = makeId("msg");
+      const msg: Message = {
+        id: cardMessageId,
+        threadId,
+        role: "bot",
+        senderBotId: leadBot.id,
+        senderName: leadBot.name,
+        kind: "task_card",
+        text: spec.summary ? `${spec.title} — ${spec.summary}` : spec.title,
+        liveTaskCard: structuredClone(liveTaskCard),
+        createdAt: now,
+      };
+      (draft.messagesByThread[threadId] ??= []).push(msg);
+      const t = draft.threads.find((th) => th.id === threadId);
+      if (t) {
+        t.hidden = false;
+        t.lastMessagePreview = msg.text.slice(0, 120);
+        t.lastMessageAt = now;
+      }
+      helpers.emitMessage(msg);
+      createdCardMsg = structuredClone(msg);
+
+      if (existingTl) {
+        existingTl.cardMessageId = cardMessageId;
+      } else {
+        draft.taskLines.unshift({
+          id: taskLineId,
+          threadId,
+          title: spec.title,
+          status: "running",
+          leadBotId: leadBot.id,
+          steps: tlSteps,
+          subagents: [],
+          liveTaskCard,
+          cardMessageId,
+          createdAt: now,
+          updatedAt: now,
+        });
+      }
+    }
+  });
+
+  if (createdCardMsg) {
+    pushMessageToP2pIfRegistered(store, threadId, createdCardMsg);
+  }
+
+  const shouldRunAsync =
+    input.triggerAsync === true ||
+    (input.triggerAsync !== false && process.env.THREE_PACE_TEST_MODE !== "1" && !process.env.VITEST);
+
+  if (shouldRunAsync && createdCardMsg) {
+    const compiledPrompt = buildCompiledWorkflowPrompt(spec);
+    const isGroup = thread.kind === "group";
+
+    if (spec.mode === "parallel" || spec.mode === "self_claim" || spec.mode === "blind_arena") {
+      spawnWorkers(store, {
+        parentThreadId: threadId,
+        fromBotId: leadBot.id,
+        mode: cardMode,
+        title: spec.title,
+        taskLineId,
+        approved: true,
+        approvalRequired: false,
+        workers: spec.steps.map((s) => ({
+          role: s.role || s.title,
+          model: s.model,
+          effortLevel: s.effort as Bot["effortLevel"],
+          task: s.thinkingModules?.length
+            ? `[Thinking Modules: ${s.thinkingModules.join(", ")}]\n${s.instruction}`
+            : s.instruction,
+        })),
+        ...(spec.mode === "self_claim"
+          ? {
+              claimTasks: spec.steps.map((s) => ({
+                title: s.title,
+                prompt: s.instruction,
+              })),
+            }
+          : {}),
+        triggerAsync: input.triggerAsync,
+      });
+    } else if (spec.mode === "multi_bot") {
+      const targetBotNames = spec.steps
+        .map((s) => s.targetBotName?.trim())
+        .filter((x): x is string => Boolean(x));
+      if (targetBotNames.length > 0) {
+        createAssignments(store, {
+          parentThreadId: threadId,
+          fromBotId: leadBot.id,
+          botIds: targetBotNames,
+          message: compiledPrompt,
+          target: "worker",
+          triggerAsync: input.triggerAsync,
+        });
+      } else {
+        startThreadAiRun(store, {
+          threadId,
+          bot: leadBot,
+          userMsg: createdCardMsg,
+          promptText: compiledPrompt,
+          isGroup,
+          allowConcurrentInThread: true,
+          sessionRole: "worker",
+          taskLineId,
+          onTurnComplete: (info) => {
+            if (!info.aborted) {
+              emitWorkflowCompletionNotifications(store, spec, threadId, leadBot, info.finalText);
+            }
+          },
+        });
+      }
+    } else {
+      startThreadAiRun(store, {
+        threadId,
+        bot: leadBot,
+        userMsg: createdCardMsg,
+        promptText: compiledPrompt,
+        isGroup,
+        allowConcurrentInThread: true,
+        sessionRole: "worker",
+        taskLineId,
+        onTurnComplete: (info) => {
+          if (!info.aborted) {
+            emitWorkflowCompletionNotifications(store, spec, threadId, leadBot, info.finalText);
+          }
+        },
+      });
+    }
+  }
+
+  return {
+    ok: true,
+    status: 200,
+    taskLineId,
+    cardMessageId,
+    mode: spec.mode,
+    liveTaskCard: finalCard,
+  };
+}
+
+export function startProposedWorkflow(
+  store: ThreePaceStore,
+  taskLineId: string,
+  opts?: { triggerAsync?: boolean },
+): CompileAndDispatchResult {
+  const snap = store.getSnapshot();
+  const tl = (snap.taskLines ?? []).find((t) => t.id === taskLineId);
+  if (!tl) {
+    return { ok: false, status: 404, error: `Proposed workflow not found: ${taskLineId}` };
+  }
+  const card = tl.liveTaskCard;
+  if (!card || card.phase !== "proposed") {
+    return {
+      ok: false,
+      status: 400,
+      error: `工作流当前状态为 ${card?.phase ?? tl.status}，无法重复开工`,
+    };
+  }
+  const spec: ProposedWorkflowSpec = card.proposedWorkflow ?? {
+    mode: "solo",
+    title: card.title,
+    steps: (card.steps ?? []).map((s) => ({
+      id: s.id,
+      title: s.title,
+      instruction: s.prompt ?? s.title,
+    })),
+  };
+
+  return compileAndDispatchWorkflow(store, {
+    threadId: tl.threadId,
+    botId: tl.leadBotId,
+    spec,
+    forceExecute: true,
+    existingTaskLineId: taskLineId,
+    triggerAsync: opts?.triggerAsync,
+  });
+}
+
+export interface SteerWorkflowInput {
+  threadId: string;
+  taskLineId?: string;
+  botId?: string;
+  instruction: string;
+  addSteps?: Array<{ title: string; instruction?: string; role?: string }>;
+}
+
+export interface SteerWorkflowResult {
+  ok: boolean;
+  status: number;
+  error?: string;
+  steered?: boolean;
+  taskLineId?: string | null;
+  addedStepsCount?: number;
+  liveTaskCard?: LiveTaskCardPayload;
+}
+
+export function steerWorkflow(
+  store: ThreePaceStore,
+  input: SteerWorkflowInput,
+): SteerWorkflowResult {
+  const threadId = String(input.threadId ?? "").trim();
+  const instruction = String(input.instruction ?? "").trim();
+  if (!threadId) {
+    return { ok: false, status: 400, error: "threadId 不能为空" };
+  }
+  if (!instruction) {
+    return { ok: false, status: 400, error: "instruction 不能为空" };
+  }
+
+  const rawAddSteps = Array.isArray(input.addSteps) ? input.addSteps : [];
+  const validAddSteps = rawAddSteps
+    .filter((s) => s && typeof s === "object" && typeof s.title === "string" && s.title.trim().length > 0)
+    .map((s) => ({
+      id: makeId("st"),
+      title: s.title.trim(),
+      prompt: (typeof s.instruction === "string" && s.instruction.trim() ? s.instruction.trim() : s.title.trim()),
+      role: typeof s.role === "string" && s.role.trim() ? s.role.trim() : undefined,
+    }));
+
+  const now = Date.now();
+  let matchedTaskLineId: string | null = null;
+  let updatedCard: LiveTaskCardPayload | undefined;
+  let updatedMsg: Message | undefined;
+
+  store.mutate("workflow_steered", (draft, helpers) => {
+    const taskLines = draft.taskLines ?? [];
+    const tl = input.taskLineId?.trim()
+      ? taskLines.find((t) => t.id === input.taskLineId!.trim())
+      : taskLines.find(
+          (t) =>
+            t.threadId === threadId &&
+            (t.status === "running" || t.status === "waiting_user") &&
+            (!input.botId?.trim() || t.leadBotId === input.botId.trim()),
+        );
+    if (!tl) return;
+    matchedTaskLineId = tl.id;
+    const assigneeName = draft.bots.find((b) => b.id === tl.leadBotId)?.name ?? "AI";
+
+    const stepsToAppend =
+      validAddSteps.length > 0
+        ? validAddSteps
+        : [
+            {
+              id: makeId("st"),
+              title: `插话纠偏：${instruction.slice(0, 48)}`,
+              prompt: instruction,
+              role: undefined,
+            },
+          ];
+
+    for (const s of stepsToAppend) {
+      tl.steps.push({
+        id: s.id,
+        title: s.title,
+        status: "pending",
+        assigneeName: s.role || assigneeName,
+      });
+    }
+    tl.updatedAt = now;
+
+    if (tl.liveTaskCard) {
+      tl.liveTaskCard.steps = [
+        ...(tl.liveTaskCard.steps ?? []),
+        ...stepsToAppend.map((s) => ({
+          id: s.id,
+          title: s.title,
+          prompt: s.prompt,
+          status: "pending" as const,
+          startedAt: now,
+        })),
+      ];
+      tl.liveTaskCard.updatedAt = now;
+      updatedCard = structuredClone(tl.liveTaskCard);
+
+      const msgs = draft.messagesByThread[tl.threadId] ?? [];
+      const cardMsg =
+        (tl.cardMessageId ? msgs.find((m) => m.id === tl.cardMessageId) : undefined) ??
+        msgs.find((m) => m.liveTaskCard?.taskLineId === tl.id);
+      if (cardMsg) {
+        cardMsg.liveTaskCard = structuredClone(tl.liveTaskCard);
+        helpers.emitMessage(cardMsg);
+        updatedMsg = structuredClone(cardMsg);
+      }
+    }
+  });
+
+  if (updatedMsg) {
+    pushMessageToP2pIfRegistered(store, threadId, updatedMsg);
+  }
+
+  // Steer active worker run WITHOUT interrupting Front-Desk chat
+  const steerRes = steerThreadAiRun(store, threadId, instruction, {
+    taskLineId: matchedTaskLineId ?? input.taskLineId,
+    botId: input.botId,
+    skipFront: true,
+  });
+
+  return {
+    ok: true,
+    status: 200,
+    steered: steerRes.steered || Boolean(matchedTaskLineId),
+    taskLineId: matchedTaskLineId,
+    addedStepsCount: validAddSteps.length > 0 ? validAddSteps.length : matchedTaskLineId ? 1 : 0,
+    ...(updatedCard ? { liveTaskCard: updatedCard } : {}),
+  };
+}
+
+export interface StopWorkflowInput {
+  threadId?: string;
+  taskLineId?: string;
+  botId?: string;
+}
+
+export interface StopWorkflowResult {
+  ok: boolean;
+  status: number;
+  error?: string;
+  stopped: boolean;
+  taskLineId?: string | null;
+}
+
+export function stopWorkflow(
+  store: ThreePaceStore,
+  input: StopWorkflowInput,
+): StopWorkflowResult {
+  const threadId = typeof input.threadId === "string" ? input.threadId.trim() : "";
+  const taskLineId = typeof input.taskLineId === "string" ? input.taskLineId.trim() : "";
+  const botId = typeof input.botId === "string" && input.botId.trim() ? input.botId.trim() : undefined;
+
+  if (!taskLineId && !threadId) {
+    return { ok: false, status: 400, stopped: false, error: "taskLineId 或 threadId 至少需要提供一个" };
+  }
+
+  let targetTaskLineId = taskLineId;
+  if (!targetTaskLineId && threadId) {
+    const snap = store.getSnapshot();
+    const activeTl = (snap.taskLines ?? []).find(
+      (t) =>
+        t.threadId === threadId &&
+        (t.status === "running" || t.status === "waiting_user") &&
+        (!botId || t.leadBotId === botId),
+    );
+    if (activeTl) {
+      targetTaskLineId = activeTl.id;
+    }
+  }
+
+  if (targetTaskLineId) {
+    const res = stopTaskLineById(store, targetTaskLineId);
+    stopAiRunByTaskLineId(store, targetTaskLineId);
+    if (threadId) {
+      stopThreadAiRun(store, threadId, botId);
+    }
+    return {
+      ok: res.ok,
+      status: res.ok ? 200 : 404,
+      ...(res.error ? { error: res.error } : {}),
+      stopped: Boolean(res.stopped || res.ok),
+      taskLineId: targetTaskLineId,
+    };
+  }
+
+  const stopRes = stopThreadAiRun(store, threadId, botId);
+  return {
+    ok: true,
+    status: 200,
+    stopped: stopRes.stopped,
+    taskLineId: null,
+  };
+}

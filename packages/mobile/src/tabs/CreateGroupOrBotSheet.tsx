@@ -1,6 +1,16 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import type { AiEngineId, AppBootstrapSnapshot, Bot, EngineAccountStatus } from "@3pace/shared";
-import { BotAvatar, PersonAvatar } from "@3pace/ui";
+import {
+  LIVING_PALETTE_IDS,
+  LIVING_PATTERNS,
+  THREE_PACE_SHAPES,
+  encodeLivingAvatarSpec,
+  parseLivingAvatarSpec,
+  type AiEngineId,
+  type AppBootstrapSnapshot,
+  type Bot,
+  type EngineAccountStatus,
+} from "@3pace/shared";
+import { BotAvatar, LivingAvatarEditor, PersonAvatar } from "@3pace/ui";
 import { Check, Copy, Loader2, QrCode, X } from "lucide-react";
 import { getAuthHeaders, resolveAuthedMediaUrl, type MobileApiClient } from "../api.ts";
 import { BrandLogoIcon, brandDisplayName, engineToBrand } from "../lib/brandModels.tsx";
@@ -27,6 +37,31 @@ interface PeerProfileLookup {
   avatarUrl?: string | null;
   bio?: string;
   online?: boolean;
+}
+
+function pickRandom<T>(list: readonly T[], exclude?: T): T {
+  if (list.length <= 1) return list[0]!;
+  let picked = list[Math.floor(Math.random() * list.length)]!;
+  for (let i = 0; i < 4 && picked === exclude; i++) {
+    picked = list[Math.floor(Math.random() * list.length)]!;
+  }
+  return picked;
+}
+
+function randomLivingLook(prevEncodedShape?: string, prevColor?: string): { shape: string; color: string } {
+  const prevSpec = prevEncodedShape ? parseLivingAvatarSpec(prevEncodedShape, prevColor, "mobile-create") : null;
+  const nextShape = pickRandom(THREE_PACE_SHAPES, prevSpec?.shape);
+  const nextPattern = pickRandom(LIVING_PATTERNS, prevSpec?.pattern);
+  const nextColor = pickRandom(LIVING_PALETTE_IDS, prevSpec?.paletteId);
+  const nextGlasses = Math.random() < 0.25;
+  return {
+    shape: encodeLivingAvatarSpec({
+      shape: nextShape,
+      pattern: nextPattern,
+      glasses: nextGlasses,
+    }),
+    color: nextColor,
+  };
 }
 
 function extractNameFromShareCard(raw: string): string {
@@ -80,12 +115,16 @@ export function CreateGroupOrBotSheet({
   const [inlineBotOpen, setInlineBotOpen] = useState(false);
   const [inlineBotName, setInlineBotName] = useState("");
   const [inlineBotRole, setInlineBotRole] = useState("");
+  const [inlineBotShape, setInlineBotShape] = useState<string>(() => randomLivingLook().shape);
+  const [inlineBotColor, setInlineBotColor] = useState<string>(() => pickRandom(LIVING_PALETTE_IDS));
   const [inlineCreatingBot, setInlineCreatingBot] = useState(false);
   const [locallyCreatedBots, setLocallyCreatedBots] = useState<Bot[]>([]);
 
   // --- Mode: Bot ---
   const [botName, setBotName] = useState("");
   const [botRole, setBotRole] = useState("");
+  const [botShape, setBotShape] = useState<string>(() => randomLivingLook().shape);
+  const [botColor, setBotColor] = useState<string>(() => pickRandom(LIVING_PALETTE_IDS));
   const [engines, setEngines] = useState<EngineAccountStatus[]>([]);
   const [enginesLoading, setEnginesLoading] = useState(false);
   const [selectedEngineId, setSelectedEngineId] = useState<AiEngineId | "">("");
@@ -336,6 +375,9 @@ export function CreateGroupOrBotSheet({
           title: inlineBotRole.trim() || "通用智能助手",
           engine: activeEngine.engine,
           model: selectedModelId,
+          avatarShape: inlineBotShape,
+          avatarColor: inlineBotColor,
+          avatarCrop: "mascot",
         }),
       });
       if (!res.ok) {
@@ -350,6 +392,9 @@ export function CreateGroupOrBotSheet({
       }
       setInlineBotName("");
       setInlineBotRole("");
+      const nextInlineLook = randomLivingLook(inlineBotShape, inlineBotColor);
+      setInlineBotShape(nextInlineLook.shape);
+      setInlineBotColor(nextInlineLook.color);
       setInlineBotOpen(false);
       await triggerRefresh();
     } catch {
@@ -373,6 +418,9 @@ export function CreateGroupOrBotSheet({
           title: botRole.trim() || "通用智能助手",
           engine: activeEngine.engine,
           model: selectedModelId,
+          avatarShape: botShape,
+          avatarColor: botColor,
+          avatarCrop: "mascot",
         }),
       });
       if (!res.ok) {
@@ -649,19 +697,51 @@ export function CreateGroupOrBotSheet({
                     <div style={{ fontSize: 11.5, fontWeight: 500, color: "var(--m-ink-2)" }}>
                       快捷新建机器人（创建后自动加入本群）
                     </div>
-                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 7 }}>
-                      <input
-                        value={inlineBotName}
-                        onChange={(e) => setInlineBotName(e.target.value)}
-                        placeholder="机器人名称，如 Nova"
-                        style={{ ...inputStyle, height: 36, fontSize: 13, padding: "0 10px" }}
-                      />
-                      <input
-                        value={inlineBotRole}
-                        onChange={(e) => setInlineBotRole(e.target.value)}
-                        placeholder="角色职责（选填）"
-                        style={{ ...inputStyle, height: 36, fontSize: 13, padding: "0 10px" }}
-                      />
+                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      <button
+                        type="button"
+                        title="点击随机更换形象"
+                        onClick={() => {
+                          const next = randomLivingLook(inlineBotShape, inlineBotColor);
+                          setInlineBotShape(next.shape);
+                          setInlineBotColor(next.color);
+                        }}
+                        className="tp-tap"
+                        style={{
+                          width: 42,
+                          minWidth: 42,
+                          height: 42,
+                          minHeight: 42,
+                          borderRadius: 12,
+                          border: "0.5px solid var(--m-border)",
+                          background: "var(--m-surface)",
+                          flexShrink: 0,
+                        }}
+                      >
+                        <BotAvatar
+                          bot={{
+                            id: "mobile-inline-bot",
+                            name: inlineBotName.trim() || "Bot",
+                            avatarShape: inlineBotShape,
+                            avatarColor: inlineBotColor,
+                          }}
+                          size={34}
+                        />
+                      </button>
+                      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 7, flex: 1, minWidth: 0 }}>
+                        <input
+                          value={inlineBotName}
+                          onChange={(e) => setInlineBotName(e.target.value)}
+                          placeholder="机器人名称，如 Nova"
+                          style={{ ...inputStyle, height: 36, fontSize: 13, padding: "0 10px" }}
+                        />
+                        <input
+                          value={inlineBotRole}
+                          onChange={(e) => setInlineBotRole(e.target.value)}
+                          placeholder="角色职责（选填）"
+                          style={{ ...inputStyle, height: 36, fontSize: 13, padding: "0 10px" }}
+                        />
+                      </div>
                     </div>
 
                     {enginesLoading ? (
@@ -876,6 +956,19 @@ export function CreateGroupOrBotSheet({
                   onChange={(e) => setBotRole(e.target.value)}
                   placeholder="例如：代码审查与前端架构顾问"
                   style={inputStyle}
+                />
+              </div>
+
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <label style={{ fontSize: 12, fontWeight: 600, color: "var(--m-ink-2)" }}>活色块形象</label>
+                <LivingAvatarEditor
+                  compact
+                  seed="mobile-create-bot"
+                  name={botName.trim() || "Bot"}
+                  shape={botShape}
+                  color={botColor}
+                  onChangeShape={setBotShape}
+                  onChangeColor={setBotColor}
                 />
               </div>
 

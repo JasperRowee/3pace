@@ -1,9 +1,12 @@
 import {
-  AVATAR_COLORS,
-  GROK_PICKABLE_SHAPES,
+  LIVING_PALETTE_IDS,
+  LIVING_PATTERNS,
+  THREE_PACE_SHAPES,
   detectModelFamily,
+  encodeLivingAvatarSpec,
   getNativeEffortOptions,
   mapWorkflowEffortToNative,
+  parseLivingAvatarSpec,
   type AiEngineId,
   type Bot,
   type EngineAccountStatus,
@@ -36,6 +39,22 @@ function pickRandom<T>(list: readonly T[], exclude?: T): T {
   return picked;
 }
 
+function randomLivingLook(prevEncodedShape?: string, prevColor?: string): { shape: string; color: string } {
+  const prevSpec = prevEncodedShape ? parseLivingAvatarSpec(prevEncodedShape, prevColor, "quick-create") : null;
+  const nextShape = pickRandom(THREE_PACE_SHAPES, prevSpec?.shape);
+  const nextPattern = pickRandom(LIVING_PATTERNS, prevSpec?.pattern);
+  const nextColor = pickRandom(LIVING_PALETTE_IDS, prevSpec?.paletteId);
+  const nextGlasses = Math.random() < 0.25;
+  return {
+    shape: encodeLivingAvatarSpec({
+      shape: nextShape,
+      pattern: nextPattern,
+      glasses: nextGlasses,
+    }),
+    color: nextColor,
+  };
+}
+
 interface ConnectedEngineGroup {
   engine: AiEngineId;
   label: string;
@@ -56,8 +75,8 @@ export function QuickCreateBotModal({
 
   const [name, setName] = useState("");
   const [roleTitle, setRoleTitle] = useState("");
-  const [shape, setShape] = useState<string>(() => pickRandom(GROK_PICKABLE_SHAPES));
-  const [color, setColor] = useState<string>(() => pickRandom(AVATAR_COLORS));
+  const [shape, setShape] = useState<string>(() => randomLivingLook().shape);
+  const [color, setColor] = useState<string>(() => pickRandom(LIVING_PALETTE_IDS));
   const [pokeKey, setPokeKey] = useState(0);
   const [effortLevel, setEffortLevel] = useState<EffortLevel>("medium");
 
@@ -83,10 +102,11 @@ export function QuickCreateBotModal({
   useEffect(() => {
     if (!open) return;
     let active = true;
+    const initialLook = randomLivingLook();
     setName(pickUniqueBotName(snapshot));
     setRoleTitle("");
-    setShape(pickRandom(GROK_PICKABLE_SHAPES));
-    setColor(pickRandom(AVATAR_COLORS));
+    setShape(initialLook.shape);
+    setColor(initialLook.color);
     setEffortLevel("medium");
     setErrorMsg(null);
     setSubmitting(false);
@@ -253,18 +273,20 @@ export function QuickCreateBotModal({
             type="button"
             title="点击随机更换形象"
             onClick={() => {
-              setShape((prev) => pickRandom(GROK_PICKABLE_SHAPES, prev));
-              setColor((prev) => pickRandom(AVATAR_COLORS, prev));
+              const next = randomLivingLook(shape, color);
+              setShape(next.shape);
+              setColor(next.color);
               setPokeKey((k) => k + 1);
             }}
             className="tp-press flex h-[64px] w-[64px] shrink-0 cursor-pointer items-center justify-center rounded-[14px] bg-[var(--bg-elevated)] transition-colors hover:bg-[var(--bg-hover)]"
             style={{ border: "0.5px solid var(--edge-hairline)" }}
           >
             <BotAvatar
-              bot={{ id: `quick-${shape}-${color}`, name: name || "Bot", avatarShape: shape, avatarColor: color }}
-              size={48}
+              bot={{ id: "quick-create-bot", name: name || "Bot", avatarShape: shape, avatarColor: color }}
+              size={50}
               motion="customize"
               motionKey={`${shape}-${color}-${pokeKey}`}
+              followPointer
             />
           </button>
 

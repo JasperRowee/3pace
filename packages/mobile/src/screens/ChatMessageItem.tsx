@@ -22,8 +22,11 @@ import {
   BotAvatar,
   FLUENT_EMOJI_PICKER_LIST,
   FluentEmoji,
+  InteractiveUiCard,
   PersonAvatar,
+  Switch,
   botInk,
+  parseInteractiveUiSpec,
 } from "@3pace/ui";
 import {
   AlertCircle,
@@ -62,6 +65,7 @@ import {
 } from "lucide-react";
 import {
   appendAuthTokenToUrl,
+  getAuthHeaders,
   resolveAuthedMediaUrl,
   type ResolveEmailCardPayload,
   type SubmitLoginCardPayload,
@@ -2307,6 +2311,7 @@ export interface ChatMessageItemProps {
   onOpenAttachment?: (att: ChatAttachment, resolvedUrl: string) => boolean;
   onSavePdfToDocs?: (att: ChatAttachment) => Promise<boolean>;
   onOpenLocalFileLink?: (filePath: string, label: string) => void;
+  onOpenBotProfile?: (botId: string) => void;
   projectId?: string | null;
   onCreateGuardrail?: (payload: {
     scope: "bot" | "project";
@@ -2662,15 +2667,38 @@ function renderInlineMarkdown(
   });
 }
 
+function stabilizeStreamingMarkdown(text: string, isStreaming: boolean): string {
+  if (!isStreaming || !text) return text;
+  const fenceMatches = text.match(/```/g);
+  if (fenceMatches && fenceMatches.length % 2 === 1) {
+    return text.endsWith("\n") ? `${text}\`\`\`` : `${text}\n\`\`\``;
+  }
+  return text;
+}
+
 function renderBotProse(
   text: string,
   onOpenFileLink?: (href: string, label: string) => void,
   matcher: CompiledMemberMatcher | null = null,
+  isStreaming = false,
 ): React.ReactNode {
-  const blocks = text.split(/(```[\s\S]*?```)/g);
+  const stableText = stabilizeStreamingMarkdown(text, isStreaming);
+  const blocks = stableText.split(/(```[\s\S]*?```)/g);
   return blocks.map((block, bIdx) => {
     if (block.startsWith("```") && block.endsWith("```")) {
+      const langMatch = /^```([^\s\n]*)\s*\n?/.exec(block);
+      const lang = (langMatch?.[1] ?? "").trim().toLowerCase();
       const cleaned = block.replace(/^```[^\n]*\n?/, "").replace(/\n?```$/, "");
+      if (lang === "3pace-ui" || lang === "openui") {
+        const spec = parseInteractiveUiSpec(cleaned);
+        if (spec) {
+          return (
+            <div key={bIdx} style={{ width: "100%", margin: "4px 0" }}>
+              <InteractiveUiCard spec={spec} />
+            </div>
+          );
+        }
+      }
       return <pre key={bIdx}>{cleaned}</pre>;
     }
     const lines = block.split("\n");
@@ -2701,6 +2729,322 @@ function renderBotProse(
       </div>
     );
   });
+}
+
+function MobileProposedWorkflowCard({
+  card,
+  apiBase,
+  disabled = false,
+}: {
+  card: LiveTaskCardPayload;
+  apiBase: string;
+  disabled?: boolean;
+}) {
+  const [starting, setStarting] = useState(false);
+  const [started, setStarted] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [editing, setEditing] = useState(false);
+  const [parallelMode, setParallelMode] = useState(false);
+  const [designFirst, setDesignFirst] = useState<"auto" | "off" | "align_first">("auto");
+  const [requireConfirm, setRequireConfirm] = useState(true);
+  const [requireVerify, setRequireVerify] = useState(true);
+  const steps = card.steps ?? [];
+
+  const handleStart = async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (starting || started || disabled || !card.taskLineId) return;
+    setStarting(true);
+    setErrorMsg(null);
+    try {
+      const base = apiBase.replace(/\/+$/, "");
+      const url = `${base}/api/workflows/proposed/${encodeURIComponent(card.taskLineId)}/start`;
+      const res = await fetch(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...getAuthHeaders(),
+        },
+        body: JSON.stringify({
+          parallel: parallelMode,
+          designFirst,
+          requireConfirm,
+          requireVerify,
+        }),
+      });
+      if (res.ok) {
+        setStarted(true);
+        setEditing(false);
+      } else {
+        let errText = "启动失败，请重试";
+        try {
+          const data = (await res.json()) as { error?: string; message?: string };
+          if (data?.error || data?.message) errText = data.error || data.message || errText;
+        } catch {
+          // ignore non-json error body
+        }
+        setErrorMsg(errText);
+      }
+    } catch {
+      setErrorMsg("网络异常，启动失败");
+    } finally {
+      setStarting(false);
+    }
+  };
+
+  return (
+    <div
+      className="tp-action-card"
+      style={{
+        width: "100%",
+        padding: "10px 12px",
+        borderRadius: 13,
+        border: "0.5px solid var(--m-border)",
+        background: "var(--m-surface)",
+        display: "flex",
+        flexDirection: "column",
+        gap: 7,
+      }}
+    >
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0, flex: 1 }}>
+          <span
+            style={{
+              width: 7,
+              height: 7,
+              borderRadius: 999,
+              background: started ? "var(--status-online, #16A34A)" : "var(--m-ink)",
+              flexShrink: 0,
+            }}
+          />
+          <span
+            style={{
+              fontSize: 13,
+              fontWeight: 550,
+              color: "var(--m-ink)",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+            }}
+          >
+            {card.title || "待确认工作流"}
+          </span>
+        </div>
+
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
+          {!started && (
+            <button
+              type="button"
+              disabled={starting || disabled}
+              onClick={(e) => {
+                e.stopPropagation();
+                setEditing((v) => !v);
+              }}
+              className="tp-tap"
+              style={{
+                height: 28,
+                minHeight: 28,
+                padding: "0 9px",
+                borderRadius: 999,
+                border: "0.5px solid var(--m-border)",
+                background: editing ? "var(--m-subtle)" : "var(--m-canvas)",
+                color: "var(--m-ink-2)",
+                fontSize: 11.5,
+                fontWeight: 550,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 3,
+                cursor: "pointer",
+              }}
+            >
+              <span>{editing ? "收起" : "✎ 编辑"}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={starting || started || disabled}
+            onClick={(e) => void handleStart(e)}
+            className="tp-tap"
+            style={{
+              height: 28,
+              minHeight: 28,
+              padding: "0 11px",
+              borderRadius: 999,
+              border: "none",
+              background: started ? "var(--m-subtle)" : "var(--m-capsule-bg)",
+              color: started ? "var(--status-online, #16A34A)" : "var(--m-capsule-ink)",
+              fontSize: 12,
+              fontWeight: 600,
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 4,
+              flexShrink: 0,
+              opacity: disabled ? 0.5 : 1,
+              cursor: starting || started || disabled ? "default" : "pointer",
+            }}
+          >
+            {starting ? (
+              <>
+                <Loader2 size={11.5} className="animate-spin" />
+                <span>启动中</span>
+              </>
+            ) : started ? (
+              <>
+                <Check size={12} strokeWidth={2.3} />
+                <span>已开工</span>
+              </>
+            ) : (
+              <span>▶ 开工</span>
+            )}
+          </button>
+        </div>
+      </div>
+
+      {/* Ultra-simple 4-question workflow editor drawer */}
+      {editing && !started && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          style={{
+            borderRadius: 11,
+            border: "0.5px solid var(--m-border)",
+            background: "var(--m-canvas)",
+            padding: "9px 10px",
+            display: "flex",
+            flexDirection: "column",
+            gap: 8,
+          }}
+        >
+          {/* 1. 几条线 */}
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <span style={{ fontSize: 12, fontWeight: 550, color: "var(--m-ink)" }}>几条线</span>
+            <div style={{ display: "inline-flex", gap: 4 }}>
+              {(
+                [
+                  { v: false, label: "单线顺序" },
+                  { v: true, label: "多线并行" },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.label}
+                  type="button"
+                  onClick={() => setParallelMode(opt.v)}
+                  style={{
+                    height: 24,
+                    padding: "0 9px",
+                    borderRadius: 999,
+                    border: parallelMode === opt.v ? "1px solid var(--m-ink)" : "1px solid var(--m-border)",
+                    background: parallelMode === opt.v ? "var(--m-capsule-bg)" : "var(--m-surface)",
+                    color: parallelMode === opt.v ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
+                    fontSize: 11,
+                    fontWeight: 550,
+                    cursor: "pointer",
+                  }}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* 2. 先设计吗 */}
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <span style={{ fontSize: 12, fontWeight: 550, color: "var(--m-ink)" }}>先设计吗</span>
+            <div style={{ display: "inline-flex", gap: 4 }}>
+              {(
+                [
+                  { v: "auto", label: "自动" },
+                  { v: "off", label: "直接干" },
+                  { v: "align_first", label: "先拍板" },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.v}
+                  type="button"
+                  onClick={() => setDesignFirst(opt.v)}
+                  style={{
+                    height: 24,
+                    padding: "0 8px",
+                    borderRadius: 999,
+                    border: designFirst === opt.v ? "1px solid var(--m-ink)" : "1px solid var(--m-border)",
+                    background: designFirst === opt.v ? "var(--m-capsule-bg)" : "var(--m-surface)",
+                    color: designFirst === opt.v ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
+                    fontSize: 11,
+                    fontWeight: 550,
+                    cursor: "pointer",
+                  }}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* 3. 要确认吗 */}
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <span style={{ fontSize: 12, fontWeight: 550, color: "var(--m-ink)" }}>要确认吗</span>
+            <Switch checked={requireConfirm} onChange={setRequireConfirm} />
+          </div>
+
+          {/* 4. 要验收吗 */}
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <span style={{ fontSize: 12, fontWeight: 550, color: "var(--m-ink)" }}>要验收吗</span>
+            <Switch checked={requireVerify} onChange={setRequireVerify} />
+          </div>
+        </div>
+      )}
+
+      {steps.length > 0 && (
+        <div
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            borderRadius: 9,
+            background: "var(--m-card-soft)",
+            border: "0.5px solid var(--m-hairline)",
+            overflow: "hidden",
+          }}
+        >
+          {steps.slice(0, 5).map((step, idx) => (
+            <div
+              key={step.id || `${idx}`}
+              className={idx > 0 ? "tp-hairline-t" : undefined}
+              style={{
+                padding: "5px 9px",
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                fontSize: 12,
+                color: "var(--m-ink-2)",
+              }}
+            >
+              <Circle size={10.5} strokeWidth={1.8} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />
+              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                {step.title}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {errorMsg && (
+        <div
+          style={{
+            padding: "5px 8px",
+            borderRadius: 8,
+            border: "0.5px solid rgba(220, 38, 38, 0.28)",
+            background: "rgba(220, 38, 38, 0.08)",
+            color: "#DC2626",
+            fontSize: 11.5,
+            display: "flex",
+            alignItems: "center",
+            gap: 5,
+          }}
+        >
+          <AlertCircle size={12} style={{ flexShrink: 0 }} />
+          <span>{errorMsg}</span>
+        </div>
+      )}
+    </div>
+  );
 }
 
 function capsulePrefix(kind: FileContextCapsule["targetKind"]) {
@@ -2760,6 +3104,7 @@ export function ChatMessageItem({
   onOpenAttachment,
   onSavePdfToDocs,
   onOpenLocalFileLink,
+  onOpenBotProfile,
   projectId,
   onCreateGuardrail,
   precedingUserMsgIsMe = false,
@@ -4024,6 +4369,7 @@ export function ChatMessageItem({
         isTerminal: boolean;
         isStaleZombie: boolean;
         isAwaitingApproval: boolean;
+        isProposed: boolean;
         isActive: boolean;
         hideRemoteApproval: boolean;
         leadBot?: Bot;
@@ -4036,7 +4382,8 @@ export function ChatMessageItem({
       const key = tc.taskLineId || cm.id;
       if (!byKey.has(key)) order.push(key);
       const isTerm = isTerminalPhase(tc.phase);
-      const isAwait = tc.phase === "awaiting_approval";
+      const isProposed = (tc.phase as string) === "proposed";
+      const isAwait = tc.phase === "awaiting_approval" || isProposed;
       const isZombie = Boolean(
         !isTerm && !isAwait && now - (tc.updatedAt || tc.startedAt || 0) > 30 * 60_000,
       );
@@ -4049,6 +4396,7 @@ export function ChatMessageItem({
         isTerminal: isTerm || isZombie,
         isStaleZombie: isZombie,
         isAwaitingApproval: isAwait,
+        isProposed,
         isActive: !isTerm && !isAwait && !isZombie,
         hideRemoteApproval: hideRemote,
         leadBot: lead,
@@ -4057,7 +4405,7 @@ export function ChatMessageItem({
     return order
       .map((k) => byKey.get(k)!)
       .filter((entry) => {
-        if (entry.isTerminal || entry.isAwaitingApproval) return true;
+        if (entry.isTerminal || entry.isAwaitingApproval || entry.isProposed) return true;
         return isTaskCardConfirmed(entry.card, entry.messageId === msg.id ? presentation.bodyText : "");
       });
   }, [chainMessages, msg.id, presentation.bodyText, botMap, rawSenderBot, precedingUserMsgIsMe]);
@@ -4129,9 +4477,11 @@ export function ChatMessageItem({
 
   const taskPhase = String(msg.liveTaskCard?.phase ?? "");
   const isTerminalTaskCard = isTerminalPhase(taskPhase);
+  const isProposedTaskCard = taskPhase === "proposed";
   const isUnconfirmedTaskCard =
     msg.kind === "task_card" &&
     !isTerminalTaskCard &&
+    !isProposedTaskCard &&
     !isTaskCardConfirmed(msg.liveTaskCard, presentation.bodyText);
   const isUnconfirmedEmptyStream =
     isStreaming &&
@@ -4168,7 +4518,7 @@ export function ChatMessageItem({
     isStreaming ||
     chainMessages.some((cm) => Boolean((cm as Message & { streaming?: boolean }).streaming));
   const hasRunningToolLive =
-    Boolean(runningTool) && (anyChainStreaming || isSenderBotActive || !msg.text.trim());
+    Boolean(runningTool) && !presentation.isStopped && anyChainStreaming;
   const isEmptyPendingBotBubble =
     !isApprovalState &&
     coalescedPriorMessages.length === 0 &&
@@ -4183,15 +4533,16 @@ export function ChatMessageItem({
   // Unified Hot Bubble stays hot while ANY item inside the chain is streaming, running a workflow/subtask,
   // running a tool/loop, awaiting approval, or the tail bot is still actively working on this turn.
   const isUnifiedHot =
-    isConfirmBeforeRender ||
-    anyChainStreaming ||
-    hasRunningToolLive ||
-    isEmptyPendingBotBubble ||
-    hasActiveTaskCard ||
-    isApprovalState ||
-    hasActiveLoop ||
-    Boolean(runningWorkflowStep) ||
-    isChainBotActive;
+    !presentation.isStopped &&
+    (isConfirmBeforeRender ||
+      anyChainStreaming ||
+      hasRunningToolLive ||
+      isEmptyPendingBotBubble ||
+      hasActiveTaskCard ||
+      isApprovalState ||
+      hasActiveLoop ||
+      Boolean(runningWorkflowStep) ||
+      isChainBotActive);
 
   const handleLoopControl = async (action: "pause" | "resume" | "stop") => {
     if (!onControlThreadLoop || loopControlBusy) return;
@@ -4619,7 +4970,14 @@ export function ChatMessageItem({
     return (
       <div style={{ display: "flex", flexDirection: "column", gap: 7, width: "100%" }}>
         {chainTaskCards.map((entry) =>
-          entry.isTerminal ? (
+          entry.isProposed ? (
+            <MobileProposedWorkflowCard
+              key={entry.key}
+              card={entry.card}
+              apiBase={apiBase}
+              disabled={entry.hideRemoteApproval}
+            />
+          ) : entry.isTerminal ? (
             <ExpandedCompletedWorkflowCard
               key={entry.key}
               card={entry.card}
@@ -5082,9 +5440,28 @@ export function ChatMessageItem({
 
   return renderSelectableRow(
     <div className="tp-msg-row-bot">
-      <div style={{ paddingTop: 2, flexShrink: 0 }}>
+      <button
+        type="button"
+        aria-label={senderBot ? `查看 ${senderBot.name} 资料` : "AI 成员"}
+        onClick={(e) => {
+          e.stopPropagation();
+          if (senderBot && onOpenBotProfile) {
+            onOpenBotProfile(senderBot.id);
+          }
+        }}
+        style={{
+          padding: 0,
+          paddingTop: 2,
+          border: "none",
+          background: "transparent",
+          flexShrink: 0,
+          cursor: senderBot && onOpenBotProfile ? "pointer" : "default",
+          display: "inline-flex",
+          alignSelf: "flex-start",
+        }}
+      >
         <BotAvatar bot={senderBot} size={28} showBusyDot={isUnifiedHot} />
-      </div>
+      </button>
 
       <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 4 }}>
         {/* Clean Bot Name Header (single header per unified Bot chain) */}
@@ -5299,7 +5676,7 @@ export function ChatMessageItem({
 
               {!isConfirmBeforeRender && currentBodyText && !(hasPendingActionCard && msg.actionCard?.status === "pending") && (
                 <div className="tp-msg-prose-bot">
-                  {renderBotProse(currentBodyText, handleOpenFileLink, memberMatcher)}
+                  {renderBotProse(currentBodyText, handleOpenFileLink, memberMatcher, anyChainStreaming)}
                   {anyChainStreaming && <span style={{ marginLeft: 3, color: "var(--m-ink-3)" }}>▍</span>}
                 </div>
               )}

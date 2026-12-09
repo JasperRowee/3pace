@@ -7,9 +7,11 @@ import { IncomingShareModal } from "./components/IncomingShareModal.tsx";
 import { LeftNavRail } from "./components/LeftNavRail.tsx";
 import { ProfileModal, type OpenProfileEventDetail } from "./components/ProfileModal.tsx";
 import { SettingsModal } from "./components/SettingsModal.tsx";
+import { BotProfileModal, type OpenBotProfileEventDetail } from "./views/contacts/BotProfileModal.tsx";
 import { desktopApi } from "./lib/api.ts";
 import { useAppState } from "./state/AppStateContext.tsx";
 import { I18nProvider } from "./state/I18nContext.tsx";
+import { InboxView } from "./views/InboxView.tsx";
 import { MessagesView } from "./views/MessagesView.tsx";
 import { Onboarding } from "./views/Onboarding.tsx";
 import {
@@ -17,7 +19,6 @@ import {
   type RemoteScreenControlTarget,
 } from "./views/RemoteScreenControlModal.tsx";
 
-const InboxView = lazy(() => import("./views/InboxView.tsx").then((m) => ({ default: m.InboxView })));
 const ContactsView = lazy(() => import("./views/ContactsView.tsx").then((m) => ({ default: m.ContactsView })));
 const DocsWorkspaceView = lazy(() => import("./views/DocsWorkspaceView.tsx").then((m) => ({ default: m.DocsWorkspaceView })));
 const MiniAppsView = lazy(() => import("./views/MiniAppsView.tsx").then((m) => ({ default: m.MiniAppsView })));
@@ -58,6 +59,11 @@ function AppShell() {
     mode: "me" | "friend";
     friendId: string | null;
   }>({ open: false, mode: "me", friendId: null });
+
+  const [botProfileModal, setBotProfileModal] = useState<{
+    open: boolean;
+    botId: string | null;
+  }>({ open: false, botId: null });
 
   const [pendingModelLabRun, setPendingModelLabRun] = useState<{
     runId: string | null;
@@ -213,6 +219,17 @@ function AppShell() {
   }, []);
 
   useEffect(() => {
+    const onOpenBotProfile = (e: Event) => {
+      const detail = (e as CustomEvent<OpenBotProfileEventDetail | undefined>).detail;
+      if (detail?.botId) {
+        setBotProfileModal({ open: true, botId: detail.botId });
+      }
+    };
+    window.addEventListener("3pace:open-bot-profile", onOpenBotProfile);
+    return () => window.removeEventListener("3pace:open-bot-profile", onOpenBotProfile);
+  }, []);
+
+  useEffect(() => {
     const onOpenModelLabRun = (e: Event) => {
       const detail = (e as CustomEvent<{ runId?: string | null } | undefined>).detail;
       setActiveSection("modellab");
@@ -314,8 +331,17 @@ function AppShell() {
 
       <main className="flex flex-1 min-w-0 h-full overflow-hidden">
         {activeSection === "messages" ? <MessagesView /> : null}
-        <Suspense fallback={null}>
-          {activeSection === "inbox" ? <InboxView /> : null}
+        {activeSection === "inbox" ? <InboxView /> : null}
+        <Suspense
+          fallback={
+            <div className="flex flex-1 items-center justify-center" style={{ background: "var(--bg-canvas)" }}>
+              <div
+                className="h-5 w-5 animate-spin rounded-full border-2 border-t-transparent"
+                style={{ borderColor: "var(--edge-strong)", borderTopColor: "transparent" }}
+              />
+            </div>
+          }
+        >
           {activeSection === "contacts" ? <ContactsView /> : null}
           {activeSection === "docs" ? <DocsWorkspaceView /> : null}
           {activeSection === "apps" ? <MiniAppsView /> : null}
@@ -362,6 +388,11 @@ function AppShell() {
         mode={profileModal.mode}
         friendId={profileModal.friendId}
         onClose={() => setProfileModal((prev) => ({ ...prev, open: false }))}
+      />
+      <BotProfileModal
+        open={botProfileModal.open}
+        botId={botProfileModal.botId}
+        onClose={() => setBotProfileModal((prev) => ({ ...prev, open: false }))}
       />
 
       <RemoteScreenControlModal

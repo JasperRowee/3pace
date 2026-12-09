@@ -46,6 +46,72 @@ import type {
 
 export type { FileAccessLevel, RhythmDesignFirst };
 
+export interface MobileModelLabResultItem {
+  id: string;
+  slot?: string;
+  engine: string;
+  model: string;
+  label: string;
+  effortLevel?: string | null;
+  sourceBotName?: string | null;
+  output: string;
+  durationMs: number;
+  charCount?: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  totalTokens?: number;
+  estimatedCostUsd?: number;
+  ok: boolean;
+  error?: string;
+}
+
+export interface MobileModelLabJudgeScoreItem {
+  candidateId: string;
+  label?: string;
+  score: number;
+  reason?: string;
+}
+
+export interface MobileModelLabJudgeResult {
+  judgeModel?: string;
+  winnerId?: string;
+  winnerLabel?: string;
+  summary?: string;
+  scores?: MobileModelLabJudgeScoreItem[];
+}
+
+export interface MobileModelLabRun {
+  id: string;
+  createdAt: number;
+  prompt: string;
+  domain?: string;
+  results: MobileModelLabResultItem[];
+  judgeResults?: MobileModelLabJudgeResult[];
+  bestScore?: number | null;
+}
+
+export interface MobileModelLabLeaderboardEntry {
+  model: string;
+  engine?: string;
+  label?: string;
+  wins?: number;
+  losses?: number;
+  totalRuns?: number;
+  winRate?: number;
+  avgScore?: number;
+  avgLatencyMs?: number;
+  intelligence?: number;
+  coding?: number;
+  speed?: number;
+}
+
+export interface MobileModelLabLeaderboardResponse {
+  ok?: boolean;
+  entries?: MobileModelLabLeaderboardEntry[];
+  leaderboard?: MobileModelLabLeaderboardEntry[];
+  updatedAt?: number;
+}
+
 export interface ArtifactPreviewMeta {
   ok: boolean;
   id?: string;
@@ -449,6 +515,15 @@ export interface MobileApiClient {
   ) => Promise<{ ok: boolean; rule?: BotGuardrailRule; error?: string }>;
   deleteProjectGuardrail: (projectId: string, ruleId: string) => Promise<{ ok: boolean; error?: string }>;
   updateBotPolicy: (botId: string, callPolicy: BotCallPolicy) => Promise<boolean>;
+  updateBotAppearance: (
+    botId: string,
+    patch: {
+      avatarShape: string;
+      avatarColor: string;
+      avatarUrl?: string | null;
+      avatarCrop?: Bot["avatarCrop"];
+    },
+  ) => Promise<boolean>;
   updateBotModel: (
     botId: string,
     model: string,
@@ -456,6 +531,10 @@ export interface MobileApiClient {
     effortLevel?: Bot["effortLevel"],
   ) => Promise<boolean>;
   updateBotEffort: (botId: string, effortLevel: Bot["effortLevel"]) => Promise<boolean>;
+  updateBotSystemPrompt: (botId: string, systemPrompt: string) => Promise<boolean>;
+  fetchDocsSlim: () => Promise<DocItem[] | null>;
+  fetchModelLabRuns: () => Promise<MobileModelLabRun[]>;
+  fetchModelLabLeaderboard: () => Promise<MobileModelLabLeaderboardResponse | null>;
   addFriend: (payload: { name: string; irohNodeId: string; note?: string }) => Promise<boolean>;
   deleteFriend: (friendId: string) => Promise<boolean>;
   pickBotForMessage: (threadId: string, messageId: string, botId: string) => Promise<boolean>;
@@ -2099,6 +2178,20 @@ export function createMobileApi(
       return res.ok;
     },
 
+    async updateBotAppearance(botId, patch) {
+      const res = await requestJson(`${base}/api/bots/${encodeURIComponent(botId)}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          avatarShape: patch.avatarShape,
+          avatarColor: patch.avatarColor,
+          avatarUrl: patch.avatarUrl ?? null,
+          avatarCrop: patch.avatarCrop ?? "mascot",
+        }),
+      });
+      await refresh();
+      return res.ok;
+    },
+
     async updateBotModel(botId, model, engine, effortLevel) {
       const res = await requestJson(`${base}/api/bots/${encodeURIComponent(botId)}`, {
         method: "PATCH",
@@ -2119,6 +2212,42 @@ export function createMobileApi(
       });
       await refresh();
       return res.ok;
+    },
+
+    async updateBotSystemPrompt(botId, systemPrompt) {
+      const res = await requestJson(`${base}/api/bots/${encodeURIComponent(botId)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ systemPrompt }),
+      });
+      await refresh();
+      return res.ok;
+    },
+
+    async fetchDocsSlim() {
+      const res = await requestJson<{ ok?: boolean; docs?: DocItem[] } | DocItem[]>(
+        `${base}/api/docs?slim=1`,
+      );
+      if (!res.ok || !res.data) return null;
+      if (Array.isArray(res.data)) return res.data;
+      if (Array.isArray(res.data.docs)) return res.data.docs;
+      return null;
+    },
+
+    async fetchModelLabRuns() {
+      const res = await requestJson<{ ok?: boolean; runs?: MobileModelLabRun[] } | MobileModelLabRun[]>(
+        `${base}/api/model-lab/runs`,
+      );
+      if (!res.ok || !res.data) return [];
+      if (Array.isArray(res.data)) return res.data;
+      return Array.isArray(res.data.runs) ? res.data.runs : [];
+    },
+
+    async fetchModelLabLeaderboard() {
+      const res = await requestJson<MobileModelLabLeaderboardResponse>(
+        `${base}/api/model-lab/leaderboard`,
+      );
+      if (!res.ok || !res.data) return null;
+      return res.data;
     },
 
     async addFriend(payload) {

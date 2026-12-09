@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import type { ChatAttachment, DocItem, FileContextCapsule, Message } from "@3pace/shared";
+import type { Bot, ChatAttachment, DocItem, FileContextCapsule, Message } from "@3pace/shared";
+import { BotAvatar, PersonAvatar } from "@3pace/ui";
 import { ArrowUp, FileCode2, FileSpreadsheet, FileText, ImagePlus, Loader2, Mic, Paperclip, Plus, Square, X } from "lucide-react";
 import { getAuthHeaders, getNativeConfig } from "../api.ts";
 
@@ -35,6 +36,9 @@ export interface MentionCandidate {
   name: string;
   subtitle: string;
   busyElsewhere?: boolean;
+  kind?: "bot" | "friend";
+  bot?: Bot;
+  avatarUrl?: string | null;
 }
 
 export interface StagedComposerShare {
@@ -631,19 +635,21 @@ export function ChatComposerBar({
         </div>
       )}
 
-      {/* Canonical @Mention Picker */}
+      {/* Redesigned @Mention Autocomplete Popover (#12) */}
       {mentionMatch && (
         <div
-          className="tp-no-scrollbar"
           style={{
-            margin: "0 12px 6px",
-            display: "flex",
-            gap: 6,
-            overflowX: "auto",
-            padding: "2px 2px 4px",
+            margin: "0 12px 8px",
+            borderRadius: 16,
+            border: "1px solid var(--m-border)",
+            background: "var(--m-surface)",
+            boxShadow: "0 10px 30px rgba(0, 0, 0, 0.12), 0 2px 8px rgba(0, 0, 0, 0.05)",
+            overflow: "hidden",
+            maxHeight: 236,
+            overflowY: "auto",
           }}
         >
-          {mentionMatch.list.slice(0, 8).map((c) => {
+          {mentionMatch.list.slice(0, 8).map((c, idx) => {
             const busyElsewhere = Boolean(c.busyElsewhere);
             return (
               <button
@@ -655,41 +661,68 @@ export function ChatComposerBar({
                   if (busyElsewhere) return;
                   insertCanonicalMention(c.name);
                 }}
+                className="tp-tap"
                 style={{
-                  display: "inline-flex",
+                  width: "100%",
+                  display: "flex",
                   alignItems: "center",
-                  gap: 5,
-                  height: 30,
-                  padding: "0 11px",
-                  borderRadius: 999,
-                  border: "1px solid var(--m-border)",
-                  background: "var(--m-surface)",
+                  gap: 10,
+                  padding: "9px 12px",
+                  border: "none",
+                  borderTop: idx > 0 ? "0.5px solid var(--m-hairline)" : "none",
+                  background: "transparent",
                   color: "var(--m-ink)",
-                  fontSize: 12.5,
-                  fontWeight: 600,
-                  whiteSpace: "nowrap",
-                  flexShrink: 0,
+                  textAlign: "left",
                   opacity: busyElsewhere ? 0.45 : 1,
                   cursor: busyElsewhere ? "not-allowed" : "pointer",
+                  minHeight: 44,
                 }}
               >
-                <span>@{c.name}</span>
-                {busyElsewhere ? (
-                  <span
+                <div style={{ flexShrink: 0, display: "inline-flex" }}>
+                  {c.bot ? (
+                    <BotAvatar bot={c.bot} size={28} showBusyDot={!busyElsewhere} />
+                  ) : (
+                    <PersonAvatar name={c.name} avatarUrl={c.avatarUrl} size={28} />
+                  )}
+                </div>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div
                     style={{
-                      fontSize: 10,
-                      color: "var(--m-ink-3)",
-                      fontWeight: 550,
-                      padding: "1px 5px",
-                      borderRadius: 999,
-                      background: "var(--m-subtle)",
+                      fontSize: 13.5,
+                      fontWeight: 620,
+                      color: "var(--m-ink)",
+                      lineHeight: 1.2,
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
                     }}
                   >
-                    在别处忙碌
-                  </span>
-                ) : (
-                  <span style={{ fontSize: 10.5, color: "var(--m-ink-3)", fontWeight: 500 }}>{c.subtitle}</span>
-                )}
+                    {c.name}
+                  </div>
+                  <div
+                    style={{
+                      fontSize: 11.5,
+                      color: "var(--m-ink-3)",
+                      lineHeight: 1.25,
+                      marginTop: 1.5,
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {busyElsewhere ? "在别处忙碌" : c.subtitle}
+                  </div>
+                </div>
+                <span
+                  style={{
+                    fontSize: 11,
+                    fontWeight: 550,
+                    color: "var(--m-ink-3)",
+                    flexShrink: 0,
+                  }}
+                >
+                  @{c.name}
+                </span>
               </button>
             );
           })}

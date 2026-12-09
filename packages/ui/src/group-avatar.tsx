@@ -1,182 +1,76 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import { Users } from "lucide-react";
 import { botLook, type BotAvatarSource } from "./avatar";
 import { cn } from "./cn";
-import { renderThreePaceBotSvg, renderThreePaceSilhouetteSvg } from "./threePaceBotEngine";
-
-/* A group's composite face: its first four bots overlapping, each cut out of the ones behind it along
-   its own outline so the background shows between them. */
+import {
+  getShapeRadii,
+  radiiToPath,
+  renderLivingBgSvg,
+  renderLivingFaceSvg,
+  renderLivingNeckSvg,
+} from "./threePaceBotEngine";
 
 export const GROUP_AVATAR_FACES = 4;
 
-type Slot = { left: number; top: number; size: number };
-type Face = { slot: Slot; box: Slot; outline: string | null };
-
-const OVERLAP = 0.24;
-const PACK_SCALE: Record<2 | 3 | 4, number> = {
-  2: 1 / (1 + (1 - OVERLAP) / Math.SQRT2),
-  3: 1 / (2 - OVERLAP),
-  4: 1 / (2 - OVERLAP),
-};
-/** How much of its box a generated mascot's body spans. */
-const MASCOT_FILL = 0.76;
-
-function slotsFor(count: number, size: number): Slot[] {
-  if (count <= 0) return [];
-  if (count === 1) return [{ left: 0, top: 0, size }];
-  // Generous optical safe margin so even 4-member groups and tall/pointed shapes never clip
-  const pad = Math.max(2.5, Math.round(size * 0.095));
-  const usable = Math.max(8, size - pad * 2);
-  const shown = Math.min(count, GROUP_AVATAR_FACES) as 2 | 3 | 4;
-  const face = Math.round(usable * PACK_SCALE[shown]);
-  const far = usable - face;
-  const corners: [number, number][] =
-    shown === 2 ? [[0, 0], [far, far]]
-      : shown === 3 ? [[0, 0], [far, 0], [Math.round(far / 2), far]]
-        : [[0, 0], [far, 0], [0, far], [far, far]];
-  return corners.map(([left, top]) => ({ left: pad + left, top: pad + top, size: face }));
+interface MondrianTile {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  cx: number;
+  cy: number;
+  s: number;
 }
 
-function boxFor(slot: Slot, fill: number): Slot {
-  const size = Math.round(slot.size / fill);
-  const inset = (size - slot.size) / 2;
-  return { left: slot.left - inset, top: slot.top - inset, size };
-}
+const SQUIRCLE_CLIP_PATH_D = radiiToPath(getShapeRadii("squircle"));
 
-const round = (v: number) => Math.round(v * 1000) / 1000;
-
-const MAX_SVG_CACHE_ENTRIES = 200;
-const CANONICAL_MASCOT_SVG_ID = "__tp_ga_canon__";
-
-const mascotSvgCache = new Map<string, string>();
-const outlineCache = new Map<string, string | null>();
-
-function lruGet<V>(cache: Map<string, V>, key: string): V | undefined {
-  if (!cache.has(key)) return undefined;
-  const val = cache.get(key)!;
-  cache.delete(key);
-  cache.set(key, val);
-  return val;
-}
-
-function lruSet<V>(cache: Map<string, V>, key: string, value: V): void {
-  if (cache.has(key)) cache.delete(key);
-  cache.set(key, value);
-  while (cache.size > MAX_SVG_CACHE_ENTRIES) {
-    const oldestKey = cache.keys().next().value;
-    if (oldestKey === undefined) break;
-    cache.delete(oldestKey);
+function tilesForCount(count: number): { tiles: readonly MondrianTile[]; seams: string } {
+  if (count === 1) {
+    return {
+      tiles: [{ x: 0, y: 0, w: 100, h: 100, cx: 50, cy: 48, s: 1.0 }],
+      seams: "",
+    };
   }
+  if (count === 2) {
+    return {
+      tiles: [
+        { x: 0, y: 0, w: 50, h: 100, cx: 26, cy: 50, s: 0.62 },
+        { x: 50, y: 0, w: 50, h: 100, cx: 74, cy: 50, s: 0.62 },
+      ],
+      seams: `<line x1="50" y1="0" x2="50" y2="100" stroke="#ffffff" stroke-width="2.2"/>`,
+    };
+  }
+  if (count === 3) {
+    return {
+      tiles: [
+        { x: 0, y: 0, w: 52, h: 100, cx: 27, cy: 50, s: 0.64 },
+        { x: 52, y: 0, w: 48, h: 50, cx: 75, cy: 27, s: 0.52 },
+        { x: 52, y: 50, w: 48, h: 50, cx: 75, cy: 73, s: 0.52 },
+      ],
+      seams:
+        `<line x1="52" y1="0" x2="52" y2="100" stroke="#ffffff" stroke-width="2"/>` +
+        `<line x1="52" y1="50" x2="100" y2="50" stroke="#ffffff" stroke-width="2"/>`,
+    };
+  }
+  return {
+    tiles: [
+      { x: 0, y: 0, w: 50, h: 50, cx: 26, cy: 27, s: 0.54 },
+      { x: 50, y: 0, w: 50, h: 50, cx: 74, cy: 27, s: 0.54 },
+      { x: 0, y: 50, w: 50, h: 50, cx: 26, cy: 73, s: 0.54 },
+      { x: 50, y: 50, w: 50, h: 50, cx: 74, cy: 73, s: 0.54 },
+    ],
+    seams:
+      `<line x1="50" y1="0" x2="50" y2="100" stroke="#ffffff" stroke-width="2"/>` +
+      `<line x1="0" y1="50" x2="100" y2="50" stroke="#ffffff" stroke-width="2"/>`,
+  };
 }
 
 function hasPhoto(bot: BotAvatarSource): boolean {
   return Boolean(bot.avatarUrl) && bot.avatarCrop !== "mascot";
 }
 
-function mascotSvgTemplateOf(bot: BotAvatarSource, size: number): string {
-  const look = botLook(bot);
-  const seed = bot.id || bot.agentId || bot.name || "bot";
-  const key = JSON.stringify([seed, look.shape, look.ink, size]);
-  const cached = lruGet(mascotSvgCache, key);
-  if (cached !== undefined) return cached;
-
-  let svg = "";
-  try {
-    svg = renderThreePaceBotSvg({
-      seed,
-      shape: look.shape,
-      color: look.ink,
-      state: "idle",
-      size,
-      id: CANONICAL_MASCOT_SVG_ID,
-    });
-  } catch {
-    svg = "";
-  }
-  lruSet(mascotSvgCache, key, svg);
-  return svg;
-}
-
-function mascotSvgOf(bot: BotAvatarSource, size: number, id: string): string {
-  const template = mascotSvgTemplateOf(bot, size);
-  if (!template) return "";
-  return template.split(CANONICAL_MASCOT_SVG_ID).join(id);
-}
-
-function outlineOf(bot: BotAvatarSource, size: number): string | null {
-  if (hasPhoto(bot)) return null;
-  const look = botLook(bot);
-  const seed = bot.id || bot.agentId || bot.name || "bot";
-  const key = JSON.stringify([seed, look.shape, look.ink, size]);
-  if (outlineCache.has(key)) {
-    return lruGet(outlineCache, key) ?? null;
-  }
-  let outline: string | null = null;
-  try {
-    outline = renderThreePaceSilhouetteSvg({
-      seed,
-      shape: look.shape,
-      size,
-    });
-  } catch {
-    outline = null;
-  }
-  lruSet(outlineCache, key, outline);
-  return outline;
-}
-
-/** Builds a native inline SVG cutout mask + smooth dilation filter (unique IDs per layer, zero collisions). */
-function buildNativeMaskArtifacts(
-  faces: readonly Face[],
-  index: number,
-  ring: number,
-  canvasSize: number,
-  uid: string,
-): { filterDef: string | null; maskDef: string; maskId: string } | null {
-  const front = faces.slice(index + 1);
-  if (front.length === 0) return null;
-
-  const maskPad = Math.round(canvasSize * 0.35);
-  const maskSpan = Math.round(canvasSize * 1.7);
-  const maskId = `ga-mask-${uid}-${index}`;
-  const growFilterId = `ga-grow-${uid}-${index}`;
-
-  const mascots = front
-    .filter((f) => f.outline !== null)
-    .map((f, j) => {
-      // Substitute canonical ID with a globally unique per-instance, per-mask, per-front-layer ID
-      const uniqueOutline = (f.outline ?? "")
-        .split(CANONICAL_MASCOT_SVG_ID)
-        .join(`ga-mo-${uid}-${index}-${j}`);
-      return `<svg x="${f.box.left}" y="${f.box.top}" width="${f.box.size}" height="${f.box.size}" overflow="visible">${uniqueOutline}</svg>`;
-    });
-
-  const photos = front
-    .filter((f) => f.outline === null)
-    .map(
-      ({ slot }) =>
-        `<circle cx="${slot.left + slot.size / 2}" cy="${slot.top + slot.size / 2}" r="${round(slot.size / 2 + ring)}" fill="#000"/>`,
-    );
-
-  // Smooth isotropic silhouette dilation via Gaussian blur + alpha threshold + black flood composite
-  const blurStdDev = round(Math.max(0.65, ring * 0.65));
-  const filterDef = mascots.length
-    ? `<filter id="${growFilterId}" filterUnits="userSpaceOnUse" x="${-maskPad}" y="${-maskPad}" width="${maskSpan}" height="${maskSpan}" color-interpolation-filters="sRGB">` +
-      `<feGaussianBlur in="SourceAlpha" stdDeviation="${blurStdDev}" result="blur"/>` +
-      `<feComponentTransfer in="blur" result="dilated"><feFuncA type="linear" slope="16" intercept="-0.5"/></feComponentTransfer>` +
-      `<feFlood flood-color="#000000" result="cutColor"/>` +
-      `<feComposite in="cutColor" in2="dilated" operator="in"/>` +
-      `</filter>`
-    : null;
-
-  const maskInner =
-    `<rect x="${-maskPad}" y="${-maskPad}" width="${maskSpan}" height="${maskSpan}" fill="#fff"/>` +
-    (mascots.length ? `<g filter="url(#${growFilterId})">${mascots.join("")}</g>` : "") +
-    photos.join("");
-
-  const maskDef = `<mask id="${maskId}" maskUnits="userSpaceOnUse" x="${-maskPad}" y="${-maskPad}" width="${maskSpan}" height="${maskSpan}">${maskInner}</mask>`;
-
-  return { filterDef, maskDef, maskId };
+function escapeXmlAttr(value: string): string {
+  return value.replace(/&/g, "&amp;").replace(/"/g, "&quot;");
 }
 
 export interface GroupAvatarProps {
@@ -189,14 +83,107 @@ export interface GroupAvatarProps {
 export function GroupAvatar({ members, size, label, className }: GroupAvatarProps) {
   const uid = useId().replace(/[^a-zA-Z0-9_-]/g, "");
   const shown = members.slice(0, GROUP_AVATAR_FACES);
-  const slots = slotsFor(shown.length, size);
-  const ring = Math.max(1.1, size / 16);
-  const faces: Face[] = shown.map((bot, i) => {
-    const slot = slots[i]!;
-    const fill = hasPhoto(bot) ? 1 : MASCOT_FILL;
-    const box = shown.length === 1 ? slot : boxFor(slot, fill);
-    return { slot, box, outline: i === 0 ? null : outlineOf(bot, box.size) };
-  });
+
+  const innerSvgHtml = useMemo(() => {
+    if (shown.length === 0) return "";
+    const outerClipId = `ga-sq-${uid}`;
+    const { tiles, seams } = tilesForCount(shown.length);
+    const extraDefs: string[] = [];
+
+    const tilesMarkup = tiles
+      .map((t, i) => {
+        const bot = shown[i]!;
+        if (hasPhoto(bot) && bot.avatarUrl) {
+          const tileClipId = `ga-tile-${uid}-${i}`;
+          extraDefs.push(
+            `<clipPath id="${tileClipId}"><rect x="${t.x}" y="${t.y}" width="${t.w}" height="${t.h}"/></clipPath>`,
+          );
+          const safeHref = escapeXmlAttr(bot.avatarUrl);
+          return `<image href="${safeHref}" x="${t.x}" y="${t.y}" width="${t.w}" height="${t.h}" preserveAspectRatio="xMidYMid slice" clip-path="url(#${tileClipId})"/>`;
+        }
+
+        const look = botLook(bot);
+        const pal = look.palette;
+        if (shown.length === 1) {
+          return (
+            renderLivingBgSvg(look.pattern, pal) +
+            renderLivingNeckSvg(pal, look.accessory) +
+            renderLivingFaceSvg(pal, "idle", look.accessory)
+          );
+        }
+
+        const tileClipId = `ga-tile-bg-${uid}-${i}`;
+        extraDefs.push(
+          `<clipPath id="${tileClipId}"><rect x="${t.x}" y="${t.y}" width="${t.w}" height="${t.h}"/></clipPath>`,
+        );
+        const coverScale = Math.max(t.w / 100, t.h / 100);
+        const tx = t.x + t.w / 2 - 50 * coverScale;
+        const ty = t.y + t.h / 2 - 50 * coverScale;
+        const bgMarkup =
+          `<g clip-path="url(#${tileClipId})">` +
+          `<g transform="translate(${tx.toFixed(2)}, ${ty.toFixed(2)}) scale(${coverScale.toFixed(4)})">` +
+          renderLivingBgSvg(look.pattern, pal) +
+          `</g></g>`;
+
+        const re = +(9.5 * t.s).toFixed(2);
+        const rp = +(5.0 * t.s).toFixed(2);
+        const gap = +(12.0 * t.s).toFixed(2);
+        const stroke = pal.dark ? "#F5C451" : pal.ink;
+
+        let faceAccessoryMarkup = "";
+        if (look.accessory === "blush") {
+          const bxOff = gap + re * 0.65;
+          const by = +(t.cy + re * 1.05).toFixed(2);
+          const brx = +(re * 0.62).toFixed(2);
+          const bry = +(re * 0.36).toFixed(2);
+          faceAccessoryMarkup =
+            `<ellipse cx="${(t.cx - bxOff).toFixed(2)}" cy="${by}" rx="${brx}" ry="${bry}" fill="#FF7B9C" opacity="0.56"/>` +
+            `<ellipse cx="${(t.cx + bxOff).toFixed(2)}" cy="${by}" rx="${brx}" ry="${bry}" fill="#FF7B9C" opacity="0.56"/>`;
+        } else if (look.accessory === "glasses" || look.glasses) {
+          faceAccessoryMarkup =
+            `<g fill="none" stroke="${stroke}" stroke-width="${(2.8 * t.s).toFixed(2)}">` +
+            `<circle cx="${(t.cx - gap).toFixed(2)}" cy="${t.cy}" r="${(re * 1.18).toFixed(2)}"/>` +
+            `<circle cx="${(t.cx + gap).toFixed(2)}" cy="${t.cy}" r="${(re * 1.18).toFixed(2)}"/>` +
+            `<line x1="${(t.cx - gap + re * 1.18).toFixed(2)}" y1="${t.cy}" x2="${(t.cx + gap - re * 1.18).toFixed(2)}" y2="${t.cy}"/>` +
+            `</g>`;
+        } else if (look.accessory === "shades") {
+          const lw = +(re * 2.3).toFixed(2);
+          const lh = +(re * 1.62).toFixed(2);
+          const lrx = +(re * 0.5).toFixed(2);
+          const ly = +(t.cy - lh / 2).toFixed(2);
+          const lx1 = +(t.cx - gap - lw / 2).toFixed(2);
+          const lx2 = +(t.cx + gap - lw / 2).toFixed(2);
+          const lensFill = pal.dark ? "#0B0D12" : pal.ink;
+          const sw = (2.1 * t.s).toFixed(2);
+          const hlSw = (2.0 * t.s).toFixed(2);
+          faceAccessoryMarkup =
+            `<g>` +
+            `<rect x="${lx1}" y="${ly}" width="${lw}" height="${lh}" rx="${lrx}" fill="${lensFill}" stroke="${stroke}" stroke-width="${sw}"/>` +
+            `<rect x="${lx2}" y="${ly}" width="${lw}" height="${lh}" rx="${lrx}" fill="${lensFill}" stroke="${stroke}" stroke-width="${sw}"/>` +
+            `<line x1="${(lx1 + lw).toFixed(2)}" y1="${(t.cy - lh * 0.16).toFixed(2)}" x2="${lx2}" y2="${(t.cy - lh * 0.16).toFixed(2)}" stroke="${stroke}" stroke-width="${(2.6 * t.s).toFixed(2)}" stroke-linecap="round"/>` +
+            `<line x1="${(lx1 + lw * 0.2).toFixed(2)}" y1="${(ly + lh * 0.76).toFixed(2)}" x2="${(lx1 + lw * 0.52).toFixed(2)}" y2="${(ly + lh * 0.22).toFixed(2)}" stroke="#FFFFFF" stroke-width="${hlSw}" stroke-linecap="round" opacity="0.34"/>` +
+            `<line x1="${(lx2 + lw * 0.2).toFixed(2)}" y1="${(ly + lh * 0.76).toFixed(2)}" x2="${(lx2 + lw * 0.52).toFixed(2)}" y2="${(ly + lh * 0.22).toFixed(2)}" stroke="#FFFFFF" stroke-width="${hlSw}" stroke-linecap="round" opacity="0.34"/>` +
+            `</g>`;
+        }
+
+        return (
+          bgMarkup +
+          `<g clip-path="url(#${tileClipId})">` +
+          `<circle cx="${(t.cx - gap).toFixed(2)}" cy="${t.cy}" r="${re}" fill="${pal.eyeBg}"/>` +
+          `<circle cx="${(t.cx + gap).toFixed(2)}" cy="${t.cy}" r="${re}" fill="${pal.eyeBg}"/>` +
+          `<circle cx="${(t.cx - gap).toFixed(2)}" cy="${t.cy}" r="${rp}" fill="${pal.ink}"/>` +
+          `<circle cx="${(t.cx + gap).toFixed(2)}" cy="${t.cy}" r="${rp}" fill="${pal.ink}"/>` +
+          faceAccessoryMarkup +
+          `</g>`
+        );
+      })
+      .join("");
+
+    return (
+      `<defs><clipPath id="${outerClipId}"><path d="${SQUIRCLE_CLIP_PATH_D}"/></clipPath>${extraDefs.join("")}</defs>` +
+      `<g clip-path="url(#${outerClipId})">${tilesMarkup}${seams}</g>`
+    );
+  }, [shown, uid]);
 
   if (shown.length === 0) {
     return (
@@ -204,14 +191,14 @@ export function GroupAvatar({ members, size, label, className }: GroupAvatarProp
         role={label ? "img" : undefined}
         aria-label={label}
         aria-hidden={label ? undefined : true}
-        className={cn("relative inline-flex shrink-0 items-center justify-center rounded-full", className)}
+        className={cn("relative inline-flex shrink-0 items-center justify-center", className)}
         style={{
           position: "relative",
           display: "inline-flex",
           flexShrink: 0,
           alignItems: "center",
           justifyContent: "center",
-          borderRadius: "9999px",
+          borderRadius: "28%",
           width: size,
           height: size,
           background: "var(--bg-raised, var(--m-subtle))",
@@ -222,55 +209,18 @@ export function GroupAvatar({ members, size, label, className }: GroupAvatarProp
     );
   }
 
-  // Render entire composite group avatar inside ONE native inline <svg> with native <defs><mask>
-  // so WebKit/iOS WKWebView composites transparent cutouts at full 3x Retina vector anti-aliasing.
-  const defsHtml: string[] = [];
-  const layersHtml: string[] = [];
-
-  shown.forEach((bot, i) => {
-    const { box, slot } = faces[i]!;
-    const maskArtifacts = buildNativeMaskArtifacts(faces, i, ring, size, uid);
-    if (maskArtifacts) {
-      if (maskArtifacts.filterDef) {
-        defsHtml.push(maskArtifacts.filterDef);
-      }
-      defsHtml.push(maskArtifacts.maskDef);
-    }
-    const maskAttr = maskArtifacts ? ` mask="url(#${maskArtifacts.maskId})"` : "";
-
-    if (hasPhoto(bot) && bot.avatarUrl) {
-      const clipId = `gclip-${uid}-${i}`;
-      const cx = slot.left + slot.size / 2;
-      const cy = slot.top + slot.size / 2;
-      const r = slot.size / 2;
-      defsHtml.push(`<clipPath id="${clipId}"><circle cx="${cx}" cy="${cy}" r="${r}"/></clipPath>`);
-      const safeHref = bot.avatarUrl.replace(/&/g, "&amp;").replace(/"/g, "&quot;");
-      layersHtml.push(
-        `<g${maskAttr}><image href="${safeHref}" x="${slot.left}" y="${slot.top}" width="${slot.size}" height="${slot.size}" preserveAspectRatio="xMidYMid slice" clip-path="url(#${clipId})"/></g>`,
-      );
-    } else {
-      const rawSvg = mascotSvgOf(bot, box.size, `ga-${uid}-${i}`);
-      layersHtml.push(
-        `<g${maskAttr}><svg x="${box.left}" y="${box.top}" width="${box.size}" height="${box.size}" overflow="visible">${rawSvg}</svg></g>`,
-      );
-    }
-  });
-
-  const innerSvgHtml = `${defsHtml.length ? `<defs>${defsHtml.join("")}</defs>` : ""}${layersHtml.join("")}`;
-
   return (
     <span
       role={label ? "img" : undefined}
       aria-label={label}
       aria-hidden={label ? undefined : true}
-      className={cn("relative inline-flex shrink-0 items-center justify-center rounded-full", className)}
+      className={cn("relative inline-flex shrink-0 items-center justify-center", className)}
       style={{
         position: "relative",
         display: "inline-flex",
         flexShrink: 0,
         alignItems: "center",
         justifyContent: "center",
-        borderRadius: "9999px",
         width: size,
         height: size,
         overflow: "visible",
@@ -280,7 +230,7 @@ export function GroupAvatar({ members, size, label, className }: GroupAvatarProp
         xmlns="http://www.w3.org/2000/svg"
         width={size}
         height={size}
-        viewBox={`0 0 ${size} ${size}`}
+        viewBox="0 0 100 100"
         shapeRendering="geometricPrecision"
         style={{ width: size, height: size, display: "block", overflow: "visible" }}
         dangerouslySetInnerHTML={{ __html: innerSvgHtml }}

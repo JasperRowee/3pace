@@ -4,8 +4,13 @@ import {
   clampAvatarFocus,
   clampAvatarZoom,
   MAUS_STATES,
+  parseLivingAvatarSpec,
   type BotAvatarCrop,
   type BotTurnPhase,
+  type LivingAccessory,
+  type LivingPalette,
+  type LivingPaletteId,
+  type LivingPattern,
   type MausMotion,
   type MausState,
   type ThreePaceShape,
@@ -17,8 +22,6 @@ import {
   normalizeBotState,
   renderThreePaceBotSvg,
   resolveColorHex,
-  resolveThreePaceColor,
-  resolveThreePaceShape,
   type ThreePaceBotController,
 } from "./threePaceBotEngine";
 
@@ -28,10 +31,8 @@ const BODY_DISSOLVING_STATES = new Set<string>([
   "sending", "receiving", "uploading", "bouncing", "writing", "alerting", "powering-down",
 ]);
 const MOTION_DURATION_MS = 1400;
-/** Default optical fill ratio. */
-const DEFAULT_FILL = 0.6;
-/** Optical bleed so the 3D silhouette fills ~80% of its nominal slot in list views without clipping ears or rings. */
-const BLEED = 1.18;
+/** Full-bleed living block fill ratio (94% optical fullness). */
+const DEFAULT_FILL = 0.94;
 
 const MOTION_PRESETS: Record<
   Exclude<MausMotion, "none">,
@@ -70,28 +71,46 @@ export interface BotAvatarSource {
 
 export interface BotLook {
   shape: ThreePaceShape;
-  color: string;
+  pattern: LivingPattern;
+  accessory: LivingAccessory;
+  glasses: boolean;
+  color: LivingPaletteId;
+  palette: LivingPalette;
   ink: string;
 }
 
 export function botLook(bot?: BotAvatarSource | string | null): BotLook {
   if (typeof bot === "string") {
     const seed = bot || "bot-default";
-    const shape = resolveThreePaceShape(null, seed);
-    const { color, ink } = resolveThreePaceColor(null, seed);
-    return { shape, color, ink };
+    const spec = parseLivingAvatarSpec(null, null, seed);
+    return {
+      shape: spec.shape,
+      pattern: spec.pattern,
+      accessory: spec.accessory,
+      glasses: spec.glasses,
+      color: spec.paletteId,
+      palette: spec.palette,
+      ink: spec.palette.c1,
+    };
   }
   const seed = bot?.id || bot?.agentId || bot?.name || "bot-default";
-  const shape = resolveThreePaceShape(bot?.avatarShape, seed);
-  const { color, ink } = resolveThreePaceColor(bot?.avatarColor, seed);
-  return { shape, color, ink };
+  const spec = parseLivingAvatarSpec(bot?.avatarShape, bot?.avatarColor, seed);
+  return {
+    shape: spec.shape,
+    pattern: spec.pattern,
+    accessory: spec.accessory,
+    glasses: spec.glasses,
+    color: spec.paletteId,
+    palette: spec.palette,
+    ink: spec.palette.c1,
+  };
 }
 
 export function botInk(botOrColor?: BotAvatarSource | string | null, _shapeOverride?: string | null): string {
   if (typeof botOrColor === "string") {
     return resolveColorHex(botOrColor) ?? botLook(botOrColor).ink;
   }
-  return botOrColor ? botLook(botOrColor).ink : "#181A22";
+  return botOrColor ? botLook(botOrColor).ink : "#181A20";
 }
 
 export function avatarStateForTurnPhase(phase?: BotTurnPhase | null): MausState | null {
@@ -173,7 +192,10 @@ export function GrokAvatar({
   const ctrlRef = useRef<ThreePaceBotController | null>(null);
   const [motionState, setMotionState] = useState<MausState | null>(null);
 
-  const look = botLook({ agentId, avatarShape: shape ?? undefined, avatarColor: color ?? undefined });
+  const spec = useMemo(
+    () => parseLivingAvatarSpec(shape, color, agentId),
+    [shape, color, agentId],
+  );
   const effectiveCoreState = normalizeBotState(motionState ?? state ?? "idle");
   const isStatic = staticOnly || !playing;
   const idleDelaySec = useMemo(
@@ -186,13 +208,16 @@ export function GrokAvatar({
     if (!isStatic) return "";
     return renderThreePaceBotSvg({
       seed: agentId,
-      shape: look.shape,
-      color: look.ink,
+      shape: spec.shape,
+      pattern: spec.pattern,
+      accessory: spec.accessory,
+      glasses: spec.glasses,
+      color: spec.paletteId,
       state: effectiveCoreState,
       size,
       fill,
     });
-  }, [isStatic, agentId, look.shape, look.ink, effectiveCoreState, size, fill]);
+  }, [isStatic, agentId, spec.shape, spec.pattern, spec.accessory, spec.glasses, spec.paletteId, effectiveCoreState, size, fill]);
 
   useEffect(() => {
     if (isStatic) return;
@@ -200,8 +225,12 @@ export function GrokAvatar({
     if (!el) return;
     const ctrl = createThreePaceBotController(el, {
       seed: agentId,
-      shape: look.shape,
-      ink: look.ink,
+      shape: spec.shape,
+      pattern: spec.pattern,
+      palette: spec.palette,
+      accessory: spec.accessory,
+      glasses: spec.glasses,
+      ink: spec.palette.c1,
       state: effectiveCoreState,
       size,
       fill,
@@ -214,9 +243,26 @@ export function GrokAvatar({
       ctrlRef.current = null;
       ctrl.destroy();
     };
-    // State updates flow through setState() below without recreating the controller
+    // Shape, pattern, palette, accessory, state, and size flow through live setters below
+    // so switching shapes performs a smooth 60fps liquid morph without recreating the SVG!
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isStatic, agentId, look.shape, look.ink, size, fill, followPointer]);
+  }, [isStatic, agentId, followPointer]);
+
+  useEffect(() => {
+    if (isStatic) return;
+    ctrlRef.current?.setSpec({
+      shape: spec.shape,
+      pattern: spec.pattern,
+      palette: spec.palette,
+      accessory: spec.accessory,
+      glasses: spec.glasses,
+    });
+  }, [isStatic, spec.shape, spec.pattern, spec.palette, spec.accessory, spec.glasses]);
+
+  useEffect(() => {
+    if (isStatic) return;
+    ctrlRef.current?.setSize(size);
+  }, [isStatic, size]);
 
   useEffect(() => {
     if (isStatic) return;
@@ -301,7 +347,7 @@ export interface BotAvatarProps {
   staticOnly?: boolean;
   followPointer?: boolean;
   showBusyDot?: boolean;
-  /** Draw the mascot past its box so its body, not its padding, fills the size. Off inside a group face. */
+  /** Kept for backwards compatibility; Living Shapes already fill 94% of their frame cleanly. */
   bleed?: boolean;
   /** Override or suppress (`null` / `""`) the native browser tooltip. Defaults to `bot?.name`. */
   title?: string | null;
@@ -325,7 +371,7 @@ export function BotAvatar({
   staticOnly = false,
   followPointer = false,
   showBusyDot = false,
-  bleed = true,
+  bleed: _bleed = true,
   title,
   className,
   onClick,
@@ -338,7 +384,6 @@ export function BotAvatar({
     setImgFailed(false);
   }, [resolvedUrl]);
 
-  const look = botLook(bot);
   const derivedState = state ?? stateForBot(bot);
   const useCustomImage = resolvedCrop !== "mascot" && Boolean(resolvedUrl) && !imgFailed;
   const safeZoom = clampAvatarZoom(zoom ?? bot?.avatarZoom ?? 1);
@@ -393,17 +438,16 @@ export function BotAvatar({
       ) : (
         <GrokAvatar
           agentId={bot?.id || bot?.agentId || bot?.name || "bot"}
-          shape={look.shape}
-          color={look.ink}
+          shape={bot?.avatarShape}
+          color={bot?.avatarColor}
           state={derivedState}
           motion={motion}
           motionKey={motionKey}
-          size={bleed ? Math.round(size * BLEED) : size}
+          size={size}
           fill={fill}
           playing={playing}
           staticOnly={staticOnly}
           followPointer={followPointer}
-          style={bleed ? { margin: -Math.round((size * (BLEED - 1)) / 2) } : undefined}
         />
       )}
       {showBusyDot && bot?.busy ? (

@@ -6,20 +6,20 @@ import type {
   AssistantHeartbeatConfig,
   DefaultResponderMode,
   Group,
+  GroupRecipientRouting,
   Project,
   ReviewDiffItem,
   TaskLineItem,
   TeamCustomPermission,
   ThreadSummary,
 } from "@3pace/shared";
-import { Badge, BotAvatar, PersonAvatar, SelectMenu } from "@3pace/ui";
+import { Badge, BotAvatar, PersonAvatar, SelectMenu, Switch } from "@3pace/ui";
 import {
   Activity,
   ArrowUpRight,
   Bell,
   BellOff,
   Check,
-  Globe,
   Loader2,
   Minimize2,
   Pin,
@@ -53,7 +53,10 @@ export interface ChatInspectorSheetProps {
   onOpenThread?: (threadId: string) => void;
   onJumpToMessage?: (messageId: string) => void;
   onPreviewArtifact?: (artifact: ArtifactItem) => void;
-  onOpenBrowser?: () => void;
+  groupRouting?: GroupRecipientRouting;
+  onChangeGroupRouting?: (next: GroupRecipientRouting) => void;
+  discussionEnabled?: boolean;
+  onToggleDiscussion?: (enabled: boolean) => void;
   onThreadCleared?: () => void;
   onGroupDeleted?: () => void;
   onClose: () => void;
@@ -108,7 +111,10 @@ export function ChatInspectorSheet({
   onOpenThread,
   onJumpToMessage,
   onPreviewArtifact,
-  onOpenBrowser,
+  groupRouting,
+  onChangeGroupRouting,
+  discussionEnabled = false,
+  onToggleDiscussion,
   onThreadCleared,
   onGroupDeleted,
   onClose,
@@ -184,6 +190,19 @@ export function ChatInspectorSheet({
   const [clearedHint, setClearedHint] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
+
+  // Ultra-simple workflow toggles (几条线 / 先设计吗 / 要确认吗 / 要验收吗)
+  const [wfParallel, setWfParallel] = useState<boolean>(() => group?.workflowMode === "parallel");
+  const [wfDesignFirst, setWfDesignFirst] = useState<boolean>(() => Boolean(group?.specEnabled));
+  const [wfRequireConfirm, setWfRequireConfirm] = useState<boolean>(() => Boolean(group?.requirePlanApproval));
+  const [wfRequireVerify, setWfRequireVerify] = useState<boolean>(() => group?.approvalPolicy === "strict");
+
+  useEffect(() => {
+    setWfParallel(group?.workflowMode === "parallel");
+    setWfDesignFirst(Boolean(group?.specEnabled));
+    setWfRequireConfirm(Boolean(group?.requirePlanApproval));
+    setWfRequireVerify(group?.approvalPolicy === "strict");
+  }, [group?.id, group?.workflowMode, group?.specEnabled, group?.requirePlanApproval, group?.approvalPolicy]);
 
   // Friend 1v1 incoming remote-control permission state
   const [allowIncomingControl, setAllowIncomingControl] = useState<boolean>(
@@ -667,30 +686,6 @@ export function ChatInspectorSheet({
             {group?.name ?? thread.title} · 会话详情
           </span>
           <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-            {onOpenBrowser && !isFriendDm && (
-              <button
-                type="button"
-                aria-label="打开电脑浏览器"
-                className="tp-tap"
-                onClick={onOpenBrowser}
-                style={{
-                  height: 30,
-                  minHeight: 30,
-                  minWidth: 0,
-                  padding: "0 10px",
-                  borderRadius: 999,
-                  border: "0.5px solid var(--m-border)",
-                  background: "var(--m-subtle)",
-                  color: "var(--m-ink)",
-                  fontSize: 12,
-                  fontWeight: 550,
-                  gap: 5,
-                }}
-              >
-                <Globe size={13.5} strokeWidth={1.9} />
-                <span>电脑浏览器</span>
-              </button>
-            )}
             <button
               type="button"
               aria-label="关闭会话详情"
@@ -2019,34 +2014,252 @@ export function ChatInspectorSheet({
                 </div>
               )}
 
-              {/* Room Computer Browser Tool (AI rooms only) */}
-              {onOpenBrowser && !isFriendDm && (
-                <button
-                  type="button"
-                  onClick={onOpenBrowser}
+              {/* Clean Grouped Collaboration Settings (mirrors Desktop) */}
+              {!isFriendDm && (
+                <div
                   style={{
-                    width: "100%",
-                    padding: "11px 12px",
-                    borderRadius: 13,
+                    borderRadius: 16,
                     border: "1px solid var(--m-border)",
                     background: "var(--m-surface)",
-                    color: "var(--m-ink)",
+                    overflow: "hidden",
                     display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    fontSize: 13.5,
-                    fontWeight: 550,
-                    cursor: "pointer",
+                    flexDirection: "column",
                   }}
                 >
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                    <Globe size={15} style={{ color: "var(--m-ink-2)" }} />
-                    <span>电脑浏览器</span>
-                  </span>
-                  <span style={{ fontSize: 12, color: "var(--m-ink-3)" }}>
-                    远程查看与操作
-                  </span>
-                </button>
+                  <div
+                    style={{
+                      padding: "10px 13px 6px",
+                      fontSize: 11.5,
+                      fontWeight: 650,
+                      color: "var(--m-ink-3)",
+                      letterSpacing: "0.02em",
+                    }}
+                  >
+                    协作与工作流
+                  </div>
+
+                  {/* Routing Mode (Groups) */}
+                  {group && onChangeGroupRouting && (
+                    <div
+                      className="tp-hairline-t"
+                      style={{
+                        padding: "11px 13px",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 8,
+                      }}
+                    >
+                      <div style={{ fontSize: 13, fontWeight: 550, color: "var(--m-ink)" }}>响应路由</div>
+                      <div style={{ display: "flex", gap: 6 }}>
+                        {(
+                          [
+                            { value: "by_member", label: "按成员匹配" },
+                            { value: "auto", label: "自动匹配" },
+                            { value: "mention_only", label: "仅 @ 触发" },
+                          ] as const
+                        ).map((opt) => {
+                          const active = (groupRouting ?? group.recipientRouting ?? "by_member") === opt.value;
+                          return (
+                            <button
+                              key={opt.value}
+                              type="button"
+                              onClick={() => onChangeGroupRouting(opt.value)}
+                              style={{
+                                flex: 1,
+                                height: 32,
+                                borderRadius: 10,
+                                border: active ? "1px solid var(--m-ink)" : "1px solid var(--m-border)",
+                                background: active ? "var(--m-capsule-bg)" : "var(--m-canvas)",
+                                color: active ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
+                                fontSize: 12,
+                                fontWeight: active ? 600 : 450,
+                                cursor: "pointer",
+                              }}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Discuss / Execute Mode */}
+                  {onToggleDiscussion && (
+                    <div
+                      className="tp-hairline-t"
+                      style={{
+                        padding: "11px 13px",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 8,
+                      }}
+                    >
+                      <div style={{ fontSize: 13, fontWeight: 550, color: "var(--m-ink)" }}>对话模式</div>
+                      <div style={{ display: "flex", gap: 6 }}>
+                        {(
+                          [
+                            { value: false, label: "直接执行" },
+                            { value: true, label: "先讨论再动手" },
+                          ] as const
+                        ).map((opt) => {
+                          const active = discussionEnabled === opt.value;
+                          return (
+                            <button
+                              key={String(opt.value)}
+                              type="button"
+                              onClick={() => onToggleDiscussion(opt.value)}
+                              style={{
+                                flex: 1,
+                                height: 32,
+                                borderRadius: 10,
+                                border: active ? "1px solid var(--m-ink)" : "1px solid var(--m-border)",
+                                background: active ? "var(--m-capsule-bg)" : "var(--m-canvas)",
+                                color: active ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
+                                fontSize: 12,
+                                fontWeight: active ? 600 : 450,
+                                cursor: "pointer",
+                              }}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Ultra-simple 4-question workflow toggles */}
+                  {group && (
+                    <>
+                      <div
+                        className="tp-hairline-t"
+                        style={{
+                          padding: "11px 13px",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 10,
+                        }}
+                      >
+                        <div>
+                          <div style={{ fontSize: 13, fontWeight: 550, color: "var(--m-ink)" }}>几条线</div>
+                          <div style={{ fontSize: 11, color: "var(--m-ink-3)" }}>
+                            {wfParallel ? "多线并行推进" : "单线依次推进"}
+                          </div>
+                        </div>
+                        <div style={{ display: "inline-flex", gap: 4 }}>
+                          {(
+                            [
+                              { parallel: false, label: "单线" },
+                              { parallel: true, label: "多线并行" },
+                            ] as const
+                          ).map((opt) => (
+                            <button
+                              key={opt.label}
+                              type="button"
+                              onClick={() => {
+                                setWfParallel(opt.parallel);
+                                void api.updateGroupMembers(group.id, {
+                                  workflowMode: opt.parallel ? "parallel" : "chat",
+                                });
+                              }}
+                              style={{
+                                height: 28,
+                                padding: "0 10px",
+                                borderRadius: 999,
+                                border:
+                                  wfParallel === opt.parallel
+                                    ? "1px solid var(--m-ink)"
+                                    : "1px solid var(--m-border)",
+                                background:
+                                  wfParallel === opt.parallel ? "var(--m-capsule-bg)" : "var(--m-canvas)",
+                                color:
+                                  wfParallel === opt.parallel ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
+                                fontSize: 11.5,
+                                fontWeight: 550,
+                                cursor: "pointer",
+                              }}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div
+                        className="tp-hairline-t"
+                        style={{
+                          padding: "10px 13px",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 10,
+                        }}
+                      >
+                        <div>
+                          <div style={{ fontSize: 13, fontWeight: 550, color: "var(--m-ink)" }}>先设计吗</div>
+                          <div style={{ fontSize: 11, color: "var(--m-ink-3)" }}>先出方案再动手</div>
+                        </div>
+                        <Switch
+                          checked={wfDesignFirst}
+                          onChange={(next) => {
+                            setWfDesignFirst(next);
+                            void api.updateGroupMembers(group.id, { specEnabled: next });
+                          }}
+                        />
+                      </div>
+
+                      <div
+                        className="tp-hairline-t"
+                        style={{
+                          padding: "10px 13px",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 10,
+                        }}
+                      >
+                        <div>
+                          <div style={{ fontSize: 13, fontWeight: 550, color: "var(--m-ink)" }}>要确认吗</div>
+                          <div style={{ fontSize: 11, color: "var(--m-ink-3)" }}>关键步骤前暂停等你点头</div>
+                        </div>
+                        <Switch
+                          checked={wfRequireConfirm}
+                          onChange={(next) => {
+                            setWfRequireConfirm(next);
+                            void api.updateGroupMembers(group.id, { requirePlanApproval: next });
+                          }}
+                        />
+                      </div>
+
+                      <div
+                        className="tp-hairline-t"
+                        style={{
+                          padding: "10px 13px",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 10,
+                        }}
+                      >
+                        <div>
+                          <div style={{ fontSize: 13, fontWeight: 550, color: "var(--m-ink)" }}>要验收吗</div>
+                          <div style={{ fontSize: 11, color: "var(--m-ink-3)" }}>完成后自动严格检查交付</div>
+                        </div>
+                        <Switch
+                          checked={wfRequireVerify}
+                          onChange={(next) => {
+                            setWfRequireVerify(next);
+                            void api.updateGroupMembers(group.id, {
+                              approvalPolicy: next ? "strict" : "auto_internal",
+                            });
+                          }}
+                        />
+                      </div>
+                    </>
+                  )}
+                </div>
               )}
 
               {/* Pin Conversation Toggle */}

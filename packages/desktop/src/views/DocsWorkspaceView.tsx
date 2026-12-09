@@ -166,6 +166,7 @@ export function DocsWorkspaceView() {
   const [navFilter, setNavFilter] = useState<DocsNavFilter>({ kind: "all" });
   const [sharedQuery, setSharedQuery] = useState("");
   const [openedFolderId, setOpenedFolderId] = useState<string | null>(activeLocalFile?.folderId ?? null);
+  const [activeDocFolderId, setActiveDocFolderId] = useState<string | null>(null);
   const [requestedDocFolderId, setRequestedDocFolderId] = useState<string | null>(null);
   const [leftTreeVisible, setLeftTreeVisible] = useState(!activeLocalFile);
   const [aiWidth, setAiWidth] = useState(344);
@@ -215,6 +216,45 @@ export function DocsWorkspaceView() {
   const draft = useDocDraft(serverDoc?.id ?? "");
   const activeDoc = useMemo(() => serverDoc && draft ? { ...serverDoc, ...draft.patch } : serverDoc, [serverDoc, draft]);
   const [titleDraft, setTitleDraft] = useState(activeDoc?.title ?? "");
+
+  const activeDocParentFolder = useMemo(() => {
+    const candidateId = activeDoc?.parentId?.trim() || activeDocFolderId;
+    if (!candidateId) return null;
+    const match = snapshot.docs.find((d) => d.id === candidateId && isFolderDoc(d));
+    return match ?? null;
+  }, [activeDoc?.parentId, activeDocFolderId, snapshot.docs]);
+
+  const handleReturnToWall = useCallback(() => {
+    setOpenedFolderId(null);
+    if (activeDocParentFolder) {
+      setActiveDocFolderId(activeDocParentFolder.id);
+      setRequestedDocFolderId(activeDocParentFolder.id);
+    }
+    if (activeDoc) openDocInWorkspace(activeDoc.id);
+    setInWall(true);
+  }, [activeDoc, activeDocParentFolder, openDocInWorkspace]);
+
+  // Support Cmd+[ / Ctrl+[ / Alt+ArrowLeft inside an open doc/sheet to go back to its parent folder
+  useEffect(() => {
+    if (inWall) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || shareOpen) return;
+      const isBackShortcut =
+        (e.key === "[" && (e.metaKey || e.ctrlKey) && !e.altKey) ||
+        (e.key === "ArrowLeft" && e.altKey && !e.metaKey && !e.ctrlKey);
+      if (!isBackShortcut) return;
+      const target = e.target as HTMLElement | null;
+      const isEditable =
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        Boolean(target?.isContentEditable);
+      if (e.key === "ArrowLeft" && isEditable) return;
+      e.preventDefault();
+      handleReturnToWall();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [inWall, shareOpen, handleReturnToWall]);
 
   const flushTitleEdit = useCallback(() => {
     if (titleTimerRef.current !== null) {
@@ -597,13 +637,19 @@ export function DocsWorkspaceView() {
         ) : (
           <DocsCardWall
             navFilter={navFilter}
+            initialFolderId={activeDocFolderId}
             requestedFolderId={requestedDocFolderId}
             onClearRequestedFolderId={() => setRequestedDocFolderId(null)}
+            onFolderChange={setActiveDocFolderId}
             onOpenDoc={(doc) => {
               if (isFolderDoc(doc)) {
+                setActiveDocFolderId(doc.id);
                 setRequestedDocFolderId(doc.id);
                 setInWall(true);
                 return;
+              }
+              if (doc.parentId?.trim()) {
+                setActiveDocFolderId(doc.parentId.trim());
               }
               setOpenedFolderId(null);
               setLeftTreeVisible(true);
@@ -652,16 +698,13 @@ export function DocsWorkspaceView() {
 
             <button
               type="button"
-              className="tp-press inline-flex h-7 shrink-0 items-center gap-1 rounded-[7px] px-2 transition-colors hover:bg-[var(--bg-subtle)] whitespace-nowrap"
-              style={{ fontSize: 12.5, fontWeight: 450, color: "var(--ink-secondary)" }}
-              onClick={() => {
-                setOpenedFolderId(null);
-                if (activeDoc) openDocInWorkspace(activeDoc.id);
-                setInWall(true);
-              }}
+              title={activeDocParentFolder ? `返回「${activeDocParentFolder.title}」(⌘[)` : "返回全部文档 (⌘[)"}
+              className="tp-press inline-flex h-7 max-w-[180px] shrink-0 items-center gap-1 rounded-[7px] px-2 transition-colors hover:bg-[var(--bg-subtle)] whitespace-nowrap cursor-pointer"
+              style={{ fontSize: 12.5, fontWeight: 480, color: "var(--ink-secondary)" }}
+              onClick={handleReturnToWall}
             >
-              <ArrowLeft size={13} strokeWidth={1.7} />
-              <span>全部文档</span>
+              <ArrowLeft size={13} strokeWidth={1.8} className="shrink-0" />
+              <span className="truncate">{activeDocParentFolder ? activeDocParentFolder.title : "全部文档"}</span>
             </button>
 
             <span className="mx-0.5 h-3.5 w-[0.5px] shrink-0" style={{ background: "var(--edge-hairline)" }} />

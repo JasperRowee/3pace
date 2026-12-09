@@ -6,6 +6,7 @@ import { desktopApi } from "../lib/api.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
 import { QuickCreateModal, type QuickCreateMode } from "./QuickCreateModal.tsx";
 import { ThreadFace } from "./ThreadFace.tsx";
+import { openBotProfile } from "../views/contacts/BotProfileModal.tsx";
 
 type DeleteTarget =
   | { kind: "bot"; id: string; name: string }
@@ -358,7 +359,24 @@ export function AppSidebar() {
               wide={false}
               className="w-[104px] flex-col gap-2 rounded-2xl px-2 pt-4 pb-3"
             >
-              <span className="relative">
+              <span
+                role="button"
+                tabIndex={0}
+                title={`查看 ${assistant.name} 的 Bot 名片`}
+                aria-label={`查看 ${assistant.name} 的 Bot 名片`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  openBotProfile(assistant.id);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    openBotProfile(assistant.id);
+                  }
+                }}
+                className="tp-press relative cursor-pointer"
+              >
                 <BotAvatar bot={assistant} size={46} />
                 {waiting > 0 ? (
                   <span

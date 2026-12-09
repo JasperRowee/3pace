@@ -1,5 +1,11 @@
 import type { Bot } from "@3pace/shared";
-import { BotAvatar, PersonAvatar, botInk } from "@3pace/ui";
+import {
+  BotAvatar,
+  InteractiveUiCard,
+  PersonAvatar,
+  botInk,
+  type InteractiveUiActionEvent,
+} from "@3pace/ui";
 import { Check, Copy, ExternalLink, Eye, FileText, FolderOpen, Forward, Play } from "lucide-react";
 import { Fragment, memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Markdown } from "../../lib/markdown.tsx";
@@ -242,9 +248,18 @@ interface LocalFileHandlers {
   onPreviewLocalFile?: (filePath: string, label: string) => void;
   onForwardLocalFile?: (filePath: string, label: string) => void;
   onSendToTerminal?: (command: string) => void;
+  onInteractiveUiAction?: (event: InteractiveUiActionEvent) => void;
   memberMatcher?: CompiledInlineMemberMatcher | null;
   onMentionBot?: (name: string) => void;
 }
+
+const INTERACTIVE_UI_FENCE_RE = /^(?:3pace-ui|openui)$/i;
+
+function isInteractiveUiFence(lang: string): boolean {
+  return INTERACTIVE_UI_FENCE_RE.test(lang.trim());
+}
+
+const HAS_INTERACTIVE_UI_BLOCK_RE = /^\s*```(?:3pace-ui|openui)\s*$/im;
 
 const RUNNABLE_TERMINAL_LANG_RE =
   /^(?:sh|shell|bash|zsh|console|cmd|powershell|ps1|fish|terminal|shellsession)$/i;
@@ -622,16 +637,23 @@ function isTableSeparator(row: string): boolean {
 function RichMarkdownWithLocalFiles({
   text,
   trailingSpacer,
+  isBlockStreaming = false,
   onPreviewLocalFile,
   onForwardLocalFile,
   onSendToTerminal,
+  onInteractiveUiAction,
   memberMatcher,
   onMentionBot,
-}: { text: string; trailingSpacer?: ReactNode } & LocalFileHandlers) {
+}: {
+  text: string;
+  trailingSpacer?: ReactNode;
+  isBlockStreaming?: boolean;
+} & LocalFileHandlers) {
   const handlers: LocalFileHandlers = {
     onPreviewLocalFile,
     onForwardLocalFile,
     onSendToTerminal,
+    onInteractiveUiAction,
     memberMatcher,
     onMentionBot,
   };
@@ -676,14 +698,26 @@ function RichMarkdownWithLocalFiles({
       const code: string[] = [];
       i++;
       while (i < lines.length && !/^\s*```/.test(lines[i]!)) code.push(lines[i++]!);
-      blocks.push(
-        <CodeBlock
-          key={`c${k++}`}
-          lang={lang}
-          code={code.join("\n")}
-          onSendToTerminal={onSendToTerminal}
-        />,
-      );
+      const fenceClosed = i < lines.length && /^\s*```/.test(lines[i]!);
+      if (isInteractiveUiFence(lang)) {
+        blocks.push(
+          <InteractiveUiCard
+            key={`ui${k++}`}
+            rawJson={code.join("\n")}
+            isStreaming={isBlockStreaming && !fenceClosed}
+            onAction={onInteractiveUiAction}
+          />,
+        );
+      } else {
+        blocks.push(
+          <CodeBlock
+            key={`c${k++}`}
+            lang={lang}
+            code={code.join("\n")}
+            onSendToTerminal={onSendToTerminal}
+          />,
+        );
+      }
       continue;
     }
 
@@ -831,20 +865,36 @@ function RichMarkdownWithLocalFiles({
 const MemoMarkdownBlock = memo(function MemoMarkdownBlock({
   text,
   trailingSpacer,
+  isBlockStreaming = false,
   onPreviewLocalFile,
   onForwardLocalFile,
   onSendToTerminal,
+  onInteractiveUiAction,
   memberMatcher,
   onMentionBot,
-}: { text: string; trailingSpacer?: ReactNode } & LocalFileHandlers) {
-  if (onPreviewLocalFile || onForwardLocalFile || onSendToTerminal || memberMatcher || trailingSpacer) {
+}: {
+  text: string;
+  trailingSpacer?: ReactNode;
+  isBlockStreaming?: boolean;
+} & LocalFileHandlers) {
+  if (
+    onPreviewLocalFile ||
+    onForwardLocalFile ||
+    onSendToTerminal ||
+    onInteractiveUiAction ||
+    memberMatcher ||
+    trailingSpacer ||
+    HAS_INTERACTIVE_UI_BLOCK_RE.test(text)
+  ) {
     return (
       <RichMarkdownWithLocalFiles
         text={text}
         trailingSpacer={trailingSpacer}
+        isBlockStreaming={isBlockStreaming}
         onPreviewLocalFile={onPreviewLocalFile}
         onForwardLocalFile={onForwardLocalFile}
         onSendToTerminal={onSendToTerminal}
+        onInteractiveUiAction={onInteractiveUiAction}
         memberMatcher={memberMatcher}
         onMentionBot={onMentionBot}
       />
@@ -854,8 +904,100 @@ const MemoMarkdownBlock = memo(function MemoMarkdownBlock({
 });
 
 /**
+ * Streamdown-style stabilization for an actively-streaming Markdown block:
+ * - Auto-closes unclosed fenced code blocks (preserving open interactive UI blocks so
+ *   InteractiveUiCard can show its calm streaming state).
+ * - Stabilizes partial Markdown table separator & trailing incomplete data rows.
+ * - Auto-closes unclosed inline code backticks and inline bold/strikethrough delimiters.
+ */
+function stabilizeStreamingMarkdownBlock(raw: string): string {
+  if (!raw) return raw;
+  const lines = raw.replace(/\r\n/g, "\n").split("\n");
+
+  let inFence = false;
+  let fenceLang = "";
+  for (const line of lines) {
+    const openMatch = !inFence ? line.match(/^\s*```([\w+-]*)\s*$/) : null;
+    if (openMatch) {
+      inFence = true;
+      fenceLang = openMatch[1] ?? "";
+    } else if (inFence && /^\s*```/.test(line)) {
+      inFence = false;
+      fenceLang = "";
+    }
+  }
+
+  // Unclosed fenced code block: leave `3pace-ui`/`openui` open so InteractiveUiCard knows it's streaming,
+  // and auto-close regular code blocks so they never flash raw backticks.
+  if (inFence) {
+    if (isInteractiveUiFence(fenceLang)) {
+      return raw;
+    }
+    return `${raw}\n\`\`\``;
+  }
+
+  // Stabilize incomplete Markdown tables in the active block
+  if (lines.length >= 2 && lines[0]!.includes("|")) {
+    const headerCells = splitTableCells(lines[0]!);
+    if (headerCells.length >= 2) {
+      const sepRaw = lines[1]!.trim();
+      const looksLikePartialSep =
+        sepRaw.length > 0 &&
+        /^[|\s:-]+$/.test(sepRaw) &&
+        sepRaw.includes("-");
+      if (looksLikePartialSep && !isTableSeparator(lines[1]!)) {
+        lines[1] = `| ${headerCells.map(() => "---").join(" | ")} |`;
+      }
+      if (isTableSeparator(lines[1]!)) {
+        const lastIdx = lines.length - 1;
+        if (lastIdx >= 2) {
+          const lastLine = lines[lastIdx]!;
+          if (lastLine.trim().length > 0 && lastLine.includes("|")) {
+            const cells = splitTableCells(lastLine);
+            if (cells.length < headerCells.length) {
+              const padded = [
+                ...cells,
+                ...Array.from({ length: headerCells.length - cells.length }, () => ""),
+              ];
+              lines[lastIdx] = `| ${padded.join(" | ")} |`;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Auto-close unclosed inline code backticks and ** / ~~ on the trailing line
+  const lastIdx = lines.length - 1;
+  if (lastIdx >= 0) {
+    let tail = lines[lastIdx]!;
+    if (tail && !/^\s*```/.test(tail)) {
+      const singleTicks = (tail.match(/(?<!`)`(?!`)/g) ?? []).length;
+      if (singleTicks % 2 === 1) {
+        tail += "`";
+      } else {
+        // Only close ** or ~~ outside inline code segments
+        const strippedInlineCode = tail.replace(/`[^`]*`/g, "");
+        const boldTokens = (strippedInlineCode.match(/\*\*/g) ?? []).length;
+        if (boldTokens % 2 === 1 && !/\*\*\s*$/.test(strippedInlineCode)) {
+          tail += "**";
+        }
+        const strikeTokens = (strippedInlineCode.match(/~~/g) ?? []).length;
+        if (strikeTokens % 2 === 1 && !/~~\s*$/.test(strippedInlineCode)) {
+          tail += "~~";
+        }
+      }
+      lines[lastIdx] = tail;
+    }
+  }
+
+  return lines.join("\n");
+}
+
+/**
  * Splits Markdown into completed top-level blocks (separated by blank lines outside
- * fenced code blocks) and the trailing active block currently being streamed.
+ * fenced code blocks, or immediately after a closing fence) and the trailing active
+ * block currently being streamed.
  */
 function splitStreamingMarkdownBlocks(text: string): { completed: string[]; active: string } {
   const normalized = text.replace(/\r\n/g, "\n");
@@ -867,8 +1009,23 @@ function splitStreamingMarkdownBlocks(text: string): { completed: string[]; acti
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i]!;
     if (/^\s*```/.test(line)) {
-      inFence = !inFence;
-      current.push(line);
+      if (!inFence) {
+        if (current.length > 0) {
+          completed.push(current.join("\n"));
+          current = [];
+        }
+        inFence = true;
+        current.push(line);
+      } else {
+        inFence = false;
+        current.push(line);
+        // Once a fenced block closes and there is more content (or a trailing newline),
+        // settle it immediately so it memoizes and never re-renders.
+        if (i < lines.length - 1) {
+          completed.push(current.join("\n"));
+          current = [];
+        }
+      }
       continue;
     }
 
@@ -936,6 +1093,7 @@ export interface StreamingMarkdownProps {
   onPreviewLocalFile?: (filePath: string, label: string) => void;
   onForwardLocalFile?: (filePath: string, label: string) => void;
   onSendToTerminal?: (command: string) => void;
+  onInteractiveUiAction?: (event: InteractiveUiActionEvent) => void;
 }
 
 export function StreamingMarkdown({
@@ -947,6 +1105,7 @@ export function StreamingMarkdown({
   onPreviewLocalFile,
   onForwardLocalFile,
   onSendToTerminal,
+  onInteractiveUiAction,
 }: StreamingMarkdownProps) {
   const memberMatcher = useMemo(
     () => compileInlineMemberMatcher(inlineMembers),
@@ -1049,6 +1208,11 @@ export function StreamingMarkdown({
     [isStreaming, visibleText],
   );
 
+  const stabilizedActive = useMemo(
+    () => (isStreaming && active ? stabilizeStreamingMarkdownBlock(active) : active),
+    [isStreaming, active],
+  );
+
   if (!isStreaming) {
     return (
       <MemoMarkdownBlock
@@ -1057,6 +1221,7 @@ export function StreamingMarkdown({
         onPreviewLocalFile={onPreviewLocalFile}
         onForwardLocalFile={onForwardLocalFile}
         onSendToTerminal={onSendToTerminal}
+        onInteractiveUiAction={onInteractiveUiAction}
         memberMatcher={memberMatcher}
         onMentionBot={onMentionBot}
       />
@@ -1086,11 +1251,12 @@ export function StreamingMarkdown({
           onPreviewLocalFile={onPreviewLocalFile}
           onForwardLocalFile={onForwardLocalFile}
           onSendToTerminal={onSendToTerminal}
+          onInteractiveUiAction={onInteractiveUiAction}
           memberMatcher={memberMatcher}
           onMentionBot={onMentionBot}
         />
       ))}
-      {active ? (
+      {stabilizedActive ? (
         canFadeInlineTail ? (
           <div className="tp-md">
             <p style={{ margin: "6px 0" }}>
@@ -1101,16 +1267,16 @@ export function StreamingMarkdown({
             </p>
           </div>
         ) : (
-          <div key={`active-${completed.length}`} className="tp-stream-fade">
-            <MemoMarkdownBlock
-              text={active}
-              onPreviewLocalFile={onPreviewLocalFile}
-              onForwardLocalFile={onForwardLocalFile}
-              onSendToTerminal={onSendToTerminal}
-              memberMatcher={memberMatcher}
-              onMentionBot={onMentionBot}
-            />
-          </div>
+          <MemoMarkdownBlock
+            text={stabilizedActive}
+            isBlockStreaming
+            onPreviewLocalFile={onPreviewLocalFile}
+            onForwardLocalFile={onForwardLocalFile}
+            onSendToTerminal={onSendToTerminal}
+            onInteractiveUiAction={onInteractiveUiAction}
+            memberMatcher={memberMatcher}
+            onMentionBot={onMentionBot}
+          />
         )
       ) : null}
     </div>

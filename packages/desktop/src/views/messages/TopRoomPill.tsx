@@ -33,6 +33,7 @@ import {
 import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { createPortal } from "react-dom";
 import { ThreadFace } from "../../components/ThreadFace.tsx";
+import { openBotProfile } from "../contacts/BotProfileModal.tsx";
 import {
   RemoteScreenControlModal,
   type RemoteScreenControlTarget,
@@ -497,7 +498,7 @@ export function TopRoomPill({
     e.preventDefault();
     e.stopPropagation();
     closeHoverCardImmediately();
-    onMentionBot(bot.name);
+    openBotProfile(bot.id);
   };
 
   const handleBotAvatarContextMenu = (e: ReactMouseEvent<HTMLElement>, bot: Bot) => {

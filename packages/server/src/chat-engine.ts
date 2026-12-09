@@ -1022,6 +1022,35 @@ function runQueuedBotAiTurn(
 }
 
 registerAssignmentTurnScheduler((store, params) => {
+  if (params.sessionRole === "front") {
+    // Front-Desk consultation: bypass worker queue so it never blocks or waits behind busy worker
+    startThreadAiRun(store, {
+      threadId: params.threadId,
+      bot: params.bot,
+      userMsg: params.userMsg,
+      promptText: params.promptText,
+      isGroup: params.isGroup,
+      allowConcurrentInThread: true,
+      sessionRole: "front",
+      readOnly: params.readOnly ?? true,
+      taskLineId: params.taskLineId,
+      omitReplyTo: params.omitReplyTo,
+      isWorkflowDeliveryTurn: params.isWorkflowDeliveryTurn,
+      blindResult: params.blindResult,
+      customRunner: params.customRunner,
+      onTurnComplete: params.onTurnComplete
+        ? (info) =>
+            params.onTurnComplete?.({
+              threadId: info.threadId,
+              bot: info.bot,
+              finalText: info.finalText,
+              botMessageId: info.botMessageId,
+              aborted: info.aborted,
+            })
+        : undefined,
+    });
+    return;
+  }
   enqueueBotTurn(
     store,
     params.bot.id,
@@ -1033,7 +1062,9 @@ registerAssignmentTurnScheduler((store, params) => {
         userMsg: params.userMsg,
         promptText: params.promptText,
         isGroup: params.isGroup,
-        allowConcurrentInThread: true,
+        allowConcurrentInThread: params.allowConcurrentInThread ?? true,
+        sessionRole: params.sessionRole ?? "worker",
+        readOnly: params.readOnly,
         taskLineId: params.taskLineId,
         omitReplyTo: params.omitReplyTo,
         isWorkflowDeliveryTurn: params.isWorkflowDeliveryTurn,
@@ -2057,6 +2088,8 @@ export interface DispatchBotToThreadOptions {
   workMode?: "chat" | "dispatch";
   dispatchStrategy?: string;
   handoffWorkflowMode?: "discuss" | "execute";
+  /** Agent-to-agent routing target: "front" (fast read-only front-desk consult, never blocks worker) vs "worker" (background worker execution respecting single-thread queue) */
+  target?: "front" | "worker";
   reportBackThreadId?: string;
   hopDepth?: number;
   customRunner?: PostThreadExecOptions["customRunner"];
@@ -2069,6 +2102,7 @@ export interface DispatchBotToThreadResult {
   groupId?: string;
   groupName?: string;
   handoffWorkflowMode?: "discuss" | "execute";
+  target?: "front" | "worker";
   message?: Message;
   wokenBotIds?: string[];
   wokenBotNames?: string[];
@@ -2094,6 +2128,8 @@ export function dispatchBotToThread(
     opts.handoffWorkflowMode === "discuss" || opts.handoffWorkflowMode === "execute"
       ? opts.handoffWorkflowMode
       : undefined;
+  const target: "front" | "worker" | undefined =
+    opts.target === "front" || opts.target === "worker" ? opts.target : undefined;
   const rawStrategy = opts.dispatchStrategy;
   const dispatchStrategy: CoreWorkflowRhythm["dispatchStrategy"] =
     rawStrategy === "parallel" || rawStrategy === "pool" || rawStrategy === "arena" || rawStrategy === "auto"
@@ -2315,6 +2351,7 @@ export function dispatchBotToThread(
         groupId: targetGroup?.id,
         groupName: targetGroup?.name ?? targetThread.title,
         ...(handoffWorkflowMode ? { handoffWorkflowMode } : {}),
+        ...(target ? { target } : {}),
         message: dispatchedMsg,
         wokenBotIds,
         wokenBotNames,
@@ -2330,6 +2367,33 @@ export function dispatchBotToThread(
 
   if (tx.deferred && tx.result.threadId) {
     for (const item of tx.deferred) {
+      if (target === "front") {
+        // Route directly to target bot's front session: fast read-only reply, never blocks or waits behind busy worker
+        const boundCustomRunner = opts.customRunner
+          ? (ctx: {
+              signal: AbortSignal;
+              onDelta: (delta: string) => void;
+              userPrompt: string;
+              systemContext: string;
+              dynamicContext?: string;
+              readOnly?: boolean;
+              sessionRole?: "worker" | "front";
+            }) => opts.customRunner!({ ...ctx, bot: item.bot, threadId: tx.result.threadId! })
+          : undefined;
+        startThreadAiRun(store, {
+          threadId: tx.result.threadId,
+          bot: item.bot,
+          userMsg: item.userMsg,
+          promptText: item.promptText,
+          isGroup: item.isGroup,
+          allowConcurrentInThread: true,
+          sessionRole: "front",
+          readOnly: true,
+          ...(item.workflowSnapshot ? { workflowSnapshot: item.workflowSnapshot } : {}),
+          customRunner: boundCustomRunner,
+        });
+        continue;
+      }
       scheduleBotTurnWithHandoff(
         store,
         tx.result.threadId,
@@ -2338,6 +2402,7 @@ export function dispatchBotToThread(
         {
           isGroup: item.isGroup,
           allowConcurrentInThread: true,
+          sessionRole: target ?? "worker",
           promptText: item.promptText,
           ...(item.workflowSnapshot ? { workflowSnapshot: item.workflowSnapshot } : {}),
         },
@@ -2372,6 +2437,7 @@ function scheduleBotTurnWithHandoff(
     promptText?: string;
     workflowSnapshot?: TurnWorkflowSnapshot;
     readOnly?: boolean;
+    sessionRole?: "worker" | "front";
     needsStartApproval?: boolean;
     triggeredByUserId?: string;
     relockGreenlightAfterTurn?: boolean;
@@ -2411,6 +2477,7 @@ function scheduleBotTurnWithHandoff(
           taskStepId: runOpts.taskStepId ?? null,
           workflowSnapshot: runOpts.workflowSnapshot,
           readOnly: runOpts.readOnly,
+          sessionRole: runOpts.sessionRole,
           needsStartApproval: runOpts.needsStartApproval,
           triggeredByUserId: runOpts.triggeredByUserId,
           customRunner: boundCustomRunner,

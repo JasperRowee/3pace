@@ -7,7 +7,7 @@ import type {
   ModelBenchmarkEntry,
 } from "@3pace/shared";
 import { PersonAvatar } from "@3pace/ui";
-import { ArrowLeft, Bell, Camera, Check, ChevronRight, Copy, Cpu, Download, Globe, Laptop, Loader2, Monitor, Moon, RefreshCw, Send, Server, Settings, Smartphone, Sun, Wifi, X } from "lucide-react";
+import { ArrowLeft, Bell, Camera, Check, ChevronRight, Copy, Cpu, Download, Globe, Laptop, Loader2, Monitor, Moon, QrCode, RefreshCw, Send, Server, Settings, Smartphone, Sun, Wifi, X } from "lucide-react";
 import { getAuthHeaders, recordAlternateApiUrls, resolveAuthedMediaUrl, type MobileApiClient } from "../api.ts";
 import { MobileCloudSyncCard } from "../components/MobileCloudSyncCard.tsx";
 import { MobileUsageHeatmapCard } from "../components/MobileUsageHeatmapCard.tsx";
@@ -972,6 +972,27 @@ export function MeTab({
             </div>
             <button
               type="button"
+              onClick={() => setProfileHomeOpen(true)}
+              className="tp-tap"
+              style={{
+                height: 26,
+                minHeight: 26,
+                padding: "0 9px",
+                borderRadius: 999,
+                border: "0.5px solid var(--m-border)",
+                background: "var(--m-surface)",
+                color: "var(--m-ink)",
+                fontSize: 11,
+                fontWeight: 600,
+                gap: 4,
+                flexShrink: 0,
+              }}
+            >
+              <QrCode size={11.5} />
+              <span>二维码</span>
+            </button>
+            <button
+              type="button"
               onClick={() => void handleCopyIroh()}
               className="tp-tap"
               style={{
@@ -994,107 +1015,18 @@ export function MeTab({
           </div>
         </div>
 
-        {/* 2. Quick Bento Row: Model Lab + Appearance */}
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-          <button
-            type="button"
-            onClick={() => setModelLabOpen(true)}
-            className="tp-tap"
-            style={{
-              padding: "14px 14px 13px",
-              borderRadius: 20,
-              border: "0.5px solid var(--edge-hairline)",
-              background: "var(--bg-elevated)",
-              boxShadow: "0 4px 18px rgba(0, 0, 0, 0.045), 0 1px 3px rgba(0, 0, 0, 0.025)",
-              color: "var(--m-ink)",
-              display: "flex",
-              flexDirection: "column",
-              alignItems: "flex-start",
-              gap: 10,
-              textAlign: "left",
-            }}
-          >
-            <div style={{ width: "100%", display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-              <span
-                style={{
-                  width: 32,
-                  height: 32,
-                  borderRadius: 10,
-                  background: "var(--m-subtle)",
-                  display: "inline-flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                }}
-              >
-                <Cpu size={16} strokeWidth={1.85} />
-              </span>
-              <ChevronRight size={14} style={{ color: "var(--m-ink-3)" }} />
-            </div>
-            <div>
-              <div style={{ fontSize: 14, fontWeight: 500, letterSpacing: "-0.015em" }}>
-                {t("nav.modellab", "模型实验室")}
-              </div>
-              <div className="tp-tabular" style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 2 }}>
-                {t("modellab.leaderboard", "榜单")} · {snapshot.models.length}
-              </div>
-            </div>
-          </button>
+        {/* 2. 3pace-only Token Heatmap squares (scope=3pace) */}
+        <MobileUsageHeatmapCard
+          api={api}
+          fixedScope="3pace"
+          refreshSignal={heatmapRefreshSeq}
+          provider={selectedHeatmapProvider?.key ?? null}
+          providerLabel={selectedHeatmapProvider?.label ?? null}
+          onSelectProvider={(prov) => setSelectedHeatmapProvider(prov)}
+          onClearProvider={() => setSelectedHeatmapProvider(null)}
+        />
 
-          <button
-            type="button"
-            onClick={onToggleTheme}
-            className="tp-tap"
-            style={{
-              padding: "14px 14px 13px",
-              borderRadius: 20,
-              border: "0.5px solid var(--edge-hairline)",
-              background: "var(--bg-elevated)",
-              boxShadow: "0 4px 18px rgba(0, 0, 0, 0.045), 0 1px 3px rgba(0, 0, 0, 0.025)",
-              color: "var(--m-ink)",
-              display: "flex",
-              flexDirection: "column",
-              alignItems: "flex-start",
-              gap: 10,
-              textAlign: "left",
-            }}
-          >
-            <div style={{ width: "100%", display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-              <span
-                style={{
-                  width: 32,
-                  height: 32,
-                  borderRadius: 10,
-                  background: "var(--m-subtle)",
-                  display: "inline-flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                }}
-              >
-                {theme === "dark" ? <Moon size={16} strokeWidth={1.85} /> : <Sun size={16} strokeWidth={1.85} />}
-              </span>
-              <span
-                style={{
-                  fontSize: 11,
-                  fontWeight: 500,
-                  padding: "2px 8px",
-                  borderRadius: 999,
-                  background: "var(--m-subtle)",
-                  color: "var(--m-ink-2)",
-                }}
-              >
-                切换
-              </span>
-            </div>
-            <div>
-              <div style={{ fontSize: 14, fontWeight: 500, letterSpacing: "-0.015em" }}>外观模式</div>
-              <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 2 }}>
-                当前：{theme === "dark" ? "深色模式" : "浅色模式"}
-              </div>
-            </div>
-          </button>
-        </div>
-
-        {/* 3. 已连接引擎与配额 (Dynamic Connected-Only) */}
+        {/* 3. Logged-In Models + Usage Share */}
         <div
           style={{
             borderRadius: 20,
@@ -1449,316 +1381,6 @@ export function MeTab({
             })
           )}
         </div>
-
-        {/* 3.5 Codex-Style Daily Token Usage Heatmap (supports single-provider drilldown) */}
-        <MobileUsageHeatmapCard
-          api={api}
-          refreshSignal={heatmapRefreshSeq}
-          provider={selectedHeatmapProvider?.key ?? null}
-          providerLabel={selectedHeatmapProvider?.label ?? null}
-          onSelectProvider={(prov) => setSelectedHeatmapProvider(prov)}
-          onClearProvider={() => setSelectedHeatmapProvider(null)}
-        />
-
-        {/* 4. 远程控制（我的 Mac + 好友远程控制权限） */}
-        <div
-          style={{
-            borderRadius: 20,
-            border: "0.5px solid var(--edge-hairline)",
-            background: "var(--bg-elevated)",
-            boxShadow: "0 4px 20px rgba(0, 0, 0, 0.05), 0 1px 3px rgba(0, 0, 0, 0.025)",
-            overflow: "hidden",
-          }}
-        >
-          {/* Header Row: 远程控制 + Toggle Switch + Open Screen */}
-          <div
-            style={{
-              padding: "13px 16px",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 10,
-            }}
-          >
-            <button
-              type="button"
-              onClick={() => setRemoteControlOpen(true)}
-              className="tp-tap"
-              style={{
-                flex: 1,
-                minWidth: 0,
-                padding: 0,
-                border: "none",
-                background: "transparent",
-                color: "var(--m-ink)",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "flex-start",
-                gap: 10,
-                textAlign: "left",
-              }}
-            >
-              <span
-                style={{
-                  width: 32,
-                  height: 32,
-                  borderRadius: 10,
-                  background: "var(--m-subtle)",
-                  display: "inline-flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                  flexShrink: 0,
-                  color: "var(--m-ink)",
-                }}
-              >
-                <Monitor size={16} strokeWidth={1.85} />
-              </span>
-              <span style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 1, minWidth: 0 }}>
-                <span style={{ fontSize: 14, fontWeight: 500, color: "var(--m-ink)" }}>远程控制</span>
-                <span
-                  style={{
-                    fontSize: 11.5,
-                    fontWeight: 400,
-                    color: "var(--m-ink-3)",
-                    overflow: "hidden",
-                    textOverflow: "ellipsis",
-                    whiteSpace: "nowrap",
-                    maxWidth: "100%",
-                  }}
-                >
-                  {macHostName} · {mobileConnectInfo?.remoteControlEnabled ? "点击打开实时画面" : "开启后可远程操控"}
-                </span>
-              </span>
-            </button>
-
-            <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={Boolean(mobileConnectInfo?.remoteControlEnabled)}
-                aria-label="切换 Mac 远程控制开关"
-                disabled={togglingRemoteControl || !api}
-                onClick={() => void handleToggleRemoteControl()}
-                style={{
-                  width: 40,
-                  height: 24,
-                  borderRadius: 999,
-                  border: "0.5px solid var(--edge-hairline)",
-                  background: mobileConnectInfo?.remoteControlEnabled
-                    ? "var(--m-capsule-bg)"
-                    : "var(--m-subtle)",
-                  padding: 2,
-                  display: "inline-flex",
-                  alignItems: "center",
-                  justifyContent: mobileConnectInfo?.remoteControlEnabled ? "flex-end" : "flex-start",
-                  cursor: api ? "pointer" : "default",
-                  opacity: togglingRemoteControl ? 0.55 : 1,
-                  transition: "background-color 160ms ease",
-                }}
-              >
-                <span
-                  style={{
-                    width: 18,
-                    height: 18,
-                    borderRadius: 999,
-                    background: mobileConnectInfo?.remoteControlEnabled
-                      ? "var(--m-capsule-ink)"
-                      : "var(--bg-elevated)",
-                    boxShadow: "0 1px 2px rgba(0, 0, 0, 0.16)",
-                  }}
-                />
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setRemoteControlOpen(true)}
-                className="tp-tap"
-                style={{
-                  height: 28,
-                  minHeight: 28,
-                  padding: "0 10px",
-                  borderRadius: 999,
-                  border: "0.5px solid var(--edge-hairline)",
-                  background: "var(--m-subtle)",
-                  color: "var(--m-ink)",
-                  fontSize: 11.5,
-                  fontWeight: 500,
-                  gap: 3,
-                }}
-              >
-                <span>画面</span>
-                <ChevronRight size={12.5} style={{ color: "var(--m-ink-3)" }} />
-              </button>
-            </div>
-          </div>
-
-          {/* Friend Remote Control Policies (每次审批 / 始终允许 / 禁止) */}
-          {acceptedFriends.length > 0 && (
-            <div className="tp-hairline-t" style={{ padding: "10px 16px 12px" }}>
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  marginBottom: 8,
-                }}
-              >
-                <span style={{ fontSize: 12, fontWeight: 500, color: "var(--m-ink-2)" }}>
-                  好友远程控制权限
-                </span>
-                <span className="tp-tabular" style={{ fontSize: 11, fontWeight: 400, color: "var(--m-ink-3)" }}>
-                  {acceptedFriends.length} 位好友
-                </span>
-              </div>
-              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                {acceptedFriends.map((friend) => {
-                  const currentPolicy: FriendRemoteControlPolicy =
-                    friendPolicyOverrides[friend.id] ?? friend.remoteControlPolicy ?? "off";
-                  const isBusy = busyFriendPolicyId === friend.id;
-                  return (
-                    <div
-                      key={friend.id}
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 10,
-                      }}
-                    >
-                      <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
-                        <PersonAvatar
-                          name={friend.name}
-                          avatarUrl={resolveMediaUrl(friend.avatarUrl, apiBase)}
-                          size={26}
-                          online={friend.status === "online"}
-                        />
-                        <span
-                          style={{
-                            fontSize: 13,
-                            fontWeight: 500,
-                            color: "var(--m-ink)",
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
-                          }}
-                        >
-                          {friend.name}
-                        </span>
-                      </div>
-
-                      <div
-                        style={{
-                          display: "inline-flex",
-                          alignItems: "center",
-                          gap: 2,
-                          padding: 2,
-                          borderRadius: 999,
-                          background: "var(--m-subtle)",
-                          flexShrink: 0,
-                          opacity: isBusy ? 0.6 : 1,
-                        }}
-                      >
-                        {REMOTE_POLICY_OPTIONS.map((opt) => {
-                          const active = currentPolicy === opt.value;
-                          return (
-                            <button
-                              key={opt.value}
-                              type="button"
-                              disabled={isBusy || !api}
-                              onClick={() => void handleSetFriendRemotePolicy(friend.id, opt.value)}
-                              style={{
-                                height: 24,
-                                padding: "0 8px",
-                                borderRadius: 999,
-                                border: "none",
-                                background: active ? "var(--bg-elevated)" : "transparent",
-                                color: active ? "var(--m-ink)" : "var(--m-ink-3)",
-                                boxShadow: active ? "0 1px 2px rgba(0, 0, 0, 0.08)" : "none",
-                                fontSize: 11,
-                                fontWeight: active ? 500 : 400,
-                                cursor: api ? "pointer" : "default",
-                                whiteSpace: "nowrap",
-                              }}
-                            >
-                              {opt.label}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-
-          <button
-            type="button"
-            onClick={() => {
-              if (hasNativeIosBridge) {
-                postNativeBridge({ action: "openHostSetup" });
-              } else {
-                setSettingsOpen(true);
-              }
-            }}
-            className="tp-hairline-t tp-tap"
-            style={{
-              width: "100%",
-              minHeight: 52,
-              padding: "12px 16px",
-              borderLeft: "none",
-              borderRight: "none",
-              borderBottom: "none",
-              background: "transparent",
-              color: "var(--m-ink)",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 10,
-            }}
-          >
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 10, minWidth: 0 }}>
-              <span
-                style={{
-                  width: 32,
-                  height: 32,
-                  borderRadius: 10,
-                  background: "var(--m-subtle)",
-                  display: "inline-flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                  flexShrink: 0,
-                  color: "var(--m-ink-2)",
-                }}
-              >
-                <Wifi size={15.5} strokeWidth={1.9} />
-              </span>
-              <span style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 1 }}>
-                <span style={{ fontSize: 14, fontWeight: 500 }}>远程连接与 Tailscale</span>
-                <span style={{ fontSize: 11.5, fontWeight: 400, color: "var(--m-ink-3)" }}>
-                  {macHostName} · {connectionChannelLabel}
-                </span>
-              </span>
-            </span>
-            <span
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 6,
-                fontSize: 12,
-                fontWeight: 500,
-                color: macOnline ? "var(--status-online)" : "var(--m-ink-3)",
-                flexShrink: 0,
-              }}
-            >
-              <span>{macOnline ? "在线" : "未连接"}</span>
-              <ChevronRight size={15} style={{ color: "var(--m-ink-3)" }} />
-            </span>
-          </button>
-        </div>
-
-        {/* 4b. 自建云端同步（可选） */}
-        <MobileCloudSyncCard snapshot={snapshot} api={api} onRefresh={onRefresh} />
 
         {/* 5. 设置入口 */}
         <div

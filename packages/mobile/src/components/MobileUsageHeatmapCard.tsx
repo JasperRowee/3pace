@@ -97,6 +97,7 @@ export interface MobileUsageHeatmapCardProps {
   provider?: string | null;
   providerLabel?: string | null;
   title?: string;
+  fixedScope?: "all" | "3pace";
   onSelectProvider?: (provider: { key: string; label: string } | null) => void;
   onClearProvider?: () => void;
 }
@@ -107,13 +108,15 @@ export function MobileUsageHeatmapCard({
   provider = null,
   providerLabel = null,
   title,
+  fixedScope,
   onSelectProvider,
   onClearProvider,
 }: MobileUsageHeatmapCardProps) {
   const { locale } = useMobileI18n();
   const isZh = locale.toLowerCase().startsWith("zh");
   const tierLabels = isZh ? TIER_LABELS_ZH : TIER_LABELS_EN;
-  const [scope, setScope] = useState<"all" | "3pace">("all");
+  const [scope, setScope] = useState<"all" | "3pace">(fixedScope ?? "3pace");
+  const effectiveScope = fixedScope ?? scope;
   const [data, setData] = useState<UsageHeatmapResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [selectedDay, setSelectedDay] = useState<UsageHeatmapDay | null>(null);
@@ -125,7 +128,7 @@ export function MobileUsageHeatmapCard({
     if (!api) return;
     setLoading(true);
     try {
-      const res = await api.fetchUsageHeatmap(scope, 140, normalizedProvider);
+      const res = await api.fetchUsageHeatmap(effectiveScope, 140, normalizedProvider);
       if (res) {
         setData(res);
         setSelectedDay((prev) => {
@@ -139,7 +142,7 @@ export function MobileUsageHeatmapCard({
     } finally {
       setLoading(false);
     }
-  }, [api, scope, normalizedProvider]);
+  }, [api, effectiveScope, normalizedProvider]);
 
   useEffect(() => {
     void loadHeatmap();
@@ -174,7 +177,7 @@ export function MobileUsageHeatmapCard({
     const el = scrollerRef.current;
     if (!el || weeks.length === 0) return;
     el.scrollLeft = el.scrollWidth;
-  }, [weeks.length, scope, normalizedProvider]);
+  }, [weeks.length, effectiveScope, normalizedProvider]);
 
   const summary = data?.summary;
 
@@ -299,46 +302,66 @@ export function MobileUsageHeatmapCard({
           </div>
         </div>
 
-        <div
-          style={{
-            display: "inline-flex",
-            padding: 2,
-            borderRadius: 999,
-            background: "var(--m-subtle)",
-            border: "0.5px solid var(--m-hairline)",
-            flexShrink: 0,
-          }}
-        >
-          {(
-            [
-              { id: "all", label: "本机全部" },
-              { id: "3pace", label: "仅 3pace" },
-            ] as const
-          ).map((opt) => {
-            const active = scope === opt.id;
-            return (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() => setScope(opt.id)}
-                style={{
-                  height: 24,
-                  padding: "0 9px",
-                  borderRadius: 999,
-                  border: "none",
-                  background: active ? "var(--m-capsule-bg)" : "transparent",
-                  color: active ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
-                  fontSize: 11,
-                  fontWeight: active ? 500 : 400,
-                  cursor: "pointer",
-                  whiteSpace: "nowrap",
-                }}
-              >
-                {opt.label}
-              </button>
-            );
-          })}
-        </div>
+        {fixedScope ? (
+          <span
+            style={{
+              height: 22,
+              padding: "0 8px",
+              borderRadius: 999,
+              background: "var(--m-subtle)",
+              border: "0.5px solid var(--m-hairline)",
+              color: "var(--m-ink-3)",
+              fontSize: 10.5,
+              fontWeight: 500,
+              display: "inline-flex",
+              alignItems: "center",
+              flexShrink: 0,
+            }}
+          >
+            仅 3pace
+          </span>
+        ) : (
+          <div
+            style={{
+              display: "inline-flex",
+              padding: 2,
+              borderRadius: 999,
+              background: "var(--m-subtle)",
+              border: "0.5px solid var(--m-hairline)",
+              flexShrink: 0,
+            }}
+          >
+            {(
+              [
+                { id: "all", label: "本机全部" },
+                { id: "3pace", label: "仅 3pace" },
+              ] as const
+            ).map((opt) => {
+              const active = effectiveScope === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setScope(opt.id)}
+                  style={{
+                    height: 24,
+                    padding: "0 9px",
+                    borderRadius: 999,
+                    border: "none",
+                    background: active ? "var(--m-capsule-bg)" : "transparent",
+                    color: active ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
+                    fontSize: 11,
+                    fontWeight: active ? 500 : 400,
+                    cursor: "pointer",
+                    whiteSpace: "nowrap",
+                  }}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* Effective Token (Input+Output) vs Cache Read Split */}

@@ -57,6 +57,14 @@ import {
   submitArenaV2HumanScores,
 } from "./ai/model-lab-arena.ts";
 import { resolveThreadExecutionWorkspace, runSinglePrompt, stopThreadAiRun } from "./ai/runner.ts";
+import {
+  compileAndDispatchWorkflow,
+  patchProposedWorkflow,
+  proposeWorkflow,
+  startProposedWorkflow,
+  steerWorkflow,
+  stopWorkflow,
+} from "./runtime/workflow-compiler.ts";
 import { saveUploadedAttachment } from "./attachments.ts";
 import { dispatchMiniAppDomCommand, type MiniAppDomAction } from "./tool-miniapp-ops.ts";
 import { dispatchBotToThread, postThreadMessage, pushMessageToP2pIfRegistered, unlockThreadOneShotGreenlight } from "./chat-engine.ts";
@@ -1413,7 +1421,10 @@ export async function handleExtendedMutationRoute(
     };
   }
 
-  if (method === "POST" && pathname === "/api/internal/collab/coordinate") {
+  if (
+    method === "POST" &&
+    (pathname === "/api/internal/collab/coordinate" || pathname === "/api/internal/collab/coordinate-bots")
+  ) {
     const parentThreadId = typeof body.parentThreadId === "string" ? body.parentThreadId.trim() : "";
     const fromBotId = typeof body.fromBotId === "string" ? body.fromBotId.trim() : "";
     const botIds = Array.isArray(body.botIds)
@@ -1424,6 +1435,8 @@ export async function handleExtendedMutationRoute(
     const message = typeof body.message === "string" ? body.message : "";
     const groupId = typeof body.groupId === "string" && body.groupId.trim() ? body.groupId.trim() : undefined;
     const hopDepth = typeof body.hopDepth === "number" && Number.isFinite(body.hopDepth) ? body.hopDepth : undefined;
+    const target = body.target === "front" || body.target === "worker" ? body.target : undefined;
+    const triggerAsync = typeof body.triggerAsync === "boolean" ? body.triggerAsync : undefined;
 
     const result = createAssignments(store, {
       parentThreadId,
@@ -1432,8 +1445,84 @@ export async function handleExtendedMutationRoute(
       message,
       groupId,
       hopDepth,
+      target,
+      triggerAsync,
     });
     return { handled: true, status: result.ok ? 200 : 400, payload: result };
+  }
+
+  // v0.6.6 Free Workflow Compiler + Discussion Propose + Live Barge-In Steer/Stop
+  if (
+    method === "POST" &&
+    (pathname === "/api/internal/workflow/compile-and-dispatch" ||
+      pathname === "/api/workflows/compile-and-dispatch")
+  ) {
+    const threadId = typeof body.threadId === "string" ? body.threadId.trim() : "";
+    const botId = typeof body.botId === "string" && body.botId.trim() ? body.botId.trim() : undefined;
+    const spec =
+      body.spec && typeof body.spec === "object"
+        ? body.spec
+        : body.workflow && typeof body.workflow === "object"
+          ? body.workflow
+          : body;
+    const res = compileAndDispatchWorkflow(store, {
+      threadId,
+      botId,
+      spec,
+      forceExecute: body.forceExecute === true,
+      triggerAsync: typeof body.triggerAsync === "boolean" ? body.triggerAsync : undefined,
+    });
+    return { handled: true, status: res.status, payload: res };
+  }
+
+  if (method === "POST" && pathname === "/api/internal/workflow/propose") {
+    const threadId = typeof body.threadId === "string" ? body.threadId.trim() : "";
+    const botId = typeof body.botId === "string" && body.botId.trim() ? body.botId.trim() : undefined;
+    const spec =
+      body.spec && typeof body.spec === "object"
+        ? body.spec
+        : body.workflow && typeof body.workflow === "object"
+          ? body.workflow
+          : body;
+    const res = proposeWorkflow(store, { threadId, botId, spec });
+    return { handled: true, status: res.status, payload: res };
+  }
+
+  const patchProposedParams = method === "PATCH" ? matchPath(pathname, "/api/workflows/proposed/:taskLineId") : null;
+  if (patchProposedParams?.taskLineId) {
+    const res = patchProposedWorkflow(store, patchProposedParams.taskLineId, body);
+    return { handled: true, status: res.status, payload: res };
+  }
+
+  const startProposedParams =
+    method === "POST" ? matchPath(pathname, "/api/workflows/proposed/:taskLineId/start") : null;
+  if (startProposedParams?.taskLineId) {
+    const res = startProposedWorkflow(store, startProposedParams.taskLineId, {
+      triggerAsync: typeof body.triggerAsync === "boolean" ? body.triggerAsync : undefined,
+    });
+    return { handled: true, status: res.status, payload: res };
+  }
+
+  if (method === "POST" && pathname === "/api/internal/workflow/steer") {
+    const threadId = typeof body.threadId === "string" ? body.threadId.trim() : "";
+    const taskLineId =
+      typeof body.taskLineId === "string" && body.taskLineId.trim() ? body.taskLineId.trim() : undefined;
+    const botId = typeof body.botId === "string" && body.botId.trim() ? body.botId.trim() : undefined;
+    const instruction = typeof body.instruction === "string" ? body.instruction : "";
+    const addSteps = Array.isArray(body.addSteps)
+      ? (body.addSteps as Array<{ title: string; instruction?: string; role?: string }>)
+      : undefined;
+    const res = steerWorkflow(store, { threadId, taskLineId, botId, instruction, addSteps });
+    return { handled: true, status: res.status, payload: res };
+  }
+
+  if (method === "POST" && pathname === "/api/internal/workflow/stop") {
+    const threadId = typeof body.threadId === "string" ? body.threadId.trim() : undefined;
+    const taskLineId =
+      typeof body.taskLineId === "string" && body.taskLineId.trim() ? body.taskLineId.trim() : undefined;
+    const botId = typeof body.botId === "string" && body.botId.trim() ? body.botId.trim() : undefined;
+    const res = stopWorkflow(store, { threadId, taskLineId, botId });
+    return { handled: true, status: res.status, payload: res };
   }
 
   if (method === "POST" && pathname === "/api/internal/collab/spawn-workers") {
@@ -2155,11 +2244,13 @@ export async function handleExtendedMutationRoute(
     }
 
     if (fromBot) {
+      const target = body.target === "front" || body.target === "worker" ? body.target : undefined;
       const dispatchRes = dispatchBotToThread(store, {
         fromBotId: fromBot.id,
         targetGroupId: targetGroup.id,
         text: message,
         workMode: "chat",
+        ...(target ? { target } : {}),
       });
       if (dispatchRes.ok) {
         return { handled: true, status: 200, payload: dispatchRes };

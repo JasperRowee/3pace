@@ -1,12 +1,13 @@
 import {
-  AVATAR_COLORS,
-  GROK_PICKABLE_SHAPES,
-  THREE_PACE_SHAPE_LABELS,
+  LIVING_PALETTE_IDS,
+  LIVING_PATTERNS,
+  THREE_PACE_SHAPES,
   detectModelFamily,
+  encodeLivingAvatarSpec,
   type AiEngineId,
   type EngineAccountStatus,
 } from "@3pace/shared";
-import { BotAvatar, Button, botInk, cn } from "@3pace/ui";
+import { Button, LivingAvatarEditor, cn } from "@3pace/ui";
 import { AlertCircle, Check, Dices } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { desktopApi } from "../../lib/api.ts";
@@ -29,7 +30,13 @@ function pickRandom<T>(list: readonly T[], exclude?: T): T {
   return picked;
 }
 
-const SHAPE_LABELS: Record<string, string> = THREE_PACE_SHAPE_LABELS;
+function randomLivingShape(): string {
+  return encodeLivingAvatarSpec({
+    shape: pickRandom(THREE_PACE_SHAPES),
+    pattern: pickRandom(LIVING_PATTERNS),
+    glasses: Math.random() < 0.2,
+  });
+}
 
 interface DynamicBrandMeta {
   id: string;
@@ -102,9 +109,8 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
   const { snapshot, refreshSnapshot } = useAppState();
   const [name, setName] = useState(() => pickUniqueBotName(snapshot));
   const [title, setTitle] = useState("");
-  const [shape, setShape] = useState<string>(() => pickRandom(GROK_PICKABLE_SHAPES));
-  const [color, setColor] = useState<string>(() => pickRandom(AVATAR_COLORS));
-  const [pokeKey, setPokeKey] = useState(0);
+  const [shape, setShape] = useState<string>(() => randomLivingShape());
+  const [color, setColor] = useState<string>(() => pickRandom(LIVING_PALETTE_IDS));
 
   const [engines, setEngines] = useState<EngineAccountStatus[]>([]);
   const [enginesLoaded, setEnginesLoaded] = useState(false);
@@ -279,12 +285,6 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
     }
   };
 
-  const randomizeLook = () => {
-    setShape((prev) => pickRandom(GROK_PICKABLE_SHAPES, prev));
-    setColor((prev) => pickRandom(AVATAR_COLORS, prev));
-    setPokeKey((k) => k + 1);
-  };
-
   const handleSubmit = async (e?: React.FormEvent) => {
     e?.preventDefault();
     const trimmed = name.trim();
@@ -318,68 +318,52 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
 
   return (
     <form id={formId} onSubmit={(e) => void handleSubmit(e)} className="flex flex-col gap-4">
-      {/* Top: Live Avatar + Name (collision-free) & Role */}
-      <div className="flex items-start gap-4">
-        <button
-          type="button"
-          onClick={() => setPokeKey((k) => k + 1)}
-          title="点一下互动"
-          className="tp-press flex h-[74px] w-[74px] shrink-0 items-center justify-center rounded-[16px] border border-[#EBECEF] bg-white transition-colors hover:border-[#D1D5DB] [.dark_&]:border-[var(--edge-hairline)] [.dark_&]:bg-[var(--bg-elevated)]"
-        >
-          <BotAvatar
-            bot={{ id: `preview-${shape}-${color}`, name: name || "Bot", avatarShape: shape, avatarColor: color }}
-            size={58}
-            motion="customize"
-            motionKey={`${shape}-${color}-${pokeKey}`}
-          />
-        </button>
-
-        <div className="flex min-w-0 flex-1 flex-col gap-2">
-          <div className="flex flex-col gap-1">
-            <div className="flex items-center gap-1.5">
-              <input
-                autoFocus
-                value={name}
-                maxLength={28}
-                onChange={(e) => setName(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.nativeEvent.isComposing) void handleSubmit();
-                }}
-                placeholder="输入名称"
-                className={cn(
-                  CRISP_INPUT_CLS,
-                  "h-9 min-w-0 flex-1 text-[14px]",
-                  nameConflict && "border-[#dc2626] focus:border-[#dc2626]",
-                )}
-              />
-              <Button
-                size="sm"
-                variant="secondary"
-                onClick={() => setName((prev) => pickUniqueBotName(snapshot, undefined, prev))}
-                title="随机换一个不重名的英文名"
-              >
-                <Dices size={13.5} /> 随机名
-              </Button>
-            </div>
-            {nameConflict ? (
-              <div
-                className="flex items-center gap-1 px-0.5"
-                style={{ fontSize: 11.5, color: "var(--status-danger, #dc2626)" }}
-              >
-                <AlertCircle size={12} className="shrink-0" />
-                <span>与{nameConflict}重名，请换一个名字</span>
-              </div>
-            ) : null}
+      {/* Top: Name (collision-free) & Role */}
+      <div className="flex flex-col gap-2">
+        <div className="flex flex-col gap-1">
+          <div className="flex items-center gap-1.5">
+            <input
+              autoFocus
+              value={name}
+              maxLength={28}
+              onChange={(e) => setName(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.nativeEvent.isComposing) void handleSubmit();
+              }}
+              placeholder="输入名称"
+              className={cn(
+                CRISP_INPUT_CLS,
+                "h-9 min-w-0 flex-1 text-[14px]",
+                nameConflict && "border-[#dc2626] focus:border-[#dc2626]",
+              )}
+            />
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => setName((prev) => pickUniqueBotName(snapshot, undefined, prev))}
+              title="随机换一个不重名的英文名"
+            >
+              <Dices size={13.5} /> 随机名
+            </Button>
           </div>
-
-          <input
-            value={title}
-            maxLength={48}
-            onChange={(e) => setTitle(e.target.value)}
-            placeholder="简短描述职责（选填，例如：架构师 / 产品助理）"
-            className={cn(CRISP_INPUT_CLS, "h-[34px] text-[13px]")}
-          />
+          {nameConflict ? (
+            <div
+              className="flex items-center gap-1 px-0.5"
+              style={{ fontSize: 11.5, color: "var(--status-danger, #dc2626)" }}
+            >
+              <AlertCircle size={12} className="shrink-0" />
+              <span>与{nameConflict}重名，请换一个名字</span>
+            </div>
+          ) : null}
         </div>
+
+        <input
+          value={title}
+          maxLength={48}
+          onChange={(e) => setTitle(e.target.value)}
+          placeholder="简短描述职责（选填，例如：架构师 / 产品助理）"
+          className={cn(CRISP_INPUT_CLS, "h-[34px] text-[13px]")}
+        />
       </div>
 
       {/* Model Selector: Dynamic Connected-Only Pure-White Panel */}
@@ -475,88 +459,16 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
         </div>
       ) : null}
 
-      {/* Direct Expanded 3D Mascot Appearance Picker (All 24 Shapes with Chinese Labels + Color Swatches) */}
-      <div className="flex flex-col rounded-[12px] border border-[#EBECEF] bg-white [.dark_&]:border-[var(--edge-hairline)] [.dark_&]:bg-[var(--bg-elevated)]">
-        <div className="flex items-center justify-between gap-2 px-3 py-2">
-          <div className="flex min-w-0 items-center gap-2">
-            <BotAvatar
-              bot={{ id: `mini-${shape}-${color}`, avatarShape: shape, avatarColor: color }}
-              size={24}
-              staticOnly
-            />
-            <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ background: botInk(color) }} />
-            <span className="truncate" style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
-              形象 · {SHAPE_LABELS[shape] ?? "小熊"}
-            </span>
-          </div>
-
-          <Button size="xs" variant="ghost" onClick={randomizeLook}>
-            <Dices size={12.5} /> 随机形象
-          </Button>
-        </div>
-
-        <div className="flex flex-col gap-2.5 border-t border-[#EBECEF] px-3 pt-2.5 pb-3 [.dark_&]:border-[var(--edge-hairline)]">
-          <div className="grid grid-cols-6 gap-1.5">
-            {GROK_PICKABLE_SHAPES.map((itemShape) => {
-              const picked = shape === itemShape;
-              const shapeLabel = SHAPE_LABELS[itemShape] ?? itemShape;
-              return (
-                <button
-                  key={itemShape}
-                  type="button"
-                  title={shapeLabel}
-                  aria-label={shapeLabel}
-                  aria-pressed={picked}
-                  onClick={() => {
-                    setShape(itemShape);
-                    setPokeKey((k) => k + 1);
-                  }}
-                  className={cn(
-                    "tp-press flex cursor-pointer flex-col items-center justify-center gap-0.5 rounded-[10px] border px-1 py-1.5 transition-colors",
-                    picked
-                      ? "border-[#111315] bg-[#F7F8FA] text-[var(--ink-primary)] [.dark_&]:border-[var(--ink-primary)] [.dark_&]:bg-[var(--bg-canvas)]"
-                      : "border-transparent bg-transparent text-[var(--ink-tertiary)] hover:border-[#EBECEF] hover:bg-[#FAFAFB] hover:text-[var(--ink-primary)] [.dark_&]:hover:border-[var(--edge-hairline)] [.dark_&]:hover:bg-[var(--bg-hover)]",
-                  )}
-                >
-                  <BotAvatar
-                    bot={{ id: `pick-${itemShape}-${color}`, avatarShape: itemShape, avatarColor: color }}
-                    size={24}
-                    staticOnly
-                  />
-                  <span className="max-w-full truncate text-[10.5px] leading-tight font-medium">
-                    {shapeLabel}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-1.5 pt-1">
-            {AVATAR_COLORS.map((itemColor) => {
-              const picked = color === itemColor;
-              return (
-                <button
-                  key={itemColor}
-                  type="button"
-                  aria-label={itemColor}
-                  aria-pressed={picked}
-                  onClick={() => {
-                    setColor(itemColor);
-                    setPokeKey((k) => k + 1);
-                  }}
-                  className="tp-press h-5 w-5 cursor-pointer rounded-full transition-transform hover:scale-110"
-                  style={{
-                    background: botInk(itemColor),
-                    boxShadow: picked
-                      ? "0 0 0 1.5px var(--bg-canvas), 0 0 0 3px var(--ink-primary)"
-                      : "inset 0 0 0 0.5px rgba(0,0,0,0.12)",
-                  }}
-                />
-              );
-            })}
-          </div>
-        </div>
-      </div>
+      {/* Living Shapes Compact Avatar Editor */}
+      <LivingAvatarEditor
+        compact
+        seed="create-bot-preview"
+        name={name.trim() || "Bot"}
+        shape={shape}
+        color={color}
+        onChangeShape={setShape}
+        onChangeColor={setColor}
+      />
     </form>
   );
 }

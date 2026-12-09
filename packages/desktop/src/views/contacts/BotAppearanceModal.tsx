@@ -1,13 +1,13 @@
 import {
-  AVATAR_COLORS,
-  GROK_PICKABLE_SHAPES,
-  THREE_PACE_SHAPE_LABELS,
+  encodeLivingAvatarSpec,
+  parseLivingAvatarSpec,
   type Bot,
+  type BotAvatarCrop,
   type MausState,
 } from "@3pace/shared";
-import { BotAvatar, Button, Modal, botInk, botLook } from "@3pace/ui";
-import { AlertCircle, Check, Dices, Sparkles } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { BotAvatar, Button, LivingAvatarEditor, Modal } from "@3pace/ui";
+import { AlertCircle, Camera, Image as ImageIcon, Sparkles, Trash2 } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useAppState } from "../../state/AppStateContext.tsx";
 import { checkNameConflict, pickUniqueBotName } from "./nameRegistry.ts";
 
@@ -23,13 +23,59 @@ export const BOT_PREVIEW_EXPRESSIONS: ReadonlyArray<{ id: MausState; label: stri
   { id: "sleeping", label: "安静休眠" },
 ];
 
-const SHAPE_LABELS: Record<string, string> = THREE_PACE_SHAPE_LABELS;
+type AppearanceTab = "living" | "photo";
+type PhotoCrop = Exclude<BotAvatarCrop, "mascot">;
 
-function pickRandomExcept<T>(items: readonly T[], current: T): T {
-  if (items.length <= 1) return items[0]!;
-  const candidates = items.filter((item) => item !== current);
-  const pool = candidates.length > 0 ? candidates : items;
-  return pool[Math.floor(Math.random() * pool.length)]!;
+const PHOTO_CROP_OPTIONS: ReadonlyArray<{ id: PhotoCrop; label: string }> = [
+  { id: "circle", label: "圆形" },
+  { id: "rounded", label: "圆角" },
+  { id: "square", label: "方形" },
+];
+
+async function resizeAvatarFile(file: File, targetSize = 256): Promise<string> {
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error("无法读取所选图片"));
+      el.src = objectUrl;
+    });
+    const canvas = document.createElement("canvas");
+    canvas.width = targetSize;
+    canvas.height = targetSize;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("画布初始化失败");
+
+    const w = img.naturalWidth || img.width;
+    const h = img.naturalHeight || img.height;
+    const srcSide = Math.min(w, h);
+    const sx = Math.max(0, Math.floor((w - srcSide) / 2));
+    const sy = Math.max(0, Math.floor((h - srcSide) / 2));
+
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, targetSize, targetSize);
+    ctx.drawImage(img, sx, sy, srcSide, srcSide, 0, 0, targetSize, targetSize);
+
+    const webp = canvas.toDataURL("image/webp", 0.84);
+    if (webp.startsWith("data:image/webp")) {
+      return webp;
+    }
+    return canvas.toDataURL("image/jpeg", 0.84);
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
+function hasCustomPhoto(bot: Bot): boolean {
+  return Boolean(bot.avatarUrl && bot.avatarCrop && bot.avatarCrop !== "mascot");
+}
+
+function initialPhotoCrop(bot: Bot): PhotoCrop {
+  if (bot.avatarCrop === "circle" || bot.avatarCrop === "rounded" || bot.avatarCrop === "square") {
+    return bot.avatarCrop;
+  }
+  return "rounded";
 }
 
 export function BotAppearanceModal({
@@ -46,14 +92,30 @@ export function BotAppearanceModal({
   onSave: (patch: Partial<Bot>) => Promise<void>;
 }) {
   const { snapshot } = useAppState();
-  const initialLook = useMemo(() => botLook(bot), [bot]);
+  const initialSpec = useMemo(
+    () => parseLivingAvatarSpec(bot.avatarShape, bot.avatarColor, bot.id),
+    [bot.avatarShape, bot.avatarColor, bot.id],
+  );
 
+  const [activeTab, setActiveTab] = useState<AppearanceTab>(() =>
+    hasCustomPhoto(bot) ? "photo" : "living",
+  );
   const [draftName, setDraftName] = useState(bot.name);
   const [draftTitle, setDraftTitle] = useState(bot.title);
-  const [draftShape, setDraftShape] = useState<string>(initialLook.shape);
-  const [draftColor, setDraftColor] = useState<string>(bot.avatarColor ?? initialLook.color);
-  const [motionKey, setMotionKey] = useState(0);
+  const [draftShape, setDraftShape] = useState<string>(() =>
+    encodeLivingAvatarSpec({
+      shape: initialSpec.shape,
+      pattern: initialSpec.pattern,
+      glasses: initialSpec.glasses,
+    }),
+  );
+  const [draftColor, setDraftColor] = useState<string>(initialSpec.paletteId);
+  const [draftAvatarUrl, setDraftAvatarUrl] = useState<string | null>(bot.avatarUrl ?? null);
+  const [draftCrop, setDraftCrop] = useState<PhotoCrop>(() => initialPhotoCrop(bot));
+  const [photoError, setPhotoError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+
+  const photoInputRef = useRef<HTMLInputElement | null>(null);
 
   const nameConflict = useMemo(
     () => checkNameConflict(draftName, snapshot, bot.id),
@@ -63,41 +125,56 @@ export function BotAppearanceModal({
   // Reset draft strictly when modal opens or target bot changes
   useEffect(() => {
     if (!open) return;
-    const look = botLook(bot);
+    const spec = parseLivingAvatarSpec(bot.avatarShape, bot.avatarColor, bot.id);
+    setActiveTab(hasCustomPhoto(bot) ? "photo" : "living");
     setDraftName(bot.name);
     setDraftTitle(bot.title);
-    setDraftShape(look.shape);
-    setDraftColor(bot.avatarColor ?? look.color);
-    setMotionKey((k) => k + 1);
+    setDraftShape(
+      encodeLivingAvatarSpec({
+        shape: spec.shape,
+        pattern: spec.pattern,
+        glasses: spec.glasses,
+      }),
+    );
+    setDraftColor(spec.paletteId);
+    setDraftAvatarUrl(bot.avatarUrl ?? null);
+    setDraftCrop(initialPhotoCrop(bot));
+    setPhotoError(null);
     setSaving(false);
     // Intentionally reset only on open / bot.id transition so draft stays 100% isolated while editing
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, bot.id]);
-
-  const handleRandomizeAppearance = () => {
-    const nextShape = pickRandomExcept(GROK_PICKABLE_SHAPES, draftShape as (typeof GROK_PICKABLE_SHAPES)[number]);
-    const nextColor = pickRandomExcept(AVATAR_COLORS, draftColor);
-    setDraftShape(nextShape);
-    setDraftColor(nextColor);
-    setMotionKey((k) => k + 1);
-  };
 
   const handleRandomizeName = () => {
     const picked = pickUniqueBotName(snapshot, bot.id, draftName);
     setDraftName(picked);
   };
 
+  const handlePhotoPicked = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    setPhotoError(null);
+    try {
+      const resized = await resizeAvatarFile(file, 256);
+      setDraftAvatarUrl(resized);
+    } catch (err) {
+      setPhotoError(err instanceof Error ? err.message : "图片处理失败，请换一张重试");
+    }
+  };
+
   const handleConfirmSave = async () => {
     if (saving || nameConflict) return;
     setSaving(true);
     try {
+      const usePhoto = activeTab === "photo" && Boolean(draftAvatarUrl);
       await onSave({
         name: draftName.trim() || bot.name,
         title: draftTitle.trim() || bot.title,
-        avatarUrl: null,
+        avatarUrl: usePhoto ? draftAvatarUrl : null,
         avatarShape: draftShape,
         avatarColor: draftColor,
-        avatarCrop: "mascot",
+        avatarCrop: usePhoto ? draftCrop : "mascot",
         mascotExpression: "idle",
       });
       onClose();
@@ -106,17 +183,17 @@ export function BotAppearanceModal({
     }
   };
 
-  const previewBot = useMemo(
+  const photoPreviewBot = useMemo(
     () => ({
       id: bot.id,
       name: draftName.trim() || bot.name,
-      avatarUrl: null,
+      avatarUrl: draftAvatarUrl,
       avatarShape: draftShape,
       avatarColor: draftColor,
-      avatarCrop: "mascot" as const,
+      avatarCrop: draftAvatarUrl ? draftCrop : ("mascot" as const),
       mascotExpression: "idle" as const,
     }),
-    [bot.id, bot.name, draftName, draftShape, draftColor],
+    [bot.id, bot.name, draftName, draftAvatarUrl, draftShape, draftColor, draftCrop],
   );
 
   return (
@@ -125,7 +202,7 @@ export function BotAppearanceModal({
       onClose={onClose}
       title="自定义形象与名称"
       subtitle="在点击「确定保存」之前，通讯录与聊天中的原有名字、颜色与形态均保持不变。"
-      widthClass="max-w-[600px]"
+      widthClass="max-w-[640px]"
       footer={
         <>
           <Button variant="ghost" onClick={onClose} disabled={saving}>
@@ -142,61 +219,20 @@ export function BotAppearanceModal({
       }
     >
       <div className="flex flex-col gap-4">
-        {/* Top Live 64px Preview + Magic Randomize Actions */}
-        <div
-          className="flex flex-wrap items-center justify-between gap-4 rounded-[14px] p-4"
-          style={{
-            background: "var(--bg-subtle)",
-            border: "0.5px solid var(--edge-hairline)",
-          }}
-        >
-          <div className="flex min-w-0 items-center gap-4">
-            <div
-              className="flex h-[76px] w-[76px] shrink-0 items-center justify-center rounded-[18px]"
-              style={{
-                background: "var(--bg-card)",
-                border: "0.5px solid var(--edge-hairline)",
-                boxShadow: "var(--shadow-xs)",
-              }}
-            >
-              <BotAvatar
-                bot={previewBot}
-                size={64}
-                state="idle"
-                motion="customize"
-                motionKey={motionKey}
-                followPointer
-              />
-            </div>
-            <div className="min-w-0">
-              <div className="truncate" style={{ fontSize: 16.5, fontWeight: 550, color: "var(--ink-primary)" }}>
-                {draftName.trim() || bot.name}
-              </div>
-              <div className="mt-0.5 truncate" style={{ fontSize: 12.5, color: "var(--ink-tertiary)" }}>
-                {draftTitle.trim() || bot.title || "AI 成员"} · {SHAPE_LABELS[draftShape] ?? draftShape}
-              </div>
-              <div className="mt-1" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
-                草稿预览中 · 原名「{bot.name}」
-              </div>
-            </div>
-          </div>
-
-          <div className="flex shrink-0 flex-wrap items-center gap-2">
-            <Button size="sm" variant="secondary" onClick={handleRandomizeAppearance}>
-              <Dices size={13.5} />
-              随机形象
-            </Button>
-            <Button size="sm" variant="secondary" onClick={handleRandomizeName}>
-              <Sparkles size={13.5} />
-              随机名字
-            </Button>
-          </div>
-        </div>
-
         {/* Name & Title Inputs */}
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <label className="flex flex-col gap-1">
-            <span style={{ fontSize: 12, fontWeight: 550, color: "var(--ink-secondary)" }}>Bot 名字</span>
+            <div className="flex items-center justify-between gap-2">
+              <span style={{ fontSize: 12, fontWeight: 550, color: "var(--ink-secondary)" }}>Bot 名字</span>
+              <button
+                type="button"
+                onClick={handleRandomizeName}
+                className="tp-press inline-flex cursor-pointer items-center gap-1 rounded-[7px] border-0 bg-transparent px-1.5 py-0.5 text-[11px] font-medium text-[var(--ink-tertiary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+              >
+                <Sparkles size={11.5} />
+                <span>随机名字</span>
+              </button>
+            </div>
             <input
               type="text"
               value={draftName}
@@ -231,85 +267,155 @@ export function BotAppearanceModal({
           </label>
         </div>
 
-        {/* Color Swatches */}
-        <div className="flex flex-col gap-2">
-          <span style={{ fontSize: 12, fontWeight: 550, color: "var(--ink-secondary)" }}>角色识别色</span>
-          <div className="flex flex-wrap items-center gap-2">
-            {AVATAR_COLORS.map((cId) => {
-              const active = draftColor === cId;
-              const hex = botInk(cId);
-              return (
-                <button
-                  key={cId}
-                  type="button"
-                  title={cId}
-                  aria-label={`颜色 ${cId}`}
-                  onClick={() => {
-                    setDraftColor(cId);
-                    setMotionKey((k) => k + 1);
-                  }}
-                  className="tp-press flex items-center justify-center transition-transform"
-                  style={{
-                    width: 24,
-                    height: 24,
-                    borderRadius: "50%",
-                    background: hex,
-                    border: active ? "2px solid var(--ink-primary)" : "1px solid var(--edge-hairline)",
-                    transform: active ? "scale(1.12)" : "none",
-                    color: "#ffffff",
-                  }}
-                >
-                  {active ? <Check size={11.5} strokeWidth={2.8} /> : null}
-                </button>
-              );
-            })}
-          </div>
+        {/* 2-Tab Switch: 活色块形象 | 自定义照片 */}
+        <div
+          role="tablist"
+          aria-label="形象类型"
+          className="grid grid-cols-2 gap-1 rounded-[11px] p-1"
+          style={{
+            background: "var(--bg-subtle)",
+            border: "0.5px solid var(--edge-hairline)",
+          }}
+        >
+          {(
+            [
+              { id: "living", label: "活色块形象" },
+              { id: "photo", label: "自定义照片" },
+            ] as const
+          ).map((tab) => {
+            const active = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => setActiveTab(tab.id)}
+                className="tp-press cursor-pointer rounded-[8px] border-0 py-1.5 text-[12.5px] transition-all"
+                style={{
+                  background: active ? "var(--bg-canvas)" : "transparent",
+                  color: active ? "var(--ink-primary)" : "var(--ink-tertiary)",
+                  fontWeight: active ? 600 : 500,
+                  boxShadow: active ? "var(--shadow-xs)" : "none",
+                }}
+              >
+                {tab.label}
+              </button>
+            );
+          })}
         </div>
 
-        {/* Visual Shape Thumbnails */}
-        <div className="flex flex-col gap-2">
-          <span style={{ fontSize: 12, fontWeight: 550, color: "var(--ink-secondary)" }}>形态轮廓</span>
-          <div className="grid max-h-[210px] grid-cols-6 gap-2 overflow-y-auto pr-1 sm:grid-cols-8">
-            {GROK_PICKABLE_SHAPES.map((shape) => {
-              const active = draftShape === shape;
-              const shapeLabel = SHAPE_LABELS[shape] ?? shape;
-              return (
-                <button
-                  key={shape}
-                  type="button"
-                  title={shapeLabel}
-                  aria-label={shapeLabel}
+        {activeTab === "living" ? (
+          <LivingAvatarEditor
+            seed={bot.id}
+            name={draftName.trim() || bot.name}
+            shape={draftShape}
+            color={draftColor}
+            onChangeShape={setDraftShape}
+            onChangeColor={setDraftColor}
+          />
+        ) : (
+          <div
+            className="flex flex-col items-center gap-4 rounded-[16px] p-5"
+            style={{
+              background: "var(--bg-panel, var(--bg-subtle))",
+              border: "1px solid var(--edge-hairline)",
+            }}
+          >
+            <div
+              className="flex h-[128px] w-[128px] items-center justify-center rounded-[22px]"
+              style={{
+                background: "var(--bg-canvas)",
+                border: "1px solid var(--edge-hairline)",
+                boxShadow: "var(--shadow-xs)",
+              }}
+            >
+              {draftAvatarUrl ? (
+                <BotAvatar bot={photoPreviewBot} size={108} title={null} />
+              ) : (
+                <div className="flex flex-col items-center gap-1.5 text-[var(--ink-muted)]">
+                  <ImageIcon size={28} strokeWidth={1.6} />
+                  <span style={{ fontSize: 11.5 }}>未上传照片</span>
+                </div>
+              )}
+            </div>
+
+            <input
+              ref={photoInputRef}
+              type="file"
+              accept="image/*"
+              className="hidden"
+              onChange={(e) => void handlePhotoPicked(e)}
+            />
+
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              <Button size="sm" variant="secondary" onClick={() => photoInputRef.current?.click()}>
+                <Camera size={13.5} />
+                <span>{draftAvatarUrl ? "更换照片" : "上传照片"}</span>
+              </Button>
+              {draftAvatarUrl ? (
+                <Button
+                  size="sm"
+                  variant="ghost"
                   onClick={() => {
-                    setDraftShape(shape);
-                    setMotionKey((k) => k + 1);
-                  }}
-                  className="tp-press flex h-[48px] w-full items-center justify-center rounded-[12px] transition-all"
-                  style={{
-                    background: active ? "var(--bg-subtle)" : "var(--bg-card)",
-                    border: active
-                      ? "1.5px solid var(--ink-primary)"
-                      : "0.5px solid var(--edge-hairline)",
-                    boxShadow: active ? "var(--shadow-xs)" : "none",
+                    setDraftAvatarUrl(null);
+                    setPhotoError(null);
                   }}
                 >
-                  <BotAvatar
-                    bot={{
-                      id: `shape_preview_${shape}`,
-                      name: shapeLabel,
-                      avatarUrl: null,
-                      avatarShape: shape,
-                      avatarColor: draftColor,
-                      avatarCrop: "mascot",
-                      mascotExpression: "idle",
-                    }}
-                    size={32}
-                    state="idle"
-                  />
-                </button>
-              );
-            })}
+                  <Trash2 size={13.5} />
+                  <span>移除照片</span>
+                </Button>
+              ) : null}
+            </div>
+
+            {draftAvatarUrl ? (
+              <div className="flex items-center gap-2">
+                <span style={{ fontSize: 12, color: "var(--ink-secondary)", fontWeight: 550 }}>裁切形状</span>
+                <div
+                  className="inline-flex items-center gap-1 rounded-[9px] p-0.5"
+                  style={{
+                    background: "var(--bg-subtle)",
+                    border: "0.5px solid var(--edge-hairline)",
+                  }}
+                >
+                  {PHOTO_CROP_OPTIONS.map((opt) => {
+                    const active = draftCrop === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setDraftCrop(opt.id)}
+                        className="tp-press cursor-pointer rounded-[7px] border-0 px-2.5 py-1 text-[11.5px] transition-all"
+                        style={{
+                          background: active ? "var(--bg-canvas)" : "transparent",
+                          color: active ? "var(--ink-primary)" : "var(--ink-tertiary)",
+                          fontWeight: active ? 600 : 500,
+                          boxShadow: active ? "var(--shadow-xs)" : "none",
+                        }}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : (
+              <p className="text-center" style={{ fontSize: 12, color: "var(--ink-tertiary)", lineHeight: 1.55 }}>
+                上传本地图片作为 Bot 头像，自动居中裁切压缩。不上传照片时将自动使用「活色块形象」。
+              </p>
+            )}
+
+            {photoError ? (
+              <div
+                className="flex items-center gap-1.5 text-[12px]"
+                style={{ color: "var(--status-danger, #dc2626)" }}
+              >
+                <AlertCircle size={13} className="shrink-0" />
+                <span>{photoError}</span>
+              </div>
+            ) : null}
           </div>
-        </div>
+        )}
       </div>
     </Modal>
   );

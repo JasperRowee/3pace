@@ -1,6 +1,6 @@
 import os from "node:os";
 import path from "node:path";
-import type { AppBootstrapSnapshot, Message, SheetTab, ThreadSummary } from "@3pace/shared";
+import type { AppBootstrapSnapshot, McpServerItem, Message, SheetTab, ThreadSummary } from "@3pace/shared";
 import { createSeedDocs } from "./seed-assets.ts";
 import { buildVaSheetTabs, ensureSeedCodeSandboxFile, serializeSheetSummary } from "./seed-sheets.ts";
 import {
@@ -11,6 +11,23 @@ import {
   createSeedBots,
   createSeedStudioItems,
 } from "./seed-studio.ts";
+
+export const CHROME_DEVTOOLS_MCP_PRESET_ID = "mcp_chrome_devtools";
+
+export function createBuiltInMcpPresets(): McpServerItem[] {
+  return [
+    {
+      id: CHROME_DEVTOOLS_MCP_PRESET_ID,
+      name: "chrome-devtools",
+      commandOrUrl: "npx -y chrome-devtools-mcp@latest",
+      transport: "stdio",
+      enabled: false,
+      toolCount: 26,
+      description: "Google 官方 Chrome DevTools MCP：前端调试、网络抓包、性能/内存与 Cookie 排查（研发/后台 Worker 标配）",
+      builtInPreset: true,
+    },
+  ];
+}
 
 export interface InitialSeedBundle {
   snapshot: AppBootstrapSnapshot;
@@ -55,7 +72,7 @@ export function createInitialSeed(dataDir: string): InitialSeedBundle {
     workflows: [],
     coreWorkflows: createDefaultCoreWorkflows(now),
     moduleRouting: createDefaultModuleRouting(),
-    mcpServers: [],
+    mcpServers: createBuiltInMcpPresets(),
     models: [],
   };
   return { snapshot, reviewSheetSnapshots: {} };

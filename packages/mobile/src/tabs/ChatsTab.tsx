@@ -9,7 +9,7 @@ import type {
   ThreadSummary,
 } from "@3pace/shared";
 import { BotAvatar } from "@3pace/ui";
-import { ArrowRight, Bot as BotIcon, Mail, Pin, Plus, Search, UserPlus, Users, X } from "lucide-react";
+import { ArrowRight, Bot as BotIcon, Mail, Plus, Search, UserPlus, Users, X } from "lucide-react";
 import type { MobileApiClient } from "../api.ts";
 import { useMobileI18n } from "../lib/i18n.tsx";
 import {
@@ -639,14 +639,6 @@ export function ChatsTab({
                 >
                   {assistantActive ? getBotTurnPhaseLabel(assistantBot) : "主助理"}
                 </span>
-                {assistantThread?.pinned && (
-                  <Pin
-                    size={11.5}
-                    strokeWidth={1.85}
-                    aria-label={t("settings.pin_chat", "置顶聊天")}
-                    style={{ color: "var(--m-ink-3)", flexShrink: 0 }}
-                  />
-                )}
               </div>
 
               <div

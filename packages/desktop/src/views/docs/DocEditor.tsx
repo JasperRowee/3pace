@@ -1895,75 +1895,22 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
             })}
           </div>
 
-          <button
-            type="button"
-            title={copiedDoc ? "已复制，可直接 ⌘V 粘贴" : "复制文档文件或内容"}
-            onClick={() => void handleCopyDoc()}
-            className="inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium transition-colors cursor-pointer"
-            style={{
-              background: copiedDoc
-                ? isDark
-                  ? "rgba(34, 197, 94, 0.16)"
-                  : "rgba(22, 163, 74, 0.10)"
-                : isDark
-                  ? "rgba(255,255,255,0.05)"
-                  : "rgba(0,0,0,0.03)",
-              border: copiedDoc
-                ? "0.5px solid rgba(22, 163, 74, 0.35)"
-                : isDark
-                  ? "0.5px solid rgba(255,255,255,0.08)"
-                  : "0.5px solid rgba(0,0,0,0.06)",
-              color: copiedDoc ? "var(--status-online)" : "var(--ink-primary)",
-            }}
-          >
-            {copiedDoc ? <Check size={12} strokeWidth={2.2} /> : <Copy size={12} />}
-            <span>{copiedDoc ? "已复制" : "复制"}</span>
-          </button>
-
-          <button
-            type="button"
-            title="转发到聊天"
-            onClick={handleOpenForwardDoc}
-            className="inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium transition-colors cursor-pointer hover:bg-black/[0.05] dark:hover:bg-white/[0.08]"
-            style={{
-              background: "transparent",
-              border: isDark ? "0.5px solid rgba(255,255,255,0.08)" : "0.5px solid rgba(0,0,0,0.06)",
-              color: "var(--ink-secondary)",
-            }}
-          >
-            <Forward size={12} />
-            <span>转发</span>
-          </button>
-
           <div ref={exportMenuRef} className="relative inline-flex items-center">
             <button
               type="button"
-              title="导出矢量 PDF"
+              title="导出与转发"
               disabled={exportingPdf}
-              onClick={() => void handleExportPdf()}
-              className={cn(
-                "inline-flex h-7 items-center gap-1 rounded-l-full px-2.5 text-[11.5px] font-medium transition-colors cursor-pointer disabled:opacity-50",
-                isDark
-                  ? "border border-r-0 border-white/10 bg-white/10 text-[#F9FAFB] hover:bg-white/15"
-                  : "border border-r-0 border-[#1F1F1F]/15 bg-[#1F1F1F] text-white hover:bg-[#111111]",
-              )}
-            >
-              {exportingPdf ? <Loader2 size={12} className="animate-spin" /> : <FileDown size={12} />}
-              <span>{pdfNotice ?? (exportingPdf ? "导出中…" : "导出 PDF")}</span>
-            </button>
-            <button
-              type="button"
-              aria-label="更多导出格式"
-              title="更多导出格式"
               onClick={() => setExportMenuOpen((v) => !v)}
-              className={cn(
-                "inline-flex h-7 w-6 items-center justify-center rounded-r-full transition-colors cursor-pointer",
-                isDark
-                  ? "border border-white/10 bg-white/10 text-[#F9FAFB] hover:bg-white/18"
-                  : "border border-[#1F1F1F]/15 bg-[#1F1F1F] text-white hover:bg-[#2A2A2A]",
-              )}
+              className="inline-flex h-7 items-center gap-1.5 rounded-[7px] px-2.5 text-[12px] font-medium transition-colors cursor-pointer whitespace-nowrap hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+              style={{
+                background: exportMenuOpen ? "var(--bg-raised)" : "var(--bg-elevated)",
+                border: "0.5px solid var(--edge-hairline)",
+                color: "var(--ink-secondary)",
+              }}
             >
-              <ChevronDown size={11.5} />
+              {exportingPdf ? <Loader2 size={12} className="animate-spin" /> : <Download size={12} strokeWidth={1.7} />}
+              <span>{pdfNotice ?? (exportingPdf ? "导出中…" : "导出 / 更多")}</span>
+              <ChevronDown size={11.5} className="opacity-70" />
             </button>
             {exportMenuOpen ? (
               <div
@@ -1982,7 +1929,7 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
                     setExportMenuOpen(false);
                     void handleExportPdf();
                   }}
-                  className="tp-menu-item flex w-full items-center gap-2 rounded-[8px] px-2.5 py-1.5 text-left text-[12px] text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                  className="tp-menu-item flex w-full items-center gap-2 rounded-[8px] border-0 bg-transparent px-2.5 py-1.5 text-left text-[12px] text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
                 >
                   <FileDown size={13} className="opacity-75" />
                   <span>导出 PDF (.pdf)</span>
@@ -1994,10 +1941,23 @@ export function DocEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: 
                     setExportMenuOpen(false);
                     handleExportMarkdown();
                   }}
-                  className="tp-menu-item flex w-full items-center gap-2 rounded-[8px] px-2.5 py-1.5 text-left text-[12px] text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                  className="tp-menu-item flex w-full items-center gap-2 rounded-[8px] border-0 bg-transparent px-2.5 py-1.5 text-left text-[12px] text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
                 >
                   <Download size={13} className="opacity-75" />
                   <span>导出 Markdown (.md)</span>
+                </button>
+                <div className="my-1" style={{ borderTop: "0.5px solid var(--edge-hairline)" }} />
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setExportMenuOpen(false);
+                    handleOpenForwardDoc();
+                  }}
+                  className="tp-menu-item flex w-full items-center gap-2 rounded-[8px] border-0 bg-transparent px-2.5 py-1.5 text-left text-[12px] text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                >
+                  <Forward size={13} className="opacity-75" />
+                  <span>转发到聊天</span>
                 </button>
               </div>
             ) : null}

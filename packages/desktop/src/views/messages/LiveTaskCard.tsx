@@ -38,6 +38,10 @@ import { Markdown } from "../../lib/markdown.tsx";
 import { useAppState } from "../../state/AppStateContext.tsx";
 import { ModelFamilyIcon } from "./ComposerControls.tsx";
 import { formatEffortLabel, formatModelLabel, type QuickModelOption } from "./modelHelpers.ts";
+import {
+  ProposedWorkflowCard,
+  type LiveTaskCardWithProposed,
+} from "./ProposedWorkflowCard.tsx";
 
 const MODE_LABELS: Record<WorkflowExecutionMode, string> = {
   solo: "单人推进",
@@ -1082,7 +1086,22 @@ export interface LiveTaskCardProps {
 type SoloStepDraft = NonNullable<LiveTaskCardPayload["steps"]>[number];
 type ClaimWorkerDraft = NonNullable<LiveTaskCardPayload["claimPool"]>["workers"][number];
 
-export const LiveTaskCard = memo(function LiveTaskCard({
+export const LiveTaskCard = memo(function LiveTaskCard(props: LiveTaskCardProps) {
+  const maybeProposed = props.card as LiveTaskCardWithProposed;
+  if (maybeProposed.phase === "proposed" && maybeProposed.proposedWorkflow) {
+    return (
+      <ProposedWorkflowCard
+        card={maybeProposed}
+        onRefresh={props.onRefresh}
+        canApprove={props.canApprove}
+        approverOwnerName={props.approverOwnerName}
+      />
+    );
+  }
+  return <LiveTaskCardBody {...props} />;
+});
+
+const LiveTaskCardBody = memo(function LiveTaskCardBody({
   card: rawCard,
   modelOptions,
   onRefresh,
@@ -1105,8 +1124,10 @@ export const LiveTaskCard = memo(function LiveTaskCard({
   const [addingTask, setAddingTask] = useState(false);
   const [addTaskError, setAddTaskError] = useState<string | null>(null);
 
-  // ALL hooks declared unconditionally at top
-  const [expanded, setExpanded] = useState<boolean>(isApproval || card.phase === "running");
+  // ALL hooks declared unconditionally at top — completed workflows always stay expanded
+  const [expanded, setExpanded] = useState<boolean>(
+    isApproval || card.phase === "running" || card.phase === "summarizing" || card.phase === "completed",
+  );
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [expandedOutputIds, setExpandedOutputIds] = useState<Record<string, boolean>>({});
   const [expandedToolStepIds, setExpandedToolStepIds] = useState<Record<string, boolean>>({});
@@ -1142,9 +1163,9 @@ export const LiveTaskCard = memo(function LiveTaskCard({
     return () => window.clearInterval(timer);
   }, [isActiveExecution]);
 
-  // Expand cleanly on awaiting_approval; auto-collapse only if user didn't open it on completed
+  // Expand cleanly on awaiting_approval and keep completed workflows expanded
   useEffect(() => {
-    if (card.phase === "awaiting_approval") {
+    if (card.phase === "awaiting_approval" || card.phase === "completed") {
       setExpanded(true);
     }
   }, [card.phase]);

@@ -586,35 +586,51 @@ export function createRequestHandler(
                   ...proj,
                   sharedMarkdown: "",
                 }));
-                const slimDocs = (rawSnap.docs ?? []).map((doc) => ({
-                  id: doc.id,
-                  title: doc.title,
-                  kind: doc.kind,
-                  ownerId: doc.ownerId,
-                  ownerName: doc.ownerName,
-                  ...(doc.ownerNodeId !== undefined ? { ownerNodeId: doc.ownerNodeId } : {}),
-                  ...(doc.isRemoteShared !== undefined ? { isRemoteShared: doc.isRemoteShared } : {}),
-                  ...(doc.projectId !== undefined ? { projectId: doc.projectId } : {}),
-                  ...(doc.groupId !== undefined ? { groupId: doc.groupId } : {}),
-                  ...(doc.category !== undefined ? { category: doc.category } : {}),
-                  ...(doc.parentId !== undefined ? { parentId: doc.parentId } : {}),
-                  visibility: doc.visibility,
-                  grants: doc.grants,
-                  content: "",
-                  ...(doc.pdfUrl !== undefined ? { pdfUrl: doc.pdfUrl } : {}),
-                  ...(doc.pdfAttachmentId !== undefined ? { pdfAttachmentId: doc.pdfAttachmentId } : {}),
-                  ...(doc.pdfFileName !== undefined ? { pdfFileName: doc.pdfFileName } : {}),
-                  ...(doc.pdfSizeBytes !== undefined ? { pdfSizeBytes: doc.pdfSizeBytes } : {}),
-                  ...(doc.fileUrl !== undefined ? { fileUrl: doc.fileUrl } : {}),
-                  ...(doc.fileAttachmentId !== undefined ? { fileAttachmentId: doc.fileAttachmentId } : {}),
-                  ...(doc.fileName !== undefined ? { fileName: doc.fileName } : {}),
-                  ...(doc.fileSizeBytes !== undefined ? { fileSizeBytes: doc.fileSizeBytes } : {}),
-                  ...(doc.fileMime !== undefined ? { fileMime: doc.fileMime } : {}),
-                  createdBy: doc.createdBy,
-                  ...(doc.createdByBotId !== undefined ? { createdByBotId: doc.createdByBotId } : {}),
-                  updatedAt: doc.updatedAt,
-                  createdAt: doc.createdAt,
-                }));
+const toSlimDoc = (doc: DocItem): DocItem => {
+  const ext = doc as DocItem & {
+    mimeType?: string;
+    sizeBytes?: number;
+    sharedWith?: unknown;
+    mountedPath?: string;
+    previewUrl?: string;
+  };
+  return {
+    id: doc.id,
+    title: doc.title,
+    kind: doc.kind,
+    ownerId: doc.ownerId,
+    ownerName: doc.ownerName,
+    ...(doc.ownerNodeId !== undefined ? { ownerNodeId: doc.ownerNodeId } : {}),
+    ...(doc.isRemoteShared !== undefined ? { isRemoteShared: doc.isRemoteShared } : {}),
+    ...(doc.projectId !== undefined ? { projectId: doc.projectId } : {}),
+    ...(doc.groupId !== undefined ? { groupId: doc.groupId } : {}),
+    ...(doc.category !== undefined ? { category: doc.category } : {}),
+    ...(doc.parentId !== undefined ? { parentId: doc.parentId } : {}),
+    visibility: doc.visibility,
+    grants: doc.grants,
+    content: "",
+    ...(doc.pdfUrl !== undefined ? { pdfUrl: doc.pdfUrl } : {}),
+    ...(doc.pdfAttachmentId !== undefined ? { pdfAttachmentId: doc.pdfAttachmentId } : {}),
+    ...(doc.pdfFileName !== undefined ? { pdfFileName: doc.pdfFileName } : {}),
+    ...(doc.pdfSizeBytes !== undefined ? { pdfSizeBytes: doc.pdfSizeBytes } : {}),
+    ...(doc.fileUrl !== undefined ? { fileUrl: doc.fileUrl } : {}),
+    ...(doc.fileAttachmentId !== undefined ? { fileAttachmentId: doc.fileAttachmentId } : {}),
+    ...(doc.fileName !== undefined ? { fileName: doc.fileName } : {}),
+    ...(doc.fileSizeBytes !== undefined ? { fileSizeBytes: doc.fileSizeBytes } : {}),
+    ...(doc.fileMime !== undefined ? { fileMime: doc.fileMime } : {}),
+    ...(ext.mimeType !== undefined ? { mimeType: ext.mimeType } : {}),
+    ...(ext.sizeBytes !== undefined ? { sizeBytes: ext.sizeBytes } : {}),
+    ...(ext.sharedWith !== undefined ? { sharedWith: ext.sharedWith } : {}),
+    ...(ext.mountedPath !== undefined ? { mountedPath: ext.mountedPath } : {}),
+    ...(ext.previewUrl !== undefined ? { previewUrl: ext.previewUrl } : {}),
+    createdBy: doc.createdBy,
+    ...(doc.createdByBotId !== undefined ? { createdByBotId: doc.createdByBotId } : {}),
+    updatedAt: doc.updatedAt,
+    createdAt: doc.createdAt,
+  } as DocItem;
+};
+
+const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
                 const workflowNetRunsPayload = [...allWorkflowNetRuns]
                   .sort((a, b) => (b.updatedAt ?? b.startedAt ?? 0) - (a.updatedAt ?? a.startedAt ?? 0))
                   .slice(0, 10)
@@ -1249,6 +1265,81 @@ export function createRequestHandler(
       if ((method === "GET" || method === "HEAD") && (params = matchPath(pathname, "/api/attachments/:filename"))) {
         const served = serveDirectAttachmentFile(store, params.filename!, req, res);
         if (!served) sendJson(res, 404, { ok: false, error: "Attachment not found" });
+        return;
+      }
+      if (method === "GET" && pathname === "/api/docs") {
+        const isSlim = url.searchParams.get("slim") === "1" || url.searchParams.get("slim") === "true";
+        const projectIdFilter = url.searchParams.get("projectId")?.trim() || null;
+        const categoryFilter = url.searchParams.get("category")?.trim() || null;
+        const parentIdParam = url.searchParams.get("parentId");
+        const kindFilter = url.searchParams.get("kind")?.trim() || null;
+        const rawDocs = store.getSnapshot().docs ?? [];
+        const filtered = rawDocs.filter((doc) => {
+          if (projectIdFilter && doc.projectId !== projectIdFilter) return false;
+          if (categoryFilter && doc.category !== categoryFilter) return false;
+          if (parentIdParam !== null) {
+            const wantParent = parentIdParam.trim() || null;
+            if ((doc.parentId ?? null) !== wantParent) return false;
+          }
+          if (kindFilter && doc.kind !== kindFilter) return false;
+          return true;
+        });
+        const docs = isSlim
+          ? filtered.map((doc) => {
+              const ext = doc as DocItem & {
+                mimeType?: string;
+                sizeBytes?: number;
+                sharedWith?: unknown;
+                mountedPath?: string;
+                previewUrl?: string;
+              };
+              return {
+                id: doc.id,
+                title: doc.title,
+                kind: doc.kind,
+                ownerId: doc.ownerId,
+                ownerName: doc.ownerName,
+                ...(doc.ownerNodeId !== undefined ? { ownerNodeId: doc.ownerNodeId } : {}),
+                ...(doc.isRemoteShared !== undefined ? { isRemoteShared: doc.isRemoteShared } : {}),
+                ...(doc.projectId !== undefined ? { projectId: doc.projectId } : {}),
+                ...(doc.groupId !== undefined ? { groupId: doc.groupId } : {}),
+                ...(doc.category !== undefined ? { category: doc.category } : {}),
+                ...(doc.parentId !== undefined ? { parentId: doc.parentId } : {}),
+                visibility: doc.visibility,
+                grants: doc.grants,
+                content: "",
+                ...(doc.pdfUrl !== undefined ? { pdfUrl: doc.pdfUrl } : {}),
+                ...(doc.pdfAttachmentId !== undefined ? { pdfAttachmentId: doc.pdfAttachmentId } : {}),
+                ...(doc.pdfFileName !== undefined ? { pdfFileName: doc.pdfFileName } : {}),
+                ...(doc.pdfSizeBytes !== undefined ? { pdfSizeBytes: doc.pdfSizeBytes } : {}),
+                ...(doc.fileUrl !== undefined ? { fileUrl: doc.fileUrl } : {}),
+                ...(doc.fileAttachmentId !== undefined ? { fileAttachmentId: doc.fileAttachmentId } : {}),
+                ...(doc.fileName !== undefined ? { fileName: doc.fileName } : {}),
+                ...(doc.fileSizeBytes !== undefined ? { fileSizeBytes: doc.fileSizeBytes } : {}),
+                ...(doc.fileMime !== undefined ? { fileMime: doc.fileMime } : {}),
+                ...(ext.mimeType !== undefined ? { mimeType: ext.mimeType } : {}),
+                ...(ext.sizeBytes !== undefined ? { sizeBytes: ext.sizeBytes } : {}),
+                ...(ext.sharedWith !== undefined ? { sharedWith: ext.sharedWith } : {}),
+                ...(ext.mountedPath !== undefined ? { mountedPath: ext.mountedPath } : {}),
+                ...(ext.previewUrl !== undefined ? { previewUrl: ext.previewUrl } : {}),
+                createdBy: doc.createdBy,
+                ...(doc.createdByBotId !== undefined ? { createdByBotId: doc.createdByBotId } : {}),
+                updatedAt: doc.updatedAt,
+                createdAt: doc.createdAt,
+              };
+            })
+          : filtered;
+        sendJson(res, 200, { ok: true, slim: isSlim, docs });
+        return;
+      }
+      if (method === "GET" && (params = matchPath(pathname, "/api/docs/:docId"))) {
+        const docId = params.docId!;
+        const doc = (store.getSnapshot().docs ?? []).find((d) => d.id === docId);
+        if (!doc) {
+          sendJson(res, 404, { ok: false, error: `Doc not found: ${docId}` });
+          return;
+        }
+        sendJson(res, 200, { ok: true, doc });
         return;
       }
       if ((method === "GET" || method === "HEAD") && (params = matchPath(pathname, "/api/docs/:id/thumbnail"))) {

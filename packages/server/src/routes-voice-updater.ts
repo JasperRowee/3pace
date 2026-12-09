@@ -79,7 +79,8 @@ export async function handleVoiceAndUpdaterGetRoute(
     const parsedDays = daysParam ? Number(daysParam) : 182;
     const days = Number.isFinite(parsedDays) && parsedDays > 0 ? parsedDays : 182;
     const provider = ctx?.searchParams?.get("provider") || undefined;
-    const payload = await computeUsageHeatmap(ctx?.store, { scope, days, provider });
+    const botId = ctx?.searchParams?.get("botId")?.trim() || undefined;
+    const payload = await computeUsageHeatmap(ctx?.store, { scope, days, provider, botId });
     return { handled: true, status: 200, payload };
   }
   if (pathname === "/api/updater/status") {

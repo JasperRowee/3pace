@@ -15,6 +15,18 @@ export {
 
 export {
   THREE_PACE_FACES,
+  LIVING_POLAR_POINTS,
+  evalShapeRadius,
+  getShapeRadii,
+  getBodyTransformForAccessory,
+  isHatAccessory,
+  isOuterAccessory,
+  radiiToPath,
+  renderLivingBgSvg,
+  renderLivingFaceSvg,
+  renderLivingHatSvg,
+  renderLivingNeckSvg,
+  hashSeed,
   normalizeBotState,
   quatFromEuler,
   quatMultiply,
@@ -22,20 +34,31 @@ export {
   quatSlerp,
   renderThreePaceBotSvg,
   renderThreePaceSilhouetteSvg,
+  resolveColorHex,
   resolveThreePaceColor,
   resolveThreePaceFace,
   resolveThreePaceShape,
   rotateVecByQuat,
   stepSpring,
+  createThreePaceBotController,
   type BotPose,
+  type LivingAccessory,
+  type LivingBotSpecInput,
+  type LivingFaceMode,
   type Quat,
   type StaticBotSvgOptions,
   type ThreePaceBotController,
+  type ThreePaceBotControllerOptions,
   type ThreePaceCoreState,
   type ThreePaceFace,
   type ThreePaceShape,
   type Vec3,
 } from "./threePaceBotEngine";
+
+export {
+  LivingAvatarEditor,
+  type LivingAvatarEditorProps,
+} from "./LivingAvatarEditor";
 
 export {
   GroupAvatar,
@@ -109,3 +132,20 @@ export {
   type ActionResolution,
   type ContextCapsuleChipProps,
 } from "./cards";
+
+export {
+  InteractiveUiCard,
+  parseInteractiveUiSpec,
+  type InteractiveUiActionEvent,
+  type InteractiveUiBlockType,
+  type InteractiveUiCardProps,
+  type InteractiveUiChartDatum,
+  type InteractiveUiChartSpec,
+  type InteractiveUiChecklistItem,
+  type InteractiveUiChecklistSpec,
+  type InteractiveUiKpiItem,
+  type InteractiveUiKpiSpec,
+  type InteractiveUiSpec,
+  type InteractiveUiTableColumn,
+  type InteractiveUiTableSpec,
+} from "./InteractiveUiCard";

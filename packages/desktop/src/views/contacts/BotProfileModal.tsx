@@ -1,0 +1,421 @@
+import {
+  encodeLivingAvatarSpec,
+  parseLivingAvatarSpec,
+  type Bot,
+  type MausState,
+} from "@3pace/shared";
+import { BotAvatar, Button, LivingAvatarEditor, Modal } from "@3pace/ui";
+import { Check, FileText, MessageSquare, Palette, Sparkles, User } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ThreePaceActivitySection } from "../../components/ThreePaceActivitySection.tsx";
+import { useAppState } from "../../state/AppStateContext.tsx";
+
+export interface OpenBotProfileEventDetail {
+  botId: string;
+}
+
+export function openBotProfile(botId: string): void {
+  if (typeof window === "undefined" || !botId) return;
+  window.dispatchEvent(
+    new CustomEvent<OpenBotProfileEventDetail>("3pace:open-bot-profile", {
+      detail: { botId },
+    }),
+  );
+}
+
+type BotProfileTab = "card" | "appearance" | "agents";
+
+const POKE_EXPRESSIONS: readonly MausState[] = ["happy", "celebrate", "surprised", "proud"];
+
+export interface BotProfileModalProps {
+  open: boolean;
+  botId: string | null;
+  onClose: () => void;
+}
+
+export function BotProfileModal({ open, botId, onClose }: BotProfileModalProps) {
+  const { snapshot, updateBot, openThread } = useAppState();
+
+  const bot = useMemo<Bot | null>(() => {
+    if (!botId) return null;
+    return snapshot.bots.find((b) => b.id === botId) ?? null;
+  }, [botId, snapshot.bots]);
+
+  const isLocalOwner = Boolean(bot && !bot.isRemoteFriendBot);
+  const ownerDisplayName = useMemo(() => {
+    if (!bot) return "";
+    if (!bot.isRemoteFriendBot) return snapshot.me.name || bot.ownerName || "我";
+    return bot.ownerName || "好友";
+  }, [bot, snapshot.me.name]);
+
+  const [tab, setTab] = useState<BotProfileTab>("card");
+
+  // Poke interaction on the Living Avatar Hero
+  const [pokeState, setPokeState] = useState<MausState>("idle");
+  const [pokeBump, setPokeBump] = useState(false);
+  const pokeCountRef = useRef(0);
+  const pokeTimerRef = useRef<number | null>(null);
+
+  // Appearance editor draft
+  const [draftName, setDraftName] = useState("");
+  const [draftTitle, setDraftTitle] = useState("");
+  const [draftShape, setDraftShape] = useState("");
+  const [draftColor, setDraftColor] = useState("");
+  const [savingAppearance, setSavingAppearance] = useState(false);
+
+  // AGENTS.md / systemPrompt draft
+  const [draftPrompt, setDraftPrompt] = useState("");
+  const [savingPrompt, setSavingPrompt] = useState(false);
+  const [savedNotice, setSavedNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open || !bot) return;
+    setTab("card");
+    setPokeState("idle");
+    setPokeBump(false);
+    setSavedNotice(null);
+
+    const spec = parseLivingAvatarSpec(bot.avatarShape, bot.avatarColor, bot.id);
+    setDraftName(bot.name || "");
+    setDraftTitle(bot.title || "");
+    setDraftShape(
+      encodeLivingAvatarSpec({
+        shape: spec.shape,
+        pattern: spec.pattern,
+        glasses: spec.glasses,
+        accessory: spec.accessory,
+      }),
+    );
+    setDraftColor(spec.paletteId);
+    setDraftPrompt(bot.systemPrompt || "");
+  }, [open, bot?.id]);
+
+  useEffect(() => {
+    return () => {
+      if (pokeTimerRef.current !== null) {
+        window.clearTimeout(pokeTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handlePokeHero = () => {
+    const nextIdx = pokeCountRef.current % POKE_EXPRESSIONS.length;
+    pokeCountRef.current += 1;
+    setPokeState(POKE_EXPRESSIONS[nextIdx] ?? "happy");
+    setPokeBump(true);
+    window.setTimeout(() => setPokeBump(false), 220);
+    if (pokeTimerRef.current !== null) {
+      window.clearTimeout(pokeTimerRef.current);
+    }
+    pokeTimerRef.current = window.setTimeout(() => {
+      setPokeState("idle");
+      pokeTimerRef.current = null;
+    }, 1600);
+  };
+
+  const handleSaveAppearance = async () => {
+    if (!bot || !isLocalOwner || savingAppearance) return;
+    setSavingAppearance(true);
+    setSavedNotice(null);
+    try {
+      await updateBot(bot.id, {
+        name: draftName.trim() || bot.name,
+        title: draftTitle.trim() || bot.title,
+        avatarShape: draftShape,
+        avatarColor: draftColor,
+        avatarUrl: null,
+        avatarCrop: "mascot",
+      });
+      setSavedNotice("形象已更新");
+      setTab("card");
+    } finally {
+      setSavingAppearance(false);
+    }
+  };
+
+  const handleSavePrompt = async () => {
+    if (!bot || !isLocalOwner || savingPrompt) return;
+    setSavingPrompt(true);
+    setSavedNotice(null);
+    try {
+      await updateBot(bot.id, {
+        systemPrompt: draftPrompt,
+      });
+      setSavedNotice("AGENTS.md 已保存");
+      window.setTimeout(() => setSavedNotice(null), 2000);
+    } finally {
+      setSavingPrompt(false);
+    }
+  };
+
+  const promptDirty = Boolean(bot && draftPrompt !== (bot.systemPrompt || ""));
+
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      title={bot ? bot.name : "Bot 名片"}
+      widthClass={tab === "appearance" ? "max-w-[600px]" : "max-w-[500px]"}
+      footer={
+        !bot ? (
+          <Button variant="ghost" onClick={onClose}>
+            关闭
+          </Button>
+        ) : tab === "appearance" && isLocalOwner ? (
+          <>
+            <Button variant="ghost" onClick={() => setTab("card")} disabled={savingAppearance}>
+              返回名片
+            </Button>
+            <Button
+              variant="primary"
+              disabled={savingAppearance || !draftName.trim()}
+              onClick={() => void handleSaveAppearance()}
+            >
+              {savingAppearance ? "保存中…" : "保存形象"}
+            </Button>
+          </>
+        ) : tab === "agents" && isLocalOwner ? (
+          <div className="flex w-full items-center justify-between gap-2">
+            <span style={{ fontSize: 12, color: "var(--status-online)" }}>
+              {savedNotice ?? ""}
+            </span>
+            <div className="flex items-center gap-2">
+              <Button variant="ghost" onClick={() => setTab("card")} disabled={savingPrompt}>
+                返回名片
+              </Button>
+              <Button
+                variant="primary"
+                disabled={savingPrompt || !promptDirty}
+                onClick={() => void handleSavePrompt()}
+              >
+                <Check size={13} />
+                {savingPrompt ? "保存中…" : "保存人设与指令"}
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <div className="flex w-full items-center justify-between gap-2">
+            <span style={{ fontSize: 12, color: "var(--status-online)" }}>
+              {savedNotice ?? ""}
+            </span>
+            <div className="flex items-center gap-2">
+              <Button variant="ghost" onClick={onClose}>
+                关闭
+              </Button>
+              {bot.dmThreadId ? (
+                <Button
+                  variant="primary"
+                  onClick={() => {
+                    openThread(bot.dmThreadId);
+                    onClose();
+                  }}
+                >
+                  <MessageSquare size={13.5} />
+                  发消息
+                </Button>
+              ) : null}
+            </div>
+          </div>
+        )
+      }
+    >
+      {!bot ? (
+        <div className="py-8 text-center" style={{ fontSize: 13.5, color: "var(--ink-tertiary)" }}>
+          未找到该 Bot
+        </div>
+      ) : (
+        <div className="flex flex-col gap-3.5">
+          {/* Owner-only Minimal Tab Bar */}
+          {isLocalOwner ? (
+            <div
+              role="tablist"
+              aria-label="Bot 名片视图"
+              className="grid grid-cols-3 gap-1 rounded-[10px] p-1"
+              style={{
+                background: "var(--bg-subtle)",
+                border: "0.5px solid var(--edge-hairline)",
+              }}
+            >
+              {(
+                [
+                  { id: "card", label: "名片", icon: Sparkles },
+                  { id: "appearance", label: "形象编辑", icon: Palette },
+                  { id: "agents", label: "AGENTS.md", icon: FileText },
+                ] as const
+              ).map((item) => {
+                const Icon = item.icon;
+                const active = tab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => {
+                      setSavedNotice(null);
+                      setTab(item.id);
+                    }}
+                    className="tp-press inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-[7px] border-0 py-1.5 text-[12px] transition-all"
+                    style={{
+                      background: active ? "var(--bg-elevated)" : "transparent",
+                      color: active ? "var(--ink-primary)" : "var(--ink-tertiary)",
+                      fontWeight: active ? 600 : 450,
+                      boxShadow: active ? "var(--shadow-xs)" : "none",
+                    }}
+                  >
+                    <Icon size={12.5} />
+                    <span>{item.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          ) : null}
+
+          {tab === "card" ? (
+            <>
+              {/* 1. Living Avatar Hero (clickable to poke!) + Name/Role + Owner Badge */}
+              <div
+                className="flex flex-col items-center gap-3 rounded-[16px] px-5 py-5 text-center"
+                style={{
+                  background: "var(--bg-panel)",
+                  border: "0.5px solid var(--edge-hairline)",
+                }}
+              >
+                <button
+                  type="button"
+                  onClick={handlePokeHero}
+                  title="戳一下打个招呼"
+                  aria-label={`戳一下 ${bot.name}`}
+                  className="cursor-pointer border-0 bg-transparent p-0 outline-none transition-transform"
+                  style={{
+                    transform: pokeBump ? "scale(0.92)" : "scale(1)",
+                    transition: "transform 180ms cubic-bezier(0.34, 1.4, 0.64, 1)",
+                  }}
+                >
+                  <BotAvatar bot={bot} size={92} state={pokeState} title={null} />
+                </button>
+
+                <div className="flex flex-col items-center gap-1">
+                  <div
+                    style={{
+                      fontSize: 18,
+                      fontWeight: 600,
+                      color: "var(--ink-primary)",
+                      letterSpacing: "-0.015em",
+                    }}
+                  >
+                    {bot.name}
+                  </div>
+                  <div style={{ fontSize: 12.5, color: "var(--ink-secondary)" }}>
+                    {bot.id === snapshot.me.assistantBotId ? "我的助理" : bot.title || "AI 成员"}
+                  </div>
+                  <div className="mt-1 flex flex-wrap items-center justify-center gap-1.5">
+                    <span
+                      className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5"
+                      style={{
+                        fontSize: 11,
+                        fontWeight: 500,
+                        background: "var(--bg-elevated)",
+                        border: "0.5px solid var(--edge-hairline)",
+                        color: "var(--ink-secondary)",
+                      }}
+                    >
+                      <User size={10.5} style={{ color: "var(--ink-tertiary)" }} />
+                      主人: {ownerDisplayName}
+                    </span>
+                    {bot.model ? (
+                      <span
+                        className="font-mono-code inline-flex items-center rounded-full px-2.5 py-0.5"
+                        style={{
+                          fontSize: 10.5,
+                          background: "var(--bg-subtle)",
+                          color: "var(--ink-tertiary)",
+                        }}
+                      >
+                        {bot.model}
+                      </span>
+                    ) : null}
+                  </div>
+                </div>
+              </div>
+
+              {/* 2. Bot-scoped 3pace Token Squares & Model Usage Share */}
+              <ThreePaceActivitySection
+                botId={bot.id}
+                activityTitle="3pace Token 活跃度"
+                modelsTitle="模型用量占比"
+              />
+            </>
+          ) : null}
+
+          {tab === "appearance" && isLocalOwner ? (
+            <div className="flex flex-col gap-3.5">
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                <label className="flex flex-col gap-1">
+                  <span style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                    名称
+                  </span>
+                  <input
+                    type="text"
+                    value={draftName}
+                    onChange={(e) => setDraftName(e.target.value)}
+                    className="tp-input"
+                    placeholder="Bot 名字"
+                  />
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                    角色定位
+                  </span>
+                  <input
+                    type="text"
+                    value={draftTitle}
+                    onChange={(e) => setDraftTitle(e.target.value)}
+                    className="tp-input"
+                    placeholder="例如：架构师 / 设计助理"
+                  />
+                </label>
+              </div>
+              <LivingAvatarEditor
+                seed={bot.id}
+                name={draftName.trim() || bot.name}
+                shape={draftShape}
+                color={draftColor}
+                onChangeShape={setDraftShape}
+                onChangeColor={setDraftColor}
+              />
+            </div>
+          ) : null}
+
+          {tab === "agents" && isLocalOwner ? (
+            <div className="flex flex-col gap-2">
+              <div className="flex items-center justify-between gap-2">
+                <span style={{ fontSize: 12.5, fontWeight: 550, color: "var(--ink-primary)" }}>
+                  AGENTS.md / 人设与指令
+                </span>
+                <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                  直接作用于该 Bot 的系统提示词
+                </span>
+              </div>
+              <textarea
+                rows={12}
+                value={draftPrompt}
+                onChange={(e) => setDraftPrompt(e.target.value)}
+                placeholder="在此编写该 Bot 的角色定位、工作原则、回复风格与边界约定…"
+                className="tp-textarea font-mono-code w-full"
+                style={{
+                  fontSize: 12.5,
+                  lineHeight: 1.6,
+                  minHeight: 240,
+                  padding: "10px 12px",
+                  borderRadius: 12,
+                  background: "var(--bg-panel)",
+                }}
+              />
+            </div>
+          ) : null}
+        </div>
+      )}
+    </Modal>
+  );
+}

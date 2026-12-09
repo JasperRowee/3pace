@@ -16,7 +16,7 @@ import {
   saveSentMailSync,
   type SentMailSyncRecord,
 } from "./celine-watchlist.ts";
-import { dispatchBotToThread } from "../chat-engine.ts";
+import { startThreadAiRun } from "../ai/runner.ts";
 
 export const ASSISTANT_HEARTBEAT_FILENAME = "assistant-heartbeat.json";
 export const EMAIL_WORKFLOW_TRIGGERS_LOG_FILENAME = "email-workflow-triggers.json";
@@ -1745,13 +1745,28 @@ export async function runAssistantHeartbeatOnce(
         patrolTurnDispatched = true;
         wokeAssistantBot = true;
       } else {
-        dispatchBotToThread(store, {
-          fromBotId: runOutcome.assistantBotId,
-          targetThreadId: runOutcome.assistantDmThreadId,
-          text: runOutcome.patrolNaturalPrompt,
-        });
-        patrolTurnDispatched = true;
-        wokeAssistantBot = true;
+        const assistantBot = store.getSnapshot().bots.find((b) => b.id === runOutcome.assistantBotId);
+        if (assistantBot) {
+          startThreadAiRun(store, {
+            threadId: runOutcome.assistantDmThreadId,
+            bot: assistantBot,
+            isGroup: false,
+            userMsg: {
+              id: "",
+              threadId: runOutcome.assistantDmThreadId,
+              role: "user",
+              kind: "text",
+              text: "主动巡检汇报",
+              createdAt: nowMs,
+            },
+            promptText: runOutcome.patrolNaturalPrompt,
+            omitReplyTo: true,
+            trackTaskLine: false,
+            allowConcurrentInThread: true,
+          });
+          patrolTurnDispatched = true;
+          wokeAssistantBot = true;
+        }
       }
     } catch {
       patrolTurnDispatched = false;
@@ -1828,12 +1843,27 @@ export async function runAssistantHeartbeatOnce(
       await opts.triggerBotTurn(wakeupPayload);
     } else if (process.env.THREE_PACE_TEST_MODE !== "1" && !process.env.VITEST) {
       try {
-        wokeAssistantBot = true;
-        dispatchBotToThread(store, {
-          fromBotId: runOutcome.assistantBotId,
-          targetThreadId: runOutcome.assistantDmThreadId,
-          text: wakeupPrompt,
-        });
+        const assistantBot = store.getSnapshot().bots.find((b) => b.id === runOutcome.assistantBotId);
+        if (assistantBot) {
+          wokeAssistantBot = true;
+          startThreadAiRun(store, {
+            threadId: runOutcome.assistantDmThreadId,
+            bot: assistantBot,
+            isGroup: false,
+            userMsg: {
+              id: "",
+              threadId: runOutcome.assistantDmThreadId,
+              role: "user",
+              kind: "text",
+              text: "重要邮件实时唤醒",
+              createdAt: nowMs,
+            },
+            promptText: wakeupPrompt,
+            omitReplyTo: true,
+            trackTaskLine: false,
+            allowConcurrentInThread: true,
+          });
+        }
       } catch {
         wokeAssistantBot = false;
       }

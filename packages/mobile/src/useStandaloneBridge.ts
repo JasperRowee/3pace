@@ -9,6 +9,11 @@ import {
   recordAlternateApiUrls,
   type ThreePaceNativeConfig,
 } from "./api.ts";
+import {
+  hydrateSnapshotFromLocalDb,
+  persistDeltaToLocalDb,
+  persistFullSnapshotToLocalDb,
+} from "./localDb.ts";
 
 function isDemoModeUrl(): boolean {
   if (typeof window === "undefined") return false;
@@ -295,46 +300,6 @@ export interface StandaloneBridgeInput {
   onRefresh?: () => Promise<void>;
   theme?: "light" | "dark";
   onToggleTheme?: () => void;
-}
-
-const CACHED_SNAPSHOT_KEY = "3pace-mobile-cached-snapshot-v1";
-const LEGACY_CACHED_SNAPSHOT_KEY = "3pace_cached_snapshot_v1";
-
-function loadCachedSnapshot(): AppBootstrapSnapshot | null {
-  if (typeof window === "undefined") return null;
-  try {
-    const raw =
-      window.localStorage.getItem(CACHED_SNAPSHOT_KEY) ??
-      window.localStorage.getItem(LEGACY_CACHED_SNAPSHOT_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as AppBootstrapSnapshot;
-    if (parsed && typeof parsed === "object" && parsed.me && Array.isArray(parsed.threads)) {
-      return parsed;
-    }
-  } catch {
-    // ignore corrupt cache
-  }
-  return null;
-}
-
-function stripSnapshotForCache(data: AppBootstrapSnapshot): AppBootstrapSnapshot {
-  return {
-    ...data,
-    docs: [],
-    skills: [],
-    models: [],
-    workflowNets: [],
-    workflowNetRuns: [],
-  };
-}
-
-function saveCachedSnapshot(data: AppBootstrapSnapshot): void {
-  if (typeof window === "undefined") return;
-  try {
-    window.localStorage.setItem(CACHED_SNAPSHOT_KEY, JSON.stringify(stripSnapshotForCache(data)));
-  } catch {
-    // ignore quota errors
-  }
 }
 
 function deriveInitialSyncAt(cached: AppBootstrapSnapshot | null): number {
@@ -765,7 +730,6 @@ export function useStandaloneBridge({
   onToggleTheme: propOnToggleTheme,
 }: StandaloneBridgeInput) {
   const demoMode = isDemoModeUrl();
-  const initialCachedSnapshot = useMemo(() => (demoMode ? null : loadCachedSnapshot()), [demoMode]);
   const [nativeConfig, setNativeConfig] = useState<ThreePaceNativeConfig>(() => getNativeConfig() ?? {});
   const [failoverApiBase, setFailoverApiBase] = useState<string | null>(null);
   const probingRef = useRef(false);
@@ -773,7 +737,7 @@ export function useStandaloneBridge({
   const bootstrapInFlightRef = useRef(false);
   const bootstrapPendingRef = useRef(false);
   const bootstrapThrottleTimerRef = useRef<number | null>(null);
-  const lastSyncAtRef = useRef<number>(deriveInitialSyncAt(initialCachedSnapshot));
+  const lastSyncAtRef = useRef<number>(deriveInitialSyncAt(null));
   const deltaPromiseRef = useRef<Promise<boolean> | null>(null);
   const deltaInFlightRef = useRef(false);
   const deltaPendingRef = useRef(false);
@@ -788,13 +752,16 @@ export function useStandaloneBridge({
   nativeConnectedRef.current = nativeConfig.isConnected;
   const onNativeReconnectRef = useRef<(() => void) | null>(null);
   const [autoSnapshot, setAutoSnapshot] = useState<AppBootstrapSnapshot>(() =>
-    demoMode ? buildDemoSnapshot() : (initialCachedSnapshot ?? EMPTY_SNAPSHOT),
+    demoMode ? buildDemoSnapshot() : EMPTY_SNAPSHOT,
   );
   const threadsCountRef = useRef<number>(autoSnapshot.threads.length);
   threadsCountRef.current = autoSnapshot.threads.length;
   const latestSnapshotRef = useRef<AppBootstrapSnapshot>(autoSnapshot);
   latestSnapshotRef.current = autoSnapshot;
+  const hasReceivedServerDataRef = useRef(false);
   const cacheDirtyRef = useRef(false);
+  const pendingFullPersistRef = useRef(false);
+  const dirtyThreadIdsRef = useRef<Set<string>>(new Set());
   const cacheSaveTimerRef = useRef<number | null>(null);
   const hasMountedSnapshotEffectRef = useRef(false);
   const [isOffline, setIsOffline] = useState<boolean>(() => nativeConfig.isConnected === false);
@@ -915,6 +882,37 @@ export function useStandaloneBridge({
     }
   }, [demoMode]);
 
+  // Fast parallel IndexedDB cold-boot hydration (~5ms, non-blocking, with localStorage fallback)
+  useEffect(() => {
+    if (demoMode || propSnapshot) return;
+    let cancelled = false;
+    void hydrateSnapshotFromLocalDb().then((hydrated) => {
+      if (cancelled || !hydrated || hasReceivedServerDataRef.current) return;
+      lastSyncAtRef.current = hydrated.lastSyncTs;
+      threadsCountRef.current = hydrated.snapshot.threads.length;
+      setAutoSnapshot(hydrated.snapshot);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [demoMode, propSnapshot]);
+
+  const persistPendingToLocalDb = useCallback((immediate: boolean) => {
+    if (demoMode || propSnapshot) return;
+    const snap = latestSnapshotRef.current;
+    if (snap === EMPTY_SNAPSHOT) return;
+    const syncTs = lastSyncAtRef.current;
+    if (pendingFullPersistRef.current) {
+      pendingFullPersistRef.current = false;
+      dirtyThreadIdsRef.current.clear();
+      void persistFullSnapshotToLocalDb(snap, syncTs, immediate);
+      return;
+    }
+    const changedThreadIds = Array.from(dirtyThreadIdsRef.current);
+    dirtyThreadIdsRef.current.clear();
+    void persistDeltaToLocalDb(changedThreadIds, snap, syncTs);
+  }, [demoMode, propSnapshot]);
+
   const flushCachedSnapshotNow = useCallback(() => {
     if (demoMode || propSnapshot || !cacheDirtyRef.current) return;
     if (typeof window !== "undefined" && cacheSaveTimerRef.current !== null) {
@@ -922,8 +920,8 @@ export function useStandaloneBridge({
       cacheSaveTimerRef.current = null;
     }
     cacheDirtyRef.current = false;
-    saveCachedSnapshot(latestSnapshotRef.current);
-  }, [demoMode, propSnapshot]);
+    persistPendingToLocalDb(true);
+  }, [demoMode, propSnapshot, persistPendingToLocalDb]);
 
   const scheduleDebouncedCacheSave = useCallback(() => {
     if (demoMode || propSnapshot || typeof window === "undefined") return;
@@ -933,9 +931,9 @@ export function useStandaloneBridge({
       cacheSaveTimerRef.current = null;
       if (!cacheDirtyRef.current) return;
       cacheDirtyRef.current = false;
-      saveCachedSnapshot(latestSnapshotRef.current);
-    }, 10_000);
-  }, [demoMode, propSnapshot]);
+      persistPendingToLocalDb(false);
+    }, 1_500);
+  }, [demoMode, propSnapshot, persistPendingToLocalDb]);
 
   // Debounce localStorage cache writes to at most once per 10s, and flush on app backgrounding
   useEffect(() => {
@@ -989,7 +987,9 @@ export function useStandaloneBridge({
         }
         if (res.ok) {
           const data = (await res.json()) as AppBootstrapSnapshot;
+          hasReceivedServerDataRef.current = true;
           lastSyncAtRef.current = Date.now();
+          pendingFullPersistRef.current = true;
           setAutoSnapshot((prev) => mergeBootstrapPreservingStreams(prev, data));
           scheduleDebouncedCacheSave();
           setIsOffline(false);
@@ -1005,7 +1005,9 @@ export function useStandaloneBridge({
             const fallback = await fetch("/api/bootstrap?slim=1", { headers, cache: "no-store" });
             if (fallback.ok) {
               const data = (await fallback.json()) as AppBootstrapSnapshot;
+              hasReceivedServerDataRef.current = true;
               lastSyncAtRef.current = Date.now();
+              pendingFullPersistRef.current = true;
               setAutoSnapshot((prev) => mergeBootstrapPreservingStreams(prev, data));
               scheduleDebouncedCacheSave();
               setIsOffline(false);
@@ -1066,6 +1068,12 @@ export function useStandaloneBridge({
         if (res.ok) {
           const delta = (await res.json()) as DeltaSyncResponse;
           if (delta && delta.ok) {
+            hasReceivedServerDataRef.current = true;
+            if (delta.messagesByThread && typeof delta.messagesByThread === "object") {
+              for (const tid of Object.keys(delta.messagesByThread)) {
+                if (tid) dirtyThreadIdsRef.current.add(tid);
+              }
+            }
             setAutoSnapshot((prev) => applyDeltaSync(prev, delta));
             lastSyncAtRef.current =
               typeof delta.serverAt === "number" && delta.serverAt > 0
@@ -1091,6 +1099,12 @@ export function useStandaloneBridge({
             if (fallback.ok) {
               const delta = (await fallback.json()) as DeltaSyncResponse;
               if (delta && delta.ok) {
+                hasReceivedServerDataRef.current = true;
+                if (delta.messagesByThread && typeof delta.messagesByThread === "object") {
+                  for (const tid of Object.keys(delta.messagesByThread)) {
+                    if (tid) dirtyThreadIdsRef.current.add(tid);
+                  }
+                }
                 setAutoSnapshot((prev) => applyDeltaSync(prev, delta));
                 lastSyncAtRef.current =
                   typeof delta.serverAt === "number" && delta.serverAt > 0
@@ -1288,6 +1302,9 @@ export function useStandaloneBridge({
       if (disposed || streamDeltaBufferRef.current.size === 0) return;
       const entries = Array.from(streamDeltaBufferRef.current.values());
       streamDeltaBufferRef.current.clear();
+      for (const entry of entries) {
+        if (entry.threadId) dirtyThreadIdsRef.current.add(entry.threadId);
+      }
       setAutoSnapshot((prev) => applyStreamDeltas(prev, entries));
     };
 
@@ -1433,7 +1450,9 @@ export function useStandaloneBridge({
             (typeof payload.threadId === "string" && payload.threadId) ||
             (msg && typeof msg.threadId === "string" ? msg.threadId : "");
           if (msg && typeof msg === "object" && tid) {
+            hasReceivedServerDataRef.current = true;
             lastIncrementalMsgAt = Date.now();
+            dirtyThreadIdsRef.current.add(tid);
             setAutoSnapshot((prev) => applyIncrementalMessage(prev, tid, msg));
             return;
           }
@@ -1443,6 +1462,7 @@ export function useStandaloneBridge({
           const tid = typeof payload.threadId === "string" ? payload.threadId : "";
           const mid = typeof payload.messageId === "string" ? payload.messageId : "";
           if (tid && mid) {
+            dirtyThreadIdsRef.current.add(tid);
             setAutoSnapshot((prev) => applyDeletedMessage(prev, tid, mid));
             return;
           }
@@ -1454,6 +1474,7 @@ export function useStandaloneBridge({
           const text = typeof payload.text === "string" ? payload.text : null;
           if (tid && mid && text !== null) {
             streamDeltaBufferRef.current.delete(`${tid}::${mid}`);
+            dirtyThreadIdsRef.current.add(tid);
             const at = typeof payload.at === "number" ? payload.at : Date.now();
             setAutoSnapshot((prev) => applyStreamDone(prev, tid, mid, text, at));
             return;

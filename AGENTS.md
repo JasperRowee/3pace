@@ -16,3 +16,7 @@ Whenever modifying `@3pace/mobile`, `@3pace/server`, or releasing `3pace.app`:
 ## 3. macOS Packaging & Background Safety
 - Never spawn `/Applications/3pace.app/Contents/MacOS/3pace` as an MCP server or child script without `resolveNodeBinaryForChild()` (prefer system `node`; fallback MUST pass `ELECTRON_RUN_AS_NODE=1`) to prevent extra bouncing Dock icons.
 - Script routines default to `notifyMode: "inbox_only"` (notify in Inbox/提醒, never spam group chats or auto-wake bots unless explicitly configured).
+
+## 4. UI & Visual Design System (`DESIGN.md`)
+- Always read `/Users/sen/Code/3pace/DESIGN.md` before making any UI, component, or CSS changes across `@3pace/ui`, `@3pace/desktop`, or `@3pace/mobile`.
+- Follow the exact light/dark CSS tokens in `packages/ui/src/tokens.css` and obey every rule in the `DESIGN.md` Forbidden Anti-Patterns list.

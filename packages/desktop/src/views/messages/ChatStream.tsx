@@ -3407,7 +3407,6 @@ export function ChatStream({
             // Remote friend bots ARE included if triggered by `me`.
             let latestBotMsgId: string | null = null;
             if (thread.kind !== "friend_dm") {
-              let seenLatestBot = false;
               for (let i = visibleMessages.length - 1; i >= 0; i--) {
                 const candidate = visibleMessages[i]!;
                 const rawCand = candidate as Message & {
@@ -3419,19 +3418,14 @@ export function ChatStream({
                 const isBotCandidate =
                   candidate.role === "bot" && !rawCand.isRemoteFriend && !rawCand.senderFriendId;
                 if (!isBotCandidate) continue;
-                const isFirstSeenBot = !seenLatestBot;
-                seenLatestBot = true;
 
-                if (rawCand.needsStartApproval === false) {
-                  // Explicitly produced without approval mode — never show launch button
+                const liveCardPhase = (candidate.liveTaskCard?.phase as string | undefined) ?? undefined;
+                if (liveCardPhase === "proposed") {
+                  // ProposedWorkflowCard renders its own inline 「▶ 开工」 & 「✎ 编辑工作流」 actions.
                   break;
                 }
-                const producedInApprovalMode =
-                  rawCand.needsStartApproval === true ||
-                  (rawCand.needsStartApproval === undefined &&
-                    activeDiscussion.enabled &&
-                    isFirstSeenBot);
-                if (!producedInApprovalMode) {
+                if (rawCand.needsStartApproval !== true) {
+                  // Never show stray 「开工」 buttons on normal non-proposed discussion messages.
                   break;
                 }
                 const triggeredByMe =

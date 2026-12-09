@@ -82,6 +82,8 @@ export interface RunCliEngineOptions {
   addDirs?: string[];
   autoApprove?: boolean;
   readOnly?: boolean;
+  /** Dual-session role: "front" enforces hard read-only tool lockdown while keeping threepace_collab MCP callable. */
+  sessionRole?: "worker" | "front";
   imagePaths?: string[];
   resumeSessionId?: string;
   claudeMcpConfigPath?: string;
@@ -158,6 +160,12 @@ function extractToolUseId(rec: Record<string, unknown>, toolInfo?: Record<string
   for (const c of candidates) {
     if (typeof c === "string" && c.trim()) return c.trim();
   }
+  if (typeof rec.step_index === "number" && Number.isFinite(rec.step_index)) {
+    return `agy_step_${rec.step_index}`;
+  }
+  if (typeof toolInfo?.step_index === "number" && Number.isFinite(toolInfo.step_index)) {
+    return `agy_step_${toolInfo.step_index}`;
+  }
   return undefined;
 }
 
@@ -231,10 +239,13 @@ function extractToolEventFromRecord(
     asRecord(rec.arguments) ??
     asRecord(rec.args) ??
     asRecord(rec.params) ??
+    asRecord(rec.parameters) ??
     asRecord(fnRec?.arguments) ??
     asRecord(toolInfo?.input) ??
+    asRecord(toolInfo?.parameters) ??
     asRecord(toolInfo?.arguments) ??
     asRecord(toolInfo?.args) ??
+    asRecord(toolInfo?.params) ??
     (rec.type === "todo_list" && Array.isArray(rec.items) ? rec : undefined);
   const rawState = String(rec.state ?? rec.status ?? "").trim().toUpperCase();
   const state: "running" | "done" =
@@ -708,6 +719,22 @@ export function parseCliEvent(engine: AiEngineId, line: string): CliStreamEvent[
     }
 
     if (engine === "claude") {
+      const isNestedSubagent = Boolean(evt.parent_tool_use_id);
+      const isTaskListOverwritingTool = (name: string): boolean => {
+        const lower = name.trim().toLowerCase();
+        const afterColon = lower.includes(":") ? lower.slice(lower.lastIndexOf(":") + 1) : lower;
+        const norm = afterColon.includes("__") ? afterColon.slice(afterColon.lastIndexOf("__") + 2) : afterColon;
+        return (
+          norm === "todowrite" ||
+          norm === "todo_write" ||
+          norm === "taskcreate" ||
+          norm === "taskupdate" ||
+          norm === "tasklist" ||
+          norm === "update_steps" ||
+          norm === "update_plan" ||
+          norm === "todo_list"
+        );
+      };
       if (evt.type === "stream_event") {
         const inner = asRecord(evt.event);
         if (inner?.type === "content_block_start") {
@@ -716,7 +743,9 @@ export function parseCliEvent(engine: AiEngineId, line: string): CliStreamEvent[
             pushStatus(extractBlockStatus(cb));
             if (cb.type === "tool_use" || cb.type === "tool_call" || cb.type === "function_call") {
               const te = extractToolEventFromRecord(cb, "running");
-              if (te) events.push({ kind: "tool_event", tool: te });
+              if (te && !(isNestedSubagent && isTaskListOverwritingTool(te.name))) {
+                events.push({ kind: "tool_event", tool: te });
+              }
             }
           }
         } else {
@@ -735,7 +764,9 @@ export function parseCliEvent(engine: AiEngineId, line: string): CliStreamEvent[
           pushStatus(extractBlockStatus(cb));
           if (cb.type === "tool_use" || cb.type === "tool_call" || cb.type === "function_call") {
             const te = extractToolEventFromRecord(cb, "running");
-            if (te) events.push({ kind: "tool_event", tool: te });
+            if (te && !(isNestedSubagent && isTaskListOverwritingTool(te.name))) {
+              events.push({ kind: "tool_event", tool: te });
+            }
           }
         }
         return events;
@@ -758,7 +789,9 @@ export function parseCliEvent(engine: AiEngineId, line: string): CliStreamEvent[
             if (block) {
               if (block.type === "tool_use" || block.type === "tool_call" || block.type === "function_call") {
                 const te = extractToolEventFromRecord(block, "running");
-                if (te) events.push({ kind: "tool_event", tool: te });
+                if (te && !(isNestedSubagent && isTaskListOverwritingTool(te.name))) {
+                  events.push({ kind: "tool_event", tool: te });
+                }
               }
               if (!pushedStatus) {
                 const status = extractBlockStatus(block);
@@ -897,10 +930,21 @@ export function parseCliEvent(engine: AiEngineId, line: string): CliStreamEvent[
             asRecord(su.input) ??
             asRecord(su.tool_input) ??
             asRecord(su.arguments) ??
+            asRecord(su.parameters) ??
             asRecord(toolInfo?.input) ??
+            asRecord(toolInfo?.parameters) ??
             asRecord(toolInfo?.arguments) ??
             asRecord(toolInfo?.args);
-          pushStatus(formatToolStatus(su.tool_name ?? toolInfo?.name, input));
+          const rawToolName = su.tool_name ?? toolInfo?.name;
+          if (
+            (rawToolName === "update_focus" || String(rawToolName ?? "").endsWith(":update_focus")) &&
+            typeof input?.focus === "string" &&
+            input.focus.trim()
+          ) {
+            pushStatus(input.focus.trim());
+          } else {
+            pushStatus(formatToolStatus(rawToolName, input));
+          }
           const te = extractToolEventFromRecord(su, state === "DONE" || state === "COMPLETED" ? "done" : "running");
           if (te) events.push({ kind: "tool_event", tool: te });
         } else if (
@@ -1219,6 +1263,7 @@ export function buildCliEngineArgs(
     | "addDirs"
     | "autoApprove"
     | "readOnly"
+    | "sessionRole"
     | "claudeMcpConfigPath"
     | "codexConfigOverrides"
     | "systemPrompt"
@@ -1283,7 +1328,7 @@ export function buildCliEngineArgs(
     ? ["--append-system-prompt", trimmedSystemPrompt]
     : [];
 
-  const isReadOnly = options?.readOnly === true;
+  const isReadOnly = options?.readOnly === true || options?.sessionRole === "front";
 
   if (engine === "codex") {
     const autoFlags = isReadOnly

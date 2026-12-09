@@ -1,51 +1,558 @@
 import { z } from "zod";
 
 export const THREE_PACE_SHAPES = [
-  "bear", "bunny", "birdie", "puffer", "penguin", "clover",
-  "flame", "drop", "cloud", "blossom", "pumpkin", "snowman",
-  "ghost", "planet", "star", "rocket", "crown", "orb",
-  "mochi", "heart", "onigiri", "candy", "bell", "gem",
+  "circle",
+  "squircle",
+  "scallop",
+  "hex",
+  "clover",
+  "arch",
+  "cloud",
+  "diamond",
 ] as const;
 
 export type ThreePaceShape = (typeof THREE_PACE_SHAPES)[number];
 
 export const THREE_PACE_SHAPE_LABELS: Record<ThreePaceShape, string> = {
-  bear: "小熊",
-  bunny: "兔子",
-  birdie: "小鸟",
-  puffer: "河豚",
-  penguin: "企鹅",
-  clover: "四叶草",
-  flame: "火焰",
-  drop: "水滴",
-  cloud: "云朵",
-  blossom: "花朵",
-  pumpkin: "南瓜",
-  snowman: "雪人",
-  ghost: "幽灵",
-  planet: "星球",
-  star: "星星",
-  rocket: "火箭",
-  crown: "皇冠",
-  orb: "圆球",
-  mochi: "团子",
-  heart: "爱心",
-  onigiri: "饭团",
-  candy: "糖果",
-  bell: "铃铛",
-  gem: "宝石",
+  circle: "纯圆",
+  squircle: "超椭圆方",
+  scallop: "八瓣柔花",
+  hex: "柔六边形",
+  clover: "四叶柔枕",
+  arch: "建筑拱门",
+  cloud: "柔云团",
+  diamond: "柔菱形",
 };
 
+export const THREE_PACE_SHAPE_VIBES: Record<ThreePaceShape, string> = {
+  circle: "温和自然",
+  squircle: "冷静理性",
+  scallop: "鲜活创意",
+  hex: "极客工程",
+  clover: "俏皮亲和",
+  arch: "稳重秩序",
+  cloud: "轻盈舒展",
+  diamond: "锐利灵动",
+};
+
+export const LIVING_PATTERNS = [
+  "wave",
+  "horizon",
+  "diagonal",
+  "arch",
+  "orb",
+  "quarter",
+  "stripes",
+  "rings",
+  "checker",
+  "sunrise",
+  "split",
+  "dots",
+  "ribbon",
+  "prism",
+] as const;
+
+export type LivingPattern = (typeof LIVING_PATTERNS)[number];
+
+export const LIVING_PATTERN_LABELS: Record<LivingPattern, string> = {
+  wave: "波浪",
+  horizon: "地平线",
+  diagonal: "对角线",
+  arch: "拱门",
+  orb: "光球",
+  quarter: "四象限",
+  stripes: "斜条纹",
+  rings: "同心光环",
+  checker: "柔和棋盘",
+  sunrise: "日出半轮",
+  split: "双色对分",
+  dots: "波点气泡",
+  ribbon: "丝带",
+  prism: "几何折面",
+};
+
+export const LIVING_ACCESSORIES = [
+  "none",
+  "tie",
+  "bowtie",
+  "scarf",
+  "beanie",
+  "cap",
+  "beret",
+  "tophat",
+  "crown",
+  "glasses",
+  "shades",
+  "headphones",
+  "blush",
+] as const;
+
+export type LivingAccessory = (typeof LIVING_ACCESSORIES)[number];
+
+export const LIVING_ACCESSORY_LABELS: Record<LivingAccessory, string> = {
+  none: "无",
+  tie: "商务领带",
+  bowtie: "几何领结",
+  scarf: "极简围巾",
+  beanie: "针织冷帽",
+  cap: "棒球鸭舌帽",
+  beret: "法式贝雷帽",
+  tophat: "迷你礼帽",
+  crown: "迷你皇冠",
+  glasses: "圆框眼镜",
+  shades: "几何墨镜",
+  headphones: "头戴耳机",
+  blush: "柔粉腮红",
+};
+
+export interface LivingPalette {
+  id: LivingPaletteId;
+  label: string;
+  c1: string;
+  c2: string;
+  c3: string;
+  ink: string;
+  eyeBg: string;
+  dark?: boolean;
+}
+
+export const LIVING_PALETTE_IDS = [
+  "blue",
+  "black",
+  "red",
+  "cyan",
+  "violet",
+  "orange",
+  "green",
+  "magenta",
+  "yellow",
+  "indigo",
+  "brown",
+  "gray",
+  "matcha",
+  "sakura",
+  "klein",
+  "cyber",
+  "mint",
+  "lava",
+  "lavender",
+  "celadon",
+  "apricot",
+  "burgundy",
+  "lemon",
+  "aurora",
+] as const;
+
+export type LivingPaletteId = (typeof LIVING_PALETTE_IDS)[number];
+
+export const LIVING_PALETTES: Record<LivingPaletteId, LivingPalette> = {
+  blue: {
+    id: "blue",
+    label: "冰蓝波浪",
+    c1: "#2563EB",
+    c2: "#93C5FD",
+    c3: "#DBEAFE",
+    ink: "#0F172A",
+    eyeBg: "#FFFFFF",
+  },
+  black: {
+    id: "black",
+    label: "暗夜鎏金",
+    c1: "#181A20",
+    c2: "#2E323D",
+    c3: "#F5C451",
+    ink: "#181A20",
+    eyeBg: "#F5C451",
+    dark: true,
+  },
+  red: {
+    id: "red",
+    label: "珊瑚暖阳",
+    c1: "#E0483E",
+    c2: "#F5B841",
+    c3: "#FAF3E6",
+    ink: "#18100E",
+    eyeBg: "#FFFFFF",
+  },
+  cyan: {
+    id: "cyan",
+    label: "青碧柠檬",
+    c1: "#189A8D",
+    c2: "#7EE2D4",
+    c3: "#F5E663",
+    ink: "#0C2422",
+    eyeBg: "#FFFFFF",
+  },
+  violet: {
+    id: "violet",
+    label: "星云薄荷",
+    c1: "#7C5CFF",
+    c2: "#C7B8FF",
+    c3: "#9EF0E0",
+    ink: "#1A1136",
+    eyeBg: "#FFFFFF",
+  },
+  orange: {
+    id: "orange",
+    label: "陶土暖橘",
+    c1: "#DF6D3B",
+    c2: "#F5C199",
+    c3: "#F7EFE4",
+    ink: "#29150B",
+    eyeBg: "#FFFFFF",
+  },
+  green: {
+    id: "green",
+    label: "森系青柠",
+    c1: "#1F9D55",
+    c2: "#86EFAC",
+    c3: "#FEF08A",
+    ink: "#0C2617",
+    eyeBg: "#FFFFFF",
+  },
+  magenta: {
+    id: "magenta",
+    label: "莓果奶油",
+    c1: "#DB2777",
+    c2: "#F9A8D4",
+    c3: "#FDF2F8",
+    ink: "#2B0C1A",
+    eyeBg: "#FFFFFF",
+  },
+  yellow: {
+    id: "yellow",
+    label: "琥珀日光",
+    c1: "#D97706",
+    c2: "#FCD34D",
+    c3: "#FEF9C3",
+    ink: "#2B1805",
+    eyeBg: "#FFFFFF",
+  },
+  indigo: {
+    id: "indigo",
+    label: "深靛晴空",
+    c1: "#4338CA",
+    c2: "#A5B4FC",
+    c3: "#E0E7FF",
+    ink: "#121038",
+    eyeBg: "#FFFFFF",
+  },
+  brown: {
+    id: "brown",
+    label: "拿铁焦糖",
+    c1: "#92400E",
+    c2: "#FDBA74",
+    c3: "#FFF7ED",
+    ink: "#291407",
+    eyeBg: "#FFFFFF",
+  },
+  gray: {
+    id: "gray",
+    label: "冷雾银灰",
+    c1: "#475569",
+    c2: "#CBD5E1",
+    c3: "#F1F5F9",
+    ink: "#0F172A",
+    eyeBg: "#FFFFFF",
+  },
+  matcha: {
+    id: "matcha",
+    label: "抹茶奶油",
+    c1: "#4D7C52",
+    c2: "#A7C99B",
+    c3: "#F3F6E7",
+    ink: "#152917",
+    eyeBg: "#FFFFFF",
+  },
+  sakura: {
+    id: "sakura",
+    label: "樱花粉雾",
+    c1: "#E8799B",
+    c2: "#FBCFE8",
+    c3: "#FFF5F8",
+    ink: "#3B1020",
+    eyeBg: "#FFFFFF",
+  },
+  klein: {
+    id: "klein",
+    label: "克莱因蓝",
+    c1: "#002FA7",
+    c2: "#4F7DF3",
+    c3: "#DCE6FF",
+    ink: "#07143D",
+    eyeBg: "#FFFFFF",
+    dark: true,
+  },
+  cyber: {
+    id: "cyber",
+    label: "黑金赛博",
+    c1: "#111318",
+    c2: "#272B36",
+    c3: "#38BDF8",
+    ink: "#111318",
+    eyeBg: "#38BDF8",
+    dark: true,
+  },
+  mint: {
+    id: "mint",
+    label: "薄荷苏打",
+    c1: "#0D9488",
+    c2: "#5EEAD4",
+    c3: "#ECFEFF",
+    ink: "#092B28",
+    eyeBg: "#FFFFFF",
+  },
+  lava: {
+    id: "lava",
+    label: "日落熔岩",
+    c1: "#DC2626",
+    c2: "#FB923C",
+    c3: "#FEF3C7",
+    ink: "#2E0C0C",
+    eyeBg: "#FFFFFF",
+  },
+  lavender: {
+    id: "lavender",
+    label: "薰衣草奶",
+    c1: "#8B5CF6",
+    c2: "#DDD6FE",
+    c3: "#FAF5FF",
+    ink: "#221242",
+    eyeBg: "#FFFFFF",
+  },
+  celadon: {
+    id: "celadon",
+    label: "松石青瓷",
+    c1: "#2A7B76",
+    c2: "#99D5CF",
+    c3: "#F0FAF9",
+    ink: "#0D2B29",
+    eyeBg: "#FFFFFF",
+  },
+  apricot: {
+    id: "apricot",
+    label: "奶油杏子",
+    c1: "#EA580C",
+    c2: "#FED7AA",
+    c3: "#FFF7ED",
+    ink: "#301305",
+    eyeBg: "#FFFFFF",
+  },
+  burgundy: {
+    id: "burgundy",
+    label: "酒红丝绒",
+    c1: "#881337",
+    c2: "#FB7185",
+    c3: "#FFE4E6",
+    ink: "#2E0614",
+    eyeBg: "#FFF1F2",
+    dark: true,
+  },
+  lemon: {
+    id: "lemon",
+    label: "柠檬汽水",
+    c1: "#CA8A04",
+    c2: "#FDE047",
+    c3: "#FEFCE8",
+    ink: "#2B1E04",
+    eyeBg: "#FFFFFF",
+  },
+  aurora: {
+    id: "aurora",
+    label: "极光青紫",
+    c1: "#4F46E5",
+    c2: "#2DD4BF",
+    c3: "#E0F2FE",
+    ink: "#15123D",
+    eyeBg: "#FFFFFF",
+  },
+};
+
+export interface LivingAvatarSpec {
+  shape: ThreePaceShape;
+  pattern: LivingPattern;
+  paletteId: LivingPaletteId;
+  palette: LivingPalette;
+  accessory: LivingAccessory;
+  glasses: boolean;
+}
+
+const LIVING_SHAPE_SET = new Set<string>(THREE_PACE_SHAPES);
+const LIVING_PATTERN_SET = new Set<string>(LIVING_PATTERNS);
+const LIVING_PALETTE_SET = new Set<string>(LIVING_PALETTE_IDS);
+const LIVING_ACCESSORY_SET = new Set<string>(LIVING_ACCESSORIES);
+
+function hashLivingSeed(input: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+const LEGACY_COLOR_TO_PALETTE: Record<string, LivingPaletteId> = {
+  coral: "red",
+  rose: "magenta",
+  gold: "yellow",
+  lime: "green",
+  forest: "green",
+  teal: "cyan",
+  sky: "blue",
+  plum: "magenta",
+  tan: "brown",
+};
+
+const HEX_TO_PALETTE: Record<string, LivingPaletteId> = {
+  "#2563eb": "blue",
+  "#1084fe": "blue",
+  "#181a20": "black",
+  "#181a22": "black",
+  "#e0483e": "red",
+  "#ff263c": "red",
+  "#189a8d": "cyan",
+  "#00bca6": "cyan",
+  "#7c5cff": "violet",
+  "#9159fe": "violet",
+  "#df6d3b": "orange",
+  "#ff6700": "orange",
+  "#1f9d55": "green",
+  "#00c972": "green",
+  "#db2777": "magenta",
+  "#ff309b": "magenta",
+  "#d97706": "yellow",
+  "#ff9800": "yellow",
+  "#4338ca": "indigo",
+  "#6170f0": "indigo",
+  "#92400e": "brown",
+  "#936439": "brown",
+  "#475569": "gray",
+  "#777777": "gray",
+  "#4d7c52": "matcha",
+  "#e8799b": "sakura",
+  "#002fa7": "klein",
+  "#111318": "cyber",
+  "#0d9488": "mint",
+  "#dc2626": "lava",
+  "#8b5cf6": "lavender",
+  "#2a7b76": "celadon",
+  "#ea580c": "apricot",
+  "#881337": "burgundy",
+  "#ca8a04": "lemon",
+  "#4f46e5": "aurora",
+};
+
+function resolvePaletteId(avatarColor?: string | null, seed = "bot-default"): LivingPaletteId {
+  const raw = avatarColor?.trim().toLowerCase();
+  if (raw) {
+    if (LIVING_PALETTE_SET.has(raw)) {
+      return raw as LivingPaletteId;
+    }
+    if (LEGACY_COLOR_TO_PALETTE[raw]) {
+      return LEGACY_COLOR_TO_PALETTE[raw]!;
+    }
+    if (HEX_TO_PALETTE[raw]) {
+      return HEX_TO_PALETTE[raw]!;
+    }
+  }
+  const vibrantIds = LIVING_PALETTE_IDS.filter((id) => id !== "gray");
+  return vibrantIds[hashLivingSeed(`${seed}#palette`) % vibrantIds.length]!;
+}
+
+/**
+ * Parses a plain shape (`"circle"`), encoded Living Shapes spec (`"squircle:horizon:glasses"`, `"circle:wave"`),
+ * or legacy shape (`"bear"`, `"bunny"`, `"orb"`, etc.) into a full `LivingAvatarSpec`.
+ */
+export function parseLivingAvatarSpec(
+  avatarShape?: string | null,
+  avatarColor?: string | null,
+  seed = "bot-default",
+): LivingAvatarSpec {
+  const raw = avatarShape?.trim() ?? "";
+  const parts = raw ? raw.split(":").map((p) => p.trim().toLowerCase()).filter(Boolean) : [];
+
+  let shape: ThreePaceShape | null = null;
+  let pattern: LivingPattern | null = null;
+  let accessory: LivingAccessory = "none";
+
+  if (parts.length > 0) {
+    const first = parts[0]!;
+    if (LIVING_SHAPE_SET.has(first)) {
+      shape = first as ThreePaceShape;
+    }
+    for (let i = 1; i < parts.length; i++) {
+      const token = parts[i]!;
+      if (LIVING_PATTERN_SET.has(token)) {
+        pattern = token as LivingPattern;
+      } else if (LIVING_ACCESSORY_SET.has(token)) {
+        accessory = token as LivingAccessory;
+      } else if (token === "glass" || token === "g") {
+        accessory = "glasses";
+      }
+    }
+  }
+
+  const hShape = hashLivingSeed(`${seed}#shape`);
+  const hPat = hashLivingSeed(`${seed}#pattern`);
+
+  const resolvedShape: ThreePaceShape =
+    shape ?? THREE_PACE_SHAPES[hShape % THREE_PACE_SHAPES.length]!;
+  const resolvedPattern: LivingPattern =
+    pattern ?? LIVING_PATTERNS[hPat % LIVING_PATTERNS.length]!;
+  const paletteId = resolvePaletteId(avatarColor, seed);
+  const palette = LIVING_PALETTES[paletteId];
+
+  return {
+    shape: resolvedShape,
+    pattern: resolvedPattern,
+    paletteId,
+    palette,
+    accessory,
+    glasses: accessory === "glasses",
+  };
+}
+
+export function encodeLivingAvatarSpec(spec: {
+  shape: ThreePaceShape;
+  pattern: LivingPattern;
+  accessory?: LivingAccessory | null;
+  glasses?: boolean;
+}): string {
+  const acc: LivingAccessory =
+    spec.accessory && spec.accessory !== "none"
+      ? spec.accessory
+      : spec.glasses
+        ? "glasses"
+        : "none";
+  return acc !== "none" ? `${spec.shape}:${spec.pattern}:${acc}` : `${spec.shape}:${spec.pattern}`;
+}
+
 const LEGACY_GROK_SHAPES = [
-  "shield", "cat", "sprout", "acorn", "trigon", "pebble", "starlet", "diamond", "flower", "hexagon",
+  "bear", "bunny", "birdie", "puffer", "penguin",
+  "flame", "drop", "blossom", "pumpkin", "snowman",
+  "ghost", "planet", "star", "rocket", "crown", "orb",
+  "mochi", "heart", "onigiri", "candy", "bell", "gem",
+  "shield", "cat", "sprout", "acorn", "trigon", "pebble", "starlet", "flower", "hexagon",
   "frog", "mushroom",
-  "blob", "bean", "egg", "squircle", "tablet", "capsule", "cylinder", "hex", "crystal",
-  "wedge", "dome", "arch", "teardrop", "leaf", "square", "sparkle", "house",
+  "blob", "bean", "egg", "tablet", "capsule", "cylinder", "crystal",
+  "wedge", "dome", "teardrop", "leaf", "square", "sparkle", "house",
 ] as const;
 
 export const GROK_SHAPES = [...THREE_PACE_SHAPES, ...LEGACY_GROK_SHAPES] as const;
 
-export const GROK_COLORS = ["black", "brown", "red", "orange", "yellow", "green", "cyan", "blue", "violet", "magenta", "gray"] as const;
+export const GROK_COLORS = [
+  "black",
+  "brown",
+  "red",
+  "orange",
+  "yellow",
+  "green",
+  "cyan",
+  "blue",
+  "violet",
+  "magenta",
+  "gray",
+] as const;
 
 export const EXTRA_AVATAR_COLORS = [
   { id: "coral", label: "Coral", value: "#FF8466" },
@@ -54,7 +561,7 @@ export const EXTRA_AVATAR_COLORS = [
   { id: "forest", label: "Forest", value: "#2F9E44" },
   { id: "teal", label: "Teal", value: "#00897B" },
   { id: "sky", label: "Sky", value: "#29B6F6" },
-  { id: "indigo", label: "Indigo", value: "#6170F0" },
+  { id: "indigo", label: "Indigo", value: "#4338CA" },
   { id: "lavender", label: "Lavender", value: "#B08CFF" },
   { id: "plum", label: "Plum", value: "#B04CD6" },
   { id: "rose", label: "Rose", value: "#F06C94" },

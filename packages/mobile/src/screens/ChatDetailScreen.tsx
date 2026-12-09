@@ -80,9 +80,9 @@ import {
   MobileForwardSheet,
   type ForwardSourcePayload,
 } from "./MobileForwardSheet.tsx";
-import { MobileBrowserScreenSheet } from "./MobileBrowserScreenSheet.tsx";
 import { MobileRemoteBotDebugSheet } from "./MobileRemoteBotDebugSheet.tsx";
 import { MobileWorkflowNetSheet } from "./MobileWorkflowNetSheet.tsx";
+import { MobileBotProfileSheet, MobileFriendProfileSheet } from "../components/MobileBotProfileSheet.tsx";
 
 interface LiveMobileStream {
   messageId: string;
@@ -142,6 +142,8 @@ function resolveAuthedAvatarUrl(raw: string | null | undefined, base: string): s
 }
 
 const STALE_TASK_IDLE_MS = 30 * 60 * 1000;
+const DEFAULT_VISIBLE_WINDOW_COUNT = 45;
+const WINDOW_EXPAND_STEP = 40;
 
 export interface ChatDetailScreenProps {
   thread: ThreadSummary;
@@ -204,6 +206,8 @@ export function ChatDetailScreen({
   const [streamsByMsgId, setStreamsByMsgId] = useState<Record<string, LiveMobileStream>>({});
   const [stopping, setStopping] = useState(false);
   const [selectedHeaderBotId, setSelectedHeaderBotId] = useState<string | null>(null);
+  const [profileBotId, setProfileBotId] = useState<string | null>(null);
+  const [profileFriendId, setProfileFriendId] = useState<string | null>(null);
   const [externalMentionInsert, setExternalMentionInsert] = useState<ExternalMentionInsert | null>(null);
   const [replyingTo, setReplyingTo] = useState<Message | null>(null);
   const [workMode, setWorkMode] = useState<MobileComposerWorkMode>("chat");
@@ -222,7 +226,6 @@ export function ChatDetailScreen({
   const [localGroupRouting, setLocalGroupRouting] = useState<GroupRecipientRouting | null>(null);
   const [workflowTab, setWorkflowTab] = useState<WorkflowTopMode>("none");
   const [workflowNetSheetOpen, setWorkflowNetSheetOpen] = useState(false);
-  const [browserSheetOpen, setBrowserSheetOpen] = useState(false);
   const [remoteDebugBot, setRemoteDebugBot] = useState<Bot | null>(null);
   const [greenlighting, setGreenlighting] = useState(false);
   const [localApprovalPolicy, setLocalApprovalPolicy] = useState<"auto_internal" | "strict" | null>(null);
@@ -252,6 +255,9 @@ export function ChatDetailScreen({
   const bottomDockRef = useRef<HTMLDivElement | null>(null);
   const userScrolledUpRef = useRef(false);
   const prevMsgCountRef = useRef(0);
+  const [visibleWindowCount, setVisibleWindowCount] = useState(DEFAULT_VISIBLE_WINDOW_COUNT);
+  const pendingScrollAnchorRef = useRef<{ prevScrollHeight: number; prevScrollTop: number } | null>(null);
+  const expandingWindowRef = useRef(false);
 
   // Close top-bar drawer or composer drawer on outside tap (zero full-screen mask!)
   useEffect(() => {
@@ -536,7 +542,7 @@ export function ChatDetailScreen({
 
   const handleJumpToMessage = (messageId: string) => {
     setInspectorOpen(false);
-    window.setTimeout(() => {
+    const scrollToTarget = (allowExpand: boolean) => {
       const container = scrollRef.current;
       if (!container) return;
       const escaped =
@@ -558,13 +564,18 @@ export function ChatDetailScreen({
             highlightTimerRef.current = null;
           }, 1500);
         });
+      } else if (allowExpand) {
+        setVisibleWindowCount((prev) => Math.max(prev, 10_000));
+        window.setTimeout(() => scrollToTarget(false), 80);
       }
-    }, 60);
+    };
+    window.setTimeout(() => scrollToTarget(true), 60);
   };
 
   useEffect(() => {
     setSelectedHeaderBotId(null);
-    setBrowserSheetOpen(false);
+    setProfileBotId(null);
+    setProfileFriendId(null);
     setRemoteDebugBot(null);
     setLocalDiscussionOverride(null);
     setReplyingTo(null);
@@ -578,6 +589,9 @@ export function ChatDetailScreen({
     setBatchForwardSentIds({});
     setBatchForwardError(null);
     lastMarkedReadKeyRef.current = null;
+    setVisibleWindowCount(DEFAULT_VISIBLE_WINDOW_COUNT);
+    pendingScrollAnchorRef.current = null;
+    expandingWindowRef.current = false;
   }, [thread.id]);
 
   useEffect(() => {
@@ -1047,6 +1061,53 @@ export function ChatDetailScreen({
     return entries;
   }, [messages, multiSelectMode]);
 
+  const totalEntryCount = coalescedMessageEntries.length;
+  const windowStartIdx = Math.max(0, totalEntryCount - visibleWindowCount);
+  const visibleMessageEntries = useMemo(
+    () => (windowStartIdx > 0 ? coalescedMessageEntries.slice(windowStartIdx) : coalescedMessageEntries),
+    [coalescedMessageEntries, windowStartIdx],
+  );
+  const hiddenOlderMessageCount = useMemo(() => {
+    if (windowStartIdx <= 0) return 0;
+    let count = 0;
+    for (let i = 0; i < windowStartIdx; i++) {
+      const entry = coalescedMessageEntries[i];
+      if (entry) count += 1 + entry.priorMessages.length;
+    }
+    return count;
+  }, [coalescedMessageEntries, windowStartIdx]);
+
+  const expandVisibleWindow = useCallback(() => {
+    if (windowStartIdx <= 0 || expandingWindowRef.current) return;
+    const el = scrollRef.current;
+    if (el) {
+      pendingScrollAnchorRef.current = {
+        prevScrollHeight: el.scrollHeight,
+        prevScrollTop: el.scrollTop,
+      };
+    }
+    expandingWindowRef.current = true;
+    setVisibleWindowCount((prev) => prev + WINDOW_EXPAND_STEP);
+  }, [windowStartIdx]);
+
+  // Preserve exact scroll position when prepending older messages (zero jump)
+  useLayoutEffect(() => {
+    const anchor = pendingScrollAnchorRef.current;
+    if (!anchor) return;
+    pendingScrollAnchorRef.current = null;
+    const el = scrollRef.current;
+    if (el) {
+      const delta = el.scrollHeight - anchor.prevScrollHeight;
+      if (delta > 0) {
+        el.scrollTop = anchor.prevScrollTop + delta;
+      }
+    }
+    const raf = requestAnimationFrame(() => {
+      expandingWindowRef.current = false;
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [visibleWindowCount]);
+
   const latestServerMsgId = useMemo(() => {
     for (let i = messages.length - 1; i >= 0; i--) {
       const m = messages[i];
@@ -1404,16 +1465,20 @@ export function ChatDetailScreen({
   };
 
   const mentionCandidates = useMemo<MentionCandidate[]>(() => {
-    const toBotCandidate = (b: Bot) => ({
+    const toBotCandidate = (b: Bot): MentionCandidate => ({
       id: `bot-${b.id}`,
       name: b.name,
-      subtitle: b.model || "AI",
+      subtitle: b.title || b.model || "AI",
       busyElsewhere: isBusyElsewhere(b),
+      kind: "bot",
+      bot: b,
     });
-    const toFriendCandidate = (f: { id: string; name: string }) => ({
+    const toFriendCandidate = (f: { id: string; name: string; avatarUrl?: string | null; note?: string | null }): MentionCandidate => ({
       id: `friend-${f.id}`,
       name: f.name,
-      subtitle: "好友",
+      subtitle: f.note || "好友",
+      kind: "friend",
+      avatarUrl: resolveAuthedAvatarUrl(f.avatarUrl, normalizedApiBase),
     });
 
     if (targetGroup) {
@@ -1770,323 +1835,316 @@ export function ChatDetailScreen({
                 flexShrink: 0,
               }}
             >
-            {/* Left: Back (hidden in inline split view) */}
-            {!inline && (
-              <button
-                type="button"
-                onClick={onBack}
-                aria-label="返回会话列表"
-                className="tp-tap"
-                style={{
-                  width: 38,
-                  minWidth: 38,
-                  height: 38,
-                  minHeight: 38,
-                  borderRadius: 12,
-                  border: "none",
-                  background: "transparent",
-                  color: "var(--m-ink)",
-                  flexShrink: 0,
-                }}
-              >
-                <ArrowLeft size={19.5} strokeWidth={2.1} />
-              </button>
-            )}
-
-            {/* Center Area:
-                - 3+ Bots: Horizontal-only scrollable bot avatar strip + subtle divider + room name
-                - 0-2 Bots (1v1 AI / Friend DM / small group): Compact paired avatar(s) + title + subtitle */}
-            {headerBots.length >= 3 ? (
-              <>
-                <div
-                  className="tp-no-scrollbar"
-                  style={{
-                    flex: 1,
-                    minWidth: 0,
-                    height: 36,
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 6,
-                    overflowX: "auto",
-                    overflowY: "hidden",
-                    touchAction: "pan-x",
-                    overscrollBehaviorX: "contain",
-                    WebkitOverflowScrolling: "touch",
-                    padding: "0 2px",
-                  }}
-                >
-                  {headerBots.map((bot) => {
-                    const busyElsewhere = isBusyElsewhere(bot);
-                    const botBusyHere = Boolean((isBotTurnActive(bot) && !busyElsewhere) || streamingBotIds.has(bot.id));
-                    const botPhaseLabel = getBotTurnPhaseLabel(bot);
-                    const botDotColor = getBotTurnPhaseDotColor(bot);
-                    const isSelected = selectedHeaderBotId === bot.id;
-                    return (
-                      <button
-                        key={bot.id}
-                        type="button"
-                        aria-label={`${bot.name}${busyElsewhere ? "（在别处忙碌）" : botBusyHere ? `（${botPhaseLabel}）` : ""}`}
-                        title={busyElsewhere ? `${bot.name} · 在别处忙碌` : undefined}
-                        onClick={() => setSelectedHeaderBotId((prev) => (prev === bot.id ? null : bot.id))}
-                        style={{
-                          position: "relative",
-                          width: 32,
-                          height: 32,
-                          borderRadius: 999,
-                          padding: 0,
-                          border: isSelected
-                            ? "1.5px solid var(--m-ink)"
-                            : botBusyHere
-                              ? `1.5px solid ${botDotColor}`
-                              : "1px solid transparent",
-                          background: "transparent",
-                          display: "inline-flex",
-                          alignItems: "center",
-                          justifyContent: "center",
-                          flexShrink: 0,
-                          opacity: busyElsewhere ? 0.42 : 1,
-                          cursor: "pointer",
-                        }}
-                      >
-                        <BotAvatar bot={bot} size={28} showBusyDot={!busyElsewhere} />
-                      </button>
-                    );
-                  })}
-                </div>
-
-                <span
-                  aria-hidden="true"
-                  style={{ width: 1, height: 16, background: "var(--m-hairline)", flexShrink: 0 }}
-                />
+              {/* LEFT: Back button + Group/Thread Name & Status */}
+              {!inline && (
                 <button
                   type="button"
-                  onClick={() => {
-                    setSelectedHeaderBotId(null);
-                    setInspectorOpen(true);
-                  }}
+                  onClick={onBack}
+                  aria-label="返回会话列表"
+                  className="tp-tap"
                   style={{
+                    width: 36,
+                    minWidth: 36,
+                    height: 36,
+                    minHeight: 36,
+                    borderRadius: 12,
                     border: "none",
                     background: "transparent",
-                    padding: "0 2px",
+                    color: "var(--m-ink)",
                     flexShrink: 0,
-                    display: "inline-flex",
-                    flexDirection: "column",
-                    alignItems: "flex-end",
-                    justifyContent: "center",
-                    gap: 1,
-                    cursor: "pointer",
                   }}
                 >
-                  <span
-                    style={{
-                      fontSize: 13.5,
-                      fontWeight: 500,
-                      letterSpacing: "-0.015em",
-                      color: "var(--m-ink)",
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                      maxWidth: 108,
-                      lineHeight: 1.2,
-                    }}
-                  >
-                    {thread.title}
-                  </span>
-                  {liveMemberStatus && (
-                    <span
-                      style={{
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: 4,
-                        fontSize: 10.5,
-                        fontWeight: 500,
-                        color: liveMemberStatus.dotColor,
-                        lineHeight: 1.15,
-                        maxWidth: 108,
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
-                      }}
-                    >
-                      <span
-                        style={{
-                          width: 5.5,
-                          height: 5.5,
-                          borderRadius: 999,
-                          background: liveMemberStatus.dotColor,
-                          flexShrink: 0,
-                        }}
-                      />
-                      <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-                        {liveMemberStatus.text}
-                      </span>
-                    </span>
-                  )}
+                  <ArrowLeft size={19.5} strokeWidth={2.1} />
                 </button>
-              </>
-            ) : (
-              <div
+              )}
+
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedHeaderBotId(null);
+                  setInspectorOpen(true);
+                }}
                 style={{
                   flex: 1,
                   minWidth: 0,
+                  border: "none",
+                  background: "transparent",
+                  padding: "0 2px",
                   display: "flex",
-                  alignItems: "center",
-                  gap: 9,
-                  overflow: "hidden",
+                  flexDirection: "column",
+                  alignItems: "flex-start",
+                  justifyContent: "center",
+                  gap: 1.5,
+                  cursor: "pointer",
+                  textAlign: "left",
                 }}
               >
-                {headerBots.length > 0 ? (
-                  <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-                    {headerBots.map((bot) => {
-                      const busyElsewhere = isBusyElsewhere(bot);
-                      const botBusyHere = Boolean((isBotTurnActive(bot) && !busyElsewhere) || streamingBotIds.has(bot.id));
-                      const botPhaseLabel = getBotTurnPhaseLabel(bot);
-                      const botDotColor = getBotTurnPhaseDotColor(bot);
-                      const isSelected = selectedHeaderBotId === bot.id;
-                      return (
-                        <button
-                          key={bot.id}
-                          type="button"
-                          aria-label={`${bot.name}${busyElsewhere ? "（在别处忙碌）" : botBusyHere ? `（${botPhaseLabel}）` : ""}`}
-                          title={busyElsewhere ? `${bot.name} · 在别处忙碌` : undefined}
-                          onClick={() => setSelectedHeaderBotId((prev) => (prev === bot.id ? null : bot.id))}
-                          style={{
-                            position: "relative",
-                            width: 34,
-                            height: 34,
-                            borderRadius: 999,
-                            padding: 0,
-                            border: isSelected
-                              ? "1.5px solid var(--m-ink)"
-                              : botBusyHere
-                                ? `1.5px solid ${botDotColor}`
-                                : "1px solid transparent",
-                            background: "transparent",
-                            display: "inline-flex",
-                            alignItems: "center",
-                            justifyContent: "center",
-                            flexShrink: 0,
-                            opacity: busyElsewhere ? 0.42 : 1,
-                            cursor: "pointer",
-                          }}
-                        >
-                          <BotAvatar bot={bot} size={30} showBusyDot={!busyElsewhere} />
-                        </button>
-                      );
-                    })}
-                  </div>
-                ) : thread.kind === "group" ? (
-                  <GroupAvatar members={groupBots} size={32} label={thread.title} />
-                ) : (
-                  <PersonAvatar
-                    name={targetFriend?.name ?? thread.title}
-                    avatarUrl={resolveAuthedAvatarUrl(targetFriend?.avatarUrl, normalizedApiBase)}
-                    size={32}
-                    online={targetFriend?.status === "online"}
-                  />
-                )}
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (headerBots.length === 1 && headerBots[0]) {
-                      setSelectedHeaderBotId((prev) => (prev === headerBots[0]!.id ? null : headerBots[0]!.id));
-                    } else {
-                      setSelectedHeaderBotId(null);
-                      setInspectorOpen(true);
-                    }
-                  }}
+                <span
                   style={{
-                    flex: 1,
-                    minWidth: 0,
-                    border: "none",
-                    background: "transparent",
-                    padding: 0,
-                    display: "flex",
-                    flexDirection: "column",
-                    alignItems: "flex-start",
-                    justifyContent: "center",
-                    gap: 1,
-                    cursor: "pointer",
-                    textAlign: "left",
+                    fontSize: 15,
+                    fontWeight: 600,
+                    letterSpacing: "-0.015em",
+                    color: "var(--m-ink)",
+                    lineHeight: 1.2,
+                    maxWidth: "100%",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
                   }}
                 >
+                  {thread.title}
+                </span>
+                {liveMemberStatus ? (
                   <span
                     style={{
-                      fontSize: 15,
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 4.5,
+                      fontSize: 11,
                       fontWeight: 500,
-                      letterSpacing: "-0.015em",
-                      color: "var(--m-ink)",
-                      lineHeight: 1.2,
+                      color: liveMemberStatus.dotColor,
+                      lineHeight: 1.15,
                       maxWidth: "100%",
                       overflow: "hidden",
                       textOverflow: "ellipsis",
                       whiteSpace: "nowrap",
                     }}
                   >
-                    {thread.title}
-                  </span>
-                  {liveMemberStatus ? (
                     <span
                       style={{
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: 4.5,
-                        fontSize: 11,
-                        fontWeight: 500,
-                        color: liveMemberStatus.dotColor,
-                        lineHeight: 1.15,
-                        maxWidth: "100%",
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
+                        width: 5.5,
+                        height: 5.5,
+                        borderRadius: 999,
+                        background: liveMemberStatus.dotColor,
+                        flexShrink: 0,
                       }}
-                    >
-                      <span
+                    />
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                      {liveMemberStatus.text}
+                    </span>
+                  </span>
+                ) : thread.kind === "friend_dm" ? (
+                  <span
+                    style={{
+                      fontSize: 11,
+                      fontWeight: 500,
+                      color: targetFriend?.status === "online" ? "#16A34A" : "var(--m-ink-3)",
+                      lineHeight: 1.15,
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                      maxWidth: "100%",
+                    }}
+                  >
+                    {targetFriend?.status === "online"
+                      ? "在线"
+                      : targetFriend?.lastSeenAt
+                        ? `离线 · 最后在线 ${formatShortTime(targetFriend.lastSeenAt)}`
+                        : "离线"}
+                  </span>
+                ) : targetGroup ? (
+                  <span
+                    style={{
+                      fontSize: 11,
+                      fontWeight: 450,
+                      color: "var(--m-ink-3)",
+                      lineHeight: 1.15,
+                    }}
+                  >
+                    {headerBots.length + (targetGroup.memberFriendIds?.length ?? 0) + 1} 位成员
+                  </span>
+                ) : null}
+              </button>
+
+              {/* RIGHT: Member Avatar Stack + Optional Remote Terminal + Settings */}
+              <div
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 4,
+                  flexShrink: 0,
+                  position: "relative",
+                  zIndex: 5,
+                  pointerEvents: "auto",
+                }}
+              >
+                {headerBots.length > 0 ? (
+                  <div
+                    className="tp-no-scrollbar"
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      maxWidth: 144,
+                      overflowX: "auto",
+                      overflowY: "hidden",
+                      padding: "2px 2px",
+                    }}
+                  >
+                    {headerBots.slice(0, 5).map((bot, idx) => {
+                      const busyElsewhere = isBusyElsewhere(bot);
+                      const botBusyHere = Boolean(
+                        (isBotTurnActive(bot) && !busyElsewhere) || streamingBotIds.has(bot.id),
+                      );
+                      const botPhaseLabel = getBotTurnPhaseLabel(bot);
+                      const botDotColor = getBotTurnPhaseDotColor(bot);
+                      return (
+                        <button
+                          key={bot.id}
+                          type="button"
+                          aria-label={`查看 ${bot.name} 资料${busyElsewhere ? "（在别处忙碌）" : botBusyHere ? `（${botPhaseLabel}）` : ""}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSelectedHeaderBotId(null);
+                            setProfileFriendId(null);
+                            setProfileBotId(bot.id);
+                          }}
+                          style={{
+                            position: "relative",
+                            zIndex: 10 + idx,
+                            pointerEvents: "auto",
+                            marginLeft: idx === 0 ? 0 : -7,
+                            width: 32,
+                            height: 32,
+                            borderRadius: 999,
+                            padding: 0,
+                            border: botBusyHere
+                              ? `1.5px solid ${botDotColor}`
+                              : "1.5px solid var(--m-canvas)",
+                            background: "var(--m-canvas)",
+                            display: "inline-flex",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            flexShrink: 0,
+                            opacity: busyElsewhere ? 0.55 : 1,
+                            cursor: "pointer",
+                          }}
+                        >
+                          <BotAvatar bot={bot} size={28} showBusyDot={!busyElsewhere} />
+                        </button>
+                      );
+                    })}
+                    {headerBots.length > 5 && (
+                      <button
+                        type="button"
+                        aria-label="查看全部成员"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setInspectorOpen(true);
+                        }}
                         style={{
-                          width: 5.5,
-                          height: 5.5,
+                          position: "relative",
+                          zIndex: 16,
+                          marginLeft: -6,
+                          width: 28,
+                          height: 28,
                           borderRadius: 999,
-                          background: liveMemberStatus.dotColor,
+                          border: "1.5px solid var(--m-canvas)",
+                          background: "var(--m-subtle)",
+                          color: "var(--m-ink-2)",
+                          fontSize: 10,
+                          fontWeight: 600,
+                          display: "inline-flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          cursor: "pointer",
                           flexShrink: 0,
                         }}
-                      />
-                      <span>{liveMemberStatus.text}</span>
-                    </span>
-                  ) : thread.kind === "friend_dm" ? (
-                    <span
-                      style={{
-                        fontSize: 11,
-                        fontWeight: 500,
-                        color: targetFriend?.status === "online" ? "#16A34A" : "var(--m-ink-3)",
-                        lineHeight: 1.15,
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
-                        maxWidth: "100%",
-                      }}
-                    >
-                      {targetFriend?.status === "online"
-                        ? "在线"
-                        : targetFriend?.lastSeenAt
-                          ? `离线 · 最后在线 ${formatShortTime(targetFriend.lastSeenAt)}`
-                          : "离线"}
-                    </span>
-                  ) : null}
-                </button>
-              </div>
-            )}
+                      >
+                        +{headerBots.length - 5}
+                      </button>
+                    )}
+                  </div>
+                ) : targetFriend ? (
+                  <button
+                    type="button"
+                    aria-label={`查看 ${targetFriend.name} 资料`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setProfileBotId(null);
+                      setProfileFriendId(targetFriend.id);
+                    }}
+                    style={{
+                      position: "relative",
+                      zIndex: 10,
+                      pointerEvents: "auto",
+                      width: 34,
+                      height: 34,
+                      borderRadius: 999,
+                      padding: 0,
+                      border: "none",
+                      background: "transparent",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      cursor: "pointer",
+                      flexShrink: 0,
+                    }}
+                  >
+                    <PersonAvatar
+                      name={targetFriend.name}
+                      avatarUrl={resolveAuthedAvatarUrl(targetFriend.avatarUrl, normalizedApiBase)}
+                      size={30}
+                      online={targetFriend.status === "online"}
+                    />
+                  </button>
+                ) : thread.kind === "group" ? (
+                  <button
+                    type="button"
+                    aria-label="查看群成员"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setInspectorOpen(true);
+                    }}
+                    style={{
+                      position: "relative",
+                      zIndex: 10,
+                      pointerEvents: "auto",
+                      border: "none",
+                      background: "transparent",
+                      padding: 0,
+                      display: "inline-flex",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <GroupAvatar members={groupBots} size={30} label={thread.title} />
+                  </button>
+                ) : null}
 
-            {/* Right: Remote Terminal (for remote friend bot DM) + Computer Browser + Details Buttons inside the same unified pill */}
-            <div style={{ display: "inline-flex", alignItems: "center", gap: 2, flexShrink: 0 }}>
-              {targetBot?.isRemoteFriendBot && (
+                {targetBot?.isRemoteFriendBot && (
+                  <button
+                    type="button"
+                    aria-label="远程终端"
+                    title="远程终端"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setSelectedHeaderBotId(null);
+                      setRemoteDebugBot(targetBot);
+                    }}
+                    className="tp-tap"
+                    style={{
+                      position: "relative",
+                      width: 34,
+                      minWidth: 34,
+                      height: 34,
+                      minHeight: 34,
+                      borderRadius: 999,
+                      border: "none",
+                      background: "transparent",
+                      color: "var(--m-ink)",
+                      flexShrink: 0,
+                    }}
+                  >
+                    <Terminal size={15.5} strokeWidth={1.9} />
+                  </button>
+                )}
+
                 <button
                   type="button"
-                  aria-label="远程终端"
-                  title="远程终端"
-                  onClick={() => {
+                  aria-label="会话详情与设置"
+                  onClick={(e) => {
+                    e.stopPropagation();
                     setSelectedHeaderBotId(null);
-                    setRemoteDebugBot(targetBot);
+                    setInspectorOpen(true);
                   }}
                   className="tp-tap"
                   style={{
@@ -2102,80 +2160,32 @@ export function ChatDetailScreen({
                     flexShrink: 0,
                   }}
                 >
-                  <Terminal size={15.5} strokeWidth={1.9} />
+                  <SlidersHorizontal size={16} strokeWidth={2} />
+                  {inspectorBadge > 0 && (
+                    <span
+                      className="tp-tabular"
+                      style={{
+                        position: "absolute",
+                        top: 3,
+                        right: 2,
+                        minWidth: 14,
+                        height: 14,
+                        padding: "0 3.5px",
+                        borderRadius: 999,
+                        background: "var(--m-capsule-bg)",
+                        color: "var(--m-capsule-ink)",
+                        fontSize: 9,
+                        fontWeight: 700,
+                        display: "inline-flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                      }}
+                    >
+                      {inspectorBadge}
+                    </span>
+                  )}
                 </button>
-              )}
-              <button
-                type="button"
-                aria-label="电脑浏览器"
-                title="电脑浏览器"
-                onClick={() => {
-                  setSelectedHeaderBotId(null);
-                  setBrowserSheetOpen(true);
-                }}
-                className="tp-tap"
-                style={{
-                  position: "relative",
-                  width: 34,
-                  minWidth: 34,
-                  height: 34,
-                  minHeight: 34,
-                  borderRadius: 999,
-                  border: "none",
-                  background: "transparent",
-                  color: "var(--m-ink)",
-                  flexShrink: 0,
-                }}
-              >
-                <Globe size={16} strokeWidth={1.9} />
-              </button>
-              <button
-                type="button"
-                aria-label="会话详情与设置"
-                onClick={() => {
-                  setSelectedHeaderBotId(null);
-                  setInspectorOpen(true);
-                }}
-                className="tp-tap"
-                style={{
-                  position: "relative",
-                  width: 34,
-                  minWidth: 34,
-                  height: 34,
-                  minHeight: 34,
-                  borderRadius: 999,
-                  border: "none",
-                  background: "transparent",
-                  color: "var(--m-ink)",
-                  flexShrink: 0,
-                }}
-              >
-                <SlidersHorizontal size={16} strokeWidth={2} />
-                {inspectorBadge > 0 && (
-                  <span
-                    className="tp-tabular"
-                    style={{
-                      position: "absolute",
-                      top: 3,
-                      right: 2,
-                      minWidth: 14,
-                      height: 14,
-                      padding: "0 3.5px",
-                      borderRadius: 999,
-                      background: "var(--m-capsule-bg)",
-                      color: "var(--m-capsule-ink)",
-                      fontSize: 9,
-                      fontWeight: 700,
-                      display: "inline-flex",
-                      alignItems: "center",
-                      justifyContent: "center",
-                    }}
-                  >
-                    {inspectorBadge}
-                  </span>
-                )}
-              </button>
-            </div>
+              </div>
             </div>
 
             {/* Integrated Downward-Growing Compact Member Drawer (grows seamlessly from the top nav bar) */}
@@ -2582,6 +2592,9 @@ export function ChatDetailScreen({
           const el = e.currentTarget;
           const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
           userScrolledUpRef.current = distFromBottom > 90;
+          if (el.scrollTop < 180 && windowStartIdx > 0 && !expandingWindowRef.current) {
+            expandVisibleWindow();
+          }
         }}
         style={{
           padding: "calc(max(var(--tp-safe-top, 0px), env(safe-area-inset-top, 0px), 0px) + 78px) 16px 18px",
@@ -2609,7 +2622,30 @@ export function ChatDetailScreen({
 
             return (
               <>
-          {coalescedMessageEntries.map(({ msg, priorMessages, botChainKey }, entryIdx) => {
+          {hiddenOlderMessageCount > 0 && (
+            <div style={{ display: "flex", justifyContent: "center", paddingTop: 2, paddingBottom: 4 }}>
+              <button
+                type="button"
+                onClick={expandVisibleWindow}
+                className="tp-tap"
+                style={{
+                  height: 28,
+                  minHeight: 28,
+                  padding: "0 12px",
+                  borderRadius: 999,
+                  border: "0.5px solid var(--m-border)",
+                  background: "var(--m-card-soft)",
+                  color: "var(--m-ink-3)",
+                  fontSize: 11.5,
+                  fontWeight: 500,
+                  cursor: "pointer",
+                }}
+              >
+                加载更早消息（还有 {hiddenOlderMessageCount} 条）
+              </button>
+            </div>
+          )}
+          {visibleMessageEntries.map(({ msg, priorMessages, botChainKey }, entryIdx) => {
             const isHighlighted =
               highlightedMsgId === msg.id || priorMessages.some((pm) => pm.id === highlightedMsgId);
             const chainMessages = priorMessages.length > 0 ? [...priorMessages, msg] : [msg];
@@ -2631,7 +2667,7 @@ export function ChatDetailScreen({
             }
             const isChainStreaming =
               Boolean(streamsByMsgId[msg.id]) || priorMessages.some((pm) => Boolean(streamsByMsgId[pm.id]));
-            const isTailChainEntry = entryIdx === coalescedMessageEntries.length - 1;
+            const isTailChainEntry = entryIdx === visibleMessageEntries.length - 1;
             const isChainBotActive = Boolean(
               isTailChainEntry &&
                 absorbedThinkingBotId &&
@@ -2717,6 +2753,10 @@ export function ChatDetailScreen({
                 onOpenAttachment={handleOpenAttachment}
                 onSavePdfToDocs={handleSavePdfToDocs}
                 onOpenLocalFileLink={handleOpenLocalFileLink}
+                onOpenBotProfile={(botId) => {
+                  setProfileFriendId(null);
+                  setProfileBotId(botId);
+                }}
                 projectId={targetGroup?.projectId ?? null}
                 onCreateGuardrail={
                   isRemovedByPeer
@@ -4014,215 +4054,7 @@ export function ChatDetailScreen({
           </div>
         ) : (
           <>
-            {/* Sleek Mode Strip (@ · Routing · Workflow · 方案) — always visible below the drawer */}
-            {!isRemovedByPeer && (targetGroup || targetBot || mentionCandidates.length > 0) && (
-          <div
-            className="tp-no-scrollbar"
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: 7,
-              padding: "6px 14px 2px",
-              overflowX: "auto",
-            }}
-          >
-            {mentionCandidates.length > 0 && (
-              <button
-                type="button"
-                onClick={() => setModeSheet((prev) => (prev === "mention" ? null : "mention"))}
-                className="tp-tap"
-                style={{
-                  height: 30,
-                  minHeight: 30,
-                  padding: "0 11px",
-                  borderRadius: 999,
-                  border: "none",
-                  background: modeSheet === "mention" ? "var(--m-capsule-bg)" : "var(--m-subtle)",
-                  color: modeSheet === "mention" ? "var(--m-capsule-ink)" : "var(--m-ink)",
-                  fontSize: 12,
-                  fontWeight: 600,
-                  gap: 4,
-                  whiteSpace: "nowrap",
-                  flexShrink: 0,
-                }}
-              >
-                <AtSign size={12.5} strokeWidth={2.1} />
-                <span>提及</span>
-              </button>
-            )}
-
-            {targetGroup ? (
-              <>
-                {(() => {
-                  const routing = effectiveGroupRouting;
-                  const routingLabel =
-                    routing === "mention_only"
-                      ? "仅 @ 触发"
-                      : routing === "auto"
-                        ? "自动匹配"
-                        : routing === "by_member"
-                          ? "按成员匹配"
-                          : routing.replace(/^model:/, "");
-                  const isCustom = modeSheet === "routing" || routing.startsWith("model:");
-                  return (
-                    <button
-                      type="button"
-                      onClick={() => setModeSheet((prev) => (prev === "routing" ? null : "routing"))}
-                      className="tp-tap"
-                      style={{
-                        height: 30,
-                        minHeight: 30,
-                        padding: "0 11px",
-                        borderRadius: 999,
-                        border: "none",
-                        background: isCustom ? "var(--m-capsule-bg)" : "var(--m-subtle)",
-                        color: isCustom ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
-                        fontSize: 12,
-                        fontWeight: 600,
-                        gap: 4,
-                        whiteSpace: "nowrap",
-                        flexShrink: 0,
-                      }}
-                    >
-                      <Sparkles size={12} />
-                      <span>{routingLabel}</span>
-                      <ChevronDown size={11} style={{ opacity: 0.7 }} />
-                    </button>
-                  );
-                })()}
-
-                {(() => {
-                  const rhythms = snapshot.coreWorkflows ?? [];
-                  const activeRhythm = rhythms.find((r) => r.id === targetGroup.activeRhythmId);
-                  const isGated = effectiveDiscussionState.enabled;
-                  const isOn = Boolean(activeRhythm) || loopEnabled || isGated || modeSheet === "workflow";
-                  const label = isGated
-                    ? effectiveDiscussionState.oneShotWriteUnlocked
-                      ? "获准再动手 · 已放行"
-                      : "获准再动手"
-                    : activeRhythm
-                      ? loopEnabled
-                        ? `${activeRhythm.name} · 循环`
-                        : activeRhythm.name
-                      : loopEnabled
-                        ? `持续循环${loopMaxRounds ? ` · ${loopMaxRounds}轮` : ""}`
-                        : "工作流";
-                  return (
-                    <button
-                      type="button"
-                      onClick={() => setModeSheet((prev) => (prev === "workflow" ? null : "workflow"))}
-                      className="tp-tap"
-                      style={{
-                        height: 30,
-                        minHeight: 30,
-                        padding: "0 11px",
-                        borderRadius: 999,
-                        border: "none",
-                        background: isOn ? "var(--m-capsule-bg)" : "var(--m-subtle)",
-                        color: isOn ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
-                        fontSize: 12,
-                        fontWeight: 600,
-                        gap: 4,
-                        whiteSpace: "nowrap",
-                        flexShrink: 0,
-                      }}
-                    >
-                      {loopEnabled ? <Repeat size={12} /> : <GitBranch size={12} />}
-                      <span>{label}</span>
-                      <ChevronDown size={11} style={{ opacity: 0.7 }} />
-                    </button>
-                  );
-                })()}
-              </>
-            ) : targetBot ? (
-              <>
-                <button
-                  type="button"
-                  onClick={() => setSelectedHeaderBotId(targetBot.id)}
-                  className="tp-tap"
-                  style={{
-                    height: 30,
-                    minHeight: 30,
-                    padding: "0 11px",
-                    borderRadius: 999,
-                    border: "none",
-                    background: "var(--m-subtle)",
-                    color: "var(--m-ink)",
-                    fontSize: 12,
-                    fontWeight: 600,
-                    gap: 4,
-                    whiteSpace: "nowrap",
-                    flexShrink: 0,
-                  }}
-                >
-                  <Sparkles size={12} />
-                  <span>{targetBot.model || targetBot.engine}</span>
-                  <ChevronDown size={11} style={{ opacity: 0.7 }} />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setModeSheet((prev) => (prev === "workflow" ? null : "workflow"))}
-                  className="tp-tap"
-                  style={{
-                    height: 30,
-                    minHeight: 30,
-                    padding: "0 11px",
-                    borderRadius: 999,
-                    border: "none",
-                    background: loopEnabled || modeSheet === "workflow" ? "var(--m-capsule-bg)" : "var(--m-subtle)",
-                    color: loopEnabled || modeSheet === "workflow" ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
-                    fontSize: 12,
-                    fontWeight: 600,
-                    gap: 4,
-                    whiteSpace: "nowrap",
-                    flexShrink: 0,
-                  }}
-                >
-                  <Repeat size={12} />
-                  <span>{loopEnabled ? `持续循环${loopMaxRounds ? ` · ${loopMaxRounds}轮` : ""}` : "持续循环"}</span>
-                  <ChevronDown size={11} style={{ opacity: 0.7 }} />
-                </button>
-              </>
-            ) : null}
-
-            {/* Thinking Preset (方案) Quick Trigger */}
-            {(targetGroup || targetBot) && (() => {
-              const presets = snapshot.thinkingPresets ?? [];
-              const activePresetId =
-                activePresetOverride ??
-                (snapshot as unknown as { activeThinkingPresetId?: string }).activeThinkingPresetId ??
-                presets[0]?.id ??
-                null;
-              const activePreset = presets.find((p) => p.id === activePresetId);
-              return (
-                <button
-                  type="button"
-                  onClick={() => setModeSheet((prev) => (prev === "preset" ? null : "preset"))}
-                  className="tp-tap"
-                  style={{
-                    height: 30,
-                    minHeight: 30,
-                    padding: "0 11px",
-                    borderRadius: 999,
-                    border: "none",
-                    background: modeSheet === "preset" ? "var(--m-capsule-bg)" : "var(--m-subtle)",
-                    color: modeSheet === "preset" ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
-                    fontSize: 12,
-                    fontWeight: 600,
-                    gap: 4,
-                    whiteSpace: "nowrap",
-                    flexShrink: 0,
-                  }}
-                >
-                  <span>{activePreset ? `方案 · ${activePreset.name}` : "方案"}</span>
-                  <ChevronDown size={11} style={{ opacity: 0.7 }} />
-                </button>
-              );
-            })()}
-          </div>
-        )}
-
-        {/* Keyboard-Tight Floating Composer */}
+        {/* Keyboard-Tight Floating Composer (clean input bar — routing/workflow settings live in ChatInspectorSheet) */}
         <ChatComposerBar
           threadTitle={thread.title}
           threadKind={thread.kind}
@@ -4291,13 +4123,21 @@ export function ChatDetailScreen({
             setInspectorOpen(false);
             setPreviewTarget({ artifact: art });
           }}
-          onOpenBrowser={
-            thread.kind === "friend_dm"
-              ? undefined
-              : () => {
-                  setInspectorOpen(false);
-                  setBrowserSheetOpen(true);
+          groupRouting={targetGroup ? effectiveGroupRouting : undefined}
+          onChangeGroupRouting={
+            targetGroup
+              ? (next) => {
+                  setLocalGroupRouting(next);
+                  writeSavedGroupRouting(targetGroup.id, next);
+                  void api.updateGroupMembers(targetGroup.id, { recipientRouting: next });
                 }
+              : undefined
+          }
+          discussionEnabled={effectiveDiscussionState.enabled}
+          onToggleDiscussion={
+            thread.kind !== "friend_dm" && (targetGroup || targetBot)
+              ? handleToggleApprovalGatedMode
+              : undefined
           }
           onThreadCleared={() => {
             setClearedAfterTs(Date.now());
@@ -4578,19 +4418,44 @@ export function ChatDetailScreen({
         api={api}
         onClose={() => setWorkflowNetSheetOpen(false)}
       />
-      <MobileBrowserScreenSheet
-        open={browserSheetOpen}
-        roomId={thread.id}
-        roomTitle={thread.title}
-        api={api}
-        onClose={() => setBrowserSheetOpen(false)}
-      />
       <MobileRemoteBotDebugSheet
         bot={remoteDebugBot}
         open={Boolean(remoteDebugBot)}
         api={api}
         onClose={() => setRemoteDebugBot(null)}
       />
+      {profileBotId && (() => {
+        const resolvedBot = snapshot.bots.find((b) => b.id === profileBotId) ?? botMap.get(profileBotId) ?? null;
+        if (!resolvedBot) return null;
+        return (
+          <MobileBotProfileSheet
+            bot={resolvedBot}
+            api={api}
+            ownerName={snapshot.me.name}
+            onOpenThread={(tid) => {
+              setProfileBotId(null);
+              onOpenThread?.(tid);
+            }}
+            onClose={() => setProfileBotId(null)}
+          />
+        );
+      })()}
+      {profileFriendId && (() => {
+        const resolvedFriend = snapshot.friends.find((f) => f.id === profileFriendId) ?? null;
+        if (!resolvedFriend) return null;
+        return (
+          <MobileFriendProfileSheet
+            friend={resolvedFriend}
+            api={api}
+            engines={engines}
+            onOpenThread={(tid) => {
+              setProfileFriendId(null);
+              onOpenThread?.(tid);
+            }}
+            onClose={() => setProfileFriendId(null)}
+          />
+        );
+      })()}
     </>
   );
 
@@ -4622,10 +4487,11 @@ export function ChatDetailScreen({
       disabled={
         inspectorOpen ||
         Boolean(selectedHeaderBotId) ||
+        Boolean(profileBotId) ||
+        Boolean(profileFriendId) ||
         Boolean(previewTarget) ||
         Boolean(forwardSource) ||
         workflowNetSheetOpen ||
-        browserSheetOpen ||
         Boolean(remoteDebugBot) ||
         multiSelectMode ||
         Boolean(batchForwardMode)

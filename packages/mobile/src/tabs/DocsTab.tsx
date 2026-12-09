@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import type {
   AppBootstrapSnapshot,
   DocItem,
@@ -6,6 +6,7 @@ import type {
   LocalFileNode,
 } from "@3pace/shared";
 import {
+  ArrowLeft,
   Check,
   ChevronRight,
   Copy,
@@ -16,6 +17,7 @@ import {
   Folder,
   FolderGit2,
   FolderPlus,
+  Image as ImageIcon,
   Layers,
   ListChecks,
   Loader2,
@@ -24,7 +26,7 @@ import {
   Share2,
   X,
 } from "lucide-react";
-import type { MobileApiClient } from "../api.ts";
+import { appendAuthTokenToUrl, resolveAuthedMediaUrl, type MobileApiClient } from "../api.ts";
 import { flattenLocalTree, formatShortTime } from "../format.ts";
 import { useMobileI18n } from "../lib/i18n.tsx";
 import { buildDocClipboardItem, copyMobileFilesToClipboard } from "../lib/mobileClipboard.ts";
@@ -54,6 +56,8 @@ export function DocsTab({
   onOpenMe,
 }: DocsTabProps) {
   const { t } = useMobileI18n();
+  const [slimDocs, setSlimDocs] = useState<DocItem[] | null>(null);
+  const [failedThumbs, setFailedThumbs] = useState<Record<string, boolean>>({});
   const [query, setQuery] = useState("");
   const [docFilter, setDocFilter] = useState<DocFilter>("all");
   const [currentFolderId, setCurrentFolderId] = useState<string | null>(null);
@@ -91,9 +95,37 @@ export function DocsTab({
     window.setTimeout(() => setDocCopyToast((cur) => (cur === msg ? null : cur)), 2000);
   };
 
+  useEffect(() => {
+    let active = true;
+    void api.fetchDocsSlim().then((docs) => {
+      if (active && docs) {
+        setSlimDocs(docs);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [api, snapshot.docs.length]);
+
+  const effectiveDocs = slimDocs ?? snapshot.docs;
+
+  const isImageDoc = (doc: DocItem): boolean => {
+    const name = `${doc.pdfFileName ?? ""} ${doc.title ?? ""}`.toLowerCase();
+    const mime = ((doc as DocItem & { mimeType?: string }).mimeType ?? "").toLowerCase();
+    return mime.startsWith("image/") || /\.(jpe?g|png|webp|gif|bmp|avif)(\b|$)/i.test(name);
+  };
+
+  const getImageThumbUrl = (doc: DocItem): string | null => {
+    if (!isImageDoc(doc)) return null;
+    if (doc.pdfUrl) {
+      return resolveAuthedMediaUrl(doc.pdfUrl, api.baseUrl);
+    }
+    return appendAuthTokenToUrl(`${api.baseUrl}/api/docs/${encodeURIComponent(doc.id)}/thumbnail`);
+  };
+
   const docById = useMemo(
-    () => new Map(snapshot.docs.map((d) => [d.id, d])),
-    [snapshot.docs],
+    () => new Map(effectiveDocs.map((d) => [d.id, d])),
+    [effectiveDocs],
   );
 
   const projectMap = useMemo(
@@ -147,7 +179,7 @@ export function DocsTab({
   const trimmedQuery = query.trim().toLowerCase();
 
   const scopedDocs = useMemo(() => {
-    return snapshot.docs.filter((d) => {
+    return effectiveDocs.filter((d) => {
       if (projectFilter !== "all" && d.projectId !== projectFilter) return false;
       if (categoryFilter !== "all" && getDocCategory(d) !== categoryFilter) return false;
       if (trimmedQuery) {
@@ -158,7 +190,22 @@ export function DocsTab({
       }
       return true;
     });
-  }, [snapshot.docs, projectFilter, categoryFilter, trimmedQuery, projectMap]);
+  }, [effectiveDocs, projectFilter, categoryFilter, trimmedQuery, projectMap]);
+
+  const categoryCounts = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const d of effectiveDocs) {
+      if (projectFilter !== "all" && d.projectId !== projectFilter) continue;
+      const cat = getDocCategory(d);
+      if (cat) map.set(cat, (map.get(cat) ?? 0) + 1);
+    }
+    return map;
+  }, [effectiveDocs, projectFilter]);
+
+  const nonEmptyCategories = useMemo(
+    () => docCategories.filter((cat) => (categoryCounts.get(cat) ?? 0) > 0 || categoryFilter === cat),
+    [docCategories, categoryCounts, categoryFilter],
+  );
 
   const childCountByFolderId = useMemo(() => {
     const counts = new Map<string, number>();
@@ -587,7 +634,8 @@ export function DocsTab({
           </div>
         </div>
 
-        {/* Horizontal scrollable custom category filter pills */}
+        {/* Horizontal scrollable custom category filter pills — hidden inside a folder, zero-count categories hidden */}
+        {!effectiveFolderId && (
         <div
           className="tp-hide-scrollbar"
           style={{
@@ -613,7 +661,7 @@ export function DocsTab({
           >
             全部
           </button>
-          {docCategories.map((cat) => (
+          {nonEmptyCategories.map((cat) => (
             <button
               key={cat}
               type="button"
@@ -735,12 +783,13 @@ export function DocsTab({
             </button>
           )}
         </div>
+        )}
 
-        {/* Folder breadcrumb bar & inline folder creation */}
+        {/* Clean Folder Back Header (`← 返回` + current folder name) & inline folder creation */}
         {(effectiveFolderId || creatingFolder) && (
           <div
             style={{
-              padding: "0 16px 10px",
+              padding: "2px 16px 10px",
               display: "flex",
               alignItems: "center",
               justifyContent: "space-between",
@@ -748,63 +797,64 @@ export function DocsTab({
               flexWrap: "wrap",
             }}
           >
-            {effectiveFolderId ? (
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  gap: 4,
-                  flexWrap: "wrap",
-                  fontSize: 12,
-                  color: "var(--m-ink-2)",
-                  minWidth: 0,
-                }}
-              >
-                <button
-                  type="button"
-                  onClick={() => setCurrentFolderId(null)}
+            {effectiveFolderId ? (() => {
+              const currentFolder = docById.get(effectiveFolderId);
+              const parentId = currentFolder?.parentId ?? null;
+              return (
+                <div
                   style={{
-                    border: "none",
-                    background: "transparent",
-                    padding: "2px 4px",
-                    color: "var(--m-ink-2)",
-                    fontSize: 12,
-                    fontWeight: 550,
-                    cursor: "pointer",
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 8,
+                    minWidth: 0,
+                    flex: 1,
                   }}
                 >
-                  全部文件
-                </button>
-                {folderBreadcrumbs.map((crumb, idx) => {
-                  const isLast = idx === folderBreadcrumbs.length - 1;
-                  return (
-                    <React.Fragment key={crumb.id}>
-                      <span style={{ color: "var(--m-ink-3)" }}>/</span>
-                      <button
-                        type="button"
-                        disabled={isLast}
-                        onClick={() => setCurrentFolderId(crumb.id)}
-                        style={{
-                          border: "none",
-                          background: "transparent",
-                          padding: "2px 4px",
-                          color: isLast ? "var(--m-ink)" : "var(--m-ink-2)",
-                          fontSize: 12,
-                          fontWeight: isLast ? 650 : 550,
-                          cursor: isLast ? "default" : "pointer",
-                          maxWidth: 160,
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
-                        }}
-                      >
-                        {crumb.title}
-                      </button>
-                    </React.Fragment>
-                  );
-                })}
-              </div>
-            ) : (
+                  <button
+                    type="button"
+                    onClick={() => setCurrentFolderId(parentId)}
+                    className="tp-tap"
+                    style={{
+                      height: 30,
+                      minHeight: 30,
+                      padding: "0 10px",
+                      borderRadius: 999,
+                      border: "0.5px solid var(--m-border)",
+                      background: "var(--m-surface)",
+                      color: "var(--m-ink)",
+                      fontSize: 12.5,
+                      fontWeight: 600,
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 4,
+                      flexShrink: 0,
+                    }}
+                  >
+                    <ArrowLeft size={13.5} strokeWidth={2.2} />
+                    <span>返回</span>
+                  </button>
+                  <span
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 6,
+                      fontSize: 14.5,
+                      fontWeight: 650,
+                      color: "var(--m-ink)",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                      minWidth: 0,
+                    }}
+                  >
+                    <Folder size={15} style={{ color: "#D97706", flexShrink: 0 }} />
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                      {currentFolder?.title ?? folderBreadcrumbs[folderBreadcrumbs.length - 1]?.title ?? "文件夹"}
+                    </span>
+                  </span>
+                </div>
+              );
+            })() : (
               <span style={{ fontSize: 12, color: "var(--m-ink-3)" }}>在根目录新建文件夹</span>
             )}
 
@@ -908,112 +958,92 @@ export function DocsTab({
             </div>
           )}
 
-          {/* Native Folders */}
-          {foldersList.map((folder) => {
-            const childCount = childCountByFolderId.get(folder.id) ?? 0;
-            const projName = folder.projectId ? projectMap.get(folder.projectId) : null;
-            const folderCategory = getDocCategory(folder);
-            return (
-              <button
-                key={folder.id}
-                type="button"
-                onClick={() => setCurrentFolderId(folder.id)}
-                className="tp-hairline-b"
-                style={{
-                  width: "100%",
-                  minHeight: 54,
-                  padding: "9px 16px",
-                  borderLeft: "none",
-                  borderRight: "none",
-                  borderTop: "none",
-                  background: "var(--m-canvas)",
-                  color: "var(--m-ink)",
-                  display: "flex",
-                  alignItems: "center",
-                  gap: 11,
-                  textAlign: "left",
-                  cursor: "pointer",
-                }}
-              >
-                <span
-                  style={{
-                    width: 34,
-                    height: 34,
-                    borderRadius: 10,
-                    background: "rgba(217, 119, 6, 0.12)",
-                    color: "#D97706",
-                    display: "inline-flex",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    flexShrink: 0,
-                  }}
-                >
-                  <Folder size={17} strokeWidth={1.85} />
-                </span>
-                <div style={{ flex: 1, minWidth: 0 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                    <span
-                      style={{
-                        fontSize: 14,
-                        fontWeight: 600,
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
-                      }}
-                    >
-                      {folder.title}
-                    </span>
-                    <span
-                      className="tp-tabular"
-                      style={{
-                        fontSize: 10.5,
-                        padding: "1px 6px",
-                        borderRadius: 999,
-                        background: "var(--m-subtle)",
-                        color: "var(--m-ink-3)",
-                        flexShrink: 0,
-                      }}
-                    >
-                      {childCount} 项
-                    </span>
-                    {folderCategory && (
+          {/* Warm Amber Folder Cards (Anti-Gray Renovation) */}
+          {foldersList.length > 0 && (
+            <div
+              style={{
+                padding: "10px 16px",
+                display: "grid",
+                gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
+                gap: 9,
+              }}
+            >
+              {foldersList.map((folder) => {
+                const childCount = childCountByFolderId.get(folder.id) ?? 0;
+                const folderCategory = getDocCategory(folder);
+                return (
+                  <button
+                    key={folder.id}
+                    type="button"
+                    onClick={() => setCurrentFolderId(folder.id)}
+                    className="tp-tap"
+                    style={{
+                      padding: "11px 12px",
+                      borderRadius: 14,
+                      border: "1px solid rgba(245, 158, 11, 0.28)",
+                      background: "linear-gradient(135deg, rgba(251, 191, 36, 0.13), rgba(245, 158, 11, 0.06))",
+                      color: "var(--m-ink)",
+                      display: "flex",
+                      flexDirection: "column",
+                      alignItems: "flex-start",
+                      gap: 7,
+                      textAlign: "left",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <div style={{ width: "100%", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
                       <span
                         style={{
-                          fontSize: 10.5,
-                          fontWeight: 500,
-                          padding: "1px 6px",
-                          borderRadius: 999,
-                          background: "rgba(37, 99, 235, 0.10)",
-                          color: "#2563EB",
+                          width: 30,
+                          height: 30,
+                          borderRadius: 9,
+                          background: "rgba(245, 158, 11, 0.18)",
+                          color: "#D97706",
+                          display: "inline-flex",
+                          alignItems: "center",
+                          justifyContent: "center",
                           flexShrink: 0,
                         }}
                       >
-                        {folderCategory}
+                        <Folder size={16} strokeWidth={2} />
                       </span>
-                    )}
-                    {projName && (
                       <span
+                        className="tp-tabular"
                         style={{
                           fontSize: 10.5,
-                          padding: "1px 6px",
+                          fontWeight: 600,
+                          padding: "2px 7px",
                           borderRadius: 999,
-                          background: "var(--m-subtle)",
-                          color: "var(--m-ink-3)",
-                          flexShrink: 0,
+                          background: "rgba(217, 119, 6, 0.14)",
+                          color: "#B45309",
                         }}
                       >
-                        {projName}
+                        {childCount} 项
                       </span>
-                    )}
-                  </div>
-                  <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 2 }}>
-                    文件夹 · {childCount} 项 · {formatShortTime(folder.updatedAt)}
-                  </div>
-                </div>
-                <ChevronRight size={15} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />
-              </button>
-            );
-          })}
+                    </div>
+                    <div style={{ width: "100%", minWidth: 0 }}>
+                      <div
+                        style={{
+                          fontSize: 13.5,
+                          fontWeight: 650,
+                          color: "var(--m-ink)",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {folder.title}
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--m-ink-3)", marginTop: 2 }}>
+                        {folderCategory ? `${folderCategory} · ` : ""}
+                        {formatShortTime(folder.updatedAt)}
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
 
           {/* Docs */}
           {showDocs &&
@@ -1070,22 +1100,61 @@ export function DocsTab({
                       {isSelected ? <Check size={12} strokeWidth={2.6} /> : null}
                     </span>
                   )}
-                  <span
-                    style={{
-                      width: 36,
-                      height: 36,
-                      borderRadius: 11,
-                      border: "0.5px solid var(--m-border)",
-                      background: doc.kind === "pdf" ? "rgba(239, 68, 68, 0.10)" : "var(--m-surface)",
-                      color: doc.kind === "pdf" ? "#DC2626" : "var(--m-ink)",
-                      display: "inline-flex",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      flexShrink: 0,
-                    }}
-                  >
-                    {renderDocIcon(doc)}
-                  </span>
+                  {(() => {
+                    const imgDoc = isImageDoc(doc);
+                    const thumbUrl = imgDoc && !failedThumbs[doc.id] ? getImageThumbUrl(doc) : null;
+                    if (thumbUrl) {
+                      return (
+                        <img
+                          src={thumbUrl}
+                          alt={doc.title}
+                          loading="lazy"
+                          onError={() =>
+                            setFailedThumbs((prev) => ({ ...prev, [doc.id]: true }))
+                          }
+                          style={{
+                            width: 38,
+                            height: 38,
+                            borderRadius: 10,
+                            objectFit: "cover",
+                            border: "0.5px solid rgba(124, 58, 237, 0.25)",
+                            background: "rgba(124, 58, 237, 0.08)",
+                            flexShrink: 0,
+                          }}
+                        />
+                      );
+                    }
+                    const isPdf = doc.kind === "pdf";
+                    const iconBg = isPdf
+                      ? "rgba(225, 29, 72, 0.10)"
+                      : imgDoc
+                        ? "rgba(124, 58, 237, 0.10)"
+                        : "rgba(37, 99, 235, 0.10)";
+                    const iconColor = isPdf ? "#E11D48" : imgDoc ? "#7C3AED" : "#2563EB";
+                    const iconBorder = isPdf
+                      ? "0.5px solid rgba(225, 29, 72, 0.22)"
+                      : imgDoc
+                        ? "0.5px solid rgba(124, 58, 237, 0.22)"
+                        : "0.5px solid rgba(37, 99, 235, 0.20)";
+                    return (
+                      <span
+                        style={{
+                          width: 38,
+                          height: 38,
+                          borderRadius: 11,
+                          border: iconBorder,
+                          background: iconBg,
+                          color: iconColor,
+                          display: "inline-flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          flexShrink: 0,
+                        }}
+                      >
+                        {imgDoc ? <ImageIcon size={17} strokeWidth={1.85} /> : renderDocIcon(doc)}
+                      </span>
+                    );
+                  })()}
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                       <span
@@ -1306,19 +1375,19 @@ export function DocsTab({
                   )}
                   <span
                     style={{
-                      width: 36,
-                      height: 36,
+                      width: 38,
+                      height: 38,
                       borderRadius: 11,
-                      border: "0.5px solid var(--m-border)",
-                      background: "var(--m-surface)",
-                      color: "var(--m-ink)",
+                      border: "0.5px solid rgba(5, 150, 105, 0.22)",
+                      background: "rgba(5, 150, 105, 0.10)",
+                      color: "#059669",
                       display: "inline-flex",
                       alignItems: "center",
                       justifyContent: "center",
                       flexShrink: 0,
                     }}
                   >
-                    <FileSpreadsheet size={16} strokeWidth={1.75} />
+                    <FileSpreadsheet size={17} strokeWidth={1.85} />
                   </span>
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <div style={{ display: "flex", alignItems: "center", gap: 6 }}>

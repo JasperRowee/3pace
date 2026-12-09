@@ -76,6 +76,12 @@ const TOOLS = [
           type: "string",
           description: "Optional delegating bot ID (defaults to THREEPACE_BOT_ID).",
         },
+        target: {
+          type: "string",
+          enum: ["front", "worker"],
+          description:
+            "Optional agent-to-agent routing target: 'front' for fast read-only consultation without blocking the target bot's worker; 'worker' for background execution respecting their single-thread queue.",
+        },
       },
       required: ["botIds", "message"],
     },
@@ -116,6 +122,12 @@ const TOOLS = [
         fromBotId: {
           type: "string",
           description: "Optional sender bot ID (defaults to THREEPACE_BOT_ID).",
+        },
+        target: {
+          type: "string",
+          enum: ["front", "worker"],
+          description:
+            "Optional agent-to-agent routing target: 'front' for fast read-only consult without blocking worker; 'worker' for background execution.",
         },
       },
       required: ["roomIdOrName", "message"],
@@ -1632,6 +1644,152 @@ const TOOLS = [
       required: ["filePath"],
     },
   },
+  {
+    name: "compile_and_dispatch_workflow",
+    description:
+      "Compile a free workflow specification (solo, parallel, self_claim, pipeline, blind_arena, multi_bot) into a live Hot Bubble task card and hand off 100% execution to the background Worker session. Blocked in Discuss Mode (use propose_workflow instead).",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        threadId: { type: "string", description: "Target thread ID (defaults to THREEPACE_THREAD_ID)." },
+        botId: { type: "string", description: "Lead bot ID (defaults to THREEPACE_BOT_ID)." },
+        mode: {
+          type: "string",
+          enum: ["solo", "parallel", "self_claim", "pipeline", "blind_arena", "multi_bot"],
+          description: "Workflow execution mode.",
+        },
+        title: { type: "string", description: "Workflow title shown on the live Hot Bubble card." },
+        summary: { type: "string", description: "Optional short summary of the workflow." },
+        steps: {
+          type: "array",
+          description: "Ordered or parallel workflow steps.",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string" },
+              title: { type: "string" },
+              role: { type: "string" },
+              instruction: { type: "string" },
+              thinkingModules: { type: "array", items: { type: "string" } },
+              model: { type: "string" },
+              effort: { type: "string" },
+              targetBotName: { type: "string" },
+              nodeKind: {
+                type: "string",
+                enum: ["ai", "approval_gate", "notify", "script", "miniapp", "emit_doc"],
+              },
+            },
+            required: ["title", "instruction"],
+          },
+        },
+        notifyOnComplete: {
+          type: "object",
+          properties: {
+            inbox: { type: "boolean" },
+            push: { type: "boolean" },
+            group: { type: "boolean" },
+          },
+        },
+        forceExecute: {
+          type: "boolean",
+          description: "Set true only when user explicitly confirmed execution.",
+        },
+      },
+      required: ["title", "steps"],
+    },
+  },
+  {
+    name: "propose_workflow",
+    description:
+      "Create a ready-to-start workflow card (phase='proposed') in the thread with ZERO background execution. Use in Discuss Mode once requirements are clear so the user can edit or click Start.",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        threadId: { type: "string", description: "Target thread ID (defaults to THREEPACE_THREAD_ID)." },
+        botId: { type: "string", description: "Lead bot ID (defaults to THREEPACE_BOT_ID)." },
+        mode: {
+          type: "string",
+          enum: ["solo", "parallel", "self_claim", "pipeline", "blind_arena", "multi_bot"],
+        },
+        title: { type: "string" },
+        summary: { type: "string" },
+        steps: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string" },
+              title: { type: "string" },
+              role: { type: "string" },
+              instruction: { type: "string" },
+              thinkingModules: { type: "array", items: { type: "string" } },
+              model: { type: "string" },
+              effort: { type: "string" },
+              targetBotName: { type: "string" },
+              nodeKind: {
+                type: "string",
+                enum: ["ai", "approval_gate", "notify", "script", "miniapp", "emit_doc"],
+              },
+            },
+            required: ["title", "instruction"],
+          },
+        },
+        notifyOnComplete: {
+          type: "object",
+          properties: {
+            inbox: { type: "boolean" },
+            push: { type: "boolean" },
+            group: { type: "boolean" },
+          },
+        },
+      },
+      required: ["title", "steps"],
+    },
+  },
+  {
+    name: "steer_workflow",
+    description:
+      "Inject a live barge-in steering instruction (and optional added steps) into the active running Worker/TaskLine without interrupting Front-Desk chat.",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        threadId: { type: "string", description: "Target thread ID (defaults to THREEPACE_THREAD_ID)." },
+        taskLineId: { type: "string", description: "Optional specific TaskLine ID to steer." },
+        botId: { type: "string", description: "Optional worker bot ID." },
+        instruction: { type: "string", description: "Mid-flight steering instruction for the active worker." },
+        addSteps: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              title: { type: "string" },
+              instruction: { type: "string" },
+              role: { type: "string" },
+            },
+            required: ["title"],
+          },
+        },
+      },
+      required: ["instruction"],
+    },
+  },
+  {
+    name: "stop_workflow",
+    description:
+      "Immediately stop/cancel the active running Worker or TaskLine.",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        threadId: { type: "string", description: "Target thread ID (defaults to THREEPACE_THREAD_ID)." },
+        taskLineId: { type: "string", description: "Optional specific TaskLine ID to stop." },
+        botId: { type: "string", description: "Optional worker bot ID." },
+      },
+    },
+  },
 ];
 
 function sendJson(msg) {
@@ -1688,6 +1846,9 @@ async function handleToolCall(name, args = {}) {
       ...(typeof safeArgs.groupId === "string" && safeArgs.groupId.trim()
         ? { groupId: safeArgs.groupId.trim() }
         : {}),
+      ...(safeArgs.target === "front" || safeArgs.target === "worker"
+        ? { target: safeArgs.target }
+        : {}),
     });
   }
 
@@ -1718,6 +1879,9 @@ async function handleToolCall(name, args = {}) {
       fromBotId: safeArgs.fromBotId || DEFAULT_BOT_ID,
       roomIdOrName: typeof safeArgs.roomIdOrName === "string" ? safeArgs.roomIdOrName : "",
       message: typeof safeArgs.message === "string" ? safeArgs.message : "",
+      ...(safeArgs.target === "front" || safeArgs.target === "worker"
+        ? { target: safeArgs.target }
+        : {}),
     });
   }
 
@@ -2130,6 +2294,61 @@ async function handleToolCall(name, args = {}) {
         ? { approvedCardId: rawApprovedCardId.trim() }
         : {}),
       args: toolArgs,
+    });
+  }
+
+  if (name === "compile_and_dispatch_workflow") {
+    return await callServer("POST", "/api/internal/workflow/compile-and-dispatch", {
+      threadId: safeArgs.threadId || DEFAULT_THREAD_ID,
+      botId: safeArgs.botId || DEFAULT_BOT_ID,
+      mode: typeof safeArgs.mode === "string" ? safeArgs.mode : "solo",
+      title: typeof safeArgs.title === "string" ? safeArgs.title : "未命名工作流",
+      ...(typeof safeArgs.summary === "string" ? { summary: safeArgs.summary } : {}),
+      steps: Array.isArray(safeArgs.steps) ? safeArgs.steps : [],
+      ...(safeArgs.notifyOnComplete && typeof safeArgs.notifyOnComplete === "object"
+        ? { notifyOnComplete: safeArgs.notifyOnComplete }
+        : {}),
+      ...(typeof safeArgs.forceExecute === "boolean" ? { forceExecute: safeArgs.forceExecute } : {}),
+    });
+  }
+
+  if (name === "propose_workflow") {
+    return await callServer("POST", "/api/internal/workflow/propose", {
+      threadId: safeArgs.threadId || DEFAULT_THREAD_ID,
+      botId: safeArgs.botId || DEFAULT_BOT_ID,
+      mode: typeof safeArgs.mode === "string" ? safeArgs.mode : "solo",
+      title: typeof safeArgs.title === "string" ? safeArgs.title : "待开工工作流",
+      ...(typeof safeArgs.summary === "string" ? { summary: safeArgs.summary } : {}),
+      steps: Array.isArray(safeArgs.steps) ? safeArgs.steps : [],
+      ...(safeArgs.notifyOnComplete && typeof safeArgs.notifyOnComplete === "object"
+        ? { notifyOnComplete: safeArgs.notifyOnComplete }
+        : {}),
+    });
+  }
+
+  if (name === "steer_workflow") {
+    return await callServer("POST", "/api/internal/workflow/steer", {
+      threadId: safeArgs.threadId || DEFAULT_THREAD_ID,
+      ...(typeof safeArgs.taskLineId === "string" && safeArgs.taskLineId.trim()
+        ? { taskLineId: safeArgs.taskLineId.trim() }
+        : {}),
+      ...(typeof safeArgs.botId === "string" && safeArgs.botId.trim()
+        ? { botId: safeArgs.botId.trim() }
+        : {}),
+      instruction: typeof safeArgs.instruction === "string" ? safeArgs.instruction : "",
+      ...(Array.isArray(safeArgs.addSteps) ? { addSteps: safeArgs.addSteps } : {}),
+    });
+  }
+
+  if (name === "stop_workflow") {
+    return await callServer("POST", "/api/internal/workflow/stop", {
+      threadId: safeArgs.threadId || DEFAULT_THREAD_ID,
+      ...(typeof safeArgs.taskLineId === "string" && safeArgs.taskLineId.trim()
+        ? { taskLineId: safeArgs.taskLineId.trim() }
+        : {}),
+      ...(typeof safeArgs.botId === "string" && safeArgs.botId.trim()
+        ? { botId: safeArgs.botId.trim() }
+        : {}),
     });
   }
 

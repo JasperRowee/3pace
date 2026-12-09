@@ -17,6 +17,7 @@ import {
   Code2,
   Download,
   ExternalLink,
+  FlaskConical,
   GitBranch,
   Globe,
   Layers,
@@ -42,6 +43,7 @@ import {
 } from "../api.ts";
 import { useMobileI18n } from "../lib/i18n.tsx";
 import { MobileRootHeader, type CapsuleOption, type ConnectionState } from "../MobileHeader.tsx";
+import { MobileModelLabSheet } from "../screens/MobileModelLabSheet.tsx";
 import { MobileShareSheet } from "../screens/MobileShareSheet.tsx";
 import { NeedsYouSheet } from "../screens/NeedsYouSheet.tsx";
 
@@ -76,13 +78,6 @@ const STORE_CATEGORIES = [
   "内容创作",
   "商业协作",
   "开发极客",
-] as const;
-
-const FEATURED_STORE_SLUGS = [
-  "smart-support-desk",
-  "clip-organizer",
-  "expense-tracker",
-  "idea-inbox",
 ] as const;
 
 function normalizeStoreCategory(raw?: string): string {
@@ -204,6 +199,7 @@ export function HubTab({
   const [needsYouOpen, setNeedsYouOpen] = useState(false);
   const [routinesSheetOpen, setRoutinesSheetOpen] = useState(false);
   const [pluginsSheetOpen, setPluginsSheetOpen] = useState(false);
+  const [modelLabOpen, setModelLabOpen] = useState(false);
   const [pluginsTab, setPluginsTab] = useState<"skills" | "presets" | "mcp">("skills");
   const [selectedSkillId, setSelectedSkillId] = useState<string | null>(null);
   const [sharingSkillId, setSharingSkillId] = useState<string | null>(null);
@@ -332,27 +328,6 @@ export function HubTab({
     },
     [localInstalledMap, installedLookup],
   );
-
-  const featuredItems = useMemo(() => {
-    if (catalogItems.length === 0) return [];
-    const bySlug = new Map(catalogItems.map((it) => [it.slug, it]));
-    const picked: MobileStoreCatalogItem[] = [];
-    for (const slug of FEATURED_STORE_SLUGS) {
-      const hit = bySlug.get(slug);
-      if (hit) picked.push(hit);
-    }
-    if (picked.length < 4) {
-      const seen = new Set(picked.map((p) => p.slug));
-      for (const it of catalogItems) {
-        if (picked.length >= 4) break;
-        if (!seen.has(it.slug)) {
-          seen.add(it.slug);
-          picked.push(it);
-        }
-      }
-    }
-    return picked;
-  }, [catalogItems]);
 
   const filteredStoreItems = useMemo(() => {
     const q = storeQuery.trim().toLowerCase();
@@ -687,162 +662,62 @@ export function HubTab({
               </div>
             </div>
           </button>
-        </div>
 
-        {/* Section 1 — 精选推荐区 */}
-        {featuredItems.length > 0 && (
-          <div style={{ padding: "2px 0 16px" }}>
-            <div
-              style={{
-                padding: "0 16px 10px",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: 8,
-              }}
-            >
-              <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                <Sparkles size={13.5} strokeWidth={2} style={{ color: "var(--m-ink)" }} />
-                <span style={{ fontSize: 13.5, fontWeight: 650, color: "var(--m-ink)" }}>
-                  精选推荐
-                </span>
+          <button
+            type="button"
+            onClick={() => setModelLabOpen(true)}
+            className="tp-tap"
+            style={{
+              gridColumn: "1 / -1",
+              padding: "12px 14px",
+              borderRadius: 14,
+              border: "0.5px solid var(--m-border)",
+              background: "var(--m-surface)",
+              boxShadow: "var(--m-card-shadow)",
+              color: "var(--m-ink)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+              textAlign: "left",
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+              <span
+                style={{
+                  width: 34,
+                  height: 34,
+                  borderRadius: 10,
+                  background: "var(--m-subtle)",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  flexShrink: 0,
+                }}
+              >
+                <FlaskConical size={17} strokeWidth={1.85} style={{ color: "var(--m-ink)" }} />
+              </span>
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontSize: 14, fontWeight: 650, letterSpacing: "-0.01em" }}>
+                  模型实验室
+                </div>
+                <div
+                  style={{
+                    fontSize: 11.5,
+                    color: "var(--m-ink-3)",
+                    marginTop: 2,
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                  }}
+                >
+                  查看桌面端盲测 PK 记录与模型排行榜
+                </div>
               </div>
-              <span style={{ fontSize: 11.5, color: "var(--m-ink-3)" }}>一键安装 · 本地运行</span>
             </div>
-
-            <div
-              className="tp-scroll-x"
-              style={{
-                display: "flex",
-                gap: 10,
-                padding: "0 16px 4px",
-              }}
-            >
-              {featuredItems.map((item) => {
-                const installedId = resolveInstalledAppId(item);
-                const isInstalled = Boolean(installedId || item.installed);
-                const isInstalling = installingSlug === item.slug;
-                return (
-                  <div
-                    key={`featured-${item.slug}`}
-                    style={{
-                      width: 206,
-                      flexShrink: 0,
-                      padding: "13px",
-                      borderRadius: 16,
-                      border: "0.5px solid var(--m-border)",
-                      background: "var(--m-surface)",
-                      boxShadow: "var(--m-card-shadow)",
-                      display: "flex",
-                      flexDirection: "column",
-                      justifyContent: "space-between",
-                      gap: 10,
-                    }}
-                  >
-                    <div>
-                      <div
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 8,
-                          marginBottom: 9,
-                        }}
-                      >
-                        {renderCatalogBadge(item, 36)}
-                        <span
-                          style={{
-                            fontSize: 10,
-                            fontWeight: 550,
-                            padding: "2px 7px",
-                            borderRadius: 999,
-                            background: "var(--m-subtle)",
-                            color: "var(--m-ink-3)",
-                          }}
-                        >
-                          {normalizeStoreCategory(item.category)}
-                        </span>
-                      </div>
-                      <div
-                        style={{
-                          fontSize: 14,
-                          fontWeight: 650,
-                          color: "var(--m-ink)",
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
-                        }}
-                      >
-                        {item.name}
-                      </div>
-                      <div
-                        style={{
-                          fontSize: 11.5,
-                          color: "var(--m-ink-3)",
-                          marginTop: 3,
-                          lineHeight: 1.4,
-                          display: "-webkit-box",
-                          WebkitLineClamp: 2,
-                          WebkitBoxOrient: "vertical",
-                          overflow: "hidden",
-                          minHeight: 32,
-                        }}
-                      >
-                        {item.shortDesc || item.description || "本地运行 · 数据留在你的设备"}
-                      </div>
-                    </div>
-
-                    {isInstalled && installedId ? (
-                      <button
-                        type="button"
-                        onClick={() => onOpenMiniApp(installedId)}
-                        className="tp-tap"
-                        style={{
-                          width: "100%",
-                          height: 30,
-                          minHeight: 30,
-                          borderRadius: 999,
-                          border: "0.5px solid var(--m-border)",
-                          background: "var(--m-subtle)",
-                          color: "var(--m-ink)",
-                          fontSize: 12,
-                          fontWeight: 600,
-                          gap: 4,
-                        }}
-                      >
-                        <ExternalLink size={12} />
-                        <span>打开</span>
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        disabled={Boolean(installingSlug)}
-                        onClick={() => void handleInstallStoreApp(item)}
-                        className="tp-tap"
-                        style={{
-                          width: "100%",
-                          height: 30,
-                          minHeight: 30,
-                          borderRadius: 999,
-                          border: "none",
-                          background: "var(--m-capsule-bg)",
-                          color: "var(--m-capsule-ink)",
-                          fontSize: 12,
-                          fontWeight: 600,
-                          gap: 4,
-                          opacity: installingSlug && !isInstalling ? 0.55 : 1,
-                        }}
-                      >
-                        {isInstalling ? <Loader2 size={12} className="animate-spin" /> : <Download size={12} />}
-                        <span>{isInstalling ? "安装中" : "安装"}</span>
-                      </button>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        )}
+            <ChevronRight size={15} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />
+          </button>
+        </div>
 
         {/* Section 2 — 我的小程序 */}
         <div style={{ padding: "2px 16px 18px" }}>
@@ -2492,6 +2367,13 @@ export function HubTab({
           <span>{toast}</span>
         </div>
       )}
+
+      <MobileModelLabSheet
+        open={modelLabOpen}
+        snapshot={snapshot}
+        api={api}
+        onClose={() => setModelLabOpen(false)}
+      />
 
       {shareTarget && (
         <MobileShareSheet

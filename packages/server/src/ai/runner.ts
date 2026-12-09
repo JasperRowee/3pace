@@ -131,8 +131,86 @@ export interface RecordedToolCall {
 
 type MessageWithToolCalls = Message & {
   toolCalls?: RecordedToolCall[];
+  narrationSegments?: string[];
   usage?: LlmTokenUsage;
 };
+
+export const CODEX_EXECUTION_IRON_RULE =
+  "[Codex Execution Iron Rule] Complete ALL steps end-to-end before finishing. NEVER stop halfway to report partial progress, list remaining TODOs for the user, or ask 'should I continue?'. Run verification before concluding.";
+
+export const CODEX_AUTO_CONTINUE_PROMPT =
+  "检测到仍有未完成步骤或未完成验收，请不要停下询问，直接继续完成所有剩余工作并验证通过后给出最终结果。";
+
+export const MAX_CODEX_AUTO_CONTINUE = 2;
+
+const CODEX_EARLY_EXIT_PHRASING_RE =
+  /(?:要不要我继续|需要我继续|是否继续|如果你愿意我可以继续|接下来你可以|剩余步骤.*由你|would you like me to continue|want me to proceed|shall i continue|should i continue)/i;
+
+const CODEX_VERIFICATION_TOOL_RE =
+  /\b(?:test|vitest|jest|pytest|cargo\s+test|go\s+test|typecheck|tsc|build|lint|check|verify|playwright|cypress|npm\s+run\s+(?:test|check|lint|build|typecheck)|pnpm\s+(?:test|check|lint|build|typecheck))\b/i;
+
+export interface CodexEarlyExitCheckInput {
+  finalText: string;
+  taskLine?: TaskLineItem | null;
+  toolCalls?: RecordedToolCall[];
+  verifyOnComplete?: boolean;
+  thinkingModules?: string[] | null;
+}
+
+export interface CodexEarlyExitCheckResult {
+  shouldContinue: boolean;
+  reason: "pending_steps" | "early_exit_phrasing" | "missing_verification" | null;
+}
+
+export function detectCodexEarlyExit(input: CodexEarlyExitCheckInput): CodexEarlyExitCheckResult {
+  const tl = input.taskLine ?? null;
+  // (a) Active TaskLine still has pending synced steps
+  if (tl && Array.isArray(tl.steps)) {
+    const hasPendingSyncedStep = tl.steps.some(
+      (s) =>
+        (s.id.startsWith("sync_step_") ||
+          s.id.startsWith("sync_task_") ||
+          s.id.startsWith("subagent_")) &&
+        s.status === "pending",
+    );
+    if (hasPendingSyncedStep) {
+      return { shouldContinue: true, reason: "pending_steps" };
+    }
+  }
+
+  // (b) Reply ends with classic early-exit handoff phrasing while short (< 1800 chars)
+  const trimmed = (input.finalText ?? "").trim();
+  if (trimmed.length > 0 && trimmed.length < 1800) {
+    const tail = trimmed.slice(-400);
+    if (CODEX_EARLY_EXIT_PHRASING_RE.test(tail)) {
+      return { shouldContinue: true, reason: "early_exit_phrasing" };
+    }
+  }
+
+  // (c) Verification was requested on this taskLine / thinking modules, but 0 verification commands ran
+  const tlProposedVerify = Boolean(
+    (tl?.liveTaskCard?.proposedWorkflow as { verifyOnComplete?: boolean } | undefined)?.verifyOnComplete ||
+      (tl as (TaskLineItem & { proposedWorkflow?: { verifyOnComplete?: boolean } }) | null)?.proposedWorkflow
+        ?.verifyOnComplete,
+  );
+  const requiresVerification = Boolean(
+    input.verifyOnComplete ||
+      tlProposedVerify ||
+      (Array.isArray(input.thinkingModules) && input.thinkingModules.includes("verification")),
+  );
+  if (requiresVerification) {
+    const calls = Array.isArray(input.toolCalls) ? input.toolCalls : [];
+    const hasVerificationRun = calls.some((tc) => {
+      const hay = `${tc.name ?? ""} ${tc.summary ?? ""}`;
+      return CODEX_VERIFICATION_TOOL_RE.test(hay);
+    });
+    if (!hasVerificationRun) {
+      return { shouldContinue: true, reason: "missing_verification" };
+    }
+  }
+
+  return { shouldContinue: false, reason: null };
+}
 
 export interface TurnCompleteInfo {
   threadId: string;
@@ -176,6 +254,7 @@ interface ActiveRun extends StreamRunHandle {
   onTurnComplete?: (info: TurnCompleteInfo) => void;
   turnCompleteEmitted?: boolean;
   steered?: boolean;
+  aborted?: boolean;
 }
 
 const MAX_RECORDED_TOOL_CALLS = 50;
@@ -1573,9 +1652,10 @@ function syncLiveTaskCardToolCallsInDraft(
       }));
     }
   }
-  const cardMsg = (snap.messagesByThread[threadId] ?? []).find(
-    (m) => m.kind === "task_card" && m.liveTaskCard?.taskLineId === taskLineId,
-  );
+  const threadMsgs = snap.messagesByThread[threadId] ?? [];
+  const cardMsg =
+    (tl.cardMessageId ? threadMsgs.find((m) => m.id === tl.cardMessageId) : undefined) ??
+    threadMsgs.find((m) => m.liveTaskCard?.taskLineId === taskLineId);
   if (cardMsg) {
     cardMsg.liveTaskCard = structuredClone(tl.liveTaskCard);
   }
@@ -1662,14 +1742,27 @@ export function mirrorStepsToLiveTaskCardInDraft(
   }
 
   tl.liveTaskCard.updatedAt = now;
-  const cardMsg = (snap.messagesByThread[threadId] ?? []).find(
-    (m) => m.kind === "task_card" && m.liveTaskCard?.taskLineId === tl.id,
-  );
+  const threadMsgs = snap.messagesByThread[threadId] ?? [];
+  const cardMsg =
+    (tl.cardMessageId ? threadMsgs.find((m) => m.id === tl.cardMessageId) : undefined) ??
+    threadMsgs.find((m) => m.liveTaskCard?.taskLineId === tl.id);
   if (cardMsg) {
     cardMsg.liveTaskCard = structuredClone(tl.liveTaskCard);
     return cardMsg;
   }
   return null;
+}
+
+function isPlaceholderOrAutoStep(step: { id: string }): boolean {
+  return step.id.startsWith("st_") || step.id.startsWith("auto_phase_");
+}
+
+function hasNativeDecomposition(tl: TaskLineItem): boolean {
+  if (Array.isArray(tl.subagents) && tl.subagents.length > 0) return true;
+  const syncedStepCount = tl.steps.filter(
+    (s) => s.id.startsWith("sync_step_") || s.id.startsWith("sync_task_") || s.id.startsWith("subagent_"),
+  ).length;
+  return syncedStepCount >= 2;
 }
 
 function ensureLiveTaskCardForP2pInDraft(
@@ -1680,9 +1773,10 @@ function ensureLiveTaskCardForP2pInDraft(
   now: number,
 ): boolean {
   if (tl.liveTaskCard) return false;
-  if (!isP2pSharedThread(snap, threadId)) return false;
+  const isP2p = isP2pSharedThread(snap, threadId);
+  if (!isP2p && !hasNativeDecomposition(tl)) return false;
   const botName = snap.bots.find((b) => b.id === botId)?.name ?? "AI";
-  tl.liveTaskCard = {
+  const card: NonNullable<TaskLineItem["liveTaskCard"]> = {
     taskLineId: tl.id,
     mode: "solo",
     specEnabled: false,
@@ -1695,14 +1789,26 @@ function ensureLiveTaskCardForP2pInDraft(
     steps: [],
     workers: [],
   };
+  tl.liveTaskCard = card;
   const threadMsgs = (snap.messagesByThread[threadId] ??= []);
   const existing = threadMsgs.find(
-    (m) => m.kind === "task_card" && m.liveTaskCard?.taskLineId === tl.id,
+    (m) => m.liveTaskCard?.taskLineId === tl.id,
   );
   if (existing) {
-    existing.liveTaskCard = structuredClone(tl.liveTaskCard);
+    existing.liveTaskCard = structuredClone(card);
     tl.cardMessageId = existing.id;
     return false;
+  }
+  if (!isP2p) {
+    const leadId = tl.leadBotId || botId;
+    for (let i = threadMsgs.length - 1; i >= 0; i -= 1) {
+      const m = threadMsgs[i] as (Message & { streaming?: boolean }) | undefined;
+      if (m && m.role === "bot" && m.senderBotId === leadId && m.streaming === true) {
+        m.liveTaskCard = structuredClone(card);
+        tl.cardMessageId = m.id;
+        return true;
+      }
+    }
   }
   const cardMsg: Message = {
     id: makeId("msg"),
@@ -1711,8 +1817,8 @@ function ensureLiveTaskCardForP2pInDraft(
     senderBotId: tl.leadBotId || botId,
     senderName: botName,
     kind: "task_card",
-    text: tl.liveTaskCard.title,
-    liveTaskCard: structuredClone(tl.liveTaskCard),
+    text: card.title,
+    liveTaskCard: structuredClone(card),
     createdAt: tl.createdAt ?? now,
   };
   threadMsgs.push(cardMsg);
@@ -1844,21 +1950,31 @@ export function syncToolEventToTaskLineInDraft(
     const title = String(input.subject ?? input.title ?? input.description ?? tool.summary ?? "").trim();
     if (!title) return false;
     const tl = getOrCreateTaskLine(title);
-    const stepId =
-      input.taskId !== undefined && String(input.taskId).trim()
-        ? `sync_task_${String(input.taskId).trim()}`
-        : toolUseId
-          ? `sync_task_${sanitizeToolUseIdForStep(toolUseId)}`
-          : `sync_step_${tl.steps.length + 1}`;
+    if (tl.steps.length > 0 && tl.steps.every((s) => isPlaceholderOrAutoStep(s))) {
+      tl.steps = [];
+    }
+    const clippedTitle = title.slice(0, 80);
+    const explicitTaskId = input.taskId !== undefined && String(input.taskId).trim()
+      ? String(input.taskId).trim()
+      : "";
+    const existingSyncTasks = tl.steps.filter((s) => s.id.startsWith("sync_task_"));
+    const duplicateByTitle = !explicitTaskId
+      ? existingSyncTasks.find((s) => s.title === clippedTitle)
+      : undefined;
+    const stepId = explicitTaskId
+      ? `sync_task_${explicitTaskId}`
+      : duplicateByTitle
+        ? duplicateByTitle.id
+        : `sync_task_${existingSyncTasks.length + 1}`;
     const nextStatus = mapExternalStepStatus(input.status ?? "pending");
     const existingStep = tl.steps.find((s) => s.id === stepId);
     if (existingStep) {
-      existingStep.title = title.slice(0, 80);
+      existingStep.title = clippedTitle;
       existingStep.status = nextStatus;
     } else {
       tl.steps.push({
         id: stepId,
-        title: title.slice(0, 80),
+        title: clippedTitle,
         status: nextStatus,
         ...(botName ? { assigneeName: botName } : {}),
       });
@@ -1877,9 +1993,22 @@ export function syncToolEventToTaskLineInDraft(
     const existingTl = findExistingTaskLine();
     if (!existingTl && !title) return false;
     const tl = existingTl ?? getOrCreateTaskLine(title);
-    const byId = rawTaskId ? tl.steps.find((s) => s.id === `sync_task_${rawTaskId}` || s.id === `sync_step_${rawTaskId}`) : undefined;
+    const byId = rawTaskId
+      ? tl.steps.find((s) => s.id === `sync_task_${rawTaskId}` || s.id === `sync_step_${rawTaskId}`)
+      : undefined;
     const numericIdx = rawTaskId && /^\d+$/.test(rawTaskId) ? Number(rawTaskId) - 1 : -1;
-    const byIdx = !byId && numericIdx >= 0 && numericIdx < tl.steps.length ? tl.steps[numericIdx] : undefined;
+    let byIdx: TaskLineItem["steps"][number] | undefined;
+    if (!byId && numericIdx >= 0) {
+      const syncTaskSteps = tl.steps.filter((s) => s.id.startsWith("sync_task_"));
+      if (numericIdx < syncTaskSteps.length) {
+        byIdx = syncTaskSteps[numericIdx];
+      } else {
+        const realSteps = tl.steps.filter((s) => !isPlaceholderOrAutoStep(s));
+        if (numericIdx < realSteps.length) {
+          byIdx = realSteps[numericIdx];
+        }
+      }
+    }
     const byTitle = !byId && !byIdx && title ? tl.steps.find((s) => s.title === title) : undefined;
     const targetStep = byId ?? byIdx ?? byTitle;
     const nextStatus = input.status !== undefined ? mapExternalStepStatus(input.status) : undefined;
@@ -1887,8 +2016,11 @@ export function syncToolEventToTaskLineInDraft(
       if (title) targetStep.title = title.slice(0, 80);
       if (nextStatus) targetStep.status = nextStatus;
     } else if (title) {
+      if (tl.steps.length > 0 && tl.steps.every((s) => isPlaceholderOrAutoStep(s))) {
+        tl.steps = [];
+      }
       tl.steps.push({
-        id: rawTaskId ? `sync_task_${rawTaskId}` : `sync_step_${tl.steps.length + 1}`,
+        id: rawTaskId ? `sync_task_${rawTaskId}` : `sync_task_${tl.steps.filter((s) => s.id.startsWith("sync_task_")).length + 1}`,
         title: title.slice(0, 80),
         status: nextStatus ?? "running",
         ...(botName ? { assigneeName: botName } : {}),
@@ -1899,6 +2031,7 @@ export function syncToolEventToTaskLineInDraft(
     const doneCount = tl.steps.filter((s) => s.status === "done").length;
     tl.progressPct = tl.steps.length > 0 ? Math.round((doneCount / tl.steps.length) * 100) : 0;
     tl.updatedAt = now;
+    ensureLiveTaskCardForP2pInDraft(snap, threadId, tl, botId, now);
     mirrorStepsToLiveTaskCardInDraft(snap, threadId, tl, now);
     return true;
   }
@@ -2114,7 +2247,7 @@ function syncAutoPhaseStepsInDraft(
     );
   if (!tl || tl.status !== "running" || tl.liveTaskCard) return;
   // Back off if the Bot explicitly synced its own steps or spawned subagents
-  if (tl.steps.some((s) => s.id.startsWith("sync_step_") || s.id.startsWith("subagent_"))) {
+  if (tl.steps.some((s) => s.id.startsWith("sync_step_") || s.id.startsWith("sync_task_") || s.id.startsWith("subagent_"))) {
     return;
   }
   const botName = snap.bots.find((b) => b.id === botId)?.name;
@@ -2263,8 +2396,27 @@ function recordToolStatusOnRun(run: ActiveRun, statusText: string): boolean {
   return true;
 }
 
-function attachToolCallsSnapshot(msg: Message | undefined, toolCalls: RecordedToolCall[]): void {
-  if (!msg || toolCalls.length === 0) return;
+function sweepMessageRunningToolCalls(msg: Message | undefined, now = Date.now()): boolean {
+  if (!msg) return false;
+  const list = (msg as MessageWithToolCalls).toolCalls;
+  if (!Array.isArray(list) || list.length === 0) return false;
+  let changed = false;
+  for (const tc of list) {
+    if (tc && tc.status === "running") {
+      tc.status = "done";
+      if (tc.finishedAt === undefined) tc.finishedAt = now;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function attachToolCallsSnapshot(
+  msg: Message | undefined,
+  toolCalls: RecordedToolCall[],
+  aborted = false,
+): void {
+  if (aborted || !msg || toolCalls.length === 0) return;
   (msg as MessageWithToolCalls).toolCalls = toolCalls.map((t) => ({ ...t }));
 }
 
@@ -2863,14 +3015,19 @@ export function buildDynamicTurnContext(
     parts.push(
       [
         "[Front-Desk Fast Reply Mode & Active Worker Snapshot]",
-        `You are responding in Front-Desk Fast Reply Mode while your background Worker session handles heavy execution.`,
+        "You are operating in Front-Desk mode: Read-Only + Free Workflow Orchestrator (file edits and shell writes are disabled at the front desk).",
         `- workerActive: ${workerSnap.active ? "true" : "false"}`,
         `- activeThreadId: ${workerSnap.threadId ?? "none"}${sameThreadAsWorker ? " (same thread)" : workerSnap.threadId ? " (another thread)" : ""}`,
         `- startedAt: ${startedAtStr}`,
         `- currentActivity: ${workerSnap.currentActivity ?? "working"}`,
         `- recentTools: ${recentToolsStr}`,
         `- steeringQueuedForWorker: ${steeringStatus}`,
-        "Instructions: Reply concisely in 2–4 seconds. Confirm receipt of the user's added point/steering note (if queued) or answer quick questions directly from context. Do NOT run heavy writes, edit files, execute mutating commands, or duplicate the Worker's in-progress task.",
+        "Front-Desk Operating Rules:",
+        "- Keep replies fast, clear, and concise (2–4s). Answer quick questions directly from read-only context.",
+        "- To hand off real execution, coding, multi-step research, or parallel work to your background Worker (who owns the Hot Bubble & completion report), call `compile_and_dispatch_workflow`.",
+        "- In Discuss Mode, NEVER execute or call `compile_and_dispatch_workflow` — talk naturally without buttons until requirements are clear, then call `propose_workflow` to present a ready-to-start workflow card.",
+        "- When the user interjects mid-run to adjust direction or add steps, call `steer_workflow`; if they want to abort, call `stop_workflow`.",
+        "- When messaging other bots via `coordinate_bots` or `post_to_room`, pass `target: \"front\"` for fast read-only consultation (never blocks their worker) vs `target: \"worker\"` to hand off a compiled execution task.",
       ].join("\n"),
     );
   }
@@ -2926,6 +3083,7 @@ export function buildSplitPromptContext(
     sessionRole?: "worker" | "front";
     workerSnapshot?: ActiveWorkerSnapshot | null;
     steeringQueuedForWorker?: boolean;
+    readOnly?: boolean;
   },
 ): SplitPromptContext {
   const settings = store ? loadUserSettings(store) : null;
@@ -3254,8 +3412,10 @@ export function buildSplitPromptContext(
       [
         "[Personal Assistant Front-Desk & Orchestrator Mandate]",
         "As the user's Muse-style personal assistant, you are ALWAYS responsive at the front desk across all threads and follow-ups.",
-        "- NEVER execute heavy multi-step coding, deep codebase research, large refactors, or long tool chains yourself at the front desk.",
-        "- ALWAYS delegate heavy, multi-step, or parallel work to ephemeral workers via `spawn_workers` (or explicit fixed teammates via `coordinate_bots` when the user names them), while keeping your own front-desk replies fast, clear, and concise.",
+        "- Front-desk is Read-Only + Free Workflow Orchestrator: NEVER execute heavy multi-step coding, deep codebase research, large refactors, or long tool chains yourself at the front desk.",
+        "- Use `compile_and_dispatch_workflow` (or `spawn_workers`) to hand off real execution to background Workers (who own the Hot Bubble & completion report), while keeping your own front-desk replies fast, clear, and concise.",
+        "- In Discuss Mode, NEVER execute — talk naturally until requirements are clear, then call `propose_workflow` to present the ready-to-start workflow card.",
+        "- Use `steer_workflow` / `stop_workflow` when the user interjects mid-run, and pass `target: \"front\"` (consult) vs `target: \"worker\"` (hand off execution) when messaging other bots via `coordinate_bots`.",
       ].join("\n"),
     );
     const localGroups = (snap.groups ?? [])
@@ -3522,6 +3682,10 @@ export function buildSplitPromptContext(
   if (activeSoftRules.length > 0) {
     const softBullets = activeSoftRules.map((rule) => `- ${rule.name.trim()}`);
     parts.push(`[Engineering Guardrails (Soft Rules)]\n${softBullets.join("\n")}`);
+  }
+
+  if (bot.engine === "codex" && options?.sessionRole !== "front" && !options?.readOnly) {
+    parts.push(CODEX_EXECUTION_IRON_RULE);
   }
 
   const now = new Date();
@@ -4299,12 +4463,13 @@ export async function runSinglePrompt(
       )
     : undefined;
   const effectiveReadOnly =
-    typeof opts.readOnly === "boolean"
+    opts.sessionRole === "front" ||
+    (typeof opts.readOnly === "boolean"
       ? opts.readOnly
       : Boolean(
           groupForRo?.discussionState?.enabled &&
             groupForRo.discussionState.oneShotWriteUnlocked !== true,
-        ) || resolveEffectiveWorkflowTopMode(groupForRo) === "discuss";
+        ) || resolveEffectiveWorkflowTopMode(groupForRo) === "discuss");
 
   let effectiveSystemContext = opts.systemContext;
   if (!opts.rawPromptMode) {
@@ -4873,6 +5038,7 @@ export async function runSinglePrompt(
               addDirs: effectiveAddDirs,
               autoApprove: effectiveAutoApprove,
               readOnly: effectiveReadOnly,
+              sessionRole: opts.sessionRole,
               imagePaths: opts.imagePaths,
               resumeSessionId: resumeTargetSessionId,
               ...(cliSystemPromptForEng ? { systemPrompt: cliSystemPromptForEng } : {}),
@@ -4924,6 +5090,7 @@ export async function runSinglePrompt(
               addDirs: effectiveAddDirs,
               autoApprove: effectiveAutoApprove,
               readOnly: effectiveReadOnly,
+              sessionRole: opts.sessionRole,
               imagePaths: opts.imagePaths,
               ...(cliSystemPromptForEng ? { systemPrompt: cliSystemPromptForEng } : {}),
               ...(collabBridge
@@ -4975,6 +5142,7 @@ export async function runSinglePrompt(
               addDirs: effectiveAddDirs,
               autoApprove: effectiveAutoApprove,
               readOnly: effectiveReadOnly,
+              sessionRole: opts.sessionRole,
               imagePaths: opts.imagePaths,
               ...(cliSystemPromptForEng ? { systemPrompt: cliSystemPromptForEng } : {}),
               ...(collabBridge
@@ -5095,8 +5263,9 @@ export function stopAiRunByTaskLineId(
       }
       const msg = (snap.messagesByThread[threadId] ?? []).find((m) => m.id === existing.messageId);
       if (msg) {
-        markRunningToolCallsDone(existing.toolCalls);
+        markRunningToolCallsDone(existing.toolCalls, now);
         attachToolCallsSnapshot(msg, existing.toolCalls);
+        sweepMessageRunningToolCalls(msg, now);
         if (!msg.text.trim()) {
           msg.text = existing.streamedText.trim()
             ? `${existing.streamedText.trim()}\n\n（已手动停止该任务）`
@@ -5192,8 +5361,9 @@ export function stopThreadAiRun(
       }
       const msg = (snap.messagesByThread[threadId] ?? []).find((m) => m.id === existing.messageId);
       if (msg) {
-        markRunningToolCallsDone(existing.toolCalls);
+        markRunningToolCallsDone(existing.toolCalls, now);
         attachToolCallsSnapshot(msg, existing.toolCalls);
+        sweepMessageRunningToolCalls(msg, now);
         const doneTools = existing.toolCalls.length;
         const elapsedSec = Math.max(0, Math.round((now - startedAt) / 1000));
         const stoppedNote = `> ⏹ 已手动停止（已完成 ${doneTools} 项操作 · 耗时 ${elapsedSec}s）`;
@@ -5266,7 +5436,7 @@ export function stopThreadAiRun(
         tl.completedAt = now;
         tl.updatedAt = now;
         if (tl.liveTaskCard) {
-          tl.liveTaskCard.phase = "completed";
+          tl.liveTaskCard.phase = "cancelled";
           tl.liveTaskCard.updatedAt = now;
           const tMsgs = snap.messagesByThread[threadId];
           if (tMsgs) {
@@ -5293,6 +5463,9 @@ export function stopThreadAiRun(
         if (m.liveTaskCard?.phase === "running") {
           finalizeMessageLiveTaskCard(m, "cancelled", now);
         }
+        touched = true;
+      }
+      if (sweepMessageRunningToolCalls(m, now)) {
         touched = true;
       }
       if (!m.text.trim() && !(m.attachments && m.attachments.length > 0) && !m.liveTaskCard && !m.actionCard) {
@@ -5324,6 +5497,7 @@ export function stopThreadAiRun(
 }
 
 function terminateRunGracefully(run: ActiveRun): void {
+  run.aborted = true;
   run.controller.abort();
   killChildProcessGroup(run.child);
 }
@@ -5332,12 +5506,22 @@ export function steerThreadAiRun(
   store: ThreePaceStore,
   threadId: string,
   steeringText: string,
+  opts?: { taskLineId?: string; botId?: string; skipFront?: boolean },
 ): { steered: boolean; mergedPrompt: string; previousPartial: string } {
-  let matchedKey: string | null = activeRuns.has(threadId) ? threadId : null;
+  const skipFront = opts?.skipFront !== false;
+  const matchesRun = (run: ActiveRun | undefined): boolean => {
+    if (!run) return false;
+    if (skipFront && run.sessionRole === "front") return false;
+    if (opts?.taskLineId && run.taskLineId && run.taskLineId !== opts.taskLineId) return false;
+    if (opts?.botId && run.botId !== opts.botId) return false;
+    return true;
+  };
+  let matchedKey: string | null =
+    activeRuns.has(threadId) && matchesRun(activeRuns.get(threadId)) ? threadId : null;
   if (!matchedKey) {
     const prefix = `${threadId}::`;
-    for (const key of activeRuns.keys()) {
-      if (key.startsWith(prefix)) {
+    for (const [key, run] of activeRuns.entries()) {
+      if (key.startsWith(prefix) && matchesRun(run)) {
         matchedKey = key;
         break;
       }
@@ -5994,6 +6178,11 @@ export function startThreadAiRun(
     params.bot.id,
     `[turn:start] role=${sessionRole} engine=${params.bot.engine} model=${params.bot.model} thread=${params.threadId}`,
   );
+  const turnReadOnly = isFrontSession
+    ? true
+    : typeof params.readOnly === "boolean"
+      ? params.readOnly
+      : effectiveWorkflowSnapshot.workflowTopMode === "discuss";
   const snapForCtx = store.getSnapshot();
   const splitCtx = buildSplitPromptContext(
     snapForCtx,
@@ -6007,6 +6196,7 @@ export function startThreadAiRun(
     {
       sessionRole,
       steeringQueuedForWorker: params.steeringQueuedForWorker,
+      readOnly: turnReadOnly,
     },
   );
   const systemContext = splitCtx.systemPrompt;
@@ -6183,7 +6373,7 @@ export function startThreadAiRun(
   };
 
   const applyStatus = (statusText: string, explicitPhase?: { turnPhase: BotTurnPhase; currentActivity: string | null }) => {
-    if (activeRuns.get(runKey) !== run) return;
+    if (run.aborted || run.controller.signal.aborted || activeRuns.get(runKey) !== run) return;
     lastStatusText = statusText;
     lastStatusAt = Date.now();
     const parsedTool = explicitPhase ? null : parseToolStatus(statusText);
@@ -6222,7 +6412,7 @@ export function startThreadAiRun(
       if (run.toolCalls.length > 0) {
         if (!suppressVisiblePlaceholder) {
           const msg = (snap.messagesByThread[params.threadId] ?? []).find((m) => m.id === placeholder.id);
-          attachToolCallsSnapshot(msg, run.toolCalls);
+          attachToolCallsSnapshot(msg, run.toolCalls, Boolean(run.aborted || run.controller.signal.aborted));
           if (msg && streamed.length > 0 && !msg.text) {
             msg.text = streamed;
           }
@@ -6273,7 +6463,7 @@ export function startThreadAiRun(
 
   const onToolEvent = (tool: CliToolEvent) => {
     resetIdleWatchdog();
-    if (activeRuns.get(runKey) !== run) return;
+    if (run.aborted || run.controller.signal.aborted || activeRuns.get(runKey) !== run) return;
     appendBotDebugLog(
       params.bot.id,
       `[tool:${tool.state ?? "running"}] ${tool.name}${tool.summary ? ` — ${tool.summary}` : ""}`,
@@ -6315,7 +6505,7 @@ export function startThreadAiRun(
       const hadCardBefore = Boolean(
         run.taskLineId &&
           (snap.messagesByThread[params.threadId] ?? []).some(
-            (m) => m.kind === "task_card" && m.liveTaskCard?.taskLineId === run.taskLineId,
+            (m) => m.liveTaskCard?.taskLineId === run.taskLineId,
           ),
       );
       const synced = syncToolEventToTaskLineInDraft(snap, params.threadId, run.taskLineId, params.bot.id, tool);
@@ -6328,10 +6518,10 @@ export function startThreadAiRun(
       syncAutoPhaseStepsInDraft(snap, params.threadId, run.taskLineId, params.bot.id, classified.turnPhase);
       const cardAfter = run.taskLineId
         ? (snap.messagesByThread[params.threadId] ?? []).find(
-            (m) => m.kind === "task_card" && m.liveTaskCard?.taskLineId === run.taskLineId,
+            (m) => m.liveTaskCard?.taskLineId === run.taskLineId,
           )
         : undefined;
-      if (cardAfter && !hadCardBefore) {
+      if (cardAfter && (synced || !hadCardBefore)) {
         helpers.emitMessage(cardAfter);
       }
       return {
@@ -6347,7 +6537,7 @@ export function startThreadAiRun(
 
   const onStatus = (statusText: string) => {
     resetIdleWatchdog();
-    if (activeRuns.get(runKey) !== run) return;
+    if (run.aborted || run.controller.signal.aborted || activeRuns.get(runKey) !== run) return;
     const clean = statusText.trim();
     if (!clean) return;
     const toolChanged = recordToolStatusOnRun(run, clean);
@@ -6364,7 +6554,7 @@ export function startThreadAiRun(
         const hadCardBefore = Boolean(
           run.taskLineId &&
             (snap.messagesByThread[params.threadId] ?? []).some(
-              (m) => m.kind === "task_card" && m.liveTaskCard?.taskLineId === run.taskLineId,
+              (m) => m.liveTaskCard?.taskLineId === run.taskLineId,
             ),
         );
         const synced = syncToolEventToTaskLineInDraft(snap, params.threadId, run.taskLineId, params.bot.id, {
@@ -6380,10 +6570,10 @@ export function startThreadAiRun(
         }
         const cardAfter = run.taskLineId
           ? (snap.messagesByThread[params.threadId] ?? []).find(
-              (m) => m.kind === "task_card" && m.liveTaskCard?.taskLineId === run.taskLineId,
+              (m) => m.liveTaskCard?.taskLineId === run.taskLineId,
             )
           : undefined;
-        if (cardAfter && !hadCardBefore) {
+        if (cardAfter && (synced || !hadCardBefore)) {
           helpers.emitMessage(cardAfter);
         }
         return {
@@ -6419,7 +6609,7 @@ export function startThreadAiRun(
   let markedThinking = false;
   const onDelta = (delta: string) => {
     resetIdleWatchdog();
-    if (activeRuns.get(runKey) !== run) return;
+    if (run.aborted || run.controller.signal.aborted || activeRuns.get(runKey) !== run) return;
     const finishedRunningTools = markRunningToolCallsDone(run.toolCalls);
     if (finishedRunningTools && !isFrontSession) {
       syncActiveBotTurnMetaTools(params.bot.id, run.toolCalls);
@@ -6503,11 +6693,6 @@ export function startThreadAiRun(
   void (async () => {
     let finalOutput = "";
     let runErr: unknown = null;
-    const turnReadOnly = isFrontSession
-      ? true
-      : typeof params.readOnly === "boolean"
-        ? params.readOnly
-        : effectiveWorkflowSnapshot.workflowTopMode === "discuss";
     try {
       const workPromise = params.customRunner
         ? params.customRunner({
@@ -6527,7 +6712,7 @@ export function startThreadAiRun(
               signal: run.controller.signal,
               onStage: (activity) => {
                 resetIdleWatchdog();
-                if (activeRuns.get(runKey) !== run) return;
+                if (run.aborted || run.controller.signal.aborted || activeRuns.get(runKey) !== run) return;
                 recordToolStatusOnRun(run, activity);
                 const stageCardToPush = store.mutate("ai_stage", (snap) => {
                   const b = snap.bots.find((item) => item.id === params.bot.id);
@@ -6600,6 +6785,113 @@ export function startThreadAiRun(
       workPromise.catch(() => { /* handled via Promise.race */ });
       const finalText = await Promise.race([workPromise, timeoutBarrier]);
       finalOutput = deduplicateRepeatedBotReply((finalText || streamed).trim());
+
+      // Deterministic Auto-Continue Watchdog for Codex worker turns (reuses same Codex session & KV-Cache)
+      if (
+        params.bot.engine === "codex" &&
+        !run.aborted &&
+        !run.controller.signal.aborted &&
+        !timedOut &&
+        !turnReadOnly &&
+        sessionRole !== "front" &&
+        !needsPlanOrchestration
+      ) {
+        for (let attempt = 0; attempt < MAX_CODEX_AUTO_CONTINUE; attempt += 1) {
+          if (run.aborted || run.controller.signal.aborted || timedOut) break;
+          const postTurnSnap = store.getSnapshot();
+          const ownTlNow = run.taskLineId
+            ? (postTurnSnap.taskLines ?? []).find((t) => t.id === run.taskLineId)
+            : undefined;
+          if (
+            ownTlNow &&
+            (ownTlNow.status === "waiting_user" ||
+              ownTlNow.liveTaskCard?.phase === "awaiting_approval" ||
+              hasActiveLiveWorkers(ownTlNow))
+          ) {
+            break;
+          }
+          const activeThinkingModules = effectiveWorkflowSnapshot.thinkingPreset?.slotSkillMap
+            ? Object.entries(effectiveWorkflowSnapshot.thinkingPreset.slotSkillMap)
+                .filter(([, skillId]) => Boolean(skillId))
+                .map(([slot]) => slot)
+            : null;
+          const earlyCheck = detectCodexEarlyExit({
+            finalText: finalOutput,
+            taskLine: ownTlNow ?? null,
+            toolCalls: run.toolCalls,
+            verifyOnComplete: Boolean(
+              (ownTlNow?.liveTaskCard?.proposedWorkflow as { verifyOnComplete?: boolean } | undefined)
+                ?.verifyOnComplete ||
+                (effectiveWorkflowSnapshot.verification &&
+                  effectiveWorkflowSnapshot.verification !== "none" &&
+                  effectiveWorkflowSnapshot.verification !== "off"),
+            ),
+            thinkingModules: activeThinkingModules,
+          });
+          if (!earlyCheck.shouldContinue) break;
+
+          const activeCodexSessionId = getCliSessionSlot(
+            store.dataDir,
+            params.threadId,
+            params.bot.id,
+            "codex",
+            params.bot.accountProfileId ?? undefined,
+          )?.sessionId;
+          appendBotDebugLog(
+            params.bot.id,
+            `[codex-watchdog] auto-continue #${attempt + 1} reason=${earlyCheck.reason} session=${activeCodexSessionId ? activeCodexSessionId.slice(0, 12) : "none"}`,
+          );
+          if (finalOutput.trim()) {
+            preToolNarrationSegments.push(finalOutput.trim());
+          }
+          streamed = "";
+          run.streamedText = "";
+          lastPushedPartialLen = 0;
+
+          const continuePromise = runSinglePrompt(store, {
+            bot: effectiveEffort
+              ? {
+                  ...params.bot,
+                  effortLevel:
+                    mapWorkflowEffortToNative(effectiveEffort, "codex", params.bot.model) ??
+                    effectiveEffort,
+                }
+              : params.bot,
+            systemContext,
+            dynamicContext: splitCtx.dynamicContext,
+            resumeDynamicContext: splitCtx.resumeDynamicContext,
+            userPrompt: CODEX_AUTO_CONTINUE_PROMPT,
+            threadId: params.threadId,
+            readOnly: false,
+            sessionRole,
+            userMessageId: params.userMsg.id,
+            assistantMessageId: suppressVisiblePlaceholder ? undefined : placeholder.id,
+            ...(activeCodexSessionId ? { resumeSessionId: activeCodexSessionId } : {}),
+            run,
+            onDelta,
+            onResetStream: () => {
+              streamed = "";
+              run.streamedText = "";
+              if (!suppressVisiblePlaceholder) {
+                store.mutate("ai_stream_reset", (snap) => {
+                  const msg = (snap.messagesByThread[params.threadId] ?? []).find((m) => m.id === placeholder.id);
+                  if (msg) msg.text = "";
+                });
+              }
+            },
+            onStatus,
+            onToolEvent,
+            onUsage,
+            onActivity: resetIdleWatchdog,
+          });
+          continuePromise.catch(() => { /* handled via Promise.race */ });
+          const continuedText = await Promise.race([continuePromise, timeoutBarrier]);
+          const cleanedContinued = deduplicateRepeatedBotReply((continuedText || streamed).trim());
+          if (cleanedContinued) {
+            finalOutput = cleanedContinued;
+          }
+        }
+      }
     } catch (err) {
       runErr = err;
       appendBotDebugLog(
@@ -6901,6 +7193,42 @@ export function startThreadAiRun(
             bot.currentActivity = "派单协作中";
           }
 
+          const hasRealSyncedSteps = Boolean(
+            ownTl &&
+              ((Array.isArray(ownTl.subagents) && ownTl.subagents.length > 0) ||
+                ownTl.steps.some(
+                  (s) =>
+                    s.id.startsWith("sync_step_") ||
+                    s.id.startsWith("sync_task_") ||
+                    s.id.startsWith("subagent_"),
+                )),
+          );
+          if (ownTl && !ownAwaitingApproval && !ownHasActiveWorkers) {
+            if (!ownTl.liveTaskCard && hasRealSyncedSteps) {
+              ownTl.liveTaskCard = {
+                taskLineId: ownTl.id,
+                mode: "solo",
+                specEnabled: false,
+                approvalRequired: false,
+                phase: "completed",
+                leadBotId: ownTl.leadBotId || params.bot.id,
+                title: ownTl.title,
+                startedAt: ownTl.createdAt ?? startedAt,
+                updatedAt: finishedAt,
+                toolCallCount: run.toolCalls.length,
+                steps: [],
+                workers: [],
+              };
+            }
+            if (ownTl.liveTaskCard && hasRealSyncedSteps) {
+              if (!ownTl.liveTaskCard.steps || ownTl.liveTaskCard.steps.length === 0) {
+                mirrorStepsToLiveTaskCardInDraft(snap, params.threadId, ownTl, finishedAt);
+              } else if (Array.isArray(ownTl.subagents) && ownTl.subagents.length > 0 && (!ownTl.liveTaskCard.workers || ownTl.liveTaskCard.workers.length === 0)) {
+                mirrorStepsToLiveTaskCardInDraft(snap, params.threadId, ownTl, finishedAt);
+              }
+            }
+          }
+
           if (ownTl?.liveTaskCard && !ownAwaitingApproval && !ownHasActiveWorkers) {
             removeTaskNeedsYouInDraft(snap, ownTl.id);
             ownTl.liveTaskCard.phase = "completed";
@@ -6952,26 +7280,62 @@ export function startThreadAiRun(
             }
           }
 
-          const cleanOutput = deduplicateRepeatedBotReply(
-            dedupeRepeatedFinalText(
-              output || preToolNarrationSegments.join("\n\n").trim(),
+          const stripLeadingNarration = (text: string): string => {
+            if (run.toolCalls.length === 0 || preToolNarrationSegments.length === 0 || !text.trim()) {
+              return text;
+            }
+            let cleaned = text;
+            for (const seg of preToolNarrationSegments) {
+              const tSeg = seg.trim();
+              if (tSeg.length >= 4 && cleaned.trimStart().startsWith(tSeg)) {
+                const after = cleaned.trimStart().slice(tSeg.length).trimStart();
+                if (after.length > 0) {
+                  cleaned = after;
+                }
+              }
+            }
+            return cleaned;
+          };
+
+          const cleanOutput = stripLeadingNarration(
+            deduplicateRepeatedBotReply(
+              dedupeRepeatedFinalText(
+                output || preToolNarrationSegments.join("\n\n").trim(),
+              ),
             ),
           );
+          const preserveNarrationSegments =
+            run.toolCalls.length > 0 && preToolNarrationSegments.length > 0
+              ? preToolNarrationSegments.map((s) => s.trim()).filter(Boolean)
+              : [];
+          const finalizedLiveCardForMsg =
+            ownTl?.liveTaskCard && !ownAwaitingApproval && !ownHasActiveWorkers
+              ? structuredClone(ownTl.liveTaskCard)
+              : null;
           const existingMsg = (snap.messagesByThread[params.threadId] ?? []).find((m) => m.id === placeholder.id);
           if (existingMsg) {
             markRunningToolCallsDone(run.toolCalls);
             attachToolCallsSnapshot(existingMsg, run.toolCalls);
             attachDocRefsSnapshot(existingMsg, run.docRefs);
+            if (preserveNarrationSegments.length > 0) {
+              (existingMsg as MessageWithToolCalls).narrationSegments = preserveNarrationSegments;
+            }
             if (cleanOutput || !existingMsg.text.trim() || finalOutput) {
               existingMsg.text = cleanOutput;
             }
-            resolvedText = deduplicateRepeatedBotReply(
-              dedupeRepeatedFinalText(
-                existingMsg.text || preToolNarrationSegments.join("\n\n").trim() || fallbackText,
+            resolvedText = stripLeadingNarration(
+              deduplicateRepeatedBotReply(
+                dedupeRepeatedFinalText(
+                  existingMsg.text || preToolNarrationSegments.join("\n\n").trim() || fallbackText,
+                ),
               ),
             );
             existingMsg.text = resolvedText;
             (existingMsg as Message & { streaming?: boolean }).streaming = false;
+            if (finalizedLiveCardForMsg) {
+              existingMsg.liveTaskCard = structuredClone(finalizedLiveCardForMsg);
+              if (ownTl) ownTl.cardMessageId = existingMsg.id;
+            }
             finalizeMessageLiveTaskCard(existingMsg, "completed", finishedAt);
             autoAttachBotFileLinks(store, existingMsg);
             if (isEmptyFinalizedBotMessage(existingMsg)) {
@@ -6992,7 +7356,11 @@ export function startThreadAiRun(
               if (runReviews.length > 0) {
                 existingMsg.reviewDiffIds = Array.from(new Set([...(existingMsg.reviewDiffIds ?? []), ...runReviews]));
               }
-              if (run.docRefs.length > 0 || existingMsg.liveTaskCard) {
+              if (
+                run.docRefs.length > 0 ||
+                existingMsg.liveTaskCard ||
+                preserveNarrationSegments.length > 0
+              ) {
                 helpers.emitMessage(existingMsg);
               }
               emittedDeliveryMessage = true;
@@ -7004,10 +7372,15 @@ export function startThreadAiRun(
             const deliveryMsg: MessageWithToolCalls = {
               ...placeholder,
               text: resolvedText,
+              ...(preserveNarrationSegments.length > 0 ? { narrationSegments: preserveNarrationSegments } : {}),
+              ...(finalizedLiveCardForMsg ? { liveTaskCard: structuredClone(finalizedLiveCardForMsg) } : {}),
               ...(params.blindResult ? { blindResult: structuredClone(params.blindResult) } : {}),
               ...(turnUsage ? { usage: { ...turnUsage } } : {}),
               createdAt: finishedAt,
             };
+            if (finalizedLiveCardForMsg && ownTl) {
+              ownTl.cardMessageId = deliveryMsg.id;
+            }
             (deliveryMsg as Message & { streaming?: boolean }).streaming = false;
             finalizeMessageLiveTaskCard(deliveryMsg, "completed", finishedAt);
             autoAttachBotFileLinks(store, deliveryMsg);

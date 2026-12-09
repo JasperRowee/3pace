@@ -10,6 +10,7 @@ import {
 } from "@3pace/shared";
 import { Button, Modal, cn } from "@3pace/ui";
 import {
+  ArrowLeft,
   Check,
   CheckSquare,
   ChevronDown,
@@ -21,6 +22,8 @@ import {
   FileCheck2,
   FileCode2,
   FileDown,
+  FileImage,
+  FileSpreadsheet,
   FileText,
   Folder,
   FolderGit2,
@@ -73,6 +76,7 @@ import {
   parseMediaStoryboard,
   parsePdfTemplateData,
   readFileAsBase64,
+  resolveDocAssetUrl,
   type DocItemWithFile,
 } from "./docTemplates.ts";
 
@@ -164,6 +168,254 @@ const KIND_ICON: Record<string, typeof FileText> = {
 };
 
 const KIND_LABEL: Record<string, string> = DOC_KIND_LABEL;
+
+const IMAGE_FILE_EXTS = new Set(["png", "jpg", "jpeg", "webp", "gif", "svg", "bmp", "ico"]);
+const SPREADSHEET_FILE_EXTS = new Set(["xlsx", "xls", "csv", "tsv", "numbers"]);
+const DOC_FILE_EXTS = new Set(["doc", "docx", "md", "markdown", "txt", "rtf", "pages"]);
+const CODE_FILE_EXTS = new Set(["js", "jsx", "ts", "tsx", "py", "json", "html", "css", "sql", "sh", "yml", "yaml", "xml", "go", "rs"]);
+
+function isImageFileDoc(doc: DocItem): boolean {
+  if (!isFileDoc(doc)) return false;
+  const f = doc as DocItemWithFile;
+  const mime = (f.fileMime ?? "").toLowerCase();
+  if (mime.startsWith("image/")) return true;
+  const ext = getDocFileExtension(f.fileName || doc.title);
+  return IMAGE_FILE_EXTS.has(ext);
+}
+
+function getFileTypeVisual(doc: DocItem): {
+  Icon: typeof FileText;
+  color: string;
+  bg: string;
+  border: string;
+} {
+  if (isFolderDoc(doc)) {
+    return {
+      Icon: Folder,
+      color: "#D97706",
+      bg: "rgba(245, 158, 11, 0.12)",
+      border: "rgba(245, 158, 11, 0.28)",
+    };
+  }
+  if (doc.kind === "pdf" || doc.kind === "pdf_template") {
+    return {
+      Icon: doc.kind === "pdf_template" ? FileCheck2 : FileText,
+      color: "#E11D48",
+      bg: "rgba(225, 29, 72, 0.09)",
+      border: "rgba(225, 29, 72, 0.22)",
+    };
+  }
+  if (doc.kind === "sheet") {
+    return {
+      Icon: FileSpreadsheet,
+      color: "#059669",
+      bg: "rgba(5, 150, 105, 0.10)",
+      border: "rgba(5, 150, 105, 0.22)",
+    };
+  }
+  if (doc.kind === "code") {
+    return {
+      Icon: FileCode2,
+      color: "#4F46E5",
+      bg: "rgba(79, 70, 229, 0.10)",
+      border: "rgba(79, 70, 229, 0.22)",
+    };
+  }
+  if (doc.kind === "slide") {
+    return {
+      Icon: Presentation,
+      color: "#EA580C",
+      bg: "rgba(234, 88, 12, 0.10)",
+      border: "rgba(234, 88, 12, 0.22)",
+    };
+  }
+  if (doc.kind === "board") {
+    return {
+      Icon: Workflow,
+      color: "#0D9488",
+      bg: "rgba(13, 148, 136, 0.10)",
+      border: "rgba(13, 148, 136, 0.22)",
+    };
+  }
+  if (doc.kind === "design") {
+    return {
+      Icon: PenTool,
+      color: "#9333EA",
+      bg: "rgba(147, 51, 234, 0.10)",
+      border: "rgba(147, 51, 234, 0.22)",
+    };
+  }
+  if (doc.kind === "media") {
+    return {
+      Icon: Clapperboard,
+      color: "#DB2777",
+      bg: "rgba(219, 39, 119, 0.10)",
+      border: "rgba(219, 39, 119, 0.22)",
+    };
+  }
+  if (isFileDoc(doc)) {
+    const f = doc as DocItemWithFile;
+    const ext = getDocFileExtension(f.fileName || doc.title);
+    if (isImageFileDoc(doc)) {
+      return {
+        Icon: FileImage,
+        color: "#7C3AED",
+        bg: "rgba(124, 58, 237, 0.10)",
+        border: "rgba(124, 58, 237, 0.22)",
+      };
+    }
+    if (ext === "pdf") {
+      return {
+        Icon: FileText,
+        color: "#E11D48",
+        bg: "rgba(225, 29, 72, 0.09)",
+        border: "rgba(225, 29, 72, 0.22)",
+      };
+    }
+    if (SPREADSHEET_FILE_EXTS.has(ext)) {
+      return {
+        Icon: FileSpreadsheet,
+        color: "#059669",
+        bg: "rgba(5, 150, 105, 0.10)",
+        border: "rgba(5, 150, 105, 0.22)",
+      };
+    }
+    if (DOC_FILE_EXTS.has(ext)) {
+      return {
+        Icon: FileText,
+        color: "#2563EB",
+        bg: "rgba(37, 99, 235, 0.09)",
+        border: "rgba(37, 99, 235, 0.22)",
+      };
+    }
+    if (CODE_FILE_EXTS.has(ext)) {
+      return {
+        Icon: FileCode2,
+        color: "#4F46E5",
+        bg: "rgba(79, 70, 229, 0.10)",
+        border: "rgba(79, 70, 229, 0.22)",
+      };
+    }
+    if (isZipFileDoc(doc)) {
+      return {
+        Icon: FileArchive,
+        color: "#4F46E5",
+        bg: "rgba(79, 70, 229, 0.10)",
+        border: "rgba(79, 70, 229, 0.22)",
+      };
+    }
+    return {
+      Icon: File,
+      color: "#64748B",
+      bg: "rgba(100, 116, 139, 0.10)",
+      border: "rgba(100, 116, 139, 0.22)",
+    };
+  }
+  return {
+    Icon: FileText,
+    color: "#2563EB",
+    bg: "rgba(37, 99, 235, 0.09)",
+    border: "rgba(37, 99, 235, 0.22)",
+  };
+}
+
+const CATEGORY_PALETTE: ReadonlyArray<{
+  dot: string;
+  bg: string;
+  border: string;
+  text: string;
+}> = [
+  { dot: "#2563EB", bg: "color-mix(in srgb, #3B82F6 10%, var(--bg-elevated))", border: "rgba(59, 130, 246, 0.24)", text: "color-mix(in srgb, #1D4ED8 78%, var(--ink-primary))" },
+  { dot: "#059669", bg: "color-mix(in srgb, #10B981 10%, var(--bg-elevated))", border: "rgba(16, 185, 129, 0.24)", text: "color-mix(in srgb, #047857 78%, var(--ink-primary))" },
+  { dot: "#D97706", bg: "color-mix(in srgb, #F59E0B 11%, var(--bg-elevated))", border: "rgba(245, 158, 11, 0.26)", text: "color-mix(in srgb, #B45309 78%, var(--ink-primary))" },
+  { dot: "#7C3AED", bg: "color-mix(in srgb, #8B5CF6 10%, var(--bg-elevated))", border: "rgba(139, 92, 246, 0.24)", text: "color-mix(in srgb, #6D28D9 78%, var(--ink-primary))" },
+  { dot: "#E11D48", bg: "color-mix(in srgb, #F43F5E 10%, var(--bg-elevated))", border: "rgba(244, 63, 94, 0.24)", text: "color-mix(in srgb, #BE123C 78%, var(--ink-primary))" },
+  { dot: "#0D9488", bg: "color-mix(in srgb, #14B8A6 10%, var(--bg-elevated))", border: "rgba(20, 184, 166, 0.24)", text: "color-mix(in srgb, #0F766E 78%, var(--ink-primary))" },
+  { dot: "#4F46E5", bg: "color-mix(in srgb, #6366F1 10%, var(--bg-elevated))", border: "rgba(99, 102, 241, 0.24)", text: "color-mix(in srgb, #4338CA 78%, var(--ink-primary))" },
+  { dot: "#EA580C", bg: "color-mix(in srgb, #F97316 10%, var(--bg-elevated))", border: "rgba(249, 115, 22, 0.24)", text: "color-mix(in srgb, #C2410C 78%, var(--ink-primary))" },
+];
+
+function getCategoryPalette(category: string) {
+  let hash = 0;
+  for (let i = 0; i < category.length; i++) {
+    hash = (hash * 31 + category.charCodeAt(i)) >>> 0;
+  }
+  return CATEGORY_PALETTE[hash % CATEGORY_PALETTE.length]!;
+}
+
+function ImageFileThumbnail({ doc }: { doc: DocItem }) {
+  const fileDoc = doc as DocItemWithFile;
+  const fileName = (fileDoc.fileName ?? "").trim() || doc.title || "图片";
+  const ext = getDocFileExtension(fileName);
+  const pillText = ext ? `.${ext.toUpperCase()}` : "IMG";
+  const sizeText = formatPdfBytes(fileDoc.fileSizeBytes);
+  const src = resolveDocAssetUrl(fileDoc.fileUrl);
+  const [loaded, setLoaded] = useState(false);
+  const [errored, setErrored] = useState(!src);
+
+  useEffect(() => {
+    setLoaded(false);
+    setErrored(!src);
+  }, [doc.id, src]);
+
+  return (
+    <div
+      className="relative flex h-full w-full items-center justify-center overflow-hidden"
+      style={{ background: "color-mix(in srgb, #7C3AED 6%, var(--bg-subtle))" }}
+    >
+      {src && !errored ? (
+        <img
+          src={src}
+          loading="lazy"
+          alt={doc.title || fileName}
+          onLoad={() => setLoaded(true)}
+          onError={() => setErrored(true)}
+          className={cn(
+            "h-full w-full object-cover transition-opacity duration-300",
+            loaded ? "opacity-100" : "opacity-0",
+          )}
+        />
+      ) : null}
+
+      {!loaded || errored ? (
+        <div className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 px-4">
+          <div
+            className="flex h-11 w-11 items-center justify-center rounded-[12px]"
+            style={{
+              background: "rgba(124, 58, 237, 0.10)",
+              border: "0.5px solid rgba(124, 58, 237, 0.22)",
+              color: "#7C3AED",
+            }}
+          >
+            <FileImage size={20} strokeWidth={1.65} />
+          </div>
+          <div
+            className="max-w-full truncate text-center"
+            style={{ fontSize: 10, fontWeight: 500, color: "var(--ink-secondary)" }}
+          >
+            {fileName}
+          </div>
+        </div>
+      ) : null}
+
+      <span
+        className="pointer-events-none absolute right-2 bottom-2 inline-flex items-center gap-1 rounded-full px-2 py-[1.5px]"
+        style={{
+          background: loaded && !errored ? "rgba(15, 23, 42, 0.62)" : "var(--bg-elevated)",
+          color: loaded && !errored ? "#FFFFFF" : "#7C3AED",
+          border: loaded && !errored ? "0.5px solid rgba(255,255,255,0.18)" : "0.5px solid rgba(124, 58, 237, 0.22)",
+          backdropFilter: "blur(6px)",
+          fontSize: 9,
+          fontWeight: 650,
+          letterSpacing: "0.03em",
+        }}
+      >
+        <span>{pillText}</span>
+        {sizeText ? <span className="opacity-80">· {sizeText}</span> : null}
+      </span>
+    </div>
+  );
+}
 
 function fmtTime(ts: number): string {
   const m = Math.round((Date.now() - ts) / 60000);
@@ -612,13 +864,17 @@ function DocThumbnail({ doc }: { doc: DocItem }) {
   }
 
   if (isFileDoc(doc)) {
+    if (isImageFileDoc(doc)) {
+      return <ImageFileThumbnail doc={doc} />;
+    }
     const fileDoc = doc as DocItemWithFile;
     const isZip = isZipFileDoc(doc);
     const fileName = (fileDoc.fileName ?? "").trim() || doc.title || "未命名文件";
     const ext = getDocFileExtension(fileName);
     const pillText = isZip ? ".ZIP" : ext ? `.${ext.toUpperCase()}` : "FILE";
     const sizeText = formatPdfBytes(fileDoc.fileSizeBytes);
-    const ThumbIcon = isZip ? FileArchive : File;
+    const visual = getFileTypeVisual(doc);
+    const ThumbIcon = visual.Icon;
 
     return (
       <div className="flex h-full w-full items-center justify-center px-3 pt-2.5 pb-0">
@@ -635,8 +891,8 @@ function DocThumbnail({ doc }: { doc: DocItem }) {
             <span
               className="inline-flex items-center rounded-[4px] px-1.5 py-[1px]"
               style={{
-                background: isZip ? "rgba(79, 70, 229, 0.09)" : "var(--bg-subtle)",
-                color: isZip ? "#4338CA" : "var(--ink-secondary)",
+                background: visual.bg,
+                color: visual.color,
                 fontSize: 8.5,
                 fontWeight: 700,
                 letterSpacing: "0.04em",
@@ -655,12 +911,12 @@ function DocThumbnail({ doc }: { doc: DocItem }) {
             <div
               className="flex h-11 w-11 items-center justify-center rounded-[12px]"
               style={{
-                background: isZip ? "rgba(79, 70, 229, 0.06)" : "var(--bg-subtle)",
-                border: isZip ? "0.5px solid rgba(79, 70, 229, 0.16)" : "0.5px solid var(--edge-hairline)",
-                color: isZip ? "#4338CA" : "var(--ink-secondary)",
+                background: visual.bg,
+                border: `0.5px solid ${visual.border}`,
+                color: visual.color,
               }}
             >
-              <ThumbIcon size={20} strokeWidth={1.6} />
+              <ThumbIcon size={20} strokeWidth={1.65} />
             </div>
           </div>
 
@@ -869,61 +1125,56 @@ function DocFolderThumbnail({
 
   return (
     <div className="flex h-full w-full flex-col px-3 pt-2.5 pb-2">
-      {/* Subtle macOS folder tab */}
+      {/* Warm amber macOS folder tab */}
       <div
-        className="ml-1.5 h-[9px] w-[52px] shrink-0 rounded-t-[6px] transition-colors"
+        className="ml-1.5 h-[9px] w-[54px] shrink-0 rounded-t-[6px] transition-colors"
         style={{
           background: isDropTarget
-            ? "rgba(0, 113, 227, 0.22)"
-            : "color-mix(in srgb, var(--ink-primary) 9%, var(--bg-elevated))",
+            ? "rgba(0, 113, 227, 0.24)"
+            : "color-mix(in srgb, #F59E0B 24%, var(--bg-elevated))",
           border: isDropTarget
-            ? "0.5px solid rgba(0, 113, 227, 0.45)"
-            : "0.5px solid var(--edge-hairline)",
+            ? "0.5px solid rgba(0, 113, 227, 0.48)"
+            : "0.5px solid rgba(217, 119, 6, 0.28)",
           borderBottom: 0,
         }}
       />
-      {/* Main folder body */}
+      {/* Main warm-tinted folder body */}
       <div
         className="relative flex flex-1 flex-col justify-center overflow-hidden rounded-[10px] rounded-tl-[4px] p-2 transition-colors"
         style={{
           background: isDropTarget
-            ? "color-mix(in srgb, rgba(0, 113, 227, 0.1) 70%, var(--bg-elevated))"
-            : "var(--bg-elevated)",
+            ? "color-mix(in srgb, rgba(0, 113, 227, 0.12) 70%, var(--bg-elevated))"
+            : "color-mix(in srgb, #F59E0B 7%, var(--bg-elevated))",
           border: isDropTarget
             ? "1px solid rgba(0, 113, 227, 0.55)"
-            : "0.5px solid var(--edge-hairline)",
-          boxShadow: "var(--shadow-xs)",
+            : "0.5px solid rgba(217, 119, 6, 0.24)",
+          boxShadow: "0 1px 2px rgba(217, 119, 6, 0.06)",
         }}
       >
         {previewChildren.length > 0 ? (
           <div className="grid h-full w-full grid-cols-2 grid-rows-2 gap-1.5">
             {previewChildren.map((child) => {
-              const ChildIcon = KIND_ICON[child.kind] ?? FileText;
-              const isChildFolder = isFolderDoc(child);
+              const visual = getFileTypeVisual(child);
+              const ChildIcon = visual.Icon;
               return (
                 <div
                   key={child.id}
-                  className="flex min-w-0 items-center gap-1.5 rounded-[6px] px-1.5 py-1"
+                  className="flex min-w-0 items-center gap-1.5 rounded-[7px] px-1.5 py-1"
                   style={{
-                    background: "var(--bg-subtle)",
+                    background: "var(--bg-elevated)",
                     border: "0.5px solid var(--edge-hairline)",
+                    boxShadow: "0 1px 2px rgba(15, 23, 42, 0.04)",
                   }}
                 >
                   <ChildIcon
-                    size={11}
-                    strokeWidth={1.8}
+                    size={11.5}
+                    strokeWidth={1.85}
                     className="shrink-0"
-                    style={{
-                      color: isChildFolder
-                        ? "#0071E3"
-                        : child.kind === "sheet"
-                          ? "#059669"
-                          : "var(--ink-tertiary)",
-                    }}
+                    style={{ color: visual.color }}
                   />
                   <span
                     className="truncate"
-                    style={{ fontSize: 9.5, fontWeight: 500, color: "var(--ink-secondary)" }}
+                    style={{ fontSize: 9.5, fontWeight: 520, color: "var(--ink-primary)" }}
                   >
                     {child.title}
                   </span>
@@ -936,11 +1187,11 @@ function DocFolderThumbnail({
             <div
               className="flex h-9 w-9 items-center justify-center rounded-[10px]"
               style={{
-                background: isDropTarget ? "rgba(0, 113, 227, 0.14)" : "var(--bg-subtle)",
-                color: isDropTarget ? "#0071E3" : "var(--ink-tertiary)",
+                background: isDropTarget ? "rgba(0, 113, 227, 0.14)" : "rgba(245, 158, 11, 0.14)",
+                color: isDropTarget ? "#0071E3" : "#D97706",
               }}
             >
-              {isDropTarget ? <FolderOpen size={18} strokeWidth={1.7} /> : <Folder size={18} strokeWidth={1.65} />}
+              {isDropTarget ? <FolderOpen size={18} strokeWidth={1.7} /> : <Folder size={18} strokeWidth={1.7} />}
             </div>
             <span style={{ fontSize: 10, color: isDropTarget ? "#0071E3" : "var(--ink-muted)" }}>
               {isDropTarget ? "松开移入此文件夹" : "空文件夹"}
@@ -968,11 +1219,11 @@ function DocFolderThumbnail({
         <span
           className="tp-tabular pointer-events-none absolute right-2 bottom-1.5 rounded-full px-1.5 py-[1px]"
           style={{
-            background: "color-mix(in srgb, var(--bg-elevated) 92%, transparent)",
-            border: "0.5px solid var(--edge-hairline)",
+            background: "color-mix(in srgb, var(--bg-elevated) 95%, transparent)",
+            border: "0.5px solid rgba(217, 119, 6, 0.22)",
             fontSize: 9.5,
-            fontWeight: 500,
-            color: "var(--ink-tertiary)",
+            fontWeight: 550,
+            color: "#B45309",
           }}
         >
           {count > 0 ? `${count} 项` : "空"}
@@ -1024,20 +1275,26 @@ function FolderThumbnail({ folder }: { folder: MountedFolder }) {
 
 export function DocsCardWall({
   navFilter = { kind: "all" },
+  initialFolderId = null,
   requestedFolderId,
   onClearRequestedFolderId,
+  onFolderChange,
   onOpenDoc,
   onOpenFolder,
 }: {
   navFilter?: DocsNavFilter;
+  initialFolderId?: string | null;
   requestedFolderId?: string | null;
   onClearRequestedFolderId?: () => void;
+  onFolderChange?: (folderId: string | null) => void;
   onOpenDoc: (doc: DocItem) => void;
   onOpenFolder: (folder: MountedFolder) => void;
 }) {
   const { snapshot, refreshSnapshot } = useAppState();
   const [query, setQuery] = useState("");
-  const [currentFolderId, setCurrentFolderId] = useState<string | null>(null);
+  const [currentFolderId, setCurrentFolderId] = useState<string | null>(
+    requestedFolderId ?? initialFolderId ?? null,
+  );
   const [creatingFolder, setCreatingFolder] = useState(false);
   const [createMenuOpen, setCreateMenuOpen] = useState(false);
   const createMenuRef = useRef<HTMLDivElement | null>(null);
@@ -1317,12 +1574,21 @@ export function DocsCardWall({
     onClearRequestedFolderId?.();
   }, [requestedFolderId, snapshot.docs, onClearRequestedFolderId]);
 
-  // Reset folder navigation when switching top-level navFilter
+  // Reset folder navigation when switching top-level navFilter (skip initial mount)
   const navFilterKey =
     navFilter.kind === "project" ? `project:${navFilter.projectId}` : navFilter.kind;
+  const prevNavFilterKeyRef = useRef(navFilterKey);
   useEffect(() => {
-    setCurrentFolderId(null);
+    if (prevNavFilterKeyRef.current !== navFilterKey) {
+      prevNavFilterKeyRef.current = navFilterKey;
+      setCurrentFolderId(null);
+    }
   }, [navFilterKey]);
+
+  // Notify parent workspace of active folder changes
+  useEffect(() => {
+    onFolderChange?.(currentFolderId);
+  }, [currentFolderId, onFolderChange]);
 
   const docById = useMemo(
     () => new Map(snapshot.docs.map((d) => [d.id, d])),
@@ -2033,6 +2299,64 @@ export function DocsCardWall({
     }
   };
 
+  const activeFolder = currentFolderId ? (docById.get(currentFolderId) ?? null) : null;
+  const parentFolderId = activeFolder ? normalizeParentId(activeFolder) : null;
+  const parentFolder = parentFolderId ? (docById.get(parentFolderId) ?? null) : null;
+
+  // Support Escape, Cmd+[, Ctrl+[, or Alt+ArrowLeft to navigate up one folder level
+  useEffect(() => {
+    if (!currentFolderId) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing) return;
+      const target = e.target as HTMLElement | null;
+      const isEditable =
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        Boolean(target?.isContentEditable);
+      if (isEditable) return;
+      if (
+        createMenuOpen ||
+        categoryMenuDocId !== null ||
+        renamingDocId !== null ||
+        addingCategory ||
+        mountModal ||
+        confirmTarget !== null ||
+        forwardTarget !== null
+      ) {
+        return;
+      }
+      const isBackShortcut =
+        (e.key === "Escape" && !e.metaKey && !e.ctrlKey && !e.altKey) ||
+        (e.key === "[" && (e.metaKey || e.ctrlKey) && !e.altKey) ||
+        (e.key === "ArrowLeft" && e.altKey && !e.metaKey && !e.ctrlKey);
+      if (isBackShortcut) {
+        e.preventDefault();
+        clearSelection();
+        setSelectedCategory(null);
+        setCurrentFolderId(parentFolderId);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    currentFolderId,
+    parentFolderId,
+    createMenuOpen,
+    categoryMenuDocId,
+    renamingDocId,
+    addingCategory,
+    mountModal,
+    confirmTarget,
+    forwardTarget,
+  ]);
+
+  const visibleCategoriesInFolder = useMemo(
+    () => customCategories.filter((cat) => (categoryCounts.get(cat) ?? 0) > 0),
+    [customCategories, categoryCounts],
+  );
+  const categoriesToRender = currentFolderId !== null ? visibleCategoriesInFolder : customCategories;
+  const showCategoryBar = currentFolderId === null || visibleCategoriesInFolder.length > 0;
+
   const headerTitle =
     navFilter.kind === "private"
       ? "我的文档"
@@ -2089,22 +2413,139 @@ export function DocsCardWall({
       <header className="app-drag-region shrink-0 px-8 pt-6 pb-4" style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}>
         <div className="mx-auto flex w-full max-w-[1040px] flex-col gap-4">
           <div className="flex flex-wrap items-center justify-between gap-4">
-            <div className="flex min-w-0 items-center gap-3">
-              {activeProject ? <ProjectLogo project={activeProject} size={36} /> : null}
-              <div className="min-w-0">
-                <div className="flex items-center gap-2">
-                  <h1 className="tp-title truncate" style={{ fontSize: 21, fontWeight: 600, lineHeight: 1.2 }}>
-                    {headerTitle}
+            {activeFolder ? (
+              <div className="app-no-drag flex min-w-0 flex-1 flex-col gap-1.5">
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      clearSelection();
+                      setSelectedCategory(null);
+                      setCurrentFolderId(parentFolderId);
+                    }}
+                    title={parentFolder ? `返回「${parentFolder.title}」(Esc / ⌘[)` : "返回全部文档 (Esc / ⌘[)"}
+                    className="tp-press inline-flex h-[30px] shrink-0 items-center gap-1.5 rounded-full px-3 text-[12.5px] font-medium transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
+                    style={{
+                      background: "var(--bg-elevated)",
+                      color: "var(--ink-primary)",
+                      border: "0.5px solid var(--edge-hairline)",
+                      boxShadow: "0 1px 2px rgba(15, 23, 42, 0.04)",
+                    }}
+                  >
+                    <ArrowLeft size={13.5} strokeWidth={1.9} />
+                    <span>返回</span>
+                  </button>
+                  <span
+                    className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px]"
+                    style={{
+                      background: "rgba(245, 158, 11, 0.13)",
+                      border: "0.5px solid rgba(217, 119, 6, 0.24)",
+                      color: "#D97706",
+                    }}
+                  >
+                    <FolderOpen size={15} strokeWidth={1.85} />
+                  </span>
+                  <h1 className="tp-title truncate" style={{ fontSize: 20, fontWeight: 620, lineHeight: 1.2 }}>
+                    {activeFolder.title}
                   </h1>
-                  <span className="tp-tabular" style={{ fontSize: 12, color: "var(--ink-muted)" }}>
-                    {docs.length + folders.length}
+                  <span
+                    className="tp-tabular shrink-0 rounded-full px-2 py-0.5"
+                    style={{
+                      fontSize: 11.5,
+                      fontWeight: 500,
+                      background: "var(--bg-subtle)",
+                      color: "var(--ink-tertiary)",
+                    }}
+                  >
+                    {docs.length} 项
                   </span>
                 </div>
-                <p className="mt-1 truncate" style={{ fontSize: 12.5, color: "var(--ink-tertiary)", margin: 0 }}>
-                  {headerSubtitle}
-                </p>
+                {/* Clean clickable breadcrumb directly under folder title */}
+                {breadcrumbChain.length > 0 ? (
+                  <nav
+                    aria-label="文件夹路径"
+                    className="flex flex-wrap items-center gap-1 text-[12px]"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        clearSelection();
+                        setSelectedCategory(null);
+                        setCurrentFolderId(null);
+                      }}
+                      onDragOver={(e) => handleFolderDropTargetDragOver(e, null)}
+                      onDragLeave={(e) => handleFolderDropTargetDragLeave(e, null)}
+                      onDrop={(e) => handleFolderDropTargetDrop(e, null)}
+                      title={draggingDocIds ? "松开以移动到根目录" : "返回全部文件"}
+                      className="tp-press inline-flex h-[24px] items-center gap-1 rounded-full px-2 font-medium transition-all hover:bg-[var(--bg-hover)] cursor-pointer"
+                      style={{
+                        background: dragOverFolderId === "__root__" ? "rgba(0, 113, 227, 0.14)" : "transparent",
+                        color: dragOverFolderId === "__root__" ? "#0071E3" : "var(--ink-tertiary)",
+                        border: dragOverFolderId === "__root__" ? "1px solid #0071E3" : "0.5px solid transparent",
+                      }}
+                    >
+                      <Home size={11.5} strokeWidth={1.8} />
+                      <span>全部文件</span>
+                    </button>
+                    {breadcrumbChain.map((crumb, idx) => {
+                      const isLast = idx === breadcrumbChain.length - 1;
+                      const isDropTarget = dragOverFolderId === crumb.id;
+                      return (
+                        <div key={crumb.id} className="flex items-center gap-0.5">
+                          <ChevronRight size={12} className="shrink-0 opacity-45" style={{ color: "var(--ink-muted)" }} />
+                          {isLast ? (
+                            <span
+                              className="inline-flex h-[24px] max-w-[200px] items-center gap-1 rounded-full px-2 font-medium"
+                              style={{ color: "var(--ink-primary)" }}
+                            >
+                              <span className="truncate">{crumb.title}</span>
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                clearSelection();
+                                setSelectedCategory(null);
+                                setCurrentFolderId(crumb.id);
+                              }}
+                              onDragOver={(e) => handleFolderDropTargetDragOver(e, crumb.id)}
+                              onDragLeave={(e) => handleFolderDropTargetDragLeave(e, crumb.id)}
+                              onDrop={(e) => handleFolderDropTargetDrop(e, crumb.id)}
+                              title={draggingDocIds ? `松开以移动到「${crumb.title}」` : `进入「${crumb.title}」`}
+                              className="tp-press inline-flex h-[24px] max-w-[180px] items-center gap-1 rounded-full px-2 font-medium transition-all hover:bg-[var(--bg-hover)] cursor-pointer"
+                              style={{
+                                background: isDropTarget ? "rgba(0, 113, 227, 0.14)" : "transparent",
+                                color: isDropTarget ? "#0071E3" : "var(--ink-tertiary)",
+                                border: isDropTarget ? "1px solid #0071E3" : "0.5px solid transparent",
+                              }}
+                            >
+                              <span className="truncate">{crumb.title}</span>
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </nav>
+                ) : null}
               </div>
-            </div>
+            ) : (
+              <div className="flex min-w-0 items-center gap-3">
+                {activeProject ? <ProjectLogo project={activeProject} size={36} /> : null}
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <h1 className="tp-title truncate" style={{ fontSize: 21, fontWeight: 600, lineHeight: 1.2 }}>
+                      {headerTitle}
+                    </h1>
+                    <span className="tp-tabular" style={{ fontSize: 12, color: "var(--ink-muted)" }}>
+                      {docs.length + folders.length}
+                    </span>
+                  </div>
+                  <p className="mt-1 truncate" style={{ fontSize: 12.5, color: "var(--ink-tertiary)", margin: 0 }}>
+                    {headerSubtitle}
+                  </p>
+                </div>
+              </div>
+            )}
 
             <div className="app-no-drag flex shrink-0 items-center gap-2">
               <div
@@ -2210,7 +2651,8 @@ export function DocsCardWall({
             </div>
           </div>
 
-          {/* Single Refined Category Bar */}
+          {/* Single Refined Category Bar (hidden inside folders when no categories have items) */}
+          {showCategoryBar ? (
           <div className="app-no-drag flex flex-wrap items-center gap-2">
             <button
               type="button"
@@ -2219,9 +2661,9 @@ export function DocsCardWall({
               onDragLeave={(e) => handleCategoryPillDragLeave(e, "__all__")}
               onDrop={(e) => handleCategoryPillDrop(e, null)}
               title={draggingDocIds ? "松开以取消所选文档的分类" : undefined}
-              className="tp-press inline-flex h-[32px] shrink-0 items-center gap-1.5 rounded-full px-3.5 text-[12.5px] font-medium transition-all duration-150 cursor-pointer"
+              className="tp-press inline-flex h-[30px] shrink-0 items-center gap-1.5 rounded-full px-3 text-[12px] font-medium transition-all duration-150 cursor-pointer"
               style={{
-                background: selectedCategory === null ? "var(--ink-primary)" : "var(--bg-subtle)",
+                background: selectedCategory === null ? "var(--ink-primary)" : "var(--bg-elevated)",
                 color: selectedCategory === null ? "var(--bg-canvas)" : "var(--ink-secondary)",
                 border:
                   dragOverCategory === "__all__"
@@ -2241,33 +2683,34 @@ export function DocsCardWall({
               <span>全部</span>
               <span className="tabular-nums text-[11px] opacity-70">{baseDocs.length}</span>
             </button>
-            {customCategories.map((cat) => {
+            {categoriesToRender.map((cat) => {
               const active = selectedCategory === cat;
               const isDropTarget = dragOverCategory === cat;
               const count = categoryCounts.get(cat) ?? 0;
+              const palette = getCategoryPalette(cat);
               return (
                 <div
                   key={cat}
                   onDragOver={(e) => handleCategoryPillDragOver(e, cat)}
                   onDragLeave={(e) => handleCategoryPillDragLeave(e, cat)}
                   onDrop={(e) => handleCategoryPillDrop(e, cat)}
-                  className="group/cat inline-flex h-[32px] shrink-0 items-center rounded-full transition-all duration-150"
+                  className="group/cat inline-flex h-[30px] shrink-0 items-center rounded-full transition-all duration-150"
                   style={{
                     background: isDropTarget
                       ? "rgba(0, 113, 227, 0.12)"
                       : active
                         ? "var(--ink-primary)"
-                        : "var(--bg-subtle)",
+                        : palette.bg,
                     color: isDropTarget
                       ? "#0071E3"
                       : active
                         ? "var(--bg-canvas)"
-                        : "var(--ink-secondary)",
+                        : palette.text,
                     border: isDropTarget
                       ? "1px solid #0071E3"
                       : active
                         ? "0.5px solid var(--ink-primary)"
-                        : "0.5px solid var(--edge-hairline)",
+                        : `0.5px solid ${palette.border}`,
                     boxShadow: isDropTarget
                       ? "0 0 0 2px rgba(0, 113, 227, 0.35), 0 4px 12px rgba(0, 113, 227, 0.18)"
                       : active
@@ -2279,101 +2722,112 @@ export function DocsCardWall({
                   <button
                     type="button"
                     onClick={() => setSelectedCategory(active ? null : cat)}
-                    className="inline-flex h-full items-center gap-1.5 border-0 bg-transparent pl-3.5 pr-3.5 text-[12.5px] font-medium transition-[padding] duration-150 group-hover/cat:pr-1 cursor-pointer"
+                    className={cn(
+                      "inline-flex h-full items-center gap-1.5 border-0 bg-transparent pl-3 pr-3 text-[12px] font-medium transition-[padding] duration-150 cursor-pointer",
+                      currentFolderId === null && "group-hover/cat:pr-1",
+                    )}
                     style={{ color: "inherit" }}
                   >
+                    <span
+                      className="h-1.5 w-1.5 shrink-0 rounded-full"
+                      style={{ background: active ? "var(--bg-canvas)" : palette.dot }}
+                    />
                     <span>{cat}</span>
                     <span className="tabular-nums text-[11px] opacity-70">{count}</span>
                   </button>
-                  <button
-                    type="button"
-                    aria-label={`删除类别 ${cat}`}
-                    title={`删除类别「${cat}」`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void handleDeleteCategory(cat);
-                    }}
-                    className="inline-flex h-5 w-0 items-center justify-center overflow-hidden rounded-full border-0 bg-transparent opacity-0 transition-all duration-150 group-hover/cat:mr-1.5 group-hover/cat:w-5 group-hover/cat:opacity-80 hover:!opacity-100 hover:bg-black/10 dark:hover:bg-white/15 cursor-pointer"
-                    style={{ color: "inherit" }}
-                  >
-                    <X size={11} strokeWidth={2} />
-                  </button>
+                  {currentFolderId === null ? (
+                    <button
+                      type="button"
+                      aria-label={`删除类别 ${cat}`}
+                      title={`删除类别「${cat}」`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleDeleteCategory(cat);
+                      }}
+                      className="inline-flex h-5 w-0 items-center justify-center overflow-hidden rounded-full border-0 bg-transparent opacity-0 transition-all duration-150 group-hover/cat:mr-1.5 group-hover/cat:w-5 group-hover/cat:opacity-80 hover:!opacity-100 hover:bg-black/10 dark:hover:bg-white/15 cursor-pointer"
+                      style={{ color: "inherit" }}
+                    >
+                      <X size={11} strokeWidth={2} />
+                    </button>
+                  ) : null}
                 </div>
               );
             })}
-            {addingCategory ? (
-              <div
-                className="inline-flex h-[32px] items-center gap-1 rounded-full pl-3.5 pr-1.5 transition-all"
-                style={{
-                  background: "var(--bg-elevated)",
-                  border: "0.5px solid var(--edge-strong)",
-                  boxShadow: "var(--shadow-xs)",
-                }}
-              >
-                <input
-                  autoFocus
-                  value={newCategoryName}
-                  onChange={(e) => setNewCategoryName(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-                      e.preventDefault();
-                      void handleAddCategory();
-                    } else if (e.key === "Escape") {
+            {currentFolderId === null ? (
+              addingCategory ? (
+                <div
+                  className="inline-flex h-[30px] items-center gap-1 rounded-full pl-3 pr-1.5 transition-all"
+                  style={{
+                    background: "var(--bg-elevated)",
+                    border: "0.5px solid var(--edge-strong)",
+                    boxShadow: "var(--shadow-xs)",
+                  }}
+                >
+                  <input
+                    autoFocus
+                    value={newCategoryName}
+                    onChange={(e) => setNewCategoryName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                        e.preventDefault();
+                        void handleAddCategory();
+                      } else if (e.key === "Escape") {
+                        setAddingCategory(false);
+                        setNewCategoryName("");
+                      }
+                    }}
+                    placeholder="输入类别名称…"
+                    disabled={savingCategory}
+                    className="w-[108px] border-0 bg-transparent text-[12px] font-medium outline-none"
+                    style={{ color: "var(--ink-primary)" }}
+                  />
+                  <button
+                    type="button"
+                    disabled={!newCategoryName.trim() || savingCategory}
+                    onClick={() => void handleAddCategory()}
+                    title="保存"
+                    className="inline-flex h-5 w-5 items-center justify-center rounded-full border-0 bg-transparent transition-colors hover:bg-[var(--bg-hover)] cursor-pointer disabled:opacity-35"
+                    style={{ color: "var(--ink-primary)" }}
+                  >
+                    <Check size={12.5} strokeWidth={2} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
                       setAddingCategory(false);
                       setNewCategoryName("");
-                    }
-                  }}
-                  placeholder="输入类别名称…"
-                  disabled={savingCategory}
-                  className="w-[108px] border-0 bg-transparent text-[12.5px] font-medium outline-none"
-                  style={{ color: "var(--ink-primary)" }}
-                />
+                    }}
+                    title="取消"
+                    className="inline-flex h-5 w-5 items-center justify-center rounded-full border-0 bg-transparent transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
+                    style={{ color: "var(--ink-muted)" }}
+                  >
+                    <X size={12} strokeWidth={2} />
+                  </button>
+                </div>
+              ) : (
                 <button
                   type="button"
-                  disabled={!newCategoryName.trim() || savingCategory}
-                  onClick={() => void handleAddCategory()}
-                  title="保存"
-                  className="inline-flex h-5 w-5 items-center justify-center rounded-full border-0 bg-transparent transition-colors hover:bg-[var(--bg-hover)] cursor-pointer disabled:opacity-35"
-                  style={{ color: "var(--ink-primary)" }}
-                >
-                  <Check size={12.5} strokeWidth={2} />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAddingCategory(false);
-                    setNewCategoryName("");
+                  onClick={() => setAddingCategory(true)}
+                  className="tp-press inline-flex h-[30px] shrink-0 items-center gap-1.5 rounded-full px-3 text-[12px] font-medium transition-all duration-150 hover:bg-[var(--bg-hover)] cursor-pointer"
+                  style={{
+                    background: "transparent",
+                    color: "var(--ink-tertiary)",
+                    border: "0.5px dashed var(--edge-strong)",
                   }}
-                  title="取消"
-                  className="inline-flex h-5 w-5 items-center justify-center rounded-full border-0 bg-transparent transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
-                  style={{ color: "var(--ink-muted)" }}
                 >
-                  <X size={12} strokeWidth={2} />
+                  <Plus size={12.5} strokeWidth={1.8} />
+                  <span>新建类别</span>
                 </button>
-              </div>
-            ) : (
-              <button
-                type="button"
-                onClick={() => setAddingCategory(true)}
-                className="tp-press inline-flex h-[32px] shrink-0 items-center gap-1.5 rounded-full px-3.5 text-[12.5px] font-medium transition-all duration-150 hover:bg-[var(--bg-hover)] cursor-pointer"
-                style={{
-                  background: "transparent",
-                  color: "var(--ink-tertiary)",
-                  border: "0.5px dashed var(--edge-strong)",
-                }}
-              >
-                <Plus size={12.5} strokeWidth={1.8} />
-                <span>新建类别</span>
-              </button>
-            )}
+              )
+            ) : null}
 
             <button
               type="button"
               disabled={creatingFolder}
               onClick={() => void handleCreateFolder()}
-              className="tp-press inline-flex h-[32px] shrink-0 items-center gap-1.5 rounded-full px-3.5 text-[12.5px] font-medium transition-all duration-150 hover:bg-[var(--bg-hover)] cursor-pointer disabled:opacity-50"
+              className="tp-press inline-flex h-[30px] shrink-0 items-center gap-1.5 rounded-full px-3 text-[12px] font-medium transition-all duration-150 hover:bg-[var(--bg-hover)] cursor-pointer disabled:opacity-50"
               style={{
-                background: "var(--bg-subtle)",
+                background: "var(--bg-elevated)",
                 color: "var(--ink-primary)",
                 border: "0.5px solid var(--edge-hairline)",
               }}
@@ -2381,97 +2835,11 @@ export function DocsCardWall({
               {creatingFolder ? (
                 <Loader2 size={13} className="animate-spin" />
               ) : (
-                <FolderPlus size={13.5} strokeWidth={1.75} />
+                <FolderPlus size={13.5} strokeWidth={1.75} style={{ color: "#D97706" }} />
               )}
               <span>新建文件夹</span>
             </button>
           </div>
-
-          {/* Folder Breadcrumb Bar (clickable + drag-drop target on every ancestor) */}
-          {currentFolderId !== null && breadcrumbChain.length > 0 ? (
-            <nav
-              aria-label="文件夹路径"
-              className="app-no-drag flex flex-wrap items-center gap-1 text-[12px]"
-            >
-              <button
-                type="button"
-                onClick={() => {
-                  clearSelection();
-                  setCurrentFolderId(null);
-                }}
-                onDragOver={(e) => handleFolderDropTargetDragOver(e, null)}
-                onDragLeave={(e) => handleFolderDropTargetDragLeave(e, null)}
-                onDrop={(e) => handleFolderDropTargetDrop(e, null)}
-                title={draggingDocIds ? "松开以移动到根目录" : "返回全部文件"}
-                className="tp-press inline-flex h-[26px] items-center gap-1.5 rounded-full px-2.5 font-medium transition-all cursor-pointer"
-                style={{
-                  background:
-                    dragOverFolderId === "__root__"
-                      ? "rgba(0, 113, 227, 0.14)"
-                      : "var(--bg-subtle)",
-                  color:
-                    dragOverFolderId === "__root__"
-                      ? "#0071E3"
-                      : "var(--ink-secondary)",
-                  border:
-                    dragOverFolderId === "__root__"
-                      ? "1px solid #0071E3"
-                      : "0.5px solid var(--edge-hairline)",
-                  boxShadow:
-                    dragOverFolderId === "__root__"
-                      ? "0 0 0 2px rgba(0, 113, 227, 0.25)"
-                      : "none",
-                }}
-              >
-                <Home size={12} strokeWidth={1.8} />
-                <span>全部文件</span>
-              </button>
-
-              {breadcrumbChain.map((crumb, idx) => {
-                const isLast = idx === breadcrumbChain.length - 1;
-                const isDropTarget = dragOverFolderId === crumb.id;
-                return (
-                  <div key={crumb.id} className="flex items-center gap-1">
-                    <ChevronRight size={13} className="shrink-0 opacity-45" style={{ color: "var(--ink-muted)" }} />
-                    {isLast ? (
-                      <span
-                        className="inline-flex h-[26px] max-w-[200px] items-center gap-1.5 rounded-full px-2.5 font-semibold"
-                        style={{
-                          background: "var(--bg-elevated)",
-                          color: "var(--ink-primary)",
-                          border: "0.5px solid var(--edge-hairline)",
-                        }}
-                      >
-                        <FolderOpen size={12} strokeWidth={1.85} className="shrink-0 text-[#0071E3]" />
-                        <span className="truncate">{crumb.title}</span>
-                      </span>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          clearSelection();
-                          setCurrentFolderId(crumb.id);
-                        }}
-                        onDragOver={(e) => handleFolderDropTargetDragOver(e, crumb.id)}
-                        onDragLeave={(e) => handleFolderDropTargetDragLeave(e, crumb.id)}
-                        onDrop={(e) => handleFolderDropTargetDrop(e, crumb.id)}
-                        title={draggingDocIds ? `松开以移动到「${crumb.title}」` : `进入「${crumb.title}」`}
-                        className="tp-press inline-flex h-[26px] max-w-[180px] items-center gap-1.5 rounded-full px-2.5 font-medium transition-all cursor-pointer"
-                        style={{
-                          background: isDropTarget ? "rgba(0, 113, 227, 0.14)" : "var(--bg-subtle)",
-                          color: isDropTarget ? "#0071E3" : "var(--ink-secondary)",
-                          border: isDropTarget ? "1px solid #0071E3" : "0.5px solid var(--edge-hairline)",
-                          boxShadow: isDropTarget ? "0 0 0 2px rgba(0, 113, 227, 0.25)" : "none",
-                        }}
-                      >
-                        <Folder size={12} strokeWidth={1.8} className="shrink-0" />
-                        <span className="truncate">{crumb.title}</span>
-                      </button>
-                    )}
-                  </div>
-                );
-              })}
-            </nav>
           ) : null}
         </div>
       </header>
@@ -2561,7 +2929,7 @@ export function DocsCardWall({
                     }
                   }}
                   className={cn(
-                    "group tp-press relative flex flex-col rounded-[18px] text-left transition-all hover:shadow-[var(--shadow-float)] cursor-pointer",
+                    "group tp-press relative flex flex-col rounded-[18px] text-left transition-all duration-150 hover:-translate-y-[1px] hover:shadow-[var(--shadow-float)] cursor-pointer",
                     isCategoryMenuOpen && "z-30",
                     isDraggingThis && "opacity-55",
                   )}
@@ -2571,12 +2939,14 @@ export function DocsCardWall({
                       ? "1.5px solid #0071E3"
                       : isSelected
                         ? "1.5px solid #0071E3"
-                        : "0.5px solid var(--edge-hairline)",
+                        : isFolder
+                          ? "0.5px solid rgba(217, 119, 6, 0.24)"
+                          : "0.5px solid var(--edge-hairline)",
                     boxShadow: isFolderDropTarget
                       ? "0 0 0 3px rgba(0, 113, 227, 0.24), var(--shadow-float)"
                       : isSelected
                         ? "0 0 0 2px rgba(0, 113, 227, 0.16)"
-                        : undefined,
+                        : "0 1px 2px rgba(15, 23, 42, 0.04)",
                     transform: isFolderDropTarget ? "scale(1.02)" : undefined,
                   }}
                 >
@@ -2697,29 +3067,40 @@ export function DocsCardWall({
                   )}
                   <div
                     className="relative flex h-[144px] w-full overflow-hidden rounded-t-[18px]"
-                    style={{ background: "var(--bg-subtle)", borderBottom: "0.5px solid var(--edge-hairline)" }}
+                    style={{
+                      background: isFolder
+                        ? "color-mix(in srgb, #F59E0B 8%, var(--bg-subtle))"
+                        : "var(--bg-subtle)",
+                      borderBottom: isFolder
+                        ? "0.5px solid rgba(217, 119, 6, 0.16)"
+                        : "0.5px solid var(--edge-hairline)",
+                    }}
                   >
                     {isFolder ? (
                       <DocFolderThumbnail childDocs={folderChildren} isDropTarget={isFolderDropTarget} />
                     ) : (
                       <DocThumbnail doc={doc} />
                     )}
-                    {!isFolder && doc.kind !== "pdf" && !isFileDoc(doc) ? (
-                      <span
-                        className="pointer-events-none absolute right-2.5 bottom-2 inline-flex items-center gap-1 rounded-full px-2 py-0.5"
-                        style={{
-                          background: "var(--bg-elevated)",
-                          border: "0.5px solid var(--edge-hairline)",
-                          boxShadow: "var(--shadow-xs)",
-                          fontSize: 10.5,
-                          fontWeight: 500,
-                          color: "var(--ink-secondary)",
-                        }}
-                      >
-                        <Icon size={10.5} strokeWidth={1.7} />
-                        {KIND_LABEL[doc.kind] ?? doc.kind}
-                      </span>
-                    ) : null}
+                    {!isFolder && doc.kind !== "pdf" && !isFileDoc(doc) ? (() => {
+                      const visual = getFileTypeVisual(doc);
+                      const BadgeIcon = visual.Icon;
+                      return (
+                        <span
+                          className="pointer-events-none absolute right-2.5 bottom-2 inline-flex items-center gap-1 rounded-full px-2 py-0.5"
+                          style={{
+                            background: "var(--bg-elevated)",
+                            border: "0.5px solid var(--edge-hairline)",
+                            boxShadow: "var(--shadow-xs)",
+                            fontSize: 10.5,
+                            fontWeight: 500,
+                            color: "var(--ink-secondary)",
+                          }}
+                        >
+                          <BadgeIcon size={10.5} strokeWidth={1.85} style={{ color: visual.color }} />
+                          {KIND_LABEL[doc.kind] ?? doc.kind}
+                        </span>
+                      );
+                    })() : null}
                   </div>
                   <div className="flex flex-col gap-1.5 px-4 py-3">
                     <div className="flex items-center justify-between gap-1.5">
@@ -2786,27 +3167,33 @@ export function DocsCardWall({
                         className="relative shrink-0"
                         onClick={(e) => e.stopPropagation()}
                       >
-                        {docCategory ? (
-                          <button
-                            type="button"
-                            title={`分类：${docCategory}（点击更改）`}
-                            onClick={() => {
-                              setCategoryMenuDocId(isCategoryMenuOpen ? null : doc.id);
-                              setPopoverNewCategory("");
-                            }}
-                            className="inline-flex max-w-[92px] items-center gap-1 rounded-full px-2 py-[1px] transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
-                            style={{
-                              fontSize: 10,
-                              fontWeight: 500,
-                              background: "var(--bg-subtle)",
-                              color: "var(--ink-secondary)",
-                              border: "0.5px solid var(--edge-hairline)",
-                            }}
-                          >
-                            <Tag size={9} className="shrink-0" />
-                            <span className="truncate">{docCategory}</span>
-                          </button>
-                        ) : !isRemoteDoc ? (
+                        {docCategory ? (() => {
+                          const catPalette = getCategoryPalette(docCategory);
+                          return (
+                            <button
+                              type="button"
+                              title={`分类：${docCategory}（点击更改）`}
+                              onClick={() => {
+                                setCategoryMenuDocId(isCategoryMenuOpen ? null : doc.id);
+                                setPopoverNewCategory("");
+                              }}
+                              className="inline-flex max-w-[96px] items-center gap-1 rounded-full px-2 py-[1.5px] transition-all hover:brightness-95 cursor-pointer"
+                              style={{
+                                fontSize: 10,
+                                fontWeight: 550,
+                                background: catPalette.bg,
+                                color: catPalette.text,
+                                border: `0.5px solid ${catPalette.border}`,
+                              }}
+                            >
+                              <span
+                                className="h-1.5 w-1.5 shrink-0 rounded-full"
+                                style={{ background: catPalette.dot }}
+                              />
+                              <span className="truncate">{docCategory}</span>
+                            </button>
+                          );
+                        })() : !isRemoteDoc ? (
                           <button
                             type="button"
                             title="归类此文档"
@@ -2845,6 +3232,7 @@ export function DocsCardWall({
                             <div className="flex max-h-[168px] flex-col gap-0.5 overflow-y-auto">
                               {customCategories.map((cat) => {
                                 const isCurrent = docCategory === cat;
+                                const catPalette = getCategoryPalette(cat);
                                 return (
                                   <button
                                     key={cat}
@@ -2858,7 +3246,13 @@ export function DocsCardWall({
                                       color: "var(--ink-primary)",
                                     }}
                                   >
-                                    <span className="truncate">{cat}</span>
+                                    <span className="flex min-w-0 items-center gap-1.5">
+                                      <span
+                                        className="h-1.5 w-1.5 shrink-0 rounded-full"
+                                        style={{ background: catPalette.dot }}
+                                      />
+                                      <span className="truncate">{cat}</span>
+                                    </span>
                                     {isCurrent ? <Check size={11.5} className="shrink-0" /> : null}
                                   </button>
                                 );

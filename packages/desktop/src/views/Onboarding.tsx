@@ -1,5 +1,5 @@
-import { AVATAR_COLORS, GROK_PICKABLE_SHAPES } from "@3pace/shared";
-import { BotAvatar, botInk, cn } from "@3pace/ui";
+import { encodeLivingAvatarSpec } from "@3pace/shared";
+import { BotAvatar, LivingAvatarEditor, cn } from "@3pace/ui";
 import { ArrowLeft, ArrowRight, Camera, User } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { BrandWordmark } from "../components/BrandWordmark.tsx";
@@ -45,25 +45,25 @@ async function resizeAvatarFile(file: File, targetSize = 256): Promise<string> {
 /** 15-bot showcase roster for 3pace's onboarding flow. */
 const SHOWCASE_BOTS: Array<Array<{ id: string; shape: string; color: string; size: number; offset: string }>> = [
   [
-    { id: "cast-cloud", shape: "cloud", color: "sky", size: 46, offset: "translate-y-1.5" },
-    { id: "cast-star", shape: "star", color: "gold", size: 50, offset: "-translate-y-0.5" },
-    { id: "cast-blob", shape: "blob", color: "blue", size: 54, offset: "-translate-y-1.5" },
-    { id: "cast-crystal", shape: "gem", color: "indigo", size: 50, offset: "-translate-y-0.5" },
-    { id: "cast-flower", shape: "teardrop", color: "coral", size: 46, offset: "translate-y-1.5" },
+    { id: "cast-1", shape: encodeLivingAvatarSpec({ shape: "circle", pattern: "wave" }), color: "blue", size: 46, offset: "translate-y-1.5" },
+    { id: "cast-2", shape: encodeLivingAvatarSpec({ shape: "scallop", pattern: "orb" }), color: "yellow", size: 50, offset: "-translate-y-0.5" },
+    { id: "cast-3", shape: encodeLivingAvatarSpec({ shape: "squircle", pattern: "horizon", glasses: true }), color: "black", size: 54, offset: "-translate-y-1.5" },
+    { id: "cast-4", shape: encodeLivingAvatarSpec({ shape: "hex", pattern: "diagonal" }), color: "indigo", size: 50, offset: "-translate-y-0.5" },
+    { id: "cast-5", shape: encodeLivingAvatarSpec({ shape: "clover", pattern: "arch" }), color: "red", size: 46, offset: "translate-y-1.5" },
   ],
   [
-    { id: "cast-hex", shape: "hex", color: "teal", size: 50, offset: "translate-y-0.5" },
-    { id: "cast-squircle", shape: "squircle", color: "orange", size: 56, offset: "-translate-y-0.5" },
-    { id: "cast-sparkle", shape: "sparkle", color: "lavender", size: 62, offset: "" },
-    { id: "cast-heart", shape: "blob", color: "magenta", size: 56, offset: "-translate-y-0.5" },
-    { id: "cast-dome", shape: "dome", color: "green", size: 50, offset: "translate-y-0.5" },
+    { id: "cast-6", shape: encodeLivingAvatarSpec({ shape: "hex", pattern: "quarter" }), color: "cyan", size: 50, offset: "translate-y-0.5" },
+    { id: "cast-7", shape: encodeLivingAvatarSpec({ shape: "squircle", pattern: "wave" }), color: "orange", size: 56, offset: "-translate-y-0.5" },
+    { id: "cast-8", shape: encodeLivingAvatarSpec({ shape: "scallop", pattern: "horizon" }), color: "violet", size: 62, offset: "" },
+    { id: "cast-9", shape: encodeLivingAvatarSpec({ shape: "clover", pattern: "orb" }), color: "magenta", size: 56, offset: "-translate-y-0.5" },
+    { id: "cast-10", shape: encodeLivingAvatarSpec({ shape: "arch", pattern: "arch" }), color: "green", size: 50, offset: "translate-y-0.5" },
   ],
   [
-    { id: "cast-gem", shape: "gem", color: "cyan", size: 46, offset: "-translate-y-0.5" },
-    { id: "cast-bean", shape: "bean", color: "green", size: 50, offset: "translate-y-0.5" },
-    { id: "cast-capsule", shape: "capsule", color: "violet", size: 54, offset: "translate-y-1.5" },
-    { id: "cast-shield", shape: "shield", color: "rose", size: 50, offset: "translate-y-0.5" },
-    { id: "cast-pebble", shape: "pebble", color: "amber", size: 46, offset: "-translate-y-0.5" },
+    { id: "cast-11", shape: encodeLivingAvatarSpec({ shape: "circle", pattern: "diagonal" }), color: "cyan", size: 46, offset: "-translate-y-0.5" },
+    { id: "cast-12", shape: encodeLivingAvatarSpec({ shape: "clover", pattern: "wave" }), color: "green", size: 50, offset: "translate-y-0.5" },
+    { id: "cast-13", shape: encodeLivingAvatarSpec({ shape: "arch", pattern: "quarter", glasses: true }), color: "violet", size: 54, offset: "translate-y-1.5" },
+    { id: "cast-14", shape: encodeLivingAvatarSpec({ shape: "squircle", pattern: "orb" }), color: "red", size: 50, offset: "translate-y-0.5" },
+    { id: "cast-15", shape: encodeLivingAvatarSpec({ shape: "circle", pattern: "horizon" }), color: "brown", size: 46, offset: "-translate-y-0.5" },
   ],
 ];
 
@@ -113,11 +113,12 @@ export function Onboarding() {
   const [avatarUrl, setAvatarUrl] = useState<string | null>(null);
   const [avatarError, setAvatarError] = useState<string | null>(null);
   const [assistantName, setAssistantName] = useState("");
-  const [shape, setShape] = useState<string>("blob");
+  const [shape, setShape] = useState<string>(() =>
+    encodeLivingAvatarSpec({ shape: "scallop", pattern: "wave" }),
+  );
   const [color, setColor] = useState<string>("magenta");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [pokeKey, setPokeKey] = useState(0);
   const [pokedCastId, setPokedCastId] = useState<string | null>(null);
 
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
@@ -167,12 +168,11 @@ export function Onboarding() {
     }
   };
 
-  const preview = { id: `onboarding-${shape}-${color}`, name: assistantName || "助理", avatarShape: shape, avatarColor: color };
   const myInitials = myName.trim().slice(0, 2).toUpperCase();
 
   return (
     <main className="app-drag-region relative flex h-full w-full items-center justify-center overflow-y-auto" style={{ background: "var(--bg-canvas)" }}>
-      <div className="app-no-drag flex w-full max-w-[460px] flex-col items-center px-8 py-10">
+      <div className="app-no-drag flex w-full max-w-[490px] flex-col items-center px-8 py-10">
         {step === "you" ? (
           <div key="you" className="tp-rise flex w-full flex-col items-center">
             <div className="mb-6 flex w-full flex-col items-center gap-2.5" aria-label="AI 伙伴群像">
@@ -308,74 +308,29 @@ export function Onboarding() {
             <button
               type="button"
               onClick={() => setStep("you")}
-              className="tp-press mb-6 flex items-center gap-1 self-start"
+              className="tp-press mb-4 flex items-center gap-1 self-start"
               style={{ fontSize: 13, color: "var(--ink-tertiary)" }}
             >
               <ArrowLeft size={14} /> 返回
             </button>
-            <button type="button" aria-label="戳一下" className="tp-press mb-6" onClick={() => setPokeKey((k) => k + 1)}>
-              <BotAvatar bot={preview} size={96} motion="customize" motionKey={`${shape}-${color}-${pokeKey}`} />
-            </button>
-            <h1 className="tp-title text-center" style={{ fontSize: 28, fontWeight: 600, lineHeight: 1.2 }}>
+            <h1 className="tp-title text-center" style={{ fontSize: 26, fontWeight: 600, lineHeight: 1.2 }}>
               你的助理
             </h1>
-            <p className="mt-2.5 mb-8 text-center" style={{ fontSize: 14.5, lineHeight: 1.6, color: "var(--ink-tertiary)" }}>
+            <p className="mt-2 mb-5 text-center" style={{ fontSize: 14, lineHeight: 1.6, color: "var(--ink-tertiary)" }}>
               只为 {myName.trim() || "你"} 一个人做事。要你拍板的事都会先交到这里。
             </p>
             <Field label="叫什么名字" value={assistantName} onChange={setAssistantName} placeholder="给助理起个名字" onEnter={() => void finish()} autoFocus />
 
-            <div className="mt-6 w-full border-t border-[#EBECEF] pt-5 [.dark_&]:border-[var(--edge-hairline)]">
-              <div className="mb-2" style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-secondary)" }}>
-                形状
-              </div>
-              <div className="grid grid-cols-7 gap-1.5">
-                {GROK_PICKABLE_SHAPES.map((itemShape) => {
-                  const picked = shape === itemShape;
-                  return (
-                    <button
-                      key={itemShape}
-                      type="button"
-                      aria-label={itemShape}
-                      aria-pressed={picked}
-                      onClick={() => setShape(itemShape)}
-                      className={cn(
-                        "tp-press flex aspect-square items-center justify-center rounded-[12px] border transition-colors",
-                        picked
-                          ? "border-[#111315] bg-white [.dark_&]:border-[var(--ink-primary)] [.dark_&]:bg-[var(--bg-elevated)]"
-                          : "border-transparent bg-transparent hover:border-[#EBECEF] hover:bg-[#FAFAFB] [.dark_&]:hover:border-[var(--edge-hairline)] [.dark_&]:hover:bg-[var(--bg-hover)]",
-                      )}
-                    >
-                      <BotAvatar bot={{ id: `pick-${itemShape}-${color}`, avatarShape: itemShape, avatarColor: color }} size={28} staticOnly />
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
             <div className="mt-5 w-full">
-              <div className="mb-2" style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-secondary)" }}>
-                颜色
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                {AVATAR_COLORS.map((itemColor) => {
-                  const picked = color === itemColor;
-                  const hex = botInk(itemColor);
-                  return (
-                    <button
-                      key={itemColor}
-                      type="button"
-                      aria-label={itemColor}
-                      aria-pressed={picked}
-                      onClick={() => setColor(itemColor)}
-                      className="tp-press flex h-7 w-7 items-center justify-center rounded-full transition-transform hover:scale-110"
-                      style={{
-                        boxShadow: picked ? "0 0 0 2px var(--bg-canvas), 0 0 0 3.5px var(--ink-primary)" : "inset 0 0 0 0.5px rgba(0,0,0,0.12)",
-                        background: hex,
-                      }}
-                    />
-                  );
-                })}
-              </div>
+              <LivingAvatarEditor
+                compact
+                seed="onboarding-assistant"
+                name={assistantName.trim() || "助理"}
+                shape={shape}
+                color={color}
+                onChangeShape={setShape}
+                onChangeColor={setColor}
+              />
             </div>
 
             {error ? (

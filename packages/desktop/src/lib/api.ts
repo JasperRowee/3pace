@@ -734,6 +734,41 @@ export const desktopApi = {
     };
   },
 
+  async startProposedWorkflow(
+    taskLineId: string,
+  ): Promise<{ ok: boolean; card?: LiveTaskCardPayload; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; card?: LiveTaskCardPayload; error?: string }>(
+      `/api/workflows/proposed/${encodeURIComponent(taskLineId)}/start`,
+      {
+        method: "POST",
+        body: "{}",
+      },
+    );
+    return {
+      ok: Boolean(res.ok && (res.data?.ok ?? true)),
+      card: res.data?.card,
+      error: res.data?.error ?? (!res.ok ? `启动工作流失败 (HTTP ${res.status})` : undefined),
+    };
+  },
+
+  async patchProposedWorkflow(
+    taskLineId: string,
+    patch: Record<string, unknown>,
+  ): Promise<{ ok: boolean; card?: LiveTaskCardPayload; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; card?: LiveTaskCardPayload; error?: string }>(
+      `/api/workflows/proposed/${encodeURIComponent(taskLineId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      },
+    );
+    return {
+      ok: Boolean(res.ok && (res.data?.ok ?? true)),
+      card: res.data?.card,
+      error: res.data?.error ?? (!res.ok ? `保存工作流失败 (HTTP ${res.status})` : undefined),
+    };
+  },
+
   async rewriteTaskCardPrompt(
     taskLineId: string,
     body: { draft: string; context?: string; botId?: string },
@@ -1754,12 +1789,18 @@ export const desktopApi = {
     return res.data ?? { ok: false, error: `TTS 合成失败 (HTTP ${res.status})` };
   },
 
-  async fetchUsageHeatmap(opts?: { scope?: "all" | "3pace"; days?: number; provider?: string | null }): Promise<UsageHeatmapResponse | null> {
+  async fetchUsageHeatmap(opts?: {
+    scope?: "all" | "3pace";
+    days?: number;
+    provider?: string | null;
+    botId?: string | null;
+  }): Promise<UsageHeatmapResponse | null> {
     const scope = opts?.scope ?? "3pace";
     const days = opts?.days ?? 182;
     const providerQuery = opts?.provider ? `&provider=${encodeURIComponent(opts.provider)}` : "";
+    const botQuery = opts?.botId ? `&botId=${encodeURIComponent(opts.botId)}` : "";
     const res = await reqJson<UsageHeatmapResponse>(
-      `/api/usage/heatmap?scope=${encodeURIComponent(scope)}&days=${encodeURIComponent(String(days))}${providerQuery}`,
+      `/api/usage/heatmap?scope=${encodeURIComponent(scope)}&days=${encodeURIComponent(String(days))}${providerQuery}${botQuery}`,
     );
     return res.ok && res.data ? res.data : null;
   },

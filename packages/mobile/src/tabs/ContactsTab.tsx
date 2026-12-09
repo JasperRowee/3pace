@@ -28,7 +28,7 @@ import { getAuthHeaders, resolveAuthedMediaUrl, type MobileApiClient } from "../
 import { formatShortTime } from "../format.ts";
 import { useMobileI18n } from "../lib/i18n.tsx";
 import { MobileRootHeader, type ConnectionState } from "../MobileHeader.tsx";
-import { ProfileHomeScreen } from "../screens/ProfileHomeScreen.tsx";
+import { MobileFriendProfileSheet } from "../components/MobileBotProfileSheet.tsx";
 import { AddFriendSheet, type LookedUpPeerProfile } from "./AddFriendSheet.tsx";
 import { ContactsBotsSection } from "./ContactsBotsSection.tsx";
 
@@ -133,7 +133,9 @@ export function ContactsTab({
   onBack,
 }: ContactsTabProps) {
   const { t } = useMobileI18n();
-  const [section, setSection] = useState<"friends" | "bots" | "groups" | "projects">(initialSection ?? "friends");
+  const [section, setSection] = useState<"all" | "friends" | "bots" | "groups" | "projects">(
+    initialSection ?? "all",
+  );
   const [addFriendOpen, setAddFriendOpen] = useState(false);
 
   // Friend Profile Sheet state
@@ -543,7 +545,7 @@ export function ContactsTab({
         />
       )}
 
-      {/* 4 Segments: 好友 · 机器人 · 群聊 · 项目 */}
+      {/* Unified Filter Strip: 全部 · 群聊 · 好友 · AI */}
       <div
         className="tp-hairline-b"
         style={{
@@ -559,10 +561,10 @@ export function ContactsTab({
         >
           {(
             [
-              { id: "friends", label: "好友", count: allFriends.length },
-              { id: "bots", label: "机器人", count: ownBots.length },
+              { id: "all", label: "全部", count: visibleGroups.length + allFriends.length + ownBots.length },
               { id: "groups", label: "群聊", count: visibleGroups.length },
-              { id: "projects", label: "项目", count: snapshot.projects.length },
+              { id: "friends", label: "好友", count: allFriends.length },
+              { id: "bots", label: "AI", count: ownBots.length },
             ] as const
           ).map((seg) => (
             <button
@@ -589,8 +591,20 @@ export function ContactsTab({
         style={{ paddingBottom: TAB_SCROLL_PAD }}
       >
         {/* 1. 好友 — Compact 52px hairline rows */}
-        {section === "friends" && (
+        {(section === "all" || section === "friends") && (
           <div>
+            {section === "all" && (
+              <div
+                style={{
+                  padding: "10px 16px 6px",
+                  fontSize: 12,
+                  fontWeight: 650,
+                  color: "var(--m-ink-3)",
+                }}
+              >
+                好友 ({allFriends.length})
+              </div>
+            )}
             {allFriends.length === 0 ? (
               <div
                 style={{
@@ -744,20 +758,46 @@ export function ContactsTab({
         )}
 
         {/* 2. 机器人 — Own Bots Only (Global First, Project-Exclusive Second) */}
-        {section === "bots" && (
-          <ContactsBotsSection
-            bots={ownBots}
-            projects={snapshot.projects}
-            api={api}
-            botPolicyOverrides={botPolicyOverrides}
-            onUpdateBotPolicyLocal={onUpdateBotPolicyLocal}
-            onOpenThread={onOpenThread}
-          />
+        {(section === "all" || section === "bots") && (
+          <div style={{ marginTop: section === "all" ? 10 : 0 }}>
+            {section === "all" && (
+              <div
+                style={{
+                  padding: "10px 16px 4px",
+                  fontSize: 12,
+                  fontWeight: 650,
+                  color: "var(--m-ink-3)",
+                }}
+              >
+                AI 成员 ({ownBots.length})
+              </div>
+            )}
+            <ContactsBotsSection
+              bots={ownBots}
+              projects={snapshot.projects}
+              api={api}
+              botPolicyOverrides={botPolicyOverrides}
+              onUpdateBotPolicyLocal={onUpdateBotPolicyLocal}
+              onOpenThread={onOpenThread}
+            />
+          </div>
         )}
 
         {/* 3. 群聊 — 1-tap jump into group chats */}
-        {section === "groups" && (
-          <div>
+        {(section === "all" || section === "groups") && (
+          <div style={{ marginTop: section === "all" ? 10 : 0 }}>
+            {section === "all" && (
+              <div
+                style={{
+                  padding: "10px 16px 6px",
+                  fontSize: 12,
+                  fontWeight: 650,
+                  color: "var(--m-ink-3)",
+                }}
+              >
+                群聊与团队 ({visibleGroups.length + snapshot.projects.length})
+              </div>
+            )}
             {visibleGroups.length === 0 ? (
               <div
                 style={{
@@ -854,7 +894,7 @@ export function ContactsTab({
         )}
 
         {/* 3. 项目 — Compact 56px hairline rows */}
-        {section === "projects" && (
+        {(section === "all" || section === "projects") && snapshot.projects.length > 0 && (
           <div>
             {snapshot.projects.length === 0 ? (
               <div
@@ -940,19 +980,16 @@ export function ContactsTab({
         )}
       </div>
 
-      {/* Friend Homepage (SwipeBackScreen) */}
+      {/* Minimal Friend Profile Sheet (#3) */}
       {selectedFriend && (
-        <ProfileHomeScreen
-          mode="friend"
+        <MobileFriendProfileSheet
           friend={selectedFriend}
-          snapshot={snapshot}
           api={api}
-          onOpenThread={onOpenThread}
-          onFriendRemoved={(friendId) => {
-            setDeletedFriendIds((prev) => ({ ...prev, [friendId]: true }));
+          onOpenThread={(tid) => {
             setSelectedFriendId(null);
+            onOpenThread(tid);
           }}
-          onBack={() => setSelectedFriendId(null)}
+          onClose={() => setSelectedFriendId(null)}
         />
       )}
 

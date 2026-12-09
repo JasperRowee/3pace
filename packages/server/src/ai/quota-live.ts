@@ -1265,6 +1265,102 @@ export function scanGrokRecent7dTokens(profileDir: string, nowMs = Date.now()): 
   return Math.max(0, Math.round(totalTokens));
 }
 
+async function scanGrokRecent7dTokensAsync(profileDir: string, nowMs = Date.now()): Promise<number> {
+  const cutoffMs = nowMs - 7 * 24 * 60 * 60 * 1000;
+  const sessionsCandidates = [
+    path.join(profileDir, ".grok", "sessions"),
+    path.join(profileDir, "sessions"),
+  ];
+  let sessionsRoot: string | undefined;
+  for (const dir of sessionsCandidates) {
+    try {
+      const st = await fs.promises.stat(dir);
+      if (st.isDirectory()) {
+        sessionsRoot = dir;
+        break;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  if (!sessionsRoot) return 0;
+
+  let workspaceEntries: fs.Dirent[] = [];
+  try {
+    workspaceEntries = await fs.promises.readdir(sessionsRoot, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+
+  let totalTokens = 0;
+  let scanned = 0;
+  for (const wsEntry of workspaceEntries) {
+    if (!wsEntry.isDirectory()) continue;
+    const wsDir = path.join(sessionsRoot, wsEntry.name);
+    let sessionEntries: fs.Dirent[] = [];
+    try {
+      sessionEntries = await fs.promises.readdir(wsDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    for (const sessEntry of sessionEntries) {
+      if (!sessEntry.isDirectory()) continue;
+      const usagePath = path.join(wsDir, sessEntry.name, "usage.json");
+      let mtimeMs = 0;
+      try {
+        const st = await fs.promises.stat(usagePath);
+        if (!st.isFile()) continue;
+        mtimeMs = st.mtimeMs;
+        // Skip files clearly untouched for > 8 days
+        if (mtimeMs < cutoffMs - 86_400_000) continue;
+      } catch {
+        continue;
+      }
+
+      let data: Record<string, unknown> | null = null;
+      try {
+        const raw = await fs.promises.readFile(usagePath, "utf8");
+        const parsed = JSON.parse(raw) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          data = parsed as Record<string, unknown>;
+        }
+      } catch {
+        data = null;
+      }
+      if (!data) continue;
+
+      const updatedAtMs =
+        typeof data.updatedAt === "string" && !Number.isNaN(Date.parse(data.updatedAt))
+          ? Date.parse(data.updatedAt)
+          : mtimeMs;
+
+      if (Array.isArray(data.turns) && data.turns.length > 0) {
+        for (const turnRaw of data.turns) {
+          if (!turnRaw || typeof turnRaw !== "object") continue;
+          const turn = turnRaw as Record<string, unknown>;
+          const turnTs =
+            typeof turn.endedAt === "string" && !Number.isNaN(Date.parse(turn.endedAt))
+              ? Date.parse(turn.endedAt)
+              : updatedAtMs;
+          if (turnTs >= cutoffMs) {
+            totalTokens += extractEffectiveTokens(turn);
+          }
+        }
+      } else if (data.session && typeof data.session === "object" && updatedAtMs >= cutoffMs) {
+        totalTokens += extractEffectiveTokens(data.session as Record<string, unknown>);
+      }
+
+      scanned += 1;
+      if (scanned % 20 === 0) {
+        await new Promise<void>((r) => setImmediate(r));
+      }
+    }
+  }
+
+  return Math.max(0, Math.round(totalTokens));
+}
+
 export function parseGrokLocalAuthAndConfig(
   authData: Record<string, unknown> | null,
   configToml: string | null,
@@ -1463,7 +1559,7 @@ export async function fetchGrokLiveQuota(profileDir: string): Promise<LiveProvid
     if (settingsCacheData) break;
   }
 
-  const recent7dTokens = scanGrokRecent7dTokens(profileDir);
+  const recent7dTokens = await scanGrokRecent7dTokensAsync(profileDir);
   return parseGrokLocalAuthAndConfig(authData, configToml, settingsCacheData, recent7dTokens);
 }
 

@@ -24,7 +24,7 @@ import {
 } from "@3pace/shared";
 import { buildBundledAaModels, hasLegacyFakeAaScores, sanitizeModelDomainPrefs } from "./ai/aa-sync.ts";
 import { externalizeInlineAvatar } from "./attachments.ts";
-import { createInitialSeed } from "./seed.ts";
+import { createBuiltInMcpPresets, createInitialSeed } from "./seed.ts";
 
 export { externalizeInlineAvatar } from "./attachments.ts";
 import {
@@ -333,6 +333,16 @@ function normalizeSnapshotEntities(snap: AppBootstrapSnapshot, dataDir: string):
     snap.moduleRouting = createDefaultModuleRouting();
   }
 
+  snap.mcpServers ??= [];
+  for (const preset of createBuiltInMcpPresets()) {
+    const exists = snap.mcpServers.some(
+      (m) => m && (m.id === preset.id || m.name.toLowerCase() === preset.name.toLowerCase()),
+    );
+    if (!exists) {
+      snap.mcpServers.push({ ...preset });
+    }
+  }
+
   snap.modelDomainPrefs = sanitizeModelDomainPrefs(snap.modelDomainPrefs, now);
 
   if (Array.isArray(snap.miniApps)) {
@@ -628,6 +638,20 @@ function isSameBotMessage(a: Message, b: Message): boolean {
   return Boolean(nameA && nameB && nameA === nameB);
 }
 
+function sweepRunningToolCallsOnMessage(msg: Message, now: number): boolean {
+  const m = msg as Message & { toolCalls?: Array<{ status?: string; finishedAt?: number }> };
+  if (!Array.isArray(m.toolCalls) || m.toolCalls.length === 0) return false;
+  let changed = false;
+  for (const tc of m.toolCalls) {
+    if (tc && tc.status === "running") {
+      tc.status = "done";
+      if (tc.finishedAt === undefined) tc.finishedAt = now;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 /**
  * Boot cleanup for stale empty `p2p_live_*` streaming placeholders and duplicate `p2p_live_*`
  * messages sitting right before a real bot reply from the same bot within 60 seconds.
@@ -636,6 +660,7 @@ export function cleanupStaleP2pLiveMessages(snap: AppBootstrapSnapshot): boolean
   let changed = false;
   const byThread = snap.messagesByThread;
   if (!byThread || typeof byThread !== "object") return false;
+  const now = Date.now();
 
   for (const threadId of Object.keys(byThread)) {
     const list = byThread[threadId];
@@ -671,12 +696,16 @@ export function cleanupStaleP2pLiveMessages(snap: AppBootstrapSnapshot): boolean
       if (isStreaming || m.liveTaskCard?.phase === "running") {
         m.streaming = false;
         if (m.liveTaskCard?.phase === "running") {
+          const isStopped = (m.text || "").includes("已手动停止");
           m.liveTaskCard = {
             ...m.liveTaskCard,
-            phase: "completed",
-            updatedAt: Date.now(),
+            phase: isStopped ? "cancelled" : "completed",
+            updatedAt: isStopped ? (m.liveTaskCard.updatedAt ?? m.createdAt ?? now) : now,
           };
         }
+        changed = true;
+      }
+      if (sweepRunningToolCallsOnMessage(m, now)) {
         changed = true;
       }
     }
@@ -710,16 +739,23 @@ export function cleanupHistoricalMessagesOnBoot(snap: AppBootstrapSnapshot): boo
       if (!m || typeof m.id !== "string") continue;
 
       if (m.streaming !== true && m.liveTaskCard?.phase === "running") {
+        const isStopped = (m.text || "").includes("已手动停止");
+        const nextPhase = isStopped ? ("cancelled" as const) : ("completed" as const);
+        const nextUpdatedAt = isStopped ? (m.liveTaskCard.updatedAt ?? m.createdAt ?? now) : now;
+        const stepFinalStatus = isStopped ? ("failed" as const) : ("done" as const);
         m.liveTaskCard = {
           ...m.liveTaskCard,
-          phase: "completed",
-          updatedAt: now,
+          phase: nextPhase,
+          updatedAt: nextUpdatedAt,
           steps: (m.liveTaskCard.steps ?? []).map((s) =>
             s.status === "running"
-              ? { ...s, status: "done" as const, completedAt: s.completedAt ?? now }
+              ? { ...s, status: stepFinalStatus, completedAt: s.completedAt ?? nextUpdatedAt }
               : s,
           ),
         };
+        changed = true;
+      }
+      if (m.streaming !== true && sweepRunningToolCallsOnMessage(m, now)) {
         changed = true;
       }
 

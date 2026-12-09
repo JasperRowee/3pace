@@ -23,6 +23,7 @@ const MODE_LABELS: Record<WorkflowExecutionMode, string> = {
 };
 
 const PHASE_LABELS: Record<LiveTaskCardPayload["phase"], string> = {
+  proposed: "待开工",
   awaiting_approval: "待确认方案",
   dispatching: "正在派单",
   running: "执行中",

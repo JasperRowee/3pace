@@ -165,7 +165,7 @@ export function SheetToolbar({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const formulaInputRef = useRef<HTMLInputElement | null>(null);
   const formulaHandledRef = useRef(false);
-  const [openMenu, setOpenMenu] = useState<"format" | "textColor" | "bgColor" | null>(null);
+  const [openMenu, setOpenMenu] = useState<"format" | "textColor" | "bgColor" | "export" | null>(null);
   const popoverContainerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -578,8 +578,8 @@ export function SheetToolbar({
           </button>
         </div>
 
-        {/* Right Copy / Forward / Export Actions */}
-        <div className="flex shrink-0 items-center gap-1">
+        {/* Right Export / More Dropdown (no duplicate Copy or solid-black pill) */}
+        <div className="relative flex shrink-0 items-center gap-1">
           <input
             ref={fileInputRef}
             type="file"
@@ -591,93 +591,112 @@ export function SheetToolbar({
               e.target.value = "";
             }}
           />
-          {onCopySheet ? (
-            <button
-              type="button"
-              title={copied ? "已复制，可直接 ⌘V 粘贴" : "复制表格文件或内容"}
-              onClick={onCopySheet}
-              className="inline-flex h-6.5 items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium transition-colors cursor-pointer"
-              style={{
-                background: copied
-                  ? isDark
-                    ? "rgba(34, 197, 94, 0.16)"
-                    : "rgba(22, 163, 74, 0.10)"
-                  : isDark
-                    ? "rgba(255,255,255,0.05)"
-                    : "rgba(0,0,0,0.03)",
-                border: copied
-                  ? "0.5px solid rgba(22, 163, 74, 0.35)"
-                  : isDark
-                    ? "0.5px solid rgba(255,255,255,0.08)"
-                    : "0.5px solid rgba(0,0,0,0.06)",
-                color: copied ? "var(--status-online)" : "var(--ink-primary)",
-              }}
-            >
-              {copied ? <Check size={11.5} strokeWidth={2.2} /> : <Copy size={11.5} />}
-              <span>{copied ? "已复制" : "复制"}</span>
-            </button>
-          ) : null}
-          {onForwardSheet ? (
-            <button
-              type="button"
-              title="转发到聊天"
-              onClick={onForwardSheet}
-              className="inline-flex h-6.5 items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium transition-colors cursor-pointer hover:bg-black/[0.05] dark:hover:bg-white/[0.08]"
-              style={{
-                background: "transparent",
-                border: isDark ? "0.5px solid rgba(255,255,255,0.08)" : "0.5px solid rgba(0,0,0,0.06)",
-                color: "var(--ink-secondary)",
-              }}
-            >
-              <Forward size={11.5} />
-              <span>转发</span>
-            </button>
-          ) : null}
-          {onExportPdf ? (
-            <button
-              type="button"
-              disabled={exportingPdf}
-              title="导出 PDF"
-              onClick={onExportPdf}
-              className="inline-flex h-6.5 items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium transition-colors cursor-pointer disabled:opacity-50"
-              style={{
-                background: isDark ? "rgba(255,255,255,0.10)" : "#1F1F1F",
-                color: "#FFFFFF",
-              }}
-            >
-              {exportingPdf ? <Loader2 size={11.5} className="animate-spin" /> : <FileDown size={11.5} />}
-              <span>{exportingPdf ? "导出中…" : "导出 PDF"}</span>
-            </button>
-          ) : null}
           <button
             type="button"
-            title="导出 CSV"
-            onClick={onExportCsv}
-            className={actionChipClass()}
+            title="导出、导入与转发"
+            onClick={() => setOpenMenu((m) => (m === "export" ? null : "export"))}
+            className={cn(
+              "inline-flex h-7 items-center gap-1.5 rounded-[7px] px-2.5 text-[12px] font-medium transition-colors cursor-pointer whitespace-nowrap",
+              openMenu === "export"
+                ? "bg-[var(--bg-raised)] text-[var(--ink-primary)]"
+                : "text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]",
+            )}
+            style={{
+              border: "0.5px solid var(--edge-hairline)",
+              background: openMenu === "export" ? "var(--bg-raised)" : "var(--bg-elevated)",
+            }}
           >
-            <Download size={12} strokeWidth={1.65} />
-            <span>导出 CSV</span>
+            {exportingPdf || exporting || importing ? (
+              <Loader2 size={12.5} className="animate-spin" />
+            ) : (
+              <Download size={12.5} strokeWidth={1.7} />
+            )}
+            <span>
+              {exportingPdf || exporting ? "导出中…" : importing ? "导入中…" : "导出 / 更多"}
+            </span>
+            <ChevronDown size={11.5} className="opacity-70" />
           </button>
-          <button
-            type="button"
-            disabled={exporting}
-            title="导出 Excel (.xlsx)"
-            onClick={onExportXlsx}
-            className={actionChipClass()}
-          >
-            {exporting ? <Loader2 size={12} className="animate-spin" /> : <Download size={12} strokeWidth={1.65} />}
-            <span>{exporting ? "导出中…" : ".xlsx"}</span>
-          </button>
-          <button
-            type="button"
-            disabled={readOnly || importing}
-            title="导入 .xlsx 或 .csv 文件"
-            onClick={() => fileInputRef.current?.click()}
-            className={actionChipClass()}
-          >
-            {importing ? <Loader2 size={12} className="animate-spin" /> : <Upload size={12} strokeWidth={1.65} />}
-            <span>{importing ? "导入中…" : "导入"}</span>
-          </button>
+
+          {openMenu === "export" ? (
+            <div
+              role="menu"
+              className="tp-popover absolute right-0 top-full z-50 mt-1.5 w-48 rounded-[11px] p-1"
+              style={{
+                background: "var(--bg-elevated)",
+                border: isDark ? "0.5px solid rgba(255,255,255,0.10)" : "0.5px solid var(--edge-hairline)",
+                boxShadow: "var(--shadow-popover)",
+              }}
+            >
+              {onExportPdf ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={exportingPdf}
+                  onClick={() => {
+                    setOpenMenu(null);
+                    onExportPdf();
+                  }}
+                  className="flex w-full items-center gap-2 rounded-[8px] border-0 bg-transparent px-2.5 py-1.5 text-left text-[12px] text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-hover)] cursor-pointer disabled:opacity-45"
+                >
+                  <FileDown size={13} className="opacity-75" />
+                  <span>导出 PDF (.pdf)</span>
+                </button>
+              ) : null}
+              <button
+                type="button"
+                role="menuitem"
+                disabled={exporting}
+                onClick={() => {
+                  setOpenMenu(null);
+                  onExportXlsx();
+                }}
+                className="flex w-full items-center gap-2 rounded-[8px] border-0 bg-transparent px-2.5 py-1.5 text-left text-[12px] text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-hover)] cursor-pointer disabled:opacity-45"
+              >
+                <Download size={13} className="opacity-75" />
+                <span>导出 Excel (.xlsx)</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setOpenMenu(null);
+                  onExportCsv();
+                }}
+                className="flex w-full items-center gap-2 rounded-[8px] border-0 bg-transparent px-2.5 py-1.5 text-left text-[12px] text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
+              >
+                <Download size={13} className="opacity-75" />
+                <span>导出 CSV (.csv)</span>
+              </button>
+              <div className="my-1" style={{ borderTop: "0.5px solid var(--edge-hairline)" }} />
+              <button
+                type="button"
+                role="menuitem"
+                disabled={readOnly || importing}
+                onClick={() => {
+                  setOpenMenu(null);
+                  fileInputRef.current?.click();
+                }}
+                className="flex w-full items-center gap-2 rounded-[8px] border-0 bg-transparent px-2.5 py-1.5 text-left text-[12px] text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-hover)] cursor-pointer disabled:opacity-45"
+              >
+                <Upload size={13} className="opacity-75" />
+                <span>导入 .xlsx / .csv</span>
+              </button>
+              {onForwardSheet ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setOpenMenu(null);
+                    onForwardSheet();
+                  }}
+                  className="flex w-full items-center gap-2 rounded-[8px] border-0 bg-transparent px-2.5 py-1.5 text-left text-[12px] text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
+                >
+                  <Forward size={13} className="opacity-75" />
+                  <span>转发到聊天</span>
+                </button>
+              ) : null}
+            </div>
+          ) : null}
         </div>
       </div>
 

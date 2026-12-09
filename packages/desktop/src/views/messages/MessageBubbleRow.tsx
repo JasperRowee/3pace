@@ -88,6 +88,7 @@ import {
   formatFileSize,
   resolveAttachmentUrl,
 } from "./ComposerAttachmentBar.tsx";
+import { openBotProfile } from "../contacts/BotProfileModal.tsx";
 import { FilePreviewModal, type FilePreviewTarget } from "./FilePreviewModal.tsx";
 import { ForwardMessageModal, type ForwardMessageTarget } from "./ForwardMessageModal.tsx";
 import { EmailSendConfirmCard, LoginChallengeCard } from "./InteractiveActionCards.tsx";
@@ -2777,18 +2778,36 @@ export function UnifiedBotChainBubble({
 
       <div className="flex items-start gap-2">
         <div className="shrink-0" style={{ width: BOT_AVATAR }}>
-          <BotAvatar
-            bot={
-              bot ?? {
-                id: firstMsg.senderBotId ?? firstMsg.actionCard?.botId ?? firstMsg.id,
-                name,
-                avatarShape: rawFirst.senderAvatarShape ?? undefined,
-                avatarColor: rawFirst.senderAvatarColor ?? undefined,
-              }
-            }
-            state={avatarTurnPhase ? (avatarStateForTurnPhase(avatarTurnPhase) ?? undefined) : undefined}
-            size={BOT_AVATAR}
-          />
+          {(() => {
+            const chainBotId = bot?.id ?? firstMsg.senderBotId ?? firstMsg.actionCard?.botId ?? null;
+            const avatarEl = (
+              <BotAvatar
+                bot={
+                  bot ?? {
+                    id: firstMsg.senderBotId ?? firstMsg.actionCard?.botId ?? firstMsg.id,
+                    name,
+                    avatarShape: rawFirst.senderAvatarShape ?? undefined,
+                    avatarColor: rawFirst.senderAvatarColor ?? undefined,
+                  }
+                }
+                state={avatarTurnPhase ? (avatarStateForTurnPhase(avatarTurnPhase) ?? undefined) : undefined}
+                size={BOT_AVATAR}
+              />
+            );
+            return chainBotId ? (
+              <button
+                type="button"
+                aria-label={`查看 ${name} 的 Bot 名片`}
+                title={`查看 ${name} 的 Bot 名片`}
+                onClick={() => openBotProfile(chainBotId)}
+                className="tp-press block cursor-pointer border-0 bg-transparent p-0"
+              >
+                {avatarEl}
+              </button>
+            ) : (
+              avatarEl
+            );
+          })()}
         </div>
 
         <div
@@ -4143,19 +4162,22 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
         loopState.status === "waiting_process" ||
         loopState.status === "paused"),
   );
+  const liveTaskPhase = (msg.liveTaskCard?.phase as string | undefined) ?? undefined;
   const isStaleZombieLiveTask = Boolean(
     msg.liveTaskCard &&
-      msg.liveTaskCard.phase !== "completed" &&
-      msg.liveTaskCard.phase !== "cancelled" &&
-      msg.liveTaskCard.phase !== "awaiting_approval" &&
+      liveTaskPhase !== "completed" &&
+      liveTaskPhase !== "cancelled" &&
+      liveTaskPhase !== "awaiting_approval" &&
+      liveTaskPhase !== "proposed" &&
       Date.now() - (msg.liveTaskCard.updatedAt || msg.liveTaskCard.startedAt || 0) > 30 * 60_000,
   );
   const hasActiveLiveTask = Boolean(
     msg.liveTaskCard &&
       !isStaleZombieLiveTask &&
-      msg.liveTaskCard.phase !== "completed" &&
-      msg.liveTaskCard.phase !== "cancelled" &&
-      msg.liveTaskCard.phase !== "awaiting_approval",
+      liveTaskPhase !== "completed" &&
+      liveTaskPhase !== "cancelled" &&
+      liveTaskPhase !== "awaiting_approval" &&
+      liveTaskPhase !== "proposed",
   );
   const effectiveBot = resolvedBot ?? bot;
   const msgRawStreaming = Boolean((msg as Message & { streaming?: boolean }).streaming);
@@ -4182,6 +4204,11 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
             ? "#3b82f6"
             : "var(--ink-primary)";
 
+  const msgTaskLineId =
+    msg.liveTaskCard?.taskLineId ??
+    (msg as Message & { taskLineId?: string | null }).taskLineId ??
+    null;
+
   const matchedTaskLine = (() => {
     if (isRemoteHuman) return null;
     const threadLines = snapshot.taskLines.filter(
@@ -4192,7 +4219,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
     const byMsg = threadLines.find(
       (tl) =>
         tl.cardMessageId === msg.id ||
-        (msg.liveTaskCard?.taskLineId && tl.id === msg.liveTaskCard.taskLineId),
+        (msgTaskLineId && tl.id === msgTaskLineId),
     );
     if (byMsg) return byMsg;
     const activeCandidates = threadLines.filter(
@@ -4206,7 +4233,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
     return activeCandidates.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))[0] ?? null;
   })();
 
-  const hasRunningToolLive = Boolean(runningTool) && (isMessageLiveGenerating || Boolean(effectiveBot?.busy) || !msg.text.trim());
+  const hasRunningToolLive = Boolean(runningTool) && !isStopped && isMessageLiveGenerating;
   const isEmptyPendingBotBubble =
     !isRemoteHuman &&
     !isAwaitingApproval &&
@@ -4220,6 +4247,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
   const isLiveDraft =
     !isRemoteHuman &&
     !isAwaitingApproval &&
+    !isStopped &&
     (isMessageLiveGenerating ||
       hasRunningToolLive ||
       isEmptyPendingBotBubble ||
@@ -4261,11 +4289,16 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
     (toolCalls.length > 0 || narrationSegments.length > 0 || isStopped);
 
   const hasWorkflowSteps = Boolean(msg.workflowSteps && msg.workflowSteps.length > 0);
+  const isDirectlyLinkedTaskLine = Boolean(
+    matchedTaskLine &&
+      (matchedTaskLine.cardMessageId === msg.id ||
+        (msgTaskLineId && matchedTaskLine.id === msgTaskLineId)),
+  );
   const hasVisibleTaskLineSteps = Boolean(
     !msg.liveTaskCard &&
       matchedTaskLine &&
       matchedTaskLine.steps.length > 0 &&
-      (isLiveDraft || matchedTaskLine.cardMessageId === msg.id),
+      (isLiveDraft || isDirectlyLinkedTaskLine || matchedTaskLine.status === "done"),
   );
 
   const shouldRenderBotBubble =
@@ -4568,7 +4601,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
         />
       ) : null}
 
-      {!isLiveDraft ? (
+      {!isLiveDraft && !isMessageLiveGenerating ? (
         <SettledScaffoldingFooter
           toolCalls={toolCalls}
           narrationSegments={narrationSegments}
@@ -5151,24 +5184,43 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
                 <PersonAvatar name={name} avatarUrl={remoteAvatarUrl} size={HUMAN_AVATAR} />
               )
             ) : (
-              <BotAvatar
-                bot={
-                  resolvedBot ?? {
-                    id: msg.senderBotId ?? msg.actionCard?.botId ?? msg.id,
-                    name,
-                    avatarShape: rawMsg.senderAvatarShape ?? undefined,
-                    avatarColor: rawMsg.senderAvatarColor ?? undefined,
-                  }
-                }
-                state={
-                  activeBotTurnPhase
-                    ? (avatarStateForTurnPhase(activeBotTurnPhase) ?? undefined)
-                    : isLiveDraft || isAwaitingApproval
-                      ? (avatarStateForTurnPhase(isAwaitingApproval ? "waiting_approval" : "thinking") ?? undefined)
-                      : undefined
-                }
-                size={BOT_AVATAR}
-              />
+              (() => {
+                const targetBotId =
+                  resolvedBot?.id ?? msg.senderBotId ?? msg.actionCard?.botId ?? null;
+                const botAvatarEl = (
+                  <BotAvatar
+                    bot={
+                      resolvedBot ?? {
+                        id: msg.senderBotId ?? msg.actionCard?.botId ?? msg.id,
+                        name,
+                        avatarShape: rawMsg.senderAvatarShape ?? undefined,
+                        avatarColor: rawMsg.senderAvatarColor ?? undefined,
+                      }
+                    }
+                    state={
+                      activeBotTurnPhase
+                        ? (avatarStateForTurnPhase(activeBotTurnPhase) ?? undefined)
+                        : isLiveDraft || isAwaitingApproval
+                          ? (avatarStateForTurnPhase(isAwaitingApproval ? "waiting_approval" : "thinking") ?? undefined)
+                          : undefined
+                    }
+                    size={BOT_AVATAR}
+                  />
+                );
+                return targetBotId ? (
+                  <button
+                    type="button"
+                    aria-label={`查看 ${name} 的 Bot 名片`}
+                    title={`查看 ${name} 的 Bot 名片`}
+                    onClick={() => openBotProfile(targetBotId)}
+                    className="tp-press block cursor-pointer border-0 bg-transparent p-0"
+                  >
+                    {botAvatarEl}
+                  </button>
+                ) : (
+                  botAvatarEl
+                );
+              })()
             )}
           </div>
           <div

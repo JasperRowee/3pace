@@ -123,6 +123,9 @@ export type AssignmentTurnScheduler = (
     promptText: string;
     isGroup: boolean;
     taskLineId?: string | null;
+    sessionRole?: "worker" | "front";
+    readOnly?: boolean;
+    allowConcurrentInThread?: boolean;
     omitReplyTo?: boolean;
     isWorkflowDeliveryTurn?: boolean;
     blindResult?: LiveTaskBlindResult;
@@ -232,7 +235,9 @@ function dispatchTurn(
     userMsg: params.userMsg,
     promptText: params.promptText,
     isGroup: params.isGroup,
-    allowConcurrentInThread: true,
+    allowConcurrentInThread: params.allowConcurrentInThread ?? true,
+    sessionRole: params.sessionRole ?? "worker",
+    readOnly: params.readOnly,
     taskLineId: params.taskLineId,
     omitReplyTo: params.omitReplyTo,
     isWorkflowDeliveryTurn: params.isWorkflowDeliveryTurn,
@@ -258,6 +263,7 @@ export interface CreateAssignmentsInput {
   message: string;
   groupId?: string;
   hopDepth?: number;
+  target?: "front" | "worker";
   triggerAsync?: boolean;
 }
 
@@ -267,12 +273,14 @@ export interface AssignmentReceipt {
   toBotName: string;
   targetThreadId: string;
   status: AssignmentStatus;
+  target?: "front" | "worker";
 }
 
 export interface CreateAssignmentsResult {
   ok: boolean;
   error?: string;
   batchId?: string;
+  target?: "front" | "worker";
   receipts: AssignmentReceipt[];
   skippedSelf: boolean;
   unresolved: string[];
@@ -483,10 +491,16 @@ export function createAssignments(
     input.triggerAsync === true ||
     (process.env.THREE_PACE_TEST_MODE !== "1" && !process.env.VITEST);
 
+  const target: "front" | "worker" | undefined =
+    input.target === "front" || input.target === "worker" ? input.target : undefined;
+
   if (shouldTriggerAsync) {
     setImmediate(() => {
       for (const trig of deferredTriggers) {
-        const promptText = `[来自 ${fromBotName} 的协同派单 (assignmentId=${trig.assignment.id})]\n请直接完成以下任务并给出清晰、可汇总的结果结论；完成后系统会自动将你的结果回传给 ${fromBotName}。\n\n[任务内容]\n${cleanMessage}`;
+        const promptText =
+          target === "front"
+            ? `[来自 ${fromBotName} 的前台咨询 (assignmentId=${trig.assignment.id})]\n这是快速只读前台咨询，请直接从上下文简洁答复，不要阻塞后台 Worker。\n\n[咨询内容]\n${cleanMessage}`
+            : `[来自 ${fromBotName} 的协同派单 (assignmentId=${trig.assignment.id})]\n请直接完成以下任务并给出清晰、可汇总的结果结论；完成后系统会自动将你的结果回传给 ${fromBotName}。\n\n[任务内容]\n${cleanMessage}`;
         try {
           dispatchTurn(store, {
             threadId: trig.assignment.targetThreadId,
@@ -494,6 +508,9 @@ export function createAssignments(
             userMsg: trig.handoffMsg,
             promptText,
             isGroup: trig.isGroup,
+            sessionRole: target ?? "worker",
+            readOnly: target === "front" ? true : undefined,
+            allowConcurrentInThread: true,
             onTurnComplete: (info) => {
               notifyAssignmentOutcome(store, {
                 targetThreadId: info.threadId,
@@ -520,12 +537,14 @@ export function createAssignments(
   return {
     ok: true,
     batchId,
+    ...(target ? { target } : {}),
     receipts: createdItems.map((a) => ({
       id: a.id,
       toBotId: a.toBotId,
       toBotName: a.toBotName,
       targetThreadId: a.targetThreadId,
       status: a.status,
+      ...(target ? { target } : {}),
     })),
     skippedSelf,
     unresolved,

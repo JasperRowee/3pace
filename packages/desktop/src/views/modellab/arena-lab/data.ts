@@ -10,6 +10,7 @@ import {
 } from "@3pace/shared";
 import type {
   ArenaHubData,
+  ArenaInitialSnapshot,
   ArenaWorkflowConfig,
   EffortLevel,
   ExecutionStyle,
@@ -366,7 +367,7 @@ export function resolveVendorOrbMeta(model: string, engine?: string | null, vend
   }
 }
 
-export function vendorBadgeMeta(vendorOrEngine?: string): { label: string; color: string; bg: string } {
+export function vendorBadgeMeta(vendorOrEngine?: string | null): { label: string; color: string; bg: string } {
   const key = (vendorOrEngine ?? "").toLowerCase();
   if (key.includes("claude") || key.includes("anthropic")) {
     return { label: "Anthropic", color: "#C2410C", bg: "#FFEDD5" };
@@ -383,7 +384,7 @@ export function vendorBadgeMeta(vendorOrEngine?: string): { label: string; color
   return { label: vendorOrEngine || "AI", color: "#6D28D9", bg: "#EDE9FE" };
 }
 
-export function tierBadgeMeta(priceTier?: string): { code: string; label: string; color: string; bg: string } {
+export function tierBadgeMeta(priceTier?: string | null): { code: string; label: string; color: string; bg: string } {
   switch (priceTier) {
     case "flagship":
       return { code: "T1", label: "旗舰", color: "#B45309", bg: "#FEF3C7" };
@@ -647,24 +648,68 @@ export async function verifySolveCode(payload: {
   }
 }
 
-export async function loadArenaHubData(): Promise<ArenaHubData> {
+export function buildInitialArenaHubData(initialSnapshot?: ArenaInitialSnapshot): ArenaHubData {
+  const hasLiveBots = Array.isArray(initialSnapshot?.bots) && initialSnapshot.bots.length > 0;
+  const hasLiveModels = Array.isArray(initialSnapshot?.models) && initialSnapshot.models.length > 0;
+  return {
+    connected: hasLiveBots || hasLiveModels,
+    bots: hasLiveBots ? initialSnapshot!.bots! : FALLBACK_BOTS,
+    models: hasLiveModels ? initialSnapshot!.models! : FALLBACK_MODELS,
+    domainPrefs: initialSnapshot?.modelDomainPrefs ?? {},
+    tierRouting: FALLBACK_ROUTING,
+    sessions: [],
+    promptBank: [...OSS_COMPREHENSIVE_PROMPTS],
+    solveChallenges: [...SOLVE_CHALLENGE_BANK],
+    skills: Array.isArray(initialSnapshot?.skills) ? initialSnapshot.skills : [],
+  };
+}
+
+export async function loadArenaHubData(initialSnapshot?: ArenaInitialSnapshot): Promise<ArenaHubData> {
+  const hasBootstrap =
+    Boolean(initialSnapshot) &&
+    Array.isArray(initialSnapshot?.bots) &&
+    initialSnapshot.bots.length > 0 &&
+    Array.isArray(initialSnapshot?.models) &&
+    initialSnapshot.models.length > 0;
+
   const [trRes, sessRes, bsRes, pbRes, solveRes] = await Promise.all([
     fetchJsonSafe<{ ok?: boolean; config?: TierRoutingConfig }>("/api/model-lab/tier-routing"),
     fetchJsonSafe<{ ok?: boolean; sessions?: ArenaHubData["sessions"] }>("/api/arena/sessions"),
-    fetchJsonSafe<{
-      bots?: LiveBot[];
-      models?: ModelBenchmarkEntry[];
-      modelDomainPrefs?: ModelDomainPrefs;
-      skills?: SkillSummary[];
-    }>("/api/bootstrap"),
+    hasBootstrap
+      ? Promise.resolve(null)
+      : fetchJsonSafe<{
+          bots?: LiveBot[];
+          models?: ModelBenchmarkEntry[];
+          modelDomainPrefs?: ModelDomainPrefs;
+          skills?: SkillSummary[];
+        }>("/api/bootstrap"),
     fetchJsonSafe<{ ok?: boolean; items?: PromptBankItem[] }>("/api/arena/prompt-bank"),
     fetchJsonSafe<{ ok?: boolean; items?: SolveChallengeItem[] }>("/_arena-solve/challenges"),
   ]);
 
-  const connected = Boolean(trRes || sessRes || bsRes);
-  const rawBots = Array.isArray(bsRes?.bots) && bsRes.bots.length > 0 ? bsRes.bots : FALLBACK_BOTS;
-  const rawModels = Array.isArray(bsRes?.models) && bsRes.models.length > 0 ? bsRes.models : FALLBACK_MODELS;
-  const rawSkills = Array.isArray(bsRes?.skills) ? bsRes.skills : [];
+  const connected = Boolean(hasBootstrap || trRes || sessRes || bsRes);
+  const rawBots =
+    hasBootstrap && initialSnapshot?.bots && initialSnapshot.bots.length > 0
+      ? initialSnapshot.bots
+      : Array.isArray(bsRes?.bots) && bsRes.bots.length > 0
+        ? bsRes.bots
+        : FALLBACK_BOTS;
+  const rawModels =
+    hasBootstrap && initialSnapshot?.models && initialSnapshot.models.length > 0
+      ? initialSnapshot.models
+      : Array.isArray(bsRes?.models) && bsRes.models.length > 0
+        ? bsRes.models
+        : FALLBACK_MODELS;
+  const rawSkills = hasBootstrap
+    ? Array.isArray(initialSnapshot?.skills)
+      ? initialSnapshot.skills
+      : []
+    : Array.isArray(bsRes?.skills)
+      ? bsRes.skills
+      : [];
+  const rawDomainPrefs = hasBootstrap
+    ? (initialSnapshot?.modelDomainPrefs ?? {})
+    : (bsRes?.modelDomainPrefs ?? {});
   const serverPrompts = Array.isArray(pbRes?.items) ? pbRes.items : [];
   const mergedPromptBank: PromptBankItem[] = [...OSS_COMPREHENSIVE_PROMPTS, ...serverPrompts];
   const liveSolveChallenges =
@@ -674,7 +719,7 @@ export async function loadArenaHubData(): Promise<ArenaHubData> {
     connected,
     bots: rawBots,
     models: rawModels,
-    domainPrefs: bsRes?.modelDomainPrefs ?? {},
+    domainPrefs: rawDomainPrefs,
     tierRouting: trRes?.config?.domains ? trRes.config : FALLBACK_ROUTING,
     sessions: Array.isArray(sessRes?.sessions) ? sessRes.sessions : [],
     promptBank: mergedPromptBank,

@@ -174,15 +174,25 @@ export function saveUploadedAttachment(
   return { ok: true, attachment };
 }
 
+function buildAttachmentDisposition(rawName: string): string {
+  const cleanName = path.basename(rawName || "download").replace(/[\r\n\0]+/g, " ").trim() || "download";
+  const asciiFallback = cleanName.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_") || "download";
+  const encodedName = encodeURIComponent(cleanName);
+  return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodedName}`;
+}
+
 function streamAttachmentFile(
   fullPath: string,
   contentType: string,
   stat: fs.Stats,
   req: IncomingMessage,
   res: ServerResponse,
+  opts?: { download?: boolean; downloadName?: string },
 ): void {
-  const displayName = path.basename(fullPath).replace(/^att_[A-Za-z0-9_-]+?-/, "");
-  const inert = inertFileHeaders(contentType, displayName);
+  const fallbackName = path.basename(fullPath).replace(/^att_[A-Za-z0-9_-]+?-/, "");
+  const displayName = (opts?.downloadName && path.basename(opts.downloadName).trim()) || fallbackName;
+  const disposition = opts?.download ? buildAttachmentDisposition(displayName) : undefined;
+  const inert = inertFileHeaders(contentType, displayName, disposition);
   const isHead = (req.method || "GET").toUpperCase() === "HEAD";
   const rangeHeader = typeof req.headers.range === "string" ? req.headers.range.trim() : "";
 
@@ -285,6 +295,7 @@ export function serveAttachmentFile(
   res: ServerResponse,
   /** the route's already-authorized resolution of `id` (must come from `resolveAttachmentById`) */
   resolved?: { storedName: string; fullPath: string } | null,
+  opts?: { download?: boolean },
 ): boolean {
   const hit = resolved === undefined ? resolveAttachmentById(store.dataDir, id) : resolved;
   if (!hit) return false;
@@ -297,7 +308,7 @@ export function serveAttachmentFile(
   const contentType = MIME_BY_EXT[ext] ?? "application/octet-stream";
   const stat = fs.statSync(fullPath);
 
-  streamAttachmentFile(fullPath, contentType, stat, req, res);
+  streamAttachmentFile(fullPath, contentType, stat, req, res, { download: opts?.download, downloadName: filename });
   return true;
 }
 
@@ -306,6 +317,7 @@ export function serveDirectAttachmentFile(
   filename: string,
   req: IncomingMessage,
   res: ServerResponse,
+  opts?: { download?: boolean },
 ): boolean {
   const cleaned = path.basename(filename || "");
   if (!cleaned || cleaned === "." || cleaned === ".." || cleaned !== filename || cleaned.includes("\0")) {
@@ -333,6 +345,6 @@ export function serveDirectAttachmentFile(
   const ext = path.extname(cleaned).toLowerCase();
   const contentType = MIME_BY_EXT[ext] ?? "application/octet-stream";
 
-  streamAttachmentFile(realFullPath, contentType, stat, req, res);
+  streamAttachmentFile(realFullPath, contentType, stat, req, res, { download: opts?.download, downloadName: cleaned });
   return true;
 }

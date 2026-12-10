@@ -200,18 +200,28 @@ export function estimateTokenCount(text: string): number {
 /** Realistic per-1M-token reference pricing [inputUsdPer1M, outputUsdPer1M] by model family */
 function resolveReferencePricingPer1M(model: string): [number, number] {
   const lower = (model ?? "").toLowerCase();
-  if (lower.includes("opus") || lower.includes("fable")) return [15, 75];
+  if (lower.includes("fable")) return [15, 75];
+  if (lower.includes("opus")) {
+    if (lower.includes("opus-5") || lower.includes("opus-4-5") || lower.includes("opus-4.5")) {
+      return [4, 20];
+    }
+    return [15, 75];
+  }
   if (lower.includes("sonnet")) return [3, 15];
   if (lower.includes("haiku")) return [0.8, 4];
+  if (lower.includes("gpt-6") || lower.includes("astra")) return [10, 50];
   if (lower.includes("gpt-5") && lower.includes("mini")) return [0.4, 1.6];
   if (lower.includes("gpt-4.1-mini") || lower.includes("gpt-4o-mini") || lower.includes("luna")) return [0.4, 1.6];
-  if (lower.includes("gpt-6") || lower.includes("gpt-5") || lower.includes("gpt-4.1") || lower.includes("o3") || lower.includes("o1") || lower.includes("codex")) {
+  if (lower.includes("gpt-5") || lower.includes("gpt-4.1") || lower.includes("o3") || lower.includes("o1") || lower.includes("codex")) {
     return [2.5, 10];
   }
-  if (lower.includes("gemini") && (lower.includes("flash") || lower.includes("argon") || lower.includes("hydrogen"))) {
-    return [0.15, 0.6];
+  if (lower.includes("gemini")) {
+    if (lower.includes("carbon")) return [2.5, 15];
+    if (lower.includes("argon")) return [2.0, 12];
+    if (lower.includes("neon")) return [1.25, 10];
+    if (lower.includes("flash") || lower.includes("hydrogen")) return [0.15, 0.6];
+    return [1.25, 10];
   }
-  if (lower.includes("gemini")) return [1.25, 10];
   if (lower.includes("deepseek")) return [0.27, 1.1];
   if (lower.includes("qwen") || lower.includes("kimi") || lower.includes("glm") || lower.includes("minimax")) {
     return [0.5, 2.0];

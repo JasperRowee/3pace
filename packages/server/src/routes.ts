@@ -1532,7 +1532,8 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
         if (!target) return sendJson(res, 404, { ok: false, error: "Attachment not found" });
         const dl = authorizeArtifactDownload(store, target.storedName, resolveRequestActor(store.getSnapshotReadOnly(), req, url, remoteAccessCfg));
         if (!dl.ok) return sendJson(res, dl.status, dl.body);
-        const served = serveAttachmentFile(store, params.attId!, params.filename!, req, res, target);
+        const forceDownload = url.searchParams.get("download") === "1" || url.searchParams.get("download") === "true";
+        const served = serveAttachmentFile(store, params.attId!, params.filename!, req, res, target, { download: forceDownload });
         if (!served) sendJson(res, 404, { ok: false, error: "Attachment not found" });
         return;
       }
@@ -1541,7 +1542,8 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
         if (!gate.ok) return sendJson(res, byteReadDenialStatus(gate.status), gate.payload);
         const dl = authorizeArtifactDownload(store, path.basename(params.filename!), resolveRequestActor(store.getSnapshotReadOnly(), req, url, remoteAccessCfg));
         if (!dl.ok) return sendJson(res, dl.status, dl.body);
-        const served = serveDirectAttachmentFile(store, params.filename!, req, res);
+        const forceDownload = url.searchParams.get("download") === "1" || url.searchParams.get("download") === "true";
+        const served = serveDirectAttachmentFile(store, params.filename!, req, res, { download: forceDownload });
         if (!served) sendJson(res, 404, { ok: false, error: "Attachment not found" });
         return;
       }
@@ -3950,7 +3952,9 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
           delete createPayload.dataBase64;
         }
         const created = crud.createDoc(createPayload);
+        const createRev = store.vault?.getDocSeq();
         if (created.ok && created.doc) {
+          created.doc = withDocRev(created.doc, createRev);
           void p2pMiniApp.sync.pushDocUpdate(created.doc).catch(() => {});
         }
         return sendJson(res, 200, created);

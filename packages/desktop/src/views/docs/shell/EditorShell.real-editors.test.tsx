@@ -79,32 +79,34 @@ function mountInShell(editor: ReactNode) {
     ),
   );
   const bar = host.querySelector<HTMLElement>("[data-editor-shell-bar]")!;
+  const toolbarBar = host.querySelector<HTMLElement>("[data-editor-shell-toolbar-bar]")!;
   const editorRoot = host.querySelector<HTMLElement>('[data-testid="editor-root"]')!;
-  return { bar, editorRoot };
+  return { bar, toolbarBar, editorRoot };
 }
 
-function expectToolInBarOnly(bar: HTMLElement, editorRoot: HTMLElement, label: string) {
-  const tools = bar.querySelector("[data-editor-shell-tools]");
+function expectToolInBarOnly(bar: HTMLElement, toolbarBar: HTMLElement, editorRoot: HTMLElement, label: string) {
+  const tools = toolbarBar.querySelector("[data-editor-shell-tools]");
   expect(tools?.textContent ?? "").toContain(label);
   const buttonsBelow = [...editorRoot.querySelectorAll("button")].filter((b) => (b.textContent ?? "").includes(label));
   expect(buttonsBelow).toHaveLength(0);
   expect(host.querySelectorAll("[data-editor-shell-bar]")).toHaveLength(1);
   expect(getComputedStyle(bar).height).toBe("44px");
+  expect(getComputedStyle(toolbarBar).height).toBe("38px");
 }
 
 describe("real editors inside EditorShell", () => {
   it("BoardEditor tools live in the shell bar", () => {
-    const { bar, editorRoot } = mountInShell(<BoardEditor doc={doc({ kind: "board", boardNodes: [] })} />);
-    expectToolInBarOnly(bar, editorRoot, "添加节点");
+    const { bar, toolbarBar, editorRoot } = mountInShell(<BoardEditor doc={doc({ kind: "board", boardNodes: [] })} />);
+    expectToolInBarOnly(bar, toolbarBar, editorRoot, "添加节点");
   });
 
   it("SlideEditor tools live in the shell bar", () => {
-    const { bar, editorRoot } = mountInShell(<SlideEditor doc={doc({ kind: "slide" })} />);
-    expectToolInBarOnly(bar, editorRoot, "可视化编辑");
+    const { bar, toolbarBar, editorRoot } = mountInShell(<SlideEditor doc={doc({ kind: "slide" })} />);
+    expectToolInBarOnly(bar, toolbarBar, editorRoot, "可视化编辑");
   });
 
   it("SheetEditor tools live in the shell bar; only the fx cell input stays with the grid", () => {
-    const { bar, editorRoot } = mountInShell(
+    const { bar, toolbarBar, editorRoot } = mountInShell(
       <SheetEditor
         doc={doc({
           kind: "sheet",
@@ -112,12 +114,12 @@ describe("real editors inside EditorShell", () => {
         })}
       />,
     );
-    expectToolInBarOnly(bar, editorRoot, "表格视图");
+    expectToolInBarOnly(bar, toolbarBar, editorRoot, "表格视图");
     expect(editorRoot.textContent ?? "").toContain("fx");
   });
 
   it("SheetEditor: the rightmost 导出 menu opens outside the scrolling slot and survives an in-menu pointerdown", () => {
-    const { bar } = mountInShell(
+    const { toolbarBar } = mountInShell(
       <SheetEditor
         doc={doc({
           kind: "sheet",
@@ -125,7 +127,7 @@ describe("real editors inside EditorShell", () => {
         })}
       />,
     );
-    const slot = bar.querySelector<HTMLElement>("[data-editor-shell-slot]")!;
+    const slot = toolbarBar.querySelector<HTMLElement>("[data-editor-shell-slot]")!;
     expect(slot.style.overflowX).toBe("auto");
     const trigger = [...slot.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.title === "导出、导入与转发")!;
     expect(trigger).toBeTruthy();

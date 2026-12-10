@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { deckToLegacySlides, isSlideContent, legacyToDeck, serializeDeck } from "@3pace/canvas-core";
 import { applySheetWorkbookPatch, docContentFingerprint, sheetWorkbookFingerprint, validateSheetWorkbookPatch, workbookNewConditionalFormatsProblem } from "@3pace/shared";
 import {
   type AppBootstrapSnapshot,
@@ -286,6 +287,18 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
             : body.visibility === "private"
               ? "private"
               : defaultVisibility;
+        let initialContent = body.content ?? "";
+        let initialSlides = body.slides;
+        if (body.kind === "slide" && body.content === undefined && body.slides === undefined) {
+          const starterDeck = legacyToDeck({
+            content: "",
+            slides: [{ id: makeId("sl"), title: body.title ?? "封面", bullets: ["核心议题"] }],
+          }).deck;
+          initialContent = serializeDeck(starterDeck);
+          initialSlides = deckToLegacySlides(starterDeck);
+        } else if (body.kind === "slide" && initialSlides === undefined) {
+          initialSlides = [{ id: makeId("sl"), title: body.title ?? "封面", bullets: ["核心议题"] }];
+        }
         const doc: DocItem = {
           id: body.id ?? makeId("doc"),
           title: body.title ?? "未命名文稿",
@@ -306,10 +319,10 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
           ...(rawCategory ? { category: rawCategory } : {}),
           visibility,
           grants,
-          content: body.content ?? "",
+          content: initialContent,
           sheets: body.sheets ?? (body.kind === "sheet" ? [{ id: makeId("tab"), title: "Sheet1", frozenRows: 1, frozenCols: 0, colWidths: {}, rows: [[{ raw: "A1" }, { raw: "B1" }], [{ raw: "" }, { raw: "" }]] }] : undefined),
           boardNodes: body.boardNodes ?? (body.kind === "board" ? [] : undefined),
-          slides: body.slides ?? (body.kind === "slide" ? [{ id: makeId("sl"), title: body.title ?? "封面", bullets: ["核心议题"] }] : undefined),
+          slides: initialSlides,
           ...(body.pdfUrl !== undefined ? { pdfUrl: typeof body.pdfUrl === "string" && body.pdfUrl.trim() ? body.pdfUrl.trim() : null } : {}),
           ...(body.pdfAttachmentId !== undefined
             ? { pdfAttachmentId: typeof body.pdfAttachmentId === "string" && body.pdfAttachmentId.trim() ? body.pdfAttachmentId.trim() : null }
@@ -643,8 +656,34 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
         // Track 1: optimistic base guard — the client names the server text it edited from; a moved base is refused
         // (nothing written) so an unmerged remote update is never overwritten.
         const baseFingerprint = (body as { baseFingerprint?: unknown }).baseFingerprint;
-        if (typeof baseFingerprint === "string" && typeof body.content === "string" && docContentFingerprint(doc.content ?? "") !== baseFingerprint) {
-          return { ok: false as const, code: "DIFF_STALE" as const, reason: "文档已被其他端更新，请合并后再保存", doc: structuredClone(doc) };
+        if (typeof baseFingerprint === "string" && typeof body.content === "string") {
+          const currentContent = doc.content ?? "";
+          if (body.content !== currentContent && docContentFingerprint(currentContent) !== baseFingerprint) {
+            // Slide autosave resilience:
+            // 1) A legacy slide opened in the editor may report the fingerprint of its in-memory migrated deck.
+            // 2) A local human editor that mounted from a slim doc (content="") sends docContentFingerprint("") on
+            //    its first autosave after creation/slide-add; allow it when no AI/remote edits exist on the deck.
+            let slideBaseMatches = false;
+            if (doc.kind === "slide") {
+              if (!isSlideContent(currentContent)) {
+                const migrated = legacyToDeck({ content: currentContent, slides: doc.slides });
+                if (migrated.losses.length === 0 && docContentFingerprint(serializeDeck(migrated.deck)) === baseFingerprint) {
+                  slideBaseMatches = true;
+                }
+              } else if (
+                baseFingerprint === docContentFingerprint("") &&
+                isLocalActor &&
+                !body.botId &&
+                !isRemoteOwnedDoc &&
+                doc.createdBy === "person"
+              ) {
+                slideBaseMatches = true;
+              }
+            }
+            if (!slideBaseMatches) {
+              return { ok: false as const, code: "DIFF_STALE" as const, reason: "文档已被其他端更新，请合并后再保存", doc: structuredClone(doc) };
+            }
+          }
         }
 
         // 6.2 收口 #3: workbook saves carry their base. A per-cell patch applies only where cells still hold the

@@ -82,14 +82,17 @@ export function useEditorShellHistory(reg: EditorShellHistoryRegistration): void
 /* ------------------------------------------------------------------ */
 
 /**
- * The shell's center toolbar slot. `undefined` = not rendered inside an EditorShell;
+ * The shell's toolbar slot. `undefined` = not rendered inside an EditorShell;
  * `null` = inside a shell whose slot element is not mounted yet.
  */
 export const EditorShellToolbarSlotContext = createContext<HTMLElement | null | undefined>(undefined);
 
+/** Optional mount-registration hook so EditorShell only shows its 38px toolbar sub-bar when an editor mounts tools. */
+export const EditorShellToolbarPresenceContext = createContext<(() => () => void) | null>(null);
+
 /**
- * Editor-specific tools. Inside EditorShell they are portaled into the single 44px bar (no second toolbar
- * row); rendered standalone (tests, previews) they fall back to a regular row with `className` / `style`.
+ * Editor-specific tools. Inside EditorShell they are portaled into the dedicated 38px toolbar sub-bar;
+ * rendered standalone (tests, previews) they fall back to a regular row with `className` / `style`.
  */
 export function EditorShellToolbar({
   children,
@@ -104,6 +107,11 @@ export function EditorShellToolbar({
   containerRef?: Ref<HTMLDivElement>;
 }): ReactNode {
   const slot = useContext(EditorShellToolbarSlotContext);
+  const registerToolbar = useContext(EditorShellToolbarPresenceContext);
+  useLayoutEffect(() => {
+    if (!registerToolbar) return;
+    return registerToolbar();
+  }, [registerToolbar]);
   if (slot === undefined) {
     return (
       <div ref={containerRef} className={className} style={style}>
@@ -185,8 +193,8 @@ export function EditorShellPopover({
       if (!anchor) return;
       const a = anchor.getBoundingClientRect();
       const l = layer.getBoundingClientRect();
-      // Drop below the 44px bar even when the trigger sits mid-bar, so the menu never overlaps its hairline.
-      const bar = anchor.closest("[data-editor-shell-bar]");
+      // Drop below the toolbar sub-bar (or 44px top bar) so the menu never overlaps its hairline.
+      const bar = anchor.closest("[data-editor-shell-toolbar-bar], [data-editor-shell-bar]");
       const floor = bar ? bar.getBoundingClientRect().bottom + 4 : a.bottom + 6;
       const top = Math.max(a.bottom + 6, floor) - l.top;
       setPos(align === "right" ? { top, right: l.right - a.right } : { top, left: a.left - l.left });

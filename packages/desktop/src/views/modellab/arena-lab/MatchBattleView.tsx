@@ -540,13 +540,14 @@ export function MatchBattleView({
         flex: 1,
         display: "flex",
         flexDirection: "column",
-        minHeight: "100vh",
+        height: "100%",
+        minHeight: 0,
       }}
     >
       {/* Floating Minimal Top Bar with Centered Mode Switcher */}
       <header
         style={{
-          position: "fixed",
+          position: "absolute",
           top: 20,
           left: 24,
           right: 24,
@@ -1570,7 +1571,7 @@ export function MatchBattleView({
                           key={sk.id}
                           type="button"
                           onClick={() => toggleContestantSkill(focusedContestant.id, sk.id)}
-                          title={sk.description}
+                          title={sk.description ?? undefined}
                           style={{
                             height: 24,
                             padding: "0 9px",
@@ -1621,11 +1622,11 @@ export function MatchBattleView({
         <div
           onClick={(e) => e.stopPropagation()}
           style={{
-            position: "fixed",
+            position: "absolute",
             left: "50%",
             bottom: 84,
             transform: "translateX(-50%)",
-            width: "min(700px, calc(100vw - 40px))",
+            width: "min(700px, calc(100% - 40px))",
             maxHeight: "54vh",
             zIndex: 35,
             borderRadius: 20,
@@ -2026,11 +2027,11 @@ export function MatchBattleView({
           onClick={(e) => e.stopPropagation()}
           className="focus-sub-card"
           style={{
-            position: "fixed",
+            position: "absolute",
             left: "50%",
             bottom: 84,
             transform: "translateX(-50%)",
-            width: "min(520px, calc(100vw - 40px))",
+            width: "min(520px, calc(100% - 40px))",
             zIndex: 35,
             borderRadius: 18,
             padding: "14px 16px",
@@ -2127,11 +2128,11 @@ export function MatchBattleView({
       <div
         onClick={(e) => e.stopPropagation()}
         style={{
-          position: "fixed",
+          position: "absolute",
           left: "50%",
           bottom: 24,
           transform: "translateX(-50%)",
-          width: "min(680px, calc(100vw - 40px))",
+          width: "min(680px, calc(100% - 40px))",
           zIndex: 25,
         }}
       >

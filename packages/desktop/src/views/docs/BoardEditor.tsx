@@ -44,7 +44,7 @@ import {
 } from "./board/boardModel.ts";
 import { isCanvasSupported } from "./board/canvasSupport.ts";
 import { GhostLayer } from "./board/GhostLayer.tsx";
-import { EditorShellPopover, EditorShellToolbar, isInEditorShellPopover, useEditorShellHistory } from "./shell/editorShellBridge.tsx";
+import { EditorShellPopover, EditorShellToolbar, isInEditorShellPopover, useEditorShellHistory, useInEditorShell } from "./shell/editorShellBridge.tsx";
 import { useHeadVersionId } from "./shell/headVersion.ts";
 
 const BoardCanvas = lazy(() => import("./board/BoardCanvas.tsx"));
@@ -78,6 +78,7 @@ const safeName = (title: string) => (title || "白板").replace(/[\\/:*?"<>|]+/g
 
 export function BoardEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: boolean }) {
   const app = useAppState();
+  const inShell = useInEditorShell();
   const { updateDocOptimistic, setDocsSelectionLabel } = app;
   const reviews = app.snapshot?.reviewDiffs;
   const canvasOk = useMemo(() => isCanvasSupported(), []);
@@ -383,7 +384,7 @@ export function BoardEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
               </EditorShellPopover>
             ) : null}
           </div>
-          {!readOnly ? (
+          {!readOnly && !inShell ? (
             <div className="relative">
               <Button size="xs" variant={menu === "ai" ? "primary" : "secondary"} aria-label="AI 白板助手" onClick={() => toggle("ai")}>
                 <Sparkles size={12} /> AI

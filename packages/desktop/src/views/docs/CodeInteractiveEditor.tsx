@@ -33,7 +33,7 @@ import {
   Trash2,
   X,
   } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useAppState } from "../../state/AppStateContext.tsx";
 
 type ViewMode = "preview" | "split" | "code";
@@ -875,9 +875,26 @@ export function CodeInteractiveEditor({
     }
   };
 
+  // Reset load counter whenever React legitimately mounts/reloads the iframe (srcDoc change, viewMode toggle, manual run)
+  // so toggling 纯代码 -> 分屏双栏 or async compilation never triggers a false self-navigation block.
+  useLayoutEffect(() => {
+    frameLoadsRef.current = 0;
+    if (viewMode === "code") setNavBlocked(false);
+  }, [srcDoc, viewMode, resetNonce]);
+
   // A sandboxed page may navigate *itself* (location.href / links). The first load is our srcdoc; any later
   // load means it left the CSP-locked document → replace it with a blocked notice.
   const handleFrameLoad = () => {
+    const frame = iframeRef.current;
+    try {
+      const href = frame?.contentWindow?.location?.href;
+      if ((href === "about:blank" || href === "about:srcdoc") && frameLoadsRef.current === 0) {
+        frameLoadsRef.current = 1;
+        return;
+      }
+    } catch {
+      // Opaque sandbox origin without allow-same-origin — expected; count normally below.
+    }
     frameLoadsRef.current += 1;
     if (frameLoadsRef.current > 1 && !navBlocked) {
       setNavBlocked(true);
@@ -1213,6 +1230,7 @@ export function CodeInteractiveEditor({
               fileName={demoFileName(code)}
               store={tabStore}
               readOnly={readOnly}
+              lineWrapping
               publishHistory
               externalChangesUndoable
               saving={saveStatus === "saving"}

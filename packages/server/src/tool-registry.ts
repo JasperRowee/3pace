@@ -936,16 +936,45 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
       const designDoc = store.getSnapshotReadOnly().docs.find((d) => d.id === res.doc.id);
       const scene = designSceneOf(designDoc?.content);
       const head = store.vault?.getHead(String(res.doc.id))?.versionId ?? null;
-      const design = scene ? designSceneSummary(scene, head) : { legacyHtml: true, headVersionId: head };
-      return { ok: true, status: "executed", code: "OK", data: { ...(res as unknown as Record<string, unknown>), design } };
+      const design = scene ? designSceneSummary(scene, head) : { legacyHtml: true, headVersionId: head, rootIds: [] as string[], artboardIds: [] as string[] };
+      return {
+        ok: true,
+        status: "executed",
+        code: "OK",
+        data: {
+          ...(res as unknown as Record<string, unknown>),
+          doc: {
+            ...res.doc,
+            headVersionId: head,
+            rootIds: design.rootIds,
+            artboardIds: design.artboardIds,
+          },
+          design,
+        },
+      };
     }
     const fileDoc = store.getSnapshotReadOnly().docs.find((d) => d.id === res.doc.id);
     if (fileDoc && fileDoc.kind !== "design" && isDesignTarget(fileDoc)) {
       // editable image: its edit-layer scene (design_apply_ops inputs) — dimensions only, never pixels
       const layers = imageDocSceneOf(fileDoc, imageSourceOfDoc(store.dataDir, fileDoc));
       if (layers.ok) {
-        const design = designSceneSummary(layers.scene, store.vault?.getHead(fileDoc.id)?.versionId ?? null);
-        return { ok: true, status: "executed", code: "OK", data: { ...(res as unknown as Record<string, unknown>), design } };
+        const head = store.vault?.getHead(fileDoc.id)?.versionId ?? null;
+        const design = designSceneSummary(layers.scene, head);
+        return {
+          ok: true,
+          status: "executed",
+          code: "OK",
+          data: {
+            ...(res as unknown as Record<string, unknown>),
+            doc: {
+              ...res.doc,
+              headVersionId: head,
+              rootIds: design.rootIds,
+              artboardIds: design.artboardIds,
+            },
+            design,
+          },
+        };
       }
     }
     return { ok: true, status: "executed", code: "OK", data: res as unknown as Record<string, unknown> };
@@ -3740,7 +3769,8 @@ function readSheetRangeForTool(
       id: doc.id,
       title: doc.title,
       kind: doc.kind,
-      sheetTabs: doc.sheets.map((t) => ({ id: t.id, title: t.title })),
+      sheetTabs: doc.sheets.map((t, index) => ({ id: t.id, name: t.title, title: t.title, index })),
+      sheets: doc.sheets.map((t, index) => ({ id: t.id, name: t.title, title: t.title, index })),
       headVersionId: store.vault?.getHead(doc.id)?.versionId ?? null,
       selection: { ...summary, text: renderRangeSummary(summary) },
     },
@@ -3846,7 +3876,9 @@ export function readWorkspaceDoc(
   let formattedSheets:
     | Array<{
         id: string;
+        name: string;
         title: string;
+        index: number;
         frozenRows: number;
         frozenCols: number;
         totalRows: number;
@@ -3858,9 +3890,11 @@ export function readWorkspaceDoc(
     const requestedTab = input.sheetTab?.trim();
     if (requestedTab) {
       const q = requestedTab.toLowerCase();
-      const tab =
-        doc.sheets.find((s) => s.title.trim().toLowerCase() === q) ??
-        doc.sheets.find((s) => s.title.trim().toLowerCase().includes(q));
+      const tabIndex =
+        doc.sheets.findIndex((s) => s.title.trim().toLowerCase() === q) >= 0
+          ? doc.sheets.findIndex((s) => s.title.trim().toLowerCase() === q)
+          : doc.sheets.findIndex((s) => s.title.trim().toLowerCase().includes(q));
+      const tab = tabIndex >= 0 ? doc.sheets[tabIndex] : undefined;
       if (!tab) {
         return {
           ok: false,
@@ -3871,7 +3905,9 @@ export function readWorkspaceDoc(
       formattedSheets = [
         {
           id: tab.id,
+          name: tab.title,
           title: tab.title,
+          index: tabIndex,
           frozenRows: tab.frozenRows,
           frozenCols: tab.frozenCols,
           totalRows: tab.rows.length,
@@ -3879,9 +3915,11 @@ export function readWorkspaceDoc(
         },
       ];
     } else {
-      formattedSheets = doc.sheets.map((tab) => ({
+      formattedSheets = doc.sheets.map((tab, index) => ({
         id: tab.id,
+        name: tab.title,
         title: tab.title,
+        index,
         frozenRows: tab.frozenRows,
         frozenCols: tab.frozenCols,
         totalRows: tab.rows.length,
@@ -3890,10 +3928,12 @@ export function readWorkspaceDoc(
     }
   }
 
+  const headVersionId = store.vault?.getHead(doc.id)?.versionId ?? null;
   const docPayload: Record<string, unknown> = {
     id: doc.id,
     title: doc.title,
     kind: doc.kind,
+    headVersionId,
     ...(doc.category ? { category: doc.category } : {}),
     projectId: doc.projectId ?? null,
     content: doc.content ?? "",
@@ -3906,15 +3946,13 @@ export function readWorkspaceDoc(
     ...(typeof doc.fileSizeBytes === "number" ? { fileSizeBytes: doc.fileSizeBytes } : {}),
     ...(doc.fileMime ? { fileMime: doc.fileMime } : {}),
     updatedAt: doc.updatedAt,
-    // doc_apply_ops inputs: the optimistic-lock base and the addressable block ids
+    // doc_apply_ops inputs: the addressable block ids
     ...(doc.kind === "doc"
-      ? { headVersionId: store.vault?.getHead(doc.id)?.versionId ?? null, blocks: docBlockSummaries(doc.content ?? "") }
+      ? { blocks: docBlockSummaries(doc.content ?? "") }
       : {}),
-    // sheet_apply_ops input: the optimistic-lock base
-    ...(doc.kind === "sheet" ? { headVersionId: store.vault?.getHead(doc.id)?.versionId ?? null } : {}),
-    // board_apply_ops inputs: the optimistic-lock base and the live topology (node ids to address)
+    // board_apply_ops inputs: the live topology (node ids to address)
     ...(doc.kind === "board"
-      ? { headVersionId: store.vault?.getHead(doc.id)?.versionId ?? null, topology: boardLiveTopology(store.getSnapshotReadOnly(), doc, { max: 12_000 }) }
+      ? { topology: boardLiveTopology(store.getSnapshotReadOnly(), doc, { max: 12_000 }) }
       : {}),
   };
 

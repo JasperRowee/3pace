@@ -46,7 +46,7 @@ import { LayerTree } from "./design/LayerTree.tsx";
 import { LegacyHtmlDesignView } from "./design/LegacyHtmlDesignView.tsx";
 import { useDesignAssets } from "./design/useDesignAssets.ts";
 import { useDesignWorkspace } from "./design/useDesignWorkspace.tsx";
-import { EditorShellToolbar, useEditorShellHistory } from "./shell/editorShellBridge.tsx";
+import { EditorShellToolbar, useEditorShellHistory, useInEditorShell } from "./shell/editorShellBridge.tsx";
 import { useHeadVersionId } from "./shell/headVersion.ts";
 
 const IMAGE_MAX_BYTES = 16 * 1024 * 1024;
@@ -73,6 +73,7 @@ const TOOLS: Array<{ tool: DesignTool; label: string; key: string; icon: React.R
 
 function DesignEditor({ doc, readOnly }: { doc: DocItem; readOnly: boolean }) {
   const app = useAppState();
+  const inShell = useInEditorShell();
   const session = useMemo(() => {
     const opened = openDesignContent(doc.content);
     // a converted (empty / untouched starter) body is only written on the first real edit
@@ -247,11 +248,13 @@ function DesignEditor({ doc, readOnly }: { doc: DocItem; readOnly: boolean }) {
               审阅 <span className="tp-tabular">{review.pending.length}</span>
             </button>
           ) : null}
-          <AiAskPopover
-            flash={ws.flash}
-            disabled={readOnly}
-            buildCapsule={() => buildDesignCapsule({ doc, scene: session.scene, pageId: ws.pageId, selection: ws.selection, headVersionId: head })}
-          />
+          {!inShell ? (
+            <AiAskPopover
+              flash={ws.flash}
+              disabled={readOnly}
+              buildCapsule={() => buildDesignCapsule({ doc, scene: session.scene, pageId: ws.pageId, selection: ws.selection, headVersionId: head })}
+            />
+          ) : null}
           <ExportMenu onExport={(f) => void onExport(f, null)} />
           <ToolButton label="检查器" active={inspectorOpen} onClick={toggleInspector}>
             <PanelRight size={14} />

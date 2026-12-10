@@ -69,7 +69,7 @@ export function TierRoutingOverlay({
   return (
     <div
       style={{
-        position: "fixed",
+        position: "absolute",
         inset: 0,
         zIndex: 50,
         background: "rgba(24, 24, 27, 0.48)",

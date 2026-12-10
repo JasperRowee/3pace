@@ -491,13 +491,14 @@ export function ArenaLiveStage({
         flex: 1,
         display: "flex",
         flexDirection: "column",
-        minHeight: "100vh",
+        height: "100%",
+        minHeight: 0,
       }}
     >
       {/* Floating Top Bar */}
       <header
         style={{
-          position: "fixed",
+          position: "absolute",
           top: 18,
           left: 24,
           right: 24,
@@ -1400,7 +1401,7 @@ export function ArenaLiveStage({
       <div
         onClick={(e) => e.stopPropagation()}
         style={{
-          position: "fixed",
+          position: "absolute",
           left: "50%",
           bottom: 20,
           transform: "translateX(-50%)",
@@ -1415,7 +1416,7 @@ export function ArenaLiveStage({
           WebkitBackdropFilter: "blur(16px)",
           border: "1px solid rgba(15, 23, 42, 0.09)",
           boxShadow: "0 12px 34px rgba(15, 23, 42, 0.08), 0 2px 6px rgba(15, 23, 42, 0.03)",
-          maxWidth: "calc(100vw - 32px)",
+          maxWidth: "calc(100% - 32px)",
         }}
       >
         {!isRevealed ? (

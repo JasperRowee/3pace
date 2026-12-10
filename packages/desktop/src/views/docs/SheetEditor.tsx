@@ -577,9 +577,11 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
           if (!p) return false;
           const target = p.sheet ? sheets.find((t) => t.title.toLowerCase() === p.sheet!.toLowerCase()) : tab;
           if (!target) return false;
+          endEdit();
           if (target.id !== tab.id) setActiveId(target.id);
           setSel({ anchor: { r: p.r1, c: p.c1 }, focus: { r: p.r2, c: p.c2 } });
           sinkRef.current?.focus({ preventScroll: true });
+          window.requestAnimationFrame(() => sinkRef.current?.focus({ preventScroll: true }));
           return true;
         }}
       />

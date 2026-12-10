@@ -278,9 +278,11 @@ function estimateTokenCostUsd(
   const m = model.toLowerCase();
   // USD per 1M tokens: [input, cacheCreate, cacheRead, output]
   let rates: [number, number, number, number];
-  if (m.includes("opus")) {
+  if (m.includes("fable")) {
+    rates = [15.0, 18.75, 1.5, 75.0];
+  } else if (m.includes("opus")) {
     rates = m.includes("opus-4-5") || m.includes("opus-4.5") || m.includes("opus-5")
-      ? [5.0, 6.25, 0.5, 25.0]
+      ? [4.0, 5.0, 0.4, 20.0]
       : [15.0, 18.75, 1.5, 75.0];
   } else if (m.includes("sonnet")) {
     rates = [3.0, 3.75, 0.3, 15.0];
@@ -288,10 +290,22 @@ function estimateTokenCostUsd(
     rates = [0.8, 1.0, 0.08, 4.0];
   } else if (m.includes("claude")) {
     rates = [3.0, 3.75, 0.3, 15.0];
+  } else if (m.includes("gpt-6") || m.includes("astra")) {
+    rates = [10.0, 10.0, 1.0, 50.0];
+  } else if (m.includes("gemini")) {
+    if (m.includes("carbon")) {
+      rates = [2.5, 2.5, 0.625, 15.0];
+    } else if (m.includes("argon")) {
+      rates = [2.0, 2.0, 0.5, 12.0];
+    } else if (m.includes("neon")) {
+      rates = [1.25, 1.25, 0.31, 10.0];
+    } else if (m.includes("flash") || m.includes("hydrogen")) {
+      rates = [0.15, 0.15, 0.0375, 0.6];
+    } else {
+      rates = [1.25, 1.25, 0.31, 10.0];
+    }
   } else if (m.includes("mini") || m.includes("nano") || m.includes("flash")) {
     rates = [0.3, 0.3, 0.03, 1.2];
-  } else if (m.includes("gemini")) {
-    rates = [1.25, 1.25, 0.31, 10.0];
   } else if (m.includes("grok")) {
     rates = [2.0, 2.0, 0.5, 10.0];
   } else if (m.includes("deepseek")) {

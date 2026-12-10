@@ -1019,13 +1019,13 @@ export function MediaDirectorStudio({ doc, readOnly = false }: { doc: DocItem; r
                 <div className="relative z-10 flex items-center justify-between px-3.5 py-2.5 text-[11px]">
                   <span
                     className="rounded-full px-2 py-0.5 font-semibold"
-                    style={{ background: "rgba(0,0,0,0.55)", backdropFilter: "blur(8px)", color: "#F8FAFC" }}
+                    style={{ background: "rgba(0,0,0,0.62)", backdropFilter: "blur(8px)", color: "#f4f4f5" }}
                   >
                     Shot {String((activeTimelineItem?.index ?? 0) + 1).padStart(2, "0")} · {activeTimelineItem?.scene.title || "未命名"}
                   </span>
                   <span
                     className="tp-tabular rounded-full px-2 py-0.5"
-                    style={{ background: "rgba(0,0,0,0.5)", color: "rgba(255,255,255,0.78)" }}
+                    style={{ background: "rgba(0,0,0,0.55)", color: "#cbd5e1" }}
                   >
                     {board.aspectRatio} · {board.fps}fps
                   </span>
@@ -1034,11 +1034,11 @@ export function MediaDirectorStudio({ doc, readOnly = false }: { doc: DocItem; r
                 {/* Center Prompt Slate (when no generated image yet) */}
                 {!activeTimelineItem?.scene.assetUrl ? (
                   <div className="relative z-10 px-6 text-center">
-                    <div className="text-[15px] font-semibold tracking-tight text-white">
+                    <div className="text-[15px] font-semibold tracking-tight" style={{ color: "#f4f4f5" }}>
                       {activeTimelineItem?.scene.title}
                     </div>
                     {activeTimelineItem?.scene.visualPrompt ? (
-                      <p className="mx-auto mt-1.5 line-clamp-2 max-w-[460px] text-[11.5px] leading-relaxed" style={{ color: "rgba(255,255,255,0.72)" }}>
+                      <p className="mx-auto mt-1.5 line-clamp-2 max-w-[460px] text-[11.5px] leading-relaxed" style={{ color: "#cbd5e1" }}>
                         {activeTimelineItem.scene.visualPrompt}
                       </p>
                     ) : null}
@@ -1052,7 +1052,7 @@ export function MediaDirectorStudio({ doc, readOnly = false }: { doc: DocItem; r
                   {activeTimelineItem?.scene.narration?.trim() ? (
                     <span
                       className="inline-block rounded-[8px] px-3 py-1 text-[13px] font-medium leading-snug"
-                      style={{ background: "rgba(0,0,0,0.68)", backdropFilter: "blur(8px)", color: "#FFFFFF" }}
+                      style={{ background: "rgba(0,0,0,0.72)", backdropFilter: "blur(8px)", color: "#f4f4f5" }}
                     >
                       {activeTimelineItem.scene.narration}
                     </span>
@@ -1091,8 +1091,8 @@ export function MediaDirectorStudio({ doc, readOnly = false }: { doc: DocItem; r
                   </button>
                 </div>
 
-                <div className="font-mono-code tp-tabular text-[12px]" style={{ color: "#CBD5E1" }}>
-                  {formatTimecode(playheadSec)} <span style={{ color: "#64748B" }}>/</span> {formatTimecode(totalDurationSec)}
+                <div className="font-mono-code tp-tabular text-[12px]" style={{ color: "#f4f4f5" }}>
+                  {formatTimecode(playheadSec)} <span style={{ color: "#a1a1aa" }}>/</span> {formatTimecode(totalDurationSec)}
                 </div>
               </div>
 

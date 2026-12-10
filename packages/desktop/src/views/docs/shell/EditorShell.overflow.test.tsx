@@ -78,9 +78,13 @@ function mount(p: EditorShellViewProps, body: React.ReactNode) {
 }
 
 describe("EditorShell toolbar overflow", () => {
-  it("narrow window + long title: the slot scrolls horizontally (never clips) and the title is width-capped", () => {
+  it("narrow window + long title: the dedicated 38px sub-bar scrolls horizontally (never clips) and the title is width-capped", () => {
     for (const readOnly of [false, true]) {
       const { slot } = mount(props({ readOnly }), <ManyTools onLast={() => {}} />);
+      const subBar = host.querySelector<HTMLElement>("[data-editor-shell-toolbar-bar]")!;
+      expect(subBar).toBeTruthy();
+      expect(subBar.className).not.toContain("hidden");
+      expect(subBar.style.height).toBe("38px");
       expect(slot.style.overflowX).toBe("auto");
       expect(slot.style.overflowX).not.toBe("clip");
       // every tool is inside the scrollable slot (reachable by scrolling), none in a hidden overflow row
@@ -89,6 +93,12 @@ describe("EditorShell toolbar overflow", () => {
       expect(title.style.maxWidth).not.toBe("");
       expect(title.contains(slot)).toBe(false);
     }
+  });
+
+  it("hides the 38px toolbar sub-bar when no editor toolbar is mounted or passed", () => {
+    mount(props(), <div>empty body</div>);
+    const subBar = host.querySelector<HTMLElement>("[data-editor-shell-toolbar-bar]")!;
+    expect(subBar.className).toContain("hidden");
   });
 
   it("keyboard: focusing the clipped rightmost tool scrolls the slot so it is fully visible", () => {
@@ -146,10 +156,10 @@ describe("EditorShell toolbar overflow", () => {
     const layer = host.querySelector<HTMLElement>("[data-editor-shell-popover-layer]")!;
     expect(layer).toBeTruthy();
     expect(slot.contains(layer)).toBe(false);
-    vi.spyOn(anchor, "getBoundingClientRect").mockReturnValue(rect(700, 120, 8, 28));
+    vi.spyOn(anchor, "getBoundingClientRect").mockReturnValue(rect(700, 120, 49, 28));
     vi.spyOn(layer, "getBoundingClientRect").mockReturnValue(rect(0, 1000, 0, 800));
-    const bar = host.querySelector<HTMLElement>("[data-editor-shell-bar]")!;
-    vi.spyOn(bar, "getBoundingClientRect").mockReturnValue(rect(0, 1000, 0, 44));
+    const subBar = host.querySelector<HTMLElement>("[data-editor-shell-toolbar-bar]")!;
+    vi.spyOn(subBar, "getBoundingClientRect").mockReturnValue(rect(0, 1000, 44, 38));
     act(() => host.querySelector<HTMLElement>('[data-testid="trigger"]')!.click());
 
     const menu = host.querySelector<HTMLElement>('[role="menu"]')!;
@@ -157,10 +167,10 @@ describe("EditorShell toolbar overflow", () => {
     expect(slot.contains(menu)).toBe(false);
     expect(layer.contains(menu)).toBe(true);
     expect(menu.style.position).toBe("absolute");
-    // right-aligned to the anchor's right edge (820) and dropped below it (bottom 36 + gap)
+    // right-aligned to the anchor's right edge (820) and dropped below the 38px sub-bar (bottom 82 + gap)
     expect(menu.style.right).toBe(`${1000 - 820}px`);
-    // anchor bottom is 36 (28px button centred in the 44px bar): the menu still clears the bar's bottom edge
-    expect(Number.parseFloat(menu.style.top)).toBeGreaterThanOrEqual(44 + 4);
+    // anchor bottom is 77 (28px button centred in the 38px sub-bar): the menu clears the sub-bar's bottom edge (82)
+    expect(Number.parseFloat(menu.style.top)).toBeGreaterThanOrEqual(82 + 4);
     // outside-click handlers can recognise clicks inside the portaled popover
     expect(isInEditorShellPopover(host.querySelector('[data-testid="menu-item"]'))).toBe(true);
     expect(isInEditorShellPopover(anchor)).toBe(false);

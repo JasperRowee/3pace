@@ -8,11 +8,30 @@ import type { PdfjsLike, PdfPageLike, PdfViewportLike } from "./pdfDocumentLoade
 type PdfjsModule = typeof import("pdfjs-dist");
 
 let modulePromise: Promise<PdfjsModule> | null = null;
+let workerBlobUrl: string | null = null;
+
+async function resolveWorkerSrc(): Promise<string> {
+  if (workerBlobUrl) return workerBlobUrl;
+  if (typeof Blob !== "undefined" && typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+    try {
+      const rawMod = await import("pdfjs-dist/build/pdf.worker.min.mjs?raw");
+      if (typeof rawMod.default === "string" && rawMod.default.length > 0) {
+        const blob = new Blob([rawMod.default], { type: "text/javascript" });
+        workerBlobUrl = URL.createObjectURL(blob);
+        return workerBlobUrl;
+      }
+    } catch {
+      // Fallback to ?url below when ?raw is unavailable in a test/runtime environment.
+    }
+  }
+  const worker = await import("pdfjs-dist/build/pdf.worker.min.mjs?url");
+  return worker.default;
+}
 
 function loadModule(): Promise<PdfjsModule> {
   modulePromise ??= (async () => {
-    const [mod, worker] = await Promise.all([import("pdfjs-dist"), import("pdfjs-dist/build/pdf.worker.min.mjs?url")]);
-    if (!mod.GlobalWorkerOptions.workerSrc) mod.GlobalWorkerOptions.workerSrc = worker.default;
+    const [mod, workerSrc] = await Promise.all([import("pdfjs-dist"), resolveWorkerSrc()]);
+    if (!mod.GlobalWorkerOptions.workerSrc) mod.GlobalWorkerOptions.workerSrc = workerSrc;
     return mod;
   })();
   return modulePromise;

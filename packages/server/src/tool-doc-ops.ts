@@ -894,6 +894,87 @@ export function parseSheetApplyOpsArgs(args: Record<string, unknown>): { ok: tru
   return { ok: true, value: parsed.data as unknown as SheetApplyOpsArgs };
 }
 
+type SheetRefInput = { id?: unknown; title?: unknown; name?: unknown; index?: unknown };
+
+/**
+ * Normalizes AI-provided sheet refs inside `sheet_apply_ops` ops:
+ * supports `{ id }`, `{ title }`, `{ name }` (mapped to `{ title }`), and `{ index }` (resolved against the live
+ * ordered sheet list across sequential ops in the same batch).
+ */
+function normalizeSheetApplyOps(
+  beforeSheets: readonly SheetTab[],
+  rawOps: readonly SheetOp[],
+): { ok: true; ops: SheetOp[] } | SheetOpsFailure {
+  const tracked: Array<{ id: string | null; title: string }> = beforeSheets.map((s) => ({ id: s.id, title: s.title }));
+  const findTrackedIndex = (ref: unknown): number => {
+    if (!ref || typeof ref !== "object") return -1;
+    const r = ref as SheetRefInput;
+    if (typeof r.id === "string" && r.id) return tracked.findIndex((t) => t.id === r.id);
+    const nameOrTitle = typeof r.title === "string" ? r.title : typeof r.name === "string" ? r.name : null;
+    if (nameOrTitle !== null) {
+      const q = nameOrTitle.trim().toLowerCase();
+      return tracked.findIndex((t) => t.title.trim().toLowerCase() === q);
+    }
+    if (typeof r.index === "number" && Number.isInteger(r.index) && r.index >= 0 && r.index < tracked.length) {
+      return r.index;
+    }
+    return -1;
+  };
+  const resolveRef = (ref: unknown, opIndex: number): { ok: true; ref: { id: string } | { title: string } } | SheetOpsFailure => {
+    if (!ref || typeof ref !== "object") {
+      return { ok: false, code: "BAD_OPS", reason: `第 ${opIndex + 1} 个操作失败：缺少有效的工作表引用（支持 id / title / name / index）`, opIndex };
+    }
+    const r = ref as SheetRefInput;
+    if (typeof r.id === "string" && r.id.trim()) return { ok: true, ref: { id: r.id } };
+    if (typeof r.title === "string" && r.title.trim()) return { ok: true, ref: { title: r.title } };
+    if (typeof r.name === "string" && r.name.trim()) return { ok: true, ref: { title: r.name } };
+    if (typeof r.index === "number") {
+      if (!Number.isInteger(r.index) || r.index < 0 || r.index >= tracked.length) {
+        return {
+          ok: false,
+          code: "BAD_OPS",
+          reason: `第 ${opIndex + 1} 个操作失败：工作表索引 ${r.index} 超出范围（当前共 ${tracked.length} 个工作表）`,
+          opIndex,
+        };
+      }
+      const target = tracked[r.index]!;
+      return { ok: true, ref: target.id ? { id: target.id } : { title: target.title } };
+    }
+    return { ok: false, code: "BAD_OPS", reason: `第 ${opIndex + 1} 个操作失败：缺少有效的工作表引用（支持 id / title / name / index）`, opIndex };
+  };
+
+  const out: SheetOp[] = [];
+  for (let i = 0; i < rawOps.length; i += 1) {
+    const raw = rawOps[i]! as Record<string, unknown>;
+    const next: Record<string, unknown> = { ...raw };
+    if ("sheet" in raw && raw.sheet !== undefined) {
+      const resolved = resolveRef(raw.sheet, i);
+      if (!resolved.ok) return resolved;
+      next.sheet = resolved.ref;
+    }
+    if ("afterSheet" in raw && raw.afterSheet !== undefined) {
+      const resolved = resolveRef(raw.afterSheet, i);
+      if (!resolved.ok) return resolved;
+      next.afterSheet = resolved.ref;
+    }
+    const opName = String(raw.op ?? "");
+    if (opName === "add_sheet" && typeof raw.title === "string") {
+      const afterIdx = next.afterSheet !== undefined ? findTrackedIndex(next.afterSheet) : -1;
+      const entry = { id: null as string | null, title: raw.title };
+      if (afterIdx >= 0) tracked.splice(afterIdx + 1, 0, entry);
+      else tracked.push(entry);
+    } else if (opName === "delete_sheet") {
+      const idx = findTrackedIndex(next.sheet);
+      if (idx >= 0) tracked.splice(idx, 1);
+    } else if (opName === "rename_sheet" && typeof raw.title === "string") {
+      const idx = findTrackedIndex(next.sheet);
+      if (idx >= 0) tracked[idx]!.title = raw.title;
+    }
+    out.push(next as unknown as SheetOp);
+  }
+  return { ok: true, ops: out };
+}
+
 /**
  * Applies validated sheet ops inside the caller's store.mutate (atomic with the review + versions). The caller's
  * `baseVersionId` must equal the head read in the same synchronous transaction; any op failure writes nothing.
@@ -916,7 +997,9 @@ export function applySheetApplyOps(
     };
   }
   const beforeSheets: SheetTab[] = structuredClone(doc.sheets ?? []);
-  const applied = applySheetOps(beforeSheets, args.ops);
+  const normalized = normalizeSheetApplyOps(beforeSheets, args.ops);
+  if (!normalized.ok) return normalized;
+  const applied = applySheetOps(beforeSheets, normalized.ops);
   if (!applied.ok) return { ok: false, code: applied.code, reason: `第 ${applied.opIndex + 1} 个操作失败：${applied.reason}`, opIndex: applied.opIndex };
   const nextSheets = applied.sheets;
   if (utf8ByteLength(JSON.stringify(nextSheets)) > SHEET_APPLY_OPS_LIMITS.maxWorkbookBytes) {
@@ -1588,6 +1671,8 @@ export interface DesignSceneSummary {
   mode: DesignScene["mode"];
   headVersionId: string | null;
   nodeCount: number;
+  rootIds: string[];
+  artboardIds: string[];
   pages: Array<{
     id: string;
     name: string;
@@ -1598,21 +1683,26 @@ export interface DesignSceneSummary {
 }
 
 export function designSceneSummary(scene: DesignScene, headVersionId: string | null): DesignSceneSummary {
+  const pages = sortedPages(scene).map((p) => {
+    const top = childrenOf(scene, p.id);
+    return {
+      id: p.id,
+      name: p.name,
+      frames: top
+        .filter((n) => n.type === "frame")
+        .map((f) => ({ id: f.id, name: f.name, x: f.x, y: f.y, w: f.w, h: f.h, preset: f.type === "frame" ? f.preset : "free", childCount: subtreeIds(scene, f.id).length - 1 })),
+      looseNodes: top.filter((n) => n.type !== "frame").length,
+    };
+  });
+  const rootIds = pages.map((p) => p.id);
+  const artboardIds = pages.flatMap((p) => p.frames.map((f) => f.id));
   return {
     mode: scene.mode,
     headVersionId,
     nodeCount: scene.nodes.size,
-    pages: sortedPages(scene).map((p) => {
-      const top = childrenOf(scene, p.id);
-      return {
-        id: p.id,
-        name: p.name,
-        frames: top
-          .filter((n) => n.type === "frame")
-          .map((f) => ({ id: f.id, name: f.name, x: f.x, y: f.y, w: f.w, h: f.h, preset: f.type === "frame" ? f.preset : "free", childCount: subtreeIds(scene, f.id).length - 1 })),
-        looseNodes: top.filter((n) => n.type !== "frame").length,
-      };
-    }),
+    rootIds,
+    artboardIds,
+    pages,
     assets: [...scene.assets.values()].map((a) => ({ id: a.id, name: a.name, mime: a.mime, w: a.w, h: a.h })),
   };
 }

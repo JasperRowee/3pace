@@ -29,7 +29,7 @@ export function HistoryModal({
   return (
     <div
       style={{
-        position: "fixed",
+        position: "absolute",
         inset: 0,
         zIndex: 55,
         background: "rgba(255, 255, 255, 0.72)",

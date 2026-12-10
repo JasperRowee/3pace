@@ -12,12 +12,12 @@ export interface ModelBenchmarkEntry {
   aaIntelligence: number | null;
   aaCoding?: number;
   pricePer1MUsd?: number;
-  priceTier?: string;
-  aaCostToRunUsd?: number;
-  aaTimeMin?: number;
-  contextWindow?: string;
-  vendor?: string;
-  effortTier?: string;
+  priceTier?: string | null;
+  aaCostToRunUsd?: number | null;
+  aaTimeMin?: number | null;
+  contextWindow?: string | null;
+  vendor?: string | null;
+  effortTier?: string | null;
   localTasksCount?: number;
   localApprovalRate?: number;
   connected?: boolean;
@@ -141,8 +141,8 @@ export interface PromptBankItem {
 export interface SkillSummary {
   id: string;
   name: string;
-  description?: string;
-  category?: string;
+  description?: string | null;
+  category?: string | null;
 }
 
 export type EffortLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
@@ -159,6 +159,13 @@ export interface ArenaWorkflowConfig {
   verificationMode: VerificationMode;
   dispatchEffort: WorkflowEffortLevel;
   skillIds: string[];
+}
+
+export interface ArenaInitialSnapshot {
+  bots?: LiveBot[];
+  models?: ModelBenchmarkEntry[];
+  skills?: SkillSummary[];
+  modelDomainPrefs?: ModelDomainPrefs;
 }
 
 export interface ArenaHubData {

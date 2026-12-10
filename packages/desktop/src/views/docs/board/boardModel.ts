@@ -146,12 +146,23 @@ export function pendingGhostGroups(scene: readonly BoardElement[], reviews: read
   return out;
 }
 
-/** "添加节点": a labelled container centred on `at` (scene coordinates). */
+/** "添加节点": a labelled container centred on `at` (scene coordinates), cascading away from overlapping nodes. */
 export function addNodeAt(scene: readonly BoardElement[], at: { x: number; y: number }, label: string, newId: () => string): BoardElement[] {
   const w = 192;
   const h = 72;
+  let x = at.x - w / 2;
+  let y = at.y - h / 2;
+  const liveShapes = scene.filter((e) => !e.isDeleted && !ghostMark(e) && e.type !== "text" && e.type !== "arrow" && e.type !== "line");
+  const collides = (cx: number, cy: number) =>
+    liveShapes.some((e) => Math.abs((e.x ?? 0) - cx) < 28 && Math.abs((e.y ?? 0) - cy) < 28);
+  let step = 0;
+  while (collides(x, y) && step < 24) {
+    step += 1;
+    x += 32;
+    y += 32;
+  }
   const id = newId();
-  const box = makeElement("rectangle", id, { x: at.x - w / 2, y: at.y - h / 2, width: w, height: h, roundness: { type: 3 } });
+  const box = makeElement("rectangle", id, { x, y, width: w, height: h, roundness: { type: 3 } });
   const text = makeBoundText(`${id.slice(0, 72)}__label`, box, label);
   addBound(box, { id: text.id, type: "text" });
   return [...scene, box, text];

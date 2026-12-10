@@ -63,7 +63,7 @@ const historyFlags = (state: EditorState | undefined) => ({
 });
 
 export const CodeMirrorEditor = forwardRef<CodeMirrorHandle, CodeMirrorEditorProps>(function CodeMirrorEditor(props, ref) {
-  const { tabKey, value, fileName, store, readOnly = false, publishHistory = false, lineWrapping = false, extensions } = props;
+  const { tabKey, value, fileName, store, readOnly = false, publishHistory = false, lineWrapping = true, extensions } = props;
   const hostRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
   const tabRef = useRef(tabKey);

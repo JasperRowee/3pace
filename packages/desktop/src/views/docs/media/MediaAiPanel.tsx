@@ -80,7 +80,14 @@ export function MediaAiPanel({
         }}
       >
         <Mic size={13} className="shrink-0 text-[var(--m-ink-3)]" />
-        <input value={tts} onChange={(e) => setTts(e.target.value)} disabled={readOnly} placeholder={`配音文本（对齐${ttsTargetLabel ?? "播放头"}，生成待审提案）`} className="h-8 min-w-0 flex-1 bg-transparent text-[12px] text-[var(--m-ink-1)] outline-none placeholder:text-[var(--m-ink-3)]" />
+        <input
+          value={tts}
+          onChange={(e) => setTts(e.target.value)}
+          disabled={readOnly}
+          title={`配音文本（对齐${ttsTargetLabel ?? "播放头"}，生成待审提案）`}
+          placeholder={`配音文本 · ${ttsTargetLabel ?? "播放头"}`}
+          className="h-8 min-w-0 flex-1 bg-transparent text-[12px] text-[var(--m-ink-1)] outline-none placeholder:text-[var(--m-ink-3)]"
+        />
         <button type="submit" className={cn("tp-press h-6 shrink-0 rounded-full border-[0.5px] border-[var(--m-line-strong)] px-2 text-[11px] text-[var(--m-ink-1)] disabled:opacity-40")} disabled={readOnly || busy !== null || !tts.trim()}>
           {busy === "tts" ? <Loader2 size={11} className="animate-spin" /> : "TTS"}
         </button>

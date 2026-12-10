@@ -30,12 +30,20 @@ export function FormulaBar({ nameLabel, value, readOnly = false, onFocus, onChan
       <input
         aria-label="名称框"
         value={nameDraft ?? nameLabel}
+        onFocus={(e) => e.currentTarget.select()}
         onChange={(e) => setNameDraft(e.target.value)}
         onKeyDown={(e) => {
           if (e.key === "Enter" && !e.nativeEvent.isComposing) {
             e.preventDefault();
-            if (nameDraft && onJump?.(nameDraft.trim())) setNameDraft(null);
-          } else if (e.key === "Escape") setNameDraft(null);
+            const raw = (nameDraft ?? e.currentTarget.value).trim();
+            if (raw && onJump?.(raw)) {
+              setNameDraft(null);
+              e.currentTarget.blur();
+            }
+          } else if (e.key === "Escape") {
+            setNameDraft(null);
+            e.currentTarget.blur();
+          }
         }}
         onBlur={() => setNameDraft(null)}
         className="tp-focus-ring tp-tabular h-full w-[96px] shrink-0 border-0 bg-transparent px-3 text-center outline-none"

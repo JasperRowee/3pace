@@ -1,16 +1,22 @@
 /**
- * Track 0 unified editor chrome: one 44px single-row Swiss monochrome bar shared by all 9 editors.
- * Layout (CSS grid `auto minmax(96px,max-content) minmax(0,1fr) auto`):
- *   [tree][back] │ title · kind │ {editor toolbar slot} │ save · undo redo · versions · share · AI(n) · more
+ * Track 0 unified editor chrome: responsive 2-row Swiss monochrome chrome shared by all editors.
+ * Row 1 (44px): [tree][back] │ title · kind (flexible) │ save · undo redo · versions · share · AI(n) · more
+ * Row 2 (38px, on-demand): full-width horizontally scrollable editor toolbar slot (zero clipping at 960px–2560px)
  */
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowLeft, History, Lock, MessageSquareShare, MoreHorizontal, PanelLeft, Redo2, Share2, Undo2 } from "lucide-react";
 import type { EditorSaveState, EditorShellMoreAction, EditorShellProps } from "@3pace/shared";
 import { IconButton, cn } from "@3pace/ui";
-import { EditorShellPopoverLayerContext, EditorShellToolbarSlotContext } from "./editorShellBridge";
+import {
+  EditorShellPopoverLayerContext,
+  EditorShellToolbarPresenceContext,
+  EditorShellToolbarSlotContext,
+} from "./editorShellBridge";
 
-/** DESIGN.md §4: the editor chrome is exactly one 44px row. */
+/** Top title & shell-actions bar height. */
 export const EDITOR_SHELL_BAR_HEIGHT = 44;
+/** Dedicated editor-specific toolbar sub-bar height (shown only when an editor mounts tools). */
+export const EDITOR_SHELL_TOOLBAR_HEIGHT = 38;
 
 export interface EditorShellViewProps extends EditorShellProps {
   /** Short kind label, e.g. "文档" / "表格" */
@@ -174,8 +180,8 @@ const Divider = () => <span aria-hidden="true" className="mx-0.5 h-3.5 w-[0.5px]
 /* shell                                                              */
 /* ------------------------------------------------------------------ */
 
-/** Upper bound of the title column so a long title cannot push the editor tools out of the bar. */
-export const TITLE_MAX_WIDTH = "min(360px, 32vw)";
+/** Generous upper bound of the title column in the clean 44px top bar (tools live in the 38px sub-bar). */
+export const TITLE_MAX_WIDTH = "min(560px, 60vw)";
 
 /**
  * Keyboard reachability: when Tab lands on a tool that is (partly) scrolled out of the toolbar slot,
@@ -240,6 +246,12 @@ export function EditorShell(props: EditorShellViewProps) {
   const [toolbarSlot, setToolbarSlot] = useState<HTMLElement | null>(null);
   const [popoverLayer, setPopoverLayer] = useState<HTMLElement | null>(null);
   const [slotEl, setSlotEl] = useState<HTMLElement | null>(null);
+  const [mountedToolbarCount, setMountedToolbarCount] = useState(0);
+  const registerToolbar = useCallback(() => {
+    setMountedToolbarCount((c) => c + 1);
+    return () => setMountedToolbarCount((c) => Math.max(0, c - 1));
+  }, []);
+  const hasToolbar = Boolean(toolbar) || mountedToolbarCount > 0;
   useScrollableToolbar(slotEl);
   const editingRef = useRef(false);
   useEffect(() => {
@@ -294,8 +306,8 @@ export function EditorShell(props: EditorShellViewProps) {
         className="app-drag-region grid h-11 shrink-0 items-center gap-2 px-3"
         style={{
           height: EDITOR_SHELL_BAR_HEIGHT,
-          // tree/back · title (max-content, may shrink to 96px) · editor tools (rest) · shell actions
-          gridTemplateColumns: "auto minmax(96px, max-content) minmax(0, 1fr) auto",
+          // tree/back · title & meta (flexible, never crushed) · shell actions
+          gridTemplateColumns: "auto minmax(120px, 1fr) auto",
           background: "var(--bg-canvas)",
           borderBottom: "0.5px solid var(--edge-hairline)",
         }}
@@ -313,7 +325,6 @@ export function EditorShell(props: EditorShellViewProps) {
         <div
           data-editor-shell-title="true"
           className="app-no-drag flex min-w-0 items-center gap-2 overflow-hidden"
-          // a long title never squeezes the tools to zero: the max-content track is capped
           style={{ maxWidth: TITLE_MAX_WIDTH }}
         >
           {titleEditable && !readOnly ? (
@@ -338,9 +349,9 @@ export function EditorShell(props: EditorShellViewProps) {
                   e.currentTarget.blur();
                 }
               }}
-              size={Math.max(4, Math.min(28, draft.length + 2))}
+              size={Math.max(4, Math.min(36, draft.length + 2))}
               className="min-w-0 shrink truncate rounded-[7px] border-0 bg-transparent px-1.5 py-0.5 outline-none transition-colors hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-subtle)]"
-              style={{ fontSize: 15, fontWeight: 600, letterSpacing: "-0.015em", color: "var(--ink-primary)", maxWidth: 360 }}
+              style={{ fontSize: 15, fontWeight: 600, letterSpacing: "-0.015em", color: "var(--ink-primary)", maxWidth: 420 }}
             />
           ) : (
             <span
@@ -373,19 +384,6 @@ export function EditorShell(props: EditorShellViewProps) {
           ) : null}
         </div>
 
-        <div
-          ref={setSlotEl}
-          data-editor-shell-slot="true"
-          className="app-no-drag flex h-full min-w-0 items-center gap-1"
-          // Single row that scrolls horizontally when the window is narrow; popovers live in the shell popover
-          // layer (outside this scroll container) so they are never clipped.
-          style={{ overflowX: "auto", overflowY: "hidden", scrollbarWidth: "none", overscrollBehaviorX: "contain" }}
-        >
-          {toolbar}
-          {/* Editors portal their tools here via <EditorShellToolbar> */}
-          <div ref={setToolbarSlot} className="contents" />
-        </div>
-
         <div className="app-no-drag flex shrink-0 items-center gap-0.5">
           <SaveIndicator save={save} onRetry={readOnly ? undefined : onRetrySave} />
           <Divider />
@@ -416,8 +414,33 @@ export function EditorShell(props: EditorShellViewProps) {
           <MoreMenu actions={moreActions} />
         </div>
       </header>
+      {/* Dedicated 38px hairline editor toolbar sub-bar: shown only when an editor mounts tools or passes toolbar */}
+      <div
+        data-editor-shell-toolbar-bar="true"
+        className={cn("flex shrink-0 items-center px-3", !hasToolbar && "hidden")}
+        style={{
+          height: EDITOR_SHELL_TOOLBAR_HEIGHT,
+          background: "var(--bg-canvas)",
+          borderBottom: "0.5px solid var(--edge-hairline)",
+        }}
+      >
+        <div
+          ref={setSlotEl}
+          data-editor-shell-slot="true"
+          className="app-no-drag no-scrollbar flex h-full min-w-0 flex-1 items-center gap-1"
+          // Full-width single row that scrolls horizontally on very narrow viewports; popovers live in the shell
+          // popover layer (outside this scroll container) so they are never clipped.
+          style={{ overflowX: "auto", overflowY: "hidden", scrollbarWidth: "none", overscrollBehaviorX: "contain" }}
+        >
+          {toolbar}
+          {/* Editors portal their tools here via <EditorShellToolbar> */}
+          <div ref={setToolbarSlot} className="contents" />
+        </div>
+      </div>
       <EditorShellPopoverLayerContext.Provider value={popoverLayer}>
-        <EditorShellToolbarSlotContext.Provider value={toolbarSlot}>{children}</EditorShellToolbarSlotContext.Provider>
+        <EditorShellToolbarPresenceContext.Provider value={registerToolbar}>
+          <EditorShellToolbarSlotContext.Provider value={toolbarSlot}>{children}</EditorShellToolbarSlotContext.Provider>
+        </EditorShellToolbarPresenceContext.Provider>
       </EditorShellPopoverLayerContext.Provider>
       {/* Tool popovers portal here: outside the scrolling slot, above the editor surface */}
       <div ref={setPopoverLayer} data-editor-shell-popover-layer="true" className="pointer-events-none absolute inset-0" style={{ zIndex: 60 }} />

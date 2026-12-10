@@ -13,6 +13,7 @@ import { useAppState } from "./state/AppStateContext.tsx";
 import { I18nProvider } from "./state/I18nContext.tsx";
 import { InboxView } from "./views/InboxView.tsx";
 import { MessagesView } from "./views/MessagesView.tsx";
+import { ModelLabView } from "./views/ModelLabView.tsx";
 import { Onboarding } from "./views/Onboarding.tsx";
 import {
   RemoteScreenControlModal,
@@ -22,7 +23,6 @@ import {
 const ContactsView = lazy(() => import("./views/ContactsView.tsx").then((m) => ({ default: m.ContactsView })));
 const DocsWorkspaceView = lazy(() => import("./views/DocsWorkspaceView.tsx").then((m) => ({ default: m.DocsWorkspaceView })));
 const MiniAppsView = lazy(() => import("./views/MiniAppsView.tsx").then((m) => ({ default: m.MiniAppsView })));
-const ModelLabView = lazy(() => import("./views/ModelLabView.tsx").then((m) => ({ default: m.ModelLabView })));
 const RoutinesView = lazy(() => import("./views/RoutinesView.tsx").then((m) => ({ default: m.RoutinesView })));
 const StudioView = lazy(() => import("./views/StudioView.tsx").then((m) => ({ default: m.StudioView })));
 
@@ -332,6 +332,12 @@ function AppShell() {
       <main className="flex flex-1 min-w-0 h-full overflow-hidden">
         {activeSection === "messages" ? <MessagesView /> : null}
         {activeSection === "inbox" ? <InboxView /> : null}
+        {activeSection === "modellab" ? (
+          <ModelLabView
+            pendingRun={pendingModelLabRun}
+            onConsumePendingRun={() => setPendingModelLabRun(null)}
+          />
+        ) : null}
         <Suspense
           fallback={
             <div className="flex flex-1 items-center justify-center" style={{ background: "var(--bg-canvas)" }}>
@@ -346,12 +352,6 @@ function AppShell() {
           {activeSection === "docs" ? <DocsWorkspaceView /> : null}
           {activeSection === "apps" ? <MiniAppsView /> : null}
           {activeSection === "routines" ? <RoutinesView /> : null}
-          {activeSection === "modellab" ? (
-            <ModelLabView
-              pendingRun={pendingModelLabRun}
-              onConsumePendingRun={() => setPendingModelLabRun(null)}
-            />
-          ) : null}
           {activeSection === "studio" ? <StudioView /> : null}
         </Suspense>
       </main>

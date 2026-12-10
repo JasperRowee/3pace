@@ -111,7 +111,7 @@ export interface DocsLeftTreeProps {
   activeFolderId?: string | null;
   onSelectFilter: (filter: DocsNavFilter) => void;
   onOpenFolder: (folder: MountedFolder) => void;
-  onDocCreated?: (docId: string) => void;
+  onDocCreated?: (docId: string, createdDoc?: DocItem) => void;
 }
 
 export function DocsLeftTree({
@@ -181,14 +181,14 @@ export function DocsLeftTree({
   const handleCreateDoc = async (kind: DocKind, title?: string) => {
     const payload = getDefaultDocCreatePayload(kind, title, activeProjectId);
     const created = await desktopApi.createDoc(payload);
-    await refreshSnapshot();
     if (created?.id) {
       if (onDocCreated) {
-        onDocCreated(created.id);
+        onDocCreated(created.id, created);
       } else {
         openDocInWorkspace(created.id);
       }
     }
+    void refreshSnapshot();
   };
 
   const handleUploadPdfFile = async (e: ChangeEvent<HTMLInputElement>) => {
@@ -204,14 +204,14 @@ export function DocsLeftTree({
         dataBase64,
         fileName: file.name,
       });
-      await refreshSnapshot();
       if (created?.id) {
         if (onDocCreated) {
-          onDocCreated(created.id);
+          onDocCreated(created.id, created);
         } else {
           openDocInWorkspace(created.id);
         }
       }
+      void refreshSnapshot();
     } catch {
       setFolderActionError("上传 PDF 失败，请重试");
     }

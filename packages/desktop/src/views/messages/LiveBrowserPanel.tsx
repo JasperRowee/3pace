@@ -187,6 +187,11 @@ export function LiveBrowserPanel({
 
   const useNativeWebview = IS_ELECTRON && renderMode === "native" && !activeBotName && !detached;
   const isSurfaceActive = useNativeWebview ? Boolean(webviewSrc || running) : running;
+
+  const webviewPartition = useMemo(() => {
+    const safeId = (activeProfileId || "default").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32) || "default";
+    return `persist:browser-${safeId}`;
+  }, [activeProfileId]);
   const showHeadedLoginBanner =
     !headedBannerDismissed &&
     (requiresHeadedLogin || isStrictOAuthUrl(currentUrl));
@@ -837,14 +842,20 @@ export function LiveBrowserPanel({
       {/* Top (flex-1): Clean, Unobstructed Screen Canvas or Native 60fps Electron <webview> */}
       {isSurfaceActive ? (
         useNativeWebview ? (
-          <div className="relative flex min-h-[210px] flex-1 flex-col overflow-hidden bg-white">
+          <div className="relative min-h-[260px] flex-1 overflow-hidden bg-white">
             <webview
               ref={webviewRef}
               src={webviewSrc || currentUrl || "https://www.google.com"}
-              partition="persist:3pace-browser"
+              partition={webviewPartition}
               useragent={CLEAN_CHROME_USER_AGENT}
-              allowpopups={true}
-              className="h-full w-full flex-1 bg-white"
+              style={{
+                position: "absolute",
+                inset: 0,
+                width: "100%",
+                height: "100%",
+                display: "inline-flex",
+                background: "#ffffff",
+              }}
             />
           </div>
         ) : (

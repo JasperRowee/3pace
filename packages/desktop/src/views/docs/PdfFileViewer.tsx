@@ -44,6 +44,18 @@ export function PdfFileViewer({ doc, readOnly = false }: PdfFileViewerProps) {
   const sizeLabel = formatPdfBytes(doc.pdfSizeBytes);
   const loading = state.status === "loading";
   const tooLarge = state.status === "too_large";
+  const errorDetail = state.status === "error" ? state.message?.trim() : undefined;
+  const handleDownloadPdf = () => {
+    if (!pdfUrl) return;
+    const dlUrl = pdfUrl.includes("?") ? `${pdfUrl}&download=1` : `${pdfUrl}?download=1`;
+    const a = document.createElement("a");
+    a.href = dlUrl;
+    a.download = fileName.toLowerCase().endsWith(".pdf") ? fileName : `${fileName}.pdf`;
+    a.style.display = "none";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  };
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden" style={{ background: "var(--bg-canvas)" }}>
       <EditorShellToolbar className="flex shrink-0 items-center justify-end gap-2 px-3 py-1.5" style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}>
@@ -55,7 +67,7 @@ export function PdfFileViewer({ doc, readOnly = false }: PdfFileViewerProps) {
         <button
           type="button"
           disabled={!pdfUrl}
-          onClick={() => pdfUrl && window.open(pdfUrl, "_blank", "noopener,noreferrer")}
+          onClick={handleDownloadPdf}
           className="tp-press inline-flex h-7 items-center gap-1.5 rounded-[7px] border-0 bg-transparent px-2.5 text-[12.5px] hover:bg-[var(--bg-subtle)] disabled:opacity-40"
           style={{ color: "var(--ink-secondary)" }}
         >
@@ -81,6 +93,14 @@ export function PdfFileViewer({ doc, readOnly = false }: PdfFileViewerProps) {
           <div style={{ fontSize: 12, color: "var(--ink-tertiary)", maxWidth: 340, lineHeight: 1.55 }}>
             {tooLarge ? "超过 200MB 的文件不在应用内渲染，以免占用过多内存。" : "请检查网络后重试，或重新上传 PDF 附件。"}
           </div>
+          {errorDetail ? (
+            <div
+              className="font-mono-code max-w-[420px] break-all rounded-[8px] px-2.5 py-1 text-[11px]"
+              style={{ background: "var(--bg-subtle)", color: "var(--ink-muted)", border: "0.5px solid var(--edge-hairline)" }}
+            >
+              {errorDetail}
+            </div>
+          ) : null}
           {pdfUrl && !tooLarge ? (
             <button
               type="button"

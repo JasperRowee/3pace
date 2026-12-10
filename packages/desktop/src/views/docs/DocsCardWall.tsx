@@ -1909,10 +1909,10 @@ export function DocsCardWall({
       parentId: currentFolderId,
       ...(selectedCategory ? { category: selectedCategory } : {}),
     });
-    await refreshSnapshot();
     if (created) {
       onOpenDoc(created);
     }
+    void refreshSnapshot();
   };
 
   /** Uploads one file into the current folder/category; throws a user-facing message on failure. */
@@ -2617,9 +2617,19 @@ export function DocsCardWall({
                     <h1 className="tp-title truncate" style={{ fontSize: 21, fontWeight: 600, lineHeight: 1.2 }}>
                       {headerTitle}
                     </h1>
-                    <span className="tp-tabular" style={{ fontSize: 12, color: "var(--ink-muted)" }}>
-                      {docs.length + folders.length}
-                    </span>
+                    {currentFolderId === null && !q && !selectedCategory && scopeDocs.length > docs.length ? (
+                      <span
+                        className="tp-tabular shrink-0"
+                        style={{ fontSize: 12, color: "var(--ink-muted)" }}
+                        title={`当前根目录 ${docs.length + folders.length} 项，含文件夹内共 ${scopeDocs.length} 份文件`}
+                      >
+                        根目录 {docs.length + folders.length} · 共 {scopeDocs.length} 份
+                      </span>
+                    ) : (
+                      <span className="tp-tabular shrink-0" style={{ fontSize: 12, color: "var(--ink-muted)" }}>
+                        {docs.length + folders.length}
+                      </span>
+                    )}
                   </div>
                   <p className="mt-1 truncate" style={{ fontSize: 12.5, color: "var(--ink-tertiary)", margin: 0 }}>
                     {headerSubtitle}

@@ -784,6 +784,27 @@ export function getDefaultDocCreatePayload(
 </html>`,
     };
   }
+  if (kind === "sheet") {
+    return {
+      title: defaultTitle,
+      kind: "sheet",
+      projectId: projectId ?? null,
+      visibility: "private",
+      sheets: [
+        {
+          id: "sheet-1",
+          title: "Sheet1",
+          frozenRows: 0,
+          frozenCols: 0,
+          colWidths: {},
+          rows: [
+            [{ raw: "" }, { raw: "" }],
+            [{ raw: "" }, { raw: "" }],
+          ],
+        },
+      ],
+    };
+  }
   return {
     title: defaultTitle,
     kind,

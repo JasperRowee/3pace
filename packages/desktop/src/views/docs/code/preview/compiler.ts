@@ -4,6 +4,7 @@
  * ever blocking the UI thread.
  */
 import type { PreviewDiagnostic } from "./sandboxDocument.ts";
+import CompileWorker from "./compile.worker.ts?worker&inline";
 
 export interface CompileRequest {
   id: number;
@@ -88,7 +89,10 @@ export function createPreviewCompiler(opts: { createWorker: () => CompilerWorker
   };
 }
 
-/** Production worker factory (Vite bundles `compile.worker.ts` as a module worker). */
+/** Production worker factory: Vite inlines `compile.worker.ts` as a Blob/data Worker (safe under Electron `file://`). */
 export function createBrowserCompilerWorker(): CompilerWorkerLike {
+  if (typeof CompileWorker === "function") {
+    return new CompileWorker() as unknown as CompilerWorkerLike;
+  }
   return new Worker(new URL("./compile.worker.ts", import.meta.url), { type: "module" }) as unknown as CompilerWorkerLike;
 }

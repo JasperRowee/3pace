@@ -179,6 +179,7 @@ export function DocsWorkspaceView() {
   const [shareOpen, setShareOpen] = useState(false);
   const [deletingDoc, setDeletingDoc] = useState(false);
   const [workspaceNotice, setWorkspaceNotice] = useState<{ tone: "err" | "info"; text: string } | null>(null);
+  const [optimisticCreatedDoc, setOptimisticCreatedDoc] = useState<DocItem | null>(null);
 
   const prevDocIdRef = useRef<string | null>(activeDocId);
   const titleTimerRef = useRef<number | null>(null);
@@ -213,8 +214,17 @@ export function DocsWorkspaceView() {
     prevDocIdRef.current = activeDocId;
   }, [activeDocId, activeLocalFile, snapshot.docs]);
 
+  useEffect(() => {
+    if (optimisticCreatedDoc && snapshot.docs.some((d) => d.id === optimisticCreatedDoc.id)) {
+      setOptimisticCreatedDoc(null);
+    }
+  }, [optimisticCreatedDoc, snapshot.docs]);
+
   const serverDoc =
     snapshot.docs.find((d) => d.id === activeDocId && !isFolderDoc(d)) ??
+    (optimisticCreatedDoc && optimisticCreatedDoc.id === activeDocId && !isFolderDoc(optimisticCreatedDoc)
+      ? optimisticCreatedDoc
+      : undefined) ??
     snapshot.docs.find((d) => !isFolderDoc(d)) ??
     snapshot.docs[0];
   const draft = useDocDraft(serverDoc?.id ?? "");
@@ -349,12 +359,13 @@ export function DocsWorkspaceView() {
       // design docs start as an empty vector scene (canonical JSONL), not the legacy starter HTML
       const payload = kind === "design" ? { ...base, content: newDesignContent() } : base;
       const created = await desktopApi.createDoc(payload);
-      await refreshSnapshot();
       if (created?.id) {
+        setOptimisticCreatedDoc(created);
         setOpenedFolderId(null);
         openDocInWorkspace(created.id);
         setInWall(false);
       }
+      void refreshSnapshot();
     },
     [openDocInWorkspace, refreshSnapshot],
   );
@@ -432,7 +443,8 @@ export function DocsWorkspaceView() {
   }, []);
 
   const handleOpenDocFromSidebar = useCallback(
-    (docId: string) => {
+    (docId: string, createdDoc?: DocItem) => {
+      if (createdDoc) setOptimisticCreatedDoc(createdDoc);
       setOpenedFolderId(null);
       openDocInWorkspace(docId);
       setInWall(false);
@@ -705,6 +717,9 @@ export function DocsWorkspaceView() {
               }
               if (doc.parentId?.trim()) {
                 setActiveDocFolderId(doc.parentId.trim());
+              }
+              if (!snapshot.docs.some((d) => d.id === doc.id)) {
+                setOptimisticCreatedDoc(doc);
               }
               setOpenedFolderId(null);
               setLeftTreeVisible(true);

@@ -3929,6 +3929,54 @@ export const desktopApi = {
     };
   },
 
+  async browserCookies(
+    roomId?: string,
+    profileId?: string,
+  ): Promise<{
+    ok: boolean;
+    cookies: Array<{
+      name: string;
+      value: string;
+      domain: string;
+      path: string;
+      secure?: boolean;
+      httpOnly?: boolean;
+      sameSite?: "no_restriction" | "lax" | "strict" | "unspecified";
+      expirationDate?: number;
+      url?: string;
+    }>;
+    count: number;
+    error?: string;
+  }> {
+    const params = new URLSearchParams();
+    if (roomId) params.set("roomId", roomId);
+    if (profileId) params.set("profileId", profileId);
+    const qs = params.toString();
+    const res = await reqJson<{
+      ok?: boolean;
+      cookies?: Array<{
+        name: string;
+        value: string;
+        domain: string;
+        path: string;
+        secure?: boolean;
+        httpOnly?: boolean;
+        sameSite?: "no_restriction" | "lax" | "strict" | "unspecified";
+        expirationDate?: number;
+        url?: string;
+      }>;
+      count?: number;
+      error?: string;
+    }>(`/api/browser/cookies${qs ? `?${qs}` : ""}`);
+    const cookies = Array.isArray(res.data?.cookies) ? res.data.cookies : [];
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      cookies,
+      count: typeof res.data?.count === "number" ? res.data.count : cookies.length,
+      error: res.data?.error ?? (!res.ok ? `获取浏览器登录态失败 (HTTP ${res.status})` : undefined),
+    };
+  },
+
   async browserCreateProfile(name: string): Promise<{
     ok: boolean;
     profile?: BrowserProfileInfo;

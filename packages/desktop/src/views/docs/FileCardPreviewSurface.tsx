@@ -1,6 +1,5 @@
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import type { DocItem } from "@3pace/shared";
-import { getPdfjs } from "./pdf/pdfjsRuntime.ts";
 
 export interface DocCardPreviewData {
   kind: string;
@@ -30,8 +29,6 @@ export type PreviewDocLike = DocItem & {
   pdfSizeBytes?: number | null;
 };
 
-const pdfThumbCache = new Map<string, string>();
-
 function formatBytesShort(bytes?: number): string {
   if (!bytes || bytes <= 0) return "";
   if (bytes < 1024) return `${bytes} B`;
@@ -51,7 +48,7 @@ function safeParseJson(raw?: string | null): Record<string, unknown> | null {
   }
 }
 
-/** Lazy first-page PDF thumbnail renderer with global memory cache */
+/** Crisp macOS QuickLook PDF thumbnail renderer with graceful card fallback */
 const PdfThumbPreview = memo(function PdfThumbPreview({
   url,
   title,
@@ -65,86 +62,37 @@ const PdfThumbPreview = memo(function PdfThumbPreview({
   metaDot: string;
   sizeText: string;
 }) {
-  const hostRef = useRef<HTMLDivElement | null>(null);
-  const [thumbUrl, setThumbUrl] = useState<string | null>(() => pdfThumbCache.get(url) ?? null);
-  const [visible, setVisible] = useState(() => pdfThumbCache.has(url));
-
-  useEffect(() => {
-    if (visible) return;
-    const el = hostRef.current;
-    if (!el || typeof IntersectionObserver === "undefined") {
-      setVisible(true);
-      return;
+  const thumbUrl = useMemo(() => {
+    const match = url.match(/^(https?:\/\/[^/]+)?\/api\/attachments\/([^/?#]+)/);
+    if (!match) return null;
+    const apiOrigin =
+      match[1] ??
+      (typeof window !== "undefined" && window.location.protocol === "file:"
+        ? "http://127.0.0.1:19300"
+        : "");
+    let attId = match[2]!;
+    try {
+      attId = decodeURIComponent(attId);
+    } catch {
+      // keep raw segment if malformed
     }
-    const io = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((e) => e.isIntersecting)) {
-          setVisible(true);
-          io.disconnect();
-        }
-      },
-      { rootMargin: "220px 0px" },
-    );
-    io.observe(el);
-    return () => io.disconnect();
-  }, [visible]);
+    return `${apiOrigin}/api/attachments/${encodeURIComponent(attId)}/thumb`;
+  }, [url]);
+
+  const [imgError, setImgError] = useState(false);
 
   useEffect(() => {
-    if (!visible || thumbUrl) return;
-    let cancelled = false;
-    void (async () => {
-      try {
-        const res = await fetch(url);
-        if (!res.ok) return;
-        const data = new Uint8Array(await res.arrayBuffer());
-        if (cancelled) return;
-        const pdfjs = await getPdfjs();
-        const task = pdfjs.getDocument({ data });
-        const pdf = await task.promise;
-        const destroyPdf = () => {
-          const maybeDestroy = (pdf as unknown as { destroy?: () => Promise<void> | void }).destroy;
-          if (typeof maybeDestroy === "function") void maybeDestroy.call(pdf);
-        };
-        if (cancelled) {
-          destroyPdf();
-          return;
-        }
-        const page = await pdf.getPage(1);
-        const baseViewport = page.getViewport({ scale: 1 });
-        const targetWidth = 320;
-        const scale = Math.min(1.5, Math.max(0.3, targetWidth / Math.max(1, baseViewport.width)));
-        const viewport = page.getViewport({ scale });
-        const canvas = document.createElement("canvas");
-        canvas.width = Math.max(1, Math.round(viewport.width));
-        canvas.height = Math.max(1, Math.round(viewport.height));
-        const ctx = canvas.getContext("2d");
-        if (ctx) {
-          ctx.fillStyle = "#FFFFFF";
-          ctx.fillRect(0, 0, canvas.width, canvas.height);
-          await page.render({ canvas, viewport }).promise;
-          const dataUrl = canvas.toDataURL("image/jpeg", 0.82);
-          pdfThumbCache.set(url, dataUrl);
-          if (!cancelled) setThumbUrl(dataUrl);
-        }
-        destroyPdf();
-      } catch {
-        // Keep clean fallback card on PDF load failure
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [visible, url, thumbUrl]);
+    setImgError(false);
+  }, [thumbUrl]);
 
   return (
-    <div
-      ref={hostRef}
-      className="relative flex h-[136px] w-full items-start justify-center overflow-hidden rounded-[15px] bg-[#F5F5F7] px-3 pt-2.5 transition-colors duration-200 group-hover:bg-[#EFEFF2]"
-    >
-      {thumbUrl ? (
+    <div className="relative flex h-[136px] w-full items-start justify-center overflow-hidden rounded-[15px] bg-[#F5F5F7] px-3 pt-2.5 transition-colors duration-200 group-hover:bg-[#EFEFF2]">
+      {thumbUrl && !imgError ? (
         <img
           src={thumbUrl}
           alt={title}
+          loading="lazy"
+          onError={() => setImgError(true)}
           className="h-full w-full rounded-t-[8px] bg-white object-cover object-top transition-transform duration-300 ease-out group-hover:scale-[1.02]"
           style={{ boxShadow: "0 4px 16px rgba(15, 23, 42, 0.08)" }}
         />

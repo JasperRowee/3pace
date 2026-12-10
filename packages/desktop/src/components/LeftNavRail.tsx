@@ -322,7 +322,7 @@ export function LeftNavRail() {
   const waitingCount = snapshot.needsYou.length;
   const inboxUnreadCount = useMemo(() => {
     const inbox = (snapshot as AppBootstrapSnapshot & { inbox?: InboxItemClient[] }).inbox ?? [];
-    const unreadInbox = inbox.filter((item) => !item.read || item.status === "pending").length;
+    const unreadInbox = inbox.filter((item) => !item.read).length;
     return (snapshot.needsYou ?? []).length + unreadInbox;
   }, [snapshot]);
   const menuOpen = Boolean(popoverPos);

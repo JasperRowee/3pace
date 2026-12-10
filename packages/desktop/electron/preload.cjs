@@ -22,6 +22,8 @@ const browserBridge = {
   browserUpdateSplitBounds: (payload) => ipcRenderer.invoke("threePace:browserUpdateSplitBounds", payload),
   browserDetachSplit: (payload) => ipcRenderer.invoke("threePace:browserDetachSplit", payload),
   browserPopoutWindow: (roomId) => ipcRenderer.invoke("threePace:browserPopoutWindow", roomId),
+  syncBrowserCookies: (partition, cookies) =>
+    ipcRenderer.invoke("threePace:syncBrowserCookies", partition, cookies),
 };
 
 const incomingShareBridge = {

@@ -2033,6 +2033,9 @@ export function ChatMailShell() {
     }
   }, []);
 
+  const [fullBodiesById, setFullBodiesById] = useState<Record<string, string>>({});
+  const fullBodyFetchedRef = useRef<Set<string>>(new Set());
+
   const activeConvRef = useRef<SenderConversation | null>(null);
   activeConvRef.current = activeConversation;
 
@@ -2045,6 +2048,33 @@ export function ChatMailShell() {
     if (!activeConversation || selectedKey === "3pace-system") return;
     void loadThreadsForConv(activeConversation);
   }, [selectedKey, activeConversation, loadThreadsForConv]);
+
+  // Lazily fetch full untruncated email bodies for items in the active conversation
+  useEffect(() => {
+    if (!activeConversation) return;
+    const missingIds = activeConversation.items
+      .map((item) => item.id)
+      .filter((id) => !(id in fullBodiesById) && !fullBodyFetchedRef.current.has(id));
+    if (missingIds.length === 0) return;
+
+    const batch = missingIds.slice(0, 60);
+    batch.forEach((id) => fullBodyFetchedRef.current.add(id));
+    void fetch(`${MAIL_API_ORIGIN}/api/inbox/bodies`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ids: batch }),
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { ok?: boolean; bodies?: Record<string, string> } | null) => {
+        if (!data?.bodies) return;
+        const incoming = data.bodies;
+        if (Object.keys(incoming).length === 0) return;
+        setFullBodiesById((prev) => ({ ...prev, ...incoming }));
+      })
+      .catch(() => {
+        batch.forEach((id) => fullBodyFetchedRef.current.delete(id));
+      });
+  }, [activeConversation, fullBodiesById]);
 
   // Mark unread items as read immediately when viewing a conversation OR 3pace-system
   useEffect(() => {
@@ -2136,7 +2166,8 @@ export function ChatMailShell() {
     // 1. 3pace Gmail items
     const orderedItems = [...activeConversation.items].reverse();
     for (const item of orderedItems) {
-      const info = extractEmailInfo(item);
+      const fullBody = fullBodiesById[item.id];
+      const info = extractEmailInfo(fullBody !== undefined ? { ...item, body: fullBody } : item);
       const threadMsgs = threadsByItem[item.id]?.messages ?? [];
       if (threadMsgs.length > 0) {
         for (const msg of threadMsgs) {
@@ -2231,7 +2262,7 @@ export function ChatMailShell() {
 
     list.sort((a, b) => a.timestampMs - b.timestampMs);
     return list;
-  }, [activeConversation, threadsByItem, collabEntries, streamFilter]);
+  }, [activeConversation, fullBodiesById, threadsByItem, collabEntries, streamFilter]);
 
   const visibleStream = useMemo(
     () =>

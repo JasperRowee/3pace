@@ -9,6 +9,8 @@ import { promisify } from "node:util";
 import { gzip as gzipCallback, gzipSync, inflateSync } from "node:zlib";
 
 const gzipAsync = promisify(gzipCallback);
+const execFileAsync = promisify(execFile);
+const attachmentThumbInflight = new Map<string, Promise<string | null>>();
 import type {
   AppBootstrapSnapshot,
   ReviewDiffItem,
@@ -1135,11 +1137,19 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
         // Track 8 · media bodies / reviews redacted for callers that may not read them
         const rawSnap = redactMediaForCaller({ ...filteredSnap, docs: (filteredSnap.docs ?? []).map((d) => withDocRev(d, bootRev)) }, mediaReadScope(store, req, url, remoteAccessCfg));
         const allWorkflowNetRuns = listWorkflowNetRuns(store);
+        const slimInbox = (rawSnap.inbox ?? []).map((item) => {
+          const rec = item as InboxItem & { body?: string };
+          if (typeof rec.body === "string" && rec.body.length > 600) {
+            return { ...rec, body: rec.body.slice(0, 600) };
+          }
+          return item;
+        });
         await sendJsonAsync(
           res,
           200,
           {
             ...rawSnap,
+            inbox: slimInbox,
             locale: i18nState.locale,
             languagePacks: i18nState.packs,
             assistantHeartbeat: loadAssistantHeartbeatConfig(store.dataDir),
@@ -1665,6 +1675,91 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
         if (!gate.ok) return sendJson(res, gate.status, gate.payload);
         const fonts = await cachedSystemFontFamilies();
         return sendJson(res, 200, { ok: true, families: fonts.families, truncated: fonts.truncated, cachedAt: fonts.at });
+      }
+      if ((method === "GET" || method === "HEAD") && (params = matchPath(pathname, "/api/attachments/:attId/thumb"))) {
+        const attId = params.attId!;
+        const gate = authorizeAttachmentRead(fcGuard, { attId });
+        if (!gate.ok) return sendJson(res, byteReadDenialStatus(gate.status), gate.payload);
+        const target = resolveAttachmentById(store.dataDir, attId);
+        if (!target) return sendJson(res, 404, { ok: false, error: "Attachment not found" });
+        const dl = authorizeArtifactDownload(store, target.storedName, resolveRequestActor(store.getSnapshotReadOnly(), req, url, remoteAccessCfg));
+        if (!dl.ok) return sendJson(res, dl.status, dl.body);
+
+        const srcFilePath = target.fullPath;
+        let srcStat: fs.Stats;
+        try {
+          srcStat = fs.statSync(srcFilePath);
+        } catch {
+          return sendJson(res, 404, { ok: false, error: "Attachment not found" });
+        }
+
+        const safeId = attId.replace(/[^A-Za-z0-9_-]/g, "_");
+        const thumbsDir = path.join(store.dataDir, "thumbs");
+        const cachedThumbPath = path.join(thumbsDir, `${safeId}.png`);
+
+        let readyThumbPath: string | null = null;
+        try {
+          if (fs.existsSync(cachedThumbPath)) {
+            const thumbStat = fs.statSync(cachedThumbPath);
+            if (thumbStat.isFile() && thumbStat.size > 0 && thumbStat.mtimeMs >= srcStat.mtimeMs) {
+              readyThumbPath = cachedThumbPath;
+            }
+          }
+        } catch {
+          readyThumbPath = null;
+        }
+
+        if (!readyThumbPath) {
+          if (process.platform !== "darwin") {
+            return sendJson(res, 404, { ok: false, error: "Thumbnail unavailable" });
+          }
+          const inflightKey = `${store.dataDir}:${safeId}`;
+          let job = attachmentThumbInflight.get(inflightKey);
+          if (!job) {
+            job = (async (): Promise<string | null> => {
+              try {
+                fs.mkdirSync(thumbsDir, { recursive: true });
+                await execFileAsync("qlmanage", ["-t", "-s", "480", "-o", thumbsDir, srcFilePath], {
+                  timeout: 10_000,
+                });
+                const generatedPath = path.join(thumbsDir, `${path.basename(srcFilePath)}.png`);
+                if (fs.existsSync(generatedPath)) {
+                  fs.renameSync(generatedPath, cachedThumbPath);
+                }
+                if (fs.existsSync(cachedThumbPath) && fs.statSync(cachedThumbPath).size > 0) {
+                  return cachedThumbPath;
+                }
+                return null;
+              } catch {
+                return null;
+              }
+            })();
+            attachmentThumbInflight.set(inflightKey, job);
+            void job.finally(() => {
+              if (attachmentThumbInflight.get(inflightKey) === job) {
+                attachmentThumbInflight.delete(inflightKey);
+              }
+            });
+          }
+          readyThumbPath = await job;
+        }
+
+        if (!readyThumbPath || !fs.existsSync(readyThumbPath)) {
+          return sendJson(res, 404, { ok: false, error: "Thumbnail unavailable" });
+        }
+
+        const thumbStat = fs.statSync(readyThumbPath);
+        res.writeHead(200, {
+          "Content-Type": "image/png",
+          "Content-Length": String(thumbStat.size),
+          "Cache-Control": "public, max-age=86400",
+        });
+        if (method === "HEAD") {
+          res.end();
+        } else {
+          fs.createReadStream(readyThumbPath).pipe(res);
+        }
+        return;
       }
       if ((method === "GET" || method === "HEAD") && (params = matchPath(pathname, "/api/attachments/:attId/:filename"))) {
         // identity / attachment ACL first (Track 9), then ONE resolution decides the file: it is authorized as an
@@ -3504,6 +3599,27 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
         return;
       }
 
+      if (method === "POST" && pathname === "/api/inbox/bodies") {
+        const rawIds = Array.isArray(body.ids) ? body.ids : [];
+        const idSet = new Set(
+          rawIds
+            .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+            .slice(0, 60),
+        );
+        const bodies: Record<string, string> = {};
+        if (idSet.size > 0) {
+          const inboxList = store.getSnapshot().inbox ?? [];
+          for (const item of inboxList) {
+            if (!idSet.has(item.id)) continue;
+            const rec = item as InboxItem & { body?: string };
+            if (typeof rec.body === "string") {
+              bodies[item.id] = rec.body;
+            }
+          }
+        }
+        sendJson(res, 200, { ok: true, bodies });
+        return;
+      }
       if (method === "POST" && pathname === "/api/inbox/mark-all-read") {
         sendJson(res, 200, p2pMiniApp.sync.markAllInboxRead());
         return;

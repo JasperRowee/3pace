@@ -148,6 +148,9 @@ export function LiveBrowserPanel({
   const [stopping, setStopping] = useState(false);
   const [togglingDetach, setTogglingDetach] = useState(false);
   const [openingHeadedChrome, setOpeningHeadedChrome] = useState(false);
+  const [syncingCookies, setSyncingCookies] = useState(false);
+  const [headedLoginActive, setHeadedLoginActive] = useState(false);
+  const [cookieSyncNotice, setCookieSyncNotice] = useState<string | null>(null);
   const [renderMode, setRenderMode] = useState<"native" | "canvas">(
     IS_ELECTRON ? "native" : "canvas",
   );
@@ -192,9 +195,13 @@ export function LiveBrowserPanel({
     const safeId = (activeProfileId || "default").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32) || "default";
     return `persist:browser-${safeId}`;
   }, [activeProfileId]);
+  const canSyncCookies =
+    IS_ELECTRON &&
+    typeof (window.threePace?.syncBrowserCookies ?? window.threePaceDesktop?.syncBrowserCookies) ===
+      "function";
   const showHeadedLoginBanner =
     !headedBannerDismissed &&
-    (requiresHeadedLogin || isStrictOAuthUrl(currentUrl));
+    (headedLoginActive || requiresHeadedLogin || isStrictOAuthUrl(currentUrl));
 
   const hasActiveBotTurnInRoom = useMemo(() => {
     if (!roomId) return false;
@@ -604,10 +611,120 @@ export function LiveBrowserPanel({
       }
       return;
     }
-    if (!running) return;
+    if (action === "select_tab" && extra?.tabId) {
+      const target = tabs.find((t) => t.id === extra.tabId);
+      if (target) {
+        setTabs((prev) => prev.map((t) => ({ ...t, active: t.id === extra.tabId })));
+        if (target.url) {
+          setCurrentUrl(target.url);
+          if (!urlFocusedRef.current) setUrlInput(target.url);
+          if (useNativeWebview && target.url !== "about:blank") {
+            setWebviewSrc(target.url);
+            try {
+              void webviewRef.current?.loadURL(target.url);
+            } catch {
+              // ignore
+            }
+          }
+        }
+        if (target.title) setCurrentTitle(target.title);
+      }
+    }
+    if (!running) {
+      if (action === "new_tab" && useNativeWebview) {
+        const nextUrl = normalizeNavUrl(extra?.url || "https://www.google.com");
+        const nextId = `local-tab-${Date.now()}`;
+        setTabs((prev) => [
+          ...prev.map((t) => ({ ...t, active: false })),
+          { id: nextId, title: "新标签页", url: nextUrl, active: true, botName: null },
+        ]);
+        setCurrentUrl(nextUrl);
+        if (!urlFocusedRef.current) setUrlInput(nextUrl);
+        setWebviewSrc(nextUrl);
+        try {
+          void webviewRef.current?.loadURL(nextUrl);
+        } catch {
+          // ignore
+        }
+      }
+      return;
+    }
     const res = await desktopApi.browserAction({ roomId, action, ...extra });
     applyStatusResponse(res);
+    if (
+      useNativeWebview &&
+      res.ok &&
+      (action === "select_tab" || action === "new_tab" || action === "close_tab") &&
+      res.url &&
+      res.url !== "about:blank"
+    ) {
+      setWebviewSrc(res.url);
+      try {
+        void webviewRef.current?.loadURL(res.url);
+      } catch {
+        // ignore
+      }
+    }
     if (!res.ok && res.error) setError(res.error);
+  };
+
+  const handleCloseTab = async (tabId: string) => {
+    setError(null);
+    const idx = tabs.findIndex((t) => t.id === tabId);
+    if (idx !== -1) {
+      const remaining = tabs.filter((t) => t.id !== tabId);
+      if (remaining.length === 0) {
+        setTabs([]);
+        setCurrentUrl("");
+        setCurrentTitle("");
+        setUrlInput("https://www.google.com");
+        if (useNativeWebview) {
+          setWebviewSrc(null);
+        }
+      } else {
+        const closedWasActive = Boolean(tabs[idx]?.active);
+        const nextIdx = Math.min(idx, remaining.length - 1);
+        const nextTabs = closedWasActive
+          ? remaining.map((t, i) => ({ ...t, active: i === nextIdx }))
+          : remaining;
+        setTabs(nextTabs);
+        if (closedWasActive) {
+          const nextActive = nextTabs[nextIdx];
+          if (nextActive) {
+            const nextUrl =
+              nextActive.url && nextActive.url !== "about:blank"
+                ? nextActive.url
+                : "https://www.google.com";
+            setCurrentUrl(nextActive.url || "");
+            setCurrentTitle(nextActive.title || "");
+            if (!urlFocusedRef.current) {
+              setUrlInput(nextActive.url || "");
+            }
+            if (useNativeWebview) {
+              setWebviewSrc(nextUrl);
+              try {
+                void webviewRef.current?.loadURL(nextUrl);
+              } catch {
+                // src prop handles load
+              }
+            }
+          }
+        }
+      }
+    }
+    if (running) {
+      const res = await desktopApi.browserAction({ roomId, action: "close_tab", tabId });
+      applyStatusResponse(res);
+      if (useNativeWebview && res.ok && res.url && res.url !== "about:blank") {
+        setWebviewSrc(res.url);
+        try {
+          void webviewRef.current?.loadURL(res.url);
+        } catch {
+          // ignore
+        }
+      }
+      if (!res.ok && res.error) setError(res.error);
+    }
   };
 
   const handleToggleDetach = async () => {
@@ -650,18 +767,66 @@ export function LiveBrowserPanel({
     if (openingHeadedChrome) return;
     setOpeningHeadedChrome(true);
     setError(null);
+    setCookieSyncNotice(null);
     try {
       const targetUrl = normalizeNavUrl(currentUrl || urlInput || "https://www.google.com");
       const res = await desktopApi.openLiveBrowserHeaded(roomId, targetUrl, activeProfileId);
       if (res.ok) {
         applyStatusResponse(res);
-        setRequiresHeadedLogin(false);
-        setHeadedLoginTip(null);
+        setHeadedLoginActive(true);
+        setHeadedBannerDismissed(false);
+        setHeadedLoginTip("已在真实 Chrome 中打开登录页，完成登录后点击「同步登录态」即可回到内置浏览器");
       } else if (res.error) {
         setError(res.error);
       }
     } finally {
       setOpeningHeadedChrome(false);
+    }
+  };
+
+  const handleSyncCookiesFromChrome = async () => {
+    if (syncingCookies) return;
+    const syncFn = window.threePace?.syncBrowserCookies ?? window.threePaceDesktop?.syncBrowserCookies;
+    if (typeof syncFn !== "function") {
+      setError("当前环境不支持 Cookie 同步");
+      return;
+    }
+    setSyncingCookies(true);
+    setError(null);
+    setCookieSyncNotice(null);
+    try {
+      const res = await desktopApi.browserCookies(roomId, activeProfileId);
+      if (!res.ok) {
+        setError(res.error || "未能从真实 Chrome 读取登录态，请确认已打开真实 Chrome 登录窗口");
+        return;
+      }
+      if (res.cookies.length === 0) {
+        setError("尚未检测到新的登录 Cookie，请先在真实 Chrome 中完成登录");
+        return;
+      }
+      const importedRes = await syncFn(webviewPartition, res.cookies);
+      if (!importedRes.ok) {
+        setError(importedRes.error || "导入登录态到内置浏览器失败");
+        return;
+      }
+      setHeadedLoginActive(false);
+      setRequiresHeadedLogin(false);
+      setHeadedLoginTip(null);
+      setCookieSyncNotice(`已同步 ${importedRes.imported} 条登录态并刷新`);
+      if (IS_ELECTRON) {
+        setRenderMode("native");
+        const target = normalizeNavUrl(currentUrl || urlInput || "https://www.google.com");
+        setWebviewSrc(target);
+        try {
+          if (webviewRef.current) {
+            webviewRef.current.reload();
+          }
+        } catch {
+          // ignore
+        }
+      }
+    } finally {
+      setSyncingCookies(false);
     }
   };
 
@@ -835,7 +1000,7 @@ export function LiveBrowserPanel({
     }
   };
 
-  const showTabOrBotBar = running && (tabs.length >= 2 || Boolean(activeBotName));
+  const showTabOrBotBar = (running || isSurfaceActive) && (tabs.length >= 2 || Boolean(activeBotName));
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -1055,6 +1220,22 @@ export function LiveBrowserPanel({
             </span>
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
+            {canSyncCookies ? (
+              <button
+                type="button"
+                disabled={syncingCookies}
+                onClick={() => void handleSyncCookiesFromChrome()}
+                className="tp-press inline-flex h-[22px] shrink-0 cursor-pointer items-center gap-1 rounded-[5px] bg-transparent px-2 text-[10.5px] font-medium text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                style={{ border: "0.5px solid var(--edge-hairline)" }}
+              >
+                {syncingCookies ? (
+                  <Loader2 size={10.5} className="animate-spin" />
+                ) : (
+                  <RotateCw size={10} />
+                )}
+                <span>同步登录态</span>
+              </button>
+            ) : null}
             <button
               type="button"
               disabled={openingHeadedChrome}
@@ -1070,13 +1251,37 @@ export function LiveBrowserPanel({
             </button>
             <button
               type="button"
-              onClick={() => setHeadedBannerDismissed(true)}
+              onClick={() => {
+                setHeadedBannerDismissed(true);
+                setHeadedLoginActive(false);
+              }}
               aria-label="关闭登录提示"
               className="shrink-0 cursor-pointer border-0 bg-transparent p-0 text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
             >
               <X size={11} />
             </button>
           </div>
+        </div>
+      ) : null}
+
+      {cookieSyncNotice ? (
+        <div
+          className="flex shrink-0 items-center justify-between gap-2 px-2.5 py-1 text-[11px]"
+          style={{
+            borderTop: "0.5px solid var(--edge-hairline)",
+            background: "color-mix(in srgb, var(--status-online) 10%, transparent)",
+            color: "var(--ink-primary)",
+          }}
+        >
+          <span className="truncate">{cookieSyncNotice}</span>
+          <button
+            type="button"
+            onClick={() => setCookieSyncNotice(null)}
+            aria-label="关闭同步提示"
+            className="shrink-0 cursor-pointer border-0 bg-transparent p-0 text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+          >
+            <X size={11} />
+          </button>
         </div>
       ) : null}
 
@@ -1130,28 +1335,41 @@ export function LiveBrowserPanel({
             {tabs.map((tab) => (
               <div
                 key={tab.id}
+                role="tab"
+                tabIndex={0}
+                aria-selected={Boolean(tab.active)}
                 onClick={() => void sendSimpleAction("select_tab", { tabId: tab.id })}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    void sendSimpleAction("select_tab", { tabId: tab.id });
+                  }
+                }}
                 className={cn(
-                  "group inline-flex h-[21px] max-w-[116px] shrink-0 cursor-pointer items-center gap-1 rounded-[5px] px-1.5 text-[10.5px] transition-colors",
+                  "group inline-flex h-[21px] max-w-[132px] shrink-0 cursor-pointer items-center gap-1 rounded-[5px] px-1.5 text-[10.5px] transition-colors",
                   tab.active
                     ? "bg-[var(--bg-subtle)] font-medium text-[var(--ink-primary)]"
                     : "text-[var(--ink-tertiary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]",
                 )}
               >
                 <span className="truncate">{tab.title || tab.url || "新标签页"}</span>
-                {tabs.length > 1 ? (
-                  <button
-                    type="button"
-                    aria-label="关闭标签页"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void sendSimpleAction("close_tab", { tabId: tab.id });
-                    }}
-                    className="inline-flex h-3.5 w-3.5 shrink-0 cursor-pointer items-center justify-center rounded border-0 bg-transparent text-[var(--ink-muted)] opacity-0 hover:text-[var(--ink-primary)] group-hover:opacity-100"
-                  >
-                    <X size={9.5} />
-                  </button>
-                ) : null}
+                <button
+                  type="button"
+                  aria-label="关闭标签页"
+                  title="关闭标签页"
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    void handleCloseTab(tab.id);
+                  }}
+                  className={cn(
+                    "inline-flex h-3.5 w-3.5 shrink-0 cursor-pointer items-center justify-center rounded border-0 bg-transparent text-[var(--ink-muted)] transition-opacity hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
+                    tab.active ? "opacity-70 hover:opacity-100" : "opacity-0 group-hover:opacity-100",
+                  )}
+                >
+                  <X size={9.5} />
+                </button>
               </div>
             ))}
 

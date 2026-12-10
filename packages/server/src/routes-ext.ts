@@ -126,6 +126,7 @@ import {
   captureLiveBrowserScreenshot,
   createBrowserProfile,
   dispatchLiveBrowserAction,
+  getLiveBrowserCookies,
   getLiveBrowserStatus,
   launchLiveBrowser,
   listBrowserProfiles,
@@ -2011,6 +2012,16 @@ export async function handleExtendedGetRoute(
   if (cleanPath === "/api/browser/profiles") {
     const roomId = (searchParams ?? query)?.get("roomId") || undefined;
     const res = await listBrowserProfiles(roomId);
+    return { handled: true, status: res.ok ? 200 : 400, payload: res };
+  }
+  if (cleanPath === "/api/browser/cookies") {
+    const qs = searchParams ?? query;
+    const roomId = qs?.get("roomId") || undefined;
+    const profileId = qs?.get("profileId") || undefined;
+    const res = await getLiveBrowserCookies({
+      ...(roomId ? { roomId } : {}),
+      ...(profileId ? { profileId } : {}),
+    });
     return { handled: true, status: res.ok ? 200 : 400, payload: res };
   }
 

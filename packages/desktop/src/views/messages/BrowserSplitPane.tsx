@@ -470,6 +470,40 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
     if (!res.ok && res.error) setError(res.error);
   };
 
+  const handleCloseTab = async (tabId: string) => {
+    setError(null);
+    const idx = tabs.findIndex((t) => t.id === tabId);
+    if (idx !== -1) {
+      const remaining = tabs.filter((t) => t.id !== tabId);
+      if (remaining.length === 0) {
+        setTabs([]);
+        setCurrentUrl("");
+        setCurrentTitle("");
+        if (!urlFocusedRef.current) setUrlInput("https://www.google.com");
+      } else {
+        const closedWasActive = Boolean(tabs[idx]?.active);
+        const nextIdx = Math.min(idx, remaining.length - 1);
+        const nextTabs = closedWasActive
+          ? remaining.map((t, i) => ({ ...t, active: i === nextIdx }))
+          : remaining;
+        setTabs(nextTabs);
+        if (closedWasActive) {
+          const nextActive = nextTabs[nextIdx];
+          if (nextActive) {
+            setCurrentUrl(nextActive.url || "");
+            setCurrentTitle(nextActive.title || "");
+            if (!urlFocusedRef.current) setUrlInput(nextActive.url || "");
+          }
+        }
+      }
+    }
+    if (running) {
+      const res = await desktopApi.browserAction({ roomId, action: "close_tab", tabId });
+      applyStatusResponse(res);
+      if (!res.ok && res.error) setError(res.error);
+    }
+  };
+
   const handleSelectProfile = async (profileId: string) => {
     setActiveProfileId(profileId);
     setProfileMenuOpen(false);
@@ -681,7 +715,16 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
             tabs.map((tab) => (
               <div
                 key={tab.id}
+                role="tab"
+                tabIndex={0}
+                aria-selected={Boolean(tab.active)}
                 onClick={() => void sendSimpleAction("select_tab", { tabId: tab.id })}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    void sendSimpleAction("select_tab", { tabId: tab.id });
+                  }
+                }}
                 className={cn(
                   "group inline-flex h-[24px] max-w-[156px] shrink-0 cursor-pointer items-center gap-1.5 rounded-[6px] px-2 text-[11px] transition-colors",
                   tab.active
@@ -691,19 +734,23 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
               >
                 <Globe size={11} strokeWidth={1.75} className="shrink-0 opacity-65" />
                 <span className="truncate">{tab.title || tab.url || "新标签页"}</span>
-                {tabs.length > 1 ? (
-                  <button
-                    type="button"
-                    aria-label="关闭标签页"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void sendSimpleAction("close_tab", { tabId: tab.id });
-                    }}
-                    className="inline-flex h-3.5 w-3.5 shrink-0 cursor-pointer items-center justify-center rounded border-0 bg-transparent text-[var(--ink-muted)] opacity-0 hover:text-[var(--ink-primary)] group-hover:opacity-100"
-                  >
-                    <X size={9.5} />
-                  </button>
-                ) : null}
+                <button
+                  type="button"
+                  aria-label="关闭标签页"
+                  title="关闭标签页"
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    void handleCloseTab(tab.id);
+                  }}
+                  className={cn(
+                    "inline-flex h-3.5 w-3.5 shrink-0 cursor-pointer items-center justify-center rounded border-0 bg-transparent text-[var(--ink-muted)] transition-opacity hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
+                    tab.active ? "opacity-70 hover:opacity-100" : "opacity-0 group-hover:opacity-100",
+                  )}
+                >
+                  <X size={9.5} />
+                </button>
               </div>
             ))
           ) : (

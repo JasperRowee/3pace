@@ -16,6 +16,26 @@ export interface PrintToPdfResult {
   error?: string;
 }
 
+export interface BrowserSyncCookie {
+  name: string;
+  value: string;
+  domain: string;
+  path: string;
+  secure?: boolean;
+  httpOnly?: boolean;
+  sameSite?: "no_restriction" | "lax" | "strict" | "unspecified";
+  expirationDate?: number;
+  url?: string;
+}
+
+export interface SyncBrowserCookiesResult {
+  ok: boolean;
+  imported: number;
+  failed: number;
+  total?: number;
+  error?: string;
+}
+
 export interface BrowserSplitBoundsRect {
   x: number;
   y: number;
@@ -80,6 +100,10 @@ export interface ThreePaceElectronBridge {
   ) => Promise<{ ok?: boolean; error?: string }>;
   browserDetachSplit?: (payload: { roomId?: string }) => Promise<{ ok?: boolean; error?: string }>;
   browserPopoutWindow?: (payload: { roomId?: string }) => Promise<{ ok?: boolean; error?: string }>;
+  syncBrowserCookies?: (
+    partition: string,
+    cookies: BrowserSyncCookie[],
+  ) => Promise<SyncBrowserCookiesResult>;
   onIncomingShare?: (listener: (payload: IncomingSharePayload) => void) => () => void;
   consumePendingShares?: () => Promise<IncomingSharePayload[]>;
 }
@@ -95,6 +119,10 @@ export interface ThreePaceDesktopBridge {
   ) => Promise<{ ok: boolean; error?: string }>;
   getMacPermissions?: () => Promise<Record<string, unknown>>;
   promptMacPermission?: (permissionId: string) => Promise<Record<string, unknown>>;
+  syncBrowserCookies?: (
+    partition: string,
+    cookies: BrowserSyncCookie[],
+  ) => Promise<SyncBrowserCookiesResult>;
 }
 
 export interface ElectronWebviewElement extends HTMLElement {

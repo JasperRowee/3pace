@@ -1683,16 +1683,46 @@ export async function dispatchLiveBrowserAction(
       }
 
       case "close_tab": {
+        const targetsBefore = await fetchCdpTargets(state.port);
         const tabId = String(payload.tabId ?? roomActiveTargetId.get(normRoom) ?? state.activeTargetId ?? "").trim();
         if (!tabId) throw new Error("close_tab 需要 tabId");
-        await sendCdp("Target.closeTarget", { targetId: tabId });
+        if (targetsBefore.length <= 1) {
+          // Reset single remaining tab to blank instead of killing Chrome process
+          tabBotNames.delete(tabId);
+          roomBotName.delete(normRoom);
+          await sendCdp("Page.navigate", { url: "about:blank" }).catch(() => {});
+          await new Promise((r) => setTimeout(r, 100));
+          break;
+        }
+        const closingIdx = targetsBefore.findIndex((t) => t.id === tabId);
+        const remaining = targetsBefore.filter((t) => t.id !== tabId);
+        const nextPreferred =
+          remaining[Math.min(Math.max(closingIdx, 0), remaining.length - 1)] ?? remaining[0];
+
+        // Use HTTP /json/close/<targetId> first so closing the active target never fails with WS disconnect
+        let closedViaHttp = false;
+        try {
+          const closeRes = await fetch(`http://127.0.0.1:${state.port}/json/close/${encodeURIComponent(tabId)}`, {
+            signal: AbortSignal.timeout(2500),
+          });
+          closedViaHttp = closeRes.ok;
+        } catch {
+          closedViaHttp = false;
+        }
+        if (!closedViaHttp) {
+          await sendCdp("Target.closeTarget", { targetId: tabId }).catch(() => {});
+        }
         tabBotNames.delete(tabId);
         if (state.activeTargetId === tabId) {
           closeWebSocket();
           state.activeTargetId = null;
         }
         if (roomActiveTargetId.get(normRoom) === tabId) {
-          roomActiveTargetId.delete(normRoom);
+          if (nextPreferred) {
+            roomActiveTargetId.set(normRoom, nextPreferred.id);
+          } else {
+            roomActiveTargetId.delete(normRoom);
+          }
         }
         await new Promise((r) => setTimeout(r, 150));
         await ensureConnectedPage(normRoom).catch(() => {});
@@ -1983,6 +2013,115 @@ export async function openLiveBrowserHeaded(
   }
 
   return await buildStatus(inferredDataDir, normRoom);
+}
+
+export interface LiveBrowserCookie {
+  name: string;
+  value: string;
+  domain: string;
+  path: string;
+  secure?: boolean;
+  httpOnly?: boolean;
+  sameSite?: "no_restriction" | "lax" | "strict" | "unspecified";
+  expirationDate?: number;
+  url?: string;
+}
+
+export interface LiveBrowserCookiesResponse {
+  ok: boolean;
+  cookies: LiveBrowserCookie[];
+  count: number;
+  roomId: string;
+  profileId: string;
+  source?: "chrome_cdp" | "electron";
+  error?: string;
+}
+
+function mapCdpSameSite(raw?: unknown): LiveBrowserCookie["sameSite"] {
+  const s = typeof raw === "string" ? raw.toLowerCase() : "";
+  if (s === "none" || s === "no_restriction") return "no_restriction";
+  if (s === "lax") return "lax";
+  if (s === "strict") return "strict";
+  return "unspecified";
+}
+
+export async function getLiveBrowserCookies(opts?: {
+  roomId?: string;
+  profileId?: string;
+}): Promise<LiveBrowserCookiesResponse> {
+  const normRoom = normalizeRoomId(opts?.roomId);
+  const profileId = opts?.profileId?.trim() || state.profileId || getRoomProfileId(normRoom);
+
+  // Primary: active Chrome CDP instance (including real headed Chrome launched for OAuth login)
+  if (isProcessAlive() && state.port) {
+    try {
+      await ensureConnectedPage(normRoom);
+      let rawCookies: Array<Record<string, unknown>> = [];
+      try {
+        const res = await sendCdp("Network.getAllCookies", {}, 6000);
+        if (Array.isArray(res.cookies)) {
+          rawCookies = res.cookies as Array<Record<string, unknown>>;
+        }
+      } catch {
+        const fallbackRes = await sendCdp("Storage.getCookies", {}, 6000);
+        if (Array.isArray(fallbackRes.cookies)) {
+          rawCookies = fallbackRes.cookies as Array<Record<string, unknown>>;
+        }
+      }
+
+      const cookies: LiveBrowserCookie[] = [];
+      for (const c of rawCookies) {
+        const name = typeof c.name === "string" ? c.name : "";
+        const value = typeof c.value === "string" ? c.value : "";
+        const domain = typeof c.domain === "string" ? c.domain.trim() : "";
+        const cookiePath = typeof c.path === "string" && c.path.trim() ? c.path.trim() : "/";
+        if (!name || !domain) continue;
+        const secure = Boolean(c.secure);
+        const host = domain.replace(/^\./, "");
+        const url = `${secure ? "https" : "http"}://${host}${cookiePath}`;
+        const expires = typeof c.expires === "number" && Number.isFinite(c.expires) && c.expires > 0 ? c.expires : undefined;
+        cookies.push({
+          name,
+          value,
+          domain,
+          path: cookiePath,
+          secure,
+          httpOnly: Boolean(c.httpOnly),
+          sameSite: mapCdpSameSite(c.sameSite),
+          ...(expires !== undefined ? { expirationDate: expires } : {}),
+          url,
+        });
+      }
+
+      return {
+        ok: true,
+        cookies,
+        count: cookies.length,
+        roomId: normRoom,
+        profileId,
+        source: "chrome_cdp",
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        cookies: [],
+        count: 0,
+        roomId: normRoom,
+        profileId,
+        source: "chrome_cdp",
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  return {
+    ok: false,
+    cookies: [],
+    count: 0,
+    roomId: normRoom,
+    profileId,
+    error: "当前没有运行中的真实 Chrome 登录窗口，请先点击「真实 Chrome 登录」完成登录",
+  };
 }
 
 export async function stopLiveBrowser(opts?: { roomId?: string }): Promise<{ ok: true; stopped: boolean }> {

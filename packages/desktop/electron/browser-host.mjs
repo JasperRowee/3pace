@@ -82,6 +82,9 @@ export function validateBrowserUrl(raw) {
   return { ok: true, url: parsed.toString() };
 }
 
+export const GOOGLE_AUTH_FIREFOX_UA =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:133.0) Gecko/20100101 Firefox/133.0";
+
 function stripElectronUserAgent(rawUa) {
   const cleaned = String(rawUa || "")
     .replace(/\s*Electron\/[^\s]+/gi, "")
@@ -92,6 +95,57 @@ function stripElectronUserAgent(rawUa) {
     cleaned ||
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
   );
+}
+
+/** @type {Set<string>} */
+const globallyConfiguredBrowserPartitions = new Set();
+/** @type {Map<string, string>} */
+const globallyConfiguredPartitionUAs = new Map();
+
+function isGoogleAccountsHost(rawUrl) {
+  if (typeof rawUrl !== "string" || !rawUrl) return false;
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase();
+    return host === "accounts.google.com" || host.endsWith(".accounts.google.com");
+  } catch {
+    return false;
+  }
+}
+
+export function configureBrowserPartitionSession(partition) {
+  const normalized =
+    typeof partition === "string" && partition.trim() ? partition.trim() : `persist:browser-${DEFAULT_PROFILE_ID}`;
+  const ses = session.fromPartition(normalized);
+  if (!globallyConfiguredBrowserPartitions.has(normalized)) {
+    globallyConfiguredBrowserPartitions.add(normalized);
+    const cleanUa = stripElectronUserAgent(ses.getUserAgent());
+    ses.setUserAgent(cleanUa);
+    globallyConfiguredPartitionUAs.set(normalized, cleanUa);
+
+    ses.webRequest.onBeforeSendHeaders((details, callback) => {
+      const headers = { ...details.requestHeaders };
+      if (isGoogleAccountsHost(details.url)) {
+        for (const key of Object.keys(headers)) {
+          if (/^sec-ch-ua/i.test(key) || /^x-requested-with$/i.test(key) || /^user-agent$/i.test(key)) {
+            delete headers[key];
+          }
+        }
+        headers["User-Agent"] = GOOGLE_AUTH_FIREFOX_UA;
+      } else {
+        for (const key of Object.keys(headers)) {
+          if (/^user-agent$/i.test(key) && typeof headers[key] === "string" && /Electron\/|3pace\//i.test(headers[key])) {
+            headers[key] = stripElectronUserAgent(headers[key]);
+          }
+        }
+      }
+      callback({ requestHeaders: headers });
+    });
+  }
+  return {
+    partition: normalized,
+    session: ses,
+    userAgent: globallyConfiguredPartitionUAs.get(normalized) || stripElectronUserAgent(ses.getUserAgent()),
+  };
 }
 
 function createDefaultStore() {
@@ -265,18 +319,10 @@ export function createBrowserHost({
   function configurePartition(profileId) {
     const safeId = sanitizeProfileId(profileId) || DEFAULT_PROFILE_ID;
     const partition = `persist:browser-${safeId}`;
-    const ses = session.fromPartition(partition);
-    if (!configuredPartitions.has(partition)) {
-      configuredPartitions.add(partition);
-      const cleanUa = stripElectronUserAgent(ses.getUserAgent());
-      ses.setUserAgent(cleanUa);
-      partitionUserAgents.set(partition, cleanUa);
-    }
-    return {
-      partition,
-      session: ses,
-      userAgent: partitionUserAgents.get(partition) || stripElectronUserAgent(ses.getUserAgent()),
-    };
+    const configured = configureBrowserPartitionSession(partition);
+    configuredPartitions.add(partition);
+    partitionUserAgents.set(partition, configured.userAgent);
+    return configured;
   }
 
   function getRoomContentBounds(room) {

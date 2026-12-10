@@ -15,12 +15,13 @@ import {
   dialog,
   ipcMain,
   screen,
+  session,
   ShareMenu,
   shell,
   systemPreferences,
   webContents,
 } from "electron";
-import { createBrowserHost, isBrowserHostWindow } from "./browser-host.mjs";
+import { configureBrowserPartitionSession, createBrowserHost, isBrowserHostWindow } from "./browser-host.mjs";
 import { createHeadlessMiniAppPool } from "./miniapp-pool.mjs";
 import { fencePrintSession, pdfPrintWebPreferences } from "./pdf-print-isolation.mjs";
 
@@ -2031,6 +2032,88 @@ function registerIpcHandlers() {
     return browserHost.detachRoom(typeof roomId === "object" && roomId !== null ? roomId.roomId : roomId);
   });
 
+  ipcMain.handle("threePace:syncBrowserCookies", async (_event, partition, cookies) => {
+    const part = typeof partition === "string" ? partition.trim() : "";
+    if (!part || (!part.startsWith("persist:browser-") && part !== "persist:3pace-browser")) {
+      return { ok: false, imported: 0, failed: 0, error: "Invalid browser partition" };
+    }
+    if (!Array.isArray(cookies)) {
+      return { ok: false, imported: 0, failed: 0, error: "Cookies must be an array" };
+    }
+    try {
+      const { session: ses } = configureBrowserPartitionSession(part);
+      let imported = 0;
+      let failed = 0;
+      for (const c of cookies) {
+        if (!c || typeof c !== "object") {
+          failed += 1;
+          continue;
+        }
+        const name = typeof c.name === "string" ? c.name : "";
+        const value = typeof c.value === "string" ? c.value : "";
+        const rawDomain = typeof c.domain === "string" ? c.domain.trim() : "";
+        const cookiePath = typeof c.path === "string" && c.path.trim() ? c.path.trim() : "/";
+        if (!name || (!rawDomain && typeof c.url !== "string")) {
+          failed += 1;
+          continue;
+        }
+        const isHostPrefix = name.startsWith("__Host-");
+        const isSecurePrefix = name.startsWith("__Secure-");
+        const sameSiteRaw = typeof c.sameSite === "string" ? c.sameSite.toLowerCase() : "";
+        let sameSite = "unspecified";
+        if (sameSiteRaw === "no_restriction" || sameSiteRaw === "none") sameSite = "no_restriction";
+        else if (sameSiteRaw === "lax") sameSite = "lax";
+        else if (sameSiteRaw === "strict") sameSite = "strict";
+
+        const secure = Boolean(c.secure) || isHostPrefix || isSecurePrefix || sameSite === "no_restriction";
+        const host = rawDomain.replace(/^\./, "");
+        let targetUrl = typeof c.url === "string" && /^https?:\/\//i.test(c.url.trim()) ? c.url.trim() : "";
+        if (!targetUrl && host) {
+          targetUrl = `${secure ? "https" : "http"}://${host}${isHostPrefix ? "/" : cookiePath}`;
+        }
+        if (secure && targetUrl.startsWith("http://")) {
+          targetUrl = `https://${targetUrl.slice("http://".length)}`;
+        }
+        if (!targetUrl) {
+          failed += 1;
+          continue;
+        }
+
+        const details = {
+          url: targetUrl,
+          name,
+          value,
+          path: isHostPrefix ? "/" : cookiePath,
+          secure,
+          httpOnly: Boolean(c.httpOnly),
+          sameSite,
+        };
+        // Host-only cookies (no leading dot, or __Host- prefix) must omit `domain` in Electron cookies.set
+        if (!isHostPrefix && rawDomain.startsWith(".")) {
+          details.domain = rawDomain;
+        }
+        if (typeof c.expirationDate === "number" && Number.isFinite(c.expirationDate) && c.expirationDate > 0) {
+          details.expirationDate = c.expirationDate;
+        }
+        try {
+          await ses.cookies.set(details);
+          imported += 1;
+        } catch {
+          failed += 1;
+        }
+      }
+      await ses.cookies.flushStore().catch(() => {});
+      return { ok: true, imported, failed, total: cookies.length };
+    } catch (err) {
+      return {
+        ok: false,
+        imported: 0,
+        failed: cookies.length,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  });
+
   ipcMain.handle("threePace:consumePendingShares", async () => {
     return pendingIncomingShares.splice(0, pendingIncomingShares.length);
   });
@@ -2134,6 +2217,11 @@ async function createMainWindowImpl() {
     webPreferences.contextIsolation = true;
     webPreferences.sandbox = true;
 
+    const partition = typeof params?.partition === "string" ? params.partition.trim() : "";
+    if (partition.startsWith("persist:browser-") || partition === "persist:3pace-browser") {
+      configureBrowserPartitionSession(partition);
+    }
+
     const src = typeof params?.src === "string" ? params.src.trim() : "";
     if (src && src !== "about:blank") {
       const parsed = parseUrlSafe(src);
@@ -2229,6 +2317,12 @@ if (!gotSingleInstanceLock) {
   });
 
   app.whenReady().then(() => {
+    try {
+      configureBrowserPartitionSession("persist:browser-default");
+      configureBrowserPartitionSession("persist:3pace-browser");
+    } catch {
+      // ignore session pre-warm errors
+    }
     try {
       app.setAsDefaultProtocolClient("threepace");
     } catch (err) {

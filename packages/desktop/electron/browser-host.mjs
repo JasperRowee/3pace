@@ -121,25 +121,6 @@ export function configureBrowserPartitionSession(partition) {
     const cleanUa = stripElectronUserAgent(ses.getUserAgent());
     ses.setUserAgent(cleanUa);
     globallyConfiguredPartitionUAs.set(normalized, cleanUa);
-
-    ses.webRequest.onBeforeSendHeaders((details, callback) => {
-      const headers = { ...details.requestHeaders };
-      if (isGoogleAccountsHost(details.url)) {
-        for (const key of Object.keys(headers)) {
-          if (/^sec-ch-ua/i.test(key) || /^x-requested-with$/i.test(key) || /^user-agent$/i.test(key)) {
-            delete headers[key];
-          }
-        }
-        headers["User-Agent"] = GOOGLE_AUTH_FIREFOX_UA;
-      } else {
-        for (const key of Object.keys(headers)) {
-          if (/^user-agent$/i.test(key) && typeof headers[key] === "string" && /Electron\/|3pace\//i.test(headers[key])) {
-            headers[key] = stripElectronUserAgent(headers[key]);
-          }
-        }
-      }
-      callback({ requestHeaders: headers });
-    });
   }
   return {
     partition: normalized,

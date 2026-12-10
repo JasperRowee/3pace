@@ -1634,7 +1634,7 @@ export async function handleExtendedMutationRoute(
     const importAll = body.all !== false;
     const days = typeof body.days === "number" && body.days > 0 ? Math.max(1, Math.min(3650, body.days)) : 0;
     const maxTotal = Math.max(50, Math.min(2000, Number(body.maxTotal ?? body.limit) || (importAll ? 500 : 100)));
-    const pageSize = Math.min(100, maxTotal);
+    const pageSize = Math.min(50, maxTotal);
     try {
       const cfg = loadComposioConfig(store);
       const gmailSlots = (cfg.accountSlots ?? []).filter(
@@ -1728,7 +1728,7 @@ export async function handleExtendedMutationRoute(
         const targetAccountId = acc.connectedAccountId || acc.id || undefined;
         let pageToken: string | null = null;
         let hasMore = true;
-        while (hasMore && fetched.length < maxTotal && pagesFetched < 25) {
+        while (hasMore && fetched.length < maxTotal && pagesFetched < 40) {
           pagesFetched += 1;
           const args: Record<string, unknown> = {
             query,

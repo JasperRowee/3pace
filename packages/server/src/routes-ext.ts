@@ -1633,7 +1633,7 @@ export async function handleExtendedMutationRoute(
   if (method === "POST" && pathname === "/api/inbox/import-history") {
     const importAll = body.all !== false;
     const days = typeof body.days === "number" && body.days > 0 ? Math.max(1, Math.min(3650, body.days)) : 0;
-    const maxTotal = Math.max(50, Math.min(2000, Number(body.maxTotal ?? body.limit) || (importAll ? 500 : 100)));
+    const maxTotal = Math.max(50, Math.min(5000, Number(body.maxTotal ?? body.limit) || (importAll ? 2000 : 100)));
     const pageSize = Math.min(50, maxTotal);
     try {
       const cfg = loadComposioConfig(store);
@@ -1721,17 +1721,38 @@ export async function handleExtendedMutationRoute(
       }> = [];
 
       const seenMsgIds = new Set<string>();
-      const query = !importAll && days > 0 ? `-in:trash -in:spam newer_than:${days}d` : "-in:trash -in:spam";
+      const baseQuery = !importAll && days > 0 ? `-in:trash -in:spam newer_than:${days}d` : "-in:trash -in:spam";
       let pagesFetched = 0;
+      let cursorShifts = 0;
 
       for (const acc of accountsToQuery) {
         const targetAccountId = acc.connectedAccountId || acc.id || undefined;
         let pageToken: string | null = null;
+        let beforeCursorSec: number | null =
+          typeof body.beforeSec === "number" && Number.isFinite(body.beforeSec) && body.beforeSec > 0
+            ? Math.floor(body.beforeSec)
+            : null;
+        let oldestFetchedTs = Number.POSITIVE_INFINITY;
+        let justShiftedCursor = false;
         let hasMore = true;
-        while (hasMore && fetched.length < maxTotal && pagesFetched < 40) {
+
+        const tryShiftDateCursor = (): boolean => {
+          if (!Number.isFinite(oldestFetchedTs) || oldestFetchedTs <= 0) return false;
+          // Shift cursor to 1 second before the oldest fetched message (or step back 60s if stuck on same second)
+          const nextSec = Math.floor(oldestFetchedTs / 1000);
+          if (beforeCursorSec !== null && nextSec >= beforeCursorSec) return false;
+          beforeCursorSec = nextSec;
+          pageToken = null;
+          justShiftedCursor = true;
+          cursorShifts += 1;
+          return true;
+        };
+
+        while (hasMore && fetched.length < maxTotal && pagesFetched < 100) {
           pagesFetched += 1;
+          const activeQuery = beforeCursorSec !== null ? `${baseQuery} before:${beforeCursorSec}` : baseQuery;
           const args: Record<string, unknown> = {
-            query,
+            query: activeQuery,
             max_results: Math.min(pageSize, maxTotal - fetched.length),
             include_payload: true,
             ...(pageToken ? { page_token: pageToken } : {}),
@@ -1743,23 +1764,30 @@ export async function handleExtendedMutationRoute(
             args,
             targetAccountId,
           ).catch(() => ({ ok: false, data: null }));
-          if (!res.ok) break;
+          if (!res.ok) {
+            if (!justShiftedCursor && tryShiftDateCursor()) continue;
+            break;
+          }
           const { list, nextPageToken } = unwrapPage(res.data);
-          if (list.length === 0) break;
+          if (list.length === 0) {
+            if (!justShiftedCursor && tryShiftDateCursor()) continue;
+            break;
+          }
 
           let addedThisPage = 0;
           for (const m of list) {
             const labelIds = Array.isArray(m.labelIds) ? m.labelIds.map((l) => String(l).toUpperCase()) : [];
             if (labelIds.includes("TRASH") || labelIds.includes("SPAM")) continue;
             const msgId = String(m.messageId ?? m.id ?? "").trim();
+            const payloadObj = m.payload && typeof m.payload === "object" ? (m.payload as Record<string, unknown>) : null;
+            const headers = payloadObj?.headers ?? m.headers;
+            const ts = parseTs(m.messageTimestamp ?? m.internalDate ?? m.date ?? extractHeaderVal(headers, "date"));
+            if (ts > 0 && ts < oldestFetchedTs) oldestFetchedTs = ts;
             if (!msgId || seenMsgIds.has(msgId)) continue;
             seenMsgIds.add(msgId);
             addedThisPage += 1;
 
-            const payloadObj = m.payload && typeof m.payload === "object" ? (m.payload as Record<string, unknown>) : null;
-            const headers = payloadObj?.headers ?? m.headers;
             const previewObj = m.preview && typeof m.preview === "object" ? (m.preview as Record<string, unknown>) : null;
-
             const from = String(m.sender ?? (typeof m.from === "string" ? m.from : "") ?? extractHeaderVal(headers, "from") ?? "").trim() || "Email";
             const to = String(m.to ?? extractHeaderVal(headers, "to") ?? "").trim() || undefined;
             const subject = String(m.subject ?? m.title ?? extractHeaderVal(headers, "subject") ?? "(无主题)").trim();
@@ -1773,7 +1801,6 @@ export async function handleExtendedMutationRoute(
               (typeof m.body === "string" && m.body.trim() ? m.body.trim() : "") ||
               plainBody ||
               snippet;
-            const ts = parseTs(m.messageTimestamp ?? m.internalDate ?? m.date ?? extractHeaderVal(headers, "date"));
 
             fetched.push({
               msgId,
@@ -1789,10 +1816,17 @@ export async function handleExtendedMutationRoute(
             });
           }
 
-          if (!nextPageToken || nextPageToken === pageToken || addedThisPage === 0) {
+          if (addedThisPage === 0) {
+            if (!justShiftedCursor && tryShiftDateCursor()) continue;
             hasMore = false;
-          } else {
+          } else if (nextPageToken && nextPageToken !== pageToken) {
+            justShiftedCursor = false;
             pageToken = nextPageToken;
+          } else if (list.length >= Math.min(pageSize, maxTotal - fetched.length) && tryShiftDateCursor()) {
+            // Composio omitted nextPageToken despite returning a full page — continue with before:<oldestTs> cursor
+            continue;
+          } else {
+            hasMore = false;
           }
         }
       }
@@ -1841,10 +1875,19 @@ export async function handleExtendedMutationRoute(
         inbox.sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
       });
 
+      const oldestTs = fetched.reduce((min, em) => (em.ts > 0 && em.ts < min ? em.ts : min), Number.POSITIVE_INFINITY);
       return {
         handled: true,
         status: 200,
-        payload: { ok: true, pagesFetched, fetchedCount: fetched.length, importedCount, skippedCount },
+        payload: {
+          ok: true,
+          pagesFetched,
+          cursorShifts,
+          fetchedCount: fetched.length,
+          importedCount,
+          skippedCount,
+          oldestAt: Number.isFinite(oldestTs) ? new Date(oldestTs).toISOString() : null,
+        },
       };
     } catch (err) {
       return {

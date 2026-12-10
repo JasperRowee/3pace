@@ -1256,7 +1256,7 @@ export function ChatMailShell() {
       const res = await fetch(mailApiUrl("/api/inbox/import-history"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ all: true, maxTotal: 500 }),
+        body: JSON.stringify({ all: true, maxTotal: 2000 }),
       });
       const data = (await res.json()) as {
         ok?: boolean;

@@ -394,8 +394,8 @@ export async function runScriptRoutine(
         },
       };
       inbox.unshift(item);
-      if (inbox.length > 200) {
-        inbox.length = 200;
+      if (inbox.length > 5000) {
+        inbox.length = 5000;
       }
       return structuredClone(item);
     });

@@ -260,7 +260,7 @@ export async function executeRoutineNow(
         metadata: { routineId: routine.id, routineName: routine.name, notifyTarget: effectiveNotifyTarget },
       };
       inbox.unshift(item);
-      if (inbox.length > 200) inbox.length = 200;
+      if (inbox.length > 5000) inbox.length = 5000;
     };
 
     if (effectiveNotifyTarget === "owner_only") {

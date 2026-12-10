@@ -2756,7 +2756,7 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
               createdAt: now,
               metadata: { notifyTarget: notifyTarget ?? "owner_only" },
             });
-            if (inbox.length > 200) inbox.length = 200;
+            if (inbox.length > 5000) inbox.length = 5000;
           };
 
           if (notifyTarget === "owner_only") {
@@ -5095,8 +5095,8 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
             },
           });
           (snap.inbox ??= []).unshift(nextItem);
-          if (snap.inbox.length > 200) {
-            snap.inbox.length = 200;
+          if (snap.inbox.length > 5000) {
+            snap.inbox.length = 5000;
           }
           return structuredClone(nextItem);
         });

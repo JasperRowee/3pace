@@ -22,7 +22,7 @@ export const ASSISTANT_HEARTBEAT_FILENAME = "assistant-heartbeat.json";
 export const EMAIL_WORKFLOW_TRIGGERS_LOG_FILENAME = "email-workflow-triggers.json";
 
 const HEARTBEAT_TICK_INTERVAL_MS = 60_000;
-const MAX_INBOX_ITEMS = 200;
+const MAX_INBOX_ITEMS = 5000;
 const MAX_EMAIL_TRIGGER_EVENTS = 100;
 
 export interface HeartbeatCustomCheck {

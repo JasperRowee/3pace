@@ -573,13 +573,13 @@ function ThreePaceSystemMark({ size = 44 }: { size?: number }) {
 
 /** Auto-resizing sandboxed HTML bubble frame */
 function HtmlEmailBubbleFrame({ html, id }: { html: string; id: string }) {
-  const [height, setHeight] = useState(190);
+  const [height, setHeight] = useState(220);
 
   useEffect(() => {
     const onMsg = (e: MessageEvent) => {
       const d = e.data as { __mailFrameId?: string; height?: number } | null;
       if (d?.__mailFrameId === id && typeof d.height === "number" && d.height > 40) {
-        setHeight(Math.min(720, Math.max(110, Math.ceil(d.height) + 8)));
+        setHeight(Math.min(6000, Math.max(110, Math.ceil(d.height) + 16)));
       }
     };
     window.addEventListener("message", onMsg);
@@ -587,7 +587,7 @@ function HtmlEmailBubbleFrame({ html, id }: { html: string; id: string }) {
   }, [id]);
 
   const wrappedDoc = useMemo(() => {
-    const resizer = `<style>html,body{margin:0!important;padding:0!important;background:#ffffff!important;overflow-x:hidden!important;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif!important;}img{max-width:100%!important;height:auto!important;}table{max-width:100%!important;}</style><script>(function(){function send(){var h=Math.max(document.body?document.body.scrollHeight:0,document.documentElement?document.documentElement.scrollHeight:0);parent.postMessage({__mailFrameId:${JSON.stringify(id)},height:h},"*");}window.addEventListener("load",send);setTimeout(send,80);setTimeout(send,360);if(typeof ResizeObserver!=="undefined"){new ResizeObserver(send).observe(document.documentElement);}})();</script>`;
+    const resizer = `<style>html,body{margin:0!important;padding:12px 16px!important;background:#ffffff!important;overflow-x:auto!important;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif!important;}img{max-width:100%!important;height:auto!important;}</style><script>(function(){function send(){var h=Math.max(document.body?document.body.scrollHeight:0,document.documentElement?document.documentElement.scrollHeight:0);parent.postMessage({__mailFrameId:${JSON.stringify(id)},height:h},"*");}window.addEventListener("load",send);setTimeout(send,80);setTimeout(send,360);setTimeout(send,1000);if(typeof ResizeObserver!=="undefined"){new ResizeObserver(send).observe(document.documentElement);}})();</script>`;
     if (/<\/head>/i.test(html)) {
       return html.replace(/<\/head>/i, `${resizer}</head>`);
     }
@@ -605,7 +605,6 @@ function HtmlEmailBubbleFrame({ html, id }: { html: string; id: string }) {
         border: "none",
         display: "block",
         background: "#ffffff",
-        borderRadius: 10,
       }}
     />
   );
@@ -657,7 +656,6 @@ export function ChatMailShell() {
 
   // Per-bubble UI state
   const [forcePlainByBubble, setForcePlainByBubble] = useState<Record<string, boolean>>({});
-  const [expandedQuotes, setExpandedQuotes] = useState<Record<string, boolean>>({});
 
   // Editable draft bubble local overrides + sending state
   const [draftEdits, setDraftEdits] = useState<
@@ -1258,16 +1256,23 @@ export function ChatMailShell() {
       const res = await fetch(mailApiUrl("/api/inbox/import-history"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ days: 30, limit: 60 }),
+        body: JSON.stringify({ all: true, maxTotal: 500 }),
       });
-      const data = (await res.json()) as { ok?: boolean; importedCount?: number; skippedCount?: number; fetchedCount?: number; error?: string };
+      const data = (await res.json()) as {
+        ok?: boolean;
+        pagesFetched?: number;
+        importedCount?: number;
+        skippedCount?: number;
+        fetchedCount?: number;
+        error?: string;
+      };
       if (data.ok) {
         await refreshSnapshot();
         const msg =
           (data.importedCount ?? 0) > 0
-            ? `已导入 ${data.importedCount} 封近 30 天历史邮件`
+            ? `已导入 ${data.importedCount} 封历史邮件（共拉取 ${data.fetchedCount ?? data.importedCount} 封）`
             : (data.fetchedCount ?? 0) > 0
-              ? `历史邮件已是最新（${data.fetchedCount} 封已存在）`
+              ? `全部历史邮件已是最新（${data.fetchedCount} 封已存在）`
               : "未拉取到新的历史邮件，请确认 Gmail 已连接";
         setImportNotice(msg);
       } else {
@@ -1320,7 +1325,7 @@ export function ChatMailShell() {
                 type="button"
                 onClick={() => void handleImportHistory()}
                 disabled={importingHistory}
-                title="通过 Composio 导入近 30 天历史邮件"
+                title="通过 Composio 导入全部历史邮件"
                 className="tp-press inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] disabled:opacity-50"
               >
                 {importingHistory ? (
@@ -1848,7 +1853,7 @@ export function ChatMailShell() {
 
             {/* Unified Chronological Stream (External HTML Emails + Internal @Bot Collab + Editable AI Drafts) */}
             <div className="flex-1 overflow-y-auto px-6 pt-16 pb-6">
-              <div className="mx-auto flex max-w-[780px] flex-col gap-5">
+              <div className="mx-auto flex max-w-[960px] flex-col gap-5">
                 {unifiedStream.map((node, idx) => {
                   /* -------- 1. EXTERNAL EMAIL BUBBLES -------- */
                   if (node.kind === "email") {
@@ -1860,10 +1865,10 @@ export function ChatMailShell() {
                     );
                     const hasHtml = Boolean(parsed.htmlDoc);
                     const showHtml = hasHtml && !forcePlainByBubble[node.id];
+                    const fullPlainText = [parsed.mainText, parsed.quotedText].filter(Boolean).join("\n\n");
                     const prevNode = idx > 0 ? unifiedStream[idx - 1] : null;
                     const prevSubject = prevNode?.kind === "email" ? prevNode.subject : null;
                     const showSubjectChip = node.subject && node.subject !== prevSubject;
-                    const quoteOpen = Boolean(expandedQuotes[node.id]);
 
                     if (node.isSent) {
                       return (
@@ -1881,7 +1886,7 @@ export function ChatMailShell() {
                               </div>
                             )}
                             <div className="whitespace-pre-wrap break-words">
-                              {parsed.mainText || node.rawBody}
+                              {fullPlainText || node.rawBody}
                             </div>
                             <div className="mt-1.5 flex items-center justify-end gap-1.5 text-[10.5px] text-emerald-900/60">
                               <Check size={10.5} />
@@ -1909,7 +1914,7 @@ export function ChatMailShell() {
 
                         <div
                           className="min-w-0 flex-1"
-                          style={{ maxWidth: showHtml ? "min(660px, 92%)" : "min(620px, 86%)" }}
+                          style={{ maxWidth: showHtml ? "min(860px, 96%)" : "min(760px, 92%)" }}
                         >
                           <div className="mb-1 flex items-center justify-between gap-2 px-1">
                             <div className="flex min-w-0 items-center gap-2">
@@ -1931,7 +1936,7 @@ export function ChatMailShell() {
                                 className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full border-0 bg-transparent px-1.5 py-0.5 text-[10.5px] text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
                               >
                                 <Code2 size={10.5} />
-                                <span>{showHtml ? "纯文本" : "HTML"}</span>
+                                <span>{showHtml ? "切纯文字" : "看原文"}</span>
                               </button>
                             )}
                           </div>
@@ -1944,38 +1949,13 @@ export function ChatMailShell() {
                             }}
                           >
                             {showHtml && parsed.htmlDoc ? (
-                              <div className="p-2">
-                                <HtmlEmailBubbleFrame html={parsed.htmlDoc} id={node.id} />
-                              </div>
+                              <HtmlEmailBubbleFrame html={parsed.htmlDoc} id={node.id} />
                             ) : (
                               <div className="px-4 py-3 text-[13.5px] leading-[1.7] text-[var(--ink-primary)]">
-                                {parsed.mainText ? (
-                                  <Markdown text={parsed.mainText} />
+                                {fullPlainText ? (
+                                  <Markdown text={fullPlainText} />
                                 ) : (
                                   <span className="text-[var(--ink-muted)]">（无正文内容）</span>
-                                )}
-
-                                {parsed.quotedText && (
-                                  <div className="mt-2.5">
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        setExpandedQuotes((p) => ({ ...p, [node.id]: !quoteOpen }))
-                                      }
-                                      className="inline-flex cursor-pointer items-center gap-1 rounded-md border-0 bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] text-[var(--ink-muted)]"
-                                    >
-                                      {quoteOpen ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
-                                      <span>{quoteOpen ? "收起历史引用" : "展开历史引用"}</span>
-                                    </button>
-                                    {quoteOpen && (
-                                      <div
-                                        className="mt-2 border-l-2 pl-3 text-[12px] leading-[1.6] text-[var(--ink-muted)] whitespace-pre-wrap"
-                                        style={{ borderColor: "var(--edge-hairline)" }}
-                                      >
-                                        {parsed.quotedText}
-                                      </div>
-                                    )}
-                                  </div>
                                 )}
                               </div>
                             )}

@@ -1631,8 +1631,10 @@ export async function handleExtendedMutationRoute(
   }
 
   if (method === "POST" && pathname === "/api/inbox/import-history") {
-    const days = Math.max(1, Math.min(365, Number(body.days) || 30));
-    const limit = Math.max(10, Math.min(100, Number(body.limit) || 50));
+    const importAll = body.all !== false;
+    const days = typeof body.days === "number" && body.days > 0 ? Math.max(1, Math.min(3650, body.days)) : 0;
+    const maxTotal = Math.max(50, Math.min(2000, Number(body.maxTotal ?? body.limit) || (importAll ? 500 : 100)));
+    const pageSize = Math.min(100, maxTotal);
     try {
       const cfg = loadComposioConfig(store);
       const gmailSlots = (cfg.accountSlots ?? []).filter(
@@ -1676,15 +1678,22 @@ export async function handleExtendedMutationRoute(
         return "";
       };
 
-      const unwrapList = (raw: unknown): Array<Record<string, unknown>> => {
-        if (!raw || typeof raw !== "object") return [];
+      const unwrapPage = (raw: unknown): { list: Array<Record<string, unknown>>; nextPageToken: string | null } => {
+        if (!raw || typeof raw !== "object") return { list: [], nextPageToken: null };
         const obj = raw as Record<string, unknown>;
         const d = obj.data && typeof obj.data === "object" ? (obj.data as Record<string, unknown>) : obj;
+        const nextTokRaw = d.nextPageToken ?? d.next_page_token ?? obj.nextPageToken ?? obj.next_page_token;
+        const nextPageToken = typeof nextTokRaw === "string" && nextTokRaw.trim() ? nextTokRaw.trim() : null;
         const candidates = [d.messages, d.emails, d.items, d.results, obj.messages, obj.emails, obj.items];
         for (const c of candidates) {
-          if (Array.isArray(c)) return c.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === "object"));
+          if (Array.isArray(c)) {
+            return {
+              list: c.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === "object")),
+              nextPageToken,
+            };
+          }
         }
-        return [];
+        return { list: [], nextPageToken };
       };
 
       const parseTs = (val: unknown): number => {
@@ -1712,54 +1721,79 @@ export async function handleExtendedMutationRoute(
       }> = [];
 
       const seenMsgIds = new Set<string>();
+      const query = !importAll && days > 0 ? `-in:trash -in:spam newer_than:${days}d` : "-in:trash -in:spam";
+      let pagesFetched = 0;
+
       for (const acc of accountsToQuery) {
         const targetAccountId = acc.connectedAccountId || acc.id || undefined;
-        const res = await executeComposioAppTool(
-          store,
-          "gmail",
-          "GMAIL_FETCH_EMAILS",
-          { query: `-in:trash -in:spam newer_than:${days}d`, max_results: limit, include_payload: true },
-          targetAccountId,
-        ).catch(() => ({ ok: false, data: null }));
-        if (!res.ok) continue;
-        for (const m of unwrapList(res.data)) {
-          const labelIds = Array.isArray(m.labelIds) ? m.labelIds.map((l) => String(l).toUpperCase()) : [];
-          if (labelIds.includes("TRASH") || labelIds.includes("SPAM")) continue;
-          const msgId = String(m.messageId ?? m.id ?? "").trim();
-          if (!msgId || seenMsgIds.has(msgId)) continue;
-          seenMsgIds.add(msgId);
+        let pageToken: string | null = null;
+        let hasMore = true;
+        while (hasMore && fetched.length < maxTotal && pagesFetched < 25) {
+          pagesFetched += 1;
+          const args: Record<string, unknown> = {
+            query,
+            max_results: Math.min(pageSize, maxTotal - fetched.length),
+            include_payload: true,
+            ...(pageToken ? { page_token: pageToken } : {}),
+          };
+          const res = await executeComposioAppTool(
+            store,
+            "gmail",
+            "GMAIL_FETCH_EMAILS",
+            args,
+            targetAccountId,
+          ).catch(() => ({ ok: false, data: null }));
+          if (!res.ok) break;
+          const { list, nextPageToken } = unwrapPage(res.data);
+          if (list.length === 0) break;
 
-          const payloadObj = m.payload && typeof m.payload === "object" ? (m.payload as Record<string, unknown>) : null;
-          const headers = payloadObj?.headers ?? m.headers;
-          const previewObj = m.preview && typeof m.preview === "object" ? (m.preview as Record<string, unknown>) : null;
+          let addedThisPage = 0;
+          for (const m of list) {
+            const labelIds = Array.isArray(m.labelIds) ? m.labelIds.map((l) => String(l).toUpperCase()) : [];
+            if (labelIds.includes("TRASH") || labelIds.includes("SPAM")) continue;
+            const msgId = String(m.messageId ?? m.id ?? "").trim();
+            if (!msgId || seenMsgIds.has(msgId)) continue;
+            seenMsgIds.add(msgId);
+            addedThisPage += 1;
 
-          const from = String(m.sender ?? (typeof m.from === "string" ? m.from : "") ?? extractHeaderVal(headers, "from") ?? "").trim() || "Email";
-          const to = String(m.to ?? extractHeaderVal(headers, "to") ?? "").trim() || undefined;
-          const subject = String(m.subject ?? m.title ?? extractHeaderVal(headers, "subject") ?? "(无主题)").trim();
-          const threadId = String(m.threadId ?? m.conversationId ?? "").trim() || undefined;
-          const snippet = String(previewObj?.body ?? m.snippet ?? m.bodyPreview ?? "").trim();
-          const htmlBody = extractMimePart(payloadObj, "text/html");
-          const plainBody = extractMimePart(payloadObj, "text/plain");
-          const rawBody =
-            htmlBody ||
-            (typeof m.messageText === "string" && m.messageText.trim() ? m.messageText.trim() : "") ||
-            (typeof m.body === "string" && m.body.trim() ? m.body.trim() : "") ||
-            plainBody ||
-            snippet;
-          const ts = parseTs(m.messageTimestamp ?? m.internalDate ?? m.date ?? extractHeaderVal(headers, "date"));
+            const payloadObj = m.payload && typeof m.payload === "object" ? (m.payload as Record<string, unknown>) : null;
+            const headers = payloadObj?.headers ?? m.headers;
+            const previewObj = m.preview && typeof m.preview === "object" ? (m.preview as Record<string, unknown>) : null;
 
-          fetched.push({
-            msgId,
-            threadId,
-            from,
-            to,
-            subject,
-            body: rawBody.slice(0, 200_000),
-            snippet: snippet.slice(0, 400),
-            ts,
-            accountId: targetAccountId,
-            accountLabel: acc.label || "Gmail",
-          });
+            const from = String(m.sender ?? (typeof m.from === "string" ? m.from : "") ?? extractHeaderVal(headers, "from") ?? "").trim() || "Email";
+            const to = String(m.to ?? extractHeaderVal(headers, "to") ?? "").trim() || undefined;
+            const subject = String(m.subject ?? m.title ?? extractHeaderVal(headers, "subject") ?? "(无主题)").trim();
+            const threadId = String(m.threadId ?? m.conversationId ?? "").trim() || undefined;
+            const snippet = String(previewObj?.body ?? m.snippet ?? m.bodyPreview ?? "").trim();
+            const htmlBody = extractMimePart(payloadObj, "text/html");
+            const plainBody = extractMimePart(payloadObj, "text/plain");
+            const rawBody =
+              htmlBody ||
+              (typeof m.messageText === "string" && m.messageText.trim() ? m.messageText.trim() : "") ||
+              (typeof m.body === "string" && m.body.trim() ? m.body.trim() : "") ||
+              plainBody ||
+              snippet;
+            const ts = parseTs(m.messageTimestamp ?? m.internalDate ?? m.date ?? extractHeaderVal(headers, "date"));
+
+            fetched.push({
+              msgId,
+              threadId,
+              from,
+              to,
+              subject,
+              body: rawBody.slice(0, 200_000),
+              snippet: snippet.slice(0, 400),
+              ts,
+              accountId: targetAccountId,
+              accountLabel: acc.label || "Gmail",
+            });
+          }
+
+          if (!nextPageToken || nextPageToken === pageToken || addedThisPage === 0) {
+            hasMore = false;
+          } else {
+            pageToken = nextPageToken;
+          }
         }
       }
 
@@ -1810,7 +1844,7 @@ export async function handleExtendedMutationRoute(
       return {
         handled: true,
         status: 200,
-        payload: { ok: true, fetchedCount: fetched.length, importedCount, skippedCount },
+        payload: { ok: true, pagesFetched, fetchedCount: fetched.length, importedCount, skippedCount },
       };
     } catch (err) {
       return {

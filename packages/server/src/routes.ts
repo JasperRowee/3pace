@@ -1137,6 +1137,43 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
         // Track 8 · media bodies / reviews redacted for callers that may not read them
         const rawSnap = redactMediaForCaller({ ...filteredSnap, docs: (filteredSnap.docs ?? []).map((d) => withDocRev(d, bootRev)) }, mediaReadScope(store, req, url, remoteAccessCfg));
         const allWorkflowNetRuns = listWorkflowNetRuns(store);
+        const compactWorkflowNetRuns = [...allWorkflowNetRuns]
+          .sort((a, b) => (b.updatedAt ?? b.startedAt ?? 0) - (a.updatedAt ?? a.startedAt ?? 0))
+          .slice(0, 15)
+          .map((run) => {
+            const r = run as typeof run & Record<string, unknown>;
+            const compactNodeStates: Record<
+              string,
+              { status: string; error?: string; startedAt?: number; finishedAt?: number }
+            > = {};
+            if (run.nodeStates && typeof run.nodeStates === "object") {
+              for (const [nodeId, st] of Object.entries(run.nodeStates)) {
+                if (!st) continue;
+                compactNodeStates[nodeId] = {
+                  status: st.status,
+                  ...(st.error ? { error: String(st.error).slice(0, 300) } : {}),
+                  ...(st.startedAt !== undefined ? { startedAt: st.startedAt } : {}),
+                  ...(st.finishedAt !== undefined ? { finishedAt: st.finishedAt } : {}),
+                };
+              }
+            }
+            return {
+              id: run.id,
+              netId: run.netId,
+              netName: run.netName,
+              threadId: run.threadId,
+              kind: run.kind,
+              status: run.status,
+              ...(run.currentNodeId !== undefined ? { currentNodeId: run.currentNodeId } : {}),
+              ...(r.currentNodeIds !== undefined ? { currentNodeIds: r.currentNodeIds } : {}),
+              ...(run.pendingGateCardId !== undefined ? { pendingGateCardId: run.pendingGateCardId } : {}),
+              ...(r.error !== undefined ? { error: r.error } : {}),
+              nodeStates: compactNodeStates,
+              startedAt: run.startedAt,
+              ...(run.finishedAt !== undefined ? { finishedAt: run.finishedAt } : {}),
+              updatedAt: run.updatedAt,
+            };
+          });
         const slimInbox = (rawSnap.inbox ?? []).map((item) => {
           const rec = item as InboxItem & { body?: string };
           if (typeof rec.body === "string" && rec.body.length > 600) {
@@ -1158,7 +1195,7 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
             eventTriggers: listEventTriggers(store),
             cloudSync: getPublicCloudSyncConfig(store),
             workflowNets: listWorkflowNets(store),
-            workflowNetRuns: allWorkflowNetRuns,
+            workflowNetRuns: compactWorkflowNetRuns,
           },
           req,
           true,

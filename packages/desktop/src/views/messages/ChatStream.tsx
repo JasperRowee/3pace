@@ -2604,7 +2604,7 @@ export function ChatStream({
     }
   };
 
-  const handleSend = async (forceImmediate = false) => {
+  const handleSend = async () => {
     const rawDraft = draft;
     const trimmed = rawDraft.trim();
     const atts = pendingAttachments;
@@ -2687,33 +2687,6 @@ export function ChatStream({
     }
     isNearBottomRef.current = true;
     requestAnimationFrame(() => pinToBottom());
-
-    if (isRecipientBusy && !forceImmediate && !wf) {
-      setQueuedMessages((prev) => [
-        ...prev,
-        {
-          id: `queue-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          threadId: sendThreadId,
-          text: finalText,
-          rawDraft: trimmed,
-          replyTo: rep,
-          attachments: atts,
-          contextCapsule: cap,
-          ...(fileCaps.length ? { contextCapsules: fileCaps } : {}),
-          workflowMode: modeToSend,
-          workflowTopMode: effectiveTurnTopMode,
-          targetBotIds: targetIds,
-          recipientRouting: routingToSend,
-          discussion: discussionToSend,
-          permissionMode: permissionModeToSend,
-          rhythmId: rhythmToSend,
-          loopEnabled: loopEnabledToSend,
-          loopMaxRounds: loopMaxRoundsToSend,
-          createdAt: Date.now(),
-        },
-      ]);
-      return;
-    }
 
     const singleRoutedBotId =
       group && explicitMentionBots.length === 0
@@ -3094,7 +3067,7 @@ export function ChatStream({
 
     const names = currentRecipientBots.map((b) => b.name).join("、");
     if (occupiedRecipients.length > 0) {
-      return `${occupiedRecipients.map((b) => b.name).join("、")} 正在回复…现在发送将排队或可立即插话`;
+      return `${occupiedRecipients.map((b) => b.name).join("、")} 正在回复，可直接补充消息`;
     }
     if (workflowMode === "orchestrated" && activeWorkflow && explicitMentionBots.length === 0) {
       return `即将发给 ${names} · 按「${activeWorkflow.name}」依序接力`;
@@ -4492,15 +4465,13 @@ export function ChatStream({
                   }
                 }}
                 placeholder={
-                  isRecipientBusy
-                    ? `${occupiedRecipients.map((b) => b.name).join("、")} 正在回复…现在发送将排队或可立即插话`
-                    : singleTurnExecuteOverride || (activeDiscussion.enabled && activeDiscussion.oneShotWriteUnlocked)
-                      ? "已放行本次执行：输入指令后发送，完成后自动恢复「讨论模式」…"
-                      : activePermissionMode === "discuss"
-                        ? "讨论模式：只读聊方案不改文件，聊清后点最新回复下方「开工」放行执行…"
-                        : group
-                          ? `给 ${thread.title} 发消息——用 @ 点名成员，输入 / 调用技能，或粘贴截图`
-                          : `给 ${thread.title} 发消息（支持拖入文件或 ⌘V 粘贴图片）`
+                  singleTurnExecuteOverride || (activeDiscussion.enabled && activeDiscussion.oneShotWriteUnlocked)
+                    ? "已放行本次执行：输入指令后发送，完成后自动恢复「讨论模式」…"
+                    : activePermissionMode === "discuss"
+                      ? "讨论模式：只读聊方案不改文件，聊清后点最新回复下方「开工」放行执行…"
+                      : group
+                        ? `给 ${thread.title} 发消息——用 @ 点名成员，输入 / 调用技能，或粘贴截图`
+                        : `给 ${thread.title} 发消息（支持拖入文件或 ⌘V 粘贴图片）`
                 }
                 className="block w-full resize-none border-0 bg-transparent px-1.5 outline-none"
                 style={{ fontSize: 14.5, lineHeight: "24px" }}
@@ -4612,7 +4583,7 @@ export function ChatStream({
               <button
                 type="button"
                 aria-label="发送"
-                title={isRecipientBusy ? "加入排队待发（Enter）" : "发送（Enter）"}
+                title="发送（Enter）"
                 className="tp-round-btn tp-round-btn-solid"
                 style={{ width: 32, height: 32 }}
                 disabled={!canSend}

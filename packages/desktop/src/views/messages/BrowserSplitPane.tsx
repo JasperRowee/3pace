@@ -11,11 +11,14 @@ import {
   ChevronDown,
   ExternalLink,
   Globe,
+  KeyRound,
   Loader2,
+  LogIn,
   PictureInPicture2,
   Play,
   Plus,
   RotateCw,
+  ShieldAlert,
   UserRound,
   X,
 } from "lucide-react";
@@ -34,6 +37,32 @@ import { desktopApi } from "../../lib/api.ts";
 const DEFAULT_PROFILE_LIST: BrowserProfileInfo[] = [
   { id: "default", name: "默认", builtIn: true },
 ];
+
+const STRICT_OAUTH_HOSTS = new Set([
+  "accounts.google.com",
+  "login.microsoftonline.com",
+  "appleid.apple.com",
+]);
+
+function isStrictOAuthUrl(rawUrl?: string | null): boolean {
+  if (!rawUrl) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    if (STRICT_OAUTH_HOSTS.has(host) || host.startsWith("accounts.google.")) {
+      return true;
+    }
+    if (
+      (host === "google.com" || host.endsWith(".google.com")) &&
+      parsed.pathname.toLowerCase().startsWith("/signin")
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
 
 const SPECIAL_KEYS = new Set([
   "Enter",
@@ -104,6 +133,13 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
   const [running, setRunning] = useState(false);
   const [launching, setLaunching] = useState(false);
   const [openingSystemChrome, setOpeningSystemChrome] = useState(false);
+  const [openingHeadedChrome, setOpeningHeadedChrome] = useState(false);
+  const [syncingCookies, setSyncingCookies] = useState(false);
+  const [headedLoginActive, setHeadedLoginActive] = useState(false);
+  const [requiresHeadedLogin, setRequiresHeadedLogin] = useState(false);
+  const [headedLoginTip, setHeadedLoginTip] = useState<string | null>(null);
+  const [dismissedOAuthUrl, setDismissedOAuthUrl] = useState<string | null>(null);
+  const [oauthStatusNotice, setOauthStatusNotice] = useState<string | null>(null);
   const [poppingOut, setPoppingOut] = useState(false);
   const [activeBotName, setActiveBotName] = useState<string | null>(null);
   const [urlInput, setUrlInput] = useState(initialUrl || "https://www.google.com");
@@ -145,6 +181,17 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
     [profiles, activeProfileId],
   );
 
+  const browserPartition = useMemo(() => {
+    const safeId =
+      (activeProfileId || "default").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32) || "default";
+    return `persist:browser-${safeId}`;
+  }, [activeProfileId]);
+
+  const isOnStrictOAuth = useMemo(() => isStrictOAuthUrl(currentUrl), [currentUrl]);
+  const showOAuthBanner =
+    headedLoginActive ||
+    ((isOnStrictOAuth || requiresHeadedLogin) && dismissedOAuthUrl !== (currentUrl || "__oauth__"));
+
   const applyStatusResponse = useCallback(
     (res: {
       running?: boolean;
@@ -154,12 +201,24 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
       profileId?: string;
       profiles?: BrowserProfileInfo[];
       activeBotName?: string | null;
+      requiresHeadedLogin?: boolean;
+      headedLoginTip?: string;
     }) => {
+      if (res.requiresHeadedLogin !== undefined) {
+        setRequiresHeadedLogin(Boolean(res.requiresHeadedLogin));
+        if (res.headedLoginTip) {
+          setHeadedLoginTip(res.headedLoginTip);
+        } else if (!res.requiresHeadedLogin) {
+          setHeadedLoginTip(null);
+        }
+      }
       if (res.running !== undefined) {
         setRunning(Boolean(res.running));
         if (!res.running) {
           setScreenshot(null);
           setActiveBotName(null);
+          setRequiresHeadedLogin(false);
+          setHeadedLoginTip(null);
         }
       }
       if (Array.isArray(res.tabs)) setTabs(res.tabs);
@@ -265,6 +324,11 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
     setScreenshot(null);
     setProfileMenuOpen(false);
     setCreatingProfileOpen(false);
+    setHeadedLoginActive(false);
+    setRequiresHeadedLogin(false);
+    setHeadedLoginTip(null);
+    setDismissedOAuthUrl(null);
+    setOauthStatusNotice(null);
 
     const init = async () => {
       const status = await syncStatus();
@@ -386,6 +450,45 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hasNativeSplit, shouldSuspendNative, roomId, readViewportBounds, detachNativeSplit]);
+
+  // Explicitly resync native WebContentsView bounds whenever top banners appear/disappear
+  useEffect(() => {
+    if (!hasNativeSplit || shouldSuspendNative || !attachedRef.current) return;
+    let raf1 = 0;
+    let raf2 = 0;
+    const pushBounds = () => {
+      if (!attachedRef.current) return;
+      const bounds = readViewportBounds();
+      if (!bounds) return;
+      void window.threePace?.browserUpdateSplitBounds?.({ roomId, bounds });
+    };
+    raf1 = window.requestAnimationFrame(() => {
+      pushBounds();
+      raf2 = window.requestAnimationFrame(pushBounds);
+    });
+    return () => {
+      if (raf1) window.cancelAnimationFrame(raf1);
+      if (raf2) window.cancelAnimationFrame(raf2);
+    };
+  }, [
+    hasNativeSplit,
+    shouldSuspendNative,
+    roomId,
+    readViewportBounds,
+    showOAuthBanner,
+    oauthStatusNotice,
+    error,
+    headedLoginTip,
+  ]);
+
+  // Auto-dismiss transient cookie sync status notice
+  useEffect(() => {
+    if (!oauthStatusNotice) return;
+    const timer = window.setTimeout(() => {
+      setOauthStatusNotice(null);
+    }, 6000);
+    return () => window.clearTimeout(timer);
+  }, [oauthStatusNotice]);
 
   // Fallback interactive JPEG preview polling when NOT using native WebContentsView (web mode or native suspended)
   useEffect(() => {
@@ -544,6 +647,67 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
       }
     } finally {
       setSavingProfile(false);
+    }
+  };
+
+  const handleOpenHeadedChrome = async () => {
+    if (openingHeadedChrome) return;
+    setOpeningHeadedChrome(true);
+    setError(null);
+    setOauthStatusNotice(null);
+    setDismissedOAuthUrl(null);
+    setHeadedLoginActive(true);
+    try {
+      const targetUrl = normalizeNavUrl(currentUrl || "https://console.cloud.google.com/");
+      const res = await desktopApi.openLiveBrowserHeaded(roomId, targetUrl, activeProfileId);
+      if (res.ok) {
+        applyStatusResponse(res);
+        setHeadedLoginTip("已在真实 Chrome 打开，登录完成后点「同步登录态」");
+      } else if (res.error) {
+        setError(res.error);
+      }
+    } finally {
+      setOpeningHeadedChrome(false);
+    }
+  };
+
+  const handleSyncCookiesFromChrome = async () => {
+    if (syncingCookies) return;
+    setSyncingCookies(true);
+    setError(null);
+    setOauthStatusNotice(null);
+    try {
+      const res = await desktopApi.browserCookies(roomId, activeProfileId);
+      if (!res.ok) {
+        setError(res.error || "未能从真实 Chrome 读取登录态，请确认已打开真实 Chrome 登录窗口");
+        return;
+      }
+      if (res.cookies.length === 0) {
+        setError("尚未检测到新的登录 Cookie，请先在真实 Chrome 中完成登录");
+        return;
+      }
+      const syncFn =
+        window.threePace?.syncBrowserCookies ?? window.threePaceDesktop?.syncBrowserCookies;
+      let importedCount = res.cookies.length;
+      if (typeof syncFn === "function") {
+        const importedRes = await syncFn(browserPartition, res.cookies);
+        if (!importedRes.ok) {
+          setError(importedRes.error || "导入登录态到内置浏览器失败");
+          return;
+        }
+        importedCount = importedRes.imported;
+      }
+      setHeadedLoginActive(false);
+      setRequiresHeadedLogin(false);
+      setHeadedLoginTip(null);
+      setOauthStatusNotice(`已同步 ${importedCount} 条 Cookie，正在刷新页面…`);
+      const reloadRes = await desktopApi.browserAction({ roomId, action: "reload" });
+      applyStatusResponse(reloadRes);
+      if (!reloadRes.ok && reloadRes.error) {
+        setError(reloadRes.error);
+      }
+    } finally {
+      setSyncingCookies(false);
     }
   };
 
@@ -940,6 +1104,33 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
           ) : null}
         </div>
 
+        {/* 在 Chrome 中登录（真实 Chrome OAuth + Cookie 同步） */}
+        <button
+          type="button"
+          disabled={openingHeadedChrome}
+          onClick={() => void handleOpenHeadedChrome()}
+          title="用真实 Chrome 登录并同步登录态"
+          aria-label="在 Chrome 中登录"
+          className={cn(
+            "tp-press inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1 rounded-[7px] px-2 text-[11px] font-medium transition-colors disabled:opacity-45",
+            showOAuthBanner
+              ? "bg-[var(--bg-active)] text-[var(--ink-primary)]"
+              : "bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
+          )}
+          style={{
+            border: showOAuthBanner
+              ? "0.5px solid var(--edge-strong)"
+              : "0.5px solid var(--edge-hairline)",
+          }}
+        >
+          {openingHeadedChrome ? (
+            <Loader2 size={11.5} className="animate-spin" />
+          ) : (
+            <KeyRound size={11.5} strokeWidth={1.85} />
+          )}
+          <span className="hidden sm:inline">Chrome 登录</span>
+        </button>
+
         {/* 系统 Chrome 打开 */}
         <button
           type="button"
@@ -974,6 +1165,92 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
           )}
         </button>
       </div>
+
+      {/* Inline Real-Chrome OAuth Login & Cookie Sync Banner */}
+      {showOAuthBanner ? (
+        <div
+          className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-3 py-1.5 text-[11.5px]"
+          style={{
+            borderBottom: "0.5px solid var(--edge-hairline)",
+            background: "color-mix(in srgb, var(--bg-subtle) 88%, transparent)",
+            color: "var(--ink-primary)",
+          }}
+        >
+          <div className="flex min-w-0 flex-1 items-center gap-1.5">
+            <ShieldAlert size={13} className="shrink-0 text-[var(--ink-secondary)]" />
+            <span className="truncate text-[11.5px] text-[var(--ink-secondary)]">
+              {headedLoginTip ||
+                "Google 等严格 OAuth 页面禁止内嵌窗口直接登录，可一键在正版 Chrome 登录并同步回来"}
+            </span>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              disabled={openingHeadedChrome}
+              onClick={() => void handleOpenHeadedChrome()}
+              className="tp-press inline-flex h-[24px] shrink-0 cursor-pointer items-center gap-1 rounded-[6px] border-0 bg-[var(--ink-primary)] px-2.5 text-[11px] font-medium text-[var(--bg-canvas)] transition-opacity hover:opacity-90 disabled:opacity-50"
+            >
+              {openingHeadedChrome ? (
+                <Loader2 size={11} className="animate-spin" />
+              ) : (
+                <LogIn size={11} />
+              )}
+              <span>真实 Chrome 登录</span>
+            </button>
+            <button
+              type="button"
+              disabled={syncingCookies}
+              onClick={() => void handleSyncCookiesFromChrome()}
+              className="tp-press inline-flex h-[24px] shrink-0 cursor-pointer items-center gap-1 rounded-[6px] bg-transparent px-2.5 text-[11px] font-medium text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
+              style={{ border: "0.5px solid var(--edge-strong)" }}
+            >
+              {syncingCookies ? (
+                <Loader2 size={11} className="animate-spin" />
+              ) : (
+                <RotateCw size={10.5} />
+              )}
+              <span>同步登录态</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setDismissedOAuthUrl(currentUrl || "__oauth__");
+                setHeadedLoginActive(false);
+                setHeadedLoginTip(null);
+              }}
+              aria-label="关闭登录提示"
+              title="关闭提示"
+              className="shrink-0 cursor-pointer border-0 bg-transparent p-0.5 text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+            >
+              <X size={12} />
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {oauthStatusNotice ? (
+        <div
+          className="flex shrink-0 items-center justify-between gap-2 px-3 py-1.5 text-[11.5px]"
+          style={{
+            borderBottom: "0.5px solid var(--edge-hairline)",
+            background: "color-mix(in srgb, var(--status-online) 10%, transparent)",
+            color: "var(--ink-primary)",
+          }}
+        >
+          <div className="flex min-w-0 items-center gap-1.5">
+            <Check size={12.5} strokeWidth={2.2} className="shrink-0 text-[var(--status-online)]" />
+            <span className="truncate">{oauthStatusNotice}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setOauthStatusNotice(null)}
+            aria-label="关闭同步提示"
+            className="shrink-0 cursor-pointer border-0 bg-transparent p-0 text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+          >
+            <X size={12} />
+          </button>
+        </div>
+      ) : null}
 
       {error ? (
         <div

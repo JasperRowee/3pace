@@ -1769,6 +1769,7 @@ export function ChatMailShell() {
   const [sendFeedback, setSendFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   // Rock-solid scroll pinning refs (prevents HTML iframe expansion from stranding viewport)
+  const rootRef = useRef<HTMLDivElement | null>(null);
   const streamScrollRef = useRef<HTMLDivElement | null>(null);
   const streamContentRef = useRef<HTMLDivElement | null>(null);
   const isPinnedToBottomRef = useRef<boolean>(true);
@@ -1873,9 +1874,11 @@ export function ChatMailShell() {
     void loadHubState();
   }, [loadHubState]);
 
-  // 30-second Hosted Mailbox auto-sync!
+  // 30-second Hosted Mailbox auto-sync (paused when document or keep-alive tab is hidden)
   useEffect(() => {
     const timer = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      if (rootRef.current && rootRef.current.offsetParent === null) return;
       void Promise.all([
         refreshSnapshot(),
         fetch(mailApiUrl("/api/mail-hub/sync"), { method: "POST" }).catch(() => null),
@@ -2781,6 +2784,7 @@ export function ChatMailShell() {
 
   return (
     <div
+      ref={rootRef}
       className="relative flex h-full w-full min-h-0 flex-1 overflow-hidden"
       style={{ background: "#FFFFFF", color: "#18181B" }}
     >

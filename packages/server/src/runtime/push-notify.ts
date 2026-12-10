@@ -56,6 +56,26 @@ export interface MobilePushEvent {
   /** Optional local metadata (never sent over the zero-plaintext mobile push wire payload) */
   title?: string;
   body?: string;
+  /** Optional bot & localNodeId context used to suppress remote peer bot approval pushes */
+  bot?: { isRemoteFriendBot?: boolean; isRemote?: boolean; ownerNodeId?: string | null } | null;
+  localNodeId?: string | null;
+}
+
+/**
+ * Returns true if the given bot belongs to a remote P2P peer rather than the local owner.
+ * Used to ensure remote peer bots' approval cards / notifications never leak into the local
+ * owner's inbox reminders or mobile push notifications.
+ */
+export function isRemotePeerBot(
+  bot: { isRemoteFriendBot?: boolean; isRemote?: boolean; ownerNodeId?: string | null } | null | undefined,
+  localNodeId?: string | null,
+): boolean {
+  if (!bot) return false;
+  if (bot.isRemoteFriendBot === true || bot.isRemote === true) return true;
+  const botOwner = (bot.ownerNodeId ?? "").trim().toLowerCase();
+  const meNode = (localNodeId ?? "").trim().toLowerCase();
+  if (botOwner && meNode && botOwner !== meNode) return true;
+  return false;
 }
 
 export function mentionsLocalUser(text: string | undefined, myName: string | undefined): boolean {
@@ -136,13 +156,22 @@ export function formatTaskCardPushNotification(
     text?: string;
     liveTaskCard?: LiveTaskCardPayload | null;
   },
-  opts?: { isGroup?: boolean; threadTitle?: string | null },
+  opts?: {
+    isGroup?: boolean;
+    threadTitle?: string | null;
+    bot?: { isRemoteFriendBot?: boolean; isRemote?: boolean; ownerNodeId?: string | null } | null;
+    localNodeId?: string | null;
+  },
 ): { kind: "approval" | "message"; title: string; body: string } | null {
   if (msg.kind !== "task_card" && !msg.liveTaskCard) return null;
   const phase = msg.liveTaskCard?.phase as string | undefined;
   let kind: "approval" | "message";
   let statusText: string;
   if (phase === "awaiting_approval") {
+    // Never send approval push notifications to the local owner for a remote peer's bot
+    if (isRemotePeerBot(opts?.bot, opts?.localNodeId)) {
+      return null;
+    }
     kind = "approval";
     statusText = "提交了执行计划，待你审批";
   } else if (phase === "completed" || phase === "done") {
@@ -790,6 +819,18 @@ export async function notifyPairedMobiles(
   event: MobilePushEvent,
   opts?: { baseDir?: string; fetchImpl?: typeof fetch },
 ): Promise<NotifyPairedMobilesResult> {
+  // Never push approval notifications belonging to a remote peer's bot to the local owner
+  if (event.kind === "approval" && isRemotePeerBot(event.bot, event.localNodeId)) {
+    return {
+      ok: true,
+      attempted: 0,
+      delivered: 0,
+      removedStale: 0,
+      skipped: true,
+      skippedReason: "remote_bot_approval",
+    };
+  }
+
   const isTestMode =
     process.env.THREE_PACE_TEST_MODE === "1" || Boolean(process.env.VITEST);
   if (isTestMode && !opts?.fetchImpl) {

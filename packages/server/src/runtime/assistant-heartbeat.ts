@@ -10,7 +10,7 @@ import {
 } from "./composio.ts";
 import { listImPlugins } from "./im-plugins.ts";
 import { listPlans } from "./plans.ts";
-import { notifyPairedMobiles } from "./push-notify.ts";
+import { isRemotePeerBot, notifyPairedMobiles } from "./push-notify.ts";
 import {
   loadSentMailSync,
   saveSentMailSync,
@@ -1752,10 +1752,29 @@ export async function runAssistantHeartbeatOnce(
     // 1. Reminders: strictly actionable pending personal approval ActionCards
     const activePendingCardIds = new Set<string>();
     const threadTitleById = new Map(snap.threads.map((t) => [t.id, t.title]));
+    const localNodeId = (
+      snap.me?.irohNodeId ??
+      (snap.me as { nodeId?: string } | undefined)?.nodeId ??
+      ""
+    )
+      .trim()
+      .toLowerCase();
     for (const [threadId, msgs] of Object.entries(snap.messagesByThread ?? {})) {
       for (const msg of msgs ?? []) {
         const card = msg.actionCard;
         if (!card || card.status !== "pending") continue;
+        // Strict local-owner filtering: never push a remote peer bot's approval card
+        // into the local owner's inbox reminders.
+        const cardBot = card.botId ? snap.bots.find((b) => b.id === card.botId) : null;
+        if (isRemotePeerBot(cardBot, localNodeId)) continue;
+        const cardOwnerNodeId = (card.ownerNodeId ?? "").trim().toLowerCase();
+        if (cardOwnerNodeId && localNodeId && cardOwnerNodeId !== localNodeId) continue;
+        const cardApproverNodeId = (
+          (card as { approverNodeId?: string | null }).approverNodeId ?? ""
+        )
+          .trim()
+          .toLowerCase();
+        if (cardApproverNodeId && localNodeId && cardApproverNodeId !== localNodeId) continue;
         const remId = `hb_rem_card_${card.id}`;
         activePendingCardIds.add(remId);
         const threadTitle = threadTitleById.get(threadId) || "会话";

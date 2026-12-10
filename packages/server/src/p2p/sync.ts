@@ -9409,9 +9409,14 @@ export class P2pSyncCoordinator {
         !result.message?.createdAt || Date.now() - (result.message.createdAt || 0) > 3 * 60 * 1000;
       if (!isStaleMessage && result.message) {
         if (result.message.kind === "task_card" || result.message.liveTaskCard) {
+          const senderBot = result.message.senderBotId
+            ? snapForPush.bots.find((b) => b.id === result.message!.senderBotId)
+            : null;
           const cardPush = formatTaskCardPushNotification(result.message, {
             isGroup: pushThread?.kind === "group",
             threadTitle: pushThread?.title,
+            bot: senderBot,
+            localNodeId: snapForPush.me?.irohNodeId,
           });
           if (
             cardPush &&
@@ -9424,6 +9429,8 @@ export class P2pSyncCoordinator {
                 messageId: result.message.id,
                 title: cardPush.title,
                 body: cardPush.body,
+                bot: senderBot,
+                localNodeId: snapForPush.me?.irohNodeId,
               },
               { baseDir: this.store.dataDir },
             ).catch(() => {});

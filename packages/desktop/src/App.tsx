@@ -9,7 +9,7 @@ import { ProfileModal, type OpenProfileEventDetail } from "./components/ProfileM
 import { SettingsModal } from "./components/SettingsModal.tsx";
 import { BotProfileModal, type OpenBotProfileEventDetail } from "./views/contacts/BotProfileModal.tsx";
 import { desktopApi } from "./lib/api.ts";
-import { useAppState } from "./state/AppStateContext.tsx";
+import { useAppState, type NavSection } from "./state/AppStateContext.tsx";
 import { I18nProvider } from "./state/I18nContext.tsx";
 import { InboxView } from "./views/InboxView.tsx";
 import { MessagesView } from "./views/MessagesView.tsx";
@@ -20,11 +20,31 @@ import {
   type RemoteScreenControlTarget,
 } from "./views/RemoteScreenControlModal.tsx";
 
-const ContactsView = lazy(() => import("./views/ContactsView.tsx").then((m) => ({ default: m.ContactsView })));
-const DocsWorkspaceView = lazy(() => import("./views/DocsWorkspaceView.tsx").then((m) => ({ default: m.DocsWorkspaceView })));
-const MiniAppsView = lazy(() => import("./views/MiniAppsView.tsx").then((m) => ({ default: m.MiniAppsView })));
-const RoutinesView = lazy(() => import("./views/RoutinesView.tsx").then((m) => ({ default: m.RoutinesView })));
-const StudioView = lazy(() => import("./views/StudioView.tsx").then((m) => ({ default: m.StudioView })));
+const loadContactsView = () =>
+  import("./views/ContactsView.tsx").then((m) => ({ default: m.ContactsView }));
+const loadDocsWorkspaceView = () =>
+  import("./views/DocsWorkspaceView.tsx").then((m) => ({ default: m.DocsWorkspaceView }));
+const loadMiniAppsView = () =>
+  import("./views/MiniAppsView.tsx").then((m) => ({ default: m.MiniAppsView }));
+const loadRoutinesView = () =>
+  import("./views/RoutinesView.tsx").then((m) => ({ default: m.RoutinesView }));
+const loadStudioView = () =>
+  import("./views/StudioView.tsx").then((m) => ({ default: m.StudioView }));
+
+const ContactsView = lazy(loadContactsView);
+const DocsWorkspaceView = lazy(loadDocsWorkspaceView);
+const MiniAppsView = lazy(loadMiniAppsView);
+const RoutinesView = lazy(loadRoutinesView);
+const StudioView = lazy(loadStudioView);
+
+const tabSuspenseFallback = (
+  <div className="flex flex-1 items-center justify-center" style={{ background: "var(--bg-canvas)" }}>
+    <div
+      className="h-5 w-5 animate-spin rounded-full border-2 border-t-transparent"
+      style={{ borderColor: "var(--edge-strong)", borderTopColor: "transparent" }}
+    />
+  </div>
+);
 
 export function App() {
   return (
@@ -89,6 +109,49 @@ function AppShell() {
     if (typeof window === "undefined") return false;
     return new URLSearchParams(window.location.search).get("view") === "mobile";
   }, []);
+
+  const [visitedSections, setVisitedSections] = useState<Set<NavSection>>(
+    () => new Set<NavSection>(["messages", activeSection]),
+  );
+
+  useEffect(() => {
+    setVisitedSections((prev) => {
+      if (prev.has(activeSection)) return prev;
+      const next = new Set(prev);
+      next.add(activeSection);
+      return next;
+    });
+  }, [activeSection]);
+
+  // Idle preload lazy tab chunks 1.5s after mount so first tab click has 0ms chunk load delay
+  useEffect(() => {
+    if (isStandaloneMobile) return;
+    let cancelled = false;
+    let idleHandle: number | null = null;
+    const preloadAll = () => {
+      if (cancelled) return;
+      void loadDocsWorkspaceView().catch(() => {});
+      void loadRoutinesView().catch(() => {});
+      void loadStudioView().catch(() => {});
+      void loadContactsView().catch(() => {});
+      void loadMiniAppsView().catch(() => {});
+    };
+    const timer = window.setTimeout(() => {
+      if (cancelled) return;
+      if (typeof window.requestIdleCallback === "function") {
+        idleHandle = window.requestIdleCallback(preloadAll, { timeout: 3000 });
+      } else {
+        preloadAll();
+      }
+    }, 1500);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      if (idleHandle !== null && typeof window.cancelIdleCallback === "function") {
+        window.cancelIdleCallback(idleHandle);
+      }
+    };
+  }, [isStandaloneMobile]);
 
   const paletteItems = useMemo<CommandPaletteItem[]>(() => {
     const list: CommandPaletteItem[] = [];
@@ -327,59 +390,118 @@ function AppShell() {
   return (
     <div className="flex h-full w-full overflow-hidden" style={{ background: "var(--bg-canvas)", color: "var(--ink-primary)" }}>
       <LeftNavRail />
-      {activeSection === "messages" && !sidebarCollapsed ? <AppSidebar /> : null}
 
       <main className="flex flex-1 min-w-0 h-full overflow-hidden">
-        {activeSection === "messages" ? <MessagesView /> : null}
-        {activeSection === "inbox" ? <InboxView /> : null}
-        {activeSection === "modellab" ? (
-          <ModelLabView
-            pendingRun={pendingModelLabRun}
-            onConsumePendingRun={() => setPendingModelLabRun(null)}
-          />
+        {visitedSections.has("messages") || activeSection === "messages" ? (
+          <div
+            className="flex min-h-0 min-w-0 flex-1 overflow-hidden"
+            style={{ display: activeSection === "messages" ? "flex" : "none" }}
+          >
+            {!sidebarCollapsed ? <AppSidebar /> : null}
+            <MessagesView />
+            {sidebarCollapsed ? (
+              <button
+                type="button"
+                aria-label="展开侧栏（⌘\）"
+                title="展开侧栏（⌘\）"
+                onClick={() => setSidebarCollapsed(false)}
+                className="tp-icon-btn tp-icon-btn-sm app-no-drag"
+                style={{
+                  position: "fixed",
+                  left: 84,
+                  top: 10,
+                  zIndex: 9999,
+                  width: 32,
+                  height: 32,
+                  borderRadius: 9,
+                  background: "var(--bg-elevated)",
+                  border: "0.5px solid var(--edge-hairline)",
+                  boxShadow: "0 1px 4px rgba(0, 0, 0, 0.06)",
+                  pointerEvents: "auto",
+                }}
+              >
+                <PanelLeft size={16} strokeWidth={1.8} />
+              </button>
+            ) : null}
+          </div>
         ) : null}
-        <Suspense
-          fallback={
-            <div className="flex flex-1 items-center justify-center" style={{ background: "var(--bg-canvas)" }}>
-              <div
-                className="h-5 w-5 animate-spin rounded-full border-2 border-t-transparent"
-                style={{ borderColor: "var(--edge-strong)", borderTopColor: "transparent" }}
-              />
-            </div>
-          }
-        >
-          {activeSection === "contacts" ? <ContactsView /> : null}
-          {activeSection === "docs" ? <DocsWorkspaceView /> : null}
-          {activeSection === "apps" ? <MiniAppsView /> : null}
-          {activeSection === "routines" ? <RoutinesView /> : null}
-          {activeSection === "studio" ? <StudioView /> : null}
-        </Suspense>
-      </main>
 
-      {activeSection === "messages" && sidebarCollapsed ? (
-        <button
-          type="button"
-          aria-label="展开侧栏（⌘\）"
-          title="展开侧栏（⌘\）"
-          onClick={() => setSidebarCollapsed(false)}
-          className="tp-icon-btn tp-icon-btn-sm app-no-drag"
-          style={{
-            position: "fixed",
-            left: 84,
-            top: 10,
-            zIndex: 9999,
-            width: 32,
-            height: 32,
-            borderRadius: 9,
-            background: "var(--bg-elevated)",
-            border: "0.5px solid var(--edge-hairline)",
-            boxShadow: "0 1px 4px rgba(0, 0, 0, 0.06)",
-            pointerEvents: "auto",
-          }}
-        >
-          <PanelLeft size={16} strokeWidth={1.8} />
-        </button>
-      ) : null}
+        {visitedSections.has("inbox") || activeSection === "inbox" ? (
+          <div
+            className="flex min-h-0 min-w-0 flex-1 overflow-hidden"
+            style={{ display: activeSection === "inbox" ? "flex" : "none" }}
+          >
+            <InboxView />
+          </div>
+        ) : null}
+
+        {visitedSections.has("modellab") || activeSection === "modellab" ? (
+          <div
+            className="flex min-h-0 min-w-0 flex-1 overflow-hidden"
+            style={{ display: activeSection === "modellab" ? "flex" : "none" }}
+          >
+            <ModelLabView
+              pendingRun={pendingModelLabRun}
+              onConsumePendingRun={() => setPendingModelLabRun(null)}
+            />
+          </div>
+        ) : null}
+
+        {visitedSections.has("contacts") || activeSection === "contacts" ? (
+          <div
+            className="flex min-h-0 min-w-0 flex-1 overflow-hidden"
+            style={{ display: activeSection === "contacts" ? "flex" : "none" }}
+          >
+            <Suspense fallback={tabSuspenseFallback}>
+              <ContactsView />
+            </Suspense>
+          </div>
+        ) : null}
+
+        {visitedSections.has("docs") || activeSection === "docs" ? (
+          <div
+            className="flex min-h-0 min-w-0 flex-1 overflow-hidden"
+            style={{ display: activeSection === "docs" ? "flex" : "none" }}
+          >
+            <Suspense fallback={tabSuspenseFallback}>
+              <DocsWorkspaceView />
+            </Suspense>
+          </div>
+        ) : null}
+
+        {visitedSections.has("apps") || activeSection === "apps" ? (
+          <div
+            className="flex min-h-0 min-w-0 flex-1 overflow-hidden"
+            style={{ display: activeSection === "apps" ? "flex" : "none" }}
+          >
+            <Suspense fallback={tabSuspenseFallback}>
+              <MiniAppsView />
+            </Suspense>
+          </div>
+        ) : null}
+
+        {visitedSections.has("routines") || activeSection === "routines" ? (
+          <div
+            className="flex min-h-0 min-w-0 flex-1 overflow-hidden"
+            style={{ display: activeSection === "routines" ? "flex" : "none" }}
+          >
+            <Suspense fallback={tabSuspenseFallback}>
+              <RoutinesView />
+            </Suspense>
+          </div>
+        ) : null}
+
+        {visitedSections.has("studio") || activeSection === "studio" ? (
+          <div
+            className="flex min-h-0 min-w-0 flex-1 overflow-hidden"
+            style={{ display: activeSection === "studio" ? "flex" : "none" }}
+          >
+            <Suspense fallback={tabSuspenseFallback}>
+              <StudioView />
+            </Suspense>
+          </div>
+        ) : null}
+      </main>
 
       <CommandPalette open={commandPaletteOpen} onClose={() => setCommandPaletteOpen(false)} items={paletteItems} />
       <SettingsModal />

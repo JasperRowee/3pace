@@ -696,9 +696,9 @@ export function ChatMailShell() {
   const loadHubState = useCallback(async () => {
     try {
       const [accRes, msgRes, colRes] = await Promise.all([
-        fetch(mailApiUrl("/_mail-lab/accounts")).then((r) => r.json()),
-        fetch(mailApiUrl("/_mail-lab/messages")).then((r) => r.json()),
-        fetch(mailApiUrl("/_mail-lab/collab")).then((r) => r.json()),
+        fetch(mailApiUrl("/api/mail-hub/accounts")).then((r) => r.json()),
+        fetch(mailApiUrl("/api/mail-hub/messages")).then((r) => r.json()),
+        fetch(mailApiUrl("/api/mail-hub/collab")).then((r) => r.json()),
       ]);
       if (accRes?.ok) setBoundAccounts(accRes.accounts ?? []);
       if (msgRes?.ok) setImapMessages(msgRes.messages ?? []);
@@ -717,7 +717,7 @@ export function ChatMailShell() {
     const timer = setInterval(() => {
       void Promise.all([
         refreshSnapshot(),
-        fetch(mailApiUrl("/_mail-lab/sync"), { method: "POST" }).catch(() => null),
+        fetch(mailApiUrl("/api/mail-hub/sync"), { method: "POST" }).catch(() => null),
       ]).then(() => {
         setLastSyncAt(Date.now());
         void loadHubState();
@@ -1023,7 +1023,7 @@ export function ChatMailShell() {
     try {
       await Promise.all([
         desktopApi.runAssistantHeartbeatNow().catch(() => null),
-        fetch(mailApiUrl("/_mail-lab/sync"), { method: "POST" }).catch(() => null),
+        fetch(mailApiUrl("/api/mail-hub/sync"), { method: "POST" }).catch(() => null),
       ]);
       await Promise.all([refreshSnapshot(), loadHubState()]);
       setLastSyncAt(Date.now());
@@ -1037,7 +1037,7 @@ export function ChatMailShell() {
     setBindError(null);
     setBindLoading(true);
     try {
-      const res = await fetch(mailApiUrl("/_mail-lab/accounts"), {
+      const res = await fetch(mailApiUrl("/api/mail-hub/accounts"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1067,7 +1067,7 @@ export function ChatMailShell() {
   };
 
   const handleRemoveAccount = async (id: string) => {
-    await fetch(mailApiUrl(`/_mail-lab/accounts/${encodeURIComponent(id)}`), { method: "DELETE" });
+    await fetch(mailApiUrl(`/api/mail-hub/accounts/${encodeURIComponent(id)}`), { method: "DELETE" });
     if (accountFilter === id) setAccountFilter("all");
     await loadHubState();
   };
@@ -1080,7 +1080,7 @@ export function ChatMailShell() {
     inboxItemId?: string;
   }): Promise<{ ok: boolean; error?: string }> => {
     // 1. Check if IMAP/SMTP bound account
-    const smtpRes = await fetch(mailApiUrl("/_mail-lab/send"), {
+    const smtpRes = await fetch(mailApiUrl("/api/mail-hub/send"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -1132,7 +1132,7 @@ export function ChatMailShell() {
             ? "Gmail"
             : boundAccounts.find((a) => a.id === selectedSendAccount)?.email ?? "Gmail";
 
-        const res = await fetch(mailApiUrl("/_mail-lab/collab/message"), {
+        const res = await fetch(mailApiUrl("/api/mail-hub/collab/message"), {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -1203,7 +1203,7 @@ export function ChatMailShell() {
 
       // Even if remote Composio is offline/rate-limited in local prototype, mark draft sent if ok; if failed, surface error
       if (res.ok) {
-        await fetch(mailApiUrl(`/_mail-lab/collab/draft/${encodeURIComponent(entry.id)}`), {
+        await fetch(mailApiUrl(`/api/mail-hub/collab/draft/${encodeURIComponent(entry.id)}`), {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({

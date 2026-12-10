@@ -1434,9 +1434,29 @@ export function buildCliEngineArgs(
     ];
   }
   if (engine === "grok") {
+    // Note: Grok Build CLI 1.0.92 does not accept `--mcp-config` (reads ~/.grok/config.toml instead).
+    const grokEffort =
+      resolvedEffort && resolvedEffort !== "off"
+        ? resolvedEffort === "max"
+          ? "high"
+          : resolvedEffort
+        : null;
+    const grokPermissionFlags = isReadOnly
+      ? ["--permission-mode", "plan", "--disallowed-tools", "Edit,Write,NotebookEdit,Bash"]
+      : options?.autoApprove !== false
+        ? ["--always-approve"]
+        : [];
     return [
       "-p",
       prompt,
+      "--output-format",
+      "streaming-json",
+      ...grokPermissionFlags,
+      ...(validCwd ? ["--cwd", validCwd] : []),
+      ...validAddDirs.flatMap((dir) => ["--add-dir", dir]),
+      ...(grokEffort ? ["--reasoning-effort", grokEffort] : []),
+      ...(trimmedSystemPrompt ? ["--rules", trimmedSystemPrompt] : []),
+      ...(resumeId ? ["--resume", resumeId] : []),
       ...(options?.model ? ["--model", options.model] : []),
     ];
   }
@@ -1604,10 +1624,17 @@ export function buildOpenCodeHarnessArgs(
   ];
 }
 
+export interface OpenCodeMcpConfigOptions {
+  nodeCommand: string;
+  collabMcpServerPath: string;
+  usesElectronFallback?: boolean;
+}
+
 export function buildOpenCodeHarnessEnv(
   engine: OpenAiCompatEngineId,
   creds: { apiKey: string; baseUrl: string; model: string },
   extraEnv?: Record<string, string>,
+  collabMcp?: OpenCodeMcpConfigOptions,
 ): Record<string, string> {
   const normalizedBaseUrl = creds.baseUrl.replace(/\/+$/, "");
   const env: Record<string, string> = {
@@ -1651,6 +1678,45 @@ export function buildOpenCodeHarnessEnv(
     default:
       break;
   }
+  if (collabMcp?.nodeCommand && collabMcp.collabMcpServerPath) {
+    const mcpEnvironment: Record<string, string> = {};
+    for (const key of [
+      "THREEPACE_SERVER_URL",
+      "THREEPACE_THREAD_ID",
+      "THREEPACE_BOT_ID",
+      "THREEPACE_MCP_SESSION_TOKEN",
+    ] as const) {
+      if (typeof extraEnv?.[key] === "string" && extraEnv[key] !== "") {
+        mcpEnvironment[key] = extraEnv[key]!;
+      }
+    }
+    if (collabMcp.usesElectronFallback || extraEnv?.ELECTRON_RUN_AS_NODE === "1") {
+      mcpEnvironment.ELECTRON_RUN_AS_NODE = "1";
+    }
+    let baseConfig: Record<string, unknown> = {};
+    if (typeof extraEnv?.OPENCODE_CONFIG_CONTENT === "string" && extraEnv.OPENCODE_CONFIG_CONTENT.trim()) {
+      try {
+        const parsed = JSON.parse(extraEnv.OPENCODE_CONFIG_CONTENT) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          baseConfig = { ...(parsed as Record<string, unknown>) };
+        }
+      } catch {
+        // ignore invalid pre-existing OPENCODE_CONFIG_CONTENT
+      }
+    }
+    const existingMcp =
+      baseConfig.mcp && typeof baseConfig.mcp === "object" && !Array.isArray(baseConfig.mcp)
+        ? { ...(baseConfig.mcp as Record<string, unknown>) }
+        : {};
+    existingMcp.threepace_collab = {
+      type: "local",
+      command: [collabMcp.nodeCommand, collabMcp.collabMcpServerPath],
+      ...(Object.keys(mcpEnvironment).length > 0 ? { environment: mcpEnvironment } : {}),
+      enabled: true,
+    };
+    baseConfig.mcp = existingMcp;
+    env.OPENCODE_CONFIG_CONTENT = JSON.stringify(baseConfig);
+  }
   return env;
 }
 
@@ -1664,13 +1730,14 @@ export async function runOpenCodeHarness(
   options?: {
     cwd?: string;
     env?: Record<string, string>;
+    collabMcp?: OpenCodeMcpConfigOptions;
     onStatus?: (statusText: string) => void;
     onActivity?: () => void;
   },
 ): Promise<string> {
   const validCwd = resolveExistingDir(options?.cwd);
   const args = buildOpenCodeHarnessArgs(creds.model, fullPrompt);
-  const harnessEnv = buildOpenCodeHarnessEnv(engine, creds, options?.env);
+  const harnessEnv = buildOpenCodeHarnessEnv(engine, creds, options?.env, options?.collabMcp);
 
   return new Promise<string>((resolve, reject) => {
     const childEnv: NodeJS.ProcessEnv = { ...process.env, ...harnessEnv };

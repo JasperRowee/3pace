@@ -1,6 +1,6 @@
 {
   "name": "@3pace/desktop",
-  "version": "0.6.12",
+  "version": "0.7.0",
   "private": true,
   "type": "module",
   "main": "electron/main.mjs",
@@ -13,7 +13,8 @@
     "test:media-viewport": "node scripts/media-timeline-viewport.mjs",
     "test:pdf-viewport": "node src/views/docs/pdf/viewport/pdf-viewport.mjs",
     "test:sheet-viewport": "node src/views/docs/sheet/viewport/sheet-viewport.mjs",
-    "test:design-viewport": "node src/views/docs/design/viewport/design-viewport.mjs"
+    "test:design-viewport": "node src/views/docs/design/viewport/design-viewport.mjs",
+    "test:slide-viewport": "node src/views/docs/slide/viewport/slide-viewport.mjs"
   },
   "dependencies": {
     "@3pace/canvas-core": "workspace:*",

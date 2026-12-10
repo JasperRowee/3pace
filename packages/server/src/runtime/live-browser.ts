@@ -327,6 +327,79 @@ export async function createBrowserProfile(input: {
 
 // ── Chrome Executable & URL Validation ────────────────────────────────────────
 
+/**
+ * Keychain flags for a Chrome launch. Headless: always `--use-mock-keychain --password-store=basic` (no keychain
+ * prompt, ever). Headed on macOS: with an isolated HOME (tests, sandboxes) there is no login keychain and Chrome
+ * blocks its first http(s) navigation on "Chrome Safe Storage" — then the mock keychain is used too; a real HOME keeps
+ * the real keychain so the visible login browser's encrypted cookies stay readable.
+ */
+export function chromeKeychainArgs(env: { home?: string; platform?: NodeJS.Platform; headless?: boolean } = {}): string[] {
+  // headless runs never need the user's keychain: always mocked, so no run can raise a keychain prompt
+  if (env.headless) return ["--use-mock-keychain", "--password-store=basic"];
+  const platform = env.platform ?? process.platform;
+  if (platform !== "darwin") return [];
+  const home = env.home ?? os.homedir();
+  const keychains = path.join(home, "Library", "Keychains");
+  const hasLogin = ["login.keychain-db", "login.keychain"].some((f) => fs.existsSync(path.join(keychains, f)));
+  return hasLogin ? [] : ["--use-mock-keychain", "--password-store=basic"];
+}
+
+
+/** Live Browser launch flags. Headless launches ALWAYS carry the keychain guard (never a keychain prompt). */
+export function liveBrowserChromeArgs(opts: { profileDir: string; port: number; headless: boolean; url: string }): string[] {
+  // CRITICAL: NEVER pass --enable-automation and ALWAYS disable AutomationControlled so Google/OAuth login is NOT blocked!
+  const args = [
+    `--user-data-dir=${opts.profileDir}`,
+    `--remote-debugging-port=${opts.port}`,
+    "--remote-debugging-address=127.0.0.1",
+    "--window-size=1280,840",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-blink-features=AutomationControlled",
+    "--disable-background-timer-throttling",
+    "--disable-renderer-backgrounding",
+    ...chromeKeychainArgs({ headless: opts.headless }),
+  ];
+  if (opts.headless) args.push("--headless=new", "--disable-gpu");
+  args.push(opts.url);
+  return args;
+}
+
+const STRICT_OAUTH_LOGIN_HOSTS = new Set([
+  "accounts.google.com",
+  "login.microsoftonline.com",
+  "appleid.apple.com",
+]);
+
+const HEADED_LOGIN_TIP =
+  "检测到严格 OAuth 登录页（Google / Microsoft / Apple），无头浏览器可能被安全策略拦截。请点击「真实 Chrome 登录」在真实 Chrome 窗口中完成登录，登录态会自动保存并共享。";
+
+export function isStrictOAuthLoginUrl(rawUrl?: string | null): boolean {
+  if (!rawUrl) return false;
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase();
+    return STRICT_OAUTH_LOGIN_HOSTS.has(host);
+  } catch {
+    return false;
+  }
+}
+
+function withHeadedLoginHintIfNeeded(
+  status: LiveBrowserStatus,
+  fallbackUrl?: string,
+  isHeadlessOverride?: boolean,
+): LiveBrowserStatus {
+  const isHeadless = isHeadlessOverride ?? state.headless;
+  if (!isHeadless) return status;
+  const targetUrl = status.url || fallbackUrl || "";
+  if (!isStrictOAuthLoginUrl(targetUrl)) return status;
+  return {
+    ...status,
+    requiresHeadedLogin: true,
+    headedLoginTip: HEADED_LOGIN_TIP,
+  };
+}
+
 export function resolveChromeExecutablePath(): string | null {
   const envPath = process.env.CHROME_PATH?.trim();
   if (envPath && fs.existsSync(envPath)) {
@@ -670,22 +743,26 @@ async function buildStatus(dataDir: string, roomId?: string): Promise<LiveBrowse
     botName: tabBotNames.get(t.id) ?? null,
   }));
 
-  return {
-    ok: true,
-    running: true,
-    url: active.url || "about:blank",
-    title: active.title || active.url || "",
-    tabs,
-    roomId: normRoom,
-    profileId,
-    profiles: reg.profiles,
-    detached,
-    activeBotName,
-    backend: "chrome_cdp",
-    profileDir,
-    port: state.port,
-    chromeAvailable,
-  };
+  return withHeadedLoginHintIfNeeded(
+    {
+      ok: true,
+      running: true,
+      url: active.url || "about:blank",
+      title: active.title || active.url || "",
+      tabs,
+      roomId: normRoom,
+      profileId,
+      profiles: reg.profiles,
+      detached,
+      activeBotName,
+      backend: "chrome_cdp",
+      profileDir,
+      port: state.port,
+      chromeAvailable,
+    },
+    active.url,
+    state.headless,
+  );
 }
 
 export async function getLiveBrowserStatus(
@@ -816,21 +893,7 @@ export async function launchLiveBrowser(
     fs.mkdirSync(targetProfileDir, { recursive: true });
     const port = await allocateFreeLoopbackPort();
 
-    // CRITICAL: NEVER pass --enable-automation so Google login is NOT blocked!
-    const args: string[] = [
-      `--user-data-dir=${targetProfileDir}`,
-      `--remote-debugging-port=${port}`,
-      "--remote-debugging-address=127.0.0.1",
-      "--window-size=1280,840",
-      "--no-first-run",
-      "--no-default-browser-check",
-      "--disable-background-timer-throttling",
-      "--disable-renderer-backgrounding",
-    ];
-    if (headless) {
-      args.push("--headless=new", "--disable-gpu");
-    }
-    args.push(validatedUrl ?? "about:blank");
+    const args = liveBrowserChromeArgs({ profileDir: targetProfileDir, port, headless, url: validatedUrl ?? "about:blank" });
 
     const child = spawn(chromePath, args, {
       stdio: "ignore",
@@ -946,7 +1009,12 @@ export async function navigateLiveBrowser(
     ...(opts?.botName ? { botName: opts.botName } : {}),
   });
   if (bridged) {
-    return { ...bridged, roomId: bridged.roomId ?? normRoom, backend: "electron" };
+    const bridgedStatus: LiveBrowserStatus = {
+      ...bridged,
+      roomId: bridged.roomId ?? normRoom,
+      backend: "electron",
+    };
+    return withHeadedLoginHintIfNeeded(bridgedStatus, check.url, !bridged.detached);
   }
 
   const effectiveDataDir = dataDir || path.dirname(state.profileDir || ".");
@@ -956,11 +1024,12 @@ export async function navigateLiveBrowser(
 
   if (!isProcessAlive() || !state.port) {
     if (dataDir) {
-      return await launchLiveBrowser(dataDir, {
+      const launched = await launchLiveBrowser(dataDir, {
         url: check.url,
         roomId: normRoom,
         botName: opts?.botName,
       });
+      return withHeadedLoginHintIfNeeded(launched, check.url, state.headless);
     }
     return {
       ok: false,
@@ -989,7 +1058,8 @@ export async function navigateLiveBrowser(
     const loadWait = waitForPageLoad(3000);
     await sendCdp("Page.navigate", { url: check.url });
     await loadWait;
-    return await buildStatus(effectiveDataDir, normRoom);
+    const status = await buildStatus(effectiveDataDir, normRoom);
+    return withHeadedLoginHintIfNeeded(status, check.url, state.headless);
   } catch (err) {
     return {
       ok: false,
@@ -1589,6 +1659,195 @@ async function stopLiveBrowserInternal(): Promise<{ ok: true; stopped: boolean }
   });
 
   return { ok: true, stopped: true };
+}
+
+export async function openLiveBrowserHeaded(
+  roomId?: string,
+  url?: string,
+  profileId?: string,
+  dataDir?: string,
+): Promise<LiveBrowserStatus> {
+  const normRoom = normalizeRoomId(roomId);
+  const inferredDataDir =
+    dataDir?.trim() ||
+    (state.profileDir
+      ? path.basename(path.dirname(state.profileDir)) === "chrome-profiles"
+        ? path.dirname(path.dirname(state.profileDir))
+        : path.dirname(state.profileDir)
+      : path.join(os.homedir(), ".3pace"));
+
+  const chromePath = resolveChromeExecutablePath();
+  const reg = loadBrowserProfilesRegistry();
+  const requestedProfileId = profileId?.trim();
+  if (requestedProfileId && reg.profiles.some((p) => p.id === requestedProfileId)) {
+    reg.roomProfiles[normRoom] = requestedProfileId;
+    saveBrowserProfilesRegistry(reg);
+  }
+  const effectiveProfileId =
+    reg.roomProfiles[normRoom] && reg.profiles.some((p) => p.id === reg.roomProfiles[normRoom])
+      ? reg.roomProfiles[normRoom]!
+      : "default";
+  const targetProfileDir = profileDirForId(inferredDataDir, effectiveProfileId);
+
+  if (!chromePath) {
+    return {
+      ok: false,
+      running: false,
+      url: "",
+      title: "",
+      tabs: [],
+      roomId: normRoom,
+      profileId: effectiveProfileId,
+      profiles: reg.profiles,
+      detached: Boolean(roomDetached.get(normRoom)),
+      activeBotName: roomBotName.get(normRoom) ?? null,
+      backend: "chrome_cdp",
+      profileDir: targetProfileDir,
+      port: null,
+      chromeAvailable: false,
+      error: "未检测到本机 Google Chrome，请安装 Google Chrome 或设置 CHROME_PATH 环境变量",
+    };
+  }
+
+  // Resolve target URL (prefer explicit url -> current active page url -> https://www.google.com)
+  let targetUrl = "https://www.google.com";
+  if (url?.trim()) {
+    const check = validateBrowserUrl(url);
+    if (!check.ok) {
+      return {
+        ok: false,
+        running: isProcessAlive(),
+        url: "",
+        title: "",
+        tabs: [],
+        roomId: normRoom,
+        profileId: effectiveProfileId,
+        profiles: reg.profiles,
+        detached: Boolean(roomDetached.get(normRoom)),
+        activeBotName: roomBotName.get(normRoom) ?? null,
+        backend: "chrome_cdp",
+        profileDir: targetProfileDir,
+        port: state.port,
+        chromeAvailable: true,
+        error: check.error,
+      };
+    }
+    targetUrl = check.url;
+  } else if (isProcessAlive()) {
+    const prevStatus = await buildStatus(inferredDataDir, normRoom);
+    if (prevStatus.url && /^https?:\/\//i.test(prevStatus.url)) {
+      targetUrl = prevStatus.url;
+    }
+  }
+
+  // If already running headed on the exact same profileDir, reuse & navigate + bring to front
+  if (
+    isProcessAlive() &&
+    state.port &&
+    !state.headless &&
+    path.resolve(state.profileDir) === path.resolve(targetProfileDir)
+  ) {
+    const targets = await fetchCdpTargets(state.port);
+    if (targets.length > 0) {
+      await ensureConnectedPage(normRoom);
+      if (url?.trim()) {
+        const loadWait = waitForPageLoad(3000);
+        await sendCdp("Page.navigate", { url: targetUrl }).catch(() => {});
+        await loadWait;
+      }
+      if (process.platform === "darwin" && process.env.THREE_PACE_TEST_MODE !== "1" && !process.env.VITEST) {
+        await new Promise<void>((resolve) => {
+          execFile("open", ["-a", "Google Chrome"], () => resolve());
+        });
+      }
+      return await buildStatus(inferredDataDir, normRoom);
+    }
+  }
+
+  // Cleanly stop any headless (or stale) Chrome holding the lock on targetProfileDir
+  if (isProcessAlive()) {
+    await stopLiveBrowserInternal();
+  }
+
+  fs.mkdirSync(targetProfileDir, { recursive: true });
+  const port = await allocateFreeLoopbackPort();
+  // Launch REAL headed Chrome (headless: false, NO --headless=new, NO --enable-automation, WITH --disable-blink-features=AutomationControlled)
+  const args = liveBrowserChromeArgs({
+    profileDir: targetProfileDir,
+    port,
+    headless: false,
+    url: targetUrl,
+  });
+
+  const child = spawn(chromePath, args, {
+    stdio: "ignore",
+    detached: false,
+  });
+
+  state.child = child;
+  state.port = port;
+  state.profileDir = targetProfileDir;
+  state.profileId = effectiveProfileId;
+  state.headless = false;
+  state.activeTargetId = null;
+  roomDetached.set(normRoom, true);
+
+  child.once("exit", () => {
+    if (state.child === child) {
+      closeWebSocket();
+      state.child = null;
+      state.port = null;
+      state.activeTargetId = null;
+      roomDetached.set(normRoom, false);
+    }
+  });
+
+  const deadline = Date.now() + 12_000;
+  let readyTarget: CdpTargetInfo | null = null;
+  while (Date.now() < deadline) {
+    if (child.exitCode !== null || child.killed) {
+      break;
+    }
+    const targets = await fetchCdpTargets(port);
+    const page = targets.find((t) => Boolean(t.webSocketDebuggerUrl));
+    if (page) {
+      readyTarget = page;
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 150));
+  }
+
+  if (!readyTarget) {
+    await stopLiveBrowserInternal();
+    return {
+      ok: false,
+      running: false,
+      url: "",
+      title: "",
+      tabs: [],
+      roomId: normRoom,
+      profileId: effectiveProfileId,
+      profiles: reg.profiles,
+      detached: false,
+      activeBotName: roomBotName.get(normRoom) ?? null,
+      backend: "chrome_cdp",
+      profileDir: targetProfileDir,
+      port: null,
+      chromeAvailable: true,
+      error: "启动真实 Chrome 登录窗口超时",
+    };
+  }
+
+  await connectToTarget(readyTarget, normRoom);
+  await waitForPageLoad(2500);
+
+  if (process.platform === "darwin" && process.env.THREE_PACE_TEST_MODE !== "1" && !process.env.VITEST) {
+    await new Promise<void>((resolve) => {
+      execFile("open", ["-a", "Google Chrome"], () => resolve());
+    });
+  }
+
+  return await buildStatus(inferredDataDir, normRoom);
 }
 
 export async function stopLiveBrowser(opts?: { roomId?: string }): Promise<{ ok: true; stopped: boolean }> {

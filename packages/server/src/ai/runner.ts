@@ -899,6 +899,9 @@ export interface CollabMcpBridgeConfig {
   env: Record<string, string>;
   claudeMcpConfigPath?: string;
   codexConfigOverrides: string[];
+  nodeCommand?: string;
+  collabMcpServerPath?: string;
+  usesElectronFallback?: boolean;
 }
 
 export function prepareCollabMcpBridge(
@@ -957,7 +960,15 @@ export function prepareCollabMcpBridge(
       : []),
   ];
 
-  return { serverUrl, env, claudeMcpConfigPath, codexConfigOverrides };
+  return {
+    serverUrl,
+    env,
+    claudeMcpConfigPath,
+    codexConfigOverrides,
+    nodeCommand: resolvedNode.command,
+    collabMcpServerPath: COLLAB_MCP_SERVER_PATH,
+    usesElectronFallback: resolvedNode.usesElectronFallback,
+  };
 }
 
 /**
@@ -1025,6 +1036,7 @@ export function ensureGeminiCollabMcpRegistered(
 export function ensureAntigravityCollabMcpRegistered(
   agyAppDataDir: string,
   nodeBinaryOverride?: ResolvedChildNodeBinary,
+  options?: { dataDir?: string; currentThreadId?: string },
 ): string | undefined {
   if (!agyAppDataDir || !fs.existsSync(COLLAB_MCP_SERVER_PATH)) return undefined;
   const resolvedNode = nodeBinaryOverride ?? resolveNodeBinaryForChild();
@@ -1056,6 +1068,7 @@ export function ensureAntigravityCollabMcpRegistered(
         : {};
     const prevSerialized = JSON.stringify(existingServers.threepace_collab ?? null);
     const nextSerialized = JSON.stringify(desiredEntry);
+    let agyCliConfigUpdated = false;
     if (prevSerialized !== nextSerialized) {
       existingServers.threepace_collab = desiredEntry;
       current.mcpServers = existingServers;
@@ -1086,10 +1099,18 @@ export function ensureAntigravityCollabMcpRegistered(
           cliServers.threepace_collab = desiredEntry;
           cliCfg.mcpServers = cliServers;
           fs.writeFileSync(agyCliConfigPath, `${JSON.stringify(cliCfg, null, 2)}\n`, "utf8");
+          agyCliConfigUpdated = true;
         }
       } catch {
         // non-fatal
       }
+    } else if (prevSerialized !== nextSerialized) {
+      agyCliConfigUpdated = true;
+    }
+    if (agyCliConfigUpdated && options?.dataDir) {
+      clearStaleAntigravityCliSessions(options.dataDir, {
+        currentThreadId: options.currentThreadId,
+      });
     }
     return configPath;
   } catch {
@@ -2622,7 +2643,37 @@ export interface CliSessionSlot {
 const cliSessionsByDataDir = new Map<string, Map<string, CliSessionSlot>>();
 
 function supportsCliSessionResume(engine: CliEngineId): boolean {
-  return engine === "claude" || engine === "codex" || engine === "antigravity-acp" || engine === "antigravity";
+  return engine === "claude" || engine === "codex" || engine === "antigravity-acp" || engine === "antigravity" || engine === "grok";
+}
+
+export function clearStaleAntigravityCliSessions(
+  dataDir: string,
+  options?: { currentThreadId?: string },
+): number {
+  const runningThreadIds = new Set<string>();
+  for (const key of activeRuns.keys()) {
+    const tid = key.includes("::") ? key.slice(0, key.indexOf("::")) : key;
+    if (tid && tid !== options?.currentThreadId) {
+      runningThreadIds.add(tid);
+    }
+  }
+  const map = getCliSessionMap(dataDir);
+  let removed = 0;
+  for (const key of Array.from(map.keys())) {
+    const isAgyKey =
+      key.includes("::antigravity-acp") ||
+      key.includes("::antigravity::") ||
+      key.endsWith("::antigravity");
+    if (!isAgyKey) continue;
+    const tid = key.includes("::") ? key.slice(0, key.indexOf("::")) : key;
+    if (runningThreadIds.has(tid)) continue;
+    map.delete(key);
+    removed += 1;
+  }
+  if (removed > 0) {
+    persistCliSessions(dataDir, map);
+  }
+  return removed;
 }
 
 export function cliSessionKey(
@@ -3534,6 +3585,7 @@ export function buildSplitPromptContext(
       `- Whenever the user asks to「列为设计规范 / 记住这个规范 / 写入团队记忆」, ALWAYS create or update a synced 3pace project doc (\`doc_create\` / \`doc_update\`) in addition to any local repo file, so teammates and their AIs across machines immediately share it.`,
       `- To wait passively with zero token cost for another teammate, a background process exit, a file change, or a timer, call \`schedule_wakeup({ triggerKind: "on_bot_complete" | "on_process_exit" | "on_file_change" | "after_delay", instruction, ... })\` (or \`POST ${collabServerUrl}/api/internal/wakeups\`) and finish your turn.`,
       "【屏幕与小程序操控优先级】预览网页、检查 UI 布局或调试前端代码时，优先调用 3pace 内置的 browser_navigate / browser_screenshot / browser_action（支持 eval / console 读取控制台与执行检查）或 miniapp_read_page / miniapp_action（直接读取或操控当前小程序 DOM，不抢占用户鼠标），让用户在右侧共享屏幕中实时观看，不要擅自打开外部浏览器。运行命令优先使用终端/Shell。严禁为了操作网页或小程序去开启 Computer Use（本机屏幕接管），仅当用户明确要求操作外部 macOS 桌面软件时才允许使用 Computer Use。",
+      "【安全登录卡片】当网站或服务需要账号/密码/OTP 验证码登录时，主动调用 `request_login_card` 向用户发送安全登录卡片（严禁让用户在聊天框明文输入密码）。",
     ].join("\n"),
   );
 
@@ -5131,6 +5183,15 @@ export async function runSinglePrompt(
                 {
                   cwd: effectiveCwd,
                   env: openCodeEnv,
+                  ...(collabBridge?.nodeCommand && collabBridge.collabMcpServerPath
+                    ? {
+                        collabMcp: {
+                          nodeCommand: collabBridge.nodeCommand,
+                          collabMcpServerPath: collabBridge.collabMcpServerPath,
+                          usesElectronFallback: collabBridge.usesElectronFallback,
+                        },
+                      }
+                    : {}),
                   onStatus: opts.onStatus,
                   onActivity: opts.onActivity,
                 },
@@ -5294,7 +5355,10 @@ export async function runSinglePrompt(
             cliEnv.ANTIGRAVITY_APP_DATA_DIR ||
             (!isTestEnv ? path.join(cliEnv.HOME || os.homedir(), ".gemini", "antigravity") : "");
           if (agyDir) {
-            ensureAntigravityCollabMcpRegistered(agyDir);
+            ensureAntigravityCollabMcpRegistered(agyDir, undefined, {
+              dataDir: store.dataDir,
+              currentThreadId: opts.threadId,
+            });
           }
         }
       }

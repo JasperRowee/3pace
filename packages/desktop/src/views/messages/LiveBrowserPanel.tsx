@@ -11,12 +11,16 @@ import {
   ChevronDown,
   ExternalLink,
   Globe,
+  Layers,
   Loader2,
+  LogIn,
+  Monitor,
   PanelRightClose,
   PanelRightOpen,
   Play,
   Plus,
   RotateCw,
+  ShieldAlert,
   Square,
   UserRound,
   X,
@@ -32,7 +36,39 @@ import {
   type WheelEvent as ReactWheelEvent,
 } from "react";
 import { createPortal } from "react-dom";
+import type { ElectronWebviewElement } from "../../env.d.ts";
 import { desktopApi } from "../../lib/api.ts";
+
+const IS_ELECTRON =
+  typeof window !== "undefined" &&
+  Boolean(
+    window.threePace?.isElectron ||
+      (window as unknown as Record<string, unknown>).threePaceDesktop ||
+      /Electron/i.test(navigator.userAgent),
+  );
+
+const CLEAN_CHROME_USER_AGENT =
+  typeof navigator !== "undefined" && navigator.userAgent
+    ? navigator.userAgent
+        .replace(/\s*Electron\/[^\s]+/gi, "")
+        .replace(/\s*3pace\/[^\s]+/gi, "")
+        .trim()
+    : "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+const STRICT_OAUTH_HOSTS = new Set([
+  "accounts.google.com",
+  "login.microsoftonline.com",
+  "appleid.apple.com",
+]);
+
+function isStrictOAuthUrl(rawUrl?: string | null): boolean {
+  if (!rawUrl) return false;
+  try {
+    return STRICT_OAUTH_HOSTS.has(new URL(rawUrl).hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
 
 const PRESET_URLS: ReadonlyArray<{ label: string; url: string }> = [
   { label: "Google", url: "https://www.google.com" },
@@ -105,7 +141,16 @@ export function LiveBrowserPanel({
   const [launching, setLaunching] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [togglingDetach, setTogglingDetach] = useState(false);
-  const [openingSystemChrome, setOpeningSystemChrome] = useState(false);
+  const [openingHeadedChrome, setOpeningHeadedChrome] = useState(false);
+  const [renderMode, setRenderMode] = useState<"native" | "canvas">(
+    IS_ELECTRON ? "native" : "canvas",
+  );
+  const [webviewSrc, setWebviewSrc] = useState<string | null>(
+    IS_ELECTRON && initialUrl ? normalizeNavUrl(initialUrl) : null,
+  );
+  const [requiresHeadedLogin, setRequiresHeadedLogin] = useState(false);
+  const [headedLoginTip, setHeadedLoginTip] = useState<string | null>(null);
+  const [headedBannerDismissed, setHeadedBannerDismissed] = useState(false);
   const [urlInput, setUrlInput] = useState(initialUrl || "https://www.google.com");
   const [currentUrl, setCurrentUrl] = useState("");
   const [currentTitle, setCurrentTitle] = useState("");
@@ -125,6 +170,7 @@ export function LiveBrowserPanel({
 
   const imgRef = useRef<HTMLImageElement | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
+  const webviewRef = useRef<ElectronWebviewElement | null>(null);
   const profileBtnRef = useRef<HTMLButtonElement | null>(null);
   const profileMenuRef = useRef<HTMLDivElement | null>(null);
   const urlFocusedRef = useRef(false);
@@ -132,6 +178,12 @@ export function LiveBrowserPanel({
   const lastWheelAtRef = useRef(0);
   const currentUrlRef = useRef(currentUrl);
   currentUrlRef.current = currentUrl;
+
+  const useNativeWebview = IS_ELECTRON && renderMode === "native" && !activeBotName && !detached;
+  const isSurfaceActive = useNativeWebview ? Boolean(webviewSrc || running) : running;
+  const showHeadedLoginBanner =
+    !headedBannerDismissed &&
+    (requiresHeadedLogin || isStrictOAuthUrl(currentUrl));
 
   const activeTabId = useMemo(
     () => tabs.find((t) => t.active)?.id ?? tabs[0]?.id,
@@ -157,9 +209,19 @@ export function LiveBrowserPanel({
       detached?: boolean;
       activeBotName?: string | null;
       chromeAvailable?: boolean;
+      requiresHeadedLogin?: boolean;
+      headedLoginTip?: string;
     }) => {
       if (res.chromeAvailable !== undefined) {
         setChromeAvailable(res.chromeAvailable !== false);
+      }
+      if (res.requiresHeadedLogin !== undefined) {
+        setRequiresHeadedLogin(Boolean(res.requiresHeadedLogin));
+        if (res.headedLoginTip) {
+          setHeadedLoginTip(res.headedLoginTip);
+        } else if (!res.requiresHeadedLogin) {
+          setHeadedLoginTip(null);
+        }
       }
       if (res.running !== undefined) {
         setRunning(Boolean(res.running));
@@ -167,6 +229,8 @@ export function LiveBrowserPanel({
           setScreenshot(null);
           setDetached(false);
           setActiveBotName(null);
+          setRequiresHeadedLogin(false);
+          setHeadedLoginTip(null);
         }
       }
       if (Array.isArray(res.tabs)) {
@@ -252,14 +316,69 @@ export function LiveBrowserPanel({
     };
   }, [profileMenuAnchor]);
 
+  // Reset headed-login banner dismissal when URL changes
+  useEffect(() => {
+    setHeadedBannerDismissed(false);
+  }, [currentUrl]);
+
+  // Sync Electron native <webview> navigation & title events
+  useEffect(() => {
+    if (!useNativeWebview || !isSurfaceActive) return;
+    const el = webviewRef.current;
+    if (!el) return;
+    const syncNav = () => {
+      try {
+        const nextUrl = el.getURL();
+        if (nextUrl && nextUrl !== "about:blank") {
+          setCurrentUrl(nextUrl);
+          if (!urlFocusedRef.current) {
+            setUrlInput(nextUrl);
+          }
+        }
+      } catch {
+        // ignore webview readiness race
+      }
+    };
+    const onTitle = (ev: Event) => {
+      const title = (ev as Event & { title?: string }).title;
+      if (typeof title === "string" && title) {
+        setCurrentTitle(title);
+      }
+    };
+    el.addEventListener("did-navigate", syncNav);
+    el.addEventListener("did-navigate-in-page", syncNav);
+    el.addEventListener("page-title-updated", onTitle);
+    return () => {
+      el.removeEventListener("did-navigate", syncNav);
+      el.removeEventListener("did-navigate-in-page", syncNav);
+      el.removeEventListener("page-title-updated", onTitle);
+    };
+  }, [useNativeWebview, isSurfaceActive, webviewSrc]);
+
   // Smart screenshot polling:
-  // - Paused completely when !running, !active, or document is hidden
+  // - Paused completely when !running, !active, document is hidden, or rendering native Electron <webview>
   // - 650ms when actively viewing small preview (!detached)
   // - 1500ms slow-poll while detached so CPU stays whisper-quiet
   useEffect(() => {
-    if (!running || !active) return;
+    if (!active) return;
 
     let cancelled = false;
+
+    // Even in native Electron webview mode, keep a light status poll so AI-driven browser_navigate auto-switches cleanly
+    if (useNativeWebview) {
+      const lightTimer = window.setInterval(() => {
+        if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+        void desktopApi.browserStatus(roomId).then((statusRes) => {
+          if (!cancelled) applyStatusResponse(statusRes);
+        });
+      }, 4000);
+      return () => {
+        cancelled = true;
+        window.clearInterval(lightTimer);
+      };
+    }
+
+    if (!running) return;
     const pollMs = detached ? 1500 : 650;
 
     const captureOnce = async () => {
@@ -318,15 +437,28 @@ export function LiveBrowserPanel({
       window.clearInterval(statusTimer);
       document.removeEventListener("visibilitychange", onVisChange);
     };
-  }, [running, active, detached, roomId, activeTabId, applyStatusResponse]);
+  }, [running, active, detached, useNativeWebview, roomId, activeTabId, applyStatusResponse]);
 
   const handleLaunch = async (targetUrl?: string, overrideProfileId?: string): Promise<boolean> => {
     if (launching) return false;
     const url = normalizeNavUrl(targetUrl || urlInput || "https://www.google.com");
     const chosenProfile = overrideProfileId ?? activeProfileId;
-    setLaunching(true);
     setError(null);
     setUrlInput(url);
+
+    // In Electron native embedded mode, launch directly into crisp 60fps <webview>
+    if (useNativeWebview) {
+      setCurrentUrl(url);
+      setWebviewSrc(url);
+      try {
+        void webviewRef.current?.loadURL(url);
+      } catch {
+        // initial src handles first load
+      }
+      return true;
+    }
+
+    setLaunching(true);
     try {
       const res = await desktopApi.browserLaunch(url, roomId, chosenProfile);
       if (res.ok && res.running) {
@@ -346,7 +478,12 @@ export function LiveBrowserPanel({
     if (stopping) return;
     setStopping(true);
     try {
-      await desktopApi.browserStop(roomId);
+      setWebviewSrc(null);
+      setRequiresHeadedLogin(false);
+      setHeadedLoginTip(null);
+      if (running) {
+        await desktopApi.browserStop(roomId);
+      }
       setRunning(false);
       setDetached(false);
       setActiveBotName(null);
@@ -361,6 +498,19 @@ export function LiveBrowserPanel({
     const url = normalizeNavUrl(raw ?? urlInput);
     setUrlInput(url);
     setError(null);
+    if (useNativeWebview) {
+      setCurrentUrl(url);
+      if (!webviewSrc) {
+        setWebviewSrc(url);
+      } else {
+        try {
+          void webviewRef.current?.loadURL(url);
+        } catch {
+          setWebviewSrc(url);
+        }
+      }
+      return;
+    }
     if (!running) {
       await handleLaunch(url);
       return;
@@ -377,6 +527,16 @@ export function LiveBrowserPanel({
     action: "back" | "forward" | "reload" | "new_tab" | "select_tab" | "close_tab",
     extra?: { tabId?: string; url?: string },
   ) => {
+    if (useNativeWebview && (action === "back" || action === "forward" || action === "reload")) {
+      try {
+        if (action === "back") webviewRef.current?.goBack();
+        else if (action === "forward") webviewRef.current?.goForward();
+        else webviewRef.current?.reload();
+      } catch {
+        // ignore
+      }
+      return;
+    }
     if (!running) return;
     const res = await desktopApi.browserAction({ roomId, action, ...extra });
     applyStatusResponse(res);
@@ -419,23 +579,41 @@ export function LiveBrowserPanel({
     }
   };
 
-  const handleOpenSystemChrome = async () => {
-    if (openingSystemChrome) return;
-    setOpeningSystemChrome(true);
+  const handleOpenHeadedChrome = async () => {
+    if (openingHeadedChrome) return;
+    setOpeningHeadedChrome(true);
     setError(null);
     try {
       const targetUrl = normalizeNavUrl(currentUrl || urlInput || "https://www.google.com");
-      const res = await desktopApi.browserAction({
-        roomId,
-        action: "open_system_chrome",
-        url: targetUrl,
-        profileId: activeProfileId,
-      });
-      if (!res.ok && res.error) {
+      const res = await desktopApi.openLiveBrowserHeaded(roomId, targetUrl, activeProfileId);
+      if (res.ok) {
+        applyStatusResponse(res);
+        setRequiresHeadedLogin(false);
+        setHeadedLoginTip(null);
+      } else if (res.error) {
         setError(res.error);
       }
     } finally {
-      setOpeningSystemChrome(false);
+      setOpeningHeadedChrome(false);
+    }
+  };
+
+  const handleToggleRenderMode = () => {
+    if (!IS_ELECTRON) return;
+    const nextMode = renderMode === "native" ? "canvas" : "native";
+    setRenderMode(nextMode);
+    if (nextMode === "native") {
+      const target = normalizeNavUrl(currentUrl || urlInput || "https://www.google.com");
+      setWebviewSrc(target);
+      setCurrentUrl(target);
+    } else if (!running && (webviewSrc || currentUrl)) {
+      const target = normalizeNavUrl(currentUrl || webviewSrc || urlInput || "https://www.google.com");
+      void desktopApi.browserLaunch(target, roomId, activeProfileId).then((res) => {
+        if (res.ok && res.running) {
+          applyStatusResponse(res);
+          setRunning(true);
+        }
+      });
     }
   };
 
@@ -594,8 +772,20 @@ export function LiveBrowserPanel({
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      {/* Top (flex-1): Clean, Unobstructed Screen Canvas */}
-      {running ? (
+      {/* Top (flex-1): Clean, Unobstructed Screen Canvas or Native 60fps Electron <webview> */}
+      {isSurfaceActive ? (
+        useNativeWebview ? (
+          <div className="relative flex min-h-[210px] flex-1 flex-col overflow-hidden bg-white">
+            <webview
+              ref={webviewRef}
+              src={webviewSrc || currentUrl || "https://www.google.com"}
+              partition="persist:3pace-browser"
+              useragent={CLEAN_CHROME_USER_AGENT}
+              allowpopups={true}
+              className="h-full w-full flex-1 bg-white"
+            />
+          </div>
+        ) : (
         <div
           ref={viewportRef}
           tabIndex={0}
@@ -650,6 +840,7 @@ export function LiveBrowserPanel({
             </div>
           ) : null}
         </div>
+        )
       ) : (
         <div className="flex min-h-[210px] flex-1 flex-col items-center justify-center gap-3 bg-[var(--bg-canvas)] px-4 py-6 text-center">
           <div
@@ -705,6 +896,48 @@ export function LiveBrowserPanel({
           ) : null}
         </div>
       )}
+
+      {/* Inline OAuth Headed-Chrome Login Banner */}
+      {showHeadedLoginBanner ? (
+        <div
+          className="flex shrink-0 items-center justify-between gap-2 px-2.5 py-1.5 text-[11px]"
+          style={{
+            borderTop: "0.5px solid var(--edge-hairline)",
+            background: "color-mix(in srgb, var(--bg-subtle) 85%, transparent)",
+            color: "var(--ink-primary)",
+          }}
+        >
+          <div className="flex min-w-0 items-center gap-1.5">
+            <ShieldAlert size={12.5} className="shrink-0 text-[var(--ink-secondary)]" />
+            <span className="truncate text-[11px] text-[var(--ink-secondary)]">
+              {headedLoginTip || "检测到严格 OAuth 登录页，建议使用真实 Chrome 完成登录（自动共享登录态）"}
+            </span>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              disabled={openingHeadedChrome}
+              onClick={() => void handleOpenHeadedChrome()}
+              className="tp-press inline-flex h-[22px] shrink-0 cursor-pointer items-center gap-1 rounded-[5px] border-0 bg-[var(--ink-primary)] px-2 text-[10.5px] font-medium text-[var(--bg-canvas)] transition-opacity hover:opacity-90 disabled:opacity-50"
+            >
+              {openingHeadedChrome ? (
+                <Loader2 size={10.5} className="animate-spin" />
+              ) : (
+                <LogIn size={10.5} />
+              )}
+              <span>真实 Chrome 登录</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setHeadedBannerDismissed(true)}
+              aria-label="关闭登录提示"
+              className="shrink-0 cursor-pointer border-0 bg-transparent p-0 text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+            >
+              <X size={11} />
+            </button>
+          </div>
+        </div>
+      ) : null}
 
       {/* Error Banner */}
       {error ? (
@@ -795,7 +1028,7 @@ export function LiveBrowserPanel({
 
         {/* Compact URL Bar */}
         <div className="flex shrink-0 items-center gap-1 px-2 pt-1.5 pb-1">
-          {running ? (
+          {isSurfaceActive ? (
             <>
               <button
                 type="button"
@@ -848,7 +1081,7 @@ export function LiveBrowserPanel({
             style={{ border: "0.5px solid var(--edge-hairline)" }}
           />
 
-          {running ? (
+          {isSurfaceActive ? (
             <button
               type="button"
               disabled={stopping}
@@ -898,6 +1131,28 @@ export function LiveBrowserPanel({
           </button>
 
           <div className="flex shrink-0 items-center gap-1">
+            {/* Electron Native / Remote Canvas Mode Toggle */}
+            {IS_ELECTRON ? (
+              <button
+                type="button"
+                onClick={handleToggleRenderMode}
+                title={
+                  useNativeWebview
+                    ? "当前为原生 60fps 内嵌浏览（点击切换为远程 CDP 画布）"
+                    : "当前为远程 CDP 画布（点击切换为原生 60fps 内嵌浏览）"
+                }
+                className="tp-press inline-flex h-[24px] shrink-0 cursor-pointer items-center gap-1 rounded-[6px] bg-transparent px-1.5 text-[10.5px] font-medium text-[var(--ink-secondary)] outline-none transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+                style={{ border: "0.5px solid var(--edge-hairline)" }}
+              >
+                {useNativeWebview ? (
+                  <Monitor size={11} strokeWidth={1.85} />
+                ) : (
+                  <Layers size={11} strokeWidth={1.85} />
+                )}
+                <span>{useNativeWebview ? "原生内嵌" : "远程画布"}</span>
+              </button>
+            ) : null}
+
             {/* 展开 / 收进后台 button */}
             <button
               type="button"
@@ -933,21 +1188,22 @@ export function LiveBrowserPanel({
               <span>{detached ? "收进后台" : splitBrowserOpen ? "已展开" : "展开"}</span>
             </button>
 
-            {/* Subtle icon button: 系统 Chrome 打开 (Google OAuth fallback) */}
+            {/* 1-Click Real Headed Chrome Login (shared profile, Google / MS / Apple OAuth) */}
             <button
               type="button"
-              disabled={openingSystemChrome}
-              onClick={() => void handleOpenSystemChrome()}
-              title="用系统 Chrome 打开（适合 Google OAuth 登录等场景）"
-              aria-label="系统 Chrome 打开"
-              className="tp-press inline-flex h-[24px] w-[24px] shrink-0 cursor-pointer items-center justify-center rounded-[6px] bg-transparent text-[var(--ink-tertiary)] outline-none transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)] disabled:opacity-45"
+              disabled={openingHeadedChrome}
+              onClick={() => void handleOpenHeadedChrome()}
+              title="在真实 Chrome 窗口中打开当前账号身份（适合 Google / Microsoft / Apple OAuth 登录，登录态自动共享）"
+              aria-label="Chrome 登录"
+              className="tp-press inline-flex h-[24px] shrink-0 cursor-pointer items-center gap-1 rounded-[6px] bg-transparent px-2 text-[11px] font-medium text-[var(--ink-secondary)] outline-none transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)] disabled:opacity-45"
               style={{ border: "0.5px solid var(--edge-hairline)" }}
             >
-              {openingSystemChrome ? (
+              {openingHeadedChrome ? (
                 <Loader2 size={11} className="animate-spin" />
               ) : (
-                <ExternalLink size={11.5} strokeWidth={1.8} />
+                <ExternalLink size={11} strokeWidth={1.85} />
               )}
+              <span>Chrome 登录</span>
             </button>
           </div>
         </div>

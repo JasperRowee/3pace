@@ -3846,6 +3846,42 @@ export const desktopApi = {
     };
   },
 
+  async openLiveBrowserHeaded(
+    roomId?: string,
+    url?: string,
+    profileId?: string,
+  ): Promise<LiveBrowserStatusResponse> {
+    const body: Record<string, string> = {};
+    if (roomId) body.roomId = roomId;
+    if (url) body.url = url;
+    if (profileId) body.profileId = profileId;
+    const res = await reqJson<LiveBrowserStatusResponse>("/api/browser/open-headed", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+    if (!res.ok || !res.data) {
+      return {
+        ok: false,
+        running: false,
+        url: url ?? "",
+        title: "",
+        tabs: [],
+        roomId,
+        profileId,
+        profileDir: "",
+        chromeAvailable: false,
+        error: res.data?.error ?? (!res.ok ? `启动真实 Chrome 失败 (HTTP ${res.status})` : undefined),
+      };
+    }
+    return {
+      ...res.data,
+      ok: res.data.ok !== false,
+      running: Boolean(res.data.running),
+      tabs: Array.isArray(res.data.tabs) ? res.data.tabs : [],
+      profiles: Array.isArray(res.data.profiles) ? res.data.profiles : undefined,
+    };
+  },
+
   async browserStop(roomId?: string): Promise<{ ok: boolean; error?: string }> {
     const res = await reqJson<{ ok?: boolean; error?: string }>("/api/browser/stop", {
       method: "POST",

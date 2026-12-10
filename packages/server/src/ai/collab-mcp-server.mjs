@@ -2275,6 +2275,86 @@ const TOOLS = [
       required: ["locale", "name", "nativeName", "strings"],
     },
   },
+  {
+    name: "request_login_card",
+    description:
+      "Send a secure in-chat Login Card (login_challenge ActionCard) to the user when a website or service requires account/password/OTP authentication. Credentials are submitted in-memory only and never persisted to chat history or the database. Never ask the user to type passwords in plain chat.",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        site: {
+          type: "string",
+          description: "Target website/service name or URL requiring login (e.g. 'GitHub', 'https://app.example.com/login').",
+        },
+        title: {
+          type: "string",
+          description: "Optional short title for the login card (e.g. '登录 GitHub').",
+        },
+        reason: {
+          type: "string",
+          description: "Clear explanation of why login is needed and what action will continue after login.",
+        },
+        fields: {
+          type: "array",
+          description:
+            "Optional custom credential fields (defaults to email + password). Each field supports name, label, kind ('text'|'email'|'password'|'otp'|'code'), required, and placeholder.",
+          items: {
+            type: "object",
+            properties: {
+              name: { type: "string" },
+              label: { type: "string" },
+              kind: { type: "string", enum: ["text", "email", "password", "otp", "code"] },
+              required: { type: "boolean" },
+              placeholder: { type: "string" },
+            },
+            required: ["name", "label"],
+          },
+        },
+        roomId: {
+          type: "string",
+          description: "Optional target thread/room ID (defaults to THREEPACE_THREAD_ID).",
+        },
+        botName: {
+          type: "string",
+          description: "Optional display name of the requesting bot (defaults to THREEPACE_BOT_NAME).",
+        },
+        siteName: {
+          type: "string",
+          description: "Alias for site (human-readable site/service name).",
+        },
+        url: {
+          type: "string",
+          description: "Optional login page URL.",
+        },
+        appId: {
+          type: "string",
+          description: "Optional MiniApp ID if the login challenge is for a MiniApp.",
+        },
+        canFetchEmailOtp: {
+          type: "boolean",
+          description: "Set true if the bot can automatically fetch an email OTP after submitting the login form.",
+        },
+        emailHint: {
+          type: "string",
+          description: "Optional prefilled or hinted email/account identifier.",
+        },
+        actionSummary: {
+          type: "string",
+          description: "Alias for reason (summary shown on the login ActionCard).",
+        },
+        threadId: {
+          type: "string",
+          description: "Alias for roomId (defaults to THREEPACE_THREAD_ID).",
+        },
+        botId: {
+          type: "string",
+          description: "Optional requesting bot ID (defaults to THREEPACE_BOT_ID).",
+        },
+      },
+      required: ["site"],
+    },
+  },
 ];
 
 function sendJson(msg) {
@@ -2896,6 +2976,51 @@ async function handleToolCall(name, args = {}) {
         ? { version: safeArgs.version.trim() }
         : {}),
       ...(safeArgs.activate === true ? { activate: true } : {}),
+    });
+  }
+
+  if (name === "request_login_card") {
+    const threadId =
+      (typeof safeArgs.roomId === "string" && safeArgs.roomId.trim()) ||
+      (typeof safeArgs.threadId === "string" && safeArgs.threadId.trim()) ||
+      DEFAULT_THREAD_ID;
+    const botId =
+      (typeof safeArgs.botId === "string" && safeArgs.botId.trim()) ||
+      DEFAULT_BOT_ID ||
+      "bot_assistant";
+    const botName =
+      (typeof safeArgs.botName === "string" && safeArgs.botName.trim()) ||
+      DEFAULT_BOT_NAME;
+    const rawSite = typeof safeArgs.site === "string" ? safeArgs.site.trim() : "";
+    const rawSiteName = typeof safeArgs.siteName === "string" ? safeArgs.siteName.trim() : "";
+    const rawUrl = typeof safeArgs.url === "string" ? safeArgs.url.trim() : "";
+    const rawTitle = typeof safeArgs.title === "string" ? safeArgs.title.trim() : "";
+    const rawReason = typeof safeArgs.reason === "string" ? safeArgs.reason.trim() : "";
+    const rawActionSummary = typeof safeArgs.actionSummary === "string" ? safeArgs.actionSummary.trim() : "";
+    const looksLikeUrl = /^https?:\/\//i.test(rawSite);
+    const siteName = rawSiteName || rawTitle || rawSite || rawUrl;
+    const url = rawUrl || (looksLikeUrl ? rawSite : "");
+    const actionSummary =
+      rawActionSummary ||
+      (rawTitle && rawReason && rawTitle !== rawReason ? `${rawTitle}：${rawReason}` : rawReason || rawTitle || undefined);
+    return await callServer("POST", "/api/tools/invoke", {
+      tool: "request_login_card",
+      botId,
+      ...(threadId ? { threadId } : {}),
+      args: {
+        ...(threadId ? { threadId } : {}),
+        ...(botId ? { botId } : {}),
+        ...(botName ? { botName } : {}),
+        ...(typeof safeArgs.appId === "string" && safeArgs.appId.trim() ? { appId: safeArgs.appId.trim() } : {}),
+        siteName,
+        url,
+        ...(Array.isArray(safeArgs.fields) ? { fields: safeArgs.fields } : {}),
+        ...(safeArgs.canFetchEmailOtp === true ? { canFetchEmailOtp: true } : {}),
+        ...(typeof safeArgs.emailHint === "string" && safeArgs.emailHint.trim()
+          ? { emailHint: safeArgs.emailHint.trim() }
+          : {}),
+        ...(actionSummary ? { actionSummary } : {}),
+      },
     });
   }
 

@@ -1476,6 +1476,8 @@ export interface LiveBrowserStatusResponse {
   profileDir?: string;
   port?: number | null;
   chromeAvailable?: boolean;
+  requiresHeadedLogin?: boolean;
+  headedLoginTip?: string;
   error?: string;
 }
 

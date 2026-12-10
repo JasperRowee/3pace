@@ -168,7 +168,7 @@ describe("APNs Direct Push, Grok CLI Detection, Auto-Route Busy Guard, NeedsYou 
     expect(inferPlanMonthlyCostUsd("grok", "Grok Pro")).toBe(30);
 
     const args = buildCliEngineArgs("grok", "hello grok", { model: "grok-4-7" });
-    expect(args).toEqual(["-p", "hello grok", "--model", "grok-4-7"]);
+    expect(args).toEqual(["-p", "hello grok", "--output-format", "streaming-json", "--always-approve", "--model", "grok-4-7"]);
   });
 
   it("skips bots waiting on approval or pending blind pick during auto-route and falls back only when all are occupied", () => {
@@ -433,7 +433,9 @@ describe("APNs Direct Push, Grok CLI Detection, Auto-Route Busy Guard, NeedsYou 
     const botAAfter = snapAfterStop.bots.find((b) => b.id === botA.id);
     const botBAfter = snapAfterStop.bots.find((b) => b.id === botB.id);
     expect(botAAfter?.busy).toBe(false);
-    expect(botBAfter?.busy).toBe(true);
+    // v0.6.10: workers never lock the lead's busy flag; task2's lead keeps its own progress activity, untouched by task1's stop
+    expect(botBAfter?.busy).toBe(false);
+    expect(botBAfter?.currentActivity ?? "").toContain("统筹执行中");
 
     const threadMsgs = snapAfterStop.messagesByThread[threadId] ?? [];
     expect(threadMsgs.some((m) => m.kind === "task_card" && m.liveTaskCard?.taskLineId === task1.taskLineId)).toBe(false);

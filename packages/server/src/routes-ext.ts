@@ -125,6 +125,7 @@ import {
   launchLiveBrowser,
   listBrowserProfiles,
   navigateLiveBrowser,
+  openLiveBrowserHeaded,
   stopLiveBrowser,
 } from "./runtime/live-browser.ts";
 import { savePersistentMemory, type SaveMemoryAction, type SaveMemoryScope } from "./runtime/memory-ops.ts";
@@ -4384,6 +4385,16 @@ export async function handleExtendedMutationRoute(
   if (method === "POST" && pathname === "/api/browser/action") {
     const res = await dispatchLiveBrowserAction(
       body as unknown as Parameters<typeof dispatchLiveBrowserAction>[0],
+      store.dataDir,
+    );
+    return { handled: true, status: res.ok ? 200 : 400, payload: res };
+  }
+
+  if (method === "POST" && pathname === "/api/browser/open-headed") {
+    const res = await openLiveBrowserHeaded(
+      typeof body.roomId === "string" && body.roomId.trim() ? body.roomId.trim() : undefined,
+      typeof body.url === "string" && body.url.trim() ? body.url.trim() : undefined,
+      typeof body.profileId === "string" && body.profileId.trim() ? body.profileId.trim() : undefined,
       store.dataDir,
     );
     return { handled: true, status: res.ok ? 200 : 400, payload: res };

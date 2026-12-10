@@ -59,7 +59,7 @@
     "@types/react": "^19.1.4",
     "@types/react-dom": "^19.1.4",
     "@vitejs/plugin-react": "^4.4.1",
-    "electron": "^35.2.1",
+    "electron": "^44.7.0",
     "happy-dom": "^21.0.4",
     "tailwindcss": "^4.1.7",
     "vite": "^6.3.5"

@@ -34,10 +34,8 @@ import { FilesHubShell } from "./docs/FilesHubShell.tsx";
 import { SlideEditorRoot, requestSlideExport } from "./docs/slide/SlideEditorRoot.tsx";
 import { DocsLeftTree, isDocReadOnlyForLocalUser, isDocSharedWithMe, type DocsNavFilter } from "./docs/DocsLeftTree.tsx";
 import { MediaEditorRoot } from "./docs/media/MediaEditorRoot.tsx";
-import { PdfFileViewer } from "./docs/PdfFileViewer.tsx";
-import { PdfTemplateEditor } from "./docs/PdfTemplateEditor.tsx";
-import { SheetEditor } from "./docs/SheetEditor.tsx";
 import { UiDesignCanvas } from "./docs/UiDesignCanvas.tsx";
+import { UnifiedDocumentWorkspace, isUnifiedDocumentKind } from "./docs/unified/UnifiedDocumentWorkspace.tsx";
 import { ImageEditor } from "./docs/design/ImageEditor.tsx";
 import { editableImageOf } from "./docs/design/imageModel.ts";
 import { newDesignContent } from "./docs/design/newDesignScene.ts";
@@ -695,20 +693,21 @@ export function DocsWorkspaceView() {
             onSummonAi={handleSummonAiFromCode}
           />
         ) : activeDoc ? (
-          activeDoc.kind === "sheet" ? (
-            <SheetEditor key={activeDoc.id} doc={activeDoc} readOnly={activeDocReadOnly} />
-          ) : activeDoc.kind === "pdf" ? (
-            <PdfFileViewer doc={activeDoc} readOnly={activeDocReadOnly} />
-          ) : editableImageOf(activeDoc) ? (
+          editableImageOf(activeDoc) ? (
             <ImageEditor key={activeDoc.id} doc={activeDoc} readOnly={activeDocReadOnly} />
+          ) : isUnifiedDocumentKind(activeDoc) ? (
+            <UnifiedDocumentWorkspace
+              key={activeDoc.id}
+              rootDoc={activeDoc}
+              readOnly={activeDocReadOnly}
+              onRootTitleChange={handleTitleChange}
+            />
           ) : isFileDoc(activeDoc) ? (
             <ArchiveFileViewer
               key={activeDoc.id}
               doc={activeDoc}
               readOnly={activeDocReadOnly}
             />
-          ) : activeDoc.kind === "pdf_template" ? (
-            <PdfTemplateEditor doc={activeDoc} readOnly={activeDocReadOnly} />
           ) : activeDoc.kind === "board" ? (
             <BoardEditor key={activeDoc.id} doc={activeDoc} readOnly={activeDocReadOnly} />
           ) : activeDoc.kind === "design" ? (

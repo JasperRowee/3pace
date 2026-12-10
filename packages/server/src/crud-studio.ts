@@ -20,6 +20,8 @@ import {
   type SkillModelRule,
   type SkillOverrideAction,
   type ThinkingModulePreset,
+  type UnifiedDocPage,
+  type UnifiedDocPageKind,
   type WorkflowDefinition,
   type WorkflowStepDef,
   canFileAccessManage,
@@ -260,6 +262,92 @@ function collectDescendantDocIds(docs: DocItem[], rootIds: Iterable<string>): Se
   return result;
 }
 
+export const MAX_UNIFIED_DOC_PAGES = 50;
+
+const VALID_UNIFIED_PAGE_KINDS = new Set<UnifiedDocPageKind>(["doc", "sheet", "pdf", "pdf_template"]);
+
+export function sanitizeUnifiedPages(raw: unknown): UnifiedDocPage[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: UnifiedDocPage[] = [];
+  const seenIds = new Set<string>();
+  for (const entry of raw) {
+    if (out.length >= MAX_UNIFIED_DOC_PAGES) break;
+    if (!entry || typeof entry !== "object") continue;
+    const item = entry as Partial<UnifiedDocPage>;
+    if (typeof item.kind !== "string" || !VALID_UNIFIED_PAGE_KINDS.has(item.kind as UnifiedDocPageKind)) {
+      continue;
+    }
+    const kind = item.kind as UnifiedDocPageKind;
+    let id = typeof item.id === "string" && item.id.trim() ? item.id.trim().slice(0, 128) : makeId("upage");
+    if (seenIds.has(id)) {
+      id = makeId("upage");
+    }
+    seenIds.add(id);
+    const title = typeof item.title === "string" && item.title.trim() ? item.title.trim().slice(0, 200) : "未命名页面";
+    const page: UnifiedDocPage = { id, kind, title };
+    if (item.sourceDocId === null) {
+      page.sourceDocId = null;
+    } else if (typeof item.sourceDocId === "string" && item.sourceDocId.trim()) {
+      page.sourceDocId = item.sourceDocId.trim().slice(0, 128);
+    }
+    if (typeof item.content === "string") {
+      page.content = item.content;
+    }
+    if (Array.isArray(item.sheets)) {
+      const validSheets: SheetTab[] = [];
+      for (const tabEntry of item.sheets) {
+        if (!tabEntry || typeof tabEntry !== "object") continue;
+        const tab = tabEntry as Partial<SheetTab>;
+        validSheets.push({
+          ...tab,
+          id: typeof tab.id === "string" && tab.id.trim() ? tab.id.trim() : makeId("tab"),
+          title: typeof tab.title === "string" && tab.title.trim() ? tab.title.trim() : "Sheet1",
+          frozenRows: typeof tab.frozenRows === "number" && Number.isFinite(tab.frozenRows) ? tab.frozenRows : 0,
+          frozenCols: typeof tab.frozenCols === "number" && Number.isFinite(tab.frozenCols) ? tab.frozenCols : 0,
+          colWidths: tab.colWidths && typeof tab.colWidths === "object" && !Array.isArray(tab.colWidths) ? tab.colWidths : {},
+          rows: Array.isArray(tab.rows) ? tab.rows : [],
+        });
+      }
+      page.sheets = validSheets;
+    }
+    if (item.pdfUrl === null) {
+      page.pdfUrl = null;
+    } else if (typeof item.pdfUrl === "string" && item.pdfUrl.trim()) {
+      page.pdfUrl = item.pdfUrl.trim();
+    }
+    if (item.pdfFileName === null) {
+      page.pdfFileName = null;
+    } else if (typeof item.pdfFileName === "string" && item.pdfFileName.trim()) {
+      page.pdfFileName = item.pdfFileName.trim();
+    }
+    if (item.pdfSizeBytes === null) {
+      page.pdfSizeBytes = null;
+    } else if (typeof item.pdfSizeBytes === "number" && Number.isFinite(item.pdfSizeBytes) && item.pdfSizeBytes >= 0) {
+      page.pdfSizeBytes = item.pdfSizeBytes;
+    }
+    if (item.icon === null) {
+      page.icon = null;
+    } else if (typeof item.icon === "string" && item.icon.trim()) {
+      page.icon = item.icon.trim().slice(0, 64);
+    }
+    if (item.coverId === null) {
+      page.coverId = null;
+    } else if (typeof item.coverId === "string" && item.coverId.trim()) {
+      page.coverId = item.coverId.trim().slice(0, 128);
+    }
+    if (item.subtitle === null) {
+      page.subtitle = null;
+    } else if (typeof item.subtitle === "string") {
+      page.subtitle = item.subtitle.slice(0, 500);
+    }
+    if (typeof item.updatedAt === "number" && Number.isFinite(item.updatedAt)) {
+      page.updatedAt = item.updatedAt;
+    }
+    out.push(page);
+  }
+  return out;
+}
+
 export function handleAssetAndStudioMutations(store: ThreePaceStore) {
   return {
     createDoc(body: Partial<DocItem> & { category?: string | null; accessGrants?: FileAccessGrant[] }) {
@@ -299,6 +387,8 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
         } else if (body.kind === "slide" && initialSlides === undefined) {
           initialSlides = [{ id: makeId("sl"), title: body.title ?? "封面", bullets: ["核心议题"] }];
         }
+        const sanitizedUnifiedPages =
+          body.unifiedPages !== undefined ? sanitizeUnifiedPages(body.unifiedPages) : undefined;
         const doc: DocItem = {
           id: body.id ?? makeId("doc"),
           title: body.title ?? "未命名文稿",
@@ -323,6 +413,7 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
           sheets: body.sheets ?? (body.kind === "sheet" ? [{ id: makeId("tab"), title: "Sheet1", frozenRows: 1, frozenCols: 0, colWidths: {}, rows: [[{ raw: "A1" }, { raw: "B1" }], [{ raw: "" }, { raw: "" }]] }] : undefined),
           boardNodes: body.boardNodes ?? (body.kind === "board" ? [] : undefined),
           slides: initialSlides,
+          ...(sanitizedUnifiedPages !== undefined ? { unifiedPages: sanitizedUnifiedPages } : {}),
           ...(body.pdfUrl !== undefined ? { pdfUrl: typeof body.pdfUrl === "string" && body.pdfUrl.trim() ? body.pdfUrl.trim() : null } : {}),
           ...(body.pdfAttachmentId !== undefined
             ? { pdfAttachmentId: typeof body.pdfAttachmentId === "string" && body.pdfAttachmentId.trim() ? body.pdfAttachmentId.trim() : null }
@@ -714,7 +805,20 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
           }
         }
 
-        const { actorUserId: _a, botId: _b, threadId: _t, category: rawPatchCategory, parentId: rawPatchParentId, baseFingerprint: _bf, sheetPatch: _sp, baseSheetsFingerprint: _bsf, ...patch } = body as typeof body & { baseFingerprint?: unknown; sheetPatch?: unknown; baseSheetsFingerprint?: unknown };
+        const { actorUserId: _a, botId: _b, threadId: _t, category: rawPatchCategory, parentId: rawPatchParentId, unifiedPages: rawPatchUnifiedPages, baseFingerprint: _bf, sheetPatch: _sp, baseSheetsFingerprint: _bsf, ...patch } = body as typeof body & { baseFingerprint?: unknown; sheetPatch?: unknown; baseSheetsFingerprint?: unknown; unifiedPages?: unknown };
+        const hasUnifiedPagesField = Object.prototype.hasOwnProperty.call(body, "unifiedPages");
+        let resolvedUnifiedPages: UnifiedDocPage[] | null | undefined;
+        if (hasUnifiedPagesField) {
+          if (rawPatchUnifiedPages === null || rawPatchUnifiedPages === undefined) {
+            resolvedUnifiedPages = null;
+          } else if (Array.isArray(rawPatchUnifiedPages)) {
+            resolvedUnifiedPages = sanitizeUnifiedPages(rawPatchUnifiedPages);
+          } else {
+            const err = new Error("Invalid unifiedPages: expected array") as Error & { status?: number };
+            err.status = 400;
+            throw err;
+          }
+        }
         if (patchedSheets) {
           patch.sheets = patchedSheets;
           patch.content = serializeSheetSummary(patchedSheets);
@@ -753,6 +857,13 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
         Object.assign(doc, patch, { id: doc.id, updatedAt: Date.now() });
         if (hasParentIdField) {
           doc.parentId = resolvedParentId;
+        }
+        if (hasUnifiedPagesField) {
+          if (resolvedUnifiedPages === null || resolvedUnifiedPages === undefined) {
+            delete doc.unifiedPages;
+          } else {
+            doc.unifiedPages = resolvedUnifiedPages;
+          }
         }
         for (const field of ["fileUrl", "fileAttachmentId", "fileName", "fileMime"] as const) {
           if (Object.prototype.hasOwnProperty.call(patch, field)) {

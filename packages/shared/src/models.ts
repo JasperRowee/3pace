@@ -1640,6 +1640,24 @@ export interface SlidePage {
   notes?: string;
 }
 
+export type UnifiedDocPageKind = "doc" | "sheet" | "pdf" | "pdf_template";
+
+export interface UnifiedDocPage {
+  id: string;
+  kind: UnifiedDocPageKind;
+  title: string;
+  sourceDocId?: string | null;
+  content?: string;
+  sheets?: SheetTab[];
+  pdfUrl?: string | null;
+  pdfFileName?: string | null;
+  pdfSizeBytes?: number | null;
+  icon?: string | null;
+  coverId?: string | null;
+  subtitle?: string | null;
+  updatedAt?: number;
+}
+
 export interface DocItem {
   id: string;
   title: string;
@@ -1681,6 +1699,8 @@ export interface DocItem {
    */
   docRev?: number;
   slides?: SlidePage[];
+  /** Unified multi-page document pages (doc / sheet / pdf / pdf_template tabs inside a single DocItem) */
+  unifiedPages?: UnifiedDocPage[];
   /** Native uploaded / archived PDF file metadata when kind === "pdf" */
   pdfUrl?: string | null;
   pdfAttachmentId?: string | null;

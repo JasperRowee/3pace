@@ -90,10 +90,20 @@ const styleFromPatch = (patch: Partial<RichSheetCell>): SheetStyle => {
   return s;
 };
 
-export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: boolean }) {
+export function SheetEditor({
+  doc,
+  readOnly = false,
+  onSaveSheets,
+}: {
+  doc: DocItem;
+  readOnly?: boolean;
+  onSaveSheets?: (sheets: SheetTab[]) => Promise<void> | void;
+}) {
   const app = useAppState();
   const { snapshot, theme, setDocsSelectionLabel, refreshSnapshot, openDocInWorkspace, sendMessage, setDocsAiPanelOpen, setCapsuleDetached, docsAiThreadId } = app;
-  const headVersionId = useHeadVersionId(doc.id);
+  const onSaveSheetsRef = useRef(onSaveSheets);
+  onSaveSheetsRef.current = onSaveSheets;
+  const headVersionId = useHeadVersionId(onSaveSheets ? null : doc.id);
 
   /* ---------------------------------------------------------------- workbook state (single source: doc.sheets) */
   const [sheets, setSheets] = useState<SheetTab[]>(() => normalizeSheets(doc.sheets));
@@ -137,7 +147,14 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
   useEffect(() => {
     if (doc.sheets === committedRef.current) return;
     committedRef.current = doc.sheets;
-    sync.receive(doc.sheets ?? []);
+    if (onSaveSheetsRef.current) {
+      if (doc.sheets && doc.sheets === sheetsRef.current) return;
+      const normalized = normalizeSheets(doc.sheets);
+      sheetsRef.current = normalized;
+      setSheets(normalized);
+    } else {
+      sync.receive(doc.sheets ?? []);
+    }
   }, [doc.sheets, sync]);
 
   const persist = useCallback(
@@ -145,7 +162,11 @@ export function SheetEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?
       sheetsRef.current = next;
       setSheets(next);
       setHistoryTick((t) => t + 1);
-      sync.setLocal(next);
+      if (onSaveSheetsRef.current) {
+        void onSaveSheetsRef.current(next);
+      } else {
+        sync.setLocal(next);
+      }
     },
     [sync],
   );

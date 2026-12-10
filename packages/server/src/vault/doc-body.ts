@@ -23,6 +23,7 @@ export const DOC_BODY_FIELDS = [
   "sheets",
   "boardNodes",
   "slides",
+  "unifiedPages",
   "pdfUrl",
   "pdfAttachmentId",
   "pdfFileName",
@@ -91,7 +92,7 @@ export function applyDocBody(doc: DocItem, body: DocBody): void {
 
 export const FTS_BODY_MAX_CHARS = 512 * 1024;
 
-export function extractDocPlainText(doc: Pick<DocItem, "kind" | "content" | "sheets" | "boardNodes" | "slides" | "fileName" | "pdfFileName">): string {
+export function extractDocPlainText(doc: Pick<DocItem, "kind" | "content" | "sheets" | "boardNodes" | "slides" | "unifiedPages" | "fileName" | "pdfFileName">): string {
   const parts: string[] = [];
   switch (doc.kind) {
     case "sheet":
@@ -122,6 +123,18 @@ export function extractDocPlainText(doc: Pick<DocItem, "kind" | "content" | "she
       break;
   }
   if (typeof doc.content === "string" && doc.content) parts.push(doc.content);
+  if (Array.isArray(doc.unifiedPages)) {
+    for (const page of doc.unifiedPages) {
+      if (page.title) parts.push(page.title);
+      if (page.subtitle) parts.push(page.subtitle);
+      if (typeof page.content === "string" && page.content) parts.push(page.content);
+      if (page.pdfFileName) parts.push(page.pdfFileName);
+      for (const tab of page.sheets ?? []) {
+        if (tab.title) parts.push(tab.title);
+        for (const row of tab.rows ?? []) parts.push((row ?? []).map((c) => c?.raw ?? "").join("\t"));
+      }
+    }
+  }
   const text = parts.filter(Boolean).join("\n");
   return text.length > FTS_BODY_MAX_CHARS ? text.slice(0, FTS_BODY_MAX_CHARS) : text;
 }
@@ -138,7 +151,13 @@ export function collectAttachmentRefs(doc: Partial<DocItem>, into: AttachmentRef
   for (const id of [doc.pdfAttachmentId, doc.fileAttachmentId]) {
     if (typeof id === "string" && /^[A-Za-z0-9_-]+$/.test(id.trim())) into.ids.add(id.trim());
   }
-  for (const url of [doc.pdfUrl, doc.fileUrl]) {
+  const urls: Array<string | null | undefined> = [doc.pdfUrl, doc.fileUrl];
+  if (Array.isArray(doc.unifiedPages)) {
+    for (const page of doc.unifiedPages) {
+      if (page?.pdfUrl) urls.push(page.pdfUrl);
+    }
+  }
+  for (const url of urls) {
     if (typeof url !== "string") continue;
     const m = ATTACHMENT_URL_RE.exec(url.trim());
     if (!m) continue;

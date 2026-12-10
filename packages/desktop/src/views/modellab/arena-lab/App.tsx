@@ -211,6 +211,7 @@ export function App({ initialSnapshot }: ArenaLabAppProps = {}) {
   };
 
   const isBattle = view === "battle";
+  const isSubSurface = isBattle || rankingsOpen;
   const orbitPlayState = "running";
 
   return (
@@ -271,7 +272,7 @@ export function App({ initialSnapshot }: ArenaLabAppProps = {}) {
                 >
                   <div className="arena-avatar-pop" style={{ animationDelay: `${popDelayMs}ms` }}>
                     <div
-                      className={`bg-avatar-node ${isBattle ? "is-receded" : ""} ${state ? "is-awake" : ""}`}
+                      className={`bg-avatar-node ${isSubSurface ? "is-receded" : ""} ${state ? "is-awake" : ""}`}
                       onClick={() => handleWake(key, idx)}
                     >
                       <div
@@ -295,8 +296,8 @@ export function App({ initialSnapshot }: ArenaLabAppProps = {}) {
         ))}
       </div>
 
-      {/* Soft radial veil in center (gentler in active match views so ambient orbits remain cohesive) */}
-      <div className={`center-white-veil ${isBattle ? "is-battle" : ""}`} />
+      {/* Soft radial veil in center (gentler in active match/rankings views so ambient orbits remain cohesive) */}
+      <div className={`center-white-veil ${isSubSurface ? "is-battle" : ""}`} />
 
       {view === "battle" ? (
         <MatchBattleView
@@ -314,7 +315,7 @@ export function App({ initialSnapshot }: ArenaLabAppProps = {}) {
             setView("lobby");
           }}
         />
-      ) : (
+      ) : rankingsOpen ? null : (
         <>
           {/* Background Running / Pending-Judge Reminder Pill */}
           {(runningSessions.length > 0 || judgingSessions.length > 0) && (

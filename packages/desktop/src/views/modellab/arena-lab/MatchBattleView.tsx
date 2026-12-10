@@ -544,6 +544,9 @@ export function MatchBattleView({
         }}
         onBackToSetup={() => {
           setActiveSession(null);
+        }}
+        onExitToLobby={() => {
+          setActiveSession(null);
           onBack();
         }}
       />

@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from "react";
 import { BrandLogo } from "../../studio/BrandLogo.tsx";
-import { Check, CheckCircle2, GripVertical, Plus, RotateCcw, Search, X } from "lucide-react";
+import { ArrowLeft, Check, CheckCircle2, GripVertical, Plus, RotateCcw, Search, X } from "lucide-react";
 import {
   cleanModelDisplayName,
   computeArenaModelStats,
@@ -268,46 +268,71 @@ export function RankingsOverlay({
   return (
     <div
       style={{
-        position: "absolute",
-        inset: 0,
-        zIndex: 50,
-        background: "rgba(255, 255, 255, 0.72)",
-        backdropFilter: "blur(14px)",
-        WebkitBackdropFilter: "blur(14px)",
+        position: "relative",
+        zIndex: 20,
+        flex: 1,
+        minHeight: 0,
+        width: "100%",
+        background: "transparent",
         display: "flex",
+        flexDirection: "column",
         alignItems: "center",
-        justifyContent: "center",
-        padding: 24,
+        padding: "16px 24px 20px",
+        overflow: "hidden",
       }}
-      onClick={onClose}
     >
       <div
-        onClick={(e) => e.stopPropagation()}
         style={{
-          width: "min(880px, 100%)",
-          maxHeight: "86vh",
-          borderRadius: 22,
-          background: "#ffffff",
-          border: "1px solid rgba(15, 23, 42, 0.08)",
-          boxShadow: "0 24px 64px rgba(15, 23, 42, 0.09), 0 2px 8px rgba(15, 23, 42, 0.03)",
+          width: "min(960px, 100%)",
+          flex: 1,
+          minHeight: 0,
           display: "flex",
           flexDirection: "column",
+          gap: 12,
           overflow: "hidden",
         }}
       >
-        {/* Header with Segmented Switcher: 模型排名 | 档位路由 */}
+        {/* Floating Translucent Top Bar directly over the original ambient background */}
         <div
           style={{
-            padding: "16px 24px 14px",
-            borderBottom: "1px solid rgba(15, 23, 42, 0.06)",
+            padding: "10px 16px",
+            borderRadius: 18,
+            background: "rgba(255, 255, 255, 0.84)",
+            backdropFilter: "blur(16px)",
+            WebkitBackdropFilter: "blur(16px)",
+            border: "1px solid rgba(15, 23, 42, 0.08)",
+            boxShadow: "0 8px 28px rgba(15, 23, 42, 0.05)",
             display: "flex",
             alignItems: "center",
             justifyContent: "space-between",
             gap: 12,
+            flexShrink: 0,
           }}
         >
-          <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
-            <div style={{ display: "inline-flex", padding: 3, borderRadius: 999, background: "#f4f4f5" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+            <button
+              type="button"
+              onClick={onClose}
+              style={{
+                height: 32,
+                padding: "0 12px",
+                borderRadius: 999,
+                border: "1px solid rgba(15, 23, 42, 0.09)",
+                background: "rgba(255, 255, 255, 0.92)",
+                color: "#18181b",
+                fontSize: 12.5,
+                fontWeight: 600,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 5,
+                cursor: "pointer",
+              }}
+            >
+              <ArrowLeft size={13.5} />
+              <span>返回大厅</span>
+            </button>
+
+            <div style={{ display: "inline-flex", padding: 3, borderRadius: 999, background: "rgba(244, 244, 245, 0.9)" }}>
               {(
                 [
                   { id: "rankings" as const, label: "模型排名" },
@@ -339,7 +364,7 @@ export function RankingsOverlay({
               })}
             </div>
 
-            <span style={{ fontSize: 12, color: "#a1a1aa", display: "inline-flex", alignItems: "center", gap: 5 }}>
+            <span style={{ fontSize: 12, color: "#71717a", display: "inline-flex", alignItems: "center", gap: 5 }}>
               {syncStatus === "saving" ? (
                 "正在同步…"
               ) : syncStatus === "saved" ? (
@@ -363,7 +388,7 @@ export function RankingsOverlay({
               height: 30,
               borderRadius: 999,
               border: "1px solid rgba(15, 23, 42, 0.08)",
-              background: "#fafafa",
+              background: "rgba(255, 255, 255, 0.9)",
               color: "#71717a",
               display: "flex",
               alignItems: "center",
@@ -374,6 +399,23 @@ export function RankingsOverlay({
             <X size={14} />
           </button>
         </div>
+
+        {/* Translucent Content Surface floating directly over the original ambient background */}
+        <div
+          style={{
+            flex: 1,
+            minHeight: 0,
+            borderRadius: 20,
+            background: "rgba(255, 255, 255, 0.78)",
+            backdropFilter: "blur(14px)",
+            WebkitBackdropFilter: "blur(14px)",
+            border: "1px solid rgba(15, 23, 42, 0.07)",
+            boxShadow: "0 12px 36px rgba(15, 23, 42, 0.04)",
+            display: "flex",
+            flexDirection: "column",
+            overflow: "hidden",
+          }}
+        >
 
         {activeTab === "rankings" ? (
           <>
@@ -1054,6 +1096,7 @@ export function RankingsOverlay({
             </div>
           </>
         )}
+        </div>
       </div>
     </div>
   );

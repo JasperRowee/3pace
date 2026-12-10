@@ -15,6 +15,7 @@ import {
   Eye,
   Gavel,
   Loader2,
+  LogOut,
   Maximize2,
   Minimize2,
   Play,
@@ -88,6 +89,7 @@ export function ArenaLiveStage({
   onSessionUpdated,
   onSessionAbandoned,
   onBackToSetup,
+  onExitToLobby,
 }: {
   initialSession: ArenaV2Session;
   arenaMode: ArenaMode;
@@ -98,6 +100,7 @@ export function ArenaLiveStage({
   onSessionUpdated?: (session: ArenaV2Session) => void;
   onSessionAbandoned?: (sessionId: string) => void;
   onBackToSetup: () => void;
+  onExitToLobby?: () => void;
 }) {
   const [session, setSession] = useState<ArenaV2Session>(initialSession);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -468,15 +471,19 @@ export function ArenaLiveStage({
     setExcludeFromRanking(next);
     if (!isRevealed) return;
     setErrorBanner(null);
-    setBusyAction("ranking_exclusion");
+    // Optimistic instant update so toggling never feels sluggish
+    const optimisticSession: ArenaV2Session = { ...session, excludeFromRanking: next };
+    setSession(optimisticSession);
+    onSessionUpdated?.(optimisticSession);
     const res = await setArenaSessionRankingExclusion(session.id, next);
-    setBusyAction(null);
     if (res.ok && res.session) {
       setSession(res.session);
       setExcludeFromRanking(Boolean(res.session.excludeFromRanking));
       onSessionUpdated?.(res.session);
     } else {
       setExcludeFromRanking(!next);
+      setSession(session);
+      onSessionUpdated?.(session);
       setErrorBanner(res.error || "更新计分状态失败");
     }
   };
@@ -1737,6 +1744,30 @@ export function ArenaLiveStage({
             >
               <RotateCcw size={12} />
               <span>再来一局</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onExitToLobby ?? onBackToSetup}
+              style={{
+                height: 32,
+                padding: "0 14px",
+                borderRadius: 999,
+                border: "1px solid rgba(15, 23, 42, 0.14)",
+                background: "rgba(255, 255, 255, 0.95)",
+                color: "#18181b",
+                fontSize: 12,
+                fontWeight: 650,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 5,
+                cursor: "pointer",
+                whiteSpace: "nowrap",
+                flexShrink: 0,
+              }}
+            >
+              <LogOut size={12} />
+              <span>退出比赛</span>
             </button>
           </>
         )}

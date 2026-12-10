@@ -1178,8 +1178,8 @@ function writePersistedArenaV2Sessions(dataDir: string, sessions: ArenaV2Session
 function persistArenaV2Session(
   dataDir: string,
   session: ArenaV2Session,
-  store?: ThreePaceStore,
-  reason = "arena_v2_updated",
+  _store?: ThreePaceStore,
+  _reason = "arena_v2_updated",
 ): void {
   const key = arenaV2CacheKey(dataDir, session.id);
   session.updatedAt = Date.now();
@@ -1188,10 +1188,9 @@ function persistArenaV2Session(
   const existing = readPersistedArenaV2Sessions(dataDir).filter((s) => s.id !== session.id);
   existing.unshift(structuredClone(session));
   writePersistedArenaV2Sessions(dataDir, existing);
-
-  if (store) {
-    store.broadcast({ type: "snapshot_updated", reason, at: session.updatedAt });
-  }
+  // NOTE: Arena V2 sessions live in arena-v2-sessions.json (not /api/bootstrap),
+  // so do NOT broadcast snapshot_updated here — doing so forces desktop clients
+  // to re-fetch & parse the full bootstrap payload (tens of MB with imported mail).
 }
 
 function maybePersistStreamProgress(dataDir: string, session: ArenaV2Session, store: ThreePaceStore): void {
@@ -1236,7 +1235,7 @@ export function getArenaV2Session(dataDir: string, id: string): ArenaV2Session |
   return session ? structuredClone(session) : null;
 }
 
-export function deleteArenaV2Session(dataDir: string, id: string, store?: ThreePaceStore): boolean {
+export function deleteArenaV2Session(dataDir: string, id: string, _store?: ThreePaceStore): boolean {
   const cleanId = id.trim();
   if (!cleanId) return false;
   const key = arenaV2CacheKey(dataDir, cleanId);
@@ -1277,9 +1276,6 @@ export function deleteArenaV2Session(dataDir: string, id: string, store?: ThreeP
   const next = existing.filter((s) => s.id !== cleanId);
   if (next.length === existing.length && !hadLive) return false;
   writePersistedArenaV2Sessions(dataDir, next);
-  if (store) {
-    store.broadcast({ type: "snapshot_updated", reason: "arena_v2_deleted", at: Date.now() });
-  }
   return true;
 }
 

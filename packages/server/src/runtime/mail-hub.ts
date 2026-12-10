@@ -53,6 +53,13 @@ export interface CollabEntry {
   };
 }
 
+export interface MailSignatureRecord {
+  accountKey: string; // "default" | "gmail" | imap accountId
+  enabled: boolean;
+  html: string; // Rich HTML signature (may contain <img src="data:image/..."> or https:// URLs)
+  updatedAt: number;
+}
+
 interface HubState {
   accounts: ImapAccountConfig[];
   imapMessages: ImapEmailMessage[];
@@ -61,6 +68,74 @@ interface HubState {
 
 function mailHubFile(dataDir: string): string {
   return path.join(dataDir, "mail-hub", "mail-hub.json");
+}
+
+function mailSignaturesFile(dataDir: string): string {
+  return path.join(dataDir, "mail-hub-signatures.json");
+}
+
+function loadMailSignatures(dataDir: string): MailSignatureRecord[] {
+  const file = mailSignaturesFile(dataDir);
+  try {
+    if (fs.existsSync(file)) {
+      const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as unknown;
+      if (Array.isArray(parsed)) {
+        return parsed.filter(
+          (item): item is MailSignatureRecord =>
+            Boolean(item && typeof item === "object" && typeof (item as MailSignatureRecord).accountKey === "string"),
+        );
+      }
+      if (parsed && typeof parsed === "object" && Array.isArray((parsed as { signatures?: unknown }).signatures)) {
+        return ((parsed as { signatures: unknown[] }).signatures).filter(
+          (item): item is MailSignatureRecord =>
+            Boolean(item && typeof item === "object" && typeof (item as MailSignatureRecord).accountKey === "string"),
+        );
+      }
+    }
+  } catch {
+    // ignore corrupt signature file
+  }
+  return [];
+}
+
+function saveMailSignatures(dataDir: string, signatures: MailSignatureRecord[]): void {
+  const file = mailSignaturesFile(dataDir);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(signatures, null, 2), "utf8");
+}
+
+export function resolveEffectiveMailSignature(
+  dataDir: string,
+  accountKey: string,
+): MailSignatureRecord | null {
+  const signatures = loadMailSignatures(dataDir);
+  const key = (accountKey || "").trim();
+  if (key) {
+    const exact = signatures.find((s) => s.accountKey === key);
+    if (exact && exact.enabled && exact.html.trim().length > 0) {
+      return exact;
+    }
+  }
+  if (key !== "default") {
+    const fallback = signatures.find((s) => s.accountKey === "default");
+    if (fallback && fallback.enabled && fallback.html.trim().length > 0) {
+      return fallback;
+    }
+  }
+  return null;
+}
+
+function escapeHtmlForMail(str: string): string {
+  return str
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+export function buildHtmlEmailWithSignature(plainBody: string, signatureHtml: string): string {
+  const bodyHtml = escapeHtmlForMail(plainBody).replace(/\r?\n/g, "<br/>");
+  return `<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;font-size:14px;line-height:1.65;color:#18181b;">${bodyHtml}</div><div style="margin-top:16px;">${signatureHtml}</div>`;
 }
 
 function loadState(dataDir: string): HubState {
@@ -346,9 +421,132 @@ async function verifyAndFetchImap(account: ImapAccountConfig, limit = 15): Promi
 /* Minimal Native TLS SMTP Sender (Port 465 SSL/TLS)                          */
 /* -------------------------------------------------------------------------- */
 
+function wrapBase64(b64: string): string {
+  const clean = b64.replace(/\s+/g, "");
+  const lines: string[] = [];
+  for (let i = 0; i < clean.length; i += 76) {
+    lines.push(clean.slice(i, i + 76));
+  }
+  return lines.join("\r\n");
+}
+
+interface InlineCidImage {
+  cid: string;
+  mimeType: string;
+  ext: string;
+  base64Data: string;
+}
+
+function extractInlineDataUriImages(html: string): { html: string; inlineImages: InlineCidImage[] } {
+  const inlineImages: InlineCidImage[] = [];
+  let idx = 0;
+  const processedHtml = html.replace(
+    /(<img\b[^>]*?\bsrc\s*=\s*)(["'])data:image\/(png|jpeg|jpg|gif|webp);base64,([^"']+)\2/gi,
+    (_full, prefix: string, quote: string, rawType: string, rawB64: string) => {
+      idx += 1;
+      const lower = String(rawType).toLowerCase();
+      const subtype = lower === "jpg" ? "jpeg" : lower;
+      const ext = subtype === "jpeg" ? "jpg" : subtype;
+      const cid = `sig_img_${idx}@3pace`;
+      inlineImages.push({
+        cid,
+        mimeType: `image/${subtype}`,
+        ext,
+        base64Data: String(rawB64).replace(/\s+/g, ""),
+      });
+      return `${prefix}${quote}cid:${cid}${quote}`;
+    },
+  );
+  return { html: processedHtml, inlineImages };
+}
+
+function buildSmtpMimeMessage(
+  fromEmail: string,
+  payload: { to: string; subject: string; body: string; htmlBody?: string },
+): string {
+  const b64Subject = `=?UTF-8?B?${Buffer.from(payload.subject, "utf8").toString("base64")}?=`;
+  const commonHeaders = [
+    `From: <${fromEmail}>`,
+    `To: <${payload.to}>`,
+    `Subject: ${b64Subject}`,
+    `Date: ${new Date().toUTCString()}`,
+    `Message-ID: <${crypto.randomBytes(8).toString("hex")}.${Date.now()}@3pace>`,
+    `MIME-Version: 1.0`,
+  ];
+
+  const htmlRaw = payload.htmlBody?.trim() || "";
+  if (!htmlRaw) {
+    return [
+      ...commonHeaders,
+      `Content-Type: text/plain; charset=UTF-8`,
+      `Content-Transfer-Encoding: base64`,
+      ``,
+      wrapBase64(Buffer.from(payload.body, "utf8").toString("base64")),
+      `.`,
+    ].join("\r\n");
+  }
+
+  const { html: processedHtml, inlineImages } = extractInlineDataUriImages(htmlRaw);
+  const altBoundary = `----=_3pace_alt_${crypto.randomBytes(8).toString("hex")}`;
+  const plainPart = [
+    `--${altBoundary}`,
+    `Content-Type: text/plain; charset=UTF-8`,
+    `Content-Transfer-Encoding: base64`,
+    ``,
+    wrapBase64(Buffer.from(payload.body, "utf8").toString("base64")),
+  ].join("\r\n");
+
+  let htmlOrRelatedPart: string;
+  if (inlineImages.length === 0) {
+    htmlOrRelatedPart = [
+      `--${altBoundary}`,
+      `Content-Type: text/html; charset=UTF-8`,
+      `Content-Transfer-Encoding: base64`,
+      ``,
+      wrapBase64(Buffer.from(processedHtml, "utf8").toString("base64")),
+    ].join("\r\n");
+  } else {
+    const relBoundary = `----=_3pace_rel_${crypto.randomBytes(8).toString("hex")}`;
+    const cidParts = inlineImages.map((img) =>
+      [
+        `--${relBoundary}`,
+        `Content-Type: ${img.mimeType}; name="${img.cid}.${img.ext}"`,
+        `Content-Transfer-Encoding: base64`,
+        `Content-ID: <${img.cid}>`,
+        `Content-Disposition: inline; filename="${img.cid}.${img.ext}"`,
+        ``,
+        wrapBase64(img.base64Data),
+      ].join("\r\n"),
+    );
+
+    htmlOrRelatedPart = [
+      `--${altBoundary}`,
+      `Content-Type: multipart/related; type="text/html"; boundary="${relBoundary}"`,
+      ``,
+      `--${relBoundary}`,
+      `Content-Type: text/html; charset=UTF-8`,
+      `Content-Transfer-Encoding: base64`,
+      ``,
+      wrapBase64(Buffer.from(processedHtml, "utf8").toString("base64")),
+      ...cidParts,
+      `--${relBoundary}--`,
+    ].join("\r\n");
+  }
+
+  return [
+    ...commonHeaders,
+    `Content-Type: multipart/alternative; boundary="${altBoundary}"`,
+    ``,
+    plainPart,
+    htmlOrRelatedPart,
+    `--${altBoundary}--`,
+    `.`,
+  ].join("\r\n");
+}
+
 async function sendSmtpEmail(
   account: ImapAccountConfig,
-  payload: { to: string; subject: string; body: string },
+  payload: { to: string; subject: string; body: string; htmlBody?: string },
 ): Promise<void> {
   await new Promise<void>((resolve, reject) => {
     const socket = tls.connect(
@@ -362,18 +560,7 @@ async function sendSmtpEmail(
       reject(new Error("SMTP 发送超时"));
     }, 15000);
 
-    const b64Subject = `=?UTF-8?B?${Buffer.from(payload.subject, "utf8").toString("base64")}?=`;
-    const mimeMsg = [
-      `From: <${account.email}>`,
-      `To: <${payload.to}>`,
-      `Subject: ${b64Subject}`,
-      `MIME-Version: 1.0`,
-      `Content-Type: text/plain; charset=UTF-8`,
-      `Content-Transfer-Encoding: base64`,
-      ``,
-      Buffer.from(payload.body, "utf8").toString("base64"),
-      `.`,
-    ].join("\r\n");
+    const mimeMsg = buildSmtpMimeMessage(account.email, payload);
 
     const commands = [
       `EHLO 3pace.local`,
@@ -617,18 +804,64 @@ export async function handleMailHubApi(
       return { handled: true, status: 200, payload: { ok: true, syncedAccounts, fetchedTotal, errors } };
     }
 
+    if (pathname === "/_mail-lab/signatures" && method === "GET") {
+      const signatures = loadMailSignatures(dataDir);
+      return {
+        handled: true,
+        status: 200,
+        payload: { ok: true, signatures },
+      };
+    }
+
+    if (pathname === "/_mail-lab/signatures" && (method === "PUT" || method === "POST")) {
+      const accountKey = String(body.accountKey || "default").trim() || "default";
+      const enabled = Boolean(body.enabled);
+      const html = typeof body.html === "string" ? body.html : "";
+      const record: MailSignatureRecord = {
+        accountKey,
+        enabled,
+        html,
+        updatedAt: Date.now(),
+      };
+      const existing = loadMailSignatures(dataDir);
+      const next = [...existing.filter((s) => s.accountKey !== accountKey), record];
+      saveMailSignatures(dataDir, next);
+      return {
+        handled: true,
+        status: 200,
+        payload: { ok: true, signature: record, signatures: next },
+      };
+    }
+
     if (pathname === "/_mail-lab/send" && method === "POST") {
       const accountId = String(body.accountId || "").trim();
       const to = String(body.to || "").trim();
       const subject = String(body.subject || "(无主题)").trim();
       const textBody = String(body.body || "").trim();
+      const callerHtmlBody = typeof body.htmlBody === "string" ? body.htmlBody.trim() : "";
 
       const state = loadState(dataDir);
       const acc = state.accounts.find((a) => a.id === accountId || a.email === accountId);
       if (!acc) {
         return { handled: true, status: 200, payload: { ok: true, delegateTo3pace: true } };
       }
-      await sendSmtpEmail(acc, { to, subject, body: textBody });
+
+      const effectiveSig = resolveEffectiveMailSignature(dataDir, acc.id);
+      let finalHtmlBody: string | undefined;
+      if (callerHtmlBody) {
+        finalHtmlBody = effectiveSig
+          ? `${callerHtmlBody}<div style="margin-top:16px;">${effectiveSig.html}</div>`
+          : callerHtmlBody;
+      } else if (effectiveSig) {
+        finalHtmlBody = buildHtmlEmailWithSignature(textBody, effectiveSig.html);
+      }
+
+      await sendSmtpEmail(acc, {
+        to,
+        subject,
+        body: textBody,
+        ...(finalHtmlBody ? { htmlBody: finalHtmlBody } : {}),
+      });
       const sentMsg: ImapEmailMessage = {
         id: `imap_sent_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`,
         accountId: acc.id,
@@ -642,7 +875,7 @@ export async function handleMailHubApi(
         date: new Date().toISOString(),
         timestampMs: Date.now(),
         plainBody: textBody,
-        htmlBody: "",
+        htmlBody: finalHtmlBody || "",
         isSent: true,
       };
       state.imapMessages.push(sentMsg);

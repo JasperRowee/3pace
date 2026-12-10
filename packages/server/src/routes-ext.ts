@@ -92,6 +92,7 @@ import {
 import { getCachedAccountsRiskCheck, runAccountsRiskCheck } from "./runtime/account-risk-check.ts";
 import { listArenaSolveChallenges, verifyArenaSolveSubmission } from "./runtime/arena-solve.ts";
 import { handleMailHubApi } from "./runtime/mail-hub.ts";
+import { connectDirectApp, disconnectDirectApp, listDirectApps } from "./runtime/direct-apps.ts";
 import { loadSentMailSync } from "./runtime/celine-watchlist.ts";
 import {
   addHeartbeatFeedbackRule,
@@ -925,6 +926,10 @@ export async function handleExtendedGetRoute(
   if (cleanPath && (cleanPath.startsWith("/_mail-lab/") || cleanPath.startsWith("/api/mail-hub/"))) {
     return handleMailHubApi(store.dataDir, "GET", cleanPath, {});
   }
+  if (cleanPath === "/api/direct-apps") {
+    const apps = await listDirectApps(store.dataDir);
+    return { handled: true, status: 200, payload: { ok: true, apps } };
+  }
   if (cleanPath === "/_arena-solve/challenges" || cleanPath === "/api/arena-solve/challenges") {
     const res = listArenaSolveChallenges();
     return { handled: true, status: res.ok ? 200 : 500, payload: res };
@@ -1629,6 +1634,23 @@ export async function handleExtendedMutationRoute(
 
   if (pathname.startsWith("/_mail-lab/") || pathname.startsWith("/api/mail-hub/")) {
     return handleMailHubApi(store.dataDir, method, pathname, body);
+  }
+
+  const directConnectMatch =
+    method === "POST" ? matchPath(pathname, "/api/direct-apps/:slug/connect") : null;
+  if (directConnectMatch?.slug) {
+    const res = await connectDirectApp(store.dataDir, directConnectMatch.slug, {
+      token: typeof body.token === "string" ? body.token : "",
+      label: typeof body.label === "string" ? body.label : undefined,
+    });
+    return { handled: true, status: res.ok ? 200 : 400, payload: res };
+  }
+
+  const directDeleteMatch =
+    method === "DELETE" ? matchPath(pathname, "/api/direct-apps/:slug") : null;
+  if (directDeleteMatch?.slug) {
+    const res = await disconnectDirectApp(store.dataDir, directDeleteMatch.slug);
+    return { handled: true, status: res.ok ? 200 : 404, payload: res };
   }
 
   if (method === "POST" && pathname === "/api/inbox/import-history") {

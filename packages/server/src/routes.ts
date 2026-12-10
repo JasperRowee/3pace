@@ -150,6 +150,13 @@ import { type IrohP2pEngine, normalizeFriendInput } from "./p2p/iroh.ts";
 import { type P2pSyncCoordinator, resolveAuthorizedDocFriendIds } from "./p2p/sync.ts";
 import { handleComposioGetRoute, handleComposioMutationRoute } from "./routes-composio.ts";
 import { handleExtendedGetRoute, handleExtendedMutationRoute } from "./routes-ext.ts";
+import {
+  composioToolkitsApiBase,
+  getComposioStatus,
+  loadComposioConfig,
+  relayComposioMcp,
+} from "./runtime/composio.ts";
+import { buildHtmlEmailWithSignature, resolveEffectiveMailSignature } from "./runtime/mail-hub.ts";
 import { pickCompletionBot, runInlineCompletion } from "./runtime/inline-complete.ts";
 import { handleTerminalStreamRequest } from "./runtime/pty-stream.ts";
 import {
@@ -444,6 +451,135 @@ async function sendJsonAsync(
   }
   res.setHeader("Content-Length", String(buf.byteLength));
   res.end(buf);
+}
+
+async function executeComposioMailTool(
+  store: ThreePaceStore,
+  appSlug: string,
+  toolSlug: string,
+  toolArgs: Record<string, unknown>,
+  preferredAccountId?: string,
+): Promise<{ ok: boolean; connected: boolean; data?: unknown; error?: string }> {
+  const TIMEOUT_MS = 8_000;
+  const status = await Promise.race([
+    getComposioStatus(store),
+    new Promise<null>((resolve) => {
+      const t = setTimeout(() => resolve(null), TIMEOUT_MS);
+      t.unref?.();
+    }),
+  ]);
+  if (!status || !status.configured) {
+    return { ok: false, connected: false, error: `Composio 未配置，无法调用 ${appSlug}` };
+  }
+  const targetApp = status.apps.find((a) => a.slug === appSlug);
+  if (!targetApp || !targetApp.connected) {
+    return { ok: false, connected: false, error: `Composio ${appSlug} 未连接，请先在「连接应用」中授权 ${appSlug}` };
+  }
+
+  const cfg = loadComposioConfig(store);
+  const apiKey = cfg.apiKey?.trim() || process.env.COMPOSIO_API_KEY?.trim() || "";
+  const activeAcc =
+    (preferredAccountId
+      ? targetApp.accounts.find(
+          (a) => a.id === preferredAccountId || a.connectedAccountId === preferredAccountId,
+        )
+      : undefined) ??
+    targetApp.accounts.find((a) => a.status === "connected") ??
+    targetApp.accounts[0];
+  const userId = activeAcc?.userId || cfg.userId;
+  const connectedAccountId = activeAcc?.connectedAccountId || undefined;
+
+  let lastError = "";
+  if (apiKey) {
+    try {
+      const executeUrl = `${composioToolkitsApiBase()}/tools/execute/${encodeURIComponent(toolSlug)}`;
+      const res = await fetch(executeUrl, {
+        method: "POST",
+        signal: AbortSignal.timeout(TIMEOUT_MS),
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+          "x-api-key": apiKey,
+        },
+        body: JSON.stringify({
+          user_id: userId,
+          ...(connectedAccountId ? { connected_account_id: connectedAccountId } : {}),
+          arguments: toolArgs,
+        }),
+      });
+      const text = await res.text();
+      let parsed: unknown = {};
+      if (text.trim()) {
+        try {
+          parsed = JSON.parse(text);
+        } catch {
+          parsed = { raw: text.slice(0, 300) };
+        }
+      }
+      if (res.ok) {
+        const obj = parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
+        if (obj?.successful === false || (typeof obj?.error === "string" && obj.error.trim())) {
+          lastError = String(obj.error ?? `Composio ${appSlug} tool returned unsuccessful`);
+        } else {
+          return { ok: true, connected: true, data: parsed };
+        }
+      } else {
+        lastError = `HTTP ${res.status}`;
+      }
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  try {
+    const rpcRes = await Promise.race([
+      relayComposioMcp(store, {
+        jsonrpc: "2.0",
+        id: `sig_${toolSlug}_${Date.now()}`,
+        method: "tools/call",
+        params: {
+          name: toolSlug,
+          arguments: toolArgs,
+        },
+      }),
+      new Promise<never>((_, reject) => {
+        const t = setTimeout(() => reject(new Error("Composio MCP timeout")), TIMEOUT_MS);
+        t.unref?.();
+      }),
+    ]);
+    const rpcObj = rpcRes && typeof rpcRes === "object" ? (rpcRes as Record<string, unknown>) : null;
+    if (rpcObj?.error) {
+      const errDetail =
+        typeof rpcObj.error === "string"
+          ? rpcObj.error
+          : typeof (rpcObj.error as Record<string, unknown>).message === "string"
+            ? String((rpcObj.error as Record<string, unknown>).message)
+            : "MCP tool error";
+      return { ok: false, connected: true, error: errDetail };
+    }
+    return { ok: true, connected: true, data: rpcRes };
+  } catch (err) {
+    const mcpErr = err instanceof Error ? err.message : String(err);
+    return { ok: false, connected: true, error: lastError || mcpErr };
+  }
+}
+
+function extractComposioSentMessageId(payload: unknown): string | null {
+  if (!payload || typeof payload !== "object") return null;
+  const obj = payload as Record<string, unknown>;
+  const candidates = [
+    obj.messageId,
+    obj.message_id,
+    obj.id,
+    (obj.data as Record<string, unknown> | undefined)?.messageId,
+    (obj.data as Record<string, unknown> | undefined)?.message_id,
+    (obj.data as Record<string, unknown> | undefined)?.id,
+    (obj.result as Record<string, unknown> | undefined)?.id,
+  ];
+  for (const c of candidates) {
+    if (typeof c === "string" && c.trim()) return c.trim();
+  }
+  return null;
 }
 
 async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
@@ -2463,6 +2599,164 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
           woken: false,
         });
         return;
+      }
+
+      const directReplyParams = method === "POST" ? matchPath(pathname, "/api/inbox/:itemId/reply-email") : null;
+      if (directReplyParams?.itemId) {
+        const itemId = directReplyParams.itemId;
+        const snap = store.getSnapshot();
+        const existing = (snap.inbox ?? []).find((item) => item.id === itemId);
+        const channelKey =
+          String(existing?.sourceChannel ?? "").toLowerCase() === "outlook" ? "outlook" : "gmail";
+        const activeSignature =
+          resolveEffectiveMailSignature(store.dataDir, channelKey) ??
+          resolveEffectiveMailSignature(store.dataDir, "gmail");
+
+        if (existing && activeSignature) {
+          const normalized = normalizeInboxItemBucket(existing);
+          const meta = (existing.metadata && typeof existing.metadata === "object"
+            ? existing.metadata
+            : {}) as Record<string, unknown>;
+
+          const replyBody = typeof body.body === "string" ? body.body.trim() : "";
+          if (!replyBody) {
+            return sendJson(res, 400, { ok: false, error: "回复正文不能为空" });
+          }
+
+          const rawTo =
+            (typeof body.to === "string" && body.to.trim() ? body.to.trim() : "") ||
+            normalized.emailTo ||
+            "";
+          if (!rawTo) {
+            return sendJson(res, 400, { ok: false, error: "收件人邮箱 (to) 不能为空，请填写有效的邮箱地址" });
+          }
+
+          const baseSubject = (normalized.emailSubject || existing.title || "").trim();
+          const replySubject =
+            typeof body.subject === "string" && body.subject.trim()
+              ? body.subject.trim()
+              : baseSubject
+                ? /^(re|回复)\s*[:：]/i.test(baseSubject)
+                  ? baseSubject
+                  : `Re: ${baseSubject}`
+                : "Re: (无主题)";
+
+          const replyThreadId =
+            (typeof body.threadId === "string" && body.threadId.trim() ? body.threadId.trim() : "") ||
+            normalized.emailThreadId ||
+            undefined;
+          const replyMessageId =
+            (typeof body.messageId === "string" && body.messageId.trim() ? body.messageId.trim() : "") ||
+            normalized.emailMessageId ||
+            undefined;
+          const preferredAccountId =
+            (typeof body.accountId === "string" && body.accountId.trim() ? body.accountId.trim() : "") ||
+            (typeof meta.accountId === "string" && meta.accountId.trim() ? meta.accountId.trim() : undefined);
+
+          const status = await Promise.race([
+            getComposioStatus(store),
+            new Promise<null>((resolve) => {
+              const t = setTimeout(() => resolve(null), 8_000);
+              t.unref?.();
+            }),
+          ]);
+
+          const gmailApp = status?.configured ? status.apps.find((a) => a.slug === "gmail" && a.connected) : undefined;
+          const outlookApp = status?.configured
+            ? status.apps.find((a) => a.slug === "outlook" && a.connected)
+            : undefined;
+
+          if (!gmailApp && !outlookApp) {
+            return sendJson(res, 400, {
+              ok: false,
+              error: "未连接邮箱账号（请先在插件/集成中连接 Gmail 或 Outlook）",
+            });
+          }
+
+          const preferOutlook =
+            String(existing.sourceChannel ?? "").toLowerCase() === "outlook" && Boolean(outlookApp);
+          const htmlBody = buildHtmlEmailWithSignature(replyBody, activeSignature.html);
+
+          let sentVia: string;
+          let sendRes: { ok: boolean; connected: boolean; data?: unknown; error?: string };
+
+          if (!preferOutlook && gmailApp) {
+            sentVia = "composio:gmail";
+            sendRes = await executeComposioMailTool(
+              store,
+              "gmail",
+              "GMAIL_SEND_EMAIL",
+              {
+                recipient_email: rawTo,
+                subject: replySubject,
+                body: htmlBody,
+                is_html: true,
+                ...(replyThreadId ? { thread_id: replyThreadId } : {}),
+              },
+              preferredAccountId,
+            );
+          } else {
+            sentVia = "composio:outlook";
+            sendRes = await executeComposioMailTool(
+              store,
+              "outlook",
+              "OUTLOOK_SEND_EMAIL",
+              {
+                to_email: rawTo,
+                subject: replySubject,
+                body: htmlBody,
+                is_html: true,
+                ...(replyMessageId ? { message_id: replyMessageId } : {}),
+              },
+              preferredAccountId,
+            );
+          }
+
+          if (!sendRes.connected) {
+            return sendJson(res, 400, {
+              ok: false,
+              error: "未连接邮箱账号（请先在插件/集成中连接 Gmail 或 Outlook）",
+            });
+          }
+
+          if (!sendRes.ok) {
+            return sendJson(res, 502, {
+              ok: false,
+              error: `邮件发送失败：${sendRes.error ?? "未知错误"}`,
+            });
+          }
+
+          const sentMessageId = extractComposioSentMessageId(sendRes.data);
+          const repliedAt = Date.now();
+          const updatedItem = store.mutate("inbox_email_replied", (draft) => {
+            const inbox = (draft.inbox ??= []);
+            const target = inbox.find((i) => i.id === itemId);
+            if (!target) return null;
+            target.read = true;
+            if (target.status === "pending") {
+              target.status = "accepted";
+            }
+            target.metadata = {
+              ...(target.metadata && typeof target.metadata === "object" ? target.metadata : {}),
+              repliedAt,
+              replyText: replyBody,
+              replyHtml: htmlBody,
+              replyTo: rawTo,
+              replySubject,
+              replyStatus: "done",
+              sentVia,
+              ...(sentMessageId ? { replyMessageId: sentMessageId } : {}),
+            };
+            return normalizeInboxItemBucket(structuredClone(target));
+          });
+
+          return sendJson(res, 200, {
+            ok: true,
+            sentVia,
+            messageId: sentMessageId,
+            item: updatedItem,
+          });
+        }
       }
 
       const extMut = await handleExtendedMutationRoute(store, p2pEngine, method, pathname, body, matchPath, p2pMiniApp.sync);

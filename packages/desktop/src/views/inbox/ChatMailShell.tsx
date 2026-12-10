@@ -8,12 +8,14 @@ import {
   Code2,
   Download,
   Filter,
+  ImagePlus,
   Loader2,
   Lock,
   Mail,
   MessageSquare,
   PanelLeftClose,
   PanelLeftOpen,
+  PenLine,
   Plus,
   RefreshCw,
   Search,
@@ -103,6 +105,13 @@ interface CollabEntry {
     status: "draft" | "sent";
     sentAt?: number;
   };
+}
+
+interface MailSignatureRecord {
+  accountKey: string;
+  enabled: boolean;
+  html: string;
+  updatedAt: number;
 }
 
 interface SenderConversation {
@@ -384,6 +393,51 @@ function escapeHtml(str: string): string {
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
+}
+
+function readImageFileAsDataUrl(file: File, maxWidth = 600): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error("读取图片失败"));
+    reader.onload = () => {
+      const rawDataUrl = String(reader.result || "");
+      if (!rawDataUrl) {
+        reject(new Error("图片内容为空"));
+        return;
+      }
+      // Keep GIFs untouched to preserve animation
+      if (file.type === "image/gif" || typeof Image === "undefined") {
+        resolve(rawDataUrl);
+        return;
+      }
+      const img = new Image();
+      img.onload = () => {
+        if (img.naturalWidth <= maxWidth) {
+          resolve(rawDataUrl);
+          return;
+        }
+        try {
+          const scale = maxWidth / img.naturalWidth;
+          const canvas = document.createElement("canvas");
+          canvas.width = Math.round(img.naturalWidth * scale);
+          canvas.height = Math.round(img.naturalHeight * scale);
+          const ctx = canvas.getContext("2d");
+          if (!ctx) {
+            resolve(rawDataUrl);
+            return;
+          }
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          const outMime = file.type === "image/png" || file.type === "image/webp" ? file.type : "image/jpeg";
+          resolve(canvas.toDataURL(outMime, 0.9));
+        } catch {
+          resolve(rawDataUrl);
+        }
+      };
+      img.onerror = () => resolve(rawDataUrl);
+      img.src = rawDataUrl;
+    };
+    reader.readAsDataURL(file);
+  });
 }
 
 /** Synthesize crisp authentic GitHub Actions HTML email UI when Composio stripped MIME text/html to 400-char plain text */
@@ -1574,6 +1628,18 @@ export function ChatMailShell() {
   const [boundAccounts, setBoundAccounts] = useState<BoundImapAccount[]>([]);
   const [imapMessages, setImapMessages] = useState<ImapEmailMessage[]>([]);
   const [collabEntries, setCollabEntries] = useState<CollabEntry[]>([]);
+  const [signatures, setSignatures] = useState<MailSignatureRecord[]>([]);
+
+  // Email Signature Editor Modal state
+  const [sigModalOpen, setSigModalOpen] = useState(false);
+  const [sigAccountKey, setSigAccountKey] = useState<string>("default");
+  const [sigEnabled, setSigEnabled] = useState<boolean>(true);
+  const [sigHtml, setSigHtml] = useState<string>("");
+  const [sigSaving, setSigSaving] = useState<boolean>(false);
+  const [sigSavedNotice, setSigSavedNotice] = useState<string | null>(null);
+  const [sigError, setSigError] = useState<string | null>(null);
+  const sigEditorRef = useRef<HTMLDivElement | null>(null);
+  const sigFileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Bind Mailbox Modal state
   const [bindModalOpen, setBindModalOpen] = useState(false);
@@ -1662,17 +1728,19 @@ export function ChatMailShell() {
     [availableBots],
   );
 
-  // Load mail-hub backend state (accounts, imap messages, collab entries)
+  // Load mail-hub backend state (accounts, imap messages, collab entries, signatures)
   const loadHubState = useCallback(async () => {
     try {
-      const [accRes, msgRes, colRes] = await Promise.all([
+      const [accRes, msgRes, colRes, sigRes] = await Promise.all([
         fetch(mailApiUrl("/api/mail-hub/accounts")).then((r) => r.json()),
         fetch(mailApiUrl("/api/mail-hub/messages")).then((r) => r.json()),
         fetch(mailApiUrl("/api/mail-hub/collab")).then((r) => r.json()),
+        fetch(mailApiUrl("/api/mail-hub/signatures")).then((r) => r.json()).catch(() => null),
       ]);
       if (accRes?.ok) setBoundAccounts(accRes.accounts ?? []);
       if (msgRes?.ok) setImapMessages(msgRes.messages ?? []);
       if (colRes?.ok) setCollabEntries(colRes.entries ?? []);
+      if (sigRes?.ok && Array.isArray(sigRes.signatures)) setSignatures(sigRes.signatures);
     } catch {
       // ignore transient network errors
     }
@@ -2099,6 +2167,137 @@ export function ChatMailShell() {
       setBindLoading(false);
     }
   };
+
+  const hasActiveSignature = useMemo(
+    () => signatures.some((s) => s.enabled && s.html.trim().length > 0),
+    [signatures],
+  );
+
+  const loadSignatureIntoEditor = useCallback(
+    (accountKey: string, list: MailSignatureRecord[]) => {
+      const found = list.find((s) => s.accountKey === accountKey);
+      const nextHtml = found?.html ?? "";
+      setSigEnabled(found ? found.enabled : true);
+      setSigHtml(nextHtml);
+      setSigError(null);
+      setSigSavedNotice(null);
+      requestAnimationFrame(() => {
+        if (sigEditorRef.current) {
+          sigEditorRef.current.innerHTML = nextHtml;
+        }
+      });
+    },
+    [],
+  );
+
+  const openSignatureModal = useCallback(() => {
+    const initialKey =
+      accountFilter !== "all" ? accountFilter : "default";
+    setSigAccountKey(initialKey);
+    setSigModalOpen(true);
+    loadSignatureIntoEditor(initialKey, signatures);
+  }, [accountFilter, loadSignatureIntoEditor, signatures]);
+
+  const handleSelectSignatureAccount = useCallback(
+    (nextKey: string) => {
+      setSigAccountKey(nextKey);
+      loadSignatureIntoEditor(nextKey, signatures);
+    },
+    [loadSignatureIntoEditor, signatures],
+  );
+
+  const insertSignatureImageFile = useCallback(async (file: File) => {
+    try {
+      setSigError(null);
+      const dataUrl = await readImageFileAsDataUrl(file);
+      const editor = sigEditorRef.current;
+      if (!editor) return;
+      editor.focus();
+      const img = document.createElement("img");
+      img.src = dataUrl;
+      img.alt = file.name || "signature-image";
+      img.style.maxWidth = "240px";
+      img.style.height = "auto";
+      img.style.verticalAlign = "middle";
+      img.style.display = "inline-block";
+
+      const sel = window.getSelection();
+      if (sel && sel.rangeCount > 0 && editor.contains(sel.anchorNode)) {
+        const range = sel.getRangeAt(0);
+        range.deleteContents();
+        range.insertNode(img);
+        range.setStartAfter(img);
+        range.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      } else {
+        editor.appendChild(img);
+      }
+      setSigHtml(editor.innerHTML);
+    } catch (err) {
+      setSigError(err instanceof Error ? err.message : "图片插入失败");
+    }
+  }, []);
+
+  const handleSignaturePaste = useCallback(
+    (e: React.ClipboardEvent<HTMLDivElement>) => {
+      const clipboard = e.clipboardData;
+      if (!clipboard) return;
+      const htmlData = clipboard.getData("text/html") || "";
+      const imageItems = Array.from(clipboard.items || []).filter((item) =>
+        item.type.startsWith("image/"),
+      );
+
+      // If pasting a screenshot / image file (no rich HTML or only a local file:// stub), embed as data:image/...
+      const hasUsableRichHtml =
+        htmlData.trim().length > 0 && !/src=["']file:\/\//i.test(htmlData);
+      if (imageItems.length > 0 && !hasUsableRichHtml) {
+        e.preventDefault();
+        for (const item of imageItems) {
+          const file = item.getAsFile();
+          if (file) void insertSignatureImageFile(file);
+        }
+        return;
+      }
+
+      // Otherwise let the browser paste native Gmail rich HTML intact, then sync state
+      requestAnimationFrame(() => {
+        if (sigEditorRef.current) {
+          setSigHtml(sigEditorRef.current.innerHTML);
+        }
+      });
+    },
+    [insertSignatureImageFile],
+  );
+
+  const handleSaveSignature = useCallback(async () => {
+    setSigSaving(true);
+    setSigError(null);
+    setSigSavedNotice(null);
+    try {
+      const currentHtml = sigEditorRef.current ? sigEditorRef.current.innerHTML : sigHtml;
+      const res = await fetch(mailApiUrl("/api/mail-hub/signatures"), {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          accountKey: sigAccountKey,
+          enabled: sigEnabled,
+          html: currentHtml,
+        }),
+      }).then((r) => r.json());
+      if (!res?.ok) {
+        setSigError(res?.error || "保存签名失败");
+      } else {
+        if (Array.isArray(res.signatures)) setSignatures(res.signatures);
+        setSigHtml(currentHtml);
+        setSigSavedNotice("签名已保存，发信与回复时将自动生效");
+      }
+    } catch (err) {
+      setSigError(err instanceof Error ? err.message : "保存签名失败");
+    } finally {
+      setSigSaving(false);
+    }
+  }, [sigAccountKey, sigEnabled, sigHtml]);
 
   const handleRemoveAccount = async (id: string) => {
     await fetch(mailApiUrl(`/api/mail-hub/accounts/${encodeURIComponent(id)}`), { method: "DELETE" });
@@ -2657,6 +2856,24 @@ export function ChatMailShell() {
               <span>邮箱</span>
             </button>
 
+            {/* Email Signature Settings (签名) */}
+            <button
+              type="button"
+              onClick={openSignatureModal}
+              title="邮件签名设置（支持富文本与图片 Logo）"
+              className="tp-press relative inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg bg-[#F4F4F5] px-2.5 text-[11.5px] font-medium text-[#18181B] hover:bg-[#E4E4E7]"
+              style={{ border: "0.5px solid var(--edge-hairline)" }}
+            >
+              <PenLine size={12} strokeWidth={2} />
+              <span>签名</span>
+              {hasActiveSignature && (
+                <span
+                  className="h-1.5 w-1.5 rounded-full bg-emerald-500"
+                  title="已启用邮件签名"
+                />
+              )}
+            </button>
+
             {/* Delete Conversation */}
             {activeConversation && (
               <button
@@ -2868,6 +3085,215 @@ export function ChatMailShell() {
           </div>
         )}
       </main>
+
+      {/* ================================================================== */}
+      {/* Email Signature Settings Modal (Rich HTML + Native Gmail Paste)    */}
+      {/* ================================================================== */}
+      {sigModalOpen && (
+        <div
+          className="absolute inset-0 z-50 flex items-center justify-center bg-black/30 p-4 backdrop-blur-[2px]"
+          onClick={() => setSigModalOpen(false)}
+        >
+          <div
+            className="flex max-h-[88vh] w-full max-w-[580px] flex-col overflow-hidden rounded-[18px] bg-white shadow-xl"
+            style={{ border: "0.5px solid var(--edge-hairline)" }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Header */}
+            <div className="flex shrink-0 items-center justify-between px-5 pt-5 pb-3">
+              <div>
+                <h3 className="m-0 text-[15px] font-semibold text-[#18181B]">
+                  邮件签名设置
+                </h3>
+                <p className="mt-0.5 mb-0 text-[11.5px] text-[#71717A]">
+                  支持富文本排版、Logo 与图片，自动应用于 Gmail 与直连 SMTP 发信
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSigModalOpen(false)}
+                className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full border-0 bg-[#F4F4F5] text-[#52525B]"
+              >
+                <X size={14} />
+              </button>
+            </div>
+
+            {/* Body */}
+            <div className="flex-1 overflow-y-auto px-5 pb-4">
+              {/* Account Selector + Auto-Attach Toggle */}
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2.5 rounded-xl bg-[#FAFAFA] px-3.5 py-2.5" style={{ border: "0.5px solid var(--edge-hairline)" }}>
+                <div className="flex items-center gap-2">
+                  <span className="text-[11.5px] font-medium text-[#52525B]">生效账号</span>
+                  <select
+                    value={sigAccountKey}
+                    onChange={(e) => handleSelectSignatureAccount(e.target.value)}
+                    className="h-7 max-w-[230px] cursor-pointer rounded-lg border border-[#E4E4E7] bg-white px-2 text-[12px] font-medium text-[#18181B] outline-none"
+                  >
+                    <option value="default">全部默认</option>
+                    <option value="gmail">Gmail (3pace)</option>
+                    {boundAccounts.map((acc) => (
+                      <option key={acc.id} value={acc.id}>
+                        {acc.email}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <label className="inline-flex cursor-pointer items-center gap-2 select-none">
+                  <span className="text-[11.5px] font-medium text-[#3F3F46]">
+                    发信与回复时自动附带签名
+                  </span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={sigEnabled}
+                    onClick={() => {
+                      setSigEnabled((v) => !v);
+                      setSigSavedNotice(null);
+                    }}
+                    className="relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border-0 p-0.5 transition-colors"
+                    style={{ background: sigEnabled ? "#18181B" : "#D4D4D8" }}
+                  >
+                    <span
+                      className="inline-block h-4 w-4 rounded-full bg-white shadow-sm transition-transform"
+                      style={{ transform: sigEnabled ? "translateX(16px)" : "translateX(0px)" }}
+                    />
+                  </button>
+                </label>
+              </div>
+
+              {/* Editor Toolbar */}
+              <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <input
+                    ref={sigFileInputRef}
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) void insertSignatureImageFile(file);
+                      e.target.value = "";
+                    }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => sigFileInputRef.current?.click()}
+                    className="tp-press inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-lg bg-[#F4F4F5] px-2.5 text-[11.5px] font-medium text-[#18181B] hover:bg-[#E4E4E7]"
+                    style={{ border: "0.5px solid var(--edge-hairline)" }}
+                  >
+                    <ImagePlus size={12.5} strokeWidth={1.9} />
+                    <span>插入图片 / Logo</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSigHtml("");
+                      setSigSavedNotice(null);
+                      if (sigEditorRef.current) sigEditorRef.current.innerHTML = "";
+                    }}
+                    className="inline-flex h-7 cursor-pointer items-center rounded-lg border-0 bg-transparent px-2 text-[11.5px] font-medium text-[#71717A] hover:bg-[#F4F4F5] hover:text-[#18181B]"
+                  >
+                    清空
+                  </button>
+                </div>
+                <span className="text-[11px] text-[#71717A]">
+                  可直接从 Gmail 网页版复制你的原生签名粘贴到此处，图片与排版将原样保留
+                </span>
+              </div>
+
+              {/* Rich contentEditable Signature Editor */}
+              <div className="relative">
+                {!sigHtml.replace(/<br\s*\/?>/gi, "").trim() && (
+                  <div className="pointer-events-none absolute top-3 left-3.5 text-[12.5px] text-[#A1A1AA]">
+                    在此输入或粘贴你的邮件签名（支持直接 Ctrl/Cmd+V 粘贴 Gmail 原生签名或截图 Logo）…
+                  </div>
+                )}
+                <div
+                  ref={sigEditorRef}
+                  contentEditable
+                  suppressContentEditableWarning
+                  onInput={() => {
+                    setSigHtml(sigEditorRef.current?.innerHTML ?? "");
+                    setSigSavedNotice(null);
+                  }}
+                  onPaste={handleSignaturePaste}
+                  className="max-h-[220px] min-h-[132px] overflow-y-auto rounded-xl border border-[#E4E4E7] bg-white px-3.5 py-3 text-[13px] leading-[1.6] text-[#18181B] outline-none focus:border-[#18181B]"
+                  style={{ wordBreak: "break-word" }}
+                />
+              </div>
+
+              {/* Live Preview */}
+              <div className="mt-3.5">
+                <div className="mb-1.5 flex items-center justify-between">
+                  <span className="text-[11.5px] font-medium text-[#52525B]">
+                    发信效果实时预览
+                  </span>
+                  <span className="text-[11px] text-[#A1A1AA]">
+                    {sigEnabled ? "已开启自动附带" : "当前已关闭（仅保存草稿）"}
+                  </span>
+                </div>
+                <div
+                  className="max-h-[190px] overflow-y-auto rounded-xl bg-[#FAFAFA] px-4 py-3 text-[13px] leading-[1.65] text-[#18181B]"
+                  style={{ border: "0.5px solid var(--edge-hairline)" }}
+                >
+                  <div className="text-[#52525B]">
+                    Hi，收到，最新进展和资料已同步，请查收。
+                  </div>
+                  {sigHtml.trim() ? (
+                    <div
+                      className="mt-3 border-t border-dashed border-[#E4E4E7] pt-3"
+                      style={{ opacity: sigEnabled ? 1 : 0.45 }}
+                      // biome-ignore lint/security/noDangerouslySetInnerHtml: user-authored rich HTML email signature preview
+                      dangerouslySetInnerHTML={{ __html: sigHtml }}
+                    />
+                  ) : (
+                    <div className="mt-3 border-t border-dashed border-[#E4E4E7] pt-2.5 text-[11.5px] text-[#A1A1AA]">
+                      （尚未填写签名内容）
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {sigError && (
+                <div className="mt-3 rounded-lg bg-[#FEF2F2] px-3 py-2 text-[11.5px] text-[#B91C1C]">
+                  {sigError}
+                </div>
+              )}
+
+              {sigSavedNotice && (
+                <div className="mt-3 flex items-center gap-1.5 rounded-lg bg-[#ECFDF5] px-3 py-2 text-[11.5px] text-[#047857]">
+                  <Check size={13} strokeWidth={2.2} />
+                  <span>{sigSavedNotice}</span>
+                </div>
+              )}
+            </div>
+
+            {/* Footer */}
+            <div
+              className="flex shrink-0 items-center justify-end gap-2 bg-[#FAFAFA] px-5 py-3"
+              style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+            >
+              <button
+                type="button"
+                onClick={() => setSigModalOpen(false)}
+                className="cursor-pointer rounded-full border-0 bg-[#E4E4E7]/70 px-4 py-1.5 text-[12px] font-medium text-[#3F3F46] hover:bg-[#E4E4E7]"
+              >
+                关闭
+              </button>
+              <button
+                type="button"
+                disabled={sigSaving}
+                onClick={() => void handleSaveSignature()}
+                className="tp-press inline-flex cursor-pointer items-center gap-1.5 rounded-full border-0 bg-[#18181B] px-4 py-1.5 text-[12px] font-medium text-white disabled:opacity-40"
+              >
+                {sigSaving && <Loader2 size={12} className="animate-spin" />}
+                <span>{sigSaving ? "保存中…" : "保存签名"}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* ================================================================== */}
       {/* Bind New Mailbox Modal (Direct IMAP IDLE + SMTP, Zero Composio!)   */}

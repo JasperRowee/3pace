@@ -277,7 +277,7 @@ export function RankingsOverlay({
         display: "flex",
         flexDirection: "column",
         alignItems: "center",
-        padding: "16px 24px 20px",
+        padding: "16px 28px 24px",
         overflow: "hidden",
       }}
     >
@@ -289,148 +289,186 @@ export function RankingsOverlay({
           display: "flex",
           flexDirection: "column",
           gap: 12,
+          background: "transparent",
           overflow: "hidden",
         }}
       >
-        {/* Floating Translucent Top Bar directly over the original ambient background */}
+        {/* Floating Top Header Row — 3 independent frosted pills directly over the rotating avatar background */}
         <div
           style={{
-            padding: "10px 16px",
-            borderRadius: 18,
-            background: "rgba(255, 255, 255, 0.84)",
-            backdropFilter: "blur(16px)",
-            WebkitBackdropFilter: "blur(16px)",
-            border: "1px solid rgba(15, 23, 42, 0.08)",
-            boxShadow: "0 8px 28px rgba(15, 23, 42, 0.05)",
             display: "flex",
             alignItems: "center",
             justifyContent: "space-between",
             gap: 12,
             flexShrink: 0,
+            background: "transparent",
           }}
         >
-          <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-            <button
-              type="button"
-              onClick={onClose}
-              style={{
-                height: 32,
-                padding: "0 12px",
-                borderRadius: 999,
-                border: "1px solid rgba(15, 23, 42, 0.09)",
-                background: "rgba(255, 255, 255, 0.92)",
-                color: "#18181b",
-                fontSize: 12.5,
-                fontWeight: 600,
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 5,
-                cursor: "pointer",
-              }}
-            >
-              <ArrowLeft size={13.5} />
-              <span>返回大厅</span>
-            </button>
-
-            <div style={{ display: "inline-flex", padding: 3, borderRadius: 999, background: "rgba(244, 244, 245, 0.9)" }}>
-              {(
-                [
-                  { id: "rankings" as const, label: "模型排名" },
-                  { id: "routing" as const, label: "档位路由" },
-                ] as const
-              ).map((tab) => {
-                const active = activeTab === tab.id;
-                return (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    onClick={() => setActiveTab(tab.id)}
-                    style={{
-                      height: 30,
-                      padding: "0 14px",
-                      borderRadius: 999,
-                      border: "none",
-                      background: active ? "#ffffff" : "transparent",
-                      color: active ? "#18181b" : "#71717a",
-                      boxShadow: active ? "0 1px 3px rgba(15, 23, 42, 0.08)" : "none",
-                      fontSize: 13,
-                      fontWeight: active ? 650 : 500,
-                      cursor: "pointer",
-                    }}
-                  >
-                    {tab.label}
-                  </button>
-                );
-              })}
-            </div>
-
-            <span style={{ fontSize: 12, color: "#71717a", display: "inline-flex", alignItems: "center", gap: 5 }}>
-              {syncStatus === "saving" ? (
-                "正在同步…"
-              ) : syncStatus === "saved" ? (
-                <span style={{ color: "#10b981", display: "inline-flex", alignItems: "center", gap: 3 }}>
-                  <Check size={12} /> 已同步到本机 3pace
-                </span>
-              ) : activeTab === "rankings" ? (
-                `${sorted.length} 个模型${rankedMatchCount > 0 ? ` · 已计入 ${rankedMatchCount} 场实测` : ""} · 支持拖拽微调顺位`
-              ) : (
-                `支持同档/跨档拖拽 · 底线 5h ≥ ${default5h}% · 7d ≥ ${default7d}%`
-              )}
-            </span>
-          </div>
-
+          {/* Left: floating 返回大厅 pill */}
           <button
             type="button"
             onClick={onClose}
-            aria-label="关闭"
             style={{
-              width: 30,
-              height: 30,
+              height: 36,
+              padding: "0 14px",
               borderRadius: 999,
               border: "1px solid rgba(15, 23, 42, 0.08)",
-              background: "rgba(255, 255, 255, 0.9)",
-              color: "#71717a",
-              display: "flex",
+              background: "rgba(255, 255, 255, 0.86)",
+              backdropFilter: "blur(14px)",
+              WebkitBackdropFilter: "blur(14px)",
+              boxShadow: "0 4px 16px rgba(15, 23, 42, 0.05)",
+              color: "#18181b",
+              fontSize: 12.5,
+              fontWeight: 600,
+              display: "inline-flex",
               alignItems: "center",
-              justifyContent: "center",
+              gap: 6,
               cursor: "pointer",
+              flexShrink: 0,
             }}
           >
-            <X size={14} />
+            <ArrowLeft size={13.5} />
+            <span>返回大厅</span>
           </button>
-        </div>
 
-        {/* Translucent Content Surface floating directly over the original ambient background */}
-        <div
-          style={{
-            flex: 1,
-            minHeight: 0,
-            borderRadius: 20,
-            background: "rgba(255, 255, 255, 0.78)",
-            backdropFilter: "blur(14px)",
-            WebkitBackdropFilter: "blur(14px)",
-            border: "1px solid rgba(15, 23, 42, 0.07)",
-            boxShadow: "0 12px 36px rgba(15, 23, 42, 0.04)",
-            display: "flex",
-            flexDirection: "column",
-            overflow: "hidden",
-          }}
-        >
+          {/* Center: floating segmented capsule */}
+          <div
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              padding: 3,
+              borderRadius: 999,
+              background: "rgba(255, 255, 255, 0.86)",
+              backdropFilter: "blur(14px)",
+              WebkitBackdropFilter: "blur(14px)",
+              border: "1px solid rgba(15, 23, 42, 0.08)",
+              boxShadow: "0 4px 16px rgba(15, 23, 42, 0.05)",
+              flexShrink: 0,
+            }}
+          >
+            {(
+              [
+                { id: "rankings" as const, label: "模型排名" },
+                { id: "routing" as const, label: "档位路由" },
+              ] as const
+            ).map((tab) => {
+              const active = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setActiveTab(tab.id)}
+                  style={{
+                    height: 30,
+                    padding: "0 16px",
+                    borderRadius: 999,
+                    border: "none",
+                    background: active ? "#18181b" : "transparent",
+                    color: active ? "#ffffff" : "#52525b",
+                    boxShadow: active ? "0 2px 8px rgba(15, 23, 42, 0.14)" : "none",
+                    fontSize: 13,
+                    fontWeight: active ? 650 : 500,
+                    cursor: "pointer",
+                    transition: "background 0.14s ease, color 0.14s ease",
+                  }}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Right: compact floating status/count pill + close circle */}
+          <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+            <div
+              style={{
+                height: 34,
+                padding: "0 12px",
+                borderRadius: 999,
+                border: "1px solid rgba(15, 23, 42, 0.07)",
+                background: "rgba(255, 255, 255, 0.84)",
+                backdropFilter: "blur(14px)",
+                WebkitBackdropFilter: "blur(14px)",
+                boxShadow: "0 4px 14px rgba(15, 23, 42, 0.04)",
+                fontSize: 11.5,
+                color: "#52525b",
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 5,
+                whiteSpace: "nowrap",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                maxWidth: 340,
+              }}
+            >
+              {syncStatus === "saving" ? (
+                "正在同步…"
+              ) : syncStatus === "saved" ? (
+                <span style={{ color: "#10b981", display: "inline-flex", alignItems: "center", gap: 3, fontWeight: 550 }}>
+                  <Check size={12} /> 已同步到本机 3pace
+                </span>
+              ) : activeTab === "rankings" ? (
+                `${sorted.length} 个模型${rankedMatchCount > 0 ? ` · 实测 ${rankedMatchCount} 场` : ""} · 拖拽微调`
+              ) : (
+                `跨档拖拽 · 5h ≥ ${default5h}% · 7d ≥ ${default7d}%`
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="关闭"
+              style={{
+                width: 34,
+                height: 34,
+                borderRadius: 999,
+                border: "1px solid rgba(15, 23, 42, 0.08)",
+                background: "rgba(255, 255, 255, 0.86)",
+                backdropFilter: "blur(14px)",
+                WebkitBackdropFilter: "blur(14px)",
+                boxShadow: "0 4px 14px rgba(15, 23, 42, 0.05)",
+                color: "#52525b",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                cursor: "pointer",
+                flexShrink: 0,
+              }}
+            >
+              <X size={14} />
+            </button>
+          </div>
+        </div>
 
         {activeTab === "rankings" ? (
           <>
+            {/* Floating Filter Strip — directly over transparent background */}
             <div
               style={{
-                padding: "11px 24px",
                 display: "flex",
                 alignItems: "center",
                 justifyContent: "space-between",
-                gap: 10,
+                gap: 8,
                 flexWrap: "wrap",
-                borderBottom: "1px solid rgba(15, 23, 42, 0.05)",
+                flexShrink: 0,
+                background: "transparent",
               }}
             >
-              <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
+              <div
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 3,
+                  flexWrap: "wrap",
+                  padding: 3,
+                  borderRadius: 999,
+                  background: "rgba(255, 255, 255, 0.78)",
+                  backdropFilter: "blur(14px)",
+                  WebkitBackdropFilter: "blur(14px)",
+                  border: "1px solid rgba(15, 23, 42, 0.07)",
+                  boxShadow: "0 4px 14px rgba(15, 23, 42, 0.04)",
+                }}
+              >
                 {SCOREBOARD_DOMAINS.map((d) => {
                   const active = domain === d.id;
                   return (
@@ -444,7 +482,7 @@ export function RankingsOverlay({
                         borderRadius: 999,
                         border: "none",
                         background: active ? "#18181b" : "transparent",
-                        color: active ? "#ffffff" : "#71717a",
+                        color: active ? "#ffffff" : "#52525b",
                         fontSize: 12,
                         fontWeight: active ? 600 : 500,
                         cursor: "pointer",
@@ -461,38 +499,44 @@ export function RankingsOverlay({
                   type="button"
                   onClick={() => setOnlyConnected((v) => !v)}
                   style={{
-                    height: 28,
-                    padding: "0 10px",
+                    height: 34,
+                    padding: "0 12px",
                     borderRadius: 999,
                     border: onlyConnected ? "1px solid #18181b" : "1px solid rgba(15, 23, 42, 0.08)",
-                    background: onlyConnected ? "#18181b" : "#ffffff",
-                    color: onlyConnected ? "#ffffff" : "#71717a",
-                    fontSize: 11.5,
-                    fontWeight: 500,
+                    background: onlyConnected ? "#18181b" : "rgba(255, 255, 255, 0.84)",
+                    backdropFilter: "blur(14px)",
+                    WebkitBackdropFilter: "blur(14px)",
+                    boxShadow: "0 4px 14px rgba(15, 23, 42, 0.04)",
+                    color: onlyConnected ? "#ffffff" : "#52525b",
+                    fontSize: 12,
+                    fontWeight: 550,
                     display: "inline-flex",
                     alignItems: "center",
-                    gap: 4,
+                    gap: 5,
                     cursor: "pointer",
                   }}
                 >
-                  <CheckCircle2 size={11.5} />
+                  <CheckCircle2 size={12.5} />
                   <span>已接入</span>
                 </button>
 
                 <div
                   style={{
-                    height: 28,
-                    width: 165,
+                    height: 34,
+                    width: 176,
                     borderRadius: 999,
                     border: "1px solid rgba(15, 23, 42, 0.08)",
-                    background: "#fafafa",
-                    padding: "0 10px",
+                    background: "rgba(255, 255, 255, 0.84)",
+                    backdropFilter: "blur(14px)",
+                    WebkitBackdropFilter: "blur(14px)",
+                    boxShadow: "0 4px 14px rgba(15, 23, 42, 0.04)",
+                    padding: "0 12px",
                     display: "flex",
                     alignItems: "center",
-                    gap: 5,
+                    gap: 6,
                   }}
                 >
-                  <Search size={12.5} style={{ color: "#a1a1aa" }} />
+                  <Search size={13} style={{ color: "#71717a", flexShrink: 0 }} />
                   <input
                     value={q}
                     onChange={(e) => setQ(e.target.value)}
@@ -503,14 +547,24 @@ export function RankingsOverlay({
               </div>
             </div>
 
-            <div className="scroll-thin" style={{ flex: 1, overflowY: "auto", padding: "18px 24px 24px" }}>
+            {/* Scrollable Transparent Content Area — NO enclosing box */}
+            <div
+              className="scroll-thin"
+              style={{
+                flex: 1,
+                minHeight: 0,
+                overflowY: "auto",
+                background: "transparent",
+                padding: "4px 2px 20px",
+              }}
+            >
               {top3.length > 0 && !q.trim() && (
                 <div
                   style={{
                     display: "grid",
                     gridTemplateColumns: `repeat(${top3.length}, minmax(0, 1fr))`,
-                    gap: 10,
-                    marginBottom: 16,
+                    gap: 12,
+                    marginBottom: 14,
                   }}
                 >
                   {top3.map((entry, idx) => {
@@ -522,16 +576,19 @@ export function RankingsOverlay({
                         key={entry.id}
                         style={{
                           padding: "14px 16px",
-                          borderRadius: 16,
-                          background: idx === 0 ? "#fafafa" : "#ffffff",
+                          borderRadius: 18,
+                          background: idx === 0 ? "rgba(255, 255, 255, 0.9)" : "rgba(255, 255, 255, 0.84)",
+                          backdropFilter: "blur(16px)",
+                          WebkitBackdropFilter: "blur(16px)",
                           border: idx === 0 ? "1px solid rgba(24, 24, 27, 0.16)" : "1px solid rgba(15, 23, 42, 0.07)",
+                          boxShadow: "0 8px 28px rgba(15, 23, 42, 0.05)",
                           display: "flex",
                           flexDirection: "column",
                           gap: 8,
                         }}
                       >
                         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                          <span style={{ fontSize: 11.5, fontWeight: 750, color: idx === 0 ? "#18181b" : "#a1a1aa" }}>
+                          <span style={{ fontSize: 11.5, fontWeight: 750, color: idx === 0 ? "#18181b" : "#71717a" }}>
                             #{idx + 1}
                           </span>
                           <span style={{ fontSize: 10, fontWeight: 600, padding: "1px 6px", borderRadius: 6, color: tier.color, background: tier.bg }}>
@@ -551,10 +608,10 @@ export function RankingsOverlay({
                           </div>
                         </div>
                         <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", marginTop: 2 }}>
-                          <span style={{ fontSize: 11, color: "#a1a1aa" }}>{vendor.label}</span>
+                          <span style={{ fontSize: 11, color: "#71717a" }}>{vendor.label}</span>
                           <span style={{ fontSize: 20, fontWeight: 800, color: "#18181b", letterSpacing: "-0.02em" }}>
                             {score > 0 ? score : "—"}
-                            <span style={{ fontSize: 10, fontWeight: 500, color: "#a1a1aa", marginLeft: 3 }}>AA</span>
+                            <span style={{ fontSize: 10, fontWeight: 500, color: "#71717a", marginLeft: 3 }}>AA</span>
                           </span>
                         </div>
                       </div>
@@ -563,13 +620,13 @@ export function RankingsOverlay({
                 </div>
               )}
 
-              {/* Draggable Hairline Leaderboard */}
+              {/* Independent Floating Frosted-Glass Model Cards */}
               <div
                 style={{
-                  borderRadius: 14,
-                  border: "1px solid rgba(15, 23, 42, 0.07)",
-                  overflow: "hidden",
-                  background: "#ffffff",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 8,
+                  background: "transparent",
                 }}
               >
                 {sorted.map((entry, idx) => {
@@ -607,19 +664,26 @@ export function RankingsOverlay({
                         alignItems: "center",
                         gap: 10,
                         padding: "11px 16px",
-                        borderTop: idx === 0 ? "none" : "1px solid rgba(15, 23, 42, 0.05)",
+                        borderRadius: 14,
+                        background: isDropTarget ? "rgba(255, 255, 255, 0.96)" : "rgba(255, 255, 255, 0.82)",
+                        backdropFilter: "blur(14px)",
+                        WebkitBackdropFilter: "blur(14px)",
+                        border: isDropTarget ? "1.5px solid #18181b" : "1px solid rgba(15, 23, 42, 0.07)",
+                        boxShadow: "0 4px 16px rgba(15, 23, 42, 0.035)",
+                        opacity: isDragging ? 0.55 : 1,
                         cursor: canDragRankings ? "grab" : "default",
+                        transition: "border-color 0.12s ease, background 0.12s ease, opacity 0.12s ease",
                       }}
                     >
                       {canDragRankings && (
-                        <GripVertical size={13} style={{ color: "#d4d4d8", flexShrink: 0 }} />
+                        <GripVertical size={13} style={{ color: "#a1a1aa", flexShrink: 0 }} />
                       )}
                       <span
                         style={{
                           width: 22,
                           fontSize: 12,
                           fontWeight: idx < 3 ? 750 : 500,
-                          color: idx < 3 ? "#18181b" : "#a1a1aa",
+                          color: idx < 3 ? "#18181b" : "#71717a",
                           textAlign: "center",
                           flexShrink: 0,
                         }}
@@ -638,7 +702,7 @@ export function RankingsOverlay({
                         <span style={{ fontSize: 13.5, fontWeight: 600, color: "#18181b", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                           {cleanModelDisplayName(entry.displayName)}
                         </span>
-                        <span style={{ fontSize: 10.5, color: "#a1a1aa", flexShrink: 0 }}>
+                        <span style={{ fontSize: 10.5, color: "#71717a", flexShrink: 0 }}>
                           {vendor.label}
                         </span>
                         <span style={{ fontSize: 10, fontWeight: 600, padding: "1px 6px", borderRadius: 5, color: tier.color, background: tier.bg, flexShrink: 0 }}>
@@ -649,7 +713,7 @@ export function RankingsOverlay({
                         )}
                       </div>
 
-                      <div style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 11.5, color: "#a1a1aa", flexShrink: 0 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 11.5, color: "#71717a", flexShrink: 0 }}>
                         {(() => {
                           const stat = localArenaStats.get(entry.model.toLowerCase());
                           if (!stat || stat.matches === 0) return null;
@@ -661,7 +725,7 @@ export function RankingsOverlay({
                                 fontWeight: 600,
                                 padding: "1px 7px",
                                 borderRadius: 999,
-                                background: "#f4f4f5",
+                                background: "rgba(24, 24, 27, 0.06)",
                                 color: "#3f3f46",
                               }}
                             >
@@ -676,7 +740,7 @@ export function RankingsOverlay({
                       </div>
 
                       <div style={{ width: 104, display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
-                        <div style={{ flex: 1, height: 4, borderRadius: 999, background: "#f4f4f5", overflow: "hidden" }}>
+                        <div style={{ flex: 1, height: 4, borderRadius: 999, background: "rgba(15, 23, 42, 0.08)", overflow: "hidden" }}>
                           <div
                             style={{
                               width: `${Math.max(4, pct)}%`,
@@ -698,18 +762,33 @@ export function RankingsOverlay({
           </>
         ) : (
           <>
+            {/* Floating Routing Domain Strip — directly over transparent background */}
             <div
               style={{
-                padding: "11px 24px",
                 display: "flex",
                 alignItems: "center",
                 justifyContent: "space-between",
                 gap: 8,
                 flexWrap: "wrap",
-                borderBottom: "1px solid rgba(15, 23, 42, 0.05)",
+                flexShrink: 0,
+                background: "transparent",
               }}
             >
-              <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
+              <div
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 3,
+                  flexWrap: "wrap",
+                  padding: 3,
+                  borderRadius: 999,
+                  background: "rgba(255, 255, 255, 0.78)",
+                  backdropFilter: "blur(14px)",
+                  WebkitBackdropFilter: "blur(14px)",
+                  border: "1px solid rgba(15, 23, 42, 0.07)",
+                  boxShadow: "0 4px 14px rgba(15, 23, 42, 0.04)",
+                }}
+              >
                 {ROUTING_DOMAINS.map((d) => {
                   const active = routingDomain === d.id;
                   const hasOverride = d.id !== "default" && Object.keys(tierRouting.domains[d.id] ?? {}).length > 0;
@@ -727,7 +806,7 @@ export function RankingsOverlay({
                         borderRadius: 999,
                         border: "none",
                         background: active ? "#18181b" : "transparent",
-                        color: active ? "#ffffff" : "#71717a",
+                        color: active ? "#ffffff" : "#52525b",
                         fontSize: 12,
                         fontWeight: active ? 600 : 500,
                         display: "inline-flex",
@@ -749,32 +828,37 @@ export function RankingsOverlay({
                 type="button"
                 onClick={() => void handleResetRouting()}
                 style={{
-                  height: 28,
-                  padding: "0 10px",
+                  height: 34,
+                  padding: "0 12px",
                   borderRadius: 999,
                   border: "1px solid rgba(15, 23, 42, 0.08)",
-                  background: "#fafafa",
-                  color: "#71717a",
-                  fontSize: 11.5,
-                  fontWeight: 500,
+                  background: "rgba(255, 255, 255, 0.84)",
+                  backdropFilter: "blur(14px)",
+                  WebkitBackdropFilter: "blur(14px)",
+                  boxShadow: "0 4px 14px rgba(15, 23, 42, 0.04)",
+                  color: "#52525b",
+                  fontSize: 12,
+                  fontWeight: 550,
                   display: "inline-flex",
                   alignItems: "center",
-                  gap: 4,
+                  gap: 5,
                   cursor: "pointer",
                 }}
               >
-                <RotateCcw size={11} />
+                <RotateCcw size={11.5} />
                 <span>恢复默认</span>
               </button>
             </div>
 
-            {/* Drag-and-Drop 2x2 Tier Routing Grid (intra-tier + cross-tier!) */}
+            {/* Independent Floating Frosted-Glass Tier Cards (intra-tier + cross-tier drag) */}
             <div
               className="scroll-thin"
               style={{
                 flex: 1,
+                minHeight: 0,
                 overflowY: "auto",
-                padding: "18px 24px 24px",
+                background: "transparent",
+                padding: "4px 2px 20px",
                 display: "grid",
                 gridTemplateColumns: "repeat(auto-fit, minmax(360px, 1fr))",
                 gap: 12,
@@ -818,10 +902,13 @@ export function RankingsOverlay({
                       handleDropSlot(tier.id);
                     }}
                     style={{
-                      borderRadius: 16,
+                      borderRadius: 18,
                       border: isCardDropZone ? "1.5px solid #18181b" : "1px solid rgba(15, 23, 42, 0.08)",
-                      background: isCardDropZone ? "#fafafa" : "#ffffff",
-                      padding: 15,
+                      background: isCardDropZone ? "rgba(255, 255, 255, 0.94)" : "rgba(255, 255, 255, 0.84)",
+                      backdropFilter: "blur(16px)",
+                      WebkitBackdropFilter: "blur(16px)",
+                      boxShadow: "0 8px 28px rgba(15, 23, 42, 0.05)",
+                      padding: 16,
                       display: "flex",
                       flexDirection: "column",
                       gap: 10,
@@ -843,11 +930,11 @@ export function RankingsOverlay({
                           {tier.code}
                         </span>
                         <span style={{ fontSize: 14, fontWeight: 700, color: "#18181b" }}>{tier.label}</span>
-                        <span style={{ fontSize: 11.5, color: "#a1a1aa" }}>{tier.hint}</span>
+                        <span style={{ fontSize: 11.5, color: "#71717a" }}>{tier.hint}</span>
                       </div>
 
                       <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                        {inherited && <span style={{ fontSize: 10.5, color: "#a1a1aa" }}>继承全局</span>}
+                        {inherited && <span style={{ fontSize: 10.5, color: "#71717a" }}>继承全局</span>}
                         <button
                           type="button"
                           onClick={() => {
@@ -859,7 +946,7 @@ export function RankingsOverlay({
                             padding: "0 8px",
                             borderRadius: 999,
                             border: "1px solid rgba(15, 23, 42, 0.1)",
-                            background: isAdding ? "#18181b" : "#fafafa",
+                            background: isAdding ? "#18181b" : "rgba(255, 255, 255, 0.85)",
                             color: isAdding ? "#ffffff" : "#18181b",
                             fontSize: 11,
                             fontWeight: 600,
@@ -880,7 +967,7 @@ export function RankingsOverlay({
                         style={{
                           padding: 10,
                           borderRadius: 12,
-                          background: "#fafafa",
+                          background: "rgba(250, 250, 250, 0.9)",
                           border: "1px solid rgba(15, 23, 42, 0.08)",
                           display: "flex",
                           flexDirection: "column",
@@ -947,7 +1034,7 @@ export function RankingsOverlay({
                                   {cleanModelDisplayName(m.displayName)}
                                 </span>
                               </span>
-                              <span style={{ fontSize: 10.5, color: "#a1a1aa", flexShrink: 0, marginLeft: 8 }}>
+                              <span style={{ fontSize: 10.5, color: "#71717a", flexShrink: 0, marginLeft: 8 }}>
                                 {vendorBadgeMeta(m.vendor || m.engine).label}
                               </span>
                             </button>
@@ -957,14 +1044,14 @@ export function RankingsOverlay({
                     )}
 
                     {slots.length === 0 ? (
-                      <div style={{ padding: "14px 0", fontSize: 12, color: "#a1a1aa", textAlign: "center" }}>
+                      <div style={{ padding: "14px 0", fontSize: 12, color: "#71717a", textAlign: "center" }}>
                         拖入模型或点击右上角「添加」
                       </div>
                     ) : (
                       <div
                         style={{
                           borderRadius: 12,
-                          border: "1px solid rgba(15, 23, 42, 0.055)",
+                          border: "1px solid rgba(15, 23, 42, 0.06)",
                           overflow: "hidden",
                         }}
                       >
@@ -1006,18 +1093,18 @@ export function RankingsOverlay({
                                 alignItems: "center",
                                 gap: 8,
                                 padding: "8px 10px",
-                                borderTop: idx === 0 ? "none" : "1px solid rgba(15, 23, 42, 0.045)",
-                                background: idx === 0 ? "#fafafa" : "#ffffff",
+                                borderTop: idx === 0 ? "none" : "1px solid rgba(15, 23, 42, 0.05)",
+                                background: idx === 0 ? "rgba(250, 250, 250, 0.85)" : "rgba(255, 255, 255, 0.72)",
                                 cursor: "grab",
                               }}
                             >
-                              <GripVertical size={12.5} style={{ color: "#d4d4d8", flexShrink: 0 }} />
+                              <GripVertical size={12.5} style={{ color: "#a1a1aa", flexShrink: 0 }} />
                               <span
                                 style={{
                                   width: 16,
                                   fontSize: 11.5,
                                   fontWeight: idx === 0 ? 750 : 500,
-                                  color: idx === 0 ? "#18181b" : "#a1a1aa",
+                                  color: idx === 0 ? "#18181b" : "#71717a",
                                   textAlign: "center",
                                   flexShrink: 0,
                                 }}
@@ -1044,7 +1131,7 @@ export function RankingsOverlay({
                               >
                                 {cleanModelDisplayName(slot.label || slot.model)}
                               </span>
-                              <span style={{ fontSize: 10.5, color: "#a1a1aa", flexShrink: 0 }}>
+                              <span style={{ fontSize: 10.5, color: "#71717a", flexShrink: 0 }}>
                                 {vendor.label}
                               </span>
                               {idx === 0 && (
@@ -1075,7 +1162,7 @@ export function RankingsOverlay({
                                   borderRadius: 6,
                                   border: "none",
                                   background: "transparent",
-                                  color: "#c4c4cc",
+                                  color: "#a1a1aa",
                                   display: "inline-flex",
                                   alignItems: "center",
                                   justifyContent: "center",
@@ -1096,7 +1183,6 @@ export function RankingsOverlay({
             </div>
           </>
         )}
-        </div>
       </div>
     </div>
   );

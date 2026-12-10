@@ -1,6 +1,6 @@
 import type { ComposioAccountSlot } from "@3pace/shared";
 import { Button, Modal, Switch } from "@3pace/ui";
-import { Check, ExternalLink, KeyRound, Loader2, Pencil, Plug, Plus, RefreshCw, Search, Trash2, X } from "lucide-react";
+import { Check, ExternalLink, KeyRound, Loader2, Mail, Pencil, Plug, Plus, RefreshCw, Search, ShieldCheck, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { desktopApi } from "../../lib/api.ts";
 import {
@@ -15,6 +15,32 @@ import { BrandLogo } from "./BrandLogo.tsx";
 
 const API_ORIGIN =
   typeof window !== "undefined" && window.location.protocol === "file:" ? "http://127.0.0.1:19300" : "";
+
+interface DirectAppAccountSummary {
+  email: string;
+  provider: string;
+  label?: string;
+}
+
+interface DirectAppItem {
+  slug: string;
+  name: string;
+  subtitle: string;
+  description: string;
+  authKind: "token" | "imap";
+  iconSlug: string;
+  tokenPlaceholder?: string;
+  tokenHelpUrl?: string;
+  tokenHelpHint?: string;
+  connected: boolean;
+  source: "token" | "cli" | "imap" | null;
+  accountLabel: string | null;
+  tokenHint: string | null;
+  avatarUrl?: string | null;
+  verifiedAt: number | null;
+  canDisconnect: boolean;
+  accounts?: DirectAppAccountSummary[];
+}
 
 const LOCAL_APPLE_APP_SLUGS = new Set([
   "apple_mail",
@@ -119,6 +145,115 @@ export function ConnectAppsPanel() {
   const [customName, setCustomName] = useState("");
   const [customCmd, setCustomCmd] = useState("");
   const [customBusy, setCustomBusy] = useState(false);
+
+  // Native Direct Apps (原生直连 · 零中转) state
+  const [directApps, setDirectApps] = useState<DirectAppItem[]>([]);
+  const [directLoading, setDirectLoading] = useState(false);
+  const [directBusySlug, setDirectBusySlug] = useState<string | null>(null);
+  const [directModalApp, setDirectModalApp] = useState<DirectAppItem | null>(null);
+  const [directTokenInput, setDirectTokenInput] = useState("");
+  const [directLabelInput, setDirectLabelInput] = useState("");
+  const [directModalError, setDirectModalError] = useState<string | null>(null);
+  const [directSubmitting, setDirectSubmitting] = useState(false);
+
+  const loadDirectApps = useCallback(async (silent = false) => {
+    if (!silent) setDirectLoading(true);
+    try {
+      const res = await fetch(`${API_ORIGIN}/api/direct-apps`);
+      if (!res.ok) return;
+      const data = (await res.json().catch(() => null)) as { ok?: boolean; apps?: DirectAppItem[] } | null;
+      if (data?.ok && Array.isArray(data.apps)) {
+        setDirectApps(data.apps);
+      }
+    } catch {
+      // Ignore transient local server connection error
+    } finally {
+      if (!silent) setDirectLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadDirectApps(false);
+  }, [loadDirectApps]);
+
+  const openDirectConnectModal = (app: DirectAppItem) => {
+    setDirectModalApp(app);
+    setDirectTokenInput("");
+    setDirectLabelInput("");
+    setDirectModalError(null);
+  };
+
+  const handleSubmitDirectConnect = async () => {
+    if (!directModalApp || directSubmitting) return;
+    const token = directTokenInput.trim();
+    if (!token) {
+      setDirectModalError("请先粘贴 API Token / Key");
+      return;
+    }
+    setDirectSubmitting(true);
+    setDirectModalError(null);
+    try {
+      const res = await fetch(`${API_ORIGIN}/api/direct-apps/${encodeURIComponent(directModalApp.slug)}/connect`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          token,
+          ...(directLabelInput.trim() ? { label: directLabelInput.trim() } : {}),
+        }),
+      });
+      const data = (await res.json().catch(() => null)) as
+        | { ok?: boolean; app?: DirectAppItem; error?: string }
+        | null;
+      if (!res.ok || !data?.ok) {
+        setDirectModalError(data?.error ?? `验证失败 (HTTP ${res.status})`);
+        return;
+      }
+      if (data.app) {
+        setDirectApps((prev) => prev.map((item) => (item.slug === data.app!.slug ? data.app! : item)));
+      } else {
+        await loadDirectApps(true);
+      }
+      setDirectModalApp(null);
+      setDirectTokenInput("");
+      setDirectLabelInput("");
+      setDirectModalError(null);
+    } catch {
+      setDirectModalError("无法连接本机服务，请稍后重试");
+    } finally {
+      setDirectSubmitting(false);
+    }
+  };
+
+  const handleDisconnectDirectApp = async (app: DirectAppItem) => {
+    setDirectBusySlug(app.slug);
+    setActionError(null);
+    try {
+      const res = await fetch(`${API_ORIGIN}/api/direct-apps/${encodeURIComponent(app.slug)}`, {
+        method: "DELETE",
+      });
+      const data = (await res.json().catch(() => null)) as
+        | { ok?: boolean; app?: DirectAppItem; error?: string }
+        | null;
+      if (!res.ok || !data?.ok) {
+        setActionError(data?.error ?? `断开 ${app.name} 原生直连失败`);
+        return;
+      }
+      if (data.app) {
+        setDirectApps((prev) => prev.map((item) => (item.slug === data.app!.slug ? data.app! : item)));
+      } else {
+        await loadDirectApps(true);
+      }
+    } catch {
+      setActionError(`断开 ${app.name} 失败，无法连接本机服务`);
+    } finally {
+      setDirectBusySlug(null);
+    }
+  };
+
+  const directConnectedCount = useMemo(
+    () => directApps.filter((a) => a.connected).length,
+    [directApps],
+  );
 
   const loadStatus = useCallback(
     async (silent = false) => {
@@ -481,6 +616,239 @@ export function ConnectAppsPanel() {
 
   return (
     <div className="mx-auto flex w-full max-w-[860px] flex-col gap-6 pt-2">
+      {/* Native Direct Apps Section (原生直连 · 零中转) */}
+      <section className="flex flex-col gap-3">
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 pb-2"
+          style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+        >
+          <div className="flex min-w-0 flex-col gap-0.5">
+            <div className="flex items-center gap-2">
+              <ShieldCheck size={14} strokeWidth={1.8} style={{ color: "var(--ink-primary)" }} />
+              <h2
+                className="m-0 font-medium"
+                style={{ fontSize: 13.5, fontWeight: 600, color: "var(--ink-primary)" }}
+              >
+                原生直连 · 零中转
+              </h2>
+              <span
+                className="tp-tabular inline-flex items-center rounded-full px-2 py-0.5"
+                style={{
+                  fontSize: 11,
+                  fontWeight: 500,
+                  background:
+                    directConnectedCount > 0
+                      ? "color-mix(in srgb, var(--status-online) 10%, transparent)"
+                      : "var(--bg-subtle)",
+                  color: directConnectedCount > 0 ? "var(--status-online)" : "var(--ink-tertiary)",
+                }}
+              >
+                已直连 {directConnectedCount} / {directApps.length || 7}
+              </span>
+            </div>
+            <p className="m-0" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
+              凭证仅保存在本机 0600 权限文件中，直连官方 API 或本机协议，无需第三方云中转
+            </p>
+          </div>
+          <Button size="xs" variant="ghost" disabled={directLoading} onClick={() => void loadDirectApps(false)}>
+            <RefreshCw size={11.5} className={directLoading ? "animate-spin" : ""} />
+            刷新状态
+          </Button>
+        </div>
+
+        <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+          {directApps.map((app) => {
+            const isBusy = directBusySlug === app.slug;
+            const isImap = app.authKind === "imap";
+            const mailAccounts = Array.isArray(app.accounts) ? app.accounts : [];
+
+            return (
+              <div
+                key={app.slug}
+                className="flex flex-col justify-between gap-2.5 rounded-[12px] px-3.5 py-3 transition-colors"
+                style={{
+                  background: "var(--bg-card)",
+                  border: app.connected
+                    ? "0.5px solid color-mix(in srgb, var(--status-online) 35%, var(--edge-hairline))"
+                    : "0.5px solid var(--edge-hairline)",
+                }}
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex min-w-0 flex-1 items-center gap-3">
+                    <BrandLogo slug={app.iconSlug} name={app.name} />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span
+                          className="truncate font-medium"
+                          style={{ fontSize: 13.5, fontWeight: 560, color: "var(--ink-primary)" }}
+                        >
+                          {app.name}
+                        </span>
+                        <span
+                          className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5"
+                          style={{
+                            fontSize: 10.5,
+                            fontWeight: 500,
+                            background: app.connected
+                              ? "color-mix(in srgb, var(--status-online) 10%, transparent)"
+                              : "var(--bg-subtle)",
+                            color: app.connected ? "var(--status-online)" : "var(--ink-muted)",
+                          }}
+                        >
+                          {app.connected ? (
+                            <>
+                              <span
+                                className="h-1.5 w-1.5 rounded-full"
+                                style={{ background: "var(--status-online)" }}
+                              />
+                              已直连 · 零中转
+                            </>
+                          ) : (
+                            "未连接"
+                          )}
+                        </span>
+                      </div>
+                      <div
+                        className="mt-0.5 truncate"
+                        title={app.description}
+                        style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}
+                      >
+                        {app.connected && app.accountLabel ? (
+                          <span className="inline-flex items-center gap-1.5">
+                            <span style={{ color: "var(--ink-secondary)", fontWeight: 500 }}>
+                              {app.accountLabel}
+                            </span>
+                            {app.tokenHint ? (
+                              <>
+                                <span style={{ color: "var(--ink-muted)" }}>·</span>
+                                <span className="font-mono-code" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                                  {app.tokenHint}
+                                </span>
+                              </>
+                            ) : null}
+                          </span>
+                        ) : (
+                          app.description
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {isImap ? (
+                      <span
+                        className="inline-flex h-[26px] items-center gap-1 rounded-full px-2.5"
+                        title="前往左侧「收件箱 (Inbox) → + 邮箱」管理 IMAP/SMTP 邮箱"
+                        style={{
+                          background: "var(--bg-subtle)",
+                          border: "0.5px solid var(--edge-hairline)",
+                          color: "var(--ink-secondary)",
+                          fontSize: 11,
+                          fontWeight: 500,
+                        }}
+                      >
+                        <Mail size={11} />
+                        <span>Inbox → + 邮箱</span>
+                      </span>
+                    ) : app.connected && app.canDisconnect ? (
+                      <>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => openDirectConnectModal(app)}
+                          className="tp-press inline-flex h-[26px] items-center rounded-full px-2.5 transition-colors hover:bg-[var(--bg-raised)] cursor-pointer"
+                          style={{
+                            background: "var(--bg-subtle)",
+                            border: "0.5px solid var(--edge-hairline)",
+                            color: "var(--ink-secondary)",
+                            fontSize: 11,
+                            fontWeight: 500,
+                          }}
+                        >
+                          更换
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void handleDisconnectDirectApp(app)}
+                          className="tp-press inline-flex h-[26px] items-center rounded-full px-2.5 transition-colors hover:bg-[var(--bg-raised)] cursor-pointer"
+                          style={{
+                            background: "transparent",
+                            border: "0.5px solid var(--edge-hairline)",
+                            color: "var(--ink-tertiary)",
+                            fontSize: 11,
+                            fontWeight: 500,
+                          }}
+                        >
+                          {isBusy ? "断开中…" : "断开"}
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => openDirectConnectModal(app)}
+                        className="tp-press inline-flex h-[27px] items-center justify-center rounded-full px-3 font-medium transition-colors cursor-pointer"
+                        style={{
+                          background: app.connected ? "var(--bg-subtle)" : "var(--ink-primary)",
+                          color: app.connected ? "var(--ink-secondary)" : "var(--bg-canvas)",
+                          border: app.connected ? "0.5px solid var(--edge-hairline)" : "none",
+                          fontSize: 11.5,
+                          fontWeight: 500,
+                        }}
+                      >
+                        {app.connected ? "配置 Token" : "连接"}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {isImap && mailAccounts.length > 0 ? (
+                  <div className="flex flex-wrap items-center gap-1.5 pl-[44px]">
+                    {mailAccounts.map((acc) => (
+                      <span
+                        key={acc.email}
+                        className="inline-flex items-center gap-1 rounded-full px-2 py-0.5"
+                        style={{
+                          background: "var(--bg-subtle)",
+                          border: "0.5px solid var(--edge-hairline)",
+                          fontSize: 11,
+                          color: "var(--ink-secondary)",
+                        }}
+                      >
+                        <span
+                          className="h-1.5 w-1.5 rounded-full"
+                          style={{ background: "var(--status-online)" }}
+                        />
+                        <span className="max-w-[190px] truncate">{acc.email}</span>
+                      </span>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* Composio Managed Connections Header (兼容保留) */}
+      <div
+        className="flex flex-wrap items-baseline justify-between gap-2 pt-2 pb-1.5"
+        style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+      >
+        <div className="flex flex-wrap items-baseline gap-2">
+          <h2
+            className="m-0 font-medium"
+            style={{ fontSize: 13.5, fontWeight: 600, color: "var(--ink-primary)" }}
+          >
+            Composio 托管连接（兼容保留）
+          </h2>
+          <span style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
+            现有连接全部保留，可按需逐步迁移至上方原生直连
+          </span>
+        </div>
+      </div>
+
       {/* Top Composio Key / Status Strip */}
       {showKeySetup ? (
         <section
@@ -1173,6 +1541,117 @@ export function ConnectAppsPanel() {
             <div style={{ fontSize: 12, color: "var(--status-danger)" }}>{customError}</div>
           ) : null}
         </div>
+      </Modal>
+      <Modal
+        open={Boolean(directModalApp)}
+        onClose={() => {
+          if (directSubmitting) return;
+          setDirectModalApp(null);
+          setDirectModalError(null);
+        }}
+        title={directModalApp ? `连接 ${directModalApp.name}（原生直连）` : "原生直连"}
+        subtitle="凭证将通过官方接口实时验证，验证通过后以 0600 权限仅保存在本机。"
+        footer={
+          <>
+            <Button
+              variant="ghost"
+              disabled={directSubmitting}
+              onClick={() => {
+                setDirectModalApp(null);
+                setDirectModalError(null);
+              }}
+            >
+              取消
+            </Button>
+            <Button
+              variant="primary"
+              disabled={directSubmitting || !directTokenInput.trim()}
+              onClick={() => void handleSubmitDirectConnect()}
+            >
+              {directSubmitting ? (
+                <>
+                  <Loader2 size={12.5} className="animate-spin" />
+                  <span>正在实时验证…</span>
+                </>
+              ) : (
+                "验证并连接"
+              )}
+            </Button>
+          </>
+        }
+      >
+        {directModalApp ? (
+          <div className="flex flex-col gap-3.5">
+            <label className="flex flex-col gap-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span style={{ fontSize: 12.5, color: "var(--ink-secondary)" }}>API Token / Key</span>
+                {directModalApp.tokenHelpUrl ? (
+                  <button
+                    type="button"
+                    onClick={() => openExternalUrl(directModalApp.tokenHelpUrl!)}
+                    className="inline-flex items-center gap-1 border-0 bg-transparent p-0 cursor-pointer hover:underline"
+                    style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}
+                  >
+                    <span>前往获取 Token</span>
+                    <ExternalLink size={11} />
+                  </button>
+                ) : null}
+              </div>
+              <input
+                autoFocus
+                type="password"
+                value={directTokenInput}
+                disabled={directSubmitting}
+                onChange={(e) => setDirectTokenInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    void handleSubmitDirectConnect();
+                  }
+                }}
+                placeholder={directModalApp.tokenPlaceholder ?? "粘贴 API Token"}
+                className="tp-input font-mono-code"
+              />
+              {directModalApp.tokenHelpHint ? (
+                <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                  获取路径：{directModalApp.tokenHelpHint}
+                </span>
+              ) : null}
+            </label>
+
+            <label className="flex flex-col gap-1.5">
+              <span style={{ fontSize: 12.5, color: "var(--ink-secondary)" }}>备注标签（可选）</span>
+              <input
+                type="text"
+                value={directLabelInput}
+                disabled={directSubmitting}
+                onChange={(e) => setDirectLabelInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    void handleSubmitDirectConnect();
+                  }
+                }}
+                placeholder="例如：工作账号 / 个人主号（留空将自动识别账号名）"
+                className="tp-input"
+              />
+            </label>
+
+            {directModalError ? (
+              <div
+                className="rounded-[9px] px-3 py-2"
+                style={{
+                  background: "color-mix(in srgb, var(--status-danger) 8%, transparent)",
+                  border: "0.5px solid color-mix(in srgb, var(--status-danger) 28%, transparent)",
+                  fontSize: 12,
+                  color: "var(--status-danger)",
+                }}
+              >
+                {directModalError}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
       </Modal>
     </div>
   );

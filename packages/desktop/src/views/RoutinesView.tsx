@@ -1,42 +1,27 @@
 import type { EngineAccountStatus, RoutineItem } from "@3pace/shared";
 import { Button, Modal, SelectMenu, cn } from "@3pace/ui";
-import {
-  CheckCircle2,
-  ChevronDown,
-  Clock,
-  History,
-  Play,
-  Plus,
-  Terminal,
-  XCircle,
-  Zap,
-} from "lucide-react";
+import { CalendarDays, CreditCard, Network, Plus, Terminal, Zap } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { desktopApi } from "../lib/api.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
 import { EventTriggersTab } from "./plans/EventTriggersTab.tsx";
-import { MonthRoutinesTab } from "./plans/MonthRoutinesTab.tsx";
+import { PlanEditorModal } from "./plans/PlanEditorModal.tsx";
+import { ScriptRoutinesTab } from "./plans/ScriptRoutinesTab.tsx";
 import { SubscriptionBillingModal } from "./plans/SubscriptionBillingModal.tsx";
+import { UnifiedCalendarTab } from "./plans/UnifiedCalendarTab.tsx";
+import { WorkflowNetworkTab } from "./plans/WorkflowNetworkTab.tsx";
 import {
   LOCAL_TZ,
   buildConnectedQuotaCards,
-  formatMoneyAmount,
-  summarizeBillingTotals,
+  fromDateKey,
+  startOfDay,
+  toDateKey,
+  type PlanDraft,
+  type PlanItem,
+  type PlanStatus,
 } from "./plans/types.ts";
 
-type AutomationTab = "routines" | "triggers" | "history";
-type HistoryFilter = "all" | "routine" | "script" | "trigger";
-
-interface AutomationHistoryRow {
-  id: string;
-  sourceId: string;
-  kind: "routine" | "script" | "trigger";
-  name: string;
-  detail: string;
-  timestamp: number;
-  ok: boolean;
-  statusLabel: string;
-}
+type ScheduleTab = "calendar" | "scripts" | "triggers" | "network";
 
 const API_ORIGIN =
   typeof window !== "undefined" && window.location.protocol === "file:" ? "http://127.0.0.1:19300" : "";
@@ -100,28 +85,16 @@ const ROUTINE_PRESETS = [
   { label: "每周五 17:00", cron: "0 17 * * 5" },
 ] as const;
 
-function mapLegacyTab(raw?: string | null): AutomationTab {
+function mapLegacyTab(raw?: string | null): ScheduleTab {
+  if (raw === "scripts") return "scripts";
   if (raw === "triggers" || raw === "automations") return "triggers";
-  if (raw === "history" || raw === "network") return "history";
-  return "routines";
-}
-
-function formatRunTimestamp(ts: number): string {
-  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
-  if (diffSec < 60) return "刚刚";
-  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
-  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
-  return new Date(ts).toLocaleString("zh-CN", {
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
+  if (raw === "network") return "network";
+  return "calendar";
 }
 
 export function RoutinesView() {
-  const { snapshot, updateRoutine, refreshSnapshot, setActiveSection } = useAppState();
-  const [activeTab, setActiveTab] = useState<AutomationTab>(() => {
+  const { snapshot, updateRoutine, refreshSnapshot, setActiveSection, openThread } = useAppState();
+  const [activeTab, setActiveTab] = useState<ScheduleTab>(() => {
     try {
       const initial = window.sessionStorage.getItem("3pace:routines-initial-tab");
       if (initial) {
@@ -131,20 +104,34 @@ export function RoutinesView() {
     } catch {
       // ignore storage error
     }
-    return "routines";
+    return "calendar";
   });
-  const [historyFilter, setHistoryFilter] = useState<HistoryFilter>("all");
+
+  const [selectedDate, setSelectedDate] = useState<Date>(() => startOfDay(new Date()));
   const [nowMs, setNowMs] = useState(() => Date.now());
 
-  // Live engines & subscription state
+  // Plans state
+  const [plans, setPlans] = useState<PlanItem[]>([]);
+  const [plansLoading, setPlansLoading] = useState(true);
+  const [savingPlanModal, setSavingPlanModal] = useState(false);
+  const [planModalOpen, setPlanModalOpen] = useState(false);
+  const [planDraft, setPlanDraft] = useState<PlanDraft>({
+    title: "",
+    note: "",
+    dueAt: null,
+    remindBeforeMin: null,
+    repeatRule: "none",
+    priority: "normal",
+    linkedBotId: "",
+  });
+
+  // Live engines & subscription billing state
   const [engines, setEngines] = useState<EngineAccountStatus[]>([]);
   const [enginesLoading, setEnginesLoading] = useState(true);
-
-  // Subscription billing quick-edit modal
   const [billingModalOpen, setBillingModalOpen] = useState(false);
   const [billingModalFocusId, setBillingModalFocusId] = useState<string | null>(null);
 
-  // Routines modal & action state (supports both create & edit)
+  // Routine create/edit modal state
   const [routineModalOpen, setRoutineModalOpen] = useState(false);
   const [editingRoutineId, setEditingRoutineId] = useState<string | null>(null);
   const [savingRoutine, setSavingRoutine] = useState(false);
@@ -167,6 +154,21 @@ export function RoutinesView() {
     return celine?.id ?? snapshot.bots[0]?.id ?? "";
   }, [snapshot.bots, snapshot.me.assistantBotId]);
 
+  const loadPlans = useCallback(async () => {
+    try {
+      const res = await fetch(`${API_ORIGIN}/api/plans`);
+      if (!res.ok) return;
+      const data = (await res.json()) as { ok?: boolean; plans?: PlanItem[] };
+      if (data.ok && Array.isArray(data.plans)) {
+        setPlans(data.plans);
+      }
+    } catch {
+      // ignore network error
+    } finally {
+      setPlansLoading(false);
+    }
+  }, []);
+
   const loadEngines = useCallback(async () => {
     setEnginesLoading(true);
     try {
@@ -180,8 +182,9 @@ export function RoutinesView() {
   }, []);
 
   useEffect(() => {
+    void loadPlans();
     void loadEngines();
-  }, [loadEngines]);
+  }, [loadPlans, loadEngines]);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
@@ -200,14 +203,184 @@ export function RoutinesView() {
   }, []);
 
   const quotaCards = useMemo(() => buildConnectedQuotaCards(engines), [engines]);
-  const billingTotals = useMemo(() => summarizeBillingTotals(quotaCards), [quotaCards]);
 
   const openBillingModal = (focusRowId?: string | null) => {
     setBillingModalFocusId(focusRowId ?? null);
     setBillingModalOpen(true);
   };
 
-  // ── Routine Handlers ───────────────────────────────────────────────────────
+  // ── Plan Handlers ──────────────────────────────────────────────────────────
+
+  const openNewPlanModal = (prefillDateKey: string | null = null) => {
+    let dueAt: number | null = null;
+    if (prefillDateKey) {
+      const d = fromDateKey(prefillDateKey);
+      d.setHours(10, 0, 0, 0);
+      dueAt = d.getTime();
+    }
+    setPlanDraft({
+      title: "",
+      note: "",
+      dueAt,
+      remindBeforeMin: dueAt ? 15 : null,
+      repeatRule: "none",
+      priority: "normal",
+      linkedBotId: defaultBotId,
+    });
+    setPlanModalOpen(true);
+  };
+
+  const openEditPlanModal = (plan: PlanItem) => {
+    setPlanDraft({
+      id: plan.id,
+      title: plan.title,
+      note: plan.note ?? "",
+      dueAt: plan.dueAt ?? null,
+      remindBeforeMin: plan.remindBeforeMin ?? null,
+      repeatRule: plan.repeatRule ?? "none",
+      priority: plan.priority ?? "normal",
+      linkedBotId: plan.linkedBotId ?? defaultBotId,
+    });
+    setPlanModalOpen(true);
+  };
+
+  const handleQuickAddPlan = async (title: string, dateKey: string) => {
+    const d = fromDateKey(dateKey);
+    d.setHours(10, 0, 0, 0);
+    const payload = {
+      title,
+      dueAt: d.getTime(),
+      remindBeforeMin: null,
+      repeatRule: "none" as const,
+      priority: "normal" as const,
+      linkedBotId: null,
+    };
+    try {
+      const res = await fetch(`${API_ORIGIN}/api/plans`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { ok?: boolean; plan?: PlanItem };
+        if (data.ok && data.plan) {
+          setPlans((prev) => [data.plan!, ...prev]);
+        } else {
+          await loadPlans();
+        }
+      }
+    } catch {
+      await loadPlans();
+    }
+  };
+
+  const handleSavePlanDraft = async (draft: PlanDraft) => {
+    if (!draft.title.trim() || savingPlanModal) return;
+    setSavingPlanModal(true);
+    try {
+      const payload = {
+        title: draft.title.trim(),
+        note: draft.note.trim() || undefined,
+        dueAt: draft.dueAt,
+        remindBeforeMin: draft.dueAt ? draft.remindBeforeMin : null,
+        repeatRule: draft.repeatRule,
+        priority: draft.priority,
+        linkedBotId: draft.linkedBotId || null,
+      };
+
+      if (draft.id) {
+        const res = await fetch(`${API_ORIGIN}/api/plans/${encodeURIComponent(draft.id)}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { ok?: boolean; plan?: PlanItem };
+          if (data.ok && data.plan) {
+            const merged: PlanItem = {
+              ...data.plan,
+              remindBeforeMin:
+                data.plan.remindBeforeMin !== undefined ? data.plan.remindBeforeMin : payload.remindBeforeMin,
+            };
+            setPlans((prev) => prev.map((p) => (p.id === draft.id ? merged : p)));
+          }
+          setPlanModalOpen(false);
+        }
+      } else {
+        const res = await fetch(`${API_ORIGIN}/api/plans`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { ok?: boolean; plan?: PlanItem };
+          if (data.ok && data.plan) {
+            const merged: PlanItem = {
+              ...data.plan,
+              remindBeforeMin:
+                data.plan.remindBeforeMin !== undefined ? data.plan.remindBeforeMin : payload.remindBeforeMin,
+            };
+            setPlans((prev) => [merged, ...prev]);
+          }
+          setPlanModalOpen(false);
+        }
+      }
+    } finally {
+      setSavingPlanModal(false);
+    }
+  };
+
+  const handleTogglePlan = async (plan: PlanItem) => {
+    const nextStatus: PlanStatus = plan.status === "done" ? "todo" : "done";
+    const now = Date.now();
+    setPlans((prev) =>
+      prev.map((p) =>
+        p.id === plan.id
+          ? { ...p, status: nextStatus, completedAt: nextStatus === "done" ? now : null, updatedAt: now }
+          : p,
+      ),
+    );
+    try {
+      const res = await fetch(`${API_ORIGIN}/api/plans/${encodeURIComponent(plan.id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status: nextStatus }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { ok?: boolean; plan?: PlanItem };
+        if (data.ok && data.plan) {
+          setPlans((prev) =>
+            prev.map((p) =>
+              p.id === plan.id
+                ? {
+                    ...data.plan!,
+                    remindBeforeMin:
+                      data.plan!.remindBeforeMin !== undefined ? data.plan!.remindBeforeMin : p.remindBeforeMin,
+                  }
+                : p,
+            ),
+          );
+        }
+      }
+    } catch {
+      void loadPlans();
+    }
+  };
+
+  const handleDeletePlan = async (planId: string) => {
+    const prevPlans = plans;
+    setPlans((prev) => prev.filter((p) => p.id !== planId));
+    try {
+      const res = await fetch(`${API_ORIGIN}/api/plans/${encodeURIComponent(planId)}`, { method: "DELETE" });
+      if (!res.ok) {
+        setPlans(prevPlans);
+      }
+    } catch {
+      setPlans(prevPlans);
+    }
+  };
+
+  // ── Routine & Script Handlers ──────────────────────────────────────────────
 
   const hasBots = snapshot.bots.length > 0;
   const canSaveRoutine = Boolean(routineName.trim() && prompt.trim() && !savingRoutine);
@@ -238,25 +411,18 @@ export function RoutinesView() {
     setRoutineModalOpen(true);
   };
 
-  const handleRunNow = async (id: string) => {
+  const handleRunRoutineNow = async (id: string) => {
     setRunningId(id);
-    await desktopApi.runRoutine(id);
-    await refreshSnapshot();
-    setRunningId(null);
+    try {
+      await desktopApi.runRoutine(id);
+      await refreshSnapshot();
+    } finally {
+      setRunningId(null);
+    }
   };
 
   const handleToggleRoutine = async (id: string, enabled: boolean) => {
     await updateRoutine(id, { enabled });
-  };
-
-  const handleUpdateRoutine = async (id: string, patch: Partial<RoutineItem>) => {
-    await updateRoutine(id, patch);
-  };
-
-  const handleBatchToggleRoutines = async (ids: string[], enabled: boolean) => {
-    if (ids.length === 0) return;
-    await Promise.all(ids.map((id) => desktopApi.patchRoutine(id, { enabled })));
-    await refreshSnapshot();
   };
 
   const handleDeleteRoutine = async (id: string) => {
@@ -267,6 +433,8 @@ export function RoutinesView() {
       });
       if (res.ok) {
         await refreshSnapshot();
+        setRoutineModalOpen(false);
+        setEditingRoutineId(null);
       }
     } finally {
       setDeletingRoutineId(null);
@@ -316,92 +484,6 @@ export function RoutinesView() {
     }
   };
 
-  const allScriptRoutines = snapshot.scriptRoutines ?? [];
-  const allEventTriggers = snapshot.eventTriggers ?? [];
-
-  const scheduledScripts = useMemo(
-    () => allScriptRoutines.filter((s) => Boolean(s.schedule && s.schedule.trim())),
-    [allScriptRoutines],
-  );
-  const scheduledTriggers = useMemo(
-    () => allEventTriggers.filter((t) => t.source === "cron" && Boolean(t.matchFilter?.trim())),
-    [allEventTriggers],
-  );
-  const eventTriggers = useMemo(
-    () => allEventTriggers.filter((t) => !(t.source === "cron" && Boolean(t.matchFilter?.trim()))),
-    [allEventTriggers],
-  );
-  const manualScripts = useMemo(
-    () => allScriptRoutines.filter((s) => !s.schedule || !s.schedule.trim()),
-    [allScriptRoutines],
-  );
-
-  const scheduledTotalCount =
-    snapshot.routines.length + scheduledScripts.length + scheduledTriggers.length;
-  const triggersTotalCount = eventTriggers.length + manualScripts.length;
-
-  const historyRows = useMemo<AutomationHistoryRow[]>(() => {
-    const botById = new Map(snapshot.bots.map((b) => [b.id, b.name]));
-    const rows: AutomationHistoryRow[] = [];
-
-    for (const rt of snapshot.routines) {
-      if (!rt.lastRunAt) continue;
-      const botName = botById.get(rt.botId) ?? "Bot";
-      const ok = rt.lastStatus !== "failed";
-      rows.push({
-        id: `rt-${rt.id}`,
-        sourceId: rt.id,
-        kind: "routine",
-        name: rt.name,
-        detail: `${botName} · ${rt.scheduleLabel || rt.cronExpr}`,
-        timestamp: rt.lastRunAt,
-        ok,
-        statusLabel: rt.lastStatus === "failed" ? "失败" : rt.lastStatus === "blocked_auth" ? "需授权" : "成功",
-      });
-    }
-
-    for (const sc of allScriptRoutines) {
-      if (!sc.lastRunAt) continue;
-      const ok = sc.lastExitCode === null || sc.lastExitCode === undefined || sc.lastExitCode === 0;
-      rows.push({
-        id: `sc-${sc.id}`,
-        sourceId: sc.id,
-        kind: "script",
-        name: sc.name,
-        detail: sc.command,
-        timestamp: sc.lastRunAt,
-        ok,
-        statusLabel:
-          sc.lastExitCode !== null && sc.lastExitCode !== undefined
-            ? sc.lastExitCode === 0
-              ? "exit 0"
-              : `exit ${sc.lastExitCode}`
-            : "已运行",
-      });
-    }
-
-    for (const tr of allEventTriggers) {
-      if (!tr.lastTriggeredAt) continue;
-      rows.push({
-        id: `tr-${tr.id}`,
-        sourceId: tr.id,
-        kind: "trigger",
-        name: tr.name,
-        detail: `${tr.source}${tr.matchFilter ? ` · ${tr.matchFilter}` : ""}`,
-        timestamp: tr.lastTriggeredAt,
-        ok: true,
-        statusLabel: "已触发",
-      });
-    }
-
-    return rows.sort((a, b) => b.timestamp - a.timestamp);
-  }, [snapshot.routines, snapshot.bots, allScriptRoutines, allEventTriggers]);
-
-  const filteredHistoryRows = useMemo(
-    () => (historyFilter === "all" ? historyRows : historyRows.filter((r) => r.kind === historyFilter)),
-    [historyRows, historyFilter],
-  );
-
   const handleRunScript = async (id: string) => {
     setRunningId(id);
     try {
@@ -417,370 +499,182 @@ export function RoutinesView() {
     await refreshSnapshot();
   };
 
-  const handleUpdateScriptNotifyMode = async (
-    id: string,
-    notifyMode: "inbox_only" | "chat_and_wake",
-  ) => {
-    await desktopApi.updateScriptRoutine(id, { notifyMode } as Parameters<typeof desktopApi.updateScriptRoutine>[1]);
-    await refreshSnapshot();
-  };
-
-  const handleDeleteScript = async (id: string) => {
-    setDeletingRoutineId(id);
-    try {
-      await desktopApi.deleteScriptRoutine(id);
-      await refreshSnapshot();
-    } finally {
-      setDeletingRoutineId(null);
-    }
-  };
-
-  const handleToggleTrigger = async (id: string, enabled: boolean) => {
-    await desktopApi.updateEventTrigger(id, { enabled });
-    await refreshSnapshot();
-  };
-
-  const handleDeleteTrigger = async (id: string) => {
-    setDeletingRoutineId(id);
-    try {
-      await desktopApi.deleteEventTrigger(id);
-      await refreshSnapshot();
-    } finally {
-      setDeletingRoutineId(null);
-    }
-  };
-
-  const billingChipLabel =
-    billingTotals.totalUsd > 0
-      ? `订阅 · 本月预计 ${formatMoneyAmount(billingTotals.totalUsd, "USD")}`
-      : quotaCards.length > 0
-        ? `订阅 · ${quotaCards.length} 个账号`
-        : "订阅设置";
+  const allScriptRoutines = snapshot.scriptRoutines ?? [];
+  const allEventTriggers = snapshot.eventTriggers ?? [];
 
   return (
-    <div className="flex h-full w-full flex-col overflow-hidden" style={{ background: "var(--bg-canvas)" }}>
-      {/* Unified Automation Header */}
-      <header className="app-drag-region shrink-0 px-8 pt-7 pb-5">
-        <div className="mx-auto flex w-full max-w-[1000px] flex-col gap-4">
-          <div className="flex items-center justify-between gap-4">
-            <div className="flex items-center gap-5">
-              <h1
-                className="tp-title"
-                style={{
-                  fontSize: 22,
-                  fontWeight: 500,
-                  lineHeight: 1.15,
-                  letterSpacing: "-0.025em",
-                  color: "var(--ink-primary)",
-                }}
-              >
-                自动化
-              </h1>
+    <div
+      className="flex h-full w-full flex-col overflow-hidden"
+      style={{ background: "var(--bg-canvas)", color: "var(--ink-primary)" }}
+    >
+      {/* Ultra-Clean 52px Top Bar */}
+      <header
+        className="app-drag-region flex h-[52px] shrink-0 items-center justify-between gap-4 px-6"
+        style={{
+          background: "var(--bg-canvas)",
+          borderBottom: "0.5px solid var(--edge-hairline)",
+        }}
+      >
+        <div className="flex items-center gap-4">
+          <h1
+            className="select-none"
+            style={{
+              fontSize: 16,
+              fontWeight: 600,
+              letterSpacing: "-0.02em",
+              color: "var(--ink-primary)",
+            }}
+          >
+            日程
+          </h1>
 
-              {/* 3 Clean Tabs: 定时任务 | 事件触发 | 运行记录 */}
-              <div
-                role="tablist"
-                aria-label="自动化视图切换"
-                className="app-no-drag inline-flex items-center gap-0.5 rounded-[10px] p-0.5"
-                style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
-              >
-                {(
-                  [
-                    {
-                      id: "routines" as const,
-                      label: "定时任务",
-                      count: scheduledTotalCount,
-                      Icon: Clock,
-                    },
-                    {
-                      id: "triggers" as const,
-                      label: "事件触发",
-                      count: triggersTotalCount,
-                      Icon: Zap,
-                    },
-                    {
-                      id: "history" as const,
-                      label: "运行记录",
-                      count: historyRows.length,
-                      Icon: History,
-                    },
-                  ] as const
-                ).map(({ id, label, count, Icon }) => {
-                  const selected = activeTab === id;
-                  return (
-                    <button
-                      key={id}
-                      type="button"
-                      role="tab"
-                      aria-selected={selected}
-                      onClick={() => setActiveTab(id)}
-                      className={cn(
-                        "flex items-center gap-1.5 rounded-[8px] border-0 px-3 py-1.5 cursor-pointer outline-none transition-all duration-150",
-                        selected
-                          ? "shadow-[var(--shadow-xs)]"
-                          : "bg-transparent hover:bg-black/[0.03] dark:hover:bg-white/[0.05]",
-                      )}
-                      style={{
-                        background: selected ? "var(--bg-elevated)" : "transparent",
-                        color: selected ? "var(--ink-primary)" : "var(--ink-secondary)",
-                        fontSize: 13,
-                        fontWeight: selected ? 500 : 400,
-                      }}
-                    >
-                      <Icon size={13.5} strokeWidth={selected ? 1.8 : 1.5} />
-                      <span>{label}</span>
-                      {count > 0 ? (
-                        <span
-                          className="tp-tabular"
-                          style={{
-                            fontSize: 11,
-                            fontWeight: 400,
-                            color: "var(--ink-muted)",
-                          }}
-                        >
-                          {count}
-                        </span>
-                      ) : null}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            <div className="app-no-drag flex shrink-0 items-center gap-2.5">
-              <button
-                type="button"
-                onClick={() => openBillingModal(null)}
-                className="tp-tabular inline-flex h-8 items-center gap-1.5 rounded-full px-3 cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
-                style={{
-                  background: "transparent",
-                  border: "0.5px solid var(--edge-hairline)",
-                  fontSize: 12,
-                  fontWeight: 400,
-                  color: "var(--ink-secondary)",
-                }}
-              >
-                <span>{billingChipLabel}</span>
-                <ChevronDown size={12.5} style={{ color: "var(--ink-muted)" }} />
-              </button>
-
-              {hasBots ? (
-                <Button size="sm" variant="primary" onClick={openCreateRoutineModal}>
-                  <Plus size={14} /> 新建定时任务
-                </Button>
-              ) : null}
-            </div>
+          {/* Clean Segmented Switcher: 日历 | 定时脚本 | 事件触发 | 工作流网 */}
+          <div
+            role="tablist"
+            aria-label="日程视图切换"
+            className="app-no-drag inline-flex items-center gap-0.5 rounded-[10px] p-0.5"
+            style={{
+              background: "var(--bg-subtle)",
+              border: "0.5px solid var(--edge-hairline)",
+            }}
+          >
+            {(
+              [
+                { id: "calendar" as const, label: "日历", Icon: CalendarDays },
+                { id: "scripts" as const, label: "定时脚本", Icon: Terminal },
+                { id: "triggers" as const, label: "事件触发", Icon: Zap },
+                { id: "network" as const, label: "工作流网", Icon: Network },
+              ] as const
+            ).map(({ id, label, Icon }) => {
+              const selected = activeTab === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  onClick={() => setActiveTab(id)}
+                  className={cn(
+                    "inline-flex items-center gap-1.5 rounded-[8px] border-0 px-2.5 py-1 text-[12.5px] cursor-pointer outline-none transition-all duration-150",
+                    selected
+                      ? "shadow-xs font-medium"
+                      : "bg-transparent font-normal hover:bg-black/[0.03] dark:hover:bg-white/[0.05]",
+                  )}
+                  style={{
+                    background: selected ? "var(--bg-elevated)" : "transparent",
+                    color: selected ? "var(--ink-primary)" : "var(--ink-secondary)",
+                  }}
+                >
+                  <Icon size={13} strokeWidth={selected ? 1.9 : 1.5} />
+                  <span>{label}</span>
+                </button>
+              );
+            })}
           </div>
+        </div>
+
+        <div className="app-no-drag flex shrink-0 items-center gap-2">
+          <button
+            type="button"
+            onClick={() => openBillingModal(null)}
+            className="inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-[12px] font-normal cursor-pointer transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
+            style={{
+              background: "transparent",
+              border: "0.5px solid var(--edge-hairline)",
+              color: "var(--ink-secondary)",
+            }}
+          >
+            <CreditCard size={12.5} style={{ color: "var(--ink-muted)" }} />
+            <span>订阅账单</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => openNewPlanModal(toDateKey(selectedDate))}
+            className="inline-flex h-8 items-center gap-1 rounded-full border-0 px-3.5 text-[12.5px] font-medium cursor-pointer transition-opacity hover:opacity-90"
+            style={{
+              background: "#18181B",
+              color: "#FFFFFF",
+            }}
+          >
+            <Plus size={13.5} strokeWidth={2.2} />
+            <span>新建日程</span>
+          </button>
         </div>
       </header>
 
-      {/* Scrollable Body */}
-      <div className="flex-1 overflow-y-auto px-8 pb-14" style={{ scrollbarGutter: "stable" }}>
-        <div className="mx-auto flex w-full max-w-[1000px] min-w-0 flex-col">
-          {activeTab === "routines" ? (
-            <MonthRoutinesTab
-              routines={snapshot.routines}
-              scheduledScripts={scheduledScripts}
-              scheduledTriggers={scheduledTriggers}
-              quotaCards={quotaCards}
-              bots={snapshot.bots}
-              groups={snapshot.groups}
-              nowMs={nowMs}
-              runningId={runningId}
-              deletingRoutineId={deletingRoutineId}
-              onRunNow={handleRunNow}
-              onToggleRoutine={handleToggleRoutine}
-              onUpdateRoutine={handleUpdateRoutine}
-              onBatchToggleRoutines={handleBatchToggleRoutines}
-              onEditRoutine={openEditRoutineModal}
-              onDeleteRoutine={handleDeleteRoutine}
-              onOpenCreate={openCreateRoutineModal}
-              onRunScript={handleRunScript}
-              onToggleScript={handleToggleScript}
-              onUpdateScriptNotifyMode={handleUpdateScriptNotifyMode}
-              onDeleteScript={handleDeleteScript}
-              onToggleTrigger={handleToggleTrigger}
-              onDeleteTrigger={handleDeleteTrigger}
-              onGoToMessages={() => setActiveSection("messages")}
-              onEditSubscription={openBillingModal}
-            />
-          ) : activeTab === "triggers" ? (
-            <div className="flex flex-col gap-6">
+      {/* Main Content */}
+      {activeTab === "calendar" ? (
+        <UnifiedCalendarTab
+          plans={plans}
+          plansLoading={plansLoading}
+          routines={snapshot.routines}
+          scriptRoutines={allScriptRoutines}
+          bots={snapshot.bots}
+          selectedDate={selectedDate}
+          onSelectDate={setSelectedDate}
+          runningId={runningId}
+          onQuickAddPlan={handleQuickAddPlan}
+          onOpenNewPlan={(dateKey) => openNewPlanModal(dateKey)}
+          onEditPlan={openEditPlanModal}
+          onTogglePlan={handleTogglePlan}
+          onDeletePlan={handleDeletePlan}
+          onOpenNewRoutine={hasBots ? openCreateRoutineModal : undefined}
+          onEditRoutine={openEditRoutineModal}
+          onToggleRoutine={handleToggleRoutine}
+          onRunRoutineNow={handleRunRoutineNow}
+          onToggleScript={handleToggleScript}
+          onRunScriptNow={handleRunScript}
+        />
+      ) : (
+        <div className="flex-1 overflow-y-auto px-8 py-6 pb-14" style={{ scrollbarGutter: "stable" }}>
+          <div className="mx-auto flex w-full max-w-[1040px] min-w-0 flex-col">
+            {activeTab === "scripts" ? (
+              <ScriptRoutinesTab
+                initialItems={allScriptRoutines}
+                bots={snapshot.bots}
+                groups={snapshot.groups}
+                threads={snapshot.threads}
+                onRefreshSnapshot={refreshSnapshot}
+              />
+            ) : activeTab === "triggers" ? (
               <EventTriggersTab
-                initialItems={eventTriggers}
+                initialItems={allEventTriggers}
                 bots={snapshot.bots}
                 groups={snapshot.groups}
                 threads={snapshot.threads}
                 skills={snapshot.skills}
                 onRefreshSnapshot={refreshSnapshot}
               />
-              {manualScripts.length > 0 ? (
-                <section
-                  className="flex flex-col gap-2 pt-4"
-                  style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
-                >
-                  <h2 style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-secondary)" }}>
-                    手动 / 非定时脚本 ({manualScripts.length})
-                  </h2>
-                  <div className="flex flex-col" style={{ borderTop: "0.5px solid var(--edge-hairline)" }}>
-                    {manualScripts.map((sc) => (
-                      <div
-                        key={sc.id}
-                        className="flex items-center justify-between gap-3 py-2.5"
-                        style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
-                      >
-                        <div className="min-w-0">
-                          <div className="text-[13.5px] font-medium text-[var(--ink-primary)]">{sc.name}</div>
-                          <div className="truncate font-mono-code text-[11.5px] text-[var(--ink-tertiary)]">
-                            {sc.command}
-                          </div>
-                        </div>
-                        <Button
-                          size="xs"
-                          variant="secondary"
-                          disabled={runningId === sc.id}
-                          onClick={() => void handleRunScript(sc.id)}
-                        >
-                          运行
-                        </Button>
-                      </div>
-                    ))}
-                  </div>
-                </section>
-              ) : null}
-            </div>
-          ) : (
-            /* TAB 3: 运行记录 */
-            <section className="flex flex-col gap-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {(
-                    [
-                      ["all", "全部"],
-                      ["routine", "定时任务"],
-                      ["script", "脚本"],
-                      ["trigger", "事件触发"],
-                    ] as const
-                  ).map(([id, label]) => (
-                    <button
-                      key={id}
-                      type="button"
-                      onClick={() => setHistoryFilter(id)}
-                      className={`tp-chip${historyFilter === id ? " tp-is-active" : ""}`}
-                      style={{ height: 26, fontSize: 12, padding: "0 11px" }}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-                <span className="tp-tabular text-[12px]" style={{ color: "var(--ink-muted)" }}>
-                  共 {filteredHistoryRows.length} 条记录
-                </span>
-              </div>
-
-              {filteredHistoryRows.length === 0 ? (
-                <div
-                  className="flex flex-col items-center justify-center gap-2 rounded-[16px] py-16 text-center"
-                  style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
-                >
-                  <History size={24} style={{ color: "var(--ink-muted)" }} />
-                  <div style={{ fontSize: 14, fontWeight: 500, color: "var(--ink-primary)" }}>
-                    暂无运行记录
-                  </div>
-                  <div style={{ fontSize: 12.5, color: "var(--ink-tertiary)" }}>
-                    定时任务、脚本或事件触发器执行后，最近一次运行状态会汇总显示在这里。
-                  </div>
-                </div>
-              ) : (
-                <div
-                  className="overflow-hidden rounded-[14px]"
-                  style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
-                >
-                  {filteredHistoryRows.map((row, idx) => (
-                    <div
-                      key={row.id}
-                      className="flex items-center justify-between gap-4 px-4 py-3"
-                      style={{ borderTop: idx > 0 ? "0.5px solid var(--edge-hairline)" : "none" }}
-                    >
-                      <div className="flex min-w-0 items-center gap-3">
-                        <span
-                          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px]"
-                          style={{ background: "var(--bg-subtle)", color: "var(--ink-secondary)" }}
-                        >
-                          {row.kind === "routine" ? (
-                            <Clock size={13.5} />
-                          ) : row.kind === "script" ? (
-                            <Terminal size={13.5} />
-                          ) : (
-                            <Zap size={13.5} />
-                          )}
-                        </span>
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2">
-                            <span
-                              className="truncate text-[13.5px] font-medium"
-                              style={{ color: "var(--ink-primary)" }}
-                            >
-                              {row.name}
-                            </span>
-                            <span
-                              className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px]"
-                              style={{
-                                background: row.ok
-                                  ? "color-mix(in srgb, var(--status-online) 12%, transparent)"
-                                  : "color-mix(in srgb, var(--status-danger) 12%, transparent)",
-                                color: row.ok ? "var(--status-online)" : "var(--status-danger)",
-                              }}
-                            >
-                              {row.ok ? <CheckCircle2 size={10.5} /> : <XCircle size={10.5} />}
-                              <span>{row.statusLabel}</span>
-                            </span>
-                          </div>
-                          <div
-                            className="truncate text-[12px]"
-                            style={{ color: "var(--ink-tertiary)" }}
-                          >
-                            {row.detail}
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="flex shrink-0 items-center gap-3">
-                        <span className="tp-tabular text-[12px]" style={{ color: "var(--ink-muted)" }}>
-                          {formatRunTimestamp(row.timestamp)}
-                        </span>
-                        {row.kind === "routine" ? (
-                          <Button
-                            size="xs"
-                            variant="ghost"
-                            disabled={runningId === row.sourceId}
-                            onClick={() => void handleRunNow(row.sourceId)}
-                          >
-                            <Play size={11} />
-                            <span>重跑</span>
-                          </Button>
-                        ) : row.kind === "script" ? (
-                          <Button
-                            size="xs"
-                            variant="ghost"
-                            disabled={runningId === row.sourceId}
-                            onClick={() => void handleRunScript(row.sourceId)}
-                          >
-                            <Play size={11} />
-                            <span>重跑</span>
-                          </Button>
-                        ) : null}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </section>
-          )}
+            ) : (
+              <WorkflowNetworkTab
+                routines={snapshot.routines}
+                scriptRoutines={allScriptRoutines}
+                eventTriggers={allEventTriggers}
+                bots={snapshot.bots}
+                groups={snapshot.groups}
+                onJumpToTab={(t) => setActiveTab(t === "routines" ? "calendar" : "triggers")}
+                onOpenThread={(threadId) => {
+                  openThread(threadId);
+                  setActiveSection("messages");
+                }}
+              />
+            )}
+          </div>
         </div>
-      </div>
+      )}
 
-      {/* Inline Subscription Manager Modal */}
+      {/* Plan Editor Modal */}
+      <PlanEditorModal
+        open={planModalOpen}
+        onClose={() => setPlanModalOpen(false)}
+        initialDraft={planDraft}
+        bots={snapshot.bots}
+        saving={savingPlanModal}
+        onSave={handleSavePlanDraft}
+      />
+
+      {/* Subscription Billing Modal */}
       <SubscriptionBillingModal
         open={billingModalOpen}
         onClose={() => setBillingModalOpen(false)}
@@ -791,21 +685,34 @@ export function RoutinesView() {
         onRefresh={loadEngines}
       />
 
-      {/* Create / Edit Routine Modal */}
+      {/* Create / Edit AI Routine Modal */}
       <Modal
         open={routineModalOpen}
         onClose={() => setRoutineModalOpen(false)}
-        title={editingRoutineId ? "编辑定时任务" : "新建定时任务"}
+        title={editingRoutineId ? "编辑定时例行" : "新建定时例行"}
         subtitle={`按 ${LOCAL_TZ} 时区自动运行并投递结果。`}
         footer={
-          <>
-            <Button variant="ghost" onClick={() => setRoutineModalOpen(false)}>
-              取消
-            </Button>
-            <Button variant="primary" disabled={!canSaveRoutine} onClick={() => void handleSaveRoutine()}>
-              {savingRoutine ? "保存中…" : editingRoutineId ? "保存修改" : "保存任务"}
-            </Button>
-          </>
+          <div className="flex w-full items-center justify-between gap-2">
+            <div>
+              {editingRoutineId ? (
+                <Button
+                  variant="ghost"
+                  disabled={deletingRoutineId === editingRoutineId}
+                  onClick={() => void handleDeleteRoutine(editingRoutineId)}
+                >
+                  {deletingRoutineId === editingRoutineId ? "删除中…" : "删除"}
+                </Button>
+              ) : null}
+            </div>
+            <div className="flex items-center gap-2">
+              <Button variant="ghost" onClick={() => setRoutineModalOpen(false)}>
+                取消
+              </Button>
+              <Button variant="primary" disabled={!canSaveRoutine} onClick={() => void handleSaveRoutine()}>
+                {savingRoutine ? "保存中…" : editingRoutineId ? "保存修改" : "保存任务"}
+              </Button>
+            </div>
+          </div>
         }
       >
         <div className="flex flex-col gap-4">
@@ -854,7 +761,6 @@ export function RoutinesView() {
             </div>
           </div>
 
-          {/* Schedule presets + custom Cron */}
           <div
             className="flex flex-col gap-3 rounded-[14px] p-3.5"
             style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
@@ -872,8 +778,8 @@ export function RoutinesView() {
                     }}
                     className="rounded-full border-0 px-2.5 py-1 cursor-pointer transition-colors"
                     style={{
-                      background: active ? "var(--accent)" : "var(--bg-elevated)",
-                      color: active ? "var(--accent-ink)" : "var(--ink-secondary)",
+                      background: active ? "var(--ink-primary)" : "var(--bg-subtle)",
+                      color: active ? "var(--bg-canvas)" : "var(--ink-secondary)",
                       fontSize: 12,
                       fontWeight: active ? 500 : 400,
                     }}

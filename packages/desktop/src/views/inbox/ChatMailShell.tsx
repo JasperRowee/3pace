@@ -5,8 +5,6 @@ import {
   ArrowUp,
   Bell,
   Check,
-  ChevronDown,
-  ChevronRight,
   Code2,
   Download,
   Filter,
@@ -24,7 +22,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   desktopApi,
   type InboxEmailThreadMessage,
@@ -471,10 +469,44 @@ function parseEmailBody(
   return { mainText, quotedText, htmlDoc, isNativeHtml };
 }
 
-function getPreviewOriginalText(raw: string): string {
-  const { mainText, htmlDoc } = parseEmailBody(raw);
-  const source = mainText || (htmlDoc ? htmlDoc.replace(/<style[\s\S]*?<\/style>/gi, "").replace(/<[^>]+>/g, " ") : "");
-  return source.replace(/\s+/g, " ").trim();
+const STREAM_PAGE_SIZE = 20;
+
+/**
+ * Fast O(1) preview snippet extractor for the left sidebar conversation list.
+ * NEVER runs parseEmailBody or DOMParser on 200KB HTML strings.
+ */
+function getFastPreviewText(rawBody: string, summary?: string, subject?: string): string {
+  const cleanSnippet = (input: string): string => {
+    const slice = input.slice(0, 320);
+    // If it starts with HTML/CSS boilerplate, bail so we fall back to subject
+    if (/^\s*(?:<!doctype|<html|<head|<style|<meta|<table|body\s*\{)/i.test(slice)) {
+      return "";
+    }
+    // If mixed plain+HTML starts within the slice, keep only the plain prefix
+    const htmlIdx = slice.search(/<!doctype\s+html|<html[\s>]/i);
+    const base = htmlIdx >= 0 ? slice.slice(0, htmlIdx) : slice;
+    const stripped = base
+      .replace(/<[^>]{1,120}>/g, " ")
+      .replace(/&nbsp;/gi, " ")
+      .replace(/&amp;/gi, "&")
+      .replace(/&lt;/gi, "<")
+      .replace(/&gt;/gi, ">")
+      .replace(/&quot;/gi, '"')
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!stripped || stripped.length < 2) return "";
+    return stripped.length > 120 ? `${stripped.slice(0, 120)}…` : stripped;
+  };
+
+  if (summary) {
+    const s = cleanSnippet(summary);
+    if (s) return s;
+  }
+  if (rawBody) {
+    const b = cleanSnippet(rawBody);
+    if (b) return b;
+  }
+  return (subject || "(无主题)").trim();
 }
 
 function formatTimeShort(ts?: number): string {
@@ -571,44 +603,854 @@ function ThreePaceSystemMark({ size = 44 }: { size?: number }) {
   );
 }
 
-/** Auto-resizing sandboxed HTML bubble frame */
-function HtmlEmailBubbleFrame({ html, id }: { html: string; id: string }) {
+type BotItem = NonNullable<ReturnType<typeof useAppState>["snapshot"]["bots"]>[number];
+
+/** Auto-resizing sandboxed HTML bubble frame with IntersectionObserver lazy-mounting */
+const HtmlEmailBubbleFrame = memo(function HtmlEmailBubbleFrame({
+  html,
+  id,
+  eager = false,
+  onHeightChange,
+}: {
+  html: string;
+  id: string;
+  eager?: boolean;
+  onHeightChange?: () => void;
+}) {
   const [height, setHeight] = useState(220);
+  const [mounted, setMounted] = useState(eager);
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const onHeightChangeRef = useRef(onHeightChange);
+  onHeightChangeRef.current = onHeightChange;
 
   useEffect(() => {
+    if (eager) {
+      setMounted(true);
+      return;
+    }
+    if (mounted) return;
+    const el = hostRef.current;
+    if (!el || typeof IntersectionObserver === "undefined") {
+      setMounted(true);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setMounted(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: "400px 0px" },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [eager, mounted]);
+
+  useEffect(() => {
+    if (!mounted) return;
     const onMsg = (e: MessageEvent) => {
       const d = e.data as { __mailFrameId?: string; height?: number } | null;
       if (d?.__mailFrameId === id && typeof d.height === "number" && d.height > 40) {
-        setHeight(Math.min(6000, Math.max(110, Math.ceil(d.height) + 16)));
+        const nextH = Math.min(6000, Math.max(110, Math.ceil(d.height) + 16));
+        setHeight((prev) => {
+          if (prev === nextH) return prev;
+          requestAnimationFrame(() => {
+            onHeightChangeRef.current?.();
+          });
+          return nextH;
+        });
       }
     };
     window.addEventListener("message", onMsg);
     return () => window.removeEventListener("message", onMsg);
-  }, [id]);
+  }, [id, mounted]);
 
   const wrappedDoc = useMemo(() => {
+    if (!mounted) return "";
     const resizer = `<style>html,body{margin:0!important;padding:12px 16px!important;background:#ffffff!important;overflow-x:auto!important;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif!important;}img{max-width:100%!important;height:auto!important;}</style><script>(function(){function send(){var h=Math.max(document.body?document.body.scrollHeight:0,document.documentElement?document.documentElement.scrollHeight:0);parent.postMessage({__mailFrameId:${JSON.stringify(id)},height:h},"*");}window.addEventListener("load",send);setTimeout(send,80);setTimeout(send,360);setTimeout(send,1000);if(typeof ResizeObserver!=="undefined"){new ResizeObserver(send).observe(document.documentElement);}})();</script>`;
     if (/<\/head>/i.test(html)) {
       return html.replace(/<\/head>/i, `${resizer}</head>`);
     }
     return `${resizer}${html}`;
-  }, [html, id]);
+  }, [html, id, mounted]);
 
   return (
-    <iframe
-      title={`mail-html-${id}`}
-      sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox"
-      srcDoc={wrappedDoc}
-      style={{
-        width: "100%",
-        height,
-        border: "none",
-        display: "block",
-        background: "#ffffff",
-      }}
-    />
+    <div ref={hostRef} style={{ width: "100%", minHeight: mounted ? undefined : 180 }}>
+      {mounted ? (
+        <iframe
+          title={`mail-html-${id}`}
+          sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox"
+          srcDoc={wrappedDoc}
+          style={{
+            width: "100%",
+            height,
+            border: "none",
+            display: "block",
+            background: "#ffffff",
+          }}
+        />
+      ) : (
+        <div className="flex h-[180px] items-center justify-center bg-[#FAFAFA] text-[12px] text-[var(--ink-muted)]">
+          正在加载 HTML 邮件原文…
+        </div>
+      )}
+    </div>
   );
-}
+});
+
+/** Memoized sidebar conversation row */
+const MailConversationRow = memo(function MailConversationRow({
+  conv,
+  selected,
+  unreadCount,
+  onSelect,
+}: {
+  conv: SenderConversation;
+  selected: boolean;
+  unreadCount: number;
+  onSelect: (key: string) => void;
+}) {
+  const key = conv.senderEmail.toLowerCase();
+  return (
+    <button
+      type="button"
+      onClick={() => onSelect(key)}
+      className="flex w-full cursor-pointer items-center gap-2.5 rounded-[10px] border-0 px-2.5 py-2 text-left transition-colors hover:bg-[#f4f4f5]"
+      style={{
+        background: selected ? "#ececef" : undefined,
+      }}
+    >
+      <div className="relative shrink-0">
+        <MailSenderAvatar
+          email={conv.senderEmail}
+          name={conv.senderName}
+          avatarUrl={conv.avatarUrl}
+          size={36}
+        />
+        {unreadCount > 0 && (
+          <span
+            className="absolute -top-0.5 -right-0.5 flex h-4 min-w-[16px] items-center justify-center rounded-full px-1 text-[10px] font-semibold text-white"
+            style={{ background: "#18181b" }}
+          >
+            {unreadCount}
+          </span>
+        )}
+      </div>
+
+      <div className="min-w-0 flex-1">
+        <div className="flex items-baseline justify-between gap-1.5">
+          <span className="truncate text-[13px] font-semibold text-[var(--ink-primary)]">
+            {conv.senderName || conv.senderEmail}
+          </span>
+          <span className="tp-tabular shrink-0 text-[10.5px] text-[var(--ink-muted)]">
+            {formatTimeShort(conv.latestTimestampMs)}
+          </span>
+        </div>
+        <div className="mt-0.5 truncate text-[12px] text-[var(--ink-muted)]">
+          {conv.previewText}
+        </div>
+      </div>
+    </button>
+  );
+});
+
+/** Memoized Email Bubble — parses HTML/plain body once via useMemo */
+const EmailBubbleItem = memo(function EmailBubbleItem({
+  node,
+  prevSubject,
+  senderAvatarUrl,
+  forcePlain,
+  eagerHtml,
+  onToggleForcePlain,
+  onHtmlHeightChange,
+}: {
+  node: Extract<StreamEntry, { kind: "email" }>;
+  prevSubject: string | null;
+  senderAvatarUrl?: string;
+  forcePlain: boolean;
+  eagerHtml: boolean;
+  onToggleForcePlain: (id: string) => void;
+  onHtmlHeightChange: () => void;
+}) {
+  const parsed = useMemo(
+    () => parseEmailBody(node.rawBody, node.rawHtml, node.fromEmail, node.subject),
+    [node.rawBody, node.rawHtml, node.fromEmail, node.subject],
+  );
+  const hasHtml = Boolean(parsed.htmlDoc);
+  const showHtml = hasHtml && !forcePlain;
+  const fullPlainText = useMemo(
+    () => [parsed.mainText, parsed.quotedText].filter(Boolean).join("\n\n"),
+    [parsed.mainText, parsed.quotedText],
+  );
+  const showSubjectChip = Boolean(node.subject && node.subject !== prevSubject);
+
+  if (node.isSent) {
+    return (
+      <div className="flex flex-col items-end gap-1">
+        <div
+          className="max-w-[76%] rounded-[16px] rounded-br-[5px] px-3.5 py-2.5 text-[13.5px] leading-[1.65]"
+          style={{
+            background: "#dcfce7",
+            color: "#111315",
+          }}
+        >
+          {node.subject && (
+            <div className="mb-1 text-[11px] font-semibold text-emerald-900/70">
+              {node.subject}
+            </div>
+          )}
+          <div className="whitespace-pre-wrap break-words">{fullPlainText || node.rawBody}</div>
+          <div className="mt-1.5 flex items-center justify-end gap-1.5 text-[10.5px] text-emerald-900/60">
+            <Check size={10.5} />
+            <span>已发送邮件</span>
+            <span>·</span>
+            <span>{node.accountLabel}</span>
+            <span>·</span>
+            <span>{formatTimeShort(node.timestampMs)}</span>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex items-end gap-2.5">
+      <div className="mb-0.5 shrink-0">
+        <MailSenderAvatar
+          email={node.fromEmail}
+          name={node.fromName}
+          avatarUrl={senderAvatarUrl}
+          size={28}
+        />
+      </div>
+
+      <div
+        className="min-w-0 flex-1"
+        style={{ maxWidth: showHtml ? "min(860px, 96%)" : "min(760px, 92%)" }}
+      >
+        <div className="mb-1 flex items-center justify-between gap-2 px-1">
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="truncate text-[11.5px] font-medium text-[var(--ink-muted)]">
+              {node.fromName}
+            </span>
+            {showSubjectChip && (
+              <span className="truncate text-[11px] text-[var(--ink-muted)] opacity-80">
+                · {node.subject}
+              </span>
+            )}
+          </div>
+          {hasHtml && (
+            <button
+              type="button"
+              onClick={() => onToggleForcePlain(node.id)}
+              className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full border-0 bg-transparent px-1.5 py-0.5 text-[10.5px] text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+            >
+              <Code2 size={10.5} />
+              <span>{showHtml ? "切纯文字" : "看原文"}</span>
+            </button>
+          )}
+        </div>
+
+        <div
+          className="overflow-hidden rounded-[16px] rounded-bl-[5px] bg-white"
+          style={{
+            border: "0.5px solid var(--edge-hairline)",
+            boxShadow: "0 2px 10px rgba(15, 23, 42, 0.03)",
+          }}
+        >
+          {showHtml && parsed.htmlDoc ? (
+            <HtmlEmailBubbleFrame
+              html={parsed.htmlDoc}
+              id={node.id}
+              eager={eagerHtml}
+              onHeightChange={onHtmlHeightChange}
+            />
+          ) : (
+            <div className="px-4 py-3 text-[13.5px] leading-[1.7] text-[var(--ink-primary)]">
+              {fullPlainText ? (
+                <Markdown text={fullPlainText} />
+              ) : (
+                <span className="text-[var(--ink-muted)]">（无正文内容）</span>
+              )}
+            </div>
+          )}
+
+          <div
+            className="flex items-center justify-between px-3.5 py-1.5 text-[10.5px] text-[var(--ink-muted)]"
+            style={{ borderTop: "0.5px solid rgba(15, 23, 42, 0.04)" }}
+          >
+            <span className="truncate">{node.subject}</span>
+            <span className="tp-tabular shrink-0">{formatTimeShort(node.timestampMs)}</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+});
+
+/** Memoized Internal @Bot Collaboration / AI Draft Bubble */
+const CollabBubbleItem = memo(function CollabBubbleItem({
+  entry,
+  botObj,
+  draftEdit,
+  isSendingDraft,
+  allAccountOptions,
+  onUpdateDraftEdit,
+  onSendDraft,
+}: {
+  entry: CollabEntry;
+  botObj: BotItem | null;
+  draftEdit?: { subject: string; body: string; fromAccount: string };
+  isSendingDraft: boolean;
+  allAccountOptions: Array<{ key: string; label: string }>;
+  onUpdateDraftEdit: (
+    entryId: string,
+    next: { subject: string; body: string; fromAccount: string },
+  ) => void;
+  onSendDraft: (entry: CollabEntry) => void;
+}) {
+  if (entry.kind === "user_note") {
+    return (
+      <div className="flex flex-col items-end gap-1">
+        <div
+          className="max-w-[74%] rounded-[16px] rounded-br-[5px] px-3.5 py-2.5 text-[13px] leading-[1.65]"
+          style={{
+            background: "#F4F4F5",
+            border: "1px dashed rgba(15, 23, 42, 0.16)",
+            color: "#18181B",
+          }}
+        >
+          <div className="whitespace-pre-wrap break-words">{entry.content}</div>
+          <div className="mt-1 flex items-center justify-end gap-1.5 text-[10px] text-[#71717A]">
+            <Lock size={9.5} />
+            <span>内部讨论 · 未发给对方</span>
+            <span>·</span>
+            <span>{formatTimeShort(entry.timestampMs)}</span>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (entry.kind === "bot_draft" && entry.draft) {
+    const edited = draftEdit ?? {
+      subject: entry.draft.subject,
+      body: entry.draft.body,
+      fromAccount: entry.draft.fromAccount,
+    };
+
+    return (
+      <div className="flex items-start gap-2.5">
+        <div className="mt-0.5 shrink-0">
+          {botObj ? <BotAvatar bot={botObj} size={28} state="idle" /> : <ThreePaceSystemMark size={28} />}
+        </div>
+        <div className="min-w-0 max-w-[650px] flex-1">
+          <div className="mb-1 flex items-center gap-1.5 px-1">
+            <span className="text-[11.5px] font-semibold text-[#18181B]">
+              {entry.botName || botObj?.name || "Celine"}
+            </span>
+            <span className="inline-flex items-center gap-1 rounded-full bg-[#F4F4F5] px-2 py-0.5 text-[10px] font-medium text-[#52525B]">
+              <Sparkles size={9.5} />
+              邮件草稿 · 可直接修改后发送
+            </span>
+          </div>
+
+          <div
+            className="overflow-hidden rounded-[16px] rounded-tl-[5px] bg-white"
+            style={{
+              border: "1px dashed rgba(24, 24, 27, 0.24)",
+              boxShadow: "0 4px 16px rgba(15, 23, 42, 0.04)",
+            }}
+          >
+            {/* Draft Meta Header */}
+            <div
+              className="flex flex-col gap-1.5 bg-[#FAFAFA] px-3.5 py-2.5 text-[12px]"
+              style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-[#71717A]">
+                  <span>发件箱</span>
+                  <select
+                    value={edited.fromAccount}
+                    onChange={(e) =>
+                      onUpdateDraftEdit(entry.id, { ...edited, fromAccount: e.target.value })
+                    }
+                    className="rounded-md border border-[#E4E4E7] bg-white px-2 py-0.5 text-[11.5px] font-medium text-[#18181B] outline-none"
+                  >
+                    {allAccountOptions.map((opt) => (
+                      <option key={opt.key} value={opt.label}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <span className="truncate text-[11px] text-[#71717A]">
+                  收件人：{entry.draft.to}
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="shrink-0 text-[#71717A]">主题</span>
+                <input
+                  value={edited.subject}
+                  onChange={(e) =>
+                    onUpdateDraftEdit(entry.id, { ...edited, subject: e.target.value })
+                  }
+                  className="min-w-0 flex-1 border-0 bg-transparent text-[12.5px] font-medium text-[#18181B] outline-none"
+                />
+              </div>
+            </div>
+
+            {/* Inline Editable Draft Body */}
+            <div className="px-3.5 py-2.5">
+              <textarea
+                rows={6}
+                value={edited.body}
+                onChange={(e) =>
+                  onUpdateDraftEdit(entry.id, { ...edited, body: e.target.value })
+                }
+                className="w-full resize-y border-0 bg-transparent text-[13px] leading-[1.65] text-[#18181B] outline-none"
+              />
+            </div>
+
+            {/* Draft Footer: 1-Click Send */}
+            <div
+              className="flex items-center justify-between bg-[#FAFAFA] px-3.5 py-2"
+              style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+            >
+              <span className="text-[11px] text-[#71717A]">
+                发出后将转为右侧绿色「已发送邮件」气泡
+              </span>
+              <button
+                type="button"
+                disabled={isSendingDraft || !edited.body.trim()}
+                onClick={() => onSendDraft(entry)}
+                className="tp-press inline-flex cursor-pointer items-center gap-1.5 rounded-full border-0 px-3.5 py-1.5 text-[12px] font-medium text-white transition-colors"
+                style={{
+                  background: isSendingDraft ? "#71717A" : "#18181B",
+                }}
+              >
+                {isSendingDraft ? (
+                  <Loader2 size={12} className="animate-spin" />
+                ) : (
+                  <Send size={11.5} />
+                )}
+                <span>{isSendingDraft ? "发送中…" : "一键发送邮件"}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex items-start gap-2.5">
+      <div className="mt-0.5 shrink-0">
+        {botObj ? <BotAvatar bot={botObj} size={28} state="idle" /> : <ThreePaceSystemMark size={28} />}
+      </div>
+      <div className="min-w-0 max-w-[640px] flex-1">
+        <div className="mb-1 flex items-center gap-1.5 px-1">
+          <span className="text-[11.5px] font-semibold text-[#18181B]">
+            {entry.botName || botObj?.name || "Celine"}
+          </span>
+          <span className="rounded-full bg-[#F4F4F5] px-1.5 py-0.5 text-[10px] text-[#71717A]">
+            内部协作 · 不对外发送
+          </span>
+          <span className="tp-tabular text-[10.5px] text-[var(--ink-muted)]">
+            {formatTimeShort(entry.timestampMs)}
+          </span>
+        </div>
+        <div
+          className="rounded-[16px] rounded-tl-[5px] px-4 py-3 text-[13px] leading-[1.65]"
+          style={{
+            background: "#F4F4F5",
+            border: "1px dashed rgba(15, 23, 42, 0.16)",
+          }}
+        >
+          <Markdown text={entry.content} />
+        </div>
+      </div>
+    </div>
+  );
+});
+
+/** Isolated Composer so keystrokes NEVER re-render the sidebar or message stream */
+const MailComposer = memo(function MailComposer({
+  selectedKey,
+  isSystemChannel,
+  senderEmail,
+  defaultSubject,
+  defaultAccountKey,
+  allAccountOptions,
+  availableBots,
+  defaultBot,
+  sending,
+  sendFeedback,
+  onSubmit,
+}: {
+  selectedKey: string;
+  isSystemChannel: boolean;
+  senderEmail?: string;
+  defaultSubject: string;
+  defaultAccountKey: string;
+  allAccountOptions: Array<{ key: string; label: string }>;
+  availableBots: BotItem[];
+  defaultBot: BotItem | null;
+  sending: boolean;
+  sendFeedback: { ok: boolean; text: string } | null;
+  onSubmit: (payload: {
+    text: string;
+    mode: "collab" | "direct_mail";
+    forceDraft: boolean;
+    botId: string;
+    sendAccount: string;
+    subject: string;
+  }) => Promise<boolean>;
+}) {
+  const [composerMode, setComposerMode] = useState<"collab" | "direct_mail">("collab");
+  const [composerText, setComposerText] = useState("");
+  const [selectedBotId, setSelectedBotId] = useState("");
+  const [mentionOpen, setMentionOpen] = useState(false);
+  const [customSubject, setCustomSubject] = useState(defaultSubject);
+  const [selectedSendAccount, setSelectedSendAccount] = useState(defaultAccountKey);
+  const [showSubjectRow, setShowSubjectRow] = useState(false);
+
+  const activeBot = useMemo(
+    () => availableBots.find((b) => b.id === selectedBotId) ?? defaultBot,
+    [availableBots, selectedBotId, defaultBot],
+  );
+
+  // Reset safe mode + defaults whenever switching conversation
+  useEffect(() => {
+    setComposerMode("collab");
+    setMentionOpen(false);
+    setShowSubjectRow(false);
+    setCustomSubject(defaultSubject);
+    setSelectedSendAccount(defaultAccountKey);
+  }, [selectedKey, defaultSubject, defaultAccountKey]);
+
+  const triggerSend = useCallback(
+    async (forceDraft = false) => {
+      const text = composerText.trim();
+      if (sending || (!text && !forceDraft)) return;
+      const ok = await onSubmit({
+        text,
+        mode: isSystemChannel ? "collab" : composerMode,
+        forceDraft,
+        botId: activeBot?.id ?? "",
+        sendAccount: selectedSendAccount,
+        subject: customSubject,
+      });
+      if (ok) {
+        setComposerText("");
+        setMentionOpen(false);
+      }
+    },
+    [
+      composerText,
+      sending,
+      onSubmit,
+      isSystemChannel,
+      composerMode,
+      activeBot,
+      selectedSendAccount,
+      customSubject,
+    ],
+  );
+
+  if (isSystemChannel) {
+    return (
+      <div className="shrink-0 px-6 pt-1 pb-5">
+        <div className="mx-auto max-w-[760px]">
+          <div
+            className="relative rounded-[20px] bg-white px-3.5 pt-2.5 pb-2.5"
+            style={{
+              border: "0.5px solid var(--edge-strong, rgba(15, 23, 42, 0.14))",
+              boxShadow: "0 4px 20px rgba(15, 23, 42, 0.04)",
+            }}
+          >
+            {mentionOpen && availableBots.length > 0 && (
+              <div
+                className="absolute bottom-full left-3 mb-2 max-h-[200px] w-[220px] overflow-y-auto rounded-xl bg-white p-1.5 shadow-lg"
+                style={{ border: "0.5px solid var(--edge-hairline)" }}
+              >
+                <div className="px-2 py-1 text-[10.5px] font-medium text-[var(--ink-muted)]">
+                  选择要 @ 的 Bot
+                </div>
+                {availableBots.slice(0, 12).map((b) => (
+                  <button
+                    key={b.id}
+                    type="button"
+                    onClick={() => {
+                      setSelectedBotId(b.id);
+                      setComposerText((prev) =>
+                        prev.endsWith("@") ? `${prev}${b.name} ` : `${prev}@${b.name} `,
+                      );
+                      setMentionOpen(false);
+                    }}
+                    className="flex w-full cursor-pointer items-center gap-2 rounded-lg border-0 bg-transparent px-2 py-1.5 text-left text-[12px] hover:bg-[#F4F4F5]"
+                  >
+                    <BotAvatar bot={b} size={20} state="idle" />
+                    <span className="truncate font-medium text-[#18181B]">{b.name}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <textarea
+              rows={2}
+              value={composerText}
+              onChange={(e) => {
+                const val = e.target.value;
+                setComposerText(val);
+                if (val.endsWith("@")) setMentionOpen(true);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  void triggerSend(false);
+                }
+              }}
+              placeholder={`在系统通知流里 @${activeBot?.name ?? "Celine"} 讨论或安排处理…（仅内部聊天，无外部回复）`}
+              className="w-full resize-none border-0 bg-transparent text-[13.5px] leading-[1.6] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
+            />
+
+            <div className="mt-1 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setMentionOpen((v) => !v)}
+                  className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full bg-[#F4F4F5] px-2.5 text-[11.5px] font-medium text-[#3F3F46] hover:bg-[#E4E4E7]"
+                  style={{ border: "none" }}
+                >
+                  <span>@ {activeBot?.name ?? "Celine"}</span>
+                </button>
+                <span className="text-[11px] text-[var(--ink-muted)]">
+                  系统通知区仅限内部协作
+                </span>
+              </div>
+
+              <button
+                type="button"
+                disabled={sending || !composerText.trim()}
+                onClick={() => void triggerSend(false)}
+                title="发送内部消息"
+                className="tp-press inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border-0 transition-colors"
+                style={{
+                  background: sending || !composerText.trim() ? "#e4e4e7" : "#18181b",
+                  color: sending || !composerText.trim() ? "#a1a1aa" : "#ffffff",
+                }}
+              >
+                {sending ? (
+                  <Loader2 size={14} className="animate-spin" />
+                ) : (
+                  <ArrowUp size={15} strokeWidth={2.2} />
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="shrink-0 px-6 pt-1 pb-5">
+      <div className="mx-auto max-w-[780px]">
+        {sendFeedback && (
+          <div
+            className="mb-2 inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11.5px]"
+            style={{
+              background: sendFeedback.ok ? "#ecfdf5" : "#fef2f2",
+              color: sendFeedback.ok ? "#047857" : "#b91c1c",
+            }}
+          >
+            {sendFeedback.ok && <Check size={12} />}
+            <span>{sendFeedback.text}</span>
+          </div>
+        )}
+
+        <div
+          className="relative rounded-[20px] bg-white px-3.5 pt-2.5 pb-2.5"
+          style={{
+            border:
+              composerMode === "direct_mail"
+                ? "1px solid #18181B"
+                : "0.5px solid var(--edge-strong, rgba(15, 23, 42, 0.14))",
+            boxShadow: "0 4px 20px rgba(15, 23, 42, 0.04)",
+          }}
+        >
+          {mentionOpen && availableBots.length > 0 && (
+            <div
+              className="absolute bottom-full left-3 mb-2 max-h-[210px] w-[220px] overflow-y-auto rounded-xl bg-white p-1.5 shadow-lg"
+              style={{ border: "0.5px solid var(--edge-hairline)" }}
+            >
+              <div className="px-2 py-1 text-[10.5px] font-medium text-[var(--ink-muted)]">
+                选择要 @ 的 Bot（内部协作）
+              </div>
+              {availableBots.slice(0, 12).map((b) => (
+                <button
+                  key={b.id}
+                  type="button"
+                  onClick={() => {
+                    setSelectedBotId(b.id);
+                    setComposerMode("collab");
+                    setComposerText((prev) =>
+                      prev.endsWith("@") ? `${prev}${b.name} ` : `${prev}@${b.name} `,
+                    );
+                    setMentionOpen(false);
+                  }}
+                  className="flex w-full cursor-pointer items-center gap-2 rounded-lg border-0 bg-transparent px-2 py-1.5 text-left text-[12px] hover:bg-[#F4F4F5]"
+                >
+                  <BotAvatar bot={b} size={20} state="idle" />
+                  <span className="truncate font-medium text-[#18181B]">{b.name}</span>
+                </button>
+              ))}
+            </div>
+          )}
+
+          {composerMode === "direct_mail" && (
+            <div
+              className="mb-2 flex flex-wrap items-center gap-2 pb-2 text-[12px]"
+              style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+            >
+              <span className="shrink-0 text-[var(--ink-muted)]">发件箱</span>
+              <select
+                value={selectedSendAccount}
+                onChange={(e) => setSelectedSendAccount(e.target.value)}
+                className="rounded-md border border-[#E4E4E7] bg-[#FAFAFA] px-2 py-0.5 text-[11.5px] font-medium text-[#18181B] outline-none"
+              >
+                {allAccountOptions.map((opt) => (
+                  <option key={opt.key} value={opt.key}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+              <span className="text-[#D4D4D8]">|</span>
+              <button
+                type="button"
+                onClick={() => setShowSubjectRow((v) => !v)}
+                className="cursor-pointer border-0 bg-transparent p-0 text-[11.5px] text-[var(--ink-muted)] hover:text-[#18181B]"
+              >
+                主题：{customSubject || "(编辑主题)"}
+              </button>
+              {showSubjectRow && (
+                <input
+                  value={customSubject}
+                  onChange={(e) => setCustomSubject(e.target.value)}
+                  className="w-full rounded-md border border-[#E4E4E7] bg-[#FAFAFA] px-2 py-1 text-[12px] text-[#18181B] outline-none"
+                />
+              )}
+            </div>
+          )}
+
+          <textarea
+            rows={2}
+            value={composerText}
+            onChange={(e) => {
+              const val = e.target.value;
+              setComposerText(val);
+              if (val.endsWith("@") && composerMode === "collab") setMentionOpen(true);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                void triggerSend(false);
+              }
+            }}
+            placeholder={
+              composerMode === "collab"
+                ? `@${activeBot?.name ?? "Celine"} 讨论这封邮件，或让他帮你拟回复草稿…（仅内部协作，不会发给 ${senderEmail ?? ""}）`
+                : `直接回复邮件给 ${senderEmail ?? ""}…`
+            }
+            className="w-full resize-none border-0 bg-transparent text-[13.5px] leading-[1.6] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
+          />
+
+          <div className="mt-1.5 flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <div
+                className="inline-flex items-center rounded-full bg-[#F4F4F5] p-0.5"
+                style={{ border: "0.5px solid var(--edge-hairline)" }}
+              >
+                <button
+                  type="button"
+                  onClick={() => setComposerMode("collab")}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-full border-0 px-2.5 py-1 text-[11px] font-medium transition-colors"
+                  style={{
+                    background: composerMode === "collab" ? "#FFFFFF" : "transparent",
+                    color: composerMode === "collab" ? "#18181B" : "#71717A",
+                    boxShadow:
+                      composerMode === "collab" ? "0 1px 2px rgba(15, 23, 42, 0.08)" : "none",
+                  }}
+                >
+                  <MessageSquare size={10.5} />
+                  内部协作 (@Bot)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setComposerMode("direct_mail")}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-full border-0 px-2.5 py-1 text-[11px] font-medium transition-colors"
+                  style={{
+                    background: composerMode === "direct_mail" ? "#18181B" : "transparent",
+                    color: composerMode === "direct_mail" ? "#FFFFFF" : "#71717A",
+                  }}
+                >
+                  <Mail size={10.5} />
+                  直接回邮件
+                </button>
+              </div>
+
+              {composerMode === "collab" && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setMentionOpen((v) => !v)}
+                    className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full border-0 bg-[#F4F4F5] px-2.5 text-[11px] font-medium text-[#3F3F46] hover:bg-[#E4E4E7]"
+                  >
+                    @ {activeBot?.name ?? "Celine"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={sending}
+                    onClick={() => void triggerSend(true)}
+                    className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full border-0 bg-[#F4F4F5] px-2.5 text-[11px] font-medium text-[#18181B] hover:bg-[#E4E4E7]"
+                  >
+                    <Sparkles size={11} />
+                    让 AI 拟草稿
+                  </button>
+                </>
+              )}
+            </div>
+
+            <button
+              type="button"
+              disabled={sending || !composerText.trim()}
+              onClick={() => void triggerSend(false)}
+              title={composerMode === "direct_mail" ? "对外发送邮件" : "发送内部协作消息"}
+              className="tp-press inline-flex h-8 cursor-pointer items-center justify-center gap-1 rounded-full border-0 px-3 text-[12px] font-medium transition-colors"
+              style={{
+                background: sending || !composerText.trim() ? "#e4e4e7" : "#18181b",
+                color: sending || !composerText.trim() ? "#a1a1aa" : "#ffffff",
+              }}
+            >
+              {sending ? (
+                <Loader2 size={13} className="animate-spin" />
+              ) : composerMode === "direct_mail" ? (
+                <>
+                  <Send size={11.5} />
+                  <span>发邮件</span>
+                </>
+              ) : (
+                <ArrowUp size={15} strokeWidth={2.2} />
+              )}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+});
 
 /* -------------------------------------------------------------------------- */
 /* Main Hosted Mailbox Component                                              */
@@ -663,17 +1505,54 @@ export function ChatMailShell() {
   >({});
   const [sendingDraftId, setSendingDraftId] = useState<string | null>(null);
 
-  // Composer state: DEFAULT = internal @Bot collab (Anti-Mis-Send!)
-  const [composerMode, setComposerMode] = useState<"collab" | "direct_mail">("collab");
-  const [composerText, setComposerText] = useState("");
-  const [selectedBotId, setSelectedBotId] = useState<string>("");
-  const [mentionOpen, setMentionOpen] = useState(false);
-  const [customSubject, setCustomSubject] = useState("");
-  const [selectedSendAccount, setSelectedSendAccount] = useState<string>("gmail");
-  const [showSubjectRow, setShowSubjectRow] = useState(false);
+  // Stream pagination / windowing (resets to 20 on conversation switch)
+  const [visibleCount, setVisibleCount] = useState<number>(STREAM_PAGE_SIZE);
+
+  // Composer send status (typing state is isolated in MailComposer!)
   const [sending, setSending] = useState(false);
   const [sendFeedback, setSendFeedback] = useState<{ ok: boolean; text: string } | null>(null);
-  const streamEndRef = useRef<HTMLDivElement | null>(null);
+
+  // Rock-solid scroll pinning refs (prevents HTML iframe expansion from stranding viewport)
+  const streamScrollRef = useRef<HTMLDivElement | null>(null);
+  const streamContentRef = useRef<HTMLDivElement | null>(null);
+  const isPinnedToBottomRef = useRef<boolean>(true);
+  const isProgrammaticScrollRef = useRef<boolean>(false);
+  const pendingPrependScrollRef = useRef<{ prevScrollHeight: number; prevScrollTop: number } | null>(null);
+
+  const scrollToBottomImmediate = useCallback(() => {
+    const el = streamScrollRef.current;
+    if (!el) return;
+    isProgrammaticScrollRef.current = true;
+    el.scrollTop = el.scrollHeight;
+    requestAnimationFrame(() => {
+      isProgrammaticScrollRef.current = false;
+    });
+  }, []);
+
+  const handleStreamScroll = useCallback(() => {
+    if (isProgrammaticScrollRef.current) return;
+    const el = streamScrollRef.current;
+    if (!el) return;
+    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    isPinnedToBottomRef.current = distFromBottom < 80;
+  }, []);
+
+  const handleHtmlHeightChange = useCallback(() => {
+    if (isPinnedToBottomRef.current) {
+      scrollToBottomImmediate();
+    }
+  }, [scrollToBottomImmediate]);
+
+  const handleToggleForcePlain = useCallback((id: string) => {
+    setForcePlainByBubble((p) => ({ ...p, [id]: !p[id] }));
+  }, []);
+
+  const handleUpdateDraftEdit = useCallback(
+    (entryId: string, next: { subject: string; body: string; fromAccount: string }) => {
+      setDraftEdits((p) => ({ ...p, [entryId]: next }));
+    },
+    [],
+  );
 
   // Real 3pace bots for @mention
   const availableBots = useMemo(() => snapshot.bots ?? [], [snapshot.bots]);
@@ -684,10 +1563,6 @@ export function ChatMailShell() {
       availableBots[0] ??
       null,
     [availableBots],
-  );
-  const activeBot = useMemo(
-    () => availableBots.find((b) => b.id === selectedBotId) ?? defaultBot,
-    [availableBots, selectedBotId, defaultBot],
   );
 
   // Load mail-hub backend state (accounts, imap messages, collab entries)
@@ -747,7 +1622,7 @@ export function ChatMailShell() {
     for (const item of rawInbox) {
       const info = extractEmailInfo(item);
       const key = info.senderEmail.toLowerCase();
-      const isUnread = !item.read && !optimisticRead[item.id];
+      const isUnread = !item.read;
       const existing = map.get(key);
       if (existing) {
         existing.items.push(item);
@@ -806,20 +1681,28 @@ export function ChatMailShell() {
         conv.latestTimestampMs = imapTs;
         conv.latestSubject = latestImap.subject;
         conv.latestBody = latestImap.plainBody || latestImap.htmlBody;
-        conv.previewText = getPreviewOriginalText(latestImap.plainBody || latestImap.htmlBody) || latestImap.subject;
+        conv.previewText = getFastPreviewText(
+          latestImap.plainBody || latestImap.htmlBody,
+          undefined,
+          latestImap.subject,
+        );
       } else if (latestInbox) {
         const info = extractEmailInfo(latestInbox);
         conv.latestTimestampMs = inboxTs;
         conv.latestSubject = info.subject;
         conv.latestBody = info.rawBody;
-        conv.previewText = getPreviewOriginalText(info.rawBody) || info.subject;
+        conv.previewText = getFastPreviewText(
+          info.rawBody,
+          latestInbox.summary || latestInbox.syncedSummary,
+          info.subject,
+        );
       }
       return conv;
     });
 
     list.sort((a, b) => b.latestTimestampMs - a.latestTimestampMs);
     return list;
-  }, [snapshot.inbox, imapMessages, optimisticRead, optimisticDeleted]);
+  }, [snapshot.inbox, imapMessages, optimisticDeleted]);
 
   const filteredConversations = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -865,15 +1748,9 @@ export function ChatMailShell() {
 
   useEffect(() => {
     setSendFeedback(null);
-    setComposerMode("collab"); // Always default back to safe internal @Bot mode when switching conversations!
+    setVisibleCount(STREAM_PAGE_SIZE);
     const conv = activeConvRef.current;
     if (!conv || selectedKey === "3pace-system") return;
-    setSelectedSendAccount(conv.accountKey);
-    setCustomSubject(
-      conv.latestSubject.toLowerCase().startsWith("re:")
-        ? conv.latestSubject
-        : `Re: ${conv.latestSubject}`,
-    );
     void loadThreadsForConv(conv);
 
     const unreadIds = conv.items
@@ -999,6 +1876,27 @@ export function ChatMailShell() {
     return list;
   }, [activeConversation, threadsByItem, collabEntries, streamFilter]);
 
+  const visibleStream = useMemo(
+    () =>
+      unifiedStream.length > visibleCount
+        ? unifiedStream.slice(unifiedStream.length - visibleCount)
+        : unifiedStream,
+    [unifiedStream, visibleCount],
+  );
+  const hiddenEarlierCount = Math.max(0, unifiedStream.length - visibleStream.length);
+
+  const handleLoadEarlierMessages = useCallback(() => {
+    const el = streamScrollRef.current;
+    isPinnedToBottomRef.current = false;
+    if (el) {
+      pendingPrependScrollRef.current = {
+        prevScrollHeight: el.scrollHeight,
+        prevScrollTop: el.scrollTop,
+      };
+    }
+    setVisibleCount((prev) => prev + STREAM_PAGE_SIZE);
+  }, []);
+
   const systemCollabEntries = useMemo(
     () =>
       collabEntries
@@ -1007,9 +1905,50 @@ export function ChatMailShell() {
     [collabEntries],
   );
 
+  // Preserve scroll position when prepending earlier paginated messages
+  useLayoutEffect(() => {
+    const pending = pendingPrependScrollRef.current;
+    if (!pending) return;
+    pendingPrependScrollRef.current = null;
+    const el = streamScrollRef.current;
+    if (!el) return;
+    isProgrammaticScrollRef.current = true;
+    el.scrollTop = pending.prevScrollTop + (el.scrollHeight - pending.prevScrollHeight);
+    requestAnimationFrame(() => {
+      isProgrammaticScrollRef.current = false;
+    });
+  }, [visibleCount]);
+
+  // Pin to bottom immediately on conversation switch
+  useLayoutEffect(() => {
+    isPinnedToBottomRef.current = true;
+    scrollToBottomImmediate();
+  }, [selectedKey, scrollToBottomImmediate]);
+
+  // Keep pinned to bottom when new messages arrive if user hasn't scrolled up
   useEffect(() => {
-    streamEndRef.current?.scrollIntoView({ behavior: "auto" });
-  }, [selectedKey, unifiedStream.length, systemCollabEntries.length]);
+    if (isPinnedToBottomRef.current) {
+      scrollToBottomImmediate();
+    }
+  }, [visibleStream.length, systemCollabEntries.length, scrollToBottomImmediate]);
+
+  // ResizeObserver on inner content wrapper: keeps viewport anchored at bottom as HTML iframes expand
+  useEffect(() => {
+    const contentEl = streamContentRef.current;
+    if (!contentEl || typeof ResizeObserver === "undefined") return;
+    let lastHeight = contentEl.offsetHeight;
+    const observer = new ResizeObserver(() => {
+      const nextHeight = contentEl.offsetHeight;
+      if (nextHeight !== lastHeight) {
+        lastHeight = nextHeight;
+        if (isPinnedToBottomRef.current) {
+          scrollToBottomImmediate();
+        }
+      }
+    });
+    observer.observe(contentEl);
+    return () => observer.disconnect();
+  }, [selectedKey, Boolean(activeConversation), scrollToBottomImmediate]);
 
   /* ------------------------------------------------------------------------ */
   /* Actions                                                                  */
@@ -1110,116 +2049,145 @@ export function ChatMailShell() {
     return { ok: false, error: "未找到可用发件通道" };
   };
 
-  const handleSendComposer = async (forceDraft = false) => {
-    const text = composerText.trim();
-    if (sending || (!text && !forceDraft)) return;
-    setSending(true);
-    setSendFeedback(null);
+  const handleSubmitComposer = useCallback(
+    async (payload: {
+      text: string;
+      mode: "collab" | "direct_mail";
+      forceDraft: boolean;
+      botId: string;
+      sendAccount: string;
+      subject: string;
+    }): Promise<boolean> => {
+      const { text, mode, forceDraft, botId, sendAccount, subject } = payload;
+      if (sending || (!text && !forceDraft)) return false;
+      setSending(true);
+      setSendFeedback(null);
+      isPinnedToBottomRef.current = true;
 
-    try {
-      // A. Internal @Bot Collaboration (safe, never emails external sender!)
-      if (selectedKey === "3pace-system" || composerMode === "collab" || forceDraft) {
-        // Parse explicit @BotName if user typed one
-        const mentionMatch = text.match(/@([\w\u4e00-\u9fa5-]+)/);
-        const mentionedBot = mentionMatch
-          ? availableBots.find((b) => b.name.toLowerCase() === mentionMatch[1]!.toLowerCase())
-          : null;
-        const targetBot = mentionedBot ?? activeBot;
-        const accountLabel =
-          selectedSendAccount === "gmail"
-            ? "Gmail"
-            : boundAccounts.find((a) => a.id === selectedSendAccount)?.email ?? "Gmail";
+      try {
+        // A. Internal @Bot Collaboration (safe, never emails external sender!)
+        if (selectedKey === "3pace-system" || mode === "collab" || forceDraft) {
+          const mentionMatch = text.match(/@([\w\u4e00-\u9fa5-]+)/);
+          const mentionedBot = mentionMatch
+            ? availableBots.find((b) => b.name.toLowerCase() === mentionMatch[1]!.toLowerCase())
+            : null;
+          const selectedBot = availableBots.find((b) => b.id === botId) ?? defaultBot;
+          const targetBot = mentionedBot ?? selectedBot;
+          const accountLabel =
+            sendAccount === "gmail"
+              ? "Gmail"
+              : boundAccounts.find((a) => a.id === sendAccount)?.email ?? "Gmail";
+          const conv = activeConvRef.current;
 
-        const res = await fetch(mailApiUrl("/api/mail-hub/collab/message"), {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            conversationKey: selectedKey,
-            text,
-            forceDraft,
-            botId: targetBot?.id ?? "bot_celine",
-            botName: targetBot?.name ?? "Celine",
-            senderEmail: activeConversation?.senderEmail ?? "3pace",
-            senderName: activeConversation?.senderName ?? "3pace",
-            latestSubject: activeConversation?.latestSubject ?? "",
-            latestBody: activeConversation?.latestBody ?? "",
-            fromAccount: accountLabel,
-          }),
-        }).then((r) => r.json());
+          const res = await fetch(mailApiUrl("/api/mail-hub/collab/message"), {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              conversationKey: selectedKey,
+              text,
+              forceDraft,
+              botId: targetBot?.id ?? "bot_celine",
+              botName: targetBot?.name ?? "Celine",
+              senderEmail: conv?.senderEmail ?? "3pace",
+              senderName: conv?.senderName ?? "3pace",
+              latestSubject: conv?.latestSubject ?? "",
+              latestBody: conv?.latestBody ?? "",
+              fromAccount: accountLabel,
+            }),
+          }).then((r) => r.json());
+
+          if (res.ok) {
+            if (streamFilter === "mail_only") setStreamFilter("all");
+            await loadHubState();
+            scrollToBottomImmediate();
+            return true;
+          }
+          return false;
+        }
+
+        // B. Direct External Mail Send
+        const conv = activeConvRef.current;
+        if (!conv) return false;
+        const result = await sendEmailPayload({
+          accountKey: sendAccount,
+          to: conv.senderEmail,
+          subject: subject.trim() || `Re: ${conv.latestSubject}`,
+          body: text,
+          inboxItemId: conv.items[0]?.id,
+        });
+        if (result.ok) {
+          setSendFeedback({ ok: true, text: "已对外发送邮件" });
+          if (conv.items.length > 0) {
+            await loadThreadsForConv(conv, true);
+          }
+          scrollToBottomImmediate();
+          return true;
+        }
+        setSendFeedback({ ok: false, text: result.error || "发送失败" });
+        return false;
+      } finally {
+        setSending(false);
+      }
+    },
+    [
+      sending,
+      selectedKey,
+      availableBots,
+      defaultBot,
+      boundAccounts,
+      streamFilter,
+      loadHubState,
+      scrollToBottomImmediate,
+      loadThreadsForConv,
+    ],
+  );
+
+  const handleSendDraftBubble = useCallback(
+    async (entry: CollabEntry) => {
+      const conv = activeConvRef.current;
+      if (!entry.draft || !conv || sendingDraftId) return;
+      const edited = draftEdits[entry.id] ?? {
+        subject: entry.draft.subject,
+        body: entry.draft.body,
+        fromAccount: entry.draft.fromAccount,
+      };
+      setSendingDraftId(entry.id);
+      setSendFeedback(null);
+      isPinnedToBottomRef.current = true;
+      try {
+        const accountKey =
+          boundAccounts.find((a) => a.email === edited.fromAccount)?.id ?? conv.accountKey;
+        const res = await sendEmailPayload({
+          accountKey,
+          to: entry.draft.to,
+          subject: edited.subject,
+          body: edited.body,
+          inboxItemId: conv.items[0]?.id,
+        });
 
         if (res.ok) {
-          setComposerText("");
-          setMentionOpen(false);
-          if (streamFilter === "mail_only") setStreamFilter("all");
+          await fetch(mailApiUrl(`/api/mail-hub/collab/draft/${encodeURIComponent(entry.id)}`), {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              subject: edited.subject,
+              body: edited.body,
+              fromAccount: edited.fromAccount,
+              status: "sent",
+            }),
+          });
+          setSendFeedback({ ok: true, text: `已通过 ${edited.fromAccount} 发出邮件` });
           await loadHubState();
+          scrollToBottomImmediate();
+        } else {
+          setSendFeedback({ ok: false, text: res.error || "邮件发送失败" });
         }
-        return;
+      } finally {
+        setSendingDraftId(null);
       }
-
-      // B. Direct External Mail Send
-      if (!activeConversation) return;
-      const result = await sendEmailPayload({
-        accountKey: selectedSendAccount,
-        to: activeConversation.senderEmail,
-        subject: customSubject.trim() || `Re: ${activeConversation.latestSubject}`,
-        body: text,
-        inboxItemId: activeConversation.items[0]?.id,
-      });
-      if (result.ok) {
-        setComposerText("");
-        setSendFeedback({ ok: true, text: "已对外发送邮件" });
-        if (activeConversation.items.length > 0) {
-          await loadThreadsForConv(activeConversation, true);
-        }
-      } else {
-        setSendFeedback({ ok: false, text: result.error || "发送失败" });
-      }
-    } finally {
-      setSending(false);
-    }
-  };
-
-  const handleSendDraftBubble = async (entry: CollabEntry) => {
-    if (!entry.draft || !activeConversation || sendingDraftId) return;
-    const edited = draftEdits[entry.id] ?? {
-      subject: entry.draft.subject,
-      body: entry.draft.body,
-      fromAccount: entry.draft.fromAccount,
-    };
-    setSendingDraftId(entry.id);
-    setSendFeedback(null);
-    try {
-      const accountKey =
-        boundAccounts.find((a) => a.email === edited.fromAccount)?.id ?? activeConversation.accountKey;
-      const res = await sendEmailPayload({
-        accountKey,
-        to: entry.draft.to,
-        subject: edited.subject,
-        body: edited.body,
-        inboxItemId: activeConversation.items[0]?.id,
-      });
-
-      // Even if remote Composio is offline/rate-limited in local prototype, mark draft sent if ok; if failed, surface error
-      if (res.ok) {
-        await fetch(mailApiUrl(`/api/mail-hub/collab/draft/${encodeURIComponent(entry.id)}`), {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            subject: edited.subject,
-            body: edited.body,
-            fromAccount: edited.fromAccount,
-            status: "sent",
-          }),
-        });
-        setSendFeedback({ ok: true, text: `已通过 ${edited.fromAccount} 发出邮件` });
-        await loadHubState();
-      } else {
-        setSendFeedback({ ok: false, text: res.error || "邮件发送失败" });
-      }
-    } finally {
-      setSendingDraftId(null);
-    }
-  };
+    },
+    [sendingDraftId, draftEdits, boundAccounts, loadHubState, scrollToBottomImmediate],
+  );
 
   const handleDeleteConversation = async () => {
     if (!activeConversation) return;
@@ -1285,12 +2253,19 @@ export function ChatMailShell() {
     }
   }, [importingHistory, refreshSnapshot]);
 
+  const defaultComposerSubject = useMemo(() => {
+    if (!activeConversation) return "";
+    return activeConversation.latestSubject.toLowerCase().startsWith("re:")
+      ? activeConversation.latestSubject
+      : `Re: ${activeConversation.latestSubject}`;
+  }, [activeConversation]);
+
   return (
     <div
       className="relative flex h-full w-full min-h-0 flex-1 overflow-hidden"
       style={{ background: "#FFFFFF", color: "#18181B" }}
     >
-      {/* Left Navigation — Pure 3pace Chat Sidebar (264px) */}
+      {/* Left Navigation — Calm Chat-style Sidebar (264px) */}
       {sidebarOpen && (
         <aside
           className="flex h-full w-[264px] shrink-0 flex-col select-none"
@@ -1299,11 +2274,14 @@ export function ChatMailShell() {
             borderRight: "0.5px solid var(--edge-hairline)",
           }}
         >
-          {/* Top Action Row */}
-          <div className="flex h-[48px] shrink-0 items-center justify-between px-3">
+          {/* Clean Sidebar Header */}
+          <div
+            className="flex h-[52px] shrink-0 items-center justify-between px-3"
+            style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+          >
             <div className="flex items-center gap-1.5 pl-1">
-              <span className="text-[12px] font-semibold tracking-tight text-[var(--ink-primary)]">
-                托管邮箱
+              <span className="text-[13px] font-semibold tracking-tight text-[var(--ink-primary)]">
+                收件箱
               </span>
               <span
                 className="inline-flex h-1.5 w-1.5 rounded-full"
@@ -1323,28 +2301,6 @@ export function ChatMailShell() {
               </button>
               <button
                 type="button"
-                onClick={() => void handleImportHistory()}
-                disabled={importingHistory}
-                title="通过 Composio 导入全部历史邮件"
-                className="tp-press inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] disabled:opacity-50"
-              >
-                {importingHistory ? (
-                  <Loader2 size={13.5} strokeWidth={1.8} className="animate-spin" />
-                ) : (
-                  <Download size={13.5} strokeWidth={1.8} />
-                )}
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleManualSync()}
-                disabled={scanning}
-                title="立即同步全部邮箱"
-                className="tp-press inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
-              >
-                <RefreshCw size={13.5} strokeWidth={1.8} className={scanning ? "animate-spin" : ""} />
-              </button>
-              <button
-                type="button"
                 onClick={() => setSidebarOpen(false)}
                 title="收起侧栏"
                 className="tp-press inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
@@ -1355,7 +2311,7 @@ export function ChatMailShell() {
           </div>
 
           {searchOpen && (
-            <div className="px-3 pb-2">
+            <div className="px-2.5 pt-2 pb-1">
               <div
                 className="flex h-8 items-center gap-1.5 rounded-lg bg-white px-2.5"
                 style={{ border: "0.5px solid var(--edge-hairline)" }}
@@ -1365,7 +2321,7 @@ export function ChatMailShell() {
                   autoFocus
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
-                  placeholder="搜索发件邮箱或内容…"
+                  placeholder="搜索发件人或内容…"
                   className="min-w-0 flex-1 border-0 bg-transparent text-[12px] text-[var(--ink-primary)] outline-none"
                 />
                 {search && (
@@ -1381,105 +2337,43 @@ export function ChatMailShell() {
             </div>
           )}
 
-          {importNotice && (
-            <div className="mx-3 mb-2 flex items-center justify-between gap-2 rounded-lg bg-[#f4f4f5] px-2.5 py-1.5 text-[11px] text-[#3f3f46]">
-              <span className="min-w-0 truncate">{importNotice}</span>
-              <button
-                type="button"
-                onClick={() => setImportNotice(null)}
-                className="shrink-0 cursor-pointer border-0 bg-transparent p-0 text-[#71717a]"
-              >
-                <X size={11} />
-              </button>
-            </div>
-          )}
-
-          {/* Pinned Top Card: 3pace System Notifications (Replaces Celine!) */}
-          <div className="flex justify-center px-3 pt-1 pb-2.5">
+          {/* Pinned Compact Chat Row: 3pace System Notifications */}
+          <div
+            className="px-2 py-2"
+            style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+          >
             <button
               type="button"
               onClick={() => setSelectedKey("3pace-system")}
-              className="tp-press relative flex w-[132px] cursor-pointer flex-col items-center gap-2 rounded-[14px] py-3 transition-colors"
+              className="flex w-full cursor-pointer items-center gap-2.5 rounded-[10px] border-0 px-2.5 py-2 text-left transition-colors hover:bg-[#f4f4f5]"
               style={{
-                background: selectedKey === "3pace-system" ? "#ececef" : "transparent",
-                border: "none",
+                background: selectedKey === "3pace-system" ? "#ececef" : undefined,
               }}
             >
-              <div className="relative">
-                <ThreePaceSystemMark size={44} />
+              <div className="relative shrink-0">
+                <ThreePaceSystemMark size={36} />
                 {systemUnreadCount > 0 && (
                   <span
-                    className="absolute -top-1 -right-1 flex h-4 min-w-[16px] items-center justify-center rounded-full px-1 text-[10px] font-semibold text-white"
+                    className="absolute -top-0.5 -right-0.5 flex h-4 min-w-[16px] items-center justify-center rounded-full px-1 text-[10px] font-semibold text-white"
                     style={{ background: "#EF4444" }}
                   >
                     {systemUnreadCount}
                   </span>
                 )}
               </div>
-              <div className="flex flex-col items-center">
-                <span className="text-[12.5px] font-semibold text-[var(--ink-primary)]">3pace</span>
-                <span className="text-[10.5px] text-[var(--ink-muted)]">
-                  系统通知 · {systemNotifications.length}
-                </span>
+              <div className="min-w-0 flex-1">
+                <div className="flex items-baseline justify-between gap-1.5">
+                  <span className="truncate text-[13px] font-semibold text-[var(--ink-primary)]">
+                    3pace 系统通知
+                  </span>
+                  <span className="shrink-0 rounded bg-[#F4F4F5] px-1.5 py-0.5 text-[10px] font-medium text-[#71717A]">
+                    置顶
+                  </span>
+                </div>
+                <div className="mt-0.5 truncate text-[12px] text-[var(--ink-muted)]">
+                  系统通知 · {systemNotifications.length} 条
+                </div>
               </div>
-            </button>
-          </div>
-
-          {/* Multi-Account Filter Capsule Row + Bind IMAP Button */}
-          <div
-            className="flex items-center gap-1 overflow-x-auto px-2.5 py-2"
-            style={{
-              borderTop: "0.5px solid var(--edge-hairline)",
-              borderBottom: "0.5px solid var(--edge-hairline)",
-            }}
-          >
-            <button
-              type="button"
-              onClick={() => setAccountFilter("all")}
-              className="shrink-0 cursor-pointer rounded-full border-0 px-2.5 py-1 text-[11px] font-medium transition-colors"
-              style={{
-                background: accountFilter === "all" ? "#18181B" : "#F4F4F5",
-                color: accountFilter === "all" ? "#FFFFFF" : "#52525B",
-              }}
-            >
-              全部
-            </button>
-            <button
-              type="button"
-              onClick={() => setAccountFilter("gmail")}
-              className="shrink-0 cursor-pointer rounded-full border-0 px-2.5 py-1 text-[11px] font-medium transition-colors"
-              style={{
-                background: accountFilter === "gmail" ? "#18181B" : "#F4F4F5",
-                color: accountFilter === "gmail" ? "#FFFFFF" : "#52525B",
-              }}
-            >
-              Gmail
-            </button>
-            {boundAccounts.map((acc) => (
-              <button
-                key={acc.id}
-                type="button"
-                onClick={() => setAccountFilter(acc.id)}
-                title={acc.email}
-                className="max-w-[96px] shrink-0 cursor-pointer truncate rounded-full border-0 px-2.5 py-1 text-[11px] font-medium transition-colors"
-                style={{
-                  background: accountFilter === acc.id ? "#18181B" : "#F4F4F5",
-                  color: accountFilter === acc.id ? "#FFFFFF" : "#52525B",
-                }}
-              >
-                {acc.email.split("@")[0]}
-              </button>
-            ))}
-            <button
-              type="button"
-              onClick={() => {
-                setBindError(null);
-                setBindModalOpen(true);
-              }}
-              title="绑定新邮箱 (IMAP / SMTP)"
-              className="inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-full border-0 bg-[#F4F4F5] text-[#52525B] hover:bg-[#E4E4E7] hover:text-[#18181B]"
-            >
-              <Plus size={12} strokeWidth={2.2} />
             </button>
           </div>
 
@@ -1493,48 +2387,18 @@ export function ChatMailShell() {
               <div className="flex flex-col gap-0.5">
                 {filteredConversations.map((conv) => {
                   const key = conv.senderEmail.toLowerCase();
-                  const selected = selectedKey === key;
+                  const unreadCount = conv.items.reduce(
+                    (acc, item) => acc + (!item.read && !optimisticRead[item.id] ? 1 : 0),
+                    0,
+                  );
                   return (
-                    <button
+                    <MailConversationRow
                       key={key}
-                      type="button"
-                      onClick={() => setSelectedKey(key)}
-                      className="flex w-full cursor-pointer items-center gap-2.5 rounded-[10px] border-0 px-2.5 py-2 text-left transition-colors"
-                      style={{
-                        background: selected ? "#ececef" : "transparent",
-                      }}
-                    >
-                      <div className="relative shrink-0">
-                        <MailSenderAvatar
-                          email={conv.senderEmail}
-                          name={conv.senderName}
-                          avatarUrl={conv.avatarUrl}
-                          size={38}
-                        />
-                        {conv.unreadCount > 0 && (
-                          <span
-                            className="absolute -top-0.5 -right-0.5 flex h-4 min-w-[16px] items-center justify-center rounded-full px-1 text-[10px] font-semibold text-white"
-                            style={{ background: "#18181b" }}
-                          >
-                            {conv.unreadCount}
-                          </span>
-                        )}
-                      </div>
-
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-baseline justify-between gap-1.5">
-                          <span className="truncate text-[13px] font-semibold text-[var(--ink-primary)]">
-                            {conv.senderEmail}
-                          </span>
-                          <span className="tp-tabular shrink-0 text-[10.5px] text-[var(--ink-muted)]">
-                            {formatTimeShort(conv.latestTimestampMs)}
-                          </span>
-                        </div>
-                        <div className="mt-0.5 truncate text-[12px] text-[var(--ink-muted)]">
-                          {conv.previewText}
-                        </div>
-                      </div>
-                    </button>
+                      conv={conv}
+                      selected={selectedKey === key}
+                      unreadCount={unreadCount}
+                      onSelect={setSelectedKey}
+                    />
                   );
                 })}
               </div>
@@ -1543,44 +2407,208 @@ export function ChatMailShell() {
         </aside>
       )}
 
-      {/* Main Content Area — ZERO Right Floating Dock! */}
+      {/* Main Content Area — Solid Chat-style Top Header Bar + Clean Stream */}
       <main className="relative flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-white">
-        {!sidebarOpen && (
-          <button
-            type="button"
-            onClick={() => setSidebarOpen(true)}
-            title="展开侧栏"
-            className="tp-press absolute top-3 left-3 z-30 inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-white/90 text-[var(--ink-secondary)] shadow-xs"
-            style={{ border: "0.5px solid var(--edge-hairline)" }}
+        {/* Unified Solid Top Header Bar (h-[52px], hairline bottom border) */}
+        <header
+          className="flex h-[52px] shrink-0 items-center justify-between gap-3 bg-white px-4"
+          style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+        >
+          {/* Left: Sidebar expand + Active conversation identity */}
+          <div className="flex min-w-0 items-center gap-2.5">
+            {!sidebarOpen && (
+              <button
+                type="button"
+                onClick={() => setSidebarOpen(true)}
+                title="展开侧栏"
+                className="tp-press inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+              >
+                <PanelLeftOpen size={15} strokeWidth={1.8} />
+              </button>
+            )}
+
+            {selectedKey === "3pace-system" ? (
+              <div className="flex min-w-0 items-center gap-2.5">
+                <ThreePaceSystemMark size={28} />
+                <div className="min-w-0">
+                  <div className="truncate text-[13.5px] font-semibold text-[var(--ink-primary)]">
+                    3pace 系统通知
+                  </div>
+                  <div className="truncate text-[11px] text-[var(--ink-muted)]">
+                    仅内部协作 · 不对外发邮件
+                  </div>
+                </div>
+              </div>
+            ) : activeConversation ? (
+              <div className="flex min-w-0 items-center gap-2.5">
+                <MailSenderAvatar
+                  email={activeConversation.senderEmail}
+                  name={activeConversation.senderName}
+                  avatarUrl={activeConversation.avatarUrl}
+                  size={28}
+                />
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <span className="truncate text-[13.5px] font-semibold text-[var(--ink-primary)]">
+                      {activeConversation.senderName || activeConversation.senderEmail}
+                    </span>
+                    <span className="shrink-0 rounded-full bg-[#F4F4F5] px-1.5 py-0.5 text-[10px] font-medium text-[#52525B]">
+                      {activeConversation.accountLabel}
+                    </span>
+                  </div>
+                  <div className="truncate text-[11px] text-[var(--ink-muted)]">
+                    {activeConversation.senderEmail}
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <span className="text-[13.5px] font-semibold text-[var(--ink-primary)]">
+                收件箱
+              </span>
+            )}
+          </div>
+
+          {/* Right: Unified Top Toolbar (Account Filter, Content Filter, Import, Sync, + 邮箱, Delete) */}
+          <div className="flex shrink-0 items-center gap-1.5">
+            {/* Account Filter Dropdown */}
+            <select
+              value={accountFilter}
+              onChange={(e) => setAccountFilter(e.target.value)}
+              title="按邮箱账号筛选"
+              className="h-7 max-w-[140px] cursor-pointer rounded-lg border bg-[#FAFAFA] px-2 text-[11.5px] font-medium text-[#3F3F46] outline-none hover:bg-[#F4F4F5]"
+              style={{ borderColor: "var(--edge-hairline)" }}
+            >
+              <option value="all">全部账号</option>
+              <option value="gmail">Gmail</option>
+              {boundAccounts.map((acc) => (
+                <option key={acc.id} value={acc.id}>
+                  {acc.email}
+                </option>
+              ))}
+            </select>
+
+            {/* Content Filter Segmented Control (when in email conversation) */}
+            {activeConversation && (
+              <div
+                className="inline-flex h-7 items-center rounded-lg bg-[#F4F4F5] p-0.5"
+                style={{ border: "0.5px solid var(--edge-hairline)" }}
+              >
+                <button
+                  type="button"
+                  onClick={() => setStreamFilter("all")}
+                  className="h-6 cursor-pointer rounded-md border-0 px-2 text-[11px] font-medium transition-colors"
+                  style={{
+                    background: streamFilter === "all" ? "#FFFFFF" : "transparent",
+                    color: streamFilter === "all" ? "#18181B" : "#71717A",
+                    boxShadow:
+                      streamFilter === "all" ? "0 1px 2px rgba(15, 23, 42, 0.06)" : "none",
+                  }}
+                >
+                  全部
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStreamFilter("mail_only")}
+                  className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border-0 px-2 text-[11px] font-medium transition-colors"
+                  style={{
+                    background: streamFilter === "mail_only" ? "#FFFFFF" : "transparent",
+                    color: streamFilter === "mail_only" ? "#18181B" : "#71717A",
+                    boxShadow:
+                      streamFilter === "mail_only" ? "0 1px 2px rgba(15, 23, 42, 0.06)" : "none",
+                  }}
+                >
+                  <Filter size={10} />
+                  仅邮件
+                </button>
+              </div>
+            )}
+
+            <div className="mx-0.5 h-4 w-[1px] bg-[#E4E4E7]" />
+
+            {/* Import All History Emails via Composio */}
+            <button
+              type="button"
+              onClick={() => void handleImportHistory()}
+              disabled={importingHistory}
+              title="通过 Composio 导入全部历史邮件"
+              className="tp-press inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg border-0 bg-transparent px-2 text-[11.5px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] disabled:opacity-50"
+            >
+              {importingHistory ? (
+                <Loader2 size={13} strokeWidth={1.8} className="animate-spin" />
+              ) : (
+                <Download size={13} strokeWidth={1.8} />
+              )}
+              <span className="hidden xl:inline">导入历史</span>
+            </button>
+
+            {/* Manual Sync */}
+            <button
+              type="button"
+              onClick={() => void handleManualSync()}
+              disabled={scanning}
+              title="立即同步全部邮箱"
+              className="tp-press inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg border-0 bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+            >
+              <RefreshCw size={13.5} strokeWidth={1.8} className={scanning ? "animate-spin" : ""} />
+            </button>
+
+            {/* Bind New Mailbox (+ 邮箱) */}
+            <button
+              type="button"
+              onClick={() => {
+                setBindError(null);
+                setBindModalOpen(true);
+              }}
+              title="绑定新邮箱 (IMAP / SMTP)"
+              className="tp-press inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg bg-[#F4F4F5] px-2.5 text-[11.5px] font-medium text-[#18181B] hover:bg-[#E4E4E7]"
+              style={{ border: "0.5px solid var(--edge-hairline)" }}
+            >
+              <Plus size={12} strokeWidth={2.2} />
+              <span>邮箱</span>
+            </button>
+
+            {/* Delete Conversation */}
+            {activeConversation && (
+              <button
+                type="button"
+                onClick={() => void handleDeleteConversation()}
+                title="删除此发件人会话"
+                className="tp-press inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg border-0 bg-transparent text-[var(--ink-muted)] hover:bg-red-50 hover:text-red-600"
+              >
+                <Trash2 size={13.5} strokeWidth={1.8} />
+              </button>
+            )}
+          </div>
+        </header>
+
+        {/* Dismissible Import Notice Banner */}
+        {importNotice && (
+          <div
+            className="flex shrink-0 items-center justify-between gap-2 bg-[#FAFAFA] px-4 py-1.5 text-[11.5px] text-[#3F3F46]"
+            style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
           >
-            <PanelLeftOpen size={14} />
-          </button>
+            <span className="min-w-0 truncate">{importNotice}</span>
+            <button
+              type="button"
+              onClick={() => setImportNotice(null)}
+              className="shrink-0 cursor-pointer border-0 bg-transparent p-0 text-[#71717A] hover:text-[#18181B]"
+            >
+              <X size={12} />
+            </button>
+          </div>
         )}
 
         {/* ================================================================ */}
         {/* VIEW 1: 3pace System Notifications (Chat-Only, NO Mail Reply!)   */}
         {/* ================================================================ */}
         {selectedKey === "3pace-system" ? (
-          <div className="relative flex h-full min-w-0 flex-1 flex-col overflow-hidden">
-            {/* Floating Header */}
-            <div className="pointer-events-none absolute top-3 right-4 left-4 z-20 flex items-center justify-center">
-              <div
-                className="pointer-events-auto inline-flex items-center gap-2 rounded-full bg-white/92 py-1 pr-3.5 pl-1.5 shadow-sm backdrop-blur-md"
-                style={{ border: "0.5px solid var(--edge-hairline)" }}
-              >
-                <ThreePaceSystemMark size={24} />
-                <span className="text-[13px] font-semibold text-[var(--ink-primary)]">
-                  3pace 系统通知
-                </span>
-                <span className="text-[11px] text-[var(--ink-muted)]">
-                  仅内部协作 · 不对外发邮件
-                </span>
-              </div>
-            </div>
-
-            {/* System Notification Stream + Internal @Bot Discussion */}
-            <div className="flex-1 overflow-y-auto px-6 pt-16 pb-6">
-              <div className="mx-auto flex max-w-[760px] flex-col gap-4">
+          <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+            <div
+              ref={streamScrollRef}
+              onScroll={handleStreamScroll}
+              className="flex-1 overflow-y-auto px-6 pt-5 pb-6"
+            >
+              <div ref={streamContentRef} className="mx-auto flex max-w-[760px] flex-col gap-4">
                 {systemNotifications.length === 0 ? (
                   <div className="py-12 text-center text-[13px] text-[var(--ink-muted)]">
                     暂无系统通知
@@ -1595,7 +2623,7 @@ export function ChatMailShell() {
                         <div className="mt-0.5 shrink-0">
                           <ThreePaceSystemMark size={28} />
                         </div>
-                        <div className="min-w-0 flex-1 max-w-[640px]">
+                        <div className="min-w-0 max-w-[640px] flex-1">
                           <div className="mb-1 flex items-center gap-2 px-1">
                             <span className="text-[11.5px] font-semibold text-[var(--ink-primary)]">
                               3pace 系统
@@ -1634,741 +2662,115 @@ export function ChatMailShell() {
                   })
                 )}
 
-                {/* Internal @Bot Discussion inside 3pace System channel */}
                 {systemCollabEntries.map((entry) => {
                   const botObj =
                     availableBots.find((b) => b.id === entry.botId || b.name === entry.botName) ??
                     defaultBot;
-                  if (entry.kind === "user_note") {
-                    return (
-                      <div key={entry.id} className="flex flex-col items-end gap-1">
-                        <div
-                          className="max-w-[74%] rounded-[16px] rounded-br-[5px] px-3.5 py-2.5 text-[13px] leading-[1.65]"
-                          style={{
-                            background: "#F4F4F5",
-                            border: "1px dashed rgba(15, 23, 42, 0.16)",
-                            color: "#18181B",
-                          }}
-                        >
-                          <div className="whitespace-pre-wrap break-words">{entry.content}</div>
-                          <div className="mt-1 flex items-center justify-end gap-1.5 text-[10px] text-[#71717A]">
-                            <Lock size={9.5} />
-                            <span>内部协作</span>
-                            <span>·</span>
-                            <span>{formatTimeShort(entry.timestampMs)}</span>
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  }
                   return (
-                    <div key={entry.id} className="flex items-start gap-2.5">
-                      <div className="mt-0.5 shrink-0">
-                        {botObj ? <BotAvatar bot={botObj} size={28} state="idle" /> : <ThreePaceSystemMark size={28} />}
-                      </div>
-                      <div className="min-w-0 max-w-[640px] flex-1">
-                        <div className="mb-1 flex items-center gap-1.5 px-1">
-                          <span className="text-[11.5px] font-semibold text-[var(--ink-primary)]">
-                            {entry.botName || botObj?.name || "Celine"}
-                          </span>
-                          <span className="rounded-full bg-[#F4F4F5] px-1.5 py-0.5 text-[10px] text-[#71717A]">
-                            内部协作 · 不对外发送
-                          </span>
-                        </div>
-                        <div
-                          className="rounded-[16px] rounded-tl-[5px] px-4 py-3 text-[13px] leading-[1.65]"
-                          style={{
-                            background: "#F4F4F5",
-                            border: "1px dashed rgba(15, 23, 42, 0.16)",
-                          }}
-                        >
-                          <Markdown text={entry.content} />
-                        </div>
-                      </div>
-                    </div>
+                    <CollabBubbleItem
+                      key={entry.id}
+                      entry={entry}
+                      botObj={botObj}
+                      draftEdit={draftEdits[entry.id]}
+                      isSendingDraft={sendingDraftId === entry.id}
+                      allAccountOptions={allAccountOptions}
+                      onUpdateDraftEdit={handleUpdateDraftEdit}
+                      onSendDraft={handleSendDraftBubble}
+                    />
                   );
                 })}
-                <div ref={streamEndRef} />
               </div>
             </div>
 
-            {/* Bottom Chat-Only Composer for 3pace System (NO Mail Reply!) */}
-            <div className="shrink-0 px-6 pt-1 pb-5">
-              <div className="mx-auto max-w-[760px]">
-                <div
-                  className="relative rounded-[20px] bg-white px-3.5 pt-2.5 pb-2.5"
-                  style={{
-                    border: "0.5px solid var(--edge-strong, rgba(15, 23, 42, 0.14))",
-                    boxShadow: "0 4px 20px rgba(15, 23, 42, 0.04)",
-                  }}
-                >
-                  {mentionOpen && availableBots.length > 0 && (
-                    <div
-                      className="absolute bottom-full left-3 mb-2 max-h-[200px] w-[220px] overflow-y-auto rounded-xl bg-white p-1.5 shadow-lg"
-                      style={{ border: "0.5px solid var(--edge-hairline)" }}
-                    >
-                      <div className="px-2 py-1 text-[10.5px] font-medium text-[var(--ink-muted)]">
-                        选择要 @ 的 Bot
-                      </div>
-                      {availableBots.slice(0, 12).map((b) => (
-                        <button
-                          key={b.id}
-                          type="button"
-                          onClick={() => {
-                            setSelectedBotId(b.id);
-                            setComposerText((prev) =>
-                              prev.endsWith("@") ? `${prev}${b.name} ` : `${prev}@${b.name} `,
-                            );
-                            setMentionOpen(false);
-                          }}
-                          className="flex w-full cursor-pointer items-center gap-2 rounded-lg border-0 bg-transparent px-2 py-1.5 text-left text-[12px] hover:bg-[#F4F4F5]"
-                        >
-                          <BotAvatar bot={b} size={20} state="idle" />
-                          <span className="truncate font-medium text-[#18181B]">{b.name}</span>
-                        </button>
-                      ))}
-                    </div>
-                  )}
-
-                  <textarea
-                    rows={2}
-                    value={composerText}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setComposerText(val);
-                      if (val.endsWith("@")) setMentionOpen(true);
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && !e.shiftKey) {
-                        e.preventDefault();
-                        void handleSendComposer(false);
-                      }
-                    }}
-                    placeholder={`在系统通知流里 @${activeBot?.name ?? "Celine"} 讨论或安排处理…（仅内部聊天，无外部回复）`}
-                    className="w-full resize-none border-0 bg-transparent text-[13.5px] leading-[1.6] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
-                  />
-
-                  <div className="mt-1 flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => setMentionOpen((v) => !v)}
-                        className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full bg-[#F4F4F5] px-2.5 text-[11.5px] font-medium text-[#3F3F46] hover:bg-[#E4E4E7]"
-                        style={{ border: "none" }}
-                      >
-                        <span>@ {activeBot?.name ?? "Celine"}</span>
-                      </button>
-                      <span className="text-[11px] text-[var(--ink-muted)]">
-                        系统通知区仅限内部协作
-                      </span>
-                    </div>
-
-                    <button
-                      type="button"
-                      disabled={sending || !composerText.trim()}
-                      onClick={() => void handleSendComposer(false)}
-                      title="发送内部消息"
-                      className="tp-press inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border-0 transition-colors"
-                      style={{
-                        background: sending || !composerText.trim() ? "#e4e4e7" : "#18181b",
-                        color: sending || !composerText.trim() ? "#a1a1aa" : "#ffffff",
-                      }}
-                    >
-                      {sending ? <Loader2 size={14} className="animate-spin" /> : <ArrowUp size={15} strokeWidth={2.2} />}
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </div>
+            <MailComposer
+              selectedKey={selectedKey}
+              isSystemChannel
+              defaultSubject=""
+              defaultAccountKey="gmail"
+              allAccountOptions={allAccountOptions}
+              availableBots={availableBots}
+              defaultBot={defaultBot}
+              sending={sending}
+              sendFeedback={null}
+              onSubmit={handleSubmitComposer}
+            />
           </div>
         ) : activeConversation ? (
           /* ================================================================ */
           /* VIEW 2: Hosted Mail Conversation (HTML Bubbles + @Bot Drafts!)   */
           /* ================================================================ */
-          <div className="relative flex h-full min-w-0 flex-1 flex-col overflow-hidden">
-            {/* Floating Top Bar: Sender Pill + One-Click "全部 | 仅邮件往来" Filter */}
-            <div className="pointer-events-none absolute top-3 right-4 left-4 z-20 flex items-center justify-between gap-2">
-              <div className="w-[140px]" />
+          <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+            <div
+              ref={streamScrollRef}
+              onScroll={handleStreamScroll}
+              className="flex-1 overflow-y-auto px-6 pt-5 pb-6"
+            >
+              <div ref={streamContentRef} className="mx-auto flex max-w-[960px] flex-col gap-5">
+                {hiddenEarlierCount > 0 && (
+                  <div className="flex justify-center pb-1">
+                    <button
+                      type="button"
+                      onClick={handleLoadEarlierMessages}
+                      className="tp-press inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-[#F4F4F5] px-4 py-1.5 text-[12px] font-medium text-[#3F3F46] hover:bg-[#E4E4E7] hover:text-[#18181B]"
+                      style={{ border: "0.5px solid var(--edge-hairline)" }}
+                    >
+                      加载更早的 {hiddenEarlierCount} 条消息
+                    </button>
+                  </div>
+                )}
 
-              <div
-                className="pointer-events-auto inline-flex max-w-[52%] items-center gap-2 rounded-full bg-white/92 py-1 pr-3.5 pl-1.5 shadow-sm backdrop-blur-md"
-                style={{ border: "0.5px solid var(--edge-hairline)" }}
-              >
-                <MailSenderAvatar
-                  email={activeConversation.senderEmail}
-                  name={activeConversation.senderName}
-                  avatarUrl={activeConversation.avatarUrl}
-                  size={24}
-                />
-                <span className="truncate text-[13px] font-semibold text-[var(--ink-primary)]">
-                  {activeConversation.senderEmail}
-                </span>
-                <span className="shrink-0 rounded-full bg-[#F4F4F5] px-1.5 py-0.5 text-[10px] font-medium text-[#52525B]">
-                  {activeConversation.accountLabel}
-                </span>
-              </div>
-
-              <div className="pointer-events-auto flex items-center gap-1.5">
-                {/* One-click filter toggle: 全部 | 仅邮件往来 */}
-                <div
-                  className="inline-flex items-center rounded-full bg-white/92 p-0.5 shadow-xs backdrop-blur-md"
-                  style={{ border: "0.5px solid var(--edge-hairline)" }}
-                >
-                  <button
-                    type="button"
-                    onClick={() => setStreamFilter("all")}
-                    className="cursor-pointer rounded-full border-0 px-2.5 py-1 text-[11px] font-medium transition-colors"
-                    style={{
-                      background: streamFilter === "all" ? "#18181B" : "transparent",
-                      color: streamFilter === "all" ? "#FFFFFF" : "#71717A",
-                    }}
-                  >
-                    全部
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setStreamFilter("mail_only")}
-                    className="inline-flex cursor-pointer items-center gap-1 rounded-full border-0 px-2.5 py-1 text-[11px] font-medium transition-colors"
-                    style={{
-                      background: streamFilter === "mail_only" ? "#18181B" : "transparent",
-                      color: streamFilter === "mail_only" ? "#FFFFFF" : "#71717A",
-                    }}
-                  >
-                    <Filter size={10} />
-                    仅邮件往来
-                  </button>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={() => void handleDeleteConversation()}
-                  title="删除此发件人邮件"
-                  className="tp-press inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-white/90 text-[var(--ink-muted)] hover:text-red-600"
-                  style={{ border: "0.5px solid var(--edge-hairline)" }}
-                >
-                  <Trash2 size={13.5} />
-                </button>
-              </div>
-            </div>
-
-            {/* Unified Chronological Stream (External HTML Emails + Internal @Bot Collab + Editable AI Drafts) */}
-            <div className="flex-1 overflow-y-auto px-6 pt-16 pb-6">
-              <div className="mx-auto flex max-w-[960px] flex-col gap-5">
-                {unifiedStream.map((node, idx) => {
-                  /* -------- 1. EXTERNAL EMAIL BUBBLES -------- */
+                {visibleStream.map((node, idx) => {
                   if (node.kind === "email") {
-                    const parsed = parseEmailBody(
-                      node.rawBody,
-                      node.rawHtml,
-                      node.fromEmail,
-                      node.subject,
-                    );
-                    const hasHtml = Boolean(parsed.htmlDoc);
-                    const showHtml = hasHtml && !forcePlainByBubble[node.id];
-                    const fullPlainText = [parsed.mainText, parsed.quotedText].filter(Boolean).join("\n\n");
-                    const prevNode = idx > 0 ? unifiedStream[idx - 1] : null;
+                    const prevNode = idx > 0 ? visibleStream[idx - 1] : null;
                     const prevSubject = prevNode?.kind === "email" ? prevNode.subject : null;
-                    const showSubjectChip = node.subject && node.subject !== prevSubject;
-
-                    if (node.isSent) {
-                      return (
-                        <div key={node.id} className="flex flex-col items-end gap-1">
-                          <div
-                            className="max-w-[76%] rounded-[16px] rounded-br-[5px] px-3.5 py-2.5 text-[13.5px] leading-[1.65]"
-                            style={{
-                              background: "#dcfce7",
-                              color: "#111315",
-                            }}
-                          >
-                            {node.subject && (
-                              <div className="mb-1 text-[11px] font-semibold text-emerald-900/70">
-                                {node.subject}
-                              </div>
-                            )}
-                            <div className="whitespace-pre-wrap break-words">
-                              {fullPlainText || node.rawBody}
-                            </div>
-                            <div className="mt-1.5 flex items-center justify-end gap-1.5 text-[10.5px] text-emerald-900/60">
-                              <Check size={10.5} />
-                              <span>已发送邮件</span>
-                              <span>·</span>
-                              <span>{node.accountLabel}</span>
-                              <span>·</span>
-                              <span>{formatTimeShort(node.timestampMs)}</span>
-                            </div>
-                          </div>
-                        </div>
-                      );
-                    }
-
+                    const eagerHtml = idx >= visibleStream.length - 3;
                     return (
-                      <div key={node.id} className="flex items-end gap-2.5">
-                        <div className="mb-0.5 shrink-0">
-                          <MailSenderAvatar
-                            email={node.fromEmail}
-                            name={node.fromName}
-                            avatarUrl={activeConversation.avatarUrl}
-                            size={28}
-                          />
-                        </div>
-
-                        <div
-                          className="min-w-0 flex-1"
-                          style={{ maxWidth: showHtml ? "min(860px, 96%)" : "min(760px, 92%)" }}
-                        >
-                          <div className="mb-1 flex items-center justify-between gap-2 px-1">
-                            <div className="flex min-w-0 items-center gap-2">
-                              <span className="truncate text-[11.5px] font-medium text-[var(--ink-muted)]">
-                                {node.fromName}
-                              </span>
-                              {showSubjectChip && (
-                                <span className="truncate text-[11px] text-[var(--ink-muted)] opacity-80">
-                                  · {node.subject}
-                                </span>
-                              )}
-                            </div>
-                            {hasHtml && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setForcePlainByBubble((p) => ({ ...p, [node.id]: !p[node.id] }))
-                                }
-                                className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full border-0 bg-transparent px-1.5 py-0.5 text-[10.5px] text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
-                              >
-                                <Code2 size={10.5} />
-                                <span>{showHtml ? "切纯文字" : "看原文"}</span>
-                              </button>
-                            )}
-                          </div>
-
-                          <div
-                            className="overflow-hidden rounded-[16px] rounded-bl-[5px] bg-white"
-                            style={{
-                              border: "0.5px solid var(--edge-hairline)",
-                              boxShadow: "0 2px 10px rgba(15, 23, 42, 0.03)",
-                            }}
-                          >
-                            {showHtml && parsed.htmlDoc ? (
-                              <HtmlEmailBubbleFrame html={parsed.htmlDoc} id={node.id} />
-                            ) : (
-                              <div className="px-4 py-3 text-[13.5px] leading-[1.7] text-[var(--ink-primary)]">
-                                {fullPlainText ? (
-                                  <Markdown text={fullPlainText} />
-                                ) : (
-                                  <span className="text-[var(--ink-muted)]">（无正文内容）</span>
-                                )}
-                              </div>
-                            )}
-
-                            <div
-                              className="flex items-center justify-between px-3.5 py-1.5 text-[10.5px] text-[var(--ink-muted)]"
-                              style={{ borderTop: "0.5px solid rgba(15, 23, 42, 0.04)" }}
-                            >
-                              <span className="truncate">{node.subject}</span>
-                              <span className="tp-tabular shrink-0">
-                                {formatTimeShort(node.timestampMs)}
-                              </span>
-                            </div>
-                          </div>
-                        </div>
-                      </div>
+                      <EmailBubbleItem
+                        key={node.id}
+                        node={node}
+                        prevSubject={prevSubject}
+                        senderAvatarUrl={activeConversation.avatarUrl}
+                        forcePlain={Boolean(forcePlainByBubble[node.id])}
+                        eagerHtml={eagerHtml}
+                        onToggleForcePlain={handleToggleForcePlain}
+                        onHtmlHeightChange={handleHtmlHeightChange}
+                      />
                     );
                   }
 
-                  /* -------- 2. INTERNAL @BOT COLLABORATION & AI DRAFT BUBBLES -------- */
                   const entry = node.entry;
                   const botObj =
                     availableBots.find((b) => b.id === entry.botId || b.name === entry.botName) ??
                     defaultBot;
-
-                  // 2A. User's internal note (cool-gray dashed bubble, clearly NOT sent externally)
-                  if (entry.kind === "user_note") {
-                    return (
-                      <div key={entry.id} className="flex flex-col items-end gap-1">
-                        <div
-                          className="max-w-[74%] rounded-[16px] rounded-br-[5px] px-3.5 py-2.5 text-[13px] leading-[1.65]"
-                          style={{
-                            background: "#F4F4F5",
-                            border: "1px dashed rgba(15, 23, 42, 0.16)",
-                            color: "#18181B",
-                          }}
-                        >
-                          <div className="whitespace-pre-wrap break-words">{entry.content}</div>
-                          <div className="mt-1 flex items-center justify-end gap-1.5 text-[10px] text-[#71717A]">
-                            <Lock size={9.5} />
-                            <span>内部讨论 · 未发给对方</span>
-                            <span>·</span>
-                            <span>{formatTimeShort(entry.timestampMs)}</span>
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  }
-
-                  // 2B. Editable AI Draft Bubble (Bot-attributed, inline editable + 1-click Send!)
-                  if (entry.kind === "bot_draft" && entry.draft) {
-                    const edited = draftEdits[entry.id] ?? {
-                      subject: entry.draft.subject,
-                      body: entry.draft.body,
-                      fromAccount: entry.draft.fromAccount,
-                    };
-                    const isSendingThis = sendingDraftId === entry.id;
-
-                    return (
-                      <div key={entry.id} className="flex items-start gap-2.5">
-                        <div className="mt-0.5 shrink-0">
-                          {botObj ? (
-                            <BotAvatar bot={botObj} size={28} state="idle" />
-                          ) : (
-                            <ThreePaceSystemMark size={28} />
-                          )}
-                        </div>
-                        <div className="min-w-0 max-w-[650px] flex-1">
-                          <div className="mb-1 flex items-center gap-1.5 px-1">
-                            <span className="text-[11.5px] font-semibold text-[#18181B]">
-                              {entry.botName || botObj?.name || "Celine"}
-                            </span>
-                            <span className="inline-flex items-center gap-1 rounded-full bg-[#F4F4F5] px-2 py-0.5 text-[10px] font-medium text-[#52525B]">
-                              <Sparkles size={9.5} />
-                              邮件草稿 · 可直接修改后发送
-                            </span>
-                          </div>
-
-                          <div
-                            className="overflow-hidden rounded-[16px] rounded-tl-[5px] bg-white"
-                            style={{
-                              border: "1px dashed rgba(24, 24, 27, 0.24)",
-                              boxShadow: "0 4px 16px rgba(15, 23, 42, 0.04)",
-                            }}
-                          >
-                            {/* Draft Meta Header */}
-                            <div
-                              className="flex flex-col gap-1.5 bg-[#FAFAFA] px-3.5 py-2.5 text-[12px]"
-                              style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
-                            >
-                              <div className="flex items-center justify-between gap-2">
-                                <div className="flex items-center gap-2 text-[#71717A]">
-                                  <span>发件箱</span>
-                                  <select
-                                    value={edited.fromAccount}
-                                    onChange={(e) =>
-                                      setDraftEdits((p) => ({
-                                        ...p,
-                                        [entry.id]: { ...edited, fromAccount: e.target.value },
-                                      }))
-                                    }
-                                    className="rounded-md border border-[#E4E4E7] bg-white px-2 py-0.5 text-[11.5px] font-medium text-[#18181B] outline-none"
-                                  >
-                                    {allAccountOptions.map((opt) => (
-                                      <option key={opt.key} value={opt.label}>
-                                        {opt.label}
-                                      </option>
-                                    ))}
-                                  </select>
-                                </div>
-                                <span className="truncate text-[11px] text-[#71717A]">
-                                  收件人：{entry.draft.to}
-                                </span>
-                              </div>
-                              <div className="flex items-center gap-2">
-                                <span className="shrink-0 text-[#71717A]">主题</span>
-                                <input
-                                  value={edited.subject}
-                                  onChange={(e) =>
-                                    setDraftEdits((p) => ({
-                                      ...p,
-                                      [entry.id]: { ...edited, subject: e.target.value },
-                                    }))
-                                  }
-                                  className="min-w-0 flex-1 border-0 bg-transparent text-[12.5px] font-medium text-[#18181B] outline-none"
-                                />
-                              </div>
-                            </div>
-
-                            {/* Inline Editable Draft Body */}
-                            <div className="px-3.5 py-2.5">
-                              <textarea
-                                rows={6}
-                                value={edited.body}
-                                onChange={(e) =>
-                                  setDraftEdits((p) => ({
-                                    ...p,
-                                    [entry.id]: { ...edited, body: e.target.value },
-                                  }))
-                                }
-                                className="w-full resize-y border-0 bg-transparent text-[13px] leading-[1.65] text-[#18181B] outline-none"
-                              />
-                            </div>
-
-                            {/* Draft Footer: 1-Click Send */}
-                            <div
-                              className="flex items-center justify-between bg-[#FAFAFA] px-3.5 py-2"
-                              style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
-                            >
-                              <span className="text-[11px] text-[#71717A]">
-                                发出后将转为右侧绿色「已发送邮件」气泡
-                              </span>
-                              <button
-                                type="button"
-                                disabled={isSendingThis || !edited.body.trim()}
-                                onClick={() => void handleSendDraftBubble(entry)}
-                                className="tp-press inline-flex cursor-pointer items-center gap-1.5 rounded-full border-0 px-3.5 py-1.5 text-[12px] font-medium text-white transition-colors"
-                                style={{
-                                  background: isSendingThis ? "#71717A" : "#18181B",
-                                }}
-                              >
-                                {isSendingThis ? (
-                                  <Loader2 size={12} className="animate-spin" />
-                                ) : (
-                                  <Send size={11.5} />
-                                )}
-                                <span>{isSendingThis ? "发送中…" : "一键发送邮件"}</span>
-                              </button>
-                            </div>
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  }
-
-                  // 2C. Bot Normal Internal Discussion Reply
                   return (
-                    <div key={entry.id} className="flex items-start gap-2.5">
-                      <div className="mt-0.5 shrink-0">
-                        {botObj ? (
-                          <BotAvatar bot={botObj} size={28} state="idle" />
-                        ) : (
-                          <ThreePaceSystemMark size={28} />
-                        )}
-                      </div>
-                      <div className="min-w-0 max-w-[640px] flex-1">
-                        <div className="mb-1 flex items-center gap-1.5 px-1">
-                          <span className="text-[11.5px] font-semibold text-[#18181B]">
-                            {entry.botName || botObj?.name || "Celine"}
-                          </span>
-                          <span className="rounded-full bg-[#F4F4F5] px-1.5 py-0.5 text-[10px] text-[#71717A]">
-                            内部协作 · 不对外发送
-                          </span>
-                          <span className="tp-tabular text-[10.5px] text-[var(--ink-muted)]">
-                            {formatTimeShort(entry.timestampMs)}
-                          </span>
-                        </div>
-                        <div
-                          className="rounded-[16px] rounded-tl-[5px] px-4 py-3 text-[13px] leading-[1.65]"
-                          style={{
-                            background: "#F4F4F5",
-                            border: "1px dashed rgba(15, 23, 42, 0.16)",
-                          }}
-                        >
-                          <Markdown text={entry.content} />
-                        </div>
-                      </div>
-                    </div>
+                    <CollabBubbleItem
+                      key={entry.id}
+                      entry={entry}
+                      botObj={botObj}
+                      draftEdit={draftEdits[entry.id]}
+                      isSendingDraft={sendingDraftId === entry.id}
+                      allAccountOptions={allAccountOptions}
+                      onUpdateDraftEdit={handleUpdateDraftEdit}
+                      onSendDraft={handleSendDraftBubble}
+                    />
                   );
                 })}
-                <div ref={streamEndRef} />
               </div>
             </div>
 
-            {/* Bottom 3pace Chat Composer — Default = Safe Internal @Bot Collab! */}
-            <div className="shrink-0 px-6 pt-1 pb-5">
-              <div className="mx-auto max-w-[780px]">
-                {sendFeedback && (
-                  <div
-                    className="mb-2 inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11.5px]"
-                    style={{
-                      background: sendFeedback.ok ? "#ecfdf5" : "#fef2f2",
-                      color: sendFeedback.ok ? "#047857" : "#b91c1c",
-                    }}
-                  >
-                    {sendFeedback.ok && <Check size={12} />}
-                    <span>{sendFeedback.text}</span>
-                  </div>
-                )}
-
-                <div
-                  className="relative rounded-[20px] bg-white px-3.5 pt-2.5 pb-2.5"
-                  style={{
-                    border:
-                      composerMode === "direct_mail"
-                        ? "1px solid #18181B"
-                        : "0.5px solid var(--edge-strong, rgba(15, 23, 42, 0.14))",
-                    boxShadow: "0 4px 20px rgba(15, 23, 42, 0.04)",
-                  }}
-                >
-                  {/* @Bot Mention Picker Popover */}
-                  {mentionOpen && availableBots.length > 0 && (
-                    <div
-                      className="absolute bottom-full left-3 mb-2 max-h-[210px] w-[220px] overflow-y-auto rounded-xl bg-white p-1.5 shadow-lg"
-                      style={{ border: "0.5px solid var(--edge-hairline)" }}
-                    >
-                      <div className="px-2 py-1 text-[10.5px] font-medium text-[var(--ink-muted)]">
-                        选择要 @ 的 Bot（内部协作）
-                      </div>
-                      {availableBots.slice(0, 12).map((b) => (
-                        <button
-                          key={b.id}
-                          type="button"
-                          onClick={() => {
-                            setSelectedBotId(b.id);
-                            setComposerMode("collab");
-                            setComposerText((prev) =>
-                              prev.endsWith("@") ? `${prev}${b.name} ` : `${prev}@${b.name} `,
-                            );
-                            setMentionOpen(false);
-                          }}
-                          className="flex w-full cursor-pointer items-center gap-2 rounded-lg border-0 bg-transparent px-2 py-1.5 text-left text-[12px] hover:bg-[#F4F4F5]"
-                        >
-                          <BotAvatar bot={b} size={20} state="idle" />
-                          <span className="truncate font-medium text-[#18181B]">{b.name}</span>
-                        </button>
-                      ))}
-                    </div>
-                  )}
-
-                  {/* Direct Mail Header (Account Selector + Subject) */}
-                  {composerMode === "direct_mail" && (
-                    <div
-                      className="mb-2 flex flex-wrap items-center gap-2 pb-2 text-[12px]"
-                      style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
-                    >
-                      <span className="shrink-0 text-[var(--ink-muted)]">发件箱</span>
-                      <select
-                        value={selectedSendAccount}
-                        onChange={(e) => setSelectedSendAccount(e.target.value)}
-                        className="rounded-md border border-[#E4E4E7] bg-[#FAFAFA] px-2 py-0.5 text-[11.5px] font-medium text-[#18181B] outline-none"
-                      >
-                        {allAccountOptions.map((opt) => (
-                          <option key={opt.key} value={opt.key}>
-                            {opt.label}
-                          </option>
-                        ))}
-                      </select>
-                      <span className="text-[#D4D4D8]">|</span>
-                      <button
-                        type="button"
-                        onClick={() => setShowSubjectRow((v) => !v)}
-                        className="cursor-pointer border-0 bg-transparent p-0 text-[11.5px] text-[var(--ink-muted)] hover:text-[#18181B]"
-                      >
-                        主题：{customSubject || "(编辑主题)"}
-                      </button>
-                      {showSubjectRow && (
-                        <input
-                          value={customSubject}
-                          onChange={(e) => setCustomSubject(e.target.value)}
-                          className="w-full rounded-md border border-[#E4E4E7] bg-[#FAFAFA] px-2 py-1 text-[12px] text-[#18181B] outline-none"
-                        />
-                      )}
-                    </div>
-                  )}
-
-                  <textarea
-                    rows={2}
-                    value={composerText}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setComposerText(val);
-                      if (val.endsWith("@") && composerMode === "collab") setMentionOpen(true);
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && !e.shiftKey) {
-                        e.preventDefault();
-                        void handleSendComposer(false);
-                      }
-                    }}
-                    placeholder={
-                      composerMode === "collab"
-                        ? `@${activeBot?.name ?? "Celine"} 讨论这封邮件，或让他帮你拟回复草稿…（仅内部协作，不会发给 ${activeConversation.senderEmail}）`
-                        : `直接回复邮件给 ${activeConversation.senderEmail}…`
-                    }
-                    className="w-full resize-none border-0 bg-transparent text-[13.5px] leading-[1.6] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
-                  />
-
-                  <div className="mt-1.5 flex items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {/* Safe Mode Switcher: 内部协作 (@Bot) | 直接回邮件 */}
-                      <div
-                        className="inline-flex items-center rounded-full bg-[#F4F4F5] p-0.5"
-                        style={{ border: "0.5px solid var(--edge-hairline)" }}
-                      >
-                        <button
-                          type="button"
-                          onClick={() => setComposerMode("collab")}
-                          className="inline-flex cursor-pointer items-center gap-1 rounded-full border-0 px-2.5 py-1 text-[11px] font-medium transition-colors"
-                          style={{
-                            background: composerMode === "collab" ? "#FFFFFF" : "transparent",
-                            color: composerMode === "collab" ? "#18181B" : "#71717A",
-                            boxShadow:
-                              composerMode === "collab"
-                                ? "0 1px 2px rgba(15, 23, 42, 0.08)"
-                                : "none",
-                          }}
-                        >
-                          <MessageSquare size={10.5} />
-                          内部协作 (@Bot)
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setComposerMode("direct_mail")}
-                          className="inline-flex cursor-pointer items-center gap-1 rounded-full border-0 px-2.5 py-1 text-[11px] font-medium transition-colors"
-                          style={{
-                            background: composerMode === "direct_mail" ? "#18181B" : "transparent",
-                            color: composerMode === "direct_mail" ? "#FFFFFF" : "#71717A",
-                          }}
-                        >
-                          <Mail size={10.5} />
-                          直接回邮件
-                        </button>
-                      </div>
-
-                      {composerMode === "collab" && (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => setMentionOpen((v) => !v)}
-                            className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full border-0 bg-[#F4F4F5] px-2.5 text-[11px] font-medium text-[#3F3F46] hover:bg-[#E4E4E7]"
-                          >
-                            @ {activeBot?.name ?? "Celine"}
-                          </button>
-                          <button
-                            type="button"
-                            disabled={sending}
-                            onClick={() => void handleSendComposer(true)}
-                            className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full border-0 bg-[#F4F4F5] px-2.5 text-[11px] font-medium text-[#18181B] hover:bg-[#E4E4E7]"
-                          >
-                            <Sparkles size={11} />
-                            让 AI 拟草稿
-                          </button>
-                        </>
-                      )}
-                    </div>
-
-                    <button
-                      type="button"
-                      disabled={sending || !composerText.trim()}
-                      onClick={() => void handleSendComposer(false)}
-                      title={composerMode === "direct_mail" ? "对外发送邮件" : "发送内部协作消息"}
-                      className="tp-press inline-flex h-8 cursor-pointer items-center justify-center gap-1 rounded-full border-0 px-3 text-[12px] font-medium transition-colors"
-                      style={{
-                        background: sending || !composerText.trim() ? "#e4e4e7" : "#18181b",
-                        color: sending || !composerText.trim() ? "#a1a1aa" : "#ffffff",
-                      }}
-                    >
-                      {sending ? (
-                        <Loader2 size={13} className="animate-spin" />
-                      ) : composerMode === "direct_mail" ? (
-                        <>
-                          <Send size={11.5} />
-                          <span>发邮件</span>
-                        </>
-                      ) : (
-                        <ArrowUp size={15} strokeWidth={2.2} />
-                      )}
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </div>
+            <MailComposer
+              selectedKey={selectedKey}
+              isSystemChannel={false}
+              senderEmail={activeConversation.senderEmail}
+              defaultSubject={defaultComposerSubject}
+              defaultAccountKey={activeConversation.accountKey}
+              allAccountOptions={allAccountOptions}
+              availableBots={availableBots}
+              defaultBot={defaultBot}
+              sending={sending}
+              sendFeedback={sendFeedback}
+              onSubmit={handleSubmitComposer}
+            />
           </div>
         ) : (
           <div className="flex flex-1 items-center justify-center text-[13px] text-[var(--ink-muted)]">

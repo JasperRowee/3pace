@@ -2211,6 +2211,7 @@ export interface ArenaV2Session {
   runs: Record<string, ArenaContestantRunState>;
   judgeStatuses: Record<string, "pending" | "judging" | "done" | "failed">;
   scores: ArenaJudgeScore[];
+  excludeFromRanking?: boolean;
 }
 
 export interface TtsVoiceOption {

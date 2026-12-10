@@ -11,6 +11,7 @@ import {
 import type {
   ArenaHubData,
   ArenaInitialSnapshot,
+  ArenaSession,
   ArenaWorkflowConfig,
   EffortLevel,
   ExecutionStyle,
@@ -397,6 +398,65 @@ export function tierBadgeMeta(priceTier?: string | null): { code: string; label:
   }
 }
 
+export interface LocalArenaModelStat {
+  matches: number;
+  wins: number;
+  avgScore: number | null;
+}
+
+/**
+ * Compute per-model local Arena stats from revealed sessions,
+ * strictly excluding any match with `excludeFromRanking === true`.
+ */
+export function computeArenaModelStats(sessions: ArenaSession[]): Map<string, LocalArenaModelStat> {
+  const acc = new Map<string, { matches: number; wins: number; scoreSum: number; scoreCount: number }>();
+  for (const session of sessions) {
+    if (session.excludeFromRanking === true) continue;
+    if (session.phase !== "revealed") continue;
+    if (!Array.isArray(session.contestants) || session.contestants.length === 0) continue;
+
+    const scoreMap = new Map<string, number[]>();
+    for (const sc of session.scores ?? []) {
+      if (typeof sc.score !== "number" || !Number.isFinite(sc.score)) continue;
+      const list = scoreMap.get(sc.contestantId) ?? [];
+      list.push(sc.score);
+      scoreMap.set(sc.contestantId, list);
+    }
+
+    let topAvg = -1;
+    const contestantAvgs = session.contestants.map((c) => {
+      const list = scoreMap.get(c.id);
+      const avg = list && list.length > 0 ? list.reduce((a, b) => a + b, 0) / list.length : null;
+      if (avg !== null && avg > topAvg) topAvg = avg;
+      return { contestant: c, avg };
+    });
+
+    for (const { contestant, avg } of contestantAvgs) {
+      const key = contestant.model.toLowerCase();
+      const cur = acc.get(key) ?? { matches: 0, wins: 0, scoreSum: 0, scoreCount: 0 };
+      cur.matches += 1;
+      if (avg !== null) {
+        cur.scoreSum += avg;
+        cur.scoreCount += 1;
+        if (session.contestants.length > 1 && topAvg > 0 && Math.abs(avg - topAvg) < 0.001) {
+          cur.wins += 1;
+        }
+      }
+      acc.set(key, cur);
+    }
+  }
+
+  const out = new Map<string, LocalArenaModelStat>();
+  for (const [key, val] of acc.entries()) {
+    out.set(key, {
+      matches: val.matches,
+      wins: val.wins,
+      avgScore: val.scoreCount > 0 ? Number((val.scoreSum / val.scoreCount).toFixed(1)) : null,
+    });
+  }
+  return out;
+}
+
 export function sortModelsForDomain(
   models: ModelBenchmarkEntry[],
   domain: ScoreboardDomainId,
@@ -589,13 +649,17 @@ export async function stopArenaContestant(
 export async function submitArenaHumanScores(
   sessionId: string,
   scores: Array<{ contestantId: string; score: number; comment?: string }>,
-  opts?: { revealNow?: boolean },
+  opts?: { revealNow?: boolean; excludeFromRanking?: boolean },
 ): Promise<{ ok: boolean; session?: ArenaV2Session; error?: string }> {
   try {
     const res = await fetch(apiUrl(`/api/arena/sessions/${encodeURIComponent(sessionId)}/human-scores`), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ scores, revealNow: opts?.revealNow === true }),
+      body: JSON.stringify({
+        scores,
+        revealNow: opts?.revealNow === true,
+        ...(typeof opts?.excludeFromRanking === "boolean" ? { excludeFromRanking: opts.excludeFromRanking } : {}),
+      }),
     });
     const raw = (await res.json()) as { ok?: boolean; session?: ArenaV2Session; error?: string };
     return { ok: res.ok && raw.ok !== false, session: raw.session, error: raw.error };
@@ -606,15 +670,61 @@ export async function submitArenaHumanScores(
 
 export async function revealArenaSession(
   sessionId: string,
+  opts?: { excludeFromRanking?: boolean },
 ): Promise<{ ok: boolean; session?: ArenaV2Session; error?: string }> {
   try {
     const res = await fetch(apiUrl(`/api/arena/sessions/${encodeURIComponent(sessionId)}/reveal`), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: "{}",
+      body: JSON.stringify(
+        typeof opts?.excludeFromRanking === "boolean" ? { excludeFromRanking: opts.excludeFromRanking } : {},
+      ),
     });
     const raw = (await res.json()) as { ok?: boolean; session?: ArenaV2Session; error?: string };
     return { ok: res.ok && raw.ok !== false, session: raw.session, error: raw.error };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export async function setArenaSessionRankingExclusion(
+  sessionId: string,
+  excludeFromRanking: boolean,
+): Promise<{ ok: boolean; session?: ArenaV2Session; error?: string }> {
+  try {
+    const res = await fetch(apiUrl(`/api/arena/sessions/${encodeURIComponent(sessionId)}/ranking-exclusion`), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ excludeFromRanking }),
+    });
+    const raw = (await res.json()) as { ok?: boolean; session?: ArenaV2Session; error?: string };
+    return { ok: res.ok && raw.ok !== false, session: raw.session, error: raw.error };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export async function deleteArenaSession(sessionId: string): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const res = await fetch(apiUrl(`/api/arena/sessions/${encodeURIComponent(sessionId)}`), {
+      method: "DELETE",
+    });
+    const raw = (await res.json()) as { ok?: boolean; error?: string };
+    return { ok: res.ok && raw.ok !== false, error: raw.error };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export async function abandonArenaSession(sessionId: string): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const res = await fetch(apiUrl(`/api/arena/sessions/${encodeURIComponent(sessionId)}/abandon`), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    const raw = (await res.json()) as { ok?: boolean; error?: string };
+    return { ok: res.ok && raw.ok !== false, error: raw.error };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }

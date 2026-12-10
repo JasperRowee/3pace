@@ -3,7 +3,13 @@ import "./styles.css";
 import { BotAvatar } from "@3pace/ui";
 import type { ArenaV2Session, MausState } from "@3pace/shared";
 import { ArrowRight, History, Swords, Trophy } from "lucide-react";
-import { buildInitialArenaHubData, fetchArenaSession, loadArenaHubData } from "./data";
+import {
+  buildInitialArenaHubData,
+  deleteArenaSession,
+  fetchArenaSession,
+  loadArenaHubData,
+  setArenaSessionRankingExclusion,
+} from "./data";
 import { HistoryModal } from "./HistoryModal";
 import { MatchBattleView } from "./MatchBattleView";
 import { RankingsOverlay } from "./RankingsOverlay";
@@ -84,6 +90,40 @@ export function App({ initialSnapshot }: ArenaLabAppProps = {}) {
         : [session, ...prev.sessions];
       return { ...prev, sessions: nextSessions };
     });
+  };
+
+  const handleDeleteSession = async (sessionId: string): Promise<boolean> => {
+    const res = await deleteArenaSession(sessionId);
+    if (!res.ok) return false;
+    setData((prev) => ({
+      ...prev,
+      sessions: prev.sessions.filter((s) => s.id !== sessionId),
+    }));
+    setSelectedSession((prev) => (prev?.id === sessionId ? null : prev));
+    setResumedSession((prev) => (prev?.id === sessionId ? null : prev));
+    return true;
+  };
+
+  const handleToggleRankingExclusion = async (
+    sessionId: string,
+    excludeFromRanking: boolean,
+  ): Promise<ArenaSession | null> => {
+    const res = await setArenaSessionRankingExclusion(sessionId, excludeFromRanking);
+    if (!res.ok || !res.session) return null;
+    const synced = res.session as unknown as ArenaSession;
+    handleSessionSynced(synced);
+    setSelectedSession((prev) => (prev?.id === sessionId ? synced : prev));
+    return synced;
+  };
+
+  const handleSessionAbandoned = (sessionId: string) => {
+    setData((prev) => ({
+      ...prev,
+      sessions: prev.sessions.filter((s) => s.id !== sessionId),
+    }));
+    setSelectedSession((prev) => (prev?.id === sessionId ? null : prev));
+    setResumedSession(null);
+    setView("lobby");
   };
 
   useEffect(() => {
@@ -171,7 +211,7 @@ export function App({ initialSnapshot }: ArenaLabAppProps = {}) {
   };
 
   const isBattle = view === "battle";
-  const orbitPlayState = isBattle ? "paused" : "running";
+  const orbitPlayState = "running";
 
   return (
     <div className="arena-lab-root pure-white-bg" style={{ display: "flex", flexDirection: "column" }}>
@@ -255,8 +295,8 @@ export function App({ initialSnapshot }: ArenaLabAppProps = {}) {
         ))}
       </div>
 
-      {/* Soft pure-white radial veil in center */}
-      <div className="center-white-veil" />
+      {/* Soft radial veil in center (gentler in active match views so ambient orbits remain cohesive) */}
+      <div className={`center-white-veil ${isBattle ? "is-battle" : ""}`} />
 
       {view === "battle" ? (
         <MatchBattleView
@@ -268,6 +308,7 @@ export function App({ initialSnapshot }: ArenaLabAppProps = {}) {
           initialActiveSession={resumedSession}
           onPromptBankAdded={handlePromptBankAdded}
           onSessionSynced={handleSessionSynced as never}
+          onSessionAbandoned={handleSessionAbandoned}
           onBack={() => {
             setResumedSession(null);
             setView("lobby");
@@ -401,7 +442,7 @@ export function App({ initialSnapshot }: ArenaLabAppProps = {}) {
                 onClick={() => setRankingsOpen(true)}
               >
                 <Trophy size={16} strokeWidth={2} />
-                <span>排名</span>
+                <span>模型排名</span>
               </button>
 
               <button
@@ -423,6 +464,7 @@ export function App({ initialSnapshot }: ArenaLabAppProps = {}) {
       {rankingsOpen && (
         <RankingsOverlay
           models={models}
+          sessions={sessions}
           domainPrefs={data.domainPrefs}
           tierRouting={data.tierRouting}
           onDomainPrefsChange={handleDomainPrefsChange}
@@ -437,6 +479,8 @@ export function App({ initialSnapshot }: ArenaLabAppProps = {}) {
           selectedSession={selectedSession}
           onSelectSession={setSelectedSession}
           onResumeSession={(s) => void handleResumeFromAny(s)}
+          onDeleteSession={handleDeleteSession}
+          onToggleRankingExclusion={handleToggleRankingExclusion}
           onClose={() => setHistoryOpen(false)}
         />
       )}

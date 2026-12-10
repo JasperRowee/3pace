@@ -1195,6 +1195,7 @@ function persistArenaV2Session(
 }
 
 function maybePersistStreamProgress(dataDir: string, session: ArenaV2Session, store: ThreePaceStore): void {
+  if (!isArenaV2SessionAlive(dataDir, session.id)) return;
   const key = arenaV2CacheKey(dataDir, session.id);
   const now = Date.now();
   const last = arenaV2LastStreamPersist.get(key) ?? 0;
@@ -1235,7 +1236,7 @@ export function getArenaV2Session(dataDir: string, id: string): ArenaV2Session |
   return session ? structuredClone(session) : null;
 }
 
-export function deleteArenaV2Session(dataDir: string, id: string): boolean {
+export function deleteArenaV2Session(dataDir: string, id: string, store?: ThreePaceStore): boolean {
   const cleanId = id.trim();
   if (!cleanId) return false;
   const key = arenaV2CacheKey(dataDir, cleanId);
@@ -1276,6 +1277,9 @@ export function deleteArenaV2Session(dataDir: string, id: string): boolean {
   const next = existing.filter((s) => s.id !== cleanId);
   if (next.length === existing.length && !hadLive) return false;
   writePersistedArenaV2Sessions(dataDir, next);
+  if (store) {
+    store.broadcast({ type: "snapshot_updated", reason: "arena_v2_deleted", at: Date.now() });
+  }
   return true;
 }
 
@@ -2899,7 +2903,7 @@ export function submitArenaV2HumanScores(
   store: ThreePaceStore,
   sessionId: string,
   scores: Array<{ contestantId: string; score: number; comment?: string }>,
-  options?: { judgeId?: string; revealNow?: boolean },
+  options?: { judgeId?: string; revealNow?: boolean; excludeFromRanking?: boolean },
 ): ArenaV2Session {
   const session = getMutableArenaV2Session(store.dataDir, sessionId);
   if (!session) {
@@ -2948,6 +2952,9 @@ export function submitArenaV2HumanScores(
   }
 
   session.judgeStatuses[humanJudge.id] = "done";
+  if (typeof options?.excludeFromRanking === "boolean") {
+    session.excludeFromRanking = options.excludeFromRanking;
+  }
 
   const allContestantsSettled = session.contestants.every((c) => {
     const st = session.runs[c.id]?.status;
@@ -2972,13 +2979,34 @@ export function submitArenaV2HumanScores(
   return structuredClone(session);
 }
 
-export function revealArenaV2Session(store: ThreePaceStore, sessionId: string): ArenaV2Session {
+export function revealArenaV2Session(
+  store: ThreePaceStore,
+  sessionId: string,
+  options?: { excludeFromRanking?: boolean },
+): ArenaV2Session {
   const session = getMutableArenaV2Session(store.dataDir, sessionId);
   if (!session) {
     throw new Error(`Arena session not found: ${sessionId}`);
   }
   session.phase = "revealed";
+  if (typeof options?.excludeFromRanking === "boolean") {
+    session.excludeFromRanking = options.excludeFromRanking;
+  }
   persistArenaV2Session(store.dataDir, session, store, "arena_v2_revealed");
+  return structuredClone(session);
+}
+
+export function setArenaV2SessionRankingExclusion(
+  store: ThreePaceStore,
+  sessionId: string,
+  excludeFromRanking: boolean,
+): ArenaV2Session {
+  const session = getMutableArenaV2Session(store.dataDir, sessionId);
+  if (!session) {
+    throw new Error(`Arena session not found: ${sessionId}`);
+  }
+  session.excludeFromRanking = Boolean(excludeFromRanking);
+  persistArenaV2Session(store.dataDir, session, store, "arena_v2_ranking_exclusion");
   return structuredClone(session);
 }
 
@@ -3556,8 +3584,9 @@ export function computeModelLabLeaderboard(store: ThreePaceStore): ModelLabLeade
     });
   }
 
-  // 2. Arena v2 sessions (completed or scored)
+  // 2. Arena v2 sessions (completed or scored, excluding unranked matches)
   for (const session of arenaSessions) {
+    if (session.excludeFromRanking === true) continue;
     if (!Array.isArray(session.contestants) || session.contestants.length === 0) continue;
     const scoreAcc = new Map<string, number[]>();
     for (const js of session.scores ?? []) {

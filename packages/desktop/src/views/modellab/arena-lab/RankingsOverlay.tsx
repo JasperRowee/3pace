@@ -3,6 +3,7 @@ import { BrandLogo } from "../../studio/BrandLogo.tsx";
 import { Check, CheckCircle2, GripVertical, Plus, RotateCcw, Search, X } from "lucide-react";
 import {
   cleanModelDisplayName,
+  computeArenaModelStats,
   resetTierRoutingConfig,
   resolveBrandSlug,
   saveDomainPrefs,
@@ -13,6 +14,7 @@ import {
   vendorBadgeMeta,
 } from "./data";
 import type {
+  ArenaSession,
   ModelBenchmarkEntry,
   ModelDomainPrefs,
   ScoreboardDomainId,
@@ -49,6 +51,7 @@ const ROUTING_TIERS: ReadonlyArray<{
 
 export function RankingsOverlay({
   models,
+  sessions = [],
   domainPrefs,
   tierRouting,
   onDomainPrefsChange,
@@ -56,6 +59,7 @@ export function RankingsOverlay({
   onClose,
 }: {
   models: ModelBenchmarkEntry[];
+  sessions?: ArenaSession[];
   domainPrefs: ModelDomainPrefs;
   tierRouting: TierRoutingConfig;
   onDomainPrefsChange: (next: ModelDomainPrefs) => void;
@@ -83,6 +87,12 @@ export function RankingsOverlay({
   const fullDomainSorted = useMemo(
     () => sortModelsForDomain(models, domain, domainPrefs),
     [models, domain, domainPrefs],
+  );
+
+  const localArenaStats = useMemo(() => computeArenaModelStats(sessions), [sessions]);
+  const rankedMatchCount = useMemo(
+    () => sessions.filter((s) => s.phase === "revealed" && s.excludeFromRanking !== true).length,
+    [sessions],
   );
 
   const sorted = useMemo(() => {
@@ -337,7 +347,7 @@ export function RankingsOverlay({
                   <Check size={12} /> 已同步到本机 3pace
                 </span>
               ) : activeTab === "rankings" ? (
-                `${sorted.length} 个模型 · 支持拖拽微调顺位`
+                `${sorted.length} 个模型${rankedMatchCount > 0 ? ` · 已计入 ${rankedMatchCount} 场实测` : ""} · 支持拖拽微调顺位`
               ) : (
                 `支持同档/跨档拖拽 · 底线 5h ≥ ${default5h}% · 7d ≥ ${default7d}%`
               )}
@@ -598,6 +608,25 @@ export function RankingsOverlay({
                       </div>
 
                       <div style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 11.5, color: "#a1a1aa", flexShrink: 0 }}>
+                        {(() => {
+                          const stat = localArenaStats.get(entry.model.toLowerCase());
+                          if (!stat || stat.matches === 0) return null;
+                          return (
+                            <span
+                              title={`本机计分实测 ${stat.matches} 场 · 胜出 ${stat.wins} 场${stat.avgScore !== null ? ` · 均分 ${stat.avgScore}` : ""}`}
+                              style={{
+                                fontSize: 10.5,
+                                fontWeight: 600,
+                                padding: "1px 7px",
+                                borderRadius: 999,
+                                background: "#f4f4f5",
+                                color: "#3f3f46",
+                              }}
+                            >
+                              实测 {stat.matches}场{stat.avgScore !== null ? ` · ${stat.avgScore}分` : ""}
+                            </span>
+                          );
+                        })()}
                         {entry.contextWindow && <span>{entry.contextWindow}</span>}
                         {typeof entry.pricePer1MUsd === "number" && entry.pricePer1MUsd > 0 && (
                           <span>${entry.pricePer1MUsd}/1M</span>

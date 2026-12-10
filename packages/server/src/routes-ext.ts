@@ -56,6 +56,7 @@ import {
   listArenaV2Sessions,
   listModelLabRuns,
   revealArenaV2Session,
+  setArenaV2SessionRankingExclusion,
   stopArenaV2Contestant,
   submitArenaV2HumanScores,
 } from "./ai/model-lab-arena.ts";
@@ -2807,9 +2808,11 @@ export async function handleExtendedMutationRoute(
         : [];
       const judgeId = typeof body.judgeId === "string" && body.judgeId.trim() ? body.judgeId.trim() : undefined;
       const revealNow = body.revealNow === true || body.reveal === true;
+      const excludeFromRanking = typeof body.excludeFromRanking === "boolean" ? body.excludeFromRanking : undefined;
       const session = submitArenaV2HumanScores(store, arenaHumanScoresParams.id, rawScores, {
         judgeId,
         revealNow,
+        excludeFromRanking,
       });
       return { handled: true, status: 200, payload: { ok: true, session } };
     } catch (err) {
@@ -2822,7 +2825,8 @@ export async function handleExtendedMutationRoute(
   const arenaRevealParams = method === "POST" ? matchPath(pathname, "/api/arena/sessions/:id/reveal") : null;
   if (arenaRevealParams?.id) {
     try {
-      const session = revealArenaV2Session(store, arenaRevealParams.id);
+      const excludeFromRanking = typeof body.excludeFromRanking === "boolean" ? body.excludeFromRanking : undefined;
+      const session = revealArenaV2Session(store, arenaRevealParams.id, { excludeFromRanking });
       return { handled: true, status: 200, payload: { ok: true, session } };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -2831,9 +2835,34 @@ export async function handleExtendedMutationRoute(
     }
   }
 
+  const arenaRankingExclusionParams =
+    method === "POST" || method === "PATCH"
+      ? matchPath(pathname, "/api/arena/sessions/:id/ranking-exclusion")
+      : null;
+  if (arenaRankingExclusionParams?.id) {
+    try {
+      const session = setArenaV2SessionRankingExclusion(
+        store,
+        arenaRankingExclusionParams.id,
+        body.excludeFromRanking === true,
+      );
+      return { handled: true, status: 200, payload: { ok: true, session } };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const status = msg.includes("not found") ? 404 : 400;
+      return { handled: true, status, payload: { ok: false, error: msg } };
+    }
+  }
+
+  const arenaAbandonParams = method === "POST" ? matchPath(pathname, "/api/arena/sessions/:id/abandon") : null;
+  if (arenaAbandonParams?.id) {
+    const deleted = deleteArenaV2Session(store.dataDir, arenaAbandonParams.id, store);
+    return { handled: true, status: 200, payload: { ok: true, id: arenaAbandonParams.id, abandoned: deleted } };
+  }
+
   const delArenaSessionParams = method === "DELETE" ? matchPath(pathname, "/api/arena/sessions/:id") : null;
   if (delArenaSessionParams?.id) {
-    const deleted = deleteArenaV2Session(store.dataDir, delArenaSessionParams.id);
+    const deleted = deleteArenaV2Session(store.dataDir, delArenaSessionParams.id, store);
     if (!deleted) {
       return {
         handled: true,

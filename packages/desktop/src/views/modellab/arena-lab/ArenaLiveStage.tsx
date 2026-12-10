@@ -4,6 +4,7 @@ import type { ArenaV2Session } from "@3pace/shared";
 import {
   AlertTriangle,
   ArrowLeft,
+  Ban,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -21,11 +22,14 @@ import {
   Sparkles,
   Square,
   Terminal,
+  Trophy,
   User,
   Workflow,
+  X,
   XCircle,
 } from "lucide-react";
 import {
+  abandonArenaSession,
   approveArenaContestant,
   cleanModelDisplayName,
   createArenaSession,
@@ -33,6 +37,7 @@ import {
   formatEffortShortLabel,
   resolveBrandSlug,
   revealArenaSession,
+  setArenaSessionRankingExclusion,
   stopArenaContestant,
   submitArenaHumanScores,
   verifySolveCode,
@@ -81,6 +86,7 @@ export function ArenaLiveStage({
   mountedRepoPath,
   customVerifyCmd,
   onSessionUpdated,
+  onSessionAbandoned,
   onBackToSetup,
 }: {
   initialSession: ArenaV2Session;
@@ -90,6 +96,7 @@ export function ArenaLiveStage({
   mountedRepoPath?: string;
   customVerifyCmd?: string;
   onSessionUpdated?: (session: ArenaV2Session) => void;
+  onSessionAbandoned?: (sessionId: string) => void;
   onBackToSetup: () => void;
 }) {
   const [session, setSession] = useState<ArenaV2Session>(initialSession);
@@ -105,8 +112,13 @@ export function ArenaLiveStage({
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [excludeFromRanking, setExcludeFromRanking] = useState<boolean>(
+    Boolean(initialSession.excludeFromRanking),
+  );
+  const [confirmAbandon, setConfirmAbandon] = useState(false);
 
   const verifiedRound1Ref = useRef<Set<string>>(new Set());
+  const retrySessionIdsRef = useRef<Set<string>>(new Set());
   const cancelledRef = useRef(false);
 
   const isRevealed = session.phase === "revealed";
@@ -292,6 +304,7 @@ export function ArenaLiveStage({
 
           // Poll retry session until done (max 90s per round)
           const retrySessionId = retryRes.session.id;
+          retrySessionIdsRef.current.add(retrySessionId);
           const retryCid = `${c.id}_r${nextRound}`;
           const deadline = Date.now() + 90_000;
           let retryOutput = "";
@@ -431,6 +444,43 @@ export function ArenaLiveStage({
     }
   };
 
+  const handleAbandonMatch = async () => {
+    setErrorBanner(null);
+    setBusyAction("abandon");
+    cancelledRef.current = true;
+    const retryIds = Array.from(retrySessionIdsRef.current);
+    retrySessionIdsRef.current.clear();
+    await Promise.all([
+      abandonArenaSession(session.id),
+      ...retryIds.map((rid) => abandonArenaSession(rid)),
+    ]);
+    setBusyAction(null);
+    setConfirmAbandon(false);
+    if (onSessionAbandoned) {
+      onSessionAbandoned(session.id);
+    } else {
+      onBackToSetup();
+    }
+  };
+
+  const handleToggleRankingExclusion = async () => {
+    const next = !excludeFromRanking;
+    setExcludeFromRanking(next);
+    if (!isRevealed) return;
+    setErrorBanner(null);
+    setBusyAction("ranking_exclusion");
+    const res = await setArenaSessionRankingExclusion(session.id, next);
+    setBusyAction(null);
+    if (res.ok && res.session) {
+      setSession(res.session);
+      setExcludeFromRanking(Boolean(res.session.excludeFromRanking));
+      onSessionUpdated?.(res.session);
+    } else {
+      setExcludeFromRanking(!next);
+      setErrorBanner(res.error || "更新计分状态失败");
+    }
+  };
+
   const handleSubmitAndReveal = async () => {
     setErrorBanner(null);
     setBusyAction("reveal");
@@ -443,10 +493,14 @@ export function ArenaLiveStage({
         const score = n === 1 ? 10 : Number((10 - (idx * 4) / Math.max(1, n - 1)).toFixed(1));
         return { contestantId: cid, score, comment: `人工排序第 ${idx + 1} 名` };
       });
-      const res = await submitArenaHumanScores(session.id, scores, { revealNow: true });
+      const res = await submitArenaHumanScores(session.id, scores, {
+        revealNow: true,
+        excludeFromRanking,
+      });
       setBusyAction(null);
       if (res.ok && res.session) {
         setSession(res.session);
+        setExcludeFromRanking(Boolean(res.session.excludeFromRanking));
         onSessionUpdated?.(res.session);
       } else {
         setErrorBanner(res.error || "提交排名失败");
@@ -454,10 +508,11 @@ export function ArenaLiveStage({
       return;
     }
 
-    const res = await revealArenaSession(session.id);
+    const res = await revealArenaSession(session.id, { excludeFromRanking });
     setBusyAction(null);
     if (res.ok && res.session) {
       setSession(res.session);
+      setExcludeFromRanking(Boolean(res.session.excludeFromRanking));
       onSessionUpdated?.(res.session);
     } else {
       setErrorBanner(res.error || "揭牌失败");
@@ -495,7 +550,7 @@ export function ArenaLiveStage({
         minHeight: 0,
       }}
     >
-      {/* Floating Top Bar */}
+      {/* Floating Top Bar (3-column alignment) */}
       <header
         style={{
           position: "absolute",
@@ -503,39 +558,114 @@ export function ArenaLiveStage({
           left: 24,
           right: 24,
           zIndex: 25,
-          display: "flex",
+          display: "grid",
+          gridTemplateColumns: "1fr auto 1fr",
           alignItems: "center",
-          justifyContent: "space-between",
+          gap: 12,
           pointerEvents: "none",
         }}
       >
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            onBackToSetup();
-          }}
-          className="stage-pill-btn"
-          style={{ pointerEvents: "auto" }}
-        >
-          <ArrowLeft size={14} />
-          <span>{hasActiveRuns ? "后台运行并返回" : "返回大厅"}</span>
-        </button>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, justifySelf: "start", pointerEvents: "auto" }}>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onBackToSetup();
+            }}
+            className="stage-pill-btn"
+          >
+            <ArrowLeft size={14} />
+            <span>{hasActiveRuns ? "后台运行并返回" : "返回大厅"}</span>
+          </button>
+
+          {!isRevealed && (
+            confirmAbandon ? (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 4,
+                  padding: "3px 4px 3px 10px",
+                  borderRadius: 999,
+                  background: "rgba(254, 242, 242, 0.96)",
+                  border: "1px solid rgba(220, 38, 38, 0.28)",
+                  backdropFilter: "blur(12px)",
+                  WebkitBackdropFilter: "blur(12px)",
+                }}
+              >
+                <span style={{ fontSize: 11.5, fontWeight: 600, color: "#b91c1c" }}>不保存记录？</span>
+                <button
+                  type="button"
+                  disabled={busyAction === "abandon"}
+                  onClick={() => void handleAbandonMatch()}
+                  style={{
+                    height: 28,
+                    padding: "0 11px",
+                    borderRadius: 999,
+                    border: "none",
+                    background: "#dc2626",
+                    color: "#ffffff",
+                    fontSize: 11.5,
+                    fontWeight: 650,
+                    cursor: "pointer",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 4,
+                  }}
+                >
+                  {busyAction === "abandon" && <Loader2 size={11} className="spin" />}
+                  <span>确认放弃</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmAbandon(false)}
+                  aria-label="取消放弃"
+                  style={{
+                    width: 26,
+                    height: 26,
+                    borderRadius: 999,
+                    border: "none",
+                    background: "rgba(255, 255, 255, 0.85)",
+                    color: "#71717a",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    cursor: "pointer",
+                  }}
+                >
+                  <X size={12} />
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setConfirmAbandon(true);
+                }}
+                className="stage-pill-btn is-danger"
+                title="中止全部选手并放弃本场比赛（不计入历史与排名）"
+              >
+                <X size={13.5} />
+                <span>放弃比赛</span>
+              </button>
+            )
+          )}
+        </div>
 
         <div
           style={{
-            position: "absolute",
-            left: "50%",
-            transform: "translateX(-50%)",
+            justifySelf: "center",
             pointerEvents: "auto",
             display: "inline-flex",
             alignItems: "center",
             gap: 3,
             padding: 3,
             borderRadius: 999,
-            background: "rgba(244, 244, 245, 0.92)",
-            backdropFilter: "blur(12px)",
-            WebkitBackdropFilter: "blur(12px)",
+            background: "rgba(244, 244, 245, 0.88)",
+            backdropFilter: "blur(14px)",
+            WebkitBackdropFilter: "blur(14px)",
             border: "1px solid rgba(15, 23, 42, 0.06)",
             boxShadow: "0 4px 16px rgba(15, 23, 42, 0.04)",
           }}
@@ -571,7 +701,7 @@ export function ArenaLiveStage({
           })}
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 8, pointerEvents: "auto" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, justifySelf: "end", pointerEvents: "auto" }}>
           <span
             style={{
               height: 36,
@@ -1411,7 +1541,7 @@ export function ArenaLiveStage({
           gap: 10,
           padding: "6px 7px 6px 14px",
           borderRadius: 999,
-          background: "rgba(255, 255, 255, 0.94)",
+          background: "rgba(255, 255, 255, 0.88)",
           backdropFilter: "blur(16px)",
           WebkitBackdropFilter: "blur(16px)",
           border: "1px solid rgba(15, 23, 42, 0.09)",
@@ -1436,6 +1566,33 @@ export function ArenaLiveStage({
                         ? "点选前几名（最后一名自动补位）或互拖卡片"
                         : "作答完成，可立即揭牌"}
             </span>
+
+            <button
+              type="button"
+              onClick={() => void handleToggleRankingExclusion()}
+              title={excludeFromRanking ? "本场仅保留在历史记录中，不计入模型排名" : "本场结果将计入模型排名，点击可改为不计入评分"}
+              style={{
+                height: 30,
+                padding: "0 11px",
+                borderRadius: 999,
+                border: excludeFromRanking
+                  ? "1px solid rgba(217, 119, 6, 0.38)"
+                  : "1px solid rgba(15, 23, 42, 0.1)",
+                background: excludeFromRanking ? "#fffbeb" : "rgba(255, 255, 255, 0.9)",
+                color: excludeFromRanking ? "#b45309" : "#52525b",
+                fontSize: 11.5,
+                fontWeight: 600,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 4,
+                cursor: "pointer",
+                whiteSpace: "nowrap",
+                flexShrink: 0,
+              }}
+            >
+              {excludeFromRanking ? <Ban size={11.5} /> : <Trophy size={11.5} />}
+              <span>{excludeFromRanking ? "不计入评分" : "计入模型排名"}</span>
+            </button>
 
             <button
               type="button"
@@ -1523,6 +1680,40 @@ export function ArenaLiveStage({
                 );
               })}
             </div>
+
+            <button
+              type="button"
+              disabled={busyAction === "ranking_exclusion"}
+              onClick={() => void handleToggleRankingExclusion()}
+              title={excludeFromRanking ? "当前未计入模型排名，点击恢复计入" : "当前已计入模型排名，点击改为不计入评分"}
+              style={{
+                height: 30,
+                padding: "0 11px",
+                borderRadius: 999,
+                border: excludeFromRanking
+                  ? "1px solid rgba(217, 119, 6, 0.38)"
+                  : "1px solid rgba(15, 23, 42, 0.1)",
+                background: excludeFromRanking ? "#fffbeb" : "rgba(255, 255, 255, 0.9)",
+                color: excludeFromRanking ? "#b45309" : "#52525b",
+                fontSize: 11.5,
+                fontWeight: 600,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 4,
+                cursor: "pointer",
+                whiteSpace: "nowrap",
+                flexShrink: 0,
+              }}
+            >
+              {busyAction === "ranking_exclusion" ? (
+                <Loader2 size={11.5} className="spin" />
+              ) : excludeFromRanking ? (
+                <Ban size={11.5} />
+              ) : (
+                <Trophy size={11.5} />
+              )}
+              <span>{excludeFromRanking ? "不计入评分" : "计入模型排名"}</span>
+            </button>
 
             <button
               type="button"

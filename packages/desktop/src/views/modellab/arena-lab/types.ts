@@ -69,6 +69,14 @@ export interface ArenaRunResult {
   mediaKind?: string;
 }
 
+export interface ArenaSessionScore {
+  judgeId: string;
+  contestantId: string;
+  score: number;
+  comment?: string;
+  scoredAt?: number;
+}
+
 export interface ArenaSession {
   id: string;
   prompt: string;
@@ -78,6 +86,8 @@ export interface ArenaSession {
   updatedAt: number;
   contestants: ArenaContestant[];
   runs: Record<string, ArenaRunResult>;
+  scores?: ArenaSessionScore[];
+  excludeFromRanking?: boolean;
 }
 
 export interface LiveBot extends BotAvatarSource {

@@ -186,6 +186,7 @@ export function MatchBattleView({
   initialActiveSession,
   onPromptBankAdded,
   onSessionSynced,
+  onSessionAbandoned,
   onBack,
 }: {
   models: ModelBenchmarkEntry[];
@@ -195,6 +196,7 @@ export function MatchBattleView({
   initialActiveSession?: ArenaV2Session | null;
   onPromptBankAdded: (item: PromptBankItem) => void;
   onSessionSynced?: (session: ArenaV2Session) => void;
+  onSessionAbandoned?: (sessionId: string) => void;
   onBack: () => void;
 }) {
   const [arenaMode, setArenaMode] = useState<ArenaMode>(() =>
@@ -511,6 +513,17 @@ export function MatchBattleView({
     }
   };
 
+  const handleAbandonSetup = () => {
+    setContestants([]);
+    setPrompt("");
+    setSelectedSolveItem(null);
+    setMountedRepoPath("");
+    setCustomVerifyCmd("");
+    setLaunchError(null);
+    setSurface({ kind: "none" });
+    onBack();
+  };
+
   if (activeSession) {
     return (
       <ArenaLiveStage
@@ -521,6 +534,14 @@ export function MatchBattleView({
         mountedRepoPath={mountedRepoPath}
         customVerifyCmd={customVerifyCmd}
         onSessionUpdated={onSessionSynced}
+        onSessionAbandoned={(sessionId) => {
+          setActiveSession(null);
+          if (onSessionAbandoned) {
+            onSessionAbandoned(sessionId);
+          } else {
+            onBack();
+          }
+        }}
         onBackToSetup={() => {
           setActiveSession(null);
           onBack();
@@ -544,7 +565,7 @@ export function MatchBattleView({
         minHeight: 0,
       }}
     >
-      {/* Floating Minimal Top Bar with Centered Mode Switcher */}
+      {/* Floating Minimal Top Bar with 3-Column Alignment */}
       <header
         style={{
           position: "absolute",
@@ -552,40 +573,53 @@ export function MatchBattleView({
           left: 24,
           right: 24,
           zIndex: 25,
-          display: "flex",
+          display: "grid",
+          gridTemplateColumns: "1fr auto 1fr",
           alignItems: "center",
-          justifyContent: "space-between",
+          gap: 12,
           pointerEvents: "none",
         }}
       >
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            onBack();
-          }}
-          className="stage-pill-btn"
-          style={{ pointerEvents: "auto" }}
-        >
-          <ArrowLeft size={14} />
-          <span>返回大厅</span>
-        </button>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, justifySelf: "start", pointerEvents: "auto" }}>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onBack();
+            }}
+            className="stage-pill-btn"
+          >
+            <ArrowLeft size={14} />
+            <span>返回大厅</span>
+          </button>
 
-        {/* True-centered Apple-style Mode Switcher: 问答评测 | 实战解题 */}
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              handleAbandonSetup();
+            }}
+            className="stage-pill-btn is-danger"
+            title="清空当前配置并返回大厅"
+          >
+            <X size={13.5} />
+            <span>放弃比赛</span>
+          </button>
+        </div>
+
+        {/* True-centered Apple-style Mode Switcher: 综合竞技 | 攻坚解题 */}
         <div
           onClick={(e) => e.stopPropagation()}
           style={{
-            position: "absolute",
-            left: "50%",
-            transform: "translateX(-50%)",
+            justifySelf: "center",
             pointerEvents: "auto",
             display: "inline-flex",
             alignItems: "center",
             padding: 3,
             borderRadius: 999,
-            background: "rgba(244, 244, 245, 0.92)",
-            backdropFilter: "blur(12px)",
-            WebkitBackdropFilter: "blur(12px)",
+            background: "rgba(244, 244, 245, 0.88)",
+            backdropFilter: "blur(14px)",
+            WebkitBackdropFilter: "blur(14px)",
             border: "1px solid rgba(15, 23, 42, 0.06)",
             boxShadow: "0 4px 16px rgba(15, 23, 42, 0.04)",
           }}
@@ -626,7 +660,7 @@ export function MatchBattleView({
           })}
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 8, pointerEvents: "auto" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, justifySelf: "end", pointerEvents: "auto" }}>
           <span
             style={{
               height: 36,

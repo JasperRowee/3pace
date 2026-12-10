@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { BotAvatar } from "@3pace/ui";
-import { ArrowLeft, ChevronRight, Clock, Coins, X } from "lucide-react";
+import { ArrowLeft, Ban, ChevronRight, Clock, Coins, Trash2, Trophy, X } from "lucide-react";
 import { avatarSourceForModel, vendorBadgeMeta } from "./data";
 import type { ArenaSession } from "./types";
 
@@ -12,19 +12,50 @@ function formatTime(ts: number): string {
 export function HistoryModal({
   sessions,
   onResumeSession,
+  onDeleteSession,
+  onToggleRankingExclusion,
   onClose,
 }: {
   sessions: ArenaSession[];
   selectedSession?: ArenaSession | null;
   onSelectSession?: (s: ArenaSession | null) => void;
   onResumeSession?: (s: ArenaSession) => void;
+  onDeleteSession?: (sessionId: string) => Promise<boolean>;
+  onToggleRankingExclusion?: (sessionId: string, excludeFromRanking: boolean) => Promise<ArenaSession | null>;
   onClose: () => void;
 }) {
   const [active, setActive] = useState<ArenaSession | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [togglingExclusion, setTogglingExclusion] = useState(false);
 
   useEffect(() => {
-    setActive(null);
+    setActive((prev) => {
+      if (!prev) return null;
+      return sessions.find((s) => s.id === prev.id) ?? null;
+    });
   }, [sessions]);
+
+  const handleConfirmDelete = async (sessionId: string) => {
+    if (!onDeleteSession || deletingId) return;
+    setDeletingId(sessionId);
+    const ok = await onDeleteSession(sessionId);
+    setDeletingId(null);
+    setConfirmDeleteId(null);
+    if (ok && active?.id === sessionId) {
+      setActive(null);
+    }
+  };
+
+  const handleToggleActiveExclusion = async () => {
+    if (!active || !onToggleRankingExclusion || togglingExclusion) return;
+    setTogglingExclusion(true);
+    const updated = await onToggleRankingExclusion(active.id, !active.excludeFromRanking);
+    setTogglingExclusion(false);
+    if (updated) {
+      setActive(updated);
+    }
+  };
 
   return (
     <div
@@ -68,10 +99,13 @@ export function HistoryModal({
           }}
         >
           {active ? (
-            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
               <button
                 type="button"
-                onClick={() => setActive(null)}
+                onClick={() => {
+                  setActive(null);
+                  setConfirmDeleteId(null);
+                }}
                 style={{
                   height: 30,
                   padding: "0 10px",
@@ -92,6 +126,32 @@ export function HistoryModal({
               </button>
               <span style={{ fontSize: 15, fontWeight: 700, color: "#18181b" }}>比赛详情</span>
               <span style={{ fontSize: 12, color: "#a1a1aa" }}>{formatTime(active.createdAt)}</span>
+              {active.phase === "revealed" && onToggleRankingExclusion && (
+                <button
+                  type="button"
+                  disabled={togglingExclusion}
+                  onClick={() => void handleToggleActiveExclusion()}
+                  style={{
+                    height: 26,
+                    padding: "0 10px",
+                    borderRadius: 999,
+                    border: active.excludeFromRanking
+                      ? "1px solid rgba(217, 119, 6, 0.35)"
+                      : "1px solid rgba(15, 23, 42, 0.09)",
+                    background: active.excludeFromRanking ? "#fffbeb" : "#fafafa",
+                    color: active.excludeFromRanking ? "#b45309" : "#52525b",
+                    fontSize: 11.5,
+                    fontWeight: 600,
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 4,
+                    cursor: "pointer",
+                  }}
+                >
+                  {active.excludeFromRanking ? <Ban size={11} /> : <Trophy size={11} />}
+                  <span>{active.excludeFromRanking ? "未计分（点击计入）" : "已计入模型排名"}</span>
+                </button>
+              )}
             </div>
           ) : (
             <div style={{ display: "flex", alignItems: "baseline", gap: 10 }}>
@@ -104,25 +164,90 @@ export function HistoryModal({
             </div>
           )}
 
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="关闭"
-            style={{
-              width: 30,
-              height: 30,
-              borderRadius: 999,
-              border: "1px solid rgba(15, 23, 42, 0.08)",
-              background: "#fafafa",
-              color: "#71717a",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-              cursor: "pointer",
-            }}
-          >
-            <X size={14} />
-          </button>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            {active && onDeleteSession && (
+              confirmDeleteId === active.id ? (
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                  <button
+                    type="button"
+                    disabled={deletingId === active.id}
+                    onClick={() => void handleConfirmDelete(active.id)}
+                    style={{
+                      height: 28,
+                      padding: "0 10px",
+                      borderRadius: 999,
+                      border: "none",
+                      background: "#dc2626",
+                      color: "#ffffff",
+                      fontSize: 11.5,
+                      fontWeight: 650,
+                      cursor: "pointer",
+                    }}
+                  >
+                    {deletingId === active.id ? "删除中…" : "确认删除?"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteId(null)}
+                    style={{
+                      height: 28,
+                      padding: "0 8px",
+                      borderRadius: 999,
+                      border: "1px solid rgba(15, 23, 42, 0.08)",
+                      background: "#fafafa",
+                      color: "#71717a",
+                      fontSize: 11.5,
+                      cursor: "pointer",
+                    }}
+                  >
+                    取消
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteId(active.id)}
+                  title="删除记录"
+                  style={{
+                    height: 30,
+                    padding: "0 10px",
+                    borderRadius: 999,
+                    border: "1px solid rgba(15, 23, 42, 0.08)",
+                    background: "#fafafa",
+                    color: "#71717a",
+                    fontSize: 12,
+                    fontWeight: 600,
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 4,
+                    cursor: "pointer",
+                  }}
+                >
+                  <Trash2 size={12.5} />
+                  <span>删除</span>
+                </button>
+              )
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="关闭"
+              style={{
+                width: 30,
+                height: 30,
+                borderRadius: 999,
+                border: "1px solid rgba(15, 23, 42, 0.08)",
+                background: "#fafafa",
+                color: "#71717a",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                cursor: "pointer",
+              }}
+            >
+              <X size={14} />
+            </button>
+          </div>
         </div>
 
         {/* Body: Level 1 (Match Records List) -> Click -> Level 2 (Match Detail) */}
@@ -145,11 +270,16 @@ export function HistoryModal({
                   const firstRun = s.contestants[0] ? s.runs?.[s.contestants[0].id] : undefined;
                   const isRunning = s.phase === "running";
                   const isJudging = s.phase === "judging";
+                  const isConfirming = confirmDeleteId === s.id;
+                  const isDeleting = deletingId === s.id;
                   return (
-                    <button
+                    <div
                       key={s.id}
-                      type="button"
                       onClick={() => {
+                        if (isConfirming) {
+                          setConfirmDeleteId(null);
+                          return;
+                        }
                         if ((isRunning || isJudging) && onResumeSession) {
                           onResumeSession(s);
                         } else {
@@ -159,7 +289,6 @@ export function HistoryModal({
                       style={{
                         width: "100%",
                         padding: "14px 16px",
-                        border: "none",
                         borderTop: idx === 0 ? "none" : "1px solid rgba(15, 23, 42, 0.055)",
                         background: "#ffffff",
                         color: "#18181b",
@@ -167,7 +296,7 @@ export function HistoryModal({
                         cursor: "pointer",
                         display: "flex",
                         alignItems: "center",
-                        gap: 14,
+                        gap: 12,
                         transition: "background 0.14s ease",
                       }}
                       onMouseEnter={(e) => {
@@ -190,6 +319,22 @@ export function HistoryModal({
                           ) : (
                             <span style={{ fontSize: 10, fontWeight: 600, padding: "1px 7px", borderRadius: 999, background: "#f4f4f5", color: "#71717a", flexShrink: 0 }}>
                               已揭牌
+                            </span>
+                          )}
+                          {s.excludeFromRanking === true && (
+                            <span
+                              style={{
+                                fontSize: 10,
+                                fontWeight: 650,
+                                padding: "1px 7px",
+                                borderRadius: 999,
+                                background: "#fffbeb",
+                                color: "#b45309",
+                                border: "1px solid rgba(217, 119, 6, 0.22)",
+                                flexShrink: 0,
+                              }}
+                            >
+                              未计分
                             </span>
                           )}
                           <div
@@ -224,12 +369,94 @@ export function HistoryModal({
                               fontWeight: 600,
                             }}
                           >
-                            {s.phase === "judging" ? "待评分" : s.phase}
+                            {s.phase === "judging" ? "待评分" : s.phase === "revealed" ? "已完成" : s.phase}
                           </span>
                         </div>
                       </div>
+
+                      {onDeleteSession && (
+                        <div
+                          onClick={(e) => e.stopPropagation()}
+                          style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}
+                        >
+                          {isConfirming ? (
+                            <>
+                              <button
+                                type="button"
+                                disabled={isDeleting}
+                                onClick={() => void handleConfirmDelete(s.id)}
+                                style={{
+                                  height: 26,
+                                  padding: "0 10px",
+                                  borderRadius: 999,
+                                  border: "none",
+                                  background: "#dc2626",
+                                  color: "#ffffff",
+                                  fontSize: 11,
+                                  fontWeight: 650,
+                                  cursor: "pointer",
+                                }}
+                              >
+                                {isDeleting ? "删除中…" : "确认删除?"}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteId(null)}
+                                style={{
+                                  width: 24,
+                                  height: 24,
+                                  borderRadius: 999,
+                                  border: "1px solid rgba(15, 23, 42, 0.08)",
+                                  background: "#ffffff",
+                                  color: "#71717a",
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  justifyContent: "center",
+                                  cursor: "pointer",
+                                }}
+                                aria-label="取消删除"
+                              >
+                                <X size={11} />
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(s.id)}
+                              title="删除这条记录"
+                              aria-label="删除这条记录"
+                              style={{
+                                width: 28,
+                                height: 28,
+                                borderRadius: 999,
+                                border: "1px solid transparent",
+                                background: "transparent",
+                                color: "#a1a1aa",
+                                display: "inline-flex",
+                                alignItems: "center",
+                                justifyContent: "center",
+                                cursor: "pointer",
+                                transition: "color 0.14s ease, background 0.14s ease, border-color 0.14s ease",
+                              }}
+                              onMouseEnter={(e) => {
+                                e.currentTarget.style.color = "#dc2626";
+                                e.currentTarget.style.background = "#fef2f2";
+                                e.currentTarget.style.borderColor = "rgba(220, 38, 38, 0.2)";
+                              }}
+                              onMouseLeave={(e) => {
+                                e.currentTarget.style.color = "#a1a1aa";
+                                e.currentTarget.style.background = "transparent";
+                                e.currentTarget.style.borderColor = "transparent";
+                              }}
+                            >
+                              <Trash2 size={13.5} />
+                            </button>
+                          )}
+                        </div>
+                      )}
+
                       <ChevronRight size={16} style={{ color: "#a1a1aa", flexShrink: 0 }} />
-                    </button>
+                    </div>
                   );
                 })}
               </div>

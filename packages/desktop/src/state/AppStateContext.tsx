@@ -751,6 +751,11 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  const closeDocInWorkspace = useCallback(() => {
+    setActiveDocId(null);
+    setActiveLocalFile(null);
+  }, []);
+
   const openLocalFileInWorkspace = useCallback((sel: SelectedLocalFile) => {
     setActiveSection("docs");
     setActiveDocId(null);
@@ -963,7 +968,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         activeThreadId, setActiveThreadId, activeDocId, activeLocalFile, docsAiPanelOpen, setDocsAiPanelOpen,
         docsAiThreadId, setDocsAiThreadId, docsSelectionLabel, setDocsSelectionLabel, capsuleDetached, setCapsuleDetached,
         openMiniAppIds, activeMiniAppId, mobilePreviewOpen, setMobilePreviewOpen, settingsOpen, setSettingsOpen, sidebarCollapsed, setSidebarCollapsed,
-        commandPaletteOpen, setCommandPaletteOpen, refreshSnapshot, openThread, openDocInWorkspace,
+        commandPaletteOpen, setCommandPaletteOpen, refreshSnapshot, openThread, openDocInWorkspace, closeDocInWorkspace,
         openLocalFileInWorkspace, openMiniApp, closeMiniAppTab, sendMessage, updateThreadFlags, togglePinMessage,
         resolveActionCard, resolveReview, resolveLocalReview, updateGroup, updateProject, updateBot, updateDocOptimistic, createNewDoc,
         updateMiniApp, updateRoutine,

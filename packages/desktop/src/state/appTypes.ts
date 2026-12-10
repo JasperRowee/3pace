@@ -61,6 +61,7 @@ export interface AppStateValue {
   refreshSnapshot: () => Promise<void>;
   openThread: (threadId: string) => void;
   openDocInWorkspace: (docId: string, opts?: { summonThreadId?: string }) => void;
+  closeDocInWorkspace?: () => void;
   openLocalFileInWorkspace: (sel: SelectedLocalFile) => void;
   openMiniApp: (appId: string) => void;
   closeMiniAppTab: (appId: string) => void;

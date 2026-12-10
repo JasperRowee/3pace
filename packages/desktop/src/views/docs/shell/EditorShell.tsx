@@ -316,9 +316,17 @@ export function EditorShell(props: EditorShellViewProps) {
           <IconButton label={treeOpen ? "收起导航栏" : "展开导航栏"} size="sm" active={treeOpen} onClick={onToggleTree}>
             <PanelLeft size={14} strokeWidth={1.7} />
           </IconButton>
-          <IconButton label={backLabel ? `返回「${backLabel}」(⌘[)` : "返回全部文档 (⌘[)"} size="sm" onClick={onBack}>
-            <ArrowLeft size={14} strokeWidth={1.7} />
-          </IconButton>
+          <button
+            type="button"
+            title={backLabel ? `返回「${backLabel}」(⌘[)` : "返回文件 (⌘[)"}
+            aria-label={backLabel ? `返回「${backLabel}」(⌘[)` : "返回文件 (⌘[)"}
+            onClick={onBack}
+            className="tp-press inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-[7px] border-0 bg-transparent px-2 transition-colors hover:bg-[var(--bg-subtle)]"
+            style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-secondary)" }}
+          >
+            <ArrowLeft size={13.5} strokeWidth={1.8} />
+            <span className="max-w-[110px] truncate">{backLabel ? `返回 ${backLabel}` : "返回文件"}</span>
+          </button>
           <Divider />
         </div>
 

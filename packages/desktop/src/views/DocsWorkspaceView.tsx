@@ -17,7 +17,6 @@ import { Button, SplitPane } from "@3pace/ui";
 import {
   ExternalLink,
   FileText,
-  Globe,
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -31,7 +30,7 @@ import { CodeIdeEditor } from "./docs/CodeIdeEditor.tsx";
 import { CodeInteractiveEditor } from "./docs/CodeInteractiveEditor.tsx";
 import { DocEditor } from "./docs/DocEditor.tsx";
 import { DocsAiSidePanel } from "./docs/DocsAiSidePanel.tsx";
-import { DocsCardWall } from "./docs/DocsCardWall.tsx";
+import { FilesHubShell } from "./docs/FilesHubShell.tsx";
 import { SlideEditorRoot, requestSlideExport } from "./docs/slide/SlideEditorRoot.tsx";
 import { DocsLeftTree, isDocReadOnlyForLocalUser, isDocSharedWithMe, type DocsNavFilter } from "./docs/DocsLeftTree.tsx";
 import { MediaEditorRoot } from "./docs/media/MediaEditorRoot.tsx";
@@ -157,6 +156,7 @@ export function DocsWorkspaceView() {
     activeDocId,
     activeLocalFile,
     openDocInWorkspace,
+    closeDocInWorkspace,
     openLocalFileInWorkspace,
     docsAiPanelOpen,
     setDocsAiPanelOpen,
@@ -168,13 +168,25 @@ export function DocsWorkspaceView() {
     refreshSnapshot,
   } = useAppState();
 
-  const [inWall, setInWall] = useState(!activeLocalFile);
+  const [inWall, setInWall] = useState(() => {
+    if (activeLocalFile) return false;
+    if (activeDocId) {
+      const target = snapshot.docs.find((d) => d.id === activeDocId);
+      if (!target || !isFolderDoc(target)) return false;
+    }
+    return true;
+  });
   const [navFilter, setNavFilter] = useState<DocsNavFilter>({ kind: "all" });
-  const [sharedQuery, setSharedQuery] = useState("");
   const [openedFolderId, setOpenedFolderId] = useState<string | null>(activeLocalFile?.folderId ?? null);
   const [activeDocFolderId, setActiveDocFolderId] = useState<string | null>(null);
-  const [requestedDocFolderId, setRequestedDocFolderId] = useState<string | null>(null);
-  const [leftTreeVisible, setLeftTreeVisible] = useState(!activeLocalFile);
+  const [requestedDocFolderId, setRequestedDocFolderId] = useState<string | null>(() => {
+    if (activeDocId) {
+      const target = snapshot.docs.find((d) => d.id === activeDocId);
+      if (target && isFolderDoc(target)) return target.id;
+    }
+    return null;
+  });
+  const [leftTreeVisible, setLeftTreeVisible] = useState(false);
   const [aiWidth, setAiWidth] = useState(344);
   const [shareOpen, setShareOpen] = useState(false);
   const [deletingDoc, setDeletingDoc] = useState(false);
@@ -200,8 +212,8 @@ export function DocsWorkspaceView() {
     }
   }, [activeLocalFile]);
 
-  // When user clicks a Doc in DocsLeftTree while in Code IDE mode, exit Code IDE mode cleanly.
-  // If the target doc is a native folder, open it inside DocsCardWall rather than a doc editor.
+  // When user opens a Doc from chat/cards/command palette, exit File Hub into the real editor.
+  // If the target doc is a native folder, open it inside FilesHubShell rather than a doc editor.
   useEffect(() => {
     if (activeDocId && activeDocId !== prevDocIdRef.current && !activeLocalFile) {
       setOpenedFolderId(null);
@@ -209,6 +221,8 @@ export function DocsWorkspaceView() {
       if (targetDoc && isFolderDoc(targetDoc)) {
         setRequestedDocFolderId(targetDoc.id);
         setInWall(true);
+      } else {
+        setInWall(false);
       }
     }
     prevDocIdRef.current = activeDocId;
@@ -244,9 +258,9 @@ export function DocsWorkspaceView() {
       setActiveDocFolderId(activeDocParentFolder.id);
       setRequestedDocFolderId(activeDocParentFolder.id);
     }
-    if (activeDoc) openDocInWorkspace(activeDoc.id);
+    closeDocInWorkspace?.();
     setInWall(true);
-  }, [activeDoc, activeDocParentFolder, openDocInWorkspace]);
+  }, [activeDocParentFolder, closeDocInWorkspace]);
 
   // Support Cmd+[ / Ctrl+[ / Alt+ArrowLeft inside an open doc/sheet to go back to its parent folder
   useEffect(() => {
@@ -534,203 +548,36 @@ export function DocsWorkspaceView() {
             : []),
         ];
 
-  const sharedWithMeDocs = useMemo(() => {
-    const q = sharedQuery.trim().toLowerCase();
-    return snapshot.docs
-      .filter((d) => {
-        if (!isDocSharedWithMe(d, localNodeId)) return false;
-        if (!q) return true;
-        return (
-          d.title.toLowerCase().includes(q) ||
-          d.content.toLowerCase().includes(q) ||
-          (d.ownerName ?? "").toLowerCase().includes(q)
-        );
-      })
-      .sort((a, b) => b.updatedAt - a.updatedAt);
-  }, [snapshot.docs, localNodeId, sharedQuery]);
-
   if (inWall) {
     return (
       <div className="flex h-full w-full overflow-hidden">
-        <DocsLeftTree
-          navFilter={navFilter}
-          inWall
-          activeFolderId={activeFolder?.id ?? null}
-          onSelectFilter={handleSelectNavFilter}
-          onOpenFolder={(folder) => void handleOpenFolderFromWall(folder)}
-          onDocCreated={handleOpenDocFromSidebar}
+        <FilesHubShell
+          initialFolderId={activeDocFolderId}
+          requestedFolderId={requestedDocFolderId}
+          onClearRequestedFolderId={() => setRequestedDocFolderId(null)}
+          onFolderChange={setActiveDocFolderId}
+          onOpenDoc={(doc) => {
+            if (isFolderDoc(doc)) {
+              setActiveDocFolderId(doc.id);
+              setRequestedDocFolderId(doc.id);
+              setInWall(true);
+              return;
+            }
+            if (doc.parentId?.trim()) {
+              setActiveDocFolderId(doc.parentId.trim());
+            }
+            if (!snapshot.docs.some((d) => d.id === doc.id)) {
+              setOptimisticCreatedDoc(doc);
+            }
+            setOpenedFolderId(null);
+            setLeftTreeVisible(false);
+            openDocInWorkspace(doc.id);
+            setInWall(false);
+          }}
+          onOpenMountedFolder={(folder) => {
+            void handleOpenFolderFromWall(folder);
+          }}
         />
-        {navFilter.kind === "shared" ? (
-          <div
-            className="flex h-full min-w-0 flex-1 flex-col overflow-hidden"
-            style={{ background: "var(--bg-canvas)" }}
-          >
-            <header
-              className="app-drag-region shrink-0 px-8 pt-6 pb-4"
-              style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
-            >
-              <div className="mx-auto flex w-full max-w-[1040px] flex-wrap items-center justify-between gap-4">
-                <div className="min-w-0">
-                  <h1 className="tp-title truncate" style={{ fontSize: 21, fontWeight: 500, lineHeight: 1.2 }}>
-                    共享给我
-                  </h1>
-                  <p className="mt-1 m-0" style={{ fontSize: 12.5, fontWeight: 400, color: "var(--ink-tertiary)" }}>
-                    仅显示好友或协作者主动共享给你的文档，不包含本地创建的文档。
-                  </p>
-                </div>
-                <input
-                  type="text"
-                  value={sharedQuery}
-                  onChange={(e) => setSharedQuery(e.target.value)}
-                  placeholder="搜索共享给我的文档…"
-                  className="app-no-drag tp-input h-8 w-[220px] px-3"
-                  style={{ fontSize: 12 }}
-                />
-              </div>
-            </header>
-
-        {workspaceNotice ? (
-          <div
-            className="flex shrink-0 items-center justify-between gap-2 px-4 py-1.5 text-[12px]"
-            style={{
-              background: "var(--bg-subtle)",
-              borderBottom: "0.5px solid var(--edge-hairline)",
-              color: workspaceNotice.tone === "err" ? "var(--status-danger)" : "var(--ink-secondary)",
-            }}
-          >
-            <span>{workspaceNotice.text}</span>
-            <button
-              type="button"
-              onClick={() => setWorkspaceNotice(null)}
-              className="border-0 bg-transparent p-0 cursor-pointer"
-              style={{ color: "var(--ink-muted)" }}
-            >
-              <X size={12.5} />
-            </button>
-          </div>
-        ) : null}
-
-            <div className="flex-1 overflow-y-auto px-8 py-6">
-              <div className="mx-auto w-full max-w-[1040px]">
-                {sharedWithMeDocs.length === 0 ? (
-                  <EmptyState
-                    icon={<Globe size={24} strokeWidth={1.6} />}
-                    title="暂无共享给我的文档"
-                    body="当好友或团队成员通过 P2P 向你共享文档、表格或白板时，会显示在这里。"
-                  />
-                ) : (
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                    {sharedWithMeDocs.map((doc) => (
-                      <button
-                        key={doc.id}
-                        type="button"
-                        onClick={() => {
-                          setOpenedFolderId(null);
-                          setLeftTreeVisible(true);
-                          openDocInWorkspace(doc.id);
-                          setInWall(false);
-                        }}
-                        className="tp-press flex flex-col justify-between gap-3 rounded-[14px] p-4 text-left transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
-                        style={{
-                          background: "var(--bg-elevated)",
-                          border: "0.5px solid var(--edge-hairline)",
-                        }}
-                      >
-                        <div className="flex flex-col gap-1.5">
-                          <div className="flex items-center justify-between gap-2">
-                            <span
-                              className="truncate"
-                              style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}
-                            >
-                              {doc.title}
-                            </span>
-                            <span
-                              className="shrink-0 rounded-full px-2 py-0.5"
-                              style={{
-                                fontSize: 10.5,
-                                fontWeight: 400,
-                                background: "var(--bg-subtle)",
-                                color: "var(--ink-secondary)",
-                              }}
-                            >
-                              {KIND_LABEL[doc.kind] ?? doc.kind}
-                            </span>
-                          </div>
-                          {doc.content ? (
-                            <p
-                              className="m-0 line-clamp-2"
-                              style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-tertiary)", lineHeight: 1.5 }}
-                            >
-                              {doc.content.slice(0, 140)}
-                            </p>
-                          ) : null}
-                        </div>
-                        <div
-                          className="flex items-center justify-between gap-2 pt-2"
-                          style={{ borderTop: "0.5px solid var(--edge-hairline)", fontSize: 11, color: "var(--ink-muted)" }}
-                        >
-                          {(() => {
-                            const meta = resolveDocOwnerMeta(doc, snapshot.me, snapshot.projects, localNodeId);
-                            return (
-                              <span className="flex min-w-0 items-center gap-1.5 truncate">
-                                <span className="truncate">{meta.badgeText}</span>
-                                {meta.roleLabel ? (
-                                  <span
-                                    className="shrink-0 rounded-full px-1.5 py-[1px]"
-                                    style={{
-                                      fontSize: 10,
-                                      fontWeight: 500,
-                                      background: "var(--bg-subtle)",
-                                      color: "var(--ink-secondary)",
-                                    }}
-                                  >
-                                    {meta.roleLabel}
-                                  </span>
-                                ) : null}
-                              </span>
-                            );
-                          })()}
-                          <span className="tp-tabular shrink-0">
-                            {new Date(doc.updatedAt).toLocaleDateString()}
-                          </span>
-                        </div>
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </div>
-          </div>
-        ) : (
-          <DocsCardWall
-            navFilter={navFilter}
-            initialFolderId={activeDocFolderId}
-            requestedFolderId={requestedDocFolderId}
-            onClearRequestedFolderId={() => setRequestedDocFolderId(null)}
-            onFolderChange={setActiveDocFolderId}
-            onOpenDoc={(doc) => {
-              if (isFolderDoc(doc)) {
-                setActiveDocFolderId(doc.id);
-                setRequestedDocFolderId(doc.id);
-                setInWall(true);
-                return;
-              }
-              if (doc.parentId?.trim()) {
-                setActiveDocFolderId(doc.parentId.trim());
-              }
-              if (!snapshot.docs.some((d) => d.id === doc.id)) {
-                setOptimisticCreatedDoc(doc);
-              }
-              setOpenedFolderId(null);
-              setLeftTreeVisible(true);
-              openDocInWorkspace(doc.id);
-              setInWall(false);
-            }}
-            onOpenFolder={(folder) => {
-              void handleOpenFolderFromWall(folder);
-            }}
-          />
-        )}
       </div>
     );
   }

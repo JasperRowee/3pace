@@ -5,11 +5,14 @@ import type {
   FileAccessGrant,
   LocalFileNode,
 } from "@3pace/shared";
+import { BotAvatar } from "@3pace/ui";
 import {
   ArrowLeft,
+  ArrowUpRight,
   Check,
   ChevronRight,
   Copy,
+  FileCheck2,
   FileCode2,
   FileSpreadsheet,
   FileText,
@@ -22,6 +25,7 @@ import {
   ListChecks,
   Loader2,
   RotateCcw,
+  Sparkles,
   Trash2,
   Plus,
   Search,
@@ -408,6 +412,16 @@ export function DocsTab({
   }, [snapshot, localAddedCategories]);
 
   const effectiveFolderId = currentFolderId && docById.has(currentFolderId) ? currentFolderId : null;
+  const currentFolder = effectiveFolderId ? (docById.get(effectiveFolderId) ?? null) : null;
+
+  const goParentFolder = () => {
+    if (!effectiveFolderId) return;
+    setCurrentFolderId(currentFolder?.parentId ?? null);
+  };
+
+  const exitToRoot = () => {
+    setCurrentFolderId(null);
+  };
 
   const folderBreadcrumbs = useMemo(() => {
     const crumbs: DocItem[] = [];
@@ -420,6 +434,50 @@ export function DocsTab({
     }
     return crumbs;
   }, [effectiveFolderId, docById]);
+
+  const hubActivity = useMemo(() => {
+    const bots = snapshot.bots ?? [];
+    const primaryBot =
+      bots.find((b) => b.name.toLowerCase() === "luna") ??
+      bots.find((b) => b.name.toLowerCase() === "celine") ??
+      bots[0] ??
+      null;
+
+    const nonFolders = effectiveDocs
+      .filter((d) => d.kind !== "folder")
+      .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+    const botDoc =
+      nonFolders.find((d) => d.createdBy === "bot" || Boolean(d.createdByBotId)) ??
+      nonFolders[0] ??
+      null;
+    const docBot =
+      (botDoc?.createdByBotId ? bots.find((b) => b.id === botDoc.createdByBotId) : null) ??
+      primaryBot;
+
+    const childrenCounts = new Map<string, number>();
+    for (const d of effectiveDocs) {
+      if (d.parentId) childrenCounts.set(d.parentId, (childrenCounts.get(d.parentId) ?? 0) + 1);
+    }
+    const rootFolders = effectiveDocs
+      .filter((d) => d.kind === "folder" && !d.parentId)
+      .sort((a, b) => (childrenCounts.get(b.id) ?? 0) - (childrenCounts.get(a.id) ?? 0));
+    const reviewFolder = rootFolders[0] ?? null;
+    const reviewFolderCount = reviewFolder ? (childrenCounts.get(reviewFolder.id) ?? 0) : 0;
+
+    const now = Date.now();
+    const recentCount = nonFolders.filter((d) => now - (d.updatedAt ?? 0) <= 7 * 86_400_000).length;
+    const folderCount = effectiveDocs.filter((d) => d.kind === "folder").length;
+
+    return {
+      botDoc,
+      docBot,
+      reviewFolder,
+      reviewFolderCount,
+      recentCount: recentCount || nonFolders.length,
+      totalFiles: nonFolders.length,
+      folderCount,
+    };
+  }, [effectiveDocs, snapshot.bots]);
 
   const trimmedQuery = query.trim().toLowerCase();
 
@@ -843,6 +901,203 @@ export function DocsTab({
           <MobileTrashList baseUrl={api.baseUrl} />
         ) : (
         <>
+        {/* Top-Preserved Recent & Collaboration Activity Strip (stays anchored when entering folders) */}
+        {!trimmedQuery && effectiveDocs.length > 0 && (
+          <div
+            data-docs-activity-strip
+            className="tp-hide-scrollbar"
+            style={{
+              display: "flex",
+              alignItems: "stretch",
+              gap: 10,
+              padding: "0 16px 12px",
+              overflowX: "auto",
+              WebkitOverflowScrolling: "touch",
+            }}
+          >
+            {/* Card 1: Latest Output / Bot Activity */}
+            <button
+              type="button"
+              onClick={() => {
+                if (hubActivity.botDoc) onOpenDoc(hubActivity.botDoc.id);
+              }}
+              className="tp-tap"
+              style={{
+                minWidth: 206,
+                maxWidth: 236,
+                flexShrink: 0,
+                padding: "10px 12px",
+                borderRadius: 16,
+                border: "0.5px solid var(--m-border)",
+                background: "var(--m-surface)",
+                color: "var(--m-ink)",
+                display: "flex",
+                flexDirection: "column",
+                justifyContent: "space-between",
+                gap: 8,
+                textAlign: "left",
+                cursor: hubActivity.botDoc ? "pointer" : "default",
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, width: "100%" }}>
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 11, fontWeight: 600, color: "#4F46E5" }}>
+                  <span style={{ width: 6, height: 6, borderRadius: 999, background: "#4F46E5" }} />
+                  <span>{hubActivity.docBot ? `${hubActivity.docBot.name} 协作动态` : "最近更新"}</span>
+                </span>
+                <ArrowUpRight size={13} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, width: "100%" }}>
+                {hubActivity.docBot ? (
+                  <div style={{ flexShrink: 0 }}>
+                    <BotAvatar bot={hubActivity.docBot} size={26} state="idle" />
+                  </div>
+                ) : (
+                  <span
+                    style={{
+                      width: 26,
+                      height: 26,
+                      borderRadius: 8,
+                      background: "rgba(79, 70, 229, 0.1)",
+                      color: "#4F46E5",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      flexShrink: 0,
+                    }}
+                  >
+                    <FileText size={13.5} />
+                  </span>
+                )}
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div style={{ fontSize: 12.5, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {hubActivity.botDoc?.title || "暂无最新产出"}
+                  </div>
+                  <div style={{ fontSize: 10.5, color: "var(--m-ink-3)", marginTop: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {hubActivity.botDoc ? `${formatShortTime(hubActivity.botDoc.updatedAt)} · 点击打开` : "最新文档会出现在这里"}
+                  </div>
+                </div>
+              </div>
+            </button>
+
+            {/* Card 2: Folder Quick Inspection */}
+            {hubActivity.reviewFolder && (
+              <button
+                type="button"
+                onClick={() => setCurrentFolderId(hubActivity.reviewFolder!.id)}
+                className="tp-tap"
+                style={{
+                  minWidth: 192,
+                  maxWidth: 224,
+                  flexShrink: 0,
+                  padding: "10px 12px",
+                  borderRadius: 16,
+                  border: "0.5px solid var(--m-border)",
+                  background: "var(--m-surface)",
+                  color: "var(--m-ink)",
+                  display: "flex",
+                  flexDirection: "column",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  textAlign: "left",
+                  cursor: "pointer",
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, width: "100%" }}>
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 11, fontWeight: 600, color: "#D97706" }}>
+                    <span style={{ width: 6, height: 6, borderRadius: 999, background: "#D97706" }} />
+                    <span>活跃目录</span>
+                  </span>
+                  <ArrowUpRight size={13} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, width: "100%" }}>
+                  <span
+                    style={{
+                      width: 26,
+                      height: 26,
+                      borderRadius: 8,
+                      background: "rgba(217, 119, 6, 0.12)",
+                      color: "#D97706",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      flexShrink: 0,
+                    }}
+                  >
+                    <FileCheck2 size={14} strokeWidth={1.9} />
+                  </span>
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div style={{ fontSize: 12.5, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {hubActivity.reviewFolder.title}
+                    </div>
+                    <div className="tp-tabular" style={{ fontSize: 10.5, color: "var(--m-ink-3)", marginTop: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      含 {hubActivity.reviewFolderCount} 项 · 点击进入
+                    </div>
+                  </div>
+                </div>
+              </button>
+            )}
+
+            {/* Card 3: Recent 7-Day Activity Pulse */}
+            <button
+              type="button"
+              onClick={() => {
+                setCurrentFolderId(null);
+                setDocFilter("all");
+              }}
+              className="tp-tap"
+              style={{
+                minWidth: 186,
+                maxWidth: 216,
+                flexShrink: 0,
+                padding: "10px 12px",
+                borderRadius: 16,
+                border: "0.5px solid var(--m-border)",
+                background: "var(--m-surface)",
+                color: "var(--m-ink)",
+                display: "flex",
+                flexDirection: "column",
+                justifyContent: "space-between",
+                gap: 8,
+                textAlign: "left",
+                cursor: "pointer",
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, width: "100%" }}>
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 11, fontWeight: 600, color: "#059669" }}>
+                  <span style={{ width: 6, height: 6, borderRadius: 999, background: "#059669" }} />
+                  <span>近期同步</span>
+                </span>
+                <ArrowUpRight size={13} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, width: "100%" }}>
+                <span
+                  style={{
+                    width: 26,
+                    height: 26,
+                    borderRadius: 8,
+                    background: "rgba(5, 150, 105, 0.12)",
+                    color: "#059669",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    flexShrink: 0,
+                  }}
+                >
+                  <Sparkles size={13.5} strokeWidth={1.9} />
+                </span>
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div className="tp-tabular" style={{ fontSize: 12.5, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    近 7 天活跃 {hubActivity.recentCount} 份
+                  </div>
+                  <div className="tp-tabular" style={{ fontSize: 10.5, color: "var(--m-ink-3)", marginTop: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {hubActivity.folderCount} 文件夹 · {hubActivity.totalFiles} 文件
+                  </div>
+                </div>
+              </div>
+            </button>
+          </div>
+        )}
+
         {/* Track 9: full-text (FTS5) hits that the local title filter misses */}
         {ftsOnlyHits.length > 0 ? (
           <div style={{ padding: "0 0 8px" }}>
@@ -1132,76 +1387,151 @@ export function DocsTab({
         </div>
         )}
 
-        {/* Clean Folder Back Header (`← 返回` + current folder name) & inline folder creation */}
+        {/* Crisp Folder Navigation Bar (`← 上一级`, `× 直接退出`, clickable breadcrumb path) & inline folder creation */}
         {(effectiveFolderId || creatingFolder) && (
           <div
+            data-mobile-folder-bar
             style={{
               padding: "2px 16px 10px",
               display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
+              flexDirection: "column",
               gap: 8,
-              flexWrap: "wrap",
             }}
           >
-            {effectiveFolderId ? (() => {
-              const currentFolder = docById.get(effectiveFolderId);
-              const parentId = currentFolder?.parentId ?? null;
-              return (
+            {effectiveFolderId ? (
+              <>
                 <div
                   style={{
                     display: "flex",
                     alignItems: "center",
+                    justifyContent: "space-between",
                     gap: 8,
-                    minWidth: 0,
-                    flex: 1,
+                  }}
+                >
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                    <button
+                      type="button"
+                      data-folder-action="up"
+                      onClick={goParentFolder}
+                      title="返回上一级文件夹"
+                      className="tp-tap"
+                      style={{
+                        height: 30,
+                        minHeight: 30,
+                        padding: "0 10px",
+                        borderRadius: 999,
+                        border: "0.5px solid var(--m-border)",
+                        background: "var(--m-surface)",
+                        color: "var(--m-ink)",
+                        fontSize: 12,
+                        fontWeight: 600,
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 4,
+                        flexShrink: 0,
+                      }}
+                    >
+                      <ArrowLeft size={13} strokeWidth={2.1} />
+                      <span>上一级</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-folder-action="exit"
+                      onClick={exitToRoot}
+                      title="直接退出到根目录"
+                      className="tp-tap"
+                      style={{
+                        height: 30,
+                        minHeight: 30,
+                        padding: "0 9px",
+                        borderRadius: 999,
+                        border: "0.5px solid var(--m-border)",
+                        background: "transparent",
+                        color: "var(--m-ink-2)",
+                        fontSize: 12,
+                        fontWeight: 500,
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 3,
+                        flexShrink: 0,
+                      }}
+                    >
+                      <X size={12.5} strokeWidth={2} />
+                      <span>直接退出</span>
+                    </button>
+                  </div>
+                  <span
+                    className="tp-tabular"
+                    style={{ fontSize: 11.5, color: "var(--m-ink-3)", flexShrink: 0 }}
+                  >
+                    {visibleDocItemCount} 项
+                  </span>
+                </div>
+
+                {/* Clickable multi-level breadcrumb path (`文件 › 父目录 › 子目录`) */}
+                <nav
+                  aria-label="文件夹路径"
+                  data-folder-breadcrumbs
+                  className="tp-hide-scrollbar"
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 4,
+                    overflowX: "auto",
+                    WebkitOverflowScrolling: "touch",
+                    fontSize: 12.5,
+                    whiteSpace: "nowrap",
                   }}
                 >
                   <button
                     type="button"
-                    onClick={() => setCurrentFolderId(parentId)}
-                    className="tp-tap"
+                    onClick={exitToRoot}
                     style={{
-                      height: 30,
-                      minHeight: 30,
-                      padding: "0 10px",
-                      borderRadius: 999,
-                      border: "0.5px solid var(--m-border)",
-                      background: "var(--m-surface)",
-                      color: "var(--m-ink)",
+                      border: "none",
+                      background: "transparent",
+                      padding: "2px 0",
+                      color: "var(--m-ink-3)",
                       fontSize: 12.5,
-                      fontWeight: 600,
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 4,
+                      fontWeight: 500,
+                      cursor: "pointer",
                       flexShrink: 0,
                     }}
                   >
-                    <ArrowLeft size={13.5} strokeWidth={2.2} />
-                    <span>返回</span>
+                    {t("nav.docs", "文件")}
                   </button>
-                  <span
-                    style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 6,
-                      fontSize: 14.5,
-                      fontWeight: 650,
-                      color: "var(--m-ink)",
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                      minWidth: 0,
-                    }}
-                  >
-                    <Folder size={15} style={{ color: "var(--m-ink-2)", flexShrink: 0 }} />
-                    <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-                      {currentFolder?.title ?? folderBreadcrumbs[folderBreadcrumbs.length - 1]?.title ?? "文件夹"}
-                    </span>
-                  </span>
-                </div>
-              );
-            })() : (
+                  {folderBreadcrumbs.map((crumb, idx) => {
+                    const isLast = idx === folderBreadcrumbs.length - 1;
+                    return (
+                      <span
+                        key={crumb.id}
+                        style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}
+                      >
+                        <ChevronRight size={12.5} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />
+                        <button
+                          type="button"
+                          onClick={() => setCurrentFolderId(crumb.id)}
+                          style={{
+                            border: "none",
+                            background: "transparent",
+                            padding: "2px 0",
+                            maxWidth: 160,
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                            color: isLast ? "var(--m-ink)" : "var(--m-ink-3)",
+                            fontSize: 12.5,
+                            fontWeight: isLast ? 650 : 500,
+                            cursor: "pointer",
+                          }}
+                        >
+                          {crumb.title}
+                        </button>
+                      </span>
+                    );
+                  })}
+                </nav>
+              </>
+            ) : (
               <span style={{ fontSize: 12, color: "var(--m-ink-3)" }}>在根目录新建文件夹</span>
             )}
 
@@ -1224,9 +1554,9 @@ export function DocsTab({
                     }
                   }}
                   style={{
-                    width: 120,
-                    height: 26,
-                    padding: "0 9px",
+                    width: 148,
+                    height: 28,
+                    padding: "0 10px",
                     borderRadius: 999,
                     border: "1px solid var(--m-border)",
                     background: "var(--m-surface)",
@@ -1242,10 +1572,10 @@ export function DocsTab({
                   onClick={() => void handleCreateFolder()}
                   className="tp-tap"
                   style={{
-                    width: 26,
-                    minWidth: 26,
-                    height: 26,
-                    minHeight: 26,
+                    width: 28,
+                    minWidth: 28,
+                    height: 28,
+                    minHeight: 28,
                     borderRadius: 999,
                     border: "none",
                     background: "var(--m-capsule-bg)",
@@ -1267,10 +1597,10 @@ export function DocsTab({
                   }}
                   className="tp-tap"
                   style={{
-                    width: 26,
-                    minWidth: 26,
-                    height: 26,
-                    minHeight: 26,
+                    width: 28,
+                    minWidth: 28,
+                    height: 28,
+                    minHeight: 28,
                     borderRadius: 999,
                     border: "0.5px solid var(--m-border)",
                     background: "var(--m-surface)",

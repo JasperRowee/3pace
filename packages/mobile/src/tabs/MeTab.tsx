@@ -1410,7 +1410,7 @@ export function MeTab({
           )}
         </div>
 
-        {/* 5. 设置入口 */}
+        {/* 5. 远程控制 & 设置入口 */}
         <div
           style={{
             borderRadius: 20,
@@ -1420,6 +1420,46 @@ export function MeTab({
             overflow: "hidden",
           }}
         >
+          <button
+            type="button"
+            onClick={() => setRemoteControlOpen(true)}
+            className="tp-tap"
+            style={{
+              width: "100%",
+              minHeight: 52,
+              padding: "12px 16px",
+              border: "none",
+              borderBottom: "0.5px solid var(--edge-hairline)",
+              background: "transparent",
+              color: "var(--m-ink)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+            }}
+          >
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 10, fontSize: 14, fontWeight: 500 }}>
+              <span
+                style={{
+                  width: 32,
+                  height: 32,
+                  borderRadius: 10,
+                  background: "var(--m-subtle)",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  color: "var(--m-ink-2)",
+                }}
+              >
+                <Monitor size={15.5} strokeWidth={1.9} />
+              </span>
+              <span>远程控制电脑</span>
+            </span>
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--m-ink-3)" }}>
+              <span>{mobileConnectInfo?.remoteControlEnabled ? "已配对 Mac" : "控制电脑屏幕"}</span>
+              <ChevronRight size={15} />
+            </span>
+          </button>
           <button
             type="button"
             onClick={() => setSettingsOpen(true)}

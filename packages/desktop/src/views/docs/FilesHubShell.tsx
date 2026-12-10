@@ -45,6 +45,7 @@ import { desktopApi } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
 import { isDocSharedWithMe } from "./DocsLeftTree.tsx";
 import { newDesignContent } from "./design/newDesignScene.ts";
+import { FileCardPreviewSurface } from "./FileCardPreviewSurface.tsx";
 import {
   getDefaultDocCreatePayload,
   getDocFileExtension,
@@ -366,57 +367,16 @@ function SculpturalFolderCard({
 }
 
 function EditorialFileCardSurface({ doc }: { doc: ExtendedDoc }) {
-  const imageSrc = isImageDoc(doc) ? resolveDocAssetUrl(doc.fileUrl) : "";
-  if (imageSrc) {
-    return (
-      <div className="relative h-[136px] w-full overflow-hidden rounded-[15px] bg-[#F5F5F7] transition-shadow duration-200 group-hover:shadow-[0_12px_28px_-10px_rgba(15,23,42,0.14)]">
-        <img
-          src={imageSrc}
-          alt={doc.title}
-          loading="lazy"
-          className="h-full w-full object-cover transition-transform duration-300 ease-out group-hover:scale-[1.03]"
-        />
-      </div>
-    );
-  }
-
   const meta = getKindMeta(doc);
-  const snippet = extractTextSnippet(doc.content);
   return (
-    <div className="relative flex h-[136px] w-full items-end justify-center overflow-hidden rounded-[15px] bg-[#F6F6F8] px-4 pt-3.5 transition-colors duration-200 group-hover:bg-[#F0F1F4]">
-      <div
-        className="flex h-full w-full flex-col justify-between rounded-t-[10px] bg-white p-3.5 transition-transform duration-200 group-hover:-translate-y-0.5"
-        style={{
-          boxShadow: "0 4px 16px rgba(15, 23, 42, 0.06)",
-        }}
-      >
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5">
-            <span className="h-1.5 w-1.5 rounded-full" style={{ background: meta.dot }} />
-            <span className="text-[10px] font-semibold tracking-wider text-[#71717A]">
-              {meta.label}
-            </span>
-          </div>
-          {getFileSize(doc) > 0 && (
-            <span className="tp-tabular text-[10px] text-[#A1A1AA]">
-              {formatBytes(getFileSize(doc))}
-            </span>
-          )}
-        </div>
-
-        {snippet ? (
-          <p className="m-0 line-clamp-3 pb-1 text-[11px] leading-[1.55] text-[#52525B]">
-            {snippet}
-          </p>
-        ) : (
-          <div className="flex flex-col gap-1.5 pb-1.5">
-            <div className="h-1.5 w-4/5 rounded-full bg-[#ECECEF]" />
-            <div className="h-1.5 w-full rounded-full bg-[#F4F4F5]" />
-            <div className="h-1.5 w-3/5 rounded-full bg-[#F4F4F5]" />
-          </div>
-        )}
-      </div>
-    </div>
+    <FileCardPreviewSurface
+      doc={doc}
+      isImage={isImageDoc(doc)}
+      metaLabel={meta.label}
+      metaDot={meta.dot}
+      sizeBytes={getFileSize(doc)}
+      resolveAssetUrl={resolveDocAssetUrl}
+    />
   );
 }
 

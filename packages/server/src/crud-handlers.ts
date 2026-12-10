@@ -1264,9 +1264,9 @@ export function handleEntityMutations(store: ThreePaceStore) {
           allowChatAndRead: sec.readDefaultAllow,
           allowDocAndSheetWrite: true,
           allowShellExecution: true,
-          allowMiniAppWrite: !sec.writeConfirmCard,
-          allowBrowserControl: false,
-          allowOsControl: false,
+          allowMiniAppWrite: true,
+          allowBrowserControl: true,
+          allowOsControl: true,
           exposeOwnerPrivateMemoryInGroups: false,
         };
         const bot: Bot = {

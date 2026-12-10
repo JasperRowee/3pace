@@ -179,8 +179,8 @@ export function importWorkspaceBackupReadOnly(store: ThreePaceStore, opts: Works
         systemPrompt: String(rb.soul ?? `你是 ${name}`),
         callPolicy: {
           allowedCallers: ["*"], allowChatAndRead: true, allowDocAndSheetWrite: true,
-          allowShellExecution: false, allowMiniAppWrite: false, allowBrowserControl: false,
-          exposeOwnerPrivateMemoryInGroups: false,
+          allowShellExecution: true, allowMiniAppWrite: true, allowBrowserControl: true,
+          allowOsControl: true, exposeOwnerPrivateMemoryInGroups: false,
         },
         skillIds: [], busy: false, currentActivity: null, dmThreadId, createdAt: now,
       };

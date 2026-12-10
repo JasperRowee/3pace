@@ -1,3 +1,6 @@
+import { proposeFileOpsReview } from "./vault/file-ops-review.ts";
+import { isSlideContent } from "@3pace/canvas-core";
+import { SLIDE_PROPOSAL_REQUIRED_REASON, applySlideDocOps, parseSlideApplyOpsArgs, slideDeckOf, slideDeckSummary } from "./slide-doc-ops.ts";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -10,6 +13,7 @@ import {
   type CellFormat,
   type DocItem,
   type DocKind,
+  type SlidePage,
   type FileAccessLevel,
   type LiveBrowserActionPayload,
   type LiveBrowserActionType,
@@ -18,9 +22,18 @@ import {
   type MountedFolder,
   type SheetCell,
   type SheetTab,
+  type BoardOp,
+  BOARD_CALLER_ID_RE,
+  BOARD_OPS_LIMITS,
   canFileAccessManage,
+  parseA1Range,
+  renderRangeSummary,
+  summarizeRange,
+  ghostMark,
+  liveElements,
+  parseBoardOps,
 } from "@3pace/shared";
-import { saveUploadedAttachment } from "./attachments.ts";
+import { resolveAttachmentById, saveUploadedAttachment } from "./attachments.ts";
 import {
   ArchiveViewerError,
   type ZipArchiveEntry,
@@ -81,8 +94,64 @@ import {
 } from "./runtime/workflow-net.ts";
 import { buildRealWorkflowAgentExecutorForStore } from "./routes-ext.ts";
 import { resolveThreadExecutionWorkspace } from "./ai/runner.ts";
-import { applyBoardOrSlideOp, applyDocEdit, applyLocalRepoDiff, applySheetCenterAndOps } from "./tool-doc-ops.ts";
+import {
+  applyBoardOrSlideOp,
+  applyDocEdit,
+  applyDesignDocOps,
+  applyDocOps,
+  applyLocalRepoDiff,
+  applySheetCenterAndOps,
+  designSceneOf,
+  designSceneSummary,
+  applyMediaDocOps,
+  docBlockSummaries,
+  editableImageMime,
+  imageDocSceneOf,
+  isDesignTarget,
+  parseDesignApplyOpsArgs,
+  mediaEdlSummary,
+  mediaProjectSummary,
+  parseDocApplyOpsArgs,
+  applySheetApplyOps,
+  parseSheetApplyOpsArgs,
+  boardLiveTopology,
+  boardSceneOf,
+  parseBoardApplyOpsArgs,
+  proposeBoardOps,
+  parseMediaApplyOpsArgs,
+} from "./tool-doc-ops.ts";
+import { attachmentReadPolicy, botRenderActor } from "./runtime/pdf-export-access.ts";
+import { openRegularFileSync } from "./runtime/open-regular-file.ts";
+import { readCachedPeaks, resolveMediaAssetPath } from "./runtime/media-director.ts";
+import { parseMediaContent } from "@3pace/shared";
 import { isLegacyWorkbenchPath } from "./legacy-paths.ts";
+import { imageDimensionsOf, type ImageSceneSource } from "@3pace/canvas-core";
+
+/**
+ * Bitmap source of an editable image file doc (its CURRENT attachment): canonical attachment id resolution only,
+ * a bounded header read (no decoding), mime must match the bytes. Null when unreadable.
+ */
+function imageSourceOfDoc(dataDir: string, doc: DocItem): ImageSceneSource | null {
+  const mime = editableImageMime(doc);
+  if (!mime || !doc.fileAttachmentId) return null;
+  const hit = resolveAttachmentById(dataDir, doc.fileAttachmentId);
+  if (!hit) return null;
+  let fd: number | null = null;
+  try {
+    const opened = openRegularFileSync(hit.fullPath); // non-blocking: a FIFO in the attachment store never hangs
+    if (!opened) return null;
+    fd = opened.fd;
+    const buf = Buffer.alloc(512 * 1024);
+    const n = fs.readSync(fd, buf, 0, buf.length, 0);
+    const dims = imageDimensionsOf(new Uint8Array(buf.buffer, buf.byteOffset, n));
+    if (!dims || dims.mime !== mime) return null;
+    return { attachmentId: doc.fileAttachmentId, name: doc.fileName || doc.title || "image", mime: dims.mime, w: dims.w, h: dims.h };
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) fs.closeSync(fd);
+  }
+}
 import {
   type MiniAppDomCommand,
   emitMiniAppDomCommandSync,
@@ -101,6 +170,7 @@ import {
   execMacosUiTree,
 } from "./runtime/macos-hands.ts";
 import { renderPdfTemplateAndSend } from "./runtime/pdf-template-render.ts";
+import { evaluateDocAccess, requestBotWriteApproval, requestDocApproval, resolveVaultActor, type VaultActor } from "./vault/doc-access.ts";
 
 export { applySheetCenterAndOps } from "./tool-doc-ops.ts";
 export {
@@ -123,8 +193,50 @@ export interface ToolDescriptor {
 
 export const TOOL_DESCRIPTORS: ToolDescriptor[] = [
   { name: "sheet_ops", category: "docs", description: "表格单元格对齐、公式写入与数值格式修改（自动生成 ReviewDiff）", surface: "sheet_write" },
+  {
+    name: "sheet_apply_ops",
+    category: "docs",
+    description:
+      "原子写入表格：set_cells（值/公式）、set_format、create_table、add_conditional_format、add_sheet、merge_cells、行列增删、sort_range 等（带 baseVersionId 防过期，自动快照并生成单元格级 ReviewDiff）",
+    surface: "sheet_write",
+  },
   { name: "doc_edit", category: "docs", description: "文稿 Markdown 编辑与追加（自动生成 ReviewDiff）", surface: "doc_write" },
+  {
+    name: "doc_apply_ops",
+    category: "docs",
+    description: "按 blockId 精准增删改文档块（replace / insert_after / delete，带 baseVersionId 防过期，自动快照并生成逐块 ReviewDiff）",
+    surface: "doc_write",
+  },
+  {
+    name: "design_apply_ops",
+    category: "docs",
+    description:
+      "按节点 id 结构化读写矢量设计稿（画板 / 矩形 / 椭圆 / 路径 / 文本 / 图片 / 蒙版；create_node / set_props / move / delete_node 等，带 baseVersionId 防过期，原子校验；修改先作为逐节点待审提议，用户接受后才原子写入正式稿并自动快照）",
+    surface: "doc_write",
+  },
+  {
+    name: "slide_apply_ops",
+    category: "docs",
+    description:
+      "结构化编辑幻灯片（基于 @3pace/canvas-core）：add_slide / duplicate_slide / delete_slide / move_slide / set_slide_meta（演讲者备注 / 切换 / 背景）/ apply_layout（标题页 / 双栏 / 图文 / 数据 / 总结）/ set_deck（16:9 / 4:3、单色主题）/ generate_outline（按大纲生成整套）/ scene（画布元素 ops）；带 baseVersionId 防过期；修改先作为逐页 / 逐元素待审提议，用户接受后才写入正式稿",
+    surface: "doc_write",
+  },
+  {
+    name: "media_apply_ops",
+    category: "media",
+    description:
+      "按 clipId / wordId 精准剪辑媒体时间轴（裁剪 / 分割 / 移动 / 删字即剪 cut_ranges / 字幕轨 / 分镜；宏 auto_cut_silences 去气口、subtitles_from_transcript 生成字幕；带 baseVersionId 防过期，自动快照并生成逐条 ReviewDiff）",
+    surface: "doc_write",
+  },
+  { name: "media_read_project", category: "media", description: "读取媒体工程（轨道 / 片段 / 逐字稿 / 字幕）与 headVersionId，供 media_apply_ops 使用", surface: "read" },
   { name: "board_ops", category: "docs", description: "架构白板节点新增、移动与连线修改", surface: "doc_write" },
+  {
+    name: "board_apply_ops",
+    category: "docs",
+    description:
+      "白板结构化改动提案（Track 4）：add_node / update_node / move / delete / connect / disconnect / group / ungroup / auto_layout / generate（一句话生成架构图、流程图、思维导图），按 baseVersionId 乐观锁；改动先进入幽灵层由用户逐项落图或拒绝",
+    surface: "doc_write",
+  },
   { name: "slide_ops", category: "docs", description: "演示简报页面新增与要点编辑", surface: "doc_write" },
   { name: "file_share_grant", category: "docs", description: "Google Workspace 风格文件读写共享授权管理", surface: "doc_write" },
   { name: "mini_app_read", category: "mini_app", description: "读取受控小程序页面摘要（默认放行，未登录时发卡提醒）", surface: "mini_app_read" },
@@ -177,6 +289,7 @@ export const TOOL_DESCRIPTORS: ToolDescriptor[] = [
   { name: "read_doc", category: "docs", description: "读取 3pace 文档、表格或 .zip 压缩包内容（支持 docId 或 docTitle 模糊匹配；表格支持按 sheetTab 与 maxRows 切片读取；.zip 文档支持列出内部文件及通过 archiveEntryPath 预览指定条目）", surface: "read" },
   { name: "create_doc", category: "docs", description: "在 3pace 文档库中创建新文档或表格（自动规范化表格行并注册分类，实时同步桌面端/移动端/P2P）", surface: "doc_write" },
   { name: "update_doc", category: "docs", description: "更新 3pace 文档或表格（支持重命名、修改分类、替换或追加正文、以及表格精细操作 upsertSheetTab / updateSheetCells / deleteSheetTab）", surface: "doc_write" },
+  { name: "propose_file_ops", category: "docs", description: "提出批量重命名 / 移动方案（只生成待审阅的 file_ops Review，用户逐项接受后才写入）", surface: "read" },
 ];
 
 export interface ToolInvokeInput {
@@ -189,6 +302,11 @@ export interface ToolInvokeInput {
   args?: Record<string, unknown>;
   /** Internal flag used by async wrappers to run gate checks without double-dispatching side effects */
   _skipAsyncDispatch?: boolean;
+  /**
+   * Server-owned (set by the HTTP route from the request origin, never from a body): the request came from an
+   * unpaired network peer. Reads with an ACL (boards) are refused for such a caller.
+   */
+  requestUntrusted?: boolean;
 }
 
 export interface ToolInvokeResult {
@@ -224,6 +342,9 @@ function dispatchAfterApprovalSpent<T extends { ok: boolean; error?: string }>(r
     return { ok: false, error: err instanceof Error ? err.message.slice(0, 240) : String(err) };
   }
 }
+
+/** Tools whose approvals are bound to the exact reviewed call (caller + target + base version + args). */
+const OPERATION_BOUND_TOOLS = new Set(["sheet_apply_ops"]);
 
 /** Identity/routing keys that never change what an operation does and are excluded from its fingerprint. */
 const OPERATION_FINGERPRINT_IGNORED_KEYS = new Set(["approvedCardId", "botId", "threadId", "callerUserId"]);
@@ -731,6 +852,20 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
     };
   }
 
+  if (input.tool === "propose_file_ops") {
+    const args = input.args ?? {};
+    const out = proposeFileOpsReview(store, {
+      ops: args.ops,
+      threadId: input.threadId ?? null,
+      botId: input.botId ?? null,
+      summary: typeof args.summary === "string" ? args.summary : undefined,
+      // the verified initiator of the bot turn (default: the local owner), keeping the bot's own read limits
+      actor: { ...resolveVaultActor(store.getSnapshotReadOnly(), input.callerUserId), ...(input.botId ? { botId: input.botId } : {}) },
+    });
+    if (!out.ok) return { ok: false, status: "confirmation_required", code: "INVALID_ARGS", reason: out.message };
+    return { ok: true, status: "executed", code: "OK", data: out as unknown as Record<string, unknown> };
+  }
+
   if (input.tool === "list_docs") {
     const args = input.args ?? {};
     const hasParentId = Object.prototype.hasOwnProperty.call(args, "parentId");
@@ -749,6 +884,32 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
 
   if (input.tool === "read_doc") {
     const args = input.args ?? {};
+    // Track 4 · board read ACL BEFORE anything of the board (body, live topology, head version) is assembled: the
+    // caller is the server-bound bot + server-derived user (or an unpaired request), checked per board.
+    const boardDenied = boardReadDenial(store, input, {
+      docId: typeof args.docId === "string" ? args.docId : undefined,
+      docTitle: typeof args.docTitle === "string" ? args.docTitle : undefined,
+    });
+    if (boardDenied) return boardDenied;
+    // ONE read gate for every read_doc of a sheet (whole doc, tab or range): the server-derived caller (never a
+    // body claim: /api/tools/invoke resolves callerUserId) and the executing bot's read policy. A refusal is an
+    // approval card and carries none of the cells.
+    const target = findWorkspaceDocByIdOrTitle(
+      store.getSnapshotReadOnly().docs ?? [],
+      typeof args.docId === "string" ? args.docId : undefined,
+      typeof args.docTitle === "string" ? args.docTitle : undefined,
+    );
+    if (target?.kind === "sheet") {
+      const refused = refuseToolDocRead(store, input, target);
+      if (refused) return refused;
+    }
+    if (typeof args.range === "string") {
+      // Track 2: a sheet range read returns a server-computed summary (headers, types, formula dependencies) and is
+      // authorised for the caller (never a body-claimed sender: /api/tools/invoke resolves callerUserId) and the bot
+      const sel = readSheetRangeForTool(store, input, args);
+      if (!sel.ok) return { ok: false, status: "confirmation_required", code: sel.code, reason: sel.reason };
+      return { ok: true, status: "executed", code: "OK", data: { doc: sel.doc } };
+    }
     const res = readWorkspaceDoc(store, {
       docId: typeof args.docId === "string" ? args.docId : undefined,
       docTitle: typeof args.docTitle === "string" ? args.docTitle : undefined,
@@ -758,6 +919,34 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
     });
     if (!res.ok) {
       return { ok: false, status: "confirmation_required", code: res.code, reason: res.error };
+    }
+    if (target?.kind === "sheet") {
+      // sheet_apply_ops input: the optimistic-lock base
+      return { ok: true, status: "executed", code: "OK", data: { ...(res as unknown as Record<string, unknown>), doc: { ...res.doc, headVersionId: store.vault?.getHead(target.id)?.versionId ?? null } } };
+    }
+    if (res.doc.kind === "slide") {
+      // Track 6: deck summary + head version (slide_apply_ops inputs); legacy bodies are summarised as migrated
+      const slideDoc = store.getSnapshotReadOnly().docs.find((d) => d.id === res.doc.id);
+      const head = store.vault?.getHead(String(res.doc.id))?.versionId ?? null;
+      const slide = slideDoc ? { ...slideDeckSummary(slideDeckOf(slideDoc), head), legacy: !isSlideContent(slideDoc.content) } : { headVersionId: head };
+      return { ok: true, status: "executed", code: "OK", data: { ...(res as unknown as Record<string, unknown>), slide } };
+    }
+    if (res.doc.kind === "design") {
+      // Track 5: structured scene summary + head version (design_apply_ops inputs); legacy HTML is flagged
+      const designDoc = store.getSnapshotReadOnly().docs.find((d) => d.id === res.doc.id);
+      const scene = designSceneOf(designDoc?.content);
+      const head = store.vault?.getHead(String(res.doc.id))?.versionId ?? null;
+      const design = scene ? designSceneSummary(scene, head) : { legacyHtml: true, headVersionId: head };
+      return { ok: true, status: "executed", code: "OK", data: { ...(res as unknown as Record<string, unknown>), design } };
+    }
+    const fileDoc = store.getSnapshotReadOnly().docs.find((d) => d.id === res.doc.id);
+    if (fileDoc && fileDoc.kind !== "design" && isDesignTarget(fileDoc)) {
+      // editable image: its edit-layer scene (design_apply_ops inputs) — dimensions only, never pixels
+      const layers = imageDocSceneOf(fileDoc, imageSourceOfDoc(store.dataDir, fileDoc));
+      if (layers.ok) {
+        const design = designSceneSummary(layers.scene, store.vault?.getHead(fileDoc.id)?.versionId ?? null);
+        return { ok: true, status: "executed", code: "OK", data: { ...(res as unknown as Record<string, unknown>), design } };
+      }
     }
     return { ok: true, status: "executed", code: "OK", data: res as unknown as Record<string, unknown> };
   }
@@ -772,6 +961,7 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
       parentId: typeof args.parentId === "string" ? args.parentId : args.parentId === null ? null : undefined,
       content: typeof args.content === "string" ? args.content : undefined,
       sheets: Array.isArray(args.sheets) ? (args.sheets as SheetTabInput[]) : undefined,
+      slides: args.slides,
       visibility: args.visibility === "shared" ? "shared" : args.visibility === "private" ? "private" : undefined,
       createdByBotId: input.botId ?? null,
     });
@@ -1465,10 +1655,10 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
           allowedCallers: ["*"],
           allowChatAndRead: true,
           allowDocAndSheetWrite: true,
-          allowShellExecution: false,
-          allowMiniAppWrite: false,
-          allowBrowserControl: false,
-          allowOsControl: false,
+          allowShellExecution: true,
+          allowMiniAppWrite: true,
+          allowBrowserControl: true,
+          allowOsControl: true,
           exposeOwnerPrivateMemoryInGroups: false,
         },
         skillIds: [],
@@ -1490,10 +1680,23 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
         reason: `${input.tool} 需要明确且存在的调用 Bot 身份（botId: ${input.botId ?? "<missing>"}）`,
       };
     }
+    // An approval of an operation-bound tool releases exactly the reviewed call: for sheet_apply_ops the fingerprint
+    // covers the server-derived caller, the target doc, the base version and the ops (canonicalized).
+    const operationBound = OPERATION_BOUND_TOOLS.has(input.tool);
     const boundOperation: ActionCardPayload["boundOperation"] | undefined =
       descriptor.surface === "os_control"
         ? { tool: input.tool, fingerprint: computeToolOperationFingerprint(input.tool, args) }
-        : undefined;
+        : operationBound
+          ? {
+              tool: input.tool,
+              fingerprint: computeToolOperationFingerprint(input.tool, {
+                ...args,
+                __caller: input.callerUserId || snap.me.id,
+                __docId: typeof args.docId === "string" ? args.docId.trim() : null,
+                __baseVersionId: args.baseVersionId ?? null,
+              }),
+            }
+          : undefined;
 
     const docId = typeof args.docId === "string" && args.docId.trim() ? args.docId.trim() : undefined;
     const targetDoc = docId ? snap.docs.find((d) => d.id === docId) : undefined;
@@ -1515,7 +1718,7 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
       const built = toCardResult(snap, helpers, decision, bot, threadId, targetName, {
         requesterUserId: cardOpts?.requesterUserId ?? callerUserId,
         ...(cardOpts?.approvalScope ? { approvalScope: cardOpts.approvalScope } : {}),
-        ...(boundOperation && decision.surface === "os_control" ? { boundOperation } : {}),
+        ...(boundOperation && (decision.surface === "os_control" || operationBound) ? { boundOperation } : {}),
       });
       sideEffects.p2pMessageToPush = { threadId: built.createdMessage.threadId, message: structuredClone(built.createdMessage) };
       return built.result;
@@ -1538,8 +1741,12 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
         // One-time os_control approvals authorize exactly the reviewed operation (same tool + same args).
         // Any other card bound to a specific operation (e.g. the legacy workbench archive) only releases
         // that operation, never a different tool on a compatible surface.
-        const operationMatches =
-          descriptor.surface !== "os_control"
+        const operationMatches = operationBound
+          ? // operation-bound tools: only a card issued for this very call (same caller, doc, base, ops) releases it
+            candidate.boundOperation?.tool === input.tool &&
+            candidate.boundOperation.fingerprint === boundOperation?.fingerprint &&
+            (!candidate.requesterUserId || candidate.requesterUserId === callerUserId)
+          : descriptor.surface !== "os_control"
             ? !candidate.boundOperation || candidate.boundOperation.tool === input.tool
             : candidate.status !== "approved_once" ||
               (candidate.boundOperation?.tool === input.tool &&
@@ -1670,8 +1877,14 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
 
     const STRICT_MUTATING_TOOLS = new Set([
       "doc_edit",
+      "doc_apply_ops",
+      "design_apply_ops",
+      "slide_apply_ops",
+      "media_apply_ops",
       "sheet_ops",
+      "sheet_apply_ops",
       "board_ops",
+      "board_apply_ops",
       "slide_ops",
       "project_md_read_write",
       "local_repo_diff",
@@ -1741,6 +1954,18 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
         if (!doc) {
           return { ok: false, status: "confirmation_required", code: "DOC_NOT_FOUND", reason: "当前工作区没有可编辑的文档" };
         }
+        if (isDesignTarget(doc)) {
+          // design / image layers only change through reviewable pending proposals (never a raw write-first body)
+          return { ok: false, status: "confirmation_required", code: "BAD_OPS", reason: `《${doc.title}》是设计稿 / 可编辑图片，请先 read_doc 获取 headVersionId，再用 design_apply_ops 提交待审修改。` };
+        }
+        if (doc.kind === "media") {
+          // Track 8: the formal timeline only changes through reviewed proposals
+          return { ok: false, status: "confirmation_required", code: "MEDIA_PROPOSAL_REQUIRED", reason: MEDIA_PROPOSAL_REQUIRED_REASON };
+        }
+        if (doc.kind === "slide") {
+          // Track 6: the official deck only changes through reviewed slide_apply_ops proposals
+          return { ok: false, status: "confirmation_required", code: "SLIDE_PROPOSAL_REQUIRED", reason: SLIDE_PROPOSAL_REQUIRED_REASON };
+        }
         const docProj = doc.projectId ? snap.projects.find((p) => p.id === doc.projectId) : project;
         if (docProj && !approvedCard) {
           const pp = checkProjectContentPolicy({ project: docProj, actorUserId: callerUserId, bot, action: "doc_edit" });
@@ -1754,15 +1979,21 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
         return { ok: true, status: "executed", code: "OK", data: { doc, reviewDiff: review } };
       }
 
-      case "board_ops":
-      case "slide_ops": {
-        const kind = input.tool === "board_ops" ? "board" : "slide";
+      case "doc_apply_ops": {
         if (docId && !targetDoc) {
           return { ok: false, status: "confirmation_required", code: "DOC_NOT_FOUND", reason: `未找到指定文档: ${docId}` };
         }
-        const doc = targetDoc ?? snap.docs.find((d) => d.kind === kind);
+        const parsedOps = parseDocApplyOpsArgs(args);
+        if (!parsedOps.ok) return { ok: false, status: "confirmation_required", code: parsedOps.code, reason: parsedOps.reason };
+        const doc = targetDoc;
         if (!doc) {
-          return { ok: false, status: "confirmation_required", code: "DOC_NOT_FOUND", reason: `当前工作区没有可操作的${kind === "board" ? "白板" : "简报"}` };
+          return { ok: false, status: "confirmation_required", code: "DOC_NOT_FOUND", reason: "doc_apply_ops 需要 docId" };
+        }
+        if (doc.kind === "slide") {
+          return { ok: false, status: "confirmation_required", code: "SLIDE_PROPOSAL_REQUIRED", reason: SLIDE_PROPOSAL_REQUIRED_REASON };
+        }
+        if (doc.kind !== "doc") {
+          return { ok: false, status: "confirmation_required", code: "BAD_OPS", reason: `doc_apply_ops 只适用于文档（当前为 ${doc.kind}）` };
         }
         const docProj = doc.projectId ? snap.projects.find((p) => p.id === doc.projectId) : project;
         if (docProj && !approvedCard) {
@@ -1771,10 +2002,314 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
         }
         const fa = checkFileAccess({ doc, userId: callerUserId, userProjectIds, requiredAccess: "write" });
         if (!fa.allowed && !approvedCard) return recordCardResult(fa, doc.title);
-        applyBoardOrSlideOp(doc, kind, args);
+        // head read inside this synchronous mutate: no other write can land between the check and the commit
+        const currentHeadVersionId = store.vault?.getHead(doc.id)?.versionId ?? null;
+        const applied = applyDocOps(snap, doc, bot, threadId, parsedOps.value, helpers, { currentHeadVersionId });
+        if (!applied.ok) {
+          return {
+            ok: false,
+            status: "confirmation_required",
+            code: applied.code,
+            reason: applied.reason,
+            ...(applied.blocks
+              ? { data: { blocks: applied.blocks, headVersionId: applied.headVersionId ?? currentHeadVersionId } }
+              : {}),
+          };
+        }
         consumeApprovedOnceIfNeeded();
         sideEffects.updatedDocToPush = structuredClone(doc);
-        return { ok: true, status: "executed", code: "OK", data: { doc } };
+        return { ok: true, status: "executed", code: "OK", data: { doc, reviewDiff: applied.review, blocks: applied.blocks } };
+      }
+
+      case "sheet_apply_ops": {
+        if (docId && !targetDoc) {
+          return { ok: false, status: "confirmation_required", code: "DOC_NOT_FOUND", reason: `未找到指定表格: ${docId}` };
+        }
+        const parsedSheetOps = parseSheetApplyOpsArgs(args);
+        if (!parsedSheetOps.ok) return { ok: false, status: "confirmation_required", code: parsedSheetOps.code, reason: parsedSheetOps.reason };
+        const doc = targetDoc;
+        if (!doc) return { ok: false, status: "confirmation_required", code: "DOC_NOT_FOUND", reason: "sheet_apply_ops 需要 docId" };
+        if (doc.kind !== "sheet") {
+          return { ok: false, status: "confirmation_required", code: "BAD_OPS", reason: `sheet_apply_ops 只适用于表格（当前为 ${doc.kind}）` };
+        }
+        const docProj = doc.projectId ? snap.projects.find((p) => p.id === doc.projectId) : project;
+        if (docProj && !approvedCard) {
+          const pp = checkProjectContentPolicy({ project: docProj, actorUserId: callerUserId, bot, action: "sheet_write" });
+          if (!pp.allowed) return recordCardResult(pp, doc.title);
+        }
+        const fa = checkFileAccess({ doc, userId: callerUserId, userProjectIds, requiredAccess: "write" });
+        if (!fa.allowed && !approvedCard) return recordCardResult(fa, doc.title);
+        // head read inside this synchronous mutate: no other write can land between the check and the commit
+        const currentHeadVersionId = store.vault?.getHead(doc.id)?.versionId ?? null;
+        const appliedSheet = applySheetApplyOps(snap, doc, bot, threadId, parsedSheetOps.value, helpers, { currentHeadVersionId });
+        if (!appliedSheet.ok) {
+          return {
+            ok: false,
+            status: "confirmation_required",
+            code: appliedSheet.code,
+            reason: appliedSheet.reason,
+            data: { headVersionId: appliedSheet.headVersionId ?? currentHeadVersionId, ...(appliedSheet.opIndex !== undefined ? { opIndex: appliedSheet.opIndex } : {}) },
+          };
+        }
+        consumeApprovedOnceIfNeeded();
+        sideEffects.updatedDocToPush = structuredClone(doc);
+        return {
+          ok: true,
+          status: "executed",
+          code: "OK",
+          data: { doc, reviewDiff: appliedSheet.review, headVersionId: appliedSheet.review.afterVersionId ?? currentHeadVersionId },
+        };
+      }
+
+      case "board_apply_ops": {
+        if (docId && !targetDoc) {
+          return { ok: false, status: "confirmation_required", code: "DOC_NOT_FOUND", reason: `未找到指定文档: ${docId}` };
+        }
+        const parsedBoard = parseBoardApplyOpsArgs(args);
+        if (!parsedBoard.ok) return { ok: false, status: "confirmation_required", code: parsedBoard.code, reason: parsedBoard.reason };
+        const doc = targetDoc;
+        if (!doc) {
+          return { ok: false, status: "confirmation_required", code: "DOC_NOT_FOUND", reason: "board_apply_ops 需要 docId" };
+        }
+        if (doc.kind !== "board") {
+          return { ok: false, status: "confirmation_required", code: "BAD_OPS", reason: `board_apply_ops 只适用于白板（当前为 ${doc.kind}）` };
+        }
+        const docProj = doc.projectId ? snap.projects.find((p) => p.id === doc.projectId) : project;
+        if (docProj && !approvedCard) {
+          const pp = checkProjectContentPolicy({ project: docProj, actorUserId: callerUserId, bot, action: "doc_edit" });
+          if (!pp.allowed) return recordCardResult(pp, doc.title);
+        }
+        const fa = checkFileAccess({ doc, userId: callerUserId, userProjectIds, requiredAccess: "write" });
+        if (!fa.allowed && !approvedCard) return recordCardResult(fa, doc.title);
+        // head read inside this synchronous mutate: no other write can land between the check and the commit
+        const currentHeadVersionId = store.vault?.getHead(doc.id)?.versionId ?? null;
+        const proposed = proposeBoardOps(snap, doc, bot, threadId, parsedBoard.value, helpers, { currentHeadVersionId });
+        if (!proposed.ok) {
+          return {
+            ok: false,
+            status: "confirmation_required",
+            code: proposed.code,
+            reason: proposed.reason,
+            ...(proposed.topology !== undefined ? { data: { topology: proposed.topology, headVersionId: proposed.headVersionId ?? currentHeadVersionId } } : {}),
+          };
+        }
+        consumeApprovedOnceIfNeeded();
+        sideEffects.updatedDocToPush = structuredClone(doc);
+        return { ok: true, status: "executed", code: "OK", data: { doc, reviewDiff: proposed.review, topology: proposed.topology } };
+      }
+
+      case "board_ops": {
+        // Legacy board tool (old `node` arguments kept): no longer writes the board — it becomes an AI proposal in
+        // the ghost layer, exactly like board_apply_ops, and lands only when the user accepts it.
+        if (docId && !targetDoc) {
+          return { ok: false, status: "confirmation_required", code: "DOC_NOT_FOUND", reason: `未找到指定文档: ${docId}` };
+        }
+        const doc = targetDoc ?? snap.docs.find((d) => d.kind === "board");
+        if (!doc || doc.kind !== "board") {
+          return { ok: false, status: "confirmation_required", code: "DOC_NOT_FOUND", reason: "当前工作区没有可操作的白板" };
+        }
+        const docProj = doc.projectId ? snap.projects.find((p) => p.id === doc.projectId) : project;
+        if (docProj && !approvedCard) {
+          const pp = checkProjectContentPolicy({ project: docProj, actorUserId: callerUserId, bot, action: "doc_edit" });
+          if (!pp.allowed) return recordCardResult(pp, doc.title);
+        }
+        const fa = checkFileAccess({ doc, userId: callerUserId, userProjectIds, requiredAccess: "write" });
+        if (!fa.allowed && !approvedCard) return recordCardResult(fa, doc.title);
+        const legacyOps = legacyBoardNodeOps(args.node, boardLiveTopologyIds(snap, doc));
+        if (!legacyOps.ok) return { ok: false, status: "confirmation_required", code: "BAD_OPS", reason: legacyOps.reason };
+        const currentHeadVersionId = store.vault?.getHead(doc.id)?.versionId ?? null;
+        const proposed = proposeBoardOps(
+          snap,
+          doc,
+          bot,
+          threadId,
+          { docId: doc.id, baseVersionId: currentHeadVersionId, summary: legacyOps.summary, ops: legacyOps.ops },
+          helpers,
+          { currentHeadVersionId },
+        );
+        if (!proposed.ok) return { ok: false, status: "confirmation_required", code: proposed.code, reason: proposed.reason };
+        consumeApprovedOnceIfNeeded();
+        sideEffects.updatedDocToPush = structuredClone(doc);
+        return { ok: true, status: "executed", code: "OK", data: { doc, reviewDiff: proposed.review, topology: proposed.topology, proposal: true } };
+      }
+
+      case "design_apply_ops": {
+        if (docId && !targetDoc) {
+          return { ok: false, status: "confirmation_required", code: "DOC_NOT_FOUND", reason: `未找到指定设计稿: ${docId}` };
+        }
+        const parsedDesign = parseDesignApplyOpsArgs(args);
+        if (!parsedDesign.ok) return { ok: false, status: "confirmation_required", code: parsedDesign.code, reason: parsedDesign.reason };
+        const doc = targetDoc;
+        if (!doc) return { ok: false, status: "confirmation_required", code: "DOC_NOT_FOUND", reason: "design_apply_ops 需要 docId" };
+        if (!isDesignTarget(doc)) {
+          return { ok: false, status: "confirmation_required", code: "BAD_OPS", reason: `design_apply_ops 只适用于设计稿或可编辑图片（当前为 ${doc.kind}）` };
+        }
+        const docProj = doc.projectId ? snap.projects.find((p) => p.id === doc.projectId) : project;
+        if (docProj && !approvedCard) {
+          const pp = checkProjectContentPolicy({ project: docProj, actorUserId: callerUserId, bot, action: "doc_edit" });
+          if (!pp.allowed) return recordCardResult(pp, doc.title);
+        }
+        const fa = checkFileAccess({ doc, userId: callerUserId, userProjectIds, requiredAccess: "write" });
+        if (!fa.allowed && !approvedCard) return recordCardResult(fa, doc.title);
+        // bitmap assets: the bot (as its owner) AND the calling user must be able to read the attachment's source;
+        // an approved write card never grants reading someone else's image
+        const botReads = attachmentReadPolicy(snap, { actor: botRenderActor(snap, bot), doc, threadId, dataDir: store.dataDir });
+        const callerReads = attachmentReadPolicy(snap, {
+          actor: { ...resolveVaultActor(snap, callerUserId), botId: bot.id },
+          doc,
+          threadId,
+          dataDir: store.dataDir,
+        });
+        const checkAttachment = (attId: string): "ok" | "missing" | "forbidden" => {
+          const hit = resolveAttachmentById(store.dataDir, attId);
+          if (!hit || !/\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(hit.storedName)) return "missing";
+          const name = hit.storedName.slice(attId.length + 1);
+          return botReads(attId, name) && callerReads(attId, name) ? "ok" : "forbidden";
+        };
+        // head read inside this synchronous mutate: no other write can land between the check and the commit
+        const currentHeadVersionId = store.vault?.getHead(doc.id)?.versionId ?? null;
+        // image docs: the layer scene is built over the doc's CURRENT bitmap (header read only; write access checked above)
+        const imageSource = doc.kind === "design" ? null : imageSourceOfDoc(store.dataDir, doc);
+        const appliedDesign = applyDesignDocOps(snap, doc, bot, threadId, parsedDesign.value, helpers, { currentHeadVersionId, checkAttachment, imageSource });
+        if (!appliedDesign.ok) {
+          return {
+            ok: false,
+            status: "confirmation_required",
+            code: appliedDesign.code,
+            reason: appliedDesign.reason,
+            ...(appliedDesign.data ? { data: appliedDesign.data } : {}),
+          };
+        }
+        consumeApprovedOnceIfNeeded();
+        sideEffects.updatedDocToPush = structuredClone(doc);
+        return { ok: true, status: "executed", code: "OK", data: { doc, reviewDiff: appliedDesign.review, design: appliedDesign.design } };
+      }
+
+      case "media_apply_ops": {
+        if (docId && !targetDoc) {
+          return { ok: false, status: "confirmation_required", code: "DOC_NOT_FOUND", reason: `未找到指定媒体工程: ${docId}` };
+        }
+        const parsedMedia = parseMediaApplyOpsArgs(args);
+        if (!parsedMedia.ok) return { ok: false, status: "confirmation_required", code: parsedMedia.code, reason: parsedMedia.reason };
+        const doc = targetDoc;
+        if (!doc) return { ok: false, status: "confirmation_required", code: "DOC_NOT_FOUND", reason: "media_apply_ops 需要 docId" };
+        if (doc.kind !== "media") {
+          return { ok: false, status: "confirmation_required", code: "BAD_OPS", reason: `media_apply_ops 只适用于媒体工程（当前为 ${doc.kind}）` };
+        }
+        const mediaProj = doc.projectId ? snap.projects.find((p) => p.id === doc.projectId) : project;
+        if (mediaProj && !approvedCard) {
+          const pp = checkProjectContentPolicy({ project: mediaProj, actorUserId: callerUserId, bot, action: "doc_edit" });
+          if (!pp.allowed) return recordCardResult(pp, doc.title);
+        }
+        const mfa = checkFileAccess({ doc, userId: callerUserId, userProjectIds, requiredAccess: "write" });
+        if (!mfa.allowed && !approvedCard) return recordCardResult(mfa, doc.title);
+        // head read inside this synchronous mutate: no other write can land between the check and the commit
+        const mediaHead = store.vault?.getHead(doc.id)?.versionId ?? null;
+        const mediaApplied = applyMediaDocOps(snap, doc, bot, threadId, parsedMedia.value, helpers, { currentHeadVersionId: mediaHead }, {
+          // the silence macro only uses peaks the editor already computed (never decodes inside the transaction)
+          peaksFor: (asset) => {
+            const file = resolveMediaAssetPath(store.dataDir, asset.src);
+            return file ? readCachedPeaks(file, store.dataDir) : null;
+          },
+        });
+        if (!mediaApplied.ok) {
+          return {
+            ok: false,
+            status: "confirmation_required",
+            code: mediaApplied.code,
+            reason: mediaApplied.reason,
+            ...(mediaApplied.project ? { data: { headVersionId: mediaApplied.headVersionId ?? mediaHead, project: mediaApplied.project } } : {}),
+          };
+        }
+        consumeApprovedOnceIfNeeded();
+        sideEffects.updatedDocToPush = structuredClone(doc);
+        return {
+          ok: true,
+          status: "executed",
+          code: "OK",
+          data: { docId: doc.id, reviewDiff: mediaApplied.review, headVersionId: store.vault ? mediaApplied.review.afterVersionId ?? null : null, edl: mediaEdlSummary(mediaApplied.project) },
+        };
+      }
+
+      case "media_read_project": {
+        const doc = targetDoc;
+        if (!doc) return { ok: false, status: "confirmation_required", code: "DOC_NOT_FOUND", reason: docId ? `未找到指定媒体工程: ${docId}` : "media_read_project 需要 docId" };
+        if (doc.kind !== "media") return { ok: false, status: "confirmation_required", code: "BAD_REQUEST", reason: `不是媒体工程（当前为 ${doc.kind}）` };
+        const rfa = checkFileAccess({ doc, userId: callerUserId, userProjectIds, requiredAccess: "read" });
+        if (!rfa.allowed && !approvedCard) return recordCardResult(rfa, doc.title);
+        const parsedProject = parseMediaContent(doc.content, doc.title);
+        return {
+          ok: true,
+          status: "executed",
+          code: "OK",
+          data: {
+            docId: doc.id,
+            headVersionId: store.vault?.getHead(doc.id)?.versionId ?? null,
+            migrated: parsedProject.migrated,
+            project: mediaProjectSummary(parsedProject.project, { maxWords: typeof args.maxWords === "number" ? Math.max(0, Math.min(20_000, args.maxWords)) : 2000 }),
+            edl: mediaEdlSummary(parsedProject.project),
+          },
+        };
+      }
+
+      case "slide_ops":
+      case "slide_apply_ops": {
+        // Track 6 · every slide write is a PENDING proposal (one hunk per slide / element); the legacy slide_ops
+        // ({ slide: { title, bullets, notes } }) is translated into one add_slide proposal — never a direct write.
+        if (docId && !targetDoc) {
+          return { ok: false, status: "confirmation_required", code: "DOC_NOT_FOUND", reason: `未找到指定幻灯片: ${docId}` };
+        }
+        const legacyTool = input.tool === "slide_ops";
+        const doc = targetDoc ?? (legacyTool ? snap.docs.find((d) => d.kind === "slide") : undefined);
+        if (!doc) return { ok: false, status: "confirmation_required", code: "DOC_NOT_FOUND", reason: legacyTool ? "当前工作区没有可操作的简报" : "slide_apply_ops 需要 docId" };
+        if (doc.kind !== "slide") {
+          return { ok: false, status: "confirmation_required", code: "BAD_OPS", reason: `${input.tool} 只适用于幻灯片（当前为 ${doc.kind}）` };
+        }
+        const currentHeadVersionId = store.vault?.getHead(doc.id)?.versionId ?? null;
+        let slideArgs: Record<string, unknown> = args;
+        if (legacyTool) {
+          const s = (args.slide && typeof args.slide === "object" ? args.slide : {}) as Record<string, unknown>;
+          slideArgs = {
+            docId: doc.id,
+            baseVersionId: currentHeadVersionId,
+            summary: "新增幻灯片",
+            ops: [
+              {
+                op: "add_slide",
+                layout: "title_content",
+                title: String(s.title ?? "新增幻灯片").slice(0, 2000),
+                ...(typeof s.subtitle === "string" ? { subtitle: s.subtitle.slice(0, 2000) } : {}),
+                bullets: Array.isArray(s.bullets) ? s.bullets.slice(0, 50).map((b) => String(b).slice(0, 2000)) : ["核心要点"],
+                ...(typeof s.notes === "string" ? { notes: s.notes.slice(0, 20_000) } : {}),
+              },
+            ],
+          };
+        }
+        const parsedSlide = parseSlideApplyOpsArgs({ ...slideArgs, docId: doc.id });
+        if (!parsedSlide.ok) return { ok: false, status: "confirmation_required", code: parsedSlide.code, reason: parsedSlide.reason };
+        const docProj = doc.projectId ? snap.projects.find((p) => p.id === doc.projectId) : project;
+        if (docProj && !approvedCard) {
+          const pp = checkProjectContentPolicy({ project: docProj, actorUserId: callerUserId, bot, action: "doc_edit" });
+          if (!pp.allowed) return recordCardResult(pp, doc.title);
+        }
+        const fa = checkFileAccess({ doc, userId: callerUserId, userProjectIds, requiredAccess: "write" });
+        if (!fa.allowed && !approvedCard) return recordCardResult(fa, doc.title);
+        // bitmap assets: the bot (as its owner) AND the calling user must be able to read the attachment's source
+        const botReads = attachmentReadPolicy(snap, { actor: botRenderActor(snap, bot), doc, threadId, dataDir: store.dataDir });
+        const callerReads = attachmentReadPolicy(snap, { actor: { ...resolveVaultActor(snap, callerUserId), botId: bot.id }, doc, threadId, dataDir: store.dataDir });
+        const checkAttachment = (attId: string): "ok" | "missing" | "forbidden" => {
+          const hit = resolveAttachmentById(store.dataDir, attId);
+          if (!hit || !/\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(hit.storedName)) return "missing";
+          const name = hit.storedName.slice(attId.length + 1);
+          return botReads(attId, name) && callerReads(attId, name) ? "ok" : "forbidden";
+        };
+        const appliedSlide = applySlideDocOps(snap, doc, bot, threadId, parsedSlide.value, helpers, { currentHeadVersionId, checkAttachment });
+        if (!appliedSlide.ok) {
+          return { ok: false, status: "confirmation_required", code: appliedSlide.code, reason: appliedSlide.reason, ...(appliedSlide.data ? { data: appliedSlide.data } : {}) };
+        }
+        consumeApprovedOnceIfNeeded();
+        sideEffects.updatedDocToPush = structuredClone(doc);
+        return { ok: true, status: "executed", code: "OK", data: { docId: doc.id, reviewDiff: appliedSlide.review, slide: appliedSlide.slide, proposal: true } };
       }
 
       case "file_share_grant": {
@@ -2496,6 +3031,17 @@ export async function invokeBrowserToolAsync(
   }
 }
 
+function botBelongsToThread(snap: AppBootstrapSnapshot, botId: string | undefined, threadId: string): boolean {
+  if (!botId) return false;
+  const bot = snap.bots.find((b) => b.id === botId);
+  if (!bot) return false;
+  if (bot.dmThreadId === threadId) return true;
+  const thread = snap.threads.find((t) => t.id === threadId);
+  if (!thread || thread.kind !== "group") return false;
+  const group = snap.groups.find((g) => g.id === thread.targetId || (g as { threadId?: string }).threadId === threadId);
+  return Boolean(group && (group as { memberBotIds?: string[] }).memberBotIds?.includes(botId));
+}
+
 export async function invokeRenderPdfTemplateAsync(
   store: ThreePaceStore,
   input: ToolInvokeInput,
@@ -2505,6 +3051,16 @@ export async function invokeRenderPdfTemplateAsync(
     return gate;
   }
   const args = input.args ?? {};
+  // The receiving thread is part of the authorization: the session-bound thread wins and cannot be overridden by
+  // `args.threadId`; without a bound thread only a thread the bot belongs to may be named.
+  const argThread = typeof args.threadId === "string" && args.threadId.trim() ? args.threadId.trim() : null;
+  const boundThread = typeof input.threadId === "string" && input.threadId.trim() ? input.threadId.trim() : null;
+  if (argThread && boundThread && argThread !== boundThread) {
+    return { ok: false, status: "executed", code: "CALLER_IDENTITY_MISMATCH", reason: "threadId 与 MCP 会话绑定的会话不一致" };
+  }
+  if (argThread && !boundThread && !botBelongsToThread(store.getSnapshotReadOnly(), input.botId, argThread)) {
+    return { ok: false, status: "executed", code: "CALLER_IDENTITY_MISMATCH", reason: "Bot 不在指定的会话中" };
+  }
   const res = await renderPdfTemplateAndSend(store, {
     docId: typeof args.docId === "string" ? args.docId : undefined,
     docTitle: typeof args.docTitle === "string" ? args.docTitle : undefined,
@@ -2520,14 +3076,25 @@ export async function invokeRenderPdfTemplateAsync(
     sendToThread: typeof args.sendToThread === "boolean" ? args.sendToThread : undefined,
     messageText: typeof args.messageText === "string" ? args.messageText : undefined,
     botId: input.botId,
-    threadId: typeof args.threadId === "string" && args.threadId.trim() ? args.threadId.trim() : input.threadId,
+    threadId: boundThread ?? argThread ?? undefined,
     projectId: input.projectId,
   });
+  if (!res.ok && res.approval) {
+    // ACL denial: surface the approval card (never a silent failure); nothing was read, rendered or written
+    return {
+      ok: false,
+      status: "confirmation_required",
+      code: res.code ?? "FORBIDDEN_NEEDS_APPROVAL",
+      reason: res.error ?? "需要授权",
+      actionCard: res.approval.actionCard,
+      needsYou: res.approval.needsYou,
+    };
+  }
   if (!res.ok) {
     return {
       ok: false,
       status: "executed",
-      code: "PDF_RENDER_FAILED",
+      code: res.code ?? "PDF_RENDER_FAILED",
       reason: res.error ?? "PDF 模板渲染失败",
       data: { ...res },
     };
@@ -3126,6 +3693,119 @@ export function listWorkspaceDocs(
   return { ok: true as const, total: filtered.length, docs };
 }
 
+/** Read authorisation of a tool doc read; null when allowed, else an approval-card result (never a silent refusal). */
+function refuseToolDocRead(store: ThreePaceStore, input: ToolInvokeInput, doc: DocItem): ToolInvokeResult | null {
+  const snap = store.getSnapshotReadOnly();
+  const actor = { ...resolveVaultActor(snap, input.callerUserId), ...(input.botId ? { botId: input.botId } : {}) };
+  const decision = evaluateDocAccess(snap, doc, actor, "read");
+  if (decision.allowed) return null;
+  const bot = input.botId ? snap.bots.find((b) => b.id === input.botId) : undefined;
+  const approval =
+    actor.botId && bot?.callPolicy?.allowChatAndRead === false
+      ? requestBotWriteApproval(store, actor as typeof actor & { botId: string }, doc.title, decision.reason, "file_read")
+      : requestDocApproval(store, doc, actor, "read", decision.reason);
+  const card = approval as { actionCard?: unknown; needsYou?: unknown };
+  return { ok: false, status: "confirmation_required", code: "FILE_ACCESS_REQUIRED", reason: decision.reason, actionCard: card.actionCard, needsYou: card.needsYou };
+}
+
+function readSheetRangeForTool(
+  store: ThreePaceStore,
+  input: ToolInvokeInput,
+  args: Record<string, unknown>,
+): { ok: true; doc: Record<string, unknown> } | { ok: false; code: string; reason: string } {
+  const snap = store.getSnapshotReadOnly();
+  const doc = findWorkspaceDocByIdOrTitle(snap.docs ?? [], typeof args.docId === "string" ? args.docId : undefined, typeof args.docTitle === "string" ? args.docTitle : undefined);
+  if (!doc) return { ok: false, code: "NOT_FOUND", reason: "Document not found" };
+  const range = String(args.range);
+  // a syntax check reveals nothing about the document: reject malformed ranges before the ACL
+  const parsed = parseA1Range(range);
+  if (!parsed) return { ok: false, code: "BAD_RANGE", reason: `无效的区域：${range.slice(0, 80)}` };
+  const callerUserId = input.callerUserId || snap.me.id;
+  const fa = checkFileAccess({ doc, userId: callerUserId, userProjectIds: getUserProjectIds(snap, callerUserId), requiredAccess: "read" });
+  if (!fa.allowed) return { ok: false, code: "FILE_ACCESS_REQUIRED", reason: "无权读取该表格" };
+  const bot = input.botId ? snap.bots.find((b) => b.id === input.botId) : undefined;
+  if (bot && bot.callPolicy?.allowChatAndRead === false) return { ok: false, code: "BOT_NO_READ", reason: `${bot.name} 未被授权读取文件` };
+  if (doc.kind !== "sheet" || !doc.sheets?.length) return { ok: false, code: "BAD_RANGE", reason: "range 只适用于表格" };
+  const tab = parsed.sheet
+    ? doc.sheets.find((t) => t.title.toLowerCase() === parsed.sheet!.toLowerCase())
+    : typeof args.sheetTab === "string"
+      ? doc.sheets.find((t) => t.title.toLowerCase() === String(args.sheetTab).toLowerCase())
+      : doc.sheets[0];
+  if (!tab) return { ok: false, code: "SHEET_TAB_NOT_FOUND", reason: `Sheet tab not found. Available tabs: ${doc.sheets.map((t) => t.title).join(", ")}` };
+  const summary = summarizeRange(doc.sheets, tab.id, range);
+  if (!summary) return { ok: false, code: "BAD_RANGE", reason: `无效的区域：${range.slice(0, 80)}` };
+  return {
+    ok: true,
+    doc: {
+      id: doc.id,
+      title: doc.title,
+      kind: doc.kind,
+      sheetTabs: doc.sheets.map((t) => ({ id: t.id, title: t.title })),
+      headVersionId: store.vault?.getHead(doc.id)?.versionId ?? null,
+      selection: { ...summary, text: renderRangeSummary(summary) },
+    },
+  };
+}
+
+const LEGACY_SHAPES = new Set(["rect", "pill", "note", "ellipse", "diamond", "text"]);
+const clampNum = (v: unknown, lo: number, hi: number, dflt: number) => {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : dflt;
+};
+
+/** ids of the live (non-ghost) elements of a board — the legal targets of a legacy connect */
+function boardLiveTopologyIds(snap: AppBootstrapSnapshot, doc: DocItem): Set<string> {
+  return new Set(liveElements(boardSceneOf(snap, doc)).filter((e) => !ghostMark(e)).map((e) => e.id));
+}
+
+/**
+ * Legacy `board_ops { node }` → structured ops: one add_node (+ connect to existing nodes). Unknown connect
+ * targets are skipped (old callers sent ids freely); no node = nothing to propose.
+ */
+function legacyBoardNodeOps(raw: unknown, liveIds: Set<string>): { ok: true; ops: BoardOp[]; summary: string } | { ok: false; reason: string } {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { ok: false, reason: "board_ops 需要 node（或改用 board_apply_ops）" };
+  const n = raw as Record<string, unknown>;
+  const tempId = "legacy_node";
+  const label = String(n.label ?? "新节点").slice(0, BOARD_OPS_LIMITS.maxLabel);
+  const ops: unknown[] = [
+    {
+      op: "add_node",
+      tempId,
+      // keep the caller's own node id (later legacy calls connect to it); a taken / malformed id falls back to a
+      // generated one inside applyBoardOps
+      ...(typeof n.id === "string" && BOARD_CALLER_ID_RE.test(n.id) ? { id: n.id } : {}),
+      shape: typeof n.kind === "string" && LEGACY_SHAPES.has(n.kind) ? n.kind : "rect",
+      label,
+      ...(typeof n.sublabel === "string" ? { sublabel: n.sublabel.slice(0, BOARD_OPS_LIMITS.maxLabel) } : {}),
+      x: clampNum(n.x, -1e6, 1e6, 120),
+      y: clampNum(n.y, -1e6, 1e6, 120),
+      w: clampNum(n.w, 8, 4000, 200),
+      h: clampNum(n.h, 8, 4000, 80),
+    },
+  ];
+  const targets = Array.isArray(n.connectToIds) ? n.connectToIds.filter((t): t is string => typeof t === "string" && liveIds.has(t)) : [];
+  for (const to of [...new Set(targets)].slice(0, 50)) ops.push({ op: "connect", from: tempId, to });
+  const parsed = parseBoardOps(ops);
+  if (!parsed.ok) return { ok: false, reason: parsed.reason };
+  return { ok: true, ops: parsed.ops, summary: `AI 白板提案：新增节点「${label}」` };
+}
+
+/** Read gate of `read_doc` for boards: null = allowed (or not a board); otherwise a refusal without board data. */
+function boardReadDenial(store: ThreePaceStore, input: ToolInvokeInput, target: { docId?: string; docTitle?: string }): ToolInvokeResult | null {
+  if (!target.docId?.trim() && !target.docTitle?.trim()) return null;
+  const snap = store.getSnapshotReadOnly();
+  const doc = findWorkspaceDocByIdOrTitle(snap.docs ?? [], target.docId, target.docTitle);
+  if (!doc || doc.kind !== "board") return null;
+  if (input.requestUntrusted) {
+    return { ok: false, status: "confirmation_required", code: "PAIRING_REQUIRED", reason: "需要配对令牌才能读取白板" };
+  }
+  const actor: VaultActor = { ...resolveVaultActor(snap, input.callerUserId), ...(input.botId ? { botId: input.botId } : {}) };
+  const access = evaluateDocAccess(snap, doc, actor, "read");
+  if (access.allowed) return null;
+  const card = requestDocApproval(store, doc, actor, "read", access.reason);
+  return { ok: false, status: "confirmation_required", code: "FILE_ACCESS_REQUIRED", reason: access.reason, actionCard: card.actionCard, needsYou: card.needsYou };
+}
+
 export function readWorkspaceDoc(
   store: ThreePaceStore,
   input: { docId?: string; docTitle?: string; sheetTab?: string; maxRows?: number; archiveEntryPath?: string },
@@ -3226,6 +3906,16 @@ export function readWorkspaceDoc(
     ...(typeof doc.fileSizeBytes === "number" ? { fileSizeBytes: doc.fileSizeBytes } : {}),
     ...(doc.fileMime ? { fileMime: doc.fileMime } : {}),
     updatedAt: doc.updatedAt,
+    // doc_apply_ops inputs: the optimistic-lock base and the addressable block ids
+    ...(doc.kind === "doc"
+      ? { headVersionId: store.vault?.getHead(doc.id)?.versionId ?? null, blocks: docBlockSummaries(doc.content ?? "") }
+      : {}),
+    // sheet_apply_ops input: the optimistic-lock base
+    ...(doc.kind === "sheet" ? { headVersionId: store.vault?.getHead(doc.id)?.versionId ?? null } : {}),
+    // board_apply_ops inputs: the optimistic-lock base and the live topology (node ids to address)
+    ...(doc.kind === "board"
+      ? { headVersionId: store.vault?.getHead(doc.id)?.versionId ?? null, topology: boardLiveTopology(store.getSnapshotReadOnly(), doc, { max: 12_000 }) }
+      : {}),
   };
 
   if (doc.kind === "file" && isZipArchiveDoc(doc)) {
@@ -3294,6 +3984,34 @@ export function readWorkspaceDoc(
   };
 }
 
+export const SLIDES_MAX = 200;
+const SLIDE_BULLETS_MAX = 30;
+const SLIDE_TITLE_MAX = 200;
+const SLIDE_TEXT_MAX = 1000;
+const SLIDE_NOTES_MAX = 4000;
+
+/** Untrusted slide pages → bounded SlidePage[]; pages without a title are dropped. null when nothing usable. */
+export function normalizeSlidesInput(raw: unknown): SlidePage[] | null {
+  if (!Array.isArray(raw)) return null;
+  const text = (v: unknown, max: number) => (typeof v === "string" ? v.replace(/\s+/g, " ").trim().slice(0, max) : "");
+  const out: SlidePage[] = [];
+  for (const item of raw) {
+    if (out.length >= SLIDES_MAX) break;
+    if (!item || typeof item !== "object") continue;
+    const page = item as Record<string, unknown>;
+    const title = text(page.title, SLIDE_TITLE_MAX);
+    if (!title) continue;
+    const bullets = (Array.isArray(page.bullets) ? page.bullets : [])
+      .map((b) => text(b, SLIDE_TEXT_MAX))
+      .filter(Boolean)
+      .slice(0, SLIDE_BULLETS_MAX);
+    const subtitle = text(page.subtitle, SLIDE_TEXT_MAX);
+    const notes = typeof page.notes === "string" ? page.notes.trim().slice(0, SLIDE_NOTES_MAX) : "";
+    out.push({ id: makeId("sl"), title, bullets, ...(subtitle ? { subtitle } : {}), ...(notes ? { notes } : {}) });
+  }
+  return out.length ? out : null;
+}
+
 export function createWorkspaceDoc(
   store: ThreePaceStore,
   input: {
@@ -3304,6 +4022,8 @@ export function createWorkspaceDoc(
     parentId?: string | null;
     content?: string;
     sheets?: SheetTabInput[];
+    /** kind "slide": generated pages (AI conversion); normalized and bounded by `normalizeSlidesInput`. */
+    slides?: unknown;
     visibility?: "private" | "shared";
     createdByBotId?: string | null;
   },
@@ -3376,7 +4096,7 @@ export function createWorkspaceDoc(
       content: input.content ?? "",
       ...(normalizedSheets ? { sheets: normalizedSheets } : {}),
       ...(normalizedKind === "board" ? { boardNodes: [] } : {}),
-      ...(normalizedKind === "slide" ? { slides: [{ id: makeId("sl"), title, bullets: ["核心议题"] }] } : {}),
+      ...(normalizedKind === "slide" ? { slides: normalizeSlidesInput(input.slides) ?? [{ id: makeId("sl"), title, bullets: ["核心议题"] }] } : {}),
       createdBy: input.createdByBotId ? "bot" : "person",
       createdByBotId: input.createdByBotId ?? null,
       createdAt: now,
@@ -3418,6 +4138,8 @@ export function createWorkspaceDoc(
     },
   };
 }
+
+const MEDIA_PROPOSAL_REQUIRED_REASON = "媒体工程的正式时间轴只能通过 media_apply_ops 提交待审提案修改（通用 doc_edit / update_doc 不可写入媒体正文）";
 
 export function updateWorkspaceDoc(
   store: ThreePaceStore,
@@ -3464,6 +4186,16 @@ export function updateWorkspaceDoc(
           "NOT_FOUND",
           `Document not found (${input.docId ? `docId=${input.docId}` : `docTitle=${input.docTitle}`})`,
         );
+      }
+
+      if (
+        doc.kind === "media" &&
+        (typeof input.content === "string" || typeof input.appendContent === "string" || input.sheets || input.upsertSheetTab || input.updateSheetCells || input.deleteSheetTab)
+      ) {
+        return abortMutation("MEDIA_PROPOSAL_REQUIRED", MEDIA_PROPOSAL_REQUIRED_REASON);
+      }
+      if (doc.kind === "slide" && (typeof input.content === "string" || typeof input.appendContent === "string")) {
+        return abortMutation("SLIDE_PROPOSAL_REQUIRED", SLIDE_PROPOSAL_REQUIRED_REASON);
       }
 
       if (typeof input.newTitle === "string" && input.newTitle.trim()) {
